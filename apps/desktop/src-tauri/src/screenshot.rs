@@ -511,6 +511,7 @@ mod win32 {
     const GWLP_USERDATA: i32 = -21;
 
     const WM_PAINT: u32 = 0x000F;
+    const WM_QUIT: u32 = 0x0012;
     const WM_ERASEBKGND: u32 = 0x0014;
     const WM_CANCELMODE: u32 = 0x001F;
     const WM_SETCURSOR: u32 = 0x0020;
@@ -522,6 +523,7 @@ mod win32 {
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_DPICHANGED: u32 = 0x02E0;
+    const PM_REMOVE: u32 = 0x0001;
 
     const VK_RETURN: usize = 0x0D;
     const VK_CONTROL: i32 = 0x11;
@@ -755,9 +757,15 @@ mod win32 {
             w_msg_filter_min: u32,
             w_msg_filter_max: u32,
         ) -> i32;
+        fn PeekMessageW(
+            lp_msg: *mut Msg,
+            hwnd: *mut c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
+        ) -> i32;
         fn TranslateMessage(lp_msg: *const Msg) -> i32;
         fn DispatchMessageW(lp_msg: *const Msg) -> isize;
-        fn PostQuitMessage(n_exit_code: i32);
         fn DefWindowProcW(
             hwnd: *mut c_void,
             msg: u32,
@@ -1368,7 +1376,6 @@ mod win32 {
             self.result = Some((action, self.selection));
             unsafe {
                 ReleaseCapture();
-                PostQuitMessage(0);
                 InvalidateRect(hwnd, null(), 0);
             }
         }
@@ -1981,6 +1988,15 @@ mod win32 {
         Ok(class_name)
     }
 
+    pub(super) unsafe fn drain_thread_wm_quit() -> usize {
+        let mut drained = 0usize;
+        let mut msg = Msg::default();
+        while PeekMessageW(&mut msg, null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE) != 0 {
+            drained = drained.saturating_add(1);
+        }
+        drained
+    }
+
     pub fn capture_screen_region(labels: RegionOverlayLabels) -> Result<RegionCaptureDto, String> {
         let _dpi = DpiAwarenessGuard::enter_per_monitor_v2();
         let monitors = enumerate_monitors();
@@ -2208,6 +2224,10 @@ mod win32 {
             SetFocus(hwnd);
             UpdateWindow(hwnd);
 
+            // Drain any stale WM_QUIT queued on this reused Tokio blocking worker thread
+            // before entering GetMessageW so the overlay never exits prematurely.
+            drain_thread_wm_quit();
+
             let mut msg = Msg::default();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
@@ -2220,6 +2240,8 @@ mod win32 {
             ReleaseCapture();
             set_window_userdata(hwnd, 0);
             DestroyWindow(hwnd);
+            // Leave the worker thread's Win32 message queue clean before returning it to the pool.
+            drain_thread_wm_quit();
         }
 
         let (action, selection_opt) = state.result.unwrap_or((OverlayAction::Cancel, None));
@@ -2394,5 +2416,27 @@ mod tests {
 
         let resized = apply_resize_handle(sel, ResizeHandle::SouthEast, -50, 100, bounds);
         assert_eq!(resized, PixelRect::new(100, 200, 450, 700));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn drain_thread_wm_quit_clears_stale_quit_message() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn PostQuitMessage(n_exit_code: i32);
+        }
+
+        // Run on a dedicated worker thread so we never touch the test runner thread's queue.
+        let (first_drain, second_drain) = std::thread::spawn(|| unsafe {
+            PostQuitMessage(0);
+            let first = win32::drain_thread_wm_quit();
+            let second = win32::drain_thread_wm_quit();
+            (first, second)
+        })
+        .join()
+        .expect("worker thread join");
+
+        assert!(first_drain >= 1, "expected stale WM_QUIT to be drained");
+        assert_eq!(second_drain, 0, "queue must be empty after draining WM_QUIT");
     }
 }

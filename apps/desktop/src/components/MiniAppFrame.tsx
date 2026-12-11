@@ -38,6 +38,8 @@ export interface MiniAppActiveThreadContext {
 
 export interface MiniAppForwardedEvent {
   seq: number;
+  targetAppId?: string;
+  targetGroupId?: string | null;
   message: MiniAppForwardedMessagePayload;
 }
 
@@ -54,8 +56,21 @@ export interface MiniAppFrameProps {
   forwardedEvent?: MiniAppForwardedEvent | null;
   groupDbEvent?: MiniAppGroupDbPushEvent | null;
   isLocked?: boolean;
+  onForwardedConsumed?: (seq: number) => void;
   onPermissionRequired?: (permission: string) => void;
   onRpcError?: (message: string) => void;
+}
+
+function matchesForwardedTarget(
+  ev: MiniAppForwardedEvent,
+  appId: string,
+  groupId?: string | null,
+): boolean {
+  if (ev.targetAppId && ev.targetAppId !== appId) return false;
+  if (ev.targetGroupId !== undefined && (ev.targetGroupId ?? null) !== (groupId ?? null)) {
+    return false;
+  }
+  return true;
 }
 
 function readThemePalettePayload(theme: ThemeMode) {
@@ -110,6 +125,7 @@ export function MiniAppFrame({
   forwardedEvent = null,
   groupDbEvent = null,
   isLocked = false,
+  onForwardedConsumed,
   onPermissionRequired,
   onRpcError,
 }: MiniAppFrameProps) {
@@ -123,6 +139,8 @@ export function MiniAppFrame({
   themeRef.current = theme;
   const activeThreadRef = useRef(activeThread);
   activeThreadRef.current = activeThread;
+  const onForwardedConsumedRef = useRef(onForwardedConsumed);
+  onForwardedConsumedRef.current = onForwardedConsumed;
   const onPermissionRequiredRef = useRef(onPermissionRequired);
   onPermissionRequiredRef.current = onPermissionRequired;
   const onRpcErrorRef = useRef(onRpcError);
@@ -154,11 +172,11 @@ export function MiniAppFrame({
     win.postMessage(buildMiniAppHostEvent(currentSession.channel_token, event, payload), "*");
   }, []);
 
-  // Reset load status whenever session changes
+  // Reset load status whenever session or lock state changes
   useEffect(() => {
     loadedRef.current = false;
     setIframeLoaded(false);
-  }, [session.session_id]);
+  }, [session.session_id, isLocked]);
 
   // Listen to strictly verified postMessage RPCs from the sandboxed iframe
   useEffect(() => {
@@ -276,6 +294,19 @@ export function MiniAppFrame({
   // Push theme updates into the sandboxed iframe
   useEffect(() => {
     if (!iframeLoaded || isLocked) return;
+    if (
+      typeof document !== "undefined" &&
+      document.documentElement.getAttribute("data-theme") !== theme &&
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+    ) {
+      const rafId = window.requestAnimationFrame(() => {
+        postHostEvent("theme:changed", readThemePalettePayload(theme));
+      });
+      return () => {
+        window.cancelAnimationFrame(rafId);
+      };
+    }
     postHostEvent("theme:changed", readThemePalettePayload(theme));
   }, [iframeLoaded, isLocked, theme, postHostEvent]);
 
@@ -327,19 +358,31 @@ export function MiniAppFrame({
   ]);
 
   // Push forwarded message events ONLY when messages:selection is declared in manifest
+  // and the event is targeted at the currently active Mini App session.
   useEffect(() => {
     if (!forwardedEvent || isLocked || !canReceiveForwardedMessages) return;
+    if (!matchesForwardedTarget(forwardedEvent, session.app_id, session.group_id)) return;
     if (forwardedEvent.seq <= lastDeliveredForwardSeqRef.current) return;
     if (!loadedRef.current) {
       pendingForwardRef.current = forwardedEvent;
       return;
     }
+    pendingForwardRef.current = null;
     lastDeliveredForwardSeqRef.current = forwardedEvent.seq;
     postHostEvent(
       "messages:forwarded",
       buildMiniAppForwardedMessagePayload(forwardedEvent.message),
     );
-  }, [forwardedEvent, isLocked, canReceiveForwardedMessages, postHostEvent]);
+    onForwardedConsumedRef.current?.(forwardedEvent.seq);
+  }, [
+    forwardedEvent,
+    isLocked,
+    canReceiveForwardedMessages,
+    session.session_id,
+    session.app_id,
+    session.group_id,
+    postHostEvent,
+  ]);
 
   // Push realtime groupDb:changed events from HubDriver ONLY for matching (group_id, app_id) when group:db is granted
   useEffect(() => {
@@ -383,19 +426,24 @@ export function MiniAppFrame({
       );
     }
     const pending = pendingForwardRef.current;
-    if (
-      pending &&
-      canReceiveForwardedMessagesRef.current &&
-      pending.seq > lastDeliveredForwardSeqRef.current
-    ) {
-      pendingForwardRef.current = null;
-      lastDeliveredForwardSeqRef.current = pending.seq;
-      postHostEvent(
-        "messages:forwarded",
-        buildMiniAppForwardedMessagePayload(pending.message),
-      );
-    } else if (!canReceiveForwardedMessagesRef.current) {
-      pendingForwardRef.current = null;
+    if (pending) {
+      const curSession = sessionRef.current;
+      if (!matchesForwardedTarget(pending, curSession.app_id, curSession.group_id)) {
+        pendingForwardRef.current = null;
+      } else if (
+        canReceiveForwardedMessagesRef.current &&
+        pending.seq > lastDeliveredForwardSeqRef.current
+      ) {
+        pendingForwardRef.current = null;
+        lastDeliveredForwardSeqRef.current = pending.seq;
+        postHostEvent(
+          "messages:forwarded",
+          buildMiniAppForwardedMessagePayload(pending.message),
+        );
+        onForwardedConsumedRef.current?.(pending.seq);
+      } else if (!canReceiveForwardedMessagesRef.current) {
+        pendingForwardRef.current = null;
+      }
     }
   }, [postHostEvent]);
 

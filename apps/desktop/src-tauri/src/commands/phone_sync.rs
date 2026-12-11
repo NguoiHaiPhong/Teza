@@ -278,8 +278,8 @@ fn is_retryable_sync2_error(err: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn is_sync2_still_valid(app: &AppHandle, rt: &PhoneSyncRuntime, expected_epoch: u64) -> bool {
-    if rt.cancel_flag.load(Ordering::Acquire) {
+fn is_sync2_still_valid(app: &AppHandle, cancel_token: &AtomicBool, expected_epoch: u64) -> bool {
+    if cancel_token.load(Ordering::Acquire) {
         return false;
     }
     app.try_state::<AppState>()
@@ -288,13 +288,13 @@ fn is_sync2_still_valid(app: &AppHandle, rt: &PhoneSyncRuntime, expected_epoch: 
 
 async fn cancellable_sleep_sync2(
     app: &AppHandle,
-    rt: &PhoneSyncRuntime,
+    cancel_token: &AtomicBool,
     expected_epoch: u64,
     dur: Duration,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + dur;
     loop {
-        if !is_sync2_still_valid(app, rt, expected_epoch) {
+        if !is_sync2_still_valid(app, cancel_token, expected_epoch) {
             return Err("CANCELLED".to_string());
         }
         let now = tokio::time::Instant::now();
@@ -309,6 +309,7 @@ async fn cancellable_sleep_sync2(
 async fn wait_for_ws_reconnect_with_backoff(
     app: &AppHandle,
     rt: &PhoneSyncRuntime,
+    cancel_token: &AtomicBool,
     expected_epoch: u64,
     backoff: Duration,
 ) -> Result<(), String> {
@@ -316,12 +317,12 @@ async fn wait_for_ws_reconnect_with_backoff(
         st.phase = "reconnecting".to_string();
     })
     .await;
-    cancellable_sleep_sync2(app, rt, expected_epoch, backoff).await?;
+    cancellable_sleep_sync2(app, cancel_token, expected_epoch, backoff).await?;
 
     let wait_deadline =
         tokio::time::Instant::now() + Duration::from_secs(SYNC2_WS_RECONNECT_WAIT_SECS);
     while !rt.is_ws_connected() {
-        if !is_sync2_still_valid(app, rt, expected_epoch) {
+        if !is_sync2_still_valid(app, cancel_token, expected_epoch) {
             return Err("CANCELLED".to_string());
         }
         let now = tokio::time::Instant::now();
@@ -335,16 +336,46 @@ async fn wait_for_ws_reconnect_with_backoff(
         let step = (wait_deadline - now).min(Duration::from_millis(300));
         let _ = tokio::time::timeout(step, notified).await;
     }
-    if !is_sync2_still_valid(app, rt, expected_epoch) {
+    if !is_sync2_still_valid(app, cancel_token, expected_epoch) {
         return Err("CANCELLED".to_string());
     }
     Ok(())
 }
 
+/// RAII guard that resets an `AtomicBool` back to `false` on drop (including early returns/panics).
+struct StartingGuard(Arc<AtomicBool>);
+
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// RAII wrapper around a Tokio `JoinHandle` that aborts the spawned task immediately if dropped
+/// (e.g. when its parent `execute_phone_sync_v2` task is aborted or returns early).
+struct AbortOnDropHandle<T>(JoinHandle<T>);
+
+impl<T> AbortOnDropHandle<T> {
+    fn new(handle: JoinHandle<T>) -> Self {
+        Self(handle)
+    }
+
+    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        (&mut self.0).await
+    }
+}
+
+impl<T> Drop for AbortOnDropHandle<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub struct PhoneSyncRuntime {
     status: Mutex<PhoneSyncStatusDto>,
     task: Mutex<Option<JoinHandle<()>>>,
-    cancel_flag: Arc<AtomicBool>,
+    starting: Arc<AtomicBool>,
+    active_cancel: Mutex<Option<Arc<AtomicBool>>>,
     active_sync_id: Mutex<Option<String>>,
     ws_events: broadcast::Sender<Sync2WsEvent>,
     ws_connected: Arc<AtomicBool>,
@@ -367,7 +398,8 @@ impl PhoneSyncRuntime {
         Self {
             status: Mutex::new(PhoneSyncStatusDto::default()),
             task: Mutex::new(None),
-            cancel_flag: Arc::new(AtomicBool::new(false)),
+            starting: Arc::new(AtomicBool::new(false)),
+            active_cancel: Mutex::new(None),
             active_sync_id: Mutex::new(None),
             ws_events: tx,
             ws_connected: Arc::new(AtomicBool::new(false)),
@@ -375,6 +407,39 @@ impl PhoneSyncRuntime {
             temp_key: Mutex::new(None),
             relink_running: Arc::new(AtomicBool::new(false)),
             relink_cancel,
+        }
+    }
+
+    fn try_begin_start(&self) -> Option<StartingGuard> {
+        self.starting
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| StartingGuard(self.starting.clone()))
+    }
+
+    async fn install_new_cancel_token(&self) -> Arc<AtomicBool> {
+        let token = Arc::new(AtomicBool::new(false));
+        let mut guard = self.active_cancel.lock().await;
+        if let Some(prev) = guard.replace(token.clone()) {
+            prev.store(true, Ordering::SeqCst);
+        }
+        token
+    }
+
+    async fn clear_current_run_if_matching(&self, cancel_token: &Arc<AtomicBool>) -> bool {
+        let mut guard = self.active_cancel.lock().await;
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, cancel_token)) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn clear_active_sync_id_if_matching(&self, sync_id: &str) {
+        let mut guard = self.active_sync_id.lock().await;
+        if guard.as_deref() == Some(sync_id) {
+            *guard = None;
         }
     }
 
@@ -434,7 +499,9 @@ impl PhoneSyncRuntime {
         ws_cmd: Option<&WsCommandSender>,
         app: Option<&AppHandle>,
     ) -> PhoneSyncStatusDto {
-        self.cancel_flag.store(true, Ordering::SeqCst);
+        if let Some(token) = self.active_cancel.lock().await.take() {
+            token.store(true, Ordering::SeqCst);
+        }
         if let Some(handle) = self.task.lock().await.take() {
             handle.abort();
         }
@@ -603,13 +670,14 @@ async fn run_sync2_session<F>(
     ussidx: u32,
     already_confirmed: bool,
     expected_epoch: u64,
+    cancel_token: &Arc<AtomicBool>,
     mut on_payloads: F,
 ) -> Result<(), String>
 where
     F: FnMut(Vec<Vec<u8>>) -> BoxSync2PayloadFut,
 {
     let is_still_valid = || {
-        if rt.cancel_flag.load(Ordering::Acquire) {
+        if cancel_token.load(Ordering::Acquire) {
             return false;
         }
         app.try_state::<AppState>()
@@ -628,7 +696,6 @@ where
     let mut cmd_attempt = 0usize;
     let (ek, sync_id, ack) = loop {
         if !is_still_valid() {
-            *rt.active_sync_id.lock().await = None;
             return Err("CANCELLED".to_string());
         }
         let ek_try = Sync2KeyPair::generate().map_err(|e| format!("Lỗi tạo khóa Sync2: {e}"))?;
@@ -694,10 +761,11 @@ where
                         "[teza][sync2] cmd=590 transient WS error (ussidx={ussidx}, type={req_type}): {err_str}; waiting for WS reconnect & retrying {cmd_attempt}/{} after {delay_ms}ms",
                         SYNC2_CMD590_RETRY_DELAYS_MS.len()
                     );
-                    *rt.active_sync_id.lock().await = None;
+                    rt.clear_active_sync_id_if_matching(&sync_id_try).await;
                     wait_for_ws_reconnect_with_backoff(
                         app,
                         rt,
+                        cancel_token,
                         expected_epoch,
                         Duration::from_millis(delay_ms),
                     )
@@ -712,7 +780,7 @@ where
                     .await;
                     continue;
                 }
-                *rt.active_sync_id.lock().await = None;
+                rt.clear_active_sync_id_if_matching(&sync_id_try).await;
                 return Err(err_str);
             }
         }
@@ -721,7 +789,7 @@ where
     let ack_code = extract_ack_error_code(&ack);
     let ack_msg = extract_ack_error_message(&ack);
     if ack_code != 0 {
-        *rt.active_sync_id.lock().await = None;
+        rt.clear_active_sync_id_if_matching(&sync_id).await;
         return Err(format_sync2_ack_error(ack_code, ack_msg.as_deref()));
     }
 
@@ -780,6 +848,7 @@ where
 
     let dl_sem = Arc::new(Semaphore::new(SYNC2_MAX_CONCURRENT_DOWNLOADS));
     let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<DownloadedSync2Batch>();
+    let mut dl_handles: HashMap<i64, AbortOnDropHandle<()>> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -789,7 +858,7 @@ where
             _ = tick.tick() => {
                 if !is_still_valid() {
                     send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_USER_CANCEL);
-                    *rt.active_sync_id.lock().await = None;
+                    rt.clear_active_sync_id_if_matching(&sync_id).await;
                     return Err("CANCELLED".to_string());
                 }
 
@@ -813,7 +882,7 @@ where
                     }
                     if elapsed >= SYNC2_CONFIRM_TIMEOUT_SECS {
                         send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_USER_CANCEL);
-                        *rt.active_sync_id.lock().await = None;
+                        rt.clear_active_sync_id_if_matching(&sync_id).await;
                         return Err(if saw_waiting_confirm {
                             "Quá thời gian chờ bạn nhấn \"Đồng bộ ngay\" trên điện thoại. Hãy mở Zalo trên điện thoại và thử lại."
                                 .to_string()
@@ -828,7 +897,7 @@ where
                     && elapsed >= SYNC2_TRANSFER_IDLE_TIMEOUT_SECS
                 {
                     send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_ERROR);
-                    *rt.active_sync_id.lock().await = None;
+                    rt.clear_active_sync_id_if_matching(&sync_id).await;
                     return Err(
                         "Điện thoại tạm dừng truyền dữ liệu quá lâu. Hãy mở sáng màn hình Zalo trên điện thoại rồi thử lại."
                             .to_string(),
@@ -858,7 +927,7 @@ where
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => {
-                        *rt.active_sync_id.lock().await = None;
+                        rt.clear_active_sync_id_if_matching(&sync_id).await;
                         return Err("Kênh sự kiện WebSocket đã đóng".to_string());
                     }
                 };
@@ -911,29 +980,29 @@ where
                                 .await;
                             }
                             Some(Sync2MobileStatus::UserReject) => {
-                                *rt.active_sync_id.lock().await = None;
+                                rt.clear_active_sync_id_if_matching(&sync_id).await;
                                 return Err("Bạn đã từ chối đồng bộ trên điện thoại.".to_string());
                             }
                             Some(Sync2MobileStatus::UserCancel) => {
-                                *rt.active_sync_id.lock().await = None;
+                                rt.clear_active_sync_id_if_matching(&sync_id).await;
                                 return Err("Quá trình đồng bộ đã bị hủy trên điện thoại.".to_string());
                             }
                             Some(Sync2MobileStatus::MasterDeviceBusy) => {
-                                *rt.active_sync_id.lock().await = None;
+                                rt.clear_active_sync_id_if_matching(&sync_id).await;
                                 return Err(
                                     "Zalo trên điện thoại đang bận đồng bộ với thiết bị khác. Hãy thử lại sau."
                                         .to_string(),
                                 );
                             }
                             Some(Sync2MobileStatus::MasterDeviceLowStorage) => {
-                                *rt.active_sync_id.lock().await = None;
+                                rt.clear_active_sync_id_if_matching(&sync_id).await;
                                 return Err(
                                     "Điện thoại không đủ dung lượng trống để đóng gói lịch sử đồng bộ."
                                         .to_string(),
                                 );
                             }
                             Some(Sync2MobileStatus::MasterDeviceLogout) => {
-                                *rt.active_sync_id.lock().await = None;
+                                rt.clear_active_sync_id_if_matching(&sync_id).await;
                                 return Err("Tài khoản Zalo trên điện thoại đã đăng xuất.".to_string());
                             }
                             None => {}
@@ -953,7 +1022,7 @@ where
                             continue;
                         }
                         send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_ERROR);
-                        *rt.active_sync_id.lock().await = None;
+                        rt.clear_active_sync_id_if_matching(&sync_id).await;
                         return Err(format!(
                             "Lỗi đồng bộ từ điện thoại (mã {error_code})"
                         ));
@@ -989,7 +1058,7 @@ where
 
                         if err != 0 || error_code != 0 {
                             send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_ERROR);
-                            *rt.active_sync_id.lock().await = None;
+                            rt.clear_active_sync_id_if_matching(&sync_id).await;
                             return Err(format!(
                                 "Gói đồng bộ #{idx} báo lỗi từ điện thoại (err={err}, code={error_code})"
                             ));
@@ -1003,7 +1072,7 @@ where
                         if !received_indices.insert(idx) {
                             if expected_total_batches.is_some_and(|tot| processed_indices.len() >= tot) {
                                 send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_SYNC_SUCCESS);
-                                *rt.active_sync_id.lock().await = None;
+                                rt.clear_active_sync_id_if_matching(&sync_id).await;
                                 return Ok(());
                             }
                             continue;
@@ -1017,7 +1086,7 @@ where
                             .await;
                             if expected_total_batches.is_some_and(|tot| processed_indices.len() >= tot) {
                                 send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_SYNC_SUCCESS);
-                                *rt.active_sync_id.lock().await = None;
+                                rt.clear_active_sync_id_if_matching(&sync_id).await;
                                 return Ok(());
                             }
                             continue;
@@ -1029,8 +1098,8 @@ where
                         let sem_dl = dl_sem.clone();
                         let tx_dl = dl_tx.clone();
                         let sess_dl = sess.clone_shallow();
-                        let cancel_dl = rt.cancel_flag.clone();
-                        tokio::spawn(async move {
+                        let cancel_dl = cancel_token.clone();
+                        let dl_handle = tokio::spawn(async move {
                             let Ok(_permit) = sem_dl.acquire_owned().await else {
                                 return;
                             };
@@ -1051,16 +1120,18 @@ where
                                 result,
                             });
                         });
+                        dl_handles.insert(idx, AbortOnDropHandle::new(dl_handle));
                     }
                 }
             }
             Some(dl) = dl_rx.recv() => {
+                dl_handles.remove(&dl.idx);
                 in_flight_downloads = in_flight_downloads.saturating_sub(1);
                 last_activity = tokio::time::Instant::now();
 
                 if !is_still_valid() {
                     send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_USER_CANCEL);
-                    *rt.active_sync_id.lock().await = None;
+                    rt.clear_active_sync_id_if_matching(&sync_id).await;
                     return Err("CANCELLED".to_string());
                 }
 
@@ -1073,7 +1144,7 @@ where
                             SYNC2_REASON_ERROR
                         };
                         send_dispose_best_effort(ws_cmd, &sync_id, reason);
-                        *rt.active_sync_id.lock().await = None;
+                        rt.clear_active_sync_id_if_matching(&sync_id).await;
                         return Err(err);
                     }
                 };
@@ -1153,7 +1224,7 @@ where
                             SYNC2_REASON_ERROR
                         };
                         send_dispose_best_effort(ws_cmd, &sync_id, reason);
-                        *rt.active_sync_id.lock().await = None;
+                        rt.clear_active_sync_id_if_matching(&sync_id).await;
                         return Err(err);
                     }
                 };
@@ -1167,7 +1238,7 @@ where
 
                 if expected_total_batches.is_some_and(|tot| processed_indices.len() >= tot) {
                     send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_SYNC_SUCCESS);
-                    *rt.active_sync_id.lock().await = None;
+                    rt.clear_active_sync_id_if_matching(&sync_id).await;
                     return Ok(());
                 }
             }
@@ -1207,6 +1278,7 @@ async fn execute_phone_sync_v2(
     options: PhoneSyncStartOptionsDto,
     resume_checkpoint: Option<Sync2ResumeCheckpoint>,
     expected_epoch: u64,
+    cancel_token: Arc<AtomicBool>,
 ) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
@@ -1214,6 +1286,9 @@ async fn execute_phone_sync_v2(
     let rt = state.account.phone_sync.clone();
 
     let result: Result<(), String> = async {
+        if !is_sync2_still_valid(&app, &cancel_token, expected_epoch) {
+            return Err("CANCELLED".to_string());
+        }
         let ws_cmd = state
             .account
             .ws_cmd_tx
@@ -1272,6 +1347,7 @@ async fn execute_phone_sync_v2(
             ussidx,
             false,
             expected_epoch,
+            &cancel_token,
             move |payloads| {
                 let sink = convs_sink.clone();
                 Box::pin(async move {
@@ -1490,6 +1566,7 @@ async fn execute_phone_sync_v2(
 
         let app_w = app.clone();
         let rt_w = rt.clone();
+        let cancel_w = cancel_token.clone();
         let sess_w = sess.clone_shallow();
         let my_uid_w = my_uid.clone();
         let self_gid_w = self_global_id.clone();
@@ -1501,9 +1578,9 @@ async fn execute_phone_sync_v2(
         let mut cp_completed_set = initial_completed_set;
         let mut cp_completed_vec = initial_completed_vec;
 
-        let import_handle: JoinHandle<Result<(), String>> = tokio::spawn(async move {
+        let import_handle = AbortOnDropHandle::new(tokio::spawn(async move {
             while let Some(job) = import_rx.recv().await {
-                if rt_w.cancel_flag.load(Ordering::Acquire) {
+                if cancel_w.load(Ordering::Acquire) {
                     return Err("CANCELLED".to_string());
                 }
                 if let Some(st_app) = app_w.try_state::<AppState>() {
@@ -1595,7 +1672,7 @@ async fn execute_phone_sync_v2(
                         let mut total_ins = 0usize;
                         let mut total_skip = 0usize;
                         for msg_chunk in dtos.chunks(SYNC2_SQLITE_CHUNK_SIZE) {
-                            if rt_w.cancel_flag.load(Ordering::Acquire) {
+                            if cancel_w.load(Ordering::Acquire) {
                                 return Err("CANCELLED".to_string());
                             }
                             let stats = {
@@ -1609,6 +1686,9 @@ async fn execute_phone_sync_v2(
                             tokio::task::yield_now().await;
                         }
 
+                        if cancel_w.load(Ordering::Acquire) {
+                            return Err("CANCELLED".to_string());
+                        }
                         if total_ins > 0 || total_skip > 0 {
                             update_and_emit_status(&app_w, &rt_w, |st| {
                                 st.messages_imported =
@@ -1624,6 +1704,9 @@ async fn execute_phone_sync_v2(
                         completed_slice,
                         refresh_threads,
                     } => {
+                        if cancel_w.load(Ordering::Acquire) {
+                            return Err("CANCELLED".to_string());
+                        }
                         for p in completed_slice {
                             if cp_completed_set.insert(p.clone()) {
                                 cp_completed_vec.push(p);
@@ -1670,8 +1753,8 @@ async fn execute_phone_sync_v2(
                     }
                 }
             }
-            Ok(())
-        });
+            Ok::<(), String>(())
+        }));
 
         let msg_limit = options
             .max_messages_per_conv
@@ -1683,7 +1766,7 @@ async fn execute_phone_sync_v2(
             // Brief pacing pause after Phase 1 `cmd 591` dispose before opening Phase 2.
             cancellable_sleep_sync2(
                 &app,
-                &rt,
+                &cancel_token,
                 expected_epoch,
                 Duration::from_millis(SYNC2_INTER_SESSION_PACE_MS),
             )
@@ -1716,7 +1799,7 @@ async fn execute_phone_sync_v2(
                 loop {
                     ussidx = ussidx.saturating_add(1);
                     let tx_cb = import_tx.clone();
-                    let cancel_cb = rt.cancel_flag.clone();
+                    let cancel_cb = cancel_token.clone();
 
                     // Zalo PC only passes one-time `tempKey` on the very first session (`ussidx == 0`);
                     // subsequent sessions pass `""` and inherit confirmation via the same `ik`.
@@ -1735,6 +1818,7 @@ async fn execute_phone_sync_v2(
                         ussidx,
                         true,
                         expected_epoch,
+                        &cancel_token,
                         move |payloads| {
                             let tx_i = tx_cb.clone();
                             let cancel_i = cancel_cb.clone();
@@ -1773,6 +1857,7 @@ async fn execute_phone_sync_v2(
                             wait_for_ws_reconnect_with_backoff(
                                 &app,
                                 &rt,
+                                &cancel_token,
                                 expected_epoch,
                                 Duration::from_millis(delay_ms),
                             )
@@ -1800,7 +1885,7 @@ async fn execute_phone_sync_v2(
                     .await
                     .is_err()
                 {
-                    return Err(if rt.cancel_flag.load(Ordering::Acquire) {
+                    return Err(if cancel_token.load(Ordering::Acquire) {
                         "CANCELLED".to_string()
                     } else {
                         "IMPORT_WORKER_STOPPED".to_string()
@@ -1811,7 +1896,7 @@ async fn execute_phone_sync_v2(
                 if offset < pending_partitions.len() {
                     cancellable_sleep_sync2(
                         &app,
-                        &rt,
+                        &cancel_token,
                         expected_epoch,
                         Duration::from_millis(SYNC2_INTER_SESSION_PACE_MS),
                     )
@@ -1825,7 +1910,7 @@ async fn execute_phone_sync_v2(
         let phase2_net_ms = t_phase2_start.elapsed().as_millis();
         let t_drain_start = tokio::time::Instant::now();
         drop(import_tx);
-        let worker_res = match import_handle.await {
+        let worker_res = match import_handle.join().await {
             Ok(r) => r,
             Err(e) => Err(format!("Tác vụ lưu lịch sử Sync2 gặp sự cố: {e}")),
         };
@@ -1860,6 +1945,13 @@ async fn execute_phone_sync_v2(
         Ok(())
     }
     .await;
+
+    // Only mutate final runtime status if THIS run is still the active run; if `cancel_active`
+    // already superseded or cancelled this run (or run #2 has started), exit silently so run #1
+    // can never clobber run #2's state.
+    if !rt.clear_current_run_if_matching(&cancel_token).await {
+        return;
+    }
 
     if let Some(st_app) = app.try_state::<AppState>() {
         if st_app.account.current_epoch() != expected_epoch {
@@ -1941,6 +2033,11 @@ pub(crate) async fn phone_sync_start(
     }
 
     let rt = state.account.phone_sync.clone();
+    // Serialize concurrent `phone_sync_start` calls across async setup so two callers can never
+    // both pass the `task.is_finished()` check and spawn overlapping `execute_phone_sync_v2` tasks.
+    let Some(_start_guard) = rt.try_begin_start() else {
+        return Ok(rt.status_snapshot().await);
+    };
     {
         let task_guard = rt.task.lock().await;
         if task_guard.as_ref().is_some_and(|h| !h.is_finished()) {
@@ -1948,7 +2045,9 @@ pub(crate) async fn phone_sync_start(
         }
     }
 
-    rt.cancel_flag.store(false, Ordering::SeqCst);
+    // Issue an isolated per-run cancel token so a previously cancelled run's token stays `true`
+    // forever even if a new run starts immediately after cancellation.
+    let cancel_token = rt.install_new_cancel_token().await;
     *rt.active_sync_id.lock().await = None;
 
     let now_ms = chrono_now_ms();
@@ -1978,34 +2077,42 @@ pub(crate) async fn phone_sync_start(
     };
 
     let initial = {
-        let mut st = rt.status.lock().await;
-        *st = PhoneSyncStatusDto {
-            active: true,
-            phase: "requesting".to_string(),
-            conversations_total: init_total,
-            conversations_done: init_done,
-            messages_imported: init_imp,
-            messages_skipped: init_skip,
-            batches_done: init_batches,
-            error_message: None,
-            has_temp_key: has_tk,
-            last_sync_ts: st.last_sync_ts,
-            started_at_ms: Some(now_ms),
-            elapsed_ms: None,
-            resume_available_done: 0,
-            resume_available_total: 0,
-            resume_saved_ts: None,
+        let mut task_guard = rt.task.lock().await;
+        if cancel_token.load(Ordering::Acquire) {
+            drop(task_guard);
+            return Ok(rt.status_snapshot().await);
+        }
+        let initial_snap = {
+            let mut st = rt.status.lock().await;
+            *st = PhoneSyncStatusDto {
+                active: true,
+                phase: "requesting".to_string(),
+                conversations_total: init_total,
+                conversations_done: init_done,
+                messages_imported: init_imp,
+                messages_skipped: init_skip,
+                batches_done: init_batches,
+                error_message: None,
+                has_temp_key: has_tk,
+                last_sync_ts: st.last_sync_ts,
+                started_at_ms: Some(now_ms),
+                elapsed_ms: None,
+                resume_available_done: 0,
+                resume_available_total: 0,
+                resume_saved_ts: None,
+            };
+            st.clone()
         };
-        st.clone()
+        let expected_epoch = state.account.current_epoch();
+        let app_bg = app.clone();
+        let cancel_bg = cancel_token.clone();
+        let handle = tokio::spawn(async move {
+            execute_phone_sync_v2(app_bg, opts, resume_cp, expected_epoch, cancel_bg).await;
+        });
+        *task_guard = Some(handle);
+        initial_snap
     };
     let _ = app.emit("core://phone-sync-status", &initial);
-
-    let expected_epoch = state.account.current_epoch();
-    let app_bg = app.clone();
-    let handle = tokio::spawn(async move {
-        execute_phone_sync_v2(app_bg, opts, resume_cp, expected_epoch).await;
-    });
-    *rt.task.lock().await = Some(handle);
     Ok(initial)
 }
 
@@ -2279,5 +2386,104 @@ mod tests {
                 ("oneone/400".to_string(), "u400".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn per_run_cancel_token_and_starting_guard_isolate_concurrent_runs() {
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio_rt.block_on(async {
+            let rt = PhoneSyncRuntime::new();
+
+            // 1. StartingGuard blocks a concurrent second start and releases automatically on drop.
+            {
+                let _g1 = rt
+                    .try_begin_start()
+                    .expect("first try_begin_start should succeed");
+                assert!(
+                    rt.try_begin_start().is_none(),
+                    "concurrent second try_begin_start must be rejected while first is in flight"
+                );
+            }
+            let _g2 = rt
+                .try_begin_start()
+                .expect("try_begin_start must succeed again after guard drops");
+            drop(_g2);
+
+            // 2. Per-run cancel token stays `true` forever even after a subsequent run starts.
+            let run1_token = rt.install_new_cancel_token().await;
+            assert!(!run1_token.load(Ordering::Acquire));
+
+            let _ = rt.cancel_active(None, None).await;
+            assert!(
+                run1_token.load(Ordering::Acquire),
+                "cancel_active must flip run #1's cancel token to true"
+            );
+
+            let run2_token = rt.install_new_cancel_token().await;
+            assert!(
+                !run2_token.load(Ordering::Acquire),
+                "run #2 must start with a fresh false cancel token"
+            );
+            assert!(
+                run1_token.load(Ordering::Acquire),
+                "starting run #2 must NEVER clear run #1's cancelled token"
+            );
+            assert!(
+                !rt.clear_current_run_if_matching(&run1_token).await,
+                "stale run #1 must not clear run #2's active token"
+            );
+            assert!(
+                rt.clear_current_run_if_matching(&run2_token).await,
+                "current run #2 must match and clear cleanly"
+            );
+        });
+    }
+
+    #[test]
+    fn abort_on_drop_handle_aborts_import_worker_when_parent_task_is_aborted() {
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio_rt.block_on(async {
+            let child_started = Arc::new(Notify::new());
+            let child_dropped = Arc::new(AtomicBool::new(false));
+
+            struct DropFlag(Arc<AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+
+            let started_bg = child_started.clone();
+            let dropped_bg = child_dropped.clone();
+            let parent = tokio::spawn(async move {
+                let _child = AbortOnDropHandle::new(tokio::spawn(async move {
+                    let _drop_flag = DropFlag(dropped_bg);
+                    started_bg.notify_one();
+                    std::future::pending::<()>().await;
+                }));
+                std::future::pending::<()>().await;
+            });
+
+            child_started.notified().await;
+            assert!(!child_dropped.load(Ordering::SeqCst));
+
+            parent.abort();
+            let _ = parent.await;
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !child_dropped.load(Ordering::SeqCst) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "child task wrapped in AbortOnDropHandle was NOT aborted when parent dropped"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
     }
 }

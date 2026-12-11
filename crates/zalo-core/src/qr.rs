@@ -83,10 +83,14 @@ pub async fn wait_for_scan(session: &Session, ticket: &QrTicket) -> Result<Optio
     let mut attempts: u32 = 0;
 
     loop {
-        if std::time::Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
             bail!("Mã QR đã hết hạn");
         }
-        let (status, text, _) = get_raw(session, &url).await?;
+        let (status, text, _) = match tokio::time::timeout(remaining, get_raw(session, &url)).await {
+            Ok(res) => res?,
+            Err(_) => bail!("Mã QR đã hết hạn"),
+        };
         match status {
             408 => tokio::time::sleep(Duration::from_millis(800)).await,
             200 => {
@@ -121,10 +125,15 @@ pub async fn wait_for_confirm(session: &mut Session, ticket: &QrTicket) -> Resul
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(ticket.qr_timeout.max(60));
     loop {
-        if std::time::Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
             bail!("Hết thời gian chờ xác nhận trên điện thoại");
         }
-        let (status, text, cookie_sek) = get_raw(session, &ticket.chk_wait_cfirm).await?;
+        let (status, text, cookie_sek) =
+            match tokio::time::timeout(remaining, get_raw(session, &ticket.chk_wait_cfirm)).await {
+                Ok(res) => res?,
+                Err(_) => bail!("Hết thời gian chờ xác nhận trên điện thoại"),
+            };
         if status == 408 {
             tokio::time::sleep(Duration::from_millis(800)).await;
             continue;
@@ -184,7 +193,18 @@ async fn get_raw(session: &Session, url: &str) -> Result<(u16, String, Option<St
     if !crate::session::is_allowed_zalo_http_url(url) {
         bail!("Từ chối kết nối tới host QR không hợp lệ");
     }
-    let resp = session.http.get(url).send().await?;
+    send_qr_get_raw(&session.http, url).await
+}
+
+async fn send_qr_get_raw(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<(u16, String, Option<String>)> {
+    let resp = match client.get(url).send().await {
+        Ok(resp) => resp,
+        Err(err) if err.is_timeout() => return Ok((408, String::new(), None)),
+        Err(err) => return Err(err.into()),
+    };
     let status = resp.status().as_u16();
     let mut sek = None;
     for val in resp.headers().get_all("set-cookie") {
@@ -197,6 +217,63 @@ async fn get_raw(session: &Session, url: &str) -> Result<(u16, String, Option<St
             }
         }
     }
-    let text = resp.text().await?;
+    let text = match resp.text().await {
+        Ok(text) => text,
+        Err(err) if err.is_timeout() => return Ok((408, String::new(), None)),
+        Err(err) => return Err(err.into()),
+    };
     Ok((status, text, sek))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn send_qr_get_raw_maps_header_and_body_timeouts_to_http_408() {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(80))
+            .build()
+            .expect("test http client");
+
+        // 1. Long-poll server holds connection open without headers -> `.send()` times out -> 408
+        let listener_hdr = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_hdr = listener_hdr.local_addr().unwrap();
+        let srv_hdr = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_hdr.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        });
+        let (status, text, sek) =
+            send_qr_get_raw(&client, &format!("http://{addr_hdr}/waiting")).await.unwrap();
+        assert_eq!(status, 408);
+        assert!(text.is_empty());
+        assert!(sek.is_none());
+        srv_hdr.abort();
+
+        // 2. Server reads request, sends 200 OK headers then stalls body -> `.text()` times out -> 408
+        let listener_body = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_body = listener_body.local_addr().unwrap();
+        let srv_body = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_body.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n")
+                    .await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        });
+        let (status2, text2, sek2) =
+            send_qr_get_raw(&client, &format!("http://{addr_body}/pc-status")).await.unwrap();
+        assert_eq!(status2, 408);
+        assert!(text2.is_empty());
+        assert!(sek2.is_none());
+        srv_body.abort();
+    }
 }

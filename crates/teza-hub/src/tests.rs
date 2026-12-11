@@ -2099,3 +2099,164 @@ async fn e2e_group_membership_tenant_isolation_http_and_ws() {
     let _ = bob_ws.close(None).await;
     hub.wait_for_shutdown().await;
 }
+
+#[tokio::test]
+async fn e2e_group_db_list_cursor_pagination_with_updated_at_ties() {
+    use std::collections::HashSet;
+
+    let tmp = TempDirGuard::new("e2e_group_db_pagination");
+    let (hub, sys_token) = spawn_test_hub(&tmp, |_| {}).await;
+    let addr = hub.local_addr();
+
+    let user_token = create_user_via_api(addr, &sys_token, "u_pager", "Pager", false).await;
+    set_group_members_via_api(addr, &sys_token, "g_page", &["u_pager"]).await;
+    let user_auth = format!("Bearer {user_token}");
+
+    // Seed 12 records via HTTP PUT.
+    for idx in 1..=12usize {
+        let rid = format!("rec_{idx:02}");
+        let put = send_http(
+            addr,
+            "PUT",
+            &format!("/v1/groups/g_page/db/vn.teza.paginate/items/{rid}"),
+            &[("Authorization", &user_auth)],
+            json!({ "idx": idx }).to_string().as_bytes(),
+        )
+        .await;
+        assert_eq!(put.status, 200, "put {rid} failed: {:?}", put.json());
+    }
+
+    // Force deterministic updated_at timestamps with ties straddling BOTH page boundaries
+    // (limit=5: page 1 ends on rec_05 @ 2000 while rec_06..rec_07 also have 2000;
+    // page 2 ends on rec_10 @ 3000 while rec_11 also has 3000).
+    let forced_ts: [(&str, i64); 12] = [
+        ("rec_01", 1_000),
+        ("rec_02", 1_000),
+        ("rec_03", 2_000),
+        ("rec_04", 2_000),
+        ("rec_05", 2_000),
+        ("rec_06", 2_000),
+        ("rec_07", 2_000),
+        ("rec_08", 3_000),
+        ("rec_09", 3_000),
+        ("rec_10", 3_000),
+        ("rec_11", 3_000),
+        ("rec_12", 4_000),
+    ];
+    {
+        let raw_conn =
+            rusqlite::Connection::open(tmp.path.join("teza_hub.db")).expect("open hub sqlite");
+        for (rid, ts) in forced_ts {
+            let changed = raw_conn
+                .execute(
+                    "UPDATE group_db_records SET updated_at = ?1
+                     WHERE group_id = 'g_page' AND app_id = 'vn.teza.paginate'
+                       AND collection = 'items' AND record_id = ?2",
+                    rusqlite::params![ts, rid],
+                )
+                .expect("update forced updated_at");
+            assert_eq!(changed, 1);
+        }
+    }
+
+    // Walk all 3 pages with limit=5 using (after_updated_at, after_record_id).
+    let mut collected_ids: Vec<String> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut cursor: Option<(i64, String)> = None;
+    let mut page_sizes: Vec<usize> = Vec::new();
+
+    for _ in 0..10 {
+        let target = match cursor.as_ref() {
+            Some((after_ts, after_rid)) => format!(
+                "/v1/groups/g_page/db/vn.teza.paginate/items?limit=5&after_updated_at={after_ts}&after_record_id={after_rid}"
+            ),
+            None => "/v1/groups/g_page/db/vn.teza.paginate/items?limit=5".to_string(),
+        };
+        let resp = send_http(addr, "GET", &target, &[("Authorization", &user_auth)], &[]).await;
+        assert_eq!(resp.status, 200, "list page failed: {:?}", resp.json());
+        let body = resp.json();
+        let arr = body["records"].as_array().expect("records array");
+        page_sizes.push(arr.len());
+
+        for rec in arr {
+            let rid = rec["record_id"].as_str().expect("record_id").to_string();
+            assert!(
+                seen_ids.insert(rid.clone()),
+                "duplicate record returned across pages: {rid}"
+            );
+            collected_ids.push(rid);
+        }
+
+        if arr.len() < 5 {
+            break;
+        }
+        let last = arr.last().expect("non-empty full page");
+        cursor = Some((
+            last["updated_at"].as_i64().expect("updated_at"),
+            last["record_id"].as_str().expect("record_id").to_string(),
+        ));
+    }
+
+    assert_eq!(page_sizes, vec![5, 5, 2]);
+    let expected_ids: Vec<String> = (1..=12).map(|i| format!("rec_{i:02}")).collect();
+    assert_eq!(collected_ids, expected_ids);
+
+    // Backward-compatible request without cursor params still returns all 12 in order.
+    let all_resp = send_http(
+        addr,
+        "GET",
+        "/v1/groups/g_page/db/vn.teza.paginate/items",
+        &[("Authorization", &user_auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(all_resp.status, 200);
+    let all_ids: Vec<String> = all_resp.json()["records"]
+        .as_array()
+        .expect("records array")
+        .iter()
+        .map(|r| r["record_id"].as_str().expect("record_id").to_string())
+        .collect();
+    assert_eq!(all_ids, expected_ids);
+
+    // after_updated_at without after_record_id returns strictly newer records (> 2000).
+    let ts_only = send_http(
+        addr,
+        "GET",
+        "/v1/groups/g_page/db/vn.teza.paginate/items?after_updated_at=2000",
+        &[("Authorization", &user_auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(ts_only.status, 200);
+    let ts_only_ids: Vec<String> = ts_only.json()["records"]
+        .as_array()
+        .expect("records array")
+        .iter()
+        .map(|r| r["record_id"].as_str().expect("record_id").to_string())
+        .collect();
+    assert_eq!(ts_only_ids, vec!["rec_08", "rec_09", "rec_10", "rec_11", "rec_12"]);
+
+    // Malformed cursor query params return 400.
+    let bad_ts = send_http(
+        addr,
+        "GET",
+        "/v1/groups/g_page/db/vn.teza.paginate/items?after_updated_at=not_a_number",
+        &[("Authorization", &user_auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(bad_ts.status, 400);
+
+    let rid_without_ts = send_http(
+        addr,
+        "GET",
+        "/v1/groups/g_page/db/vn.teza.paginate/items?after_record_id=rec_05",
+        &[("Authorization", &user_auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(rid_without_ts.status, 400);
+
+    hub.wait_for_shutdown().await;
+}

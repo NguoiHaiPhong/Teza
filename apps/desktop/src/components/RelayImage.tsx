@@ -26,24 +26,34 @@ function useRelayElement(
   externalRetryKey = 0,
 ) {
   const normalizedSrc = normalizeMediaRequestUrl(src);
-  const [autoRetry, setAutoRetry] = useState(0);
-  const [retryWaiting, setRetryWaiting] = useState(false);
+  const sourceKey = `${normalizedSrc}|${externalRetryKey}`;
+  const [retryState, setRetryState] = useState<{
+    sourceKey: string;
+    autoRetry: number;
+    retryWaiting: boolean;
+  }>({ sourceKey, autoRetry: 0, retryWaiting: false });
   const retryTimerRef = useRef<number | null>(null);
+
+  const autoRetry = retryState.sourceKey === sourceKey ? retryState.autoRetry : 0;
+  const retryWaiting = retryState.sourceKey === sourceKey ? retryState.retryWaiting : false;
 
   useEffect(() => {
     if (retryTimerRef.current !== null) {
       window.clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
     }
-    setAutoRetry(0);
-    setRetryWaiting(false);
+    setRetryState((prev) =>
+      prev.sourceKey === sourceKey
+        ? prev
+        : { sourceKey, autoRetry: 0, retryWaiting: false },
+    );
     return () => {
       if (retryTimerRef.current !== null) {
         window.clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
       }
     };
-  }, [normalizedSrc, externalRetryKey]);
+  }, [sourceKey]);
 
   const effectiveRetryKey = externalRetryKey * 10 + autoRetry;
   const { src: resolvedSrc, loading, failed, requestFallback } = useResolvedMediaUrl(
@@ -54,9 +64,11 @@ function useRelayElement(
   const onFallbackFailRef = useRef(onFallbackFail);
   onFallbackFailRef.current = onFallbackFail;
 
+  const isImageLike = kind === "image" || kind === "thumb";
+
   const scheduleImageAutoRetry = () => {
     if (
-      kind !== "image" ||
+      !isImageLike ||
       !isRemoteMediaUrl(normalizedSrc) ||
       autoRetry >= IMAGE_LOAD_AUTO_RETRY_DELAYS_MS.length
     ) {
@@ -65,13 +77,17 @@ function useRelayElement(
     if (retryTimerRef.current !== null) {
       return true;
     }
+    const timerSourceKey = sourceKey;
     invalidateCachedMediaUrl(normalizedSrc);
-    setRetryWaiting(true);
+    setRetryState({ sourceKey: timerSourceKey, autoRetry, retryWaiting: true });
     const delayMs = IMAGE_LOAD_AUTO_RETRY_DELAYS_MS[autoRetry] ?? 1500;
     retryTimerRef.current = window.setTimeout(() => {
       retryTimerRef.current = null;
-      setRetryWaiting(false);
-      setAutoRetry((prev) => prev + 1);
+      setRetryState((prev) =>
+        prev.sourceKey === timerSourceKey
+          ? { sourceKey: timerSourceKey, autoRetry: prev.autoRetry + 1, retryWaiting: false }
+          : prev,
+      );
     }, delayMs);
     return true;
   };
@@ -81,12 +97,16 @@ function useRelayElement(
     if (!scheduleImageAutoRetry()) {
       onFallbackFailRef.current?.();
     }
-  }, [failed, kind, normalizedSrc, autoRetry]);
+  }, [failed, kind, normalizedSrc, autoRetry, sourceKey]);
 
   const triggerErrorFallback = () => {
     invalidateCachedMediaUrl(normalizedSrc);
     if (isRemoteMediaUrl(normalizedSrc) && requestFallback()) {
-      setRetryWaiting(false);
+      setRetryState((prev) =>
+        prev.sourceKey === sourceKey
+          ? { ...prev, retryWaiting: false }
+          : { sourceKey, autoRetry: 0, retryWaiting: false },
+      );
       return true;
     }
     if (scheduleImageAutoRetry()) {
@@ -101,6 +121,7 @@ function useRelayElement(
 
 interface Props extends Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> {
   src: string;
+  mediaKind?: "image" | "thumb";
   forceRelay?: boolean;
   threadId?: string;
   msgId?: string;
@@ -110,6 +131,7 @@ interface Props extends Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> {
 
 export function RelayImage({
   src,
+  mediaKind = "image",
   forceRelay = false,
   threadId,
   msgId,
@@ -121,7 +143,7 @@ export function RelayImage({
 }: Props) {
   const { resolvedSrc, loading, retryWaiting, triggerErrorFallback, autoRetry } = useRelayElement(
     src,
-    "image",
+    mediaKind,
     forceRelay,
     threadId,
     msgId,

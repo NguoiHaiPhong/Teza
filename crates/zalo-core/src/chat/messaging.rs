@@ -1756,11 +1756,18 @@ async fn fetch_user_qr_url(session: &Session, contact_uid: &str) -> Result<Strin
         match session.post_form(&url, format!("params={params}")).await {
             Ok(raw) => {
                 let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-                check_error_code(&dec)?;
-                return Ok(parse_qr_url_from_response(&dec, contact_uid));
+                match check_error_code(&dec) {
+                    Ok(()) => return Ok(parse_qr_url_from_response(&dec, contact_uid)),
+                    Err(e) => {
+                        if is_expired_err(&e) {
+                            return Err(e);
+                        }
+                        last_err = Some(e);
+                    }
+                }
             }
             Err(e) => {
-                if e.downcast_ref::<SessionError>().is_some() {
+                if is_expired_err(&e) {
                     return Err(e);
                 }
                 last_err = Some(e);
@@ -1848,7 +1855,7 @@ pub async fn send_contact_card_with_ttl(
 
     let qr_code_url = match fetch_user_qr_url(session, clean_contact_uid).await {
         Ok(url) => url,
-        Err(e) if e.downcast_ref::<SessionError>().is_some() => return Err(e),
+        Err(e) if is_expired_err(&e) => return Err(e),
         Err(e) => {
             eprintln!("[litechat][card] mget-qr warning for {clean_contact_uid}: {e}");
             String::new()
@@ -1899,7 +1906,7 @@ pub async fn send_contact_card_with_ttl(
                         break;
                     }
                     Err(e) => {
-                        if e.downcast_ref::<SessionError>().is_some() {
+                        if is_expired_err(&e) {
                             return Err(e);
                         }
                         last_err = Some(e);
@@ -1907,7 +1914,7 @@ pub async fn send_contact_card_with_ttl(
                 }
             }
             Err(e) => {
-                if e.downcast_ref::<SessionError>().is_some() {
+                if is_expired_err(&e) {
                     return Err(e);
                 }
                 last_err = Some(e);
@@ -5752,6 +5759,15 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
     })
 }
 
+/// Execute one finalize POST + strict AES decryption + Zalo error code check so transient
+/// HTTP/network/decrypt/protocol errors can all be retried cleanly without re-uploading bytes.
+async fn post_finalize_once(session: &Session, url: &str, form_body: String) -> Result<Value> {
+    let raw = session.post_form_idempotent(url, form_body).await?;
+    let dec = decrypt_response_strict(session, raw)?;
+    check_error_code(&dec)?;
+    Ok(dec)
+}
+
 /// Build the exact Zalo PC 26.11.12 `/api/{message,group}/photo_original/send` payload.
 #[allow(clippy::too_many_arguments)]
 fn build_photo_original_send_payload(
@@ -6030,14 +6046,11 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
             let active_host =
                 file_hosts[(send_host_idx + host_step) % file_hosts.len()].trim_end_matches('/');
             let url = format!("{active_host}{send_ep}?{}", session.common_params());
-            let raw = session
-                .post_form_idempotent(&url, form_body.clone())
-                .await?;
-            let dec = decrypt_response_strict(session, raw)?;
-            match check_error_code(&dec) {
-                Ok(()) => break dec,
+            match post_finalize_once(session, &url, form_body.clone()).await {
+                Ok(dec) => break dec,
                 Err(err)
                     if finalize_attempt < FINALIZE_RETRY_DELAYS_MS.len()
+                        && !is_expired_err(&err)
                         && !is_non_retryable_attachment_error(&err) =>
                 {
                     let delay_ms = FINALIZE_RETRY_DELAYS_MS[finalize_attempt];
@@ -6323,14 +6336,11 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
         let active_host =
             file_hosts[(send_host_idx + host_step) % file_hosts.len()].trim_end_matches('/');
         let url = format!("{active_host}{send_ep}?{}", session.common_params());
-        let raw = session
-            .post_form_idempotent(&url, form_body.clone())
-            .await?;
-        let dec = decrypt_response_strict(session, raw)?;
-        match check_error_code(&dec) {
-            Ok(()) => break dec,
+        match post_finalize_once(session, &url, form_body.clone()).await {
+            Ok(dec) => break dec,
             Err(err)
                 if finalize_attempt < FINALIZE_RETRY_DELAYS_MS.len()
+                    && !is_expired_err(&err)
                     && !is_non_retryable_attachment_error(&err) =>
             {
                 let delay_ms = FINALIZE_RETRY_DELAYS_MS[finalize_attempt];
@@ -7526,15 +7536,43 @@ where
                     let resolved = if !http_url.is_empty() {
                         Ok(http_url)
                     } else if let Some(fid) = file_id {
-                        let done_timeout = compute_async_file_done_timeout(total_size);
-                        wait_for_async_file_done_cancellable(
-                            Some(session),
-                            &fid,
-                            done_timeout,
-                            up_res.last_chunk.as_ref(),
-                            cancel.as_deref(),
-                        )
-                        .await
+                        if up_res.is_duplicate {
+                            let cached = async_file_done_registry()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take_recent(&fid);
+                            if let Some(url) = cached {
+                                Ok(url)
+                            } else {
+                                match wait_for_async_file_done_cancellable(
+                                    Some(session),
+                                    &fid,
+                                    Duration::from_secs(3),
+                                    up_res.last_chunk.as_ref(),
+                                    cancel.as_deref(),
+                                )
+                                .await
+                                {
+                                    Ok(url) => Ok(url),
+                                    Err(e) if is_fatal_replay_error(&e) => Err(e),
+                                    Err(_) => Err(DuplicateNeedsNewClientId {
+                                        client_id: ctx.client_id,
+                                        is_photo: false,
+                                    }
+                                    .into()),
+                                }
+                            }
+                        } else {
+                            let done_timeout = compute_async_file_done_timeout(total_size);
+                            wait_for_async_file_done_cancellable(
+                                Some(session),
+                                &fid,
+                                done_timeout,
+                                up_res.last_chunk.as_ref(),
+                                cancel.as_deref(),
+                            )
+                            .await
+                        }
                     } else {
                         Err(anyhow::anyhow!(
                             "Máy chủ không trả về fileId hợp lệ khi tải video"
@@ -11461,5 +11499,48 @@ mod tests {
         assert!(b > a);
         assert!(has_teza_client_id_watermark(a));
         assert!(has_teza_client_id_watermark(b));
+    }
+
+    #[test]
+    fn session_error_classification_allows_transient_host_rotation_and_finalize_retries() {
+        let expired: anyhow::Error = SessionError::Expired { code: 600 }.into();
+        let network: anyhow::Error = SessionError::Network("connection reset".into()).into();
+        let http_503: anyhow::Error = SessionError::Http {
+            status: 503,
+            body: "Service Unavailable".into(),
+        }
+        .into();
+        let http_403: anyhow::Error = SessionError::Http {
+            status: 403,
+            body: "Forbidden".into(),
+        }
+        .into();
+        let proto_112: anyhow::Error = SessionError::Protocol {
+            code: 112,
+            message: "Unknown exception".into(),
+        }
+        .into();
+        let dup_err: anyhow::Error = DuplicateNeedsNewClientId {
+            client_id: 1_765_000_000_000,
+            is_photo: false,
+        }
+        .into();
+        let decrypt_err: anyhow::Error = anyhow::anyhow!("Không thể giải mã phản hồi AES từ Zalo");
+
+        // Only SessionError::Expired is fatal for contact-card/mget-qr host fallback
+        assert!(is_expired_err(&expired));
+        assert!(!is_expired_err(&network));
+        assert!(!is_expired_err(&http_503));
+        assert!(!is_expired_err(&http_403));
+        assert!(!is_expired_err(&proto_112));
+
+        // Finalize retry loops & video duplicate rotation retry transient errors but abort on Expired/403
+        assert!(is_non_retryable_attachment_error(&expired));
+        assert!(is_non_retryable_attachment_error(&http_403));
+        assert!(!is_non_retryable_attachment_error(&network));
+        assert!(!is_non_retryable_attachment_error(&http_503));
+        assert!(!is_non_retryable_attachment_error(&proto_112));
+        assert!(!is_non_retryable_attachment_error(&decrypt_err));
+        assert!(!is_non_retryable_attachment_error(&dup_err));
     }
 }

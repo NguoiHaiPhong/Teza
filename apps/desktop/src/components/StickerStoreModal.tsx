@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   Download,
   Loader2,
@@ -42,9 +43,11 @@ export function StickerStoreModal({
   onShowNotice,
   onError,
 }: Props) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const [categories, setCategories] = useState<StickerCategoryDto[]>([]);
   const [installedCates, setInstalledCates] = useState<number[]>([]);
+  const [personalizedLoaded, setPersonalizedLoaded] = useState(false);
+  const [personalizedError, setPersonalizedError] = useState<string | null>(null);
   const [loadingList, setLoadingList] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCateId, setSelectedCateId] = useState<number | null>(null);
@@ -58,6 +61,16 @@ export function StickerStoreModal({
   onErrorRef.current = onError;
   const onInstalledChangedRef = useRef(onInstalledChanged);
   onInstalledChangedRef.current = onInstalledChanged;
+  const installedCatesRef = useRef(installedCates);
+  installedCatesRef.current = installedCates;
+  const loadSeqRef = useRef(0);
+
+  const personalizedGuardMessage =
+    lang === "vi"
+      ? "Không tải được danh sách nhãn dán đã cài. Hãy làm mới trước khi cài đặt hoặc xóa bộ nhãn dán."
+      : lang === "ko"
+        ? "설치된 스티커 목록을 불러오지 못했습니다. 스티커 팩을 설치하거나 삭제하기 전에 새로고침하세요."
+        : "Failed to load your installed sticker packs. Refresh before installing or removing packs.";
 
   const installedSet = useMemo(() => new Set(installedCates), [installedCates]);
 
@@ -82,12 +95,15 @@ export function StickerStoreModal({
 
   const loadStore = useCallback(
     async (forceRefresh = false, preferredCateId?: number | null) => {
+      const seq = ++loadSeqRef.current;
       setLoadingList(true);
+      setPersonalizedError(null);
       try {
         const [storeRes, personalizedRes] = await Promise.allSettled([
           bridge.stickerStoreList(forceRefresh),
           bridge.stickerPersonalizedList(forceRefresh),
         ]);
+        if (seq !== loadSeqRef.current) return;
 
         let storeCats: StickerCategoryDto[] = [];
         let reportedError = false;
@@ -98,26 +114,42 @@ export function StickerStoreModal({
           reportedError = true;
         }
 
-        const personalized: StickerPersonalizedStateDto =
-          personalizedRes.status === "fulfilled"
-            ? personalizedRes.value
-            : { version: 0, sticker_cates: [], installed_packs: [] };
-        if (personalizedRes.status === "rejected" && !reportedError) {
-          onErrorRef.current?.(personalizedRes.reason);
+        let nextInstalled: number[] | null = null;
+        let installedPacks: StickerPackDetailDto[] = [];
+        if (personalizedRes.status === "fulfilled") {
+          const personalized = personalizedRes.value;
+          nextInstalled = Array.isArray(personalized?.sticker_cates)
+            ? personalized.sticker_cates
+            : [];
+          installedPacks = Array.isArray(personalized?.installed_packs)
+            ? personalized.installed_packs
+            : [];
+          setInstalledCates(nextInstalled);
+          setPersonalizedLoaded(true);
+          setPersonalizedError(null);
+        } else {
+          const reason = personalizedRes.reason;
+          const errText =
+            reason instanceof Error
+              ? reason.message.trim()
+              : String(reason ?? "").trim();
+          setPersonalizedLoaded(false);
+          setPersonalizedError(errText || personalizedGuardMessage);
+          if (!reportedError) {
+            onErrorRef.current?.(reason);
+          }
         }
 
-        const nextInstalled = Array.isArray(personalized.sticker_cates)
-          ? personalized.sticker_cates
-          : [];
-        setInstalledCates(nextInstalled);
-
         const detailSeeds: Record<number, StickerPackDetailDto> = {};
-        for (const pack of personalized.installed_packs ?? []) {
+        for (const pack of installedPacks) {
           detailSeeds[pack.category.id] = pack;
           seedStickerDetailCache(pack.stickers, { hydrated: true });
         }
-        setPackDetailsById((prev) => ({ ...prev, ...detailSeeds }));
+        if (Object.keys(detailSeeds).length > 0) {
+          setPackDetailsById((prev) => ({ ...prev, ...detailSeeds }));
+        }
 
+        const effectiveInstalled = nextInstalled ?? installedCatesRef.current;
         const mergedCategories: StickerCategoryDto[] = [];
         const seen = new Set<number>();
         for (const cat of storeCats) {
@@ -125,10 +157,10 @@ export function StickerStoreModal({
           seen.add(cat.id);
           mergedCategories.push({
             ...cat,
-            is_installed: nextInstalled.includes(cat.id) || cat.is_installed,
+            is_installed: effectiveInstalled.includes(cat.id) || cat.is_installed,
           });
         }
-        for (const pack of personalized.installed_packs ?? []) {
+        for (const pack of installedPacks) {
           if (seen.has(pack.category.id)) continue;
           seen.add(pack.category.id);
           mergedCategories.push({
@@ -152,15 +184,19 @@ export function StickerStoreModal({
           }
         }
       } finally {
-        setLoadingList(false);
+        if (seq === loadSeqRef.current) {
+          setLoadingList(false);
+        }
       }
     },
-    [loadPackDetail, selectedCateId],
+    [loadPackDetail, personalizedGuardMessage, selectedCateId],
   );
 
   useEffect(() => {
     if (!open) return;
     setSearchQuery("");
+    setPersonalizedLoaded(false);
+    setPersonalizedError(null);
     if (initialCateId && initialCateId > 0) {
       setSelectedCateId(initialCateId);
     }
@@ -201,7 +237,13 @@ export function StickerStoreModal({
   );
 
   const handleToggleInstall = async (cateId: number, packName: string) => {
-    if (mutatingCateId !== null) return;
+    if (mutatingCateId !== null || loadingList) return;
+    if (!personalizedLoaded) {
+      const msg = personalizedError || personalizedGuardMessage;
+      setPersonalizedError(msg);
+      onErrorRef.current?.(new Error(msg));
+      return;
+    }
     const currentlyInstalled = installedSet.has(cateId);
     const nextCates = currentlyInstalled
       ? installedCates.filter((id) => id !== cateId)
@@ -297,6 +339,39 @@ export function StickerStoreModal({
             </button>
           </div>
         </div>
+
+        {!personalizedLoaded && personalizedError && !loadingList && (
+          <div
+            role="alert"
+            data-testid="sticker-store-personalized-error"
+            className="flex items-center justify-between gap-2 px-4 py-2 text-xs"
+            style={{
+              background: "var(--danger-bg)",
+              color: "var(--danger-text)",
+              borderBottom: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate" title={personalizedError}>
+                {personalizedGuardMessage}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadStore(true, selectedCateId)}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition hover:opacity-85"
+              style={{
+                background: "var(--bg-panel-solid)",
+                color: "var(--text-primary)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <RefreshCw className="h-3 w-3" />
+              <span>{t("stickerStoreRefreshBtn")}</span>
+            </button>
+          </div>
+        )}
 
         {/* Body: 2-pane split */}
         <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
@@ -489,7 +564,14 @@ export function StickerStoreModal({
                   <button
                     type="button"
                     data-testid="sticker-store-toggle-install-btn"
-                    disabled={mutatingCateId === selectedCateId}
+                    disabled={
+                      mutatingCateId === selectedCateId || loadingList || !personalizedLoaded
+                    }
+                    title={
+                      !personalizedLoaded
+                        ? personalizedError || personalizedGuardMessage
+                        : undefined
+                    }
                     onClick={() =>
                       void handleToggleInstall(
                         selectedCateId,

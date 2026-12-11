@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildMediaAttemptKey,
   buildTezaMediaUrl,
   classifyDrawerFileAction,
   classifyNonMediaAttachment,
@@ -17,6 +18,7 @@ import {
   isRemoteMediaUrl,
   isTezaMediaUrl,
   normalizeMediaRequestUrl,
+  resolveMediaAttemptState,
   sanitizeUrlForLog,
 } from "../src/utils/mediaCache.ts";
 
@@ -391,4 +393,129 @@ test("isExternalWebPageUrl and isExternalLinkMessage prevent Zalo links from ren
     ),
     false,
   );
+});
+
+test("buildTezaMediaUrl supports thumb kind and retryKey cache-buster without clobbering primary video", () => {
+  const thumbUrl = "https://f61-zpg-r.zdn.vn/thumb/video_poster.jpg";
+  const builtWin = buildTezaMediaUrl(thumbUrl, "thumb", "tok-thumb", {
+    threadId: "t-123",
+    msgId: "m-456",
+    retryKey: 1,
+    platform: "win32",
+  });
+  const parsedWin = new URL(builtWin);
+  assert.equal(parsedWin.origin, "http://teza-media.localhost");
+  assert.equal(parsedWin.searchParams.get("url"), thumbUrl);
+  assert.equal(parsedWin.searchParams.get("kind"), "thumb");
+  assert.equal(parsedWin.searchParams.get("tid"), "t-123");
+  assert.equal(parsedWin.searchParams.get("mid"), "m-456");
+  assert.equal(parsedWin.searchParams.get("r"), "1");
+
+  const builtMac = buildTezaMediaUrl(thumbUrl, "thumb", "tok-thumb", {
+    threadId: "t-123",
+    msgId: "m-456",
+    retryKey: 0,
+    platform: "darwin",
+  });
+  const parsedMac = new URL(builtMac);
+  assert.equal(parsedMac.protocol, "teza-media:");
+  assert.equal(parsedMac.searchParams.get("kind"), "thumb");
+  assert.equal(parsedMac.searchParams.has("r"), false);
+});
+
+test("resolveMediaAttemptState clears failed and fallbackTried synchronously when retryKey increments", () => {
+  const cleanUrl = "https://f10-zpc.zdn.vn/photo.jpg";
+  const attempt0 = buildMediaAttemptKey(cleanUrl, 0);
+  assert.equal(attempt0, `${cleanUrl}|0`);
+
+  // Attempt 0: protocol failed -> Rust fallback tried -> Rust fallback failed
+  const failedAttempt0 = resolveMediaAttemptState({
+    cleanUrl,
+    kind: "image",
+    retryKey: 0,
+    isRemoteHttp: true,
+    isPlainHttp: false,
+    relayActive: false,
+    forceFetch: false,
+    protocolToken: "tok-1",
+    protocolTokenReady: true,
+    fallbackKey: attempt0,
+    failedKey: attempt0,
+    cachedDataUrl: "",
+    platform: "win32",
+  });
+  assert.equal(failedAttempt0.fallbackTried, true);
+  assert.equal(failedAttempt0.useProtocol, false);
+  assert.equal(failedAttempt0.shouldFetchViaRust, true);
+  assert.equal(failedAttempt0.failed, true);
+  assert.equal(failedAttempt0.loading, false);
+  assert.equal(failedAttempt0.canRequestFallback, false);
+
+  // Attempt 1 (auto-retry fires while fallbackKey & failedKey still hold attempt 0):
+  // MUST flip failed -> false and fallbackTried -> false synchronously on this render
+  // so teza-media:// is retried cleanly with r=1 and useRelayElement does not double-invalidate!
+  const retryAttempt1 = resolveMediaAttemptState({
+    cleanUrl,
+    kind: "image",
+    retryKey: 1,
+    isRemoteHttp: true,
+    isPlainHttp: false,
+    relayActive: false,
+    forceFetch: false,
+    protocolToken: "tok-1",
+    protocolTokenReady: true,
+    fallbackKey: attempt0,
+    failedKey: attempt0,
+    cachedDataUrl: "",
+    platform: "win32",
+  });
+  assert.equal(retryAttempt1.attemptKey, `${cleanUrl}|1`);
+  assert.equal(retryAttempt1.fallbackTried, false);
+  assert.equal(retryAttempt1.useProtocol, true);
+  assert.equal(retryAttempt1.failed, false);
+  assert.equal(retryAttempt1.loading, false);
+  assert.equal(retryAttempt1.canRequestFallback, true);
+  assert.equal(new URL(retryAttempt1.src).searchParams.get("r"), "1");
+
+  // Force-fetch / no-token Rust path: incrementing retryKey also synchronously clears stale failed=true -> loading=true
+  const rustOnlyRetry1 = resolveMediaAttemptState({
+    cleanUrl,
+    kind: "image",
+    retryKey: 1,
+    isRemoteHttp: true,
+    isPlainHttp: false,
+    relayActive: true,
+    forceFetch: true,
+    protocolToken: null,
+    protocolTokenReady: true,
+    fallbackKey: attempt0,
+    failedKey: attempt0,
+    cachedDataUrl: "",
+    platform: "win32",
+  });
+  assert.equal(rustOnlyRetry1.shouldFetchViaRust, true);
+  assert.equal(rustOnlyRetry1.failed, false);
+  assert.equal(rustOnlyRetry1.loading, true);
+});
+
+test("resolveMediaAttemptState allows protocol fallback for thumb and image, blocks it for video/audio/file", () => {
+  const base = {
+    cleanUrl: "https://cdn.example.com/media.bin",
+    retryKey: 0,
+    isRemoteHttp: true,
+    isPlainHttp: false,
+    relayActive: false,
+    forceFetch: false,
+    protocolToken: "tok-1",
+    protocolTokenReady: true,
+    fallbackKey: null,
+    failedKey: null,
+    cachedDataUrl: "",
+    platform: "win32",
+  };
+  assert.equal(resolveMediaAttemptState({ ...base, kind: "image" }).canRequestFallback, true);
+  assert.equal(resolveMediaAttemptState({ ...base, kind: "thumb" }).canRequestFallback, true);
+  assert.equal(resolveMediaAttemptState({ ...base, kind: "video" }).canRequestFallback, false);
+  assert.equal(resolveMediaAttemptState({ ...base, kind: "audio" }).canRequestFallback, false);
+  assert.equal(resolveMediaAttemptState({ ...base, kind: "file" }).canRequestFallback, false);
 });

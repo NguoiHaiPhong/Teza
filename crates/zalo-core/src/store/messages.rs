@@ -2422,8 +2422,16 @@ impl MessageStore {
     }
 
     pub fn mark_recalled(&mut self, thread_id: &str, msg_id: &str) -> Result<Option<MessageDto>> {
+        Ok(self.mark_recalled_with_orphans(thread_id, msg_id)?.0)
+    }
+
+    pub fn mark_recalled_with_orphans(
+        &mut self,
+        thread_id: &str,
+        msg_id: &str,
+    ) -> Result<(Option<MessageDto>, Vec<String>)> {
         let Some(mut msg) = self.get_message(thread_id, msg_id)? else {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         };
         let keep_recalled = self.get_keep_recalled_messages();
         msg.is_recalled = true;
@@ -2441,7 +2449,7 @@ impl MessageStore {
             msg.quote = None;
             msg.text_styles = None;
         }
-        let _ = self.upsert_message_inner(&msg, true)?;
+        let orphan_paths = self.upsert_message_inner(&msg, true)?;
         if !keep_recalled {
             let max_msg_ts: i64 = self
                 .conn
@@ -2475,7 +2483,7 @@ impl MessageStore {
                 )?;
             }
         }
-        Ok(Some(msg))
+        Ok((Some(msg), orphan_paths))
     }
 
     /// Mark a stored message recalled by matching either its server `msg_id` OR its client
@@ -2487,8 +2495,21 @@ impl MessageStore {
         msg_id: &str,
         cli_msg_id: Option<&str>,
     ) -> Result<Option<String>> {
+        Ok(self
+            .mark_recalled_by_any_id_with_orphans(thread_id, msg_id, cli_msg_id)?
+            .0)
+    }
+
+    /// Same as [`Self::mark_recalled_by_any_id`], additionally returning any newly orphaned local
+    /// media blob relative paths so callers can unlink them from disk.
+    pub fn mark_recalled_by_any_id_with_orphans(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: Option<&str>,
+    ) -> Result<(Option<String>, Vec<String>)> {
         let Some(mut msg) = self.get_message_by_ids(thread_id, msg_id, cli_msg_id)? else {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         };
         let canonical_tid = msg.thread_id.clone();
         let canonical_mid = msg.msg_id.clone();
@@ -2510,7 +2531,9 @@ impl MessageStore {
             msg.quote = None;
             msg.text_styles = None;
         }
-        let _ = Self::upsert_message_row_in_tx(&self.cipher, &tx, &msg, true)?;
+        let orphan_paths = Self::upsert_message_row_in_tx(&self.cipher, &tx, &msg, true)?
+            .map(|(_, _, _, paths)| paths)
+            .unwrap_or_default();
         if !keep_recalled {
             let max_msg_ts: i64 = tx
                 .query_row(
@@ -2543,7 +2566,7 @@ impl MessageStore {
             }
         }
         tx.commit()?;
-        Ok(Some(canonical_mid))
+        Ok((Some(canonical_mid), orphan_paths))
     }
 
     /// Delete (or mark deleted-for-everyone) a message matching either `msg_id` OR `cli_msg_id`.
@@ -2561,6 +2584,20 @@ impl MessageStore {
         cli_msg_id: Option<&str>,
         for_everyone: bool,
     ) -> Result<Option<String>> {
+        Ok(self
+            .delete_message_by_any_id_with_orphans(thread_id, msg_id, cli_msg_id, for_everyone)?
+            .0)
+    }
+
+    /// Same as [`Self::delete_message_by_any_id`], additionally returning any newly orphaned local
+    /// media blob relative paths so callers can unlink them from disk.
+    pub fn delete_message_by_any_id_with_orphans(
+        &self,
+        thread_id: &str,
+        msg_id: Option<&str>,
+        cli_msg_id: Option<&str>,
+        for_everyone: bool,
+    ) -> Result<(Option<String>, Vec<String>)> {
         let clean_mid = msg_id
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "0")
@@ -2569,17 +2606,17 @@ impl MessageStore {
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "0");
         if clean_mid.is_empty() && clean_cid.is_none() {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         }
         let Some(msg) = self.get_message_by_ids(thread_id, clean_mid, clean_cid)? else {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         };
         let canonical_tid = msg.thread_id.clone();
         let canonical_mid = msg.msg_id.clone();
         let msg_ts = normalize_ts_ms(msg.ts);
 
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        if for_everyone {
+        let orphan_paths = if for_everyone {
             const DELETED_PLACEHOLDER: &str = "[Tin nhắn đã bị xóa]";
             let aad = msg_aad(&canonical_tid, &canonical_mid);
             let enc_text = self.cipher.encrypt_str(&aad, DELETED_PLACEHOLDER)?;
@@ -2613,7 +2650,7 @@ impl MessageStore {
                 "DELETE FROM message_translations WHERE msg_id = ?1",
                 params![&canonical_mid],
             )?;
-            let _ = Self::cleanup_orphaned_media_for_msg_in_tx(
+            let orphans = Self::cleanup_orphaned_media_for_msg_in_tx(
                 &tx,
                 &canonical_tid,
                 &canonical_mid,
@@ -2648,8 +2685,9 @@ impl MessageStore {
                     params![&canonical_tid, enc_preview],
                 )?;
             }
+            orphans
         } else {
-            let _ = Self::cleanup_orphaned_media_for_msg_in_tx(
+            let orphans = Self::cleanup_orphaned_media_for_msg_in_tx(
                 &tx,
                 &canonical_tid,
                 &canonical_mid,
@@ -2677,19 +2715,30 @@ impl MessageStore {
                 )?;
                 let _ = Self::recompute_thread_preview_in_tx(&tx, &self.cipher, &canonical_tid)?;
             }
-        }
+            orphans
+        };
         tx.commit()?;
-        Ok(Some(canonical_mid))
+        Ok((Some(canonical_mid), orphan_paths))
     }
 
     /// Delete all messages in `thread_id` with `ts <= max_ts` (handling Zalo `chat.delete`
     /// conversation-clear sync `type == 2 | 4`), cleaning up FTS, translations, orphaned media,
     /// recording tombstones, and advancing `thread_clear_watermarks`.
     pub fn delete_messages_up_to_ts(&self, thread_id: &str, max_ts: i64) -> Result<usize> {
+        Ok(self.delete_messages_up_to_ts_with_orphans(thread_id, max_ts)?.0)
+    }
+
+    /// Same as [`Self::delete_messages_up_to_ts`], additionally returning the deduplicated list of
+    /// newly orphaned local media blob relative paths so callers can unlink them from disk.
+    pub fn delete_messages_up_to_ts_with_orphans(
+        &self,
+        thread_id: &str,
+        max_ts: i64,
+    ) -> Result<(usize, Vec<String>)> {
         let cutoff_ts = normalize_ts_ms(max_ts);
         let raw_tid = thread_id.trim();
         if raw_tid.is_empty() || cutoff_ts <= 0 {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         let mut tid_candidates: Vec<&str> = Vec::with_capacity(2);
         tid_candidates.push(raw_tid);
@@ -2700,6 +2749,8 @@ impl MessageStore {
 
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let mut total_deleted = 0usize;
+        let mut orphan_paths: Vec<String> = Vec::new();
+        let mut seen_orphans: std::collections::HashSet<String> = std::collections::HashSet::new();
         for tid in &tid_candidates {
             let rows: Vec<(String, i64)> = {
                 let mut stmt = tx.prepare(
@@ -2713,12 +2764,17 @@ impl MessageStore {
                 collected
             };
             for (mid, row_ts) in &rows {
-                let _ = Self::cleanup_orphaned_media_for_msg_in_tx(
+                let orphans = Self::cleanup_orphaned_media_for_msg_in_tx(
                     &tx,
                     tid,
                     mid,
                     Some("msg_deleted"),
                 )?;
+                for rel in orphans {
+                    if seen_orphans.insert(rel.clone()) {
+                        orphan_paths.push(rel);
+                    }
+                }
                 fts_delete_row_in_tx(&tx, tid, mid)?;
                 tx.execute(
                     "DELETE FROM message_translations WHERE msg_id = ?1",
@@ -2764,7 +2820,7 @@ impl MessageStore {
             }
         }
         tx.commit()?;
-        Ok(total_deleted)
+        Ok((total_deleted, orphan_paths))
     }
 
     fn format_stored_message_preview_text(
@@ -3106,6 +3162,14 @@ impl MessageStore {
     }
 
     pub fn delete_message(&mut self, thread_id: &str, msg_id: &str) -> Result<bool> {
+        Ok(self.delete_message_with_orphans(thread_id, msg_id)?.0)
+    }
+
+    pub fn delete_message_with_orphans(
+        &mut self,
+        thread_id: &str,
+        msg_id: &str,
+    ) -> Result<(bool, Vec<String>)> {
         let tx = self.conn.transaction()?;
         let existing_ts: Option<i64> = tx
             .query_row(
@@ -3114,7 +3178,7 @@ impl MessageStore {
                 |r| r.get(0),
             )
             .optional()?;
-        let _ = Self::cleanup_orphaned_media_for_msg_in_tx(
+        let orphan_paths = Self::cleanup_orphaned_media_for_msg_in_tx(
             &tx,
             thread_id,
             msg_id,
@@ -3144,12 +3208,13 @@ impl MessageStore {
         }
         tx.commit()?;
 
-        Ok(affected > 0)
+        Ok((affected > 0, orphan_paths))
     }
 
     /// Permanently delete all expired disappearing messages (`ttl_ms > 0 AND ts > 0 AND ts + ttl_ms <= now_ms`)
     /// along with their FTS5 entries, translation cache rows, and unreferenced media vault entries,
-    /// then recompute previews for every affected thread.
+    /// record `gdrive_deleted_messages` tombstones so expirations propagate across synced devices,
+    /// and recompute previews for every affected thread.
     ///
     /// Returns `(affected_thread_ids, deleted_count, orphaned_media_rel_paths)`.
     pub fn purge_expired_messages(
@@ -3157,14 +3222,18 @@ impl MessageStore {
         now_ms: i64,
     ) -> Result<(Vec<String>, usize, Vec<String>)> {
         let tx = self.conn.transaction()?;
-        let expired: Vec<(String, String)> = {
+        let expired: Vec<(String, String, i64)> = {
             let mut stmt = tx.prepare(
-                "SELECT thread_id, msg_id
+                "SELECT thread_id, msg_id, ts
                  FROM hist.messages
                  WHERE ttl_ms > 0 AND ts > 0 AND (ts + ttl_ms) <= ?1",
             )?;
             let rows = stmt.query_map(params![now_ms], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
             })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
@@ -3176,8 +3245,9 @@ impl MessageStore {
         let mut affected_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let mut orphaned_paths: Vec<String> = Vec::new();
         let mut deleted_count = 0usize;
+        let norm_now_ms = normalize_ts_ms(now_ms);
 
-        for (thread_id, msg_id) in &expired {
+        for (thread_id, msg_id, msg_ts) in &expired {
             let mut paths = Self::cleanup_orphaned_media_for_msg_in_tx(
                 &tx,
                 thread_id,
@@ -3195,6 +3265,16 @@ impl MessageStore {
                 params![msg_id],
             )?;
             if rows_deleted > 0 {
+                let mut_ts = Self::next_local_mutation_ts_in_tx(&tx)?;
+                let deleted_ts = mut_ts.max(normalize_ts_ms(*msg_ts)).max(norm_now_ms);
+                tx.execute(
+                    "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(thread_id, msg_id) DO UPDATE SET
+                         deleted_ts = MAX(gdrive_deleted_messages.deleted_ts, excluded.deleted_ts),
+                         local_mutation_ts = MAX(gdrive_deleted_messages.local_mutation_ts, excluded.local_mutation_ts)",
+                    params![thread_id, msg_id, deleted_ts, mut_ts],
+                )?;
                 deleted_count += rows_deleted;
                 affected_set.insert(thread_id.clone());
             }

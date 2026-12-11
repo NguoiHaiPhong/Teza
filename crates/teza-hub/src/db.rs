@@ -288,6 +288,8 @@ CREATE TABLE IF NOT EXISTS group_db_records (
 );
 CREATE INDEX IF NOT EXISTS idx_group_db_lookup
     ON group_db_records (group_id, app_id, collection, deleted, updated_at);
+CREATE INDEX IF NOT EXISTS idx_group_db_cursor
+    ON group_db_records (group_id, app_id, collection, deleted, updated_at, record_id);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1218,6 +1220,7 @@ impl HubDb {
         Ok(rec)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn list_group_db_records(
         &self,
         group_id: &str,
@@ -1226,6 +1229,8 @@ impl HubDb {
         since_ms: Option<i64>,
         include_deleted: bool,
         limit: usize,
+        after_updated_at: Option<i64>,
+        after_record_id: Option<&str>,
     ) -> DbResult<Vec<GroupDbRecord>> {
         let capped_limit = limit.clamp(1, 1_000) as i64;
         let conn = self.lock_conn()?;
@@ -1236,6 +1241,7 @@ impl HubDb {
              WHERE group_id = ?1 AND app_id = ?2 AND collection = ?3
                AND (?4 IS NULL OR updated_at >= ?4)
                AND (?5 = 1 OR deleted = 0)
+               AND (?7 IS NULL OR updated_at > ?7 OR (?8 IS NOT NULL AND updated_at = ?7 AND record_id > ?8))
              ORDER BY updated_at ASC, record_id ASC
              LIMIT ?6",
         )?;
@@ -1247,7 +1253,9 @@ impl HubDb {
                     collection,
                     since_ms,
                     i64::from(include_deleted),
-                    capped_limit
+                    capped_limit,
+                    after_updated_at,
+                    after_record_id
                 ],
                 map_group_db_row,
             )?

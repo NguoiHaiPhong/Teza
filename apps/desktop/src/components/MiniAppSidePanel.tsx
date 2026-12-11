@@ -59,10 +59,12 @@ export interface MiniAppSidePanelProps {
   onToggleFullMode: () => void;
   onOpenHub: () => void;
   onClose: () => void;
+  onForwardedConsumed?: (seq: number) => void;
   onSetPermission: (
     appId: string,
     permission: string,
     decision: MiniAppPermissionDecision,
+    threadId?: string | null,
   ) => Promise<void> | void;
   onPermissionRequired?: (permission: string) => void;
   onRpcError?: (message: string) => void;
@@ -100,6 +102,7 @@ export function MiniAppSidePanel({
   onToggleFullMode,
   onOpenHub,
   onClose,
+  onForwardedConsumed,
   onSetPermission,
   onPermissionRequired,
   onRpcError,
@@ -177,13 +180,30 @@ export function MiniAppSidePanel({
     : { basic: [], sensitive: [], network: [] };
   const activeHasNetwork = hasNetworkAccess(activeManifest);
 
+  const findExactThreadPerm = (perm: string): MiniAppPermissionDto | undefined => {
+    const tid = (activeThread?.threadId ?? "").trim();
+    if (!tid) return undefined;
+    const target = perm.trim().toLowerCase();
+    const appId = session?.app_id ?? "";
+    return permissions.find(
+      (p) =>
+        (!appId || !p.app_id || p.app_id === appId) &&
+        p.permission.trim().toLowerCase() === target &&
+        p.thread_id.trim() === tid,
+    );
+  };
+
   const resolvePermDecision = (perm: string): MiniAppPermissionDecision => {
     if (!isSensitiveMiniAppPermission(perm)) return "allow";
-    const tid = activeThread?.threadId ?? "";
-    const exact = tid
-      ? permissions.find((p) => p.permission === perm && p.thread_id === tid)
-      : undefined;
-    const global = permissions.find((p) => p.permission === perm && p.thread_id === "");
+    const exact = findExactThreadPerm(perm);
+    const target = perm.trim().toLowerCase();
+    const appId = session?.app_id ?? "";
+    const global = permissions.find(
+      (p) =>
+        (!appId || !p.app_id || p.app_id === appId) &&
+        p.permission.trim().toLowerCase() === target &&
+        p.thread_id.trim() === "",
+    );
     return exact?.decision ?? global?.decision ?? "prompt";
   };
 
@@ -191,9 +211,14 @@ export function MiniAppSidePanel({
     if (!session || savingPerm) return;
     const current = resolvePermDecision(perm);
     const next: MiniAppPermissionDecision = current === "allow" ? "deny" : "allow";
+    const hasPerThreadOverride = Boolean(findExactThreadPerm(perm));
+    const scopeThreadId =
+      hasPerThreadOverride && activeThread?.threadId?.trim()
+        ? activeThread.threadId.trim()
+        : null;
     setSavingPerm(perm);
     try {
-      await onSetPermission(session.app_id, perm, next);
+      await onSetPermission(session.app_id, perm, next, scopeThreadId);
     } finally {
       setSavingPerm(null);
     }
@@ -530,6 +555,7 @@ export function MiniAppSidePanel({
             forwardedEvent={forwardedEvent}
             groupDbEvent={groupDbEvent}
             isLocked={isLocked}
+            onForwardedConsumed={onForwardedConsumed}
             onPermissionRequired={onPermissionRequired}
             onRpcError={onRpcError}
           />

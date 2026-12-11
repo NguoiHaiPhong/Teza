@@ -261,6 +261,20 @@ fn validate_hub_path_segment(value: &str, label: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+fn percent_encode_query_value(raw: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 // ============================================================================
 // DPAPI-Sealed Hub Token Vault
 // ============================================================================
@@ -955,52 +969,107 @@ impl HubClient {
         collection: &str,
         filter: &GroupDbFilter,
     ) -> Result<Vec<GroupDbRecord>> {
+        self.group_db_list_paged(group_id, app_id, collection, filter, 500)
+            .await
+    }
+
+    async fn group_db_list_paged(
+        &self,
+        group_id: &str,
+        app_id: &str,
+        collection: &str,
+        filter: &GroupDbFilter,
+        page_limit: usize,
+    ) -> Result<Vec<GroupDbRecord>> {
+        const MAX_LIST_PAGES: usize = 20;
+
         let gid = validate_hub_path_segment(group_id, "group_id")?;
         validate_app_id(app_id)?;
         let col = validate_hub_path_segment(collection, "collection")?;
-        let path = format!("/v1/groups/{gid}/db/{app_id}/{col}?limit=500");
+        let effective_limit = page_limit.clamp(1, 500);
 
-        let (status, body) = self
-            .send_bytes(
-                reqwest::Method::GET,
-                &path,
-                None,
-                &[],
-                true,
-                MAX_HUB_JSON_BYTES,
-                HUB_HTTP_TIMEOUT_SECS,
-            )
-            .await?;
-        if status != 200 {
-            bail!("{}", Self::extract_hub_error(status, &body));
-        }
-        let val: Value = serde_json::from_slice(&body)?;
-        let Some(arr) = val.get("records").and_then(Value::as_array) else {
-            return Ok(Vec::new());
-        };
-        let mut records = Vec::with_capacity(arr.len());
-        for entry in arr {
-            if entry
-                .get("deleted")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                continue;
+        let mut by_id: HashMap<String, GroupDbRecord> = HashMap::new();
+        let mut cursor: Option<(i64, String)> = None;
+
+        for _page in 0..MAX_LIST_PAGES {
+            let path = match cursor.as_ref() {
+                Some((after_ts, after_rid)) => format!(
+                    "/v1/groups/{gid}/db/{app_id}/{col}?limit={effective_limit}&after_updated_at={after_ts}&after_record_id={}",
+                    percent_encode_query_value(after_rid)
+                ),
+                None => format!("/v1/groups/{gid}/db/{app_id}/{col}?limit={effective_limit}"),
+            };
+
+            let (status, body) = self
+                .send_bytes(
+                    reqwest::Method::GET,
+                    &path,
+                    None,
+                    &[],
+                    true,
+                    MAX_HUB_JSON_BYTES,
+                    HUB_HTTP_TIMEOUT_SECS,
+                )
+                .await?;
+            if status != 200 {
+                bail!("{}", Self::extract_hub_error(status, &body));
             }
-            if let Ok(rec) = parse_hub_group_db_record(entry) {
-                if let Some(ref pfx) = filter.prefix {
-                    if !rec.record_id.starts_with(pfx) {
-                        continue;
-                    }
+            let val: Value = serde_json::from_slice(&body)?;
+            let Some(arr) = val.get("records").and_then(Value::as_array) else {
+                break;
+            };
+            let raw_page_len = arr.len();
+            let mut last_cursor: Option<(i64, String)> = None;
+
+            for entry in arr {
+                if let (Some(ts), Some(rid)) = (
+                    entry.get("updated_at").and_then(Value::as_i64),
+                    entry
+                        .get("record_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty()),
+                ) {
+                    last_cursor = Some((ts, rid.to_string()));
                 }
-                if let Some(ref want_actor) = filter.updated_by_uid {
-                    if rec.updated_by_uid != *want_actor {
-                        continue;
-                    }
+                if entry
+                    .get("deleted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    continue;
                 }
-                records.push(rec);
+                if let Ok(rec) = parse_hub_group_db_record(entry) {
+                    if let Some(ref pfx) = filter.prefix {
+                        if !rec.record_id.starts_with(pfx) {
+                            continue;
+                        }
+                    }
+                    if let Some(ref want_actor) = filter.updated_by_uid {
+                        if rec.updated_by_uid != *want_actor {
+                            continue;
+                        }
+                    }
+                    by_id.insert(rec.record_id.clone(), rec);
+                }
             }
+
+            if raw_page_len < effective_limit {
+                break;
+            }
+            let Some(next_cursor) = last_cursor else {
+                break;
+            };
+            if let Some((prev_ts, ref prev_rid)) = cursor {
+                if next_cursor.0 < prev_ts
+                    || (next_cursor.0 == prev_ts && next_cursor.1 <= *prev_rid)
+                {
+                    break;
+                }
+            }
+            cursor = Some(next_cursor);
         }
+
+        let mut records: Vec<GroupDbRecord> = by_id.into_values().collect();
         records.sort_by(|a, b| {
             b.updated_at_ms
                 .cmp(&a.updated_at_ms)
@@ -1984,5 +2053,84 @@ mod tests {
         pending["status"] = json!("pending");
         pending["approved_by"] = json!("");
         assert_eq!(parse_hub_binding(&pending).unwrap().status, "pending");
+    }
+
+    #[tokio::test]
+    async fn hub_driver_group_db_list_paged_fetches_all_pages_without_truncation() {
+        let dir = unique_temp_dir("paged_list");
+        let hub_dir = dir.join("hub_data");
+        let bootstrap_token = "teza_bootstrap_admin_secret_paged_01";
+        let cfg = HubConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            data_dir: hub_dir,
+            auth_mode: AuthMode::Challenge,
+            admin_bootstrap_token: Some(bootstrap_token.to_string()),
+            ..Default::default()
+        };
+
+        let hub = start_hub_server(cfg).await.unwrap();
+        let hub_url = format!("http://127.0.0.1:{}", hub.local_addr().port());
+        let raw_http = reqwest::Client::new();
+
+        let user_res: Value = raw_http
+            .post(format!("{hub_url}/v1/admin/users"))
+            .header("Authorization", format!("Bearer {bootstrap_token}"))
+            .json(&json!({ "uid": "u_paged", "display_name": "Paged User", "is_system_admin": false }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let user_token = user_res["token"].as_str().unwrap().to_string();
+
+        let mem_put = raw_http
+            .put(format!("{hub_url}/v1/groups/g_paged/members"))
+            .header("Authorization", format!("Bearer {bootstrap_token}"))
+            .json(&json!({ "member_uids": ["u_paged"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mem_put.status().as_u16(), 200);
+
+        let client = HubClient::new(
+            &hub_url,
+            Some(HubBearerToken::new(user_token)),
+            RelayConfig::default(),
+        )
+        .unwrap();
+
+        for i in 1..=12usize {
+            let rid = format!("item_{i:02}");
+            client
+                .group_db_put(
+                    "g_paged",
+                    BUILTIN_ID_OVERTIME_REGISTER,
+                    "entries",
+                    &rid,
+                    &json!({ "seq": i }),
+                )
+                .await
+                .unwrap();
+        }
+
+        let listed = client
+            .group_db_list_paged(
+                "g_paged",
+                BUILTIN_ID_OVERTIME_REGISTER,
+                "entries",
+                &GroupDbFilter::default(),
+                5,
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 12);
+        let mut ids: Vec<String> = listed.into_iter().map(|r| r.record_id).collect();
+        ids.sort();
+        let expected: Vec<String> = (1..=12).map(|i| format!("item_{i:02}")).collect();
+        assert_eq!(ids, expected);
+
+        hub.wait_for_shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

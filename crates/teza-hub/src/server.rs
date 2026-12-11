@@ -2691,11 +2691,56 @@ fn handle_group_db_list(
         .get("limit")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(500);
-
-    let records = match state
-        .db
-        .list_group_db_records(gid, app_id, collection, since_ms, include_deleted, limit)
+    let after_updated_at = match query
+        .get("after_updated_at")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(ts) => Some(ts),
+            Err(_) => {
+                return HttpResponse::error(
+                    400,
+                    "invalid_cursor",
+                    "after_updated_at must be a valid integer timestamp",
+                );
+            }
+        },
+        None => None,
+    };
+    let after_record_id = match query
+        .get("after_record_id")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if let Err(err) = validate_safe_identifier(raw, "after_record_id") {
+                return HttpResponse::error(400, "invalid_cursor", &err.to_string());
+            }
+            Some(raw.to_string())
+        }
+        None => None,
+    };
+    if after_record_id.is_some() && after_updated_at.is_none() {
+        return HttpResponse::error(
+            400,
+            "invalid_cursor",
+            "after_record_id requires after_updated_at",
+        );
+    }
+
+    let records = match state.db.list_group_db_records(
+        gid,
+        app_id,
+        collection,
+        since_ms,
+        include_deleted,
+        limit,
+        after_updated_at,
+        after_record_id.as_deref(),
+    ) {
         Ok(list) => list,
         Err(err) => return HttpResponse::from_db_error(err),
     };

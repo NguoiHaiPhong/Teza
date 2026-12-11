@@ -1085,7 +1085,10 @@ pub(crate) fn apply_ws_deleted_action(
         } else {
             Vec::new()
         };
-        if let Ok(deleted_count) = store.delete_messages_up_to_ts(thread_id, before_ts) {
+        if let Ok((deleted_count, orphans)) =
+            store.delete_messages_up_to_ts_with_orphans(thread_id, before_ts)
+        {
+            out.orphans.extend(orphans);
             out.threads_touched = true;
             if deleted_count > 0 {
                 out.gdrive_touched = true;
@@ -4165,5 +4168,104 @@ mod tests {
             let join_err = other.await.expect_err("other task should be cancelled");
             assert!(join_err.is_cancelled());
         });
+    }
+
+    #[test]
+    fn apply_ws_deleted_action_bulk_cutoff_returns_orphaned_media_paths() {
+        use zalo_core::store::{
+            MediaObjectRecord, MessageMediaRecord, MEDIA_CDN_STATUS_OK, MEDIA_LOCAL_STATE_LOCAL,
+        };
+
+        let (dir, mut store) = make_temp_store("ws_deleted_bulk_orphans");
+        store
+            .upsert_thread(&make_thread("t-clear", "Dũng", ThreadKind::Direct))
+            .unwrap();
+        store
+            .upsert_messages_batch(&[
+                make_msg("t-clear", "m-old-orphan", None, "Ảnh cũ", 1_796_000_010_000),
+                make_msg("t-clear", "m-old-shared", None, "Ảnh dùng chung cũ", 1_796_000_020_000),
+                make_msg("t-clear", "m-new-keep", None, "Ảnh dùng chung mới", 1_796_000_050_000),
+            ])
+            .unwrap();
+
+        let mk_obj = |sha: &str, rel: &str| MediaObjectRecord {
+            sha256: sha.to_string(),
+            kind: "image".to_string(),
+            mime: "image/jpeg".to_string(),
+            size_bytes: 1024,
+            thumb_sha256: None,
+            width: Some(100),
+            height: Some(100),
+            duration_ms: None,
+            local_state: MEDIA_LOCAL_STATE_LOCAL,
+            local_rel_path: Some(rel.to_string()),
+            is_encrypted: true,
+            pin_count: 0,
+            created_ts: 1_796_000_010_000,
+            last_accessed_ts: 1_796_000_010_000,
+            cloud_provider: None,
+            cloud_file_id: None,
+            cloud_encrypted: false,
+            cloud_key_ver: 0,
+            cloud_synced_ts: None,
+        };
+        let sha_orphan = "1".repeat(64);
+        let sha_shared = "2".repeat(64);
+        let rel_orphan = "objects/11/11/orphan_blob.enc";
+        let rel_shared = "objects/22/22/shared_blob.enc";
+        store
+            .upsert_media_object(&mk_obj(&sha_orphan, rel_orphan))
+            .unwrap();
+        store
+            .upsert_media_object(&mk_obj(&sha_shared, rel_shared))
+            .unwrap();
+
+        let mk_link = |mid: &str, sha: &str| MessageMediaRecord {
+            thread_id: "t-clear".to_string(),
+            msg_id: mid.to_string(),
+            variant: "primary".to_string(),
+            url_hash: format!("url_{mid}"),
+            sha256: Some(sha.to_string()),
+            original_name: Some("pic.jpg".to_string()),
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: 1_796_000_010_000,
+        };
+        store
+            .link_message_media(&mk_link("m-old-orphan", &sha_orphan))
+            .unwrap();
+        store
+            .link_message_media(&mk_link("m-old-shared", &sha_shared))
+            .unwrap();
+        store
+            .link_message_media(&mk_link("m-new-keep", &sha_shared))
+            .unwrap();
+
+        let bulk = apply_ws_deleted_action(
+            &store,
+            "t-clear",
+            None,
+            None,
+            false,
+            Some(1_796_000_020_000),
+            Some("t-clear"),
+        );
+        assert!(bulk.threads_touched);
+        assert!(bulk.gdrive_touched);
+        assert!(
+            bulk.orphans.iter().any(|p| p == rel_orphan),
+            "expected orphaned blob path {rel_orphan} to be returned for MediaVault unlink, got {:?}",
+            bulk.orphans
+        );
+        assert!(
+            !bulk.orphans.iter().any(|p| p == rel_shared),
+            "shared blob path {rel_shared} still referenced by m-new-keep must NOT be unlinked"
+        );
+        assert!(store.get_message("t-clear", "m-old-orphan").unwrap().is_none());
+        assert!(store.get_message("t-clear", "m-old-shared").unwrap().is_none());
+        assert!(store.get_message("t-clear", "m-new-keep").unwrap().is_some());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

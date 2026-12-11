@@ -1117,6 +1117,7 @@ fn deliver_pending_ack(
     cmd: u16,
     payload: &Value,
 ) {
+    pending_acks.retain(|_, (_, ack_tx)| !ack_tx.is_closed());
     let normalized = normalize_sync2_ack_payload(payload);
     if let Some(rid) = extract_ws_req_id(&normalized).or_else(|| extract_ws_req_id(payload)) {
         if let Some((_, ack_tx)) = pending_acks.remove(&rid) {
@@ -1189,7 +1190,15 @@ where
             maybe_cmd = cmd_rx.recv(), if authed && cmd_rx_open => {
                 match maybe_cmd {
                     Some(outbound) => {
+                        if outbound
+                            .ack_tx
+                            .as_ref()
+                            .is_some_and(tokio::sync::oneshot::Sender::is_closed)
+                        {
+                            continue;
+                        }
                         let out_cmd = frame_cmd_from_bytes(&outbound.frame);
+                        pending_acks.retain(|_, (_, ack_tx)| !ack_tx.is_closed());
                         if let (Some(rid), Some(ack_tx)) = (outbound.req_id, outbound.ack_tx) {
                             pending_acks.insert(rid, (out_cmd, ack_tx));
                         }
@@ -2695,5 +2704,121 @@ mod tests {
         assert!(pending.is_empty());
         let delivered = rx_req.try_recv().unwrap().unwrap();
         assert_eq!(delivered.get("error_code").and_then(Value::as_i64), Some(211));
+    }
+
+    #[test]
+    fn deliver_pending_ack_prunes_closed_waiters_so_single_live_waiter_resolves() {
+        let mut pending: HashMap<String, (u16, tokio::sync::oneshot::Sender<Result<Value>>)> =
+            HashMap::new();
+        let (dead_tx, dead_rx) = tokio::sync::oneshot::channel();
+        drop(dead_rx);
+        pending.insert("req_timed_out".to_string(), (CMD_SYNC2_REQUEST, dead_tx));
+
+        let (live_tx, mut live_rx) = tokio::sync::oneshot::channel();
+        pending.insert("req_live".to_string(), (CMD_SYNC2_REQUEST, live_tx));
+
+        // Server ACK without reqId must prune `req_timed_out` and deliver to `req_live`.
+        let ack_without_req_id = json!({
+            "error_code": 0,
+            "data": { "status": "ok" }
+        });
+        deliver_pending_ack(&mut pending, CMD_SYNC2_REQUEST, &ack_without_req_id);
+        assert!(pending.is_empty());
+        let delivered = live_rx
+            .try_recv()
+            .expect("live waiter must receive reqId-less ACK")
+            .expect("ACK payload should be Ok");
+        assert_eq!(delivered["data"]["status"], json!("ok"));
+    }
+
+    #[tokio::test]
+    async fn ws_loop_skips_abandoned_outbound_commands_after_auth() {
+        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let srv = tokio::spawn(async move {
+            let mut server_ws = tokio_tungstenite::accept_async(server_io).await.unwrap();
+            let auth_inner = json!({
+                "error_code": 0,
+                "data": { "qCmds": [] }
+            });
+            let auth = json!({
+                "encrypt": 0,
+                "data": auth_inner.to_string(),
+            });
+            server_ws
+                .send(Message::Binary(encode_frame(CMD_AUTHEN, 0, 1, Some(&auth))))
+                .await
+                .unwrap();
+
+            let mut received_sync2_reqs = Vec::new();
+            while let Ok(Some(Ok(Message::Binary(frame)))) =
+                tokio::time::timeout(Duration::from_millis(150), server_ws.next()).await
+            {
+                if let Some((_, cmd, _, body)) = decode_frame(&frame) {
+                    if cmd == CMD_SYNC2_REQUEST {
+                        received_sync2_reqs.push(body.clone());
+                        let ack = json!({
+                            "encrypt": 0,
+                            "data": json!({
+                                "error_code": 0,
+                                "data": { "reqId": body["reqId"].clone() }
+                            }).to_string(),
+                        });
+                        server_ws
+                            .send(Message::Binary(encode_frame(
+                                CMD_SYNC2_REQUEST,
+                                0,
+                                1,
+                                Some(&ack),
+                            )))
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+            received_sync2_reqs
+        });
+
+        let (client_ws, _) = tokio_tungstenite::client_async("ws://localhost/", client_io)
+            .await
+            .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+
+        // Queue a timed-out/abandoned cmd 590 (receiver dropped before WS authed)
+        let (stale_ack_tx, stale_ack_rx) = tokio::sync::oneshot::channel();
+        drop(stale_ack_rx);
+        let stale_body = json!({ "reqId": "req_abandoned" });
+        cmd_tx
+            .send(WsOutboundCommand {
+                frame: encode_frame(CMD_SYNC2_REQUEST, 0, 1, Some(&stale_body)),
+                req_id: Some("req_abandoned".to_string()),
+                ack_tx: Some(stale_ack_tx),
+            })
+            .unwrap();
+
+        // Queue a live cmd 590 whose waiter is still listening
+        let (live_ack_tx, live_ack_rx) = tokio::sync::oneshot::channel();
+        let live_body = json!({ "reqId": "req_live_590" });
+        cmd_tx
+            .send(WsOutboundCommand {
+                frame: encode_frame(CMD_SYNC2_REQUEST, 0, 1, Some(&live_body)),
+                req_id: Some("req_live_590".to_string()),
+                ack_tx: Some(live_ack_tx),
+            })
+            .unwrap();
+
+        let mut reached_authed = false;
+        let mut cursors = HashMap::new();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            ws_loop_with_cursors(client_ws, &tx, &mut cmd_rx, &mut reached_authed, &mut cursors),
+        )
+        .await;
+
+        let received = srv.await.unwrap();
+        assert_eq!(received.len(), 1, "abandoned cmd=590 must never be transmitted");
+        assert_eq!(received[0]["reqId"], json!("req_live_590"));
+        let ack_val = live_ack_rx.await.unwrap().unwrap();
+        assert_eq!(ack_val["data"]["reqId"], json!("req_live_590"));
     }
 }

@@ -1784,8 +1784,8 @@ impl MessageStore {
 
             tx.execute(
                 r#"
-                INSERT INTO threads (id, title, title_norm, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority)
-                VALUES (?1, ?2, '', ?19, ?20, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?17, ?18)
+                INSERT INTO threads (id, title, title_norm, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms)
+                VALUES (?1, ?2, '', ?19, ?20, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?17, ?18, ?23)
                 ON CONFLICT(id) DO UPDATE SET
                     title = CASE WHEN ?14 = 1 THEN threads.title ELSE excluded.title END,
                     title_norm = '',
@@ -1810,7 +1810,11 @@ impl MessageStore {
                     muted_until_ts = MAX(threads.muted_until_ts, excluded.muted_until_ts),
                     is_archived = MAX(threads.is_archived, excluded.is_archived),
                     is_hidden = MAX(threads.is_hidden, excluded.is_hidden),
-                    is_low_priority = MAX(threads.is_low_priority, excluded.is_low_priority)
+                    is_low_priority = MAX(threads.is_low_priority, excluded.is_low_priority),
+                    ttl_ms = CASE
+                        WHEN excluded.ttl_ms > 0 THEN excluded.ttl_ms
+                        ELSE threads.ttl_ms
+                    END
                 "#,
                 params![
                     t.id,
@@ -1835,6 +1839,7 @@ impl MessageStore {
                     enc_alias,
                     orig_empty,
                     alias_empty,
+                    t.ttl_ms.max(0),
                 ],
             )?;
         }
@@ -1975,6 +1980,7 @@ impl MessageStore {
             thumb_url: String,
             reaction_actors_json: String,
             text_styles_json: Option<String>,
+            ttl_ms: i64,
         }
         let keep_recalled = Self::get_keep_recalled_in_tx(&tx);
         let mut applied_count = 0usize;
@@ -2016,7 +2022,7 @@ impl MessageStore {
             let existing: Option<ExistingMsgMeta> = tx
                 .query_row(
                     "SELECT is_recalled, is_pinned, msg_type, sender_name, ts, text, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id,
-                            mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+                            mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                      FROM messages
                      WHERE thread_id = ?1 AND msg_id = ?2
                      LIMIT 1",
@@ -2041,6 +2047,7 @@ impl MessageStore {
                             thumb_url: r.get(15).unwrap_or_default(),
                             reaction_actors_json: r.get(16).unwrap_or_default(),
                             text_styles_json: r.get(17).unwrap_or(None),
+                            ttl_ms: r.get(18).unwrap_or(0),
                         })
                     },
                 )
@@ -2054,6 +2061,7 @@ impl MessageStore {
                 .unwrap_or("");
             let incoming_urgency = i64::from(m.urgency);
             let incoming_duration_ms = m.duration_ms.unwrap_or(0) as i64;
+            let incoming_ttl_ms = m.ttl_ms.max(0);
             let incoming_thumb_plain = m
                 .thumb_url
                 .as_deref()
@@ -2149,14 +2157,14 @@ impl MessageStore {
                              is_outgoing, is_recalled, is_pinned, quote_json, reactions_json,
                              attachment_url, attachment_name, cli_msg_id, updated_ts, index_mask,
                              mentions_json, group_layout_id, urgency, duration_ms, thumb_url,
-                             reaction_actors_json, text_styles_json
+                             reaction_actors_json, text_styles_json, ttl_ms
                          )
                          VALUES (
                              ?1, ?2, ?3, ?4, ?5, '', ?6, ?7,
                              ?8, ?9, ?10, ?11, ?12,
                              ?13, ?14, ?15, 0, ?16,
                              ?17, ?18, ?19, ?20, ?21,
-                             ?22, ?23
+                             ?22, ?23, ?24
                          )",
                         params![
                             m.msg_id,
@@ -2182,6 +2190,7 @@ impl MessageStore {
                             enc_thumb,
                             enc_actors,
                             enc_text_styles,
+                            incoming_ttl_ms,
                         ],
                     )?;
                     if !m.is_outgoing {
@@ -2273,6 +2282,7 @@ impl MessageStore {
                         .map(str::trim)
                         .is_none_or(str::is_empty)
                         && incoming_text_styles.is_some();
+                    let fill_ttl_ms = incoming_ttl_ms > 0 && cur.ttl_ms != incoming_ttl_ms;
                     let cur_reactions = self
                         .cipher
                         .decrypt_or_legacy(&aad, &cur.reactions_json)
@@ -2364,6 +2374,7 @@ impl MessageStore {
                         || fill_duration_ms
                         || fill_thumb_url
                         || fill_text_styles
+                        || fill_ttl_ms
                         || merged_poll_att_name.is_some()
                         || merged_card_update.is_some()
                     {
@@ -2507,7 +2518,8 @@ impl MessageStore {
                                  index_mask = ?9, msg_type = ?10, text = ?11,
                                  mentions_json = ?12, group_layout_id = ?13, urgency = ?14,
                                  duration_ms = ?15, thumb_url = ?16, reaction_actors_json = ?17,
-                                 text_styles_json = ?18
+                                 text_styles_json = ?18,
+                                 ttl_ms = CASE WHEN ?19 > 0 THEN ?19 ELSE ttl_ms END
                              WHERE thread_id = ?1 AND msg_id = ?2",
                             params![
                                 m.thread_id,
@@ -2528,6 +2540,7 @@ impl MessageStore {
                                 new_thumb_url,
                                 new_reaction_actors_json,
                                 new_text_styles_json,
+                                incoming_ttl_ms,
                             ],
                         )?;
                         if merged_card_update.is_some() {

@@ -4132,7 +4132,7 @@ export const bridge = {
       clientId: patch.clientId ?? null,
       clientSecret: patch.clientSecret ?? null,
       tokenBrokerUrl: patch.tokenBrokerUrl ?? null,
-      resetCustomOAuth: patch.resetCustomOAuth ?? null,
+      resetCustomOauth: patch.resetCustomOAuth ?? null,
       syncEnabled: patch.syncEnabled ?? null,
       syncMedia: patch.syncMedia ?? null,
       syncHistory: patch.syncHistory ?? null,

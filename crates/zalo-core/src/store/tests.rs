@@ -13732,3 +13732,346 @@ fn clear_local_media_for_thread_delete_messages_purges_fts5_rows() {
     assert_eq!(surviving.len(), 1);
     assert_eq!(surviving[0].msg_id, "m_keep");
 }
+
+#[test]
+fn delete_messages_up_to_ts_with_orphans_returns_deduplicated_orphan_blob_paths() {
+    let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t_clear_orphans".into(),
+            title: "Dọn dẹp media".into(),
+            kind: ThreadKind::Direct,
+            last_ts: 1_700_000_003_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    for (mid, ts, text) in [
+        ("m_old_1", 1_700_000_001_000_i64, "Ảnh 1"),
+        ("m_old_2", 1_700_000_002_000_i64, "Ảnh 2"),
+        ("m_new_keep", 1_700_000_003_000_i64, "Ảnh giữ lại"),
+    ] {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: mid.into(),
+                thread_id: "t_clear_orphans".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: text.into(),
+                msg_type: "chat.photo".into(),
+                ts,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    let make_obj = |sha: &str, rel: &str| MediaObjectRecord {
+        sha256: sha.to_string(),
+        kind: "photo".into(),
+        mime: "image/jpeg".into(),
+        size_bytes: 4096,
+        thumb_sha256: None,
+        width: None,
+        height: None,
+        duration_ms: None,
+        local_state: MEDIA_LOCAL_STATE_LOCAL,
+        local_rel_path: Some(rel.to_string()),
+        is_encrypted: true,
+        pin_count: 0,
+        created_ts: 1_700_000_001_000,
+        last_accessed_ts: 1_700_000_001_000,
+        cloud_provider: None,
+        cloud_file_id: None,
+        cloud_encrypted: true,
+        cloud_key_ver: 1,
+        cloud_synced_ts: None,
+    };
+
+    let sha_only_1 = "1".repeat(64);
+    let sha_only_2 = "2".repeat(64);
+    let sha_shared_with_survivor = "3".repeat(64);
+    store
+        .upsert_media_object(&make_obj(&sha_only_1, "blobs/11/old1.enc"))
+        .unwrap();
+    store
+        .upsert_media_object(&make_obj(&sha_only_2, "blobs/22/old2.enc"))
+        .unwrap();
+    store
+        .upsert_media_object(&make_obj(&sha_shared_with_survivor, "blobs/33/shared.enc"))
+        .unwrap();
+
+    // `m_old_1` links primary (`sha_only_1`) + thumb (`sha_only_1` duplicate rel)
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: "t_clear_orphans".into(),
+            msg_id: "m_old_1".into(),
+            variant: "primary".into(),
+            url_hash: "uh_old_1_p".into(),
+            sha256: Some(sha_only_1.clone()),
+            original_name: None,
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: 1_700_000_001_000,
+        })
+        .unwrap();
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: "t_clear_orphans".into(),
+            msg_id: "m_old_1".into(),
+            variant: "thumb".into(),
+            url_hash: "uh_old_1_t".into(),
+            sha256: Some(sha_only_1),
+            original_name: None,
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: 1_700_000_001_000,
+        })
+        .unwrap();
+    // `m_old_2` links `sha_only_2` AND `sha_shared_with_survivor` (which `m_new_keep` also references)
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: "t_clear_orphans".into(),
+            msg_id: "m_old_2".into(),
+            variant: "primary".into(),
+            url_hash: "uh_old_2_p".into(),
+            sha256: Some(sha_only_2),
+            original_name: None,
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: 1_700_000_002_000,
+        })
+        .unwrap();
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: "t_clear_orphans".into(),
+            msg_id: "m_old_2".into(),
+            variant: "thumb".into(),
+            url_hash: "uh_old_2_shared".into(),
+            sha256: Some(sha_shared_with_survivor.clone()),
+            original_name: None,
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: 1_700_000_002_000,
+        })
+        .unwrap();
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: "t_clear_orphans".into(),
+            msg_id: "m_new_keep".into(),
+            variant: "primary".into(),
+            url_hash: "uh_new_keep".into(),
+            sha256: Some(sha_shared_with_survivor.clone()),
+            original_name: None,
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: 1_700_000_003_000,
+        })
+        .unwrap();
+
+    let (deleted, mut orphans) = store
+        .delete_messages_up_to_ts_with_orphans("t_clear_orphans", 1_700_000_002_000)
+        .unwrap();
+    orphans.sort();
+    assert_eq!(deleted, 2);
+    assert_eq!(
+        orphans,
+        vec![
+            "blobs/11/old1.enc".to_string(),
+            "blobs/22/old2.enc".to_string()
+        ],
+        "must return deduplicated orphan paths without unlinking blobs still referenced by surviving messages"
+    );
+    assert!(store.get_message("t_clear_orphans", "m_old_1").unwrap().is_none());
+    assert!(store.get_message("t_clear_orphans", "m_old_2").unwrap().is_none());
+    assert!(store.get_message("t_clear_orphans", "m_new_keep").unwrap().is_some());
+    assert!(store.get_media_object(&sha_shared_with_survivor).unwrap().is_some());
+
+    // Now deleting the final surviving message via `delete_message_with_orphans` returns the shared blob path!
+    let (removed_final, final_orphans) = store
+        .delete_message_with_orphans("t_clear_orphans", "m_new_keep")
+        .unwrap();
+    assert!(removed_final);
+    assert_eq!(final_orphans, vec!["blobs/33/shared.enc".to_string()]);
+}
+
+#[test]
+fn gdrive_delta_export_import_roundtrip_preserves_thread_and_message_ttl_ms() {
+    let mut src = MessageStore::open(Path::new(":memory:")).unwrap();
+    let mut dst = MessageStore::open(Path::new(":memory:")).unwrap();
+
+    // Pre-seed dst with an existing message that has ttl_ms = 0 so we also test the UPDATE path.
+    dst.upsert_thread(&ThreadDto {
+        id: "t_ttl".into(),
+        title: "Nhóm Tự Xóa".into(),
+        kind: ThreadKind::Group,
+        last_ts: 1_700_000_001_000,
+        ttl_ms: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    dst.upsert_message(&MessageDto {
+        msg_id: "m_existing".into(),
+        thread_id: "t_ttl".into(),
+        sender_id: "u1".into(),
+        sender_name: "An".into(),
+        text: "Tin đã có từ trước".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_700_000_001_000,
+        ttl_ms: 0,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Source device has disappearing thread TTL (7 days) and two disappearing messages.
+    src.upsert_thread(&ThreadDto {
+        id: "t_ttl".into(),
+        title: "Nhóm Tự Xóa".into(),
+        kind: ThreadKind::Group,
+        last_ts: 1_700_000_002_000,
+        ttl_ms: 604_800_000,
+        ..Default::default()
+    })
+    .unwrap();
+    src.upsert_message(&MessageDto {
+        msg_id: "m_existing".into(),
+        thread_id: "t_ttl".into(),
+        sender_id: "u1".into(),
+        sender_name: "An".into(),
+        text: "Tin đã có từ trước".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_700_000_001_000,
+        ttl_ms: 86_400_000,
+        ..Default::default()
+    })
+    .unwrap();
+    src.upsert_message(&MessageDto {
+        msg_id: "m_fresh_ttl".into(),
+        thread_id: "t_ttl".into(),
+        sender_id: "u2".into(),
+        sender_name: "Bình".into(),
+        text: "Tin tự xóa mới".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_700_000_002_000,
+        ttl_ms: 604_800_000,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let delta = src
+        .export_history_delta_since("u1", "dev-src", 0, 500)
+        .unwrap();
+    let applied = dst.import_history_delta_idempotent(&delta).unwrap();
+    assert_eq!(applied, 2);
+
+    let imported_thread = dst.get_thread_row("t_ttl").unwrap().unwrap();
+    assert_eq!(imported_thread.ttl_ms, 604_800_000);
+
+    let imported_existing = dst.get_message("t_ttl", "m_existing").unwrap().unwrap();
+    assert_eq!(imported_existing.ttl_ms, 86_400_000);
+
+    let imported_fresh = dst.get_message("t_ttl", "m_fresh_ttl").unwrap().unwrap();
+    assert_eq!(imported_fresh.ttl_ms, 604_800_000);
+
+    // Re-importing the exact same delta is idempotent (0 mutations).
+    assert_eq!(dst.import_history_delta_idempotent(&delta).unwrap(), 0);
+
+    // Importing a legacy delta with ttl_ms == 0 must NOT wipe existing ttl_ms > 0.
+    let mut legacy_delta = delta;
+    for t in &mut legacy_delta.threads {
+        t.ttl_ms = 0;
+    }
+    for m in &mut legacy_delta.messages {
+        m.ttl_ms = 0;
+    }
+    let _ = dst.import_history_delta_idempotent(&legacy_delta).unwrap();
+    assert_eq!(dst.get_thread_row("t_ttl").unwrap().unwrap().ttl_ms, 604_800_000);
+    assert_eq!(
+        dst.get_message("t_ttl", "m_existing").unwrap().unwrap().ttl_ms,
+        86_400_000
+    );
+    assert_eq!(
+        dst.get_message("t_ttl", "m_fresh_ttl").unwrap().unwrap().ttl_ms,
+        604_800_000
+    );
+}
+
+#[test]
+fn purge_expired_messages_inserts_gdrive_deleted_tombstones_and_propagates_via_delta() {
+    let mut dev_a = MessageStore::open(Path::new(":memory:")).unwrap();
+    let mut dev_b = MessageStore::open(Path::new(":memory:")).unwrap();
+
+    let thread = ThreadDto {
+        id: "t_exp_sync".into(),
+        title: "Hội thoại tự xóa".into(),
+        kind: ThreadKind::Direct,
+        last_ts: 1_700_000_010_000,
+        ttl_ms: 5_000,
+        ..Default::default()
+    };
+    let expired_msg = MessageDto {
+        msg_id: "m_expired".into(),
+        thread_id: "t_exp_sync".into(),
+        sender_id: "u1".into(),
+        sender_name: "An".into(),
+        text: "Sẽ hết hạn".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_700_000_001_000,
+        ttl_ms: 5_000,
+        ..Default::default()
+    };
+    let live_msg = MessageDto {
+        msg_id: "m_live".into(),
+        thread_id: "t_exp_sync".into(),
+        sender_id: "u1".into(),
+        sender_name: "An".into(),
+        text: "Còn hạn".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_700_000_010_000,
+        ttl_ms: 60_000,
+        ..Default::default()
+    };
+
+    for store in [&mut dev_a, &mut dev_b] {
+        store.upsert_thread(&thread).unwrap();
+        store.upsert_message(&expired_msg).unwrap();
+        store.upsert_message(&live_msg).unwrap();
+    }
+
+    let (affected_threads, deleted_count, _orphans) =
+        dev_a.purge_expired_messages(1_700_000_008_000).unwrap();
+    assert_eq!(affected_threads, vec!["t_exp_sync".to_string()]);
+    assert_eq!(deleted_count, 1);
+    assert!(dev_a.get_message("t_exp_sync", "m_expired").unwrap().is_none());
+    assert!(dev_a.get_message("t_exp_sync", "m_live").unwrap().is_some());
+
+    // Tombstone must be recorded in `gdrive_deleted_messages` with `local_mutation_ts > 0`.
+    let (deleted_ts, local_mut_ts): (i64, i64) = dev_a
+        .conn
+        .query_row(
+            "SELECT deleted_ts, local_mutation_ts FROM gdrive_deleted_messages WHERE thread_id = ?1 AND msg_id = ?2",
+            params!["t_exp_sync", "m_expired"],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(deleted_ts >= 1_700_000_008_000);
+    assert!(local_mut_ts > 0);
+
+    // Exporting a delta from device A and importing it into device B propagates the expiry deletion!
+    let delta = dev_a
+        .export_history_delta_since_with_mutation_cursor("u1", "dev-a", 1_700_000_011_000, 1, 100)
+        .unwrap();
+    assert!(
+        delta
+            .deleted_messages
+            .iter()
+            .any(|t| t.thread_id == "t_exp_sync" && t.msg_id == "m_expired"),
+        "exported delta must include tombstone for purged expired message"
+    );
+
+    let report = dev_b
+        .import_history_delta_idempotent_detailed(&delta)
+        .unwrap();
+    assert_eq!(report.deleted_messages, 1);
+    assert!(dev_b.get_message("t_exp_sync", "m_expired").unwrap().is_none());
+    assert!(dev_b.get_message("t_exp_sync", "m_live").unwrap().is_some());
+}

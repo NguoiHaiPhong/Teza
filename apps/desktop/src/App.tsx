@@ -955,7 +955,7 @@ export default function App() {
   } | null>(null);
   const [muteTickNow, setMuteTickNow] = useState(() => Date.now());
   const aiIsStreamingRef = useRef(false);
-  aiIsStreamingRef.current = aiIsStreaming;
+  const aiSendSeqRef = useRef(0);
   const activeAiSessionIdRef = useRef(activeAiSessionId);
   activeAiSessionIdRef.current = activeAiSessionId;
   const aiSessionsRef = useRef<AiSessionDto[]>(aiSessions);
@@ -1094,6 +1094,7 @@ export default function App() {
   } | null>(null);
   const [buzzToastHovered, setBuzzToastHovered] = useState(false);
   const [buzzCooldownUntil, setBuzzCooldownUntil] = useState<Record<string, number>>({});
+  const buzzSendingThreadRef = useRef<Set<string>>(new Set());
   const [buzzNow, setBuzzNow] = useState(() => Date.now());
   const [shareTezaPresence, setShareTezaPresence] = useState<boolean>(() =>
     loadTezaPresenceShareEnabled(),
@@ -1647,7 +1648,7 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [hasTimedMute]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("litechat.theme", theme);
   }, [theme]);
@@ -3046,8 +3047,21 @@ export default function App() {
     setLastOpenedWebAppId(null);
     aiAutoProbeDoneRef.current = false;
     aiCancelRequestedRef.current = false;
+    aiSendSeqRef.current += 1;
+    aiIsStreamingRef.current = false;
     aiMsgFetchSeqRef.current += 1;
     aiSessionsReqSeqRef.current += 1;
+    buzzSendingThreadRef.current.clear();
+    setBuzzCooldownUntil({});
+    const prevMiniApp = activeMiniAppSessionRef.current;
+    if (prevMiniApp) {
+      void bridge.miniappCloseSession(prevMiniApp.session_id).catch(() => undefined);
+    }
+    setActiveMiniAppSession(null);
+    setMiniAppSessionError(null);
+    setMiniAppFullMode(false);
+    setMiniAppSidePanelOpen(false);
+    setForwardedToMiniApp(null);
     activeAttachmentUploadIdsRef.current.clear();
     setActiveAttachmentUploadIds(new Set());
     setShareFileLimits(DEFAULT_SHARE_FILE_LIMITS);
@@ -3231,7 +3245,9 @@ export default function App() {
   const handleAiSend = useCallback(
     async (rawPrompt: string) => {
       const trimmed = rawPrompt.trim();
-      if (!trimmed || aiIsStreamingRef.current) return;
+      if (!trimmed || aiIsStreamingRef.current || aiEmergencyStoppingRef.current) return;
+      const turnSeq = ++aiSendSeqRef.current;
+      aiIsStreamingRef.current = true;
       const targetSid = activeAiSessionIdRef.current || "default";
       const activeCfg = aiConfigRef.current;
       const tempUserId = `tmp-ai-user-${Date.now()}`;
@@ -3253,10 +3269,12 @@ export default function App() {
       setAiMessages((prev) => [...prev, optimisticUser]);
       try {
         const reply = await bridge.aiChatSend(trimmed, targetSid);
+        if (aiSendSeqRef.current !== turnSeq) return;
         const msgReqSeq = ++aiMsgFetchSeqRef.current;
         try {
           const synced = await bridge.aiListMessages(targetSid, 100);
           if (
+            aiSendSeqRef.current === turnSeq &&
             msgReqSeq === aiMsgFetchSeqRef.current &&
             activeAiSessionIdRef.current === targetSid
           ) {
@@ -3264,12 +3282,14 @@ export default function App() {
           }
         } catch {
           if (
+            aiSendSeqRef.current === turnSeq &&
             msgReqSeq === aiMsgFetchSeqRef.current &&
             activeAiSessionIdRef.current === targetSid
           ) {
             setAiMessages((prev) => [...prev, reply]);
           }
         }
+        if (aiSendSeqRef.current !== turnSeq) return;
         void refreshAiSessions().catch(() => undefined);
         aiStreamStore.setStreamingText("");
         const isAiHidden =
@@ -3286,6 +3306,7 @@ export default function App() {
           });
         }
       } catch (err) {
+        if (aiSendSeqRef.current !== turnSeq) return;
         const errMsg = err instanceof Error ? err.message : String(err);
         if (activeAiSessionIdRef.current === targetSid && !aiCancelRequestedRef.current) {
           setAiError(errMsg);
@@ -3309,6 +3330,7 @@ export default function App() {
         try {
           const synced = await bridge.aiListMessages(targetSid, 100);
           if (
+            aiSendSeqRef.current === turnSeq &&
             msgReqSeq === aiMsgFetchSeqRef.current &&
             activeAiSessionIdRef.current === targetSid
           ) {
@@ -3316,16 +3338,21 @@ export default function App() {
           }
         } catch {
           if (
+            aiSendSeqRef.current === turnSeq &&
             msgReqSeq === aiMsgFetchSeqRef.current &&
             activeAiSessionIdRef.current === targetSid
           ) {
             setAiMessages((prev) => prev.filter((m) => m.id !== tempUserId));
           }
         }
+        if (aiSendSeqRef.current !== turnSeq) return;
         void refreshAiSessions().catch(() => undefined);
       } finally {
-        aiCancelRequestedRef.current = false;
-        setAiIsStreaming(false);
+        if (aiSendSeqRef.current === turnSeq) {
+          aiCancelRequestedRef.current = false;
+          aiIsStreamingRef.current = false;
+          setAiIsStreaming(false);
+        }
       }
     },
     [refreshAiSessions, clearAiToolActivitiesForSession],
@@ -3455,6 +3482,9 @@ export default function App() {
       aiMsgFetchSeqRef.current += 1;
       clearAiToolActivitiesForSession(targetSid);
       if (activeAiSessionIdRef.current === targetSid) {
+        aiSendSeqRef.current += 1;
+        aiIsStreamingRef.current = false;
+        setAiIsStreaming(false);
         setAiMessages([]);
         aiStreamStore.setStreamingText("");
         setAiError(null);
@@ -3496,11 +3526,15 @@ export default function App() {
     aiEmergencyStoppingRef.current = true;
     setAiEmergencyStopping(true);
     aiCancelRequestedRef.current = true;
+    aiSendSeqRef.current += 1;
+    aiIsStreamingRef.current = false;
+    setAiIsStreaming(false);
     try {
       const res = await bridge.aiEmergencyStop();
       setPendingAiApprovals([]);
       aiStreamStore.clearAllToolActivities();
       aiStreamStore.setStreamingText("");
+      aiIsStreamingRef.current = false;
       setAiIsStreaming(false);
       setAiError(null);
       showSocialNotice(
@@ -8491,6 +8525,10 @@ export default function App() {
               onResolved: (allowed) => {
                 if (allowed) {
                   void launchMiniAppSessionNow(opts);
+                } else {
+                  setForwardedToMiniApp((prev) =>
+                    prev && prev.targetAppId === opts.appId ? null : prev,
+                  );
                 }
               },
             });
@@ -8515,6 +8553,11 @@ export default function App() {
     setMiniAppSessionError(null);
     setMiniAppFullMode(false);
     setMiniAppSidePanelOpen(false);
+    setForwardedToMiniApp(null);
+  }, []);
+
+  const handleForwardedMiniAppConsumed = useCallback((seq: number) => {
+    setForwardedToMiniApp((prev) => (prev && prev.seq === seq ? null : prev));
   }, []);
 
   // Strictly isolate group-scoped Mini Apps to the group they belong to:
@@ -8549,9 +8592,14 @@ export default function App() {
   }, [launchMiniAppSessionNow, miniAppFullMode]);
 
   const handleSetMiniAppPermission = useCallback(
-    async (appId: string, permission: string, decision: MiniAppPermissionDecision) => {
+    async (
+      appId: string,
+      permission: string,
+      decision: MiniAppPermissionDecision,
+      threadId?: string | null,
+    ) => {
       try {
-        await bridge.miniappSetPermission(appId, permission, decision, null);
+        await bridge.miniappSetPermission(appId, permission, decision, threadId ?? null);
         await loadPermissionsForActiveSession(appId, selectedIdRef.current);
       } catch (err) {
         showError(err);
@@ -8610,6 +8658,7 @@ export default function App() {
       );
 
       let targetAppId: string | null = activeAcceptsForward ? curSession?.app_id ?? null : null;
+      let targetGroupId: string | null = activeAcceptsForward ? curSession?.group_id ?? null : null;
       if (!targetAppId) {
         const preferred =
           miniAppsRef.current.find(
@@ -8632,6 +8681,7 @@ export default function App() {
           return;
         }
         targetAppId = preferred.app_id;
+        targetGroupId = null;
         void openMiniAppWithPermissionCheck({
           appId: preferred.app_id,
           mode: "side-panel",
@@ -8643,6 +8693,8 @@ export default function App() {
       const seq = ++forwardedMiniAppSeqRef.current;
       setForwardedToMiniApp({
         seq,
+        targetAppId,
+        targetGroupId,
         message: {
           msg_id: msg.msg_id,
           thread_id: msg.thread_id,
@@ -8667,6 +8719,7 @@ export default function App() {
         miniAppSidePanelOpen && curSession && curSession.app_id === targetAppId,
       );
 
+      let targetGroupId: string | null = alreadyOpenBulletin ? curSession?.group_id ?? null : null;
       if (!alreadyOpenBulletin) {
         const targetThread =
           threadsRef.current.find((th) => th.id === msg.thread_id) ??
@@ -8680,10 +8733,11 @@ export default function App() {
               )
             : undefined;
         const installed = miniAppsRef.current.find((a) => a.app_id === targetAppId);
+        targetGroupId = approvedGroupBinding ? targetThread?.id ?? null : null;
         void openMiniAppWithPermissionCheck({
           appId: targetAppId,
           mode: "side-panel",
-          groupId: approvedGroupBinding ? targetThread?.id ?? null : null,
+          groupId: targetGroupId,
           manifestHint: approvedGroupBinding?.manifest ?? installed?.manifest,
           sha256Hint: approvedGroupBinding?.sha256 ?? installed?.sha256,
         });
@@ -8692,6 +8746,8 @@ export default function App() {
       const seq = ++forwardedMiniAppSeqRef.current;
       setForwardedToMiniApp({
         seq,
+        targetAppId,
+        targetGroupId,
         message: {
           msg_id: msg.msg_id,
           thread_id: msg.thread_id,
@@ -8748,6 +8804,8 @@ export default function App() {
         const seq = ++forwardedMiniAppSeqRef.current;
         setForwardedToMiniApp({
           seq,
+          targetAppId: req.appId,
+          targetGroupId: groupId,
           message: {
             msg_id: req.focusRecordId,
             thread_id: req.threadId,
@@ -10229,38 +10287,42 @@ export default function App() {
 
   const handleRecallMessage = useCallback(
     (target: MessageDto) => {
-      if (!selectedId) return;
+      const targetTid = target.thread_id || selectedIdRef.current;
+      if (!targetTid) return;
       void bridge
-        .recallMessage(selectedId, target.msg_id)
+        .recallMessage(targetTid, target.msg_id)
         .then((updated) => {
+          if (selectedIdRef.current !== targetTid) return;
           setMessages((list) => upsertMsg(list, updated));
           if (target.attachment_url) {
             setDetailsRefreshTick((n) => n + 1);
           }
           if (pinnedMsgIdsRef.current.has(updated.msg_id)) {
-            void refreshPinnedMessages(selectedId);
+            void refreshPinnedMessages(targetTid);
           }
         })
         .catch(showError);
     },
-    [selectedId, showError, refreshPinnedMessages],
+    [showError, refreshPinnedMessages],
   );
 
   const handleDeleteLocalMessage = useCallback(
     (target: MessageDto) => {
-      if (!selectedId) return;
+      const targetTid = target.thread_id || selectedIdRef.current;
+      if (!targetTid) return;
       void bridge
-        .deleteMessageLocal(selectedId, target.msg_id)
+        .deleteMessageLocal(targetTid, target.msg_id)
         .then(() => {
+          if (selectedIdRef.current !== targetTid) return;
           setMessages((list) => list.filter((x) => x.msg_id !== target.msg_id));
           setDetailsRefreshTick((n) => n + 1);
           if (pinnedMsgIdsRef.current.has(target.msg_id)) {
-            void refreshPinnedMessages(selectedId);
+            void refreshPinnedMessages(targetTid);
           }
         })
         .catch(showError);
     },
-    [selectedId, showError, refreshPinnedMessages],
+    [showError, refreshPinnedMessages],
   );
 
   const handleDeleteForEveryone = useCallback(
@@ -10294,13 +10356,15 @@ export default function App() {
 
   const handleTogglePinMessage = useCallback(
     (target: MessageDto) => {
-      const tid = selectedIdRef.current;
-      if (!tid) return;
+      const targetTid = target.thread_id || selectedIdRef.current;
+      if (!targetTid) return;
       void bridge
-        .togglePinMessage(tid, target.msg_id, !target.is_pinned)
+        .togglePinMessage(targetTid, target.msg_id, !target.is_pinned)
         .then((updated) => {
-          setMessages((list) => upsertMsg(list, updated));
-          void refreshPinnedMessages(tid);
+          if (selectedIdRef.current === targetTid) {
+            setMessages((list) => upsertMsg(list, updated));
+            void refreshPinnedMessages(targetTid);
+          }
         })
         .catch(showError);
     },
@@ -10455,17 +10519,23 @@ export default function App() {
 
   const handleSendSticker = useCallback(
     async (sticker: StickerItem) => {
-      const tid = selectedIdRef.current;
-      if (!tid) return;
+      const targetTid = selectedIdRef.current;
+      if (!targetTid) return;
       setReplyTo(null);
       setUnreadDividerCount(0);
       setUnreadWatermarkTs(0);
-      completeMarkReadForThread(tid);
+      completeMarkReadForThread(targetTid);
       try {
-        const sent = await bridge.sendSticker(tid, sticker);
-        setMessages((prev) => upsertMsg(prev, sent));
+        const sent = await bridge.sendSticker(targetTid, sticker);
         setThreads((prev) => bumpThreadList(prev, sent, false));
-        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
+        if (selectedIdRef.current === targetTid) {
+          setMessages((prev) => upsertMsg(prev, sent));
+          setTimeout(() => {
+            if (selectedIdRef.current === targetTid) {
+              bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+            }
+          }, 40);
+        }
       } catch (err) {
         showError(err);
       }
@@ -10475,13 +10545,13 @@ export default function App() {
 
   const handleSendThreadSticker = useCallback(
     async (sticker: StickerItem, targetMsgId: string) => {
-      const tid = selectedIdRef.current;
-      if (!tid) return;
+      const targetTid = selectedIdRef.current;
+      if (!targetTid) return;
       setUnreadDividerCount(0);
       setUnreadWatermarkTs(0);
-      completeMarkReadForThread(tid);
+      completeMarkReadForThread(targetTid);
       try {
-        const sent = await bridge.sendSticker(tid, sticker);
+        const sent = await bridge.sendSticker(targetTid, sticker);
         if (targetMsgId && sent.msg_id) {
           setLocalThreadLinks((prev) => {
             const next = { ...prev, [sent.msg_id]: targetMsgId };
@@ -10493,9 +10563,15 @@ export default function App() {
             return next;
           });
         }
-        setMessages((prev) => upsertMsg(prev, sent));
         setThreads((prev) => bumpThreadList(prev, sent, false));
-        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
+        if (selectedIdRef.current === targetTid) {
+          setMessages((prev) => upsertMsg(prev, sent));
+          setTimeout(() => {
+            if (selectedIdRef.current === targetTid) {
+              bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+            }
+          }, 40);
+        }
       } catch (err) {
         showError(err);
       }
@@ -10518,20 +10594,22 @@ export default function App() {
   }, []);
 
   const handleBulkDeleteSelected = useCallback(async () => {
-    const tid = selectedIdRef.current;
+    const targetTid = selectedIdRef.current;
     const ids = Array.from(selectedMsgIds);
-    if (!tid || ids.length === 0) return;
+    if (!targetTid || ids.length === 0) return;
     try {
       for (const id of ids) {
-        await bridge.deleteMessageLocal(tid, id);
+        await bridge.deleteMessageLocal(targetTid, id);
       }
-      const deletedSet = new Set(ids);
-      setMessages((prev) => prev.filter((m) => !deletedSet.has(m.msg_id)));
-      setDetailsRefreshTick((n) => n + 1);
-      setSelectMode(false);
-      setSelectedMsgIds(new Set());
-      if (ids.some((id) => pinnedMsgIdsRef.current.has(id))) {
-        void refreshPinnedMessages(tid);
+      if (selectedIdRef.current === targetTid) {
+        const deletedSet = new Set(ids);
+        setMessages((prev) => prev.filter((m) => !deletedSet.has(m.msg_id)));
+        setDetailsRefreshTick((n) => n + 1);
+        setSelectMode(false);
+        setSelectedMsgIds(new Set());
+        if (ids.some((id) => pinnedMsgIdsRef.current.has(id))) {
+          void refreshPinnedMessages(targetTid);
+        }
       }
     } catch (err) {
       showError(err);
@@ -12953,22 +13031,48 @@ export default function App() {
   );
 
   const handleSendBuzz = async () => {
-    if (!selectedId) return;
+    const targetTid = selectedIdRef.current;
+    if (!targetTid) return;
+    if (buzzSendingThreadRef.current.has(targetTid)) return;
     const now = Date.now();
-    const until = buzzCooldownUntil[selectedId] ?? 0;
-    if (until > now) {
-      showError(`Vui lòng chờ ${Math.ceil((until - now) / 1000)} giây trước khi gửi BUZZ tiếp.`);
+    const prevUntil = buzzCooldownUntil[targetTid] ?? 0;
+    if (prevUntil > now) {
+      showError(
+        `Vui lòng chờ ${Math.ceil((prevUntil - now) / 1000)} giây trước khi gửi BUZZ tiếp.`,
+      );
       return;
     }
+    const optimisticUntil = now + BUZZ_COOLDOWN_MS;
+    buzzSendingThreadRef.current.add(targetTid);
+    setBuzzCooldownUntil((prev) => ({ ...prev, [targetTid]: optimisticUntil }));
+    setBuzzNow(now);
     try {
-      const msg = await bridge.sendText(selectedId, BUZZ_TEXT);
-      setBuzzCooldownUntil((prev) => ({ ...prev, [selectedId]: Date.now() + BUZZ_COOLDOWN_MS }));
+      const msg = await bridge.sendText(targetTid, BUZZ_TEXT);
+      setBuzzCooldownUntil((prev) => ({ ...prev, [targetTid]: Date.now() + BUZZ_COOLDOWN_MS }));
       setBuzzNow(Date.now());
-      setMessages((prev) => upsertMsg(prev, msg));
       setThreads((prev) => bumpThreadList(prev, msg, false));
-      setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
+      if (selectedIdRef.current === targetTid) {
+        setMessages((prev) => upsertMsg(prev, msg));
+        setTimeout(() => {
+          if (selectedIdRef.current === targetTid) {
+            bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+          }
+        }, 40);
+      }
     } catch (err) {
+      setBuzzCooldownUntil((prev) => {
+        if (prev[targetTid] !== optimisticUntil) return prev;
+        if (prevUntil > 0) {
+          return { ...prev, [targetTid]: prevUntil };
+        }
+        const next = { ...prev };
+        delete next[targetTid];
+        return next;
+      });
+      setBuzzNow(Date.now());
       showError(err);
+    } finally {
+      buzzSendingThreadRef.current.delete(targetTid);
     }
   };
 
@@ -14740,6 +14844,7 @@ export default function App() {
               setWebAppHubOpen(true);
             }}
             onClose={handleCloseMiniAppSidePanel}
+            onForwardedConsumed={handleForwardedMiniAppConsumed}
             onSetPermission={handleSetMiniAppPermission}
             onPermissionRequired={handleMiniAppPermissionRequired}
             onRpcError={showError}
@@ -17661,6 +17766,7 @@ export default function App() {
               setWebAppHubOpen(true);
             }}
             onClose={handleCloseMiniAppSidePanel}
+            onForwardedConsumed={handleForwardedMiniAppConsumed}
             onSetPermission={handleSetMiniAppPermission}
             onPermissionRequired={handleMiniAppPermissionRequired}
             onRpcError={showError}

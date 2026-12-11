@@ -176,6 +176,7 @@ export default function MediaHubModal({
   useEffect(() => {
     if (!open || isLocked) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector("[data-teza-lightbox], [data-teza-download-dialog]")) return;
       if (e.defaultPrevented || isImeComposingEvent(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
@@ -808,6 +809,7 @@ export default function MediaHubModal({
                           {item.thumb_url && (
                             <RelayImage
                               src={item.thumb_url}
+                              mediaKind="thumb"
                               threadId={item.thread_id}
                               msgId={item.msg_id}
                               alt={item.attachment_name || "Video"}

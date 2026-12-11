@@ -306,7 +306,7 @@ const COPY_BY_LANG: Record<UiLanguage, ContactsCopy> = {
 };
 
 function cleanError(err: unknown): string {
-  return String(err).replace(/^Error:\s*/i, "").trim() || String(err);
+  return String(err ?? "").replace(/^Error:\s*/i, "").trim() || String(err ?? "").trim() || "Unknown error";
 }
 
 export function ContactsView({
@@ -552,18 +552,20 @@ export function ContactsView({
 
   // Lazy load friend requests & blocked list on first visit to those tabs
   useEffect(() => {
-    if (activeTab === "friend_requests" && !requestsLoaded && !requestsLoading) {
+    if (activeTab === "friend_requests" && !requestsLoaded && !requestsLoading && !requestsError) {
       void loadFriendRequests();
-    } else if (activeTab === "blocked" && !blockedLoaded && !blockedLoading) {
+    } else if (activeTab === "blocked" && !blockedLoaded && !blockedLoading && !blockedError) {
       void loadBlockedUsers();
     }
   }, [
     activeTab,
     requestsLoaded,
     requestsLoading,
+    requestsError,
     loadFriendRequests,
     blockedLoaded,
     blockedLoading,
+    blockedError,
     loadBlockedUsers,
   ]);
 

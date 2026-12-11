@@ -2988,15 +2988,51 @@ impl MediaVault {
         kind: &str,
         msg_ref: Option<(&str, &str)>,
     ) -> Result<Option<MediaObjectRecord>> {
+        self.try_hit_cache_inner(store, url_hash, kind, msg_ref, false)
+            .await
+    }
+
+    async fn try_post_cdn_image_thumb_fallback(
+        &self,
+        store: &Arc<AsyncMutex<MessageStore>>,
+        url_hash: &str,
+        kind: &str,
+        msg_ref: Option<(&str, &str)>,
+    ) -> Option<MediaObjectRecord> {
+        if !kind.eq_ignore_ascii_case("image") || msg_ref.is_none() {
+            return None;
+        }
+        self.try_hit_cache_inner(store, url_hash, kind, msg_ref, true)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn try_hit_cache_inner(
+        &self,
+        store: &Arc<AsyncMutex<MessageStore>>,
+        url_hash: &str,
+        kind: &str,
+        msg_ref: Option<(&str, &str)>,
+        allow_live_thumb_fallback: bool,
+    ) -> Result<Option<MediaObjectRecord>> {
         let variant = Self::default_variant_for_kind(kind);
         let (maybe_obj, hit_via_msg_fallback) = {
             let guard = store.lock().await;
-            if let Some(obj) = guard.lookup_media_by_url_hash(url_hash)? {
+            if let Some(obj) = guard
+                .lookup_media_by_url_hash(url_hash)?
+                .filter(|o| o.local_state == MEDIA_LOCAL_STATE_LOCAL)
+            {
                 (Some(obj), false)
             } else if let Some((tid, mid)) = msg_ref {
-                let primary_hit = guard
-                    .lookup_media_by_msg(tid, mid, variant)?
-                    .filter(|o| Self::media_object_matches_requested_kind(o, kind));
+                let raw_primary = guard.lookup_media_by_msg(tid, mid, variant)?;
+                let primary_hit = raw_primary
+                    .as_ref()
+                    .filter(|o| {
+                        o.local_state == MEDIA_LOCAL_STATE_LOCAL
+                            && Self::media_object_matches_requested_kind(o, kind)
+                    })
+                    .cloned();
                 let fallback_hit = if primary_hit.is_some() {
                     primary_hit
                 } else if kind.eq_ignore_ascii_case("image") || kind.eq_ignore_ascii_case("thumb") {
@@ -3005,9 +3041,24 @@ impl MediaVault {
                     } else {
                         "thumb"
                     };
-                    guard
-                        .lookup_media_by_msg(tid, mid, alt_variant)?
-                        .filter(|o| o.mime.trim().to_ascii_lowercase().starts_with("image/"))
+                    let allow_alt = alt_variant != "thumb"
+                        || allow_live_thumb_fallback
+                        || raw_primary
+                            .as_ref()
+                            .is_some_and(|o| !Self::media_object_matches_requested_kind(o, kind))
+                        || guard
+                            .get_message_media_record(tid, mid, "thumb")?
+                            .is_some_and(|rec| rec.cdn_status == MEDIA_CDN_STATUS_EXPIRED)
+                        || guard
+                            .get_message_media_record(tid, mid, "primary")?
+                            .is_some_and(|rec| rec.cdn_status == MEDIA_CDN_STATUS_EXPIRED);
+                    if allow_alt {
+                        guard
+                            .lookup_media_by_msg(tid, mid, alt_variant)?
+                            .filter(|o| o.mime.trim().to_ascii_lowercase().starts_with("image/"))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -3260,6 +3311,10 @@ impl MediaVault {
             {
                 Ok(meta) => meta,
                 Err(err) => {
+                    let is_forbidden_svg = matches!(
+                        err.downcast_ref::<MediaDownloadError>(),
+                        Some(MediaDownloadError::ForbiddenSvg)
+                    );
                     if err
                         .downcast_ref::<MediaDownloadError>()
                         .is_some_and(MediaDownloadError::is_cdn_expired)
@@ -3289,6 +3344,14 @@ impl MediaVault {
                         }
                     }
                     drop(leader_guard);
+                    if !is_forbidden_svg {
+                        if let Some(thumb_fallback) = self
+                            .try_post_cdn_image_thumb_fallback(store, &url_hash, kind, msg_ref)
+                            .await
+                        {
+                            return Ok(thumb_fallback);
+                        }
+                    }
                     return Err(err);
                 }
             };
@@ -3301,6 +3364,12 @@ impl MediaVault {
                     continue;
                 }
                 drop(leader_guard);
+                if let Some(thumb_fallback) = self
+                    .try_post_cdn_image_thumb_fallback(store, &url_hash, kind, msg_ref)
+                    .await
+                {
+                    return Ok(thumb_fallback);
+                }
                 return Err(anyhow!(SessionError::Network(
                     "Máy chủ media trả về dữ liệu rỗng (0 bytes)".to_string()
                 )));
@@ -3327,6 +3396,12 @@ impl MediaVault {
                         continue;
                     }
                     drop(leader_guard);
+                    if let Some(thumb_fallback) = self
+                        .try_post_cdn_image_thumb_fallback(store, &url_hash, kind, msg_ref)
+                        .await
+                    {
+                        return Ok(thumb_fallback);
+                    }
                     return Err(anyhow!(SessionError::Network(
                         "Dữ liệu ảnh tải về không hợp lệ hoặc bị lỗi".to_string()
                     )));
@@ -5395,6 +5470,125 @@ mod tests {
             MediaVault::effective_msg_ref_for_url(photo_url, Some(("t1", "m_photo"))),
             Some(("t1", "m_photo"))
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_photo_thumb_cache_does_not_downgrade_hd_image_lookup_while_video_poster_still_hits_thumb() {
+        let dir = test_temp_dir("photo-hd-no-thumb-downgrade");
+        let paths = StoragePaths::from_dir(&dir).unwrap();
+        let store = Arc::new(AsyncMutex::new(
+            MessageStore::open(&paths.history_db(Some("u_hd_guard"))).unwrap(),
+        ));
+        let vault = MediaVault::open(&paths, Some("u_hd_guard"), MediaVaultConfig::default()).unwrap();
+
+        let mut fake_thumb = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1];
+        fake_thumb.extend_from_slice(&[0x33u8; 96]);
+        let mut fake_mp4 = b"\x00\x00\x00\x1cftypmp42\x00\x00\x00\x01".to_vec();
+        fake_mp4.extend_from_slice(&[0x22u8; 256]);
+
+        // (a) Live photo with a cached `"thumb"` (cdn_status = OK) and NO `"primary"` downloaded yet:
+        //     pre-CDN `try_hit_cache` for its HD `attachment_url` MUST miss so `ensure_cached_url`
+        //     downloads the full HD photo instead of downgrading to the low-res thumbnail.
+        let live_thumb_url = "https://f61-zpg-r.zdn.vn/thumb/live_photo_thumb.jpg";
+        let live_hd_url = "https://f61-zpg-r.zdn.vn/pic/live_photo_hd.jpg";
+        let live_thumb_obj = vault
+            .ingest_bytes(
+                &store,
+                &fake_thumb,
+                "thumb",
+                "image/jpeg",
+                Some(live_thumb_url),
+                Some(("t1", "m_live_photo")),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let hd_hash = MediaVault::sha256_url(live_hd_url);
+        let pre_cdn_hit = vault
+            .try_hit_cache(&store, &hd_hash, "image", Some(("t1", "m_live_photo")))
+            .await
+            .unwrap();
+        assert!(
+            pre_cdn_hit.is_none(),
+            "live photo HD lookup must not prematurely hit cached thumb before trying CDN"
+        );
+
+        // Post-CDN failure fallback (`allow_live_thumb_fallback = true`) DOES fall back to the thumb.
+        let post_cdn_fallback = vault
+            .try_hit_cache_inner(&store, &hd_hash, "image", Some(("t1", "m_live_photo")), true)
+            .await
+            .unwrap()
+            .expect("post-CDN fallback should return cached thumb when HD CDN fails");
+        assert_eq!(post_cdn_fallback.sha256, live_thumb_obj.sha256);
+
+        // Expired thumb-only relinked media (`cdn_status = EXPIRED`) is allowed to hit pre-CDN.
+        let expired_thumb_url = "https://f61-zpg-r.zdn.vn/thumb/expired_only_thumb.jpg";
+        let expired_hd_url = "https://f61-zpg-r.zdn.vn/pic/expired_only_hd.jpg";
+        let expired_thumb_obj = vault
+            .ingest_relinked_bytes(
+                &store,
+                &fake_thumb,
+                "thumb",
+                "image/jpeg",
+                Some(expired_thumb_url),
+                Some(("t1", "m_expired_thumb")),
+                None,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        let expired_hit = vault
+            .try_hit_cache(
+                &store,
+                &MediaVault::sha256_url(expired_hd_url),
+                "image",
+                Some(("t1", "m_expired_thumb")),
+            )
+            .await
+            .unwrap()
+            .expect("expired relinked thumb should satisfy pre-CDN lookup");
+        assert_eq!(expired_hit.sha256, expired_thumb_obj.sha256);
+
+        // (b) Live video message with cached `video/mp4` primary + cached `"thumb"`:
+        //     an `"image"` poster lookup MUST still hit `"thumb"` immediately.
+        let live_vid_url = "https://f61-zpg-r.zdn.vn/video/live_clip.mp4";
+        let live_vid_thumb_url = "https://f61-zpg-r.zdn.vn/thumb/live_clip_poster.jpg";
+        let _vid_obj = vault
+            .ingest_bytes(
+                &store,
+                &fake_mp4,
+                "video",
+                "video/mp4",
+                Some(live_vid_url),
+                Some(("t1", "m_live_vid")),
+                Some("live_clip.mp4"),
+            )
+            .await
+            .unwrap();
+        let vid_thumb_obj = vault
+            .ingest_bytes(
+                &store,
+                &fake_thumb,
+                "thumb",
+                "image/jpeg",
+                Some(live_vid_thumb_url),
+                Some(("t1", "m_live_vid")),
+                None,
+            )
+            .await
+            .unwrap();
+        let rotated_poster_hash =
+            MediaVault::sha256_url("https://f61-zpg-r.zdn.vn/thumb/live_clip_poster.jpg?v=2");
+        let poster_hit = vault
+            .try_hit_cache(&store, &rotated_poster_hash, "image", Some(("t1", "m_live_vid")))
+            .await
+            .unwrap()
+            .expect("video message poster lookup should still hit cached thumb");
+        assert_eq!(poster_hit.sha256, vid_thumb_obj.sha256);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

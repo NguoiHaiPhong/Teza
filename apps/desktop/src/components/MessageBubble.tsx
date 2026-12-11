@@ -1466,9 +1466,24 @@ export const MessageBubble = memo(function MessageBubble({
   const [copiedCodeIdx, setCopiedCodeIdx] = useState<number | null>(null);
   const codeCopiedTimerRef = useRef<number | null>(null);
   const hydratedPollIdsRef = useRef<Set<number>>(new Set());
+  const isMountedRef = useRef(true);
+  const msgRef = useRef(msg);
+  msgRef.current = msg;
+  const onRefreshPollRef = useRef(onRefreshPoll);
+  onRefreshPollRef.current = onRefreshPoll;
+  const langRef = useRef(lang);
+  langRef.current = lang;
+  const pollHydrateSeqRef = useRef(0);
   const [hydratedZInstant, setHydratedZInstant] = useState<ZInstantHydratedContentDto | null>(null);
   const [zInstantHydrating, setZInstantHydrating] = useState(false);
   const [zInstantExpanded, setZInstantExpanded] = useState(false);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setRecentReactions(loadRecentReactions());
@@ -1478,6 +1493,8 @@ export const MessageBubble = memo(function MessageBubble({
   }, []);
 
   useEffect(() => {
+    pollHydrateSeqRef.current += 1;
+    setPollBusy(false);
     setPhoneCopied(false);
     setCoordsCopied(false);
     setCopiedCodeIdx(null);
@@ -1546,38 +1563,35 @@ export const MessageBubble = memo(function MessageBubble({
     return () => window.removeEventListener("online", onOnline);
   }, [sparsePollId]);
 
+  const hasOnRefreshPoll = Boolean(onRefreshPoll);
   useEffect(() => {
-    if (sparsePollId <= 0 || !onRefreshPoll) return;
+    const refreshPoll = onRefreshPollRef.current;
+    if (sparsePollId <= 0 || !refreshPoll) return;
     if (connectionStatus && connectionStatus !== "connected") return;
     if (hydratedPollIdsRef.current.has(sparsePollId)) return;
-    let cancelled = false;
+    const seq = ++pollHydrateSeqRef.current;
     hydratedPollIdsRef.current.add(sparsePollId);
     setPollBusy(true);
     setPollError(null);
-    void Promise.resolve(onRefreshPoll(msg, true))
+    void Promise.resolve(refreshPoll(msgRef.current, true))
       .then((res) => {
+        if (!isMountedRef.current || pollHydrateSeqRef.current !== seq) return;
         if (res === false || (typeof res === "string" && res.trim().length > 0)) {
-          if (!cancelled) {
-            setPollError(
-              formatPollErrorMessage(typeof res === "string" ? res : "", lang, "load"),
-            );
-          }
+          setPollError(
+            formatPollErrorMessage(typeof res === "string" ? res : "", langRef.current, "load"),
+          );
         }
       })
       .catch((err) => {
-        if (!cancelled) {
-          setPollError(formatPollErrorMessage(err, lang, "load"));
-        }
+        if (!isMountedRef.current || pollHydrateSeqRef.current !== seq) return;
+        setPollError(formatPollErrorMessage(err, langRef.current, "load"));
       })
       .finally(() => {
-        if (!cancelled) {
+        if (isMountedRef.current && pollHydrateSeqRef.current === seq) {
           setPollBusy(false);
         }
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [sparsePollId, onRefreshPoll, msg, connectionStatus, pollRetryTick, lang]);
+  }, [sparsePollId, hasOnRefreshPoll, connectionStatus, pollRetryTick, msg.msg_id]);
 
   useEffect(() => {
     if (pollClosedFlag) {

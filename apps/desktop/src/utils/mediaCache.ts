@@ -9,7 +9,7 @@ const inFlight = new Map<string, Promise<string>>();
 let mediaProtocolToken: string | null = null;
 let mediaProtocolTokenPromise: Promise<string | null> | null = null;
 
-export type TezaMediaKind = "image" | "video" | "audio" | "file";
+export type TezaMediaKind = "image" | "thumb" | "video" | "audio" | "file";
 
 export interface BuildTezaMediaUrlOptions {
   threadId?: string;
@@ -431,6 +431,96 @@ export async function fetchCachedMediaDataUrl(url: string): Promise<string> {
   return pending;
 }
 
+export function buildMediaAttemptKey(cleanUrl: string, retryKey: number): string {
+  return cleanUrl ? `${cleanUrl}|${retryKey}` : "";
+}
+
+export interface MediaResolutionStateInput {
+  cleanUrl: string;
+  kind: TezaMediaKind;
+  retryKey: number;
+  isRemoteHttp: boolean;
+  isPlainHttp: boolean;
+  relayActive: boolean;
+  forceFetch: boolean;
+  protocolToken: string | null;
+  protocolTokenReady: boolean;
+  fallbackKey: string | null;
+  failedKey: string | null;
+  cachedDataUrl: string;
+  threadId?: string;
+  msgId?: string;
+  platform?: string;
+}
+
+export interface MediaResolutionState {
+  attemptKey: string;
+  fallbackTried: boolean;
+  useProtocol: boolean;
+  shouldFetchViaRust: boolean;
+  src: string;
+  loading: boolean;
+  failed: boolean;
+  canRequestFallback: boolean;
+}
+
+export function resolveMediaAttemptState(
+  input: MediaResolutionStateInput,
+): MediaResolutionState {
+  const attemptKey = buildMediaAttemptKey(input.cleanUrl, input.retryKey);
+  const fallbackTried = Boolean(attemptKey) && input.fallbackKey === attemptKey;
+  const useProtocol = input.isRemoteHttp && Boolean(input.protocolToken) && !fallbackTried;
+  const protocolUrl =
+    useProtocol && input.protocolToken
+      ? buildTezaMediaUrl(input.cleanUrl, input.kind, input.protocolToken, {
+          threadId: input.threadId,
+          msgId: input.msgId,
+          retryKey: input.retryKey,
+          platform: input.platform,
+        })
+      : "";
+  const shouldFetchViaRust =
+    input.isRemoteHttp &&
+    input.protocolTokenReady &&
+    !useProtocol &&
+    (input.relayActive || input.forceFetch || fallbackTried || input.isPlainHttp);
+
+  let src: string;
+  let loading = false;
+  let failed = false;
+
+  if (!input.isRemoteHttp) {
+    src = input.cleanUrl;
+  } else if (!input.protocolTokenReady) {
+    src = "";
+    loading = true;
+  } else if (useProtocol) {
+    src = protocolUrl;
+  } else if (!shouldFetchViaRust) {
+    src = input.cleanUrl;
+  } else {
+    src = input.cachedDataUrl;
+    failed = Boolean(attemptKey) && input.failedKey === attemptKey && !input.cachedDataUrl;
+    loading = !input.cachedDataUrl && !failed;
+  }
+
+  const canRequestFallback =
+    input.isRemoteHttp &&
+    !fallbackTried &&
+    (useProtocol ? input.kind === "image" || input.kind === "thumb" : !shouldFetchViaRust);
+
+  return {
+    attemptKey,
+    fallbackTried,
+    useProtocol,
+    shouldFetchViaRust,
+    src,
+    loading,
+    failed,
+    canRequestFallback,
+  };
+}
+
 export function useResolvedMediaUrl(
   rawUrl: string | null | undefined,
   forceFetch = false,
@@ -446,34 +536,43 @@ export function useResolvedMediaUrl(
   const threadId = opts?.threadId;
   const msgId = opts?.msgId;
   const retryKey = opts?.retryKey ?? 0;
+  const attemptKey = buildMediaAttemptKey(clean, retryKey);
   const isRemoteHttp = isTauri() && isRemoteMediaUrl(clean) && !isTezaMediaUrl(clean);
   const isPlainHttp = isTauri() && /^http:\/\//i.test(clean) && !isTezaMediaUrl(clean);
 
   const [relayActive, setRelayActive] = useState(relayMediaEnabled);
-  const [fallbackForUrl, setFallbackForUrl] = useState<string | null>(null);
+  const [fallbackKey, setFallbackKey] = useState<string | null>(null);
   const [protocolToken, setProtocolToken] = useState<string | null>(() =>
     isRemoteHttp ? getCachedMediaProtocolToken() : null,
   );
   const [protocolTokenReady, setProtocolTokenReady] = useState<boolean>(
     () => !isRemoteHttp || getCachedMediaProtocolToken() !== null,
   );
-  const [fetchedEntry, setFetchedEntry] = useState<{ url: string; dataUrl: string } | null>(() => {
+  const [fetchedEntry, setFetchedEntry] = useState<{ key: string; dataUrl: string } | null>(() => {
     const hit = clean ? resolvedCache.get(clean) : undefined;
-    return hit ? { url: clean, dataUrl: hit } : null;
+    return hit && attemptKey ? { key: attemptKey, dataUrl: hit } : null;
   });
-  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const [failedKey, setFailedKey] = useState<string | null>(null);
 
-  const fallbackTried = fallbackForUrl === clean;
-  const useProtocol = isRemoteHttp && Boolean(protocolToken) && !fallbackTried;
-  const protocolUrl =
-    useProtocol && protocolToken
-      ? buildTezaMediaUrl(clean, kind, protocolToken, { threadId, msgId, retryKey })
-      : "";
-  const shouldFetchViaRust =
-    isRemoteHttp &&
-    protocolTokenReady &&
-    !useProtocol &&
-    (relayActive || forceFetch || fallbackTried || isPlainHttp);
+  const cachedDataUrl =
+    fetchedEntry?.key === attemptKey ? fetchedEntry.dataUrl : resolvedCache.get(clean) || "";
+
+  const resolved = resolveMediaAttemptState({
+    cleanUrl: clean,
+    kind,
+    retryKey,
+    isRemoteHttp,
+    isPlainHttp,
+    relayActive,
+    forceFetch,
+    protocolToken,
+    protocolTokenReady,
+    fallbackKey,
+    failedKey,
+    cachedDataUrl,
+    threadId,
+    msgId,
+  });
 
   useEffect(() => {
     listeners.add(setRelayActive);
@@ -507,19 +606,19 @@ export function useResolvedMediaUrl(
   }, [isRemoteHttp]);
 
   useEffect(() => {
-    if (!shouldFetchViaRust) return;
+    if (!resolved.shouldFetchViaRust || !clean) return;
     const hit = resolvedCache.get(clean);
     if (hit) {
-      setFetchedEntry({ url: clean, dataUrl: hit });
-      setFailedUrl((prev) => (prev === clean ? null : prev));
+      setFetchedEntry({ key: attemptKey, dataUrl: hit });
+      setFailedKey((prev) => (prev === attemptKey ? null : prev));
       return;
     }
     let cancelled = false;
-    setFailedUrl((prev) => (prev === clean ? null : prev));
+    setFailedKey((prev) => (prev === attemptKey ? null : prev));
     void fetchCachedMediaDataUrl(clean)
       .then((dataUrl) => {
         if (!cancelled) {
-          setFetchedEntry({ url: clean, dataUrl });
+          setFetchedEntry({ key: attemptKey, dataUrl });
         }
       })
       .catch((err) => {
@@ -528,55 +627,24 @@ export function useResolvedMediaUrl(
           err instanceof Error ? err.message : String(err),
         );
         if (!cancelled) {
-          setFailedUrl(clean);
+          setFailedKey(attemptKey);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [clean, shouldFetchViaRust, retryKey]);
-
-  let src: string;
-  let loading = false;
-  let failed = false;
-
-  if (!isRemoteHttp) {
-    src = clean;
-  } else if (!protocolTokenReady) {
-    src = "";
-    loading = true;
-  } else if (useProtocol) {
-    src = protocolUrl;
-  } else if (!shouldFetchViaRust) {
-    src = clean;
-  } else {
-    const cachedDataUrl =
-      fetchedEntry?.url === clean ? fetchedEntry.dataUrl : resolvedCache.get(clean) || "";
-    src = cachedDataUrl;
-    failed = failedUrl === clean && !cachedDataUrl;
-    loading = !cachedDataUrl && !failed;
-  }
+  }, [clean, attemptKey, resolved.shouldFetchViaRust]);
 
   return {
-    src,
-    loading,
-    failed,
+    src: resolved.src,
+    loading: resolved.loading,
+    failed: resolved.failed,
     requestFallback: () => {
-      if (!isRemoteHttp || fallbackTried) {
+      if (!resolved.canRequestFallback) {
         return false;
       }
-      if (useProtocol) {
-        if (kind === "image") {
-          setFallbackForUrl(clean);
-          return true;
-        }
-        return false;
-      }
-      if (!shouldFetchViaRust) {
-        setFallbackForUrl(clean);
-        return true;
-      }
-      return false;
+      setFallbackKey(attemptKey);
+      return true;
     },
   };
 }
