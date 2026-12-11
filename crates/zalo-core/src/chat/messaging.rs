@@ -139,10 +139,18 @@ pub(crate) fn parse_single_sticker_value(
         .or_else(|| it.get("stickerType"))
         .and_then(json_u64)
         .unwrap_or(1);
-    let sticker_sprite_url = pick_str(it, &["stickerSpriteUrl", "sticker_sprite_url"])
-        .and_then(|u| crate::session::normalize_allowed_media_url(&u).ok())
-        .map(|u| u.to_string())
-        .unwrap_or_default();
+    let sticker_sprite_url = pick_str(
+        it,
+        &[
+            "stickerSpriteUrl",
+            "sticker_sprite_url",
+            "stickerGifUrl",
+            "sticker_gif_url",
+        ],
+    )
+    .and_then(|u| crate::session::normalize_allowed_media_url(&u).ok())
+    .map(|u| u.to_string())
+    .unwrap_or_default();
     let sticker_webp_url = pick_str(it, &["stickerWebpUrl", "sticker_webp_url"])
         .and_then(|u| crate::session::normalize_allowed_media_url(&u).ok())
         .map(|u| u.to_string())
@@ -9002,6 +9010,19 @@ mod tests {
         assert_eq!(item.cate_id, 10888);
         assert_eq!(item.sticker_type, 7);
         assert!(item.url.contains("eid=23341"));
+
+        let gif_resp = json!({
+            "error_code": 0,
+            "data": {
+                "id": 23342,
+                "cateId": 100,
+                "type": 7,
+                "stickerUrl": "https://stk.zdn.vn/thumb/23342.png",
+                "stickerGifUrl": "https://stk.zdn.vn/23342.gif"
+            }
+        });
+        let gif_item = parse_sticker_detail_item(&gif_resp, 23342, "Củ hành").expect("gif item");
+        assert_eq!(gif_item.sticker_sprite_url, "https://stk.zdn.vn/23342.gif");
     }
 
     #[test]

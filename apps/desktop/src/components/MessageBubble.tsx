@@ -3267,8 +3267,6 @@ export const MessageBubble = memo(function MessageBubble({
               size={128}
               autoPlay={true}
               maxLoops={5}
-              threadId={msg.thread_id}
-              msgId={msg.msg_id}
               alt={t("stickerAlt")}
               onFallbackFail={() => setMediaError(true)}
               className="drop-shadow-sm"
@@ -4692,8 +4690,6 @@ export const MessageBubble = memo(function MessageBubble({
                             {item.thumb ? (
                               <RelayImage
                                 src={item.thumb}
-                                threadId={msg.thread_id}
-                                msgId={msg.msg_id}
                                 alt={item.title || t("oaListCardBadge")}
                                 referrerPolicy="no-referrer"
                                 className="h-12 w-12 shrink-0 rounded-lg object-cover"
@@ -4778,8 +4774,6 @@ export const MessageBubble = memo(function MessageBubble({
                     {zInstantData.icon ? (
                       <RelayImage
                         src={zInstantData.icon}
-                        threadId={msg.thread_id}
-                        msgId={msg.msg_id}
                         alt={mergedZInstantView.title || t("zInstantCardBadge")}
                         referrerPolicy="no-referrer"
                         className="mt-0.5 h-8 w-8 shrink-0 rounded-lg object-cover"

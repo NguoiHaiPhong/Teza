@@ -3117,6 +3117,42 @@ impl MediaVault {
         Ok(Some(obj))
     }
 
+    /// Returns `true` when `url` is a shared Zalo sticker/emoticon pack asset (sprite sheet or
+    /// sticker thumbnail) that must be cached strictly by `url_hash` instead of aliasing to a
+    /// single message's `(thread_id, msg_id, "primary")` slot.
+    ///
+    /// A `chat.sticker` message loads both a 130x130 static thumbnail (`attachment_url`) and a
+    /// wide multi-frame sprite sheet (`sticker_sprite_url`) or animated WebP. Falling back to
+    /// `(thread_id, msg_id, "primary")` on a sprite URL cache miss returns the static thumbnail
+    /// bytes, which CSS then stretches `total_frames`x horizontally into corrupted color bands.
+    pub fn is_sticker_asset_url(url: &str) -> bool {
+        let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+            return false;
+        };
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let path = parsed.path().to_ascii_lowercase();
+        host.starts_with("stk.")
+            || host.contains("-stk.")
+            || path.contains("/api/emoticon/")
+            || path.contains("/emoticon/sprite")
+            || path.contains("/emoticon/sticker")
+            || path.contains("/sticker/")
+            || path.ends_with("/sprite")
+            || path.contains("/sprite/")
+            || path.contains("_sprite.")
+    }
+
+    pub(crate) fn effective_msg_ref_for_url<'a>(
+        url: &str,
+        msg_ref: Option<(&'a str, &'a str)>,
+    ) -> Option<(&'a str, &'a str)> {
+        if Self::is_sticker_asset_url(url) {
+            None
+        } else {
+            msg_ref
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn ensure_cached_url<F>(
         &self,
@@ -3130,6 +3166,7 @@ impl MediaVault {
     where
         F: FnMut(u64, Option<u64>),
     {
+        let msg_ref = Self::effective_msg_ref_for_url(url, msg_ref);
         let url_hash = Self::sha256_url(url);
         if let Some(hit) = self.try_hit_cache(store, &url_hash, kind, msg_ref).await? {
             return Ok(hit);
@@ -5283,6 +5320,81 @@ mod tests {
         let manual_shas: Vec<&str> = manual_blobs.iter().map(|(s, _)| s.as_str()).collect();
         assert!(manual_shas.contains(&photo_obj.sha256.as_str()));
         drop(guard);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sticker_asset_urls_bypass_msg_ref_fallback_and_never_collide_with_primary_thumb() {
+        assert!(MediaVault::is_sticker_asset_url(
+            "https://zalo-api.zadn.vn/api/emoticon/sprite?eid=50501"
+        ));
+        assert!(MediaVault::is_sticker_asset_url(
+            "https://api.zaloapp.com/api/emoticon/sticker/webpc?eid=50501&size=130"
+        ));
+        assert!(MediaVault::is_sticker_asset_url(
+            "https://stk.zdn.vn/sprite_987654321.png"
+        ));
+        assert!(MediaVault::is_sticker_asset_url(
+            "https://zalo-api.zadn.vn/s/55001_sprite.webp"
+        ));
+        assert!(!MediaVault::is_sticker_asset_url(
+            "https://f61-zpg-r.zdn.vn/pic/old_photo.jpg?v=2"
+        ));
+        assert!(!MediaVault::is_sticker_asset_url(
+            "https://f61-zpg-r.zdn.vn/video/old_clip.mp4"
+        ));
+
+        let dir = test_temp_dir("sticker-sprite-no-collision");
+        let paths = StoragePaths::from_dir(&dir).unwrap();
+        let store = Arc::new(AsyncMutex::new(
+            MessageStore::open(&paths.history_db(Some("u_stk"))).unwrap(),
+        ));
+        let vault = MediaVault::open(&paths, Some("u_stk"), MediaVaultConfig::default()).unwrap();
+
+        let static_thumb_url = "https://api.zaloapp.com/api/emoticon/sticker/webpc?eid=50501&size=130";
+        let sprite_url = "https://zalo-api.zadn.vn/api/emoticon/sprite?eid=50501";
+        let mut fake_png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        fake_png.extend_from_slice(&[0x55u8; 128]);
+
+        // Even if a legacy row linked `(t1, m_stk, "primary")` to the 130x130 static thumbnail...
+        let _thumb_obj = vault
+            .ingest_bytes(
+                &store,
+                &fake_png,
+                "image",
+                "image/png",
+                Some(static_thumb_url),
+                Some(("t1", "m_stk")),
+                Some("sticker_1_50501.png"),
+            )
+            .await
+            .unwrap();
+
+        // ...looking up the uncached sprite URL MUST strip `msg_ref` and miss (so caller downloads
+        // the real sprite strip instead of stretching the 130x130 static thumb).
+        let effective = MediaVault::effective_msg_ref_for_url(sprite_url, Some(("t1", "m_stk")));
+        assert!(effective.is_none());
+        let sprite_hit = vault
+            .try_hit_cache(
+                &store,
+                &MediaVault::sha256_url(sprite_url),
+                "image",
+                effective,
+            )
+            .await
+            .unwrap();
+        assert!(
+            sprite_hit.is_none(),
+            "uncached sticker sprite URL must not fall back to the message's static thumbnail"
+        );
+
+        // Ordinary photo URLs still retain `msg_ref` fallback as before.
+        let photo_url = "https://f61-zpg-r.zdn.vn/pic/rotated_photo.jpg?v=2";
+        assert_eq!(
+            MediaVault::effective_msg_ref_for_url(photo_url, Some(("t1", "m_photo"))),
+            Some(("t1", "m_photo"))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -4664,7 +4664,11 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
             sess.clone_shallow()
         };
         let msg_ref = match (tid.as_deref(), mid.as_deref()) {
-            (Some(t), Some(m)) => Some((t, m)),
+            (Some(t), Some(m))
+                if !zalo_core::media_vault::MediaVault::is_sticker_asset_url(&remote_url) =>
+            {
+                Some((t, m))
+            }
             _ => None,
         };
 

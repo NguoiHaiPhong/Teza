@@ -3,8 +3,10 @@ import type { StickerItem } from "../types";
 import { normalizeMediaRequestUrl, useResolvedMediaUrl } from "../utils/mediaCache";
 import {
   clampStickerKeyframe,
+  classifySpriteSheetDimensions,
   computeSpriteFrameStyle,
   resolveStickerAnimMode,
+  type SpriteSheetLayout,
 } from "../utils/stickerAnim";
 import { RelayImage } from "./RelayImage";
 
@@ -16,7 +18,9 @@ export interface AnimatedStickerProps {
   maxLoops?: number;
   className?: string;
   alt?: string;
+  /** Kept optional for caller compatibility; sticker CDN assets resolve strictly by URL. */
   threadId?: string;
+  /** Kept optional for caller compatibility; sticker CDN assets resolve strictly by URL. */
   msgId?: string;
   onClick?: () => void;
   onFallbackFail?: () => void;
@@ -41,8 +45,6 @@ export function AnimatedSticker({
   maxLoops = 5,
   className = "",
   alt = "Sticker",
-  threadId,
-  msgId,
   onClick,
   onFallbackFail,
 }: AnimatedStickerProps) {
@@ -59,6 +61,8 @@ export function AnimatedSticker({
   );
   const [playNonce, setPlayNonce] = useState(0);
   const [spriteBroken, setSpriteBroken] = useState(false);
+  const [spriteLayout, setSpriteLayout] = useState<SpriteSheetLayout>("pending");
+  const spriteProbeRef = useRef<HTMLImageElement | null>(null);
 
   const spriteRawUrl = normalizeMediaRequestUrl(sticker?.sticker_sprite_url || "");
   const webpStaticRawUrl = normalizeMediaRequestUrl(
@@ -71,15 +75,56 @@ export function AnimatedSticker({
   // Reset animation state whenever sticker identity or mode changes.
   useEffect(() => {
     setSpriteBroken(false);
+    setSpriteLayout("pending");
     const shouldStart = Boolean(autoPlay && !prefersReducedMotion());
     setPlaying(shouldStart);
     setFrameIndex(shouldStart ? 0 : keyframe);
   }, [sticker?.id, sticker?.sticker_sprite_url, mode, autoPlay, keyframe]);
 
-  // Sprite-sheet frame stepper.
+  // Resolve sprite URL strictly by URL (never pass per-message threadId/msgId: stickers are
+  // shared pack assets and sharing `(tid, mid, "primary")` with the static thumbnail causes
+  // MediaVault fallback to serve the 130x130 static thumb as a multi-frame sprite sheet).
+  const {
+    src: resolvedSpriteSrc,
+    loading: spriteLoading,
+    failed: spriteFetchFailed,
+    requestFallback: requestSpriteFallback,
+  } = useResolvedMediaUrl(effectiveMode === "sprite" ? spriteRawUrl : "", false, {
+    kind: "image",
+  });
+
+  useEffect(() => {
+    if (effectiveMode === "sprite" && spriteFetchFailed) {
+      setSpriteBroken(true);
+    }
+  }, [effectiveMode, spriteFetchFailed]);
+
+  // Sync sprite geometry classification for already-decoded cached images or reset on URL change.
+  useEffect(() => {
+    if (effectiveMode !== "sprite" || !resolvedSpriteSrc || spriteLoading) {
+      setSpriteLayout("pending");
+      return;
+    }
+    const img = spriteProbeRef.current;
+    if (
+      img &&
+      img.getAttribute("src") === resolvedSpriteSrc &&
+      img.complete &&
+      img.naturalWidth > 0 &&
+      img.naturalHeight > 0
+    ) {
+      setSpriteLayout(
+        classifySpriteSheetDimensions(img.naturalWidth, img.naturalHeight, totalFrames),
+      );
+    } else {
+      setSpriteLayout("pending");
+    }
+  }, [effectiveMode, resolvedSpriteSrc, spriteLoading, totalFrames, sticker?.id]);
+
+  // Sprite-sheet frame stepper (runs only after the probe confirms a valid horizontal strip).
   const stepCountRef = useRef(0);
   useEffect(() => {
-    if (effectiveMode !== "sprite" || !playing || totalFrames < 2) {
+    if (effectiveMode !== "sprite" || spriteLayout !== "strip" || !playing || totalFrames < 2) {
       return;
     }
     stepCountRef.current = 0;
@@ -99,9 +144,9 @@ export function AnimatedSticker({
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [effectiveMode, playing, totalFrames, stepMs, safeMaxLoops, keyframe, playNonce]);
+  }, [effectiveMode, spriteLayout, playing, totalFrames, stepMs, safeMaxLoops, keyframe, playNonce]);
 
-  // Animated WebP stop timer (~maxLoops * duration, capped safely around 8s).
+  // Animated WebP stop timer (~maxLoops * duration, capped safely around 10s).
   useEffect(() => {
     if (effectiveMode !== "webp" || !playing) {
       return;
@@ -118,24 +163,6 @@ export function AnimatedSticker({
       window.clearTimeout(timerId);
     };
   }, [effectiveMode, playing, sticker?.duration, totalFrames, safeMaxLoops, playNonce]);
-
-  // Resolve sprite URL through Teza's local media proxy / relay pipeline.
-  const {
-    src: resolvedSpriteSrc,
-    loading: spriteLoading,
-    failed: spriteFetchFailed,
-    requestFallback: requestSpriteFallback,
-  } = useResolvedMediaUrl(effectiveMode === "sprite" ? spriteRawUrl : "", false, {
-    kind: "image",
-    threadId,
-    msgId,
-  });
-
-  useEffect(() => {
-    if (effectiveMode === "sprite" && spriteFetchFailed) {
-      setSpriteBroken(true);
-    }
-  }, [effectiveMode, spriteFetchFailed]);
 
   const replay = useCallback(() => {
     if (effectiveMode === "static") return;
@@ -167,6 +194,11 @@ export function AnimatedSticker({
   if (effectiveMode === "sprite") {
     const frameStyle = computeSpriteFrameStyle(totalFrames, frameIndex, size);
     const hasSprite = Boolean(resolvedSpriteSrc && !spriteLoading);
+    const handleSpriteProbeError = () => {
+      if (!requestSpriteFallback()) {
+        setSpriteBroken(true);
+      }
+    };
     return (
       <div
         role="img"
@@ -180,36 +212,28 @@ export function AnimatedSticker({
           height: `${size}px`,
         }}
       >
-        {hasSprite ? (
-          <>
-            <div
-              className="h-full w-full"
-              style={{
-                backgroundImage: `url("${resolvedSpriteSrc}")`,
-                backgroundRepeat: "no-repeat",
-                backgroundSize: frameStyle.backgroundSize,
-                backgroundPosition: frameStyle.backgroundPosition,
-              }}
-            />
-            {/* Hidden probe image to catch HTTP/decode errors on the sprite strip and trigger Relay fallback */}
-            <img
-              src={resolvedSpriteSrc}
-              alt=""
-              aria-hidden="true"
-              referrerPolicy="no-referrer"
-              className="pointer-events-none absolute h-0 w-0 opacity-0"
-              onError={() => {
-                if (!requestSpriteFallback()) {
-                  setSpriteBroken(true);
-                }
-              }}
-            />
-          </>
+        {hasSprite && spriteLayout === "strip" ? (
+          <div
+            className="h-full w-full"
+            style={{
+              backgroundImage: `url("${resolvedSpriteSrc}")`,
+              backgroundRepeat: "no-repeat",
+              backgroundSize: frameStyle.backgroundSize,
+              backgroundPosition: frameStyle.backgroundPosition,
+            }}
+          />
+        ) : hasSprite && spriteLayout === "single" ? (
+          <img
+            src={resolvedSpriteSrc}
+            alt={alt}
+            referrerPolicy="no-referrer"
+            decoding="async"
+            onError={handleSpriteProbeError}
+            className="h-full w-full object-contain"
+          />
         ) : staticRawUrl ? (
           <RelayImage
             src={staticRawUrl}
-            threadId={threadId}
-            msgId={msgId}
             alt={alt}
             referrerPolicy="no-referrer"
             loading="lazy"
@@ -221,6 +245,27 @@ export function AnimatedSticker({
           <span
             aria-hidden="true"
             className="inline-block h-full w-full animate-pulse rounded-xl bg-black/10"
+          />
+        )}
+        {/* Hidden probe image verifies sprite natural dimensions and catches decode/HTTP errors */}
+        {hasSprite && spriteLayout !== "single" && (
+          <img
+            ref={spriteProbeRef}
+            src={resolvedSpriteSrc}
+            alt=""
+            aria-hidden="true"
+            referrerPolicy="no-referrer"
+            className="pointer-events-none absolute h-0 w-0 opacity-0"
+            onLoad={(e) => {
+              setSpriteLayout(
+                classifySpriteSheetDimensions(
+                  e.currentTarget.naturalWidth,
+                  e.currentTarget.naturalHeight,
+                  totalFrames,
+                ),
+              );
+            }}
+            onError={handleSpriteProbeError}
           />
         )}
       </div>
@@ -242,8 +287,6 @@ export function AnimatedSticker({
           <RelayImage
             key={playing ? `webp-play-${playNonce}` : "webp-static"}
             src={activeUrl}
-            threadId={threadId}
-            msgId={msgId}
             alt={alt}
             referrerPolicy="no-referrer"
             loading="lazy"
@@ -265,8 +308,6 @@ export function AnimatedSticker({
       {staticRawUrl ? (
         <RelayImage
           src={staticRawUrl}
-          threadId={threadId}
-          msgId={msgId}
           alt={alt}
           referrerPolicy="no-referrer"
           loading="lazy"
