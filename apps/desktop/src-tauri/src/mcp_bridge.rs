@@ -25,7 +25,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -89,13 +89,14 @@ const MAX_WIN_READ_BYTES_DEFAULT: usize = 131_072;
 const MAX_WIN_READ_BYTES_CAP: usize = 524_288;
 const MAX_SCHEDULE_FUTURE_MS: i64 = 5 * 365 * 24 * 3_600 * 1_000;
 
-const SINGLE_VALUE_SECURITY_HEADERS: [&str; 6] = [
+const SINGLE_VALUE_SECURITY_HEADERS: [&str; 7] = [
     "host",
     "content-length",
     "sec-fetch-site",
     "origin",
     "authorization",
     "transfer-encoding",
+    "x-teza-session-id",
 ];
 
 #[cfg(target_os = "windows")]
@@ -746,6 +747,7 @@ pub struct TezaMcpBridge {
     paths: StoragePaths,
     bearer_token: String,
     runtime: Arc<Mutex<Option<RunningMcpServer>>>,
+    bound_port: Arc<AtomicU16>,
     lifecycle_lock: Arc<Mutex<()>>,
     approvals: Arc<McpApprovalManager>,
     ps_tracker: Arc<ActivePsTracker>,
@@ -769,6 +771,7 @@ impl TezaMcpBridge {
             paths,
             bearer_token,
             runtime: Arc::new(Mutex::new(None)),
+            bound_port: Arc::new(AtomicU16::new(0)),
             lifecycle_lock: Arc::new(Mutex::new(())),
             approvals: Arc::new(McpApprovalManager::new(approval_timeout_secs)),
             ps_tracker: Arc::new(ActivePsTracker::new()),
@@ -799,9 +802,11 @@ impl TezaMcpBridge {
             let mut rt = self.runtime.lock().await;
             if let Some(srv) = rt.as_ref() {
                 if !srv.join_handle.is_finished() {
+                    self.bound_port.store(srv.bound_addr.port(), Ordering::SeqCst);
                     return Ok(srv.bound_addr);
                 }
                 rt.take();
+                self.bound_port.store(0, Ordering::SeqCst);
             }
         }
 
@@ -870,6 +875,7 @@ impl TezaMcpBridge {
             drop(listener);
         });
 
+        self.bound_port.store(actual_addr.port(), Ordering::SeqCst);
         *self.runtime.lock().await = Some(RunningMcpServer {
             shutdown_tx,
             join_handle,
@@ -883,6 +889,7 @@ impl TezaMcpBridge {
     pub async fn stop(&self) {
         let _lc = self.lifecycle_lock.lock().await;
         let running = { self.runtime.lock().await.take() };
+        self.bound_port.store(0, Ordering::SeqCst);
         let sink = running.as_ref().map(|r| r.sink.clone());
         self.approvals.cancel_all_approvals(sink.as_ref());
         self.approvals.clear_session_grants();
@@ -912,7 +919,18 @@ impl TezaMcpBridge {
         };
     }
 
-    pub async fn endpoint_config_for(&self, cfg: &AiConfig) -> Option<ZeroClawMcpBridgeConfig> {
+    /// Build a session-scoped MCP endpoint URL (`http://127.0.0.1:{port}/mcp/{encoded_session_id}`)
+    /// so concurrent ACP/scheduled AI sessions never race on mutable global `active_session_id`.
+    pub fn mcp_url_for_session(&self, session_id: &str) -> String {
+        let port = self.bound_port.load(Ordering::SeqCst);
+        build_mcp_session_url(port, session_id)
+    }
+
+    pub async fn endpoint_config_for_session(
+        &self,
+        cfg: &AiConfig,
+        session_id: &str,
+    ) -> Option<ZeroClawMcpBridgeConfig> {
         let exposed = exposed_tool_names_for_config(cfg);
         if exposed.is_empty() {
             return None;
@@ -923,18 +941,23 @@ impl TezaMcpBridge {
                 Some(srv) if !srv.join_handle.is_finished() => srv.bound_addr,
                 Some(_) => {
                     rt.take();
+                    self.bound_port.store(0, Ordering::SeqCst);
                     return None;
                 }
                 None => return None,
             }
         };
         Some(ZeroClawMcpBridgeConfig {
-            url: format!("http://127.0.0.1:{}/mcp", addr.port()),
+            url: build_mcp_session_url(addr.port(), session_id),
             bearer_token: self.bearer_token.clone(),
             exposed_tool_names: exposed,
             workspace_dir: managed_ai_workspace_dir(&self.paths.root),
             teza_data_root: self.paths.root.clone(),
         })
+    }
+
+    pub async fn endpoint_config_for(&self, cfg: &AiConfig) -> Option<ZeroClawMcpBridgeConfig> {
+        self.endpoint_config_for_session(cfg, "").await
     }
 
     pub async fn resolve_approval(&self, approval_id: &str, decision: &str) -> bool {
@@ -1816,6 +1839,71 @@ fn build_tool_schema(name: &str) -> Value {
 // Path Security (`allowed_roots` & Hard `forbidden_paths`)
 // ============================================================================
 
+fn is_verbatim_disk_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 7
+        && &b[..4] == br"\\?\"
+        && b[4].is_ascii_alphabetic()
+        && b[5] == b':'
+        && b[6] == b'\\'
+}
+
+/// Reject Windows UNC (`\\server\share`, `//server/share`, `\\?\UNC\...`),
+/// Win32 device namespace (`\\.\...`), NT object manager (`\??\...`), and non-disk
+/// verbatim paths (`\\?\GLOBALROOT\...`, `\\?\Volume{...}\...`) BEFORE any
+/// filesystem call (`metadata` / `canonicalize`) to prevent both drive-letter
+/// `is_path_forbidden` bypasses and outbound SMB Net-NTLMv2 credential leaks.
+fn reject_unc_or_device_path(path: &Path) -> Result<(), String> {
+    let raw = path.to_string_lossy();
+    let is_vdisk = is_verbatim_disk_str(&raw);
+    if raw.starts_with("//")
+        || raw.starts_with(r"\/")
+        || raw.starts_with(r"/\")
+        || raw.starts_with(r"\??\")
+        || (raw.starts_with(r"\\") && !is_vdisk)
+    {
+        return Err(
+            "Đường dẫn mạng UNC hoặc thiết bị Windows (\\\\server\\..., //..., \\\\.\\...) không được phép"
+                .into(),
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::path::Prefix;
+        for comp in path.components() {
+            if let Component::Prefix(p) = comp {
+                match p.kind() {
+                    Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                    Prefix::UNC(..)
+                    | Prefix::VerbatimUNC(..)
+                    | Prefix::DeviceNS(..)
+                    | Prefix::Verbatim(..) => {
+                        return Err(
+                            "Đường dẫn mạng UNC hoặc thiết bị Windows không được phép".into(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn normalize_path_lexical(path: &Path) -> Result<PathBuf, String> {
     let clean = file_dialog::normalize_os_display_path(path);
     let mut out = PathBuf::new();
@@ -1835,35 +1923,103 @@ fn normalize_path_lexical(path: &Path) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-/// Canonicalizes the deepest existing ancestor to defeat symlink escapes while
-/// still supporting not-yet-created target files/subdirectories (e.g. `win_write_file`).
+/// Component-by-component path resolution using `symlink_metadata` to defeat:
+/// 1) Windows UNC & Win32 device escapes (rejected before any FS syscall),
+/// 2) Live symlink / NTFS junction escapes (resolved via `canonicalize`),
+/// 3) Dangling symlink / dangling junction write escapes (explicitly rejected so
+///    `fs::write`/`OpenOptions::create` can never create a file outside the jail),
+///
+/// while still supporting not-yet-created normal files/subdirectories (e.g. `win_write_file`).
 fn resolve_path_safely(raw_path: &Path) -> Result<PathBuf, String> {
+    reject_unc_or_device_path(raw_path)?;
     let lexical = normalize_path_lexical(raw_path)?;
-    let mut existing = lexical.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        match existing.parent() {
-            Some(p) if !p.as_os_str().is_empty() => existing = p,
-            _ => break,
+    reject_unc_or_device_path(&lexical)?;
+
+    let mut cur = PathBuf::new();
+    let mut cur_has_existing = false;
+    let mut cur_is_canonical = false;
+    let mut found_missing = false;
+
+    for comp in lexical.components() {
+        if found_missing {
+            if let Component::Normal(rem_seg) = comp {
+                cur.push(rem_seg);
+            } else {
+                return Err("Đường dẫn chứa thành phần không hợp lệ".into());
+            }
+            continue;
+        }
+        match comp {
+            Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                cur_is_canonical = false;
+            }
+            Component::RootDir => {
+                cur.push(comp.as_os_str());
+                cur_is_canonical = false;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err("Đường dẫn vượt ra ngoài thư mục gốc cho phép".into());
+            }
+            Component::Normal(seg) => {
+                let next = cur.join(seg);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(meta) => {
+                        if is_symlink_or_reparse_point(&meta) {
+                            // Reject symlinks targeting UNC/device paths before canonicalize touches the OS network stack.
+                            if let Ok(link_target) = std::fs::read_link(&next) {
+                                reject_unc_or_device_path(&link_target)?;
+                            }
+                            let canon = std::fs::canonicalize(&next).map_err(|err| {
+                                format!(
+                                    "Đường dẫn chứa symlink không hợp lệ hoặc trỏ tới đích không tồn tại (dangling symlink bị chặn): {} ({err})",
+                                    next.display()
+                                )
+                            })?;
+                            reject_unc_or_device_path(&canon)?;
+                            cur = file_dialog::normalize_os_display_path(&canon);
+                            cur_has_existing = true;
+                            cur_is_canonical = true;
+                        } else {
+                            cur = next;
+                            cur_has_existing = true;
+                            cur_is_canonical = false;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        if !cur.as_os_str().is_empty()
+                            && !cur_is_canonical
+                            && (cur_has_existing || std::fs::symlink_metadata(&cur).is_ok())
+                        {
+                            let canon = std::fs::canonicalize(&cur)
+                                .map_err(|ce| format!("Không thể chuẩn hóa đường dẫn: {ce}"))?;
+                            reject_unc_or_device_path(&canon)?;
+                            cur = file_dialog::normalize_os_display_path(&canon);
+                            cur_is_canonical = true;
+                        }
+                        cur.push(seg);
+                        found_missing = true;
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "Không thể kiểm tra đường dẫn '{}': {err}",
+                            next.display()
+                        ));
+                    }
+                }
+            }
         }
     }
 
-    let mut base = if existing.exists() {
-        let canon = std::fs::canonicalize(existing)
-            .map_err(|e| format!("Không thể chuẩn hóa đường dẫn: {e}"))?;
-        file_dialog::normalize_os_display_path(&canon)
-    } else {
-        existing.to_path_buf()
-    };
-
-    for seg in tail.into_iter().rev() {
-        base.push(seg);
+    if cur_has_existing && !cur_is_canonical && !found_missing {
+        let canon = std::fs::canonicalize(&cur)
+            .map_err(|ce| format!("Không thể chuẩn hóa đường dẫn: {ce}"))?;
+        reject_unc_or_device_path(&canon)?;
+        cur = file_dialog::normalize_os_display_path(&canon);
     }
-    Ok(base)
+    reject_unc_or_device_path(&cur)?;
+    Ok(cur)
 }
 
 fn path_starts_with_ci(candidate: &Path, prefix: &Path) -> bool {
@@ -1987,7 +2143,9 @@ fn is_path_forbidden(resolved: &Path, workspace_dir: &Path, teza_data_root: &Pat
 fn effective_allowed_roots(cfg: &AiConfig, workspace_dir: &Path) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut push_root = |p: PathBuf| {
-        let resolved = resolve_path_safely(&p).unwrap_or(p);
+        let Ok(resolved) = resolve_path_safely(&p) else {
+            return;
+        };
         if !roots
             .iter()
             .any(|e| path_starts_with_ci(&resolved, e) && path_starts_with_ci(e, &resolved))
@@ -2017,6 +2175,32 @@ fn effective_allowed_roots(cfg: &AiConfig, workspace_dir: &Path) -> Vec<PathBuf>
     roots
 }
 
+/// Allowed roots under `SystemAccessLevel::Safe` (S0): strictly `<data_dir>/ai_workspace`
+/// plus any explicitly user-configured `zeroclaw_allowed_roots` (never implicit Desktop/Documents/Downloads).
+fn safe_attachment_allowed_roots(cfg: &AiConfig, workspace_dir: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push_root = |p: PathBuf| {
+        let Ok(resolved) = resolve_path_safely(&p) else {
+            return;
+        };
+        if !roots
+            .iter()
+            .any(|e| path_starts_with_ci(&resolved, e) && path_starts_with_ci(e, &resolved))
+        {
+            roots.push(resolved);
+        }
+    };
+
+    push_root(workspace_dir.to_path_buf());
+    for raw in sanitize_zeroclaw_allowed_roots(&cfg.zeroclaw_allowed_roots) {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            push_root(p);
+        }
+    }
+    roots
+}
+
 fn validate_raw_path_chars(raw: &str) -> Result<&str, String> {
     let trimmed = raw.trim().trim_matches('"').trim();
     if trimmed.is_empty() {
@@ -2025,13 +2209,22 @@ fn validate_raw_path_chars(raw: &str) -> Result<&str, String> {
     if trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
         return Err("Đường dẫn chứa ký tự điều khiển không hợp lệ".into());
     }
+    reject_unc_or_device_path(Path::new(trimmed))?;
     #[cfg(target_os = "windows")]
     {
-        // Reject NTFS Alternate Data Streams (e.g. `foo.txt:hidden`) while allowing `C:\...`.
-        let after_drive = if trimmed.len() >= 2
+        // Reject NTFS Alternate Data Streams (e.g. `foo.txt:hidden`) and drive-relative
+        // `C:foo.txt`, while allowing standard `C:\...` and canonicalized `\\?\C:\...`.
+        let after_drive = if is_verbatim_disk_str(trimmed) {
+            &trimmed[6..]
+        } else if trimmed.len() >= 2
             && trimmed.as_bytes()[0].is_ascii_alphabetic()
             && trimmed.as_bytes()[1] == b':'
         {
+            if trimmed.len() == 2 || !matches!(trimmed.as_bytes()[2], b'\\' | b'/') {
+                return Err(
+                    "Đường dẫn ổ đĩa Windows phải ở dạng tuyệt đối (ví dụ: C:\\...)".into(),
+                );
+            }
             &trimmed[2..]
         } else {
             trimmed
@@ -2058,6 +2251,7 @@ fn validate_win_path(
     } else {
         workspace_dir.join(input)
     };
+    reject_unc_or_device_path(&full)?;
     let resolved = resolve_path_safely(&full)?;
 
     if is_path_forbidden(&resolved, workspace_dir, teza_data_root) {
@@ -2067,14 +2261,26 @@ fn validate_win_path(
         ));
     }
 
-    if system_level == SystemAccessLevel::Supervised {
-        let allowed = effective_allowed_roots(cfg, workspace_dir);
-        if !allowed.iter().any(|root| path_starts_with_ci(&resolved, root)) {
-            return Err(format!(
-                "Đường dẫn nằm ngoài danh sách thư mục được phép (allowed_roots): {}",
-                resolved.display()
-            ));
+    match system_level {
+        SystemAccessLevel::Safe => {
+            let allowed = safe_attachment_allowed_roots(cfg, workspace_dir);
+            if !allowed.iter().any(|root| path_starts_with_ci(&resolved, root)) {
+                return Err(format!(
+                    "Đường dẫn nằm ngoài ai_workspace / thư mục được phép (allowed_roots): {}",
+                    resolved.display()
+                ));
+            }
         }
+        SystemAccessLevel::Supervised => {
+            let allowed = effective_allowed_roots(cfg, workspace_dir);
+            if !allowed.iter().any(|root| path_starts_with_ci(&resolved, root)) {
+                return Err(format!(
+                    "Đường dẫn nằm ngoài danh sách thư mục được phép (allowed_roots): {}",
+                    resolved.display()
+                ));
+            }
+        }
+        SystemAccessLevel::Full => {}
     }
 
     if must_exist && !resolved.exists() {
@@ -2085,6 +2291,7 @@ fn validate_win_path(
 
 fn validate_attachment_source_path(
     raw: &str,
+    cfg: &AiConfig,
     workspace_dir: &Path,
     teza_data_root: &Path,
 ) -> Result<(PathBuf, u64), String> {
@@ -2095,12 +2302,34 @@ fn validate_attachment_source_path(
     } else {
         workspace_dir.join(input)
     };
+    reject_unc_or_device_path(&full)?;
     let resolved = resolve_path_safely(&full)?;
     if is_path_forbidden(&resolved, workspace_dir, teza_data_root) {
         return Err(format!(
             "Không được phép gửi tệp từ thư mục được bảo vệ: {}",
             resolved.display()
         ));
+    }
+    match cfg.system_access_level {
+        SystemAccessLevel::Safe => {
+            let allowed = safe_attachment_allowed_roots(cfg, workspace_dir);
+            if !allowed.iter().any(|root| path_starts_with_ci(&resolved, root)) {
+                return Err(format!(
+                    "Ở chế độ Hệ thống An toàn (S0), chỉ được gửi tệp trong ai_workspace hoặc thư mục được phép (allowed_roots): {}",
+                    resolved.display()
+                ));
+            }
+        }
+        SystemAccessLevel::Supervised => {
+            let allowed = effective_allowed_roots(cfg, workspace_dir);
+            if !allowed.iter().any(|root| path_starts_with_ci(&resolved, root)) {
+                return Err(format!(
+                    "Đường dẫn tệp đính kèm nằm ngoài danh sách thư mục được phép (allowed_roots): {}",
+                    resolved.display()
+                ));
+            }
+        }
+        SystemAccessLevel::Full => {}
     }
     let meta = std::fs::metadata(&resolved)
         .map_err(|_| format!("Không tìm thấy tệp đính kèm: {}", resolved.display()))?;
@@ -2115,8 +2344,8 @@ fn validate_attachment_source_path(
 }
 
 /// Shared path validator for Local HTTP API attachment sends & schedules:
-/// - Rejects control chars / NTFS ADS / relative paths
-/// - Canonicalizes symlinks/junctions safely
+/// - Rejects control chars / UNC & device paths / NTFS ADS / relative paths
+/// - Canonicalizes symlinks/junctions safely and rejects dangling symlinks
 /// - Always blocks OS/SSH/Teza private data paths (`is_path_forbidden`)
 /// - Requires the resolved file to reside inside one of the client's `allowed_attachment_roots`
 pub(crate) fn validate_local_api_attachment_path(
@@ -2135,6 +2364,7 @@ pub(crate) fn validate_local_api_attachment_path(
     if !input.is_absolute() {
         return Err("attachment_path phải là đường dẫn tuyệt đối trên máy cục bộ".into());
     }
+    reject_unc_or_device_path(&input)?;
     let resolved = resolve_path_safely(&input)?;
     let workspace_dir = teza_data_root.join("ai_workspace");
     if is_path_forbidden(&resolved, &workspace_dir, teza_data_root) {
@@ -2153,7 +2383,9 @@ pub(crate) fn validate_local_api_attachment_path(
         if !root_path.is_absolute() {
             continue;
         }
-        let root_resolved = resolve_path_safely(&root_path).unwrap_or(root_path);
+        let Ok(root_resolved) = resolve_path_safely(&root_path) else {
+            continue;
+        };
         if path_starts_with_ci(&resolved, &root_resolved) {
             allowed_matched = true;
             break;
@@ -2743,6 +2975,81 @@ async fn handle_mcp_connection(mut stream: TcpStream, ctx: Arc<McpServerContext>
     let _ = write_http_response(&mut stream, &resp).await;
 }
 
+fn encode_mcp_session_segment(session_id: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(session_id.len());
+    for &b in session_id.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn decode_mcp_session_segment(segment: &str) -> Result<String, ()> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(());
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16).ok_or(())?;
+            let lo = (bytes[i + 2] as char).to_digit(16).ok_or(())?;
+            let val = ((hi << 4) | lo) as u8;
+            if val < 0x20 || val == 0x7f || val == b'/' || val == b'\\' {
+                return Err(());
+            }
+            out.push(val);
+            i += 3;
+        } else {
+            if bytes[i] < 0x20 || bytes[i] == 0x7f || bytes[i] == b'/' || bytes[i] == b'\\' {
+                return Err(());
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).map_err(|_| ())?;
+    let clean = decoded.trim();
+    if clean.is_empty() || clean.len() > 256 {
+        return Err(());
+    }
+    Ok(clean.to_string())
+}
+
+fn build_mcp_session_url(port: u16, session_id: &str) -> String {
+    let clean = session_id.trim();
+    if clean.is_empty() {
+        format!("http://127.0.0.1:{port}/mcp")
+    } else {
+        format!(
+            "http://127.0.0.1:{port}/mcp/{}",
+            encode_mcp_session_segment(clean)
+        )
+    }
+}
+
+/// Parses an MCP HTTP request path:
+/// - `/mcp` (with optional query) -> `Some(None)` (legacy fallback to header or `active_session_id`)
+/// - `/mcp/<url_encoded_session_id>` (single segment) -> `Some(Some(session_id))`
+/// - Any other path -> `None` (404 Not Found)
+fn parse_mcp_request_path(raw_path: &str) -> Option<Option<String>> {
+    let path_only = raw_path.split('?').next().unwrap_or(raw_path);
+    if path_only == "/mcp" {
+        return Some(None);
+    }
+    let rest = path_only.strip_prefix("/mcp/")?;
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    let decoded = decode_mcp_session_segment(rest).ok()?;
+    Some(Some(decoded))
+}
+
 async fn route_mcp_http_request(req: HttpRequest, ctx: &McpServerContext) -> HttpResponse {
     // 1. DNS rebinding protection: strict loopback Host with exact bound port.
     let host_ok = req
@@ -2778,19 +3085,30 @@ async fn route_mcp_http_request(req: HttpRequest, ctx: &McpServerContext) -> Htt
         );
     }
 
-    // 4. Path & Method checks: POST /mcp only.
-    if req.path != "/mcp" {
+    // 4. Path & Method checks: POST /mcp or POST /mcp/<session_id>.
+    let Some(path_session_id) = parse_mcp_request_path(&req.path) else {
         return HttpResponse::json(
             404,
-            &json!({ "error": "not_found", "message": "Only POST /mcp is served" }),
+            &json!({ "error": "not_found", "message": "Only POST /mcp or POST /mcp/<session_id> is served" }),
         );
-    }
+    };
     if req.method != "POST" {
         return HttpResponse::json(
             405,
             &json!({ "error": "method_not_allowed", "message": "Use POST /mcp" }),
         );
     }
+
+    let header_session_id = req
+        .headers
+        .get("x-teza-session-id")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256 && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+        .map(ToString::to_string);
+    let request_session_id = path_session_id
+        .or(header_session_id)
+        .unwrap_or_else(|| ctx.current_session_id());
 
     let payload: Value = match serde_json::from_slice(&req.body) {
         Ok(v) => v,
@@ -2802,7 +3120,7 @@ async fn route_mcp_http_request(req: HttpRequest, ctx: &McpServerContext) -> Htt
         }
     };
 
-    handle_jsonrpc_message(payload, ctx).await
+    handle_jsonrpc_message(payload, &request_session_id, ctx).await
 }
 
 fn jsonrpc_result(id: Value, result: Value) -> Value {
@@ -2858,7 +3176,11 @@ fn normalize_mcp_tool_call_name(raw_name: &str) -> String {
     stripped.trim().to_string()
 }
 
-async fn handle_jsonrpc_message(msg: Value, ctx: &McpServerContext) -> HttpResponse {
+async fn handle_jsonrpc_message(
+    msg: Value,
+    session_id: &str,
+    ctx: &McpServerContext,
+) -> HttpResponse {
     let Some(obj) = msg.as_object() else {
         return HttpResponse::json(
             200,
@@ -2928,7 +3250,7 @@ async fn handle_jsonrpc_message(msg: Value, ctx: &McpServerContext) -> HttpRespo
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-            let result = execute_mcp_tool_call(&tool_name, args, ctx).await;
+            let result = execute_mcp_tool_call(&tool_name, args, session_id, ctx).await;
             HttpResponse::json(200, &jsonrpc_result(id, result))
         }
         _ => HttpResponse::json(
@@ -2942,9 +3264,13 @@ async fn handle_jsonrpc_message(msg: Value, ctx: &McpServerContext) -> HttpRespo
 // Tool Dispatch, Policy Enforcement & Audit Recording
 // ============================================================================
 
-async fn execute_mcp_tool_call(tool_name: &str, args: Value, ctx: &McpServerContext) -> Value {
+async fn execute_mcp_tool_call(
+    tool_name: &str,
+    args: Value,
+    session_id: &str,
+    ctx: &McpServerContext,
+) -> Value {
     let cfg = ctx.deps.ai_config.lock().await.clone();
-    let session_id = ctx.current_session_id();
     let category = tool_category(tool_name);
 
     if !is_tool_exposed_for_config(tool_name, &cfg) {
@@ -2954,7 +3280,7 @@ async fn execute_mcp_tool_call(tool_name: &str, args: Value, ctx: &McpServerCont
             cfg.system_access_level.as_str()
         );
         ctx.record_audit(
-            &session_id,
+            session_id,
             tool_name,
             category,
             "blocked",
@@ -2988,27 +3314,27 @@ async fn execute_mcp_tool_call(tool_name: &str, args: Value, ctx: &McpServerCont
         "draft_message" => wrap_auto(tool_draft_message(&args, ctx).await, "Soạn bản nháp tin nhắn"),
 
         // ---- Teza Control (T2+) ----
-        "send_message" => tool_send_message(&args, &cfg, &session_id, ctx).await,
-        "send_attachment" => tool_send_attachment(&args, &cfg, &session_id, ctx).await,
-        "react_message" => tool_react_message(&args, &cfg, &session_id, ctx).await,
+        "send_message" => tool_send_message(&args, &cfg, session_id, ctx).await,
+        "send_attachment" => tool_send_attachment(&args, &cfg, session_id, ctx).await,
+        "react_message" => tool_react_message(&args, &cfg, session_id, ctx).await,
         "recall_or_delete_message" => {
-            tool_recall_or_delete_message(&args, &cfg, &session_id, ctx).await
+            tool_recall_or_delete_message(&args, &cfg, session_id, ctx).await
         }
         "manage_thread_state" => tool_manage_thread_state(&args, &cfg, ctx).await,
-        "pin_chat_message" => tool_pin_chat_message(&args, &cfg, &session_id, ctx).await,
-        "create_schedule" => tool_create_schedule(&args, &cfg, &session_id, ctx).await,
-        "manage_schedule" => tool_manage_schedule(&args, &cfg, &session_id, ctx).await,
-        "create_poll" => tool_create_poll(&args, &cfg, &session_id, ctx).await,
-        "create_reminder" => tool_create_reminder(&args, &cfg, &session_id, ctx).await,
-        "manage_social" => tool_manage_social(&args, &cfg, &session_id, ctx).await,
+        "pin_chat_message" => tool_pin_chat_message(&args, &cfg, session_id, ctx).await,
+        "create_schedule" => tool_create_schedule(&args, &cfg, session_id, ctx).await,
+        "manage_schedule" => tool_manage_schedule(&args, &cfg, session_id, ctx).await,
+        "create_poll" => tool_create_poll(&args, &cfg, session_id, ctx).await,
+        "create_reminder" => tool_create_reminder(&args, &cfg, session_id, ctx).await,
+        "manage_social" => tool_manage_social(&args, &cfg, session_id, ctx).await,
 
         // ---- Windows & Office System Tools (S1+) ----
         "win_list_dir" => wrap_auto(tool_win_list_dir(&args, &cfg, ctx).await, "Liệt kê thư mục"),
         "win_find_files" => wrap_auto(tool_win_find_files(&args, &cfg, ctx).await, "Tìm tệp Windows"),
         "win_read_file" => wrap_auto(tool_win_read_file(&args, &cfg, ctx).await, "Đọc tệp Windows"),
-        "win_write_file" => tool_win_write_file(&args, &cfg, &session_id, ctx).await,
-        "win_run_powershell" => tool_win_run_powershell(&args, &cfg, &session_id, ctx).await,
-        "win_open_path" => tool_win_open_path(&args, &cfg, &session_id, ctx).await,
+        "win_write_file" => tool_win_write_file(&args, &cfg, session_id, ctx).await,
+        "win_run_powershell" => tool_win_run_powershell(&args, &cfg, session_id, ctx).await,
+        "win_open_path" => tool_win_open_path(&args, &cfg, session_id, ctx).await,
 
         // ---- Obsidian Vault Tools ----
         "obsidian_search_notes" => wrap_auto(
@@ -3019,9 +3345,9 @@ async fn execute_mcp_tool_call(tool_name: &str, args: Value, ctx: &McpServerCont
             tool_obsidian_read_note(&args, &cfg, ctx).await,
             "Đọc ghi chú Obsidian",
         ),
-        "obsidian_write_note" => tool_obsidian_write_note(&args, &cfg, &session_id, ctx).await,
+        "obsidian_write_note" => tool_obsidian_write_note(&args, &cfg, session_id, ctx).await,
         "obsidian_append_daily_note" => {
-            tool_obsidian_append_daily_note(&args, &cfg, &session_id, ctx).await
+            tool_obsidian_append_daily_note(&args, &cfg, session_id, ctx).await
         }
 
         // ---- Teza Mini App Builder Tools (`allow_miniapp_builder == true`) ----
@@ -3058,10 +3384,10 @@ async fn execute_mcp_tool_call(tool_name: &str, args: Value, ctx: &McpServerCont
             "Mở xem trước Sandbox Mini App",
         ),
         "miniapp_pack_and_install" => {
-            tool_miniapp_pack_and_install(&args, &session_id, ctx).await
+            tool_miniapp_pack_and_install(&args, session_id, ctx).await
         }
         "miniapp_submit_to_group" => {
-            tool_miniapp_submit_to_group(&args, &session_id, ctx).await
+            tool_miniapp_submit_to_group(&args, session_id, ctx).await
         }
 
         _ => Err((
@@ -3074,7 +3400,7 @@ async fn execute_mcp_tool_call(tool_name: &str, args: Value, ctx: &McpServerCont
     match exec_res {
         Ok((decision, summary, value)) => {
             ctx.record_audit(
-                &session_id,
+                session_id,
                 tool_name,
                 category,
                 decision.audit_str(),
@@ -3086,7 +3412,7 @@ async fn execute_mcp_tool_call(tool_name: &str, args: Value, ctx: &McpServerCont
         }
         Err((decision, summary, err_msg)) => {
             ctx.record_audit(
-                &session_id,
+                session_id,
                 tool_name,
                 category,
                 &decision,
@@ -3823,40 +4149,40 @@ async fn tool_export_attachment(
     };
     if let Some(saved_str) = saved_path_opt {
         let src = PathBuf::from(saved_str.trim());
-        if src.is_file() {
-            if let Ok(resolved) = resolve_path_safely(&src) {
-                if !is_path_forbidden(&resolved, &ctx.workspace_dir, &ctx.paths.root) {
-                    let src_ext = resolved
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|s| s.to_ascii_lowercase());
-                    let safe_name = file_dialog::sanitize_suggested_filename_preserving_ext(
-                        raw_name,
-                        ext_hint.as_deref().or(src_ext.as_deref()),
-                    );
-                    let dst = pick_unique_workspace_path(&ctx.workspace_dir, &safe_name);
-                    let size_bytes = std::fs::copy(&resolved, &dst)
-                        .map_err(|e| format!("Không sao chép được tệp vào ai_workspace: {e}"))?;
-                    let display_path = file_dialog::normalize_os_display_path(&dst)
-                        .to_string_lossy()
-                        .into_owned();
-                    let filename = dst
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&safe_name)
-                        .to_string();
-                    return Ok((
-                        format!("Xuất tệp {filename} ({size_bytes} B)"),
-                        json!({
-                            "ok": true,
-                            "path": display_path,
-                            "filename": filename,
-                            "size_bytes": size_bytes,
-                            "thread_id": msg.thread_id,
-                            "msg_id": msg.msg_id,
-                        }),
-                    ));
-                }
+        if let Ok(resolved) = resolve_path_safely(&src) {
+            if resolved.is_file()
+                && !is_path_forbidden(&resolved, &ctx.workspace_dir, &ctx.paths.root)
+            {
+                let src_ext = resolved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                let safe_name = file_dialog::sanitize_suggested_filename_preserving_ext(
+                    raw_name,
+                    ext_hint.as_deref().or(src_ext.as_deref()),
+                );
+                let dst = pick_unique_workspace_path(&ctx.workspace_dir, &safe_name);
+                let size_bytes = std::fs::copy(&resolved, &dst)
+                    .map_err(|e| format!("Không sao chép được tệp vào ai_workspace: {e}"))?;
+                let display_path = file_dialog::normalize_os_display_path(&dst)
+                    .to_string_lossy()
+                    .into_owned();
+                let filename = dst
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&safe_name)
+                    .to_string();
+                return Ok((
+                    format!("Xuất tệp {filename} ({size_bytes} B)"),
+                    json!({
+                        "ok": true,
+                        "path": display_path,
+                        "filename": filename,
+                        "size_bytes": size_bytes,
+                        "thread_id": msg.thread_id,
+                        "msg_id": msg.msg_id,
+                    }),
+                ));
             }
         }
     }
@@ -4064,7 +4390,7 @@ async fn tool_send_attachment(
     enforce_allowed_thread_scope(cfg, &thread_id)?;
 
     let (resolved, size_bytes) =
-        validate_attachment_source_path(&file_path_raw, &ctx.workspace_dir, &ctx.paths.root)
+        validate_attachment_source_path(&file_path_raw, cfg, &ctx.workspace_dir, &ctx.paths.root)
             .map_err(|e| ("blocked".into(), format!("Chặn gửi tệp: {file_path_raw}"), e))?;
     let sess_snapshot = require_authenticated_session(ctx)
         .await
@@ -4695,7 +5021,7 @@ async fn tool_create_schedule(
 
     let resolved_att = if !att_raw.is_empty() {
         let (resolved, _) =
-            validate_attachment_source_path(&att_raw, &ctx.workspace_dir, &ctx.paths.root)
+            validate_attachment_source_path(&att_raw, cfg, &ctx.workspace_dir, &ctx.paths.root)
                 .map_err(|e| ("blocked".into(), "Chặn tệp hẹn giờ".into(), e))?;
         Some(resolved)
     } else {
@@ -10318,6 +10644,430 @@ mod tests {
             .unwrap()
             .iter()
             .any(|(ev, _)| ev == "core://ai-tool-approval"));
+
+        bridge.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn path_jail_rejects_unc_and_win32_device_paths_before_fs_calls_but_allows_verbatim_disk() {
+        let root = make_temp_dir("unc_device");
+        let ws = managed_ai_workspace_dir(&root);
+        std::fs::create_dir_all(&ws).expect("create ws");
+        let ok_file = ws.join("legit.txt");
+        std::fs::write(&ok_file, b"ok-content").expect("write legit file");
+
+        let cfg = AiConfig {
+            system_access_level: SystemAccessLevel::Full,
+            ..AiConfig::default()
+        };
+        let allowed_roots = vec![ws.to_string_lossy().into_owned()];
+
+        let dangerous = [
+            r"\\127.0.0.1\c$\Windows\System32\drivers\etc\hosts",
+            r"//127.0.0.1/c$/Windows/System32",
+            r"\\evil.example\share\payload.txt",
+            r"\\?\UNC\127.0.0.1\c$\Windows",
+            r"\\.\C:\Windows\System32",
+            r"\\.\COM1",
+            r"\\.\pipe\teza_test",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\Windows",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\Windows",
+            r"\??\C:\Windows\System32",
+        ];
+
+        for bad in dangerous {
+            assert!(
+                validate_raw_path_chars(bad).is_err(),
+                "validate_raw_path_chars must reject UNC/device path: {bad}"
+            );
+            assert!(
+                resolve_path_safely(Path::new(bad)).is_err(),
+                "resolve_path_safely must reject UNC/device path: {bad}"
+            );
+            assert!(
+                validate_win_path(bad, SystemAccessLevel::Full, &cfg, &ws, &root, false).is_err(),
+                "validate_win_path must reject UNC/device path: {bad}"
+            );
+            assert!(
+                validate_attachment_source_path(bad, &cfg, &ws, &root).is_err(),
+                "validate_attachment_source_path must reject UNC/device path: {bad}"
+            );
+            assert!(
+                validate_local_api_attachment_path(bad, &allowed_roots, &root).is_err(),
+                "validate_local_api_attachment_path must reject UNC/device path: {bad}"
+            );
+        }
+
+        // Standard drive path and canonicalized `\\?\C:\...` verbatim disk path MUST keep working.
+        let canon = std::fs::canonicalize(&ok_file).expect("canonicalize legit file");
+        let canon_str = canon.to_string_lossy().into_owned();
+        assert!(resolve_path_safely(&canon).is_ok(), "verbatim disk path failed: {canon_str}");
+        assert!(
+            validate_win_path(&canon_str, SystemAccessLevel::Full, &cfg, &ws, &root, true).is_ok(),
+            "validate_win_path failed on canonicalized verbatim disk path: {canon_str}"
+        );
+        assert!(
+            validate_attachment_source_path(&canon_str, &cfg, &ws, &root).is_ok(),
+            "validate_attachment_source_path failed on canonicalized verbatim disk path: {canon_str}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_path_safely_rejects_dangling_symlinks_and_junctions_while_allowing_new_normal_files() {
+        let root = make_temp_dir("dangling_symlink");
+        let ws = managed_ai_workspace_dir(&root);
+        std::fs::create_dir_all(&ws).expect("create ws");
+        let cfg = AiConfig {
+            system_access_level: SystemAccessLevel::Supervised,
+            ..AiConfig::default()
+        };
+
+        // 1. Normal non-existent nested file inside existing allowed directory MUST succeed.
+        let new_note = ws.join("subdir").join("new_note.md");
+        let resolved_new = validate_win_path(
+            &new_note.to_string_lossy(),
+            SystemAccessLevel::Supervised,
+            &cfg,
+            &ws,
+            &root,
+            false,
+        )
+        .expect("creating a normal non-existent file inside ai_workspace must succeed");
+        assert!(path_starts_with_ci(&resolved_new, &ws));
+
+        // 2. Dangling NTFS directory junction (Windows, works without admin privileges) pointing
+        //    at a non-existent forbidden path inside Teza's private data root MUST be rejected!
+        #[cfg(target_os = "windows")]
+        {
+            let missing_forbidden_dir = root.join("nonexistent_private_dir");
+            std::fs::create_dir_all(&missing_forbidden_dir).expect("create temp target dir");
+            let junction_dir = ws.join("dangling_junction");
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction_dir.to_string_lossy(),
+                    &missing_forbidden_dir.to_string_lossy(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("run mklink /J");
+            assert!(status.success(), "mklink /J should succeed on NTFS");
+            // Remove the target directory so `junction_dir` becomes a real dangling NTFS junction.
+            std::fs::remove_dir(&missing_forbidden_dir).expect("remove target to make junction dangling");
+
+            let escape_leaf = junction_dir.join("pwn.txt");
+            assert!(
+                resolve_path_safely(&junction_dir).is_err(),
+                "dangling junction itself must be rejected"
+            );
+            assert!(
+                resolve_path_safely(&escape_leaf).is_err(),
+                "write path through dangling junction must be rejected"
+            );
+            assert!(
+                validate_win_path(
+                    &escape_leaf.to_string_lossy(),
+                    SystemAccessLevel::Full,
+                    &cfg,
+                    &ws,
+                    &root,
+                    false
+                )
+                .is_err(),
+                "validate_win_path must block dangling junction escape even in S2"
+            );
+            let _ = std::fs::remove_dir(&junction_dir);
+
+            // Also test a dangling file symlink when OS privileges allow creating symlinks.
+            let missing_forbidden_file = root.join("dangling_target.db");
+            let dangling_leaf = ws.join("dangling_leaf.txt");
+            if std::os::windows::fs::symlink_file(&missing_forbidden_file, &dangling_leaf).is_ok()
+            {
+                assert!(
+                    resolve_path_safely(&dangling_leaf).is_err(),
+                    "dangling file symlink must be rejected"
+                );
+                let _ = std::fs::remove_file(&dangling_leaf);
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            let missing_forbidden_file = root.join("dangling_target.db");
+            let dangling_leaf = ws.join("dangling_leaf.txt");
+            std::os::unix::fs::symlink(&missing_forbidden_file, &dangling_leaf)
+                .expect("create dangling unix symlink");
+            assert!(
+                resolve_path_safely(&dangling_leaf).is_err(),
+                "dangling unix symlink must be rejected"
+            );
+            let _ = std::fs::remove_file(&dangling_leaf);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_attachment_source_path_enforces_system_access_level_and_allowed_roots() {
+        let root = make_temp_dir("att_root_data");
+        let ws = managed_ai_workspace_dir(&root);
+        let ext = make_temp_dir("att_root_ext");
+        let allowed_extra = ext.join("approved_reports");
+        let outside_dir = ext.join("private_repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&allowed_extra).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let ws_file = ws.join("exported.pdf");
+        let extra_file = allowed_extra.join("q4.xlsx");
+        let env_secret = outside_dir.join(".env");
+        let teza_private = root.join("history.db");
+        std::fs::write(&ws_file, b"pdf-bytes").unwrap();
+        std::fs::write(&extra_file, b"xlsx-bytes").unwrap();
+        std::fs::write(&env_secret, b"API_SECRET=supersecret").unwrap();
+        std::fs::write(&teza_private, b"sqlite-private").unwrap();
+
+        // S0 Safe (default empty allowed_roots): allows ai_workspace, blocks outside `.env` & extra dir.
+        let cfg_s0 = AiConfig {
+            system_access_level: SystemAccessLevel::Safe,
+            zeroclaw_allowed_roots: vec![],
+            ..AiConfig::default()
+        };
+        assert!(validate_attachment_source_path(&ws_file.to_string_lossy(), &cfg_s0, &ws, &root).is_ok());
+        assert!(validate_attachment_source_path(&env_secret.to_string_lossy(), &cfg_s0, &ws, &root).is_err());
+        assert!(validate_attachment_source_path(&extra_file.to_string_lossy(), &cfg_s0, &ws, &root).is_err());
+
+        // S1 Supervised with explicit allowed_roots: allows ai_workspace + allowed_extra, blocks outside `.env`.
+        let cfg_s1 = AiConfig {
+            system_access_level: SystemAccessLevel::Supervised,
+            zeroclaw_allowed_roots: vec![allowed_extra.to_string_lossy().into_owned()],
+            ..AiConfig::default()
+        };
+        assert!(validate_attachment_source_path(&ws_file.to_string_lossy(), &cfg_s1, &ws, &root).is_ok());
+        assert!(validate_attachment_source_path(&extra_file.to_string_lossy(), &cfg_s1, &ws, &root).is_ok());
+        assert!(validate_attachment_source_path(&env_secret.to_string_lossy(), &cfg_s1, &ws, &root).is_err());
+
+        // S2 Full: allows non-forbidden external file, STILL blocks Teza private DB.
+        let cfg_s2 = AiConfig {
+            system_access_level: SystemAccessLevel::Full,
+            ..AiConfig::default()
+        };
+        assert!(validate_attachment_source_path(&env_secret.to_string_lossy(), &cfg_s2, &ws, &root).is_ok());
+        assert!(validate_attachment_source_path(&teza_private.to_string_lossy(), &cfg_s2, &ws, &root).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&ext);
+    }
+
+    #[tokio::test]
+    async fn mcp_per_session_url_isolates_approvals_grants_and_audit_from_global_active_session() {
+        async fn post_mcp_path(
+            addr: SocketAddr,
+            path: &str,
+            token: &str,
+            extra_headers: &str,
+            payload: &Value,
+        ) -> (u16, Value) {
+            let body = payload.to_string();
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                addr.port(),
+                body.len()
+            );
+            let (status, resp_body) = send_raw_http(addr, &req).await;
+            let json_val = if resp_body.trim().is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_str(&resp_body).unwrap_or(Value::Null)
+            };
+            (status, json_val)
+        }
+
+        let cfg = AiConfig {
+            system_access_level: SystemAccessLevel::Supervised,
+            allow_auto_file_write: false,
+            ..AiConfig::default()
+        };
+        let (root, bridge, addr, _, _, events) = spawn_test_bridge("session_iso", cfg.clone()).await;
+        let token = bridge.bearer_token_for_test().to_string();
+        let ws = managed_ai_workspace_dir(&root);
+
+        // Verify `mcp_url_for_session` and `endpoint_config_for_session` encode per-session path.
+        let url_a = bridge.mcp_url_for_session("sess-A");
+        assert_eq!(url_a, format!("http://127.0.0.1:{}/mcp/sess-A", addr.port()));
+        let url_space = bridge.mcp_url_for_session("sched ai/1");
+        assert_eq!(
+            url_space,
+            format!("http://127.0.0.1:{}/mcp/sched%20ai%2F1", addr.port())
+        );
+        let ep_a = bridge
+            .endpoint_config_for_session(&cfg, "sess-A")
+            .await
+            .expect("endpoint config");
+        assert_eq!(ep_a.url, url_a);
+
+        // Overwrite mutable global active_session_id to simulate a concurrent session racing!
+        bridge.set_active_session_id("sess-GLOBAL-OTHER");
+
+        // Invalid multi-segment path -> 404 Not Found.
+        let (st_404, _) = post_mcp_path(
+            addr,
+            "/mcp/a/b",
+            &token,
+            "",
+            &json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
+        )
+        .await;
+        assert_eq!(st_404, 404);
+
+        // 1. Call win_write_file via `/mcp/sess-A`: approval dialog MUST bind to `sess-A` (NOT `sess-GLOBAL-OTHER`).
+        let file_a1 = ws.join("a1.txt").to_string_lossy().into_owned();
+        let tok_a1 = token.clone();
+        let path_a1 = file_a1.clone();
+        let task_a1 = tokio::spawn(async move {
+            post_mcp_path(
+                addr,
+                "/mcp/sess-A",
+                &tok_a1,
+                "",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "win_write_file",
+                        "arguments": { "path": path_a1, "content": "from-A1" }
+                    }
+                }),
+            )
+            .await
+        });
+
+        let (apr_a_id, apr_a_sid) = loop {
+            let found = events.lock().unwrap().iter().find_map(|(ev, p)| {
+                (ev == "core://ai-tool-approval").then(|| {
+                    (
+                        p["approval_id"].as_str().map(str::to_string),
+                        p["session_id"].as_str().map(str::to_string),
+                    )
+                })
+            });
+            if let Some((Some(id), Some(sid))) = found {
+                break (id, sid);
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+        assert_eq!(apr_a_sid, "sess-A");
+        assert!(bridge.resolve_approval(&apr_a_id, "allow_session").await);
+        let (st_a1, resp_a1) = task_a1.await.unwrap();
+        assert_eq!(st_a1, 200);
+        assert!(resp_a1["result"].get("isError").is_none());
+
+        // 2. Second call via `/mcp/sess-A` reuses `sess-A`'s grant automatically (even though global is `sess-GLOBAL-OTHER`).
+        events.lock().unwrap().clear();
+        let file_a2 = ws.join("a2.txt").to_string_lossy().into_owned();
+        let (st_a2, resp_a2) = post_mcp_path(
+            addr,
+            "/mcp/sess-A",
+            &token,
+            "",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "win_write_file",
+                    "arguments": { "path": file_a2, "content": "from-A2" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_a2, 200);
+        assert!(resp_a2["result"].get("isError").is_none());
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(ev, _)| ev == "core://ai-tool-approval"),
+            "sess-A grant should reuse without prompting"
+        );
+
+        // 3. Call via `/mcp/sess-B` MUST NOT inherit `sess-A`'s `allow_session` grant and MUST prompt under `sess-B`!
+        let file_b = ws.join("b1.txt").to_string_lossy().into_owned();
+        let tok_b = token.clone();
+        let path_b = file_b.clone();
+        let task_b = tokio::spawn(async move {
+            post_mcp_path(
+                addr,
+                "/mcp/sess-B",
+                &tok_b,
+                "",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "win_write_file",
+                        "arguments": { "path": path_b, "content": "from-B" }
+                    }
+                }),
+            )
+            .await
+        });
+
+        let (apr_b_id, apr_b_sid) = loop {
+            let found = events.lock().unwrap().iter().find_map(|(ev, p)| {
+                (ev == "core://ai-tool-approval").then(|| {
+                    (
+                        p["approval_id"].as_str().map(str::to_string),
+                        p["session_id"].as_str().map(str::to_string),
+                    )
+                })
+            });
+            if let Some((Some(id), Some(sid))) = found {
+                break (id, sid);
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+        assert_eq!(apr_b_sid, "sess-B");
+        assert!(bridge.resolve_approval(&apr_b_id, "deny").await);
+        let (st_b, resp_b) = task_b.await.unwrap();
+        assert_eq!(st_b, 200);
+        assert_eq!(resp_b["result"]["isError"], true);
+
+        // 4. `X-Teza-Session-Id` header on `/mcp` also overrides mutable global `active_session_id`.
+        events.lock().unwrap().clear();
+        let (st_hdr, resp_hdr) = post_mcp_path(
+            addr,
+            "/mcp",
+            &token,
+            "X-Teza-Session-Id: sess-A\r\n",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "win_write_file",
+                    "arguments": { "path": ws.join("a3.txt").to_string_lossy(), "content": "from-A-hdr" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_hdr, 200);
+        assert!(resp_hdr["result"].get("isError").is_none());
+
+        // Verify audit logs recorded exact per-request session IDs (never polluted by `sess-GLOBAL-OTHER`).
+        let logs = bridge.list_audit_logs(Some(20));
+        assert!(logs.iter().any(|l| l.session_id == "sess-A" && l.ok));
+        assert!(logs.iter().any(|l| l.session_id == "sess-B" && !l.ok));
+        assert!(!logs.iter().any(|l| l.session_id == "sess-GLOBAL-OTHER"));
 
         bridge.stop().await;
         let _ = std::fs::remove_dir_all(&root);

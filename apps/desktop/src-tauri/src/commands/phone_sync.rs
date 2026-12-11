@@ -351,6 +351,7 @@ pub struct PhoneSyncRuntime {
     ws_connected_notify: Arc<Notify>,
     temp_key: Mutex<Option<(String, i64)>>,
     relink_running: Arc<AtomicBool>,
+    relink_cancel: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for PhoneSyncRuntime {
@@ -362,6 +363,7 @@ impl Default for PhoneSyncRuntime {
 impl PhoneSyncRuntime {
     pub fn new() -> Self {
         let (tx, _rx) = broadcast::channel(512);
+        let (relink_cancel, _) = tokio::sync::watch::channel(0u64);
         Self {
             status: Mutex::new(PhoneSyncStatusDto::default()),
             task: Mutex::new(None),
@@ -372,7 +374,16 @@ impl PhoneSyncRuntime {
             ws_connected_notify: Arc::new(Notify::new()),
             temp_key: Mutex::new(None),
             relink_running: Arc::new(AtomicBool::new(false)),
+            relink_cancel,
         }
+    }
+
+    pub fn subscribe_relink_cancel(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.relink_cancel.subscribe()
+    }
+
+    pub fn cancel_relink(&self) {
+        self.relink_cancel.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     pub fn set_ws_connected(&self, connected: bool) {
@@ -468,6 +479,7 @@ impl PhoneSyncRuntime {
         app: Option<&AppHandle>,
     ) {
         self.set_ws_connected(false);
+        self.cancel_relink();
         *self.temp_key.lock().await = None;
         let _ = self.cancel_active(ws_cmd, None).await;
         let reset = {
@@ -2053,6 +2065,10 @@ pub(crate) async fn phone_sync_relink_local_media(
         return Err("Chưa chọn thư mục ảnh/tệp cục bộ hợp lệ nào.".into());
     }
 
+    let auth_epoch = state.account.current_epoch();
+    let mut relink_cancel_rx = state.account.phone_sync.subscribe_relink_cancel();
+    let _ = relink_cancel_rx.borrow_and_update();
+
     let running_flag = state.account.phone_sync.relink_running.clone();
     if running_flag.swap(true, Ordering::SeqCst) {
         return Err("Đang thực hiện khớp ảnh/tệp cục bộ, vui lòng đợi hoàn tất.".into());
@@ -2073,21 +2089,45 @@ pub(crate) async fn phone_sync_relink_local_media(
     .map_err(|e| format!("Lỗi đọc danh sách media lịch sử: {e}"))?
     .map_err(|e| e.to_string())?;
 
+    if state.account.current_epoch() != auth_epoch || relink_cancel_rx.has_changed().unwrap_or(false)
+    {
+        return Err("Tài khoản đã thay đổi, hủy khớp ảnh/tệp cục bộ.".into());
+    }
+
     let vault = state.media_vault.read().await.clone();
     let store = state.store.clone();
     let app_for_prog = app.clone();
 
-    let final_prog = relink_local_media_into_vault(
-        &store,
-        &vault,
-        clean_dirs,
-        candidates,
-        |prog| {
-            let _ = app_for_prog.emit("core://phone-relink-progress", prog);
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    if state.account.current_epoch() != auth_epoch || relink_cancel_rx.has_changed().unwrap_or(false)
+    {
+        return Err("Tài khoản đã thay đổi, hủy khớp ảnh/tệp cục bộ.".into());
+    }
+
+    let relink_res = tokio::select! {
+        biased;
+        _ = relink_cancel_rx.changed() => {
+            return Err("Tài khoản đã thay đổi, hủy khớp ảnh/tệp cục bộ.".into());
+        }
+        res = relink_local_media_into_vault(
+            &store,
+            &vault,
+            clean_dirs,
+            candidates,
+            |prog| {
+                if app_for_prog
+                    .try_state::<AppState>()
+                    .is_some_and(|st| st.account.current_epoch() == auth_epoch)
+                {
+                    let _ = app_for_prog.emit("core://phone-relink-progress", prog);
+                }
+            },
+        ) => res,
+    };
+    let final_prog = relink_res.map_err(|e| e.to_string())?;
+
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Tài khoản đã thay đổi, hủy khớp ảnh/tệp cục bộ.".into());
+    }
 
     if final_prog.relinked > 0 {
         state.gdrive.notify_sync();

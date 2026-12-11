@@ -546,6 +546,7 @@ pub(crate) async fn save_remote_file(
     thread_id: Option<String>,
     msg_id: Option<String>,
 ) -> Result<Option<SavedFileResult>, String> {
+    let auth_epoch = state.account.current_epoch();
     let dl_id = download_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -686,11 +687,45 @@ pub(crate) async fn save_remote_file(
                 msg_ref_owned = Some((tid, mid));
             }
         }
+        if state.account.current_epoch() != auth_epoch {
+            let msg = "Phiên tài khoản đã thay đổi".to_string();
+            emit_download_progress(
+                &app,
+                DownloadProgressPayload {
+                    id: dl_id,
+                    file_name: initial_name,
+                    stage: "error".to_string(),
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    saved_path: None,
+                    can_open_directly: false,
+                    error: Some(msg.clone()),
+                },
+            );
+            return Err(msg);
+        }
         let vault = state.media_vault.read().await.clone();
         let sess_snapshot = {
             let sess = state.session.lock().await;
             sess.clone_shallow()
         };
+        if state.account.current_epoch() != auth_epoch {
+            let msg = "Phiên tài khoản đã thay đổi".to_string();
+            emit_download_progress(
+                &app,
+                DownloadProgressPayload {
+                    id: dl_id,
+                    file_name: initial_name,
+                    stage: "error".to_string(),
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    saved_path: None,
+                    can_open_directly: false,
+                    error: Some(msg.clone()),
+                },
+            );
+            return Err(msg);
+        }
         let kind_hint = infer_media_kind_for_download(&suggested_name, &effective_url);
         let app_prog = app.clone();
         let dl_id_prog = dl_id.clone();
@@ -747,6 +782,24 @@ pub(crate) async fn save_remote_file(
             }
         };
 
+        if state.account.current_epoch() != auth_epoch {
+            let msg = "Phiên tài khoản đã thay đổi".to_string();
+            emit_download_progress(
+                &app,
+                DownloadProgressPayload {
+                    id: dl_id,
+                    file_name: initial_name,
+                    stage: "error".to_string(),
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    saved_path: None,
+                    can_open_directly: false,
+                    error: Some(msg.clone()),
+                },
+            );
+            return Err(msg);
+        }
+
         let total = obj.size_bytes;
         emit_download_progress(
             &app,
@@ -764,6 +817,24 @@ pub(crate) async fn save_remote_file(
 
         let (cd_name, img_ctx_owned) = {
             let store = state.store.lock().await;
+            if state.account.current_epoch() != auth_epoch {
+                drop(store);
+                let msg = "Phiên tài khoản đã thay đổi".to_string();
+                emit_download_progress(
+                    &app,
+                    DownloadProgressPayload {
+                        id: dl_id,
+                        file_name: initial_name,
+                        stage: "error".to_string(),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        saved_path: None,
+                        can_open_directly: false,
+                        error: Some(msg.clone()),
+                    },
+                );
+                return Err(msg);
+            }
             let from_msg = msg_ref_owned.as_ref().and_then(|(tid, mid)| {
                 store
                     .get_message_media_record(tid, mid, "primary")
@@ -942,8 +1013,12 @@ pub(crate) async fn save_remote_file(
     let can_open_directly = !file_dialog::is_dangerous_executable_ext(&display_path);
 
     if let Some((tid, mid)) = msg_ref_owned {
-        let store = state.store.lock().await;
-        let _ = store.set_message_saved_path(&tid, &mid, &path_str);
+        if state.account.current_epoch() == auth_epoch {
+            let store = state.store.lock().await;
+            if state.account.current_epoch() == auth_epoch {
+                let _ = store.set_message_saved_path(&tid, &mid, &path_str);
+            }
+        }
     }
 
     emit_download_progress(
@@ -4647,6 +4722,7 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
+    let auth_epoch = state.account.current_epoch();
     let sess_arc = state.session.clone();
     let store_arc = state.store.clone();
     let media_vault_arc = state.media_vault.clone();
@@ -4658,11 +4734,37 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
     let mid = params.mid;
 
     tauri::async_runtime::spawn(async move {
+        let is_same_epoch = || {
+            app_handle
+                .try_state::<AppState>()
+                .is_some_and(|st| st.account.current_epoch() == auth_epoch)
+        };
+        let build_account_changed_resp = || {
+            let mut resp = build_media_error_response(
+                409,
+                "Account changed",
+                cors_origin.as_deref(),
+                None,
+            );
+            resp.headers_mut().insert(
+                tauri::http::header::CACHE_CONTROL,
+                tauri::http::HeaderValue::from_static("no-store"),
+            );
+            resp
+        };
+        if !is_same_epoch() {
+            responder.respond(build_account_changed_resp());
+            return;
+        }
         let vault = media_vault_arc.read().await.clone();
         let sess_snap = {
             let sess = sess_arc.lock().await;
             sess.clone_shallow()
         };
+        if !is_same_epoch() {
+            responder.respond(build_account_changed_resp());
+            return;
+        }
         let msg_ref = match (tid.as_deref(), mid.as_deref()) {
             (Some(t), Some(m))
                 if !zalo_core::media_vault::MediaVault::is_sticker_asset_url(&remote_url) =>
@@ -4687,6 +4789,10 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
         .await
         {
             Ok(obj) => {
+                if !is_same_epoch() {
+                    responder.respond(build_account_changed_resp());
+                    return;
+                }
                 if crate::diag::enabled() && kind == "image" {
                     let sniff = vault.sniff_cached_mime(&obj).await;
                     crate::diag::log_line(
@@ -4702,6 +4808,10 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
                 obj
             }
             Err(err) => {
+                if !is_same_epoch() {
+                    responder.respond(build_account_changed_resp());
+                    return;
+                }
                 let status = map_media_protocol_error(&err);
                 if crate::diag::enabled() {
                     crate::diag::log_line(
@@ -4750,6 +4860,11 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
 
         let (orig_name, img_ctx_owned) = if let Some((t, m)) = msg_ref {
             let store = store_arc.lock().await;
+            if !is_same_epoch() {
+                drop(store);
+                responder.respond(build_account_changed_resp());
+                return;
+            }
             let from_msg = store
                 .get_message_media_record(t, m, "primary")
                 .ok()

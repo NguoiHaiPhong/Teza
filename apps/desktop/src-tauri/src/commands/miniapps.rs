@@ -498,19 +498,96 @@ impl MiniAppManager {
             .any(|s| s.is_draft_preview && s.draft_id.as_deref() == Some(draft_id))
     }
 
+    fn has_session_id(&self, sid: &str) -> bool {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.contains_key(sid)
+    }
+
+    /// Rewrites session-scoped `/app/<sid>/<app_id>/<rel_path>` URIs into canonical
+    /// `/app/<app_id>/<rel_path>` form while returning the extracted `<sid>` so relative
+    /// subresource loads (`app.js`, `style.css`, etc.) stay strictly bound to their session.
+    /// Legacy `/app/<app_id>/<rel_path>` URIs are left untouched (`(None, None)`).
+    fn rewrite_session_scoped_app_uri(&self, raw_uri: &str) -> (Option<String>, Option<String>) {
+        let trimmed = raw_uri.trim();
+        let (before_frag, frag_opt) = match trimmed.split_once('#') {
+            Some((a, b)) => (a, Some(b)),
+            None => (trimmed, None),
+        };
+        let (before_query, query_opt) = match before_frag.split_once('?') {
+            Some((a, b)) => (a, Some(b)),
+            None => (before_frag, None),
+        };
+
+        const APP_PREFIXES: [&str; 4] = [
+            "http://teza-app.localhost/app/",
+            "https://teza-app.localhost/app/",
+            "teza-app://localhost/app/",
+            "teza-app://app/",
+        ];
+        let matched = APP_PREFIXES
+            .iter()
+            .find_map(|p| before_query.strip_prefix(p).map(|rest| (*p, rest)));
+        let Some((prefix, after_app)) = matched else {
+            return (None, None);
+        };
+        let Some((seg1, rest1)) = after_app.split_once('/') else {
+            return (None, None);
+        };
+        if !is_valid_miniapp_sid(seg1) {
+            return (None, None);
+        }
+        let (seg2, asset_rest) = match rest1.split_once('/') {
+            Some((id, rest)) => (id, rest),
+            None => (rest1, ""),
+        };
+        if validate_app_id(seg2).is_err() {
+            return (None, None);
+        }
+        // Disambiguate `/app/<sid>/<app_id>/<rel_path>` from legacy `/app/<app_id>/<dir>/<file>`:
+        // treat `seg1` as `<sid>` only if it is an active session ID OR cannot be a valid `app_id`
+        // (e.g. `ma_<hex>` contains `_`, which `validate_app_id` strictly forbids).
+        let seg1_is_session = self.has_session_id(seg1) || validate_app_id(seg1).is_err();
+        if !seg1_is_session {
+            return (None, None);
+        }
+
+        let mut rewritten = String::with_capacity(trimmed.len() + 12);
+        rewritten.push_str(prefix);
+        rewritten.push_str(seg2);
+        if asset_rest.is_empty() {
+            rewritten.push_str("/index.html");
+        } else {
+            rewritten.push('/');
+            rewritten.push_str(asset_rest);
+        }
+        if let Some(q) = query_opt {
+            rewritten.push('?');
+            rewritten.push_str(q);
+        }
+        if let Some(f) = frag_opt {
+            rewritten.push('#');
+            rewritten.push_str(f);
+        }
+        (Some(rewritten), Some(seg1.to_string()))
+    }
+
     fn find_active_installed_session_files(
         &self,
         app_id: &str,
     ) -> Option<Arc<BTreeMap<String, Vec<u8>>>> {
         let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        // Prefer the newest active Installed/GroupPackage session for `app_id` carrying
-        // SHA-256-verified in-memory files (never fall back to unverified disk directories).
+        // Prefer the newest active non-sandbox Installed/GroupPackage session for `app_id`
+        // carrying SHA-256-verified in-memory files (never fall back to unverified disk
+        // directories, and strictly exclude `is_sandbox_preview` / `is_draft_preview` sessions
+        // so an untrusted pending preview can NEVER serve assets to a live approved session).
         map.values()
             .filter(|s| {
                 matches!(
                     s.route_kind,
                     MiniAppSessionRouteKind::Installed | MiniAppSessionRouteKind::GroupPackage
                 ) && s.app_id == app_id
+                    && !s.is_sandbox_preview
+                    && !s.is_draft_preview
             })
             .max_by_key(|s| s.created_at_ms)
             .and_then(|s| s.package_files.clone())
@@ -520,9 +597,11 @@ impl MiniAppManager {
     ///
     /// Security invariants:
     /// - NEVER trusts `?token=` query params from the request URI (always strips query string).
-    /// - Injects `channel_token` into HTML documents ONLY when `?sid=<session_id>` matches an
+    /// - Supports session-scoped `/app/<sid>/<app_id>/<rel_path>` paths so relative subresources
+    ///   stay strictly pinned to their originating session (preventing sandbox-to-live confusion).
+    /// - Injects `channel_token` into HTML documents ONLY when `<sid>` (path or `?sid=`) matches an
     ///   active session whose route (`app_id` / `draft_id` / `route_kind`) strictly matches the URI.
-    /// - Returns `403 Forbidden` for HTML documents missing a valid matching `sid`.
+    /// - Returns `403 Forbidden` for HTML documents missing a valid matching `sid` or conflicting IDs.
     /// - Always applies `MINIAPP_HTML_CSP` / `MINIAPP_ASSET_CSP` + `X-Content-Type-Options: nosniff`.
     pub fn resolve_protocol_request(
         &self,
@@ -533,20 +612,32 @@ impl MiniAppManager {
             return MiniAppProtocolResponse::error(405, "Method Not Allowed");
         }
 
-        let parsed = match parse_teza_app_uri(raw_uri) {
+        let (rewritten_uri, path_sid) = self.rewrite_session_scoped_app_uri(raw_uri);
+        let effective_uri = rewritten_uri.as_deref().unwrap_or(raw_uri);
+
+        let parsed = match parse_teza_app_uri(effective_uri) {
             Ok(p) => p,
             Err(e) => return MiniAppProtocolResponse::error(400, format!("Bad Request: {e}")),
         };
 
-        let uri_without_query = raw_uri
+        let uri_without_query = effective_uri
             .trim()
             .split('#')
             .next()
-            .unwrap_or(raw_uri)
+            .unwrap_or(effective_uri)
             .split('?')
             .next()
-            .unwrap_or(raw_uri);
-        let sid = extract_sid_from_uri(raw_uri);
+            .unwrap_or(effective_uri);
+        let query_sid = extract_sid_from_uri(raw_uri);
+        if let (Some(p_sid), Some(q_sid)) = (path_sid.as_deref(), query_sid.as_deref()) {
+            if p_sid != q_sid {
+                return MiniAppProtocolResponse::error(
+                    403,
+                    "Forbidden: conflicting Mini App session IDs",
+                );
+            }
+        }
+        let sid = path_sid.or(query_sid);
         let sdk_script_url = format!("{}/_sdk/teza-sdk.js", parsed.sdk_origin);
 
         match &parsed.route {
@@ -629,11 +720,14 @@ impl MiniAppManager {
                         None => MiniAppProtocolResponse::error(404, "Mini App entry not found"),
                     }
                 } else {
-                    let verified_files = sid
-                        .as_deref()
-                        .and_then(|s| self.find_matching_session_for_route(Some(s), &parsed.route))
-                        .and_then(|s| s.package_files)
-                        .or_else(|| self.find_active_installed_session_files(app_id));
+                    let verified_files = if let Some(explicit_sid) = sid.as_deref() {
+                        // Explicit session ID (`/app/<sid>/<app_id>/...` or `?sid=<sid>`):
+                        // strictly pin to that exact session; never fall back to another session.
+                        self.find_matching_session_for_route(Some(explicit_sid), &parsed.route)
+                            .and_then(|s| s.package_files)
+                    } else {
+                        self.find_active_installed_session_files(app_id)
+                    };
                     let Some(files) = verified_files else {
                         return MiniAppProtocolResponse::error(
                             403,
@@ -675,6 +769,14 @@ pub(crate) fn handle_teza_app_protocol<R: tauri::Runtime>(
     });
 }
 
+fn is_valid_miniapp_sid(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn extract_sid_from_uri(raw_uri: &str) -> Option<String> {
     let without_frag = raw_uri.trim().split('#').next()?;
     let (_, query) = without_frag.split_once('?')?;
@@ -682,12 +784,7 @@ fn extract_sid_from_uri(raw_uri: &str) -> Option<String> {
         if let Some((k, v)) = pair.split_once('=') {
             if k == "sid" || k == "session" {
                 let clean = v.trim();
-                if !clean.is_empty()
-                    && clean.len() <= 128
-                    && clean
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                {
+                if is_valid_miniapp_sid(clean) {
                     return Some(clean.to_string());
                 }
             }
@@ -1524,7 +1621,10 @@ pub(crate) async fn miniapp_open_session(
             .await
             .map_err(|e| e.to_string())??;
 
-            let url = format!("{origin}/app/{}/{}?sid={session_id}", manifest.id, manifest.entry);
+            let url = format!(
+                "{origin}/app/{session_id}/{}/{}?sid={session_id}",
+                manifest.id, manifest.entry
+            );
             (
                 manifest,
                 MiniAppSessionRouteKind::GroupPackage,
@@ -1580,7 +1680,10 @@ pub(crate) async fn miniapp_open_session(
             })
             .await
             .map_err(|e| e.to_string())??;
-            let url = format!("{origin}/app/{}/{}?sid={session_id}", manifest.id, manifest.entry);
+            let url = format!(
+                "{origin}/app/{session_id}/{}/{}?sid={session_id}",
+                manifest.id, manifest.entry
+            );
             (
                 manifest,
                 MiniAppSessionRouteKind::GroupPackage,
@@ -1608,7 +1711,7 @@ pub(crate) async fn miniapp_open_session(
                 .await;
             }
             let url = format!(
-                "{origin}/app/{}/{}?sid={session_id}",
+                "{origin}/app/{session_id}/{}/{}?sid={session_id}",
                 packed.manifest.id, packed.manifest.entry
             );
             (
@@ -1669,7 +1772,7 @@ pub(crate) async fn miniapp_open_session(
                     let _ = store.upsert_miniapp_group_binding(&updated);
                 }
                 let url = format!(
-                    "{origin}/app/{}/{}?sid={session_id}",
+                    "{origin}/app/{session_id}/{}/{}?sid={session_id}",
                     packed.manifest.id, packed.manifest.entry
                 );
                 (
@@ -1857,7 +1960,10 @@ pub(crate) async fn miniapp_open_session(
     .await
     .map_err(|e| e.to_string())??;
 
-    let entry_url = format!("{origin}/app/{}/{}?sid={session_id}", manifest.id, manifest.entry);
+    let entry_url = format!(
+        "{origin}/app/{session_id}/{}/{}?sid={session_id}",
+        manifest.id, manifest.entry
+    );
     let active = MiniAppActiveSession {
         session_id: session_id.clone(),
         app_id: manifest.id.clone(),
@@ -6596,5 +6702,151 @@ mod tests {
         // Mismatched group session without approved binding is rejected; empty target is rejected
         assert!(!is_group_app_approved_for_rpc(Some("grp-other"), "grp-1", false));
         assert!(!is_group_app_approved_for_rpc(Some("grp-1"), "", true));
+    }
+
+    #[test]
+    fn protocol_app_session_path_isolation_and_sandbox_preview_exclusion() {
+        let root = temp_dir("proto-session-iso");
+        let mgr = MiniAppManager::new(&root);
+
+        let manifest = MiniAppManifest::parse_and_validate(
+            r#"{
+                "schemaVersion": 1,
+                "id": "vn.teza.shared-app",
+                "name": "Shared App",
+                "version": "1.0.0",
+                "scope": "group",
+                "placements": ["side-panel"],
+                "entry": "index.html",
+                "permissions": ["theme:read"],
+                "networkAllowlist": []
+            }"#,
+        )
+        .unwrap();
+
+        let mut live_files = BTreeMap::new();
+        live_files.insert(
+            "index.html".into(),
+            b"<html><head></head><body>LIVE</body></html>".to_vec(),
+        );
+        live_files.insert("app.js".into(), b"window.__SRC__='LIVE_APPROVED';".to_vec());
+        live_files.insert("assets/sub.js".into(), b"window.__SUB__='LIVE_SUB';".to_vec());
+
+        let mut sandbox_files = BTreeMap::new();
+        sandbox_files.insert(
+            "index.html".into(),
+            b"<html><head></head><body>SANDBOX</body></html>".to_vec(),
+        );
+        sandbox_files.insert(
+            "app.js".into(),
+            b"window.__SRC__='SANDBOX_UNTRUSTED';".to_vec(),
+        );
+
+        // Register older approved live session (t=1000) and NEWER untrusted sandbox preview (t=5000).
+        mgr.register_session(MiniAppActiveSession {
+            session_id: "ma_live_0001".into(),
+            app_id: "vn.teza.shared-app".into(),
+            thread_id: Some("g_1".into()),
+            group_id: Some("g_1".into()),
+            channel_token: "tok_live_secret".into(),
+            is_draft_preview: false,
+            is_sandbox_preview: false,
+            draft_id: None,
+            manifest: manifest.clone(),
+            route_kind: MiniAppSessionRouteKind::GroupPackage,
+            package_files: Some(Arc::new(live_files)),
+            created_at_ms: 1000,
+            sandbox_local_kv: HashMap::new(),
+            sandbox_group_db: HashMap::new(),
+        });
+        mgr.register_session(MiniAppActiveSession {
+            session_id: "ma_sandbox_0002".into(),
+            app_id: "vn.teza.shared-app".into(),
+            thread_id: Some("g_1".into()),
+            group_id: Some("g_1".into()),
+            channel_token: "tok_sandbox_secret".into(),
+            is_draft_preview: false,
+            is_sandbox_preview: true,
+            draft_id: None,
+            manifest,
+            route_kind: MiniAppSessionRouteKind::GroupPackage,
+            package_files: Some(Arc::new(sandbox_files)),
+            created_at_ms: 5000,
+            sandbox_local_kv: HashMap::new(),
+            sandbox_group_db: HashMap::new(),
+        });
+
+        // 1. Session-scoped `/app/<sid>/<app_id>/<rel_path>` pins each iframe strictly to its own bundle.
+        let live_html = mgr.resolve_protocol_request(
+            true,
+            "http://teza-app.localhost/app/ma_live_0001/vn.teza.shared-app/index.html?sid=ma_live_0001",
+        );
+        assert_eq!(live_html.status, 200);
+        let live_html_str = String::from_utf8(live_html.body).unwrap();
+        assert!(live_html_str.contains("tok_live_secret"));
+        assert!(live_html_str.contains("LIVE"));
+
+        let live_js = mgr.resolve_protocol_request(
+            true,
+            "http://teza-app.localhost/app/ma_live_0001/vn.teza.shared-app/app.js",
+        );
+        assert_eq!(live_js.status, 200);
+        assert_eq!(live_js.body, b"window.__SRC__='LIVE_APPROVED';");
+
+        let sandbox_js = mgr.resolve_protocol_request(
+            true,
+            "http://teza-app.localhost/app/ma_sandbox_0002/vn.teza.shared-app/app.js",
+        );
+        assert_eq!(sandbox_js.status, 200);
+        assert_eq!(sandbox_js.body, b"window.__SRC__='SANDBOX_UNTRUSTED';");
+
+        // 2. Conflicting path `<sid>` vs query `?sid=` -> 403 Forbidden.
+        let conflict = mgr.resolve_protocol_request(
+            true,
+            "http://teza-app.localhost/app/ma_sandbox_0002/vn.teza.shared-app/index.html?sid=ma_live_0001",
+        );
+        assert_eq!(conflict.status, 403);
+
+        // 3. Unknown/closed explicit `<sid>` in path -> 403 Forbidden (MUST NOT fall back to live session).
+        let stale = mgr.resolve_protocol_request(
+            true,
+            "http://teza-app.localhost/app/ma_closed_9999/vn.teza.shared-app/app.js",
+        );
+        assert_eq!(stale.status, 403);
+
+        // 4. Legacy `/app/<app_id>/<rel_path>` without `<sid>` MUST exclude the newer sandbox preview
+        //    and serve ONLY the live approved session's bundle (including nested asset paths).
+        let legacy_js = mgr.resolve_protocol_request(
+            true,
+            "http://teza-app.localhost/app/vn.teza.shared-app/app.js",
+        );
+        assert_eq!(legacy_js.status, 200);
+        assert_eq!(legacy_js.body, b"window.__SRC__='LIVE_APPROVED';");
+
+        let legacy_sub = mgr.resolve_protocol_request(
+            true,
+            "http://teza-app.localhost/app/vn.teza.shared-app/assets/sub.js",
+        );
+        assert_eq!(legacy_sub.status, 200);
+        assert_eq!(legacy_sub.body, b"window.__SUB__='LIVE_SUB';");
+
+        // 5. After closing the live session, ONLY the sandbox preview remains:
+        //    - Legacy `/app/<app_id>/app.js` MUST return 403 (sandbox preview NEVER leaks via legacy fallback).
+        //    - Explicit `/app/<sandbox_sid>/<app_id>/app.js` still serves the sandbox preview cleanly.
+        assert!(mgr.remove_session("ma_live_0001"));
+        let legacy_only_sandbox = mgr.resolve_protocol_request(
+            true,
+            "http://teza-app.localhost/app/vn.teza.shared-app/app.js",
+        );
+        assert_eq!(legacy_only_sandbox.status, 403);
+
+        let sandbox_still_ok = mgr.resolve_protocol_request(
+            true,
+            "http://teza-app.localhost/app/ma_sandbox_0002/vn.teza.shared-app/app.js",
+        );
+        assert_eq!(sandbox_still_ok.status, 200);
+        assert_eq!(sandbox_still_ok.body, b"window.__SRC__='SANDBOX_UNTRUSTED';");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

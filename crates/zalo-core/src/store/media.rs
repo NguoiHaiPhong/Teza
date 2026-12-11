@@ -1060,7 +1060,10 @@ impl MessageStore {
                 WHERE thread_id != '__url__' AND sha256 IS NOT NULL AND sha256 != ''
             ) mm
             INNER JOIN media_objects o ON o.sha256 = mm.sha256
-            WHERE o.local_state = 1 AND LOWER(o.kind) != 'thumb'
+            LEFT JOIN main.threads t ON t.id = mm.thread_id
+            WHERE o.local_state = 1
+              AND LOWER(o.kind) != 'thumb'
+              AND COALESCE(t.is_hidden, 0) = 0
             GROUP BY mm.thread_id
             ORDER BY total_bytes DESC
             LIMIT ?1
@@ -1304,11 +1307,11 @@ impl MessageStore {
                     }
                 }
 
+                fts_delete_row_in_tx(&tx, tid, mid)?;
                 tx.prepare_cached(
                     "DELETE FROM messages WHERE thread_id = ?1 AND msg_id = ?2",
                 )?
                 .execute(params![tid, mid])?;
-                let _ = fts_delete_row_in_tx(&tx, tid, mid);
                 tx.prepare_cached(
                     "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts)
                      VALUES (?1, ?2, ?3, ?4)
@@ -1765,6 +1768,10 @@ impl MessageStore {
                 LEFT JOIN media_objects o ON o.sha256 = mm.sha256
                 WHERE m.is_recalled = 0
                   AND (m.index_mask & ?1) != 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM main.threads ht
+                      WHERE ht.id = m.thread_id AND ht.is_hidden != 0
+                  )
                   AND (?2 = 0 OR m.ts < ?3 OR (m.ts = ?3 AND m.msg_id < ?4))
                   AND (?5 = 0 OR COALESCE(o.local_state, 0) = 1)
                   AND (?6 = 0 OR COALESCE(o.size_bytes, 0) >= ?6)
@@ -1948,10 +1955,15 @@ impl MessageStore {
             out
         } else {
             let mut stmt = conn.prepare_cached(
-                "SELECT thread_id, msg_id, sender_id, sender_name
-                 FROM messages
-                 WHERE is_recalled = 0 AND (index_mask & ?1) != 0
-                 ORDER BY ts DESC
+                "SELECT m.thread_id, m.msg_id, m.sender_id, m.sender_name
+                 FROM messages m
+                 WHERE m.is_recalled = 0
+                   AND (m.index_mask & ?1) != 0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM main.threads ht
+                       WHERE ht.id = m.thread_id AND ht.is_hidden != 0
+                   )
+                 ORDER BY m.ts DESC
                  LIMIT 4000",
             )?;
             let out = stmt

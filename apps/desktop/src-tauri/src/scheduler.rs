@@ -354,11 +354,62 @@ fn emit_schedule_updated(app: &AppHandle, updated: Option<&ScheduledMessageDto>)
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum ScheduleStepOutcome {
     NoNetworkAttempt,
     Attempted,
     Unauthenticated,
+    AccountSwitched,
     SessionExpired { expected_uid: String, reason: String },
+}
+
+pub(crate) fn is_same_claimed_account(
+    is_authenticated: bool,
+    current_uid: &str,
+    current_epoch: Option<u64>,
+    claimed_uid: &str,
+    claimed_epoch: Option<u64>,
+) -> bool {
+    if !is_authenticated || claimed_uid.trim().is_empty() || current_uid != claimed_uid {
+        return false;
+    }
+    match claimed_epoch {
+        Some(exp) => current_epoch == Some(exp),
+        None => true,
+    }
+}
+
+fn is_claimed_epoch_active(app: &AppHandle, claimed_epoch: Option<u64>) -> bool {
+    match claimed_epoch {
+        Some(exp) => {
+            app.try_state::<crate::AppState>()
+                .map(|st| st.account.current_epoch())
+                == Some(exp)
+        }
+        None => true,
+    }
+}
+
+async fn check_claimed_account_still_active(
+    app: &AppHandle,
+    sess_arc: &Arc<Mutex<Session>>,
+    claimed_uid: &str,
+    claimed_epoch: Option<u64>,
+) -> bool {
+    if !is_claimed_epoch_active(app, claimed_epoch) {
+        return false;
+    }
+    let sess = sess_arc.lock().await;
+    let current_epoch = app
+        .try_state::<crate::AppState>()
+        .map(|st| st.account.current_epoch());
+    is_same_claimed_account(
+        sess.is_authenticated(),
+        &sess.profile.uid,
+        current_epoch,
+        claimed_uid,
+        claimed_epoch,
+    )
 }
 
 /// Spawn the background scheduled-message worker task.
@@ -377,11 +428,16 @@ pub fn spawn_scheduler(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         {
+            let boot_epoch = app
+                .try_state::<crate::AppState>()
+                .map(|st| st.account.current_epoch());
             let is_authed = sess_arc.lock().await.is_authenticated();
-            if is_authed {
+            if is_authed && is_claimed_epoch_active(&app, boot_epoch) {
                 let now = now_epoch_ms();
                 let store = store_arc.lock().await;
-                let _ = store.recover_stuck_sending_schedules(now);
+                if is_claimed_epoch_active(&app, boot_epoch) {
+                    let _ = store.recover_stuck_sending_schedules(now);
+                }
             }
         }
 
@@ -431,14 +487,28 @@ pub fn spawn_scheduler(
                 continue;
             }
 
-            // Re-verify authentication right before atomically claiming due rows.
-            if !sess_arc.lock().await.is_authenticated() {
+            // Re-verify authentication and capture `(claimed_uid, claimed_epoch)` right before
+            // atomically claiming due rows so an account switch can never hijack a claimed batch.
+            let claimed_epoch = app
+                .try_state::<crate::AppState>()
+                .map(|st| st.account.current_epoch());
+            let claimed_uid = {
+                let sess = sess_arc.lock().await;
+                if !sess.is_authenticated() || sess.profile.uid.trim().is_empty() {
+                    continue;
+                }
+                sess.profile.uid.clone()
+            };
+            if !is_claimed_epoch_active(&app, claimed_epoch) {
                 continue;
             }
 
             let claim_now = now_epoch_ms();
             let due_items = {
                 let store = store_arc.lock().await;
+                if !is_claimed_epoch_active(&app, claimed_epoch) {
+                    continue;
+                }
                 match store.claim_due_scheduled_messages(claim_now, SCHEDULE_BATCH_SIZE) {
                     Ok(items) => items,
                     Err(err) => {
@@ -465,6 +535,8 @@ pub fn spawn_scheduler(
                     &store_arc,
                     &media_vault_arc,
                     &gdrive_arc,
+                    &claimed_uid,
+                    claimed_epoch,
                     item,
                     sent_in_batch,
                 )
@@ -474,13 +546,23 @@ pub fn spawn_scheduler(
                         sent_in_batch = sent_in_batch.saturating_add(1);
                     }
                     ScheduleStepOutcome::NoNetworkAttempt => {}
+                    ScheduleStepOutcome::AccountSwitched => {
+                        // Account changed or logged out mid-batch — break immediately without
+                        // reverting remaining claimed rows against the newly bound account's store.
+                        break;
+                    }
                     ScheduleStepOutcome::Unauthenticated => {
-                        // Revert any remaining claimed rows in this batch without burning retries.
-                        let remaining: Vec<ScheduledMessageDto> = iter.collect();
-                        if !remaining.is_empty() {
-                            let store = store_arc.lock().await;
-                            for rem in remaining {
-                                let _ = store.revert_scheduled_message_to_pending(&rem.id);
+                        // Revert any remaining claimed rows in this batch only if still on the
+                        // claimed account epoch (never touch a swapped account's store).
+                        if is_claimed_epoch_active(&app, claimed_epoch) {
+                            let remaining: Vec<ScheduledMessageDto> = iter.collect();
+                            if !remaining.is_empty() {
+                                let store = store_arc.lock().await;
+                                if is_claimed_epoch_active(&app, claimed_epoch) {
+                                    for rem in remaining {
+                                        let _ = store.revert_scheduled_message_to_pending(&rem.id);
+                                    }
+                                }
                             }
                         }
                         break;
@@ -489,34 +571,52 @@ pub fn spawn_scheduler(
                         expected_uid,
                         reason,
                     } => {
-                        // Still same account? Revert any remaining claimed rows BEFORE
+                        // Still same account & epoch? Revert any remaining claimed rows BEFORE
                         // `clear_expired_session_for_app` swaps `store_arc` to anonymous history.db.
-                        let same_account = {
-                            let sess = sess_arc.lock().await;
-                            sess.is_authenticated() && sess.profile.uid == expected_uid
-                        };
+                        let same_account = check_claimed_account_still_active(
+                            &app,
+                            &sess_arc,
+                            &expected_uid,
+                            claimed_epoch,
+                        )
+                        .await;
                         if same_account {
                             let remaining: Vec<ScheduledMessageDto> = iter.collect();
                             if !remaining.is_empty() {
                                 let reverted: Vec<Option<ScheduledMessageDto>> = {
                                     let store = store_arc.lock().await;
-                                    remaining
-                                        .into_iter()
-                                        .map(|rem| {
-                                            store
-                                                .revert_scheduled_message_to_pending(&rem.id)
-                                                .ok()
-                                                .flatten()
-                                        })
-                                        .collect()
+                                    if !is_claimed_epoch_active(&app, claimed_epoch) {
+                                        Vec::new()
+                                    } else {
+                                        remaining
+                                            .into_iter()
+                                            .map(|rem| {
+                                                store
+                                                    .revert_scheduled_message_to_pending(&rem.id)
+                                                    .ok()
+                                                    .flatten()
+                                            })
+                                            .collect()
+                                    }
                                 };
-                                for updated in reverted {
-                                    if updated.is_some() {
-                                        emit_schedule_updated(&app, updated.as_ref());
+                                if is_claimed_epoch_active(&app, claimed_epoch) {
+                                    for updated in reverted {
+                                        if updated.is_some() {
+                                            emit_schedule_updated(&app, updated.as_ref());
+                                        }
                                     }
                                 }
                             }
-                            crate::clear_expired_session_for_app(&app, reason, true).await;
+                            if check_claimed_account_still_active(
+                                &app,
+                                &sess_arc,
+                                &expected_uid,
+                                claimed_epoch,
+                            )
+                            .await
+                            {
+                                crate::clear_expired_session_for_app(&app, reason, true).await;
+                            }
                         }
                         break;
                     }
@@ -527,20 +627,30 @@ pub fn spawn_scheduler(
 }
 
 /// Process a single atomically-claimed scheduled item.
+#[allow(clippy::too_many_arguments)]
 async fn process_claimed_schedule(
     app: &AppHandle,
     sess_arc: &Arc<Mutex<Session>>,
     store_arc: &Arc<Mutex<MessageStore>>,
     media_vault_arc: &Arc<RwLock<Arc<MediaVault>>>,
     gdrive_arc: &Arc<crate::GDriveRuntime>,
+    claimed_uid: &str,
+    claimed_epoch: Option<u64>,
     item: ScheduledMessageDto,
     sent_in_batch: usize,
 ) -> ScheduleStepOutcome {
     let now = now_epoch_ms();
     match evaluate_misfire_decision(&item, now) {
         MisfireDecision::Ask => {
+            if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await
+            {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             let updated = {
                 let store = store_arc.lock().await;
+                if !is_claimed_epoch_active(app, claimed_epoch) {
+                    return ScheduleStepOutcome::AccountSwitched;
+                }
                 store
                     .mark_scheduled_message_missed(
                         &item.id,
@@ -550,6 +660,9 @@ async fn process_claimed_schedule(
                     .ok()
                     .flatten()
             };
+            if !is_claimed_epoch_active(app, claimed_epoch) {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             emit_schedule_updated(app, updated.as_ref());
             return ScheduleStepOutcome::NoNetworkAttempt;
         }
@@ -557,8 +670,15 @@ async fn process_claimed_schedule(
             // `mark_scheduled_message_missed` atomically rolls `skip` + recurring
             // schedules forward to the next occurrence (status = "pending"), and marks
             // one-off schedules as "missed".
+            if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await
+            {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             let updated = {
                 let store = store_arc.lock().await;
+                if !is_claimed_epoch_active(app, claimed_epoch) {
+                    return ScheduleStepOutcome::AccountSwitched;
+                }
                 store
                     .mark_scheduled_message_missed(
                         &item.id,
@@ -568,6 +688,9 @@ async fn process_claimed_schedule(
                     .ok()
                     .flatten()
             };
+            if !is_claimed_epoch_active(app, claimed_epoch) {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             emit_schedule_updated(app, updated.as_ref());
             return ScheduleStepOutcome::NoNetworkAttempt;
         }
@@ -580,26 +703,43 @@ async fn process_claimed_schedule(
         tokio::time::sleep(pacing).await;
     }
 
+    if !is_claimed_epoch_active(app, claimed_epoch) {
+        return ScheduleStepOutcome::AccountSwitched;
+    }
+
     let sess_snapshot = {
         let sess = sess_arc.lock().await;
         sess.clone_shallow()
     };
 
+    if !is_claimed_epoch_active(app, claimed_epoch) {
+        return ScheduleStepOutcome::AccountSwitched;
+    }
+
     if !sess_snapshot.is_authenticated() {
         let updated = {
             let store = store_arc.lock().await;
+            if !is_claimed_epoch_active(app, claimed_epoch) {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             store
                 .revert_scheduled_message_to_pending(&item.id)
                 .ok()
                 .flatten()
         };
-        if updated.is_some() {
+        if updated.is_some() && is_claimed_epoch_active(app, claimed_epoch) {
             emit_schedule_updated(app, updated.as_ref());
         }
         return ScheduleStepOutcome::Unauthenticated;
     }
 
-    let expected_uid = sess_snapshot.profile.uid.clone();
+    if sess_snapshot.profile.uid != claimed_uid {
+        eprintln!(
+            "[teza][scheduler] account switched before sending schedule {}; aborting batch",
+            item.id
+        );
+        return ScheduleStepOutcome::AccountSwitched;
+    }
 
     if item.task_kind.eq_ignore_ascii_case("ai_prompt") {
         return process_scheduled_ai_job(
@@ -609,7 +749,8 @@ async fn process_claimed_schedule(
             media_vault_arc,
             gdrive_arc,
             &sess_snapshot,
-            expected_uid,
+            claimed_uid,
+            claimed_epoch,
             item,
         )
         .await;
@@ -617,6 +758,9 @@ async fn process_claimed_schedule(
 
     let kind = if item.thread_kind.trim().is_empty() {
         let store = store_arc.lock().await;
+        if !is_claimed_epoch_active(app, claimed_epoch) {
+            return ScheduleStepOutcome::AccountSwitched;
+        }
         store
             .get_thread_kind(&item.thread_id)
             .ok()
@@ -634,6 +778,11 @@ async fn process_claimed_schedule(
         let att_path = Path::new(att_trimmed);
         match tokio::fs::metadata(att_path).await {
             Ok(meta) if meta.is_file() => {
+                if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch)
+                    .await
+                {
+                    return ScheduleStepOutcome::AccountSwitched;
+                }
                 if !display_att_name.is_empty() {
                     messaging::send_attachment_file_named(
                         &sess_snapshot,
@@ -657,9 +806,17 @@ async fn process_claimed_schedule(
                 }
             }
             _ => {
+                if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch)
+                    .await
+                {
+                    return ScheduleStepOutcome::AccountSwitched;
+                }
                 // Missing local attachment will not recover on automatic retry.
                 let updated = {
                     let store = store_arc.lock().await;
+                    if !is_claimed_epoch_active(app, claimed_epoch) {
+                        return ScheduleStepOutcome::AccountSwitched;
+                    }
                     store
                         .fail_or_retry_scheduled_message(
                             &item.id,
@@ -670,14 +827,24 @@ async fn process_claimed_schedule(
                         .ok()
                         .flatten()
                 };
+                if !is_claimed_epoch_active(app, claimed_epoch) {
+                    return ScheduleStepOutcome::AccountSwitched;
+                }
                 emit_schedule_updated(app, updated.as_ref());
                 return ScheduleStepOutcome::NoNetworkAttempt;
             }
         }
     } else {
         if text_trimmed.is_empty() {
+            if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await
+            {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             let updated = {
                 let store = store_arc.lock().await;
+                if !is_claimed_epoch_active(app, claimed_epoch) {
+                    return ScheduleStepOutcome::AccountSwitched;
+                }
                 store
                     .fail_or_retry_scheduled_message(
                         &item.id,
@@ -688,24 +855,26 @@ async fn process_claimed_schedule(
                     .ok()
                     .flatten()
             };
+            if !is_claimed_epoch_active(app, claimed_epoch) {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             emit_schedule_updated(app, updated.as_ref());
             return ScheduleStepOutcome::NoNetworkAttempt;
+        }
+        if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await {
+            return ScheduleStepOutcome::AccountSwitched;
         }
         messaging::send_text(&sess_snapshot, &item.thread_id, kind, text_trimmed).await
     };
 
-    // #6: Re-check that the active account UID has not changed mid-send before mutating
+    // #6: Re-check that the active account UID and epoch have not changed mid-send before mutating
     // `store_arc`, ingesting into `media_vault`, emitting UI events, or clearing session.
-    let same_account = {
-        let sess = sess_arc.lock().await;
-        sess.is_authenticated() && sess.profile.uid == expected_uid
-    };
-    if !same_account {
+    if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await {
         eprintln!(
             "[teza][scheduler] account switched mid-send for schedule {}; aborting DB/UI updates",
             item.id
         );
-        return ScheduleStepOutcome::Attempted;
+        return ScheduleStepOutcome::AccountSwitched;
     }
 
     let finish_now = now_epoch_ms();
@@ -714,6 +883,9 @@ async fn process_claimed_schedule(
             let fallback_title = Some(item.thread_title.trim()).filter(|s| !s.is_empty());
             let updated_sched = {
                 let mut store = store_arc.lock().await;
+                if !is_claimed_epoch_active(app, claimed_epoch) {
+                    return ScheduleStepOutcome::AccountSwitched;
+                }
                 let _ = store.upsert_message(&msg);
                 let preview = format_thread_preview(&msg.text, true, "", false);
                 let _ = store.update_thread_preview_with_fallback_kind_and_meta(
@@ -731,6 +903,9 @@ async fn process_claimed_schedule(
                     .ok()
                     .flatten()
             };
+            if !is_claimed_epoch_active(app, claimed_epoch) {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             let _ = app.emit("core://message-new", &msg);
             let _ = app.emit("core://threads-updated", ());
             emit_schedule_updated(app, updated_sched.as_ref());
@@ -738,33 +913,48 @@ async fn process_claimed_schedule(
             // Non-image Zalo `asyncfile/msg` does not carry `desc`; dispatch companion caption text
             // separately and persist/emit it so SQLite, GDrive, and the UI stay consistent.
             if !att_trimmed.is_empty() && msg.msg_type == "chat.file" && !text_trimmed.is_empty() {
+                if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch)
+                    .await
+                {
+                    return ScheduleStepOutcome::AccountSwitched;
+                }
                 if let Ok(caption_msg) =
                     messaging::send_text(&sess_snapshot, &item.thread_id, kind, text_trimmed).await
                 {
-                    let still_same_caption = {
-                        let sess = sess_arc.lock().await;
-                        sess.is_authenticated() && sess.profile.uid == expected_uid
-                    };
-                    if still_same_caption {
-                        {
-                            let mut store = store_arc.lock().await;
-                            let _ = store.upsert_message(&caption_msg);
-                            let cap_preview =
-                                format_thread_preview(&caption_msg.text, true, "", false);
-                            let _ = store.update_thread_preview_with_fallback_kind_and_meta(
-                                &caption_msg.thread_id,
-                                &cap_preview,
-                                caption_msg.ts,
-                                false,
-                                true,
-                                Some(kind),
-                                fallback_title,
-                                None,
-                            );
-                        }
-                        let _ = app.emit("core://message-new", &caption_msg);
-                        let _ = app.emit("core://threads-updated", ());
+                    if !check_claimed_account_still_active(
+                        app,
+                        sess_arc,
+                        claimed_uid,
+                        claimed_epoch,
+                    )
+                    .await
+                    {
+                        return ScheduleStepOutcome::AccountSwitched;
                     }
+                    {
+                        let mut store = store_arc.lock().await;
+                        if !is_claimed_epoch_active(app, claimed_epoch) {
+                            return ScheduleStepOutcome::AccountSwitched;
+                        }
+                        let _ = store.upsert_message(&caption_msg);
+                        let cap_preview =
+                            format_thread_preview(&caption_msg.text, true, "", false);
+                        let _ = store.update_thread_preview_with_fallback_kind_and_meta(
+                            &caption_msg.thread_id,
+                            &cap_preview,
+                            caption_msg.ts,
+                            false,
+                            true,
+                            Some(kind),
+                            fallback_title,
+                            None,
+                        );
+                    }
+                    if !is_claimed_epoch_active(app, claimed_epoch) {
+                        return ScheduleStepOutcome::AccountSwitched;
+                    }
+                    let _ = app.emit("core://message-new", &caption_msg);
+                    let _ = app.emit("core://threads-updated", ());
                 }
             }
 
@@ -777,6 +967,16 @@ async fn process_claimed_schedule(
                     .map(|m| m.len())
                     .unwrap_or(0);
                 if crate::commands::media::should_auto_ingest_outgoing_attachment(src_size) {
+                    if !check_claimed_account_still_active(
+                        app,
+                        sess_arc,
+                        claimed_uid,
+                        claimed_epoch,
+                    )
+                    .await
+                    {
+                        return ScheduleStepOutcome::AccountSwitched;
+                    }
                     let file_name = src_path
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -793,13 +993,17 @@ async fn process_claimed_schedule(
                     let store_ingest = store_arc.clone();
                     let gdrive_ingest = gdrive_arc.clone();
                     let sess_ingest = sess_arc.clone();
-                    let expected_uid_ingest = expected_uid.clone();
+                    let app_ingest = app.clone();
+                    let claimed_uid_ingest = claimed_uid.to_string();
                     tokio::spawn(async move {
-                        let still_same = {
-                            let sess = sess_ingest.lock().await;
-                            sess.is_authenticated() && sess.profile.uid == expected_uid_ingest
-                        };
-                        if !still_same {
+                        if !check_claimed_account_still_active(
+                            &app_ingest,
+                            &sess_ingest,
+                            &claimed_uid_ingest,
+                            claimed_epoch,
+                        )
+                        .await
+                        {
                             return;
                         }
                         let _ = vault
@@ -813,7 +1017,9 @@ async fn process_claimed_schedule(
                                 orig_name.as_deref(),
                             )
                             .await;
-                        gdrive_ingest.notify_sync();
+                        if is_claimed_epoch_active(&app_ingest, claimed_epoch) {
+                            gdrive_ingest.notify_sync();
+                        }
                     });
                 }
             }
@@ -828,6 +1034,9 @@ async fn process_claimed_schedule(
                     remove_attachment_snapshot_if_managed(&data_root, &snap_path_owned).await;
                 });
             }
+            if !is_claimed_epoch_active(app, claimed_epoch) {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             gdrive_arc.notify_sync();
             ScheduleStepOutcome::Attempted
         }
@@ -837,14 +1046,20 @@ async fn process_claimed_schedule(
                 // BEFORE `clear_expired_session_for_app` swaps `store_arc` to anonymous DB.
                 let updated = {
                     let store = store_arc.lock().await;
+                    if !is_claimed_epoch_active(app, claimed_epoch) {
+                        return ScheduleStepOutcome::AccountSwitched;
+                    }
                     store
                         .revert_scheduled_message_to_pending(&item.id)
                         .ok()
                         .flatten()
                 };
+                if !is_claimed_epoch_active(app, claimed_epoch) {
+                    return ScheduleStepOutcome::AccountSwitched;
+                }
                 emit_schedule_updated(app, updated.as_ref());
                 return ScheduleStepOutcome::SessionExpired {
-                    expected_uid,
+                    expected_uid: claimed_uid.to_string(),
                     reason: "Phiên đăng nhập đã hết hạn. Vui lòng quét lại mã QR.".to_string(),
                 };
             }
@@ -852,11 +1067,17 @@ async fn process_claimed_schedule(
             let retry_at = next_retry_ts(item.retry_count, finish_now);
             let updated = {
                 let store = store_arc.lock().await;
+                if !is_claimed_epoch_active(app, claimed_epoch) {
+                    return ScheduleStepOutcome::AccountSwitched;
+                }
                 store
                     .fail_or_retry_scheduled_message(&item.id, &err_text, retry_at, finish_now)
                     .ok()
                     .flatten()
             };
+            if !is_claimed_epoch_active(app, claimed_epoch) {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             emit_schedule_updated(app, updated.as_ref());
             ScheduleStepOutcome::Attempted
         }
@@ -871,7 +1092,8 @@ async fn process_scheduled_ai_job(
     media_vault_arc: &Arc<RwLock<Arc<MediaVault>>>,
     gdrive_arc: &Arc<crate::GDriveRuntime>,
     sess_snapshot: &Session,
-    expected_uid: String,
+    claimed_uid: &str,
+    claimed_epoch: Option<u64>,
     item: ScheduledMessageDto,
 ) -> ScheduleStepOutcome {
     let state = app.state::<crate::AppState>();
@@ -879,8 +1101,14 @@ async fn process_scheduled_ai_job(
     let finish_now = now_epoch_ms();
 
     if !cfg.enabled {
+        if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await {
+            return ScheduleStepOutcome::AccountSwitched;
+        }
         let updated = {
             let store = store_arc.lock().await;
+            if !is_claimed_epoch_active(app, claimed_epoch) {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             store
                 .fail_or_retry_scheduled_message(
                     &item.id,
@@ -891,14 +1119,23 @@ async fn process_scheduled_ai_job(
                 .ok()
                 .flatten()
         };
+        if !is_claimed_epoch_active(app, claimed_epoch) {
+            return ScheduleStepOutcome::AccountSwitched;
+        }
         emit_schedule_updated(app, updated.as_ref());
         return ScheduleStepOutcome::NoNetworkAttempt;
     }
 
     let relay = state.relay_cfg.lock().await.clone();
     if let Err(err) = check_ai_relay_policy(&cfg, &relay, AiOperation::Chat) {
+        if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await {
+            return ScheduleStepOutcome::AccountSwitched;
+        }
         let updated = {
             let store = store_arc.lock().await;
+            if !is_claimed_epoch_active(app, claimed_epoch) {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             store
                 .fail_or_retry_scheduled_message(
                     &item.id,
@@ -909,6 +1146,9 @@ async fn process_scheduled_ai_job(
                 .ok()
                 .flatten()
         };
+        if !is_claimed_epoch_active(app, claimed_epoch) {
+            return ScheduleStepOutcome::AccountSwitched;
+        }
         emit_schedule_updated(app, updated.as_ref());
         return ScheduleStepOutcome::NoNetworkAttempt;
     }
@@ -919,8 +1159,15 @@ async fn process_scheduled_ai_job(
             .await
             .is_ok_and(|m| m.is_file());
         if !exists {
+            if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await
+            {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             let updated = {
                 let store = store_arc.lock().await;
+                if !is_claimed_epoch_active(app, claimed_epoch) {
+                    return ScheduleStepOutcome::AccountSwitched;
+                }
                 store
                     .fail_or_retry_scheduled_message(
                         &item.id,
@@ -931,9 +1178,16 @@ async fn process_scheduled_ai_job(
                     .ok()
                     .flatten()
             };
+            if !is_claimed_epoch_active(app, claimed_epoch) {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             emit_schedule_updated(app, updated.as_ref());
             return ScheduleStepOutcome::NoNetworkAttempt;
         }
+    }
+
+    if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await {
+        return ScheduleStepOutcome::AccountSwitched;
     }
 
     let sid = format!("sched-ai-{}", item.id);
@@ -941,8 +1195,7 @@ async fn process_scheduled_ai_job(
     let cancel_token = AiCancelToken::new();
 
     let mcp_bridge_cfg = if matches!(cfg.backend, AiBackend::Zeroclaw | AiBackend::Antigravity) {
-        state.mcp_bridge.set_active_session_id(&sid);
-        state.mcp_bridge.endpoint_config_for(&cfg).await
+        state.mcp_bridge.endpoint_config_for_session(&cfg, &sid).await
     } else {
         None
     };
@@ -991,6 +1244,9 @@ async fn process_scheduled_ai_job(
         mcp_bridge_cfg.as_ref(),
         permission_cb,
         move |ev| {
+            if !is_claimed_epoch_active(&app_for_ev, claimed_epoch) {
+                return;
+            }
             if let AiStreamEvent::ToolCall {
                 tool_call_id,
                 tool_name,
@@ -1027,16 +1283,12 @@ async fn process_scheduled_ai_job(
         }
     };
 
-    let same_account = {
-        let sess = sess_arc.lock().await;
-        sess.is_authenticated() && sess.profile.uid == expected_uid
-    };
-    if !same_account {
+    if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await {
         eprintln!(
             "[teza][scheduler] account switched mid-AI-job for schedule {}; aborting DB/UI updates",
             item.id
         );
-        return ScheduleStepOutcome::Attempted;
+        return ScheduleStepOutcome::AccountSwitched;
     }
 
     let done_now = now_epoch_ms();
@@ -1048,6 +1300,9 @@ async fn process_scheduled_ai_job(
             if cfg.backend == AiBackend::CloudApi && !item.thread_id.trim().is_empty() {
                 let kind = if item.thread_kind.trim().is_empty() {
                     let store = store_arc.lock().await;
+                    if !is_claimed_epoch_active(app, claimed_epoch) {
+                        return ScheduleStepOutcome::AccountSwitched;
+                    }
                     store
                         .get_thread_kind(&item.thread_id)
                         .ok()
@@ -1056,6 +1311,11 @@ async fn process_scheduled_ai_job(
                 } else {
                     parse_thread_kind(&item.thread_kind)
                 };
+                if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch)
+                    .await
+                {
+                    return ScheduleStepOutcome::AccountSwitched;
+                }
                 let delivery_res = if !att_trimmed.is_empty() {
                     let display_att_name = item.attachment_source_name.trim();
                     let att_path = Path::new(att_trimmed);
@@ -1086,12 +1346,25 @@ async fn process_scheduled_ai_job(
                     Err(anyhow::anyhow!("Trợ lý AI trả về nội dung trống"))
                 };
 
+                if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch)
+                    .await
+                {
+                    eprintln!(
+                        "[teza][scheduler] account switched mid-Cloud-AI delivery for schedule {}; aborting DB/UI updates",
+                        item.id
+                    );
+                    return ScheduleStepOutcome::AccountSwitched;
+                }
+
                 match delivery_res {
                     Ok(msg) => {
                         let fallback_title =
                             Some(item.thread_title.trim()).filter(|s| !s.is_empty());
                         {
                             let mut store = store_arc.lock().await;
+                            if !is_claimed_epoch_active(app, claimed_epoch) {
+                                return ScheduleStepOutcome::AccountSwitched;
+                            }
                             let _ = store.upsert_message(&msg);
                             let preview = format_thread_preview(&msg.text, true, "", false);
                             let _ = store.update_thread_preview_with_fallback_kind_and_meta(
@@ -1105,6 +1378,9 @@ async fn process_scheduled_ai_job(
                                 None,
                             );
                         }
+                        if !is_claimed_epoch_active(app, claimed_epoch) {
+                            return ScheduleStepOutcome::AccountSwitched;
+                        }
                         let _ = app.emit("core://message-new", &msg);
                         let _ = app.emit("core://threads-updated", ());
 
@@ -1112,6 +1388,16 @@ async fn process_scheduled_ai_job(
                             && msg.msg_type == "chat.file"
                             && !reply_text.is_empty()
                         {
+                            if !check_claimed_account_still_active(
+                                app,
+                                sess_arc,
+                                claimed_uid,
+                                claimed_epoch,
+                            )
+                            .await
+                            {
+                                return ScheduleStepOutcome::AccountSwitched;
+                            }
                             if let Ok(cap_msg) = messaging::send_text(
                                 sess_snapshot,
                                 &item.thread_id,
@@ -1120,8 +1406,21 @@ async fn process_scheduled_ai_job(
                             )
                             .await
                             {
+                                if !check_claimed_account_still_active(
+                                    app,
+                                    sess_arc,
+                                    claimed_uid,
+                                    claimed_epoch,
+                                )
+                                .await
+                                {
+                                    return ScheduleStepOutcome::AccountSwitched;
+                                }
                                 {
                                     let mut store = store_arc.lock().await;
+                                    if !is_claimed_epoch_active(app, claimed_epoch) {
+                                        return ScheduleStepOutcome::AccountSwitched;
+                                    }
                                     let _ = store.upsert_message(&cap_msg);
                                     let preview =
                                         format_thread_preview(&cap_msg.text, true, "", false);
@@ -1135,6 +1434,9 @@ async fn process_scheduled_ai_job(
                                         fallback_title,
                                         None,
                                     );
+                                }
+                                if !is_claimed_epoch_active(app, claimed_epoch) {
+                                    return ScheduleStepOutcome::AccountSwitched;
                                 }
                                 let _ = app.emit("core://message-new", &cap_msg);
                                 let _ = app.emit("core://threads-updated", ());
@@ -1150,6 +1452,16 @@ async fn process_scheduled_ai_job(
                             if crate::commands::media::should_auto_ingest_outgoing_attachment(
                                 src_size,
                             ) {
+                                if !check_claimed_account_still_active(
+                                    app,
+                                    sess_arc,
+                                    claimed_uid,
+                                    claimed_epoch,
+                                )
+                                .await
+                                {
+                                    return ScheduleStepOutcome::AccountSwitched;
+                                }
                                 let file_name = item
                                     .attachment_source_name
                                     .trim()
@@ -1172,11 +1484,24 @@ async fn process_scheduled_ai_job(
                                 let vault = media_vault_arc.read().await.clone();
                                 let store_ingest = store_arc.clone();
                                 let gdrive_ingest = gdrive_arc.clone();
+                                let sess_ingest = sess_arc.clone();
+                                let app_ingest = app.clone();
+                                let claimed_uid_ingest = claimed_uid.to_string();
                                 let tid = msg.thread_id.clone();
                                 let mid = msg.msg_id.clone();
                                 let url_opt = msg.attachment_url.clone();
                                 let orig_name = msg.attachment_name.clone().or(Some(effective_name));
                                 tokio::spawn(async move {
+                                    if !check_claimed_account_still_active(
+                                        &app_ingest,
+                                        &sess_ingest,
+                                        &claimed_uid_ingest,
+                                        claimed_epoch,
+                                    )
+                                    .await
+                                    {
+                                        return;
+                                    }
                                     let _ = vault
                                         .ingest_local_file(
                                             &store_ingest,
@@ -1188,7 +1513,9 @@ async fn process_scheduled_ai_job(
                                             orig_name.as_deref(),
                                         )
                                         .await;
-                                    gdrive_ingest.notify_sync();
+                                    if is_claimed_epoch_active(&app_ingest, claimed_epoch) {
+                                        gdrive_ingest.notify_sync();
+                                    }
                                 });
                             }
                         }
@@ -1197,14 +1524,20 @@ async fn process_scheduled_ai_job(
                         if is_expired_err(&err) {
                             let updated = {
                                 let store = store_arc.lock().await;
+                                if !is_claimed_epoch_active(app, claimed_epoch) {
+                                    return ScheduleStepOutcome::AccountSwitched;
+                                }
                                 store
                                     .revert_scheduled_message_to_pending(&item.id)
                                     .ok()
                                     .flatten()
                             };
+                            if !is_claimed_epoch_active(app, claimed_epoch) {
+                                return ScheduleStepOutcome::AccountSwitched;
+                            }
                             emit_schedule_updated(app, updated.as_ref());
                             return ScheduleStepOutcome::SessionExpired {
-                                expected_uid,
+                                expected_uid: claimed_uid.to_string(),
                                 reason: "Phiên đăng nhập đã hết hạn. Vui lòng quét lại mã QR."
                                     .to_string(),
                             };
@@ -1214,6 +1547,9 @@ async fn process_scheduled_ai_job(
                         let retry_at = next_retry_ts(item.retry_count, done_now);
                         let updated = {
                             let store = store_arc.lock().await;
+                            if !is_claimed_epoch_active(app, claimed_epoch) {
+                                return ScheduleStepOutcome::AccountSwitched;
+                            }
                             store
                                 .fail_or_retry_scheduled_message(
                                     &item.id, &err_text, retry_at, done_now,
@@ -1221,12 +1557,19 @@ async fn process_scheduled_ai_job(
                                 .ok()
                                 .flatten()
                         };
+                        if !is_claimed_epoch_active(app, claimed_epoch) {
+                            return ScheduleStepOutcome::AccountSwitched;
+                        }
                         emit_schedule_updated(app, updated.as_ref());
                         return ScheduleStepOutcome::Attempted;
                     }
                 }
             }
 
+            if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await
+            {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             let summary = if reply_text.is_empty() {
                 "Đã hoàn tất tác vụ AI.".to_string()
             } else {
@@ -1234,11 +1577,17 @@ async fn process_scheduled_ai_job(
             };
             let updated_sched = {
                 let store = store_arc.lock().await;
+                if !is_claimed_epoch_active(app, claimed_epoch) {
+                    return ScheduleStepOutcome::AccountSwitched;
+                }
                 store
                     .complete_scheduled_message_with_result(&item.id, done_now, Some(&summary))
                     .ok()
                     .flatten()
             };
+            if !is_claimed_epoch_active(app, claimed_epoch) {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             emit_schedule_updated(app, updated_sched.as_ref());
             if item.snapshot_attachment && !is_recurring(&item.recurrence) && !att_trimmed.is_empty()
             {
@@ -1249,6 +1598,9 @@ async fn process_scheduled_ai_job(
                     remove_attachment_snapshot_if_managed(&data_root, &snap_path_owned).await;
                 });
             }
+            if !is_claimed_epoch_active(app, claimed_epoch) {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             gdrive_arc.notify_sync();
             ScheduleStepOutcome::Attempted
         }
@@ -1257,11 +1609,17 @@ async fn process_scheduled_ai_job(
             let retry_at = next_retry_ts(item.retry_count, done_now);
             let updated = {
                 let store = store_arc.lock().await;
+                if !is_claimed_epoch_active(app, claimed_epoch) {
+                    return ScheduleStepOutcome::AccountSwitched;
+                }
                 store
                     .fail_or_retry_scheduled_message(&item.id, &err_text, retry_at, done_now)
                     .ok()
                     .flatten()
             };
+            if !is_claimed_epoch_active(app, claimed_epoch) {
+                return ScheduleStepOutcome::AccountSwitched;
+            }
             emit_schedule_updated(app, updated.as_ref());
             ScheduleStepOutcome::Attempted
         }
@@ -1555,5 +1913,31 @@ mod tests {
         assert!(prompt.contains("grp_ops"));
         assert!(prompt.contains("daily.xlsx"));
         assert!(prompt.contains("Đọc file Excel và gửi tóm tắt sáng"));
+    }
+
+    #[test]
+    fn claimed_account_guard_rejects_uid_or_epoch_switch_and_logout() {
+        // Matching authenticated UID + epoch passes.
+        assert!(is_same_claimed_account(true, "uid_a", Some(7), "uid_a", Some(7)));
+
+        // Switching to a different account UID fails even if epoch somehow matched.
+        assert!(!is_same_claimed_account(true, "uid_b", Some(7), "uid_a", Some(7)));
+
+        // Re-login / logout+login bumps epoch — must reject even if same UID re-authenticates.
+        assert!(!is_same_claimed_account(true, "uid_a", Some(8), "uid_a", Some(7)));
+
+        // Missing current epoch when an expected epoch was captured must reject.
+        assert!(!is_same_claimed_account(true, "uid_a", None, "uid_a", Some(7)));
+
+        // Logged out session must reject.
+        assert!(!is_same_claimed_account(false, "uid_a", Some(7), "uid_a", Some(7)));
+
+        // Empty claimed UID must never match.
+        assert!(!is_same_claimed_account(true, "", Some(7), "", Some(7)));
+        assert!(!is_same_claimed_account(true, "   ", Some(7), "   ", Some(7)));
+
+        // When no epoch was available (e.g. headless unit harness), UID + auth still enforced.
+        assert!(is_same_claimed_account(true, "uid_a", None, "uid_a", None));
+        assert!(!is_same_claimed_account(true, "uid_b", None, "uid_a", None));
     }
 }

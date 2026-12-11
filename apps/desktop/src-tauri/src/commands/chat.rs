@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -46,9 +46,10 @@ use crate::delta::{emit_core_delta, emit_core_delta_for_app, CoreDeltaOp, Thread
 use crate::file_dialog;
 use crate::runtime::{
     cancel_all_upload_flags, chrono_now_ms, clear_expired_session, ensure_ws_worker, expired_code,
-    pick_latest_incoming_meta_for_seen, rebind_store_and_reader, restart_ws_worker,
-    upsert_ws_non_poll_batch_with_fallback, AppBootstrapSnapshotDto, AppState, AuthStatusDto,
-    MessagesAroundResult, MessagesPageDto, QrStartDto, TempFileGuard, ThreadMessagesSyncedPayload,
+    is_matching_account_epoch, pick_latest_incoming_meta_for_seen, rebind_store_and_reader,
+    restart_ws_worker, upsert_ws_non_poll_batch_with_fallback, AppBootstrapSnapshotDto, AppState,
+    AuthStatusDto, MessagesAroundResult, MessagesPageDto, QrStartDto, TempFileGuard,
+    ThreadMessagesSyncedPayload,
 };
 
 pub(crate) fn merge_refreshed_server_info(live: &mut Session, refreshed: &Session) {
@@ -417,6 +418,11 @@ pub(crate) async fn auth_start_qr(
                 }
 
                 if !profile.uid.is_empty() {
+                    if let Some(st) = app.try_state::<AppState>() {
+                        st.account.bump_epoch();
+                        st.account.phone_sync.cancel_relink();
+                    }
+                    gdrive_arc.cancel_active_operations();
                     let prev_vault = media_vault_arc.read().await.clone();
                     prev_vault.flush_access_touches(&store_arc).await;
                     let db_path = paths.history_db(Some(&profile.uid));
@@ -425,9 +431,6 @@ pub(crate) async fn auth_start_qr(
                     {
                         let store = store_arc.lock().await;
                         let _ = store.clear_ws_queue_cursors();
-                    }
-                    if let Some(st) = app.try_state::<AppState>() {
-                        st.account.bump_epoch();
                     }
                     emit_core_delta_for_app(&app, vec![CoreDeltaOp::ThreadsInvalidate]);
                     scheduler_for_qr.notify_changed();
@@ -508,6 +511,8 @@ pub(crate) async fn auth_logout(app: AppHandle, state: State<'_, AppState>) -> R
             .map_err(|e| e.to_string())?;
         prev
     };
+    state.account.bump_epoch();
+    state.gdrive.cancel_active_operations();
     if let Some(prev_sess) = prev_sess_opt {
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(3),
@@ -515,7 +520,6 @@ pub(crate) async fn auth_logout(app: AppHandle, state: State<'_, AppState>) -> R
         )
         .await;
     }
-    state.account.bump_epoch();
     bump_all_ai_session_epochs(&state.ai_session_epochs).await;
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
     cancel_all_upload_flags(&state.upload_cancel_flags).await;
@@ -553,6 +557,7 @@ pub(crate) async fn threads_sync(
     state: State<'_, AppState>,
     folder: FolderFilter,
 ) -> Result<Vec<ThreadDto>, String> {
+    let auth_epoch = state.account.current_epoch();
     let sess_snapshot = {
         let sess = state.session.lock().await;
         if !sess.is_authenticated() {
@@ -560,25 +565,36 @@ pub(crate) async fn threads_sync(
         }
         sess.clone_shallow()
     };
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Phiên tài khoản đã thay đổi".into());
+    }
     let mut remote = match threads::sync_threads_full(&sess_snapshot).await {
         Ok(res) => res,
         Err(e) => {
             if let Some(code) = expired_code(&e) {
                 let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
-                clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, reason.clone(), true).await;
+                if state.account.current_epoch() == auth_epoch {
+                    clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, reason.clone(), true).await;
+                }
                 return Err(reason);
             }
             return Err(format!("Đồng bộ danh bạ lỗi: {e}"));
         }
     };
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Phiên tài khoản đã thay đổi".into());
+    }
     if zalo_core::session::is_server_clock_calibrated() {
         let _ = app.emit(
             "core://server-clock-offset",
             zalo_core::session::server_clock_offset_ms(),
         );
     }
-    let (unresolved, inserted_last_msgs) = {
+    let (unresolved, inserted_last_msgs, hidden_pin_event) = {
         let mut store = state.store.lock().await;
+        if state.account.current_epoch() != auth_epoch {
+            return Err("Phiên tài khoản đã thay đổi".into());
+        }
         let _ = store.filter_tombstoned_synced_threads(&mut remote.threads, &remote.last_msg_ids);
         let batch: Vec<(&ThreadDto, bool, bool)> = remote
             .threads
@@ -598,6 +614,7 @@ pub(crate) async fn threads_sync(
                 );
             }
         }
+        let mut pin_changed: Option<bool> = None;
         if remote.hidden_synced {
             let _ = store.reconcile_hidden_threads(&remote.hidden_ids);
             if store
@@ -607,8 +624,7 @@ pub(crate) async fn threads_sync(
                 )
                 .unwrap_or(false)
             {
-                let has_pin = store.has_hidden_pin().unwrap_or(false);
-                let _ = app.emit("core://hidden-pin-changed", has_pin);
+                pin_changed = Some(store.has_hidden_pin().unwrap_or(false));
             }
         }
         if crate::diag::enabled() {
@@ -636,8 +652,14 @@ pub(crate) async fn threads_sync(
         let unres = store
             .list_unresolved_direct_thread_ids(60)
             .unwrap_or_default();
-        (unres, inserted)
+        (unres, inserted, pin_changed)
     };
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Phiên tài khoản đã thay đổi".into());
+    }
+    if let Some(has_pin) = hidden_pin_event {
+        let _ = app.emit("core://hidden-pin-changed", has_pin);
+    }
     for msg in &inserted_last_msgs {
         if let Ok(mut emitted) = serde_json::to_value(msg) {
             if let Some(obj) = emitted.as_object_mut() {
@@ -652,6 +674,9 @@ pub(crate) async fn threads_sync(
     if !unresolved.is_empty() && sess_snapshot.is_authenticated() {
         let resolved =
             threads::hydrate_unresolved_direct_threads(&sess_snapshot, &unresolved).await;
+        if state.account.current_epoch() != auth_epoch {
+            return Err("Phiên tài khoản đã thay đổi".into());
+        }
         if !resolved.is_empty() {
             let profile_batch: Vec<(String, String, String)> = unresolved
                 .iter()
@@ -666,9 +691,15 @@ pub(crate) async fn threads_sync(
                 .collect();
             if !profile_batch.is_empty() {
                 let mut store = state.store.lock().await;
+                if state.account.current_epoch() != auth_epoch {
+                    return Err("Phiên tài khoản đã thay đổi".into());
+                }
                 let _ = store.upsert_thread_profiles_batch(&profile_batch);
             }
         }
+    }
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Phiên tài khoản đã thay đổi".into());
     }
     if sess_snapshot.is_authenticated()
         && state
@@ -678,10 +709,15 @@ pub(crate) async fn threads_sync(
         let app_bg = app.clone();
         tauri::async_runtime::spawn(async move {
             if let Some(st) = app_bg.try_state::<AppState>() {
+                if st.account.current_epoch() != auth_epoch {
+                    return;
+                }
                 if let Err(e) =
                     crate::commands::sync::execute_preload_convers(&app_bg, &st).await
                 {
-                    st.account.clear_preload_convers_slot();
+                    if st.account.current_epoch() == auth_epoch {
+                        st.account.clear_preload_convers_slot();
+                    }
                     eprintln!("[teza][sync] post-sync preloadconvers non-fatal error: {e}");
                 }
             }
@@ -2501,10 +2537,30 @@ pub(crate) async fn update_local_poll_message(
     msg_id: Option<&str>,
     poll: &PollDto,
 ) -> Option<PollDto> {
+    update_local_poll_message_if_epoch(app, store_arc, None, thread_id, msg_id, poll).await
+}
+
+pub(crate) async fn update_local_poll_message_if_epoch(
+    app: &AppHandle,
+    store_arc: &Arc<Mutex<MessageStore>>,
+    expected_epoch: Option<u64>,
+    thread_id: Option<&str>,
+    msg_id: Option<&str>,
+    poll: &PollDto,
+) -> Option<PollDto> {
+    if !is_matching_account_epoch(app, expected_epoch) {
+        return None;
+    }
     let updated = {
         let mut store = store_arc.lock().await;
+        if !is_matching_account_epoch(app, expected_epoch) {
+            return None;
+        }
         apply_poll_update_to_store(&mut store, thread_id, msg_id, poll)
     };
+    if !is_matching_account_epoch(app, expected_epoch) {
+        return None;
+    }
     if let Some((msg, merged)) = updated {
         let _ = app.emit("core://message-updated", &msg);
         Some(merged)
@@ -2725,6 +2781,7 @@ pub(crate) struct RemoteThreadSyncCtx {
     thread_id: String,
     kind: ThreadKind,
     limit: usize,
+    auth_epoch: u64,
 }
 
 pub(crate) type MessageSyncSig = (
@@ -2828,6 +2885,7 @@ pub(crate) fn is_server_msg_id(id: &str) -> bool {
         && !id.starts_with("opt-")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_and_upsert_remote_messages(
     app: &AppHandle,
     store_arc: &Arc<Mutex<MessageStore>>,
@@ -2836,7 +2894,11 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
     kind: ThreadKind,
     remote_msgs: &mut [MessageDto],
     update_preview: bool,
+    expected_epoch: Option<u64>,
 ) {
+    if !is_matching_account_epoch(app, expected_epoch) {
+        return;
+    }
     let mut known_titles = if let Some(st) = app.try_state::<AppState>() {
         let reader = st.store_reader.read().await.clone();
         tokio::task::spawn_blocking(move || reader.resolve_known_titles().unwrap_or_default())
@@ -2871,6 +2933,10 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
         }
     }
 
+    if !is_matching_account_epoch(app, expected_epoch) {
+        return;
+    }
+
     for m in remote_msgs.iter_mut() {
         if !m.is_outgoing && (m.sender_name == m.sender_id || is_raw_numeric_id(&m.sender_name)) {
             if let Some(name) = known_titles.get(&m.sender_id) {
@@ -2882,8 +2948,12 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
     let mut orphaned_media_paths: Vec<String> = Vec::new();
     let mut newly_recalled = false;
     let mut repaired_thread: Option<ThreadDto> = None;
+    let mut created_thread = false;
     {
         let mut store = store_arc.lock().await;
+        if !is_matching_account_epoch(app, expected_epoch) {
+            return;
+        }
         let cleared_before_ts = store.get_thread_cleared_before_ts(thread_id);
         let is_not_cleared = |ts: i64| -> bool {
             cleared_before_ts <= 0
@@ -2982,7 +3052,7 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
                     &newest.sender_name,
                     kind == ThreadKind::Group,
                 );
-                let created = store
+                created_thread = store
                     .update_thread_preview_returning_created(
                         thread_id,
                         &preview,
@@ -2991,9 +3061,6 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
                         newest.is_outgoing,
                     )
                     .unwrap_or(false);
-                if created {
-                    let _ = app.emit("core://threads-updated", ());
-                }
             }
             if matches!(kind, ThreadKind::Cloud | ThreadKind::Group)
                 && store
@@ -3003,6 +3070,12 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
                 repaired_thread = store.get_thread_by_id(thread_id).ok().flatten();
             }
         }
+    }
+    if !is_matching_account_epoch(app, expected_epoch) {
+        return;
+    }
+    if created_thread && repaired_thread.is_none() {
+        let _ = app.emit("core://threads-updated", ());
     }
     if let Some(t) = repaired_thread {
         if let Some(st) = app.try_state::<AppState>() {
@@ -3026,18 +3099,28 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
         orphaned_media_paths.sort();
         orphaned_media_paths.dedup();
         if let Some(st) = app.try_state::<AppState>() {
-            let vault = st.media_vault.read().await.clone();
-            vault.unlink_rel_paths(&orphaned_media_paths).await;
-            st.gdrive.notify_sync();
+            if is_matching_account_epoch(app, expected_epoch) {
+                let vault = st.media_vault.read().await.clone();
+                if is_matching_account_epoch(app, expected_epoch) {
+                    vault.unlink_rel_paths(&orphaned_media_paths).await;
+                    st.gdrive.notify_sync();
+                }
+            }
         }
     } else if newly_recalled {
         if let Some(st) = app.try_state::<AppState>() {
-            st.gdrive.notify_sync();
+            if is_matching_account_epoch(app, expected_epoch) {
+                st.gdrive.notify_sync();
+            }
         }
     }
 }
 
 pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Option<bool> {
+    let is_same_epoch = || is_matching_account_epoch(&ctx.app, Some(ctx.auth_epoch));
+    if !is_same_epoch() {
+        return None;
+    }
     let mut remote_has_more: Option<bool> = None;
     let mut fetched_empty = false;
 
@@ -3045,9 +3128,15 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
         .await
     {
         Ok(mut page) => {
+            if !is_same_epoch() {
+                return None;
+            }
             let hit_clear_watermark = if !page.messages.is_empty() {
                 let hit = {
                     let store = ctx.store.lock().await;
+                    if !is_same_epoch() {
+                        return None;
+                    }
                     page.messages
                         .iter()
                         .any(|m| store.is_ts_cleared(&ctx.thread_id, m.ts))
@@ -3060,14 +3149,21 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
                     ctx.kind,
                     &mut page.messages,
                     true,
+                    Some(ctx.auth_epoch),
                 )
                 .await;
+                if !is_same_epoch() {
+                    return None;
+                }
                 hit
             } else {
                 fetched_empty = true;
                 if ctx.kind == ThreadKind::Cloud && page.error_code == 0 {
                     let repaired_thread = {
                         let mut store = ctx.store.lock().await;
+                        if !is_same_epoch() {
+                            return None;
+                        }
                         if store
                             .reconcile_authoritative_thread_preview(&ctx.thread_id)
                             .unwrap_or(false)
@@ -3078,22 +3174,24 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
                         }
                     };
                     if let Some(t) = repaired_thread {
-                        if let Some(st) = ctx.app.try_state::<AppState>() {
-                            emit_core_delta(
-                                &ctx.app,
-                                &st.account,
-                                vec![CoreDeltaOp::ThreadPatch {
-                                    thread_id: t.id.clone(),
-                                    patch: ThreadDeltaPatch {
-                                        last_preview: Some(t.last_preview),
-                                        last_ts: Some(t.last_ts),
-                                        unread_count: Some(t.unread_count),
-                                        ..Default::default()
-                                    },
-                                }],
-                            );
+                        if is_same_epoch() {
+                            if let Some(st) = ctx.app.try_state::<AppState>() {
+                                emit_core_delta(
+                                    &ctx.app,
+                                    &st.account,
+                                    vec![CoreDeltaOp::ThreadPatch {
+                                        thread_id: t.id.clone(),
+                                        patch: ThreadDeltaPatch {
+                                            last_preview: Some(t.last_preview),
+                                            last_ts: Some(t.last_ts),
+                                            unread_count: Some(t.unread_count),
+                                            ..Default::default()
+                                        },
+                                    }],
+                                );
+                            }
+                            let _ = ctx.app.emit("core://threads-updated", ());
                         }
-                        let _ = ctx.app.emit("core://threads-updated", ());
                     }
                 }
                 false
@@ -3102,18 +3200,20 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
         }
         Err(e) => {
             if let Some(code) = expired_code(&e) {
-                let reason = format!(
-                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
-                );
-                clear_expired_session(
-                    &ctx.app,
-                    &ctx.session,
-                    Some(&ctx.ws_task),
-                    &ctx.paths,
-                    reason,
-                    true,
-                )
-                .await;
+                if is_same_epoch() {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &ctx.app,
+                        &ctx.session,
+                        Some(&ctx.ws_task),
+                        &ctx.paths,
+                        reason,
+                        true,
+                    )
+                    .await;
+                }
                 return None;
             }
             eprintln!(
@@ -3124,10 +3224,17 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
         }
     }
 
+    if !is_same_epoch() {
+        return None;
+    }
+
     // Recover preview-vs-messages gaps via `get_last_msgs` (especially for 1-1 Direct chats
     // where `/api/cm/getrecentv2` returns empty / error_code 10002 or -69).
     let needs_last_msgs_recovery = {
         let store = ctx.store.lock().await;
+        if !is_same_epoch() {
+            return None;
+        }
         store
             .has_thread_preview_message_gap(&ctx.thread_id)
             .unwrap_or(false)
@@ -3142,8 +3249,14 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
     if needs_last_msgs_recovery && ctx.sess.is_authenticated() {
         match threads::get_last_msgs(&ctx.sess).await {
             Ok(last_msgs_val) => {
+                if !is_same_epoch() {
+                    return None;
+                }
                 let known_titles = {
                     let store = ctx.store.lock().await;
+                    if !is_same_epoch() {
+                        return None;
+                    }
                     store.resolve_known_titles().unwrap_or_default()
                 };
                 let matched = threads::extract_last_messages_for_thread(
@@ -3157,6 +3270,9 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
                 if !matched.is_empty() {
                     let recovered = {
                         let mut store = ctx.store.lock().await;
+                        if !is_same_epoch() {
+                            return None;
+                        }
                         let saved = persist_recovered_last_messages(&mut store, &matched);
                         if let Some(newest) = saved.iter().max_by_key(|m| m.ts) {
                             let existing_last_ts = store
@@ -3190,18 +3306,20 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
             }
             Err(e) => {
                 if let Some(code) = expired_code(&e) {
-                    let reason = format!(
-                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
-                    );
-                    clear_expired_session(
-                        &ctx.app,
-                        &ctx.session,
-                        Some(&ctx.ws_task),
-                        &ctx.paths,
-                        reason,
-                        true,
-                    )
-                    .await;
+                    if is_same_epoch() {
+                        let reason = format!(
+                            "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                        );
+                        clear_expired_session(
+                            &ctx.app,
+                            &ctx.session,
+                            Some(&ctx.ws_task),
+                            &ctx.paths,
+                            reason,
+                            true,
+                        )
+                        .await;
+                    }
                     return None;
                 }
                 eprintln!(
@@ -3225,6 +3343,7 @@ pub(crate) async fn messages_load(
     limit: Option<usize>,
     sync_remote: Option<bool>,
 ) -> Result<MessagesPageDto, String> {
+    let auth_epoch = state.account.current_epoch();
     let limit = limit.unwrap_or(50).clamp(1, 200);
     let reader = state.store_reader.read().await.clone();
     let (mut cached, cached_kind, needs_poll_dedupe) = {
@@ -3249,18 +3368,22 @@ pub(crate) async fn messages_load(
         .await
         .map_err(|e| e.to_string())??
     };
-    if needs_poll_dedupe {
+    if needs_poll_dedupe && state.account.current_epoch() == auth_epoch {
         let deduped = {
             let store = state.store.lock().await;
-            let poll_d = store
-                .dedupe_duplicate_poll_messages_in_thread(&thread_id)
-                .unwrap_or(0);
-            let rem_d = store
-                .dedupe_duplicate_reminder_messages_in_thread(&thread_id)
-                .unwrap_or(0);
-            poll_d + rem_d
+            if state.account.current_epoch() != auth_epoch {
+                0
+            } else {
+                let poll_d = store
+                    .dedupe_duplicate_poll_messages_in_thread(&thread_id)
+                    .unwrap_or(0);
+                let rem_d = store
+                    .dedupe_duplicate_reminder_messages_in_thread(&thread_id)
+                    .unwrap_or(0);
+                poll_d + rem_d
+            }
         };
-        if deduped > 0 {
+        if deduped > 0 && state.account.current_epoch() == auth_epoch {
             let r = reader.clone();
             let tid = thread_id.clone();
             let b_mid = before_msg_id.clone();
@@ -3275,7 +3398,7 @@ pub(crate) async fn messages_load(
 
     let sess_snapshot = {
         let sess = state.session.lock().await;
-        if sess.is_authenticated() {
+        if sess.is_authenticated() && state.account.current_epoch() == auth_epoch {
             Some(sess.clone_shallow())
         } else {
             None
@@ -3298,9 +3421,10 @@ pub(crate) async fn messages_load(
                 thread_id: thread_id.clone(),
                 kind,
                 limit,
+                auth_epoch,
             };
             remote_has_more = sync_remote_thread_history(&ctx).await;
-            if remote_has_more.is_some() {
+            if remote_has_more.is_some() && state.account.current_epoch() == auth_epoch {
                 let r = reader.clone();
                 let tid = thread_id.clone();
                 cached = tokio::task::spawn_blocking(move || {
@@ -3328,16 +3452,12 @@ pub(crate) async fn messages_load(
                 thread_id: thread_id.clone(),
                 kind,
                 limit,
+                auth_epoch,
             };
             let bg_reader = reader.clone();
-            let account_epoch = state.account.current_epoch();
             tokio::spawn(async move {
                 let sync_res = sync_remote_thread_history(&ctx).await;
-                let still_same_epoch = ctx
-                    .app
-                    .try_state::<AppState>()
-                    .is_none_or(|st| st.account.current_epoch() == account_epoch);
-                if !still_same_epoch {
+                if !is_matching_account_epoch(&ctx.app, Some(ctx.auth_epoch)) {
                     return;
                 }
                 let tid = ctx.thread_id.clone();
@@ -3350,6 +3470,9 @@ pub(crate) async fn messages_load(
                 .await
                 .ok()
                 .flatten();
+                if !is_matching_account_epoch(&ctx.app, Some(ctx.auth_epoch)) {
+                    return;
+                }
                 if let Some(mut msgs) = latest {
                     let synced_has_more = msgs.len() > ctx.limit || sync_res.unwrap_or(prev_has_more);
                     if msgs.len() > ctx.limit {
@@ -3406,53 +3529,68 @@ pub(crate) async fn messages_load(
                 .await
                 {
                     Ok(mut page) => {
-                        let hit_clear_watermark = {
-                            let r = reader.clone();
-                            let tid = thread_id.clone();
-                            let ts_list: Vec<i64> = page.messages.iter().map(|m| m.ts).collect();
-                            tokio::task::spawn_blocking(move || {
-                                ts_list.into_iter().any(|ts| r.is_ts_cleared(&tid, ts))
-                            })
-                            .await
-                            .unwrap_or(false)
-                        };
-                        remote_has_more = Some(page.has_more && !hit_clear_watermark);
-                        if !page.messages.is_empty() {
-                            resolve_and_upsert_remote_messages(
-                                &app,
-                                &state.store,
-                                &sess,
-                                &thread_id,
-                                kind,
-                                &mut page.messages,
-                                false,
-                            )
-                            .await;
-                            let r = reader.clone();
-                            let tid = thread_id.clone();
-                            let b_mid = before_msg_id.clone();
-                            cached = tokio::task::spawn_blocking(move || {
-                                r.load_messages_before(&tid, before_ts, b_mid.as_deref(), limit + 1)
-                                    .map_err(|e| e.to_string())
-                            })
-                            .await
-                            .map_err(|e| e.to_string())??;
+                        if state.account.current_epoch() == auth_epoch {
+                            let hit_clear_watermark = {
+                                let r = reader.clone();
+                                let tid = thread_id.clone();
+                                let ts_list: Vec<i64> =
+                                    page.messages.iter().map(|m| m.ts).collect();
+                                tokio::task::spawn_blocking(move || {
+                                    ts_list.into_iter().any(|ts| r.is_ts_cleared(&tid, ts))
+                                })
+                                .await
+                                .unwrap_or(false)
+                            };
+                            remote_has_more = Some(page.has_more && !hit_clear_watermark);
+                            if !page.messages.is_empty()
+                                && state.account.current_epoch() == auth_epoch
+                            {
+                                resolve_and_upsert_remote_messages(
+                                    &app,
+                                    &state.store,
+                                    &sess,
+                                    &thread_id,
+                                    kind,
+                                    &mut page.messages,
+                                    false,
+                                    Some(auth_epoch),
+                                )
+                                .await;
+                                if state.account.current_epoch() == auth_epoch {
+                                    let r = reader.clone();
+                                    let tid = thread_id.clone();
+                                    let b_mid = before_msg_id.clone();
+                                    cached = tokio::task::spawn_blocking(move || {
+                                        r.load_messages_before(
+                                            &tid,
+                                            before_ts,
+                                            b_mid.as_deref(),
+                                            limit + 1,
+                                        )
+                                        .map_err(|e| e.to_string())
+                                    })
+                                    .await
+                                    .map_err(|e| e.to_string())??;
+                                }
+                            }
                         }
                     }
                     Err(e) => {
                         if let Some(code) = expired_code(&e) {
-                            let reason = format!(
-                                "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
-                            );
-                            clear_expired_session(
-                                &app,
-                                &state.session,
-                                Some(&state.ws_task),
-                                &state.paths,
-                                reason,
-                                true,
-                            )
-                            .await;
+                            if state.account.current_epoch() == auth_epoch {
+                                let reason = format!(
+                                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                                );
+                                clear_expired_session(
+                                    &app,
+                                    &state.session,
+                                    Some(&state.ws_task),
+                                    &state.paths,
+                                    reason,
+                                    true,
+                                )
+                                .await;
+                            }
                         } else {
                             eprintln!(
                                 "[teza][history] getoldv2 failed (kind={kind:?}): {e}"
@@ -3721,6 +3859,15 @@ pub(crate) fn shift_text_styles_for_trimmed_text(
     (!sanitized.is_empty()).then_some(sanitized)
 }
 
+pub(crate) fn ensure_not_passcode_locked(passcode_locked: &AtomicBool) -> Result<(), String> {
+    if passcode_locked.load(Ordering::Relaxed) {
+        return Err(
+            "Ứng dụng đang bị khóa bằng mật khẩu. Vui lòng mở khóa trước khi gửi tin nhắn.".into(),
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn message_send_text(
@@ -3732,6 +3879,7 @@ pub(crate) async fn message_send_text(
     urgency: Option<u8>,
     text_styles: Option<Vec<TextStyleSpanDto>>,
 ) -> Result<MessageDto, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("Tin nhắn không được để trống".into());
@@ -8044,5 +8192,21 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_not_passcode_locked_blocks_sending_while_locked() {
+        let locked = AtomicBool::new(false);
+        assert!(ensure_not_passcode_locked(&locked).is_ok());
+
+        locked.store(true, Ordering::Relaxed);
+        let err = ensure_not_passcode_locked(&locked).unwrap_err();
+        assert_eq!(
+            err,
+            "Ứng dụng đang bị khóa bằng mật khẩu. Vui lòng mở khóa trước khi gửi tin nhắn."
+        );
+
+        locked.store(false, Ordering::Relaxed);
+        assert!(ensure_not_passcode_locked(&locked).is_ok());
     }
 }

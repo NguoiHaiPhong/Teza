@@ -37,9 +37,23 @@ use crate::commands::chat::{persist_recovered_last_messages, resolve_and_upsert_
 use crate::delta::{emit_core_delta, CoreDeltaOp, ThreadDeltaPatch};
 use crate::file_dialog;
 use crate::runtime::{
-    chrono_now_ms, clear_expired_session, expired_code, main_window_hwnd, AppState, TempFileGuard,
-    ThreadMessagesSyncedPayload,
+    chrono_now_ms, clear_expired_session, expired_code, is_matching_account_epoch,
+    main_window_hwnd, AppState, TempFileGuard, ThreadMessagesSyncedPayload,
 };
+
+fn is_matching_account_epoch_opt<R: tauri::Runtime>(
+    app: Option<&AppHandle<R>>,
+    expected_epoch: Option<u64>,
+) -> bool {
+    match (app, expected_epoch) {
+        (Some(a), Some(exp)) => {
+            a.try_state::<AppState>()
+                .map(|st| st.account.current_epoch())
+                == Some(exp)
+        }
+        _ => true,
+    }
+}
 
 pub(crate) const GDRIVE_MEDIA_SYNC_BATCH_LIMIT: usize = 50;
 pub(crate) const GDRIVE_CLOUD_DELETE_BATCH_LIMIT: usize = 100;
@@ -240,7 +254,7 @@ impl GDriveRuntime {
         self.sync_notify.notify_one();
     }
 
-    fn cancel_active_operations(&self) {
+    pub(crate) fn cancel_active_operations(&self) {
         self.cancel_tx.send_modify(|v| *v = v.wrapping_add(1));
         self.oauth_cancel.notify_waiters();
     }
@@ -589,14 +603,25 @@ pub(crate) async fn run_gdrive_sync_cycle(
             uid_opt: Option<String>,
             sync_media: bool,
             sync_history: bool,
+            cancel_rx: tokio::sync::watch::Receiver<u64>,
         },
         NotConnected,
         VaultLocked,
         Skip,
     }
+    let expected_epoch = app
+        .try_state::<AppState>()
+        .map(|st| st.account.current_epoch());
     let prep = {
         let mut inner = gdrive.inner.lock().await;
-        if inner.tokens.is_none() {
+        // Subscribe to cancellation watch WHILE holding `gdrive.inner` BEFORE reading
+        // `master_key` / `uid_opt` so logout / account switch / relay toggle can never
+        // race past subscription and leave this cycle mutating a newly bound store.
+        let mut cancel_rx = gdrive.cancel_tx.subscribe();
+        let _ = cancel_rx.borrow_and_update();
+        if !is_matching_account_epoch(app, expected_epoch) {
+            SyncPrep::Skip
+        } else if inner.tokens.is_none() {
             SyncPrep::NotConnected
         } else if let Some(mk) = inner.master_key.clone() {
             if (!force && !inner.config.sync_enabled)
@@ -618,19 +643,21 @@ pub(crate) async fn run_gdrive_sync_cycle(
                     uid_opt: inner.uid.clone(),
                     sync_media: inner.config.sync_media,
                     sync_history: inner.config.sync_history,
+                    cancel_rx,
                 }
             }
         } else {
             SyncPrep::VaultLocked
         }
     };
-    let (master_key, uid_opt, sync_media, sync_history) = match prep {
+    let (master_key, uid_opt, sync_media, sync_history, mut cancel_rx) = match prep {
         SyncPrep::Ready {
             master_key,
             uid_opt,
             sync_media,
             sync_history,
-        } => (master_key, uid_opt, sync_media, sync_history),
+            cancel_rx,
+        } => (master_key, uid_opt, sync_media, sync_history, cancel_rx),
         SyncPrep::NotConnected => {
             return if force {
                 Err(GDriveError::NotConnected.to_string())
@@ -650,21 +677,30 @@ pub(crate) async fn run_gdrive_sync_cycle(
         }
     };
 
-    let mut cancel_rx = gdrive.cancel_tx.subscribe();
-    let _ = cancel_rx.borrow_and_update();
-    let _ = gdrive.emit_status(app, false, store).await;
+    if is_matching_account_epoch(app, expected_epoch) {
+        let _ = gdrive.emit_status(app, false, store).await;
+    }
 
     let sync_body = async {
+        if !is_matching_account_epoch(app, expected_epoch) {
+            return Ok(SyncCycleOutcome::Cancelled);
+        }
         let relay_tokens = relay_cfg.lock().await.enabled;
-        let (mut tokens, _) = gdrive
+        let (mut tokens, token_uid) = gdrive
             .ensure_fresh_tokens(relay_tokens)
             .await
             .map_err(|e| e.to_string())?;
+        if token_uid != uid_opt || !is_matching_account_epoch(app, expected_epoch) {
+            return Ok(SyncCycleOutcome::Cancelled);
+        }
         let relay_folders = relay_cfg.lock().await.enabled;
         let folders = gdrive
             .ensure_folders_cached(relay_folders, &mut tokens, uid_opt.as_deref())
             .await
             .map_err(|e| e.to_string())?;
+        if !is_matching_account_epoch(app, expected_epoch) {
+            return Ok(SyncCycleOutcome::Cancelled);
+        }
 
         if let Some((reset_blobs, reset_history)) = gdrive
             .client
@@ -672,13 +708,18 @@ pub(crate) async fn run_gdrive_sync_cycle(
         {
             {
                 let guard = store.lock().await;
+                if !is_matching_account_epoch(app, expected_epoch) {
+                    return Ok(SyncCycleOutcome::Cancelled);
+                }
                 guard
                     .reset_gdrive_sync_state_for_vault_recovery(reset_blobs, reset_history)
                     .map_err(|e| e.to_string())?;
             }
             if reset_history {
                 let mut inner = gdrive.inner.lock().await;
-                inner.last_history_sync_ts = None;
+                if inner.uid == uid_opt && is_matching_account_epoch(app, expected_epoch) {
+                    inner.last_history_sync_ts = None;
+                }
             }
         }
 
@@ -689,8 +730,14 @@ pub(crate) async fn run_gdrive_sync_cycle(
         if sync_media {
             let media_res: Result<(), GDriveError> = async {
                 let vault = media_vault.read().await.clone();
+                if !is_matching_account_epoch(app, expected_epoch) {
+                    return Ok(());
+                }
                 let initial_pending = {
                     let guard = store.lock().await;
+                    if !is_matching_account_epoch(app, expected_epoch) {
+                        return Ok(());
+                    }
                     guard
                         .compute_cloud_media_breakdown()
                         .map(|b| b.pending_count)
@@ -699,18 +746,29 @@ pub(crate) async fn run_gdrive_sync_cycle(
                 if initial_pending > 0 {
                     {
                         let mut inner = gdrive.inner.lock().await;
+                        if inner.uid != uid_opt || !is_matching_account_epoch(app, expected_epoch) {
+                            return Ok(());
+                        }
                         inner.phase = GDRIVE_PHASE_UPLOADING_MEDIA.to_string();
                         inner.progress_done = 0;
                         inner.progress_total = initial_pending;
                     }
-                    let _ = gdrive.emit_status(app, false, store).await;
+                    if is_matching_account_epoch(app, expected_epoch) {
+                        let _ = gdrive.emit_status(app, false, store).await;
+                    }
 
                     let mut attempted = std::collections::HashSet::<String>::new();
                     let mut uploaded_count: u64 = 0;
                     let mut first_blob_err: Option<String> = None;
                     loop {
+                        if !is_matching_account_epoch(app, expected_epoch) {
+                            return Ok(());
+                        }
                         let batch = {
                             let guard = store.lock().await;
+                            if !is_matching_account_epoch(app, expected_epoch) {
+                                return Ok(());
+                            }
                             guard
                                 .list_pending_cloud_uploads(GDRIVE_MEDIA_SYNC_BATCH_LIMIT)
                                 .map_err(|e| {
@@ -728,10 +786,19 @@ pub(crate) async fn run_gdrive_sync_cycle(
                         }
 
                         for obj in next_items {
+                            if !is_matching_account_epoch(app, expected_epoch) {
+                                return Ok(());
+                            }
                             let relay_step = relay_cfg.lock().await.enabled;
                             ensure_relay_disabled(relay_step)?;
 
-                            let (fresh_tokens, _) = gdrive.ensure_fresh_tokens(relay_step).await?;
+                            let (fresh_tokens, step_uid) =
+                                gdrive.ensure_fresh_tokens(relay_step).await?;
+                            if step_uid != uid_opt
+                                || !is_matching_account_epoch(app, expected_epoch)
+                            {
+                                return Ok(());
+                            }
                             tokens = fresh_tokens;
 
                             let blob_name = format!("{}.tzmb", obj.sha256);
@@ -761,6 +828,9 @@ pub(crate) async fn run_gdrive_sync_cycle(
                                     )
                                     .await
                                 {
+                                    if !is_matching_account_epoch(app, expected_epoch) {
+                                        return Ok(());
+                                    }
                                     let missing_on_disk = obj
                                         .local_rel_path
                                         .as_deref()
@@ -768,15 +838,19 @@ pub(crate) async fn run_gdrive_sync_cycle(
                                         .is_some_and(|p| !p.exists());
                                     if missing_on_disk {
                                         let guard = store.lock().await;
-                                        let _ = guard.mark_media_evicted(&obj.sha256);
+                                        if is_matching_account_epoch(app, expected_epoch) {
+                                            let _ = guard.mark_media_evicted(&obj.sha256);
+                                        }
                                         continue;
                                     }
                                     {
                                         let guard = store.lock().await;
-                                        let _ = guard.record_media_cloud_upload_failure(
-                                            &obj.sha256,
-                                            chrono_now_ms(),
-                                        );
+                                        if is_matching_account_epoch(app, expected_epoch) {
+                                            let _ = guard.record_media_cloud_upload_failure(
+                                                &obj.sha256,
+                                                chrono_now_ms(),
+                                            );
+                                        }
                                     }
                                     if first_blob_err.is_none() {
                                         first_blob_err = Some(format!(
@@ -807,6 +881,9 @@ pub(crate) async fn run_gdrive_sync_cycle(
                             let synced_ts = chrono_now_ms();
                             {
                                 let guard = store.lock().await;
+                                if !is_matching_account_epoch(app, expected_epoch) {
+                                    return Ok(());
+                                }
                                 guard
                                     .mark_media_cloud_synced(
                                         &obj.sha256,
@@ -824,12 +901,19 @@ pub(crate) async fn run_gdrive_sync_cycle(
                             uploaded_count = uploaded_count.saturating_add(1);
                             {
                                 let mut inner = gdrive.inner.lock().await;
+                                if inner.uid != uid_opt
+                                    || !is_matching_account_epoch(app, expected_epoch)
+                                {
+                                    return Ok(());
+                                }
                                 inner.progress_done = uploaded_count;
                                 if inner.progress_total < uploaded_count {
                                     inner.progress_total = uploaded_count;
                                 }
                             }
-                            let _ = gdrive.emit_status(app, false, store).await;
+                            if is_matching_account_epoch(app, expected_epoch) {
+                                let _ = gdrive.emit_status(app, false, store).await;
+                            }
                         }
                     }
                     if let Some(err_msg) = first_blob_err {
@@ -839,6 +923,9 @@ pub(crate) async fn run_gdrive_sync_cycle(
                 Ok(())
             }
             .await;
+            if !is_matching_account_epoch(app, expected_epoch) {
+                return Ok(SyncCycleOutcome::Cancelled);
+            }
             if let Err(err) = media_res {
                 if matches!(err, GDriveError::RelayBlocked) {
                     return Err(err.to_string());
@@ -850,25 +937,39 @@ pub(crate) async fn run_gdrive_sync_cycle(
         // 2. Sync encrypted delta message history (pull unseen remote deltas + push local changes,
         //    recalls/mutations via updated_ts, and message/thread deletion tombstones)
         if sync_history {
+            if !is_matching_account_epoch(app, expected_epoch) {
+                return Ok(SyncCycleOutcome::Cancelled);
+            }
             let relay_hist = relay_cfg.lock().await.enabled;
             check_gdrive_relay_gate(relay_hist)?;
 
             {
                 let mut inner = gdrive.inner.lock().await;
+                if inner.uid != uid_opt || !is_matching_account_epoch(app, expected_epoch) {
+                    return Ok(SyncCycleOutcome::Cancelled);
+                }
                 inner.phase = GDRIVE_PHASE_SYNCING_HISTORY.to_string();
                 inner.progress_done = 0;
                 inner.progress_total = 0;
             }
-            let _ = gdrive.emit_status(app, false, store).await;
+            if is_matching_account_epoch(app, expected_epoch) {
+                let _ = gdrive.emit_status(app, false, store).await;
+            }
 
-            let (fresh_tokens, _) = gdrive
+            let (fresh_tokens, hist_uid) = gdrive
                 .ensure_fresh_tokens(relay_hist)
                 .await
                 .map_err(|e| e.to_string())?;
+            if hist_uid != uid_opt || !is_matching_account_epoch(app, expected_epoch) {
+                return Ok(SyncCycleOutcome::Cancelled);
+            }
             tokens = fresh_tokens;
 
             let last_hist_ts = {
                 let guard = store.lock().await;
+                if !is_matching_account_epoch(app, expected_epoch) {
+                    return Ok(SyncCycleOutcome::Cancelled);
+                }
                 guard
                     .get_gdrive_last_history_sync_ts()
                     .ok()
@@ -876,6 +977,10 @@ pub(crate) async fn run_gdrive_sync_cycle(
                     .unwrap_or(0)
             };
 
+            let vault_for_hist = media_vault.read().await.clone();
+            if !is_matching_account_epoch(app, expected_epoch) {
+                return Ok(SyncCycleOutcome::Cancelled);
+            }
             let report = gdrive
                 .client
                 .sync_history_deltas(
@@ -891,21 +996,36 @@ pub(crate) async fn run_gdrive_sync_cycle(
                 .await
                 .map_err(|e| e.to_string())?;
 
+            if !is_matching_account_epoch(app, expected_epoch) {
+                return Ok(SyncCycleOutcome::Cancelled);
+            }
             let persisted_hist_ts = {
                 let guard = store.lock().await;
+                if !is_matching_account_epoch(app, expected_epoch) {
+                    return Ok(SyncCycleOutcome::Cancelled);
+                }
                 guard.get_gdrive_last_history_sync_ts().ok().flatten()
             };
             {
                 let mut inner = gdrive.inner.lock().await;
+                if inner.uid != uid_opt || !is_matching_account_epoch(app, expected_epoch) {
+                    return Ok(SyncCycleOutcome::Cancelled);
+                }
                 if let Some(ts) = persisted_hist_ts {
                     inner.last_history_sync_ts = Some(ts);
                 } else if report.new_last_history_sync_ts > 0 {
                     inner.last_history_sync_ts = Some(report.new_last_history_sync_ts);
                 }
             }
-            if !report.orphaned_local_paths.is_empty() {
-                let vault = media_vault.read().await.clone();
-                vault.unlink_rel_paths(&report.orphaned_local_paths).await;
+            if !report.orphaned_local_paths.is_empty()
+                && is_matching_account_epoch(app, expected_epoch)
+            {
+                vault_for_hist
+                    .unlink_rel_paths(&report.orphaned_local_paths)
+                    .await;
+            }
+            if !is_matching_account_epoch(app, expected_epoch) {
+                return Ok(SyncCycleOutcome::Cancelled);
             }
             if !report.deleted_thread_ids.is_empty() {
                 for tid in &report.deleted_thread_ids {
@@ -931,20 +1051,29 @@ pub(crate) async fn run_gdrive_sync_cycle(
         // 3. Prune unreferenced cloud media blobs queued by recall / local delete / thread delete.
         //    Runs AFTER sync_history so remote deltas are merged before verifying zero references.
         {
+            if !is_matching_account_epoch(app, expected_epoch) {
+                return Ok(SyncCycleOutcome::Cancelled);
+            }
             let relay_prune = relay_cfg.lock().await.enabled;
             check_gdrive_relay_gate(relay_prune)?;
             let has_pending_deletes = {
                 let guard = store.lock().await;
+                if !is_matching_account_epoch(app, expected_epoch) {
+                    return Ok(SyncCycleOutcome::Cancelled);
+                }
                 guard
                     .list_pending_cloud_deletes(1)
                     .map(|rows| !rows.is_empty())
                     .unwrap_or(false)
             };
             if has_pending_deletes {
-                let (fresh_tokens, _) = gdrive
+                let (fresh_tokens, prune_uid) = gdrive
                     .ensure_fresh_tokens(relay_prune)
                     .await
                     .map_err(|e| e.to_string())?;
+                if prune_uid != uid_opt || !is_matching_account_epoch(app, expected_epoch) {
+                    return Ok(SyncCycleOutcome::Cancelled);
+                }
                 tokens = fresh_tokens;
                 match gdrive
                     .client
@@ -967,13 +1096,22 @@ pub(crate) async fn run_gdrive_sync_cycle(
             }
         }
 
+        if !is_matching_account_epoch(app, expected_epoch) {
+            return Ok(SyncCycleOutcome::Cancelled);
+        }
         let now_ms = chrono_now_ms();
         {
             let guard = store.lock().await;
+            if !is_matching_account_epoch(app, expected_epoch) {
+                return Ok(SyncCycleOutcome::Cancelled);
+            }
             let _ = guard.set_gdrive_last_sync_ts(now_ms);
         }
         {
             let mut inner = gdrive.inner.lock().await;
+            if inner.uid != uid_opt || !is_matching_account_epoch(app, expected_epoch) {
+                return Ok(SyncCycleOutcome::Cancelled);
+            }
             inner.last_sync_ts = Some(now_ms);
         }
         if let Some(err) = media_err {
@@ -991,33 +1129,51 @@ pub(crate) async fn run_gdrive_sync_cycle(
     let relay_after = relay_cfg.lock().await.enabled;
     match outcome {
         Ok(SyncCycleOutcome::Finished) => {
-            {
+            let same_account = {
                 let mut inner = gdrive.inner.lock().await;
-                inner.syncing = false;
-                inner.phase = if relay_after {
-                    GDRIVE_PHASE_PAUSED_RELAY.to_string()
+                if inner.uid == uid_opt && is_matching_account_epoch(app, expected_epoch) {
+                    inner.syncing = false;
+                    inner.phase = if relay_after {
+                        GDRIVE_PHASE_PAUSED_RELAY.to_string()
+                    } else {
+                        GDRIVE_PHASE_IDLE.to_string()
+                    };
+                    inner.progress_done = 0;
+                    inner.progress_total = 0;
+                    inner.last_error = None;
+                    true
                 } else {
-                    GDRIVE_PHASE_IDLE.to_string()
-                };
-                inner.progress_done = 0;
-                inner.progress_total = 0;
-                inner.last_error = None;
+                    false
+                }
+            };
+            if same_account {
+                Ok(gdrive.emit_status(app, relay_after, store).await)
+            } else {
+                Ok(gdrive.snapshot_status(relay_after, store).await)
             }
-            Ok(gdrive.emit_status(app, relay_after, store).await)
         }
         Ok(SyncCycleOutcome::Cancelled) => {
-            {
+            let same_account = {
                 let mut inner = gdrive.inner.lock().await;
-                inner.syncing = false;
-                inner.phase = if relay_after {
-                    GDRIVE_PHASE_PAUSED_RELAY.to_string()
+                if inner.uid == uid_opt && is_matching_account_epoch(app, expected_epoch) {
+                    inner.syncing = false;
+                    inner.phase = if relay_after {
+                        GDRIVE_PHASE_PAUSED_RELAY.to_string()
+                    } else {
+                        GDRIVE_PHASE_IDLE.to_string()
+                    };
+                    inner.progress_done = 0;
+                    inner.progress_total = 0;
+                    true
                 } else {
-                    GDRIVE_PHASE_IDLE.to_string()
-                };
-                inner.progress_done = 0;
-                inner.progress_total = 0;
-            }
-            let status = gdrive.emit_status(app, relay_after, store).await;
+                    false
+                }
+            };
+            let status = if same_account {
+                gdrive.emit_status(app, relay_after, store).await
+            } else {
+                gdrive.snapshot_status(relay_after, store).await
+            };
             if force && relay_after {
                 Err(GDriveError::RelayBlocked.to_string())
             } else {
@@ -1025,20 +1181,27 @@ pub(crate) async fn run_gdrive_sync_cycle(
             }
         }
         Err(err_msg) => {
-            {
+            let same_account = {
                 let mut inner = gdrive.inner.lock().await;
-                inner.syncing = false;
-                if relay_after {
-                    inner.phase = GDRIVE_PHASE_PAUSED_RELAY.to_string();
-                    inner.last_error = None;
+                if inner.uid == uid_opt && is_matching_account_epoch(app, expected_epoch) {
+                    inner.syncing = false;
+                    if relay_after {
+                        inner.phase = GDRIVE_PHASE_PAUSED_RELAY.to_string();
+                        inner.last_error = None;
+                    } else {
+                        inner.phase = GDRIVE_PHASE_ERROR.to_string();
+                        inner.last_error = Some(err_msg.clone());
+                    }
+                    inner.progress_done = 0;
+                    inner.progress_total = 0;
+                    true
                 } else {
-                    inner.phase = GDRIVE_PHASE_ERROR.to_string();
-                    inner.last_error = Some(err_msg.clone());
+                    false
                 }
-                inner.progress_done = 0;
-                inner.progress_total = 0;
+            };
+            if same_account {
+                let _ = gdrive.emit_status(app, relay_after, store).await;
             }
-            let _ = gdrive.emit_status(app, relay_after, store).await;
             Err(if relay_after {
                 GDriveError::RelayBlocked.to_string()
             } else {
@@ -1167,6 +1330,9 @@ pub(crate) async fn rehydrate_cloud_object<R: tauri::Runtime>(
     kind: &str,
     msg_ref: Option<(&str, &str)>,
 ) -> Result<MediaObjectRecord, GDriveError> {
+    let expected_epoch = app
+        .and_then(|a| a.try_state::<AppState>())
+        .map(|st| st.account.current_epoch());
     let sha = candidate.obj.sha256.clone();
     let cloud_file_id = candidate
         .obj
@@ -1177,6 +1343,9 @@ pub(crate) async fn rehydrate_cloud_object<R: tauri::Runtime>(
 
     // Singleflight coordination per SHA-256 using watch::Receiver<bool> so Followers never miss Leader completion
     loop {
+        if !is_matching_account_epoch_opt(app, expected_epoch) {
+            return Err(GDriveError::NotConnected);
+        }
         enum RehydrateSlot<'a> {
             Leader(RehydrateLeaderGuard<'a>),
             Follower(tokio::sync::watch::Receiver<bool>),
@@ -1201,6 +1370,9 @@ pub(crate) async fn rehydrate_cloud_object<R: tauri::Runtime>(
         match slot {
             RehydrateSlot::Follower(mut rx) => {
                 let _ = rx.wait_for(|&done| done).await;
+                if !is_matching_account_epoch_opt(app, expected_epoch) {
+                    return Err(GDriveError::NotConnected);
+                }
                 if let Some(hit) = try_rehydrate_local_hit(vault, store, &sha).await {
                     return Ok(hit);
                 }
@@ -1209,6 +1381,9 @@ pub(crate) async fn rehydrate_cloud_object<R: tauri::Runtime>(
                 }
                 let still_has_cloud = {
                     let guard = store.lock().await;
+                    if !is_matching_account_epoch_opt(app, expected_epoch) {
+                        return Err(GDriveError::NotConnected);
+                    }
                     guard
                         .get_media_object(&sha)
                         .ok()
@@ -1223,22 +1398,45 @@ pub(crate) async fn rehydrate_cloud_object<R: tauri::Runtime>(
             }
             RehydrateSlot::Leader(_leader_guard) => {
                 let result: Result<MediaObjectRecord, GDriveError> = async {
+                    if !is_matching_account_epoch_opt(app, expected_epoch) {
+                        return Err(GDriveError::NotConnected);
+                    }
                     if let Some(hit) = try_rehydrate_local_hit(vault, store, &sha).await {
                         return Ok(hit);
                     }
                     let relay_now = relay_cfg.lock().await.enabled;
                     ensure_relay_disabled(relay_now)?;
-                    let master_key = {
+                    let (master_key, initial_uid, mut cancel_rx) = {
                         let inner = gdrive.inner.lock().await;
+                        // Subscribe to cancellation watch WHILE holding `gdrive.inner` BEFORE reading
+                        // `master_key` / `uid` so logout or account switch cannot race past subscription.
+                        let mut cancel_rx = gdrive.cancel_tx.subscribe();
+                        let _ = cancel_rx.borrow_and_update();
+                        if !is_matching_account_epoch_opt(app, expected_epoch) {
+                            return Err(GDriveError::NotConnected);
+                        }
                         if inner.tokens.is_none() {
                             return Err(GDriveError::NotConnected);
                         }
-                        inner.master_key.clone().ok_or(GDriveError::VaultLocked)?
+                        let mk = inner.master_key.clone().ok_or(GDriveError::VaultLocked)?;
+                        (mk, inner.uid.clone(), cancel_rx)
                     };
-                    let (tokens, _) = gdrive.ensure_fresh_tokens(relay_now).await?;
+                    let (tokens, token_uid) = gdrive.ensure_fresh_tokens(relay_now).await?;
+                    if token_uid != initial_uid
+                        || cancel_rx.has_changed().unwrap_or(false)
+                        || !is_matching_account_epoch_opt(app, expected_epoch)
+                    {
+                        return Err(GDriveError::NotConnected);
+                    }
 
                     let set_rehydrating_phase = {
                         let mut inner = gdrive.inner.lock().await;
+                        if inner.uid != initial_uid
+                            || inner.tokens.is_none()
+                            || !is_matching_account_epoch_opt(app, expected_epoch)
+                        {
+                            return Err(GDriveError::NotConnected);
+                        }
                         if !inner.syncing {
                             inner.phase = GDRIVE_PHASE_REHYDRATING.to_string();
                             true
@@ -1246,54 +1444,86 @@ pub(crate) async fn rehydrate_cloud_object<R: tauri::Runtime>(
                             false
                         }
                     };
-                    if set_rehydrating_phase {
+                    if set_rehydrating_phase && is_matching_account_epoch_opt(app, expected_epoch) {
                         if let Some(app_h) = app {
                             let _ = gdrive.emit_status(app_h, false, store).await;
                         }
                     }
 
-                    let mut cancel_rx = gdrive.cancel_tx.subscribe();
-                    let _ = cancel_rx.borrow_and_update();
-
                     let tmp_guard =
                         TempFileGuard::new(vault.next_cloud_tmp_path("gdrive-dl", "tzmb"));
                     let relay_dl = relay_cfg.lock().await.enabled;
-                    let dl_res = tokio::select! {
-                        biased;
-                        _ = cancel_rx.changed() => Err(GDriveError::RelayBlocked),
-                        res = gdrive.client.download_file_to_path(
-                            relay_dl,
-                            &tokens.access_token,
-                            &cloud_file_id,
-                            tmp_guard.path(),
-                        ) => res,
+                    let dl_res = if cancel_rx.has_changed().unwrap_or(false)
+                        || !is_matching_account_epoch_opt(app, expected_epoch)
+                    {
+                        Err(GDriveError::NotConnected)
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = cancel_rx.changed() => Err(GDriveError::RelayBlocked),
+                            res = gdrive.client.download_file_to_path(
+                                relay_dl,
+                                &tokens.access_token,
+                                &cloud_file_id,
+                                tmp_guard.path(),
+                            ) => res,
+                        }
                     };
 
                     if set_rehydrating_phase {
                         let relay_after = relay_cfg.lock().await.enabled;
-                        {
+                        let same_account = {
                             let mut inner = gdrive.inner.lock().await;
-                            if inner.phase == GDRIVE_PHASE_REHYDRATING {
-                                inner.phase = if relay_after {
-                                    GDRIVE_PHASE_PAUSED_RELAY.to_string()
-                                } else {
-                                    GDRIVE_PHASE_IDLE.to_string()
-                                };
+                            if inner.uid == initial_uid
+                                && is_matching_account_epoch_opt(app, expected_epoch)
+                            {
+                                if inner.phase == GDRIVE_PHASE_REHYDRATING {
+                                    inner.phase = if relay_after {
+                                        GDRIVE_PHASE_PAUSED_RELAY.to_string()
+                                    } else {
+                                        GDRIVE_PHASE_IDLE.to_string()
+                                    };
+                                }
+                                true
+                            } else {
+                                false
                             }
-                        }
-                        if let Some(app_h) = app {
-                            let _ = gdrive.emit_status(app_h, relay_after, store).await;
+                        };
+                        if same_account {
+                            if let Some(app_h) = app {
+                                let _ = gdrive.emit_status(app_h, relay_after, store).await;
+                            }
                         }
                     }
 
                     match dl_res {
                         Ok(_) => {}
                         Err(GDriveError::NotFound) => {
-                            let guard = store.lock().await;
-                            let _ = guard.clear_media_cloud_links(std::slice::from_ref(&sha));
+                            let same_uid = {
+                                let inner = gdrive.inner.lock().await;
+                                inner.uid == initial_uid
+                            };
+                            if same_uid && is_matching_account_epoch_opt(app, expected_epoch) {
+                                let guard = store.lock().await;
+                                if is_matching_account_epoch_opt(app, expected_epoch) {
+                                    let _ = guard
+                                        .clear_media_cloud_links(std::slice::from_ref(&sha));
+                                }
+                            }
                             return Err(GDriveError::NotFound);
                         }
                         Err(e) => return Err(e),
+                    }
+
+                    let still_same_account = {
+                        let inner = gdrive.inner.lock().await;
+                        inner.uid == initial_uid
+                            && inner.tokens.is_some()
+                            && !cancel_rx.has_changed().unwrap_or(false)
+                            && is_matching_account_epoch_opt(app, expected_epoch)
+                    };
+                    if !still_same_account {
+                        return Err(GDriveError::NotConnected);
                     }
 
                     let eff_kind = if candidate.obj.kind.trim().is_empty() {
@@ -1329,7 +1559,9 @@ pub(crate) async fn rehydrate_cloud_object<R: tauri::Runtime>(
                         .map_err(|e| GDriveError::Other(e.to_string()))?;
                     drop(tmp_guard);
 
-                    if vault.config().quota_mb > 0 {
+                    if vault.config().quota_mb > 0
+                        && is_matching_account_epoch_opt(app, expected_epoch)
+                    {
                         let _ = vault
                             .run_lru_eviction_excluding(store, Some(&obj.sha256))
                             .await;
@@ -1360,8 +1592,18 @@ pub(crate) async fn resolve_media_with_tier2_gdrive<R: tauri::Runtime, F>(
 where
     F: FnMut(u64, Option<u64>),
 {
+    let expected_epoch = app
+        .and_then(|a| a.try_state::<AppState>())
+        .map(|st| st.account.current_epoch());
+    if !is_matching_account_epoch_opt(app, expected_epoch) {
+        return Err(anyhow::anyhow!("Phiên tài khoản đã thay đổi"));
+    }
+
     // Fast Tier 1 local hit check when a cloud record already knows CDN is expired
     if let Some(candidate) = lookup_cloud_candidate(store, url, kind, msg_ref).await {
+        if !is_matching_account_epoch_opt(app, expected_epoch) {
+            return Err(anyhow::anyhow!("Phiên tài khoản đã thay đổi"));
+        }
         if candidate.obj.local_state == MEDIA_LOCAL_STATE_MISSING && candidate.cdn_expired {
             let relay_enabled = relay_cfg.lock().await.enabled;
             if !relay_enabled && gdrive.is_connected_and_unlocked().await {
@@ -1382,18 +1624,30 @@ where
         }
     }
 
+    if !is_matching_account_epoch_opt(app, expected_epoch) {
+        return Err(anyhow::anyhow!("Phiên tài khoản đã thay đổi"));
+    }
     match vault
         .ensure_cached_url(session, store, url, kind, msg_ref, on_progress)
         .await
     {
         Ok(obj) => {
+            if !is_matching_account_epoch_opt(app, expected_epoch) {
+                return Err(anyhow::anyhow!("Phiên tài khoản đã thay đổi"));
+            }
             if obj.cloud_file_id.is_none() {
                 gdrive.notify_sync();
             }
             Ok(obj)
         }
         Err(primary_err) => {
+            if !is_matching_account_epoch_opt(app, expected_epoch) {
+                return Err(anyhow::anyhow!("Phiên tài khoản đã thay đổi"));
+            }
             let candidate = lookup_cloud_candidate(store, url, kind, msg_ref).await;
+            if !is_matching_account_epoch_opt(app, expected_epoch) {
+                return Err(anyhow::anyhow!("Phiên tài khoản đã thay đổi"));
+            }
             let relay_enabled = relay_cfg.lock().await.enabled;
             let gdrive_ready = if relay_enabled {
                 false
@@ -1518,13 +1772,21 @@ pub(crate) async fn gdrive_connect_start(
     let relay_check = state.relay_cfg.lock().await.enabled;
     check_gdrive_relay_gate(relay_check)?;
 
+    let auth_epoch = state.account.current_epoch();
     let current_uid = {
         let sess = state.session.lock().await;
         let u = sess.profile.uid.trim();
         (!u.is_empty()).then(|| u.to_string())
     };
-    let (oauth_cfg, uid_opt) = {
+    let (oauth_cfg, uid_opt, mut cancel_rx) = {
         let mut inner = state.gdrive.inner.lock().await;
+        // Subscribe to cancellation watch WHILE holding `gdrive.inner` BEFORE reading `uid`
+        // so disconnect / cancel / logout / account switch can never miss cancellation.
+        let mut cancel_rx = state.gdrive.cancel_tx.subscribe();
+        let _ = cancel_rx.borrow_and_update();
+        if state.account.current_epoch() != auth_epoch {
+            return Err(GDriveError::AuthCancelled.to_string());
+        }
         if current_uid.is_some() {
             inner.uid = current_uid;
         }
@@ -1532,7 +1794,7 @@ pub(crate) async fn gdrive_connect_start(
             .config
             .resolve_oauth_config()
             .map_err(|e| e.to_string())?;
-        (oauth_cfg, inner.uid.clone())
+        (oauth_cfg, inner.uid.clone(), cancel_rx)
     };
 
     let flow = OAuthLoopbackFlow::bind(relay_check, &oauth_cfg.client_id)
@@ -1540,13 +1802,14 @@ pub(crate) async fn gdrive_connect_start(
         .map_err(|e| e.to_string())?;
     let auth_url = flow.auth_url.clone();
 
-    // Subscribe to cancellation watch BEFORE launching the browser so Relay-ON or disconnect
-    // during `open_url_with_shell` can never miss cancellation and leave the listener blocked.
-    let mut cancel_rx = state.gdrive.cancel_tx.subscribe();
-    let _ = cancel_rx.borrow_and_update();
-
     {
         let mut inner = state.gdrive.inner.lock().await;
+        if state.account.current_epoch() != auth_epoch
+            || inner.uid != uid_opt
+            || cancel_rx.has_changed().unwrap_or(false)
+        {
+            return Err(GDriveError::AuthCancelled.to_string());
+        }
         inner.phase = GDRIVE_PHASE_CONNECTING.to_string();
         inner.last_error = None;
     }
@@ -1558,23 +1821,32 @@ pub(crate) async fn gdrive_connect_start(
         .and_then(|r| r);
     if let Err(err_msg) = open_res {
         let relay_now = state.relay_cfg.lock().await.enabled;
-        {
+        let same_account = {
             let mut inner = state.gdrive.inner.lock().await;
-            inner.phase = if relay_now {
-                GDRIVE_PHASE_PAUSED_RELAY.to_string()
+            if state.account.current_epoch() == auth_epoch && inner.uid == uid_opt {
+                inner.phase = if relay_now {
+                    GDRIVE_PHASE_PAUSED_RELAY.to_string()
+                } else {
+                    GDRIVE_PHASE_ERROR.to_string()
+                };
+                inner.last_error = if relay_now { None } else { Some(err_msg.clone()) };
+                true
             } else {
-                GDRIVE_PHASE_ERROR.to_string()
-            };
-            inner.last_error = if relay_now { None } else { Some(err_msg.clone()) };
+                false
+            }
+        };
+        if same_account {
+            let _ = state.gdrive.emit_status(&app, relay_now, &state.store).await;
         }
-        let _ = state.gdrive.emit_status(&app, relay_now, &state.store).await;
         return Err(err_msg);
     }
 
     let relay_before_wait = state.relay_cfg.lock().await.enabled;
     let wait_res = if relay_before_wait {
         Err(GDriveError::RelayBlocked)
-    } else if cancel_rx.has_changed().unwrap_or(false) {
+    } else if cancel_rx.has_changed().unwrap_or(false)
+        || state.account.current_epoch() != auth_epoch
+    {
         Err(GDriveError::AuthCancelled)
     } else {
         tokio::select! {
@@ -1599,25 +1871,36 @@ pub(crate) async fn gdrive_connect_start(
             } else {
                 e.to_string()
             };
-            {
+            let same_account = {
                 let mut inner = state.gdrive.inner.lock().await;
-                inner.phase = if relay_now {
-                    GDRIVE_PHASE_PAUSED_RELAY.to_string()
+                if state.account.current_epoch() == auth_epoch && inner.uid == uid_opt {
+                    inner.phase = if relay_now {
+                        GDRIVE_PHASE_PAUSED_RELAY.to_string()
+                    } else {
+                        GDRIVE_PHASE_IDLE.to_string()
+                    };
+                    inner.last_error = if relay_now
+                        || matches!(e, GDriveError::AuthCancelled | GDriveError::RelayBlocked)
+                    {
+                        None
+                    } else {
+                        Some(err_msg.clone())
+                    };
+                    true
                 } else {
-                    GDRIVE_PHASE_IDLE.to_string()
-                };
-                inner.last_error = if relay_now
-                    || matches!(e, GDriveError::AuthCancelled | GDriveError::RelayBlocked)
-                {
-                    None
-                } else {
-                    Some(err_msg.clone())
-                };
+                    false
+                }
+            };
+            if same_account {
+                let _ = state.gdrive.emit_status(&app, relay_now, &state.store).await;
             }
-            let _ = state.gdrive.emit_status(&app, relay_now, &state.store).await;
             return Err(err_msg);
         }
     };
+
+    if cancel_rx.has_changed().unwrap_or(false) || state.account.current_epoch() != auth_epoch {
+        return Err(GDriveError::AuthCancelled.to_string());
+    }
 
     let relay_after_cb = state.relay_cfg.lock().await.enabled;
     if let Err(err_msg) = check_gdrive_relay_gate(relay_after_cb) {
@@ -1631,7 +1914,7 @@ pub(crate) async fn gdrive_connect_start(
         let _ = main_win.set_focus();
     }
 
-    let setup_res: Result<(GDriveTokens, bool, Option<String>), GDriveError> = async {
+    let setup_fut = async {
         let mut tokens = state
             .gdrive
             .client
@@ -1683,8 +1966,19 @@ pub(crate) async fn gdrive_connect_start(
             connect_warning = Some(GDriveError::StorageQuotaExceeded.to_string());
         }
         Ok((tokens, has_manifest, connect_warning))
-    }
-    .await;
+    };
+
+    let setup_res: Result<(GDriveTokens, bool, Option<String>), GDriveError> = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => {
+            if state.relay_cfg.lock().await.enabled {
+                Err(GDriveError::RelayBlocked)
+            } else {
+                Err(GDriveError::AuthCancelled)
+            }
+        }
+        res = setup_fut => res,
+    };
 
     let (tokens, has_manifest, connect_warning) = match setup_res {
         Ok(triple) => triple,
@@ -1695,16 +1989,31 @@ pub(crate) async fn gdrive_connect_start(
             } else {
                 e.to_string()
             };
-            {
+            let same_account = {
                 let mut inner = state.gdrive.inner.lock().await;
-                inner.phase = if relay_now {
-                    GDRIVE_PHASE_PAUSED_RELAY.to_string()
+                if state.account.current_epoch() == auth_epoch && inner.uid == uid_opt {
+                    inner.phase = if relay_now {
+                        GDRIVE_PHASE_PAUSED_RELAY.to_string()
+                    } else if matches!(e, GDriveError::AuthCancelled) {
+                        GDRIVE_PHASE_IDLE.to_string()
+                    } else {
+                        GDRIVE_PHASE_ERROR.to_string()
+                    };
+                    inner.last_error = if relay_now
+                        || matches!(e, GDriveError::AuthCancelled | GDriveError::RelayBlocked)
+                    {
+                        None
+                    } else {
+                        Some(err_msg.clone())
+                    };
+                    true
                 } else {
-                    GDRIVE_PHASE_ERROR.to_string()
-                };
-                inner.last_error = if relay_now { None } else { Some(err_msg.clone()) };
+                    false
+                }
+            };
+            if same_account {
+                let _ = state.gdrive.emit_status(&app, relay_now, &state.store).await;
             }
-            let _ = state.gdrive.emit_status(&app, relay_now, &state.store).await;
             return Err(err_msg);
         }
     };
@@ -1712,14 +2021,21 @@ pub(crate) async fn gdrive_connect_start(
     let relay_final = state.relay_cfg.lock().await.enabled;
     check_gdrive_relay_gate(relay_final)?;
 
-    // Save DPAPI-sealed tokens and clear any previous cached master key so passphrase unlock matches the newly connected Drive
-    tokens
-        .save_to_file(&state.paths.gdrive_tokens_file(uid_opt.as_deref()))
-        .map_err(|e| e.to_string())?;
-    CloudMasterKey::delete_file(&state.paths.gdrive_master_key_file(uid_opt.as_deref()));
-
+    // Verify account identity, epoch, and no cancel/disconnect BEFORE persisting DPAPI-sealed
+    // tokens or storing `inner.tokens` so an account switch or disconnect mid-OAuth cannot bind
+    // the wrong account's Drive tokens.
     {
         let mut inner = state.gdrive.inner.lock().await;
+        if state.account.current_epoch() != auth_epoch
+            || inner.uid != uid_opt
+            || cancel_rx.has_changed().unwrap_or(false)
+        {
+            return Err(GDriveError::AuthCancelled.to_string());
+        }
+        tokens
+            .save_to_file(&state.paths.gdrive_tokens_file(uid_opt.as_deref()))
+            .map_err(|e| e.to_string())?;
+        CloudMasterKey::delete_file(&state.paths.gdrive_master_key_file(uid_opt.as_deref()));
         inner.tokens = Some(tokens);
         inner.master_key = None;
         inner.has_remote_manifest = has_manifest;
@@ -2009,26 +2325,55 @@ pub(crate) async fn gdrive_get_storage_overview(
     })
 }
 
-pub(crate) async fn execute_gdrive_prune_targets(
+pub(crate) async fn execute_gdrive_prune_targets<F>(
     app: &AppHandle,
     state: &State<'_, AppState>,
-    targets: Vec<(String, String, u64)>,
-) -> Result<GDrivePruneResultDto, String> {
+    expected_epoch: u64,
+    load_targets: F,
+) -> Result<GDrivePruneResultDto, String>
+where
+    F: FnOnce(&MessageStore) -> Result<Vec<(String, String, u64)>, String>,
+{
     let relay_enabled = state.relay_cfg.lock().await.enabled;
     check_gdrive_relay_gate(relay_enabled)?;
 
     let _sync_guard = state.gdrive.sync_lock.lock().await;
-    let mut cancel_rx = state.gdrive.cancel_tx.subscribe();
-    let _ = cancel_rx.borrow_and_update();
+    if state.account.current_epoch() != expected_epoch {
+        return Err("Tài khoản đã thay đổi, hủy dọn dẹp dữ liệu đám mây".to_string());
+    }
+
+    let (initial_uid, mut cancel_rx) = {
+        let inner = state.gdrive.inner.lock().await;
+        let mut cancel_rx = state.gdrive.cancel_tx.subscribe();
+        let _ = cancel_rx.borrow_and_update();
+        if state.account.current_epoch() != expected_epoch || inner.tokens.is_none() {
+            return Err(GDriveError::NotConnected.to_string());
+        }
+        (inner.uid.clone(), cancel_rx)
+    };
+
+    let targets = {
+        let guard = state.store.lock().await;
+        if state.account.current_epoch() != expected_epoch {
+            return Err("Tài khoản đã thay đổi, hủy dọn dẹp dữ liệu đám mây".to_string());
+        }
+        load_targets(&guard)?
+    };
 
     let relay_tokens = state.relay_cfg.lock().await.enabled;
     check_gdrive_relay_gate(relay_tokens)?;
 
-    let (mut tokens, initial_uid) = state
+    let (mut tokens, refreshed_uid) = state
         .gdrive
         .ensure_fresh_tokens(relay_tokens)
         .await
         .map_err(|e| e.to_string())?;
+    if refreshed_uid != initial_uid
+        || state.account.current_epoch() != expected_epoch
+        || cancel_rx.has_changed().unwrap_or(false)
+    {
+        return Err(GDriveError::NotConnected.to_string());
+    }
 
     if targets.is_empty() {
         let _ = state.gdrive.emit_status(app, false, &state.store).await;
@@ -2038,7 +2383,10 @@ pub(crate) async fn execute_gdrive_prune_targets(
     let total = targets.len() as u64;
     {
         let mut inner = state.gdrive.inner.lock().await;
-        if inner.tokens.is_none() || inner.uid != initial_uid {
+        if inner.tokens.is_none()
+            || inner.uid != initial_uid
+            || state.account.current_epoch() != expected_epoch
+        {
             return Err(GDriveError::NotConnected.to_string());
         }
         inner.syncing = true;
@@ -2058,7 +2406,11 @@ pub(crate) async fn execute_gdrive_prune_targets(
     let mut cancelled_interrupted = false;
 
     for (idx, (sha, cloud_file_id, size_bytes)) in targets.into_iter().enumerate() {
-        // #24a: Immediately abort prune on cancel signal, Relay toggle, or Google Drive disconnect.
+        // #24a: Immediately abort prune on cancel signal, account epoch change, Relay toggle, or disconnect.
+        if state.account.current_epoch() != expected_epoch {
+            disconnected_interrupted = true;
+            break;
+        }
         if cancel_rx.has_changed().unwrap_or(false) {
             cancelled_interrupted = true;
             break;
@@ -2085,7 +2437,7 @@ pub(crate) async fn execute_gdrive_prune_targets(
         };
         match refresh_res {
             Ok((fresh_tokens, uid_now)) => {
-                if uid_now != initial_uid {
+                if uid_now != initial_uid || state.account.current_epoch() != expected_epoch {
                     disconnected_interrupted = true;
                     break;
                 }
@@ -2133,41 +2485,53 @@ pub(crate) async fn execute_gdrive_prune_targets(
         }
         {
             let mut inner = state.gdrive.inner.lock().await;
-            if inner.tokens.is_none() || inner.uid != initial_uid {
+            if inner.tokens.is_none()
+                || inner.uid != initial_uid
+                || state.account.current_epoch() != expected_epoch
+            {
                 disconnected_interrupted = true;
                 break;
             }
             inner.progress_done = (idx as u64).saturating_add(1);
         }
-        let _ = state.gdrive.emit_status(app, false, &state.store).await;
+        if state.account.current_epoch() == expected_epoch {
+            let _ = state.gdrive.emit_status(app, false, &state.store).await;
+        }
     }
 
     let same_uid_after = {
         let inner = state.gdrive.inner.lock().await;
-        inner.uid == initial_uid
+        inner.uid == initial_uid && state.account.current_epoch() == expected_epoch
     };
     if !deleted_shas.is_empty() && same_uid_after {
         let guard = state.store.lock().await;
-        let _ = guard.mark_media_cloud_pruned(&deleted_shas);
+        if state.account.current_epoch() == expected_epoch {
+            let _ = guard.mark_media_cloud_pruned(&deleted_shas);
+        }
     }
 
     let relay_after = relay_interrupted || state.relay_cfg.lock().await.enabled;
-    let disconnected_now = {
+    let (disconnected_now, same_account_status) = {
         let mut inner = state.gdrive.inner.lock().await;
-        inner.syncing = false;
-        inner.phase = if relay_after {
-            GDRIVE_PHASE_PAUSED_RELAY.to_string()
-        } else {
-            GDRIVE_PHASE_IDLE.to_string()
-        };
-        inner.progress_done = 0;
-        inner.progress_total = 0;
-        inner.tokens.is_none() || inner.uid != initial_uid
+        let same_acct = inner.uid == initial_uid && state.account.current_epoch() == expected_epoch;
+        if same_acct {
+            inner.syncing = false;
+            inner.phase = if relay_after {
+                GDRIVE_PHASE_PAUSED_RELAY.to_string()
+            } else {
+                GDRIVE_PHASE_IDLE.to_string()
+            };
+            inner.progress_done = 0;
+            inner.progress_total = 0;
+        }
+        (inner.tokens.is_none() || !same_acct, same_acct)
     };
-    let _ = state
-        .gdrive
-        .emit_status(app, relay_after, &state.store)
-        .await;
+    if same_account_status {
+        let _ = state
+            .gdrive
+            .emit_status(app, relay_after, &state.store)
+            .await;
+    }
 
     if relay_interrupted {
         return Err(GDriveError::RelayBlocked.to_string());
@@ -2191,15 +2555,13 @@ pub(crate) async fn gdrive_delete_cloud_items(
     state: State<'_, AppState>,
     sha256s: Vec<String>,
 ) -> Result<GDrivePruneResultDto, String> {
-    let relay_enabled = state.relay_cfg.lock().await.enabled;
-    check_gdrive_relay_gate(relay_enabled)?;
-    let targets = {
-        let guard = state.store.lock().await;
-        guard
+    let auth_epoch = state.account.current_epoch();
+    execute_gdrive_prune_targets(&app, &state, auth_epoch, move |store| {
+        store
             .list_cloud_items_by_sha256s(&sha256s)
-            .map_err(|e| e.to_string())?
-    };
-    execute_gdrive_prune_targets(&app, &state, targets).await
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2208,19 +2570,17 @@ pub(crate) async fn gdrive_delete_cloud_by_thread(
     state: State<'_, AppState>,
     thread_id: String,
 ) -> Result<GDrivePruneResultDto, String> {
-    let relay_enabled = state.relay_cfg.lock().await.enabled;
-    check_gdrive_relay_gate(relay_enabled)?;
-    let trimmed = thread_id.trim();
+    let trimmed = thread_id.trim().to_string();
     if trimmed.is_empty() {
         return Err("Mã cuộc trò chuyện không hợp lệ".into());
     }
-    let targets = {
-        let guard = state.store.lock().await;
-        guard
-            .list_cloud_items_exclusive_to_thread(trimmed)
-            .map_err(|e| e.to_string())?
-    };
-    execute_gdrive_prune_targets(&app, &state, targets).await
+    let auth_epoch = state.account.current_epoch();
+    execute_gdrive_prune_targets(&app, &state, auth_epoch, move |store| {
+        store
+            .list_cloud_items_exclusive_to_thread(&trimmed)
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2229,16 +2589,14 @@ pub(crate) async fn gdrive_prune_cloud_older_than(
     state: State<'_, AppState>,
     older_than_days: u32,
 ) -> Result<GDrivePruneResultDto, String> {
-    let relay_enabled = state.relay_cfg.lock().await.enabled;
-    check_gdrive_relay_gate(relay_enabled)?;
+    let auth_epoch = state.account.current_epoch();
     let cutoff_ms = compute_prune_cutoff_ts_ms(chrono_now_ms(), older_than_days);
-    let targets = {
-        let guard = state.store.lock().await;
-        guard
+    execute_gdrive_prune_targets(&app, &state, auth_epoch, move |store| {
+        store
             .list_cloud_items_older_than(cutoff_ms)
-            .map_err(|e| e.to_string())?
-    };
-    execute_gdrive_prune_targets(&app, &state, targets).await
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// Cooldown window for the non-fatal background `preloadconvers` call triggered after `threads_sync`
@@ -2385,6 +2743,7 @@ pub(crate) async fn execute_preload_convers(
     app: &AppHandle,
     state: &AppState,
 ) -> Result<PreloadConversResultDto, String> {
+    let auth_epoch = state.account.current_epoch();
     let sess_snapshot = {
         let sess = state.session.lock().await;
         if !sess.is_authenticated() {
@@ -2392,9 +2751,15 @@ pub(crate) async fn execute_preload_convers(
         }
         sess.clone_shallow()
     };
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Phiên tài khoản đã thay đổi".into());
+    }
 
     let (thread_local_msgs, known_titles) = {
         let store = state.store.lock().await;
+        if state.account.current_epoch() != auth_epoch {
+            return Err("Phiên tài khoản đã thay đổi".into());
+        }
         let threads_info = store
             .list_threads_with_latest_server_msg_id()
             .map_err(|e| e.to_string())?;
@@ -2411,7 +2776,7 @@ pub(crate) async fn execute_preload_convers(
         threads::preload_convers_last_seen(&sess_snapshot, &seen_targets),
     );
 
-    // Propagate session expiration cleanly from either endpoint.
+    // Propagate session expiration cleanly from either endpoint (only if still on same account epoch).
     for err in [last_msgs_res.as_ref().err(), last_seen_res.as_ref().err()]
         .into_iter()
         .flatten()
@@ -2420,17 +2785,23 @@ pub(crate) async fn execute_preload_convers(
             let reason = format!(
                 "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
             );
-            clear_expired_session(
-                app,
-                &state.session,
-                Some(&state.ws_task),
-                &state.paths,
-                reason.clone(),
-                true,
-            )
-            .await;
+            if state.account.current_epoch() == auth_epoch {
+                clear_expired_session(
+                    app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+            }
             return Err(reason);
         }
+    }
+
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Phiên tài khoản đã thay đổi".into());
     }
 
     let (last_msgs_opt, last_msgs_err) = match last_msgs_res {
@@ -2458,8 +2829,15 @@ pub(crate) async fn execute_preload_convers(
 
     let (dto, inserted_msgs, seen_updates) = {
         let mut store = state.store.lock().await;
+        if state.account.current_epoch() != auth_epoch {
+            return Err("Phiên tài khoản đã thay đổi".into());
+        }
         apply_preload_convers_to_store(&mut store, last_msgs_opt.as_ref(), &last_seen_vec)
     };
+
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Phiên tài khoản đã thay đổi".into());
+    }
 
     for msg in &inserted_msgs {
         if let Ok(mut emitted) = serde_json::to_value(msg) {
@@ -2498,19 +2876,25 @@ pub(crate) async fn execute_preload_convers(
     // group messages from while offline appear automatically without clicking each group one by one.
     let recent_cloud_targets = {
         let store = state.store.lock().await;
-        store
-            .list_recent_group_and_cloud_threads(POST_SYNC_RECENT_GROUPS_LIMIT)
-            .unwrap_or_default()
+        if state.account.current_epoch() != auth_epoch {
+            Vec::new()
+        } else {
+            store
+                .list_recent_group_and_cloud_threads(POST_SYNC_RECENT_GROUPS_LIMIT)
+                .unwrap_or_default()
+        }
     };
-    if !recent_cloud_targets.is_empty() && sess_snapshot.is_authenticated() {
+    if !recent_cloud_targets.is_empty()
+        && sess_snapshot.is_authenticated()
+        && state.account.current_epoch() == auth_epoch
+    {
         let app_bg = app.clone();
         let sess_bg = sess_snapshot;
-        let account_epoch = state.account.current_epoch();
         tauri::async_runtime::spawn(async move {
             sync_recent_group_and_cloud_threads(
                 app_bg,
                 sess_bg,
-                account_epoch,
+                auth_epoch,
                 recent_cloud_targets,
             )
             .await;
@@ -2577,6 +2961,9 @@ async fn sync_recent_group_and_cloud_threads(
                     fetched_msgs += page.messages.len();
                     let prev_latest_ts = {
                         let store = st.store.lock().await;
+                        if !is_same_epoch() {
+                            return;
+                        }
                         store
                             .get_thread_by_id(&tid)
                             .ok()
@@ -2592,6 +2979,7 @@ async fn sync_recent_group_and_cloud_threads(
                         kind,
                         &mut page.messages,
                         true,
+                        Some(account_epoch),
                     )
                     .await;
                     let new_max_ts = page.messages.iter().map(|m| m.ts).max().unwrap_or(0);
@@ -2783,6 +3171,7 @@ pub(crate) async fn history_import_local_encrypted(
         return Err(e.to_string());
     }
 
+    let auth_epoch = state.account.current_epoch();
     let owner_hwnd = main_window_hwnd(&app);
     let picked =
         tokio::task::spawn_blocking(move || file_dialog::pick_open_tezabak_file(owner_hwnd))
@@ -2799,6 +3188,11 @@ pub(crate) async fn history_import_local_encrypted(
             skipped_messages: 0,
         });
     };
+
+    if state.account.current_epoch() != auth_epoch {
+        zeroize_passphrase_string(&mut passphrase);
+        return Err("Phiên tài khoản đã thay đổi trong lúc chọn tệp sao lưu".into());
+    }
 
     let expected_self_uid = {
         let sess = state.session.lock().await;
@@ -2826,10 +3220,17 @@ pub(crate) async fn history_import_local_encrypted(
 
     let stats = {
         let mut store = state.store.lock().await;
+        if state.account.current_epoch() != auth_epoch {
+            return Err("Phiên tài khoản đã thay đổi trong lúc nhập lịch sử".into());
+        }
         store
             .import_local_history_data(&archive.threads, &archive.messages)
             .map_err(|e| e.to_string())?
     };
+
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Phiên tài khoản đã thay đổi trong lúc nhập lịch sử".into());
+    }
 
     let _ = app.emit(
         "core://history-imported",

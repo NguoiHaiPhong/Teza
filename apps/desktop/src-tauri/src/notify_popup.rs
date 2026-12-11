@@ -203,6 +203,21 @@ pub fn should_destroy_after_hide(hide_succeeded: bool, visible_after_hide: Optio
     !hide_succeeded || visible_after_hide.unwrap_or(true)
 }
 
+/// Guard inline quick-reply activation while the desktop passcode lock is engaged.
+/// Disabling quick-reply (`active == false`) is always permitted so any active input
+/// surface can be cleanly torn down.
+pub fn ensure_quick_reply_allowed_for_passcode(
+    active: bool,
+    passcode_locked: bool,
+) -> Result<(), String> {
+    if active && passcode_locked {
+        return Err(
+            "Ứng dụng đang khóa bằng mật mã — không thể bật Trả lời nhanh khi đang khóa.".into(),
+        );
+    }
+    Ok(())
+}
+
 struct ShownPopupMeta {
     generation: u64,
     work_x: i32,
@@ -665,9 +680,10 @@ impl NotifyPopupController {
 
     /// Toggle inline quick-reply typing mode on the notification popup window.
     ///
-    /// - `active == true`: cancels auto-hide/watchdog timers, expands height by `+44` logical px
-    ///   (shifting `y` upward when anchored to bottom corners, clamped to work-area top), clears
-    ///   `WS_EX_NOACTIVATE` on Windows, enables `set_focusable(true)`, and focuses the popup.
+    /// - `active == true`: rejects when desktop passcode lock is engaged; otherwise cancels
+    ///   auto-hide/watchdog timers, expands height by `+44` logical px (shifting `y` upward when
+    ///   anchored to bottom corners, clamped to work-area top), clears `WS_EX_NOACTIVATE` on
+    ///   Windows, enables `set_focusable(true)`, and focuses the popup.
     /// - `active == false`: restores `WS_EX_NOACTIVATE`, disables `set_focusable(false)`, and
     ///   restores original popup height/position so subsequent toasts NEVER steal focus.
     pub async fn set_quick_reply_mode(
@@ -675,6 +691,12 @@ impl NotifyPopupController {
         app: &AppHandle,
         active: bool,
     ) -> Result<(), String> {
+        if active {
+            let locked = app
+                .try_state::<crate::AppState>()
+                .is_some_and(|st| st.passcode_locked.load(Ordering::Relaxed));
+            ensure_quick_reply_allowed_for_passcode(true, locked)?;
+        }
         let _op = self.op_lock.lock().await;
         let (was_active, target_geom) = self.transition_quick_reply_state(active).await;
         let Some(win) = app.get_webview_window(NOTIFY_WINDOW_LABEL) else {
@@ -1695,5 +1717,19 @@ mod tests {
             let _ = ctrl.serialized_dismiss(|| {}).await;
             assert!(!ctrl.is_quick_reply_active().await);
         });
+    }
+
+    #[test]
+    fn quick_reply_mode_rejected_when_passcode_locked() {
+        // Activating quick reply while passcode lock is engaged MUST fail cleanly.
+        assert!(ensure_quick_reply_allowed_for_passcode(true, true).is_err());
+
+        // Activating quick reply while unlocked is allowed.
+        assert!(ensure_quick_reply_allowed_for_passcode(true, false).is_ok());
+
+        // Disabling quick reply is always allowed (even if passcode lock just engaged)
+        // so any open input popup can be cleanly restored to non-activating mode.
+        assert!(ensure_quick_reply_allowed_for_passcode(false, true).is_ok());
+        assert!(ensure_quick_reply_allowed_for_passcode(false, false).is_ok());
     }
 }

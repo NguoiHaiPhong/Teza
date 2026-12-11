@@ -1629,6 +1629,9 @@ export default function App() {
 
   useEffect(() => {
     void bridge.appSetPasscodeLocked(effectiveLocked).catch(() => undefined);
+    if (effectiveLocked) {
+      window.dispatchEvent(new CustomEvent("teza:passcode-locked"));
+    }
   }, [effectiveLocked]);
 
   const hasTimedMute = useMemo(
@@ -5448,7 +5451,7 @@ export default function App() {
                 previewMode: locked ? "hidden" : prefs.previewMode,
               });
               triggerNotifyPopup({
-                thread_id: msg.thread_id,
+                thread_id: locked ? "" : msg.thread_id,
                 title,
                 body,
                 avatar: locked ? "" : matchedThread?.avatar || "",

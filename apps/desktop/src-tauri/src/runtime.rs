@@ -35,7 +35,8 @@ use zalo_core::translate::TranslateConfig;
 use crate::commands::ai::{bump_all_ai_session_epochs, cancel_all_ai_tokens};
 use crate::commands::chat::{
     is_reminder_for_dedupe, is_server_msg_id, parse_message_poll_dto, real_poll_id_for_dedupe,
-    update_local_poll_message, upsert_incoming_message, upsert_incoming_message_with_orphans,
+    update_local_poll_message_if_epoch, upsert_incoming_message,
+    upsert_incoming_message_with_orphans,
 };
 use crate::commands::media::{
     classify_ws_auto_cache_kind, rebind_media_vault_unlocked, should_auto_cache_kind,
@@ -619,6 +620,30 @@ pub(crate) async fn rebind_store_and_reader(
     }
 }
 
+/// Abort `handle` only when it does not refer to the currently executing Tokio task.
+///
+/// Prevents `clear_expired_session` invoked from inside the WS worker task (`WsSignal::Expired`)
+/// from self-aborting before tearing down the store/vault/session file and emitting `core://auth-expired`.
+pub(crate) fn abort_handle_if_not_current_task(handle: &JoinHandle<()>) -> bool {
+    if Some(handle.id()) != tokio::task::try_id() {
+        handle.abort();
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn is_matching_account_epoch(app: &AppHandle, expected_epoch: Option<u64>) -> bool {
+    match expected_epoch {
+        Some(exp) => {
+            app.try_state::<AppState>()
+                .map(|st| st.account.current_epoch())
+                == Some(exp)
+        }
+        None => true,
+    }
+}
+
 pub(crate) async fn clear_expired_session(
     app: &AppHandle,
     sess_arc: &Arc<Mutex<Session>>,
@@ -629,11 +654,11 @@ pub(crate) async fn clear_expired_session(
 ) {
     if let Some(ws_arc) = ws_task_arc {
         if let Some(handle) = ws_arc.lock().await.take() {
-            handle.abort();
+            abort_handle_if_not_current_task(&handle);
         }
     } else if let Some(st) = app.try_state::<AppState>() {
         if let Some(handle) = st.ws_task.lock().await.take() {
-            handle.abort();
+            abort_handle_if_not_current_task(&handle);
         }
     }
     {
@@ -656,6 +681,7 @@ pub(crate) async fn clear_expired_session(
             .await;
         *st.active_thread_id.lock().await = None;
         st.account.bump_epoch();
+        st.gdrive.cancel_active_operations();
         bump_all_ai_session_epochs(&st.ai_session_epochs).await;
         cancel_all_ai_tokens(&st.ai_cancel_tokens).await;
         cancel_all_upload_flags(&st.upload_cancel_flags).await;
@@ -1575,6 +1601,9 @@ pub(crate) async fn restart_ws_worker(
     let my_uid = sess_clone.profile.uid.clone();
     let send2me_id = sess_clone.profile.send2me_id.clone();
     let sess_arc_for_ws = sess_arc.clone();
+    let ws_epoch = app
+        .try_state::<AppState>()
+        .map(|st| st.account.current_epoch());
 
     let handle = tokio::spawn(async move {
         let initial_cursors = {
@@ -1585,7 +1614,11 @@ pub(crate) async fn restart_ws_worker(
         let (mut rx, cmd_tx) =
             socket::spawn_with_session_and_cursors(sess_arc_for_ws.clone(), initial_cursors);
         if let Some(st) = app.try_state::<AppState>() {
-            *st.account.ws_cmd_tx.lock().await = Some(cmd_tx);
+            if is_matching_account_epoch(&app, ws_epoch) {
+                *st.account.ws_cmd_tx.lock().await = Some(cmd_tx);
+            } else {
+                return;
+            }
         }
         let initial_titles = if let Some(st) = app.try_state::<AppState>() {
             let reader = st.store_reader.read().await.clone();
@@ -1608,6 +1641,9 @@ pub(crate) async fn restart_ws_worker(
         let mut saw_reconnect = false;
 
         while let Some(sig) = rx.recv().await {
+            if !is_matching_account_epoch(&app, ws_epoch) {
+                break;
+            }
             match sig {
                 WsSignal::Status(status) => {
                     let _ = app.emit("core://connection-status", status);
@@ -1623,6 +1659,9 @@ pub(crate) async fn restart_ws_worker(
                         // Rust-side reconnect catch-up works even when WebView is minimized to tray.
                         let app_bg = app.clone();
                         tauri::async_runtime::spawn(async move {
+                            if !is_matching_account_epoch(&app_bg, ws_epoch) {
+                                return;
+                            }
                             if let Some(st) = app_bg.try_state::<AppState>() {
                                 if st.account.try_claim_preload_convers_slot(
                                     std::time::Duration::from_secs(15),
@@ -1631,7 +1670,9 @@ pub(crate) async fn restart_ws_worker(
                                         crate::commands::sync::execute_preload_convers(&app_bg, &st)
                                             .await
                                     {
-                                        st.account.clear_preload_convers_slot();
+                                        if is_matching_account_epoch(&app_bg, ws_epoch) {
+                                            st.account.clear_preload_convers_slot();
+                                        }
                                         eprintln!(
                                             "[teza][ws-reconnect] preloadconvers catch-up error: {e}"
                                         );
@@ -1643,12 +1684,17 @@ pub(crate) async fn restart_ws_worker(
                 }
                 WsSignal::QueueCursor { queue_key, cursor } => {
                     let store = store_arc.lock().await;
-                    let _ = store.save_ws_queue_cursor(&queue_key, &cursor);
+                    if is_matching_account_epoch(&app, ws_epoch) {
+                        let _ = store.save_ws_queue_cursor(&queue_key, &cursor);
+                    }
                 }
                 WsSignal::QueueOverflow => {
                     eprintln!("[teza][ws] queue overflow (evict=1) detected — scheduling HTTP catch-up");
                     let app_bg = app.clone();
                     tauri::async_runtime::spawn(async move {
+                        if !is_matching_account_epoch(&app_bg, ws_epoch) {
+                            return;
+                        }
                         if let Some(st) = app_bg.try_state::<AppState>() {
                             if let Err(e) =
                                 crate::commands::sync::execute_preload_convers(&app_bg, &st).await
@@ -1660,9 +1706,14 @@ pub(crate) async fn restart_ws_worker(
                 }
                 WsSignal::ResetQueueCursors => {
                     let store = store_arc.lock().await;
-                    let _ = store.clear_ws_queue_cursors();
+                    if is_matching_account_epoch(&app, ws_epoch) {
+                        let _ = store.clear_ws_queue_cursors();
+                    }
                 }
                 WsSignal::Expired { code, message } => {
+                    if !is_matching_account_epoch(&app, ws_epoch) {
+                        break;
+                    }
                     let reason = format!(
                         "Phiên đăng nhập đã hết hạn (mã {code}: {message}). Vui lòng quét lại mã QR."
                     );
@@ -1863,6 +1914,9 @@ pub(crate) async fn restart_ws_worker(
                     let mut privacy_settings_delta: HashMap<String, i32> = HashMap::new();
                     {
                         let mut store = store_arc.lock().await;
+                        if !is_matching_account_epoch(&app, ws_epoch) {
+                            break;
+                        }
                         let mut unresolved_direct_cache: Option<
                             std::collections::HashSet<String>,
                         > = None;
@@ -2897,6 +2951,10 @@ pub(crate) async fn restart_ws_worker(
                         }
                     }
                     if !auto_cache_jobs.is_empty() {
+                        let expected_epoch = ws_epoch.or_else(|| {
+                            app.try_state::<AppState>()
+                                .map(|st| st.account.current_epoch())
+                        });
                         let vault = media_vault_arc.read().await.clone();
                         let cfg = vault.config();
                         for (url, kind, tid, mid) in auto_cache_jobs {
@@ -2908,6 +2966,9 @@ pub(crate) async fn restart_ws_worker(
                             let store_bg = store_arc.clone();
                             let app_bg = app.clone();
                             tokio::spawn(async move {
+                                if !is_matching_account_epoch(&app_bg, expected_epoch) {
+                                    return;
+                                }
                                 if let Ok(obj) = vault_bg
                                     .ensure_cached_url(
                                         &sess_bg,
@@ -2919,6 +2980,9 @@ pub(crate) async fn restart_ws_worker(
                                     )
                                     .await
                                 {
+                                    if !is_matching_account_epoch(&app_bg, expected_epoch) {
+                                        return;
+                                    }
                                     if obj.cloud_file_id.is_none() {
                                         if let Some(st) = app_bg.try_state::<AppState>() {
                                             st.gdrive.notify_sync();
@@ -2968,6 +3032,10 @@ pub(crate) async fn restart_ws_worker(
                         }
                     }
                     if !poll_detail_refresh_jobs.is_empty() {
+                        let expected_epoch = ws_epoch.or_else(|| {
+                            app.try_state::<AppState>()
+                                .map(|st| st.account.current_epoch())
+                        });
                         let sess_bg_opt = {
                             let sess = sess_arc_for_ws.lock().await;
                             if sess.is_authenticated() {
@@ -2986,13 +3054,20 @@ pub(crate) async fn restart_ws_worker(
                                 let app_bg = app.clone();
                                 let store_bg = store_arc.clone();
                                 tokio::spawn(async move {
+                                    if !is_matching_account_epoch(&app_bg, expected_epoch) {
+                                        return;
+                                    }
                                     if let Ok(poll) = threads::get_poll_detail(&sess_bg, pid).await
                                     {
+                                        if !is_matching_account_epoch(&app_bg, expected_epoch) {
+                                            return;
+                                        }
                                         let tid_opt =
                                             (!tid_bg.trim().is_empty()).then_some(tid_bg.as_str());
-                                        let _ = update_local_poll_message(
+                                        let _ = update_local_poll_message_if_epoch(
                                             &app_bg,
                                             &store_bg,
+                                            expected_epoch,
                                             tid_opt,
                                             None,
                                             &poll,
@@ -3004,9 +3079,10 @@ pub(crate) async fn restart_ws_worker(
                         }
                     }
                     if resync_archived {
-                        let expected_epoch = app
-                            .try_state::<AppState>()
-                            .map(|st| st.account.current_epoch());
+                        let expected_epoch = ws_epoch.or_else(|| {
+                            app.try_state::<AppState>()
+                                .map(|st| st.account.current_epoch())
+                        });
                         let sess_bg_opt = {
                             let sess = sess_arc_for_ws.lock().await;
                             if sess.is_authenticated() {
@@ -3023,25 +3099,15 @@ pub(crate) async fn restart_ws_worker(
                                     threads::fetch_archived_thread_ids(&sess_bg).await
                                 {
                                     // Guard against logout / account switch before mutating SQLite store.
-                                    if let Some(exp) = expected_epoch {
-                                        let cur = app_bg
-                                            .try_state::<AppState>()
-                                            .map(|st| st.account.current_epoch());
-                                        if cur != Some(exp) {
-                                            return;
-                                        }
+                                    if !is_matching_account_epoch(&app_bg, expected_epoch) {
+                                        return;
                                     }
                                     let archived_set: std::collections::HashSet<String> =
                                         archived_ids.into_iter().collect();
                                     let changed = {
                                         let store = store_bg.lock().await;
-                                        if let Some(exp) = expected_epoch {
-                                            let cur = app_bg
-                                                .try_state::<AppState>()
-                                                .map(|st| st.account.current_epoch());
-                                            if cur != Some(exp) {
-                                                return;
-                                            }
+                                        if !is_matching_account_epoch(&app_bg, expected_epoch) {
+                                            return;
                                         }
                                         let mut any_changed = false;
                                         if let Ok(all_threads) =
@@ -3065,7 +3131,8 @@ pub(crate) async fn restart_ws_worker(
                                         }
                                         any_changed
                                     };
-                                    if changed {
+                                    if changed && is_matching_account_epoch(&app_bg, expected_epoch)
+                                    {
                                         let _ = app_bg.emit("core://threads-updated", ());
                                     }
                                 }
@@ -3085,6 +3152,10 @@ pub(crate) async fn restart_ws_worker(
                         }
                     }
                     if !missing_uids.is_empty() || !direct_uids_to_fetch.is_empty() {
+                        let expected_epoch = ws_epoch.or_else(|| {
+                            app.try_state::<AppState>()
+                                .map(|st| st.account.current_epoch())
+                        });
                         let mut all_uids = missing_uids.clone();
                         for uid in &direct_uids_to_fetch {
                             if !all_uids.iter().any(|u| u == uid) {
@@ -3098,56 +3169,75 @@ pub(crate) async fn restart_ws_worker(
                         let inflight_bg = in_flight_uids.clone();
                         let inflight_thread_bg = in_flight_thread_uids.clone();
                         tokio::spawn(async move {
-                            let resolved =
-                                threads::hydrate_unresolved_direct_threads(&sess_bg, &all_uids)
-                                    .await;
-                            if !resolved.is_empty() {
+                            if is_matching_account_epoch(&app_bg, expected_epoch) {
+                                let resolved =
+                                    threads::hydrate_unresolved_direct_threads(&sess_bg, &all_uids)
+                                        .await;
+                                if !resolved.is_empty()
+                                    && is_matching_account_epoch(&app_bg, expected_epoch)
                                 {
-                                    let mut cache = cache_bg.lock().await;
-                                    for (k, (name, _avatar)) in &resolved {
-                                        if !name.trim().is_empty() && !is_raw_numeric_uid_like(name)
-                                        {
-                                            cache.insert(k.clone(), name.clone());
-                                        }
-                                    }
-                                }
-                                let mut thread_delta_ops: Vec<CoreDeltaOp> = Vec::new();
-                                {
-                                    let mut store = store_bg.lock().await;
-                                    for mut msg in pending_resolve_msgs {
-                                        let found = resolved.get(&msg.sender_id).or_else(|| {
-                                            msg.sender_id
-                                                .split('_')
-                                                .next()
-                                                .and_then(|bare| resolved.get(bare))
-                                        });
-                                        if let Some((name, _)) = found {
-                                            if !name.trim().is_empty() {
-                                                msg.sender_name = name.clone();
-                                                let _ = upsert_incoming_message(&mut store, &mut msg);
-                                                let _ = app_bg.emit("core://message-updated", &msg);
-                                            }
-                                        }
-                                    }
-                                    for uid in &direct_uids_to_fetch {
-                                        let found = resolved.get(uid).or_else(|| {
-                                            uid.split('_')
-                                                .next()
-                                                .and_then(|bare| resolved.get(bare))
-                                        });
-                                        if let Some((name, avatar)) = found {
-                                            if let Some(op) =
-                                                apply_hydrated_direct_thread_profile_patch(
-                                                    &store, uid, name, avatar,
-                                                )
+                                    {
+                                        let mut cache = cache_bg.lock().await;
+                                        for (k, (name, _avatar)) in &resolved {
+                                            if !name.trim().is_empty()
+                                                && !is_raw_numeric_uid_like(name)
                                             {
-                                                thread_delta_ops.push(op);
+                                                cache.insert(k.clone(), name.clone());
                                             }
                                         }
                                     }
-                                }
-                                if !thread_delta_ops.is_empty() {
-                                    emit_core_delta_for_app(&app_bg, thread_delta_ops);
+                                    let (updated_msgs, thread_delta_ops) = {
+                                        let mut store = store_bg.lock().await;
+                                        if !is_matching_account_epoch(&app_bg, expected_epoch) {
+                                            (Vec::new(), Vec::new())
+                                        } else {
+                                            let mut emitted_msgs: Vec<MessageDto> = Vec::new();
+                                            let mut ops: Vec<CoreDeltaOp> = Vec::new();
+                                            for mut msg in pending_resolve_msgs {
+                                                let found =
+                                                    resolved.get(&msg.sender_id).or_else(|| {
+                                                        msg.sender_id
+                                                            .split('_')
+                                                            .next()
+                                                            .and_then(|bare| resolved.get(bare))
+                                                    });
+                                                if let Some((name, _)) = found {
+                                                    if !name.trim().is_empty() {
+                                                        msg.sender_name = name.clone();
+                                                        let _ = upsert_incoming_message(
+                                                            &mut store, &mut msg,
+                                                        );
+                                                        emitted_msgs.push(msg);
+                                                    }
+                                                }
+                                            }
+                                            for uid in &direct_uids_to_fetch {
+                                                let found = resolved.get(uid).or_else(|| {
+                                                    uid.split('_')
+                                                        .next()
+                                                        .and_then(|bare| resolved.get(bare))
+                                                });
+                                                if let Some((name, avatar)) = found {
+                                                    if let Some(op) =
+                                                        apply_hydrated_direct_thread_profile_patch(
+                                                            &store, uid, name, avatar,
+                                                        )
+                                                    {
+                                                        ops.push(op);
+                                                    }
+                                                }
+                                            }
+                                            (emitted_msgs, ops)
+                                        }
+                                    };
+                                    if is_matching_account_epoch(&app_bg, expected_epoch) {
+                                        for msg in &updated_msgs {
+                                            let _ = app_bg.emit("core://message-updated", msg);
+                                        }
+                                        if !thread_delta_ops.is_empty() {
+                                            emit_core_delta_for_app(&app_bg, thread_delta_ops);
+                                        }
+                                    }
                                 }
                             }
                             if !missing_uids.is_empty() {
@@ -4015,5 +4105,65 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn abort_handle_if_not_current_task_skips_self_and_aborts_other_tasks() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1. Self-abort guard: a task holding its own JoinHandle (like `WsSignal::Expired`
+            //    calling `clear_expired_session`) must NOT abort itself and must finish teardown
+            //    past subsequent `.await` points.
+            let slot: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+            let ready = Arc::new(tokio::sync::Notify::new());
+            let completed = Arc::new(AtomicBool::new(false));
+            let self_aborted = Arc::new(AtomicBool::new(true));
+
+            let slot_bg = slot.clone();
+            let ready_bg = ready.clone();
+            let completed_bg = completed.clone();
+            let self_aborted_bg = self_aborted.clone();
+            let handle = tokio::spawn(async move {
+                ready_bg.notified().await;
+                let own = slot_bg.lock().await.take().expect("handle stored");
+                let did_abort = abort_handle_if_not_current_task(&own);
+                self_aborted_bg.store(did_abort, Ordering::SeqCst);
+                // Yield across an await point — if `own.abort()` had been called, Tokio would
+                // cancel this task right here before setting `completed_bg`.
+                tokio::task::yield_now().await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                completed_bg.store(true, Ordering::SeqCst);
+            });
+            *slot.lock().await = Some(handle);
+            ready.notify_one();
+
+            // Wait for the self-task to finish cleanly.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !completed.load(Ordering::SeqCst) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "self-task was unexpectedly cancelled before finishing teardown"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(
+                !self_aborted.load(Ordering::SeqCst),
+                "abort_handle_if_not_current_task must return false for the current task"
+            );
+
+            // 2. External abort: aborting a DIFFERENT task's JoinHandle must return true and cancel it.
+            let other = tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            });
+            assert!(
+                abort_handle_if_not_current_task(&other),
+                "abort_handle_if_not_current_task must abort a different task"
+            );
+            let join_err = other.await.expect_err("other task should be cancelled");
+            assert!(join_err.is_cancelled());
+        });
     }
 }

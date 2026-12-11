@@ -146,8 +146,15 @@ export function XmlTableCard({
         setModalOpen(false);
       }
     };
+    const onPasscodeLocked = () => {
+      setModalOpen(false);
+    };
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    window.addEventListener("teza:passcode-locked", onPasscodeLocked);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("teza:passcode-locked", onPasscodeLocked);
+    };
   }, [modalOpen]);
 
   const handleCopyForExcel = async (e?: React.MouseEvent) => {
@@ -419,7 +426,7 @@ export function XmlTableCard({
         createPortal(
           <div
             data-teza-floating-popup="true"
-            className="fixed inset-0 z-[95] flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+            className="fixed inset-0 z-[75] flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
             onMouseDown={(e) => {
               backdropMouseDownRef.current = e.target === e.currentTarget;
             }}

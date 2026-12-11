@@ -660,7 +660,8 @@ impl MessageStore {
                   AND mm.thread_id != ''
                   AND mm.thread_id != '__url__'
             ) sub
-            LEFT JOIN threads t ON t.id = sub.thread_id
+            LEFT JOIN main.threads t ON t.id = sub.thread_id
+            WHERE COALESCE(t.is_hidden, 0) = 0
             GROUP BY sub.thread_id
             ORDER BY total_bytes DESC, object_count DESC, sub.thread_id ASC
             "#,
@@ -711,10 +712,30 @@ impl MessageStore {
         }
 
         let mut stmt = self.conn.prepare(
-            "SELECT sha256, cloud_file_id, kind, mime, size_bytes, COALESCE(cloud_synced_ts, 0), local_state
-             FROM media_objects
-             WHERE cloud_file_id IS NOT NULL AND cloud_file_id != ''
-             ORDER BY size_bytes DESC, COALESCE(cloud_synced_ts, 0) DESC, sha256 ASC
+            "SELECT mo.sha256, mo.cloud_file_id, mo.kind, mo.mime, mo.size_bytes,
+                    COALESCE(mo.cloud_synced_ts, 0), mo.local_state
+             FROM media_objects mo
+             WHERE mo.cloud_file_id IS NOT NULL
+               AND mo.cloud_file_id != ''
+               AND (
+                   NOT EXISTS (
+                       SELECT 1
+                       FROM message_media mm
+                       INNER JOIN main.threads t ON t.id = mm.thread_id
+                       WHERE mm.sha256 = mo.sha256
+                         AND t.is_hidden != 0
+                   )
+                   OR EXISTS (
+                       SELECT 1
+                       FROM message_media mm
+                       LEFT JOIN main.threads t ON t.id = mm.thread_id
+                       WHERE mm.sha256 = mo.sha256
+                         AND mm.thread_id != ''
+                         AND mm.thread_id != '__url__'
+                         AND COALESCE(t.is_hidden, 0) = 0
+                   )
+               )
+             ORDER BY mo.size_bytes DESC, COALESCE(mo.cloud_synced_ts, 0) DESC, mo.sha256 ASC
              LIMIT ?1",
         )?;
         let objs = stmt
@@ -734,8 +755,9 @@ impl MessageStore {
         let mut ref_stmt = self.conn.prepare(
             "SELECT mm.thread_id, mm.msg_id, mm.variant, mm.original_name, t.title
              FROM message_media mm
-             LEFT JOIN threads t ON t.id = mm.thread_id
+             LEFT JOIN main.threads t ON t.id = mm.thread_id
              WHERE mm.sha256 = ?1
+               AND COALESCE(t.is_hidden, 0) = 0
              ORDER BY CASE WHEN mm.thread_id = '__url__' THEN 1 ELSE 0 END,
                       CASE WHEN mm.original_name IS NOT NULL THEN 0 ELSE 1 END,
                       mm.updated_ts DESC

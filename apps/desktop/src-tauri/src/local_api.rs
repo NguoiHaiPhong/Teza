@@ -2790,7 +2790,27 @@ async fn handle_schedule_message(
     {
         None => "message".to_string(),
         Some(ref s) if s.is_empty() => "message".to_string(),
-        Some(s) if matches!(s.as_str(), "message" | "ai_prompt") => s,
+        Some(s) if s == "message" => s,
+        Some(ref s) if s == "ai_prompt" => {
+            record_audit(
+                ctx,
+                &client.id,
+                &client.name,
+                &req.method,
+                &req.path,
+                body.thread_id.trim(),
+                403,
+                "forbidden_task_kind",
+                "Scheduled ai_prompt tasks cannot be created via Local HTTP API",
+                now_ms,
+            )
+            .await;
+            return HttpResponse::error(
+                403,
+                "forbidden_task_kind",
+                "Không được phép tạo tác vụ AI theo lịch (ai_prompt) qua Local HTTP API",
+            );
+        }
         Some(_) => {
             record_audit(
                 ctx,
@@ -2801,22 +2821,20 @@ async fn handle_schedule_message(
                 "",
                 400,
                 "invalid_task_kind",
-                "task_kind must be message or ai_prompt",
+                "task_kind must be message",
                 now_ms,
             )
             .await;
             return HttpResponse::error(
                 400,
                 "invalid_task_kind",
-                "Invalid task_kind (expected message or ai_prompt)",
+                "Invalid task_kind (expected message)",
             );
         }
     };
 
     let thread_id = body.thread_id.trim();
-    if (task_kind == "message" && thread_id.is_empty())
-        || thread_id.chars().count() > MAX_THREAD_ID_CHARS
-    {
+    if thread_id.is_empty() || thread_id.chars().count() > MAX_THREAD_ID_CHARS {
         record_audit(
             ctx,
             &client.id,
@@ -2826,7 +2844,7 @@ async fn handle_schedule_message(
             thread_id,
             400,
             "invalid_thread_id",
-            "thread_id must be non-empty (for message) and <= 128 characters",
+            "thread_id must be non-empty and <= 128 characters",
             now_ms,
         )
         .await;
@@ -2837,7 +2855,7 @@ async fn handle_schedule_message(
         );
     }
 
-    if !thread_id.is_empty() && !is_thread_allowed(client, thread_id) {
+    if !is_thread_allowed(client, thread_id) {
         record_audit(
             ctx,
             &client.id,
@@ -2865,11 +2883,8 @@ async fn handle_schedule_message(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let text_chars = trimmed_text.chars().count();
-    let content_invalid = if task_kind == "ai_prompt" {
-        trimmed_text.is_empty() || text_chars > MAX_MESSAGE_TEXT_CHARS
-    } else {
-        (trimmed_text.is_empty() && raw_attachment.is_none()) || text_chars > MAX_MESSAGE_TEXT_CHARS
-    };
+    let content_invalid =
+        (trimmed_text.is_empty() && raw_attachment.is_none()) || text_chars > MAX_MESSAGE_TEXT_CHARS;
     if content_invalid {
         record_audit(
             ctx,
@@ -4515,7 +4530,10 @@ mod tests {
                 report_file
             );
 
-            // 4. Valid AI prompt schedule via Local API.
+            // 4. P1-4 security: Local HTTP API MUST reject `task_kind: "ai_prompt"` (403 Forbidden)
+            //    so `schedule` scope can never escalate to arbitrary scheduled AI execution, and MUST
+            //    reject empty `thread_id` (400) and unlisted `thread_id` (403) so `allowed_thread_ids`
+            //    is always enforced.
             let body_ai = serde_json::json!({
                 "task_kind": "ai_prompt",
                 "thread_id": "grp_ops",
@@ -4532,10 +4550,74 @@ mod tests {
                 ),
             )
             .await;
-            assert_eq!(st4, 200, "body={resp4}");
-            let j4: serde_json::Value = serde_json::from_str(&resp4).unwrap();
-            assert_eq!(j4["schedule"]["task_kind"], "ai_prompt");
-            assert_eq!(j4["schedule"]["recurrence"], "weekdays");
+            assert_eq!(st4, 403, "ai_prompt must be forbidden via Local API: body={resp4}");
+            assert!(resp4.contains("forbidden_task_kind"), "body={resp4}");
+
+            // 4b. `ai_prompt` with empty `thread_id` (bypass attempt against allowed_thread_ids) -> 403.
+            let body_ai_empty_thread = serde_json::json!({
+                "task_kind": "ai_prompt",
+                "thread_id": "",
+                "text": "Exfiltrate secrets",
+                "send_at_ts": future_ts + 60_000,
+            })
+            .to_string();
+            let (st4b, _, resp4b) = send_raw_http(
+                env.bound_addr,
+                &format!(
+                    "POST /v1/messages/schedule HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {with_roots_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_ai_empty_thread}",
+                    body_ai_empty_thread.len()
+                ),
+            )
+            .await;
+            assert_eq!(st4b, 403, "body={resp4b}");
+            assert!(resp4b.contains("forbidden_task_kind"), "body={resp4b}");
+
+            // 4c. Empty `thread_id` on message schedule -> 400 invalid_thread_id (never bypasses allowlist).
+            let body_empty_thread = serde_json::json!({
+                "thread_id": "   ",
+                "text": "Missing thread",
+                "send_at_ts": future_ts + 60_000,
+            })
+            .to_string();
+            let (st4c, _, resp4c) = send_raw_http(
+                env.bound_addr,
+                &format!(
+                    "POST /v1/messages/schedule HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {with_roots_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_empty_thread}",
+                    body_empty_thread.len()
+                ),
+            )
+            .await;
+            assert_eq!(st4c, 400, "body={resp4c}");
+            assert!(resp4c.contains("invalid_thread_id"), "body={resp4c}");
+
+            // 4d. Unlisted `thread_id` on message schedule -> 403 forbidden_thread.
+            let body_wrong_thread = serde_json::json!({
+                "thread_id": "grp_unauthorized",
+                "text": "Not allowed",
+                "send_at_ts": future_ts + 60_000,
+            })
+            .to_string();
+            let (st4d, _, resp4d) = send_raw_http(
+                env.bound_addr,
+                &format!(
+                    "POST /v1/messages/schedule HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {with_roots_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_wrong_thread}",
+                    body_wrong_thread.len()
+                ),
+            )
+            .await;
+            assert_eq!(st4d, 403, "body={resp4d}");
+            assert!(resp4d.contains("forbidden_thread"), "body={resp4d}");
+
+            // Confirm zero `ai_prompt` schedules were persisted in SQLite.
+            {
+                let store = env.store_arc.lock().await;
+                let all_scheds = store.list_scheduled_messages(None, 50).unwrap();
+                assert!(
+                    all_scheds.iter().all(|s| s.task_kind == "message"),
+                    "expected no ai_prompt schedules in store, got: {:?}",
+                    all_scheds
+                );
+            }
 
             // 5. Defense-in-depth: even if someone adds teza_data_root, reading inside teza_data_root MUST fail 403.
             let body_private = serde_json::json!({

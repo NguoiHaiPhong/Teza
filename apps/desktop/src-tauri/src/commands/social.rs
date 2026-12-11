@@ -27,30 +27,55 @@ use crate::runtime::{
     chrono_now_ms, clear_expired_session, expired_code, AppState, SocialWsEventDto,
 };
 
+async fn is_same_social_account(
+    state: &AppState,
+    expected_epoch: u64,
+    expected_uid: &str,
+) -> bool {
+    if state.account.current_epoch() != expected_epoch || expected_uid.trim().is_empty() {
+        return false;
+    }
+    let sess = state.session.lock().await;
+    state.account.current_epoch() == expected_epoch
+        && sess.is_authenticated()
+        && sess.profile.uid == expected_uid
+}
+
 async fn sync_self_profile_to_session_and_emit(
     app: &AppHandle,
     state: &AppState,
+    expected_epoch: u64,
+    expected_uid: &str,
     profile: &UserProfileDto,
 ) {
+    if state.account.current_epoch() != expected_epoch || expected_uid.trim().is_empty() {
+        return;
+    }
     let mut sess = state.session.lock().await;
-    if sess.is_authenticated() {
-        let mut changed = false;
-        if !profile.display_name.trim().is_empty()
-            && sess.profile.display_name != profile.display_name
-        {
-            sess.profile.display_name = profile.display_name.clone();
-            changed = true;
-        }
-        if !profile.avatar.trim().is_empty() && sess.profile.avatar != profile.avatar {
-            sess.profile.avatar = profile.avatar.clone();
-            changed = true;
-        }
-        if changed {
-            let _ = sess.save_to_file(&state.paths.session_file());
-        }
+    if state.account.current_epoch() != expected_epoch
+        || !sess.is_authenticated()
+        || sess.profile.uid != expected_uid
+    {
+        return;
+    }
+    let mut changed = false;
+    if !profile.display_name.trim().is_empty()
+        && sess.profile.display_name != profile.display_name
+    {
+        sess.profile.display_name = profile.display_name.clone();
+        changed = true;
+    }
+    if !profile.avatar.trim().is_empty() && sess.profile.avatar != profile.avatar {
+        sess.profile.avatar = profile.avatar.clone();
+        changed = true;
+    }
+    if changed {
+        let _ = sess.save_to_file(&state.paths.session_file());
     }
     drop(sess);
-    let _ = app.emit("core://profile-updated", profile);
+    if state.account.current_epoch() == expected_epoch {
+        let _ = app.emit("core://profile-updated", profile);
+    }
 }
 
 #[tauri::command]
@@ -64,6 +89,7 @@ pub(crate) async fn profile_update(
     let (clean_name, valid_gender, clean_dob) =
         profile_settings::validate_profile_update(&name, gender, &dob)
             .map_err(|e| e.to_string())?;
+    let auth_epoch = state.account.current_epoch();
     let sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
@@ -71,11 +97,12 @@ pub(crate) async fn profile_update(
     if !sess_snapshot.is_authenticated() {
         return Err("Chưa đăng nhập".into());
     }
+    let expected_uid = sess_snapshot.profile.uid.clone();
     if let Err(e) =
         profile_settings::update_self_profile(&sess_snapshot, &clean_name, valid_gender, &clean_dob)
             .await
     {
-        return Err(map_social_call_error(&app, &state, e).await);
+        return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await);
     }
     let mut refreshed = match profile_settings::fetch_self_profile_me_v2(&sess_snapshot).await {
         Ok(p) => p,
@@ -103,7 +130,7 @@ pub(crate) async fn profile_update(
         }
     }
     refreshed.is_self = true;
-    sync_self_profile_to_session_and_emit(&app, &state, &refreshed).await;
+    sync_self_profile_to_session_and_emit(&app, &state, auth_epoch, &expected_uid, &refreshed).await;
     Ok(refreshed)
 }
 
@@ -114,6 +141,7 @@ pub(crate) async fn profile_update_status(
     status: String,
 ) -> Result<UserProfileDto, String> {
     let _ = profile_settings::build_profile_status_payload(&status).map_err(|e| e.to_string())?;
+    let auth_epoch = state.account.current_epoch();
     let sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
@@ -121,8 +149,9 @@ pub(crate) async fn profile_update_status(
     if !sess_snapshot.is_authenticated() {
         return Err("Chưa đăng nhập".into());
     }
+    let expected_uid = sess_snapshot.profile.uid.clone();
     if let Err(e) = profile_settings::update_self_status(&sess_snapshot, &status).await {
-        return Err(map_social_call_error(&app, &state, e).await);
+        return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await);
     }
     let mut refreshed = match profile_settings::fetch_self_profile_me_v2(&sess_snapshot).await {
         Ok(p) => p,
@@ -142,7 +171,7 @@ pub(crate) async fn profile_update_status(
     };
     refreshed.status = status.trim().to_string();
     refreshed.is_self = true;
-    sync_self_profile_to_session_and_emit(&app, &state, &refreshed).await;
+    sync_self_profile_to_session_and_emit(&app, &state, auth_epoch, &expected_uid, &refreshed).await;
     Ok(refreshed)
 }
 
@@ -180,6 +209,7 @@ pub(crate) async fn profile_upload_avatar(
         .and_then(|n| n.to_str())
         .unwrap_or("avatar.jpg")
         .to_string();
+    let auth_epoch = state.account.current_epoch();
     let sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
@@ -187,12 +217,13 @@ pub(crate) async fn profile_upload_avatar(
     if !sess_snapshot.is_authenticated() {
         return Err("Chưa đăng nhập".into());
     }
+    let expected_uid = sess_snapshot.profile.uid.clone();
     let profile = match profile_settings::upload_self_avatar(&sess_snapshot, &file_name, &bytes).await
     {
         Ok(p) => p,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
-    sync_self_profile_to_session_and_emit(&app, &state, &profile).await;
+    sync_self_profile_to_session_and_emit(&app, &state, auth_epoch, &expected_uid, &profile).await;
     Ok(profile)
 }
 
@@ -395,6 +426,31 @@ pub(crate) async fn map_social_call_error(
             true,
         )
         .await;
+        return reason;
+    }
+    err.to_string()
+}
+
+pub(crate) async fn map_social_call_error_for_epoch(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    expected_epoch: u64,
+    err: anyhow::Error,
+) -> String {
+    if let Some(code) = expired_code(&err) {
+        let reason =
+            format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+        if state.account.current_epoch() == expected_epoch {
+            clear_expired_session(
+                app,
+                &state.session,
+                Some(&state.ws_task),
+                &state.paths,
+                reason.clone(),
+                true,
+            )
+            .await;
+        }
         return reason;
     }
     err.to_string()
@@ -711,15 +767,24 @@ pub(crate) async fn group_leave(
     silent: Option<bool>,
 ) -> Result<LeaveGroupResultDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
+    let auth_epoch = state.account.current_epoch();
+    let vault_for_epoch = state.media_vault.read().await.clone();
     let sess_snapshot = require_authenticated_session(&state).await?;
+    let expected_uid = sess_snapshot.profile.uid.clone();
     let res =
         match threads::leave_group(&sess_snapshot, &clean_gid, silent.unwrap_or(false)).await {
             Ok(r) => r,
-            Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+            Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
         };
     if res.left {
+        if !is_same_social_account(&state, auth_epoch, &expected_uid).await {
+            return Ok(res);
+        }
         let mut orphans = {
             let mut store = state.store.lock().await;
+            if state.account.current_epoch() != auth_epoch {
+                return Ok(res);
+            }
             let mut list = store.delete_thread(&res.group_id).unwrap_or_default();
             let raw_trimmed = group_id.trim();
             if !raw_trimmed.is_empty() && raw_trimmed != res.group_id {
@@ -729,20 +794,26 @@ pub(crate) async fn group_leave(
             }
             list
         };
+        if state.account.current_epoch() != auth_epoch {
+            return Ok(res);
+        }
         orphans.sort();
         orphans.dedup();
         {
             let mut active = state.active_thread_id.lock().await;
-            if active
-                .as_deref()
-                .is_some_and(|cur| cur == res.group_id || cur == group_id.trim())
+            if state.account.current_epoch() == auth_epoch
+                && active
+                    .as_deref()
+                    .is_some_and(|cur| cur == res.group_id || cur == group_id.trim())
             {
                 *active = None;
             }
         }
-        if !orphans.is_empty() {
-            let vault = state.media_vault.read().await.clone();
-            vault.unlink_rel_paths(&orphans).await;
+        if !orphans.is_empty() && state.account.current_epoch() == auth_epoch {
+            vault_for_epoch.unlink_rel_paths(&orphans).await;
+        }
+        if state.account.current_epoch() != auth_epoch {
+            return Ok(res);
         }
         state.scheduler.notify_changed();
         let _ = app.emit("core://schedule-updated", ());
@@ -1220,14 +1291,23 @@ pub(crate) async fn group_disperse(
     group_id: String,
 ) -> Result<GroupActionResultDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
+    let auth_epoch = state.account.current_epoch();
+    let vault_for_epoch = state.media_vault.read().await.clone();
     let sess_snapshot = require_authenticated_session(&state).await?;
+    let expected_uid = sess_snapshot.profile.uid.clone();
     let res = match groups::disperse_group(&sess_snapshot, &clean_gid).await {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     if res.ok {
+        if !is_same_social_account(&state, auth_epoch, &expected_uid).await {
+            return Ok(res);
+        }
         let mut orphans = {
             let mut store = state.store.lock().await;
+            if state.account.current_epoch() != auth_epoch {
+                return Ok(res);
+            }
             let mut list = store.delete_thread(&res.group_id).unwrap_or_default();
             let raw_trimmed = group_id.trim();
             if !raw_trimmed.is_empty() && raw_trimmed != res.group_id {
@@ -1237,20 +1317,26 @@ pub(crate) async fn group_disperse(
             }
             list
         };
+        if state.account.current_epoch() != auth_epoch {
+            return Ok(res);
+        }
         orphans.sort();
         orphans.dedup();
         {
             let mut active = state.active_thread_id.lock().await;
-            if active
-                .as_deref()
-                .is_some_and(|cur| cur == res.group_id || cur == group_id.trim())
+            if state.account.current_epoch() == auth_epoch
+                && active
+                    .as_deref()
+                    .is_some_and(|cur| cur == res.group_id || cur == group_id.trim())
             {
                 *active = None;
             }
         }
-        if !orphans.is_empty() {
-            let vault = state.media_vault.read().await.clone();
-            vault.unlink_rel_paths(&orphans).await;
+        if !orphans.is_empty() && state.account.current_epoch() == auth_epoch {
+            vault_for_epoch.unlink_rel_paths(&orphans).await;
+        }
+        if state.account.current_epoch() != auth_epoch {
+            return Ok(res);
         }
         state.scheduler.notify_changed();
         let _ = app.emit("core://schedule-updated", ());

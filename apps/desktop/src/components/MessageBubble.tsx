@@ -1969,6 +1969,7 @@ export const MessageBubble = memo(function MessageBubble({
     window.addEventListener("blur", close);
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("teza:close-msg-popups", onOtherPopup);
+    window.addEventListener("teza:passcode-locked", close);
     return () => {
       window.removeEventListener("click", close);
       window.removeEventListener("contextmenu", close);
@@ -1977,6 +1978,7 @@ export const MessageBubble = memo(function MessageBubble({
       window.removeEventListener("blur", close);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("teza:close-msg-popups", onOtherPopup);
+      window.removeEventListener("teza:passcode-locked", close);
     };
   }, [menuPos, pickerPos, reactionDetailPos, msg.msg_id]);
 
@@ -2508,6 +2510,14 @@ export const MessageBubble = memo(function MessageBubble({
   );
   const hasBlockStickerActions = canBlockStickerSingle || canBlockStickerCategory;
 
+  const isBlockedStickerHidden = Boolean(effectiveBlockedStickerRule && !tempRevealed);
+  const isHoverPillVisible = Boolean(pickerPos) || hoverActionsVisible;
+
+  useEffect(() => {
+    if (!isHoverPillVisible || isBlockedStickerHidden) return;
+    measureHoverPillPlacement();
+  }, [isHoverPillVisible, isBlockedStickerHidden, reactionSummary.totalCount, msg.is_outgoing]);
+
   if (effectiveBlockedStickerRule && !tempRevealed) {
     if (blockedStickerMode === "hide") {
       return null;
@@ -2594,13 +2604,6 @@ export const MessageBubble = memo(function MessageBubble({
       onReply(msg);
     }
   };
-
-  const isHoverPillVisible = Boolean(pickerPos) || hoverActionsVisible;
-
-  useEffect(() => {
-    if (!isHoverPillVisible) return;
-    measureHoverPillPlacement();
-  }, [isHoverPillVisible, reactionSummary.totalCount, msg.is_outgoing]);
 
   const hoverPillPosStyle: CSSProperties = (() => {
     if (!hoverPillPlacement) {

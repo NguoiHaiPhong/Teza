@@ -701,7 +701,10 @@ pub(crate) async fn ai_chat_send(
 
     state.mcp_bridge.set_active_session_id(&sid);
     let mcp_bridge_cfg = if matches!(cfg.backend, AiBackend::Zeroclaw | AiBackend::Antigravity) {
-        state.mcp_bridge.endpoint_config_for(&cfg).await
+        state.mcp_bridge.endpoint_config_for(&cfg).await.map(|mut ep| {
+            ep.url = state.mcp_bridge.mcp_url_for_session(&sid);
+            ep
+        })
     } else {
         None
     };

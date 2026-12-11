@@ -13323,3 +13323,412 @@ fn fast_path_startup_backfills_missing_scheduled_messages_and_api_clients_column
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hidden_threads_excluded_from_global_media_hub_and_storage_managers() {
+    let dir = phase3_temp_dir("hidden_media_storage_privacy");
+    let db_path = dir.join("history.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t_visible".into(),
+            title: "Dự Án Công Khai".into(),
+            kind: ThreadKind::Group,
+            last_ts: 1_700_000_100_000,
+            is_hidden: false,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t_hidden".into(),
+            title: "Quỹ Bí Mật".into(),
+            kind: ThreadKind::Direct,
+            last_ts: 1_700_000_200_000,
+            is_hidden: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Visible thread media messages
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m_vis_photo".into(),
+            thread_id: "t_visible".into(),
+            sender_id: "u_vis".into(),
+            sender_name: "Nguyễn Công Khai".into(),
+            text: "Ảnh công khai".into(),
+            msg_type: "chat.photo".into(),
+            ts: 1_700_000_001_000,
+            attachment_url: Some("https://b-f1-zpg-r.zdn.vn/public-photo.jpg".into()),
+            attachment_name: Some("public-photo.jpg".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m_vis_shared".into(),
+            thread_id: "t_visible".into(),
+            sender_id: "u_vis".into(),
+            sender_name: "Nguyễn Công Khai".into(),
+            text: "[Tệp]".into(),
+            msg_type: "share.file".into(),
+            ts: 1_700_000_002_000,
+            attachment_url: Some("https://b-f1-zpg-r.zdn.vn/shared-public.pdf".into()),
+            attachment_name: Some("shared-public.pdf".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Hidden thread media messages (larger blobs + newer shared ref to test LIMIT & attribution privacy)
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m_hid_photo".into(),
+            thread_id: "t_hidden".into(),
+            sender_id: "u_hid".into(),
+            sender_name: "Trần Bí Mật".into(),
+            text: "Ảnh bí mật nội bộ".into(),
+            msg_type: "chat.photo".into(),
+            ts: 1_700_000_003_000,
+            attachment_url: Some("https://b-f1-zpg-r.zdn.vn/secret-vault.jpg".into()),
+            attachment_name: Some("secret-vault.jpg".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m_hid_file".into(),
+            thread_id: "t_hidden".into(),
+            sender_id: "u_hid".into(),
+            sender_name: "Trần Bí Mật".into(),
+            text: "Hợp đồng bí mật".into(),
+            msg_type: "share.file".into(),
+            ts: 1_700_000_004_000,
+            attachment_url: Some("https://b-f1-zpg-r.zdn.vn/secret-contract.pdf".into()),
+            attachment_name: Some("secret-contract.pdf".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m_hid_shared".into(),
+            thread_id: "t_hidden".into(),
+            sender_id: "u_hid".into(),
+            sender_name: "Trần Bí Mật".into(),
+            text: "[Tệp]".into(),
+            msg_type: "share.file".into(),
+            ts: 1_700_000_005_000,
+            attachment_url: Some("https://b-f1-zpg-r.zdn.vn/secret-alias.pdf".into()),
+            attachment_name: Some("secret-alias.pdf".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let sha_vis_photo = "a".repeat(64);
+    let sha_shared = "b".repeat(64);
+    let sha_hid_photo = "c".repeat(64);
+    let sha_hid_file = "d".repeat(64);
+
+    for (sha, kind, mime, size, rel, cloud_id, synced_ts) in [
+        (
+            &sha_vis_photo,
+            "image",
+            "image/jpeg",
+            200_000u64,
+            "blobs/aa/vis_photo.enc",
+            "drv-vis-photo",
+            10_000i64,
+        ),
+        (
+            &sha_shared,
+            "file",
+            "application/pdf",
+            300_000u64,
+            "blobs/bb/shared.enc",
+            "drv-shared",
+            20_000i64,
+        ),
+        (
+            &sha_hid_photo,
+            "image",
+            "image/jpeg",
+            900_000u64,
+            "blobs/cc/hid_photo.enc",
+            "drv-hid-photo",
+            30_000i64,
+        ),
+        (
+            &sha_hid_file,
+            "file",
+            "application/pdf",
+            800_000u64,
+            "blobs/dd/hid_file.enc",
+            "drv-hid-file",
+            40_000i64,
+        ),
+    ] {
+        store
+            .upsert_media_object(&MediaObjectRecord {
+                sha256: sha.clone(),
+                kind: kind.into(),
+                mime: mime.into(),
+                size_bytes: size,
+                thumb_sha256: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                local_state: MEDIA_LOCAL_STATE_LOCAL,
+                local_rel_path: Some(rel.into()),
+                is_encrypted: true,
+                pin_count: 0,
+                created_ts: synced_ts,
+                last_accessed_ts: synced_ts,
+                cloud_provider: None,
+                cloud_file_id: None,
+                cloud_encrypted: true,
+                cloud_key_ver: 1,
+                cloud_synced_ts: None,
+            })
+            .unwrap();
+        store
+            .mark_media_cloud_synced(sha, "gdrive", cloud_id, 1, synced_ts)
+            .unwrap();
+    }
+
+    for (tid, mid, uh, sha, name, updated_ts) in [
+        ("t_visible", "m_vis_photo", "uh_vp", &sha_vis_photo, "public-photo.jpg", 10_000i64),
+        ("t_visible", "m_vis_shared", "uh_vs", &sha_shared, "shared-public.pdf", 20_000i64),
+        ("t_hidden", "m_hid_photo", "uh_hp", &sha_hid_photo, "secret-vault.jpg", 30_000i64),
+        ("t_hidden", "m_hid_file", "uh_hf", &sha_hid_file, "secret-contract.pdf", 40_000i64),
+        ("t_hidden", "m_hid_shared", "uh_hs", &sha_shared, "secret-alias.pdf", 90_000i64),
+    ] {
+        store
+            .link_message_media(&MessageMediaRecord {
+                thread_id: tid.into(),
+                msg_id: mid.into(),
+                variant: "primary".into(),
+                url_hash: uh.into(),
+                sha256: Some(sha.clone()),
+                original_name: Some(name.into()),
+                saved_user_path: None,
+                cdn_status: MEDIA_CDN_STATUS_OK,
+                updated_ts,
+            })
+            .unwrap();
+    }
+
+    let reader = store.create_reader().unwrap();
+
+    // 1. Global Media Hub (`thread_id = None` and whitespace-only) must exclude `t_hidden`
+    for page in [
+        store.query_media_hub(&MediaHubQueryDto::default()).unwrap(),
+        reader.query_media_hub(&MediaHubQueryDto::default()).unwrap(),
+        store
+            .query_media_hub(&MediaHubQueryDto {
+                thread_id: Some("   ".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+    ] {
+        let ids: Vec<&str> = page.items.iter().map(|it| it.msg_id.as_str()).collect();
+        assert_eq!(ids, vec!["m_vis_shared", "m_vis_photo"]);
+        assert!(page.items.iter().all(|it| it.thread_id == "t_visible"));
+    }
+
+    let secret_search = store
+        .query_media_hub(&MediaHubQueryDto {
+            query: Some("bi mat".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(secret_search.items.is_empty());
+
+    // 2. Explicit `thread_id = Some("t_hidden")` (unlocked chat) still returns its media & senders
+    for hidden_page in [
+        store
+            .query_media_hub(&MediaHubQueryDto {
+                thread_id: Some("t_hidden".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        reader
+            .query_media_hub(&MediaHubQueryDto {
+                thread_id: Some("t_hidden".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+    ] {
+        let ids: Vec<&str> = hidden_page.items.iter().map(|it| it.msg_id.as_str()).collect();
+        assert_eq!(ids, vec!["m_hid_shared", "m_hid_file", "m_hid_photo"]);
+        assert!(hidden_page.items.iter().all(|it| it.thread_title == "Quỹ Bí Mật"));
+    }
+
+    // 3. Global Media Hub Senders excludes `u_hid`; explicit `Some("t_hidden")` still includes `u_hid`
+    for senders in [
+        store.list_media_hub_senders(None, None).unwrap(),
+        reader.list_media_hub_senders(None, None).unwrap(),
+    ] {
+        assert_eq!(senders.len(), 1);
+        assert_eq!(senders[0].sender_id, "u_vis");
+        assert_eq!(senders[0].count, 2);
+    }
+    let hidden_senders = store.list_media_hub_senders(Some("t_hidden"), None).unwrap();
+    assert_eq!(hidden_senders.len(), 1);
+    assert_eq!(hidden_senders[0].sender_id, "u_hid");
+    assert_eq!(hidden_senders[0].count, 3);
+
+    // 4. Local Storage Manager excludes `t_hidden`
+    for local_usage in [
+        store.list_local_storage_by_thread(10).unwrap(),
+        reader.list_local_storage_by_thread(10).unwrap(),
+    ] {
+        assert_eq!(local_usage.len(), 1);
+        assert_eq!(local_usage[0].thread_id, "t_visible");
+        assert_eq!(local_usage[0].thread_title, "Dự Án Công Khai");
+        assert_eq!(local_usage[0].total_bytes, 500_000);
+        assert_eq!(local_usage[0].object_count, 2);
+    }
+
+    // 5. Cloud Storage Manager by-thread excludes `t_hidden`
+    let cloud_by_thread = store.list_cloud_usage_by_thread().unwrap();
+    assert_eq!(cloud_by_thread.len(), 1);
+    assert_eq!(cloud_by_thread[0].thread_id, "t_visible");
+    assert_eq!(cloud_by_thread[0].thread_name, "Dự Án Công Khai");
+    assert_eq!(cloud_by_thread[0].total_bytes, 500_000);
+    assert_eq!(cloud_by_thread[0].object_count, 2);
+
+    // 6. Largest cloud items excludes hidden-only blobs (even though they are largest & would take LIMIT 2),
+    //    and attributes shared blobs ONLY to the visible thread (never leaking hidden title/filename).
+    let largest = store.list_largest_cloud_items(2).unwrap();
+    assert_eq!(largest.len(), 2);
+    assert_eq!(largest[0].sha256, sha_shared);
+    assert_eq!(largest[0].thread_id.as_deref(), Some("t_visible"));
+    assert_eq!(largest[0].thread_name.as_deref(), Some("Dự Án Công Khai"));
+    assert_eq!(largest[0].original_name.as_deref(), Some("shared-public.pdf"));
+    assert_eq!(largest[1].sha256, sha_vis_photo);
+    assert_eq!(largest[1].thread_id.as_deref(), Some("t_visible"));
+    assert_eq!(largest[1].thread_name.as_deref(), Some("Dự Án Công Khai"));
+
+    drop(reader);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clear_local_media_for_thread_delete_messages_purges_fts5_rows() {
+    let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t_fts_clean".into(),
+            title: "Phòng Kế Hoạch".into(),
+            kind: ThreadKind::Group,
+            last_ts: 1_700_000_002_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m_keep".into(),
+            thread_id: "t_fts_clean".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Ghi chú dự án phoenix2026 giữ lại".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_700_000_001_000,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m_del_media".into(),
+            thread_id: "t_fts_clean".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Bản vẽ phoenix2026 banvenhamay9981.pdf".into(),
+            msg_type: "share.file".into(),
+            ts: 1_700_000_002_000,
+            attachment_url: Some("https://b-f1-zpg-r.zdn.vn/banvenhamay9981.pdf".into()),
+            attachment_name: Some("banvenhamay9981.pdf".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let sha = "e".repeat(64);
+    store
+        .upsert_media_object(&MediaObjectRecord {
+            sha256: sha.clone(),
+            kind: "file".into(),
+            mime: "application/pdf".into(),
+            size_bytes: 120_000,
+            thumb_sha256: None,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_state: MEDIA_LOCAL_STATE_LOCAL,
+            local_rel_path: Some("blobs/ee/banvenhamay9981.enc".into()),
+            is_encrypted: true,
+            pin_count: 0,
+            created_ts: 1_700_000_002_000,
+            last_accessed_ts: 1_700_000_002_000,
+            cloud_provider: None,
+            cloud_file_id: None,
+            cloud_encrypted: true,
+            cloud_key_ver: 1,
+            cloud_synced_ts: None,
+        })
+        .unwrap();
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: "t_fts_clean".into(),
+            msg_id: "m_del_media".into(),
+            variant: "primary".into(),
+            url_hash: "uh_fts_del".into(),
+            sha256: Some(sha),
+            original_name: Some("banvenhamay9981.pdf".into()),
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: 1_700_000_002_000,
+        })
+        .unwrap();
+
+    // Sanity check before deletion: both messages exist in FTS5
+    assert_eq!(store.search_messages("banvenhamay9981", 10).unwrap().len(), 1);
+    assert_eq!(store.search_messages("phoenix2026", 10).unwrap().len(), 2);
+
+    let (stats, paths) = store
+        .clear_local_media_for_thread("t_fts_clean", None, false, true)
+        .unwrap();
+    assert_eq!(stats.removed_messages, 1);
+    assert_eq!(stats.removed_objects, 1);
+    assert_eq!(paths, vec!["blobs/ee/banvenhamay9981.enc".to_string()]);
+    assert!(store.get_message("t_fts_clean", "m_del_media").unwrap().is_none());
+    assert!(store.get_message("t_fts_clean", "m_keep").unwrap().is_some());
+
+    // Deleted media message MUST be purged from `hist.messages_fts` (zero ghost rows)
+    assert!(store.search_messages("banvenhamay9981", 10).unwrap().is_empty());
+    let ghost_by_key: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM hist.messages_fts WHERE thread_id = ?1 AND msg_id = ?2",
+            params!["t_fts_clean", "m_del_media"],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ghost_by_key, 0);
+    let ghost_by_match: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM hist.messages_fts WHERE messages_fts MATCH ?1",
+            params!["\"banvenhamay9981\"*"],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ghost_by_match, 0);
+
+    // With limit = 1, a ghost row on newer `m_del_media` would have starved `m_keep`.
+    let surviving = store.search_messages("phoenix2026", 1).unwrap();
+    assert_eq!(surviving.len(), 1);
+    assert_eq!(surviving[0].msg_id, "m_keep");
+}
