@@ -1768,7 +1768,7 @@ export interface DetectedZaloMediaDirDto {
 }
 
 export interface LocalMediaRelinkProgressDto {
-  phase: "scanning" | "matching" | "done" | string;
+  phase: "scanning" | "matching" | "relinking" | "done" | "cancelled" | string;
   scanned_files: number;
   checked_messages: number;
   total_messages: number;
@@ -1777,4 +1777,29 @@ export interface LocalMediaRelinkProgressDto {
   skipped_unmatched: number;
   errors: number;
   done: boolean;
+  cancelled?: boolean;
+}
+
+export interface PhotoSyncCoverageDto {
+  total_photos: number;
+  cached_local_photos: number;
+  recent_uncached_photos: number;
+  older_uncached_photos: number;
+  cloud_backed_photos: number;
+  vault_used_bytes: number;
+  vault_quota_mb: number;
+  quota_near_limit: boolean;
+  gdrive_connected: boolean;
+}
+
+export interface RecentMediaCacheStatusDto {
+  active: boolean;
+  phase: "idle" | "running" | "done" | "paused_quota" | "cancelled" | "error" | string;
+  total: number;
+  processed: number;
+  cached: number;
+  expired: number;
+  failed: number;
+  paused_quota: boolean;
+  error_message: string | null;
 }

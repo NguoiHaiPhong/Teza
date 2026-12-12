@@ -748,6 +748,51 @@ impl MessageStore {
         Ok(None)
     }
 
+    pub fn load_local_media_url_map(&self) -> Result<HashMap<String, MediaObjectRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT mm.url_hash,
+                    o.sha256, o.kind, o.mime, o.size_bytes, o.thumb_sha256, o.width, o.height, o.duration_ms,
+                    o.local_state, o.local_rel_path, o.is_encrypted, o.pin_count, o.created_ts, o.last_accessed_ts,
+                    o.cloud_provider, o.cloud_file_id, o.cloud_encrypted, o.cloud_key_ver, o.cloud_synced_ts
+             FROM message_media mm
+             INNER JOIN media_objects o ON o.sha256 = mm.sha256
+             WHERE o.local_state = 1
+               AND o.local_rel_path IS NOT NULL
+               AND mm.url_hash != ''",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let url_hash: String = r.get(0)?;
+            let obj = MediaObjectRecord {
+                sha256: r.get(1)?,
+                kind: r.get(2)?,
+                mime: r.get(3)?,
+                size_bytes: r.get::<_, i64>(4).unwrap_or(0).max(0) as u64,
+                thumb_sha256: r.get(5)?,
+                width: r.get(6)?,
+                height: r.get(7)?,
+                duration_ms: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
+                local_state: r.get(9)?,
+                local_rel_path: r.get(10)?,
+                is_encrypted: r.get::<_, i64>(11).unwrap_or(1) != 0,
+                pin_count: r.get::<_, i64>(12).unwrap_or(0).max(0) as u32,
+                created_ts: r.get(13)?,
+                last_accessed_ts: r.get(14)?,
+                cloud_provider: r.get(15)?,
+                cloud_file_id: r.get(16)?,
+                cloud_encrypted: r.get::<_, i64>(17).unwrap_or(1) != 0,
+                cloud_key_ver: r.get::<_, i64>(18).unwrap_or(1).max(0) as i32,
+                cloud_synced_ts: r.get(19)?,
+            };
+            Ok((url_hash, obj))
+        })?;
+        let mut map = HashMap::new();
+        for row_res in rows {
+            let (url_hash, obj) = row_res?;
+            map.entry(url_hash).or_insert(obj);
+        }
+        Ok(map)
+    }
+
     pub fn lookup_media_by_msg(
         &self,
         thread_id: &str,

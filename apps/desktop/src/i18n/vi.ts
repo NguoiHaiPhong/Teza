@@ -2406,6 +2406,31 @@ export const vi = {
   localMediaRelinkDoneTitle: "Đã hoàn tất khớp ảnh & tệp cục bộ",
   localMediaRelinkDoneSummary:
     "Đã nạp +{relinked} ảnh/tệp vào kho Teza • {cached} đã có sẵn • {unmatched} chưa tìm thấy bản cục bộ",
+  localMediaRelinkCancelBtn: "Dừng",
+  localMediaRelinkCancelledTitle: "Đã dừng khớp ảnh cục bộ",
+  localMediaRelinkCancelledSummary:
+    "Đã kịp nạp +{relinked} ảnh/tệp vào kho Teza ({cached} đã có sẵn). Bấm lại để tiếp tục phần còn lại.",
+  photoCoverageTitle: "Tình trạng đồng bộ hình ảnh",
+  photoCoverageRefreshBtn: "Cập nhật",
+  photoCoverageCachedLabel: "Đã lưu cục bộ",
+  photoCoverageRecentLabel: "Ảnh mới (<14 ngày)",
+  photoCoverageOlderLabel: "Ảnh cũ (≥14 ngày)",
+  photoCoverageCloudLabel: "Đã sao lưu Drive",
+  photoCoverageZaloLimitNote:
+    "Zalo chỉ giữ link tải ảnh trên máy chủ khoảng 14 ngày. Ảnh cũ hơn chỉ khôi phục được nếu máy này có thư mục ZaloDownloads của Zalo PC bên dưới hoặc đã sao lưu Google Drive.",
+  recentPhotoCatchupStartBtn: "Tải ngay {count} ảnh mới",
+  recentPhotoCatchupStopBtn: "Dừng tải",
+  recentPhotoCatchupRunning:
+    "Đang tải ngầm ảnh mới (<14 ngày): {processed}/{total} • Đã lưu +{cached}",
+  recentPhotoCatchupDone:
+    "Đã tải xong ảnh mới: +{cached} ảnh được lưu cục bộ (hết hạn: {expired}, lỗi: {failed}).",
+  recentPhotoCatchupPausedQuota:
+    "Đã tạm dừng tải ngầm vì kho media sắp chạm hạn mức dung lượng ({used} / {quota}). Tăng hạn mức để tiếp tục lưu ảnh mới trước khi hết hạn 14 ngày.",
+  photoCoverageQuotaWarnTitle: "Kho media sắp chạm hạn mức ({used} / {quota})",
+  photoCoverageQuotaWarnDesc:
+    "Khi đầy hạn mức mà chưa sao lưu Google Drive, Teza có thể tự dọn bớt ảnh cũ (<14 ngày) để giữ dung lượng. Bạn nên tăng hạn mức lưu trữ.",
+  photoCoverageQuotaBump4GbBtn: "Tăng lên 4 GB",
+  photoCoverageQuotaUnlimitedBtn: "Không giới hạn",
   navMediaHubMenu: "Kho Media & Dung lượng",
   drawerSenderFilterAll: "Tất cả người gửi",
   drawerFileFilterAll: "Tất cả tệp",

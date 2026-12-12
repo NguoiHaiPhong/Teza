@@ -5343,6 +5343,39 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
             return;
         }
 
+        // Legacy safeguard: if an older cached blob in MediaVault is still raw `image/jxl`,
+        // transcode it on the fly into WebView2-compatible JPEG/PNG so it renders cleanly.
+        if effective_mime.eq_ignore_ascii_case("image/jxl")
+            && matches!(kind.as_str(), "image" | "thumb")
+            && total <= 64 * 1024 * 1024
+        {
+            if let Ok(raw_jxl) = vault.read_range(&obj, 0, total - 1).await {
+                if let Ok(Ok((out_bytes, out_mime))) = tokio::task::spawn_blocking(move || {
+                    zalo_core::sync2_media::transcode_jxl_bytes_to_webview_image(&raw_jxl)
+                })
+                .await
+                {
+                    let out_name = zalo_core::sync2_media::rewrite_jxl_display_name(
+                        Some(&resolved_name),
+                        out_mime,
+                    )
+                    .unwrap_or(resolved_name);
+                    let out_cd = file_dialog::build_inline_content_disposition(&out_name);
+                    let out_len = out_bytes.len() as u64;
+                    responder.respond(build_media_success_response(
+                        200,
+                        out_mime,
+                        out_len,
+                        None,
+                        Some(out_cd.as_str()),
+                        cors_origin.as_deref(),
+                        if is_head { Vec::new() } else { out_bytes },
+                    ));
+                    return;
+                }
+            }
+        }
+
         if is_head {
             responder.respond(build_media_success_response(
                 200,

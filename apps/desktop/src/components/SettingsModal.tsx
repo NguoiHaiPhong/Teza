@@ -252,7 +252,8 @@ const STORAGE_QUOTA_OPTIONS: { mb: number; label: string | null }[] = [
   { mb: 500, label: "500 MB" },
   { mb: 1024, label: "1 GB" },
   { mb: 2048, label: "2 GB" },
-  { mb: 5120, label: "5 GB" },
+  { mb: 4096, label: "4 GB" },
+  { mb: 10240, label: "10 GB" },
   { mb: 0, label: null },
 ];
 
@@ -3881,7 +3882,7 @@ export function SettingsModal({
                         </p>
                         <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
                           {STORAGE_QUOTA_OPTIONS.map((opt) => {
-                            const active = (storageConfig?.quota_mb ?? 1024) === opt.mb;
+                            const active = (storageConfig?.quota_mb ?? 4096) === opt.mb;
                             return (
                               <button
                                 key={opt.mb}

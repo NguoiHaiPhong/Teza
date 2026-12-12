@@ -1681,9 +1681,14 @@ pub(crate) async fn restart_ws_worker(
                 WsSignal::Status(status) => {
                     let _ = app.emit("core://connection-status", status);
                     if let Some(st) = app.try_state::<AppState>() {
-                        st.account
-                            .phone_sync
-                            .set_ws_connected(status == socket::WsStatus::Connected);
+                        let connected = status == socket::WsStatus::Connected;
+                        st.account.phone_sync.set_ws_connected(connected);
+                        if connected {
+                            crate::commands::phone_sync::maybe_schedule_startup_recent_photo_catchup(
+                                app.clone(),
+                                st.account.current_epoch(),
+                            );
+                        }
                     }
                     if status == socket::WsStatus::Reconnecting {
                         saw_reconnect = true;

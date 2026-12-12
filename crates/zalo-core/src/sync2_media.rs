@@ -11,13 +11,16 @@
 //!   pure Rust (`jxl-oxide` + `jpeg-encoder` / `png`) so restored images render natively.
 
 use anyhow::{anyhow, bail, Result};
+use futures_util::stream::{self, StreamExt};
 use md5::{Digest as _, Md5};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::chat::parser::{clean_group_id, normalize_ts_ms};
@@ -33,6 +36,8 @@ const MAX_JXL_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum decoded JXL image dimensions / pixel budget (anti-OOM).
 const MAX_JXL_DIMENSION: usize = 16_384;
 const MAX_JXL_PIXELS: u64 = 64_000_000;
+/// JPEG quality used when transcoding `.jxl` into WebView2-compatible JPEG (~35-45% smaller than Q90).
+const JXL_TO_JPEG_QUALITY: u8 = 82;
 /// Maximum directory depth when scanning local media folders.
 const MAX_SCAN_DEPTH: usize = 6;
 /// Messages older than 14 days are treated as expired on Zalo CDN when relinked from local disk
@@ -41,6 +46,10 @@ const ZALO_CDN_LIKELY_EXPIRED_AGE_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 /// Maximum `|file_mtime_ms - msg_ts|` window allowed for Tier 3 unique-basename document matching
 /// when neither size nor MD5 nor thread-folder hint is available.
 const TIER3_MTIME_PROXIMITY_MS: i64 = 14 * 86_400_000;
+/// Isolation window (ms) for Tier 1b 1-to-1 `(thread_id, sender_id, ts)` matching when `cli_msg_id` is absent.
+const TIER1B_SENDER_TS_ISOLATION_MS: i64 = 10_000;
+/// Maximum client-ahead clock skew (ms) tolerated for Tier 1b `file_ts - msg_ts`.
+const TIER1B_CLIENT_AHEAD_MAX_MS: i64 = 2_000;
 
 /// Extensions explicitly excluded from local media relinking (databases, keys, configs, logs).
 const EXCLUDED_EXTENSIONS: &[&str] = &[
@@ -102,6 +111,8 @@ pub struct LocalMediaRelinkProgressDto {
     pub skipped_unmatched: usize,
     pub errors: usize,
     pub done: bool,
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +120,7 @@ pub struct MediaRelinkCandidate {
     pub thread_id: String,
     pub msg_id: String,
     pub cli_msg_id: Option<String>,
+    pub sender_id: String,
     pub msg_type: String,
     pub attachment_url: String,
     pub attachment_name: Option<String>,
@@ -136,6 +148,7 @@ pub struct LocalMediaIndex {
     by_basename: HashMap<String, Vec<usize>>,
     by_stem: HashMap<String, Vec<usize>>,
     by_name_and_size: HashMap<(String, u64), Vec<usize>>,
+    by_thread_sender_ts: HashMap<(String, String), Vec<(i64, usize)>>,
     by_md5_cache: HashMap<usize, String>,
 }
 
@@ -145,9 +158,16 @@ impl LocalMediaIndex {
     }
 
     pub fn build(dirs: &[PathBuf]) -> Self {
+        Self::build_cancellable(dirs, None)
+    }
+
+    pub fn build_cancellable(dirs: &[PathBuf], cancel: Option<&AtomicBool>) -> Self {
         let mut index = Self::default();
         let mut seen_paths = HashSet::<String>::new();
         for dir in dirs {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                break;
+            }
             if !dir.is_dir() {
                 continue;
             }
@@ -158,6 +178,7 @@ impl LocalMediaIndex {
                 QUALITY_ORIGINAL,
                 "",
                 &mut seen_paths,
+                cancel,
             );
             if index.files.len() >= MAX_INDEXED_FILES {
                 break;
@@ -166,6 +187,7 @@ impl LocalMediaIndex {
         index
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_dir(
         &mut self,
         dir: &Path,
@@ -174,15 +196,21 @@ impl LocalMediaIndex {
         inherited_quality: u8,
         inherited_thread: &str,
         seen_paths: &mut HashSet<String>,
+        cancel: Option<&AtomicBool>,
     ) {
-        if depth > MAX_SCAN_DEPTH || self.files.len() >= MAX_INDEXED_FILES {
+        if depth > MAX_SCAN_DEPTH
+            || self.files.len() >= MAX_INDEXED_FILES
+            || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+        {
             return;
         }
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
-            if self.files.len() >= MAX_INDEXED_FILES {
+            if self.files.len() >= MAX_INDEXED_FILES
+                || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+            {
                 break;
             }
             let path = entry.path();
@@ -210,11 +238,8 @@ impl LocalMediaIndex {
                     "file" | "files" => (FOLDER_HINT_FILE, QUALITY_ORIGINAL),
                     _ => (inherited_hint, inherited_quality),
                 };
-                let next_thread = if is_thread_dir_hint(&dname) {
-                    dname.as_str()
-                } else {
-                    inherited_thread
-                };
+                let normalized_thread = normalize_thread_dir_hint(&dname);
+                let next_thread = normalized_thread.as_deref().unwrap_or(inherited_thread);
                 self.walk_dir(
                     &path,
                     depth + 1,
@@ -222,6 +247,7 @@ impl LocalMediaIndex {
                     next_quality,
                     next_thread,
                     seen_paths,
+                    cancel,
                 );
                 continue;
             }
@@ -269,16 +295,15 @@ impl LocalMediaIndex {
                 .unwrap_or_default();
             let thread_hint = if !inherited_thread.is_empty() {
                 inherited_thread.to_string()
-            } else if is_thread_dir_hint(&parent_hint) {
-                parent_hint.clone()
             } else {
-                String::new()
+                normalize_thread_dir_hint(&parent_hint).unwrap_or_default()
             };
 
             let mut file_quality = inherited_quality;
             let mut extra_msg_ids: Vec<String> = Vec::new();
             let mut extra_stems: Vec<String> = Vec::new();
             let mut extra_basenames: Vec<String> = Vec::new();
+            let mut resource_sender_ts: Option<(String, i64)> = None;
 
             // 1a. Zalo PC photo naming convention `z<msgId>_<rest>` (e.g. `z6760797864186_<md5>.jxl`)
             if let Some((msg_id_key, rest)) = parse_zalo_pc_prefixed_filename(&lower_name) {
@@ -304,6 +329,9 @@ impl LocalMediaIndex {
                 if let Some(q) = parsed.quality_override {
                     file_quality = q;
                 }
+                if let (Some(sender_hint), Some(fts)) = (parsed.sender_id_hint, parsed.file_ts_ms) {
+                    resource_sender_ts = Some((sender_hint, fts));
+                }
                 extra_msg_ids.push(parsed.msg_id_key);
                 extra_stems.extend(parsed.strong_hashes);
             }
@@ -316,6 +344,7 @@ impl LocalMediaIndex {
             }
 
             let idx = self.files.len();
+            let thread_hint_for_sender = thread_hint.clone();
             self.files.push(IndexedLocalFile {
                 path,
                 size,
@@ -327,6 +356,15 @@ impl LocalMediaIndex {
                 folder_kind_hint: inherited_hint,
                 quality_rank: file_quality,
             });
+
+            if inherited_hint == FOLDER_HINT_PHOTO && !thread_hint_for_sender.is_empty() {
+                if let Some((sender_hint, fts)) = resource_sender_ts {
+                    self.by_thread_sender_ts
+                        .entry((thread_hint_for_sender, sender_hint))
+                        .or_default()
+                        .push((fts, idx));
+                }
+            }
 
             for mid_k in extra_msg_ids {
                 self.by_msg_id.entry(mid_k).or_default().push(idx);
@@ -383,11 +421,14 @@ impl LocalMediaIndex {
         expected_size: Option<u64>,
     ) -> i32 {
         let mut score = i32::from(f.quality_rank) * 4;
+        let g_prefix_hint = format!("g{clean_tid}");
         if !clean_tid.is_empty()
             && (f.thread_hint == clean_tid
                 || f.thread_hint == group_folder_hint
+                || f.thread_hint == g_prefix_hint
                 || f.parent_hint == clean_tid
-                || f.parent_hint == group_folder_hint)
+                || f.parent_hint == group_folder_hint
+                || f.parent_hint == g_prefix_hint)
         {
             score += 30;
         }
@@ -636,11 +677,14 @@ impl LocalMediaIndex {
                         && lower_att.len() >= 6
                     {
                         let f = &self.files[compat[0]];
+                        let g_prefix_hint = format!("g{clean_tid}");
                         let thread_matches = !clean_tid.is_empty()
                             && (f.thread_hint == clean_tid
                                 || f.thread_hint == group_folder_hint
+                                || f.thread_hint == g_prefix_hint
                                 || f.parent_hint == clean_tid
-                                || f.parent_hint == group_folder_hint);
+                                || f.parent_hint == group_folder_hint
+                                || f.parent_hint == g_prefix_hint);
                         let msg_ts = if cand.ts > 0 {
                             normalize_ts_ms(cand.ts)
                         } else {
@@ -659,6 +703,55 @@ impl LocalMediaIndex {
         }
 
         None
+    }
+
+    /// Safe 1-to-1 fallback for `cli_msg_id = None` photo messages: matches an unclaimed local
+    /// `resource/<tid>/{picture,Cache}/<cli_ts>_<sender>_*` file ONLY when:
+    /// - `clean_tid` and `sender_id` both match exactly,
+    /// - `file_ts` lies within `[msg_ts - 10s, msg_ts + 2s]`, and
+    /// - there is **exactly one** distinct unclaimed `file_ts` in that window (never cross-matches
+    ///   multi-photo bursts/albums).
+    pub fn find_unique_sender_ts_photo_match(
+        &self,
+        clean_tid: &str,
+        sender_id: &str,
+        msg_ts: i64,
+        claimed_ts: &HashSet<i64>,
+    ) -> Option<(i64, PathBuf)> {
+        if clean_tid.is_empty() || sender_id.is_empty() || msg_ts <= 0 {
+            return None;
+        }
+        let entries = self
+            .by_thread_sender_ts
+            .get(&(clean_tid.to_string(), sender_id.to_string()))?;
+        let win_start = msg_ts.saturating_sub(TIER1B_SENDER_TS_ISOLATION_MS);
+        let win_end = msg_ts.saturating_add(TIER1B_CLIENT_AHEAD_MAX_MS);
+        let mut unique_fts: Option<i64> = None;
+        let mut best_idx: Option<usize> = None;
+        let mut best_rank: u8 = 0;
+
+        for &(fts, idx) in entries {
+            if fts < win_start || fts > win_end || claimed_ts.contains(&fts) {
+                continue;
+            }
+            match unique_fts {
+                None => unique_fts = Some(fts),
+                Some(prev) if prev != fts => {
+                    // More than one distinct local photo timestamp in window -> ambiguous, bail out.
+                    return None;
+                }
+                _ => {}
+            }
+            let rank = self.files[idx].quality_rank;
+            if best_idx.is_none() || rank > best_rank {
+                best_idx = Some(idx);
+                best_rank = rank;
+            }
+        }
+
+        let fts = unique_fts?;
+        let idx = best_idx?;
+        Some((fts, self.files[idx].path.clone()))
     }
 
     /// Resolve a local thumbnail/preview image file (e.g. from `richThumb`, `fileThumb`, or `Cache`)
@@ -733,11 +826,16 @@ impl LocalMediaIndex {
     }
 }
 
-fn is_thread_dir_hint(lower_dir_name: &str) -> bool {
+fn normalize_thread_dir_hint(lower_dir_name: &str) -> Option<String> {
     let base = lower_dir_name
         .strip_suffix("_group")
+        .or_else(|| lower_dir_name.strip_prefix('g'))
         .unwrap_or(lower_dir_name);
-    base.len() >= 6 && base.chars().all(|c| c.is_ascii_digit())
+    if base.len() >= 6 && base.chars().all(|c| c.is_ascii_digit()) {
+        Some(base.to_string())
+    } else {
+        None
+    }
 }
 
 fn parse_zalo_gen_cache_filename(lower_stem: &str) -> Option<(u8, String)> {
@@ -755,6 +853,8 @@ fn parse_zalo_gen_cache_filename(lower_stem: &str) -> Option<(u8, String)> {
 
 struct ParsedResourceFilename {
     msg_id_key: String,
+    sender_id_hint: Option<String>,
+    file_ts_ms: Option<i64>,
     strong_hashes: Vec<String>,
     quality_override: Option<u8>,
 }
@@ -768,6 +868,18 @@ fn parse_zalo_resource_filename(lower_stem: &str) -> Option<ParsedResourceFilena
     if first.len() < 8 || first.len() > 20 || !first.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
+    let file_ts_ms = first
+        .parse::<i64>()
+        .ok()
+        .filter(|&v| (1_500_000_000_000..=2_200_000_000_000).contains(&v));
+    let sender_id_hint = {
+        let p1 = parts[1];
+        if p1.len() >= 6 && p1.chars().all(|c| c.is_ascii_digit()) {
+            Some(p1.to_string())
+        } else {
+            None
+        }
+    };
     let quality_override = match *parts.last()? {
         "h" => Some(QUALITY_HD_CACHE),
         "n" => Some(QUALITY_NORMAL_CACHE),
@@ -782,6 +894,8 @@ fn parse_zalo_resource_filename(lower_stem: &str) -> Option<ParsedResourceFilena
     }
     Some(ParsedResourceFilename {
         msg_id_key: first.to_string(),
+        sender_id_hint,
+        file_ts_ms,
         strong_hashes,
         quality_override,
     })
@@ -789,7 +903,13 @@ fn parse_zalo_resource_filename(lower_stem: &str) -> Option<ParsedResourceFilena
 
 fn candidate_folder_kind_hint(msg_type: &str) -> u8 {
     let mt = msg_type.trim().to_ascii_lowercase();
-    if mt.contains("photo") || mt.contains("doodle") || mt == "chat.gif" || mt == "2" {
+    if mt.contains("photo")
+        || mt.contains("doodle")
+        || mt == "chat.gif"
+        || mt == "2"
+        || mt == "11"
+        || mt == "32"
+    {
         FOLDER_HINT_PHOTO
     } else if mt.contains("video") || mt == "44" || mt == "18" {
         FOLDER_HINT_VIDEO
@@ -1013,7 +1133,13 @@ pub fn detect_local_zalo_media_dirs() -> Vec<DetectedZaloMediaDirDto> {
 
 fn infer_media_kind_for_vault(msg_type: &str, path: &Path, mime: &str) -> &'static str {
     let mt = msg_type.trim().to_ascii_lowercase();
-    if mt.contains("photo") || mt.contains("doodle") || mt == "chat.gif" || mt == "2" {
+    if mt.contains("photo")
+        || mt.contains("doodle")
+        || mt == "chat.gif"
+        || mt == "2"
+        || mt == "11"
+        || mt == "32"
+    {
         return "photo";
     }
     if mt.contains("video") || mt == "44" || mt == "18" {
@@ -1093,19 +1219,7 @@ fn detect_mime_for_local_file(path: &Path, head: &[u8]) -> String {
     "application/octet-stream".to_string()
 }
 
-/// Decode a local JPEG XL (`.jxl`) image into a WebView2/Chromium-native JPEG (opaque) or PNG (alpha)
-/// using pure Rust (`jxl-oxide` + `jpeg-encoder` / `png`) with strict memory bounds.
-pub fn transcode_jxl_to_webview_image(path: &Path) -> Result<(Vec<u8>, &'static str)> {
-    let meta = fs::metadata(path)?;
-    if meta.len() == 0 || meta.len() > MAX_JXL_SOURCE_BYTES {
-        bail!(
-            "Tệp JXL có kích thước không hợp lệ ({} byte)",
-            meta.len()
-        );
-    }
-    let image = jxl_oxide::JxlImage::builder()
-        .open(path)
-        .map_err(|e| anyhow!("Không mở được ảnh JXL: {e}"))?;
+fn transcode_jxl_image(image: jxl_oxide::JxlImage) -> Result<(Vec<u8>, &'static str)> {
     let width = image.width() as usize;
     let height = image.height() as usize;
     if width == 0
@@ -1139,7 +1253,7 @@ pub fn transcode_jxl_to_webview_image(path: &Path) -> Result<(Vec<u8>, &'static 
                 luma.push(to_u8(s));
             }
             let mut out = Vec::new();
-            let encoder = jpeg_encoder::Encoder::new(&mut out, 90);
+            let encoder = jpeg_encoder::Encoder::new(&mut out, JXL_TO_JPEG_QUALITY);
             encoder
                 .encode(&luma, fb_w as u16, fb_h as u16, jpeg_encoder::ColorType::Luma)
                 .map_err(|e| anyhow!("Mã hóa JPEG từ JXL lỗi: {e}"))?;
@@ -1151,7 +1265,7 @@ pub fn transcode_jxl_to_webview_image(path: &Path) -> Result<(Vec<u8>, &'static 
                 rgb.push(to_u8(s));
             }
             let mut out = Vec::new();
-            let encoder = jpeg_encoder::Encoder::new(&mut out, 90);
+            let encoder = jpeg_encoder::Encoder::new(&mut out, JXL_TO_JPEG_QUALITY);
             encoder
                 .encode(&rgb, fb_w as u16, fb_h as u16, jpeg_encoder::ColorType::Rgb)
                 .map_err(|e| anyhow!("Mã hóa JPEG từ JXL lỗi: {e}"))?;
@@ -1166,7 +1280,7 @@ pub fn transcode_jxl_to_webview_image(path: &Path) -> Result<(Vec<u8>, &'static 
                     luma.push(to_u8(px[0]));
                 }
                 let mut out = Vec::new();
-                let encoder = jpeg_encoder::Encoder::new(&mut out, 90);
+                let encoder = jpeg_encoder::Encoder::new(&mut out, JXL_TO_JPEG_QUALITY);
                 encoder
                     .encode(&luma, fb_w as u16, fb_h as u16, jpeg_encoder::ColorType::Luma)
                     .map_err(|e| anyhow!("Mã hóa JPEG từ JXL lỗi: {e}"))?;
@@ -1203,7 +1317,7 @@ pub fn transcode_jxl_to_webview_image(path: &Path) -> Result<(Vec<u8>, &'static 
                     rgb.push(to_u8(px[2]));
                 }
                 let mut out = Vec::new();
-                let encoder = jpeg_encoder::Encoder::new(&mut out, 90);
+                let encoder = jpeg_encoder::Encoder::new(&mut out, JXL_TO_JPEG_QUALITY);
                 encoder
                     .encode(&rgb, fb_w as u16, fb_h as u16, jpeg_encoder::ColorType::Rgb)
                     .map_err(|e| anyhow!("Mã hóa JPEG từ JXL lỗi: {e}"))?;
@@ -1235,7 +1349,38 @@ pub fn transcode_jxl_to_webview_image(path: &Path) -> Result<(Vec<u8>, &'static 
     }
 }
 
-fn rewrite_jxl_display_name(raw_name: Option<&str>, target_mime: &str) -> Option<String> {
+/// Decode an in-memory JPEG XL (`.jxl`) byte slice into a WebView2/Chromium-native JPEG (opaque)
+/// or PNG (alpha) using pure Rust (`jxl-oxide` + `jpeg-encoder` / `png`) with strict memory bounds.
+pub fn transcode_jxl_bytes_to_webview_image(bytes: &[u8]) -> Result<(Vec<u8>, &'static str)> {
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_JXL_SOURCE_BYTES {
+        bail!(
+            "Tệp JXL có kích thước không hợp lệ ({} byte)",
+            bytes.len()
+        );
+    }
+    let image = jxl_oxide::JxlImage::builder()
+        .read(std::io::Cursor::new(bytes))
+        .map_err(|e| anyhow!("Không mở được ảnh JXL: {e}"))?;
+    transcode_jxl_image(image)
+}
+
+/// Decode a local JPEG XL (`.jxl`) image into a WebView2/Chromium-native JPEG (opaque) or PNG (alpha)
+/// using pure Rust (`jxl-oxide` + `jpeg-encoder` / `png`) with strict memory bounds.
+pub fn transcode_jxl_to_webview_image(path: &Path) -> Result<(Vec<u8>, &'static str)> {
+    let meta = fs::metadata(path)?;
+    if meta.len() == 0 || meta.len() > MAX_JXL_SOURCE_BYTES {
+        bail!(
+            "Tệp JXL có kích thước không hợp lệ ({} byte)",
+            meta.len()
+        );
+    }
+    let image = jxl_oxide::JxlImage::builder()
+        .open(path)
+        .map_err(|e| anyhow!("Không mở được ảnh JXL: {e}"))?;
+    transcode_jxl_image(image)
+}
+
+pub fn rewrite_jxl_display_name(raw_name: Option<&str>, target_mime: &str) -> Option<String> {
     let name = raw_name?.trim();
     if name.is_empty() {
         return None;
@@ -1301,12 +1446,71 @@ async fn ingest_matched_local_thumb(
     Ok(())
 }
 
+struct CachedRepairJob {
+    cand: MediaRelinkCandidate,
+    existing_obj: crate::store::MediaObjectRecord,
+    cdn_expired: bool,
+    is_video_cand: bool,
+    video_thumb_path: Option<PathBuf>,
+}
+
+struct MatchedRelinkJob {
+    cand: MediaRelinkCandidate,
+    local_path: PathBuf,
+    cdn_expired: bool,
+    is_video_cand: bool,
+    video_thumb_path: Option<PathBuf>,
+}
+
+struct VideoThumbOnlyJob {
+    cand: MediaRelinkCandidate,
+    thumb_url: String,
+    thumb_path: PathBuf,
+    cdn_expired: bool,
+}
+
+fn is_isolated_sender_ts(sorted_ts: &[i64], target_ts: i64, window_ms: i64) -> bool {
+    let lo = target_ts.saturating_sub(window_ms);
+    let hi = target_ts.saturating_add(window_ms);
+    let start = sorted_ts.partition_point(|&t| t < lo);
+    let end = sorted_ts.partition_point(|&t| t <= hi);
+    end.saturating_sub(start) == 1
+}
+
 /// Scan `dirs`, match uncached media messages in `store`, and ingest matched local files into `vault`.
 pub async fn relink_local_media_into_vault<F>(
     store: &Arc<AsyncMutex<MessageStore>>,
     vault: &Arc<MediaVault>,
     dirs: Vec<PathBuf>,
     candidates: Vec<MediaRelinkCandidate>,
+    on_progress: F,
+) -> Result<LocalMediaRelinkProgressDto>
+where
+    F: FnMut(&LocalMediaRelinkProgressDto),
+{
+    relink_local_media_into_vault_cancellable(
+        store,
+        vault,
+        dirs,
+        candidates,
+        Arc::new(AtomicBool::new(false)),
+        on_progress,
+    )
+    .await
+}
+
+/// Parallel, cancellable version of [`relink_local_media_into_vault`]:
+/// 1. Scans `dirs` once into a `LocalMediaIndex` (recognizing `resource/g<gid>` & sender timestamps).
+/// 2. Preloads all currently-cached local URL hashes in one SQLite query instead of N lock cycles.
+/// 3. Matches all candidates in memory (including safe 1-to-1 Tier 1b `(thread_id, sender_id, ts)`
+///    recovery for `cli_msg_id = None` photos).
+/// 4. Transcodes `.jxl` and encrypts matched blobs concurrently across a bounded worker pool.
+pub async fn relink_local_media_into_vault_cancellable<F>(
+    store: &Arc<AsyncMutex<MessageStore>>,
+    vault: &Arc<MediaVault>,
+    dirs: Vec<PathBuf>,
+    candidates: Vec<MediaRelinkCandidate>,
+    cancel_flag: Arc<AtomicBool>,
     mut on_progress: F,
 ) -> Result<LocalMediaRelinkProgressDto>
 where
@@ -1320,9 +1524,21 @@ where
     };
     on_progress(&prog);
 
-    let mut index = tokio::task::spawn_blocking(move || LocalMediaIndex::build(&dirs))
-        .await
-        .map_err(|e| anyhow!("Quét thư mục media bị hủy: {e}"))?;
+    let cancel_for_scan = cancel_flag.clone();
+    let mut index = tokio::task::spawn_blocking(move || {
+        LocalMediaIndex::build_cancellable(&dirs, Some(&cancel_for_scan))
+    })
+    .await
+    .map_err(|e| anyhow!("Quét thư mục media bị hủy: {e}"))?;
+
+    if cancel_flag.load(Ordering::Acquire) {
+        prog.phase = "cancelled".to_string();
+        prog.cancelled = true;
+        prog.done = true;
+        on_progress(&prog);
+        return Ok(prog);
+    }
+
     prog.scanned_files = index.file_count();
     prog.phase = "matching".to_string();
     on_progress(&prog);
@@ -1334,203 +1550,426 @@ where
         return Ok(prog);
     }
 
+    // Batch-load all locally cached URL hashes in ONE SQLite query instead of 100k+ individual locks.
+    let local_url_map = {
+        let guard = store.lock().await;
+        guard.load_local_media_url_map().unwrap_or_default()
+    };
+
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let vault_for_plan = vault.clone();
+    let cancel_for_plan = cancel_flag.clone();
 
-    for (i, cand) in candidates.iter().enumerate() {
-        prog.checked_messages = i + 1;
-        let url = cand.attachment_url.trim();
-        if url.is_empty() {
-            prog.skipped_unmatched += 1;
-            continue;
-        }
-        let cdn_expired =
-            cand.ts > 0 && now_ms.saturating_sub(cand.ts) >= ZALO_CDN_LIKELY_EXPIRED_AGE_MS;
-        let is_video_cand = candidate_folder_kind_hint(&cand.msg_type) == FOLDER_HINT_VIDEO;
-        let thumb_url_opt = cand
-            .thumb_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != url);
+    struct RelinkPlan {
+        already_cached: usize,
+        skipped_unmatched: usize,
+        cached_repairs: Vec<CachedRepairJob>,
+        matched_jobs: Vec<MatchedRelinkJob>,
+        video_thumb_only_jobs: Vec<VideoThumbOnlyJob>,
+    }
 
-        // Skip primary ingestion for messages already cached locally in Teza's MediaVault,
-        // while retroactively protecting >14d blobs from LRU eviction and linking missing thumbnails.
-        if let Some(existing_obj) = vault.lookup_local_by_url(store, url).await.ok().flatten() {
-            if cdn_expired {
-                let _ = vault
-                    .mark_relinked_cdn_expired_if_needed(
-                        store,
-                        &existing_obj,
-                        &cand.thread_id,
-                        &cand.msg_id,
-                        url,
-                    )
-                    .await;
+    let plan = tokio::task::spawn_blocking(move || -> RelinkPlan {
+        // Pre-index all claimed `cli_msg_id` timestamps per thread AND all photo timestamps per
+        // `(clean_tid, sender_id)` so Tier 1b fallback strictly enforces 1-to-1 isolation.
+        let mut claimed_ts_by_thread: HashMap<String, HashSet<i64>> = HashMap::new();
+        let mut photo_ts_by_thread_sender: HashMap<(String, String), Vec<i64>> = HashMap::new();
+        for c in &candidates {
+            let clean_tid = clean_group_id(&c.thread_id).to_ascii_lowercase();
+            if let Some(cli_ts) = c.cli_msg_id.as_deref().and_then(|s| s.parse::<i64>().ok()) {
+                claimed_ts_by_thread
+                    .entry(clean_tid.clone())
+                    .or_default()
+                    .insert(cli_ts);
             }
-            if let Some(turl) = thumb_url_opt {
-                if !is_video_cand
+            if candidate_folder_kind_hint(&c.msg_type) == FOLDER_HINT_PHOTO
+                && c.ts > 0
+                && !clean_tid.is_empty()
+                && !c.sender_id.is_empty()
+            {
+                photo_ts_by_thread_sender
+                    .entry((clean_tid, c.sender_id.clone()))
+                    .or_default()
+                    .push(c.ts);
+            }
+        }
+        for ts_list in photo_ts_by_thread_sender.values_mut() {
+            ts_list.sort_unstable();
+        }
+
+        // Verify disk presence lazily once per sha256 to avoid repeated stat() calls.
+        let mut blob_exists_cache: HashMap<String, bool> = HashMap::new();
+        let mut lookup_local = |url: &str| -> Option<crate::store::MediaObjectRecord> {
+            let h = MediaVault::sha256_url(url);
+            let obj = local_url_map.get(&h)?;
+            let rel = obj.local_rel_path.as_deref()?;
+            let exists = *blob_exists_cache.entry(obj.sha256.clone()).or_insert_with(|| {
+                vault_for_plan
+                    .resolve_blob_path(rel)
+                    .is_ok_and(|p| p.exists())
+            });
+            if exists {
+                Some(obj.clone())
+            } else {
+                None
+            }
+        };
+
+        let mut already_cached = 0usize;
+        let mut skipped_unmatched = 0usize;
+        let mut cached_repairs = Vec::new();
+        let mut matched_jobs = Vec::new();
+        let mut video_thumb_only_jobs = Vec::new();
+
+        for cand in candidates {
+            if cancel_for_plan.load(Ordering::Acquire) {
+                break;
+            }
+            let url = cand.attachment_url.trim();
+            if url.is_empty() {
+                skipped_unmatched += 1;
+                continue;
+            }
+            let cdn_expired =
+                cand.ts > 0 && now_ms.saturating_sub(cand.ts) >= ZALO_CDN_LIKELY_EXPIRED_AGE_MS;
+            let cand_kind_hint = candidate_folder_kind_hint(&cand.msg_type);
+            let is_video_cand = cand_kind_hint == FOLDER_HINT_VIDEO;
+            let thumb_url_opt = cand
+                .thumb_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != url)
+                .map(str::to_string);
+
+            if let Some(existing_obj) = lookup_local(url) {
+                already_cached += 1;
+                let needs_image_thumb_alias = !is_video_cand
+                    && thumb_url_opt.as_ref().is_some_and(|tu| lookup_local(tu).is_none())
                     && existing_obj
                         .mime
                         .trim()
                         .to_ascii_lowercase()
-                        .starts_with("image/")
-                {
-                    let _ = vault
-                        .link_existing_thumb_alias(
-                            store,
-                            &existing_obj,
-                            &cand.thread_id,
-                            &cand.msg_id,
-                            turl,
-                            cdn_expired,
-                        )
-                        .await;
-                } else if is_video_cand
-                    && vault
-                        .lookup_local_by_url(store, turl)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_none()
-                {
-                    if let Some(thumb_path) = index.find_thumb_match(cand) {
-                        let _ = ingest_matched_local_thumb(
-                            store,
-                            vault,
-                            cand,
-                            turl,
-                            &thumb_path,
-                            cdn_expired,
-                        )
-                        .await;
-                    }
-                }
-            }
-            prog.already_cached += 1;
-            if i % 25 == 0 {
-                on_progress(&prog);
-            }
-            continue;
-        }
-
-        let matched = index.find_match(cand, None, None);
-        if let Some(local_path) = matched {
-            let head = read_head_bytes(&local_path);
-            let mime = detect_mime_for_local_file(&local_path, &head);
-            let kind = infer_media_kind_for_vault(&cand.msg_type, &local_path, &mime);
-            let orig_name_raw = cand
-                .attachment_name
-                .as_deref()
-                .or_else(|| local_path.file_name().and_then(|s| s.to_str()));
-            let photo_thumb_alias = if is_video_cand { None } else { thumb_url_opt };
-
-            let ingest_res = if mime == "image/jxl" {
-                let jxl_path = local_path.clone();
-                let decoded = tokio::task::spawn_blocking(move || {
-                    transcode_jxl_to_webview_image(&jxl_path)
-                })
-                .await
-                .map_err(|e| anyhow!("Tác vụ giải mã JXL bị hủy: {e}"))
-                .and_then(|r| r);
-                match decoded {
-                    Ok((img_bytes, out_mime)) => {
-                        let clean_name = rewrite_jxl_display_name(orig_name_raw, out_mime);
-                        vault
-                            .ingest_relinked_bytes(
-                                store,
-                                &img_bytes,
-                                "photo",
-                                out_mime,
-                                Some(url),
-                                Some((cand.thread_id.as_str(), cand.msg_id.as_str())),
-                                clean_name.as_deref(),
-                                cdn_expired,
-                                photo_thumb_alias,
-                            )
-                            .await
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                vault
-                    .ingest_relinked_local_file(
-                        store,
-                        &local_path,
-                        kind,
-                        &mime,
-                        Some(url),
-                        Some((cand.thread_id.as_str(), cand.msg_id.as_str())),
-                        orig_name_raw,
+                        .starts_with("image/");
+                let video_thumb_path = if is_video_cand {
+                    thumb_url_opt
+                        .as_deref()
+                        .filter(|tu| lookup_local(tu).is_none())
+                        .and_then(|_| index.find_thumb_match(&cand))
+                } else {
+                    None
+                };
+                if cdn_expired || needs_image_thumb_alias || video_thumb_path.is_some() {
+                    cached_repairs.push(CachedRepairJob {
+                        cand,
+                        existing_obj,
                         cdn_expired,
-                        photo_thumb_alias,
-                    )
-                    .await
-            };
+                        is_video_cand,
+                        video_thumb_path,
+                    });
+                }
+                continue;
+            }
 
-            match ingest_res {
-                Ok(_) => {
-                    prog.relinked += 1;
-                    if is_video_cand {
-                        if let Some(turl) = thumb_url_opt {
-                            if vault
-                                .lookup_local_by_url(store, turl)
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_none()
-                            {
-                                if let Some(thumb_path) = index.find_thumb_match(cand) {
-                                    let _ = ingest_matched_local_thumb(
-                                        store,
-                                        vault,
-                                        cand,
-                                        turl,
-                                        &thumb_path,
-                                        cdn_expired,
-                                    )
-                                    .await;
-                                }
+            let mut matched = index.find_match(&cand, None, None);
+
+            // Tier 1b safe 1-to-1 fallback for `cli_msg_id = None` photos:
+            // Only when isolated within ±10s for the exact `(thread_id, sender_id)` pair.
+            if matched.is_none()
+                && cand.cli_msg_id.is_none()
+                && cand_kind_hint == FOLDER_HINT_PHOTO
+                && cand.ts > 0
+                && !cand.sender_id.is_empty()
+            {
+                let clean_tid = clean_group_id(&cand.thread_id).to_ascii_lowercase();
+                if !clean_tid.is_empty() {
+                    let is_isolated = photo_ts_by_thread_sender
+                        .get(&(clean_tid.clone(), cand.sender_id.clone()))
+                        .is_some_and(|list| {
+                            is_isolated_sender_ts(list, cand.ts, TIER1B_SENDER_TS_ISOLATION_MS)
+                        });
+                    if is_isolated {
+                        let claimed = claimed_ts_by_thread.entry(clean_tid.clone()).or_default();
+                        if let Some((fts, path)) = index.find_unique_sender_ts_photo_match(
+                            &clean_tid,
+                            &cand.sender_id,
+                            cand.ts,
+                            claimed,
+                        ) {
+                            claimed.insert(fts);
+                            matched = Some(path);
+                        }
+                    }
+                }
+            }
+
+            if let Some(local_path) = matched {
+                let video_thumb_path = if is_video_cand {
+                    thumb_url_opt
+                        .as_deref()
+                        .filter(|tu| lookup_local(tu).is_none())
+                        .and_then(|_| index.find_thumb_match(&cand))
+                } else {
+                    None
+                };
+                matched_jobs.push(MatchedRelinkJob {
+                    cand,
+                    local_path,
+                    cdn_expired,
+                    is_video_cand,
+                    video_thumb_path,
+                });
+            } else {
+                if is_video_cand {
+                    if let Some(turl) = thumb_url_opt {
+                        if lookup_local(&turl).is_none() {
+                            if let Some(thumb_path) = index.find_thumb_match(&cand) {
+                                video_thumb_only_jobs.push(VideoThumbOnlyJob {
+                                    cand,
+                                    thumb_url: turl,
+                                    thumb_path,
+                                    cdn_expired,
+                                });
                             }
                         }
                     }
                 }
-                Err(_) => prog.errors += 1,
+                skipped_unmatched += 1;
             }
-        } else {
-            // Even when a video file itself is not present locally, relink its poster thumbnail if found.
-            if is_video_cand {
-                if let Some(turl) = thumb_url_opt {
-                    if vault
-                        .lookup_local_by_url(store, turl)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_none()
-                    {
-                        if let Some(thumb_path) = index.find_thumb_match(cand) {
-                            let _ = ingest_matched_local_thumb(
-                                store,
-                                vault,
-                                cand,
-                                turl,
-                                &thumb_path,
-                                cdn_expired,
-                            )
-                            .await;
-                        }
-                    }
-                }
-            }
-            prog.skipped_unmatched += 1;
         }
-        if i % 15 == 0 {
+
+        RelinkPlan {
+            already_cached,
+            skipped_unmatched,
+            cached_repairs,
+            matched_jobs,
+            video_thumb_only_jobs,
+        }
+    })
+    .await
+    .map_err(|e| anyhow!("Khớp danh sách media bị hủy: {e}"))?;
+
+    if cancel_flag.load(Ordering::Acquire) {
+        prog.phase = "cancelled".to_string();
+        prog.cancelled = true;
+        prog.done = true;
+        on_progress(&prog);
+        return Ok(prog);
+    }
+
+    prog.already_cached = plan.already_cached;
+    prog.skipped_unmatched = plan.skipped_unmatched;
+    prog.checked_messages = plan.already_cached + plan.skipped_unmatched;
+    prog.phase = "relinking".to_string();
+    on_progress(&prog);
+
+    // Apply lightweight metadata repairs for already-cached objects (protecting >14d blobs from LRU
+    // and linking missing thumbnail aliases).
+    for job in plan.cached_repairs {
+        if cancel_flag.load(Ordering::Acquire) {
+            prog.phase = "cancelled".to_string();
+            prog.cancelled = true;
+            prog.done = true;
             on_progress(&prog);
+            return Ok(prog);
+        }
+        let url = job.cand.attachment_url.trim();
+        if job.cdn_expired {
+            let _ = vault
+                .mark_relinked_cdn_expired_if_needed(
+                    store,
+                    &job.existing_obj,
+                    &job.cand.thread_id,
+                    &job.cand.msg_id,
+                    url,
+                )
+                .await;
+        }
+        if let Some(turl) = job
+            .cand
+            .thumb_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != url)
+        {
+            if !job.is_video_cand
+                && job
+                    .existing_obj
+                    .mime
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("image/")
+            {
+                let _ = vault
+                    .link_existing_thumb_alias(
+                        store,
+                        &job.existing_obj,
+                        &job.cand.thread_id,
+                        &job.cand.msg_id,
+                        turl,
+                        job.cdn_expired,
+                    )
+                    .await;
+            } else if let Some(ref thumb_path) = job.video_thumb_path {
+                let _ = ingest_matched_local_thumb(
+                    store,
+                    vault,
+                    &job.cand,
+                    turl,
+                    thumb_path,
+                    job.cdn_expired,
+                )
+                .await;
+            }
         }
     }
 
-    prog.phase = "done".to_string();
-    prog.done = true;
-    on_progress(&prog);
-    Ok(prog)
+    for job in plan.video_thumb_only_jobs {
+        if cancel_flag.load(Ordering::Acquire) {
+            prog.phase = "cancelled".to_string();
+            prog.cancelled = true;
+            prog.done = true;
+            on_progress(&prog);
+            return Ok(prog);
+        }
+        let _ = ingest_matched_local_thumb(
+            store,
+            vault,
+            &job.cand,
+            &job.thumb_url,
+            &job.thumb_path,
+            job.cdn_expired,
+        )
+        .await;
+    }
+
+    // Parallel worker pool for JXL transcoding + AES-256-GCM vault ingestion (4-6x faster than serial).
+    let concurrency = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 6))
+        .unwrap_or(4);
+    let progress_state = StdMutex::new((prog, Instant::now(), on_progress));
+
+    stream::iter(plan.matched_jobs)
+        .for_each_concurrent(concurrency, |job| {
+            let cancel_ref = &cancel_flag;
+            let progress_ref = &progress_state;
+            async move {
+                if cancel_ref.load(Ordering::Acquire) {
+                    return;
+                }
+                let url = job.cand.attachment_url.trim();
+                let thumb_url_opt = job
+                    .cand
+                    .thumb_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != url);
+                let head = read_head_bytes(&job.local_path);
+                let mime = detect_mime_for_local_file(&job.local_path, &head);
+                let kind = infer_media_kind_for_vault(&job.cand.msg_type, &job.local_path, &mime);
+                let orig_name_raw = job
+                    .cand
+                    .attachment_name
+                    .as_deref()
+                    .or_else(|| job.local_path.file_name().and_then(|s| s.to_str()));
+                let photo_thumb_alias = if job.is_video_cand {
+                    None
+                } else {
+                    thumb_url_opt
+                };
+
+                let ingest_res = if mime == "image/jxl" {
+                    let jxl_path = job.local_path.clone();
+                    let decoded = tokio::task::spawn_blocking(move || {
+                        transcode_jxl_to_webview_image(&jxl_path)
+                    })
+                    .await
+                    .map_err(|e| anyhow!("Tác vụ giải mã JXL bị hủy: {e}"))
+                    .and_then(|r| r);
+                    match decoded {
+                        Ok((img_bytes, out_mime)) => {
+                            if cancel_ref.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let clean_name = rewrite_jxl_display_name(orig_name_raw, out_mime);
+                            vault
+                                .ingest_relinked_bytes(
+                                    store,
+                                    &img_bytes,
+                                    "photo",
+                                    out_mime,
+                                    Some(url),
+                                    Some((job.cand.thread_id.as_str(), job.cand.msg_id.as_str())),
+                                    clean_name.as_deref(),
+                                    job.cdn_expired,
+                                    photo_thumb_alias,
+                                )
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    vault
+                        .ingest_relinked_local_file(
+                            store,
+                            &job.local_path,
+                            kind,
+                            &mime,
+                            Some(url),
+                            Some((job.cand.thread_id.as_str(), job.cand.msg_id.as_str())),
+                            orig_name_raw,
+                            job.cdn_expired,
+                            photo_thumb_alias,
+                        )
+                        .await
+                };
+
+                let ok = ingest_res.is_ok();
+                if ok && job.is_video_cand {
+                    if let (Some(turl), Some(ref thumb_path)) = (thumb_url_opt, &job.video_thumb_path) {
+                        let _ = ingest_matched_local_thumb(
+                            store,
+                            vault,
+                            &job.cand,
+                            turl,
+                            thumb_path,
+                            job.cdn_expired,
+                        )
+                        .await;
+                    }
+                }
+
+                if let Ok(mut guard) = progress_ref.lock() {
+                    let (ref mut p, ref mut last_emit, ref mut cb) = *guard;
+                    p.checked_messages = (p.checked_messages + 1).min(p.total_messages);
+                    if ok {
+                        p.relinked += 1;
+                    } else {
+                        p.errors += 1;
+                    }
+                    let now = Instant::now();
+                    if now.duration_since(*last_emit) >= Duration::from_millis(150)
+                        || (p.relinked + p.errors).is_multiple_of(16)
+                    {
+                        *last_emit = now;
+                        cb(p);
+                    }
+                }
+            }
+        })
+        .await;
+
+    let (mut final_prog, _, mut on_progress) = progress_state
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+    if cancel_flag.load(Ordering::Acquire) {
+        final_prog.phase = "cancelled".to_string();
+        final_prog.cancelled = true;
+    } else {
+        final_prog.checked_messages = final_prog.total_messages;
+        final_prog.phase = "done".to_string();
+    }
+    final_prog.done = true;
+    on_progress(&final_prog);
+    Ok(final_prog)
 }
 
 #[cfg(test)]
@@ -1639,6 +2078,7 @@ mod tests {
             thread_id: "g554433".to_string(),
             msg_id: "777888999".to_string(),
             cli_msg_id: None,
+            sender_id: String::new(),
             msg_type: "chat.photo".to_string(),
             attachment_url: "https://f61-zpg-r.zdn.vn/pic/67136e620162926e95e93dc4bc685889.jpg"
                 .to_string(),
@@ -1653,6 +2093,7 @@ mod tests {
             thread_id: "g554433".to_string(),
             msg_id: "111222333".to_string(),
             cli_msg_id: None,
+            sender_id: String::new(),
             msg_type: "chat.photo".to_string(),
             attachment_url: "https://f61-zpg-r.zdn.vn/pic/67136e620162926e95e93dc4bc685889.jpg"
                 .to_string(),
@@ -1667,6 +2108,7 @@ mod tests {
             thread_id: "g554433".to_string(),
             msg_id: "6443429990142".to_string(),
             cli_msg_id: None,
+            sender_id: String::new(),
             msg_type: "chat.video.msg".to_string(),
             attachment_url: "https://f61-zpg-r.zdn.vn/video/expired.mp4".to_string(),
             attachment_name: None,
@@ -1687,6 +2129,7 @@ mod tests {
             thread_id: "1014401422666468184".to_string(),
             msg_id: "9000000001".to_string(),
             cli_msg_id: Some("1731111222333".to_string()),
+            sender_id: "1014401422666468184".to_string(),
             msg_type: "chat.photo".to_string(),
             attachment_url:
                 "https://f61-zpg-r.zdn.vn/pic/aabbccddeeff00112233445566778899.jpg".to_string(),
@@ -1701,6 +2144,7 @@ mod tests {
             thread_id: "1014401422666468184".to_string(),
             msg_id: "9000000002".to_string(),
             cli_msg_id: Some("1732222333444".to_string()),
+            sender_id: "1014401422666468184".to_string(),
             msg_type: "chat.photo".to_string(),
             attachment_url: "https://f61-zpg-r.zdn.vn/pic/expired_no_hash.jpg".to_string(),
             attachment_name: None,
@@ -1714,6 +2158,7 @@ mod tests {
             thread_id: "2167762919749885278".to_string(),
             msg_id: "9000000003".to_string(),
             cli_msg_id: None,
+            sender_id: String::new(),
             msg_type: "chat.photo".to_string(),
             attachment_url:
                 "https://f61-zpg-r.zdn.vn/pic/11223344556677889900aabbccddeeff.jpg".to_string(),
@@ -1728,6 +2173,7 @@ mod tests {
             thread_id: "1014401422666468184".to_string(),
             msg_id: "9000000004".to_string(),
             cli_msg_id: Some("1732222333444".to_string()),
+            sender_id: "1014401422666468184".to_string(),
             msg_type: "chat.video.msg".to_string(),
             attachment_url: "https://f61-zpg-r.zdn.vn/video/missing.mp4".to_string(),
             attachment_name: None,
@@ -1741,6 +2187,7 @@ mod tests {
             thread_id: "1001".to_string(),
             msg_id: "555555".to_string(),
             cli_msg_id: None,
+            sender_id: String::new(),
             msg_type: "chat.photo".to_string(),
             attachment_url: "https://f61-zpg-r.zdn.vn/file/0657e35a080aaeaa870a1660c07d05d0.png"
                 .to_string(),
@@ -1760,6 +2207,7 @@ mod tests {
             thread_id: "1001".to_string(),
             msg_id: "888111222".to_string(),
             cli_msg_id: None,
+            sender_id: String::new(),
             msg_type: "share.file".to_string(),
             attachment_url: "https://f61-zpg-r.zdn.vn/dl/expired_token".to_string(),
             attachment_name: Some("BaoCao_Q4_2024.xlsx".to_string()),
@@ -1793,6 +2241,7 @@ mod tests {
             thread_id: "2002001".to_string(),
             msg_id: "888111333".to_string(),
             cli_msg_id: None,
+            sender_id: String::new(),
             msg_type: "share.file".to_string(),
             attachment_url: "https://f61-zpg-r.zdn.vn/dl/expired_token_2".to_string(),
             attachment_name: Some("HopDong_2024.pdf".to_string()),
@@ -1806,6 +2255,108 @@ mod tests {
             ..thread_doc_cand
         };
         assert_eq!(idx2.find_match(&wrong_thread_doc_cand, None, None), None);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recognizes_resource_g_group_dir_and_tier1b_isolated_sender_ts_matching() {
+        assert_eq!(
+            normalize_thread_dir_hint("g7824449531222093021").as_deref(),
+            Some("7824449531222093021")
+        );
+        assert_eq!(
+            normalize_thread_dir_hint("554433_group").as_deref(),
+            Some("554433")
+        );
+        assert_eq!(
+            normalize_thread_dir_hint("1014401422666468184").as_deref(),
+            Some("1014401422666468184")
+        );
+        assert_eq!(normalize_thread_dir_hint("group"), None);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "teza_sync2_media_tier1b_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let group_pic_dir = tmp
+            .join("ZaloDownloads")
+            .join("resource")
+            .join("g7824449531222093021")
+            .join("picture");
+        let group_cache_dir = tmp
+            .join("ZaloDownloads")
+            .join("resource")
+            .join("g7824449531222093021")
+            .join("Cache");
+        fs::create_dir_all(&group_pic_dir).unwrap();
+        fs::create_dir_all(&group_cache_dir).unwrap();
+
+        // Isolated photo (both picture .jxl and Cache _t share the SAME file_ts -> must pick .jxl!)
+        let iso_pic = group_pic_dir.join(
+            "1795074472080_3948477506211801984_g7824449531222093021_28d756a1428e89afc55c8142f8c99e60.jxl",
+        );
+        let iso_thumb = group_cache_dir
+            .join("1795074472080_3948477506211801984_g7824449531222093021_t");
+        fs::write(&iso_pic, b"\xff\x0a\x1a\x49isolated-jxl").unwrap();
+        fs::write(&iso_thumb, b"\xff\xd8\xff\xe0isolated-thumb").unwrap();
+
+        // Ambiguous burst (two distinct file_ts 200ms apart from same sender -> MUST reject!)
+        let burst_a = group_pic_dir.join(
+            "1795094742100_3948477506211801984_g7824449531222093021_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jxl",
+        );
+        let burst_b = group_pic_dir.join(
+            "1795094742300_3948477506211801984_g7824449531222093021_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jxl",
+        );
+        fs::write(&burst_a, b"\xff\x0a\x1a\x49burst-a").unwrap();
+        fs::write(&burst_b, b"\xff\x0a\x1a\x49burst-b").unwrap();
+
+        let idx = LocalMediaIndex::build(std::slice::from_ref(&tmp));
+        let empty_claimed = HashSet::new();
+
+        // Exact isolated match (`msg_ts = 1795074473921`, `file_ts = 1795074472080`, dt = 1841ms)
+        let matched = idx.find_unique_sender_ts_photo_match(
+            "7824449531222093021",
+            "3948477506211801984",
+            1_795_074_473_921,
+            &empty_claimed,
+        );
+        assert_eq!(matched, Some((1_795_074_472_080, iso_pic)));
+
+        // Wrong sender must NOT match
+        assert_eq!(
+            idx.find_unique_sender_ts_photo_match(
+                "7824449531222093021",
+                "9999999999999999999",
+                1_795_074_473_921,
+                &empty_claimed,
+            ),
+            None
+        );
+
+        // Already-claimed file_ts must NOT match
+        let claimed = HashSet::from([1_795_074_472_080]);
+        assert_eq!(
+            idx.find_unique_sender_ts_photo_match(
+                "7824449531222093021",
+                "3948477506211801984",
+                1_795_074_473_921,
+                &claimed,
+            ),
+            None
+        );
+
+        // Ambiguous burst (2 distinct timestamps in window) must return None!
+        assert_eq!(
+            idx.find_unique_sender_ts_photo_match(
+                "7824449531222093021",
+                "3948477506211801984",
+                1_795_094_742_500,
+                &empty_claimed,
+            ),
+            None
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

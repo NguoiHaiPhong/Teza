@@ -2399,6 +2399,31 @@ export const ko: Record<TranslationKey, string> = {
   localMediaRelinkDoneTitle: "로컬 미디어 연결이 완료되었습니다",
   localMediaRelinkDoneSummary:
     "+{relinked}개 Teza 보관함에 복원됨 • {cached}개 이미 있음 • {unmatched}개 미일치",
+  localMediaRelinkCancelBtn: "중지",
+  localMediaRelinkCancelledTitle: "로컬 미디어 연결이 중지되었습니다",
+  localMediaRelinkCancelledSummary:
+    "+{relinked}개 Teza 보관함에 저장됨 ({cached}개 이미 있음). 언제든 다시 실행해 이어갈 수 있습니다.",
+  photoCoverageTitle: "사진 동기화 상태",
+  photoCoverageRefreshBtn: "새로고침",
+  photoCoverageCachedLabel: "로컬 저장됨",
+  photoCoverageRecentLabel: "최근 (<14일)",
+  photoCoverageOlderLabel: "오래된 사진 (≥14일)",
+  photoCoverageCloudLabel: "Google Drive",
+  photoCoverageZaloLimitNote:
+    "Zalo 서버는 약 14일간만 사진 다운로드 링크를 유지합니다. 그 이전 사진은 아래 Zalo PC의 ZaloDownloads 폴더나 Google Drive 백업에서만 복원할 수 있습니다.",
+  recentPhotoCatchupStartBtn: "최근 사진 {count}장 지금 저장",
+  recentPhotoCatchupStopBtn: "중지",
+  recentPhotoCatchupRunning:
+    "최근 사진(<14일) 백그라운드 저장 중: {processed}/{total} • +{cached}장 저장됨",
+  recentPhotoCatchupDone:
+    "최근 사진 저장 완료: +{cached}장 로컬 저장됨 (만료: {expired}, 오류: {failed}).",
+  recentPhotoCatchupPausedQuota:
+    "미디어 보관함 용량 제한({used} / {quota})에 근접하여 백그라운드 저장이 일시 중지되었습니다. 제한을 늘려 최근 사진을 계속 저장하세요.",
+  photoCoverageQuotaWarnTitle: "미디어 보관함 용량 제한 근접 ({used} / {quota})",
+  photoCoverageQuotaWarnDesc:
+    "Google Drive 백업 없이 용량 제한에 도달하면 최근 사진이 자동 정리될 수 있습니다. 용량 제한을 늘리는 것을 권장합니다.",
+  photoCoverageQuotaBump4GbBtn: "4 GB로 늘리기",
+  photoCoverageQuotaUnlimitedBtn: "무제한",
   navMediaHubMenu: "미디어 및 저장공간 허브",
   drawerSenderFilterAll: "모든 보낸 사람",
   drawerFileFilterAll: "모든 파일",

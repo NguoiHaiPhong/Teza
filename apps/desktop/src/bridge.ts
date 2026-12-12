@@ -132,11 +132,13 @@ import type {
   PhoneSyncStartOptionsDto,
   PhoneSyncStatusDto,
   PhotoAlbumBundle,
+  PhotoSyncCoverageDto,
   PollDto,
   PreloadConversResultDto,
   PresenceUpdatedEvent,
   QuickMessageItemDto,
   QuickMessageListDto,
+  RecentMediaCacheStatusDto,
   RegionCaptureDto,
   RegionOverlayLabelsDto,
   RelayConfigSummary,
@@ -1352,7 +1354,7 @@ let DEMO_WEBAPP_ACCOUNTS: WebAppAccountDto[] = [];
 let DEMO_MEDIA_VAULT_CONFIG: MediaVaultConfigDto = {
   custom_vault_dir: null,
   active_vault_dir: "LocalAppData/Teza/media/demo",
-  quota_mb: 1024,
+  quota_mb: 4096,
   encrypt_at_rest: true,
   auto_cache_images: true,
   auto_cache_voice: true,
@@ -8611,6 +8613,92 @@ export const bridge = {
       return () => {};
     }
     return listen<LocalMediaRelinkProgressDto>("core://phone-relink-progress", (event) => {
+      cb(event.payload);
+    });
+  },
+
+  async phoneSyncCancelRelink(): Promise<boolean> {
+    if (!isTauri()) {
+      return false;
+    }
+    return invoke<boolean>("phone_sync_cancel_relink");
+  },
+
+  async phoneSyncGetPhotoCoverage(): Promise<PhotoSyncCoverageDto> {
+    if (!isTauri()) {
+      return {
+        total_photos: 0,
+        cached_local_photos: 0,
+        recent_uncached_photos: 0,
+        older_uncached_photos: 0,
+        cloud_backed_photos: 0,
+        vault_used_bytes: 0,
+        vault_quota_mb: 4096,
+        quota_near_limit: false,
+        gdrive_connected: false,
+      };
+    }
+    return invoke<PhotoSyncCoverageDto>("phone_sync_get_photo_coverage");
+  },
+
+  async phoneSyncRecentMediaCacheStatus(): Promise<RecentMediaCacheStatusDto> {
+    if (!isTauri()) {
+      return {
+        active: false,
+        phase: "idle",
+        total: 0,
+        processed: 0,
+        cached: 0,
+        expired: 0,
+        failed: 0,
+        paused_quota: false,
+        error_message: null,
+      };
+    }
+    return invoke<RecentMediaCacheStatusDto>("phone_sync_recent_media_cache_status");
+  },
+
+  async phoneSyncStartRecentMediaCache(): Promise<RecentMediaCacheStatusDto> {
+    if (!isTauri()) {
+      return {
+        active: false,
+        phase: "done",
+        total: 0,
+        processed: 0,
+        cached: 0,
+        expired: 0,
+        failed: 0,
+        paused_quota: false,
+        error_message: null,
+      };
+    }
+    return invoke<RecentMediaCacheStatusDto>("phone_sync_start_recent_media_cache");
+  },
+
+  async phoneSyncCancelRecentMediaCache(): Promise<RecentMediaCacheStatusDto> {
+    if (!isTauri()) {
+      return {
+        active: false,
+        phase: "cancelled",
+        total: 0,
+        processed: 0,
+        cached: 0,
+        expired: 0,
+        failed: 0,
+        paused_quota: false,
+        error_message: null,
+      };
+    }
+    return invoke<RecentMediaCacheStatusDto>("phone_sync_cancel_recent_media_cache");
+  },
+
+  async onRecentMediaCacheStatus(
+    cb: (status: RecentMediaCacheStatusDto) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      return () => {};
+    }
+    return listen<RecentMediaCacheStatusDto>("core://recent-media-cache-status", (event) => {
       cb(event.payload);
     });
   },

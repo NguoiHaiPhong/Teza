@@ -2,10 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Cloud,
+  CloudDownload,
   FolderOpen,
   FolderPlus,
   FolderSearch,
   HardDriveDownload,
+  Image as ImageIcon,
   Loader2,
   RefreshCw,
   Shield,
@@ -21,7 +24,21 @@ import type {
   DetectedZaloMediaDirDto,
   LocalMediaRelinkProgressDto,
   PhoneSyncStatusDto,
+  PhotoSyncCoverageDto,
+  RecentMediaCacheStatusDto,
 } from "../types";
+
+function formatShortBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatQuotaMb(mb: number): string {
+  if (mb >= 1024 && mb % 1024 === 0) return `${mb / 1024} GB`;
+  return `${mb} MB`;
+}
 
 interface Props {
   connStatus: ConnectionStatus;
@@ -63,18 +80,48 @@ export default function PhoneHistorySyncPanel({
   const [relinking, setRelinking] = useState(() =>
     Boolean(initialRelinkProgress && !initialRelinkProgress.done),
   );
+  const [relinkCancelling, setRelinkCancelling] = useState(false);
   const [relinkProgress, setRelinkProgress] = useState<LocalMediaRelinkProgressDto | null>(
     initialRelinkProgress,
   );
   const [relinkErr, setRelinkErr] = useState<string | null>(null);
 
-  const notifyRelinkStorageChangedOnce = useCallback((prog: LocalMediaRelinkProgressDto) => {
-    if (!prog.done || prog.relinked <= 0) return;
-    const key = `${prog.scanned_files}:${prog.checked_messages}:${prog.total_messages}:${prog.relinked}:${prog.already_cached}:${prog.skipped_unmatched}`;
-    if (lastNotifiedRelinkKeyRef.current === key) return;
-    lastNotifiedRelinkKeyRef.current = key;
-    onStorageStatsChangedRef.current?.();
+  // Card 1.5: Photo Sync Coverage & Background Recent (<14d) Photo Rescue state
+  const [photoCoverage, setPhotoCoverage] = useState<PhotoSyncCoverageDto | null>(null);
+  const [loadingCoverage, setLoadingCoverage] = useState(false);
+  const [recentCache, setRecentCache] = useState<RecentMediaCacheStatusDto | null>(null);
+  const [recentCacheActionBusy, setRecentCacheActionBusy] = useState(false);
+  const [quotaBumping, setQuotaBumping] = useState(false);
+
+  const loadPhotoCoverage = useCallback(async () => {
+    setLoadingCoverage(true);
+    try {
+      const cov = await bridge.phoneSyncGetPhotoCoverage();
+      if (mountedRef.current) {
+        setPhotoCoverage(cov);
+      }
+    } catch {
+      // ignore transient store read error
+    } finally {
+      if (mountedRef.current) {
+        setLoadingCoverage(false);
+      }
+    }
   }, []);
+
+  const notifyRelinkStorageChangedOnce = useCallback(
+    (prog: LocalMediaRelinkProgressDto) => {
+      if (!prog.done) return;
+      const key = `${prog.scanned_files}:${prog.checked_messages}:${prog.total_messages}:${prog.relinked}:${prog.already_cached}:${prog.skipped_unmatched}:${prog.cancelled ? 1 : 0}`;
+      if (lastNotifiedRelinkKeyRef.current === key) return;
+      lastNotifiedRelinkKeyRef.current = key;
+      void loadPhotoCoverage();
+      if (prog.relinked > 0) {
+        onStorageStatsChangedRef.current?.();
+      }
+    },
+    [loadPhotoCoverage],
+  );
 
   useEffect(() => {
     if (prevInitialSyncRef.current === initialSyncStatus) return;
@@ -134,6 +181,7 @@ export default function PhoneHistorySyncPanel({
     let cancelled = false;
     let unlistenSync: (() => void) | null = null;
     let unlistenRelink: (() => void) | null = null;
+    let unlistenRecentCache: (() => void) | null = null;
 
     void bridge
       .phoneSyncGetStatus()
@@ -145,11 +193,23 @@ export default function PhoneHistorySyncPanel({
       .catch(() => {});
 
     void bridge
+      .phoneSyncRecentMediaCacheStatus()
+      .then((st) => {
+        if (!cancelled && mountedRef.current) {
+          setRecentCache(st);
+        }
+      })
+      .catch(() => {});
+
+    void bridge
       .onPhoneSyncStatus((st) => {
         if (!cancelled && mountedRef.current) {
           receivedLiveStatusRef.current = true;
           setSyncStatus(st);
           setSyncLocalErr(null);
+          if (!st.active && st.phase === "done") {
+            void loadPhotoCoverage();
+          }
         }
       })
       .then((unsub) => {
@@ -162,10 +222,34 @@ export default function PhoneHistorySyncPanel({
       .catch(() => {});
 
     void bridge
+      .onRecentMediaCacheStatus((st) => {
+        if (!cancelled && mountedRef.current) {
+          setRecentCache(st);
+          if (!st.active && (st.phase === "done" || st.phase === "paused_quota" || st.phase === "cancelled")) {
+            void loadPhotoCoverage();
+            if (st.cached > 0) {
+              onStorageStatsChangedRef.current?.();
+            }
+          }
+        }
+      })
+      .then((unsub) => {
+        if (!cancelled && mountedRef.current) {
+          unlistenRecentCache = unsub;
+        } else {
+          unsub();
+        }
+      })
+      .catch(() => {});
+
+    void bridge
       .onPhoneRelinkProgress((prog) => {
         if (!cancelled && mountedRef.current) {
           setRelinkProgress(prog);
           setRelinking(!prog.done);
+          if (prog.done) {
+            setRelinkCancelling(false);
+          }
           if (prog.done && !relinkInvokeInFlightRef.current) {
             notifyRelinkStorageChangedOnce(prog);
           }
@@ -181,14 +265,16 @@ export default function PhoneHistorySyncPanel({
       .catch(() => {});
 
     void loadDetectedDirs();
+    void loadPhotoCoverage();
 
     return () => {
       cancelled = true;
       mountedRef.current = false;
       unlistenSync?.();
       unlistenRelink?.();
+      unlistenRecentCache?.();
     };
-  }, [loadDetectedDirs, notifyRelinkStorageChangedOnce]);
+  }, [loadDetectedDirs, loadPhotoCoverage, notifyRelinkStorageChangedOnce]);
 
   const handleStartPhoneSync = async (resume = false) => {
     if (syncActionInFlightRef.current) return;
@@ -296,6 +382,7 @@ export default function PhoneHistorySyncPanel({
     relinkInvokeInFlightRef.current = true;
     lastNotifiedRelinkKeyRef.current = null;
     setRelinking(true);
+    setRelinkCancelling(false);
     setRelinkErr(null);
     setRelinkProgress(null);
     try {
@@ -312,6 +399,81 @@ export default function PhoneHistorySyncPanel({
       relinkInvokeInFlightRef.current = false;
       if (mountedRef.current) {
         setRelinking(false);
+        setRelinkCancelling(false);
+      }
+    }
+  };
+
+  const handleCancelRelink = async () => {
+    if (!relinking || relinkCancelling) return;
+    setRelinkCancelling(true);
+    try {
+      await bridge.phoneSyncCancelRelink();
+    } catch {
+      if (mountedRef.current) {
+        setRelinkCancelling(false);
+      }
+    }
+  };
+
+  const handleStartRecentCache = async () => {
+    if (recentCacheActionBusy || recentCache?.active) return;
+    setRecentCacheActionBusy(true);
+    try {
+      const st = await bridge.phoneSyncStartRecentMediaCache();
+      if (mountedRef.current) {
+        setRecentCache(st);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setSyncLocalErr(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setRecentCacheActionBusy(false);
+      }
+    }
+  };
+
+  const handleCancelRecentCache = async () => {
+    if (recentCacheActionBusy) return;
+    setRecentCacheActionBusy(true);
+    try {
+      const st = await bridge.phoneSyncCancelRecentMediaCache();
+      if (mountedRef.current) {
+        setRecentCache(st);
+      }
+    } catch {
+      // ignore
+    } finally {
+      if (mountedRef.current) {
+        setRecentCacheActionBusy(false);
+      }
+    }
+  };
+
+  const handleBumpVaultQuota = async (nextQuotaMb: number) => {
+    if (quotaBumping) return;
+    setQuotaBumping(true);
+    try {
+      const cur = await bridge.mediaGetConfig();
+      await bridge.mediaSaveConfig({ ...cur, quota_mb: nextQuotaMb });
+      if (!mountedRef.current) return;
+      onStorageStatsChangedRef.current?.();
+      await loadPhotoCoverage();
+      if (recentCache?.paused_quota && isOnline) {
+        const st = await bridge.phoneSyncStartRecentMediaCache();
+        if (mountedRef.current) {
+          setRecentCache(st);
+        }
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setRelinkErr(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setQuotaBumping(false);
       }
     }
   };
@@ -728,6 +890,274 @@ export default function PhoneHistorySyncPanel({
         )}
       </div>
 
+      {/* Card 1.5: Photo Sync Coverage & Background Recent (<14d) Photo Rescue */}
+      {photoCoverage && photoCoverage.total_photos > 0 && (
+        <div
+          className="space-y-3 rounded-xl p-3.5"
+          style={{
+            background: "var(--bg-surface)",
+            border: "1px solid var(--border-subtle)",
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ImageIcon className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              <span className="text-[13px] font-medium">{t("photoCoverageTitle")}</span>
+              <span
+                className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                style={{
+                  background: "var(--bg-sidebar)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                {photoCoverage.total_photos.toLocaleString()}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={loadingCoverage}
+              onClick={() => void loadPhotoCoverage()}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition hover:opacity-85 disabled:opacity-50"
+              style={{
+                background: "var(--bg-sidebar)",
+                border: "1px solid var(--border-subtle)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <RefreshCw className={`h-3 w-3 ${loadingCoverage ? "animate-spin" : ""}`} />
+              <span>{t("photoCoverageRefreshBtn")}</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+            <div
+              className="rounded-lg px-2.5 py-2"
+              style={{
+                background: "var(--bg-sidebar)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                {t("photoCoverageCachedLabel")}
+              </div>
+              <div
+                className="mt-0.5 text-sm font-semibold"
+                style={{ color: "var(--status-success-text, #34d399)" }}
+              >
+                {photoCoverage.cached_local_photos.toLocaleString()}
+              </div>
+            </div>
+
+            <div
+              className="rounded-lg px-2.5 py-2"
+              style={{
+                background: "var(--bg-sidebar)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                {t("photoCoverageRecentLabel")}
+              </div>
+              <div className="mt-0.5 text-sm font-semibold" style={{ color: "var(--accent)" }}>
+                {photoCoverage.recent_uncached_photos.toLocaleString()}
+              </div>
+            </div>
+
+            <div
+              className="col-span-2 rounded-lg px-2.5 py-2 sm:col-span-1"
+              style={{
+                background: "var(--bg-sidebar)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                {t("photoCoverageOlderLabel")}
+              </div>
+              <div
+                className="mt-0.5 text-sm font-semibold"
+                style={{ color: "var(--status-warn-text, #f59e0b)" }}
+              >
+                {photoCoverage.older_uncached_photos.toLocaleString()}
+              </div>
+            </div>
+          </div>
+
+          {photoCoverage.gdrive_connected && photoCoverage.cloud_backed_photos > 0 && (
+            <div
+              className="flex items-center gap-1.5 text-[11.5px]"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <Cloud className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+              <span>
+                {t("photoCoverageCloudLabel")}:{" "}
+                <strong style={{ color: "var(--text-primary)" }}>
+                  {photoCoverage.cloud_backed_photos.toLocaleString()}
+                </strong>
+              </span>
+            </div>
+          )}
+
+          {/* Background Recent (<14d) Photo Rescue Controls & Live Progress */}
+          {recentCache?.active ? (
+            <div
+              className="space-y-2 rounded-xl px-3 py-2 text-xs"
+              style={{
+                background: "var(--bg-sidebar)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-[11.5px]" style={{ color: "var(--text-primary)" }}>
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" style={{ color: "var(--accent)" }} />
+                  {t("recentPhotoCatchupRunning", {
+                    processed: recentCache.processed,
+                    total: recentCache.total,
+                    cached: recentCache.cached,
+                  })}
+                </span>
+                <button
+                  type="button"
+                  disabled={recentCacheActionBusy}
+                  onClick={() => void handleCancelRecentCache()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition hover:opacity-85 disabled:opacity-50"
+                  style={{
+                    background: "var(--danger-bg)",
+                    color: "var(--danger-text)",
+                  }}
+                >
+                  <Square className="h-2.5 w-2.5" />
+                  <span>{t("recentPhotoCatchupStopBtn")}</span>
+                </button>
+              </div>
+              {recentCache.total > 0 && (
+                <div
+                  className="h-1.5 w-full overflow-hidden rounded-full"
+                  style={{ background: "var(--bg-surface)" }}
+                >
+                  <div
+                    className="h-full rounded-full transition-all duration-200"
+                    style={{
+                      width: `${Math.max(4, Math.min(100, Math.round((recentCache.processed / recentCache.total) * 100)))}%`,
+                      background: "var(--accent)",
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              {photoCoverage.recent_uncached_photos > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!isOnline || recentCacheActionBusy}
+                    onClick={() => void handleStartRecentCache()}
+                    className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium shadow-xs transition hover:opacity-90 disabled:opacity-50"
+                    style={{
+                      background: "var(--accent)",
+                      color: "var(--text-on-accent)",
+                    }}
+                  >
+                    <CloudDownload className="h-3.5 w-3.5" />
+                    <span>
+                      {t("recentPhotoCatchupStartBtn", {
+                        count: photoCoverage.recent_uncached_photos.toLocaleString(),
+                      })}
+                    </span>
+                  </button>
+                </div>
+              )}
+              {recentCache && !recentCache.active && recentCache.phase === "done" && recentCache.cached > 0 && (
+                <div
+                  className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[11.5px]"
+                  style={{
+                    background: "rgba(16, 185, 129, 0.12)",
+                    color: "var(--status-success-text, #34d399)",
+                  }}
+                >
+                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    {t("recentPhotoCatchupDone", {
+                      cached: recentCache.cached,
+                      expired: recentCache.expired,
+                      failed: recentCache.failed,
+                    })}
+                  </span>
+                </div>
+              )}
+            </>
+          )}
+
+          {/* MediaVault Quota Near-Limit / Paused Warning + Quick 1-click Bump */}
+          {(photoCoverage.quota_near_limit || recentCache?.paused_quota) &&
+            photoCoverage.vault_quota_mb > 0 && (
+              <div
+                className="space-y-2 rounded-xl px-3 py-2.5 text-xs"
+                style={{
+                  background: "rgba(245, 158, 11, 0.12)",
+                  border: "1px solid rgba(245, 158, 11, 0.3)",
+                  color: "var(--status-warn-text, #f59e0b)",
+                }}
+              >
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <div className="space-y-0.5">
+                    <div className="font-semibold">
+                      {t("photoCoverageQuotaWarnTitle", {
+                        used: formatShortBytes(photoCoverage.vault_used_bytes),
+                        quota: formatQuotaMb(photoCoverage.vault_quota_mb),
+                      })}
+                    </div>
+                    <div className="text-[11.5px] opacity-90">
+                      {recentCache?.paused_quota
+                        ? t("recentPhotoCatchupPausedQuota", {
+                            used: formatShortBytes(photoCoverage.vault_used_bytes),
+                            quota: formatQuotaMb(photoCoverage.vault_quota_mb),
+                          })
+                        : t("photoCoverageQuotaWarnDesc")}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pl-5">
+                  {photoCoverage.vault_quota_mb < 4096 && (
+                    <button
+                      type="button"
+                      disabled={quotaBumping}
+                      onClick={() => void handleBumpVaultQuota(4096)}
+                      className="rounded-lg px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-90 disabled:opacity-50"
+                      style={{
+                        background: "var(--accent)",
+                        color: "var(--text-on-accent)",
+                      }}
+                    >
+                      {t("photoCoverageQuotaBump4GbBtn")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={quotaBumping}
+                    onClick={() => void handleBumpVaultQuota(0)}
+                    className="rounded-lg px-2.5 py-1 text-[11px] font-medium transition hover:opacity-85 disabled:opacity-50"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    {t("photoCoverageQuotaUnlimitedBtn")}
+                  </button>
+                </div>
+              </div>
+            )}
+
+          {photoCoverage.older_uncached_photos > 0 && (
+            <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              {t("photoCoverageZaloLimitNote")}
+            </p>
+          )}
+        </div>
+      )}
+
       {/* Card 2: Auto-Detected Local Zalo PC Media Relinker */}
       <div
         ref={relinkCardRef}
@@ -883,6 +1313,23 @@ export default function PhoneHistorySyncPanel({
             <span>{relinking ? t("localMediaRelinkRunningBtn") : t("localMediaRelinkRunBtn")}</span>
           </button>
 
+          {relinking && (
+            <button
+              type="button"
+              data-testid="local-media-relink-cancel-btn"
+              disabled={relinkCancelling}
+              onClick={() => void handleCancelRelink()}
+              className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition hover:opacity-85 disabled:opacity-50"
+              style={{
+                background: "var(--danger-bg)",
+                color: "var(--danger-text)",
+              }}
+            >
+              <Square className="h-3 w-3" />
+              <span>{t("localMediaRelinkCancelBtn")}</span>
+            </button>
+          )}
+
           <button
             type="button"
             disabled={relinking}
@@ -936,20 +1383,41 @@ export default function PhoneHistorySyncPanel({
         {relinkProgress && relinkProgress.done && !relinking && (
           <div
             className="flex items-start gap-2 rounded-xl px-3 py-2.5 text-xs"
-            style={{
-              background: "rgba(16, 185, 129, 0.12)",
-              color: "var(--status-success-text, #34d399)",
-            }}
+            style={
+              relinkProgress.cancelled
+                ? {
+                    background: "var(--bg-sidebar)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-secondary)",
+                  }
+                : {
+                    background: "rgba(16, 185, 129, 0.12)",
+                    color: "var(--status-success-text, #34d399)",
+                  }
+            }
           >
-            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+            {relinkProgress.cancelled ? (
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            ) : (
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+            )}
             <div className="space-y-0.5">
-              <div className="font-semibold">{t("localMediaRelinkDoneTitle")}</div>
+              <div className="font-semibold">
+                {relinkProgress.cancelled
+                  ? t("localMediaRelinkCancelledTitle")
+                  : t("localMediaRelinkDoneTitle")}
+              </div>
               <div className="opacity-90">
-                {t("localMediaRelinkDoneSummary", {
-                  relinked: relinkProgress.relinked,
-                  cached: relinkProgress.already_cached,
-                  unmatched: relinkProgress.skipped_unmatched,
-                })}
+                {relinkProgress.cancelled
+                  ? t("localMediaRelinkCancelledSummary", {
+                      relinked: relinkProgress.relinked,
+                      cached: relinkProgress.already_cached,
+                    })
+                  : t("localMediaRelinkDoneSummary", {
+                      relinked: relinkProgress.relinked,
+                      cached: relinkProgress.already_cached,
+                      unmatched: relinkProgress.skipped_unmatched,
+                    })}
               </div>
             </div>
           </div>

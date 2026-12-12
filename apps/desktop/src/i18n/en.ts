@@ -2398,6 +2398,31 @@ export const en: Record<TranslationKey, string> = {
   localMediaRelinkDoneTitle: "Local media relinking completed",
   localMediaRelinkDoneSummary:
     "Restored +{relinked} items into Teza vault • {cached} already cached • {unmatched} unmatched",
+  localMediaRelinkCancelBtn: "Stop",
+  localMediaRelinkCancelledTitle: "Local media relinking stopped",
+  localMediaRelinkCancelledSummary:
+    "Saved +{relinked} items into Teza vault ({cached} already cached). Run again anytime to continue.",
+  photoCoverageTitle: "Photo sync status",
+  photoCoverageRefreshBtn: "Refresh",
+  photoCoverageCachedLabel: "Saved locally",
+  photoCoverageRecentLabel: "Recent (<14 days)",
+  photoCoverageOlderLabel: "Older (≥14 days)",
+  photoCoverageCloudLabel: "Google Drive",
+  photoCoverageZaloLimitNote:
+    "Zalo only keeps photo CDN links alive for ~14 days. Older photos can only be restored from Zalo PC's local ZaloDownloads folder below or from a Google Drive backup.",
+  recentPhotoCatchupStartBtn: "Download {count} recent photos",
+  recentPhotoCatchupStopBtn: "Stop",
+  recentPhotoCatchupRunning:
+    "Caching recent photos (<14d): {processed}/{total} • Saved +{cached}",
+  recentPhotoCatchupDone:
+    "Finished caching recent photos: +{cached} saved locally (expired: {expired}, failed: {failed}).",
+  recentPhotoCatchupPausedQuota:
+    "Paused background caching because the media vault is near its quota ({used} / {quota}). Increase the limit to keep saving recent photos before they expire.",
+  photoCoverageQuotaWarnTitle: "Media vault near limit ({used} / {quota})",
+  photoCoverageQuotaWarnDesc:
+    "Without Google Drive backup, reaching the cache limit may evict recent photos. Consider increasing the vault quota.",
+  photoCoverageQuotaBump4GbBtn: "Increase to 4 GB",
+  photoCoverageQuotaUnlimitedBtn: "Unlimited",
   navMediaHubMenu: "Media & Storage Hub",
   drawerSenderFilterAll: "All senders",
   drawerFileFilterAll: "All files",

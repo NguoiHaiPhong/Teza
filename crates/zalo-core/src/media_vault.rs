@@ -34,7 +34,7 @@ use crate::store::{
     MEDIA_LOCAL_STATE_LOCAL,
 };
 
-const DEFAULT_QUOTA_MB: u64 = 1024;
+const DEFAULT_QUOTA_MB: u64 = 4096;
 const DOWNLOAD_CONCURRENCY_LIMIT: usize = 8;
 const TOUCH_FLUSH_THRESHOLD: usize = 32;
 const IO_BUF_LEN: usize = 64 * 1024;
@@ -191,7 +191,8 @@ pub fn sniff_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
     }
     if bytes.starts_with(&[
         0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
-    ]) {
+    ]) || (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x0A)
+    {
         return Some("image/jxl");
     }
     if bytes.starts_with(b"%PDF-") {
@@ -3410,15 +3411,73 @@ impl MediaVault {
 
             break downloaded;
         };
-        if requires_raster_image && is_generic_mime(&meta.mime) {
+        let mut downloaded_is_jxl = meta.mime.trim().eq_ignore_ascii_case("image/jxl");
+        if requires_raster_image {
             if let Ok(mut f) = tokio::fs::File::open(&part_path).await {
                 let mut buf = [0u8; 32];
                 if let Ok(n) = tokio::io::AsyncReadExt::read(&mut f, &mut buf).await {
                     if let Some(sniffed) = sniff_mime_from_bytes(&buf[..n]) {
-                        meta.mime = sniffed.to_string();
+                        if sniffed == "image/jxl" {
+                            downloaded_is_jxl = true;
+                        }
+                        if is_generic_mime(&meta.mime) || sniffed == "image/jxl" {
+                            meta.mime = sniffed.to_string();
+                        }
                     }
                 }
             }
+        }
+
+        // WebView2 / Chromium on Windows cannot render JPEG XL (`image/jxl`), which Zalo CDN
+        // now serves for ~89% of synced photo URLs (as bare `FF 0A` codestreams). Transcode
+        // downloaded JXL images to native JPEG/PNG before sealing them into MediaVault.
+        if requires_raster_image && downloaded_is_jxl {
+            let jxl_path = part_path.clone();
+            let transcoded = tokio::task::spawn_blocking(move || {
+                crate::sync2_media::transcode_jxl_to_webview_image(&jxl_path)
+            })
+            .await
+            .context("Tác vụ giải mã ảnh JXL bị hủy")
+            .and_then(|r| r);
+            cleanup_partial_files(&part_path, &meta_path).await;
+            let (img_bytes, out_mime) = match transcoded {
+                Ok(v) => v,
+                Err(err) => {
+                    drop(leader_guard);
+                    if let Some(thumb_fallback) = self
+                        .try_post_cdn_image_thumb_fallback(store, &url_hash, kind, msg_ref)
+                        .await
+                    {
+                        return Ok(thumb_fallback);
+                    }
+                    return Err(err);
+                }
+            };
+            let clean_name = crate::sync2_media::rewrite_jxl_display_name(
+                meta.file_name.as_deref(),
+                out_mime,
+            );
+            let ingest_res = self
+                .ingest_bytes_with_options(
+                    store,
+                    &img_bytes,
+                    kind,
+                    out_mime,
+                    Some(url),
+                    msg_ref,
+                    clean_name.as_deref(),
+                    false,
+                    None,
+                )
+                .await;
+            drop(leader_guard);
+            let obj = ingest_res?;
+            if self.config().quota_mb > 0 {
+                let _ = self
+                    .run_lru_eviction_excluding(store, Some(&obj.sha256))
+                    .await;
+            }
+            return Ok(obj);
         }
 
         let sha256_bytes = match decode_sha256_hex(&meta.sha256_hex) {
@@ -4494,6 +4553,17 @@ mod tests {
         assert_eq!(
             sniff_mime_from_bytes(b"\x00\x00\x00\x1cftypmif1\x00\x00\x00\x00mif1avif"),
             Some("image/avif")
+        );
+        // Bare JPEG XL codestream (`FF 0A`) & ISOBMFF container JXL
+        assert_eq!(
+            sniff_mime_from_bytes(&[0xFF, 0x0A, 0x42, 0x1F, 0xA8, 0xA5]),
+            Some("image/jxl")
+        );
+        assert_eq!(
+            sniff_mime_from_bytes(&[
+                0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A
+            ]),
+            Some("image/jxl")
         );
         assert_eq!(
             sniff_mime_from_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00"),

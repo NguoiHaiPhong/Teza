@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{broadcast, mpsc, Mutex, Notify, Semaphore};
@@ -14,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use zalo_core::chat::parser::normalize_ts_ms;
 use zalo_core::chat::{ThreadDto, ThreadKind};
-use zalo_core::session::Session;
+use zalo_core::session::{MediaDownloadError, Session};
 use zalo_core::socket::WsCommandSender;
 use zalo_core::sync2::{
     build_sync2_dispose_frame, build_sync2_request_frame, build_sync2_wakeup_frame,
@@ -26,8 +27,8 @@ use zalo_core::sync2::{
     SYNC2_REASON_ERROR, SYNC2_REASON_SYNC_SUCCESS, SYNC2_REASON_USER_CANCEL,
 };
 use zalo_core::sync2_media::{
-    detect_local_zalo_media_dirs, relink_local_media_into_vault, DetectedZaloMediaDirDto,
-    LocalMediaRelinkProgressDto,
+    detect_local_zalo_media_dirs, relink_local_media_into_vault_cancellable,
+    DetectedZaloMediaDirDto, LocalMediaRelinkProgressDto,
 };
 
 use crate::delta::{emit_core_delta, CoreDeltaOp};
@@ -405,6 +406,57 @@ impl<T> Drop for AbortOnDropHandle<T> {
     }
 }
 
+/// Window (14 days) during which Zalo CDN photo links are typically still alive for background rescue.
+const RECENT_PHOTO_CATCHUP_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+/// Maximum recent uncached photos queued per background catch-up pass.
+const RECENT_PHOTO_CATCHUP_MAX_ITEMS: usize = 3_000;
+/// Bounded concurrency for background recent-photo rescue (leaves 5/8 MediaVault permits free for live UI).
+const RECENT_PHOTO_CATCHUP_CONCURRENCY: usize = 3;
+/// Startup delay (seconds) after first WebSocket connection before running gentle recent-photo catch-up.
+const RECENT_PHOTO_STARTUP_DELAY_SECS: u64 = 12;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentMediaCacheStatusDto {
+    pub active: bool,
+    pub phase: String,
+    pub total: usize,
+    pub processed: usize,
+    pub cached: usize,
+    pub expired: usize,
+    pub failed: usize,
+    pub paused_quota: bool,
+    pub error_message: Option<String>,
+}
+
+impl Default for RecentMediaCacheStatusDto {
+    fn default() -> Self {
+        Self {
+            active: false,
+            phase: "idle".to_string(),
+            total: 0,
+            processed: 0,
+            cached: 0,
+            expired: 0,
+            failed: 0,
+            paused_quota: false,
+            error_message: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PhotoSyncCoverageDto {
+    pub total_photos: u64,
+    pub cached_local_photos: u64,
+    pub recent_uncached_photos: u64,
+    pub older_uncached_photos: u64,
+    pub cloud_backed_photos: u64,
+    pub vault_used_bytes: u64,
+    pub vault_quota_mb: u64,
+    pub quota_near_limit: bool,
+    pub gdrive_connected: bool,
+}
+
 pub struct PhoneSyncRuntime {
     status: Mutex<PhoneSyncStatusDto>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -417,6 +469,12 @@ pub struct PhoneSyncRuntime {
     temp_key: Mutex<Option<(String, i64)>>,
     relink_running: Arc<AtomicBool>,
     relink_cancel: tokio::sync::watch::Sender<u64>,
+    relink_active_cancel: std::sync::Mutex<Option<Arc<AtomicBool>>>,
+    recent_cache_status: Mutex<RecentMediaCacheStatusDto>,
+    recent_cache_task: Mutex<Option<JoinHandle<()>>>,
+    recent_cache_starting: Arc<AtomicBool>,
+    recent_cache_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    recent_cache_auto_epoch: AtomicU64,
 }
 
 impl Default for PhoneSyncRuntime {
@@ -441,6 +499,12 @@ impl PhoneSyncRuntime {
             temp_key: Mutex::new(None),
             relink_running: Arc::new(AtomicBool::new(false)),
             relink_cancel,
+            relink_active_cancel: std::sync::Mutex::new(None),
+            recent_cache_status: Mutex::new(RecentMediaCacheStatusDto::default()),
+            recent_cache_task: Mutex::new(None),
+            recent_cache_starting: Arc::new(AtomicBool::new(false)),
+            recent_cache_cancel: Mutex::new(None),
+            recent_cache_auto_epoch: AtomicU64::new(0),
         }
     }
 
@@ -449,6 +513,13 @@ impl PhoneSyncRuntime {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()
             .map(|_| StartingGuard(self.starting.clone()))
+    }
+
+    fn try_begin_recent_cache_start(&self) -> Option<StartingGuard> {
+        self.recent_cache_starting
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| StartingGuard(self.recent_cache_starting.clone()))
     }
 
     async fn install_new_cancel_token(&self) -> Arc<AtomicBool> {
@@ -481,8 +552,70 @@ impl PhoneSyncRuntime {
         self.relink_cancel.subscribe()
     }
 
+    pub fn install_relink_cancel_flag(&self) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut guard = self
+            .relink_active_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.replace(flag.clone()) {
+            prev.store(true, Ordering::SeqCst);
+        }
+        flag
+    }
+
+    pub fn clear_relink_cancel_flag(&self, flag: &Arc<AtomicBool>) {
+        let mut guard = self
+            .relink_active_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, flag)) {
+            *guard = None;
+        }
+    }
+
+    pub fn request_relink_user_cancel(&self) -> bool {
+        let guard = self
+            .relink_active_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref flag) = *guard {
+            flag.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn cancel_relink(&self) {
+        let _ = self.request_relink_user_cancel();
         self.relink_cancel.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub async fn recent_cache_status_snapshot(&self) -> RecentMediaCacheStatusDto {
+        self.recent_cache_status.lock().await.clone()
+    }
+
+    pub async fn cancel_recent_cache(&self, app: Option<&AppHandle>) -> RecentMediaCacheStatusDto {
+        if let Some(token) = self.recent_cache_cancel.lock().await.take() {
+            token.store(true, Ordering::SeqCst);
+        }
+        if let Some(handle) = self.recent_cache_task.lock().await.take() {
+            handle.abort();
+        }
+        let snapshot = {
+            let mut st = self.recent_cache_status.lock().await;
+            if st.active {
+                st.active = false;
+                st.phase = "cancelled".to_string();
+                st.error_message = None;
+            }
+            st.clone()
+        };
+        if let Some(app_handle) = app {
+            let _ = app_handle.emit("core://recent-media-cache-status", &snapshot);
+        }
+        snapshot
     }
 
     pub fn set_ws_connected(&self, connected: bool) {
@@ -581,6 +714,13 @@ impl PhoneSyncRuntime {
     ) {
         self.set_ws_connected(false);
         self.cancel_relink();
+        let _ = self.cancel_recent_cache(None).await;
+        self.recent_cache_auto_epoch.store(0, Ordering::SeqCst);
+        let reset_recent = {
+            let mut rst = self.recent_cache_status.lock().await;
+            *rst = RecentMediaCacheStatusDto::default();
+            rst.clone()
+        };
         *self.temp_key.lock().await = None;
         let _ = self.cancel_active(ws_cmd, None).await;
         let reset = {
@@ -590,6 +730,7 @@ impl PhoneSyncRuntime {
         };
         if let Some(app_handle) = app {
             let _ = app_handle.emit("core://phone-sync-status", &reset);
+            let _ = app_handle.emit("core://recent-media-cache-status", &reset_recent);
         }
     }
 }
@@ -2008,6 +2149,12 @@ async fn execute_phone_sync_v2(
                 .await;
                 emit_core_delta(&app, &st_app.account, vec![CoreDeltaOp::ThreadsInvalidate]);
                 let _ = app.emit("core://threads-updated", ());
+                // Automatically start gentle background rescue of recent (<14d) alive photos
+                // before Zalo CDN expires their links.
+                let app_for_catchup = app.clone();
+                tokio::spawn(async move {
+                    let _ = start_recent_photo_catchup_inner(app_for_catchup, false).await;
+                });
             }
             Err(err) if err == "CANCELLED" => {
                 update_and_emit_status(&app, &rt, |st| {
@@ -2245,16 +2392,33 @@ pub(crate) async fn phone_sync_relink_local_media(
         return Err("Tài khoản đã thay đổi, hủy khớp ảnh/tệp cục bộ.".into());
     }
 
+    let relink_user_cancel = state.account.phone_sync.install_relink_cancel_flag();
+    struct ClearRelinkCancel {
+        rt: Arc<PhoneSyncRuntime>,
+        flag: Arc<AtomicBool>,
+    }
+    impl Drop for ClearRelinkCancel {
+        fn drop(&mut self) {
+            self.rt.clear_relink_cancel_flag(&self.flag);
+        }
+    }
+    let _cancel_guard = ClearRelinkCancel {
+        rt: state.account.phone_sync.clone(),
+        flag: relink_user_cancel.clone(),
+    };
+
     let relink_res = tokio::select! {
         biased;
         _ = relink_cancel_rx.changed() => {
+            relink_user_cancel.store(true, Ordering::SeqCst);
             return Err("Tài khoản đã thay đổi, hủy khớp ảnh/tệp cục bộ.".into());
         }
-        res = relink_local_media_into_vault(
+        res = relink_local_media_into_vault_cancellable(
             &store,
             &vault,
             clean_dirs,
             candidates,
+            relink_user_cancel.clone(),
             |prog| {
                 if app_for_prog
                     .try_state::<AppState>()
@@ -2275,6 +2439,395 @@ pub(crate) async fn phone_sync_relink_local_media(
         state.gdrive.notify_sync();
     }
     Ok(final_prog)
+}
+
+#[tauri::command]
+pub(crate) async fn phone_sync_cancel_relink(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(state.account.phone_sync.request_relink_user_cancel())
+}
+
+#[tauri::command]
+pub(crate) async fn phone_sync_get_photo_coverage(
+    state: State<'_, AppState>,
+) -> Result<PhotoSyncCoverageDto, String> {
+    let reader = state.store_reader.read().await.clone();
+    let cutoff = chrono_now_ms().saturating_sub(RECENT_PHOTO_CATCHUP_WINDOW_MS);
+    let summary = tokio::task::spawn_blocking(move || reader.compute_photo_sync_coverage(cutoff))
+        .await
+        .map_err(|e| format!("Lỗi đọc thống kê đồng bộ ảnh: {e}"))?
+        .map_err(|e| e.to_string())?;
+    let vault = state.media_vault.read().await.clone();
+    let quota_mb = vault.config().quota_mb;
+    let vault_used_bytes = {
+        let store = state.store.lock().await;
+        store.compute_media_stats().map(|s| s.total_bytes).unwrap_or(0)
+    };
+    let quota_bytes = quota_mb.saturating_mul(1024 * 1024);
+    let quota_near_limit =
+        quota_bytes > 0 && (u128::from(vault_used_bytes) * 100 / u128::from(quota_bytes)) >= 85;
+    let gdrive_connected = state.gdrive.is_connected_and_unlocked().await;
+    Ok(PhotoSyncCoverageDto {
+        total_photos: summary.total_photos,
+        cached_local_photos: summary.cached_local_photos,
+        recent_uncached_photos: summary.recent_uncached_photos,
+        older_uncached_photos: summary.older_uncached_photos,
+        cloud_backed_photos: summary.cloud_backed_photos,
+        vault_used_bytes,
+        vault_quota_mb: quota_mb,
+        quota_near_limit,
+        gdrive_connected,
+    })
+}
+
+async fn update_and_emit_recent_cache<F>(app: &AppHandle, rt: &PhoneSyncRuntime, mutate: F)
+where
+    F: FnOnce(&mut RecentMediaCacheStatusDto),
+{
+    let snap = {
+        let mut st = rt.recent_cache_status.lock().await;
+        mutate(&mut st);
+        st.clone()
+    };
+    let _ = app.emit("core://recent-media-cache-status", &snap);
+}
+
+/// Schedules a single gentle background recent-photo rescue pass per authenticated epoch
+/// (delayed by `RECENT_PHOTO_STARTUP_DELAY_SECS` after first WebSocket connection).
+pub(crate) fn maybe_schedule_startup_recent_photo_catchup(app: AppHandle, epoch: u64) {
+    if epoch == 0 {
+        return;
+    }
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let prev = state
+        .account
+        .phone_sync
+        .recent_cache_auto_epoch
+        .swap(epoch, Ordering::SeqCst);
+    if prev == epoch {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(RECENT_PHOTO_STARTUP_DELAY_SECS)).await;
+        let still_valid = app
+            .try_state::<AppState>()
+            .is_some_and(|st| st.account.current_epoch() == epoch);
+        if !still_valid {
+            return;
+        }
+        let _ = start_recent_photo_catchup_inner(app, false).await;
+    });
+}
+
+async fn start_recent_photo_catchup_inner(
+    app: AppHandle,
+    force: bool,
+) -> Result<RecentMediaCacheStatusDto, String> {
+    let Some(state) = app.try_state::<AppState>() else {
+        return Err("Trạng thái ứng dụng chưa sẵn sàng.".into());
+    };
+    let (is_auth, sess_snap) = {
+        let sess = state.session.lock().await;
+        (sess.is_authenticated(), sess.clone_shallow())
+    };
+    if !is_auth {
+        return if force {
+            Err("Vui lòng đăng nhập Zalo trước khi tải ảnh mới.".into())
+        } else {
+            Ok(state.account.phone_sync.recent_cache_status_snapshot().await)
+        };
+    }
+    let vault = state.media_vault.read().await.clone();
+    if !force && !vault.config().auto_cache_images {
+        return Ok(state.account.phone_sync.recent_cache_status_snapshot().await);
+    }
+
+    let rt = state.account.phone_sync.clone();
+    let Some(_start_guard) = rt.try_begin_recent_cache_start() else {
+        return Ok(rt.recent_cache_status_snapshot().await);
+    };
+    {
+        let task_guard = rt.recent_cache_task.lock().await;
+        if task_guard.as_ref().is_some_and(|h| !h.is_finished()) {
+            return Ok(rt.recent_cache_status_snapshot().await);
+        }
+    }
+
+    let expected_epoch = state.account.current_epoch();
+    let reader = state.store_reader.read().await.clone();
+    let cutoff = chrono_now_ms().saturating_sub(RECENT_PHOTO_CATCHUP_WINDOW_MS);
+    let candidates = tokio::task::spawn_blocking(move || {
+        reader.list_recent_uncached_photo_candidates(cutoff, RECENT_PHOTO_CATCHUP_MAX_ITEMS)
+    })
+    .await
+    .map_err(|e| format!("Lỗi đọc danh sách ảnh mới: {e}"))?
+    .map_err(|e| e.to_string())?;
+
+    if state.account.current_epoch() != expected_epoch {
+        return Ok(rt.recent_cache_status_snapshot().await);
+    }
+
+    if candidates.is_empty() {
+        let done_snap = RecentMediaCacheStatusDto {
+            active: false,
+            phase: "done".to_string(),
+            total: 0,
+            processed: 0,
+            cached: 0,
+            expired: 0,
+            failed: 0,
+            paused_quota: false,
+            error_message: None,
+        };
+        update_and_emit_recent_cache(&app, &rt, |st| *st = done_snap.clone()).await;
+        return Ok(done_snap);
+    }
+
+    let cancel_token = Arc::new(AtomicBool::new(false));
+    {
+        let mut cguard = rt.recent_cache_cancel.lock().await;
+        if let Some(prev) = cguard.replace(cancel_token.clone()) {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let total = candidates.len();
+    let init_snap = RecentMediaCacheStatusDto {
+        active: true,
+        phase: "running".to_string(),
+        total,
+        processed: 0,
+        cached: 0,
+        expired: 0,
+        failed: 0,
+        paused_quota: false,
+        error_message: None,
+    };
+    update_and_emit_recent_cache(&app, &rt, |st| *st = init_snap.clone()).await;
+
+    let app_bg = app.clone();
+    let rt_bg = rt.clone();
+    let store_bg = state.store.clone();
+    let gdrive_bg = state.gdrive.clone();
+    let cancel_bg = cancel_token.clone();
+
+    let handle = tokio::spawn(async move {
+        let paused_quota = Arc::new(AtomicBool::new(false));
+        let last_emit = Arc::new(std::sync::Mutex::new(Instant::now()));
+
+        // Pre-check quota once before starting to avoid churning LRU eviction immediately.
+        let check_quota_hit = |vault_ref: &zalo_core::media_vault::MediaVault,
+                               used_bytes: u64|
+         -> bool {
+            let qmb = vault_ref.config().quota_mb;
+            if qmb == 0 {
+                return false;
+            }
+            let qbytes = qmb.saturating_mul(1024 * 1024);
+            (u128::from(used_bytes) * 100 / u128::from(qbytes.max(1))) >= 92
+        };
+
+        if vault.config().quota_mb > 0 {
+            let used = {
+                let guard = store_bg.lock().await;
+                guard.compute_media_stats().map(|s| s.total_bytes).unwrap_or(0)
+            };
+            if check_quota_hit(&vault, used) {
+                paused_quota.store(true, Ordering::SeqCst);
+            }
+        }
+
+        if !paused_quota.load(Ordering::Acquire) {
+            let processed_since_quota = Arc::new(AtomicU64::new(0));
+            let cached_since_gdrive = Arc::new(AtomicU64::new(0));
+
+            stream::iter(candidates)
+                .for_each_concurrent(RECENT_PHOTO_CATCHUP_CONCURRENCY, |cand| {
+                    let app_i = app_bg.clone();
+                    let rt_i = rt_bg.clone();
+                    let vault_i = vault.clone();
+                    let sess_i = sess_snap.clone_shallow();
+                    let store_i = store_bg.clone();
+                    let gdrive_i = gdrive_bg.clone();
+                    let cancel_i = cancel_bg.clone();
+                    let paused_i = paused_quota.clone();
+                    let emit_i = last_emit.clone();
+                    let q_cnt = processed_since_quota.clone();
+                    let g_cnt = cached_since_gdrive.clone();
+                    async move {
+                        if cancel_i.load(Ordering::Acquire)
+                            || paused_i.load(Ordering::Acquire)
+                            || !app_i
+                                .try_state::<AppState>()
+                                .is_some_and(|st| st.account.current_epoch() == expected_epoch)
+                        {
+                            return;
+                        }
+
+                        if vault_i.config().quota_mb > 0
+                            && q_cnt.fetch_add(1, Ordering::Relaxed).is_multiple_of(8)
+                        {
+                            let used = {
+                                let guard = store_i.lock().await;
+                                guard.compute_media_stats().map(|s| s.total_bytes).unwrap_or(0)
+                            };
+                            if check_quota_hit(&vault_i, used) {
+                                paused_i.store(true, Ordering::SeqCst);
+                                return;
+                            }
+                        }
+
+                        let res = vault_i
+                            .ensure_cached_url(
+                                &sess_i,
+                                &store_i,
+                                &cand.attachment_url,
+                                "image",
+                                Some((cand.thread_id.as_str(), cand.msg_id.as_str())),
+                                |_, _| {},
+                            )
+                            .await;
+
+                        let (did_cache, did_expire, did_fail) = match res {
+                            Ok(obj) => {
+                                if let Some(ref turl) = cand.thumb_url {
+                                    let turl_clean = turl.trim();
+                                    if !turl_clean.is_empty()
+                                        && turl_clean != cand.attachment_url.trim()
+                                        && obj
+                                            .mime
+                                            .trim()
+                                            .to_ascii_lowercase()
+                                            .starts_with("image/")
+                                    {
+                                        let _ = vault_i
+                                            .link_existing_thumb_alias(
+                                                &store_i,
+                                                &obj,
+                                                &cand.thread_id,
+                                                &cand.msg_id,
+                                                turl_clean,
+                                                false,
+                                            )
+                                            .await;
+                                    }
+                                }
+                                if obj.cloud_file_id.is_none()
+                                    && g_cnt.fetch_add(1, Ordering::Relaxed).is_multiple_of(40)
+                                {
+                                    gdrive_i.notify_sync();
+                                }
+                                (true, false, false)
+                            }
+                            Err(err) => {
+                                let is_exp = err
+                                    .downcast_ref::<MediaDownloadError>()
+                                    .is_some_and(MediaDownloadError::is_cdn_expired);
+                                (false, is_exp, !is_exp)
+                            }
+                        };
+
+                        let should_emit = {
+                            let mut st = rt_i.recent_cache_status.lock().await;
+                            st.processed = st.processed.saturating_add(1);
+                            if did_cache {
+                                st.cached = st.cached.saturating_add(1);
+                            } else if did_expire {
+                                st.expired = st.expired.saturating_add(1);
+                            } else if did_fail {
+                                st.failed = st.failed.saturating_add(1);
+                            }
+                            let mut last = emit_i.lock().unwrap_or_else(|e| e.into_inner());
+                            if last.elapsed() >= Duration::from_millis(250)
+                                || st.processed.is_multiple_of(10)
+                            {
+                                *last = Instant::now();
+                                Some(st.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(snap) = should_emit {
+                            let _ = app_i.emit("core://recent-media-cache-status", &snap);
+                        }
+                    }
+                })
+                .await;
+        }
+
+        // Only mutate final state if this run is still current.
+        let is_current = {
+            let mut cguard = rt_bg.recent_cache_cancel.lock().await;
+            if cguard
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &cancel_bg))
+            {
+                *cguard = None;
+                true
+            } else {
+                false
+            }
+        };
+        if !is_current {
+            return;
+        }
+        let still_epoch = app_bg
+            .try_state::<AppState>()
+            .is_some_and(|st| st.account.current_epoch() == expected_epoch);
+        if !still_epoch {
+            return;
+        }
+        let hit_quota = paused_quota.load(Ordering::Acquire);
+        let was_cancelled = cancel_bg.load(Ordering::Acquire);
+        let final_cached = {
+            let mut st = rt_bg.recent_cache_status.lock().await;
+            st.active = false;
+            st.paused_quota = hit_quota;
+            st.phase = if was_cancelled {
+                "cancelled".to_string()
+            } else if hit_quota {
+                "paused_quota".to_string()
+            } else {
+                "done".to_string()
+            };
+            let snap = st.clone();
+            let _ = app_bg.emit("core://recent-media-cache-status", &snap);
+            st.cached
+        };
+        if final_cached > 0 {
+            gdrive_bg.notify_sync();
+        }
+    });
+
+    *rt.recent_cache_task.lock().await = Some(handle);
+    Ok(init_snap)
+}
+
+#[tauri::command]
+pub(crate) async fn phone_sync_recent_media_cache_status(
+    state: State<'_, AppState>,
+) -> Result<RecentMediaCacheStatusDto, String> {
+    Ok(state.account.phone_sync.recent_cache_status_snapshot().await)
+}
+
+#[tauri::command]
+pub(crate) async fn phone_sync_start_recent_media_cache(
+    app: AppHandle,
+) -> Result<RecentMediaCacheStatusDto, String> {
+    start_recent_photo_catchup_inner(app, true).await
+}
+
+#[tauri::command]
+pub(crate) async fn phone_sync_cancel_recent_media_cache(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RecentMediaCacheStatusDto, String> {
+    Ok(state
+        .account
+        .phone_sync
+        .cancel_recent_cache(Some(&app))
+        .await)
 }
 
 #[cfg(test)]

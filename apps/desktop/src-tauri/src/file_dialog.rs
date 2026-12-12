@@ -645,7 +645,8 @@ pub fn sniff_extension_from_bytes(bytes: &[u8]) -> Option<&'static str> {
     }
     if bytes.starts_with(&[
         0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
-    ]) {
+    ]) || (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x0A)
+    {
         return Some("jxl");
     }
     if bytes.starts_with(b"%PDF-") {

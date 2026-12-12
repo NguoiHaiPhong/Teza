@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::{
     fts_delete_row_in_tx, fts_upsert_row_in_tx, is_placeholder_thread_title, msg_aad, thread_aad,
     translation_aad, DbCipher, ImageDownloadContext, IncomingSeenMeta, MessageStore,
+    MEDIA_CDN_STATUS_EXPIRED,
 };
 use crate::chat::parser::{
     canonicalize_reaction_emoji, clean_group_id, format_thread_preview, normalize_ts_ms,
@@ -243,7 +244,7 @@ pub fn compute_message_index_mask(
                             || mt_trimmed == "7"
                             || mt_trimmed == "49"
                             || mt_lower.contains("gif")
-                            || [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]
+                            || [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".jxl"]
                                 .iter()
                                 .any(|ext| url_lower.contains(ext)));
                     let is_voice = !is_video
@@ -4808,9 +4809,61 @@ impl MessageStore {
                 .query_row(params![tid, mid], |_| Ok(true))
                 .optional()?
                 .unwrap_or(false);
-            let exists = if exists_by_msg_id {
-                true
-            } else if !cli_msg_id.is_empty() {
+            if exists_by_msg_id {
+                // Backfill missing `cli_msg_id`, `group_layout_id`, and `thumb_url` on pre-existing
+                // rows (e.g. older live/HTTP rows saved without `cli_msg_id`) so local Zalo PC
+                // media relinking can deterministically match `<cli_msg_id>_<sender>_*.jxl`.
+                let group_layout_id = m
+                    .group_layout_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "0")
+                    .unwrap_or("");
+                let thumb_plain = m
+                    .thumb_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("");
+                if !cli_msg_id.is_empty() || !group_layout_id.is_empty() {
+                    let _ = tx
+                        .prepare_cached(
+                            "UPDATE messages
+                             SET cli_msg_id = CASE WHEN cli_msg_id = '' AND ?3 != '' THEN ?3 ELSE cli_msg_id END,
+                                 group_layout_id = CASE WHEN group_layout_id = '' AND ?4 != '' THEN ?4 ELSE group_layout_id END
+                             WHERE thread_id = ?1 AND msg_id = ?2
+                               AND ((cli_msg_id = '' AND ?3 != '') OR (group_layout_id = '' AND ?4 != ''))",
+                        )?
+                        .execute(params![tid, mid, cli_msg_id, group_layout_id]);
+                }
+                if !thumb_plain.is_empty() {
+                    let has_thumb: bool = tx
+                        .prepare_cached(
+                            "SELECT 1 FROM messages WHERE thread_id = ?1 AND msg_id = ?2 AND thumb_url IS NOT NULL AND thumb_url != '' LIMIT 1",
+                        )?
+                        .query_row(params![tid, mid], |_| Ok(true))
+                        .optional()?
+                        .unwrap_or(false);
+                    if !has_thumb {
+                        let aad = msg_aad(tid, mid);
+                        if let Ok(Some(enc_thumb)) =
+                            self.cipher.encrypt_opt(&aad, Some(thumb_plain))
+                        {
+                            let _ = tx
+                                .prepare_cached(
+                                    "UPDATE messages
+                                     SET thumb_url = ?3
+                                     WHERE thread_id = ?1 AND msg_id = ?2
+                                       AND (thumb_url IS NULL OR thumb_url = '')",
+                                )?
+                                .execute(params![tid, mid, enc_thumb]);
+                        }
+                    }
+                }
+                stats.skipped_messages += 1;
+                continue;
+            }
+            let exists_by_cli = if !cli_msg_id.is_empty() {
                 tx.prepare_cached(
                     "SELECT 1 FROM messages WHERE thread_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
                 )?
@@ -4820,7 +4873,7 @@ impl MessageStore {
             } else {
                 false
             };
-            if exists {
+            if exists_by_cli {
                 stats.skipped_messages += 1;
                 continue;
             }
@@ -4991,7 +5044,7 @@ impl MessageStore {
         let media_mask = MSG_INDEX_PHOTO | MSG_INDEX_VIDEO | MSG_INDEX_VOICE | MSG_INDEX_FILE;
         let cap = limit.clamp(1, 250_000) as i64;
         let mut stmt = conn.prepare_cached(
-            "SELECT thread_id, msg_id, cli_msg_id, msg_type, attachment_url, attachment_name, thumb_url, ts
+            "SELECT thread_id, msg_id, cli_msg_id, sender_id, msg_type, attachment_url, attachment_name, thumb_url, ts
              FROM messages
              WHERE is_recalled = 0
                AND attachment_url IS NOT NULL
@@ -5005,16 +5058,118 @@ impl MessageStore {
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(3).unwrap_or_default(),
+                r.get::<_, String>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
-                r.get::<_, i64>(7).unwrap_or(0),
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, i64>(8).unwrap_or(0),
             ))
         })?;
         let mut out = Vec::new();
         for row_res in rows {
-            let (tid, mid, cli_raw, msg_type, enc_url, enc_name, enc_thumb, ts) = row_res?;
+            let (tid, mid, cli_raw, enc_sender, msg_type, enc_url, enc_name, enc_thumb, ts) =
+                row_res?;
+            let aad = msg_aad(&tid, &mid);
+            let url = match enc_url.as_deref() {
+                Some(raw) if !raw.is_empty() => cipher.decrypt_str(&aad, raw).unwrap_or_default(),
+                _ => String::new(),
+            };
+            let clean_url = url.trim();
+            if clean_url.is_empty() {
+                continue;
+            }
+            let name = enc_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|raw| cipher.decrypt_str(&aad, raw).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if name.as_deref().is_some_and(|n| {
+                n.starts_with("teza-") || n.starts_with("sticker:")
+            }) {
+                continue;
+            }
+            let sender_id = if enc_sender.is_empty() {
+                String::new()
+            } else {
+                cipher
+                    .decrypt_or_legacy(&aad, &enc_sender)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            };
+            let thumb = enc_thumb
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|raw| cipher.decrypt_str(&aad, raw).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let cli_msg_id = cli_raw
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "0");
+            out.push(crate::sync2_media::MediaRelinkCandidate {
+                thread_id: tid,
+                msg_id: mid,
+                cli_msg_id,
+                sender_id,
+                msg_type,
+                attachment_url: clean_url.to_string(),
+                attachment_name: name,
+                thumb_url: thumb,
+                ts,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_media_messages_for_relink(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::sync2_media::MediaRelinkCandidate>> {
+        Self::list_media_messages_for_relink_with_conn(&self.conn, &self.cipher, limit)
+    }
+
+    pub(super) fn list_recent_uncached_photo_candidates_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        min_ts_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<RecentPhotoCacheCandidate>> {
+        let cap = limit.clamp(1, 10_000) as i64;
+        let mut stmt = conn.prepare_cached(
+            "SELECT m.thread_id, m.msg_id, m.attachment_url, m.attachment_name, m.thumb_url, m.ts
+             FROM messages m
+             LEFT JOIN message_media mm
+               ON mm.thread_id = m.thread_id AND mm.msg_id = m.msg_id AND mm.variant = 'primary'
+             LEFT JOIN media_objects o
+               ON o.sha256 = mm.sha256
+             WHERE m.is_recalled = 0
+               AND m.ts >= ?1
+               AND m.attachment_url IS NOT NULL
+               AND m.attachment_url != ''
+               AND (m.index_mask & ?2) != 0
+               AND (o.local_state IS NULL OR o.local_state != 1 OR o.local_rel_path IS NULL)
+               AND COALESCE(mm.cdn_status, 0) != ?3
+             ORDER BY m.ts DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![min_ts_ms, MSG_INDEX_PHOTO, MEDIA_CDN_STATUS_EXPIRED, cap],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i64>(5).unwrap_or(0),
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row_res in rows {
+            let (tid, mid, enc_url, enc_name, enc_thumb, ts) = row_res?;
             let aad = msg_aad(&tid, &mid);
             let url = match enc_url.as_deref() {
                 Some(raw) if !raw.is_empty() => cipher.decrypt_str(&aad, raw).unwrap_or_default(),
@@ -5041,16 +5196,10 @@ impl MessageStore {
                 .and_then(|raw| cipher.decrypt_str(&aad, raw).ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let cli_msg_id = cli_raw
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty() && s != "0");
-            out.push(crate::sync2_media::MediaRelinkCandidate {
+            out.push(RecentPhotoCacheCandidate {
                 thread_id: tid,
                 msg_id: mid,
-                cli_msg_id,
-                msg_type,
                 attachment_url: clean_url.to_string(),
-                attachment_name: name,
                 thumb_url: thumb,
                 ts,
             });
@@ -5058,12 +5207,91 @@ impl MessageStore {
         Ok(out)
     }
 
-    pub fn list_media_messages_for_relink(
+    pub fn list_recent_uncached_photo_candidates(
         &self,
+        min_ts_ms: i64,
         limit: usize,
-    ) -> Result<Vec<crate::sync2_media::MediaRelinkCandidate>> {
-        Self::list_media_messages_for_relink_with_conn(&self.conn, &self.cipher, limit)
+    ) -> Result<Vec<RecentPhotoCacheCandidate>> {
+        Self::list_recent_uncached_photo_candidates_with_conn(
+            &self.conn,
+            &self.cipher,
+            min_ts_ms,
+            limit,
+        )
     }
+
+    pub(super) fn compute_photo_sync_coverage_with_conn(
+        conn: &Connection,
+        recent_cutoff_ts_ms: i64,
+    ) -> Result<PhotoSyncCoverageSummary> {
+        let (total_photos, cached_local, recent_uncached, cloud_backed): (i64, i64, i64, i64) =
+            conn.query_row(
+                "SELECT
+                     COUNT(*),
+                     COALESCE(SUM(CASE WHEN o.local_state = 1 AND o.local_rel_path IS NOT NULL THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE
+                         WHEN (o.local_state IS NULL OR o.local_state != 1 OR o.local_rel_path IS NULL)
+                          AND m.ts >= ?2
+                          AND COALESCE(mm.cdn_status, 0) != ?3
+                         THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN o.cloud_file_id IS NOT NULL AND o.cloud_file_id != '' THEN 1 ELSE 0 END), 0)
+                 FROM messages m
+                 LEFT JOIN message_media mm
+                   ON mm.thread_id = m.thread_id AND mm.msg_id = m.msg_id AND mm.variant = 'primary'
+                 LEFT JOIN media_objects o
+                   ON o.sha256 = mm.sha256
+                 WHERE m.is_recalled = 0
+                   AND m.attachment_url IS NOT NULL
+                   AND m.attachment_url != ''
+                   AND (m.index_mask & ?1) != 0",
+                params![MSG_INDEX_PHOTO, recent_cutoff_ts_ms, MEDIA_CDN_STATUS_EXPIRED],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0).unwrap_or(0),
+                        r.get::<_, i64>(1).unwrap_or(0),
+                        r.get::<_, i64>(2).unwrap_or(0),
+                        r.get::<_, i64>(3).unwrap_or(0),
+                    ))
+                },
+            )?;
+        let total = total_photos.max(0) as u64;
+        let cached = cached_local.max(0) as u64;
+        let recent = recent_uncached.max(0) as u64;
+        let older = total.saturating_sub(cached).saturating_sub(recent);
+        let cloud = cloud_backed.max(0) as u64;
+        Ok(PhotoSyncCoverageSummary {
+            total_photos: total,
+            cached_local_photos: cached,
+            recent_uncached_photos: recent,
+            older_uncached_photos: older,
+            cloud_backed_photos: cloud,
+        })
+    }
+
+    pub fn compute_photo_sync_coverage(
+        &self,
+        recent_cutoff_ts_ms: i64,
+    ) -> Result<PhotoSyncCoverageSummary> {
+        Self::compute_photo_sync_coverage_with_conn(&self.conn, recent_cutoff_ts_ms)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecentPhotoCacheCandidate {
+    pub thread_id: String,
+    pub msg_id: String,
+    pub attachment_url: String,
+    pub thumb_url: Option<String>,
+    pub ts: i64,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct PhotoSyncCoverageSummary {
+    pub total_photos: u64,
+    pub cached_local_photos: u64,
+    pub recent_uncached_photos: u64,
+    pub older_uncached_photos: u64,
+    pub cloud_backed_photos: u64,
 }
 
 #[cfg(test)]
@@ -5443,6 +5671,80 @@ mod tests {
             relink[0].attachment_url,
             "https://f61-zpg-r.zdn.vn/old/z123_photo.jpg"
         );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync2_import_backfills_missing_cli_msg_id_and_computes_photo_coverage() {
+        let (dir, mut store) = make_temp_store("sync2-backfill-coverage");
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        store.upsert_thread(&make_thread("t-cov", "Nhóm MTL", now_ms)).unwrap();
+
+        // Pre-existing recent photo saved WITHOUT cli_msg_id or thumb_url
+        let mut live_missing_cli = make_msg(
+            "t-cov",
+            "8506426836502",
+            None,
+            "[Hình ảnh]",
+            now_ms - 3_600_000,
+        );
+        live_missing_cli.msg_type = "chat.photo".to_string();
+        live_missing_cli.attachment_url =
+            Some("https://f61-zpg-r.zdn.vn/pic/recent_photo.jxl".to_string());
+        store.upsert_message(&live_missing_cli).unwrap();
+        assert_eq!(
+            store
+                .get_message("t-cov", "8506426836502")
+                .unwrap()
+                .unwrap()
+                .cli_msg_id,
+            None
+        );
+
+        // Sync2 delivers the same msg_id WITH cli_msg_id, group_layout_id, thumb_url + an old photo
+        let mut sync_dup = live_missing_cli.clone();
+        sync_dup.cli_msg_id = Some("1795074472080".to_string());
+        sync_dup.group_layout_id = Some("gl-42".to_string());
+        sync_dup.thumb_url = Some("https://f61-zpg-r.zdn.vn/thumb/recent_photo.jxl".to_string());
+
+        let mut old_photo = make_msg(
+            "t-cov",
+            "8100000000001",
+            Some("1700000000001"),
+            "[Hình ảnh]",
+            now_ms - 40 * 86_400_000,
+        );
+        old_photo.msg_type = "chat.photo".to_string();
+        old_photo.attachment_url = Some("https://f61-zpg-r.zdn.vn/pic/old_photo.jxl".to_string());
+
+        let stats = store
+            .import_sync2_messages_chunk(&[], &[sync_dup, old_photo])
+            .unwrap();
+        assert_eq!(stats.skipped_messages, 1);
+        assert_eq!(stats.inserted_messages, 1);
+
+        // Verify cli_msg_id, group_layout_id, and thumb_url were backfilled on the existing row!
+        let repaired = store.get_message("t-cov", "8506426836502").unwrap().unwrap();
+        assert_eq!(repaired.cli_msg_id.as_deref(), Some("1795074472080"));
+        assert_eq!(repaired.group_layout_id.as_deref(), Some("gl-42"));
+        assert_eq!(
+            repaired.thumb_url.as_deref(),
+            Some("https://f61-zpg-r.zdn.vn/thumb/recent_photo.jxl")
+        );
+
+        // Verify recent uncached list & photo coverage summary
+        let cutoff = now_ms - 14 * 86_400_000;
+        let recent_list = store.list_recent_uncached_photo_candidates(cutoff, 50).unwrap();
+        assert_eq!(recent_list.len(), 1);
+        assert_eq!(recent_list[0].msg_id, "8506426836502");
+
+        let cov = store.compute_photo_sync_coverage(cutoff).unwrap();
+        assert_eq!(cov.total_photos, 2);
+        assert_eq!(cov.cached_local_photos, 0);
+        assert_eq!(cov.recent_uncached_photos, 1);
+        assert_eq!(cov.older_uncached_photos, 1);
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
