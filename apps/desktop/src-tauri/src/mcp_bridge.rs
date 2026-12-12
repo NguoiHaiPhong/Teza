@@ -10839,7 +10839,8 @@ mod tests {
             false,
         )
         .expect("creating a normal non-existent file inside ai_workspace must succeed");
-        assert!(path_starts_with_ci(&resolved_new, &ws));
+        let ws_canon = resolve_path_safely(&ws).expect("canonicalize ws");
+        assert!(path_starts_with_ci(&resolved_new, &ws_canon));
 
         // 2. Dangling NTFS directory junction (Windows, works without admin privileges) pointing
         //    at a non-existent forbidden path inside Teza's private data root MUST be rejected!
