@@ -1005,11 +1005,16 @@ impl MessageStore {
 
         let exported_ts = chrono::Utc::now().timestamp_millis();
 
-        // 1A. Export new/unexported messages ordered by server-clock `ts >= since_ts`.
+        // 1A. Export new/unexported messages ordered by server-clock `ts >= since_ts`,
+        // excluding already-expired disappearing messages.
         let (mut messages, messages_truncated) = if limit_msgs == 0 {
             let has_any: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE ts >= ?1)",
-                params![since_ts],
+                "SELECT EXISTS(
+                     SELECT 1 FROM messages
+                     WHERE ts >= ?1
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
+                 )",
+                params![since_ts, exported_ts],
                 |r| r.get(0),
             )?;
             (Vec::new(), has_any)
@@ -1019,9 +1024,10 @@ impl MessageStore {
                 "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                  FROM messages
                  WHERE ts >= ?1
+                   AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
                  ORDER BY ts ASC, thread_id ASC, msg_id ASC
-                 LIMIT ?2",
-                params![since_ts, probe_limit],
+                 LIMIT ?3",
+                params![since_ts, exported_ts, probe_limit],
             )?;
             let hit_limit = msgs.len() > limit_msgs;
             if hit_limit {
@@ -1036,8 +1042,9 @@ impl MessageStore {
                         "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                          FROM messages
                          WHERE ts = ?1
+                           AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
                          ORDER BY thread_id ASC, msg_id ASC",
-                        params![boundary_ts],
+                        params![boundary_ts, exported_ts],
                     )?;
                     for tm in tie_msgs {
                         if existing_at_boundary.insert((tm.thread_id.clone(), tm.msg_id.clone())) {
@@ -1045,8 +1052,12 @@ impl MessageStore {
                         }
                     }
                     let has_more_after_boundary: bool = self.conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM messages WHERE ts > ?1)",
-                        params![boundary_ts],
+                        "SELECT EXISTS(
+                             SELECT 1 FROM messages
+                             WHERE ts > ?1
+                               AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
+                         )",
+                        params![boundary_ts, exported_ts],
                         |r| r.get(0),
                     )?;
                     (msgs, has_more_after_boundary)
@@ -1068,8 +1079,13 @@ impl MessageStore {
         // whose `updated_ts > 0 AND updated_ts >= since_mutation_ts`, independent of original `ts`.
         let (mut_msgs_max_ts, mut_msgs_truncated) = if limit_msgs == 0 {
             let has_any: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE updated_ts > 0 AND updated_ts >= ?1)",
-                params![since_mutation_ts],
+                "SELECT EXISTS(
+                     SELECT 1 FROM messages
+                     WHERE updated_ts > 0
+                       AND updated_ts >= ?1
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
+                 )",
+                params![since_mutation_ts, exported_ts],
                 |r| r.get(0),
             )?;
             (None, has_any)
@@ -1081,12 +1097,14 @@ impl MessageStore {
                         cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url,
                         reaction_actors_json, text_styles_json, ttl_ms, updated_ts
                  FROM messages
-                 WHERE updated_ts > 0 AND updated_ts >= ?1
+                 WHERE updated_ts > 0
+                   AND updated_ts >= ?1
+                   AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
                  ORDER BY updated_ts ASC, thread_id ASC, msg_id ASC
-                 LIMIT ?2",
+                 LIMIT ?3",
             )?;
             let mut mut_rows: Vec<(MessageDto, i64)> = {
-                let mut rows = stmt.query(params![since_mutation_ts, probe_limit])?;
+                let mut rows = stmt.query(params![since_mutation_ts, exported_ts, probe_limit])?;
                 let mut out = Vec::new();
                 while let Some(row) = rows.next()? {
                     let dto = self.decrypt_raw_message_tuple(row)?;
@@ -1112,9 +1130,10 @@ impl MessageStore {
                                 reaction_actors_json, text_styles_json, ttl_ms, updated_ts
                          FROM messages
                          WHERE updated_ts = ?1
+                           AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
                          ORDER BY thread_id ASC, msg_id ASC",
                     )?;
-                    let mut tie_rows = tie_stmt.query(params![boundary_upd])?;
+                    let mut tie_rows = tie_stmt.query(params![boundary_upd, exported_ts])?;
                     while let Some(row) = tie_rows.next()? {
                         let dto = self.decrypt_raw_message_tuple(row)?;
                         let upd_ts: i64 = row.get(23)?;
@@ -1123,8 +1142,12 @@ impl MessageStore {
                         }
                     }
                     self.conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM messages WHERE updated_ts > ?1)",
-                        params![boundary_upd],
+                        "SELECT EXISTS(
+                             SELECT 1 FROM messages
+                             WHERE updated_ts > ?1
+                               AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
+                         )",
+                        params![boundary_upd, exported_ts],
                         |r| r.get(0),
                     )?
                 } else {
@@ -2094,6 +2117,9 @@ impl MessageStore {
 
             match existing {
                 None => {
+                    if super::is_ttl_expired(ts, incoming_ttl_ms, super::current_store_now_ms()) {
+                        continue;
+                    }
                     let wipe_recalled = m.is_recalled && !keep_recalled;
                     let quote_json = if wipe_recalled {
                         None

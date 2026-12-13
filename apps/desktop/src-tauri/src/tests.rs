@@ -3034,6 +3034,7 @@ fn phase5_a6_1_preload_convers_store_apply_monotonic_seen_and_no_downgrade() {
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("history.db");
     let mut store = MessageStore::open(&db_path).unwrap();
+    let base_ts = super::chrono_now_ms() - 200_000;
 
     store
         .upsert_thread(&ThreadDto {
@@ -3041,10 +3042,10 @@ fn phase5_a6_1_preload_convers_store_apply_monotonic_seen_and_no_downgrade() {
             title: "Minh".into(),
             kind: ThreadKind::Direct,
             last_preview: "Cũ".into(),
-            last_ts: 1_735_000_000_000,
+            last_ts: base_ts,
             unread_count: 2,
-            last_read_in_ts: 1_735_000_000_500,
-            peer_read_ts: 1_735_000_000_800,
+            last_read_in_ts: base_ts + 500,
+            peer_read_ts: base_ts + 800,
             ..Default::default()
         })
         .unwrap();
@@ -3067,7 +3068,7 @@ fn phase5_a6_1_preload_convers_store_apply_monotonic_seen_and_no_downgrade() {
             sender_name: "Minh".into(),
             text: "Tài liệu gốc".into(),
             msg_type: "share.file".into(),
-            ts: 1_735_000_000_000,
+            ts: base_ts,
             attachment_name: Some("spec_v2.pdf".into()),
             reactions: vec![ReactionSummary {
                 emoji: "👍".into(),
@@ -3096,7 +3097,7 @@ fn phase5_a6_1_preload_convers_store_apply_monotonic_seen_and_no_downgrade() {
                     "idTo": "0",
                     "msgType": "webchat",
                     "content": "Tài liệu gốc",
-                    "ts": "1735000000000",
+                    "ts": base_ts.to_string(),
                     "dName": "Minh"
                 },
                 {
@@ -3105,7 +3106,7 @@ fn phase5_a6_1_preload_convers_store_apply_monotonic_seen_and_no_downgrade() {
                     "idTo": "0",
                     "msgType": "webchat",
                     "content": "Tin nhắn mới từ preload",
-                    "ts": "1735100001000",
+                    "ts": (base_ts + 101_000).to_string(),
                     "dName": "Minh"
                 }
             ],
@@ -3116,7 +3117,7 @@ fn phase5_a6_1_preload_convers_store_apply_monotonic_seen_and_no_downgrade() {
                     "idTo": "888111",
                     "msgType": "webchat",
                     "content": "Sprint review 10h",
-                    "ts": "1735100002000",
+                    "ts": (base_ts + 102_000).to_string(),
                     "dName": "Minh"
                 }
             ]
@@ -3132,11 +3133,11 @@ fn phase5_a6_1_preload_convers_store_apply_monotonic_seen_and_no_downgrade() {
         "data": {
             "clearUnreadInfo": [
                 { "idTo": "20001", "lastMsgId": "900101", "isGroup": 0 },
-                { "idTo": "888111", "lastMsgId": "900202", "ts": 1735100003000_i64, "isGroup": 1 }
+                { "idTo": "888111", "lastMsgId": "900202", "ts": base_ts + 103_000, "isGroup": 1 }
             ],
             "seens": [
-                { "idTo": "20001", "msgId": "900100", "ts": 1735000000100_i64, "isGroup": 0 },
-                { "idTo": "888111", "msgId": "900202", "ts": 1735100004000_i64, "isGroup": 1 }
+                { "idTo": "20001", "msgId": "900100", "ts": base_ts + 100, "isGroup": 0 },
+                { "idTo": "888111", "msgId": "900202", "ts": base_ts + 104_000, "isGroup": 1 }
             ]
         }
     });
@@ -3156,29 +3157,29 @@ fn phase5_a6_1_preload_convers_store_apply_monotonic_seen_and_no_downgrade() {
     assert_eq!(orig.ttl_ms, 86_400_000);
     assert_eq!(orig.reactions.len(), 1);
 
-    // Thread 20001: last_read_in_ts resolved via msg 900101's ts, peer_read_ts did NOT regress below 1_735_000_000_800!
+    // Thread 20001: last_read_in_ts resolved via msg 900101's ts, peer_read_ts did NOT regress below base_ts + 800!
     let t1 = store.get_thread_by_id("20001").unwrap().unwrap();
-    assert_eq!(t1.last_ts, 1_735_100_001_000);
+    assert_eq!(t1.last_ts, base_ts + 101_000);
     assert_eq!(t1.last_preview, "Tin nhắn mới từ preload");
-    assert_eq!(t1.last_read_in_ts, 1_735_100_001_000);
-    assert_eq!(t1.peer_read_ts, 1_735_000_000_800);
+    assert_eq!(t1.last_read_in_ts, base_ts + 101_000);
+    assert_eq!(t1.peer_read_ts, base_ts + 800);
 
     // Thread 888111: preview, last_ts, last_read_in_ts, and peer_read_ts all advanced cleanly!
     let t2 = store.get_thread_by_id("888111").unwrap().unwrap();
-    assert_eq!(t2.last_ts, 1_735_100_002_000);
+    assert_eq!(t2.last_ts, base_ts + 102_000);
     assert!(t2.last_preview.contains("Sprint review 10h"));
-    assert_eq!(t2.last_read_in_ts, 1_735_100_003_000);
-    assert_eq!(t2.peer_read_ts, 1_735_100_004_000);
+    assert_eq!(t2.last_read_in_ts, base_ts + 103_000);
+    assert_eq!(t2.peer_read_ts, base_ts + 104_000);
 
     // Re-applying older seen timestamps produces 0 updates (strictly monotonic).
     let older_seen = parse_preload_last_seen_response(&serde_json::json!({
         "error_code": 0,
         "data": {
             "clearUnreadInfo": [
-                { "idTo": "888111", "ts": 1735000000001_i64, "isGroup": 1 }
+                { "idTo": "888111", "ts": base_ts + 1, "isGroup": 1 }
             ],
             "seens": [
-                { "idTo": "888111", "ts": 1735000000002_i64, "isGroup": 1 }
+                { "idTo": "888111", "ts": base_ts + 2, "isGroup": 1 }
             ]
         }
     }))

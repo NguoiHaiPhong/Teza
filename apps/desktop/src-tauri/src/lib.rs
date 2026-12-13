@@ -545,14 +545,14 @@ pub fn run() {
                     lan_presence_for_setup.start(app_lan, session_for_lan).await;
                 });
             }
-            // Periodic 60s disappearing-messages TTL purge task.
+            // Immediate startup + periodic 60s disappearing-messages TTL purge task.
             {
                 let app_ttl = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let mut interval = tokio::time::interval(std::time::Duration::from_secs(
                         runtime::TTL_PURGE_INTERVAL_SECS,
                     ));
-                    interval.tick().await;
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
                         interval.tick().await;
                         if let Some(st) = app_ttl.try_state::<AppState>() {

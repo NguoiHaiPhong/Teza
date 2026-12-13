@@ -2136,14 +2136,17 @@ impl MessageStore {
     }
 
     pub fn thread_interaction_stats(&self, thread_id: &str) -> Result<(u64, u64, i64)> {
+        let now_ms = super::current_store_now_ms();
         let row: (i64, i64, i64) = self.conn.query_row(
             "SELECT
                 COUNT(*),
                 COALESCE(SUM(CASE WHEN attachment_url IS NOT NULL AND attachment_url != '' AND LOWER(msg_type) NOT IN ('chat.sticker', 'sticker', '4', '13', '35', '36') THEN 1 ELSE 0 END), 0),
                 COALESCE(MAX(ts), 0)
              FROM messages
-             WHERE thread_id = ?1 AND is_recalled = 0",
-            params![thread_id],
+             WHERE thread_id = ?1
+               AND is_recalled = 0
+               AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)",
+            params![thread_id, now_ms],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         Ok((row.0.max(0) as u64, row.1.max(0) as u64, row.2))

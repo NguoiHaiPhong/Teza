@@ -18,6 +18,7 @@ const MIGRATED_V5_MINIAPP_TABLES_KEY: &str = "migrated_v5_miniapp_tables_v1";
 const MIGRATED_V5_CONTACTS_INDEX_KEY: &str = "migrated_v5_contacts_index_v1";
 const MIGRATED_V5_PHASE3_QM_TTL_KEY: &str = "migrated_v5_phase3_qm_ttl_v1";
 const MIGRATED_V5_PHASE4_STICKER_CACHE_KEY: &str = "migrated_v5_phase4_sticker_cache_v1";
+const MIGRATED_V5_GLOBAL_MEDIA_INDEX_KEY: &str = "migrated_v5_global_media_index_v1";
 const HIDDEN_CHAT_PIN_META_KEY: &str = "hidden_chat_pin_v1";
 const HIDDEN_CHAT_PIN_AAD: &[u8] = b"meta:hidden_chat_pin_v1";
 
@@ -547,7 +548,10 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS hist.idx_messages_ttl_expiry
             ON messages(ts, ttl_ms)
-            WHERE ttl_ms > 0;",
+            WHERE ttl_ms > 0;
+         CREATE INDEX IF NOT EXISTS hist.idx_messages_global_media_ts
+            ON messages(ts DESC, msg_id DESC)
+            WHERE is_recalled = 0 AND (index_mask & 31) != 0;",
     )?;
     Ok(())
 }
@@ -667,7 +671,8 @@ impl MessageStore {
                         | "migrated_v5_miniapp_tables_v1"
                         | "migrated_v5_contacts_index_v1"
                         | "migrated_v5_phase3_qm_ttl_v1"
-                        | "migrated_v5_phase4_sticker_cache_v1" => continue,
+                        | "migrated_v5_phase4_sticker_cache_v1"
+                        | "migrated_v5_global_media_index_v1" => continue,
                         "keep_recalled_messages" => {
                             keep_recalled = !matches!(
                                 v.trim().to_ascii_lowercase().as_str(),
@@ -1403,6 +1408,8 @@ impl MessageStore {
                 (MIGRATED_V5_MINIAPP_TABLES_KEY, "1"),
                 (MIGRATED_V5_CONTACTS_INDEX_KEY, "1"),
                 (MIGRATED_V5_PHASE3_QM_TTL_KEY, "1"),
+                (MIGRATED_V5_PHASE4_STICKER_CACHE_KEY, "1"),
+                (MIGRATED_V5_GLOBAL_MEDIA_INDEX_KEY, "1"),
             ] {
                 tx.execute(
                     "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES (?1, ?2)",
@@ -1531,7 +1538,8 @@ impl MessageStore {
                  'migrated_v5_miniapp_tables_v1',
                  'migrated_v5_contacts_index_v1',
                  'migrated_v5_phase3_qm_ttl_v1',
-                 'migrated_v5_phase4_sticker_cache_v1'
+                 'migrated_v5_phase4_sticker_cache_v1',
+                 'migrated_v5_global_media_index_v1'
              )",
         ) {
             Ok(s) => s,
@@ -1556,6 +1564,7 @@ impl MessageStore {
         let mut has_contacts_index = false;
         let mut has_phase3_qm_ttl = false;
         let mut has_phase4_sticker_cache = false;
+        let mut has_global_media_index = false;
 
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
@@ -1573,6 +1582,7 @@ impl MessageStore {
                 MIGRATED_V5_CONTACTS_INDEX_KEY => has_contacts_index = v == "1",
                 MIGRATED_V5_PHASE3_QM_TTL_KEY => has_phase3_qm_ttl = v == "1",
                 MIGRATED_V5_PHASE4_STICKER_CACHE_KEY => has_phase4_sticker_cache = v == "1",
+                MIGRATED_V5_GLOBAL_MEDIA_INDEX_KEY => has_global_media_index = v == "1",
                 _ => {}
             }
         }
@@ -1589,6 +1599,7 @@ impl MessageStore {
             || !has_contacts_index
             || !has_phase3_qm_ttl
             || !has_phase4_sticker_cache
+            || !has_global_media_index
         {
             return Ok(false);
         }
@@ -1722,6 +1733,19 @@ impl MessageStore {
                 if !tables.contains(required) {
                     return Ok(false);
                 }
+            }
+        }
+        // Belt-and-suspenders: verify critical partial indexes exist on `hist.messages`.
+        {
+            let idx_count: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM hist.sqlite_master
+                 WHERE type = 'index'
+                   AND name IN ('idx_messages_ttl_expiry', 'idx_messages_global_media_ts')",
+                [],
+                |r| r.get(0),
+            )?;
+            if idx_count < 2 {
+                return Ok(false);
             }
         }
         // Ensure one-time replayed-reaction repair sentinel has run on existing v5 DBs too.
@@ -1949,6 +1973,7 @@ impl MessageStore {
             (MIGRATED_V5_CONTACTS_INDEX_KEY, "1"),
             (MIGRATED_V5_PHASE3_QM_TTL_KEY, "1"),
             (MIGRATED_V5_PHASE4_STICKER_CACHE_KEY, "1"),
+            (MIGRATED_V5_GLOBAL_MEDIA_INDEX_KEY, "1"),
         ] {
             self.conn.execute(
                 "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES (?1, ?2)",

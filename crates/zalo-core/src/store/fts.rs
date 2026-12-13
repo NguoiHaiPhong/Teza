@@ -198,6 +198,7 @@ impl MessageStore {
             return Ok(Vec::new());
         }
 
+        let now_ms = super::current_store_now_ms();
         let has_choseong_token = raw_tokens.iter().any(|t| is_korean_choseong_query(t));
         let has_cjk_or_hangul_token = raw_tokens.iter().any(|t| contains_cjk_or_hangul(t));
 
@@ -205,17 +206,23 @@ impl MessageStore {
         let mut ranked: Vec<(i64, String, String)> = Vec::new();
 
         // 1. Fast on-disk encrypted FTS5 prefix query for Latin/Vietnamese and word-initial hits.
+        //    Join `hist.messages` to exclude expired TTL messages BEFORE `LIMIT` so expired rows
+        //    neither leak nor consume result slots.
         let fts_tokens: Vec<String> = raw_tokens.iter().map(|t| format!("\"{t}\"*")).collect();
         let fts_query = fts_tokens.join(" ");
         {
             let mut stmt = conn.prepare(
-                "SELECT thread_id, msg_id, CAST(ts AS INTEGER)
+                "SELECT messages_fts.thread_id, messages_fts.msg_id, CAST(messages_fts.ts AS INTEGER)
                  FROM hist.messages_fts
+                 INNER JOIN hist.messages m
+                   ON m.thread_id = messages_fts.thread_id AND m.msg_id = messages_fts.msg_id
                  WHERE messages_fts MATCH ?1
-                 ORDER BY CAST(ts AS INTEGER) DESC LIMIT ?2",
+                   AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?2)
+                 ORDER BY CAST(messages_fts.ts AS INTEGER) DESC
+                 LIMIT ?3",
             )?;
             let rows = stmt
-                .query_map(params![fts_query, fts_fetch_limit_i64], |r| {
+                .query_map(params![fts_query, now_ms, fts_fetch_limit_i64], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -242,18 +249,25 @@ impl MessageStore {
             has_choseong_token || has_cjk_or_hangul_token || ranked.len() < safe_limit;
         if !raw_tokens.is_empty() && needs_substring_scan {
             if !has_choseong_token {
-                let mut clauses = Vec::with_capacity(raw_tokens.len());
+                let mut clauses = Vec::with_capacity(raw_tokens.len() + 1);
                 for idx in 1..=raw_tokens.len() {
                     clauses.push(format!(
-                        "(INSTR(text_norm, ?{idx}) > 0 OR INSTR(sender_name, ?{idx}) > 0)"
+                        "(INSTR(messages_fts.text_norm, ?{idx}) > 0 OR INSTR(messages_fts.sender_name, ?{idx}) > 0)"
                     ));
                 }
-                let limit_param = raw_tokens.len() + 1;
+                let now_param = raw_tokens.len() + 1;
+                let limit_param = raw_tokens.len() + 2;
+                clauses.push(format!(
+                    "(m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?{now_param})"
+                ));
                 let sql = format!(
-                    "SELECT thread_id, msg_id, CAST(ts AS INTEGER)
+                    "SELECT messages_fts.thread_id, messages_fts.msg_id, CAST(messages_fts.ts AS INTEGER)
                      FROM hist.messages_fts
+                     INNER JOIN hist.messages m
+                       ON m.thread_id = messages_fts.thread_id AND m.msg_id = messages_fts.msg_id
                      WHERE {}
-                     ORDER BY CAST(ts AS INTEGER) DESC LIMIT ?{limit_param}",
+                     ORDER BY CAST(messages_fts.ts AS INTEGER) DESC
+                     LIMIT ?{limit_param}",
                     clauses.join(" AND ")
                 );
                 let mut stmt = conn.prepare(&sql)?;
@@ -261,6 +275,7 @@ impl MessageStore {
                     .iter()
                     .map(|t| rusqlite::types::Value::Text(t.clone()))
                     .collect();
+                sql_params.push(rusqlite::types::Value::Integer(now_ms));
                 sql_params.push(rusqlite::types::Value::Integer(fts_fetch_limit_i64));
                 let rows = stmt
                     .query_map(rusqlite::params_from_iter(sql_params), |r| {
@@ -284,25 +299,29 @@ impl MessageStore {
                     .iter()
                     .partition(|t| is_korean_choseong_query(t));
                 let mut sql_params: Vec<rusqlite::types::Value> =
-                    Vec::with_capacity(plain_tokens.len());
-                let where_clause = if plain_tokens.is_empty() {
-                    String::new()
-                } else {
-                    let mut clauses = Vec::with_capacity(plain_tokens.len());
-                    for (i, tok) in plain_tokens.iter().enumerate() {
-                        let idx = i + 1;
-                        clauses.push(format!(
-                            "(INSTR(text_norm, ?{idx}) > 0 OR INSTR(sender_name, ?{idx}) > 0)"
-                        ));
-                        sql_params.push(rusqlite::types::Value::Text((*tok).clone()));
-                    }
-                    format!("WHERE {}", clauses.join(" AND "))
-                };
+                    Vec::with_capacity(plain_tokens.len() + 1);
+                let mut clauses = Vec::with_capacity(plain_tokens.len() + 1);
+                for (i, tok) in plain_tokens.iter().enumerate() {
+                    let idx = i + 1;
+                    clauses.push(format!(
+                        "(INSTR(messages_fts.text_norm, ?{idx}) > 0 OR INSTR(messages_fts.sender_name, ?{idx}) > 0)"
+                    ));
+                    sql_params.push(rusqlite::types::Value::Text((*tok).clone()));
+                }
+                sql_params.push(rusqlite::types::Value::Integer(now_ms));
+                let now_idx = sql_params.len();
+                clauses.push(format!(
+                    "(m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?{now_idx})"
+                ));
                 let sql = format!(
-                    "SELECT thread_id, msg_id, CAST(ts AS INTEGER), sender_name, text_norm
+                    "SELECT messages_fts.thread_id, messages_fts.msg_id, CAST(messages_fts.ts AS INTEGER),
+                            messages_fts.sender_name, messages_fts.text_norm
                      FROM hist.messages_fts
-                     {where_clause}
-                     ORDER BY CAST(ts AS INTEGER) DESC"
+                     INNER JOIN hist.messages m
+                       ON m.thread_id = messages_fts.thread_id AND m.msg_id = messages_fts.msg_id
+                     WHERE {}
+                     ORDER BY CAST(messages_fts.ts AS INTEGER) DESC",
+                    clauses.join(" AND ")
                 );
                 let mut stmt = conn.prepare(&sql)?;
                 let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
@@ -400,8 +419,33 @@ impl MessageStore {
             return Ok(Vec::new());
         }
 
+        let now_ms = super::current_store_now_ms();
+        let page_encrypted = cipher.is_page_encrypted();
+        let sender_is_me = sender_filter.is_some_and(|sf| sf.eq_ignore_ascii_case("me"));
+        let sql_can_filter_sender = sender_filter.is_none() || sender_is_me || page_encrypted;
+
+        let append_sender_predicate = |sql_params: &mut Vec<rusqlite::types::Value>,
+                                       prefix: &str|
+         -> Option<String> {
+            let sf = sender_filter?;
+            if sender_is_me {
+                Some(format!("{prefix}is_outgoing != 0"))
+            } else if page_encrypted {
+                sql_params.push(rusqlite::types::Value::Text(sf.to_string()));
+                let idx = sql_params.len();
+                Some(format!(
+                    "({prefix}sender_id = ?{idx} OR {prefix}sender_name = ?{idx} COLLATE NOCASE)"
+                ))
+            } else {
+                None
+            }
+        };
+
         let matches_meta = |msg: &MessageDto| -> bool {
             if msg.is_recalled {
+                return false;
+            }
+            if super::is_ttl_expired(msg.ts, msg.ttl_ms, now_ms) {
                 return false;
             }
             if let Some(f) = from_ms {
@@ -432,57 +476,126 @@ impl MessageStore {
             true
         };
 
-        // Case 1: No keyword tokens — scan thread rows directly with ts/urgency SQL filters.
+        // Case 1: No keyword tokens — scan thread rows directly with ts/urgency/TTL/sender SQL filters
+        // BEFORE `LIMIT` so busy groups never lose matching messages from less-active senders.
         if raw_tokens.is_empty() {
-            let scan_limit = if sender_filter.is_some() {
-                (safe_limit * 6).min(3000) as i64
-            } else {
-                safe_limit as i64
-            };
-            let mut sql = String::from(
-                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
-                 FROM messages
-                 WHERE thread_id = ?1 AND is_recalled = 0",
-            );
-            let mut sql_params: Vec<rusqlite::types::Value> =
-                vec![rusqlite::types::Value::Text(tid.to_string())];
-            if let Some(f) = from_ms {
-                sql_params.push(rusqlite::types::Value::Integer(f));
-                sql.push_str(&format!(" AND ts >= ?{}", sql_params.len()));
-            }
-            if let Some(t) = to_ms {
-                sql_params.push(rusqlite::types::Value::Integer(t));
-                sql.push_str(&format!(" AND ts <= ?{}", sql_params.len()));
-            }
-            if let Some(u) = min_urg {
-                sql_params.push(rusqlite::types::Value::Integer(i64::from(u)));
-                sql.push_str(&format!(" AND urgency >= ?{}", sql_params.len()));
-            }
-            sql_params.push(rusqlite::types::Value::Integer(scan_limit));
-            sql.push_str(&format!(" ORDER BY ts DESC, msg_id DESC LIMIT ?{}", sql_params.len()));
+            if sql_can_filter_sender {
+                let mut sql = String::from(
+                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
+                     FROM messages
+                     WHERE thread_id = ?1
+                       AND is_recalled = 0
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)",
+                );
+                let mut sql_params: Vec<rusqlite::types::Value> = vec![
+                    rusqlite::types::Value::Text(tid.to_string()),
+                    rusqlite::types::Value::Integer(now_ms),
+                ];
+                if let Some(f) = from_ms {
+                    sql_params.push(rusqlite::types::Value::Integer(f));
+                    sql.push_str(&format!(" AND ts >= ?{}", sql_params.len()));
+                }
+                if let Some(t) = to_ms {
+                    sql_params.push(rusqlite::types::Value::Integer(t));
+                    sql.push_str(&format!(" AND ts <= ?{}", sql_params.len()));
+                }
+                if let Some(u) = min_urg {
+                    sql_params.push(rusqlite::types::Value::Integer(i64::from(u)));
+                    sql.push_str(&format!(" AND urgency >= ?{}", sql_params.len()));
+                }
+                if let Some(sender_clause) = append_sender_predicate(&mut sql_params, "") {
+                    sql.push_str(" AND ");
+                    sql.push_str(&sender_clause);
+                }
+                sql_params.push(rusqlite::types::Value::Integer(safe_limit as i64));
+                sql.push_str(&format!(
+                    " ORDER BY ts DESC, msg_id DESC LIMIT ?{}",
+                    sql_params.len()
+                ));
 
-            let mut stmt = conn.prepare(&sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
-            let mut results = Vec::new();
-            while let Some(row) = rows.next()? {
-                let msg = Self::decrypt_raw_message_tuple_with_cipher(cipher, row)?;
-                if matches_meta(&msg) {
-                    results.push(msg);
-                    if results.len() >= safe_limit {
-                        break;
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
+                let mut results = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let msg = Self::decrypt_raw_message_tuple_with_cipher(cipher, row)?;
+                    if matches_meta(&msg) {
+                        results.push(msg);
+                        if results.len() >= safe_limit {
+                            break;
+                        }
                     }
                 }
+                return Ok(results);
+            }
+
+            // Legacy v4 row-encrypted DB with non-"me" sender filter: paginate through the thread
+            // by `(ts, msg_id)` keyset until `safe_limit` matches are found or the thread ends.
+            let batch_size = (safe_limit * 4).clamp(250, 1000);
+            let mut results = Vec::new();
+            let mut cursor: Option<(i64, String)> = None;
+            loop {
+                let mut sql = String::from(
+                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
+                     FROM messages
+                     WHERE thread_id = ?1
+                       AND is_recalled = 0
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)",
+                );
+                let mut sql_params: Vec<rusqlite::types::Value> = vec![
+                    rusqlite::types::Value::Text(tid.to_string()),
+                    rusqlite::types::Value::Integer(now_ms),
+                ];
+                if let Some((c_ts, ref c_mid)) = cursor {
+                    sql_params.push(rusqlite::types::Value::Integer(c_ts));
+                    let ts_idx = sql_params.len();
+                    sql_params.push(rusqlite::types::Value::Text(c_mid.clone()));
+                    let mid_idx = sql_params.len();
+                    sql.push_str(&format!(" AND (ts, msg_id) < (?{ts_idx}, ?{mid_idx})"));
+                }
+                if let Some(f) = from_ms {
+                    sql_params.push(rusqlite::types::Value::Integer(f));
+                    sql.push_str(&format!(" AND ts >= ?{}", sql_params.len()));
+                }
+                if let Some(t) = to_ms {
+                    sql_params.push(rusqlite::types::Value::Integer(t));
+                    sql.push_str(&format!(" AND ts <= ?{}", sql_params.len()));
+                }
+                if let Some(u) = min_urg {
+                    sql_params.push(rusqlite::types::Value::Integer(i64::from(u)));
+                    sql.push_str(&format!(" AND urgency >= ?{}", sql_params.len()));
+                }
+                sql_params.push(rusqlite::types::Value::Integer(batch_size as i64));
+                sql.push_str(&format!(
+                    " ORDER BY ts DESC, msg_id DESC LIMIT ?{}",
+                    sql_params.len()
+                ));
+
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
+                let mut fetched = 0usize;
+                let mut last_key: Option<(i64, String)> = None;
+                while let Some(row) = rows.next()? {
+                    fetched += 1;
+                    let msg = Self::decrypt_raw_message_tuple_with_cipher(cipher, row)?;
+                    last_key = Some((msg.ts, msg.msg_id.clone()));
+                    if matches_meta(&msg) {
+                        results.push(msg);
+                        if results.len() >= safe_limit {
+                            return Ok(results);
+                        }
+                    }
+                }
+                if fetched < batch_size || last_key.is_none() {
+                    break;
+                }
+                cursor = last_key;
             }
             return Ok(results);
         }
 
         // Case 2: Keyword search scoped to `thread_id` via persistent encrypted FTS5 (+ substring/Choseong fallback).
-        let candidate_cap = if sender_filter.is_some() || min_urg.is_some() {
-            (safe_limit * 6).min(2000)
-        } else {
-            (safe_limit * 2).min(1000)
-        };
-
+        // Join `hist.messages m` in SQL so `is_recalled`, TTL expiry, `from_ts`/`to_ts`, `urgency`,
+        // and `sender_filter` are evaluated BEFORE `LIMIT`.
         let mut seen: HashSet<String> = HashSet::new();
         let mut ranked: Vec<(i64, String)> = Vec::new();
 
@@ -490,27 +603,41 @@ impl MessageStore {
         let fts_query = fts_tokens.join(" ");
         {
             let mut sql = String::from(
-                "SELECT msg_id, CAST(ts AS INTEGER)
+                "SELECT messages_fts.msg_id, m.ts
                  FROM hist.messages_fts
-                 WHERE messages_fts MATCH ?1 AND thread_id = ?2",
+                 INNER JOIN hist.messages m
+                   ON m.thread_id = messages_fts.thread_id AND m.msg_id = messages_fts.msg_id
+                 WHERE messages_fts MATCH ?1
+                   AND messages_fts.thread_id = ?2
+                   AND m.is_recalled = 0
+                   AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?3)",
             );
             let mut sql_params: Vec<rusqlite::types::Value> = vec![
                 rusqlite::types::Value::Text(fts_query),
                 rusqlite::types::Value::Text(tid.to_string()),
+                rusqlite::types::Value::Integer(now_ms),
             ];
             if let Some(f) = from_ms {
                 sql_params.push(rusqlite::types::Value::Integer(f));
-                sql.push_str(&format!(" AND CAST(ts AS INTEGER) >= ?{}", sql_params.len()));
+                sql.push_str(&format!(" AND m.ts >= ?{}", sql_params.len()));
             }
             if let Some(t) = to_ms {
                 sql_params.push(rusqlite::types::Value::Integer(t));
-                sql.push_str(&format!(" AND CAST(ts AS INTEGER) <= ?{}", sql_params.len()));
+                sql.push_str(&format!(" AND m.ts <= ?{}", sql_params.len()));
             }
-            sql_params.push(rusqlite::types::Value::Integer(candidate_cap as i64));
-            sql.push_str(&format!(
-                " ORDER BY CAST(ts AS INTEGER) DESC LIMIT ?{}",
-                sql_params.len()
-            ));
+            if let Some(u) = min_urg {
+                sql_params.push(rusqlite::types::Value::Integer(i64::from(u)));
+                sql.push_str(&format!(" AND m.urgency >= ?{}", sql_params.len()));
+            }
+            if let Some(sender_clause) = append_sender_predicate(&mut sql_params, "m.") {
+                sql.push_str(" AND ");
+                sql.push_str(&sender_clause);
+            }
+            sql.push_str(" ORDER BY m.ts DESC, m.msg_id DESC");
+            if sql_can_filter_sender {
+                sql_params.push(rusqlite::types::Value::Integer(safe_limit as i64));
+                sql.push_str(&format!(" LIMIT ?{}", sql_params.len()));
+            }
             let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
             while let Some(r) = rows.next()? {
@@ -524,51 +651,58 @@ impl MessageStore {
 
         let has_choseong_token = raw_tokens.iter().any(|t| is_korean_choseong_query(t));
         let has_cjk_or_hangul_token = raw_tokens.iter().any(|t| contains_cjk_or_hangul(t));
-        let min_fts_hits = if sender_filter.is_some() || min_urg.is_some() {
-            candidate_cap
-        } else {
-            safe_limit
-        };
         let needs_substring_scan =
-            has_choseong_token || has_cjk_or_hangul_token || ranked.len() < min_fts_hits;
+            has_choseong_token || has_cjk_or_hangul_token || !sql_can_filter_sender || ranked.len() < safe_limit;
         if !raw_tokens.is_empty() && needs_substring_scan {
             let (choseong_tokens, plain_tokens): (Vec<&String>, Vec<&String>) = raw_tokens
                 .iter()
                 .partition(|t| is_korean_choseong_query(t));
-            let mut sql_params: Vec<rusqlite::types::Value> =
-                vec![rusqlite::types::Value::Text(tid.to_string())];
-            let mut clauses = vec!["thread_id = ?1".to_string()];
+            let mut sql_params: Vec<rusqlite::types::Value> = vec![
+                rusqlite::types::Value::Text(tid.to_string()),
+                rusqlite::types::Value::Integer(now_ms),
+            ];
+            let mut clauses = vec![
+                "messages_fts.thread_id = ?1".to_string(),
+                "m.is_recalled = 0".to_string(),
+                "(m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?2)".to_string(),
+            ];
             if let Some(f) = from_ms {
                 sql_params.push(rusqlite::types::Value::Integer(f));
-                clauses.push(format!("CAST(ts AS INTEGER) >= ?{}", sql_params.len()));
+                clauses.push(format!("m.ts >= ?{}", sql_params.len()));
             }
             if let Some(t) = to_ms {
                 sql_params.push(rusqlite::types::Value::Integer(t));
-                clauses.push(format!("CAST(ts AS INTEGER) <= ?{}", sql_params.len()));
+                clauses.push(format!("m.ts <= ?{}", sql_params.len()));
+            }
+            if let Some(u) = min_urg {
+                sql_params.push(rusqlite::types::Value::Integer(i64::from(u)));
+                clauses.push(format!("m.urgency >= ?{}", sql_params.len()));
+            }
+            if let Some(sender_clause) = append_sender_predicate(&mut sql_params, "m.") {
+                clauses.push(sender_clause);
             }
             for tok in &plain_tokens {
                 sql_params.push(rusqlite::types::Value::Text((*tok).clone()));
                 let idx = sql_params.len();
                 clauses.push(format!(
-                    "(INSTR(text_norm, ?{idx}) > 0 OR INSTR(sender_name, ?{idx}) > 0)"
+                    "(INSTR(messages_fts.text_norm, ?{idx}) > 0 OR INSTR(messages_fts.sender_name, ?{idx}) > 0)"
                 ));
             }
             let has_choseong = !choseong_tokens.is_empty();
-            let limit_clause = if has_choseong {
+            let sub_fetch_limit = safe_limit.saturating_add(ranked.len());
+            let limit_clause = if !has_choseong && sql_can_filter_sender {
+                sql_params.push(rusqlite::types::Value::Integer(sub_fetch_limit as i64));
+                format!("\n                 LIMIT ?{}", sql_params.len())
+            } else {
                 String::new()
-            } else {
-                format!("\n                 LIMIT {candidate_cap}")
-            };
-            let stop_at = if has_choseong && sender_filter.is_none() && min_urg.is_none() {
-                safe_limit
-            } else {
-                candidate_cap
             };
             let sql = format!(
-                "SELECT msg_id, CAST(ts AS INTEGER), sender_name, text_norm
+                "SELECT messages_fts.msg_id, m.ts, messages_fts.sender_name, messages_fts.text_norm
                  FROM hist.messages_fts
+                 INNER JOIN hist.messages m
+                   ON m.thread_id = messages_fts.thread_id AND m.msg_id = messages_fts.msg_id
                  WHERE {}
-                 ORDER BY CAST(ts AS INTEGER) DESC{limit_clause}",
+                 ORDER BY m.ts DESC, m.msg_id DESC{limit_clause}",
                 clauses.join(" AND "),
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -593,7 +727,7 @@ impl MessageStore {
                 }
                 if seen.insert(mid.clone()) {
                     ranked.push((ts, mid));
-                    if ranked.len() >= stop_at {
+                    if sql_can_filter_sender && ranked.len() >= sub_fetch_limit {
                         break;
                     }
                 }

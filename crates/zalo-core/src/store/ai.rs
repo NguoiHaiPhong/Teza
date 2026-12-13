@@ -532,14 +532,18 @@ impl MessageStore {
             .map(|(lr, uc)| (lr, uc.max(0) as usize))
             .unwrap_or((0, 0));
 
+        let now_ms = super::current_store_now_ms();
         if last_read_in_ts > 0 {
             let mut msgs = self.query_messages(
                 "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                  FROM messages
-                 WHERE thread_id = ?1 AND is_recalled = 0 AND ts > ?2
+                 WHERE thread_id = ?1
+                   AND is_recalled = 0
+                   AND ts > ?2
+                   AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?3)
                  ORDER BY ts DESC, msg_id DESC
-                 LIMIT ?3",
-                params![thread_id, last_read_in_ts, max_count as i64],
+                 LIMIT ?4",
+                params![thread_id, last_read_in_ts, now_ms, max_count as i64],
             )?;
             if msgs.iter().any(|m| !m.is_outgoing) || unread_count == 0 {
                 msgs.reverse();
@@ -551,10 +555,13 @@ impl MessageStore {
         let mut incoming = self.query_messages(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
              FROM messages
-             WHERE thread_id = ?1 AND is_recalled = 0 AND is_outgoing = 0
+             WHERE thread_id = ?1
+               AND is_recalled = 0
+               AND is_outgoing = 0
+               AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
              ORDER BY ts DESC, msg_id DESC
-             LIMIT ?2",
-            params![thread_id, fallback_limit],
+             LIMIT ?3",
+            params![thread_id, now_ms, fallback_limit],
         )?;
         incoming.reverse();
         Ok(incoming)

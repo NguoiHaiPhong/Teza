@@ -168,6 +168,15 @@ pub fn split_db_paths_for(requested: &Path) -> (PathBuf, PathBuf) {
     (split.meta_path, split.history_path)
 }
 
+pub(super) fn current_store_now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis().max(0)
+}
+
+#[inline]
+pub(super) fn is_ttl_expired(ts: i64, ttl_ms: i64, now_ms: i64) -> bool {
+    ttl_ms > 0 && ts > 0 && ts.saturating_add(ttl_ms) <= now_ms
+}
+
 pub(super) fn generate_prefixed_id(prefix: &str) -> Result<String> {
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).context("Không tạo được định danh ngẫu nhiên CSPRNG")?;

@@ -12654,7 +12654,7 @@ fn thread_ttl_persistence_sync_and_expired_message_purge() {
     assert!(!active_ttls.contains_key("u100"));
 
     // Insert 3 messages into g200: permanent, unexpired TTL, and expired TTL (newest!)
-    let now_ms: i64 = 1_765_100_000_000;
+    let now_ms: i64 = Utc::now().timestamp_millis();
     store
         .upsert_message(&MessageDto {
             msg_id: "m-perm".into(),
@@ -12695,7 +12695,11 @@ fn thread_ttl_persistence_sync_and_expired_message_purge() {
         })
         .unwrap();
 
-    // Verify ttl_ms roundtrips through SELECT
+    // Even BEFORE purge runs, expired TTL row must NEVER be returned by reads or search!
+    assert!(store.get_message("g200", "m-expired").unwrap().is_none());
+    assert!(store.search_messages("BiMatTuXoaDaHetHan", 10).unwrap().is_empty());
+
+    // Verify ttl_ms roundtrips through SELECT for live and permanent rows
     assert_eq!(
         store.get_message("g200", "m-alive").unwrap().unwrap().ttl_ms,
         3_600_000
@@ -13898,13 +13902,14 @@ fn delete_messages_up_to_ts_with_orphans_returns_deduplicated_orphan_blob_paths(
 fn gdrive_delta_export_import_roundtrip_preserves_thread_and_message_ttl_ms() {
     let mut src = MessageStore::open(Path::new(":memory:")).unwrap();
     let mut dst = MessageStore::open(Path::new(":memory:")).unwrap();
+    let base_ts = Utc::now().timestamp_millis();
 
     // Pre-seed dst with an existing message that has ttl_ms = 0 so we also test the UPDATE path.
     dst.upsert_thread(&ThreadDto {
         id: "t_ttl".into(),
         title: "Nhóm Tự Xóa".into(),
         kind: ThreadKind::Group,
-        last_ts: 1_700_000_001_000,
+        last_ts: base_ts - 2_000,
         ttl_ms: 0,
         ..Default::default()
     })
@@ -13916,18 +13921,18 @@ fn gdrive_delta_export_import_roundtrip_preserves_thread_and_message_ttl_ms() {
         sender_name: "An".into(),
         text: "Tin đã có từ trước".into(),
         msg_type: "chat.text".into(),
-        ts: 1_700_000_001_000,
+        ts: base_ts - 2_000,
         ttl_ms: 0,
         ..Default::default()
     })
     .unwrap();
 
-    // Source device has disappearing thread TTL (7 days) and two disappearing messages.
+    // Source device has disappearing thread TTL (7 days) and two live disappearing messages.
     src.upsert_thread(&ThreadDto {
         id: "t_ttl".into(),
         title: "Nhóm Tự Xóa".into(),
         kind: ThreadKind::Group,
-        last_ts: 1_700_000_002_000,
+        last_ts: base_ts - 1_000,
         ttl_ms: 604_800_000,
         ..Default::default()
     })
@@ -13939,7 +13944,7 @@ fn gdrive_delta_export_import_roundtrip_preserves_thread_and_message_ttl_ms() {
         sender_name: "An".into(),
         text: "Tin đã có từ trước".into(),
         msg_type: "chat.text".into(),
-        ts: 1_700_000_001_000,
+        ts: base_ts - 2_000,
         ttl_ms: 86_400_000,
         ..Default::default()
     })
@@ -13951,7 +13956,7 @@ fn gdrive_delta_export_import_roundtrip_preserves_thread_and_message_ttl_ms() {
         sender_name: "Bình".into(),
         text: "Tin tự xóa mới".into(),
         msg_type: "chat.text".into(),
-        ts: 1_700_000_002_000,
+        ts: base_ts - 1_000,
         ttl_ms: 604_800_000,
         ..Default::default()
     })
@@ -13999,12 +14004,13 @@ fn gdrive_delta_export_import_roundtrip_preserves_thread_and_message_ttl_ms() {
 fn purge_expired_messages_inserts_gdrive_deleted_tombstones_and_propagates_via_delta() {
     let mut dev_a = MessageStore::open(Path::new(":memory:")).unwrap();
     let mut dev_b = MessageStore::open(Path::new(":memory:")).unwrap();
+    let now_ms = Utc::now().timestamp_millis();
 
     let thread = ThreadDto {
         id: "t_exp_sync".into(),
         title: "Hội thoại tự xóa".into(),
         kind: ThreadKind::Direct,
-        last_ts: 1_700_000_010_000,
+        last_ts: now_ms - 1_000,
         ttl_ms: 5_000,
         ..Default::default()
     };
@@ -14015,7 +14021,7 @@ fn purge_expired_messages_inserts_gdrive_deleted_tombstones_and_propagates_via_d
         sender_name: "An".into(),
         text: "Sẽ hết hạn".into(),
         msg_type: "chat.text".into(),
-        ts: 1_700_000_001_000,
+        ts: now_ms - 10_000,
         ttl_ms: 5_000,
         ..Default::default()
     };
@@ -14026,8 +14032,8 @@ fn purge_expired_messages_inserts_gdrive_deleted_tombstones_and_propagates_via_d
         sender_name: "An".into(),
         text: "Còn hạn".into(),
         msg_type: "chat.text".into(),
-        ts: 1_700_000_010_000,
-        ttl_ms: 60_000,
+        ts: now_ms - 1_000,
+        ttl_ms: 600_000,
         ..Default::default()
     };
 
@@ -14038,7 +14044,7 @@ fn purge_expired_messages_inserts_gdrive_deleted_tombstones_and_propagates_via_d
     }
 
     let (affected_threads, deleted_count, _orphans) =
-        dev_a.purge_expired_messages(1_700_000_008_000).unwrap();
+        dev_a.purge_expired_messages(now_ms).unwrap();
     assert_eq!(affected_threads, vec!["t_exp_sync".to_string()]);
     assert_eq!(deleted_count, 1);
     assert!(dev_a.get_message("t_exp_sync", "m_expired").unwrap().is_none());
@@ -14053,12 +14059,12 @@ fn purge_expired_messages_inserts_gdrive_deleted_tombstones_and_propagates_via_d
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert!(deleted_ts >= 1_700_000_008_000);
+    assert!(deleted_ts >= now_ms);
     assert!(local_mut_ts > 0);
 
     // Exporting a delta from device A and importing it into device B propagates the expiry deletion!
     let delta = dev_a
-        .export_history_delta_since_with_mutation_cursor("u1", "dev-a", 1_700_000_011_000, 1, 100)
+        .export_history_delta_since_with_mutation_cursor("u1", "dev-a", now_ms + 1_000, 1, 100)
         .unwrap();
     assert!(
         delta
@@ -14674,12 +14680,32 @@ fn media_hub_advances_cursor_to_last_scanned_row_when_scan_cap_hit_after_early_m
     });
     store.upsert_messages_batch(&batch).unwrap();
 
-    // Page 1 scans 400 rows (1 Alice + 399 Bob), returns 1 item and `has_more = true`.
-    // Cursor MUST advance to the 400th scanned row (`m_bob_398`), NOT stay stuck at `m_alice_new`!
-    let page1 = store
+    // 1. SQL-pushed `sender_id` filter finds BOTH Alice rows immediately on Page 1
+    //    even though 410 Bob rows sit in between!
+    let sender_page = store
         .query_media_hub(&MediaHubQueryDto {
             category: Some("file".into()),
             sender_id: Some("u_alice".into()),
+            limit: Some(5),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        sender_page
+            .items
+            .iter()
+            .map(|it| it.msg_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m_alice_new", "m_alice_old"]
+    );
+    assert!(!sender_page.has_more);
+
+    // 2. Post-SQL `query` filter hits `sql_scan_limit = 400` (1 Alice + 399 Bob), returns 1 item
+    //    with `has_more = true`, and advances cursor to the 400th scanned row (`m_bob_398`)!
+    let page1 = store
+        .query_media_hub(&MediaHubQueryDto {
+            category: Some("file".into()),
+            query: Some("alice".into()),
             limit: Some(5),
             ..Default::default()
         })
@@ -14697,7 +14723,7 @@ fn media_hub_advances_cursor_to_last_scanned_row_when_scan_cap_hit_after_early_m
     let page2 = store
         .query_media_hub(&MediaHubQueryDto {
             category: Some("file".into()),
-            sender_id: Some("u_alice".into()),
+            query: Some("alice".into()),
             before_ts: page1.next_before_ts,
             before_msg_id: page1.next_before_msg_id.clone(),
             limit: Some(5),
@@ -14709,4 +14735,617 @@ fn media_hub_advances_cursor_to_last_scanned_row_when_scan_cap_hit_after_early_m
         vec!["m_alice_old"]
     );
     assert!(!page2.has_more);
+}
+
+#[test]
+fn expired_ttl_messages_never_leak_across_reads_search_media_ai_or_exports() {
+    let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+    let now_ms = Utc::now().timestamp_millis();
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t_ttl_guard".into(),
+            title: "Nhóm Bảo Mật TTL".into(),
+            kind: ThreadKind::Group,
+            last_ts: now_ms,
+            ttl_ms: 60_000,
+            unread_count: 5,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Permanent message
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m_perm".into(),
+            thread_id: "t_ttl_guard".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Tin vinh vien https://example.com/ok".into(),
+            msg_type: "chat.text".into(),
+            ts: now_ms - 500_000,
+            ttl_ms: 0,
+            is_pinned: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Live TTL message (expires in 1 hour)
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m_live_ttl".into(),
+            thread_id: "t_ttl_guard".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Tin tu xoa con han TTLGUARDTOKEN".into(),
+            msg_type: "chat.photo".into(),
+            ts: now_ms - 5_000,
+            ttl_ms: 3_600_000,
+            is_pinned: true,
+            attachment_url: Some("https://b-f1-zpg-r.zdn.vn/live-ttl.jpg".into()),
+            attachment_name: Some("live-ttl.jpg".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Expired TTL message (expired 30s ago) — intentionally NOT purged yet!
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m_exp_text".into(),
+            thread_id: "t_ttl_guard".into(),
+            sender_id: "u_ghost".into(),
+            sender_name: "GhostSender".into(),
+            text: "BiMatHetHanDocQuyen https://example.com/expired TTLGUARDTOKEN".into(),
+            msg_type: "chat.text".into(),
+            ts: now_ms - 90_000,
+            ttl_ms: 60_000,
+            is_pinned: true,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m_exp_photo".into(),
+            thread_id: "t_ttl_guard".into(),
+            sender_id: "u_ghost".into(),
+            sender_name: "GhostSender".into(),
+            text: "[Hình ảnh]".into(),
+            msg_type: "chat.photo".into(),
+            ts: now_ms - 80_000,
+            ttl_ms: 60_000,
+            attachment_url: Some("https://b-f1-zpg-r.zdn.vn/expired-secret.jpg".into()),
+            attachment_name: Some("expired-secret.jpg".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Also link `m_exp_photo` to a locally cached media object to verify `local_only` hides it too!
+    store
+        .upsert_media_object(&MediaObjectRecord {
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            kind: "photo".into(),
+            mime: "image/jpeg".into(),
+            size_bytes: 4096,
+            thumb_sha256: None,
+            width: Some(800),
+            height: Some(600),
+            duration_ms: None,
+            local_state: MEDIA_LOCAL_STATE_LOCAL,
+            local_rel_path: Some("aa/expired.enc".into()),
+            is_encrypted: true,
+            pin_count: 0,
+            created_ts: now_ms - 80_000,
+            last_accessed_ts: now_ms - 80_000,
+            cloud_provider: None,
+            cloud_file_id: None,
+            cloud_encrypted: true,
+            cloud_key_ver: 1,
+            cloud_synced_ts: None,
+        })
+        .unwrap();
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: "t_ttl_guard".into(),
+            msg_id: "m_exp_photo".into(),
+            variant: "primary".into(),
+            url_hash: "hash_exp_photo".into(),
+            sha256: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            original_name: Some("expired-secret.jpg".into()),
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: now_ms - 80_000,
+        })
+        .unwrap();
+
+    // 1. Direct read, timeline, jump-around, pinned, drawer media/links
+    assert!(store.get_message("t_ttl_guard", "m_exp_text").unwrap().is_none());
+    assert!(store.get_message("t_ttl_guard", "m_exp_photo").unwrap().is_none());
+    assert!(store.get_message("t_ttl_guard", "m_live_ttl").unwrap().is_some());
+
+    let loaded = store.load_messages("t_ttl_guard", None, 50).unwrap();
+    let loaded_ids: Vec<&str> = loaded.iter().map(|m| m.msg_id.as_str()).collect();
+    assert_eq!(loaded_ids, vec!["m_perm", "m_live_ttl"]);
+
+    let around = store
+        .load_messages_around("t_ttl_guard", now_ms - 85_000, 10, 10)
+        .unwrap();
+    assert!(around.iter().all(|m| !m.msg_id.starts_with("m_exp_")));
+
+    let pinned = store.list_pinned_messages("t_ttl_guard", 20).unwrap();
+    assert!(pinned.iter().all(|m| m.msg_id != "m_exp_text"));
+
+    let (drawer_media, _drawer_files) = store.list_thread_media("t_ttl_guard", 20).unwrap();
+    assert_eq!(
+        drawer_media.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+        vec!["m_live_ttl"]
+    );
+    let drawer_links = store.list_thread_links("t_ttl_guard", 20).unwrap();
+    assert_eq!(
+        drawer_links.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+        vec!["m_perm"]
+    );
+
+    // 2. Global FTS search + thread search (keyword & no-keyword)
+    assert!(store.search_messages("BiMatHetHanDocQuyen", 20).unwrap().is_empty());
+    let fts_shared = store.search_messages("TTLGUARDTOKEN", 20).unwrap();
+    assert_eq!(
+        fts_shared.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+        vec!["m_live_ttl"]
+    );
+    assert!(store
+        .search_thread_messages("t_ttl_guard", "", Some("u_ghost"), None, None, None, 20)
+        .unwrap()
+        .is_empty());
+    let thread_kw = store
+        .search_thread_messages("t_ttl_guard", "TTLGUARDTOKEN", None, None, None, None, 20)
+        .unwrap();
+    assert_eq!(
+        thread_kw.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+        vec!["m_live_ttl"]
+    );
+
+    // 3. Media Hub (global, single-thread, local_only) & senders list
+    let hub_global = store.query_media_hub(&MediaHubQueryDto::default()).unwrap();
+    assert!(hub_global.items.iter().all(|it| !it.msg_id.starts_with("m_exp_")));
+    let hub_local = store
+        .query_media_hub(&MediaHubQueryDto {
+            local_only: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(hub_local.items.is_empty());
+    let hub_senders = store.list_media_hub_senders(None, None).unwrap();
+    assert!(hub_senders.iter().all(|s| s.sender_id != "u_ghost"));
+
+    // 4. AI unread loader, interaction stats, relink candidates, photo coverage
+    let ai_msgs = store.list_unread_messages_for_summary("t_ttl_guard", 20).unwrap();
+    assert!(ai_msgs.iter().all(|m| !m.msg_id.starts_with("m_exp_")));
+    let (msg_cnt, _att_cnt, _max_ts) = store.thread_interaction_stats("t_ttl_guard").unwrap();
+    assert_eq!(msg_cnt, 2);
+    let relink = store.list_media_messages_for_relink(50).unwrap();
+    assert_eq!(
+        relink.iter().map(|c| c.msg_id.as_str()).collect::<Vec<_>>(),
+        vec!["m_live_ttl"]
+    );
+    let coverage = store.compute_photo_sync_coverage(now_ms - 86_400_000).unwrap();
+    assert_eq!(coverage.total_photos, 1);
+
+    // 5. Local backup export & GDrive delta export exclude expired rows
+    let (_threads, exported_msgs) = store.export_local_history_data(Some("t_ttl_guard")).unwrap();
+    assert_eq!(
+        exported_msgs.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+        vec!["m_perm", "m_live_ttl"]
+    );
+    let delta = store
+        .export_history_delta_since("u1", "dev1", 0, 500)
+        .unwrap();
+    assert!(delta.messages.iter().all(|m| !m.msg_id.starts_with("m_exp_")));
+
+    // 6. Import paths skip already-expired incoming messages
+    let mut dst = MessageStore::open(Path::new(":memory:")).unwrap();
+    let expired_incoming = MessageDto {
+        msg_id: "m_imp_exp".into(),
+        thread_id: "t_imp".into(),
+        sender_id: "u1".into(),
+        sender_name: "An".into(),
+        text: "Đã hết hạn từ backup".into(),
+        msg_type: "chat.text".into(),
+        ts: now_ms - 120_000,
+        ttl_ms: 60_000,
+        ..Default::default()
+    };
+    let backup_stats = dst
+        .import_local_history_data(&[], std::slice::from_ref(&expired_incoming))
+        .unwrap();
+    assert_eq!(backup_stats.imported_messages, 0);
+    assert_eq!(backup_stats.skipped_messages, 1);
+    let sync2_stats = dst
+        .import_sync2_messages_chunk(&[], std::slice::from_ref(&expired_incoming))
+        .unwrap();
+    assert_eq!(sync2_stats.inserted_messages, 0);
+    assert_eq!(sync2_stats.skipped_messages, 1);
+
+    // 7. EXPLAIN QUERY PLAN verifies `purge_expired_messages` uses `idx_messages_ttl_expiry`
+    let mut stmt = store
+        .conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT thread_id, msg_id, ts
+             FROM hist.messages
+             WHERE ttl_ms > 0 AND ts > 0 AND (ts + ttl_ms) <= ?1",
+        )
+        .unwrap();
+    let plan: Vec<String> = stmt
+        .query_map(params![now_ms], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    let joined = plan.join(" | ");
+    assert!(
+        joined.contains("idx_messages_ttl_expiry"),
+        "Expected TTL purge query to use idx_messages_ttl_expiry, got: {joined}"
+    );
+}
+
+#[test]
+fn search_thread_messages_sender_filter_accurate_in_busy_group() {
+    let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+    let now_ms = Utc::now().timestamp_millis();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "g_busy".into(),
+            title: "Nhóm Đông 1500 Tin".into(),
+            kind: ThreadKind::Group,
+            last_ts: now_ms,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Seed 1,200 noisy messages from other members (well beyond old `LIMIT 720` cap),
+    // interleaved with 140 messages from rare sender `u_rare` ("Lan Anh"), 30 outgoing ("me"),
+    // plus 1 recalled and 1 expired TTL message from `u_rare`.
+    let mut batch = Vec::with_capacity(1_380);
+    let mut ts_cursor = now_ms - 10_000_000;
+    for i in 0..1_200_usize {
+        ts_cursor += 1_000;
+        batch.push(MessageDto {
+            msg_id: format!("m_noise_{i:04}"),
+            thread_id: "g_busy".into(),
+            sender_id: format!("u_other_{}", i % 15),
+            sender_name: format!("Member {}", i % 15),
+            text: format!("baocao hang ngay so {i}"),
+            msg_type: "chat.text".into(),
+            ts: ts_cursor,
+            ..Default::default()
+        });
+        if i % 9 == 0 && (i / 9) < 130 {
+            let idx = i / 9;
+            ts_cursor += 500;
+            batch.push(MessageDto {
+                msg_id: format!("m_rare_{idx:03}"),
+                thread_id: "g_busy".into(),
+                sender_id: "u_rare".into(),
+                sender_name: "Lan Anh".into(),
+                text: if idx % 2 == 0 {
+                    format!("baocao cua Lan Anh dot {idx}")
+                } else {
+                    format!("ghi chu khac dot {idx}")
+                },
+                msg_type: "chat.text".into(),
+                ts: ts_cursor,
+                ..Default::default()
+            });
+        }
+        if i % 40 == 0 {
+            let idx = i / 40;
+            ts_cursor += 250;
+            batch.push(MessageDto {
+                msg_id: format!("m_me_{idx:03}"),
+                thread_id: "g_busy".into(),
+                sender_id: "u_self".into(),
+                sender_name: "Tôi".into(),
+                text: format!("baocao tu toi {idx}"),
+                msg_type: "chat.text".into(),
+                ts: ts_cursor,
+                is_outgoing: true,
+                ..Default::default()
+            });
+        }
+    }
+    // Add 10 older rare-sender messages at the very bottom (oldest!)
+    for idx in 130..140_usize {
+        batch.push(MessageDto {
+            msg_id: format!("m_rare_{idx:03}"),
+            thread_id: "g_busy".into(),
+            sender_id: "u_rare".into(),
+            sender_name: "Lan Anh".into(),
+            text: format!("baocao cu nhat {idx}"),
+            msg_type: "chat.text".into(),
+            ts: now_ms - 20_000_000 + (idx as i64) * 1_000,
+            ..Default::default()
+        });
+    }
+    // Add recalled + expired TTL messages from `u_rare` at the very top
+    batch.push(MessageDto {
+        msg_id: "m_rare_recalled".into(),
+        thread_id: "g_busy".into(),
+        sender_id: "u_rare".into(),
+        sender_name: "Lan Anh".into(),
+        text: "baocao da thu hoi".into(),
+        msg_type: "chat.text".into(),
+        ts: now_ms - 500,
+        is_recalled: true,
+        ..Default::default()
+    });
+    batch.push(MessageDto {
+        msg_id: "m_rare_expired".into(),
+        thread_id: "g_busy".into(),
+        sender_id: "u_rare".into(),
+        sender_name: "Lan Anh".into(),
+        text: "baocao tu xoa het han".into(),
+        msg_type: "chat.text".into(),
+        ts: now_ms - 90_000,
+        ttl_ms: 60_000,
+        ..Default::default()
+    });
+    store.upsert_messages_batch(&batch).unwrap();
+
+    // 1. No-keyword sender filter by sender_id must return FULL 120 newest valid messages!
+    let by_id = store
+        .search_thread_messages("g_busy", "", Some("u_rare"), None, None, None, 120)
+        .unwrap();
+    assert_eq!(by_id.len(), 120);
+    assert!(by_id.iter().all(|m| m.sender_id == "u_rare" && !m.is_recalled));
+
+    // 2. No-keyword sender filter by display name (case-insensitive) returns exact same 120!
+    let by_name = store
+        .search_thread_messages("g_busy", "", Some("lan anh"), None, None, None, 120)
+        .unwrap();
+    assert_eq!(by_name.len(), 120);
+
+    // 3. No-keyword "me" filter returns all 30 outgoing messages buried across 1,200+ rows!
+    let by_me = store
+        .search_thread_messages("g_busy", "", Some("me"), None, None, None, 120)
+        .unwrap();
+    assert_eq!(by_me.len(), 30);
+    assert!(by_me.iter().all(|m| m.is_outgoing));
+
+    // 4. Keyword + sender filter (65 even indices in 0..130 + 10 oldest = 75 total)
+    //    must NOT drop hits even though 1,200 other messages also match `"baocao"`!
+    let kw_rare = store
+        .search_thread_messages("g_busy", "baocao", Some("u_rare"), None, None, None, 120)
+        .unwrap();
+    assert_eq!(kw_rare.len(), 75);
+    assert!(kw_rare.iter().all(|m| m.sender_id == "u_rare" && !m.is_recalled));
+}
+
+#[test]
+fn media_hub_global_partial_index_local_only_join_and_migration() {
+    let dir = phase3_temp_dir("media_hub_global_idx");
+    let db_path = dir.join("history.db");
+
+    {
+        let mut store = MessageStore::open(&db_path).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        store
+            .upsert_thread(&ThreadDto {
+                id: "t_mh_1".into(),
+                title: "Kho Media 1".into(),
+                kind: ThreadKind::Group,
+                last_ts: now_ms,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_thread(&ThreadDto {
+                id: "t_mh_2".into(),
+                title: "Kho Media 2".into(),
+                kind: ThreadKind::Direct,
+                last_ts: now_ms,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut batch = Vec::new();
+        for i in 0..40_i64 {
+            let tid = if i % 2 == 0 { "t_mh_1" } else { "t_mh_2" };
+            batch.push(MessageDto {
+                msg_id: format!("m_photo_{i:02}"),
+                thread_id: tid.into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: "[Hình ảnh]".into(),
+                msg_type: "chat.photo".into(),
+                ts: now_ms - (40 - i) * 1_000,
+                attachment_url: Some(format!("https://b-f1-zpg-r.zdn.vn/p-{i:02}.jpg")),
+                attachment_name: Some(format!("p-{i:02}.jpg")),
+                ..Default::default()
+            });
+        }
+        store.upsert_messages_batch(&batch).unwrap();
+
+        // Mark 6 photos as locally cached (`local_state = 1`).
+        for i in [5_i64, 12, 19, 24, 31, 38] {
+            let tid = if i % 2 == 0 { "t_mh_1" } else { "t_mh_2" };
+            let sha = format!("{i:064x}");
+            store
+                .upsert_media_object(&MediaObjectRecord {
+                    sha256: sha.clone(),
+                    kind: "photo".into(),
+                    mime: "image/jpeg".into(),
+                    size_bytes: 2048 + (i as u64) * 100,
+                    thumb_sha256: None,
+                    width: Some(800),
+                    height: Some(600),
+                    duration_ms: None,
+                    local_state: MEDIA_LOCAL_STATE_LOCAL,
+                    local_rel_path: Some(format!("aa/{i:02}.enc")),
+                    is_encrypted: true,
+                    pin_count: 0,
+                    created_ts: now_ms,
+                    last_accessed_ts: now_ms,
+                    cloud_provider: None,
+                    cloud_file_id: None,
+                    cloud_encrypted: true,
+                    cloud_key_ver: 1,
+                    cloud_synced_ts: None,
+                })
+                .unwrap();
+            store
+                .link_message_media(&MessageMediaRecord {
+                    thread_id: tid.into(),
+                    msg_id: format!("m_photo_{i:02}"),
+                    variant: "primary".into(),
+                    url_hash: format!("hash_p_{i:02}"),
+                    sha256: Some(sha),
+                    original_name: Some(format!("p-{i:02}.jpg")),
+                    saved_user_path: None,
+                    cdn_status: MEDIA_CDN_STATUS_OK,
+                    updated_ts: now_ms,
+                })
+                .unwrap();
+        }
+
+        // 1. Verify EXPLAIN QUERY PLAN for global Media Hub uses `idx_messages_global_media_ts`
+        //    with ZERO temp B-tree sort, including on cursor-paginated pages!
+        let explain = |sql: &str| -> String {
+            let mut stmt = store.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let global_plan = explain(
+            "SELECT m.msg_id FROM messages m
+             LEFT JOIN message_media mm
+               ON mm.thread_id = m.thread_id AND mm.msg_id = m.msg_id AND mm.variant = 'primary'
+             LEFT JOIN media_objects o ON o.sha256 = mm.sha256
+             WHERE m.is_recalled = 0
+               AND (m.index_mask & 31) != 0
+               AND (m.index_mask & 1) != 0
+               AND (m.ts, m.msg_id) < (1900000000000, 'm_photo_30')
+             ORDER BY m.ts DESC, m.msg_id DESC
+             LIMIT 120",
+        );
+        assert!(
+            global_plan.contains("idx_messages_global_media_ts"),
+            "Global Media Hub must use idx_messages_global_media_ts, got: {global_plan}"
+        );
+        assert!(
+            !global_plan.contains("TEMP B-TREE"),
+            "Global Media Hub must not sort with TEMP B-TREE, got: {global_plan}"
+        );
+
+        let local_plan = explain(
+            "SELECT m.msg_id
+             FROM media_objects o
+             CROSS JOIN message_media mm ON mm.sha256 = o.sha256 AND mm.variant = 'primary'
+             CROSS JOIN messages m ON m.thread_id = mm.thread_id AND m.msg_id = mm.msg_id
+             WHERE o.local_state = 1
+               AND m.is_recalled = 0
+               AND (m.index_mask & 31) != 0
+             ORDER BY m.ts DESC, m.msg_id DESC
+             LIMIT 120",
+        );
+        assert!(
+            (local_plan.contains("idx_media_objects_lru")
+                || local_plan.contains("idx_media_objects_cloud_pending"))
+                && local_plan.contains("idx_message_media_sha256"),
+            "Global local_only must drive from media_objects -> message_media -> messages, got: {local_plan}"
+        );
+
+        // 2. Verify multi-page cursor pagination parity for both global all & global local_only
+        let mut all_ids = Vec::new();
+        let mut cur_ts = None;
+        let mut cur_mid = None;
+        loop {
+            let p = store
+                .query_media_hub(&MediaHubQueryDto {
+                    category: Some("photo".into()),
+                    before_ts: cur_ts,
+                    before_msg_id: cur_mid.clone(),
+                    limit: Some(15),
+                    ..Default::default()
+                })
+                .unwrap();
+            all_ids.extend(p.items.into_iter().map(|it| it.msg_id));
+            if !p.has_more {
+                break;
+            }
+            cur_ts = p.next_before_ts;
+            cur_mid = p.next_before_msg_id;
+        }
+        assert_eq!(all_ids.len(), 40);
+        assert_eq!(all_ids.first().map(String::as_str), Some("m_photo_39"));
+        assert_eq!(all_ids.last().map(String::as_str), Some("m_photo_00"));
+
+        let local_p1 = store
+            .query_media_hub(&MediaHubQueryDto {
+                local_only: Some(true),
+                limit: Some(4),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            local_p1.items.iter().map(|it| it.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["m_photo_38", "m_photo_31", "m_photo_24", "m_photo_19"]
+        );
+        assert!(local_p1.has_more);
+        let local_p2 = store
+            .query_media_hub(&MediaHubQueryDto {
+                local_only: Some(true),
+                before_ts: local_p1.next_before_ts,
+                before_msg_id: local_p1.next_before_msg_id.clone(),
+                limit: Some(4),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            local_p2.items.iter().map(|it| it.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["m_photo_12", "m_photo_05"]
+        );
+        assert!(!local_p2.has_more);
+
+        // Single-thread local_only parity (`t_mh_1` has even indices: 38, 24, 12)
+        let thread_local = store
+            .query_media_hub(&MediaHubQueryDto {
+                thread_id: Some("t_mh_1".into()),
+                local_only: Some(true),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            thread_local.items.iter().map(|it| it.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["m_photo_38", "m_photo_24", "m_photo_12"]
+        );
+
+        // 3. Simulate pre-upgrade v5 DB missing `idx_messages_global_media_ts` and its meta key
+        store
+            .conn
+            .execute_batch(
+                "DROP INDEX IF EXISTS hist.idx_messages_global_media_ts;
+                 DELETE FROM main.store_meta WHERE k = 'migrated_v5_global_media_index_v1';",
+            )
+            .unwrap();
+    }
+
+    // Reopening must auto-create `idx_messages_global_media_ts` and set the migration flag!
+    let reopened = MessageStore::open(&db_path).unwrap();
+    let idx_exists: bool = reopened
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM hist.sqlite_master WHERE type = 'index' AND name = 'idx_messages_global_media_ts')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(idx_exists);
+    let flag: Option<String> = reopened
+        .get_meta_string("migrated_v5_global_media_index_v1")
+        .unwrap();
+    assert_eq!(flag.as_deref(), Some("1"));
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
 }

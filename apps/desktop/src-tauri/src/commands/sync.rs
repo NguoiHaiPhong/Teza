@@ -1044,6 +1044,11 @@ pub(crate) async fn run_gdrive_sync_cycle(
                 || report.deleted_messages > 0
                 || report.deleted_threads > 0
             {
+                if report.applied_messages > 0 {
+                    if let Some(st) = app.try_state::<AppState>() {
+                        crate::runtime::run_expired_messages_purge_pass(app, &st).await;
+                    }
+                }
                 let _ = app.emit("core://threads-updated", ());
             }
         }
@@ -3231,6 +3236,8 @@ pub(crate) async fn history_import_local_encrypted(
     if state.account.current_epoch() != auth_epoch {
         return Err("Phiên tài khoản đã thay đổi trong lúc nhập lịch sử".into());
     }
+
+    crate::runtime::run_expired_messages_purge_pass(&app, &state).await;
 
     let _ = app.emit(
         "core://history-imported",

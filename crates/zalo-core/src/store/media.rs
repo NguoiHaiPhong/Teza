@@ -1817,9 +1817,14 @@ impl MessageStore {
         let has_cursor = filter.before_ts.is_some();
         let cursor_ts = filter.before_ts.unwrap_or(i64::MAX);
         let cursor_mid = filter.before_msg_id.as_deref().unwrap_or("");
+        let now_ms = super::current_store_now_ms();
+        let page_encrypted = cipher.is_page_encrypted();
+        let sql_filters_sender = sender_filter.is_some() && page_encrypted;
 
         // Bounded scan window so even filtered cross-thread queries complete in <30ms on WAL.
-        let sql_scan_limit = if sender_filter.is_some()
+        // When `sender_filter` is pushed down into SQL (all v5 DBs), SQLite filters by sender
+        // BEFORE `LIMIT` so we do not need an oversized post-filter scan window for sender alone.
+        let sql_scan_limit = if (sender_filter.is_some() && !sql_filters_sender)
             || text_q.is_some()
             || subcat == "doc"
             || subcat == "archive"
@@ -1875,82 +1880,168 @@ impl MessageStore {
             })
         };
 
-        let raw_rows: Vec<RawHubRow> = if let Some(tid) = tid_filter {
-            let mut stmt = conn.prepare_cached(
-                r#"
-                SELECT m.thread_id, m.msg_id, m.sender_id, m.sender_name, m.text, m.msg_type, m.ts,
-                       m.index_mask, m.attachment_url, m.attachment_name, m.thumb_url, m.duration_ms,
-                       o.sha256, o.mime, COALESCE(o.size_bytes, 0), COALESCE(o.local_state, 0),
-                       CASE WHEN o.cloud_file_id IS NOT NULL AND o.cloud_file_id != '' THEN 1 ELSE 0 END,
-                       COALESCE(o.pin_count, 0)
-                FROM messages m
-                LEFT JOIN message_media mm
-                  ON mm.thread_id = m.thread_id AND mm.msg_id = m.msg_id AND mm.variant = 'primary'
-                LEFT JOIN media_objects o ON o.sha256 = mm.sha256
-                WHERE m.thread_id = ?1
-                  AND m.is_recalled = 0
-                  AND (m.index_mask & ?2) != 0
-                  AND (?3 = 0 OR m.ts < ?4 OR (m.ts = ?4 AND m.msg_id < ?5))
-                  AND (?6 = 0 OR COALESCE(o.local_state, 0) = 1)
-                  AND (?7 = 0 OR COALESCE(o.size_bytes, 0) >= ?7)
-                ORDER BY m.ts DESC, m.msg_id DESC
-                LIMIT ?8
-                "#,
-            )?;
+        let mut sql = String::new();
+        let mut sql_params: Vec<rusqlite::types::Value> = Vec::with_capacity(10);
+
+        match (local_only, tid_filter) {
+            // Fast path 1: Global `local_only` ("Chỉ tệp trên PC") driven from `media_objects`
+            // (`idx_media_objects_lru` on `local_state = 1`) -> `message_media` -> `messages`,
+            // avoiding full scans of hundreds of thousands of uncached messages.
+            (true, None) => {
+                sql_params.push(rusqlite::types::Value::Integer(mask));
+                sql_params.push(rusqlite::types::Value::Integer(now_ms));
+                sql.push_str(
+                    "SELECT m.thread_id, m.msg_id, m.sender_id, m.sender_name, m.text, m.msg_type, m.ts,
+                            m.index_mask, m.attachment_url, m.attachment_name, m.thumb_url, m.duration_ms,
+                            o.sha256, o.mime, COALESCE(o.size_bytes, 0), COALESCE(o.local_state, 0),
+                            CASE WHEN o.cloud_file_id IS NOT NULL AND o.cloud_file_id != '' THEN 1 ELSE 0 END,
+                            COALESCE(o.pin_count, 0)
+                     FROM media_objects o
+                     CROSS JOIN message_media mm
+                       ON mm.sha256 = o.sha256 AND mm.variant = 'primary'
+                     CROSS JOIN messages m
+                       ON m.thread_id = mm.thread_id AND m.msg_id = mm.msg_id
+                     WHERE o.local_state = 1
+                       AND m.is_recalled = 0
+                       AND (m.index_mask & 31) != 0
+                       AND (m.index_mask & ?1) != 0
+                       AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?2)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM main.threads ht
+                           WHERE ht.id = m.thread_id AND ht.is_hidden != 0
+                       )",
+                );
+                if min_size > 0 {
+                    sql_params.push(rusqlite::types::Value::Integer(min_size as i64));
+                    sql.push_str(&format!(" AND o.size_bytes >= ?{}", sql_params.len()));
+                }
+            }
+            // Fast path 2: Single-thread `local_only` driven from `message_media` PK prefix `thread_id`.
+            (true, Some(tid)) => {
+                sql_params.push(rusqlite::types::Value::Text(tid.to_string()));
+                sql_params.push(rusqlite::types::Value::Integer(mask));
+                sql_params.push(rusqlite::types::Value::Integer(now_ms));
+                sql.push_str(
+                    "SELECT m.thread_id, m.msg_id, m.sender_id, m.sender_name, m.text, m.msg_type, m.ts,
+                            m.index_mask, m.attachment_url, m.attachment_name, m.thumb_url, m.duration_ms,
+                            o.sha256, o.mime, COALESCE(o.size_bytes, 0), COALESCE(o.local_state, 0),
+                            CASE WHEN o.cloud_file_id IS NOT NULL AND o.cloud_file_id != '' THEN 1 ELSE 0 END,
+                            COALESCE(o.pin_count, 0)
+                     FROM message_media mm
+                     CROSS JOIN media_objects o
+                       ON o.sha256 = mm.sha256 AND o.local_state = 1
+                     CROSS JOIN messages m
+                       ON m.thread_id = mm.thread_id AND m.msg_id = mm.msg_id
+                     WHERE mm.thread_id = ?1
+                       AND mm.variant = 'primary'
+                       AND m.is_recalled = 0
+                       AND (m.index_mask & 31) != 0
+                       AND (m.index_mask & ?2) != 0
+                       AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?3)",
+                );
+                if min_size > 0 {
+                    sql_params.push(rusqlite::types::Value::Integer(min_size as i64));
+                    sql.push_str(&format!(" AND o.size_bytes >= ?{}", sql_params.len()));
+                }
+            }
+            // Fast path 3: Single-thread Media Hub using per-thread partial indexes.
+            (false, Some(tid)) => {
+                sql_params.push(rusqlite::types::Value::Text(tid.to_string()));
+                sql_params.push(rusqlite::types::Value::Integer(mask));
+                sql_params.push(rusqlite::types::Value::Integer(now_ms));
+                let partial_hint = if (mask & !3) == 0 {
+                    " AND (m.index_mask & 3) != 0"
+                } else if (mask & !12) == 0 {
+                    " AND (m.index_mask & 12) != 0"
+                } else if mask == 16 {
+                    " AND (m.index_mask & 16) != 0"
+                } else {
+                    ""
+                };
+                sql.push_str(
+                    "SELECT m.thread_id, m.msg_id, m.sender_id, m.sender_name, m.text, m.msg_type, m.ts,
+                            m.index_mask, m.attachment_url, m.attachment_name, m.thumb_url, m.duration_ms,
+                            o.sha256, o.mime, COALESCE(o.size_bytes, 0), COALESCE(o.local_state, 0),
+                            CASE WHEN o.cloud_file_id IS NOT NULL AND o.cloud_file_id != '' THEN 1 ELSE 0 END,
+                            COALESCE(o.pin_count, 0)
+                     FROM messages m
+                     LEFT JOIN message_media mm
+                       ON mm.thread_id = m.thread_id AND mm.msg_id = m.msg_id AND mm.variant = 'primary'
+                     LEFT JOIN media_objects o ON o.sha256 = mm.sha256
+                     WHERE m.thread_id = ?1
+                       AND m.is_recalled = 0",
+                );
+                sql.push_str(partial_hint);
+                sql.push_str(
+                    " AND (m.index_mask & ?2) != 0
+                       AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?3)",
+                );
+                if min_size > 0 {
+                    sql_params.push(rusqlite::types::Value::Integer(min_size as i64));
+                    sql.push_str(&format!(
+                        " AND COALESCE(o.size_bytes, 0) >= ?{}",
+                        sql_params.len()
+                    ));
+                }
+            }
+            // Fast path 4: Global Media Hub using lean partial index `idx_messages_global_media_ts`
+            // (literal `m.is_recalled = 0 AND (m.index_mask & 31) != 0` lets SQLite statically prove
+            // partial-index eligibility with zero temp B-tree sort + O(log N) cursor seek).
+            (false, None) => {
+                sql_params.push(rusqlite::types::Value::Integer(mask));
+                sql_params.push(rusqlite::types::Value::Integer(now_ms));
+                sql.push_str(
+                    "SELECT m.thread_id, m.msg_id, m.sender_id, m.sender_name, m.text, m.msg_type, m.ts,
+                            m.index_mask, m.attachment_url, m.attachment_name, m.thumb_url, m.duration_ms,
+                            o.sha256, o.mime, COALESCE(o.size_bytes, 0), COALESCE(o.local_state, 0),
+                            CASE WHEN o.cloud_file_id IS NOT NULL AND o.cloud_file_id != '' THEN 1 ELSE 0 END,
+                            COALESCE(o.pin_count, 0)
+                     FROM messages m
+                     LEFT JOIN message_media mm
+                       ON mm.thread_id = m.thread_id AND mm.msg_id = m.msg_id AND mm.variant = 'primary'
+                     LEFT JOIN media_objects o ON o.sha256 = mm.sha256
+                     WHERE m.is_recalled = 0
+                       AND (m.index_mask & 31) != 0
+                       AND (m.index_mask & ?1) != 0
+                       AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?2)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM main.threads ht
+                           WHERE ht.id = m.thread_id AND ht.is_hidden != 0
+                       )",
+                );
+                if min_size > 0 {
+                    sql_params.push(rusqlite::types::Value::Integer(min_size as i64));
+                    sql.push_str(&format!(
+                        " AND COALESCE(o.size_bytes, 0) >= ?{}",
+                        sql_params.len()
+                    ));
+                }
+            }
+        }
+
+        if has_cursor {
+            sql_params.push(rusqlite::types::Value::Integer(cursor_ts));
+            let ts_idx = sql_params.len();
+            sql_params.push(rusqlite::types::Value::Text(cursor_mid.to_string()));
+            let mid_idx = sql_params.len();
+            sql.push_str(&format!(" AND (m.ts, m.msg_id) < (?{ts_idx}, ?{mid_idx})"));
+        }
+        if sql_filters_sender {
+            if let Some(want_sid) = sender_filter {
+                sql_params.push(rusqlite::types::Value::Text(want_sid.to_string()));
+                sql.push_str(&format!(" AND TRIM(m.sender_id) = ?{}", sql_params.len()));
+            }
+        }
+        sql_params.push(rusqlite::types::Value::Integer(sql_scan_limit));
+        sql.push_str(&format!(
+            " ORDER BY m.ts DESC, m.msg_id DESC LIMIT ?{}",
+            sql_params.len()
+        ));
+
+        let raw_rows: Vec<RawHubRow> = {
+            let mut stmt = conn.prepare_cached(&sql)?;
             let out = stmt
-                .query_map(
-                    params![
-                        tid,
-                        mask,
-                        has_cursor as i64,
-                        cursor_ts,
-                        cursor_mid,
-                        local_only as i64,
-                        min_size as i64,
-                        sql_scan_limit,
-                    ],
-                    map_row,
-                )?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            out
-        } else {
-            let mut stmt = conn.prepare_cached(
-                r#"
-                SELECT m.thread_id, m.msg_id, m.sender_id, m.sender_name, m.text, m.msg_type, m.ts,
-                       m.index_mask, m.attachment_url, m.attachment_name, m.thumb_url, m.duration_ms,
-                       o.sha256, o.mime, COALESCE(o.size_bytes, 0), COALESCE(o.local_state, 0),
-                       CASE WHEN o.cloud_file_id IS NOT NULL AND o.cloud_file_id != '' THEN 1 ELSE 0 END,
-                       COALESCE(o.pin_count, 0)
-                FROM messages m
-                LEFT JOIN message_media mm
-                  ON mm.thread_id = m.thread_id AND mm.msg_id = m.msg_id AND mm.variant = 'primary'
-                LEFT JOIN media_objects o ON o.sha256 = mm.sha256
-                WHERE m.is_recalled = 0
-                  AND (m.index_mask & ?1) != 0
-                  AND NOT EXISTS (
-                      SELECT 1 FROM main.threads ht
-                      WHERE ht.id = m.thread_id AND ht.is_hidden != 0
-                  )
-                  AND (?2 = 0 OR m.ts < ?3 OR (m.ts = ?3 AND m.msg_id < ?4))
-                  AND (?5 = 0 OR COALESCE(o.local_state, 0) = 1)
-                  AND (?6 = 0 OR COALESCE(o.size_bytes, 0) >= ?6)
-                ORDER BY m.ts DESC, m.msg_id DESC
-                LIMIT ?7
-                "#,
-            )?;
-            let out = stmt
-                .query_map(
-                    params![
-                        mask,
-                        has_cursor as i64,
-                        cursor_ts,
-                        cursor_mid,
-                        local_only as i64,
-                        min_size as i64,
-                        sql_scan_limit,
-                    ],
-                    map_row,
-                )?
+                .query_map(rusqlite::params_from_iter(sql_params), map_row)?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             out
         };
@@ -2108,16 +2199,20 @@ impl MessageStore {
     ) -> Result<Vec<MediaHubSenderOptionDto>> {
         let mask = media_hub_category_mask(category);
         let tid_filter = thread_id.map(str::trim).filter(|s| !s.is_empty());
+        let now_ms = super::current_store_now_ms();
         let raw_rows: Vec<(String, String, String, String)> = if let Some(tid) = tid_filter {
             let mut stmt = conn.prepare_cached(
                 "SELECT thread_id, msg_id, sender_id, sender_name
                  FROM messages
-                 WHERE thread_id = ?1 AND is_recalled = 0 AND (index_mask & ?2) != 0
-                 ORDER BY ts DESC
+                 WHERE thread_id = ?1
+                   AND is_recalled = 0
+                   AND (index_mask & ?2) != 0
+                   AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?3)
+                 ORDER BY ts DESC, msg_id DESC
                  LIMIT 4000",
             )?;
             let out = stmt
-                .query_map(params![tid, mask], |r| {
+                .query_map(params![tid, mask, now_ms], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -2132,16 +2227,18 @@ impl MessageStore {
                 "SELECT m.thread_id, m.msg_id, m.sender_id, m.sender_name
                  FROM messages m
                  WHERE m.is_recalled = 0
+                   AND (m.index_mask & 31) != 0
                    AND (m.index_mask & ?1) != 0
+                   AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?2)
                    AND NOT EXISTS (
                        SELECT 1 FROM main.threads ht
                        WHERE ht.id = m.thread_id AND ht.is_hidden != 0
                    )
-                 ORDER BY m.ts DESC
+                 ORDER BY m.ts DESC, m.msg_id DESC
                  LIMIT 4000",
             )?;
             let out = stmt
-                .query_map(params![mask], |r| {
+                .query_map(params![mask, now_ms], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,

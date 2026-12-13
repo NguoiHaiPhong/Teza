@@ -59,6 +59,11 @@ impl DbCipher {
         &self.raw_key
     }
 
+    #[inline]
+    pub(super) fn is_page_encrypted(&self) -> bool {
+        self.page_encrypted
+    }
+
     pub(super) fn meta_page_key(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(b"teza-sqlite3mc-meta-v5:");

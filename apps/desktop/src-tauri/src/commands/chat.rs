@@ -443,6 +443,9 @@ pub(crate) async fn auth_start_qr(
                             &store_arc,
                         )
                         .await;
+                    if let Some(st) = app.try_state::<AppState>() {
+                        crate::runtime::run_expired_messages_purge_pass(&app, &st).await;
+                    }
                 }
 
                 if !is_current() {

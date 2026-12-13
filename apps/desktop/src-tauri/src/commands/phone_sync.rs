@@ -2136,6 +2136,7 @@ async fn execute_phone_sync_v2(
         match result {
             Ok(()) => {
                 clear_checkpoint_in_store(&st_app).await;
+                crate::runtime::run_expired_messages_purge_pass(&app, &st_app).await;
                 let finished_at = chrono_now_ms();
                 update_and_emit_status(&app, &rt, |st| {
                     st.active = false;

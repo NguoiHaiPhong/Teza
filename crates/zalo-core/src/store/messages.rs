@@ -2135,7 +2135,9 @@ impl MessageStore {
         Self::query_messages_with_conn(&self.conn, &self.cipher, sql, params)
     }
 
-    pub(super) fn get_message_with_conn(
+    /// Internal point lookup without TTL filtering (used by write-merge paths to detect physical
+    /// primary-key collisions even when an expired row has not yet been swept).
+    pub(super) fn get_message_raw_with_conn(
         conn: &Connection,
         cipher: &DbCipher,
         thread_id: &str,
@@ -2147,6 +2149,27 @@ impl MessageStore {
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
              FROM messages WHERE thread_id = ?1 AND msg_id = ?2 LIMIT 1",
             params![thread_id, msg_id],
+        )?;
+        Ok(msgs.pop())
+    }
+
+    pub(super) fn get_message_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        thread_id: &str,
+        msg_id: &str,
+    ) -> Result<Option<MessageDto>> {
+        let now_ms = super::current_store_now_ms();
+        let mut msgs = Self::query_messages_with_conn(
+            conn,
+            cipher,
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
+             FROM messages
+             WHERE thread_id = ?1
+               AND msg_id = ?2
+               AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?3)
+             LIMIT 1",
+            params![thread_id, msg_id, now_ms],
         )?;
         Ok(msgs.pop())
     }
@@ -2332,6 +2355,7 @@ impl MessageStore {
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "0");
 
+        let now_ms = super::current_store_now_ms();
         for tid in &tid_candidates {
             if !clean_mid.is_empty() && clean_mid != "0" {
                 if let Some(m) = self.get_message(tid, clean_mid)? {
@@ -2339,8 +2363,12 @@ impl MessageStore {
                 }
                 let mut by_cli = self.query_messages(
                     "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
-                     FROM messages WHERE thread_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
-                    params![*tid, clean_mid],
+                     FROM messages
+                     WHERE thread_id = ?1
+                       AND cli_msg_id = ?2
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?3)
+                     LIMIT 1",
+                    params![*tid, clean_mid, now_ms],
                 )?;
                 if let Some(m) = by_cli.pop() {
                     return Ok(Some(m));
@@ -2349,8 +2377,12 @@ impl MessageStore {
             if let Some(cid) = clean_cid {
                 let mut by_cli = self.query_messages(
                     "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
-                     FROM messages WHERE thread_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
-                    params![*tid, cid],
+                     FROM messages
+                     WHERE thread_id = ?1
+                       AND cli_msg_id = ?2
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?3)
+                     LIMIT 1",
+                    params![*tid, cid, now_ms],
                 )?;
                 if let Some(m) = by_cli.pop() {
                     return Ok(Some(m));
@@ -2373,8 +2405,13 @@ impl MessageStore {
             for tid in &tid_candidates {
                 let mut by_ts = self.query_messages(
                     "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
-                     FROM messages WHERE thread_id = ?1 AND ts = ?2 AND cli_msg_id = '' LIMIT 1",
-                    params![*tid, ts_val],
+                     FROM messages
+                     WHERE thread_id = ?1
+                       AND ts = ?2
+                       AND cli_msg_id = ''
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?3)
+                     LIMIT 1",
+                    params![*tid, ts_val, now_ms],
                 )?;
                 if let Some(m) = by_ts.pop() {
                     return Ok(Some(m));
@@ -2881,14 +2918,16 @@ impl MessageStore {
         };
 
         type LatestMsgRow = (String, String, String, String, i64, i64, i64, Option<String>);
+        let now_ms = super::current_store_now_ms();
         let latest: Option<LatestMsgRow> = tx
             .query_row(
                 "SELECT msg_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, attachment_name
                  FROM messages
                  WHERE thread_id = ?1
+                   AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
                  ORDER BY ts DESC, msg_id DESC
                  LIMIT 1",
-                params![thread_id],
+                params![thread_id, now_ms],
                 |r| {
                     Ok((
                         r.get(0)?,
@@ -4169,6 +4208,7 @@ impl MessageStore {
         limit: usize,
     ) -> Result<(Vec<MessageDto>, Vec<MessageDto>)> {
         let limit_i64 = limit as i64;
+        let now_ms = super::current_store_now_ms();
         let media_rows = Self::query_messages_with_conn(
             conn,
             cipher,
@@ -4177,9 +4217,10 @@ impl MessageStore {
              WHERE thread_id = ?1
                AND is_recalled = 0
                AND (index_mask & 3) != 0
+               AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
              ORDER BY ts DESC, msg_id DESC
-             LIMIT ?2",
-            params![thread_id, limit_i64],
+             LIMIT ?3",
+            params![thread_id, now_ms, limit_i64],
         )?;
         let file_rows = Self::query_messages_with_conn(
             conn,
@@ -4189,9 +4230,10 @@ impl MessageStore {
              WHERE thread_id = ?1
                AND is_recalled = 0
                AND (index_mask & 12) != 0
+               AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
              ORDER BY ts DESC, msg_id DESC
-             LIMIT ?2",
-            params![thread_id, limit_i64],
+             LIMIT ?3",
+            params![thread_id, now_ms, limit_i64],
         )?;
         let normalize_rows = |rows: Vec<MessageDto>| -> Vec<MessageDto> {
             let mut out = Vec::with_capacity(rows.len());
@@ -4230,6 +4272,7 @@ impl MessageStore {
         thread_id: &str,
         limit: usize,
     ) -> Result<Vec<MessageDto>> {
+        let now_ms = super::current_store_now_ms();
         let rows = Self::query_messages_with_conn(
             conn,
             cipher,
@@ -4238,9 +4281,10 @@ impl MessageStore {
              WHERE thread_id = ?1
                AND is_recalled = 0
                AND (index_mask & 16) != 0
+               AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
              ORDER BY ts DESC, msg_id DESC
-             LIMIT ?2",
-            params![thread_id, limit as i64],
+             LIMIT ?3",
+            params![thread_id, now_ms, limit as i64],
         )?;
         Ok(rows
             .into_iter()
@@ -4275,6 +4319,7 @@ impl MessageStore {
         limit: usize,
     ) -> Result<Vec<(u64, u64, u64, String)>> {
         let scan_limit = limit.saturating_mul(5).max(150) as i64;
+        let now_ms = super::current_store_now_ms();
         let rows = self.query_messages(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
              FROM messages
@@ -4282,9 +4327,10 @@ impl MessageStore {
                AND attachment_url IS NOT NULL
                AND attachment_url != ''
                AND LOWER(msg_type) IN ('chat.sticker', 'sticker', '4', '13', '35', '36')
+               AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?1)
              ORDER BY ts DESC, msg_id DESC
-             LIMIT ?1",
-            params![scan_limit],
+             LIMIT ?2",
+            params![now_ms, scan_limit],
         )?;
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -4357,6 +4403,7 @@ impl MessageStore {
     /// Return recent unique GIFs sent or received across conversations `(msg_id, url, title)`.
     pub fn list_recent_gifs(&self, limit: usize) -> Result<Vec<(String, String, String)>> {
         let scan_limit = limit.saturating_mul(10).max(240) as i64;
+        let now_ms = super::current_store_now_ms();
         // Note: `attachment_url` and `attachment_name` are encrypted at rest in SQLite,
         // so filter `chat.gif`/`chat.photo` candidates in SQL and inspect decrypted URLs/names in Rust.
         let rows = self.query_messages(
@@ -4366,9 +4413,10 @@ impl MessageStore {
                AND attachment_url IS NOT NULL
                AND attachment_url != ''
                AND LOWER(msg_type) IN ('chat.gif', 'gif', '49', 'chat.photo', 'photo', '2', '32')
+               AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?1)
              ORDER BY ts DESC, msg_id DESC
-             LIMIT ?1",
-            params![scan_limit],
+             LIMIT ?2",
+            params![now_ms, scan_limit],
         )?;
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -4419,6 +4467,7 @@ impl MessageStore {
         thread_id: &str,
         limit: usize,
     ) -> Result<Vec<MessageDto>> {
+        let now_ms = super::current_store_now_ms();
         let mut msgs = Self::query_messages_with_conn(
             conn,
             cipher,
@@ -4427,9 +4476,10 @@ impl MessageStore {
              WHERE thread_id = ?1
                AND is_recalled = 0
                AND (index_mask & 32) != 0
+               AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
              ORDER BY ts DESC, msg_id DESC
-             LIMIT ?2",
-            params![thread_id, limit as i64],
+             LIMIT ?3",
+            params![thread_id, now_ms, limit as i64],
         )?;
         msgs.reverse();
         Ok(msgs)
@@ -4448,26 +4498,31 @@ impl MessageStore {
         limit: usize,
     ) -> Result<Vec<MessageDto>> {
         let cutoff_ts = before_ts.unwrap_or(i64::MAX);
+        let now_ms = super::current_store_now_ms();
         let mut msgs = match before_msg_id.filter(|s| !s.trim().is_empty()) {
             Some(cutoff_id) if before_ts.is_some() => Self::query_messages_with_conn(
                 conn,
                 cipher,
                 "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                  FROM messages
-                 WHERE thread_id = ?1 AND (ts, msg_id) < (?2, ?3)
+                 WHERE thread_id = ?1
+                   AND (ts, msg_id) < (?2, ?3)
+                   AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?4)
                  ORDER BY ts DESC, msg_id DESC
-                 LIMIT ?4",
-                params![thread_id, cutoff_ts, cutoff_id, limit as i64],
+                 LIMIT ?5",
+                params![thread_id, cutoff_ts, cutoff_id, now_ms, limit as i64],
             )?,
             _ => Self::query_messages_with_conn(
                 conn,
                 cipher,
                 "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                  FROM messages
-                 WHERE thread_id = ?1 AND ts < ?2
+                 WHERE thread_id = ?1
+                   AND ts < ?2
+                   AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?3)
                  ORDER BY ts DESC, msg_id DESC
-                 LIMIT ?3",
-                params![thread_id, cutoff_ts, limit as i64],
+                 LIMIT ?4",
+                params![thread_id, cutoff_ts, now_ms, limit as i64],
             )?,
         };
         msgs.reverse();
@@ -4532,14 +4587,18 @@ impl MessageStore {
         context_before: usize,
         max_after: usize,
     ) -> Result<(Vec<MessageDto>, bool)> {
+        let now_ms = super::current_store_now_ms();
         let mut msgs = if context_before > 0 {
             let mut before = Self::query_messages_with_conn(
                 conn,
                 cipher,
                 "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
-                 FROM messages WHERE thread_id = ?1 AND ts < ?2
-                 ORDER BY ts DESC, msg_id DESC LIMIT ?3",
-                params![thread_id, target_ts, context_before as i64],
+                 FROM messages
+                 WHERE thread_id = ?1
+                   AND ts < ?2
+                   AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?3)
+                 ORDER BY ts DESC, msg_id DESC LIMIT ?4",
+                params![thread_id, target_ts, now_ms, context_before as i64],
             )?;
             before.reverse();
             before
@@ -4552,9 +4611,12 @@ impl MessageStore {
             conn,
             cipher,
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
-             FROM messages WHERE thread_id = ?1 AND ts >= ?2
-             ORDER BY ts ASC, msg_id ASC LIMIT ?3",
-            params![thread_id, target_ts, fetch_after],
+             FROM messages
+             WHERE thread_id = ?1
+               AND ts >= ?2
+               AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?3)
+             ORDER BY ts ASC, msg_id ASC LIMIT ?4",
+            params![thread_id, target_ts, now_ms, fetch_after],
         )?;
         let has_newer = after.len() > max_after;
         if has_newer {
@@ -4723,6 +4785,7 @@ impl MessageStore {
             }
         }
 
+        let now_ms = super::current_store_now_ms();
         let mut seen_msg_ids: HashSet<(String, String)> = HashSet::with_capacity(messages.len());
         let mut seen_cli_ids: HashSet<(String, String)> = HashSet::new();
         let mut seen_poll_ids: HashSet<(String, i64)> = HashSet::new();
@@ -4733,6 +4796,11 @@ impl MessageStore {
             let tid = m.thread_id.trim();
             let mid = m.msg_id.trim();
             if tid.is_empty() || mid.is_empty() {
+                continue;
+            }
+            let ts_pre = normalize_ts_ms(m.ts);
+            if super::is_ttl_expired(ts_pre, m.ttl_ms.max(0), now_ms) {
+                stats.skipped_messages += 1;
                 continue;
             }
             if !seen_msg_ids.insert((tid.to_string(), mid.to_string())) {
@@ -5043,17 +5111,20 @@ impl MessageStore {
     ) -> Result<Vec<crate::sync2_media::MediaRelinkCandidate>> {
         let media_mask = MSG_INDEX_PHOTO | MSG_INDEX_VIDEO | MSG_INDEX_VOICE | MSG_INDEX_FILE;
         let cap = limit.clamp(1, 250_000) as i64;
+        let now_ms = super::current_store_now_ms();
         let mut stmt = conn.prepare_cached(
             "SELECT thread_id, msg_id, cli_msg_id, sender_id, msg_type, attachment_url, attachment_name, thumb_url, ts
              FROM messages
              WHERE is_recalled = 0
+               AND (index_mask & 31) != 0
                AND attachment_url IS NOT NULL
                AND attachment_url != ''
                AND (index_mask & ?1) != 0
-             ORDER BY ts DESC
-             LIMIT ?2",
+               AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
+             ORDER BY ts DESC, msg_id DESC
+             LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![media_mask, cap], |r| {
+        let rows = stmt.query_map(params![media_mask, now_ms, cap], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -5137,6 +5208,7 @@ impl MessageStore {
         limit: usize,
     ) -> Result<Vec<RecentPhotoCacheCandidate>> {
         let cap = limit.clamp(1, 10_000) as i64;
+        let now_ms = super::current_store_now_ms();
         let mut stmt = conn.prepare_cached(
             "SELECT m.thread_id, m.msg_id, m.attachment_url, m.attachment_name, m.thumb_url, m.ts
              FROM messages m
@@ -5145,17 +5217,19 @@ impl MessageStore {
              LEFT JOIN media_objects o
                ON o.sha256 = mm.sha256
              WHERE m.is_recalled = 0
+               AND (m.index_mask & 31) != 0
                AND m.ts >= ?1
                AND m.attachment_url IS NOT NULL
                AND m.attachment_url != ''
                AND (m.index_mask & ?2) != 0
+               AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?3)
                AND (o.local_state IS NULL OR o.local_state != 1 OR o.local_rel_path IS NULL)
-               AND COALESCE(mm.cdn_status, 0) != ?3
-             ORDER BY m.ts DESC
-             LIMIT ?4",
+               AND COALESCE(mm.cdn_status, 0) != ?4
+             ORDER BY m.ts DESC, m.msg_id DESC
+             LIMIT ?5",
         )?;
         let rows = stmt.query_map(
-            params![min_ts_ms, MSG_INDEX_PHOTO, MEDIA_CDN_STATUS_EXPIRED, cap],
+            params![min_ts_ms, MSG_INDEX_PHOTO, now_ms, MEDIA_CDN_STATUS_EXPIRED, cap],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -5224,6 +5298,7 @@ impl MessageStore {
         conn: &Connection,
         recent_cutoff_ts_ms: i64,
     ) -> Result<PhotoSyncCoverageSummary> {
+        let now_ms = super::current_store_now_ms();
         let (total_photos, cached_local, recent_uncached, cloud_backed): (i64, i64, i64, i64) =
             conn.query_row(
                 "SELECT
@@ -5241,10 +5316,17 @@ impl MessageStore {
                  LEFT JOIN media_objects o
                    ON o.sha256 = mm.sha256
                  WHERE m.is_recalled = 0
+                   AND (m.index_mask & 31) != 0
                    AND m.attachment_url IS NOT NULL
                    AND m.attachment_url != ''
-                   AND (m.index_mask & ?1) != 0",
-                params![MSG_INDEX_PHOTO, recent_cutoff_ts_ms, MEDIA_CDN_STATUS_EXPIRED],
+                   AND (m.index_mask & ?1) != 0
+                   AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?4)",
+                params![
+                    MSG_INDEX_PHOTO,
+                    recent_cutoff_ts_ms,
+                    MEDIA_CDN_STATUS_EXPIRED,
+                    now_ms
+                ],
                 |r| {
                     Ok((
                         r.get::<_, i64>(0).unwrap_or(0),

@@ -142,6 +142,7 @@ impl MessageStore {
     fn export_all_messages_for_thread_paginated(
         &self,
         thread_id: &str,
+        now_ms: i64,
         out: &mut Vec<MessageDto>,
     ) -> Result<()> {
         let mut cursor_ts: Option<i64> = None;
@@ -158,9 +159,10 @@ impl MessageStore {
                             reaction_actors_json, text_styles_json, ttl_ms
                      FROM messages
                      WHERE thread_id = ?1
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
                      ORDER BY ts ASC, msg_id ASC
-                     LIMIT ?2",
-                    params![thread_id, EXPORT_PAGE_SIZE as i64],
+                     LIMIT ?3",
+                    params![thread_id, now_ms, EXPORT_PAGE_SIZE as i64],
                 )?,
                 (Some(last_ts), Some(last_mid)) => Self::query_messages_with_conn(
                     &self.conn,
@@ -172,10 +174,11 @@ impl MessageStore {
                             reaction_actors_json, text_styles_json, ttl_ms
                      FROM messages
                      WHERE thread_id = ?1
-                       AND (ts > ?2 OR (ts = ?2 AND msg_id > ?3))
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
+                       AND (ts > ?3 OR (ts = ?3 AND msg_id > ?4))
                      ORDER BY ts ASC, msg_id ASC
-                     LIMIT ?4",
-                    params![thread_id, last_ts, last_mid, EXPORT_PAGE_SIZE as i64],
+                     LIMIT ?5",
+                    params![thread_id, now_ms, last_ts, last_mid, EXPORT_PAGE_SIZE as i64],
                 )?,
                 (Some(_), None) => break,
             };
@@ -229,11 +232,12 @@ impl MessageStore {
             None => self.list_threads(FolderFilter::All)?,
         };
 
+        let now_ms = super::current_store_now_ms();
         let mut messages: Vec<MessageDto> = Vec::new();
         let mut exported_tids: HashSet<String> = HashSet::with_capacity(threads.len());
         for t in &threads {
             if exported_tids.insert(t.id.clone()) {
-                self.export_all_messages_for_thread_paginated(&t.id, &mut messages)?;
+                self.export_all_messages_for_thread_paginated(&t.id, now_ms, &mut messages)?;
             }
         }
 
@@ -250,7 +254,7 @@ impl MessageStore {
             };
             for tid in extra_tids {
                 if exported_tids.insert(tid.clone()) {
-                    self.export_all_messages_for_thread_paginated(&tid, &mut messages)?;
+                    self.export_all_messages_for_thread_paginated(&tid, now_ms, &mut messages)?;
                 }
             }
         }
@@ -465,6 +469,7 @@ impl MessageStore {
         }
 
         // 2. Upsert messages idempotently without ever downgrading richer local rows.
+        let now_ms = super::current_store_now_ms();
         let mut newest_imported_by_thread: HashMap<String, (i64, String, bool, String)> =
             HashMap::new();
         let mut seen_msg_keys: HashSet<(String, String)> = HashSet::with_capacity(messages.len());
@@ -480,8 +485,12 @@ impl MessageStore {
                 continue;
             }
             let ts = normalize_ts_ms(m.ts);
+            if super::is_ttl_expired(ts, m.ttl_ms.max(0), now_ms) {
+                stats.skipped_messages += 1;
+                continue;
+            }
             let aad = msg_aad(tid, mid);
-            let existing = Self::get_message_with_conn(&tx, &self.cipher, tid, mid)?;
+            let existing = Self::get_message_raw_with_conn(&tx, &self.cipher, tid, mid)?;
 
             match existing {
                 None => {

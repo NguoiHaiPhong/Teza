@@ -452,6 +452,7 @@ mod tests {
     }
 
     fn sample_thread_and_messages() -> (ThreadDto, Vec<MessageDto>) {
+        let base_ts = chrono::Utc::now().timestamp_millis() - 10_000;
         let thread = ThreadDto {
             id: "10001".into(),
             title: "Sếp An".into(),
@@ -460,12 +461,12 @@ mod tests {
             avatar: "https://s120-ava-talk.zadn.vn/a.jpg".into(),
             kind: ThreadKind::Direct,
             last_preview: "Hẹn gặp sáng mai".into(),
-            last_ts: 1_735_000_002_000,
+            last_ts: base_ts + 2_000,
             unread_count: 1,
             is_pinned: true,
             is_muted: false,
-            last_read_in_ts: 1_735_000_001_000,
-            peer_read_ts: 1_735_000_001_500,
+            last_read_in_ts: base_ts + 1_000,
+            peer_read_ts: base_ts + 1_500,
             muted_until_ts: 0,
             is_archived: false,
             is_hidden: false,
@@ -481,7 +482,7 @@ mod tests {
                 sender_name: "Nguyễn Văn An".into(),
                 text: "Gửi em báo cáo nhé".into(),
                 msg_type: "share.file".into(),
-                ts: 1_735_000_001_000,
+                ts: base_ts + 1_000,
                 is_outgoing: false,
                 is_recalled: false,
                 is_pinned: true,
@@ -515,7 +516,7 @@ mod tests {
                 sender_name: "Bạn".into(),
                 text: "Hẹn gặp sáng mai".into(),
                 msg_type: "webchat".into(),
-                ts: 1_735_000_002_000,
+                ts: base_ts + 2_000,
                 is_outgoing: true,
                 is_recalled: false,
                 is_pinned: false,
@@ -596,8 +597,8 @@ mod tests {
         assert_eq!(restored_thread.original_name, "Nguyễn Văn An");
         assert_eq!(restored_thread.title, "Sếp An");
         assert_eq!(restored_thread.ttl_ms, 86_400_000);
-        assert_eq!(restored_thread.peer_read_ts, 1_735_000_001_500);
-        assert_eq!(restored_thread.last_read_in_ts, 1_735_000_001_000);
+        assert_eq!(restored_thread.peer_read_ts, thread.peer_read_ts);
+        assert_eq!(restored_thread.last_read_in_ts, thread.last_read_in_ts);
         assert!(restored_thread.is_pinned);
 
         let restored_m1 = dst.get_message("10001", "m101").unwrap().unwrap();
