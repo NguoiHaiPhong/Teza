@@ -484,6 +484,7 @@ pub(crate) async fn auth_start_qr(
 
 #[tauri::command]
 pub(crate) async fn auth_logout(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    crate::commands::popout::close_all_chat_popout_windows(&app);
     state.qr_generation.fetch_add(1, Ordering::SeqCst);
     if let Some(handle) = state.qr_task.lock().await.take() {
         handle.abort();
@@ -1875,8 +1876,7 @@ pub(crate) async fn reminder_create(
         .map(str::to_string)
         .filter(|s| !s.is_empty());
     let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
-    let _ = app.emit_to(
-        "main",
+    let _ = app.emit(
         "core://board-updated",
         &BoardUpdatedDto {
             thread_id,
@@ -1980,8 +1980,7 @@ pub(crate) async fn board_create_note(
         Ok(it) => it,
         Err(e) => return Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
     };
-    let _ = app.emit_to(
-        "main",
+    let _ = app.emit(
         "core://board-updated",
         &BoardUpdatedDto {
             thread_id: clean_gid,
@@ -2018,8 +2017,7 @@ pub(crate) async fn board_update_note(
         Ok(it) => it,
         Err(e) => return Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
     };
-    let _ = app.emit_to(
-        "main",
+    let _ = app.emit(
         "core://board-updated",
         &BoardUpdatedDto {
             thread_id: clean_gid,
@@ -2074,8 +2072,7 @@ pub(crate) async fn board_remove_topic(
         Err(e) => return Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
     };
     if res.ok {
-        let _ = app.emit_to(
-            "main",
+        let _ = app.emit(
             "core://board-updated",
             &BoardUpdatedDto {
                 thread_id: if is_group {
@@ -2154,8 +2151,7 @@ pub(crate) async fn board_update_reminder(
         Ok(it) => it,
         Err(e) => return Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
     };
-    let _ = app.emit_to(
-        "main",
+    let _ = app.emit(
         "core://board-updated",
         &BoardUpdatedDto {
             thread_id: if is_group {
@@ -2211,8 +2207,7 @@ pub(crate) async fn board_reminder_rsvp(
         Ok(r) => r,
         Err(e) => return Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
     };
-    let _ = app.emit_to(
-        "main",
+    let _ = app.emit(
         "core://board-updated",
         &BoardUpdatedDto {
             thread_id: clean_gid,

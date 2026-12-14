@@ -396,6 +396,10 @@ pub fn run() {
             commands::settings::app_install_update,
             commands::settings::app_set_close_to_tray,
             commands::settings::app_set_passcode_locked,
+            commands::settings::app_get_passcode_locked,
+            commands::popout::open_chat_popout_window,
+            commands::popout::focus_main_window_thread,
+            commands::popout::list_open_chat_popout_windows,
             commands::settings::app_get_keep_recalled_messages,
             commands::settings::app_set_keep_recalled_messages,
             commands::settings::clipboard_copy_text,
@@ -668,6 +672,7 @@ pub fn run() {
                         exit_flag.store(true, Ordering::SeqCst);
                         let quit_app = app_handle.clone();
                         tauri::async_runtime::spawn(async move {
+                            commands::popout::close_all_chat_popout_windows(&quit_app);
                             if let Some(st) = quit_app.try_state::<AppState>() {
                                 notify_popup::force_hide_or_destroy(&quit_app, &st.notify_popup)
                                     .await;
@@ -698,7 +703,10 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main" {
+            let label = window.label();
+            let is_main = label == "main";
+            let is_popout = commands::popout::is_chat_popout_label(label);
+            if is_main {
                 match event {
                     WindowEvent::CloseRequested { api, .. } => {
                         let st = window.state::<AppState>();
@@ -709,6 +717,7 @@ pub fn run() {
                             hide_all_webapp_children(window.app_handle());
                             let _ = window.hide();
                         } else {
+                            commands::popout::close_all_chat_popout_windows(window.app_handle());
                             notify_popup::force_destroy_sync(window.app_handle(), &st.notify_popup);
                         }
                     }
@@ -724,10 +733,22 @@ pub fn run() {
                     }
                     _ => {}
                 }
+            } else if is_popout {
+                if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                    let st = window.state::<AppState>();
+                    let mut approved = st
+                        .approved_attachment_paths
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for p in paths {
+                        record_approved_attachment_path(&mut approved, p);
+                    }
+                }
             }
         })
         .on_webview_event(|webview, event| {
-            if webview.label() == "main" {
+            let label = webview.label();
+            if label == "main" || commands::popout::is_chat_popout_label(label) {
                 if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) =
                     event
                 {
@@ -746,6 +767,7 @@ pub fn run() {
         .expect("error while building Teza")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                commands::popout::close_all_chat_popout_windows(app_handle);
                 if let Some(st) = app_handle.try_state::<AppState>() {
                     notify_popup::force_destroy_sync(app_handle, &st.notify_popup);
                     tauri::async_runtime::block_on(graceful_shutdown_services(&st));

@@ -3361,6 +3361,27 @@ export const bridge = {
     if (!isTauri()) return;
     return invoke("app_set_passcode_locked", { locked });
   },
+  async appGetPasscodeLocked(): Promise<boolean> {
+    if (!isTauri()) return false;
+    return invoke<boolean>("app_get_passcode_locked");
+  },
+  async openChatPopoutWindow(threadId: string, title?: string): Promise<string> {
+    if (!isTauri()) {
+      throw new Error("Tính năng mở cửa sổ chat riêng chỉ khả dụng trên ứng dụng Teza Desktop.");
+    }
+    return invoke<string>("open_chat_popout_window", {
+      threadId,
+      title: title?.trim() || null,
+    });
+  },
+  async focusMainWindowThread(threadId: string): Promise<void> {
+    if (!isTauri()) return;
+    return invoke("focus_main_window_thread", { threadId });
+  },
+  async listOpenChatPopoutWindows(): Promise<string[]> {
+    if (!isTauri()) return [];
+    return invoke<string[]>("list_open_chat_popout_windows");
+  },
   async webappOpen(
     id: string,
     url: string,

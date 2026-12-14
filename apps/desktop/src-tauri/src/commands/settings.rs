@@ -626,8 +626,16 @@ pub(crate) async fn app_set_close_to_tray(state: State<'_, AppState>, enabled: b
 }
 
 #[tauri::command]
-pub(crate) fn app_set_passcode_locked(state: State<'_, AppState>, locked: bool) {
+pub(crate) fn app_set_passcode_locked(app: AppHandle, state: State<'_, AppState>, locked: bool) {
     state.passcode_locked.store(locked, Ordering::Relaxed);
+    if locked {
+        crate::commands::popout::close_all_chat_popout_windows(&app);
+    }
+}
+
+#[tauri::command]
+pub(crate) fn app_get_passcode_locked(state: State<'_, AppState>) -> bool {
+    state.passcode_locked.load(Ordering::Relaxed)
 }
 
 #[tauri::command]

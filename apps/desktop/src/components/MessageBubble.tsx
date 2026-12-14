@@ -209,7 +209,7 @@ interface Props {
   highlightQuery?: string;
   selectMode?: boolean;
   selected?: boolean;
-  onToggleSelect?: (msgId: string) => void;
+  onToggleSelect?: (msgId: string, shiftKey?: boolean) => void;
   onStartSelect?: (msgId: string) => void;
   onTogglePin?: (msg: MessageDto) => void;
   onReply: (msg: MessageDto) => void;
@@ -2644,7 +2644,12 @@ export const MessageBubble = memo(function MessageBubble({
     <div
       ref={rowRef}
       id={`msg-${msg.msg_id}`}
-      onClick={selectMode && !msg.send_status ? () => onToggleSelect?.(msg.msg_id) : undefined}
+      data-msg-row-id={msg.msg_id}
+      onClick={
+        selectMode && !msg.send_status
+          ? (e) => onToggleSelect?.(msg.msg_id, e.shiftKey)
+          : undefined
+      }
       onDoubleClick={handleRowDoubleClick}
       onMouseEnter={
         canInteractReactions

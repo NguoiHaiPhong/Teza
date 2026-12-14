@@ -2,9 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   filterCustomFoldersByQuery,
-  resolveActiveDropdownCategory,
-  resolveMessagesRailTarget,
-  resolvePrimarySidebarTabs,
+  resolveActiveCustomCategory,
+  resolveClearCategoryTarget,
   summarizeCustomFoldersUnread,
 } from "../src/utils/folderCategoryBar.ts";
 import { translateKey, type AppLang, type TranslationKey } from "../src/i18n/core.ts";
@@ -37,41 +36,30 @@ function makeFolder(overrides: Partial<ChatFolderDto> & { id: string; name: stri
   };
 }
 
-test("resolvePrimarySidebarTabs preserves Priority + Other by default and falls back to All when Low priority is hidden", () => {
-  assert.deepEqual(resolvePrimarySidebarTabs([]), ["priority", "low_priority"]);
-  assert.deepEqual(resolvePrimarySidebarTabs(["cloud"]), ["priority", "low_priority"]);
-  assert.deepEqual(resolvePrimarySidebarTabs(["low_priority"]), ["priority", "all"]);
-  assert.deepEqual(resolvePrimarySidebarTabs(["low_priority", "all"]), ["priority"]);
-});
-
-test("resolveActiveDropdownCategory identifies custom categories, All when in dropdown, and Cloud", () => {
+test("resolveActiveCustomCategory only matches user-created custom categories and excludes built-in views", () => {
   const work = makeFolder({ id: "work", name: "Công việc" });
   const folders = [work];
 
-  assert.deepEqual(
-    resolveActiveDropdownCategory("custom:work", folders, ["priority", "low_priority"]),
-    { kind: "custom", folder: work },
-  );
-  assert.equal(
-    resolveActiveDropdownCategory("custom:deleted", folders, ["priority", "low_priority"]),
-    null,
-  );
-  assert.deepEqual(
-    resolveActiveDropdownCategory("all", folders, ["priority", "low_priority"]),
-    { kind: "all" },
-  );
-  // When `all` is promoted to a primary tab, it should not duplicate inside the dropdown active pill.
-  assert.equal(resolveActiveDropdownCategory("all", folders, ["priority", "all"]), null);
-  assert.deepEqual(
-    resolveActiveDropdownCategory("cloud", folders, ["priority", "low_priority"]),
-    { kind: "cloud" },
-  );
-  assert.equal(resolveActiveDropdownCategory("priority", folders, ["priority", "low_priority"]), null);
-  assert.equal(
-    resolveActiveDropdownCategory("low_priority", folders, ["priority", "low_priority"]),
-    null,
-  );
-  assert.equal(resolveActiveDropdownCategory("archived", folders, ["priority", "low_priority"]), null);
+  assert.deepEqual(resolveActiveCustomCategory("custom:work", folders), work);
+  assert.equal(resolveActiveCustomCategory("custom:deleted", folders), null);
+  assert.equal(resolveActiveCustomCategory("priority", folders), null);
+  assert.equal(resolveActiveCustomCategory("low_priority", folders), null);
+  assert.equal(resolveActiveCustomCategory("all", folders), null);
+  assert.equal(resolveActiveCustomCategory("cloud", folders), null);
+  assert.equal(resolveActiveCustomCategory("archived", folders), null);
+});
+
+test("resolveClearCategoryTarget restores the last visible built-in rail view and falls back to priority", () => {
+  assert.equal(resolveClearCategoryTarget("priority", []), "priority");
+  assert.equal(resolveClearCategoryTarget("low_priority", []), "low_priority");
+  assert.equal(resolveClearCategoryTarget("all", []), "all");
+  assert.equal(resolveClearCategoryTarget("cloud", []), "cloud");
+
+  // Hidden built-in views fall back cleanly to priority
+  assert.equal(resolveClearCategoryTarget("low_priority", ["low_priority"]), "priority");
+  assert.equal(resolveClearCategoryTarget("all", ["all"]), "priority");
+  assert.equal(resolveClearCategoryTarget("cloud", ["cloud"]), "priority");
+  assert.equal(resolveClearCategoryTarget("custom:work", []), "priority");
 });
 
 test("summarizeCustomFoldersUnread deduplicates shared unread threads and excludes muted threads", () => {
@@ -130,30 +118,12 @@ test("filterCustomFoldersByQuery supports Vietnamese accent-insensitive matching
   assert.deepEqual(filterCustomFoldersByQuery(folders, "khong ton tai"), []);
 });
 
-test("resolveMessagesRailTarget restores last active chat category from overlays/cloud and falls back cleanly", () => {
-  const folders = [makeFolder({ id: "work", name: "Công việc" })];
-
-  // Returning from Contacts/AI/MiniApps restores the last active custom category
-  assert.equal(resolveMessagesRailTarget("priority", "custom:work", folders, true), "custom:work");
-  // Returning from Cloud restores last non-cloud category
-  assert.equal(resolveMessagesRailTarget("cloud", "custom:work", folders, false), "custom:work");
-  // Returning from Cloud when the old custom folder was deleted falls back to priority
-  assert.equal(resolveMessagesRailTarget("cloud", "custom:deleted", folders, false), "priority");
-  // Clicking Messages while already on a custom category preserves it so unread toggle works
-  assert.equal(resolveMessagesRailTarget("custom:work", "priority", folders, false), "custom:work");
-  // Returning from Archived restores last chat folder
-  assert.equal(resolveMessagesRailTarget("archived", "low_priority", folders, false), "low_priority");
-});
-
-test("Option A category dropdown i18n keys exist and are non-empty across vi, en, and ko", () => {
+test("custom category dropdown i18n keys exist and are non-empty across vi, en, and ko", () => {
   const keys: TranslationKey[] = [
-    "folderLowPriorityShort",
-    "railMessagesLabel",
     "categoryDropdownLabel",
     "categoryDropdownTooltip",
     "categoryClearFilterTitle",
     "categoryDropdownSearchPlaceholder",
-    "categoryDropdownQuickViewsHeading",
     "categoryDropdownUnreadOnly",
     "categoryDropdownCustomHeading",
     "categoryDropdownEmpty",

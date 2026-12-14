@@ -365,6 +365,12 @@ textarea {
   user-select: none !important;
 }
 
+.teza-select-mode .selectable-text,
+.teza-drag-selecting,
+.teza-drag-selecting * {
+  user-select: none !important;
+}
+
 .wrap-anywhere {
   overflow-wrap: anywhere;
   word-break: break-word;

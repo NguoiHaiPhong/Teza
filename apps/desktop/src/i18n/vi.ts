@@ -2739,6 +2739,16 @@ export const vi = {
   aiSendBtn: "Gửi",
   aiComposerShortcutsHint: "Enter gửi · Shift+Enter xuống dòng · Gõ / xem lệnh nhanh",
   aiDisclaimerNote: "Trợ lý AI có thể mắc sai sót — hãy kiểm chứng thông tin quan trọng.",
+  openInNewWindow: "Mở trong cửa sổ riêng",
+  openInNewWindowTitle: "Mở hội thoại này trong cửa sổ riêng",
+  popoutPinOnTopTitle: "Ghim cửa sổ luôn ở trên cùng",
+  popoutUnpinOnTopTitle: "Bỏ ghim luôn ở trên cùng",
+  popoutOpenInMainTitle: "Mở trong cửa sổ Teza chính",
+  selectModeDragHint: "Giữ kéo chuột trái hoặc Shift+Click để chọn nhanh",
+  recallSelectedBtn: "Thu hồi ({{count}})",
+  recallingSelectedBtn: "Đang thu hồi...",
+  bulkRecallSuccessToast: "Đã thu hồi {{count}} tin nhắn",
+  bulkRecallPartialToast: "Đã thu hồi {{done}}/{{total}} tin nhắn",
 } as const;
 
 export type TranslationKey = keyof typeof vi;

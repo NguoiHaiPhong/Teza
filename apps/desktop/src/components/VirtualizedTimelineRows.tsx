@@ -59,6 +59,12 @@ export interface VirtualizedTimelineHandle {
   getFirstVisibleMeta(relScrollTop: number): { dayKeyStr: string; firstMsgTs: number } | null;
   /** Exact offset of the entry containing `msgId` (handles album tiles cleanly). */
   getEntryOffsetByMsgId(msgId: string): number | null;
+  /**
+   * Map a viewport `clientY` coordinate to the matching `timelineMeta` entry index.
+   * Uses mounted row rects first for pixel accuracy, then falls back to O(log N)
+   * virtual layout offsets when dragging above/below the mounted window or during auto-scroll.
+   */
+  getEntryIndexAtClientY(clientY: number, opts?: { strictRowBounds?: boolean }): number | null;
   /** Current total virtual height of the timeline. */
   getTotalHeight(): number;
   /**
@@ -498,6 +504,85 @@ export const VirtualizedTimelineRows = memo(
           const idx = msgIdToEntryIndexRef.current.get(msgId);
           if (idx === undefined) return null;
           return layoutRef.current.offsets[idx] ?? null;
+        },
+        getEntryIndexAtClientY(clientY: number, opts?: { strictRowBounds?: boolean }) {
+          const meta = timelineMetaRef.current;
+          const total = meta.length;
+          if (total === 0) return null;
+          const strict = Boolean(opts?.strictRowBounds);
+          const curWin = winRef.current;
+          let firstMountedIdx: number | null = null;
+          let firstMountedTop = Infinity;
+          let lastMountedIdx: number | null = null;
+          let lastMountedBottom = -Infinity;
+          let nearestIdx: number | null = null;
+          let nearestDist = Infinity;
+
+          if (curWin.endIndex >= curWin.startIndex) {
+            const start = Math.max(0, curWin.startIndex);
+            const end = Math.min(total - 1, curWin.endIndex);
+            for (let i = start; i <= end; i++) {
+              const vkey = meta[i]?.key;
+              if (!vkey) continue;
+              const node = observedNodesRef.current.get(vkey);
+              if (!node) continue;
+              const rect = node.getBoundingClientRect();
+              if (rect.height <= 0) continue;
+              if (firstMountedIdx === null) {
+                firstMountedIdx = i;
+                firstMountedTop = rect.top;
+              }
+              lastMountedIdx = i;
+              lastMountedBottom = rect.bottom;
+              if (clientY >= rect.top && clientY <= rect.bottom) {
+                return i;
+              }
+              if (!strict) {
+                const dist =
+                  clientY < rect.top ? rect.top - clientY : clientY - rect.bottom;
+                if (dist < nearestDist) {
+                  nearestDist = dist;
+                  nearestIdx = i;
+                }
+              }
+            }
+          }
+
+          // If pointer is inside the vertical span of mounted rows (i.e. inside a small margin gap)
+          if (
+            firstMountedIdx !== null &&
+            lastMountedIdx !== null &&
+            clientY >= firstMountedTop &&
+            clientY <= lastMountedBottom
+          ) {
+            return strict ? null : nearestIdx;
+          }
+
+          // Fall back to virtual layout offsets for coordinates above/below mounted rows
+          const scroller = scrollContainerRef.current;
+          const curLayout = layoutRef.current;
+          if (scroller && curLayout.offsets.length === total) {
+            const scrollerRect = scroller.getBoundingClientRect();
+            const contentTop = messagesContentRef.current?.offsetTop ?? 0;
+            const contentY =
+              scroller.scrollTop -
+              contentTop +
+              (clientY - scrollerRect.top) -
+              topSpacerBiasRef.current;
+            if (contentY <= 0) {
+              return strict ? null : 0;
+            }
+            if (contentY >= curLayout.totalHeight) {
+              return strict ? null : total - 1;
+            }
+            const idx = findFirstVisibleIndex(curLayout.offsets, curLayout.heights, contentY);
+            if (idx >= 0 && idx < total) return idx;
+          }
+
+          if (strict) return null;
+          if (firstMountedIdx !== null && clientY < firstMountedTop) return firstMountedIdx;
+          if (lastMountedIdx !== null && clientY > lastMountedBottom) return lastMountedIdx;
+          return nearestIdx;
         },
         getTotalHeight() {
           return layoutRef.current.totalHeight;

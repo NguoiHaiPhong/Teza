@@ -682,6 +682,7 @@ pub(crate) async fn clear_expired_session(
     reason: String,
     emit_event: bool,
 ) {
+    crate::commands::popout::close_all_chat_popout_windows(app);
     if let Some(ws_arc) = ws_task_arc {
         if let Some(handle) = ws_arc.lock().await.take() {
             abort_handle_if_not_current_task(&handle);
@@ -3037,10 +3038,10 @@ pub(crate) async fn restart_ws_worker(
                         let _ = app.emit("core://typing", &ev);
                     }
                     for ev in presence_events {
-                        let _ = app.emit_to("main", "core://presence-updated", &ev);
+                        let _ = app.emit("core://presence-updated", &ev);
                     }
                     for ev in board_updated_events {
-                        let _ = app.emit_to("main", "core://board-updated", &ev);
+                        let _ = app.emit("core://board-updated", &ev);
                     }
                     if resync_labels {
                         let _ = app.emit("core://labels-updated", ());
@@ -3335,6 +3336,25 @@ pub(crate) fn main_window_hwnd(app: &AppHandle) -> Option<usize> {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = app;
+        None
+    }
+}
+
+pub(crate) fn webview_window_hwnd(
+    window: &tauri::WebviewWindow,
+    app: &AppHandle,
+) -> Option<usize> {
+    #[cfg(target_os = "windows")]
+    {
+        window
+            .hwnd()
+            .ok()
+            .map(|h| h.0 as usize)
+            .or_else(|| main_window_hwnd(app))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, app);
         None
     }
 }

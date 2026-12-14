@@ -28,8 +28,8 @@ use crate::delta::{emit_core_delta, CoreDeltaOp};
 use crate::file_dialog;
 use crate::runtime::{
     chrono_now_ms, clear_expired_session, expired_code, extract_invoke_body_bytes,
-    main_window_hwnd, AppState, AttachmentMetaDto, StagedRawUpload, TempFileGuard,
-    UploadProgressPayload, MAX_STAGED_RAW_UPLOADS, STAGED_RAW_UPLOAD_TTL_MS,
+    main_window_hwnd, webview_window_hwnd, AppState, AttachmentMetaDto, StagedRawUpload,
+    TempFileGuard, UploadProgressPayload, MAX_STAGED_RAW_UPLOADS, STAGED_RAW_UPLOAD_TTL_MS,
 };
 use crate::webapp_accounts;
 
@@ -434,9 +434,10 @@ pub(crate) fn local_demo_attachment_message(
 #[tauri::command]
 pub(crate) async fn pick_attachment_file(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<Option<AttachmentMetaDto>, String> {
-    let owner_hwnd = main_window_hwnd(&app);
+    let owner_hwnd = webview_window_hwnd(&window, &app);
 
     let selected = tokio::task::spawn_blocking(move || file_dialog::pick_single_file(owner_hwnd))
         .await
@@ -467,10 +468,11 @@ pub(crate) async fn pick_attachment_file(
 #[tauri::command]
 pub(crate) async fn pick_image_file(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     title: Option<String>,
 ) -> Result<Option<String>, String> {
-    let owner_hwnd = main_window_hwnd(&app);
+    let owner_hwnd = webview_window_hwnd(&window, &app);
     let selected =
         tokio::task::spawn_blocking(move || file_dialog::pick_image_file(owner_hwnd, title.as_deref()))
             .await
@@ -497,9 +499,10 @@ pub(crate) async fn pick_image_file(
 #[tauri::command]
 pub(crate) async fn pick_attachment_files(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<Vec<AttachmentMetaDto>, String> {
-    let owner_hwnd = main_window_hwnd(&app);
+    let owner_hwnd = webview_window_hwnd(&window, &app);
     let paths = tokio::task::spawn_blocking(move || file_dialog::pick_multiple_files(owner_hwnd))
         .await
         .map_err(|e| format!("Lỗi tác vụ chọn nhiều tệp: {e}"))??;
@@ -814,9 +817,11 @@ pub(crate) fn mark_of_the_web_ads_path(path: &Path) -> PathBuf {
     PathBuf::from(ads)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn save_remote_file(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     url: String,
     suggested_name: String,
@@ -1184,7 +1189,7 @@ pub(crate) async fn save_remote_file(
         },
     );
 
-    let owner_hwnd = main_window_hwnd(&app);
+    let owner_hwnd = webview_window_hwnd(&window, &app);
     let resolved_name_for_dlg = resolved_name.clone();
     let target = match tokio::task::spawn_blocking(move || {
         file_dialog::pick_save_file(owner_hwnd, &resolved_name_for_dlg, resolved_ext.as_deref())
@@ -1323,6 +1328,7 @@ pub(crate) async fn save_remote_file(
 #[tauri::command]
 pub(crate) async fn save_remote_files_batch(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     items: Vec<BatchSaveFileItemInput>,
 ) -> Result<BatchSaveFilesResultDto, String> {
@@ -1338,7 +1344,7 @@ pub(crate) async fn save_remote_files_batch(
         });
     }
 
-    let owner_hwnd = main_window_hwnd(&app);
+    let owner_hwnd = webview_window_hwnd(&window, &app);
     let picked_dir = tokio::task::spawn_blocking(move || {
         file_dialog::pick_directory_with_title(owner_hwnd, "Chọn thư mục lưu các tệp đã chọn")
     })

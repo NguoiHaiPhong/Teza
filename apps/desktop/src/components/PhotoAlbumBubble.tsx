@@ -52,7 +52,7 @@ interface Props {
   selectMode?: boolean;
   selectedMsgIds?: ReadonlySet<string>;
   timeUndoMsgSecs?: number;
-  onToggleSelect?: (msgId: string) => void;
+  onToggleSelect?: (msgId: string, shiftKey?: boolean) => void;
   onStartSelect?: (msgId: string) => void;
   onTogglePin?: (msg: MessageDto) => void;
   onReply: (msg: MessageDto) => void;
@@ -250,6 +250,7 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
     <div
       data-testid="photo-album-bubble"
       data-album-count={messages.length}
+      data-msg-row-id={first.msg_id}
       onMouseEnter={
         canInteractReactions
           ? (e) => scheduleHoverShow({ x: e.clientX, y: e.clientY })
@@ -411,9 +412,11 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
               >
                 <button
                   type="button"
-                  onClick={() => {
+                  data-album-tile-msg-id={photo.msg_id}
+                  onClick={(e) => {
                     if (selectMode) {
-                      onToggleSelect?.(photo.msg_id);
+                      e.stopPropagation();
+                      onToggleSelect?.(photo.msg_id, e.shiftKey);
                       return;
                     }
                     if (normalizedUrl) {

@@ -64,6 +64,7 @@ import {
   PinOff,
   Play,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
   Shield,
@@ -181,7 +182,7 @@ import {
   upsertMsg,
 } from "./utils/threadState";
 import { isImeComposingEvent, matchesSearchQuery, scoreSearchMatch } from "./utils/searchNormalize";
-import { resolveMessagesRailTarget } from "./utils/folderCategoryBar";
+import { resolveClearCategoryTarget } from "./utils/folderCategoryBar";
 import ConversationCategoryBar from "./components/ConversationCategoryBar";
 import {
   buildThreadSearchHaystack,
@@ -265,6 +266,16 @@ import {
   type VirtualizedTimelineHandle,
 } from "./components/VirtualizedTimelineRows";
 import { groupTimelineEntries } from "./utils/albumLayout";
+import {
+  collectRecallableMessages,
+  computeShiftClickSelection,
+  getEntrySelectableMsgIds,
+} from "./utils/dragMessageSelect";
+import { useTimelineDragSelect } from "./hooks/useTimelineDragSelect";
+import {
+  formatPopoutWindowTitle,
+  mergeSingleThreadDraft,
+} from "./utils/popoutWindow";
 import {
   computeAnchorScrollDelta,
   estimateTimelineEntryHeight,
@@ -659,7 +670,17 @@ const DEFAULT_CALL_STATE: CallStateDto = {
   active: null,
 };
 
-export default function App() {
+export interface AppProps {
+  popoutThreadId?: string | null;
+  popoutTitleHint?: string;
+}
+
+export default function App({
+  popoutThreadId = null,
+  popoutTitleHint = "",
+}: AppProps = {}) {
+  const isPopoutMode = Boolean(popoutThreadId);
+  const [popoutAlwaysOnTop, setPopoutAlwaysOnTop] = useState(false);
   const { lang, translateCode, t } = useI18n();
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem("litechat.theme");
@@ -699,7 +720,7 @@ export default function App() {
     null,
   );
   const [categoryDropdownOpen, setCategoryDropdownOpen] = useState(false);
-  const lastNonCloudFolderRef = useRef<string>("priority");
+  const lastBuiltInFolderRef = useRef<FolderFilter>("priority");
   const [hasHiddenPin, setHasHiddenPin] = useState(false);
   const [hiddenPinSearchMatched, setHiddenPinSearchMatched] = useState(false);
   const [hiddenListUnlocked, setHiddenListUnlocked] = useState(false);
@@ -881,6 +902,9 @@ export default function App() {
   const [forwardMessages, setForwardMessages] = useState<MessageDto[]>([]);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedMsgIds, setSelectedMsgIds] = useState<Set<string>>(() => new Set());
+  const [bulkRecalling, setBulkRecalling] = useState(false);
+  const lastSelectAnchorMsgIdRef = useRef<string | null>(null);
+  const orderedSelectableMsgIdsRef = useRef<string[]>([]);
   const [pinnedMessages, setPinnedMessages] = useState<MessageDto[]>([]);
   const [pinnedIdx, setPinnedIdx] = useState(0);
   const [pinnedListOpen, setPinnedListOpen] = useState(false);
@@ -893,7 +917,9 @@ export default function App() {
   const [windowWidth, setWindowWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
   );
-  const [mobilePane, setMobilePane] = useState<"list" | "chat">("list");
+  const [mobilePane, setMobilePane] = useState<"list" | "chat">(() =>
+    isPopoutMode ? "chat" : "list",
+  );
   const [threadRenderLimit, setThreadRenderLimit] = useState(100);
   const [translateCfg, setTranslateCfg] = useState<TranslateConfigSummary | null>(null);
   const [translateModalOpen, setTranslateModalOpen] = useState(false);
@@ -1004,7 +1030,9 @@ export default function App() {
     }
   });
   const [passcodeCfg, setPasscodeCfg] = useState<PasscodeConfig>(() => loadPasscodeConfig());
-  const [isLocked, setIsLocked] = useState<boolean>(() => loadPasscodeConfig().enabled);
+  const [isLocked, setIsLocked] = useState<boolean>(() =>
+    isPopoutMode ? false : loadPasscodeConfig().enabled,
+  );
   const [threadMenuFoldersExpanded, setThreadMenuFoldersExpanded] = useState(false);
   const [threadMenuTtlExpanded, setThreadMenuTtlExpanded] = useState(false);
   const [quickMessages, setQuickMessages] = useState<QuickMessageItemDto[]>([]);
@@ -1349,8 +1377,13 @@ export default function App() {
   selectedIdRef.current = selectedId;
   messagesRef.current = messages;
   folderRef.current = folder;
-  if (folder !== "cloud" && folder !== "archived") {
-    lastNonCloudFolderRef.current = folder;
+  if (
+    folder === "priority" ||
+    folder === "low_priority" ||
+    folder === "all" ||
+    folder === "cloud"
+  ) {
+    lastBuiltInFolderRef.current = folder;
   }
   filterTextRef.current = filterText;
   threadsRef.current = threads;
@@ -1609,7 +1642,7 @@ export default function App() {
     [windowWidth],
   );
   progressiveEscStateRef.current.hasCompactDrawer = Boolean(drawerOpen && layout.autoCompactDrawer);
-  const chatPaneVisible = !(layout.mode === "single" && mobilePane === "list");
+  const chatPaneVisible = isPopoutMode || !(layout.mode === "single" && mobilePane === "list");
   chatPaneVisibleRef.current = chatPaneVisible;
   const prevAutoCompactDrawerRef = useRef(layout.autoCompactDrawer);
 
@@ -1656,11 +1689,52 @@ export default function App() {
   }, [effectiveLocked]);
 
   useEffect(() => {
+    if (isPopoutMode) return;
     void bridge.appSetPasscodeLocked(effectiveLocked).catch(() => undefined);
     if (effectiveLocked) {
       window.dispatchEvent(new CustomEvent("teza:passcode-locked"));
     }
-  }, [effectiveLocked]);
+  }, [effectiveLocked, isPopoutMode]);
+
+  useEffect(() => {
+    if (!isPopoutMode) return;
+    void bridge
+      .appGetPasscodeLocked()
+      .then((locked) => {
+        if (locked && isTauri()) {
+          void getCurrentWindow().close().catch(() => undefined);
+        }
+      })
+      .catch(() => undefined);
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "litechat.theme") {
+        const next = e.newValue;
+        if (next === "night-blue" || next === "dark" || next === "light" || next === "triforce") {
+          setTheme(next);
+        }
+      } else if (e.key === "litechat.fontSize") {
+        const next = e.newValue;
+        if (next === "sm" || next === "md" || next === "lg") {
+          setFontSize(next);
+        }
+      } else if (e.key === "litechat.density") {
+        const next = e.newValue;
+        if (next === "compact" || next === "comfortable") {
+          setDensity(next);
+        }
+      } else if (e.key === "litechat.fx") {
+        setFxEnabled(e.newValue === "1");
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [isPopoutMode]);
+
+  useEffect(() => {
+    if (!selectMode) {
+      lastSelectAnchorMsgIdRef.current = null;
+    }
+  }, [selectMode]);
 
   const hasTimedMute = useMemo(
     () => threads.some((th) => th.is_muted && (th.muted_until_ts ?? 0) > muteTickNow),
@@ -1711,20 +1785,31 @@ export default function App() {
   }, [stickerSuggestEnabled]);
 
   useEffect(() => {
+    if (isPopoutMode) return;
     localStorage.setItem("litechat.closeToTray", closeToTray ? "1" : "0");
     void bridge.setCloseToTray(closeToTray);
-  }, [closeToTray]);
+  }, [closeToTray, isPopoutMode]);
 
   useEffect(() => {
-    const totalUnread = computeTotalUnreadBadge(threads, notifyPrefs);
-    const title = totalUnread > 0 ? `(${totalUnread}) Teza` : "Teza";
+    const title = isPopoutMode
+      ? (() => {
+          const popThread = threads.find((th) => th.id === popoutThreadId);
+          return formatPopoutWindowTitle(
+            popThread?.title || popoutTitleHint || "Teza",
+            popThread?.unread_count ?? 0,
+          );
+        })()
+      : (() => {
+          const totalUnread = computeTotalUnreadBadge(threads, notifyPrefs);
+          return totalUnread > 0 ? `(${totalUnread}) Teza` : "Teza";
+        })();
     document.title = title;
     if (isTauri()) {
       void getCurrentWindow()
         .setTitle(title)
         .catch(() => undefined);
     }
-  }, [threads, notifyPrefs, muteTickNow]);
+  }, [threads, notifyPrefs, muteTickNow, isPopoutMode, popoutThreadId, popoutTitleHint]);
 
   const flushDraftsToStorage = useCallback(() => {
     if (draftsPersistTimerRef.current !== null) {
@@ -1734,12 +1819,21 @@ export default function App() {
     try {
       const uid = myProfileRef.current?.uid;
       const key = getDraftsStorageKey(uid);
+      if (isPopoutMode && popoutThreadId) {
+        const merged = mergeSingleThreadDraft(
+          localStorage.getItem(key),
+          popoutThreadId,
+          draftsSnapshotRef.current[popoutThreadId] ?? "",
+        );
+        localStorage.setItem(key, merged);
+        return;
+      }
       const entries = Object.entries(draftsSnapshotRef.current).slice(-80);
       localStorage.setItem(key, JSON.stringify(Object.fromEntries(entries)));
     } catch {
       // Ignore storage quota errors
     }
-  }, []);
+  }, [isPopoutMode, popoutThreadId]);
 
   const loadedDraftsUidRef = useRef<string | null>(null);
   useEffect(() => {
@@ -1945,7 +2039,7 @@ export default function App() {
   }, [availableUpdate]);
 
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!isTauri() || isPopoutMode) return;
     void getVersion()
       .then(setAppVersion)
       .catch(() => undefined);
@@ -1953,7 +2047,7 @@ export default function App() {
       void checkForUpdates(true);
     }, 4500);
     return () => window.clearTimeout(timer);
-  }, [checkForUpdates]);
+  }, [checkForUpdates, isPopoutMode]);
 
   const availableUpdateVersion = useMemo(
     () => normalizeUpdateVersion(availableUpdate?.version),
@@ -2188,6 +2282,7 @@ export default function App() {
   const isInActiveCall = callState.phase !== "idle";
   useEffect(() => {
     if (
+      isPopoutMode ||
       !authed ||
       !passcodeCfg.enabled ||
       passcodeCfg.autoLockMinutes <= 0 ||
@@ -2254,15 +2349,38 @@ export default function App() {
 
   useEffect(() => {
     if (!selectMode || forwardMessages.length > 0) return;
-    const onEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented && !hasBlockingOverlayRef.current) {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || hasBlockingOverlayRef.current) return;
+      if (e.key === "Escape") {
         e.preventDefault();
         setSelectMode(false);
         setSelectedMsgIds(new Set());
+        lastSelectAnchorMsgIdRef.current = null;
+        return;
+      }
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "c"
+      ) {
+        const active = document.activeElement as HTMLElement | null;
+        if (
+          active &&
+          (active.tagName === "INPUT" ||
+            active.tagName === "TEXTAREA" ||
+            active.isContentEditable)
+        ) {
+          return;
+        }
+        const nativeSelection = window.getSelection()?.toString() ?? "";
+        if (nativeSelection.length > 0) return;
+        e.preventDefault();
+        handleCopySelectedMessagesRef.current();
       }
     };
-    window.addEventListener("keydown", onEsc);
-    return () => window.removeEventListener("keydown", onEsc);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, [selectMode, forwardMessages.length]);
 
   useEffect(() => {
@@ -3850,7 +3968,7 @@ export default function App() {
 
     register(
       bridge.onAiComposeDraft((ev) => {
-        if (disposed || !ev || !ev.thread_id) return;
+        if (disposed || isPopoutMode || !ev || !ev.thread_id) return;
         const tid = ev.thread_id.trim();
         if (!tid) return;
         setDraftForThread(tid, typeof ev.text === "string" ? ev.text : "");
@@ -3869,7 +3987,7 @@ export default function App() {
 
     register(
       bridge.onAiOpenThread((ev) => {
-        if (disposed || !ev || !ev.thread_id) return;
+        if (disposed || isPopoutMode || !ev || !ev.thread_id) return;
         const tid = ev.thread_id.trim();
         if (!tid || effectiveLockedRef.current) return;
         openThreadByIdRef.current(tid);
@@ -3878,7 +3996,7 @@ export default function App() {
 
     register(
       bridge.onMiniAppPreviewDraft((ev) => {
-        if (disposed || !ev || !ev.draft_id || effectiveLockedRef.current) return;
+        if (disposed || isPopoutMode || !ev || !ev.draft_id || effectiveLockedRef.current) return;
         const targetTid = (ev.thread_id || selectedIdRef.current || "").trim() || null;
         setActiveWebAppId(null);
         setWebAppHubOpen(false);
@@ -3924,6 +4042,7 @@ export default function App() {
         if (disposed || !ev || typeof ev.text !== "string") return;
         const tid = (ev.thread_id || selectedIdRef.current || "").trim();
         if (!tid) return;
+        if (isPopoutMode && tid !== popoutThreadId) return;
         const currentDraft = draftsSnapshotRef.current[tid] ?? "";
         const merged = mergeComposerInsertText(
           currentDraft,
@@ -3943,20 +4062,21 @@ export default function App() {
         if (disposed || !ev || !ev.msg_id || effectiveLockedRef.current) return;
         const tid = (ev.thread_id || selectedIdRef.current || "").trim();
         if (!tid) return;
+        if (isPopoutMode && tid !== popoutThreadId) return;
         handleJumpToPipMessageRef.current(tid, ev.msg_id);
       }),
     );
 
     register(
       bridge.onMiniAppChatPostSummaryRequest((ev) => {
-        if (disposed || !ev || !ev.text || effectiveLockedRef.current) return;
+        if (disposed || isPopoutMode || !ev || !ev.text || effectiveLockedRef.current) return;
         setMiniAppPostSummaryReq(ev);
       }),
     );
 
     register(
       bridge.onMiniAppToast((ev) => {
-        if (disposed || !ev || !ev.message || effectiveLockedRef.current) return;
+        if (disposed || isPopoutMode || !ev || !ev.message || effectiveLockedRef.current) return;
         if (ev.tone === "error") {
           showError(ev.message);
         } else {
@@ -4010,7 +4130,7 @@ export default function App() {
   }, [authed, refreshSchedules, setDraftForThread, showScheduleAlert, showSocialNotice]);
 
   useEffect(() => {
-    if (!authed || isLocked || callState.phase !== "incoming_ringing") return;
+    if (isPopoutMode || !authed || isLocked || callState.phase !== "incoming_ringing") return;
     return startIncomingRingtone(notifyPrefs.sound);
   }, [authed, isLocked, callState.phase, notifyPrefs.sound]);
 
@@ -4632,10 +4752,10 @@ export default function App() {
       setUnreadBelow(0);
       setHasMoreHistory(false);
       setHasNewerHistory(false);
-      setMobilePane("list");
-      void bridge.setActiveThread(null);
+      setMobilePane(isPopoutMode ? "chat" : "list");
+      if (!isPopoutMode) void bridge.setActiveThread(null);
     }
-  }, [commitOutbox, replacePendingAttachments, flushDraftsToStorage]);
+  }, [commitOutbox, replacePendingAttachments, flushDraftsToStorage, isPopoutMode]);
 
   const removeThreadLocallyRef = useRef(removeGroupThreadLocally);
   removeThreadLocallyRef.current = removeGroupThreadLocally;
@@ -4812,17 +4932,48 @@ export default function App() {
           setThreads(snap.threads);
           setCustomFolders(snap.folders);
           setHasHiddenPin(Boolean(snap.has_hidden_pin));
-          if (!selectedIdRef.current && snap.selected_thread_id) {
-            bootstrappedMessagesRef.current = {
-              threadId: snap.selected_thread_id,
-              messages: snap.initial_messages,
-              hasMore: Boolean(snap.has_more_messages),
-            };
-            setSelectedId(snap.selected_thread_id);
+          if (isPopoutMode && popoutThreadId) {
+            if (snap.selected_thread_id === popoutThreadId) {
+              bootstrappedMessagesRef.current = {
+                threadId: popoutThreadId,
+                messages: snap.initial_messages,
+                hasMore: Boolean(snap.has_more_messages),
+              };
+            }
+            setSelectedId(popoutThreadId);
+            setAuthed(true);
+            if (!snap.threads.some((th) => th.id === popoutThreadId)) {
+              void bridge
+                .listThreads("all")
+                .then((allList) => {
+                  const found = allList.find((th) => th.id === popoutThreadId);
+                  if (found) {
+                    setThreads((prev) =>
+                      prev.some((th) => th.id === found.id) ? prev : [...prev, found],
+                    );
+                  }
+                })
+                .catch(() => undefined);
+            }
+          } else {
+            if (!selectedIdRef.current && snap.selected_thread_id) {
+              bootstrappedMessagesRef.current = {
+                threadId: snap.selected_thread_id,
+                messages: snap.initial_messages,
+                hasMore: Boolean(snap.has_more_messages),
+              };
+              setSelectedId(snap.selected_thread_id);
+            }
+            setAuthed(true);
+            void syncRemoteThreads();
           }
-          setAuthed(true);
-          void syncRemoteThreads();
         } else {
+          if (isPopoutMode) {
+            if (isTauri()) {
+              void getCurrentWindow().close().catch(() => undefined);
+            }
+            return;
+          }
           if (snap.auth.status === "expired") {
             setQrError(snap.auth.reason);
           }
@@ -4830,33 +4981,41 @@ export default function App() {
         }
       })
       .catch((err) => {
+        if (isPopoutMode) {
+          showError(err);
+          return;
+        }
         setQrError(String(err));
         void refreshQr();
       })
       .finally(() => {
         setAuthChecking(false);
       });
-  }, [refreshQr, syncRemoteThreads]);
+  }, [refreshQr, syncRemoteThreads, isPopoutMode, popoutThreadId, showError]);
 
-  const completeMarkReadForThread = useCallback((tid: string) => {
-    if (pendingMarkReadRef.current === tid) {
-      pendingMarkReadRef.current = null;
-    }
-    threadsRef.current = applyThreadReadSync(threadsRef.current, tid, false);
-    void bridge.markRead(tid);
-    if (
-      tid === selectedIdRef.current &&
-      authedRef.current &&
-      !isLockedRef.current &&
-      !hasActiveWebAppRef.current &&
-      !webAppHubOpenRef.current &&
-      !aiChatOpenRef.current &&
-      chatPaneVisibleRef.current
-    ) {
-      void bridge.setActiveThread(tid);
-    }
-    setThreads((prev) => applyThreadReadSync(prev, tid, false));
-  }, []);
+  const completeMarkReadForThread = useCallback(
+    (tid: string) => {
+      if (pendingMarkReadRef.current === tid) {
+        pendingMarkReadRef.current = null;
+      }
+      threadsRef.current = applyThreadReadSync(threadsRef.current, tid, false);
+      void bridge.markRead(tid);
+      if (
+        !isPopoutMode &&
+        tid === selectedIdRef.current &&
+        authedRef.current &&
+        !isLockedRef.current &&
+        !hasActiveWebAppRef.current &&
+        !webAppHubOpenRef.current &&
+        !aiChatOpenRef.current &&
+        chatPaneVisibleRef.current
+      ) {
+        void bridge.setActiveThread(tid);
+      }
+      setThreads((prev) => applyThreadReadSync(prev, tid, false));
+    },
+    [isPopoutMode],
+  );
 
   const tryAutoMarkReadActiveThread = useCallback(() => {
     const tid = selectedIdRef.current;
@@ -4900,7 +5059,9 @@ export default function App() {
       const now = Date.now();
       if (!force && now - lastWakeCatchupAt < 60_000) return;
       lastWakeCatchupAt = now;
-      void syncRemoteThreads();
+      if (!isPopoutMode) {
+        void syncRemoteThreads();
+      }
       const curTid = selectedIdRef.current;
       if (curTid && !hasNewerHistoryRef.current) {
         void bridge
@@ -4996,12 +5157,16 @@ export default function App() {
 
   const openThreadById = useCallback(
     (tid: string) => {
+      if (isPopoutMode && popoutThreadId && tid !== popoutThreadId) {
+        void bridge.focusMainWindowThread(tid).catch(showError);
+        return;
+      }
       leaveWebApps();
       selectAndRevealThread(tid, { forceScroll: true });
       setActiveThreadRootId(null);
       setMobilePane("chat");
     },
-    [leaveWebApps, selectAndRevealThread],
+    [isPopoutMode, popoutThreadId, showError, leaveWebApps, selectAndRevealThread],
   );
   openThreadByIdRef.current = openThreadById;
 
@@ -5145,6 +5310,12 @@ export default function App() {
           setQrStatus(tRef.current("qrStatusAuthFailed"));
         }),
         listen<string>("core://auth-expired", (ev) => {
+          if (isPopoutMode) {
+            if (isTauri()) {
+              void getCurrentWindow().close().catch(() => undefined);
+            }
+            return;
+          }
           setAuthed(false);
           resetSessionUi();
           setConnStatus("reconnecting");
@@ -5309,7 +5480,7 @@ export default function App() {
                 void reloadLatestMessages(msg.thread_id);
               } else if (!isBlockedSticker && !msg.suppress_unread) {
                 pendingMarkReadRef.current = msg.thread_id;
-                void bridge.setActiveThread(null);
+                if (!isPopoutMode) void bridge.setActiveThread(null);
                 setUnreadBelow((n) => n + 1);
                 setShowScrollDown(true);
               }
@@ -5334,11 +5505,11 @@ export default function App() {
                   completeMarkReadForThread(msg.thread_id);
                 } else if (!isBlockedSticker && !msg.suppress_unread) {
                   pendingMarkReadRef.current = msg.thread_id;
-                  void bridge.setActiveThread(null);
+                  if (!isPopoutMode) void bridge.setActiveThread(null);
                 }
               } else if (wasPendingMarkRead) {
                 pendingMarkReadRef.current = null;
-                if (authedRef.current && chatVisible) {
+                if (!isPopoutMode && authedRef.current && chatVisible) {
                   void bridge.setActiveThread(msg.thread_id);
                 }
               }
@@ -5389,7 +5560,20 @@ export default function App() {
             resetBuzzStreak(buzzStreaksRef.current, msg.thread_id);
           }
           if (!msg.is_outgoing && isBuzzMessage(msg) && prefs.buzz && !matchedThread?.is_hidden) {
-            if (isRecent) {
+            if (isPopoutMode) {
+              if (isRecent && msg.thread_id === popoutThreadId) {
+                if (buzzShakeTimerRef.current !== null) {
+                  window.clearTimeout(buzzShakeTimerRef.current);
+                  buzzShakeTimerRef.current = null;
+                }
+                setBuzzShaking(false);
+                window.requestAnimationFrame(() => setBuzzShaking(true));
+                buzzShakeTimerRef.current = window.setTimeout(() => {
+                  buzzShakeTimerRef.current = null;
+                  setBuzzShaking(false);
+                }, 1200);
+              }
+            } else if (isRecent) {
               const streak = recordIncomingBuzz(
                 buzzStreaksRef.current,
                 msg.thread_id,
@@ -5500,7 +5684,7 @@ export default function App() {
                 }
               }
             }
-          } else if (isRecent) {
+          } else if (isRecent && !isPopoutMode) {
             const { showPopup, playSound } = shouldNotifyMessage({
               msg,
               thread: matchedThread,
@@ -5721,6 +5905,7 @@ export default function App() {
                 (el!.scrollHeight <= el!.clientHeight + 1 ||
                   el!.scrollHeight - el!.scrollTop - el!.clientHeight < 90);
               if (
+                !isPopoutMode &&
                 authedRef.current &&
                 !isLockedRef.current &&
                 !hasActiveWebAppRef.current &&
@@ -5731,7 +5916,7 @@ export default function App() {
               ) {
                 void bridge.setActiveThread(thread_id);
               }
-            } else {
+            } else if (!isPopoutMode) {
               void bridge.setActiveThread(null);
             }
           }
@@ -5903,7 +6088,7 @@ export default function App() {
           localCameraEncoderRef.current?.requestKeyframe();
         }),
         listen<string>("core://open-thread", (ev) => {
-          if (!ev.payload) return;
+          if (isPopoutMode || !ev.payload) return;
           if (isLockedRef.current) {
             pendingOpenThreadIdRef.current = ev.payload;
             return;
@@ -6925,10 +7110,10 @@ export default function App() {
       completeMarkReadForThread(selectedId);
     } else if (initUnread === 0) {
       pendingMarkReadRef.current = null;
-      void bridge.setActiveThread(null);
+      if (!isPopoutMode) void bridge.setActiveThread(null);
     } else {
       pendingMarkReadRef.current = selectedId;
-      void bridge.setActiveThread(null);
+      if (!isPopoutMode) void bridge.setActiveThread(null);
     }
     setInChatSearchOpen(false);
     setInChatSearchQuery("");
@@ -7662,10 +7847,51 @@ export default function App() {
     }
   }, [selectedId, visibleThreads, threadRenderLimit]);
 
-  const activeThread = useMemo(
-    () => threads.find((t) => t.id === selectedId) ?? null,
-    [threads, selectedId],
+  const activeThread = useMemo(() => {
+    const found = threads.find((t) => t.id === selectedId);
+    if (found) return found;
+    if (isPopoutMode && popoutThreadId && selectedId === popoutThreadId) {
+      const fallback: ThreadDto = {
+        id: popoutThreadId,
+        kind: popoutThreadId === "cloud-me" ? "cloud" : "direct",
+        title: popoutTitleHint || popoutThreadId,
+        avatar: "",
+        last_preview: "",
+        last_ts: 0,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false,
+        is_archived: false,
+        is_hidden: false,
+        is_low_priority: false,
+      };
+      return fallback;
+    }
+    return null;
+  }, [threads, selectedId, isPopoutMode, popoutThreadId, popoutTitleHint]);
+
+  const handleOpenChatPopout = useCallback(
+    (target: { id: string; title?: string }) => {
+      if (!target.id) return;
+      void bridge.openChatPopoutWindow(target.id, target.title).catch(showError);
+    },
+    [showError],
   );
+
+  const handleTogglePopoutAlwaysOnTop = useCallback(() => {
+    if (!isTauri()) return;
+    const next = !popoutAlwaysOnTop;
+    void getCurrentWindow()
+      .setAlwaysOnTop(next)
+      .then(() => setPopoutAlwaysOnTop(next))
+      .catch(showError);
+  }, [popoutAlwaysOnTop, showError]);
+
+  const handleFocusPopoutInMain = useCallback(() => {
+    const tid = activeThread?.id || popoutThreadId;
+    if (!tid) return;
+    void bridge.focusMainWindowThread(tid).catch(showError);
+  }, [activeThread?.id, popoutThreadId, showError]);
   const showDirectHistoryRestoreBanner = useMemo(
     () =>
       shouldShowDirectHistoryRestoreBanner({
@@ -8051,6 +8277,11 @@ export default function App() {
     [archivedThreads, muteTickNow],
   );
 
+  const visibleBuiltInFolders = useMemo(
+    () => FOLDERS.filter((item) => item.id === "priority" || !hiddenBuiltInFolders.includes(item.id)),
+    [hiddenBuiltInFolders],
+  );
+
   const handleToggleBuiltInFolder = useCallback(
     (id: BuiltInRailFolderId) => {
       setHiddenBuiltInFolders((prev) => {
@@ -8361,7 +8592,7 @@ export default function App() {
     prevChatObscuredRef.current = obscured;
 
     if (!authed || !selectedId || obscured) {
-      void bridge.setActiveThread(null);
+      if (!isPopoutMode) void bridge.setActiveThread(null);
       return;
     }
 
@@ -8370,7 +8601,7 @@ export default function App() {
     const activeThreadUnread =
       threadsRef.current.find((t) => t.id === selectedId)?.unread_count ?? 0;
     if (pendingMarkReadRef.current !== selectedId && activeThreadUnread === 0) {
-      void bridge.setActiveThread(selectedId);
+      if (!isPopoutMode) void bridge.setActiveThread(selectedId);
       return;
     }
 
@@ -9601,6 +9832,7 @@ export default function App() {
           setUnreadDividerCount(0);
           setUnreadBelow(0);
           if (
+            !isPopoutMode &&
             authedRef.current &&
             !isLockedRef.current &&
             !hasActiveWebAppRef.current &&
@@ -9664,6 +9896,7 @@ export default function App() {
           setUnreadDividerCount(0);
           setUnreadBelow(0);
           if (
+            !isPopoutMode &&
             authedRef.current &&
             !isLockedRef.current &&
             !hasActiveWebAppRef.current &&
@@ -10775,19 +11008,57 @@ export default function App() {
     [showError, completeMarkReadForThread],
   );
 
-  const handleToggleSelectMsg = useCallback((msgId: string) => {
+  const handleToggleSelectMsg = useCallback((msgId: string, shiftKey = false) => {
     setSelectedMsgIds((prev) => {
+      if (shiftKey && lastSelectAnchorMsgIdRef.current) {
+        return computeShiftClickSelection({
+          currentSelection: prev,
+          anchorMsgId: lastSelectAnchorMsgIdRef.current,
+          targetMsgId: msgId,
+          orderedSelectableMsgIds: orderedSelectableMsgIdsRef.current,
+        });
+      }
       const next = new Set(prev);
       if (next.has(msgId)) next.delete(msgId);
       else next.add(msgId);
       return next;
     });
+    lastSelectAnchorMsgIdRef.current = msgId;
   }, []);
 
   const handleStartSelect = useCallback((msgId: string) => {
     setSelectMode(true);
     setSelectedMsgIds(new Set([msgId]));
+    lastSelectAnchorMsgIdRef.current = msgId;
   }, []);
+
+  const handleCopySelectedMessages = useCallback(() => {
+    const copyableList = messagesRef.current.filter(
+      (x) => selectedMsgIds.has(x.msg_id) && !x.is_recalled,
+    );
+    const lines = copyableList
+      .map((x) => getDisplayBodyText(x).trim())
+      .filter((line) => line.length > 0);
+    if (lines.length === 0) return;
+    void copyTextReliable(lines.join("\n"))
+      .then(() => {
+        showSocialNotice(
+          lang === "en"
+            ? `Copied ${lines.length} message${lines.length > 1 ? "s" : ""}`
+            : lang === "ko"
+              ? `메시지 ${lines.length}개를 복사했습니다`
+              : `Đã sao chép ${lines.length} tin nhắn`,
+          "success",
+        );
+        setSelectMode(false);
+        setSelectedMsgIds(new Set());
+        lastSelectAnchorMsgIdRef.current = null;
+      })
+      .catch(showError);
+  }, [lang, selectedMsgIds, showError, showSocialNotice]);
+
+  const handleCopySelectedMessagesRef = useRef(handleCopySelectedMessages);
+  handleCopySelectedMessagesRef.current = handleCopySelectedMessages;
 
   const handleBulkDeleteSelected = useCallback(async () => {
     const targetTid = selectedIdRef.current;
@@ -10811,6 +11082,62 @@ export default function App() {
       showError(err);
     }
   }, [selectedMsgIds, showError, refreshPinnedMessages]);
+
+  const handleBulkRecallSelected = useCallback(
+    async (targets: MessageDto[]) => {
+      const targetTid = selectedIdRef.current;
+      if (!targetTid || targets.length === 0 || bulkRecalling) return;
+      setBulkRecalling(true);
+      try {
+        let recalledCount = 0;
+        let touchedAttachment = false;
+        let touchedPin = false;
+        let lastErr: unknown = null;
+        for (const target of targets) {
+          const msgTid = target.thread_id || targetTid;
+          try {
+            const updated = await bridge.recallMessage(msgTid, target.msg_id);
+            recalledCount += 1;
+            if (target.attachment_url) touchedAttachment = true;
+            if (pinnedMsgIdsRef.current.has(updated.msg_id)) touchedPin = true;
+            if (selectedIdRef.current === msgTid) {
+              setMessages((list) => upsertMsg(list, updated));
+            }
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+        if (selectedIdRef.current === targetTid) {
+          if (touchedAttachment) setDetailsRefreshTick((n) => n + 1);
+          if (touchedPin) void refreshPinnedMessages(targetTid);
+        }
+        if (recalledCount === 0) {
+          if (lastErr) showError(lastErr);
+          return;
+        }
+        setSelectMode(false);
+        setSelectedMsgIds(new Set());
+        if (recalledCount === targets.length) {
+          showSocialNotice(
+            tRef.current("bulkRecallSuccessToast", { count: recalledCount }),
+            "success",
+          );
+        } else {
+          showSocialNotice(
+            tRef.current("bulkRecallPartialToast", {
+              done: recalledCount,
+              total: targets.length,
+            }),
+            "warn",
+          );
+          if (lastErr) showError(lastErr);
+        }
+      } finally {
+        setBulkRecalling(false);
+      }
+    },
+    [bulkRecalling, refreshPinnedMessages, showError, showSocialNotice],
+  );
 
   const handleOpenStickerStore = useCallback((cateId?: number | null) => {
     setStickerStoreInitialCateId(cateId && cateId > 0 ? cateId : null);
@@ -11965,6 +12292,40 @@ export default function App() {
     unreadDividerCount,
     activeThreadKindForLayout,
   ]);
+
+  const { entrySelectableIds, orderedSelectableMsgIds } = useMemo(() => {
+    const byEntry: string[][] = new Array(timelineMeta.length);
+    const flat: string[] = [];
+    for (let i = 0; i < timelineMeta.length; i++) {
+      const ids = getEntrySelectableMsgIds(timelineMeta[i].entry, {
+        blockedStickerRules: blockedStickersCfg.rules,
+        blockedStickerMode: blockedStickersCfg.mode,
+      });
+      byEntry[i] = ids;
+      for (const id of ids) {
+        flat.push(id);
+      }
+    }
+    return { entrySelectableIds: byEntry, orderedSelectableMsgIds: flat };
+  }, [timelineMeta, blockedStickersCfg.rules, blockedStickersCfg.mode]);
+  orderedSelectableMsgIdsRef.current = orderedSelectableMsgIds;
+
+  const { handleTimelineMouseDown, handleTimelineClickCapture } = useTimelineDragSelect({
+    enabled: Boolean(authed && !effectiveLocked && activeThread && !hasBlockingOverlay),
+    selectMode,
+    selectedMsgIds,
+    scrollContainerRef,
+    messagesContentRef,
+    virtualTimelineRef,
+    stickToBottomRef,
+    entrySelectableIds,
+    msgIdToEntryIndex,
+    onSetSelectMode: setSelectMode,
+    onSetSelectedMsgIds: setSelectedMsgIds,
+    onUpdateLastAnchor: (msgId) => {
+      lastSelectAnchorMsgIdRef.current = msgId;
+    },
+  });
 
   // Track viewport height of scrollContainerRef cleanly across window/drawer resizes.
   useEffect(() => {
@@ -14655,6 +15016,7 @@ export default function App() {
         />
       </Suspense>
       {/* Column 1: Folder Rail */}
+      {!isPopoutMode && (
       <aside
         className={`tf-rail relative z-10 shrink-0 flex-col overflow-hidden ${
           layout.mode === "single"
@@ -14698,37 +15060,46 @@ export default function App() {
         </div>
 
         <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto px-1.5 py-1.5">
-          {(() => {
-            const overlayOpen = Boolean(
-              activeWebApp || webAppHubVisible || miniAppFullVisible || aiChatOpen || contactsOpen,
-            );
-            const active = !overlayOpen && folder !== "cloud";
-            const supportsUnread = supportsFolderKeyUnreadFilter(folder);
-            const unreadFilterActive = active && folderUnreadOnly && supportsUnread;
-            const totalChatUnread = countFolderUnread(threads, "all", customFolders, muteTickNow);
-            const messagesLabel = t("railMessagesLabel");
-            const messagesTitle =
+          {visibleBuiltInFolders.map((item) => {
+            const Icon = item.icon;
+            const active =
+              !activeWebApp &&
+              !webAppHubVisible &&
+              !miniAppFullVisible &&
+              !contactsOpen &&
+              !aiChatOpen &&
+              folder === item.id;
+            const folderDisplayedInSidebar =
+              !activeWebApp &&
+              !webAppHubVisible &&
+              !miniAppFullVisible &&
+              !contactsOpen &&
+              !aiChatOpen &&
+              folder === item.id;
+            const supportsUnread = supportsFolderKeyUnreadFilter(item.id);
+            const unreadFilterActive = folderDisplayedInSidebar && folderUnreadOnly && supportsUnread;
+            const badge =
+              item.id === "all"
+                ? 0
+                : countFolderUnread(threads, item.id, customFolders, muteTickNow);
+            const itemLabel = t(item.labelKey);
+            const itemTitle =
               active && supportsUnread
                 ? unreadFilterActive
-                  ? t("railUnreadHintActive", { label: messagesLabel })
-                  : t("railUnreadHintClickToFilter", { label: messagesLabel })
-                : messagesLabel;
+                  ? t("railUnreadHintActive", { label: itemLabel })
+                  : t("railUnreadHintClickToFilter", { label: itemLabel })
+                : itemLabel;
             const isTextOnly = railDisplayMode === "text-only";
             return (
               <button
+                key={item.id}
                 type="button"
-                data-testid="rail-messages-btn"
+                data-testid={`rail-folder-${item.id}`}
                 onClick={() => {
                   setCategoryDropdownOpen(false);
-                  const targetKey = resolveMessagesRailTarget(
-                    folder,
-                    lastNonCloudFolderRef.current,
-                    customFolders,
-                    overlayOpen,
-                  );
-                  handleRailFolderClick(targetKey);
+                  handleRailFolderClick(item.id);
                 }}
-                title={messagesTitle}
+                title={itemTitle}
                 className={`tf-rail-btn ${active ? "tf-rail-btn-active" : ""} relative flex w-full shrink-0 rounded-xl ${
                   railDisplayMode === "icon-only"
                     ? "flex-col items-center justify-center py-2.5"
@@ -14742,7 +15113,7 @@ export default function App() {
                   boxShadow: unreadFilterActive ? "inset 0 0 0 1.5px var(--accent)" : undefined,
                 }}
               >
-                {!isTextOnly && <MessageSquare className="h-5 w-5 shrink-0" />}
+                {!isTextOnly && <Icon className="h-5 w-5 shrink-0" />}
                 {railDisplayMode !== "icon-only" && (
                   <span
                     className={
@@ -14751,7 +15122,7 @@ export default function App() {
                         : "line-clamp-2 max-w-full px-0.5 text-center text-[11px] leading-[1.15]"
                     }
                   >
-                    {messagesLabel}
+                    {itemLabel}
                   </span>
                 )}
                 {unreadFilterActive && (
@@ -14767,7 +15138,7 @@ export default function App() {
                     <Filter className="h-2 w-2" />
                   </span>
                 )}
-                {totalChatUnread > 0 && (
+                {badge > 0 && (
                   <span
                     className={
                       isTextOnly
@@ -14776,60 +15147,12 @@ export default function App() {
                     }
                     style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
                   >
-                    {totalChatUnread > 99 ? "99+" : totalChatUnread}
+                    {badge > 99 ? "99+" : badge}
                   </span>
                 )}
               </button>
             );
-          })()}
-
-          {!hiddenBuiltInFolders.includes("cloud") &&
-            (() => {
-              const active =
-                !activeWebApp &&
-                !webAppHubVisible &&
-                !miniAppFullVisible &&
-                !contactsOpen &&
-                !aiChatOpen &&
-                folder === "cloud";
-              const cloudLabel = t("folderCloud");
-              const isTextOnly = railDisplayMode === "text-only";
-              return (
-                <button
-                  type="button"
-                  data-testid="rail-cloud-btn"
-                  onClick={() => {
-                    setCategoryDropdownOpen(false);
-                    handleRailFolderClick("cloud");
-                  }}
-                  title={cloudLabel}
-                  className={`tf-rail-btn ${active ? "tf-rail-btn-active" : ""} relative flex w-full shrink-0 rounded-xl ${
-                    railDisplayMode === "icon-only"
-                      ? "flex-col items-center justify-center py-2.5"
-                      : isTextOnly
-                        ? "flex-row items-center justify-between gap-1 py-2 pl-3 pr-2 text-left text-[12px] font-medium"
-                        : "flex-col items-center justify-center gap-1 py-2 text-xs font-medium"
-                  }`}
-                  style={{
-                    background: active ? "var(--rail-active-bg)" : undefined,
-                    color: active ? "var(--rail-text-active)" : "var(--rail-text)",
-                  }}
-                >
-                  {!isTextOnly && <Bookmark className="h-5 w-5 shrink-0" />}
-                  {railDisplayMode !== "icon-only" && (
-                    <span
-                      className={
-                        isTextOnly
-                          ? "min-w-0 flex-1 truncate text-left leading-tight"
-                          : "line-clamp-2 max-w-full px-0.5 text-center text-[11px] leading-[1.15]"
-                      }
-                    >
-                      {cloudLabel}
-                    </span>
-                  )}
-                </button>
-              );
-            })()}
+          })}
 
           <div className="my-1 h-px w-8 shrink-0" style={{ background: "var(--border-subtle)" }} />
           {(() => {
@@ -15138,8 +15461,9 @@ export default function App() {
           </button>
         </div>
       </aside>
+      )}
 
-      {activeWebApp ? (
+      {!isPopoutMode && activeWebApp ? (
         <Suspense fallback={webAppStageFallback}>
           <WebAppWorkspace
             app={activeWebApp}
@@ -15313,6 +15637,7 @@ export default function App() {
       ) : (
         <>
       {/* Column 2: Resizable / Auto-Collapsing Thread List */}
+      {!isPopoutMode && (
       <section
         className={`relative z-10 shrink-0 flex-col ${
           layout.mode === "single"
@@ -15351,7 +15676,6 @@ export default function App() {
                 folderUnreadOnly={folderUnreadOnly}
                 canFilterCurrentFolderUnread={canFilterCurrentFolderUnread}
                 activeFolderUnreadCount={activeFolderUnreadCount}
-                hiddenBuiltInFolders={hiddenBuiltInFolders}
                 customFolders={customFolders}
                 threads={threads}
                 muteTickNow={muteTickNow}
@@ -15360,8 +15684,12 @@ export default function App() {
                 renderFolderIcon={renderFolderIcon}
                 onSelectFolder={handleRailFolderClick}
                 onClearCategory={() => {
-                  prevFolderKeyRef.current = "priority";
-                  setFolder("priority");
+                  const target = resolveClearCategoryTarget(
+                    lastBuiltInFolderRef.current,
+                    hiddenBuiltInFolders,
+                  );
+                  prevFolderKeyRef.current = target;
+                  setFolder(target);
                   setFolderUnreadOnly(false);
                   setUnreadFilterPreservedId(null);
                   sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
@@ -15641,7 +15969,6 @@ export default function App() {
                 folderUnreadOnly={folderUnreadOnly}
                 canFilterCurrentFolderUnread={canFilterCurrentFolderUnread}
                 activeFolderUnreadCount={activeFolderUnreadCount}
-                hiddenBuiltInFolders={hiddenBuiltInFolders}
                 customFolders={customFolders}
                 threads={threads}
                 muteTickNow={muteTickNow}
@@ -15650,8 +15977,12 @@ export default function App() {
                 renderFolderIcon={renderFolderIcon}
                 onSelectFolder={handleRailFolderClick}
                 onClearCategory={() => {
-                  prevFolderKeyRef.current = "priority";
-                  setFolder("priority");
+                  const target = resolveClearCategoryTarget(
+                    lastBuiltInFolderRef.current,
+                    hiddenBuiltInFolders,
+                  );
+                  prevFolderKeyRef.current = target;
+                  setFolder(target);
                   setFolderUnreadOnly(false);
                   setUnreadFilterPreservedId(null);
                   sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
@@ -15671,31 +16002,6 @@ export default function App() {
                 }}
               />
             )}
-            {!filterText.trim() &&
-              !isHiddenListVisible &&
-              canFilterCurrentFolderUnread &&
-              !folderUnreadOnly &&
-              activeFolderUnreadCount > 0 && (
-                <div className="mt-2 flex items-center justify-start">
-                  <button
-                    type="button"
-                    data-testid="unread-quick-toggle-pill"
-                    onClick={() => {
-                      setFolderUnreadOnly(true);
-                      sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
-                    }}
-                    className="hover-menu inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-semibold transition"
-                    style={{
-                      background: "var(--accent-soft)",
-                      color: "var(--accent)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    <Filter className="h-3 w-3 shrink-0" />
-                    <span>{t("unreadFilterQuickPill", { count: activeFolderUnreadCount })}</span>
-                  </button>
-                </div>
-              )}
           </div>
         )}
 
@@ -16630,8 +16936,9 @@ export default function App() {
           }}
         />
       </section>
+      )}
 
-      {layout.mode === "full" && (
+      {!isPopoutMode && layout.mode === "full" && (
         <div
           role="separator"
           aria-orientation="vertical"
@@ -16677,7 +16984,7 @@ export default function App() {
       {/* Column 3: Chat Stage */}
       <main
         className={`@container relative z-10 min-w-0 flex-1 flex-col ${
-          layout.mode === "single" && mobilePane === "list" ? "hidden" : "flex"
+          !isPopoutMode && layout.mode === "single" && mobilePane === "list" ? "hidden" : "flex"
         }`}
       >
         {buzzToast && (
@@ -16939,7 +17246,7 @@ export default function App() {
               }}
             >
               <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                {layout.mode === "single" && (
+                {!isPopoutMode && layout.mode === "single" && (
                   <button
                     type="button"
                     onClick={() => setMobilePane("list")}
@@ -17342,6 +17649,62 @@ export default function App() {
                 >
                   <Search className="h-4 w-4" />
                 </button>
+                {isPopoutMode ? (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="popout-always-on-top-btn"
+                      onClick={handleTogglePopoutAlwaysOnTop}
+                      title={
+                        popoutAlwaysOnTop
+                          ? t("popoutUnpinOnTopTitle")
+                          : t("popoutPinOnTopTitle")
+                      }
+                      aria-label={
+                        popoutAlwaysOnTop
+                          ? t("popoutUnpinOnTopTitle")
+                          : t("popoutPinOnTopTitle")
+                      }
+                      aria-pressed={popoutAlwaysOnTop}
+                      className="shrink-0 rounded-lg p-2 transition hover:opacity-80"
+                      style={{
+                        color: popoutAlwaysOnTop ? "var(--accent)" : "var(--text-secondary)",
+                        background: popoutAlwaysOnTop ? "var(--accent-soft)" : "transparent",
+                      }}
+                    >
+                      {popoutAlwaysOnTop ? (
+                        <PinOff className="h-4 w-4" />
+                      ) : (
+                        <Pin className="h-4 w-4" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="popout-open-in-main-btn"
+                      onClick={handleFocusPopoutInMain}
+                      title={t("popoutOpenInMainTitle")}
+                      aria-label={t("popoutOpenInMainTitle")}
+                      className="shrink-0 rounded-lg p-2 transition hover:opacity-80"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <MessageSquare className="h-4 w-4" />
+                    </button>
+                  </>
+                ) : (
+                  isTauri() && (
+                    <button
+                      type="button"
+                      data-testid="chat-header-popout-btn"
+                      onClick={() => handleOpenChatPopout(activeThread)}
+                      title={t("openInNewWindowTitle")}
+                      aria-label={t("openInNewWindowTitle")}
+                      className="shrink-0 rounded-lg p-2 transition hover:opacity-80"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <ExternalLink className="h-4 w-4" />
+                    </button>
+                  )
+                )}
                 <button
                   onClick={() => {
                     if (activeThreadRootId) {
@@ -17949,6 +18312,8 @@ export default function App() {
               <div
                 ref={scrollContainerRef}
                 style={{ overflowAnchor: "none" }}
+                onMouseDown={handleTimelineMouseDown}
+                onClickCapture={handleTimelineClickCapture}
                 onWheel={(e) => {
                   if (e.deltaY < 0) stickToBottomRef.current = false;
                 }}
@@ -18023,7 +18388,9 @@ export default function App() {
                     e.clipboardData.setData("text/plain", cleanText);
                   }
                 }}
-                className="relative flex-1 overflow-y-auto px-5 py-2.5"
+                className={`relative flex-1 overflow-y-auto px-5 py-2.5 ${
+                  selectMode ? "teza-select-mode" : ""
+                }`}
               >
               {loadingMessages && messages.length === 0 && (
                 <div className="flex h-full items-center justify-center gap-2 text-[14px]" style={{ color: "var(--text-secondary)" }}>
@@ -18167,8 +18534,13 @@ export default function App() {
                   borderTop: "1px solid var(--border-subtle)",
                 }}
               >
-                <div className="text-[14px] font-medium">
-                  {t("selectedMessagesCount", { count: selectedMsgIds.size })}
+                <div className="flex min-w-0 flex-col">
+                  <div className="text-[14px] font-medium">
+                    {t("selectedMessagesCount", { count: selectedMsgIds.size })}
+                  </div>
+                  <div className="hidden text-[11px] @[540px]:block" style={{ color: "var(--text-secondary)" }}>
+                    {t("selectModeDragHint")}
+                  </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {(() => {
@@ -18176,6 +18548,11 @@ export default function App() {
                       (x) => selectedMsgIds.has(x.msg_id) && !x.is_recalled,
                     );
                     const forwardableList = copyableList.filter((x) => !x.send_status);
+                    const recallableList = collectRecallableMessages(
+                      forwardableList,
+                      activeThread.kind,
+                      shareFileLimits.time_undomsg_secs,
+                    );
                     const downloadableItems = collectDownloadableBatchItems(copyableList);
                     const batchBusy = batchDownloadProgress !== null;
                     return (
@@ -18243,26 +18620,7 @@ export default function App() {
                           type="button"
                           data-testid="select-mode-copy-btn"
                           disabled={copyableList.length === 0}
-                          onClick={() => {
-                            const lines = copyableList
-                              .map((x) => getDisplayBodyText(x).trim())
-                              .filter((line) => line.length > 0);
-                            if (lines.length === 0) return;
-                            void copyTextReliable(lines.join("\n"))
-                              .then(() => {
-                                showSocialNotice(
-                                  lang === "en"
-                                    ? `Copied ${lines.length} message${lines.length > 1 ? "s" : ""}`
-                                    : lang === "ko"
-                                      ? `메시지 ${lines.length}개를 복사했습니다`
-                                      : `Đã sao chép ${lines.length} tin nhắn`,
-                                  "success",
-                                );
-                                setSelectMode(false);
-                                setSelectedMsgIds(new Set());
-                              })
-                              .catch(showError);
-                          }}
+                          onClick={handleCopySelectedMessages}
                           className="hover-surface flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13.5px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45"
                           style={{
                             background: "var(--bg-surface)",
@@ -18284,6 +18642,32 @@ export default function App() {
                           <Forward className="h-4 w-4" />
                           <span>{t("forwardSelected")}</span>
                         </button>
+                        {activeThread.kind !== "cloud" && recallableList.length > 0 && (
+                          <button
+                            type="button"
+                            data-testid="select-mode-recall-btn"
+                            disabled={bulkRecalling}
+                            onClick={() => void handleBulkRecallSelected(recallableList)}
+                            className="hover-surface flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13.5px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45"
+                            style={{
+                              background: "var(--bg-surface)",
+                              color: "var(--status-warn-text)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            {bulkRecalling ? (
+                              <>
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                                <span>{t("recallingSelectedBtn")}</span>
+                              </>
+                            ) : (
+                              <>
+                                <RotateCcw className="h-4 w-4" />
+                                <span>{t("recallSelectedBtn", { count: recallableList.length })}</span>
+                              </>
+                            )}
+                          </button>
+                        )}
                       </>
                     );
                   })()}
@@ -20116,6 +20500,23 @@ export default function App() {
           }}
           onClick={(e) => e.stopPropagation()}
         >
+          {isTauri() && (
+            <>
+              <button
+                type="button"
+                data-testid="thread-menu-open-popout-btn"
+                onClick={() => {
+                  const target = threadMenu.thread;
+                  setThreadMenu(null);
+                  handleOpenChatPopout(target);
+                }}
+                className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
+              >
+                <ExternalLink className="h-3.5 w-3.5" /> {t("openInNewWindow")}
+              </button>
+              <div className="my-1 h-px" style={{ background: "var(--border-subtle)" }} />
+            </>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -21628,6 +22029,7 @@ export default function App() {
         )}
 
       {authed &&
+        !isPopoutMode &&
         !isLocked &&
         callState.phase === "incoming_ringing" &&
         callState.active && (
