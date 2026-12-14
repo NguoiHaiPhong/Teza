@@ -236,12 +236,24 @@ export function computeUploadPercent(
 }
 
 /**
+ * Returns `true` when an upload progress event signals that the upload has finished
+ * (completed, failed, or cancelled) and should be cleared across all open windows.
+ */
+export function isTerminalUploadStage(stage: string | null | undefined): boolean {
+  return stage === "done" || stage === "error" || stage === "cancelled";
+}
+
+/**
  * Immutably upsert an active upload entry into the progress list by `upload_id`.
+ * Terminal stages (`"done"`, `"error"`, `"cancelled"`) automatically remove the entry.
  */
 export function upsertUploadProgress(
   list: readonly UploadProgressEntry[],
   entry: UploadProgressEntry,
 ): UploadProgressEntry[] {
+  if (isTerminalUploadStage(entry.stage)) {
+    return removeUploadProgress(list, entry.upload_id);
+  }
   const idx = list.findIndex((item) => item.upload_id === entry.upload_id);
   if (idx === -1) {
     return [...list, entry];

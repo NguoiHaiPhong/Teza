@@ -345,6 +345,7 @@ import {
 import {
   DEFAULT_SHARE_FILE_LIMITS,
   normalizeShareFileLimits,
+  isTerminalUploadStage,
   removeUploadProgress,
   upsertUploadProgress,
 } from "./utils/uploadLimits";
@@ -3762,7 +3763,13 @@ export default function App({
     let unlisten: (() => void) | undefined;
     void bridge
       .onUploadProgress((payload) => {
-        if (cancelled || cancelledUploadIdsRef.current.has(payload.upload_id)) return;
+        if (cancelled) return;
+        if (isTerminalUploadStage(payload.stage)) {
+          cancelledUploadIdsRef.current.delete(payload.upload_id);
+          setActiveUploads((prev) => removeUploadProgress(prev, payload.upload_id));
+          return;
+        }
+        if (cancelledUploadIdsRef.current.has(payload.upload_id)) return;
         setActiveUploads((prev) => upsertUploadProgress(prev, payload));
       })
       .then((fn) => {

@@ -9,6 +9,7 @@ import {
   DEFAULT_SHAREFILE_CHUNK_SIZE_BYTES,
   extractFileExtension,
   formatFileSizeLimit,
+  isTerminalUploadStage,
   MAX_SHARE_CHUNK_BYTES,
   MAX_SHARE_FILE_SIZE_MB,
   MIN_SHARE_CHUNK_BYTES,
@@ -246,6 +247,18 @@ test("upsertUploadProgress and removeUploadProgress maintain active list immutab
     list.map((entry) => entry.upload_id),
     ["u2"],
   );
+
+  // Terminal stages ("done" / "error" / "cancelled") clear finalizing 99% entries across all windows
+  assert.equal(isTerminalUploadStage("uploading"), false);
+  assert.equal(isTerminalUploadStage("finalizing"), false);
+  assert.equal(isTerminalUploadStage("done"), true);
+  assert.equal(isTerminalUploadStage("error"), true);
+  assert.equal(isTerminalUploadStage("cancelled"), true);
+
+  list = upsertUploadProgress(list, { ...second, bytes_sent: 20 * MB, stage: "finalizing" });
+  assert.equal(computeUploadPercent(list[0]), 99);
+  list = upsertUploadProgress(list, { ...second, bytes_sent: 0, total_bytes: 0, stage: "done" });
+  assert.deepEqual(list, []);
 });
 
 test("ReplyThreadPanel & Composer wire dynamic upload limits, baseThreadId upload filtering, and @[540px] strip layout", () => {

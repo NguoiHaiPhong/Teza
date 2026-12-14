@@ -741,8 +741,12 @@ pub(crate) fn allocate_unique_batch_path(
     }
 }
 
-pub(crate) fn emit_download_progress(app: &AppHandle, payload: DownloadProgressPayload) {
-    let _ = app.emit("core://download-progress", payload);
+pub(crate) fn emit_download_progress(
+    app: &AppHandle,
+    target_label: &str,
+    payload: DownloadProgressPayload,
+) {
+    let _ = app.emit_to(target_label, "core://download-progress", payload);
 }
 
 pub(crate) fn normalize_saved_lookup_path(path: &Path) -> PathBuf {
@@ -853,8 +857,11 @@ pub(crate) async fn save_remote_file(
         _ => None,
     };
 
+    let caller_label = window.label().to_string();
+
     emit_download_progress(
         &app,
+        &caller_label,
         DownloadProgressPayload {
             id: dl_id.clone(),
             file_name: initial_name.clone(),
@@ -888,6 +895,7 @@ pub(crate) async fn save_remote_file(
                 let msg = e.to_string();
                 emit_download_progress(
                     &app,
+                    &caller_label,
                     DownloadProgressPayload {
                         id: dl_id,
                         file_name: initial_name,
@@ -905,6 +913,7 @@ pub(crate) async fn save_remote_file(
         let total = data.len() as u64;
         emit_download_progress(
             &app,
+            &caller_label,
             DownloadProgressPayload {
                 id: dl_id.clone(),
                 file_name: initial_name.clone(),
@@ -951,6 +960,7 @@ pub(crate) async fn save_remote_file(
             Err(msg) => {
                 emit_download_progress(
                     &app,
+                    &caller_label,
                     DownloadProgressPayload {
                         id: dl_id,
                         file_name: initial_name,
@@ -974,6 +984,7 @@ pub(crate) async fn save_remote_file(
             let msg = "Phiên tài khoản đã thay đổi".to_string();
             emit_download_progress(
                 &app,
+                &caller_label,
                 DownloadProgressPayload {
                     id: dl_id,
                     file_name: initial_name,
@@ -996,6 +1007,7 @@ pub(crate) async fn save_remote_file(
             let msg = "Phiên tài khoản đã thay đổi".to_string();
             emit_download_progress(
                 &app,
+                &caller_label,
                 DownloadProgressPayload {
                     id: dl_id,
                     file_name: initial_name,
@@ -1011,6 +1023,7 @@ pub(crate) async fn save_remote_file(
         }
         let kind_hint = infer_media_kind_for_download(&suggested_name, &effective_url);
         let app_prog = app.clone();
+        let caller_label_prog = caller_label.clone();
         let dl_id_prog = dl_id.clone();
         let initial_name_prog = initial_name.clone();
         let msg_ref_borrowed = msg_ref_owned
@@ -1030,6 +1043,7 @@ pub(crate) async fn save_remote_file(
             move |bytes, total| {
                 emit_download_progress(
                     &app_prog,
+                    &caller_label_prog,
                     DownloadProgressPayload {
                         id: dl_id_prog.clone(),
                         file_name: initial_name_prog.clone(),
@@ -1050,6 +1064,7 @@ pub(crate) async fn save_remote_file(
                 let msg = e.to_string();
                 emit_download_progress(
                     &app,
+                    &caller_label,
                     DownloadProgressPayload {
                         id: dl_id,
                         file_name: initial_name,
@@ -1069,6 +1084,7 @@ pub(crate) async fn save_remote_file(
             let msg = "Phiên tài khoản đã thay đổi".to_string();
             emit_download_progress(
                 &app,
+                &caller_label,
                 DownloadProgressPayload {
                     id: dl_id,
                     file_name: initial_name,
@@ -1086,6 +1102,7 @@ pub(crate) async fn save_remote_file(
         let total = obj.size_bytes;
         emit_download_progress(
             &app,
+            &caller_label,
             DownloadProgressPayload {
                 id: dl_id.clone(),
                 file_name: initial_name.clone(),
@@ -1105,6 +1122,7 @@ pub(crate) async fn save_remote_file(
                 let msg = "Phiên tài khoản đã thay đổi".to_string();
                 emit_download_progress(
                     &app,
+                    &caller_label,
                     DownloadProgressPayload {
                         id: dl_id,
                         file_name: initial_name,
@@ -1177,6 +1195,7 @@ pub(crate) async fn save_remote_file(
 
     emit_download_progress(
         &app,
+        &caller_label,
         DownloadProgressPayload {
             id: dl_id.clone(),
             file_name: resolved_name.clone(),
@@ -1200,6 +1219,7 @@ pub(crate) async fn save_remote_file(
         Ok(Err(msg)) => {
             emit_download_progress(
                 &app,
+                &caller_label,
                 DownloadProgressPayload {
                     id: dl_id,
                     file_name: resolved_name,
@@ -1217,6 +1237,7 @@ pub(crate) async fn save_remote_file(
             let msg = format!("Lỗi hộp thoại lưu tệp: {e}");
             emit_download_progress(
                 &app,
+                &caller_label,
                 DownloadProgressPayload {
                     id: dl_id,
                     file_name: resolved_name,
@@ -1234,6 +1255,7 @@ pub(crate) async fn save_remote_file(
     let Some(path) = target else {
         emit_download_progress(
             &app,
+            &caller_label,
             DownloadProgressPayload {
                 id: dl_id,
                 file_name: resolved_name,
@@ -1261,6 +1283,7 @@ pub(crate) async fn save_remote_file(
     if let Err(msg) = write_res {
         emit_download_progress(
             &app,
+            &caller_label,
             DownloadProgressPayload {
                 id: dl_id,
                 file_name: resolved_name,
@@ -1306,6 +1329,7 @@ pub(crate) async fn save_remote_file(
 
     emit_download_progress(
         &app,
+        &caller_label,
         DownloadProgressPayload {
             id: dl_id,
             file_name: saved_name.clone(),
@@ -1494,7 +1518,8 @@ pub(crate) async fn save_remote_files_batch(
             }
         }
 
-        let _ = app.emit(
+        let _ = app.emit_to(
+            window.label(),
             "core://batch-save-progress",
             BatchSaveProgressPayload {
                 done: idx + 1,
@@ -2044,6 +2069,39 @@ pub(crate) async fn dispatch_file_companion_caption(
     }
 }
 
+/// RAII guard captured by upload progress callbacks so every open window (main + pop-outs)
+/// always receives a terminal `"done"` event when an upload completes, fails, or is cancelled,
+/// preventing stale 99% `"finalizing"` progress strips in sibling windows.
+struct UploadProgressFinishGuard {
+    app: AppHandle,
+    upload_id: Option<String>,
+    thread_id: String,
+    file_name: String,
+    emitted_any: Arc<AtomicBool>,
+}
+
+impl Drop for UploadProgressFinishGuard {
+    fn drop(&mut self) {
+        if !self.emitted_any.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(ref uid) = self.upload_id else {
+            return;
+        };
+        let _ = self.app.emit(
+            "core://upload-progress",
+            UploadProgressPayload {
+                upload_id: uid.clone(),
+                thread_id: self.thread_id.clone(),
+                file_name: self.file_name.clone(),
+                bytes_sent: 0,
+                total_bytes: 0,
+                stage: "done".to_string(),
+            },
+        );
+    }
+}
+
 fn make_upload_progress_callback(
     app: AppHandle,
     upload_id: Option<String>,
@@ -2051,8 +2109,16 @@ fn make_upload_progress_callback(
     file_name: String,
 ) -> impl Fn(u64, u64, &str) + Send + Sync {
     let throttle_state = Arc::new(std::sync::Mutex::new((None::<Instant>, String::new())));
+    let emitted_any = Arc::new(AtomicBool::new(false));
+    let finish_guard = UploadProgressFinishGuard {
+        app: app.clone(),
+        upload_id: upload_id.clone(),
+        thread_id: thread_id.clone(),
+        file_name: file_name.clone(),
+        emitted_any: emitted_any.clone(),
+    };
     move |bytes_sent: u64, total_bytes: u64, stage: &str| {
-        let Some(ref uid) = upload_id else {
+        let Some(ref uid) = finish_guard.upload_id else {
             return;
         };
         let should_emit = {
@@ -2074,12 +2140,13 @@ fn make_upload_progress_callback(
             }
         };
         if should_emit {
-            let _ = app.emit(
+            finish_guard.emitted_any.store(true, Ordering::Release);
+            let _ = finish_guard.app.emit(
                 "core://upload-progress",
                 UploadProgressPayload {
                     upload_id: uid.clone(),
-                    thread_id: thread_id.clone(),
-                    file_name: file_name.clone(),
+                    thread_id: finish_guard.thread_id.clone(),
+                    file_name: finish_guard.file_name.clone(),
                     bytes_sent,
                     total_bytes,
                     stage: stage.to_string(),
