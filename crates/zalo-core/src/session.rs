@@ -580,11 +580,17 @@ pub enum MediaDownloadError {
     ForbiddenSvg,
     #[error("Từ chối tải tệp từ URL không nằm trong danh sách CDN tin cậy ({origin})")]
     UntrustedUrl { origin: String },
+    #[error("Tệp vượt quá giới hạn tải tự động ({size_bytes} > {limit_bytes} bytes)")]
+    SizeLimitExceeded { size_bytes: u64, limit_bytes: u64 },
 }
 
 impl MediaDownloadError {
     pub fn is_cdn_expired(&self) -> bool {
         matches!(self, Self::CdnExpired { .. })
+    }
+
+    pub fn is_size_limit_exceeded(&self) -> bool {
+        matches!(self, Self::SizeLimitExceeded { .. })
     }
 }
 

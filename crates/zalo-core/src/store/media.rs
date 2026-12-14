@@ -66,6 +66,14 @@ pub struct MediaVaultStatsDto {
     pub thumb_bytes: u64,
     pub cloud_synced_count: u64,
     pub cloud_total_bytes: u64,
+    /// Local non-thumbnail bytes whose Zalo CDN URL is expired and which have no Google Drive
+    /// backup (e.g., relinked Zalo PC history). Excluded from LRU cache quota eviction so old
+    /// irreplaceable history never starves or evicts recent `<14d` live media.
+    #[serde(default)]
+    pub protected_history_bytes: u64,
+    /// Local unpinned non-thumbnail bytes eligible for automatic LRU cache eviction.
+    #[serde(default)]
+    pub evictable_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -956,20 +964,41 @@ impl MessageStore {
         let stats = self.conn.query_row(
             r#"
             SELECT
-                COALESCE(SUM(CASE WHEN local_state = 1 THEN size_bytes ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN local_state = 1 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN local_state = 1 AND pin_count > 0 THEN size_bytes ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN local_state = 1 AND pin_count > 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN local_state = 1 AND LOWER(kind) IN ('image', 'photo', 'gif', 'sticker') THEN size_bytes ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN local_state = 1 AND LOWER(kind) = 'video' THEN size_bytes ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN local_state = 1 AND LOWER(kind) IN ('voice', 'audio') THEN size_bytes ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN local_state = 1 AND LOWER(kind) NOT IN ('image', 'photo', 'gif', 'sticker', 'video', 'voice', 'audio', 'thumb') THEN size_bytes ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN local_state = 1 AND LOWER(kind) = 'thumb' THEN size_bytes ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN cloud_file_id IS NOT NULL AND cloud_file_id != '' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN cloud_file_id IS NOT NULL AND cloud_file_id != '' THEN size_bytes ELSE 0 END), 0)
-            FROM media_objects
+                COALESCE(SUM(CASE WHEN o.local_state = 1 THEN o.size_bytes ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN o.local_state = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN o.local_state = 1 AND o.pin_count > 0 THEN o.size_bytes ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN o.local_state = 1 AND o.pin_count > 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN o.local_state = 1 AND LOWER(o.kind) IN ('image', 'photo', 'gif', 'sticker') THEN o.size_bytes ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN o.local_state = 1 AND LOWER(o.kind) = 'video' THEN o.size_bytes ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN o.local_state = 1 AND LOWER(o.kind) IN ('voice', 'audio') THEN o.size_bytes ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN o.local_state = 1 AND LOWER(o.kind) NOT IN ('image', 'photo', 'gif', 'sticker', 'video', 'voice', 'audio', 'thumb') THEN o.size_bytes ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN o.local_state = 1 AND LOWER(o.kind) = 'thumb' THEN o.size_bytes ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN o.cloud_file_id IS NOT NULL AND o.cloud_file_id != '' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN o.cloud_file_id IS NOT NULL AND o.cloud_file_id != '' THEN o.size_bytes ELSE 0 END), 0),
+                COALESCE(SUM(CASE
+                    WHEN o.local_state = 1
+                     AND LOWER(o.kind) != 'thumb'
+                     AND (o.cloud_file_id IS NULL OR o.cloud_file_id = '')
+                     AND EXISTS (
+                         SELECT 1 FROM message_media mm
+                         WHERE mm.sha256 = o.sha256 AND mm.cdn_status = ?1
+                     )
+                    THEN o.size_bytes ELSE 0 END), 0),
+                COALESCE(SUM(CASE
+                    WHEN o.local_state = 1
+                     AND o.pin_count = 0
+                     AND LOWER(o.kind) != 'thumb'
+                     AND NOT (
+                         (o.cloud_file_id IS NULL OR o.cloud_file_id = '')
+                         AND EXISTS (
+                             SELECT 1 FROM message_media mm
+                             WHERE mm.sha256 = o.sha256 AND mm.cdn_status = ?1
+                         )
+                     )
+                    THEN o.size_bytes ELSE 0 END), 0)
+            FROM media_objects o
             "#,
-            [],
+            params![MEDIA_CDN_STATUS_EXPIRED],
             |r| {
                 Ok(MediaVaultStatsDto {
                     total_bytes: r.get::<_, i64>(0)?.max(0) as u64,
@@ -983,6 +1012,8 @@ impl MessageStore {
                     thumb_bytes: r.get::<_, i64>(8)?.max(0) as u64,
                     cloud_synced_count: r.get::<_, i64>(9)?.max(0) as u64,
                     cloud_total_bytes: r.get::<_, i64>(10)?.max(0) as u64,
+                    protected_history_bytes: r.get::<_, i64>(11)?.max(0) as u64,
+                    evictable_bytes: r.get::<_, i64>(12)?.max(0) as u64,
                 })
             },
         )?;

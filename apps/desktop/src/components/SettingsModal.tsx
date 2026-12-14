@@ -1246,9 +1246,15 @@ export function SettingsModal({
   };
 
   const storageBusy = storageLoading || storageSaving || storageClearing || storagePickingDir;
+  const storageManagedCacheBytes = storageStats
+    ? Math.max(0, storageStats.total_bytes - (storageStats.protected_history_bytes ?? 0))
+    : 0;
   const storageQuotaPercent =
     storageConfig && storageConfig.quota_mb > 0 && storageStats
-      ? Math.min(100, Math.round((storageStats.total_bytes / (storageConfig.quota_mb * 1024 * 1024)) * 100))
+      ? Math.min(
+          100,
+          Math.round((storageManagedCacheBytes / (storageConfig.quota_mb * 1024 * 1024)) * 100),
+        )
       : null;
 
   const activeTitleKey = NAV_TABS.find((tab) => tab.id === activeTab)?.labelKey;
@@ -3418,6 +3424,18 @@ export function SettingsModal({
                                 {t("storagePinnedSummary", {
                                   count: storageStats?.pinned_count ?? 0,
                                   size: formatStorageBytes(storageStats?.pinned_bytes ?? 0),
+                                })}
+                              </div>
+                            )}
+                            {(storageStats?.protected_history_bytes ?? 0) > 0 && (
+                              <div
+                                className="text-[11.5px]"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {t("storageProtectedHistorySummary", {
+                                  size: formatStorageBytes(
+                                    storageStats?.protected_history_bytes ?? 0,
+                                  ),
                                 })}
                               </div>
                             )}

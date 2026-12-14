@@ -1030,11 +1030,35 @@ fn quick_count_media_files(dir: &Path, depth: usize, cap: usize) -> usize {
 
 /// Auto-detect standard Zalo PC unencrypted media directories:
 /// - `%USERPROFILE%\Documents\Zalo Received Files` (+ OneDrive variants)
+/// - `%USERPROFILE%\Downloads\Zalo Received Files` (+ OneDrive variants)
 /// - `%APPDATA%\ZaloData\media\<account>\ZaloDownloads` (modern Zalo PC)
 /// - `%LocalAppData%\ZaloPC\<account>\ZaloDownloads` (legacy Zalo PC)
 ///
 /// Strictly inspects ONLY media folders — never touches encrypted SQLite DBs, keys, or cookies.
 pub fn detect_local_zalo_media_dirs() -> Vec<DetectedZaloMediaDirDto> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let onedrive_roots: Vec<PathBuf> = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
+        .into_iter()
+        .filter_map(|k| std::env::var_os(k).map(PathBuf::from))
+        .collect();
+    let roaming_app = std::env::var_os("APPDATA").map(PathBuf::from);
+    let local_app = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    detect_local_zalo_media_dirs_with_roots(
+        home.as_deref(),
+        &onedrive_roots,
+        roaming_app.as_deref(),
+        local_app.as_deref(),
+    )
+}
+
+pub(crate) fn detect_local_zalo_media_dirs_with_roots(
+    home: Option<&Path>,
+    onedrive_roots: &[PathBuf],
+    roaming_app: Option<&Path>,
+    local_app: Option<&Path>,
+) -> Vec<DetectedZaloMediaDirDto> {
     let mut out = Vec::new();
     let mut seen = HashSet::<String>::new();
 
@@ -1055,29 +1079,35 @@ pub fn detect_local_zalo_media_dirs() -> Vec<DetectedZaloMediaDirDto> {
         });
     };
 
-    // 1. User Documents\Zalo Received Files (and OneDrive Documents if redirected)
-    if let Some(home) = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-    {
+    // 1. User Documents & Downloads `Zalo Received Files` (modern Zalo PC defaults to Downloads on
+    //    many setups, while legacy versions used Documents; also check OneDrive redirected roots).
+    if let Some(home) = home {
         push_if_exists(
             home.join("Documents").join("Zalo Received Files"),
             "Zalo Received Files (Documents)".to_string(),
             "zalo_received_files",
         );
+        push_if_exists(
+            home.join("Downloads").join("Zalo Received Files"),
+            "Zalo Received Files (Downloads)".to_string(),
+            "zalo_received_files",
+        );
     }
-    for env_key in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
-        if let Some(od) = std::env::var_os(env_key).map(PathBuf::from) {
-            push_if_exists(
-                od.join("Documents").join("Zalo Received Files"),
-                "Zalo Received Files (OneDrive)".to_string(),
-                "zalo_received_files",
-            );
-        }
+    for od in onedrive_roots {
+        push_if_exists(
+            od.join("Documents").join("Zalo Received Files"),
+            "Zalo Received Files (OneDrive)".to_string(),
+            "zalo_received_files",
+        );
+        push_if_exists(
+            od.join("Downloads").join("Zalo Received Files"),
+            "Zalo Received Files (OneDrive Downloads)".to_string(),
+            "zalo_received_files",
+        );
     }
 
     // 2. Modern Zalo PC: `%APPDATA%\ZaloData\media\<account_dir>\ZaloDownloads`
-    if let Some(roaming_app) = std::env::var_os("APPDATA").map(PathBuf::from) {
+    if let Some(roaming_app) = roaming_app {
         let zalo_media_root = roaming_app.join("ZaloData").join("media");
         if let Ok(entries) = fs::read_dir(&zalo_media_root) {
             for entry in entries.flatten() {
@@ -1102,7 +1132,7 @@ pub fn detect_local_zalo_media_dirs() -> Vec<DetectedZaloMediaDirDto> {
     }
 
     // 3. Legacy Zalo PC: `%LocalAppData%\ZaloPC\<account_dir>\ZaloDownloads`
-    if let Some(local_app) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+    if let Some(local_app) = local_app {
         let zalo_pc_root = local_app.join("ZaloPC");
         if let Ok(entries) = fs::read_dir(&zalo_pc_root) {
             for entry in entries.flatten() {
@@ -2418,5 +2448,47 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn detect_local_zalo_media_dirs_finds_downloads_and_documents_zalo_received_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "teza_detect_zrf_downloads_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = tmp.join("user");
+        let onedrive = tmp.join("onedrive");
+        let doc_zrf = home.join("Documents").join("Zalo Received Files");
+        let dl_zrf = home.join("Downloads").join("Zalo Received Files");
+        let od_dl_zrf = onedrive.join("Downloads").join("Zalo Received Files");
+        fs::create_dir_all(&doc_zrf).unwrap();
+        fs::create_dir_all(&dl_zrf).unwrap();
+        fs::create_dir_all(&od_dl_zrf).unwrap();
+        fs::write(doc_zrf.join("img.jpg"), b"123").unwrap();
+        fs::write(dl_zrf.join("doc1.pdf"), b"123").unwrap();
+        fs::write(dl_zrf.join("doc2.xlsx"), b"123").unwrap();
+        fs::write(od_dl_zrf.join("sheet.xlsx"), b"123").unwrap();
+
+        let detected = detect_local_zalo_media_dirs_with_roots(
+            Some(&home),
+            std::slice::from_ref(&onedrive),
+            None,
+            None,
+        );
+        assert_eq!(detected.len(), 3);
+        // Sorted by file count descending -> Downloads (2 files) first!
+        assert_eq!(detected[0].label, "Zalo Received Files (Downloads)");
+        assert_eq!(detected[0].kind, "zalo_received_files");
+        assert_eq!(detected[0].estimated_files, 2);
+        let labels: HashSet<&str> = detected.iter().map(|d| d.label.as_str()).collect();
+        assert!(labels.contains("Zalo Received Files (Documents)"));
+        assert!(labels.contains("Zalo Received Files (Downloads)"));
+        assert!(labels.contains("Zalo Received Files (OneDrive Downloads)"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

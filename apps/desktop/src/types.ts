@@ -724,6 +724,8 @@ export interface MediaVaultStatsDto {
   thumb_bytes: number;
   cloud_synced_count: number;
   cloud_total_bytes: number;
+  protected_history_bytes?: number;
+  evictable_bytes?: number;
 }
 
 export interface LocalThreadStorageUsageDto {
@@ -1790,6 +1792,20 @@ export interface PhotoSyncCoverageDto {
   vault_quota_mb: number;
   quota_near_limit: boolean;
   gdrive_connected: boolean;
+  total_media?: number;
+  cached_local_media?: number;
+  cached_local_files?: number;
+  cached_local_videos?: number;
+  cached_local_voices?: number;
+  recent_uncached_media?: number;
+  recent_uncached_files?: number;
+  recent_uncached_videos?: number;
+  recent_uncached_voices?: number;
+  cloud_alive_uncached_media?: number;
+  older_expired_uncached_media?: number;
+  cloud_backed_media?: number;
+  protected_history_bytes?: number;
+  evictable_cache_bytes?: number;
 }
 
 export interface RecentMediaCacheStatusDto {
@@ -1800,6 +1816,7 @@ export interface RecentMediaCacheStatusDto {
   cached: number;
   expired: number;
   failed: number;
+  skipped_too_large?: number;
   paused_quota: boolean;
   error_message: string | null;
 }

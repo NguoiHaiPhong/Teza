@@ -531,6 +531,28 @@ export default function PhoneHistorySyncPanel({
         )
       : 0;
 
+  const totalMedia = photoCoverage ? (photoCoverage.total_media ?? photoCoverage.total_photos) : 0;
+  const cachedLocalMedia = photoCoverage
+    ? (photoCoverage.cached_local_media ?? photoCoverage.cached_local_photos)
+    : 0;
+  const recentUncachedMedia = photoCoverage
+    ? (photoCoverage.recent_uncached_media ?? photoCoverage.recent_uncached_photos)
+    : 0;
+  const cloudAliveUncachedMedia = photoCoverage?.cloud_alive_uncached_media ?? 0;
+  const downloadableLiveMedia = recentUncachedMedia + cloudAliveUncachedMedia;
+  const olderExpiredUncachedMedia = photoCoverage
+    ? (photoCoverage.older_expired_uncached_media ?? photoCoverage.older_uncached_photos)
+    : 0;
+  const cloudBackedMedia = photoCoverage
+    ? (photoCoverage.cloud_backed_media ?? photoCoverage.cloud_backed_photos)
+    : 0;
+  const protectedHistoryBytes = photoCoverage?.protected_history_bytes ?? 0;
+  const managedCacheBytes = photoCoverage
+    ? (photoCoverage.evictable_cache_bytes ??
+        Math.max(0, photoCoverage.vault_used_bytes - protectedHistoryBytes))
+    : 0;
+  const skippedTooLarge = recentCache?.skipped_too_large ?? 0;
+
   return (
     <div className="space-y-3">
       {/* Card 1: Phone-to-PC Message Sync V2 */}
@@ -890,8 +912,8 @@ export default function PhoneHistorySyncPanel({
         )}
       </div>
 
-      {/* Card 1.5: Photo Sync Coverage & Background Recent (<14d) Photo Rescue */}
-      {photoCoverage && photoCoverage.total_photos > 0 && (
+      {/* Card 1.5: Transparent Media Coverage & Background Live Media Rescue */}
+      {photoCoverage && totalMedia > 0 && (
         <div
           className="space-y-3 rounded-xl p-3.5"
           style={{
@@ -910,7 +932,7 @@ export default function PhoneHistorySyncPanel({
                   color: "var(--text-secondary)",
                 }}
               >
-                {photoCoverage.total_photos.toLocaleString()}
+                {totalMedia.toLocaleString()}
               </span>
             </div>
             <button
@@ -944,7 +966,14 @@ export default function PhoneHistorySyncPanel({
                 className="mt-0.5 text-sm font-semibold"
                 style={{ color: "var(--status-success-text, #34d399)" }}
               >
-                {photoCoverage.cached_local_photos.toLocaleString()}
+                {cachedLocalMedia.toLocaleString()}
+              </div>
+              <div className="mt-0.5 text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
+                {t("mediaCoverageCachedBreakdown", {
+                  photos: photoCoverage.cached_local_photos.toLocaleString(),
+                  files: (photoCoverage.cached_local_files ?? 0).toLocaleString(),
+                  videos: (photoCoverage.cached_local_videos ?? 0).toLocaleString(),
+                })}
               </div>
             </div>
 
@@ -959,8 +988,22 @@ export default function PhoneHistorySyncPanel({
                 {t("photoCoverageRecentLabel")}
               </div>
               <div className="mt-0.5 text-sm font-semibold" style={{ color: "var(--accent)" }}>
-                {photoCoverage.recent_uncached_photos.toLocaleString()}
+                {downloadableLiveMedia.toLocaleString()}
               </div>
+              {downloadableLiveMedia > 0 && (
+                <div className="mt-0.5 text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
+                  {cloudAliveUncachedMedia > 0
+                    ? t("mediaCoverageDownloadableBreakdown", {
+                        recent: recentUncachedMedia.toLocaleString(),
+                        cloud: cloudAliveUncachedMedia.toLocaleString(),
+                      })
+                    : t("mediaCoverageRecentOnlyBreakdown", {
+                        photos: photoCoverage.recent_uncached_photos.toLocaleString(),
+                        files: (photoCoverage.recent_uncached_files ?? 0).toLocaleString(),
+                        videos: (photoCoverage.recent_uncached_videos ?? 0).toLocaleString(),
+                      })}
+                </div>
+              )}
             </div>
 
             <div
@@ -977,12 +1020,38 @@ export default function PhoneHistorySyncPanel({
                 className="mt-0.5 text-sm font-semibold"
                 style={{ color: "var(--status-warn-text, #f59e0b)" }}
               >
-                {photoCoverage.older_uncached_photos.toLocaleString()}
+                {olderExpiredUncachedMedia.toLocaleString()}
+              </div>
+              <div className="mt-0.5 text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
+                {t("mediaCoverageExpiredSub")}
               </div>
             </div>
           </div>
 
-          {photoCoverage.gdrive_connected && photoCoverage.cloud_backed_photos > 0 && (
+          {protectedHistoryBytes > 0 && (
+            <div
+              className="flex items-start gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px]"
+              style={{
+                background: "var(--bg-sidebar)",
+                border: "1px solid var(--border-subtle)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+              <span>
+                {t("mediaCoverageProtectedHistoryNote", {
+                  protected: formatShortBytes(protectedHistoryBytes),
+                  cache: formatShortBytes(managedCacheBytes),
+                  quota:
+                    photoCoverage.vault_quota_mb > 0
+                      ? formatQuotaMb(photoCoverage.vault_quota_mb)
+                      : t("photoCoverageQuotaUnlimitedBtn"),
+                })}
+              </span>
+            </div>
+          )}
+
+          {photoCoverage.gdrive_connected && cloudBackedMedia > 0 && (
             <div
               className="flex items-center gap-1.5 text-[11.5px]"
               style={{ color: "var(--text-secondary)" }}
@@ -991,13 +1060,13 @@ export default function PhoneHistorySyncPanel({
               <span>
                 {t("photoCoverageCloudLabel")}:{" "}
                 <strong style={{ color: "var(--text-primary)" }}>
-                  {photoCoverage.cloud_backed_photos.toLocaleString()}
+                  {cloudBackedMedia.toLocaleString()}
                 </strong>
               </span>
             </div>
           )}
 
-          {/* Background Recent (<14d) Photo Rescue Controls & Live Progress */}
+          {/* Background Live Media Rescue Controls & Live Progress */}
           {recentCache?.active ? (
             <div
               className="space-y-2 rounded-xl px-3 py-2 text-xs"
@@ -1046,7 +1115,7 @@ export default function PhoneHistorySyncPanel({
             </div>
           ) : (
             <>
-              {photoCoverage.recent_uncached_photos > 0 && (
+              {downloadableLiveMedia > 0 && (
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
@@ -1061,30 +1130,40 @@ export default function PhoneHistorySyncPanel({
                     <CloudDownload className="h-3.5 w-3.5" />
                     <span>
                       {t("recentPhotoCatchupStartBtn", {
-                        count: photoCoverage.recent_uncached_photos.toLocaleString(),
+                        count: downloadableLiveMedia.toLocaleString(),
                       })}
                     </span>
                   </button>
                 </div>
               )}
-              {recentCache && !recentCache.active && recentCache.phase === "done" && recentCache.cached > 0 && (
-                <div
-                  className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[11.5px]"
-                  style={{
-                    background: "rgba(16, 185, 129, 0.12)",
-                    color: "var(--status-success-text, #34d399)",
-                  }}
-                >
-                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span>
-                    {t("recentPhotoCatchupDone", {
-                      cached: recentCache.cached,
-                      expired: recentCache.expired,
-                      failed: recentCache.failed,
-                    })}
-                  </span>
-                </div>
-              )}
+              {recentCache &&
+                !recentCache.active &&
+                recentCache.phase === "done" &&
+                (recentCache.cached > 0 || skippedTooLarge > 0) && (
+                  <div
+                    className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[11.5px]"
+                    style={{
+                      background: "rgba(16, 185, 129, 0.12)",
+                      color: "var(--status-success-text, #34d399)",
+                    }}
+                  >
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      {skippedTooLarge > 0
+                        ? t("recentPhotoCatchupDoneWithSkipped", {
+                            cached: recentCache.cached,
+                            skipped: skippedTooLarge,
+                            expired: recentCache.expired,
+                            failed: recentCache.failed,
+                          })
+                        : t("recentPhotoCatchupDone", {
+                            cached: recentCache.cached,
+                            expired: recentCache.expired,
+                            failed: recentCache.failed,
+                          })}
+                    </span>
+                  </div>
+                )}
             </>
           )}
 
@@ -1104,14 +1183,14 @@ export default function PhoneHistorySyncPanel({
                   <div className="space-y-0.5">
                     <div className="font-semibold">
                       {t("photoCoverageQuotaWarnTitle", {
-                        used: formatShortBytes(photoCoverage.vault_used_bytes),
+                        used: formatShortBytes(managedCacheBytes),
                         quota: formatQuotaMb(photoCoverage.vault_quota_mb),
                       })}
                     </div>
                     <div className="text-[11.5px] opacity-90">
                       {recentCache?.paused_quota
                         ? t("recentPhotoCatchupPausedQuota", {
-                            used: formatShortBytes(photoCoverage.vault_used_bytes),
+                            used: formatShortBytes(managedCacheBytes),
                             quota: formatQuotaMb(photoCoverage.vault_quota_mb),
                           })
                         : t("photoCoverageQuotaWarnDesc")}
@@ -1133,6 +1212,20 @@ export default function PhoneHistorySyncPanel({
                       {t("photoCoverageQuotaBump4GbBtn")}
                     </button>
                   )}
+                  {photoCoverage.vault_quota_mb >= 4096 && photoCoverage.vault_quota_mb < 16384 && (
+                    <button
+                      type="button"
+                      disabled={quotaBumping}
+                      onClick={() => void handleBumpVaultQuota(16384)}
+                      className="rounded-lg px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-90 disabled:opacity-50"
+                      style={{
+                        background: "var(--accent)",
+                        color: "var(--text-on-accent)",
+                      }}
+                    >
+                      {t("photoCoverageQuotaBump16GbBtn")}
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={quotaBumping}
@@ -1150,7 +1243,7 @@ export default function PhoneHistorySyncPanel({
               </div>
             )}
 
-          {photoCoverage.older_uncached_photos > 0 && (
+          {olderExpiredUncachedMedia > 0 && (
             <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
               {t("photoCoverageZaloLimitNote")}
             </p>

@@ -850,6 +850,8 @@ export const ko: Record<TranslationKey, string> = {
   storageLoading: "저장소 정보 불러오는 중...",
   storageSavedNotice: "저장소 설정이 저장되었습니다",
   storagePinnedSummary: "고정됨: {count} ({size})",
+  storageProtectedHistorySummary:
+    "보호된 이전 기록: {size} (캐시 용량 제한 제외)",
   storageRefreshStats: "통계 새로고침",
 
   // Cloud Storage (Google Drive E2EE & Storage Manager)
@@ -2403,26 +2405,35 @@ export const ko: Record<TranslationKey, string> = {
   localMediaRelinkCancelledTitle: "로컬 미디어 연결이 중지되었습니다",
   localMediaRelinkCancelledSummary:
     "+{relinked}개 Teza 보관함에 저장됨 ({cached}개 이미 있음). 언제든 다시 실행해 이어갈 수 있습니다.",
-  photoCoverageTitle: "사진 동기화 상태",
+  photoCoverageTitle: "미디어 동기화 상태",
   photoCoverageRefreshBtn: "새로고침",
   photoCoverageCachedLabel: "로컬 저장됨",
-  photoCoverageRecentLabel: "최근 (<14일)",
-  photoCoverageOlderLabel: "오래된 사진 (≥14일)",
+  photoCoverageRecentLabel: "Zalo에서 다운로드 가능",
+  photoCoverageOlderLabel: "Zalo 서버 만료",
+  mediaCoverageCachedBreakdown: "사진 {photos} • 파일 {files} • 동영상 {videos}",
+  mediaCoverageDownloadableBreakdown: "30일 이내: {recent} • 클라우드: {cloud}",
+  mediaCoverageRecentOnlyBreakdown: "사진 {photos} • 파일 {files} • 동영상 {videos}",
+  mediaCoverageExpiredSub: "Zalo CDN에서 만료됨",
+  mediaCoverageProtectedHistoryNote:
+    "보호된 연결 기록: {protected} (캐시 제한 제외) • 활성 캐시: {cache} / {quota}",
   photoCoverageCloudLabel: "Google Drive",
   photoCoverageZaloLimitNote:
-    "Zalo 서버는 약 14일간만 사진 다운로드 링크를 유지합니다. 그 이전 사진은 아래 Zalo PC의 ZaloDownloads 폴더나 Google Drive 백업에서만 복원할 수 있습니다.",
-  recentPhotoCatchupStartBtn: "최근 사진 {count}장 지금 저장",
+    "Zalo 서버는 일반 사진/파일 다운로드 링크를 보통 14~21일 후 삭제합니다(Teza는 최근 30일과 Zalo Cloud 전체를 스캔합니다). 만료된 항목은 아래 Zalo PC의 ZaloDownloads / Zalo Received Files 폴더나 Google Drive 백업에서만 복원할 수 있습니다.",
+  recentPhotoCatchupStartBtn: "다운로드 가능한 {count}개 지금 저장",
   recentPhotoCatchupStopBtn: "중지",
   recentPhotoCatchupRunning:
-    "최근 사진(<14일) 백그라운드 저장 중: {processed}/{total} • +{cached}장 저장됨",
+    "다운로드 가능한 미디어 저장 중: {processed}/{total} • +{cached}개 저장됨",
   recentPhotoCatchupDone:
-    "최근 사진 저장 완료: +{cached}장 로컬 저장됨 (만료: {expired}, 오류: {failed}).",
+    "미디어 저장 완료: +{cached}개 로컬 저장됨 (만료: {expired}, 오류: {failed}).",
+  recentPhotoCatchupDoneWithSkipped:
+    "저장 완료: +{cached}개 로컬 저장 • 대용량 파일/동영상 {skipped}개 건너뜀(열 때 다운로드) • 만료: {expired}, 오류: {failed}.",
   recentPhotoCatchupPausedQuota:
-    "미디어 보관함 용량 제한({used} / {quota})에 근접하여 백그라운드 저장이 일시 중지되었습니다. 제한을 늘려 최근 사진을 계속 저장하세요.",
-  photoCoverageQuotaWarnTitle: "미디어 보관함 용량 제한 근접 ({used} / {quota})",
+    "활성 캐시가 용량 제한({used} / {quota})에 근접하여 백그라운드 저장이 일시 중지되었습니다. 제한을 늘려 최근 미디어를 계속 저장하세요.",
+  photoCoverageQuotaWarnTitle: "활성 캐시 용량 제한 근접 ({used} / {quota})",
   photoCoverageQuotaWarnDesc:
-    "Google Drive 백업 없이 용량 제한에 도달하면 최근 사진이 자동 정리될 수 있습니다. 용량 제한을 늘리는 것을 권장합니다.",
+    "Google Drive 백업 없이 캐시 제한에 도달하면 최근 항목이 자동 정리될 수 있습니다(연결된 Zalo PC 기록은 계속 보호됩니다). 용량 제한을 늘리는 것을 권장합니다.",
   photoCoverageQuotaBump4GbBtn: "4 GB로 늘리기",
+  photoCoverageQuotaBump16GbBtn: "16 GB로 늘리기",
   photoCoverageQuotaUnlimitedBtn: "무제한",
   navMediaHubMenu: "미디어 및 저장공간 허브",
   drawerSenderFilterAll: "모든 보낸 사람",

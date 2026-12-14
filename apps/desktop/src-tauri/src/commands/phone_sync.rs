@@ -17,6 +17,9 @@ use zalo_core::chat::parser::normalize_ts_ms;
 use zalo_core::chat::{ThreadDto, ThreadKind};
 use zalo_core::session::{MediaDownloadError, Session};
 use zalo_core::socket::WsCommandSender;
+use zalo_core::store::{
+    RecentPhotoCacheCandidate, MSG_INDEX_FILE, MSG_INDEX_VIDEO, MSG_INDEX_VOICE,
+};
 use zalo_core::sync2::{
     build_sync2_dispose_frame, build_sync2_request_frame, build_sync2_wakeup_frame,
     decode_sync2_batch_payloads, decode_sync2_conversation_chunk, decode_sync2_message_chunk,
@@ -406,14 +409,33 @@ impl<T> Drop for AbortOnDropHandle<T> {
     }
 }
 
-/// Window (14 days) during which Zalo CDN photo links are typically still alive for background rescue.
-const RECENT_PHOTO_CATCHUP_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-/// Maximum recent uncached photos queued per background catch-up pass.
-const RECENT_PHOTO_CATCHUP_MAX_ITEMS: usize = 3_000;
-/// Bounded concurrency for background recent-photo rescue (leaves 5/8 MediaVault permits free for live UI).
-const RECENT_PHOTO_CATCHUP_CONCURRENCY: usize = 3;
-/// Startup delay (seconds) after first WebSocket connection before running gentle recent-photo catch-up.
+/// Window (30 days / 1 month) scanned for potentially alive Zalo CDN media links (regular CDN
+/// cleans around 14–15 days, while some `*-zpg-r` / `*-zpc` shards stay alive up to ~21 days;
+/// expired 404 items are marked `MEDIA_CDN_STATUS_EXPIRED` once so subsequent passes skip them).
+const RECENT_PHOTO_CATCHUP_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// Maximum live uncached media items queued per background catch-up pass (`<30d` + permanent Cloud).
+const RECENT_PHOTO_CATCHUP_MAX_ITEMS: usize = 10_000;
+/// Bounded concurrency for background live-media rescue (leaves 4/8 MediaVault permits free for live UI).
+const RECENT_PHOTO_CATCHUP_CONCURRENCY: usize = 4;
+/// Startup delay (seconds) after first WebSocket connection before running gentle live-media catch-up.
 const RECENT_PHOTO_STARTUP_DELAY_SECS: u64 = 12;
+/// Per-item size caps during background catch-up so huge files/videos remain on-demand without
+/// marking their CDN links expired.
+const CATCHUP_FILE_MAX_BYTES: u64 = 25 * 1024 * 1024;
+const CATCHUP_VIDEO_MAX_BYTES: u64 = 50 * 1024 * 1024;
+const CATCHUP_VIDEO_THUMB_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+fn catchup_kind_and_limit(cand: &RecentPhotoCacheCandidate) -> (&'static str, Option<u64>) {
+    if (cand.index_mask & MSG_INDEX_VIDEO) != 0 {
+        ("video", Some(CATCHUP_VIDEO_MAX_BYTES))
+    } else if (cand.index_mask & MSG_INDEX_FILE) != 0 {
+        ("file", Some(CATCHUP_FILE_MAX_BYTES))
+    } else if (cand.index_mask & MSG_INDEX_VOICE) != 0 {
+        ("voice", Some(CATCHUP_FILE_MAX_BYTES))
+    } else {
+        ("image", None)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecentMediaCacheStatusDto {
@@ -424,6 +446,8 @@ pub struct RecentMediaCacheStatusDto {
     pub cached: usize,
     pub expired: usize,
     pub failed: usize,
+    #[serde(default)]
+    pub skipped_too_large: usize,
     pub paused_quota: bool,
     pub error_message: Option<String>,
 }
@@ -438,6 +462,7 @@ impl Default for RecentMediaCacheStatusDto {
             cached: 0,
             expired: 0,
             failed: 0,
+            skipped_too_large: 0,
             paused_quota: false,
             error_message: None,
         }
@@ -455,6 +480,34 @@ pub struct PhotoSyncCoverageDto {
     pub vault_quota_mb: u64,
     pub quota_near_limit: bool,
     pub gdrive_connected: bool,
+    #[serde(default)]
+    pub total_media: u64,
+    #[serde(default)]
+    pub cached_local_media: u64,
+    #[serde(default)]
+    pub cached_local_files: u64,
+    #[serde(default)]
+    pub cached_local_videos: u64,
+    #[serde(default)]
+    pub cached_local_voices: u64,
+    #[serde(default)]
+    pub recent_uncached_media: u64,
+    #[serde(default)]
+    pub recent_uncached_files: u64,
+    #[serde(default)]
+    pub recent_uncached_videos: u64,
+    #[serde(default)]
+    pub recent_uncached_voices: u64,
+    #[serde(default)]
+    pub cloud_alive_uncached_media: u64,
+    #[serde(default)]
+    pub older_expired_uncached_media: u64,
+    #[serde(default)]
+    pub cloud_backed_media: u64,
+    #[serde(default)]
+    pub protected_history_bytes: u64,
+    #[serde(default)]
+    pub evictable_cache_bytes: u64,
 }
 
 pub struct PhoneSyncRuntime {
@@ -2455,17 +2508,20 @@ pub(crate) async fn phone_sync_get_photo_coverage(
     let cutoff = chrono_now_ms().saturating_sub(RECENT_PHOTO_CATCHUP_WINDOW_MS);
     let summary = tokio::task::spawn_blocking(move || reader.compute_photo_sync_coverage(cutoff))
         .await
-        .map_err(|e| format!("Lỗi đọc thống kê đồng bộ ảnh: {e}"))?
+        .map_err(|e| format!("Lỗi đọc thống kê đồng bộ media: {e}"))?
         .map_err(|e| e.to_string())?;
     let vault = state.media_vault.read().await.clone();
     let quota_mb = vault.config().quota_mb;
-    let vault_used_bytes = {
+    let vault_stats = {
         let store = state.store.lock().await;
-        store.compute_media_stats().map(|s| s.total_bytes).unwrap_or(0)
+        store.compute_media_stats().unwrap_or_default()
     };
+    let vault_used_bytes = vault_stats.total_bytes;
+    let protected_history_bytes = vault_stats.protected_history_bytes;
+    let managed_cache_bytes = vault_used_bytes.saturating_sub(protected_history_bytes);
     let quota_bytes = quota_mb.saturating_mul(1024 * 1024);
     let quota_near_limit =
-        quota_bytes > 0 && (u128::from(vault_used_bytes) * 100 / u128::from(quota_bytes)) >= 85;
+        quota_bytes > 0 && (u128::from(managed_cache_bytes) * 100 / u128::from(quota_bytes)) >= 85;
     let gdrive_connected = state.gdrive.is_connected_and_unlocked().await;
     Ok(PhotoSyncCoverageDto {
         total_photos: summary.total_photos,
@@ -2477,6 +2533,20 @@ pub(crate) async fn phone_sync_get_photo_coverage(
         vault_quota_mb: quota_mb,
         quota_near_limit,
         gdrive_connected,
+        total_media: summary.total_media,
+        cached_local_media: summary.cached_local_media,
+        cached_local_files: summary.cached_local_files,
+        cached_local_videos: summary.cached_local_videos,
+        cached_local_voices: summary.cached_local_voices,
+        recent_uncached_media: summary.recent_uncached_media,
+        recent_uncached_files: summary.recent_uncached_files,
+        recent_uncached_videos: summary.recent_uncached_videos,
+        recent_uncached_voices: summary.recent_uncached_voices,
+        cloud_alive_uncached_media: summary.cloud_alive_uncached_media,
+        older_expired_uncached_media: summary.older_expired_uncached_media,
+        cloud_backed_media: summary.cloud_backed_media,
+        protected_history_bytes,
+        evictable_cache_bytes: managed_cache_bytes,
     })
 }
 
@@ -2559,10 +2629,10 @@ async fn start_recent_photo_catchup_inner(
     let reader = state.store_reader.read().await.clone();
     let cutoff = chrono_now_ms().saturating_sub(RECENT_PHOTO_CATCHUP_WINDOW_MS);
     let candidates = tokio::task::spawn_blocking(move || {
-        reader.list_recent_uncached_photo_candidates(cutoff, RECENT_PHOTO_CATCHUP_MAX_ITEMS)
+        reader.list_live_uncached_media_candidates(cutoff, RECENT_PHOTO_CATCHUP_MAX_ITEMS)
     })
     .await
-    .map_err(|e| format!("Lỗi đọc danh sách ảnh mới: {e}"))?
+    .map_err(|e| format!("Lỗi đọc danh sách media còn tải được: {e}"))?
     .map_err(|e| e.to_string())?;
 
     if state.account.current_epoch() != expected_epoch {
@@ -2578,6 +2648,7 @@ async fn start_recent_photo_catchup_inner(
             cached: 0,
             expired: 0,
             failed: 0,
+            skipped_too_large: 0,
             paused_quota: false,
             error_message: None,
         };
@@ -2602,6 +2673,7 @@ async fn start_recent_photo_catchup_inner(
         cached: 0,
         expired: 0,
         failed: 0,
+        skipped_too_large: 0,
         paused_quota: false,
         error_message: None,
     };
@@ -2617,24 +2689,28 @@ async fn start_recent_photo_catchup_inner(
         let paused_quota = Arc::new(AtomicBool::new(false));
         let last_emit = Arc::new(std::sync::Mutex::new(Instant::now()));
 
-        // Pre-check quota once before starting to avoid churning LRU eviction immediately.
+        // Pre-check managed cache quota (excluding irreplaceable expired-CDN local history)
+        // to avoid churning LRU eviction while ensuring relinked Zalo PC history never blocks catch-up.
         let check_quota_hit = |vault_ref: &zalo_core::media_vault::MediaVault,
-                               used_bytes: u64|
+                               managed_bytes: u64|
          -> bool {
             let qmb = vault_ref.config().quota_mb;
             if qmb == 0 {
                 return false;
             }
             let qbytes = qmb.saturating_mul(1024 * 1024);
-            (u128::from(used_bytes) * 100 / u128::from(qbytes.max(1))) >= 92
+            (u128::from(managed_bytes) * 100 / u128::from(qbytes.max(1))) >= 92
         };
 
         if vault.config().quota_mb > 0 {
-            let used = {
+            let managed_used = {
                 let guard = store_bg.lock().await;
-                guard.compute_media_stats().map(|s| s.total_bytes).unwrap_or(0)
+                guard
+                    .compute_media_stats()
+                    .map(|s| s.total_bytes.saturating_sub(s.protected_history_bytes))
+                    .unwrap_or(0)
             };
-            if check_quota_hit(&vault, used) {
+            if check_quota_hit(&vault, managed_used) {
                 paused_quota.store(true, Ordering::SeqCst);
             }
         }
@@ -2669,49 +2745,72 @@ async fn start_recent_photo_catchup_inner(
                         if vault_i.config().quota_mb > 0
                             && q_cnt.fetch_add(1, Ordering::Relaxed).is_multiple_of(8)
                         {
-                            let used = {
+                            let managed_used = {
                                 let guard = store_i.lock().await;
-                                guard.compute_media_stats().map(|s| s.total_bytes).unwrap_or(0)
+                                guard
+                                    .compute_media_stats()
+                                    .map(|s| s.total_bytes.saturating_sub(s.protected_history_bytes))
+                                    .unwrap_or(0)
                             };
-                            if check_quota_hit(&vault_i, used) {
+                            if check_quota_hit(&vault_i, managed_used) {
                                 paused_i.store(true, Ordering::SeqCst);
                                 return;
                             }
                         }
 
+                        let (kind, max_bytes) = catchup_kind_and_limit(&cand);
                         let res = vault_i
-                            .ensure_cached_url(
+                            .ensure_cached_url_with_max_bytes(
                                 &sess_i,
                                 &store_i,
                                 &cand.attachment_url,
-                                "image",
+                                kind,
                                 Some((cand.thread_id.as_str(), cand.msg_id.as_str())),
+                                max_bytes,
                                 |_, _| {},
                             )
                             .await;
 
-                        let (did_cache, did_expire, did_fail) = match res {
+                        let (did_cache, did_expire, did_skip_large, did_fail) = match res {
                             Ok(obj) => {
                                 if let Some(ref turl) = cand.thumb_url {
                                     let turl_clean = turl.trim();
                                     if !turl_clean.is_empty()
                                         && turl_clean != cand.attachment_url.trim()
-                                        && obj
-                                            .mime
-                                            .trim()
-                                            .to_ascii_lowercase()
-                                            .starts_with("image/")
                                     {
-                                        let _ = vault_i
-                                            .link_existing_thumb_alias(
-                                                &store_i,
-                                                &obj,
-                                                &cand.thread_id,
-                                                &cand.msg_id,
-                                                turl_clean,
-                                                false,
-                                            )
-                                            .await;
+                                        if kind == "image"
+                                            && obj
+                                                .mime
+                                                .trim()
+                                                .to_ascii_lowercase()
+                                                .starts_with("image/")
+                                        {
+                                            let _ = vault_i
+                                                .link_existing_thumb_alias(
+                                                    &store_i,
+                                                    &obj,
+                                                    &cand.thread_id,
+                                                    &cand.msg_id,
+                                                    turl_clean,
+                                                    false,
+                                                )
+                                                .await;
+                                        } else if kind == "video" {
+                                            let _ = vault_i
+                                                .ensure_cached_url_with_max_bytes(
+                                                    &sess_i,
+                                                    &store_i,
+                                                    turl_clean,
+                                                    "thumb",
+                                                    Some((
+                                                        cand.thread_id.as_str(),
+                                                        cand.msg_id.as_str(),
+                                                    )),
+                                                    Some(CATCHUP_VIDEO_THUMB_MAX_BYTES),
+                                                    |_, _| {},
+                                                )
+                                                .await;
+                                        }
                                     }
                                 }
                                 if obj.cloud_file_id.is_none()
@@ -2719,13 +2818,20 @@ async fn start_recent_photo_catchup_inner(
                                 {
                                     gdrive_i.notify_sync();
                                 }
-                                (true, false, false)
+                                (true, false, false, false)
                             }
                             Err(err) => {
-                                let is_exp = err
+                                let is_size_limit = err
                                     .downcast_ref::<MediaDownloadError>()
-                                    .is_some_and(MediaDownloadError::is_cdn_expired);
-                                (false, is_exp, !is_exp)
+                                    .is_some_and(MediaDownloadError::is_size_limit_exceeded);
+                                if is_size_limit {
+                                    (false, false, true, false)
+                                } else {
+                                    let is_exp = err
+                                        .downcast_ref::<MediaDownloadError>()
+                                        .is_some_and(MediaDownloadError::is_cdn_expired);
+                                    (false, is_exp, false, !is_exp)
+                                }
                             }
                         };
 
@@ -2736,6 +2842,8 @@ async fn start_recent_photo_catchup_inner(
                                 st.cached = st.cached.saturating_add(1);
                             } else if did_expire {
                                 st.expired = st.expired.saturating_add(1);
+                            } else if did_skip_large {
+                                st.skipped_too_large = st.skipped_too_large.saturating_add(1);
                             } else if did_fail {
                                 st.failed = st.failed.saturating_add(1);
                             }

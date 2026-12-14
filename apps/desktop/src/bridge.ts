@@ -1373,6 +1373,8 @@ let DEMO_MEDIA_VAULT_STATS: MediaVaultStatsDto = {
   thumb_bytes: 0,
   cloud_synced_count: 0,
   cloud_total_bytes: 0,
+  protected_history_bytes: 0,
+  evictable_bytes: 0,
 };
 
 let DEMO_TRANSLATE_CONFIG: TranslateConfigSummary = {
@@ -8636,6 +8638,20 @@ export const bridge = {
         vault_quota_mb: 4096,
         quota_near_limit: false,
         gdrive_connected: false,
+        total_media: 0,
+        cached_local_media: 0,
+        cached_local_files: 0,
+        cached_local_videos: 0,
+        cached_local_voices: 0,
+        recent_uncached_media: 0,
+        recent_uncached_files: 0,
+        recent_uncached_videos: 0,
+        recent_uncached_voices: 0,
+        cloud_alive_uncached_media: 0,
+        older_expired_uncached_media: 0,
+        cloud_backed_media: 0,
+        protected_history_bytes: 0,
+        evictable_cache_bytes: 0,
       };
     }
     return invoke<PhotoSyncCoverageDto>("phone_sync_get_photo_coverage");
@@ -8651,6 +8667,7 @@ export const bridge = {
         cached: 0,
         expired: 0,
         failed: 0,
+        skipped_too_large: 0,
         paused_quota: false,
         error_message: null,
       };
@@ -8668,6 +8685,7 @@ export const bridge = {
         cached: 0,
         expired: 0,
         failed: 0,
+        skipped_too_large: 0,
         paused_quota: false,
         error_message: null,
       };
@@ -8685,6 +8703,7 @@ export const bridge = {
         cached: 0,
         expired: 0,
         failed: 0,
+        skipped_too_large: 0,
         paused_quota: false,
         error_message: null,
       };

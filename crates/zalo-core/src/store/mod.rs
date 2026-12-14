@@ -64,9 +64,9 @@ pub use media::{
     MEDIA_CDN_STATUS_UNKNOWN, MEDIA_LOCAL_STATE_LOCAL, MEDIA_LOCAL_STATE_MISSING,
 };
 pub use messages::{
-    compute_message_index_mask, PhotoSyncCoverageSummary, RecentPhotoCacheCandidate,
-    Sync2ChunkImportStats, MSG_INDEX_FILE, MSG_INDEX_LINK, MSG_INDEX_PHOTO, MSG_INDEX_PINNED,
-    MSG_INDEX_POLL, MSG_INDEX_VIDEO, MSG_INDEX_VOICE,
+    compute_message_index_mask, is_permanent_cloud_media_url, PhotoSyncCoverageSummary,
+    RecentPhotoCacheCandidate, Sync2ChunkImportStats, MSG_INDEX_FILE, MSG_INDEX_LINK,
+    MSG_INDEX_PHOTO, MSG_INDEX_PINNED, MSG_INDEX_POLL, MSG_INDEX_VIDEO, MSG_INDEX_VOICE,
 };
 pub use miniapps::{
     MiniAppGroupBindingRecord, MiniAppGroupDriverConfig, MiniAppInstallRecord, MiniAppKvEntry,
@@ -514,6 +514,21 @@ impl MessageStoreReader {
     ) -> Result<Vec<RecentPhotoCacheCandidate>> {
         self.with_conn(|conn| {
             MessageStore::list_recent_uncached_photo_candidates_with_conn(
+                conn,
+                &self.cipher,
+                min_ts_ms,
+                limit,
+            )
+        })
+    }
+
+    pub fn list_live_uncached_media_candidates(
+        &self,
+        min_ts_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<RecentPhotoCacheCandidate>> {
+        self.with_conn(|conn| {
+            MessageStore::list_live_uncached_media_candidates_with_conn(
                 conn,
                 &self.cipher,
                 min_ts_ms,

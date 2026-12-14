@@ -4658,6 +4658,7 @@ pub(crate) fn map_media_protocol_error(err: &anyhow::Error) -> u16 {
             MediaDownloadError::ForbiddenSvg => 415,
             MediaDownloadError::UntrustedUrl { .. } => 403,
             MediaDownloadError::CdnExpired { .. } => 404,
+            MediaDownloadError::SizeLimitExceeded { .. } => 413,
             MediaDownloadError::HttpStatus { status } if *status == 404 || *status == 410 => 404,
             MediaDownloadError::HttpStatus { .. } => 502,
         };

@@ -5210,7 +5210,7 @@ impl MessageStore {
         let cap = limit.clamp(1, 10_000) as i64;
         let now_ms = super::current_store_now_ms();
         let mut stmt = conn.prepare_cached(
-            "SELECT m.thread_id, m.msg_id, m.attachment_url, m.attachment_name, m.thumb_url, m.ts
+            "SELECT m.thread_id, m.msg_id, m.msg_type, m.index_mask, m.attachment_url, m.attachment_name, m.thumb_url, m.ts
              FROM messages m
              LEFT JOIN message_media mm
                ON mm.thread_id = m.thread_id AND mm.msg_id = m.msg_id AND mm.variant = 'primary'
@@ -5234,16 +5234,18 @@ impl MessageStore {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(2).unwrap_or_default(),
+                    r.get::<_, i64>(3).unwrap_or(0),
                     r.get::<_, Option<String>>(4)?,
-                    r.get::<_, i64>(5).unwrap_or(0),
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, i64>(7).unwrap_or(0),
                 ))
             },
         )?;
         let mut out = Vec::new();
         for row_res in rows {
-            let (tid, mid, enc_url, enc_name, enc_thumb, ts) = row_res?;
+            let (tid, mid, msg_type, index_mask, enc_url, enc_name, enc_thumb, ts) = row_res?;
             let aad = msg_aad(&tid, &mid);
             let url = match enc_url.as_deref() {
                 Some(raw) if !raw.is_empty() => cipher.decrypt_str(&aad, raw).unwrap_or_default(),
@@ -5270,12 +5272,16 @@ impl MessageStore {
                 .and_then(|raw| cipher.decrypt_str(&aad, raw).ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            let is_permanent_cloud = is_permanent_cloud_media_url(clean_url);
             out.push(RecentPhotoCacheCandidate {
                 thread_id: tid,
                 msg_id: mid,
+                msg_type,
+                index_mask,
                 attachment_url: clean_url.to_string(),
                 thumb_url: thumb,
                 ts,
+                is_permanent_cloud,
             });
         }
         Ok(out)
@@ -5294,22 +5300,100 @@ impl MessageStore {
         )
     }
 
-    pub(super) fn compute_photo_sync_coverage_with_conn(
+    /// Lists all currently live downloadable uncached media candidates in priority order:
+    /// 1. Recent (`ts >= min_ts_ms`, e.g. `<14d`) uncached photos, files, videos, and voices
+    ///    (newest first, urgent before Zalo's 14-day CDN expiry).
+    /// 2. Older (`ts < min_ts_ms`) uncached media hosted on verified permanent/long-lived Zalo
+    ///    Cloud & legacy CDN hosts (`*-zpcloud.zdn.vn`, `*-zfcloud.zdn.vn`, `*-group-zf.zdn.vn`,
+    ///    `*-zpg.zdn.vn`, `zgif-v*.zdn.vn`, `zalo-gif.zadn.vn`), newest first.
+    pub(super) fn list_live_uncached_media_candidates_with_conn(
         conn: &Connection,
-        recent_cutoff_ts_ms: i64,
-    ) -> Result<PhotoSyncCoverageSummary> {
+        cipher: &DbCipher,
+        min_ts_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<RecentPhotoCacheCandidate>> {
+        let cap_usize = limit.clamp(1, 10_000);
+        let cap = cap_usize as i64;
         let now_ms = super::current_store_now_ms();
-        let (total_photos, cached_local, recent_uncached, cloud_backed): (i64, i64, i64, i64) =
-            conn.query_row(
-                "SELECT
-                     COUNT(*),
-                     COALESCE(SUM(CASE WHEN o.local_state = 1 AND o.local_rel_path IS NOT NULL THEN 1 ELSE 0 END), 0),
-                     COALESCE(SUM(CASE
-                         WHEN (o.local_state IS NULL OR o.local_state != 1 OR o.local_rel_path IS NULL)
-                          AND m.ts >= ?2
-                          AND COALESCE(mm.cdn_status, 0) != ?3
-                         THEN 1 ELSE 0 END), 0),
-                     COALESCE(SUM(CASE WHEN o.cloud_file_id IS NOT NULL AND o.cloud_file_id != '' THEN 1 ELSE 0 END), 0)
+        let all_media_mask = MSG_INDEX_PHOTO | MSG_INDEX_VIDEO | MSG_INDEX_FILE | MSG_INDEX_VOICE;
+
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::<(String, String)>::new();
+
+        struct RawLiveMediaRow {
+            tid: String,
+            mid: String,
+            msg_type: String,
+            index_mask: i64,
+            enc_url: Option<String>,
+            enc_name: Option<String>,
+            enc_thumb: Option<String>,
+            ts: i64,
+        }
+
+        let decode_row =
+            |row: RawLiveMediaRow, require_permanent_cloud: bool| -> Option<RecentPhotoCacheCandidate> {
+                let RawLiveMediaRow {
+                    tid,
+                    mid,
+                    msg_type,
+                    index_mask,
+                    enc_url,
+                    enc_name,
+                    enc_thumb,
+                    ts,
+                } = row;
+                let aad = msg_aad(&tid, &mid);
+                let url = match enc_url.as_deref() {
+                    Some(raw) if !raw.is_empty() => cipher.decrypt_str(&aad, raw).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let clean_url = url.trim();
+                if clean_url.is_empty()
+                    || !(clean_url.starts_with("https://")
+                        || clean_url.starts_with("http://")
+                        || clean_url.starts_with("//"))
+                {
+                    return None;
+                }
+                let is_permanent_cloud = is_permanent_cloud_media_url(clean_url);
+                if require_permanent_cloud && !is_permanent_cloud {
+                    return None;
+                }
+                let name = enc_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|raw| cipher.decrypt_str(&aad, raw).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if name
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("teza-") || n.starts_with("sticker:"))
+                {
+                    return None;
+                }
+                let thumb = enc_thumb
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|raw| cipher.decrypt_str(&aad, raw).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                Some(RecentPhotoCacheCandidate {
+                    thread_id: tid,
+                    msg_id: mid,
+                    msg_type,
+                    index_mask,
+                    attachment_url: clean_url.to_string(),
+                    thumb_url: thumb,
+                    ts,
+                    is_permanent_cloud,
+                })
+            };
+
+        // Pass 1: Recent (<14d) live media across photos, files, videos, and voices.
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT m.thread_id, m.msg_id, m.msg_type, m.index_mask, m.attachment_url, m.attachment_name, m.thumb_url, m.ts
                  FROM messages m
                  LEFT JOIN message_media mm
                    ON mm.thread_id = m.thread_id AND mm.msg_id = m.msg_id AND mm.variant = 'primary'
@@ -5317,37 +5401,243 @@ impl MessageStore {
                    ON o.sha256 = mm.sha256
                  WHERE m.is_recalled = 0
                    AND (m.index_mask & 31) != 0
+                   AND (m.index_mask & ?2) != 0
+                   AND m.ts >= ?1
                    AND m.attachment_url IS NOT NULL
                    AND m.attachment_url != ''
-                   AND (m.index_mask & ?1) != 0
-                   AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?4)",
-                params![
-                    MSG_INDEX_PHOTO,
-                    recent_cutoff_ts_ms,
-                    MEDIA_CDN_STATUS_EXPIRED,
-                    now_ms
-                ],
+                   AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?3)
+                   AND (o.local_state IS NULL OR o.local_state != 1 OR o.local_rel_path IS NULL)
+                   AND COALESCE(mm.cdn_status, 0) != ?4
+                 ORDER BY m.ts DESC, m.msg_id DESC
+                 LIMIT ?5",
+            )?;
+            let rows = stmt.query_map(
+                params![min_ts_ms, all_media_mask, now_ms, MEDIA_CDN_STATUS_EXPIRED, cap],
                 |r| {
-                    Ok((
-                        r.get::<_, i64>(0).unwrap_or(0),
-                        r.get::<_, i64>(1).unwrap_or(0),
-                        r.get::<_, i64>(2).unwrap_or(0),
-                        r.get::<_, i64>(3).unwrap_or(0),
-                    ))
+                    Ok(RawLiveMediaRow {
+                        tid: r.get::<_, String>(0)?,
+                        mid: r.get::<_, String>(1)?,
+                        msg_type: r.get::<_, String>(2).unwrap_or_default(),
+                        index_mask: r.get::<_, i64>(3).unwrap_or(0),
+                        enc_url: r.get::<_, Option<String>>(4)?,
+                        enc_name: r.get::<_, Option<String>>(5)?,
+                        enc_thumb: r.get::<_, Option<String>>(6)?,
+                        ts: r.get::<_, i64>(7).unwrap_or(0),
+                    })
                 },
             )?;
-        let total = total_photos.max(0) as u64;
-        let cached = cached_local.max(0) as u64;
-        let recent = recent_uncached.max(0) as u64;
-        let older = total.saturating_sub(cached).saturating_sub(recent);
-        let cloud = cloud_backed.max(0) as u64;
-        Ok(PhotoSyncCoverageSummary {
-            total_photos: total,
-            cached_local_photos: cached,
-            recent_uncached_photos: recent,
-            older_uncached_photos: older,
-            cloud_backed_photos: cloud,
-        })
+            for row_res in rows {
+                if out.len() >= cap_usize {
+                    break;
+                }
+                if let Some(cand) = decode_row(row_res?, false) {
+                    if seen.insert((cand.thread_id.clone(), cand.msg_id.clone())) {
+                        out.push(cand);
+                    }
+                }
+            }
+        }
+
+        // Pass 2: All-age permanent Zalo Cloud & legacy CDN media (remaining budget).
+        if out.len() < cap_usize {
+            let remaining = (cap_usize - out.len()) as i64;
+            let mut stmt = conn.prepare_cached(
+                "SELECT m.thread_id, m.msg_id, m.msg_type, m.index_mask, m.attachment_url, m.attachment_name, m.thumb_url, m.ts
+                 FROM messages m
+                 LEFT JOIN message_media mm
+                   ON mm.thread_id = m.thread_id AND mm.msg_id = m.msg_id AND mm.variant = 'primary'
+                 LEFT JOIN media_objects o
+                   ON o.sha256 = mm.sha256
+                 WHERE m.is_recalled = 0
+                   AND (m.index_mask & 31) != 0
+                   AND (m.index_mask & ?2) != 0
+                   AND m.ts < ?1
+                   AND m.attachment_url IS NOT NULL
+                   AND m.attachment_url != ''
+                   AND (
+                       m.attachment_url LIKE '%-zpcloud.zdn.vn/%'
+                       OR m.attachment_url LIKE '%-zfcloud.zdn.vn/%'
+                       OR m.attachment_url LIKE '%-group-zf.zdn.vn/%'
+                       OR m.attachment_url LIKE '%-zpg.zdn.vn/%'
+                       OR m.attachment_url LIKE '%zgif-v%.zdn.vn/%'
+                       OR m.attachment_url LIKE '%zalo-gif.zadn.vn/%'
+                   )
+                   AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?3)
+                   AND (o.local_state IS NULL OR o.local_state != 1 OR o.local_rel_path IS NULL)
+                   AND COALESCE(mm.cdn_status, 0) != ?4
+                 ORDER BY m.ts DESC, m.msg_id DESC
+                 LIMIT ?5",
+            )?;
+            let rows = stmt.query_map(
+                params![min_ts_ms, all_media_mask, now_ms, MEDIA_CDN_STATUS_EXPIRED, remaining],
+                |r| {
+                    Ok(RawLiveMediaRow {
+                        tid: r.get::<_, String>(0)?,
+                        mid: r.get::<_, String>(1)?,
+                        msg_type: r.get::<_, String>(2).unwrap_or_default(),
+                        index_mask: r.get::<_, i64>(3).unwrap_or(0),
+                        enc_url: r.get::<_, Option<String>>(4)?,
+                        enc_name: r.get::<_, Option<String>>(5)?,
+                        enc_thumb: r.get::<_, Option<String>>(6)?,
+                        ts: r.get::<_, i64>(7).unwrap_or(0),
+                    })
+                },
+            )?;
+            for row_res in rows {
+                if out.len() >= cap_usize {
+                    break;
+                }
+                if let Some(cand) = decode_row(row_res?, true) {
+                    if seen.insert((cand.thread_id.clone(), cand.msg_id.clone())) {
+                        out.push(cand);
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    pub fn list_live_uncached_media_candidates(
+        &self,
+        min_ts_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<RecentPhotoCacheCandidate>> {
+        Self::list_live_uncached_media_candidates_with_conn(
+            &self.conn,
+            &self.cipher,
+            min_ts_ms,
+            limit,
+        )
+    }
+
+    pub(super) fn compute_photo_sync_coverage_with_conn(
+        conn: &Connection,
+        recent_cutoff_ts_ms: i64,
+    ) -> Result<PhotoSyncCoverageSummary> {
+        let now_ms = super::current_store_now_ms();
+        let all_media_mask = MSG_INDEX_PHOTO | MSG_INDEX_VIDEO | MSG_INDEX_FILE | MSG_INDEX_VOICE;
+        let row = conn.query_row(
+            "SELECT
+                 COALESCE(SUM(CASE WHEN (m.index_mask & ?1) != 0 THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN (m.index_mask & ?1) != 0 AND o.local_state = 1 AND o.local_rel_path IS NOT NULL THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE
+                     WHEN (m.index_mask & ?1) != 0
+                      AND (o.local_state IS NULL OR o.local_state != 1 OR o.local_rel_path IS NULL)
+                      AND m.ts >= ?2
+                      AND COALESCE(mm.cdn_status, 0) != ?3
+                     THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN (m.index_mask & ?1) != 0 AND o.cloud_file_id IS NOT NULL AND o.cloud_file_id != '' THEN 1 ELSE 0 END), 0),
+                 COUNT(*),
+                 COALESCE(SUM(CASE WHEN o.local_state = 1 AND o.local_rel_path IS NOT NULL THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN (m.index_mask & ?6) != 0 AND o.local_state = 1 AND o.local_rel_path IS NOT NULL THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN (m.index_mask & ?7) != 0 AND o.local_state = 1 AND o.local_rel_path IS NOT NULL THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN (m.index_mask & ?8) != 0 AND o.local_state = 1 AND o.local_rel_path IS NOT NULL THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE
+                     WHEN (o.local_state IS NULL OR o.local_state != 1 OR o.local_rel_path IS NULL)
+                      AND m.ts >= ?2
+                      AND COALESCE(mm.cdn_status, 0) != ?3
+                     THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE
+                     WHEN (m.index_mask & ?6) != 0
+                      AND (o.local_state IS NULL OR o.local_state != 1 OR o.local_rel_path IS NULL)
+                      AND m.ts >= ?2
+                      AND COALESCE(mm.cdn_status, 0) != ?3
+                     THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE
+                     WHEN (m.index_mask & ?7) != 0
+                      AND (o.local_state IS NULL OR o.local_state != 1 OR o.local_rel_path IS NULL)
+                      AND m.ts >= ?2
+                      AND COALESCE(mm.cdn_status, 0) != ?3
+                     THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE
+                     WHEN (m.index_mask & ?8) != 0
+                      AND (o.local_state IS NULL OR o.local_state != 1 OR o.local_rel_path IS NULL)
+                      AND m.ts >= ?2
+                      AND COALESCE(mm.cdn_status, 0) != ?3
+                     THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE
+                     WHEN (o.local_state IS NULL OR o.local_state != 1 OR o.local_rel_path IS NULL)
+                      AND m.ts < ?2
+                      AND COALESCE(mm.cdn_status, 0) != ?3
+                      AND (
+                          m.attachment_url LIKE '%-zpcloud.zdn.vn/%'
+                          OR m.attachment_url LIKE '%-zfcloud.zdn.vn/%'
+                          OR m.attachment_url LIKE '%-group-zf.zdn.vn/%'
+                          OR m.attachment_url LIKE '%-zpg.zdn.vn/%'
+                          OR m.attachment_url LIKE '%zgif-v%.zdn.vn/%'
+                          OR m.attachment_url LIKE '%zalo-gif.zadn.vn/%'
+                      )
+                     THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN o.cloud_file_id IS NOT NULL AND o.cloud_file_id != '' THEN 1 ELSE 0 END), 0)
+             FROM messages m
+             LEFT JOIN message_media mm
+               ON mm.thread_id = m.thread_id AND mm.msg_id = m.msg_id AND mm.variant = 'primary'
+             LEFT JOIN media_objects o
+               ON o.sha256 = mm.sha256
+             WHERE m.is_recalled = 0
+               AND (m.index_mask & 31) != 0
+               AND (m.index_mask & ?5) != 0
+               AND m.attachment_url IS NOT NULL
+               AND m.attachment_url != ''
+               AND (m.attachment_name IS NULL OR (m.attachment_name NOT LIKE 'teza-%' AND m.attachment_name NOT LIKE 'sticker:%'))
+               AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?4)",
+            params![
+                MSG_INDEX_PHOTO,
+                recent_cutoff_ts_ms,
+                MEDIA_CDN_STATUS_EXPIRED,
+                now_ms,
+                all_media_mask,
+                MSG_INDEX_FILE,
+                MSG_INDEX_VIDEO,
+                MSG_INDEX_VOICE,
+            ],
+            |r| {
+                let g = |idx: usize| -> u64 { r.get::<_, i64>(idx).unwrap_or(0).max(0) as u64 };
+                let total_photos = g(0);
+                let cached_local_photos = g(1);
+                let recent_uncached_photos = g(2);
+                let older_uncached_photos = total_photos
+                    .saturating_sub(cached_local_photos)
+                    .saturating_sub(recent_uncached_photos);
+                let cloud_backed_photos = g(3);
+                let total_media = g(4);
+                let cached_local_media = g(5);
+                let cached_local_files = g(6);
+                let cached_local_videos = g(7);
+                let cached_local_voices = g(8);
+                let recent_uncached_media = g(9);
+                let recent_uncached_files = g(10);
+                let recent_uncached_videos = g(11);
+                let recent_uncached_voices = g(12);
+                let cloud_alive_uncached_media = g(13);
+                let older_expired_uncached_media = total_media
+                    .saturating_sub(cached_local_media)
+                    .saturating_sub(recent_uncached_media)
+                    .saturating_sub(cloud_alive_uncached_media);
+                let cloud_backed_media = g(14);
+                Ok(PhotoSyncCoverageSummary {
+                    total_photos,
+                    cached_local_photos,
+                    recent_uncached_photos,
+                    older_uncached_photos,
+                    cloud_backed_photos,
+                    total_media,
+                    cached_local_media,
+                    cached_local_files,
+                    cached_local_videos,
+                    cached_local_voices,
+                    recent_uncached_media,
+                    recent_uncached_files,
+                    recent_uncached_videos,
+                    recent_uncached_voices,
+                    cloud_alive_uncached_media,
+                    older_expired_uncached_media,
+                    cloud_backed_media,
+                })
+            },
+        )?;
+        Ok(row)
     }
 
     pub fn compute_photo_sync_coverage(
@@ -5358,13 +5648,70 @@ impl MessageStore {
     }
 }
 
+/// Returns `true` when `url` points to a verified long-lived / permanent Zalo Cloud or
+/// legacy CDN host whose media survives beyond Zalo's standard 14-day CDN TTL.
+///
+/// Matches:
+/// - `*-zpcloud.zdn.vn` (Zalo Cloud photos)
+/// - `*-zfcloud.zdn.vn` (Zalo Cloud files)
+/// - `*-group-zf.zdn.vn` (Zalo Cloud group files)
+/// - `*-zpg.zdn.vn` (legacy permanent photo shards — explicitly excludes `*-zpg-r.zdn.vn`)
+/// - `zgif-v*.zdn.vn` & `zalo-gif.zadn.vn` (GIF CDN)
+pub fn is_permanent_cloud_media_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let unescaped: std::borrow::Cow<'_, str> = if trimmed.contains(r"\/") {
+        std::borrow::Cow::Owned(trimmed.replace(r"\/", "/"))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    let normalized: std::borrow::Cow<'_, str> = if unescaped.starts_with("//") {
+        std::borrow::Cow::Owned(format!("https:{unescaped}"))
+    } else {
+        unescaped
+    };
+    let Ok(parsed) = reqwest::Url::parse(&normalized) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return false;
+    }
+    let Some(raw_host) = parsed.host_str() else {
+        return false;
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "zalo-gif.zadn.vn" {
+        return true;
+    }
+    if let Some(stem) = host.strip_suffix(".zdn.vn") {
+        if !stem.is_empty()
+            && !stem.contains('.')
+            && (stem.strip_suffix("-zpcloud").is_some_and(|p| !p.is_empty())
+                || stem.strip_suffix("-zfcloud").is_some_and(|p| !p.is_empty())
+                || stem
+                    .strip_suffix("-group-zf")
+                    .is_some_and(|p| !p.is_empty())
+                || stem.strip_suffix("-zpg").is_some_and(|p| !p.is_empty())
+                || stem.strip_prefix("zgif-v").is_some_and(|p| !p.is_empty()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 pub struct RecentPhotoCacheCandidate {
     pub thread_id: String,
     pub msg_id: String,
+    pub msg_type: String,
+    pub index_mask: i64,
     pub attachment_url: String,
     pub thumb_url: Option<String>,
     pub ts: i64,
+    pub is_permanent_cloud: bool,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -5374,6 +5721,30 @@ pub struct PhotoSyncCoverageSummary {
     pub recent_uncached_photos: u64,
     pub older_uncached_photos: u64,
     pub cloud_backed_photos: u64,
+    #[serde(default)]
+    pub total_media: u64,
+    #[serde(default)]
+    pub cached_local_media: u64,
+    #[serde(default)]
+    pub cached_local_files: u64,
+    #[serde(default)]
+    pub cached_local_videos: u64,
+    #[serde(default)]
+    pub cached_local_voices: u64,
+    #[serde(default)]
+    pub recent_uncached_media: u64,
+    #[serde(default)]
+    pub recent_uncached_files: u64,
+    #[serde(default)]
+    pub recent_uncached_videos: u64,
+    #[serde(default)]
+    pub recent_uncached_voices: u64,
+    #[serde(default)]
+    pub cloud_alive_uncached_media: u64,
+    #[serde(default)]
+    pub older_expired_uncached_media: u64,
+    #[serde(default)]
+    pub cloud_backed_media: u64,
 }
 
 #[cfg(test)]
@@ -5827,6 +6198,209 @@ mod tests {
         assert_eq!(cov.cached_local_photos, 0);
         assert_eq!(cov.recent_uncached_photos, 1);
         assert_eq!(cov.older_uncached_photos, 1);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permanent_cloud_url_matcher_distinguishes_cloud_and_ephemeral_hosts() {
+        for url in [
+            "https://f56-zpcloud.zdn.vn/a/b.jpg",
+            "https://f42-zfcloud.zdn.vn/doc.pdf",
+            "https://f42-group-zf.zdn.vn/sheet.xlsx",
+            "https://f12-zpg.zdn.vn/legacy.jpg",
+            "https://zgif-v1.zdn.vn/fun.gif",
+            "https://zalo-gif.zadn.vn/fun.gif",
+            "//f12-zpcloud.zdn.vn/a.jpg",
+            r"https:\/\/f12-zpg.zdn.vn\/a.jpg",
+        ] {
+            assert!(
+                is_permanent_cloud_media_url(url),
+                "expected permanent cloud URL to match: {url}"
+            );
+        }
+        for url in [
+            "",
+            "https://f63-zpg-r.zdn.vn/a/b.jxl",
+            "https://photo-stal-14.zdn.vn/a.jpg",
+            "https://evil.f12-zpg.zdn.vn/a.jpg",
+            "https://f12-zpg.zdn.vn.attacker.com/a.jpg",
+            "https://photo-stal-14.zdn.vn/?next=f12-zpcloud.zdn.vn/",
+            "https://-zpg.zdn.vn/a.jpg",
+            "https://zgif-v.zdn.vn/a.gif",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                !is_permanent_cloud_media_url(url),
+                "expected ephemeral or untrusted URL NOT to match: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_media_candidates_and_coverage_include_recent_files_videos_and_permanent_cloud() {
+        let (dir, mut store) = make_temp_store("live_media_cov");
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let cutoff = now_ms - 14 * 86_400_000;
+
+        let make_media = |mid: &str, msg_type: &str, url: &str, name: Option<&str>, ts: i64| {
+            let mut m = make_msg("t-live", mid, Some(mid), "[Media]", ts);
+            m.msg_type = msg_type.to_string();
+            m.attachment_url = Some(url.to_string());
+            m.attachment_name = name.map(str::to_string);
+            m
+        };
+
+        let recent_photo = make_media(
+            "m1",
+            "chat.photo",
+            "https://f63-zpg-r.zdn.vn/pic/recent.jxl",
+            None,
+            now_ms - 1_000,
+        );
+        let recent_file = make_media(
+            "m2",
+            "share.file",
+            "https://ot1.dlfl.me/file/spec.pdf",
+            Some("spec.pdf"),
+            now_ms - 2_000,
+        );
+        let recent_video = make_media(
+            "m3",
+            "chat.video.msg",
+            "https://v-zdn.zdn.vn/vid/clip.mp4",
+            Some("clip.mp4"),
+            now_ms - 3_000,
+        );
+        let recent_voice = make_media(
+            "m4",
+            "chat.voice",
+            "https://voice.zdn.vn/v/audio.m4a",
+            None,
+            now_ms - 4_000,
+        );
+        let old_cloud_photo = make_media(
+            "m5",
+            "chat.photo",
+            "https://f56-zpcloud.zdn.vn/pic/old_cloud.jpg",
+            None,
+            now_ms - 400 * 86_400_000,
+        );
+        let old_cloud_file = make_media(
+            "m6",
+            "share.file",
+            "https://f42-group-zf.zdn.vn/file/archive.xlsx",
+            Some("archive.xlsx"),
+            now_ms - 500 * 86_400_000,
+        );
+        let old_expired_photo = make_media(
+            "m7",
+            "chat.photo",
+            "https://f63-zpg-r.zdn.vn/pic/old_expired.jxl",
+            None,
+            now_ms - 60 * 86_400_000,
+        );
+        let old_cached_photo = make_media(
+            "m8",
+            "chat.photo",
+            "https://f63-zpg-r.zdn.vn/pic/old_cached.jpg",
+            None,
+            now_ms - 90 * 86_400_000,
+        );
+        let synthetic_xml = make_media(
+            "m9",
+            "share.file",
+            "https://f42-zfcloud.zdn.vn/synthetic.xml",
+            Some("teza-xml-table"),
+            now_ms - 500,
+        );
+
+        let stats = store
+            .import_sync2_messages_chunk(
+                &[],
+                &[
+                    recent_photo,
+                    recent_file,
+                    recent_video,
+                    recent_voice,
+                    old_cloud_photo,
+                    old_cloud_file,
+                    old_expired_photo,
+                    old_cached_photo,
+                    synthetic_xml,
+                ],
+            )
+            .unwrap();
+        assert_eq!(stats.inserted_messages, 9);
+
+        // Mark `m8` cached locally in media_objects + message_media.
+        let sha_m8 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        store
+            .upsert_media_object(&crate::store::MediaObjectRecord {
+                sha256: sha_m8.to_string(),
+                kind: "image".to_string(),
+                mime: "image/jpeg".to_string(),
+                size_bytes: 12345,
+                thumb_sha256: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                local_state: crate::store::MEDIA_LOCAL_STATE_LOCAL,
+                local_rel_path: Some("aa/aaaa.bin".to_string()),
+                is_encrypted: true,
+                pin_count: 0,
+                created_ts: now_ms,
+                last_accessed_ts: now_ms,
+                cloud_provider: None,
+                cloud_file_id: None,
+                cloud_encrypted: false,
+                cloud_key_ver: 0,
+                cloud_synced_ts: None,
+            })
+            .unwrap();
+        store
+            .link_message_media(&crate::store::MessageMediaRecord {
+                thread_id: "t-live".to_string(),
+                msg_id: "m8".to_string(),
+                variant: "primary".to_string(),
+                url_hash: crate::media_vault::MediaVault::sha256_url(
+                    "https://f63-zpg-r.zdn.vn/pic/old_cached.jpg",
+                ),
+                sha256: Some(sha_m8.to_string()),
+                original_name: None,
+                saved_user_path: None,
+                cdn_status: MEDIA_CDN_STATUS_EXPIRED,
+                updated_ts: now_ms,
+            })
+            .unwrap();
+
+        let live = store.list_live_uncached_media_candidates(cutoff, 50).unwrap();
+        let live_ids: Vec<&str> = live.iter().map(|c| c.msg_id.as_str()).collect();
+        assert_eq!(live_ids, vec!["m1", "m2", "m3", "m4", "m5", "m6"]);
+        assert!(!live[0].is_permanent_cloud);
+        assert!(live[4].is_permanent_cloud);
+        assert!(live[5].is_permanent_cloud);
+
+        let cov = store.compute_photo_sync_coverage(cutoff).unwrap();
+        assert_eq!(cov.total_photos, 4);
+        assert_eq!(cov.cached_local_photos, 1);
+        assert_eq!(cov.recent_uncached_photos, 1);
+        assert_eq!(cov.total_media, 8);
+        assert_eq!(cov.cached_local_media, 1);
+        assert_eq!(cov.recent_uncached_media, 4);
+        assert_eq!(cov.recent_uncached_files, 1);
+        assert_eq!(cov.recent_uncached_videos, 1);
+        assert_eq!(cov.recent_uncached_voices, 1);
+        assert_eq!(cov.cloud_alive_uncached_media, 2);
+        assert_eq!(cov.older_expired_uncached_media, 1);
+        assert_eq!(
+            cov.cached_local_media
+                + cov.recent_uncached_media
+                + cov.cloud_alive_uncached_media
+                + cov.older_expired_uncached_media,
+            cov.total_media
+        );
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

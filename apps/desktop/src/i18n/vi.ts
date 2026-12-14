@@ -860,6 +860,8 @@ export const vi = {
   storageLoading: "Đang tải thông tin kho lưu trữ...",
   storageSavedNotice: "Đã lưu cài đặt lưu trữ",
   storagePinnedSummary: "Đã ghim: {count} ({size})",
+  storageProtectedHistorySummary:
+    "Lịch sử cũ được bảo vệ: {size} (không tính vào hạn mức cache)",
   storageRefreshStats: "Làm mới thống kê",
 
   // Cloud Storage (Google Drive E2EE & Storage Manager)
@@ -2410,26 +2412,35 @@ export const vi = {
   localMediaRelinkCancelledTitle: "Đã dừng khớp ảnh cục bộ",
   localMediaRelinkCancelledSummary:
     "Đã kịp nạp +{relinked} ảnh/tệp vào kho Teza ({cached} đã có sẵn). Bấm lại để tiếp tục phần còn lại.",
-  photoCoverageTitle: "Tình trạng đồng bộ hình ảnh",
+  photoCoverageTitle: "Tình trạng đồng bộ ảnh & tệp",
   photoCoverageRefreshBtn: "Cập nhật",
   photoCoverageCachedLabel: "Đã lưu cục bộ",
-  photoCoverageRecentLabel: "Ảnh mới (<14 ngày)",
-  photoCoverageOlderLabel: "Ảnh cũ (≥14 ngày)",
+  photoCoverageRecentLabel: "Còn tải được từ Zalo",
+  photoCoverageOlderLabel: "Hết hạn trên Zalo",
+  mediaCoverageCachedBreakdown: "{photos} ảnh • {files} tệp • {videos} video",
+  mediaCoverageDownloadableBreakdown: "<30 ngày: {recent} • Cloud: {cloud}",
+  mediaCoverageRecentOnlyBreakdown: "{photos} ảnh • {files} tệp • {videos} video",
+  mediaCoverageExpiredSub: "Không còn trên máy chủ Zalo",
+  mediaCoverageProtectedHistoryNote:
+    "Lịch sử đã khớp được bảo vệ: {protected} (không tính vào hạn mức cache) • Cache mới: {cache} / {quota}",
   photoCoverageCloudLabel: "Đã sao lưu Drive",
   photoCoverageZaloLimitNote:
-    "Zalo chỉ giữ link tải ảnh trên máy chủ khoảng 14 ngày. Ảnh cũ hơn chỉ khôi phục được nếu máy này có thư mục ZaloDownloads của Zalo PC bên dưới hoặc đã sao lưu Google Drive.",
-  recentPhotoCatchupStartBtn: "Tải ngay {count} ảnh mới",
+    "Zalo thường xóa link tải ảnh/tệp thường sau khoảng 14–21 ngày (Teza tự quét tối đa 30 ngày gần nhất và toàn bộ Zalo Cloud). Mục đã hết hạn chỉ khôi phục được nếu máy này có thư mục ZaloDownloads / Zalo Received Files của Zalo PC bên dưới hoặc đã sao lưu Google Drive.",
+  recentPhotoCatchupStartBtn: "Tải ngay {count} ảnh/tệp còn sống",
   recentPhotoCatchupStopBtn: "Dừng tải",
   recentPhotoCatchupRunning:
-    "Đang tải ngầm ảnh mới (<14 ngày): {processed}/{total} • Đã lưu +{cached}",
+    "Đang tải ngầm ảnh/tệp còn sống: {processed}/{total} • Đã lưu +{cached}",
   recentPhotoCatchupDone:
-    "Đã tải xong ảnh mới: +{cached} ảnh được lưu cục bộ (hết hạn: {expired}, lỗi: {failed}).",
+    "Đã tải xong ảnh/tệp còn sống: +{cached} mục được lưu cục bộ (hết hạn: {expired}, lỗi: {failed}).",
+  recentPhotoCatchupDoneWithSkipped:
+    "Đã tải xong: +{cached} mục lưu cục bộ • bỏ qua {skipped} tệp/video dung lượng lớn (tải khi bấm mở) • hết hạn: {expired}, lỗi: {failed}.",
   recentPhotoCatchupPausedQuota:
-    "Đã tạm dừng tải ngầm vì kho media sắp chạm hạn mức dung lượng ({used} / {quota}). Tăng hạn mức để tiếp tục lưu ảnh mới trước khi hết hạn 14 ngày.",
-  photoCoverageQuotaWarnTitle: "Kho media sắp chạm hạn mức ({used} / {quota})",
+    "Đã tạm dừng tải ngầm vì bộ nhớ cache sắp chạm hạn mức ({used} / {quota}). Tăng hạn mức để tiếp tục lưu ảnh/tệp mới trước khi hết hạn 14 ngày.",
+  photoCoverageQuotaWarnTitle: "Bộ nhớ cache sắp chạm hạn mức ({used} / {quota})",
   photoCoverageQuotaWarnDesc:
-    "Khi đầy hạn mức mà chưa sao lưu Google Drive, Teza có thể tự dọn bớt ảnh cũ (<14 ngày) để giữ dung lượng. Bạn nên tăng hạn mức lưu trữ.",
+    "Khi đầy hạn mức cache mà chưa sao lưu Google Drive, Teza có thể tự dọn bớt cache mới để giữ dung lượng (lịch sử Zalo PC đã khớp vẫn được bảo vệ). Bạn nên tăng hạn mức lưu trữ.",
   photoCoverageQuotaBump4GbBtn: "Tăng lên 4 GB",
+  photoCoverageQuotaBump16GbBtn: "Tăng lên 16 GB",
   photoCoverageQuotaUnlimitedBtn: "Không giới hạn",
   navMediaHubMenu: "Kho Media & Dung lượng",
   drawerSenderFilterAll: "Tất cả người gửi",

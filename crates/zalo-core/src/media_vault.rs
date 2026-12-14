@@ -1447,6 +1447,9 @@ pub struct ResumableDownloadOptions {
     pub chunk_bytes: u64,
     pub max_chunk_retries: usize,
     pub retry_base_delay_ms: u64,
+    /// Optional hard upper bound on remote object size (used by background catch-up
+    /// so huge files/videos are skipped cleanly without marking the CDN link expired).
+    pub max_bytes: Option<u64>,
 }
 
 impl Default for ResumableDownloadOptions {
@@ -1456,6 +1459,7 @@ impl Default for ResumableDownloadOptions {
             chunk_bytes: RESUMABLE_PART_CHUNK_BYTES,
             max_chunk_retries: 3,
             retry_base_delay_ms: 250,
+            max_bytes: None,
         }
     }
 }
@@ -1559,11 +1563,13 @@ async fn cleanup_partial_files(part_path: &Path, meta_path: &Path) {
 /// Returns `Ok(Some(meta))` if the entire response streamed cleanly, or `Ok(None)` if a large
 /// Range-capable stream dropped mid-way AFTER initializing/advancing a durable checkpoint so
 /// the caller can seamlessly resume missing parts via HTTP Range requests.
+#[allow(clippy::too_many_arguments)]
 async fn stream_full_response_with_optional_checkpoints<F>(
     mut resp: reqwest::Response,
     part_path: &Path,
     meta_path: &Path,
     relay: &RelayConfig,
+    max_bytes: Option<u64>,
     mut checkpoint_state: Option<(&mut PartDownloadCheckpoint, &mut FileBitmask)>,
     on_progress: &mut F,
 ) -> Result<Option<StreamedMediaMeta>>
@@ -1578,6 +1584,16 @@ where
         last_modified: _,
     } = extract_response_media_headers(&resp)?;
     let total_bytes = resp.content_length();
+    if let (Some(limit), Some(expected)) = (max_bytes, total_bytes) {
+        if expected > limit {
+            cleanup_partial_files(part_path, meta_path).await;
+            return Err(MediaDownloadError::SizeLimitExceeded {
+                size_bytes: expected,
+                limit_bytes: limit,
+            }
+            .into());
+        }
+    }
     let resp_url = resp.url().clone();
 
     if let Some(parent) = part_path.parent() {
@@ -1605,12 +1621,22 @@ where
         while let Some(chunk) = resp.chunk().await.map_err(|e| {
             SessionError::Network(format_media_network_error(&resp_url, relay, &e))
         })? {
+            let next_written = written.saturating_add(chunk.len() as u64);
+            if let Some(limit) = max_bytes {
+                if next_written > limit {
+                    return Err(MediaDownloadError::SizeLimitExceeded {
+                        size_bytes: next_written,
+                        limit_bytes: limit,
+                    }
+                    .into());
+                }
+            }
             hasher.update(&chunk);
             writer
                 .write_all(&chunk)
                 .await
                 .with_context(|| format!("Không ghi được tệp tạm {}", part_path.display()))?;
-            written = written.saturating_add(chunk.len() as u64);
+            written = next_written;
 
             if let Some((cp, bitmask)) = checkpoint_state.as_mut() {
                 let mut committed_any = false;
@@ -1656,6 +1682,16 @@ where
     .await;
 
     drop(writer);
+
+    if let Err(ref err) = stream_res {
+        if err
+            .downcast_ref::<MediaDownloadError>()
+            .is_some_and(MediaDownloadError::is_size_limit_exceeded)
+        {
+            cleanup_partial_files(part_path, meta_path).await;
+            return Err(stream_res.unwrap_err());
+        }
+    }
 
     let truncated_large = total_bytes.is_some_and(|expected| written < expected);
     if stream_res.is_err() || truncated_large {
@@ -1735,6 +1771,16 @@ where
             Some((cp, bitmask))
         });
 
+    if let (Some(limit), Some((ref cp, _))) = (opts.max_bytes, active_state.as_ref()) {
+        if cp.total_size > limit {
+            return Err(MediaDownloadError::SizeLimitExceeded {
+                size_bytes: cp.total_size,
+                limit_bytes: limit,
+            }
+            .into());
+        }
+    }
+
     let mut restarted_from_scratch = false;
 
     loop {
@@ -1758,6 +1804,16 @@ where
                 }
             };
             let total_opt = resp.content_length();
+            if let (Some(limit), Some(expected)) = (opts.max_bytes, total_opt) {
+                if expected > limit {
+                    cleanup_partial_files(part_path, meta_path).await;
+                    return Err(MediaDownloadError::SizeLimitExceeded {
+                        size_bytes: expected,
+                        limit_bytes: limit,
+                    }
+                    .into());
+                }
+            }
             let range_capable = supports_byte_ranges(resp.headers());
 
             if let Some(total_size) = total_opt.filter(|&n| n >= opts.threshold_bytes && range_capable)
@@ -1782,6 +1838,7 @@ where
                     part_path,
                     meta_path,
                     relay,
+                    opts.max_bytes,
                     Some((&mut cp, &mut bitmask)),
                     &mut on_progress,
                 )
@@ -1798,6 +1855,7 @@ where
                     part_path,
                     meta_path,
                     relay,
+                    opts.max_bytes,
                     None,
                     &mut on_progress,
                 )
@@ -1995,6 +2053,7 @@ where
                     part_path,
                     meta_path,
                     relay,
+                    opts.max_bytes,
                     None,
                     &mut on_progress,
                 )
@@ -3213,6 +3272,24 @@ impl MediaVault {
         url: &str,
         kind: &str,
         msg_ref: Option<(&str, &str)>,
+        on_progress: F,
+    ) -> Result<MediaObjectRecord>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        self.ensure_cached_url_with_max_bytes(session, store, url, kind, msg_ref, None, on_progress)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_cached_url_with_max_bytes<F>(
+        &self,
+        session: &Session,
+        store: &Arc<AsyncMutex<MessageStore>>,
+        url: &str,
+        kind: &str,
+        msg_ref: Option<(&str, &str)>,
+        max_bytes: Option<u64>,
         mut on_progress: F,
     ) -> Result<MediaObjectRecord>
     where
@@ -3289,9 +3366,14 @@ impl MediaVault {
         let requires_non_empty = kind.eq_ignore_ascii_case("image")
             || kind.eq_ignore_ascii_case("video")
             || kind.eq_ignore_ascii_case("audio")
+            || kind.eq_ignore_ascii_case("voice")
             || kind.eq_ignore_ascii_case("thumb");
         let requires_raster_image =
             kind.eq_ignore_ascii_case("image") || kind.eq_ignore_ascii_case("thumb");
+        let download_opts = ResumableDownloadOptions {
+            max_bytes,
+            ..ResumableDownloadOptions::default()
+        };
 
         let mut transient_attempt = 0u8;
         let mut meta = loop {
@@ -3300,7 +3382,7 @@ impl MediaVault {
                 &part_path,
                 &meta_path,
                 &session.relay,
-                ResumableDownloadOptions::default(),
+                download_opts,
                 |range, if_range| async move {
                     session
                         .send_media_get_with_range(url, range, if_range.as_deref())
@@ -3316,6 +3398,9 @@ impl MediaVault {
                         err.downcast_ref::<MediaDownloadError>(),
                         Some(MediaDownloadError::ForbiddenSvg)
                     );
+                    let is_size_limit = err
+                        .downcast_ref::<MediaDownloadError>()
+                        .is_some_and(MediaDownloadError::is_size_limit_exceeded);
                     if err
                         .downcast_ref::<MediaDownloadError>()
                         .is_some_and(MediaDownloadError::is_cdn_expired)
@@ -3345,7 +3430,7 @@ impl MediaVault {
                         }
                     }
                     drop(leader_guard);
-                    if !is_forbidden_svg {
+                    if !is_forbidden_svg && !is_size_limit {
                         if let Some(thumb_fallback) = self
                             .try_post_cdn_image_thumb_fallback(store, &url_hash, kind, msg_ref)
                             .await
@@ -3632,9 +3717,13 @@ impl MediaVault {
         let quota_bytes = quota_mb.saturating_mul(1024 * 1024);
         let target_bytes = (u128::from(quota_bytes) * 85 / 100) as u64;
 
+        // Exclude irreplaceable expired-CDN local history (e.g. relinked Zalo PC blobs with no
+        // Google Drive backup) from the cache quota check so restoring >4 GiB of old history
+        // never triggers immediate eviction of recent `<14d` live media.
         let mut current_total = {
             let guard = store.lock().await;
-            guard.compute_media_stats()?.total_bytes
+            let stats = guard.compute_media_stats()?;
+            stats.total_bytes.saturating_sub(stats.protected_history_bytes)
         };
         if current_total <= quota_bytes {
             return Ok(0);
@@ -5108,6 +5197,7 @@ mod tests {
             chunk_bytes: chunk_len,
             max_chunk_retries: 0,
             retry_base_delay_ms: 1,
+            max_bytes: None,
         };
         let relay = RelayConfig::default();
 
@@ -5660,6 +5750,278 @@ mod tests {
             .expect("video message poster lookup should still hit cached thumb");
         assert_eq!(poster_hit.sha256, vid_thumb_obj.sha256);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lru_eviction_excludes_protected_relinked_history_from_quota() {
+        let dir = test_temp_dir("lru_protected_history");
+        let paths = StoragePaths::from_dir(&dir).unwrap();
+        let store = Arc::new(AsyncMutex::new(
+            MessageStore::open(&paths.history_db(Some("u_quota"))).unwrap(),
+        ));
+        let vault = MediaVault::open(
+            &paths,
+            Some("u_quota"),
+            MediaVaultConfig {
+                quota_mb: 1,
+                ..MediaVaultConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Ingest 2 irreplaceable relinked blobs (700 KiB + 700 KiB = 1.4 MiB > 1 MiB quota)
+        // with `cdn_expired = true` and no Google Drive backup.
+        let mut hist_a = vec![0xAAu8; 700 * 1024];
+        hist_a[0] = 0x11;
+        let mut hist_b = vec![0xBBu8; 700 * 1024];
+        hist_b[0] = 0x22;
+        let obj_hist_a = vault
+            .ingest_relinked_bytes(
+                &store,
+                &hist_a,
+                "image",
+                "image/jpeg",
+                Some("https://f61-zpg-r.zdn.vn/pic/hist_a.jpg"),
+                Some(("t1", "m_hist_a")),
+                None,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        let obj_hist_b = vault
+            .ingest_relinked_bytes(
+                &store,
+                &hist_b,
+                "image",
+                "image/jpeg",
+                Some("https://f61-zpg-r.zdn.vn/pic/hist_b.jpg"),
+                Some(("t1", "m_hist_b")),
+                None,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Ingest 1 fresh `<14d` live blob (400 KiB <= 1 MiB quota).
+        let live_1 = vec![0x33u8; 400 * 1024];
+        let obj_live_1 = vault
+            .ingest_bytes(
+                &store,
+                &live_1,
+                "image",
+                "image/jpeg",
+                Some("https://f63-zpg-r.zdn.vn/pic/live_1.jpg"),
+                Some(("t1", "m_live_1")),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let stats = {
+            let guard = store.lock().await;
+            guard.compute_media_stats().unwrap()
+        };
+        assert_eq!(stats.total_bytes, (1400 + 400) * 1024);
+        assert_eq!(stats.protected_history_bytes, 1400 * 1024);
+        assert_eq!(stats.evictable_bytes, 400 * 1024);
+
+        // Even though total_bytes (1.8 MiB) > 1 MiB quota, managed cache (400 KiB) <= 1 MiB,
+        // so LRU eviction MUST free 0 bytes and preserve both protected history AND live_1!
+        let freed = vault.run_lru_eviction(&store).await.unwrap();
+        assert_eq!(freed, 0);
+        {
+            let guard = store.lock().await;
+            assert_eq!(
+                guard
+                    .get_media_object(&obj_live_1.sha256)
+                    .unwrap()
+                    .unwrap()
+                    .local_state,
+                MEDIA_LOCAL_STATE_LOCAL
+            );
+        }
+
+        // Now push managed cache over 1 MiB by adding two more live blobs (450 KiB + 450 KiB = 1300 KiB).
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let live_2 = vec![0x44u8; 450 * 1024];
+        let _obj_live_2 = vault
+            .ingest_bytes(
+                &store,
+                &live_2,
+                "image",
+                "image/jpeg",
+                Some("https://f63-zpg-r.zdn.vn/pic/live_2.jpg"),
+                Some(("t1", "m_live_2")),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let live_3 = vec![0x55u8; 450 * 1024];
+        let _obj_live_3 = vault
+            .ingest_bytes(
+                &store,
+                &live_3,
+                "image",
+                "image/jpeg",
+                Some("https://f63-zpg-r.zdn.vn/pic/live_3.jpg"),
+                Some(("t1", "m_live_3")),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let freed_after = vault.run_lru_eviction(&store).await.unwrap();
+        assert!(
+            freed_after >= 400 * 1024,
+            "managed cache over 1 MiB must evict oldest live blob, freed={freed_after}"
+        );
+        {
+            let guard = store.lock().await;
+            // Protected relinked history blobs MUST remain local!
+            assert_eq!(
+                guard
+                    .get_media_object(&obj_hist_a.sha256)
+                    .unwrap()
+                    .unwrap()
+                    .local_state,
+                MEDIA_LOCAL_STATE_LOCAL
+            );
+            assert_eq!(
+                guard
+                    .get_media_object(&obj_hist_b.sha256)
+                    .unwrap()
+                    .unwrap()
+                    .local_state,
+                MEDIA_LOCAL_STATE_LOCAL
+            );
+            // Managed cache must now be <= 85% of 1 MiB.
+            let after_stats = guard.compute_media_stats().unwrap();
+            assert_eq!(after_stats.protected_history_bytes, 1400 * 1024);
+            assert!(
+                after_stats
+                    .total_bytes
+                    .saturating_sub(after_stats.protected_history_bytes)
+                    <= (1024 * 1024 * 85) / 100
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resumable_download_enforces_max_bytes_without_marking_expired() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = test_temp_dir("resumable_max_bytes");
+        let paths = StoragePaths::from_dir(&dir).unwrap();
+        let vault = MediaVault::open(
+            &paths,
+            Some("u_cap"),
+            MediaVaultConfig {
+                quota_mb: 0,
+                ..MediaVaultConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Spawn a tiny loopback HTTP server serving:
+        // - `/known`: 4096 bytes with explicit Content-Length
+        // - `/chunked`: 4096 bytes with Transfer-Encoding: chunked (no Content-Length)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.contains("GET /known ") {
+                    let body = vec![0x42u8; 4096];
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                } else {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let chunk = vec![0x43u8; 2048];
+                    let _ = sock
+                        .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                        .await;
+                    let _ = sock.write_all(&chunk).await;
+                    let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                }
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let relay = RelayConfig::default();
+        let opts = ResumableDownloadOptions {
+            max_bytes: Some(1024),
+            ..ResumableDownloadOptions::default()
+        };
+
+        // Case 1: Rejected immediately by Content-Length check
+        let u_known = format!("http://{addr}/known");
+        let h_known = MediaVault::sha256_url(&u_known);
+        let (part1, meta1) = vault.partial_paths(&h_known);
+        let err1 = download_resumable_with_fetcher(
+            &h_known,
+            &part1,
+            &meta1,
+            &relay,
+            opts,
+            |_, _| {
+                let c = client.clone();
+                let u = u_known.clone();
+                async move { Ok(c.get(&u).send().await?) }
+            },
+            |_, _| {},
+        )
+        .await
+        .expect_err("Content-Length > max_bytes must fail with SizeLimitExceeded");
+        let dl_err1 = err1
+            .downcast_ref::<MediaDownloadError>()
+            .expect("expected MediaDownloadError");
+        assert!(dl_err1.is_size_limit_exceeded());
+        assert!(!dl_err1.is_cdn_expired());
+        assert!(!part1.exists());
+
+        // Case 2: Rejected mid-stream when Content-Length is absent (chunked)
+        let u_chunked = format!("http://{addr}/chunked");
+        let h_chunked = MediaVault::sha256_url(&u_chunked);
+        let (part2, meta2) = vault.partial_paths(&h_chunked);
+        let err2 = download_resumable_with_fetcher(
+            &h_chunked,
+            &part2,
+            &meta2,
+            &relay,
+            opts,
+            |_, _| {
+                let c = client.clone();
+                let u = u_chunked.clone();
+                async move { Ok(c.get(&u).send().await?) }
+            },
+            |_, _| {},
+        )
+        .await
+        .expect_err("chunked body > max_bytes must fail with SizeLimitExceeded");
+        let dl_err2 = err2
+            .downcast_ref::<MediaDownloadError>()
+            .expect("expected MediaDownloadError");
+        assert!(dl_err2.is_size_limit_exceeded());
+        assert!(!dl_err2.is_cdn_expired());
+        assert!(!part2.exists());
+
+        let _ = srv.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
