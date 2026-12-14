@@ -181,6 +181,8 @@ import {
   upsertMsg,
 } from "./utils/threadState";
 import { isImeComposingEvent, matchesSearchQuery, scoreSearchMatch } from "./utils/searchNormalize";
+import { resolveMessagesRailTarget } from "./utils/folderCategoryBar";
+import ConversationCategoryBar from "./components/ConversationCategoryBar";
 import {
   buildThreadSearchHaystack,
   formatDisplayNameWithOriginal,
@@ -696,6 +698,8 @@ export default function App() {
   const [folderMenu, setFolderMenu] = useState<{ folder: ChatFolderDto; x: number; y: number } | null>(
     null,
   );
+  const [categoryDropdownOpen, setCategoryDropdownOpen] = useState(false);
+  const lastNonCloudFolderRef = useRef<string>("priority");
   const [hasHiddenPin, setHasHiddenPin] = useState(false);
   const [hiddenPinSearchMatched, setHiddenPinSearchMatched] = useState(false);
   const [hiddenListUnlocked, setHiddenListUnlocked] = useState(false);
@@ -1345,6 +1349,9 @@ export default function App() {
   selectedIdRef.current = selectedId;
   messagesRef.current = messages;
   folderRef.current = folder;
+  if (folder !== "cloud" && folder !== "archived") {
+    lastNonCloudFolderRef.current = folder;
+  }
   filterTextRef.current = filterText;
   threadsRef.current = threads;
   notifyPrefsRef.current = notifyPrefs;
@@ -1440,7 +1447,12 @@ export default function App() {
   progressiveEscStateRef.current = {
     hasOverlay: Boolean(hasBlockingOverlay || selectMode),
     hasMenu: Boolean(
-      threadMenu || folderMenu || drawerMuteOpen || pinnedListOpen || drawerContextMenu,
+      threadMenu ||
+        folderMenu ||
+        categoryDropdownOpen ||
+        drawerMuteOpen ||
+        pinnedListOpen ||
+        drawerContextMenu,
     ),
     hasDrawerStack: Boolean(drawerOpen && !aiChatOpen && drawerStack.length > 0),
     hasCompactDrawer: false,
@@ -2146,6 +2158,7 @@ export default function App() {
           e.preventDefault();
           setThreadMenu(null);
           setFolderMenu(null);
+          setCategoryDropdownOpen(false);
           setDrawerMuteOpen(false);
           setPinnedListOpen(false);
           setDrawerContextMenu(null);
@@ -8036,11 +8049,6 @@ export default function App() {
         0,
       ),
     [archivedThreads, muteTickNow],
-  );
-
-  const visibleBuiltInFolders = useMemo(
-    () => FOLDERS.filter((item) => item.id === "priority" || !hiddenBuiltInFolders.includes(item.id)),
-    [hiddenBuiltInFolders],
   );
 
   const handleToggleBuiltInFolder = useCallback(
@@ -14690,113 +14698,37 @@ export default function App() {
         </div>
 
         <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto px-1.5 py-1.5">
-          {visibleBuiltInFolders.map((item) => {
-            const Icon = item.icon;
-            const active =
-              !activeWebApp && !webAppHubVisible && !contactsOpen && !aiChatOpen && folder === item.id;
-            const folderDisplayedInSidebar =
-              !activeWebApp && !webAppHubVisible && !contactsOpen && folder === item.id;
-            const supportsUnread = supportsFolderKeyUnreadFilter(item.id);
-            const unreadFilterActive = folderDisplayedInSidebar && folderUnreadOnly && supportsUnread;
-            const badge =
-              item.id === "all"
-                ? 0
-                : countFolderUnread(threads, item.id, customFolders, muteTickNow);
-            const itemLabel = t(item.labelKey);
-            const itemTitle =
+          {(() => {
+            const overlayOpen = Boolean(
+              activeWebApp || webAppHubVisible || miniAppFullVisible || aiChatOpen || contactsOpen,
+            );
+            const active = !overlayOpen && folder !== "cloud";
+            const supportsUnread = supportsFolderKeyUnreadFilter(folder);
+            const unreadFilterActive = active && folderUnreadOnly && supportsUnread;
+            const totalChatUnread = countFolderUnread(threads, "all", customFolders, muteTickNow);
+            const messagesLabel = t("railMessagesLabel");
+            const messagesTitle =
               active && supportsUnread
                 ? unreadFilterActive
-                  ? t("railUnreadHintActive", { label: itemLabel })
-                  : t("railUnreadHintClickToFilter", { label: itemLabel })
-                : itemLabel;
+                  ? t("railUnreadHintActive", { label: messagesLabel })
+                  : t("railUnreadHintClickToFilter", { label: messagesLabel })
+                : messagesLabel;
             const isTextOnly = railDisplayMode === "text-only";
             return (
               <button
-                key={item.id}
-                onClick={() => handleRailFolderClick(item.id)}
-                title={itemTitle}
-                className={`tf-rail-btn ${active ? "tf-rail-btn-active" : ""} relative flex w-full shrink-0 rounded-xl ${
-                  railDisplayMode === "icon-only"
-                    ? "flex-col items-center justify-center py-2.5"
-                    : isTextOnly
-                      ? "flex-row items-center justify-between gap-1 py-2 pl-3 pr-2 text-left text-[12px] font-medium"
-                      : "flex-col items-center justify-center gap-1 py-2 text-xs font-medium"
-                }`}
-                style={{
-                  background: active ? "var(--rail-active-bg)" : undefined,
-                  color: active ? "var(--rail-text-active)" : "var(--rail-text)",
-                  boxShadow: unreadFilterActive ? "inset 0 0 0 1.5px var(--accent)" : undefined,
-                }}
-              >
-                {!isTextOnly && <Icon className="h-5 w-5 shrink-0" />}
-                {railDisplayMode !== "icon-only" && (
-                  <span
-                    className={
-                      isTextOnly
-                        ? "min-w-0 flex-1 truncate text-left leading-tight"
-                        : "line-clamp-2 max-w-full px-0.5 text-center text-[11px] leading-[1.15]"
-                    }
-                  >
-                    {itemLabel}
-                  </span>
-                )}
-                {unreadFilterActive && (
-                  <span
-                    aria-hidden="true"
-                    className={
-                      isTextOnly
-                        ? "inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full"
-                        : "absolute bottom-1 right-1 inline-flex h-3.5 w-3.5 items-center justify-center rounded-full"
-                    }
-                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                  >
-                    <Filter className="h-2 w-2" />
-                  </span>
-                )}
-                {badge > 0 && (
-                  <span
-                    className={
-                      isTextOnly
-                        ? "shrink-0 min-w-[18px] rounded-full px-1.5 py-0.5 text-center text-[10px] font-bold leading-none"
-                        : "absolute right-1 top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
-                    }
-                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                  >
-                    {badge > 99 ? "99+" : badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-
-          {customFolders.length > 0 && (
-            <div className="my-1 h-px w-8 shrink-0" style={{ background: "var(--border-subtle)" }} />
-          )}
-
-          {customFolders.map((cf) => {
-            const sel = `custom:${cf.id}`;
-            const active =
-              !activeWebApp && !webAppHubVisible && !contactsOpen && !aiChatOpen && folder === sel;
-            const folderDisplayedInSidebar =
-              !activeWebApp && !webAppHubVisible && !contactsOpen && folder === sel;
-            const unreadFilterActive = folderDisplayedInSidebar && folderUnreadOnly;
-            const badge = countFolderUnread(threads, sel, customFolders, muteTickNow);
-            const isTextOnly = railDisplayMode === "text-only";
-            const cfTitle = active
-              ? `${unreadFilterActive ? t("railUnreadHintActive", { label: cf.name }) : t("railUnreadHintClickToFilter", { label: cf.name })} · ${t("folderRightClickHint")}`
-              : `${cf.name} (${t("folderRightClickHint")})`;
-            return (
-              <button
-                key={cf.id}
                 type="button"
-                title={cfTitle}
-                onClick={() => handleRailFolderClick(sel)}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setThreadMenu(null);
-                  setFolderMenu({ folder: cf, x: e.clientX, y: e.clientY });
+                data-testid="rail-messages-btn"
+                onClick={() => {
+                  setCategoryDropdownOpen(false);
+                  const targetKey = resolveMessagesRailTarget(
+                    folder,
+                    lastNonCloudFolderRef.current,
+                    customFolders,
+                    overlayOpen,
+                  );
+                  handleRailFolderClick(targetKey);
                 }}
+                title={messagesTitle}
                 className={`tf-rail-btn ${active ? "tf-rail-btn-active" : ""} relative flex w-full shrink-0 rounded-xl ${
                   railDisplayMode === "icon-only"
                     ? "flex-col items-center justify-center py-2.5"
@@ -14810,7 +14742,7 @@ export default function App() {
                   boxShadow: unreadFilterActive ? "inset 0 0 0 1.5px var(--accent)" : undefined,
                 }}
               >
-                {!isTextOnly && renderFolderIcon(cf.icon, "h-5 w-5 shrink-0")}
+                {!isTextOnly && <MessageSquare className="h-5 w-5 shrink-0" />}
                 {railDisplayMode !== "icon-only" && (
                   <span
                     className={
@@ -14819,7 +14751,7 @@ export default function App() {
                         : "line-clamp-2 max-w-full px-0.5 text-center text-[11px] leading-[1.15]"
                     }
                   >
-                    {cf.name}
+                    {messagesLabel}
                   </span>
                 )}
                 {unreadFilterActive && (
@@ -14835,7 +14767,7 @@ export default function App() {
                     <Filter className="h-2 w-2" />
                   </span>
                 )}
-                {badge > 0 && (
+                {totalChatUnread > 0 && (
                   <span
                     className={
                       isTextOnly
@@ -14844,36 +14776,60 @@ export default function App() {
                     }
                     style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
                   >
-                    {badge > 99 ? "99+" : badge}
+                    {totalChatUnread > 99 ? "99+" : totalChatUnread}
                   </span>
                 )}
               </button>
             );
-          })}
+          })()}
 
-          <button
-            type="button"
-            onClick={() => {
-              setEditingFolder(null);
-              setFolderModalOpen(true);
-            }}
-            title={t("manageFoldersTitle")}
-            className={`tf-rail-btn mt-0.5 flex w-full shrink-0 rounded-xl font-medium ${
-              railDisplayMode === "icon-only"
-                ? "flex-col items-center justify-center py-2.5"
-                : railDisplayMode === "text-only"
-                  ? "flex-row items-center justify-start py-2 pl-3 pr-2 text-left text-[11.5px]"
-                  : "flex-col items-center justify-center gap-1 py-2 text-[11px]"
-            }`}
-            style={{ color: "var(--rail-text)" }}
-          >
-            {railDisplayMode !== "text-only" && <FolderPlus className="h-4 w-4 shrink-0" />}
-            {railDisplayMode !== "icon-only" && (
-              <span className={railDisplayMode === "text-only" ? "truncate text-left" : "truncate"}>
-                {railDisplayMode === "text-only" ? `+ ${t("manageFolders")}` : t("manageFolders")}
-              </span>
-            )}
-          </button>
+          {!hiddenBuiltInFolders.includes("cloud") &&
+            (() => {
+              const active =
+                !activeWebApp &&
+                !webAppHubVisible &&
+                !miniAppFullVisible &&
+                !contactsOpen &&
+                !aiChatOpen &&
+                folder === "cloud";
+              const cloudLabel = t("folderCloud");
+              const isTextOnly = railDisplayMode === "text-only";
+              return (
+                <button
+                  type="button"
+                  data-testid="rail-cloud-btn"
+                  onClick={() => {
+                    setCategoryDropdownOpen(false);
+                    handleRailFolderClick("cloud");
+                  }}
+                  title={cloudLabel}
+                  className={`tf-rail-btn ${active ? "tf-rail-btn-active" : ""} relative flex w-full shrink-0 rounded-xl ${
+                    railDisplayMode === "icon-only"
+                      ? "flex-col items-center justify-center py-2.5"
+                      : isTextOnly
+                        ? "flex-row items-center justify-between gap-1 py-2 pl-3 pr-2 text-left text-[12px] font-medium"
+                        : "flex-col items-center justify-center gap-1 py-2 text-xs font-medium"
+                  }`}
+                  style={{
+                    background: active ? "var(--rail-active-bg)" : undefined,
+                    color: active ? "var(--rail-text-active)" : "var(--rail-text)",
+                  }}
+                >
+                  {!isTextOnly && <Bookmark className="h-5 w-5 shrink-0" />}
+                  {railDisplayMode !== "icon-only" && (
+                    <span
+                      className={
+                        isTextOnly
+                          ? "min-w-0 flex-1 truncate text-left leading-tight"
+                          : "line-clamp-2 max-w-full px-0.5 text-center text-[11px] leading-[1.15]"
+                      }
+                    >
+                      {cloudLabel}
+                    </span>
+                  )}
+                </button>
+              );
+            })()}
 
           <div className="my-1 h-px w-8 shrink-0" style={{ background: "var(--border-subtle)" }} />
           {(() => {
@@ -15388,6 +15344,43 @@ export default function App() {
             >
               <Search className="h-4 w-4" />
             </button>
+            {!isHiddenListVisible && folder !== "archived" && (
+              <ConversationCategoryBar
+                compact
+                folder={folder}
+                folderUnreadOnly={folderUnreadOnly}
+                canFilterCurrentFolderUnread={canFilterCurrentFolderUnread}
+                activeFolderUnreadCount={activeFolderUnreadCount}
+                hiddenBuiltInFolders={hiddenBuiltInFolders}
+                customFolders={customFolders}
+                threads={threads}
+                muteTickNow={muteTickNow}
+                dropdownOpen={categoryDropdownOpen}
+                onDropdownOpenChange={setCategoryDropdownOpen}
+                renderFolderIcon={renderFolderIcon}
+                onSelectFolder={handleRailFolderClick}
+                onClearCategory={() => {
+                  prevFolderKeyRef.current = "priority";
+                  setFolder("priority");
+                  setFolderUnreadOnly(false);
+                  setUnreadFilterPreservedId(null);
+                  sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                onToggleUnreadOnly={() => {
+                  setFolderUnreadOnly((prev) => !prev);
+                  setUnreadFilterPreservedId(null);
+                  sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                onOpenFolderManager={(cf) => {
+                  setEditingFolder(cf ?? null);
+                  setFolderModalOpen(true);
+                }}
+                onOpenFolderContextMenu={(cf, x, y) => {
+                  setThreadMenu(null);
+                  setFolderMenu({ folder: cf, x, y });
+                }}
+              />
+            )}
             <button
               type="button"
               onClick={() => {
@@ -15440,11 +15433,9 @@ export default function App() {
               >
                 {isHiddenListVisible
                   ? t("hiddenBadge")
-                  : lang === "en"
-                    ? "Messages"
-                    : lang === "ko"
-                      ? "메시지"
-                      : "Tin nhắn"}
+                  : folder === "cloud"
+                    ? t("folderCloud")
+                    : t("railMessagesLabel")}
               </span>
               <div className="flex shrink-0 items-center gap-1">
                 {hiddenThreads.length > 0 && (
@@ -15643,6 +15634,42 @@ export default function App() {
                   {t("findFriendByPhonePrompt", { query: filterText.trim() })}
                 </span>
               </button>
+            )}
+            {!isHiddenListVisible && folder !== "archived" && (
+              <ConversationCategoryBar
+                folder={folder}
+                folderUnreadOnly={folderUnreadOnly}
+                canFilterCurrentFolderUnread={canFilterCurrentFolderUnread}
+                activeFolderUnreadCount={activeFolderUnreadCount}
+                hiddenBuiltInFolders={hiddenBuiltInFolders}
+                customFolders={customFolders}
+                threads={threads}
+                muteTickNow={muteTickNow}
+                dropdownOpen={categoryDropdownOpen}
+                onDropdownOpenChange={setCategoryDropdownOpen}
+                renderFolderIcon={renderFolderIcon}
+                onSelectFolder={handleRailFolderClick}
+                onClearCategory={() => {
+                  prevFolderKeyRef.current = "priority";
+                  setFolder("priority");
+                  setFolderUnreadOnly(false);
+                  setUnreadFilterPreservedId(null);
+                  sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                onToggleUnreadOnly={() => {
+                  setFolderUnreadOnly((prev) => !prev);
+                  setUnreadFilterPreservedId(null);
+                  sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                onOpenFolderManager={(cf) => {
+                  setEditingFolder(cf ?? null);
+                  setFolderModalOpen(true);
+                }}
+                onOpenFolderContextMenu={(cf, x, y) => {
+                  setThreadMenu(null);
+                  setFolderMenu({ folder: cf, x, y });
+                }}
+              />
             )}
             {!filterText.trim() &&
               !isHiddenListVisible &&
