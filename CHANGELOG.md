@@ -2,6 +2,29 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.22] - 2026-12-15
+
+### Giao diện & Chủ đề
+- **Chủ đề mới "Trắng sáng (Zalo)" (`zalo-light`):** Bổ sung bảng màu trắng sáng hiện đại theo phong cách Zalo PC (thanh điều hướng xanh `#0091ff`, danh sách hội thoại trắng tinh, bong bóng tin đi xanh nhạt `#e5efff`, đồng bộ cả MiniApp) bên cạnh chủ đề *Sáng dịu*.
+- **Gỡ bỏ hoàn toàn hiệu ứng hạt sáng ánh kim (`TriforceEffects`):** Xóa bỏ toàn bộ hiệu ứng đom đóm/bụi sáng nền, CSS animation và nút gạt liên quan trong Cài đặt để giao diện gọn nhẹ, tiết kiệm CPU/GPU hơn.
+
+### Trải nghiệm soạn thảo & thao tác nhanh
+- **Tự động đặt con trỏ vào ô soạn thảo khi mở hội thoại:** Khi chọn hoặc chuyển cuộc hội thoại (kể cả mở từ tìm kiếm, thông báo hoặc cửa sổ riêng), con trỏ tự động focus sẵn vào ô nhập tin nhắn để gõ ngay không cần click thêm.
+- **`Ctrl + Click chuột trái` để trả lời tin nhắn:** Hỗ trợ giữ `Ctrl` + click chuột trái vào bất kỳ đâu trên bóng tin nhắn (trừ link/nút) để trả lời nhanh; đồng thời giới hạn double-click trả lời chỉ hoạt động ở vùng nền trống bên ngoài bóng tin nhắn để thao tác bôi đen chữ không còn bị xung đột.
+
+### Tệp đính kèm & Mở lại tệp đã tải
+- **Mở trực tiếp tệp đã tải / tệp tự gửi không cần tải lại:** Ghi nhớ đường dẫn tệp đã tải (kể cả tải hàng loạt) và tệp do chính bạn gửi đi trong SQLite mã hóa, tự kiểm tra tệp còn tồn tại trên máy. Khi click lại vào thẻ tệp đã lưu, Teza mở trực tiếp bằng ứng dụng mặc định kèm nút mở thư mục chứa tệp (`FolderOpen`); nếu tệp đã bị xóa/di chuyển ngoài Windows, Teza tự động chuyển sang tải lại mượt mà.
+- **Cho phép mở trực tiếp tệp Excel `.xls*` (không gắn Mark of the Web):** Cho phép mở thẳng toàn bộ tệp Excel (`.xls`, `.xlsx`, `.xlsm`, `.xlsb`, `.xlt*`, `.xla*`) và không gắn nhãn `:Zone.Identifier` khi tải/mở tệp Excel để chỉnh sửa làm việc ngay không bị vướng thanh cảnh báo Protected View (vẫn giữ chặn các tệp thực thi nguy hiểm như `.exe`, `.bat`, `.ps1`, `.msi`...).
+
+### Thông báo trên Taskbar & Khay hệ thống
+- **Hiển thị số tin nhắn chưa đọc trên icon Taskbar (Windows):** Tự động vẽ badge đỏ chữ trắng sắc nét (`1`–`99`, `99+`) phủ lên icon Teza trên thanh Taskbar (hỗ trợ riêng từng cửa sổ pop-out và đồng bộ theo cài đặt chế độ đếm + hội thoại tắt thông báo; tự ẩn khi khóa Passcode hoặc đăng xuất).
+- **Đồng bộ khay hệ thống (System Tray):** Hiển thị chấm đỏ trên icon Tray và cập nhật tooltip (`Teza — N chưa đọc`) khi có tin nhắn mới.
+
+### Tối ưu hiệu năng gửi ảnh chụp màn hình
+- **Tăng tốc gửi ảnh chụp màn hình gấp 5–10×:**
+  - Tự động nén ảnh chụp màn hình lớn (không trong suốt) sang JPEG chất lượng cao (`Q92`, giữ chuẩn HD tới `2560px`) để giảm dung lượng từ `3–5 MB` xuống `~200–450 KB` (chỉ còn `1–2` chunk upload lên Zalo thay vì `14–20` chunk), vẫn giữ nguyên PNG lossless cho vùng cắt nhỏ (`≤ 350 KB`) hoặc ảnh có nền trong suốt.
+  - Sửa lỗi nén PNG trùng 2 lần đồng bộ trong `ScreenshotEditorModal`, đọc nhanh kích thước ảnh trực tiếp từ header PNG/JPEG (`< 0.05 ms`) thay vì giải mã toàn bộ pixel, và lưu trực tiếp tệp chụp tạm cho luồng chụp vùng đính kèm nhanh (`0` lần chuyển đổi Base64 qua IPC).
+
 ## [0.14.21] - 2026-12-15
 
 ### Cải tiến hiển thị trích dẫn (trả lời) tin nhắn đính kèm
