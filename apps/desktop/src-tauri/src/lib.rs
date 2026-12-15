@@ -1,5 +1,6 @@
 //! Tauri v2 CoreBridge connecting `zalo-core` to the Telegram-inspired React UI.
 
+mod autostart;
 mod call;
 mod clipboard;
 mod commands;
@@ -80,6 +81,9 @@ use runtime::*;
 
 pub fn run() {
     let paths = StoragePaths::resolve_default(None).expect("Failed to resolve storage directory");
+    let autostart_cfg = autostart::bootstrap_on_launch(&paths);
+    let launched_via_autostart = autostart::launched_with_autostart_arg(std::env::args());
+    let start_hidden_in_tray = launched_via_autostart && autostart_cfg.start_minimized;
     let loaded_relay_cfg = RelayConfig::load_from_file(&paths.relay_file());
     let session_path = paths.session_file();
     let (session, relay_cfg) = init_session_with_relay_fallback(&session_path, loaded_relay_cfg);
@@ -430,6 +434,8 @@ pub fn run() {
             commands::media::media_pick_vault_dir,
             commands::media::media_set_pin,
             commands::media::media_open_vault_dir,
+            commands::media::media_pick_auto_download_dir,
+            commands::media::media_open_auto_download_dir,
             commands::media::media_list_storage_by_thread,
             commands::media::media_get_thread_storage_usage,
             commands::media::media_clear_thread_local,
@@ -544,9 +550,15 @@ pub fn run() {
             commands::settings::privacy_settings_update,
             commands::settings::teza_presence_get_peers,
             commands::settings::teza_presence_set_sharing,
+            commands::settings::app_get_autostart_config,
+            commands::settings::app_set_autostart_config,
         ])
         .setup(move |app| {
-            let _ = app.get_window("main");
+            if let Some(main_win) = app.get_window("main") {
+                if start_hidden_in_tray {
+                    let _ = main_win.hide();
+                }
+            }
             {
                 let app_lan = app.handle().clone();
                 tauri::async_runtime::spawn(async move {

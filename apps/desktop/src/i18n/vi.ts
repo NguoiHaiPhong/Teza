@@ -337,6 +337,13 @@ export const vi = {
   systemTrayHeading: "Khay hệ thống & Cập nhật",
   closeToTrayLabel: "Thu nhỏ xuống khay hệ thống khi bấm đóng",
   closeToTrayDesc: "Giữ kết nối nhận tin nhắn chạy nền ở System Tray",
+  autoStartLabel: "Tự động khởi động cùng Windows",
+  autoStartDesc: "Tự bật Teza khi đăng nhập Windows để nhận tin nhắn và đồng bộ ngay",
+  autoStartMinimizedLabel: "Khởi động thu gọn xuống khay hệ thống",
+  autoStartMinimizedDesc: "Khi Windows vừa khởi động, chạy ngầm ở khay hệ thống thay vì mở cửa sổ chính",
+  autoStartDisabledByOsWarn:
+    "Teza đang bị tắt khởi động trong Task Manager (Startup Apps). Bật lại công tắc trên để kích hoạt lại.",
+  autoStartDevNote: "Đang chạy bản phát triển (dev) — khóa Registry chỉ áp dụng trên bản cài đặt chính thức.",
   appVersionTitle: "Phiên bản Teza v{version}",
   appUpdateReady: "Đã có bản mới v{version}",
   appUpdateCheckDesc: "Kiểm tra & cài đặt bản cập nhật mới",
@@ -857,7 +864,16 @@ export const vi = {
   storageAutoCacheLabel: "Tự động tải trước media",
   storageAutoCacheImages: "Ảnh & nhãn dán",
   storageAutoCacheVoice: "Tin nhắn thoại",
-  storageAutoCacheVideoFiles: "Video & tệp đính kèm",
+  storageAutoCacheVideoFiles: "Video (lưu kho cục bộ)",
+  storageAutoDownloadSectionTitle: "Tự động tải tệp đính kèm",
+  storageAutoDownloadLabel: "Tự động tải tệp đến dưới {mb} MB",
+  storageAutoDownloadDesc:
+    "Tự động lưu sẵn tệp văn phòng, PDF, nén... vào thư mục nhận tệp để mở ngay 1 chạm như Zalo PC. Tệp lớn hơn giới hạn vẫn hỏi nơi lưu (Save As).",
+  storageAutoDownloadLimitLabel: "Giới hạn dung lượng tự động tải",
+  storageAutoDownloadFolderLabel: "Thư mục lưu tệp tự động",
+  storageAutoDownloadDefaultPath: "Mặc định: Downloads\\Teza Received Files",
+  storageAutoDownloadSecurityNote:
+    "Vì lý do an toàn, các tệp thực thi nguy hiểm (.exe, .msi, .bat, .ps1, .lnk...) không bao giờ tự động tải xuống.",
   storageNoFileCapNote:
     "Teza không giới hạn dung lượng từng tệp (truyền luồng 64 KiB, tối ưu RAM).",
   storageClearCache: "Dọn bộ nhớ đệm",

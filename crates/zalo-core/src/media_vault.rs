@@ -35,6 +35,8 @@ use crate::store::{
 };
 
 const DEFAULT_QUOTA_MB: u64 = 4096;
+pub const DEFAULT_AUTO_DOWNLOAD_MAX_MB: u64 = 20;
+pub const MAX_AUTO_DOWNLOAD_MAX_MB: u64 = 500;
 const DOWNLOAD_CONCURRENCY_LIMIT: usize = 8;
 const TOUCH_FLUSH_THRESHOLD: usize = 32;
 const IO_BUF_LEN: usize = 64 * 1024;
@@ -530,6 +532,18 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+fn default_auto_download_max_mb() -> u64 {
+    DEFAULT_AUTO_DOWNLOAD_MAX_MB
+}
+
+pub fn clamp_auto_download_max_mb(raw_mb: u64) -> u64 {
+    if raw_mb == 0 {
+        DEFAULT_AUTO_DOWNLOAD_MAX_MB
+    } else {
+        raw_mb.clamp(1, MAX_AUTO_DOWNLOAD_MAX_MB)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct MediaVaultConfig {
@@ -545,6 +559,12 @@ pub struct MediaVaultConfig {
     pub auto_cache_voice: bool,
     #[serde(default)]
     pub auto_cache_video_files: bool,
+    #[serde(default = "default_true")]
+    pub auto_download_files: bool,
+    #[serde(default = "default_auto_download_max_mb")]
+    pub auto_download_max_mb: u64,
+    #[serde(default)]
+    pub auto_download_dir: Option<String>,
 }
 
 impl Default for MediaVaultConfig {
@@ -556,6 +576,9 @@ impl Default for MediaVaultConfig {
             auto_cache_images: true,
             auto_cache_voice: true,
             auto_cache_video_files: false,
+            auto_download_files: true,
+            auto_download_max_mb: DEFAULT_AUTO_DOWNLOAD_MAX_MB,
+            auto_download_dir: None,
         }
     }
 }
@@ -570,6 +593,11 @@ impl MediaVaultConfig {
             .custom_vault_dir
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        cfg.auto_download_max_mb = clamp_auto_download_max_mb(cfg.auto_download_max_mb);
+        cfg.auto_download_dir = cfg
+            .auto_download_dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         cfg
     }
 
@@ -577,6 +605,11 @@ impl MediaVaultConfig {
         let mut clean = self.clone();
         clean.custom_vault_dir = clean
             .custom_vault_dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        clean.auto_download_max_mb = clamp_auto_download_max_mb(clean.auto_download_max_mb);
+        clean.auto_download_dir = clean
+            .auto_download_dir
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let json = serde_json::to_string_pretty(&clean)?;
@@ -4137,6 +4170,9 @@ mod tests {
             auto_cache_images: true,
             auto_cache_voice: false,
             auto_cache_video_files: true,
+            auto_download_files: false,
+            auto_download_max_mb: 50,
+            auto_download_dir: Some("  D:\\TezaFiles  ".into()),
         };
         custom_cfg.save_to_file(&cfg_path).unwrap();
         let loaded = MediaVaultConfig::load_from_file(&cfg_path);
@@ -4144,6 +4180,21 @@ mod tests {
         assert_eq!(loaded.quota_mb, 2048);
         assert!(!loaded.encrypt_at_rest);
         assert!(loaded.auto_cache_video_files);
+        assert!(!loaded.auto_download_files);
+        assert_eq!(loaded.auto_download_max_mb, 50);
+        assert_eq!(loaded.auto_download_dir.as_deref(), Some("D:\\TezaFiles"));
+
+        // Legacy media_config.json without new auto_download_* fields defaults to enabled + 20 MB.
+        let legacy_path = dir.join("legacy_media_config.json");
+        std::fs::write(
+            &legacy_path,
+            r#"{"quota_mb":4096,"encrypt_at_rest":true,"auto_cache_images":true,"auto_cache_voice":true,"auto_cache_video_files":false}"#,
+        )
+        .unwrap();
+        let legacy_loaded = MediaVaultConfig::load_from_file(&legacy_path);
+        assert!(legacy_loaded.auto_download_files);
+        assert_eq!(legacy_loaded.auto_download_max_mb, DEFAULT_AUTO_DOWNLOAD_MAX_MB);
+        assert_eq!(legacy_loaded.auto_download_dir, None);
 
         let tok = generate_protocol_token().unwrap();
         assert_eq!(tok.len(), 64);

@@ -71,6 +71,35 @@ impl StoragePaths {
         self.root.join("media_config.json")
     }
 
+    pub fn autostart_config_file(&self) -> PathBuf {
+        self.root.join("autostart_config.json")
+    }
+
+    /// Default folder where incoming files under the auto-download size threshold are saved.
+    /// Windows: `%USERPROFILE%\Downloads\Teza Received Files`.
+    pub fn default_auto_download_dir(&self) -> PathBuf {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(profile) = std::env::var_os("USERPROFILE") {
+                let p = PathBuf::from(profile);
+                if !p.as_os_str().is_empty() {
+                    return p.join("Downloads").join("Teza Received Files");
+                }
+            }
+            self.root.join("received_files")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(home) = std::env::var_os("HOME") {
+                let p = PathBuf::from(home);
+                if !p.as_os_str().is_empty() {
+                    return p.join("Downloads").join("Teza Received Files");
+                }
+            }
+            self.root.join("received_files")
+        }
+    }
+
     pub fn avatars_cache_dir(&self) -> PathBuf {
         self.root.join("avatars_cache")
     }

@@ -412,6 +412,7 @@ import type {
   ChatFolderDto,
   ConnectionStatus,
   DownloadProgressDto,
+  MessageSavedPathEventDto,
   FolderFilter,
   FriendOnlineStatusDto,
   LinkPreviewDto,
@@ -6158,6 +6159,22 @@ export default function App({
         }),
         listen<LanTezaPeerDto[]>("core://teza-lan-peers", (ev) => {
           applyLanPeersList(ev.payload ?? []);
+        }),
+        listen<MessageSavedPathEventDto>("core://message-saved-path", (ev) => {
+          const payload = ev.payload;
+          if (!payload?.thread_id || !payload?.msg_id || !payload?.saved_path) return;
+          if (selectedIdRef.current !== payload.thread_id) return;
+          setMessages((prev) => {
+            let changed = false;
+            const next = prev.map((m) => {
+              if (m.msg_id === payload.msg_id && m.saved_path !== payload.saved_path) {
+                changed = true;
+                return { ...m, saved_path: payload.saved_path };
+              }
+              return m;
+            });
+            return changed ? next : prev;
+          });
         }),
       ]);
 

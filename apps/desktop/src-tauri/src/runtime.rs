@@ -39,8 +39,9 @@ use crate::commands::chat::{
     upsert_incoming_message_with_orphans,
 };
 use crate::commands::media::{
-    classify_ws_auto_cache_kind, rebind_media_vault_unlocked, should_auto_cache_kind,
-    validate_teza_media_remote_url,
+    auto_download_incoming_file, classify_ws_auto_cache_kind, rebind_media_vault_unlocked,
+    should_auto_cache_kind, should_auto_download_incoming_file, validate_teza_media_remote_url,
+    AutoDownloadFileJob,
 };
 use crate::commands::phone_sync::{PhoneSyncRuntime, Sync2WsEvent};
 use crate::commands::sync::GDriveRuntime;
@@ -1924,6 +1925,8 @@ pub(crate) async fn restart_ws_worker(
                     let mut missing_direct_thread_uids: Vec<String> = Vec::new();
                     let mut auto_cache_jobs: Vec<(String, &'static str, String, String)> =
                         Vec::new();
+                    let mut auto_download_file_jobs: Vec<AutoDownloadFileJob> = Vec::new();
+                    let ws_file_sizes = zalo_core::chat::parser::extract_ws_file_sizes(&ev.payload);
                     let mut orphaned_media_paths: Vec<String> = Vec::new();
                     let mut voip_events = Vec::new();
                     let mut typing_events: Vec<zalo_core::chat::TypingEventDto> = Vec::new();
@@ -2331,9 +2334,37 @@ pub(crate) async fn restart_ws_worker(
                             } else if created {
                                 threads_touched = true;
                             }
+                            let is_live_flag = classify_ws_message_is_live(
+                                ev.cmd,
+                                already_in_store,
+                                already_cleared || msg_already_read,
+                                msg.is_recalled,
+                            );
                             if let Some(ref att_url) = msg.attachment_url {
                                 if let Some(kind) = classify_ws_auto_cache_kind(&msg.msg_type) {
                                     if validate_teza_media_remote_url(att_url).is_ok() {
+                                        if kind == "file"
+                                            && is_live_flag == Some(true)
+                                            && !msg.is_outgoing
+                                            && !msg.is_recalled
+                                            && msg.saved_path.is_none()
+                                        {
+                                            let known_size = ws_file_sizes
+                                                .get(&msg.msg_id)
+                                                .copied()
+                                                .or_else(|| {
+                                                    msg.cli_msg_id
+                                                        .as_deref()
+                                                        .and_then(|cid| ws_file_sizes.get(cid).copied())
+                                                });
+                                            auto_download_file_jobs.push(AutoDownloadFileJob {
+                                                url: att_url.clone(),
+                                                file_name: msg.attachment_name.clone(),
+                                                known_size_bytes: known_size,
+                                                thread_id: msg.thread_id.clone(),
+                                                msg_id: msg.msg_id.clone(),
+                                            });
+                                        }
                                         auto_cache_jobs.push((
                                             att_url.clone(),
                                             kind,
@@ -2343,12 +2374,6 @@ pub(crate) async fn restart_ws_worker(
                                     }
                                 }
                             }
-                            let is_live_flag = classify_ws_message_is_live(
-                                ev.cmd,
-                                already_in_store,
-                                already_cleared || msg_already_read,
-                                msg.is_recalled,
-                            );
                             if is_live_flag == Some(true) && msg.ts > 1_000_000_000_000 {
                                 if let Some(next_offset) =
                                     zalo_core::session::observe_live_server_ts_ms(msg.ts)
@@ -2990,14 +3015,48 @@ pub(crate) async fn restart_ws_worker(
                             st.gdrive.notify_sync();
                         }
                     }
-                    if !auto_cache_jobs.is_empty() {
+                    if !auto_download_file_jobs.is_empty() || !auto_cache_jobs.is_empty() {
                         let expected_epoch = ws_epoch.or_else(|| {
                             app.try_state::<AppState>()
                                 .map(|st| st.account.current_epoch())
                         });
                         let vault = media_vault_arc.read().await.clone();
                         let cfg = vault.config();
+                        let mut auto_downloaded_msg_keys: std::collections::HashSet<(String, String)> =
+                            std::collections::HashSet::new();
+                        for job in auto_download_file_jobs {
+                            if !should_auto_download_incoming_file(
+                                &cfg,
+                                job.file_name.as_deref(),
+                                &job.url,
+                                job.known_size_bytes,
+                            ) {
+                                continue;
+                            }
+                            auto_downloaded_msg_keys
+                                .insert((job.thread_id.clone(), job.msg_id.clone()));
+                            let vault_bg = vault.clone();
+                            let sess_bg = sess_clone.clone_shallow();
+                            let store_bg = store_arc.clone();
+                            let app_bg = app.clone();
+                            tokio::spawn(async move {
+                                auto_download_incoming_file(
+                                    app_bg,
+                                    vault_bg,
+                                    sess_bg,
+                                    store_bg,
+                                    expected_epoch,
+                                    job,
+                                )
+                                .await;
+                            });
+                        }
                         for (url, kind, tid, mid) in auto_cache_jobs {
+                            if kind == "file"
+                                && auto_downloaded_msg_keys.contains(&(tid.clone(), mid.clone()))
+                            {
+                                continue;
+                            }
                             if !should_auto_cache_kind(&cfg, kind) {
                                 continue;
                             }

@@ -1010,6 +1010,30 @@ pub(crate) async fn teza_presence_set_sharing(
     Ok(())
 }
 
+#[tauri::command]
+pub(crate) async fn app_get_autostart_config(
+    state: State<'_, AppState>,
+) -> Result<crate::autostart::AutoStartStatusDto, String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || crate::autostart::get_status(&paths))
+        .await
+        .map_err(|e| format!("Lỗi đọc cấu hình khởi động cùng Windows: {e}"))
+}
+
+#[tauri::command]
+pub(crate) async fn app_set_autostart_config(
+    state: State<'_, AppState>,
+    enabled: bool,
+    start_minimized: bool,
+) -> Result<crate::autostart::AutoStartStatusDto, String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::autostart::set_config(&paths, enabled, start_minimized)
+    })
+    .await
+    .map_err(|e| format!("Lỗi lưu cấu hình khởi động cùng Windows: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

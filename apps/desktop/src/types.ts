@@ -724,6 +724,24 @@ export interface MediaVaultConfigDto {
   auto_cache_images: boolean;
   auto_cache_voice: boolean;
   auto_cache_video_files: boolean;
+  auto_download_files: boolean;
+  auto_download_max_mb: number;
+  auto_download_dir: string | null;
+  active_auto_download_dir: string;
+}
+
+export interface AutoStartStatusDto {
+  enabled: boolean;
+  start_minimized: boolean;
+  supported: boolean;
+  disabled_by_os: boolean;
+  is_dev_build: boolean;
+}
+
+export interface MessageSavedPathEventDto {
+  thread_id: string;
+  msg_id: string;
+  saved_path: string;
 }
 
 export interface MediaVaultStatsDto {

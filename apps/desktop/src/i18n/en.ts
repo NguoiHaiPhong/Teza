@@ -328,6 +328,13 @@ export const en: Record<TranslationKey, string> = {
   systemTrayHeading: "System Tray & Updates",
   closeToTrayLabel: "Minimize to system tray when closing",
   closeToTrayDesc: "Keep background connection active in the System Tray",
+  autoStartLabel: "Launch Teza automatically with Windows",
+  autoStartDesc: "Start Teza on Windows sign-in to receive messages and sync right away",
+  autoStartMinimizedLabel: "Start minimized to system tray",
+  autoStartMinimizedDesc: "Keep Teza tucked in the tray on Windows login instead of opening the main window",
+  autoStartDisabledByOsWarn:
+    "Auto-start is currently disabled in Windows Task Manager (Startup Apps). Toggle on to re-enable.",
+  autoStartDevNote: "Running development build — Windows Registry startup applies to installed release builds.",
   appVersionTitle: "Teza v{version}",
   appUpdateReady: "New version v{version} available",
   appUpdateCheckDesc: "Check & install latest release",
@@ -847,7 +854,16 @@ export const en: Record<TranslationKey, string> = {
   storageAutoCacheLabel: "Auto-cache incoming media",
   storageAutoCacheImages: "Images & stickers",
   storageAutoCacheVoice: "Voice messages",
-  storageAutoCacheVideoFiles: "Videos & file attachments",
+  storageAutoCacheVideoFiles: "Videos (local vault cache)",
+  storageAutoDownloadSectionTitle: "Auto-download incoming files",
+  storageAutoDownloadLabel: "Auto-download files under {mb} MB",
+  storageAutoDownloadDesc:
+    "Automatically saves incoming documents, spreadsheets, PDFs, and archives to your received folder for 1-click open. Larger files still prompt Save As.",
+  storageAutoDownloadLimitLabel: "Auto-download size limit",
+  storageAutoDownloadFolderLabel: "Auto-download destination folder",
+  storageAutoDownloadDefaultPath: "Default: Downloads\\Teza Received Files",
+  storageAutoDownloadSecurityNote:
+    "For safety, dangerous executable files (.exe, .msi, .bat, .ps1, .lnk, etc.) are never auto-downloaded.",
   storageNoFileCapNote:
     "Teza imposes no per-file size cap (64 KiB streaming with constant memory usage).",
   storageClearCache: "Clear cache",

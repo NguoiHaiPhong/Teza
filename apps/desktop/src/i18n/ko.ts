@@ -328,6 +328,13 @@ export const ko: Record<TranslationKey, string> = {
   systemTrayHeading: "시스템 트레이 및 업데이트",
   closeToTrayLabel: "창을 닫을 때 시스템 트레이로 최소화",
   closeToTrayDesc: "시스템 트레이에서 백그라운드 메시지 수신 유지",
+  autoStartLabel: "Windows 시작 시 Teza 자동 실행",
+  autoStartDesc: "Windows 로그인 시 Teza를 자동으로 시작하여 메시지와 동기화를 바로 유지합니다",
+  autoStartMinimizedLabel: "시스템 트레이로 최소화하여 시작",
+  autoStartMinimizedDesc: "Windows 시작 시 기본 창 대신 시스템 트레이에서 조용히 실행합니다",
+  autoStartDisabledByOsWarn:
+    "Windows 작업 관리자(시작 앱)에서 자동 시작이 비활성화되어 있습니다. 스위치를 켜면 다시 활성화됩니다.",
+  autoStartDevNote: "개발 빌드 실행 중 — Windows 시작 레지스트리는 정식 설치 버전에 적용됩니다.",
   appVersionTitle: "Teza 버전 v{version}",
   appUpdateReady: "새 버전 v{version} 사용 가능",
   appUpdateCheckDesc: "최신 버전 확인 및 설치",
@@ -847,7 +854,16 @@ export const ko: Record<TranslationKey, string> = {
   storageAutoCacheLabel: "수신 미디어 자동 캐시",
   storageAutoCacheImages: "이미지 및 스티커",
   storageAutoCacheVoice: "음성 메시지",
-  storageAutoCacheVideoFiles: "동영상 및 첨부 파일",
+  storageAutoCacheVideoFiles: "동영상 (로컬 보관함 캐시)",
+  storageAutoDownloadSectionTitle: "수신 파일 자동 다운로드",
+  storageAutoDownloadLabel: "{mb} MB 미만 파일 자동 다운로드",
+  storageAutoDownloadDesc:
+    "문서, 엑셀, PDF, 압축 파일 등을 수신 폴더에 자동 저장하여 클릭 한 번으로 바로 엽니다. 제한을 초과하는 파일은 저장 위치를 묻습니다.",
+  storageAutoDownloadLimitLabel: "자동 다운로드 용량 제한",
+  storageAutoDownloadFolderLabel: "자동 다운로드 저장 폴더",
+  storageAutoDownloadDefaultPath: "기본값: Downloads\\Teza Received Files",
+  storageAutoDownloadSecurityNote:
+    "안전을 위해 위험한 실행 파일(.exe, .msi, .bat, .ps1, .lnk 등)은 자동으로 다운로드되지 않습니다.",
   storageNoFileCapNote:
     "Teza는 파일당 용량 제한이 없습니다 (64 KiB 스트리밍으로 일정한 메모리 유지).",
   storageClearCache: "캐시 비우기",

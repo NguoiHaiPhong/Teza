@@ -69,6 +69,7 @@ import type {
   ApiAuditLogDto,
   ApiClientDto,
   AppUpdateInfo,
+  AutoStartStatusDto,
   BuiltInRailFolderId,
   CallAudioTestResultDto,
   CallDevicesDto,
@@ -444,6 +445,10 @@ export function SettingsModal({
   const [storageSaving, setStorageSaving] = useState(false);
   const [storageClearing, setStorageClearing] = useState(false);
   const [storagePickingDir, setStoragePickingDir] = useState(false);
+  const [storagePickingAutoDlDir, setStoragePickingAutoDlDir] = useState(false);
+  const [autoStartStatus, setAutoStartStatus] = useState<AutoStartStatusDto | null>(null);
+  const [autoStartSaving, setAutoStartSaving] = useState(false);
+  const [autoStartError, setAutoStartError] = useState<string | null>(null);
   const [keepRecalledMessages, setKeepRecalledMessages] = useState<boolean>(true);
   const [keepRecalledSaving, setKeepRecalledSaving] = useState(false);
   const [storageFeedback, setStorageFeedback] = useState<{ ok: boolean; text: string } | null>(
@@ -611,6 +616,27 @@ export function SettingsModal({
       onRefreshCallDevices();
     }
   }, [open, activeTab, onRefreshCallDevices]);
+
+  useEffect(() => {
+    if (!open || activeTab !== "system") return;
+    let cancelled = false;
+    setAutoStartError(null);
+    void bridge
+      .getAutoStartConfig()
+      .then((status) => {
+        if (!cancelled && mountedRef.current) {
+          setAutoStartStatus(status);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled && mountedRef.current) {
+          setAutoStartError(err instanceof Error ? err.message : String(err));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, activeTab]);
 
   useEffect(() => {
     if (!open || activeTab !== "storage") return;
@@ -1179,6 +1205,59 @@ export function SettingsModal({
         ok: false,
         text: err instanceof Error ? err.message : String(err),
       });
+    }
+  };
+
+  const handlePickAutoDownloadDir = async () => {
+    if (!storageConfigRef.current) return;
+    setStoragePickingAutoDlDir(true);
+    setStorageFeedback(null);
+    try {
+      const picked = await bridge.mediaPickAutoDownloadDir();
+      if (!mountedRef.current || !picked) return;
+      await handleSaveStorageConfig({ auto_download_dir: picked });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setStorageFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (mountedRef.current) {
+        setStoragePickingAutoDlDir(false);
+      }
+    }
+  };
+
+  const handleOpenAutoDownloadDir = async () => {
+    setStorageFeedback(null);
+    try {
+      await bridge.mediaOpenAutoDownloadDir();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setStorageFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleUpdateAutoStart = async (enabled: boolean, startMinimized: boolean) => {
+    setAutoStartSaving(true);
+    setAutoStartError(null);
+    try {
+      const updated = await bridge.setAutoStartConfig(enabled, startMinimized);
+      if (mountedRef.current) {
+        setAutoStartStatus(updated);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setAutoStartError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setAutoStartSaving(false);
+      }
     }
   };
 
@@ -3913,6 +3992,174 @@ export function SettingsModal({
                       </div>
                     </section>
 
+                    {/* Auto-download incoming files (< 20 MB default ON, Zalo PC style) */}
+                    <section data-setting-id="storage-auto-download" className="space-y-2">
+                      <h5
+                        className="text-xs font-semibold uppercase tracking-wider"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {t("storageAutoDownloadSectionTitle")}
+                      </h5>
+                      <div
+                        className="space-y-2.5 rounded-xl p-2"
+                        style={{ background: "var(--bg-surface)" }}
+                      >
+                        <ToggleRow
+                          icon={<Download className="h-4 w-4" />}
+                          label={t("storageAutoDownloadLabel", {
+                            mb: storageConfig?.auto_download_max_mb ?? 20,
+                          })}
+                          desc={t("storageAutoDownloadDesc")}
+                          checked={storageConfig?.auto_download_files ?? true}
+                          disabled={storageBusy || !storageConfig}
+                          onChange={(auto_download_files) =>
+                            void handleSaveStorageConfig({ auto_download_files })
+                          }
+                        />
+                        {(storageConfig?.auto_download_files ?? true) && (
+                          <div
+                            className="space-y-3 border-t px-3 pt-2.5 pb-1.5"
+                            style={{ borderColor: "var(--border-subtle)" }}
+                          >
+                            <div className="space-y-1.5">
+                              <div
+                                className="text-xs font-medium"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {t("storageAutoDownloadLimitLabel")}
+                              </div>
+                              <div className="grid grid-cols-4 gap-1.5">
+                                {[10, 20, 50, 100].map((mb) => {
+                                  const active =
+                                    (storageConfig?.auto_download_max_mb ?? 20) === mb;
+                                  return (
+                                    <button
+                                      key={mb}
+                                      type="button"
+                                      data-testid={`storage-autodl-limit-${mb}`}
+                                      disabled={storageBusy || !storageConfig}
+                                      onClick={() =>
+                                        void handleSaveStorageConfig({ auto_download_max_mb: mb })
+                                      }
+                                      className="rounded-lg px-2 py-1.5 text-xs font-semibold transition disabled:opacity-50"
+                                      style={{
+                                        background: active
+                                          ? "var(--accent)"
+                                          : "var(--bg-sidebar)",
+                                        color: active
+                                          ? "var(--text-on-accent)"
+                                          : "var(--text-secondary)",
+                                        border: active
+                                          ? "1px solid var(--accent)"
+                                          : "1px solid var(--border-subtle)",
+                                      }}
+                                    >
+                                      {mb} MB
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            <div className="space-y-1.5">
+                              <div
+                                className="text-xs font-medium"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {t("storageAutoDownloadFolderLabel")}
+                              </div>
+                              <div
+                                className="flex flex-wrap items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs"
+                                style={{
+                                  background: "var(--bg-sidebar)",
+                                  border: "1px solid var(--border-subtle)",
+                                }}
+                              >
+                                <span
+                                  className="selectable-text min-w-0 flex-1 break-all font-mono text-[11.5px]"
+                                  style={{ color: "var(--text-primary)" }}
+                                >
+                                  {storageConfig?.active_auto_download_dir || "—"}
+                                </span>
+                                {!storageConfig?.auto_download_dir && (
+                                  <span
+                                    className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium"
+                                    style={{
+                                      background: "var(--accent-soft)",
+                                      color: "var(--accent)",
+                                    }}
+                                  >
+                                    {t("storageAutoDownloadDefaultPath")}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={
+                                    storageBusy || storagePickingAutoDlDir || !storageConfig
+                                  }
+                                  onClick={() => void handlePickAutoDownloadDir()}
+                                  className="tf-btn inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                                >
+                                  {storagePickingAutoDlDir ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <FolderOpen className="h-3.5 w-3.5" />
+                                  )}
+                                  <span>{t("storagePickFolder")}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={storageBusy}
+                                  onClick={() => void handleOpenAutoDownloadDir()}
+                                  className="hover-menu inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+                                  style={{
+                                    background: "var(--bg-sidebar)",
+                                    border: "1px solid var(--border-subtle)",
+                                  }}
+                                >
+                                  <ExternalLink className="h-3.5 w-3.5" />
+                                  <span>{t("storageOpenFolder")}</span>
+                                </button>
+                                {storageConfig?.auto_download_dir && (
+                                  <button
+                                    type="button"
+                                    disabled={storageBusy}
+                                    onClick={() =>
+                                      void handleSaveStorageConfig({ auto_download_dir: null })
+                                    }
+                                    className="hover-menu inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+                                    style={{
+                                      background: "var(--bg-sidebar)",
+                                      border: "1px solid var(--border-subtle)",
+                                      color: "var(--text-secondary)",
+                                    }}
+                                  >
+                                    <RotateCcw className="h-3.5 w-3.5" />
+                                    <span>{t("storageResetFolder")}</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                        <div
+                          className="mx-2 mb-1 flex items-center gap-2 rounded-lg px-2.5 py-2 text-[11.5px]"
+                          style={{
+                            background: "var(--bg-sidebar)",
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          <Shield
+                            className="h-3.5 w-3.5 shrink-0"
+                            style={{ color: "var(--accent)" }}
+                          />
+                          <span>{t("storageAutoDownloadSecurityNote")}</span>
+                        </div>
+                      </div>
+                    </section>
+
                     {/* Encryption & Auto-Cache */}
                     <section className="space-y-2">
                       <div
@@ -5278,6 +5525,75 @@ export function SettingsModal({
                     {t("systemTrayHeading")}
                   </h4>
                   <div className="space-y-2 rounded-xl p-2" style={{ background: "var(--bg-surface)" }}>
+                    {(autoStartStatus?.supported ?? true) && (
+                      <>
+                        <ToggleRow
+                          icon={<Monitor className="h-4 w-4" />}
+                          label={t("autoStartLabel")}
+                          desc={t("autoStartDesc")}
+                          checked={autoStartStatus?.enabled ?? true}
+                          disabled={autoStartSaving || !autoStartStatus}
+                          onChange={(enabled) =>
+                            void handleUpdateAutoStart(
+                              enabled,
+                              autoStartStatus?.start_minimized ?? false,
+                            )
+                          }
+                        />
+                        {(autoStartStatus?.enabled ?? false) && (
+                          <div className="pl-4">
+                            <ToggleRow
+                              icon={<ArrowDownToLine className="h-4 w-4" />}
+                              label={t("autoStartMinimizedLabel")}
+                              desc={t("autoStartMinimizedDesc")}
+                              checked={autoStartStatus?.start_minimized ?? false}
+                              disabled={autoStartSaving || !autoStartStatus}
+                              onChange={(startMinimized) =>
+                                void handleUpdateAutoStart(true, startMinimized)
+                              }
+                            />
+                          </div>
+                        )}
+                        {autoStartStatus?.disabled_by_os && (
+                          <div
+                            className="mx-2 flex items-start gap-2 rounded-lg px-2.5 py-2 text-[11.5px]"
+                            style={{
+                              background: "rgba(245, 158, 11, 0.14)",
+                              color: "var(--status-warn-text)",
+                            }}
+                          >
+                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                            <span>{t("autoStartDisabledByOsWarn")}</span>
+                          </div>
+                        )}
+                        {autoStartStatus?.is_dev_build && (
+                          <div
+                            className="mx-2 rounded-lg px-2.5 py-1.5 text-[11px]"
+                            style={{
+                              background: "var(--bg-sidebar)",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            {t("autoStartDevNote")}
+                          </div>
+                        )}
+                        {autoStartError && (
+                          <div
+                            className="mx-2 rounded-lg px-2.5 py-1.5 text-[11.5px]"
+                            style={{
+                              background: "var(--danger-bg)",
+                              color: "var(--danger-text)",
+                            }}
+                          >
+                            {autoStartError}
+                          </div>
+                        )}
+                        <div
+                          className="border-t"
+                          style={{ borderColor: "var(--border-subtle)" }}
+                        />
+                      </>
+                    )}
                     <ToggleRow
                       icon={<ArrowDownToLine className="h-4 w-4" />}
                       label={t("closeToTrayLabel")}

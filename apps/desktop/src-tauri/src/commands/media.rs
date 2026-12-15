@@ -4458,6 +4458,14 @@ pub(crate) const MEDIA_PROTOCOL_DIRECT_FULL_MAX_BYTES: u64 = 8 * 1024 * 1024;
 pub(crate) const MEDIA_PROTOCOL_IMAGE_FULL_MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const VAULT_PROBE_WINDOW_BYTES: u64 = 65_536;
 
+fn default_true_dto() -> bool {
+    true
+}
+
+fn default_auto_download_max_mb_dto() -> u64 {
+    zalo_core::media_vault::DEFAULT_AUTO_DOWNLOAD_MAX_MB
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MediaVaultConfigDto {
     pub custom_vault_dir: Option<String>,
@@ -4467,10 +4475,46 @@ pub struct MediaVaultConfigDto {
     pub auto_cache_images: bool,
     pub auto_cache_voice: bool,
     pub auto_cache_video_files: bool,
+    #[serde(default = "default_true_dto")]
+    pub auto_download_files: bool,
+    #[serde(default = "default_auto_download_max_mb_dto")]
+    pub auto_download_max_mb: u64,
+    #[serde(default)]
+    pub auto_download_dir: Option<String>,
+    #[serde(default)]
+    pub active_auto_download_dir: String,
 }
 
-pub(crate) fn media_vault_config_to_dto(cfg: &MediaVaultConfig, active_dir: &Path) -> MediaVaultConfigDto {
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MessageSavedPathEvent {
+    pub thread_id: String,
+    pub msg_id: String,
+    pub saved_path: String,
+}
+
+pub(crate) fn resolve_auto_download_dir(cfg: &MediaVaultConfig, paths: &StoragePaths) -> PathBuf {
+    if let Some(custom) = cfg
+        .auto_download_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(custom);
+        if p.is_absolute() {
+            return p;
+        }
+    }
+    paths.default_auto_download_dir()
+}
+
+pub(crate) fn media_vault_config_to_dto(
+    cfg: &MediaVaultConfig,
+    active_dir: &Path,
+    paths: &StoragePaths,
+) -> MediaVaultConfigDto {
     let display = file_dialog::normalize_os_display_path(active_dir);
+    let active_auto_dl =
+        file_dialog::normalize_os_display_path(&resolve_auto_download_dir(cfg, paths));
     MediaVaultConfigDto {
         custom_vault_dir: cfg.custom_vault_dir.clone(),
         active_vault_dir: display.to_string_lossy().into_owned(),
@@ -4479,7 +4523,243 @@ pub(crate) fn media_vault_config_to_dto(cfg: &MediaVaultConfig, active_dir: &Pat
         auto_cache_images: cfg.auto_cache_images,
         auto_cache_voice: cfg.auto_cache_voice,
         auto_cache_video_files: cfg.auto_cache_video_files,
+        auto_download_files: cfg.auto_download_files,
+        auto_download_max_mb: zalo_core::media_vault::clamp_auto_download_max_mb(
+            cfg.auto_download_max_mb,
+        ),
+        auto_download_dir: cfg.auto_download_dir.clone(),
+        active_auto_download_dir: active_auto_dl.to_string_lossy().into_owned(),
     }
+}
+
+pub(crate) fn is_teza_inline_xml_table_name(file_name: Option<&str>) -> bool {
+    let Some(raw) = file_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower.ends_with(".xml")
+        && (lower.starts_with("bang_excel_") || lower.starts_with("teza_table_"))
+}
+
+pub(crate) fn auto_download_max_bytes(cfg: &MediaVaultConfig) -> u64 {
+    zalo_core::media_vault::clamp_auto_download_max_mb(cfg.auto_download_max_mb)
+        .saturating_mul(1024 * 1024)
+}
+
+/// Pure eligibility gate for Zalo-style auto-download of incoming realtime files.
+/// Blocks disabled config, oversized payloads (`> auto_download_max_mb`), inline Teza
+/// XML table attachments, and every dangerous executable extension (`.exe`, `.msi`,
+/// `.bat`, `.ps1`, `.lnk`, etc.) regardless of file size.
+pub(crate) fn should_auto_download_incoming_file(
+    cfg: &MediaVaultConfig,
+    file_name: Option<&str>,
+    url: &str,
+    known_size_bytes: Option<u64>,
+) -> bool {
+    if !cfg.auto_download_files {
+        return false;
+    }
+    let max_bytes = auto_download_max_bytes(cfg);
+    if max_bytes == 0 {
+        return false;
+    }
+    if let Some(sz) = known_size_bytes {
+        if sz == 0 || sz > max_bytes {
+            return false;
+        }
+    }
+    if is_teza_inline_xml_table_name(file_name) {
+        return false;
+    }
+    if let Some(name) = file_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if file_dialog::is_dangerous_executable_ext(Path::new(name)) {
+            return false;
+        }
+    }
+    if let Some(url_ext) = file_dialog::extract_extension_from_url(url) {
+        let probe = format!("probe.{url_ext}");
+        if file_dialog::is_dangerous_executable_ext(Path::new(&probe)) {
+            return false;
+        }
+    }
+    true
+}
+
+static AUTO_DOWNLOAD_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static AUTO_DOWNLOAD_PATH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static AUTO_DOWNLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn auto_download_semaphore() -> Arc<tokio::sync::Semaphore> {
+    AUTO_DOWNLOAD_SEM
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+        .clone()
+}
+
+fn auto_download_path_lock() -> &'static tokio::sync::Mutex<()> {
+    AUTO_DOWNLOAD_PATH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AutoDownloadFileJob {
+    pub url: String,
+    pub file_name: Option<String>,
+    pub known_size_bytes: Option<u64>,
+    pub thread_id: String,
+    pub msg_id: String,
+}
+
+pub(crate) async fn auto_download_incoming_file(
+    app: AppHandle,
+    vault: Arc<MediaVault>,
+    sess: zalo_core::session::Session,
+    store_arc: Arc<tokio::sync::Mutex<zalo_core::store::MessageStore>>,
+    expected_epoch: Option<u64>,
+    job: AutoDownloadFileJob,
+) {
+    let sem = auto_download_semaphore();
+    let Ok(_permit) = sem.acquire_owned().await else {
+        return;
+    };
+
+    let epoch_matches = |app_ref: &AppHandle| -> bool {
+        app_ref
+            .try_state::<AppState>()
+            .map(|st| expected_epoch.is_none_or(|exp| st.account.current_epoch() == exp))
+            .unwrap_or(false)
+    };
+    if !epoch_matches(&app) {
+        return;
+    }
+
+    let cfg = vault.config();
+    if !should_auto_download_incoming_file(
+        &cfg,
+        job.file_name.as_deref(),
+        &job.url,
+        job.known_size_bytes,
+    ) {
+        return;
+    }
+    let max_bytes = auto_download_max_bytes(&cfg);
+
+    // Skip if this message already has a live saved file on disk (e.g. user clicked Save As first).
+    {
+        let store = store_arc.lock().await;
+        if let Ok(Some(existing)) = store.get_message_saved_path(&job.thread_id, &job.msg_id) {
+            if Path::new(&existing).is_file() {
+                return;
+            }
+        }
+    }
+
+    let obj = match vault
+        .ensure_cached_url_with_max_bytes(
+            &sess,
+            &store_arc,
+            &job.url,
+            "file",
+            Some((job.thread_id.as_str(), job.msg_id.as_str())),
+            Some(max_bytes),
+            |_, _| {},
+        )
+        .await
+    {
+        Ok(obj) => obj,
+        Err(_) => return,
+    };
+
+    if !epoch_matches(&app) || obj.size_bytes == 0 || obj.size_bytes > max_bytes {
+        return;
+    }
+
+    let raw_name = job
+        .file_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            job.url
+                .split('?')
+                .next()
+                .and_then(|s| s.rsplit('/').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| format!("file_{}", job.msg_id));
+    let safe_base = sanitize_batch_file_name(&raw_name, 1);
+    let final_name = append_mime_ext_if_missing(&safe_base, &obj.mime);
+
+    // Re-check dangerous extension AFTER MIME sniffing to block disguised executables.
+    if file_dialog::is_dangerous_executable_ext(Path::new(&final_name)) {
+        return;
+    }
+
+    let Some(paths) = app.try_state::<AppState>().map(|st| st.paths.clone()) else {
+        return;
+    };
+    let dest_dir = resolve_auto_download_dir(&cfg, &paths);
+    if tokio::fs::create_dir_all(&dest_dir).await.is_err() {
+        return;
+    }
+
+    let tmp_seq = AUTO_DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dest_dir.join(format!(".teza-autodl-{}-{tmp_seq}.tmp", std::process::id()));
+    if vault.export_to_path(&obj, &tmp_path).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return;
+    }
+
+    let target = {
+        let _path_guard = auto_download_path_lock().lock().await;
+        let mut reserved = HashSet::new();
+        let chosen = allocate_unique_batch_path(&dest_dir, &final_name, &mut reserved);
+        if tokio::fs::rename(&tmp_path, &chosen).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return;
+        }
+        chosen
+    };
+
+    #[cfg(target_os = "windows")]
+    if should_apply_mark_of_the_web(&target) {
+        let ads_path = mark_of_the_web_ads_path(&target);
+        let _ = tokio::fs::write(&ads_path, b"[ZoneTransfer]\r\nZoneId=3\r\n").await;
+    }
+
+    let display_path = file_dialog::normalize_os_display_path(&target)
+        .to_string_lossy()
+        .into_owned();
+
+    if !epoch_matches(&app) {
+        return;
+    }
+
+    if let Some(st) = app.try_state::<AppState>() {
+        {
+            let mut recent = st.recent_saved_files.lock().await;
+            record_recent_saved_file(&mut recent, &target);
+        }
+        {
+            let store = store_arc.lock().await;
+            if epoch_matches(&app) {
+                let _ = store.set_message_saved_path(&job.thread_id, &job.msg_id, &display_path);
+            }
+        }
+        if obj.cloud_file_id.is_none() {
+            st.gdrive.notify_sync();
+        }
+    }
+
+    let _ = app.emit(
+        "core://message-saved-path",
+        MessageSavedPathEvent {
+            thread_id: job.thread_id,
+            msg_id: job.msg_id,
+            saved_path: display_path,
+        },
+    );
 }
 
 pub(crate) fn validate_custom_vault_dir(raw: Option<String>) -> Result<Option<String>, String> {
@@ -5785,7 +6065,11 @@ pub(crate) async fn media_get_protocol_token(state: State<'_, AppState>) -> Resu
 pub(crate) async fn media_get_config(state: State<'_, AppState>) -> Result<MediaVaultConfigDto, String> {
     let vault = state.media_vault.read().await.clone();
     let cfg = vault.config();
-    Ok(media_vault_config_to_dto(&cfg, vault.vault_dir()))
+    Ok(media_vault_config_to_dto(
+        &cfg,
+        vault.vault_dir(),
+        &state.paths,
+    ))
 }
 
 #[tauri::command]
@@ -5794,6 +6078,7 @@ pub(crate) async fn media_save_config(
     config: MediaVaultConfigDto,
 ) -> Result<MediaVaultConfigDto, String> {
     let custom_dir = validate_custom_vault_dir(config.custom_vault_dir)?;
+    let custom_auto_dl_dir = validate_custom_vault_dir(config.auto_download_dir)?;
     let next_cfg = MediaVaultConfig {
         custom_vault_dir: custom_dir,
         quota_mb: config.quota_mb,
@@ -5801,6 +6086,11 @@ pub(crate) async fn media_save_config(
         auto_cache_images: config.auto_cache_images,
         auto_cache_voice: config.auto_cache_voice,
         auto_cache_video_files: config.auto_cache_video_files,
+        auto_download_files: config.auto_download_files,
+        auto_download_max_mb: zalo_core::media_vault::clamp_auto_download_max_mb(
+            config.auto_download_max_mb,
+        ),
+        auto_download_dir: custom_auto_dl_dir,
     };
 
     let uid_opt = {
@@ -5851,6 +6141,7 @@ pub(crate) async fn media_save_config(
     Ok(media_vault_config_to_dto(
         &next_cfg,
         active_vault.vault_dir(),
+        &state.paths,
     ))
 }
 
@@ -5914,6 +6205,34 @@ pub(crate) async fn media_open_vault_dir(state: State<'_, AppState>) -> Result<(
     tokio::task::spawn_blocking(move || file_dialog::open_directory(&dir))
         .await
         .map_err(|e| format!("Không thể mở thư mục kho media: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn media_pick_auto_download_dir(app: AppHandle) -> Result<Option<String>, String> {
+    let owner_hwnd = main_window_hwnd(&app);
+    let picked = tokio::task::spawn_blocking(move || file_dialog::pick_directory(owner_hwnd))
+        .await
+        .map_err(|e| format!("Lỗi tác vụ chọn thư mục: {e}"))??;
+    Ok(picked.map(|p| {
+        file_dialog::normalize_os_display_path(&p)
+            .to_string_lossy()
+            .into_owned()
+    }))
+}
+
+#[tauri::command]
+pub(crate) async fn media_open_auto_download_dir(
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let cfg = state.media_vault.read().await.config();
+    let dir = resolve_auto_download_dir(&cfg, &state.paths);
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Không tạo được thư mục nhận tệp tự động: {e}"))?;
+    }
+    tokio::task::spawn_blocking(move || file_dialog::open_directory(&dir))
+        .await
+        .map_err(|e| format!("Không thể mở thư mục nhận tệp tự động: {e}"))?
 }
 
 #[tauri::command]

@@ -911,6 +911,91 @@ fn custom_vault_dir_and_ws_auto_cache_classification_are_strict() {
     assert!(!super::should_auto_cache_kind(&cfg, "video"));
     assert!(!super::should_auto_cache_kind(&cfg, "file"));
 
+    // Auto-download incoming files (< 20 MB default ON, strict executable guard)
+    assert!(cfg.auto_download_files);
+    assert_eq!(cfg.auto_download_max_mb, 20);
+    let twenty_mb = 20 * 1024 * 1024;
+    assert!(super::should_auto_download_incoming_file(
+        &cfg,
+        Some("BaoCao_T12.xlsx"),
+        "https://f10-zpc.zdn.vn/BaoCao_T12.xlsx",
+        Some(5 * 1024 * 1024),
+    ));
+    assert!(super::should_auto_download_incoming_file(
+        &cfg,
+        Some("MacroSheet.xlsm"),
+        "https://f10-zpc.zdn.vn/MacroSheet.xlsm",
+        Some(twenty_mb),
+    ));
+    assert!(super::should_auto_download_incoming_file(
+        &cfg,
+        Some("HoaDon.pdf"),
+        "https://f10-zpc.zdn.vn/HoaDon.pdf",
+        None, // unknown metadata size still passes pre-gate; MediaVault enforces 20 MiB cap on wire
+    ));
+    // Oversized (> 20 MB) or empty (0 B) skipped at 0 network bytes
+    assert!(!super::should_auto_download_incoming_file(
+        &cfg,
+        Some("BigArchive.zip"),
+        "https://f10-zpc.zdn.vn/BigArchive.zip",
+        Some(twenty_mb + 1),
+    ));
+    assert!(!super::should_auto_download_incoming_file(
+        &cfg,
+        Some("empty.txt"),
+        "https://f10-zpc.zdn.vn/empty.txt",
+        Some(0),
+    ));
+    // Dangerous executable extensions blocked regardless of small size
+    for dangerous in [
+        "setup.exe",
+        "patch.MSI",
+        "run.bat",
+        "script.ps1",
+        "shortcut.lnk",
+        "dropper.vbs",
+    ] {
+        assert!(
+            !super::should_auto_download_incoming_file(
+                &cfg,
+                Some(dangerous),
+                "https://f10-zpc.zdn.vn/blob",
+                Some(512 * 1024),
+            ),
+            "dangerous file must never auto-download: {dangerous}"
+        );
+    }
+    assert!(!super::should_auto_download_incoming_file(
+        &cfg,
+        None,
+        "https://f10-zpc.zdn.vn/trojan.exe",
+        Some(1024),
+    ));
+    // Inline Teza Excel XML table skips Downloads clutter while normal XML invoices are allowed
+    assert!(!super::should_auto_download_incoming_file(
+        &cfg,
+        Some("Bang_Excel_20261216_001020.xml"),
+        "https://f10-zpc.zdn.vn/Bang_Excel_20261216_001020.xml",
+        Some(12_000),
+    ));
+    assert!(super::should_auto_download_incoming_file(
+        &cfg,
+        Some("HoaDonDienTu_001.xml"),
+        "https://f10-zpc.zdn.vn/HoaDonDienTu_001.xml",
+        Some(12_000),
+    ));
+    // Disabled config blocks everything
+    let disabled_cfg = MediaVaultConfig {
+        auto_download_files: false,
+        ..MediaVaultConfig::default()
+    };
+    assert!(!super::should_auto_download_incoming_file(
+        &disabled_cfg,
+        Some("BaoCao.xlsx"),
+        "https://f10-zpc.zdn.vn/BaoCao.xlsx",
+        Some(1024),
+    ));
+
     let _ = std::fs::remove_dir_all(&base);
 }
 

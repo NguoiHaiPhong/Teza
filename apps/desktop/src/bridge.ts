@@ -33,6 +33,7 @@ import type {
   ApiClientDto,
   AppUpdateInfo,
   AttachmentMeta,
+  AutoStartStatusDto,
   BatchSaveFileItemInput,
   BatchSaveFilesResultDto,
   BlockedUserDto,
@@ -1360,6 +1361,18 @@ let DEMO_MEDIA_VAULT_CONFIG: MediaVaultConfigDto = {
   auto_cache_images: true,
   auto_cache_voice: true,
   auto_cache_video_files: false,
+  auto_download_files: true,
+  auto_download_max_mb: 20,
+  auto_download_dir: null,
+  active_auto_download_dir: "Downloads/Teza Received Files",
+};
+
+let DEMO_AUTOSTART_STATUS: AutoStartStatusDto = {
+  enabled: true,
+  start_minimized: false,
+  supported: true,
+  disabled_by_os: false,
+  is_dev_build: false,
 };
 
 let DEMO_MEDIA_VAULT_STATS: MediaVaultStatsDto = {
@@ -3366,6 +3379,30 @@ export const bridge = {
     if (!isTauri()) return;
     return invoke("app_set_close_to_tray", { enabled });
   },
+  async getAutoStartConfig(): Promise<AutoStartStatusDto> {
+    if (!isTauri()) {
+      return { ...DEMO_AUTOSTART_STATUS };
+    }
+    return invoke<AutoStartStatusDto>("app_get_autostart_config");
+  },
+  async setAutoStartConfig(
+    enabled: boolean,
+    startMinimized: boolean,
+  ): Promise<AutoStartStatusDto> {
+    if (!isTauri()) {
+      DEMO_AUTOSTART_STATUS = {
+        ...DEMO_AUTOSTART_STATUS,
+        enabled,
+        start_minimized: startMinimized,
+        disabled_by_os: false,
+      };
+      return { ...DEMO_AUTOSTART_STATUS };
+    }
+    return invoke<AutoStartStatusDto>("app_set_autostart_config", {
+      enabled,
+      startMinimized,
+    });
+  },
   async setUnreadBadge(
     windowUnread: number,
     totalUnread?: number | null,
@@ -3968,10 +4005,13 @@ export const bridge = {
   async mediaSaveConfig(config: MediaVaultConfigDto): Promise<MediaVaultConfigDto> {
     if (!isTauri()) {
       const customDir = config.custom_vault_dir?.trim() || null;
+      const customAutoDlDir = config.auto_download_dir?.trim() || null;
       DEMO_MEDIA_VAULT_CONFIG = {
         ...config,
         custom_vault_dir: customDir,
         active_vault_dir: customDir ?? "LocalAppData/Teza/media/demo",
+        auto_download_dir: customAutoDlDir,
+        active_auto_download_dir: customAutoDlDir ?? "Downloads/Teza Received Files",
       };
       return { ...DEMO_MEDIA_VAULT_CONFIG };
     }
@@ -4028,6 +4068,14 @@ export const bridge = {
   async mediaOpenVaultDir(): Promise<void> {
     if (!isTauri()) return;
     return invoke<void>("media_open_vault_dir");
+  },
+  async mediaPickAutoDownloadDir(): Promise<string | null> {
+    if (!isTauri()) return null;
+    return invoke<string | null>("media_pick_auto_download_dir");
+  },
+  async mediaOpenAutoDownloadDir(): Promise<void> {
+    if (!isTauri()) return;
+    return invoke<void>("media_open_auto_download_dir");
   },
   async mediaListStorageByThread(limit?: number): Promise<LocalThreadStorageUsageDto[]> {
     if (!isTauri()) {

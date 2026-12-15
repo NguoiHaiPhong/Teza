@@ -7429,6 +7429,77 @@ pub fn extract_photo_success_controls(node: &Value) -> Vec<PhotoUploadDoneEvent>
         .collect()
 }
 
+fn extract_file_size_from_msg_item(item: &Value) -> Option<u64> {
+    const SIZE_KEYS: &[&str] = &["fileSize", "file_size", "fSize", "size"];
+    let content_obj = item.get("content").and_then(unwrap_json_object);
+    let content_params = content_obj
+        .as_ref()
+        .and_then(|c| c.get("params"))
+        .and_then(unwrap_json_object);
+    let outer_params = item.get("params").and_then(unwrap_json_object);
+
+    for candidate in [
+        content_params.as_ref(),
+        content_obj.as_ref(),
+        outer_params.as_ref(),
+        Some(item),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let sz = pick_u64_field(candidate, SIZE_KEYS);
+        if sz > 0 {
+            return Some(sz);
+        }
+    }
+    None
+}
+
+fn collect_ws_file_sizes_recursive(
+    node: &Value,
+    out: &mut std::collections::HashMap<String, u64>,
+    depth: u8,
+) {
+    if depth > 8 {
+        return;
+    }
+    match node {
+        Value::Array(arr) => {
+            for elem in arr {
+                collect_ws_file_sizes_recursive(elem, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            let msg_id = pick_str(node, &["msgId", "realMsgId", "globalMsgId", "cliMsgId"]);
+            if let Some(mid) = msg_id {
+                if let Some(sz) = extract_file_size_from_msg_item(node) {
+                    out.entry(mid).or_insert(sz);
+                    if let Some(cli) = pick_str(node, &["cliMsgId"]) {
+                        out.entry(cli).or_insert(sz);
+                    }
+                }
+            }
+            for (k, v) in map {
+                if k == "content" || k == "params" || k == "quote" {
+                    continue;
+                }
+                if matches!(v, Value::Array(_) | Value::Object(_)) {
+                    collect_ws_file_sizes_recursive(v, out, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract declared attachment file sizes (`msg_id -> bytes`) from a raw WebSocket payload
+/// so auto-download can skip oversized files (`> max_mb`) before issuing any network request.
+pub fn extract_ws_file_sizes(payload: &Value) -> std::collections::HashMap<String, u64> {
+    let mut out = std::collections::HashMap::new();
+    collect_ws_file_sizes_recursive(payload, &mut out, 0);
+    out
+}
+
 /// Parse a single control entry carrying Zalo's async voice upload completion event
 /// (`act_type == "voice_aac_success"`).
 ///
@@ -14360,5 +14431,37 @@ mod tests {
         let msg2 = parse_chat_message(&thumb_only, None, "me", "", false).unwrap();
         assert_eq!(msg2.msg_type, "share.file");
         assert_eq!(msg2.attachment_url, None);
+    }
+
+    #[test]
+    fn extract_ws_file_sizes_reads_numeric_and_stringified_params_sizes() {
+        let payload = json!({
+            "msgs": [
+                {
+                    "msgId": "80001",
+                    "cliMsgId": "c80001",
+                    "msgType": "share.file",
+                    "content": {
+                        "title": "small.xlsx",
+                        "params": "{\"fileSize\":\"1258291\",\"fileExt\":\"xlsx\"}"
+                    }
+                },
+                {
+                    "msgId": "80002",
+                    "msgType": "chat.file",
+                    "content": "{\"title\":\"huge.zip\",\"params\":{\"fileSize\":31457280}}"
+                },
+                {
+                    "msgId": "80003",
+                    "msgType": "chat.text",
+                    "content": "hello"
+                }
+            ]
+        });
+        let map = extract_ws_file_sizes(&payload);
+        assert_eq!(map.get("80001").copied(), Some(1_258_291));
+        assert_eq!(map.get("c80001").copied(), Some(1_258_291));
+        assert_eq!(map.get("80002").copied(), Some(31_457_280));
+        assert_eq!(map.get("80003"), None);
     }
 }
