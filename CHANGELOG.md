@@ -2,6 +2,20 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.24] - 2026-12-16
+
+### Tự động tải tệp đính kèm dưới 20 MB như Zalo PC
+- **Tự động lưu sẵn tệp đến dưới 20 MB (mặc định BẬT):** Các tệp công việc gửi đến trực tiếp qua WebSocket (Excel, Word, PDF, ZIP, văn bản...) có dung lượng dưới `20 MB` sẽ tự động tải ngầm (giới hạn tối đa `2` luồng song song) vào thư mục mặc định `%USERPROFILE%\Downloads\Teza Received Files` và tự cập nhật thẻ tin nhắn sang **`Đã lưu · Nhấn để mở`** + nút mở thư mục ngay lập tức không cần tải lại hay mở hộp thoại Save As.
+- **Kiểm soát dung lượng & bảo mật 2 lớp:**
+  - Tự động đọc `fileSize` từ payload Zalo để bỏ qua ngay tệp lớn hơn giới hạn (`0` byte mạng) kết hợp trần cứng trên luồng tải (`ensure_cached_url_with_max_bytes`); các tệp lớn hơn ngưỡng khi bấm tải thủ công vẫn mở hộp thoại **Save As** để người dùng chủ động chọn ổ lưu.
+  - Chặn tuyệt đối không tự động tải mọi tệp thực thi nguy hiểm (`.exe`, `.msi`, `.bat`, `.cmd`, `.ps1`, `.vbs`, `.lnk`, `.scr`...) ở cả trước và sau khi kiểm tra MIME; bỏ qua bảng XML dán từ Excel (`Bang_Excel_*.xml`); ghi tệp tạm rồi đổi tên nguyên tử + tự đánh số chống trùng tên; giữ nguyên quy tắc mở trực tiếp tệp Excel `.xls*` không gắn `:Zone.Identifier`.
+- **Tùy chỉnh trong *Cài đặt → Lưu trữ*:** Bổ sung mục riêng **Tự động tải tệp đính kèm** cho phép bật/tắt, chọn nhanh hạn mức (`10 / 20 / 50 / 100 MB`), chọn/mở/đặt lại thư mục nhận tệp, và tách riêng công tắc tự động cache **Video**.
+
+### Tự động khởi động cùng Windows
+- **Tự bật khởi động cùng Windows sau khi cài đặt:** Sử dụng trực tiếp Win32 `advapi32` Registry API (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Teza`) không cần quyền Administrator, hoạt động đồng bộ cho cả bộ cài **NSIS (`.exe`)** và **MSI (`.msi`)**. Tự bật ở lần chạy đầu sau cài đặt và ghi nhớ trạng thái để không bao giờ tự bật lại nếu người dùng đã chủ động tắt khi cập nhật (Auto-Update).
+- **Quản lý linh hoạt trong *Cài đặt → Hệ thống*:** Thêm công tắc **Tự động khởi động cùng Windows** (mặc định mở cửa sổ chính giống Zalo PC) kèm tùy chọn phụ **Khởi động thu gọn xuống khay hệ thống**, tự nhận diện và đồng bộ cờ tắt từ Task Manager (*Startup Apps*).
+- **Gỡ cài đặt sạch sẽ:** Bổ sung NSIS uninstall hook tự động dọn khóa Registry khởi động khi gỡ Teza khỏi Windows.
+
 ## [0.14.23] - 2026-12-15
 
 ### Trải nghiệm soạn thảo & Sao chép tin nhắn
