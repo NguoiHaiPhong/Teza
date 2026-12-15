@@ -57,3 +57,30 @@ export function shouldFocusComposerOnReply(
   }
   return nextReplyId !== null && nextReplyId !== prevReplyId;
 }
+
+/**
+ * Determine whether Composer should auto-focus its caption input when staged
+ * attachments change (covers paste image, drag-and-drop, screenshot attach/edit,
+ * file picker, and Excel paste as image/XML).
+ *
+ * Compares item references so removing an attachment or unrelated re-renders
+ * never steal focus, while adding or replacing an attachment returns `true`.
+ */
+export function shouldFocusComposerOnAttachments<T>(
+  prevAttachments: readonly T[],
+  nextAttachments: readonly T[],
+): boolean {
+  if (nextAttachments.length === 0) {
+    return false;
+  }
+  if (prevAttachments.length === 0) {
+    return true;
+  }
+  const prevSet = new Set(prevAttachments);
+  for (const item of nextAttachments) {
+    if (!prevSet.has(item)) {
+      return true;
+    }
+  }
+  return false;
+}

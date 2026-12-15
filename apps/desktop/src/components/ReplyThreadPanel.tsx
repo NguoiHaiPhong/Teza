@@ -23,6 +23,7 @@ import {
   type BlockedStickerKind,
   type BlockedStickerRule,
 } from "../utils/blockedStickers";
+import { extractCleanSelectionText } from "../utils/clipboard";
 import type { MentionCandidate } from "../utils/mentions";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import { formatTezaAppPreview } from "../utils/tezaAppMessage";
@@ -556,7 +557,26 @@ export function ReplyThreadPanel({
       </div>
 
       {/* Thread Replies Stream */}
-      <div ref={listContainerRef} className="relative flex-1 overflow-y-auto px-5 py-2.5">
+      <div
+        ref={listContainerRef}
+        onCopy={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (
+            target &&
+            (target.tagName === "INPUT" ||
+              target.tagName === "TEXTAREA" ||
+              target.isContentEditable)
+          ) {
+            return;
+          }
+          const cleanText = extractCleanSelectionText(window.getSelection());
+          if (cleanText !== null) {
+            e.preventDefault();
+            e.clipboardData.setData("text/plain", cleanText);
+          }
+        }}
+        className="relative flex-1 overflow-y-auto px-5 py-2.5"
+      >
         {visibleReplies.length === 0 ? (
           <div
             className="flex h-full flex-col items-center justify-center px-6 text-center text-[14px]"
@@ -585,7 +605,10 @@ export function ReplyThreadPanel({
             return (
               <div key={m.msg_id}>
                 {showDate && (
-                  <div className="my-2.5 flex justify-center">
+                  <div
+                    data-no-copy="true"
+                    className="my-2.5 flex select-none justify-center"
+                  >
                     <span
                       className="rounded-full px-3 py-0.5 text-xs font-medium shadow-xs"
                       style={{ background: "var(--pill-bg)", color: "var(--pill-text)" }}

@@ -15,6 +15,29 @@ export type DrawerStackFrame =
 
 export const MAX_DRAWER_STACK_DEPTH = 8;
 
+export const DRAWER_MIN_WIDTH = 280;
+export const DRAWER_MAX_WIDTH = 560;
+export const DRAWER_DEFAULT_WIDTH = 340;
+export const DRAWER_WIDTH_STORAGE_KEY = "litechat.drawerWidth";
+
+/**
+ * Clamp the right Conversation Info Drawer width so it respects explicit bounds
+ * [DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH] without crowding out the center chat stage.
+ */
+export function clampDrawerWidth(
+  rawWidth: number,
+  viewportWidth: number,
+  isCompactOverlay = false,
+): number {
+  const safeRaw = Number.isFinite(rawWidth) ? rawWidth : DRAWER_DEFAULT_WIDTH;
+  const maxByViewport =
+    Number.isFinite(viewportWidth) && viewportWidth > 0
+      ? Math.floor(viewportWidth * (isCompactOverlay ? 0.9 : 0.45))
+      : DRAWER_MAX_WIDTH;
+  const effectiveMax = Math.max(DRAWER_MIN_WIDTH, Math.min(DRAWER_MAX_WIDTH, maxByViewport));
+  return Math.round(Math.min(effectiveMax, Math.max(DRAWER_MIN_WIDTH, safeRaw)));
+}
+
 function isSameTopFrame(a: DrawerStackFrame, b: DrawerStackFrame): boolean {
   if (a.kind !== b.kind) return false;
   return a.userId === b.userId;

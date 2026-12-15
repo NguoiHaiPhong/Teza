@@ -2761,7 +2761,10 @@ export const MessageBubble = memo(function MessageBubble({
       )}
 
       {!msg.is_outgoing && threadKind === "group" && (
-        <div className="order-1 mt-0.5 mr-2.5 flex w-7 shrink-0 items-start justify-center self-start">
+        <div
+          data-no-copy="true"
+          className="order-1 mt-0.5 mr-2.5 flex w-7 shrink-0 select-none items-start justify-center self-start"
+        >
           {!groupedWithPrev && (
             <button
               type="button"
@@ -2787,6 +2790,7 @@ export const MessageBubble = memo(function MessageBubble({
         <div
           ref={hoverPillRef}
           data-testid="msg-hover-reactions"
+          data-no-copy="true"
           data-no-dblclick-reply="true"
           data-hover-visible={isHoverPillVisible ? "true" : "false"}
           onClick={(e) => e.stopPropagation()}
@@ -2806,7 +2810,7 @@ export const MessageBubble = memo(function MessageBubble({
               scheduleHoverHide(false);
             }
           }}
-          className={`teza-reaction-hover-bar absolute z-20 flex flex-nowrap items-center gap-0.5 whitespace-nowrap rounded-full px-1.5 py-0.5 shadow-md transition-[opacity,scale] duration-150 ${
+          className={`teza-reaction-hover-bar absolute z-20 flex select-none flex-nowrap items-center gap-0.5 whitespace-nowrap rounded-full px-1.5 py-0.5 shadow-md transition-[opacity,scale] duration-150 ${
             isHoverPillCenteredY ? "-translate-y-1/2" : ""
           } ${
             isHoverPillVisible
@@ -6384,8 +6388,9 @@ export const MessageBubble = memo(function MessageBubble({
         {replyCount > 0 && onOpenThread && (
           <button
             type="button"
+            data-no-copy="true"
             onClick={() => onOpenThread(msg)}
-            className="hover-surface mt-1.5 -mx-1 flex w-[calc(100%+0.5rem)] items-center justify-between gap-3 rounded-xl border-t px-2 py-1.5 text-left text-[13px] font-medium transition"
+            className="hover-surface mt-1.5 -mx-1 flex w-[calc(100%+0.5rem)] select-none items-center justify-between gap-3 rounded-xl border-t px-2 py-1.5 text-left text-[13px] font-medium transition"
             style={{
               borderColor: "var(--border-subtle)",
               color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",

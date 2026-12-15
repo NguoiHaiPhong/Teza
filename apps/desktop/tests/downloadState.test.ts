@@ -4,6 +4,7 @@ import {
   applyDownloadProgress,
   computeDownloadPercent,
   formatDownloadBytes,
+  shouldFocusComposerOnAttachments,
   shouldFocusComposerOnReply,
   type DownloadProgressItem,
 } from "../src/utils/downloadState.ts";
@@ -101,4 +102,26 @@ test("shouldFocusComposerOnReply focuses only when selecting reply or re-trigger
   assert.equal(shouldFocusComposerOnReply("m1", "m1", 2, 2), false);
   // Clearing reply or switching threads (signal unchanged) must not steal focus
   assert.equal(shouldFocusComposerOnReply("m1", null, 2, 2), false);
+});
+
+test("shouldFocusComposerOnAttachments focuses on added or replaced attachments, not removals or re-renders", () => {
+  const a1 = { id: "raw-1" };
+  const a2 = { id: "raw-2" };
+  const a1Edited = { id: "raw-1" };
+
+  // Idle empty state
+  assert.equal(shouldFocusComposerOnAttachments([], []), false);
+  // First image pasted / staged
+  assert.equal(shouldFocusComposerOnAttachments([], [a1]), true);
+  // Unchanged array or copied wrapper with identical references must not re-focus
+  assert.equal(shouldFocusComposerOnAttachments([a1], [a1]), false);
+  assert.equal(shouldFocusComposerOnAttachments([a1], [...[a1]]), false);
+  // Adding a second image focuses composer
+  assert.equal(shouldFocusComposerOnAttachments([a1], [a1, a2]), true);
+  // Removing one attachment must not steal focus
+  assert.equal(shouldFocusComposerOnAttachments([a1, a2], [a2]), false);
+  // Clearing all attachments must not steal focus
+  assert.equal(shouldFocusComposerOnAttachments([a2], []), false);
+  // Replacing an edited screenshot (same id, new object) focuses composer
+  assert.equal(shouldFocusComposerOnAttachments([a1], [a1Edited]), true);
 });

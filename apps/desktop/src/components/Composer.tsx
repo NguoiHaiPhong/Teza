@@ -41,7 +41,10 @@ import {
   getQuickMessageThumbUrl,
   MAX_QUICK_MESSAGES,
 } from "../utils/quickMessages";
-import { shouldFocusComposerOnReply } from "../utils/downloadState";
+import {
+  shouldFocusComposerOnAttachments,
+  shouldFocusComposerOnReply,
+} from "../utils/downloadState";
 import { describeReplyPreview } from "../utils/quoteDisplay";
 import {
   buildBilingualDraftWithMentions,
@@ -1716,6 +1719,56 @@ export function Composer({
       return () => window.cancelAnimationFrame(rafId);
     }
   }, [rtfModalVisible, isLocked, voiceRecorderOpen]);
+
+  const prevAttachThreadKeyRef = useRef<string | undefined>(threadKey);
+  const prevAttachmentsRef = useRef<readonly PendingAttachment[]>(pendingAttachments);
+  const pendingAttachmentFocusRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (prevAttachThreadKeyRef.current !== threadKey) {
+      prevAttachThreadKeyRef.current = threadKey;
+      prevAttachmentsRef.current = pendingAttachments;
+      pendingAttachmentFocusRef.current = false;
+      return;
+    }
+    if (shouldFocusComposerOnAttachments(prevAttachmentsRef.current, pendingAttachments)) {
+      pendingAttachmentFocusRef.current = true;
+    } else if (pendingAttachments.length === 0) {
+      pendingAttachmentFocusRef.current = false;
+    }
+    prevAttachmentsRef.current = pendingAttachments;
+
+    if (
+      !pendingAttachmentFocusRef.current ||
+      isLocked ||
+      hasBlockingOverlay ||
+      voiceRecorderOpen
+    ) {
+      return;
+    }
+    pendingAttachmentFocusRef.current = false;
+    const rafId = window.requestAnimationFrame(() => {
+      if (isLocked || hasBlockingOverlay || voiceRecorderOpen) return;
+      const el = getActiveTextareaEl();
+      if (!el) return;
+      const active = document.activeElement;
+      if (active instanceof Node && el.containsNode(active)) {
+        return;
+      }
+      el.focus();
+      const len = draftRef.current.length;
+      el.setSelectionRange(len, len);
+      setCursorPos(len);
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    pendingAttachments,
+    threadKey,
+    isLocked,
+    hasBlockingOverlay,
+    voiceRecorderOpen,
+    rtfModalVisible,
+  ]);
 
   const insertEmojiAtCaret = (emoji: string) => {
     const input = getActiveTextareaEl();

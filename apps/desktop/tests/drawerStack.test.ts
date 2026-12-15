@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  clampDrawerWidth,
+  DRAWER_DEFAULT_WIDTH,
+  DRAWER_MAX_WIDTH,
+  DRAWER_MIN_WIDTH,
   MAX_DRAWER_STACK_DEPTH,
   popDrawerFrame,
   pushDrawerFrame,
@@ -46,4 +50,19 @@ test("drawer stack pushes, deduplicates top frame, caps depth, and pops cleanly"
   }
   assert.equal(deep.length, MAX_DRAWER_STACK_DEPTH);
   assert.equal(topDrawerFrame(deep)?.userId, `u-${MAX_DRAWER_STACK_DEPTH + 3}`);
+});
+
+test("clampDrawerWidth enforces min, max, default fallback, and viewport ratios", () => {
+  // Invalid values fall back to default width
+  assert.equal(clampDrawerWidth(Number.NaN, 1440, false), DRAWER_DEFAULT_WIDTH);
+  // Clamps below minimum and above maximum on wide desktop viewport
+  assert.equal(clampDrawerWidth(180, 1600, false), DRAWER_MIN_WIDTH);
+  assert.equal(clampDrawerWidth(800, 1600, false), DRAWER_MAX_WIDTH);
+  // Preserves valid user-resized width within bounds
+  assert.equal(clampDrawerWidth(420, 1440, false), 420);
+  // Respects 45% cap in docked mode so chat timeline always retains space
+  assert.equal(clampDrawerWidth(540, 1000, false), 450);
+  // Allows up to 90% in compact overlay mode (still capped by DRAWER_MAX_WIDTH)
+  assert.equal(clampDrawerWidth(500, 700, true), 500);
+  assert.equal(clampDrawerWidth(500, 400, true), 360);
 });

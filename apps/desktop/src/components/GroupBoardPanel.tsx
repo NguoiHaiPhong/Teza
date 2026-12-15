@@ -40,6 +40,7 @@ export interface GroupBoardPanelProps {
   members?: ThreadMemberDto[];
   threadMessages?: MessageDto[];
   refreshSignal?: number;
+  defaultOpen?: boolean;
   onOpenCreateReminder?: () => void;
   onOpenCreatePoll?: () => void;
   onJumpToMsg?: (msgId: string) => void;
@@ -404,6 +405,7 @@ export function GroupBoardPanel({
   members = [],
   threadMessages = [],
   refreshSignal = 0,
+  defaultOpen = false,
   onOpenCreateReminder,
   onOpenCreatePoll,
   onJumpToMsg,
@@ -414,7 +416,7 @@ export function GroupBoardPanel({
   const locale = lang === "en" ? "en-US" : lang === "ko" ? "ko-KR" : "vi-VN";
   const isGroup = threadKind === "group";
 
-  const [sectionOpen, setSectionOpen] = useState(true);
+  const [sectionOpen, setSectionOpen] = useState(defaultOpen);
   const [subTab, setSubTab] = useState<BoardSubTab>(() => (isGroup ? "notes" : "reminders"));
   const [items, setItems] = useState<BoardTopicItemDto[]>([]);
   const [page, setPage] = useState(1);
@@ -1345,7 +1347,7 @@ export function GroupBoardPanel({
   return (
     <section
       data-testid="group-board-panel"
-      className="mb-4 overflow-hidden rounded-xl"
+      className="overflow-hidden rounded-xl"
       style={{
         background: "var(--bg-surface)",
         border: "1px solid var(--border-subtle)",

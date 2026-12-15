@@ -157,3 +157,39 @@ test("extractCleanSelectionText strips timestamps, sender headers, reactions, an
 
   assert.equal(text, "Sáng nay họp lúc mấy giờ?\n9h nha anh\nNhớ mang tài liệu");
 });
+
+test("extractCleanSelectionText strips all 7 hover reaction emojis and reply thread buttons when dragged across bubble edges", () => {
+  const sevenHoverReactions = makeEl(
+    "DIV",
+    ["👍", "❤️", "😆", "😮", "😢", "😠", "👏"].map((emoji) =>
+      makeEl("BUTTON", [makeEl("SPAN", [makeTextNode(emoji)])]),
+    ),
+    { noCopy: true, selectNone: true },
+  );
+  const avatarSlot = makeEl("DIV", [makeEl("BUTTON", [makeTextNode("NV")])], {
+    noCopy: true,
+    selectNone: true,
+  });
+  const bubble = makeEl("DIV", [
+    makeEl("DIV", [makeTextNode("Gửi báo cáo trước 16h nhé")]),
+    makeEl("BUTTON", [makeTextNode("3 trả lời · Xem luồng")], { noCopy: true, selectNone: true }),
+  ]);
+  const row = makeEl("DIV", [avatarSlot, sevenHoverReactions, bubble]);
+  const frag: DomNodeLike = {
+    nodeType: 11,
+    childNodes: [row],
+  };
+
+  const text = extractCleanSelectionText({
+    isCollapsed: false,
+    rangeCount: 1,
+    getRangeAt: () => ({
+      commonAncestorContainer: frag,
+      startContainer: row,
+      endContainer: bubble,
+      cloneContents: () => frag,
+    }),
+  });
+
+  assert.equal(text, "Gửi báo cáo trước 16h nhé");
+});

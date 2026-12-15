@@ -1,16 +1,16 @@
 # Teza local development on Windows
 
-Keep Teza development caches, temporary files, and build outputs on drive J. Use the workspace for frontend output and `J:\litechat\target` for Rust and Tauri output. Put temporary checkouts, archives, test fixtures, and tool caches under `J:\litechat\build\local`. Launch Teza tooling with the following process-local PowerShell configuration, including when working from a temporary checkout.
+Keep Teza development caches, temporary files, and build outputs on drive H. Use the workspace for frontend output and `H:\litechat\target` for Rust and Tauri output. Put temporary checkouts, archives, test fixtures, and tool caches under `H:\litechat\build\local`. Launch Teza tooling with the following process-local PowerShell configuration, including when working from a temporary checkout.
 
 ```powershell
-$tezaLocalRoot = 'J:\litechat\build\local'
+$tezaLocalRoot = 'H:\litechat\build\local'
 $tezaToolDirectories = @{
     TEMP = Join-Path $tezaLocalRoot 'temp'
     TMP = Join-Path $tezaLocalRoot 'temp'
     CARGO_HOME = Join-Path $tezaLocalRoot 'cargo'
-    CARGO_TARGET_DIR = 'J:\litechat\target'
+    CARGO_TARGET_DIR = 'H:\litechat\target'
     npm_config_cache = Join-Path $tezaLocalRoot 'npm-cache'
-    npm_config_store_dir = 'J:\litechat\.pnpm-store'
+    npm_config_store_dir = 'H:\litechat\.pnpm-store'
     npm_config_cache_dir = Join-Path $tezaLocalRoot 'pnpm-cache'
     npm_config_state_dir = Join-Path $tezaLocalRoot 'pnpm-state'
 }

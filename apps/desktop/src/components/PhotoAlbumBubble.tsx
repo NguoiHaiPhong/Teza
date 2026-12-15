@@ -322,6 +322,7 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
       >
         {canInteractReactions && (
           <div
+            data-no-copy="true"
             data-no-dblclick-reply="true"
             data-hover-visible={hoverActionsVisible ? "true" : "false"}
             onClick={(e) => e.stopPropagation()}
@@ -331,7 +332,7 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
                 hoverHideTimerRef.current = null;
               }
             }}
-            className={`absolute -top-3.5 z-20 flex items-center gap-0.5 rounded-full px-1.5 py-0.5 shadow-lg transition-all duration-150 ${
+            className={`teza-reaction-hover-bar absolute -top-3.5 z-20 flex select-none items-center gap-0.5 rounded-full px-1.5 py-0.5 shadow-lg transition-all duration-150 ${
               isOutgoing ? "right-1.5" : "left-1.5"
             } ${
               hoverActionsVisible

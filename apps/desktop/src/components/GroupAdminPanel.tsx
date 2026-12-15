@@ -2020,7 +2020,7 @@ export function GroupAdminPanel({
     <section
       data-testid="group-admin-panel"
       aria-label={l.panelAriaLabel}
-      className="mb-4 space-y-2"
+      className="space-y-2"
     >
       {hasMiniAppSupport && hasAdminControls && (
         <div
