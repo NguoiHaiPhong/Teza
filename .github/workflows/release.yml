@@ -21,6 +21,8 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -52,6 +54,59 @@ jobs:
           pnpm --dir apps/desktop test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Prepare release notes
+        id: release_notes
+        shell: pwsh
+        run: |
+          $tauriConf = Get-Content -Raw -Path "apps/desktop/src-tauri/tauri.conf.json" -Encoding UTF8 | ConvertFrom-Json
+          $ver = "$($tauriConf.version)".Trim()
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v$ver" }
+          $section = ""
+          if (Test-Path "CHANGELOG.md") {
+            $lines = Get-Content -Path "CHANGELOG.md" -Encoding UTF8
+            $capturing = $false
+            $buf = [System.Collections.Generic.List[string]]::new()
+            $headerPattern = '^##\s+\[?' + [regex]::Escape($ver) + '\]?(\s|$|-)'
+            foreach ($line in $lines) {
+              if (-not $capturing -and $line -match $headerPattern) {
+                $capturing = $true
+                continue
+              }
+              if ($capturing -and $line -match '^##\s+') {
+                break
+              }
+              if ($capturing) {
+                $buf.Add($line)
+              }
+            }
+            $section = ($buf -join "`n").Trim()
+          }
+          if (-not $section) {
+            $tagLines = @(git tag -l --format="%(contents)" $tag 2>$null)
+            $section = ($tagLines -join "`n").Trim()
+          }
+          if (-not $section) {
+            $section = "Bản phát hành cài đặt Windows & gói Auto-Update cho Teza v$ver."
+          }
+          $offline = @(
+            "",
+            "---",
+            "",
+            "### Cài đặt trên máy không có Internet (Offline / Mạng nội bộ)",
+            "Nếu máy đích không có Internet hoặc báo thiếu thư viện khi cài/mở app, hãy tải sẵn 2 gói chính thức từ Microsoft rồi cài **trước khi** chạy bộ cài Teza:",
+            "",
+            '- **Microsoft Edge WebView2 Runtime — Evergreen Standalone (x64, ~280 MB):** [Tải trực tiếp `MicrosoftEdgeWebView2RuntimeInstallerX64.exe`](https://go.microsoft.com/fwlink/?linkid=2124701) · [Trang Microsoft WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) *(chọn **Evergreen Standalone Installer → x64**, không dùng Bootstrapper)*',
+            '- **Microsoft Visual C++ 2015–2022 Redistributable (x64, ~24.4 MB):** [Tải trực tiếp `VC_redist.x64.exe`](https://aka.ms/vs/17/release/vc_redist.x64.exe) · [Trang Microsoft Docs](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)',
+            "",
+            "Xem hướng dẫn từng bước & lệnh cài tự động (Silent Install): [docs/OFFLINE_INSTALL.md](https://github.com/NguoiHaiPhong/Teza/blob/main/docs/OFFLINE_INSTALL.md)"
+          ) -join "`n"
+          $fullBody = $section + "`n" + $offline
+          $eof = "RELEASE_BODY_" + [guid]::NewGuid().ToString("N")
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $payload = "body<<$eof`n$fullBody`n$eof`n"
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, $payload, $utf8NoBom)
+          Write-Host "Prepared release notes for v$ver ($($section.Length) chars from changelog/tag)."
+
       - name: Build and release Tauri app
         uses: tauri-apps/tauri-action@v0
         env:
@@ -65,16 +120,7 @@ jobs:
           projectPath: apps/desktop
           tagName: v__VERSION__
           releaseName: "Teza v__VERSION__"
-          releaseBody: |
-            Bản phát hành cài đặt Windows & gói Auto-Update cho Teza v__VERSION__.
-
-            ### Cài đặt trên máy không có Internet (Offline / Mạng nội bộ)
-            Nếu máy đích không có Internet hoặc báo thiếu thư viện khi cài/mở app, hãy tải sẵn 2 gói chính thức từ Microsoft rồi cài **trước khi** chạy bộ cài Teza:
-
-            - **Microsoft Edge WebView2 Runtime — Evergreen Standalone (x64, ~280 MB):** [Tải trực tiếp `MicrosoftEdgeWebView2RuntimeInstallerX64.exe`](https://go.microsoft.com/fwlink/?linkid=2124701) · [Trang Microsoft WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) *(chọn **Evergreen Standalone Installer → x64**, không dùng Bootstrapper)*
-            - **Microsoft Visual C++ 2015–2022 Redistributable (x64, ~24.4 MB):** [Tải trực tiếp `VC_redist.x64.exe`](https://aka.ms/vs/17/release/vc_redist.x64.exe) · [Trang Microsoft Docs](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
-
-            Xem hướng dẫn từng bước & lệnh cài tự động (Silent Install): [docs/OFFLINE_INSTALL.md](https://github.com/NguoiHaiPhong/Teza/blob/main/docs/OFFLINE_INSTALL.md)
+          releaseBody: ${{ steps.release_notes.outputs.body }}
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
