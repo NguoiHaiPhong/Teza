@@ -119,6 +119,7 @@ import {
   setRelayMediaRouting,
 } from "./utils/mediaCache";
 import { extFromMime } from "./utils/clipboardParse";
+import { buildOptimisticQuoteRef } from "./utils/quoteDisplay";
 import { getQuickMessageImageUrl } from "./utils/quickMessages";
 import { formatTtlLabel, TTL_PRESETS } from "./utils/ttl";
 import { playMessageSound, showDesktopNotification } from "./utils/notify";
@@ -10075,13 +10076,7 @@ export default function App({
       const normalizedUrgency = urgency === 1 || urgency === 2 ? urgency : 0;
       const cleanTextStyles = textStyles && textStyles.length > 0 ? textStyles : undefined;
       const tempId = `opt-${Date.now()}-${++outboxSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
-      const quoteSnap = quoteTarget
-        ? {
-            msg_id: quoteTarget.msg_id,
-            sender_name: quoteTarget.sender_name,
-            snippet: quoteTarget.text,
-          }
-        : null;
+      const quoteSnap = quoteTarget ? buildOptimisticQuoteRef(quoteTarget, lang) : null;
       const optimistic: MessageDto = {
         msg_id: tempId,
         thread_id: targetThreadId,
@@ -10202,7 +10197,7 @@ export default function App({
       });
       return true;
     },
-    [commitOutbox, myProfile?.uid, nextOptimisticTs, showError],
+    [commitOutbox, lang, myProfile?.uid, nextOptimisticTs, showError],
   );
 
   const handleSendText = async (
@@ -14368,6 +14363,7 @@ export default function App({
             translation={translationsByMsg[m.msg_id]}
             replaceWithTranslation={Boolean(activeThreadLang)}
             replyCount={replyGraph.repliesByRoot[m.msg_id]?.length ?? 0}
+            quotedMessage={m.quote?.msg_id ? replyGraph.byId.get(m.quote.msg_id) ?? null : null}
             highlightQuery={inChatSearchOpen ? inChatSearchQuery : ""}
             selectMode={selectMode}
             selected={selectedMsgIds.has(m.msg_id)}
@@ -14458,6 +14454,7 @@ export default function App({
       showSocialNotice,
       translationsByMsg,
       activeThreadLang,
+      replyGraph.byId,
       replyGraph.repliesByRoot,
       inChatSearchOpen,
       inChatSearchQuery,

@@ -8007,6 +8007,7 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
                 msg_id: "m-orig".into(),
                 sender_name: "Bạn".into(),
                 snippet: "Gửi mật khẩu giúp mình".into(),
+                ..Default::default()
             }),
             reactions: Vec::new(),
             attachment_url: None,
@@ -8070,6 +8071,7 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
                 msg_id: "m-q".into(),
                 sender_name: "Bạn".into(),
                 snippet: "Hỏi bí mật".into(),
+                ..Default::default()
             }),
             reactions: Vec::new(),
             attachment_url: None,
@@ -15347,5 +15349,158 @@ fn media_hub_global_partial_index_local_only_join_and_migration() {
         .unwrap();
     assert_eq!(flag.as_deref(), Some("1"));
     drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_messages_auto_enriches_legacy_attachment_quotes_from_sqlite_and_respects_recall() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-quote-enrich-{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let db_path = dir.join("store.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t-quote-legacy".into(),
+            title: "Nhóm Tài Liệu".into(),
+            kind: ThreadKind::Group,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Original file message (far earlier so page size 2 tests cross-page SQLite Phase 2 lookup)
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-orig-file".into(),
+            cli_msg_id: Some("1796000001000".into()),
+            thread_id: "t-quote-legacy".into(),
+            sender_id: "u-an".into(),
+            sender_name: "An".into(),
+            text: "[Tệp đính kèm]".into(),
+            msg_type: "share.file".into(),
+            ts: 1_796_000_001_000,
+            attachment_url: Some("https://f10-zpc.zdn.vn/KeHoach_T12.xlsx".into()),
+            attachment_name: Some("KeHoach_T12.xlsx".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Original photo message
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-orig-photo".into(),
+            thread_id: "t-quote-legacy".into(),
+            sender_id: "u-lan".into(),
+            sender_name: "Lan".into(),
+            text: "[Hình ảnh]".into(),
+            msg_type: "chat.photo".into(),
+            ts: 1_796_000_002_000,
+            attachment_url: Some("https://f5-zpg-r.zdn.vn/p_orig.jpg".into()),
+            thumb_url: Some("https://f5-zpg-r.zdn.vn/p_thumb.jpg".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Recalled original file message (must NEVER leak filename into legacy quote)
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-orig-recalled".into(),
+            thread_id: "t-quote-legacy".into(),
+            sender_id: "u-an".into(),
+            sender_name: "An".into(),
+            text: "[Tin nhắn đã thu hồi]".into(),
+            msg_type: "share.file".into(),
+            ts: 1_796_000_003_000,
+            is_recalled: true,
+            attachment_name: Some("BiMat_NoiBo.pdf".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Legacy stored reply #1 (quotes via cli_msg_id and only stored generic `[Tin nhắn đính kèm]`)
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-reply-file".into(),
+            thread_id: "t-quote-legacy".into(),
+            sender_id: "u-me".into(),
+            sender_name: "Bạn".into(),
+            text: "Em đã cập nhật cột tổng hợp rồi".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_796_000_010_000,
+            is_outgoing: true,
+            quote: Some(QuoteRef {
+                msg_id: "1796000001000".into(),
+                sender_name: "An".into(),
+                snippet: "[Tin nhắn đính kèm]".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Legacy stored reply #2 (quotes photo with generic `[Tin nhắn đính kèm]`)
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-reply-photo".into(),
+            thread_id: "t-quote-legacy".into(),
+            sender_id: "u-me".into(),
+            sender_name: "Bạn".into(),
+            text: "Rõ rồi chị".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_796_000_011_000,
+            is_outgoing: true,
+            quote: Some(QuoteRef {
+                msg_id: "m-orig-photo".into(),
+                sender_name: "Lan".into(),
+                snippet: "[Tin nhắn đính kèm]".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Legacy stored reply #3 (quotes recalled original)
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-reply-recalled".into(),
+            thread_id: "t-quote-legacy".into(),
+            sender_id: "u-me".into(),
+            sender_name: "Bạn".into(),
+            text: "Gửi lại giúp em".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_796_000_012_000,
+            is_outgoing: true,
+            quote: Some(QuoteRef {
+                msg_id: "m-orig-recalled".into(),
+                sender_name: "An".into(),
+                snippet: "[Tin nhắn đính kèm]".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Load only the 3 newest messages so ALL 3 originals are outside the loaded page (forces Phase 2 SQL batch!)
+    let latest = store.load_messages("t-quote-legacy", None, 3).unwrap();
+    assert_eq!(latest.len(), 3);
+
+    let q_file = latest[0].quote.as_ref().expect("enriched file quote");
+    assert_eq!(q_file.msg_type.as_deref(), Some("share.file"));
+    assert_eq!(q_file.attachment_name.as_deref(), Some("KeHoach_T12.xlsx"));
+    assert_eq!(q_file.snippet, "[Tập tin] KeHoach_T12.xlsx");
+
+    let q_photo = latest[1].quote.as_ref().expect("enriched photo quote");
+    assert_eq!(q_photo.msg_type.as_deref(), Some("chat.photo"));
+    assert_eq!(q_photo.thumb_url.as_deref(), Some("https://f5-zpg-r.zdn.vn/p_thumb.jpg"));
+    assert_eq!(q_photo.snippet, "[Hình ảnh]");
+
+    let q_recalled = latest[2].quote.as_ref().expect("recalled quote untouched");
+    assert_eq!(q_recalled.attachment_name, None);
+    assert_eq!(q_recalled.snippet, "[Tin nhắn đính kèm]");
+
+    drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1344,7 +1344,12 @@ pub fn sync2_message_to_dto(
                 } else {
                     String::new()
                 };
-                if !q_mid.is_empty() || !q.msg.trim().is_empty() {
+                let q_raw_msg = (!q.msg.trim().is_empty())
+                    .then(|| serde_json::Value::String(q.msg.clone()));
+                let q_raw_attach = (!q.attach.trim().is_empty())
+                    .then(|| serde_json::Value::String(q.attach.clone()));
+                let q_cli_type = (q.cli_msg_type > 0).then_some(q.cli_msg_type);
+                if !q_mid.is_empty() || q_raw_msg.is_some() || q_raw_attach.is_some() {
                     let q_owner_raw = q.owner_id.trim();
                     let q_owner_uid = if q_owner_raw == "0"
                         || self_global_id.is_some_and(|g| !g.is_empty() && q_owner_raw == g)
@@ -1363,11 +1368,14 @@ pub fn sync2_message_to_dto(
                     } else {
                         known_names.get(&q_owner_uid).cloned().unwrap_or_default()
                     };
-                    quote = Some(QuoteRef {
-                        msg_id: q_mid,
-                        sender_name: q_sender_name,
-                        snippet: q.msg.clone(),
-                    });
+                    quote = Some(crate::chat::parser::build_quote_ref_from_raw(
+                        q_mid,
+                        q_sender_name,
+                        q_raw_msg.as_ref(),
+                        q_raw_attach.as_ref(),
+                        q_cli_type,
+                        None,
+                    ));
                 }
             }
 
@@ -2140,5 +2148,67 @@ mod tests {
         assert_eq!(downgraded.msg_type, "chat.info");
         assert!(downgraded.attachment_name.is_none());
         assert!(downgraded.text.contains("tạo cuộc bình chọn mới"));
+    }
+
+    #[test]
+    fn sync2_quote_extracts_attachment_filename_and_photo_thumbnail() {
+        let g2u = HashMap::new();
+        let names = HashMap::new();
+
+        let file_reply = Sync2Message {
+            sender_id: "2001".to_string(),
+            client_id: 1_796_100_000_001,
+            msg_type: 1,
+            timestamp: 1_796_100_000_001,
+            global_id: 9_100_000_001,
+            content: "Đã nhận file nhé".to_string(),
+            meta: Some(Sync2MetaData {
+                quote: Some(Sync2Quote {
+                    attach: r#"{"title":"HopDong_2026.pdf","href":"https://f10-zpc.zdn.vn/HopDong_2026.pdf"}"#.to_string(),
+                    owner_id: "2002".to_string(),
+                    from_d: "Hùng".to_string(),
+                    global_msg_id: 9_000_000_001,
+                    msg: String::new(),
+                    cli_msg_type: 46,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let dto = sync2_message_to_dto(&file_reply, "t-sync-q", "9999", None, &g2u, &names).unwrap();
+        let q = dto.quote.expect("sync2 file quote");
+        assert_eq!(q.msg_id, "9000000001");
+        assert_eq!(q.sender_name, "Hùng");
+        assert_eq!(q.msg_type.as_deref(), Some("share.file"));
+        assert_eq!(q.attachment_name.as_deref(), Some("HopDong_2026.pdf"));
+        assert_eq!(q.snippet, "[Tập tin] HopDong_2026.pdf");
+
+        let photo_reply = Sync2Message {
+            sender_id: "2001".to_string(),
+            client_id: 1_796_100_000_002,
+            msg_type: 1,
+            timestamp: 1_796_100_000_002,
+            global_id: 9_100_000_002,
+            content: "Ảnh rõ nét".to_string(),
+            meta: Some(Sync2MetaData {
+                quote: Some(Sync2Quote {
+                    attach: r#"{"thumb":"https://f5-zpg-r.zdn.vn/sync2_thumb.jpg","href":"https://f5-zpg-r.zdn.vn/sync2_full.jpg"}"#.to_string(),
+                    owner_id: "2002".to_string(),
+                    from_d: "Hùng".to_string(),
+                    global_msg_id: 9_000_000_002,
+                    msg: String::new(),
+                    cli_msg_type: 32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let dto2 = sync2_message_to_dto(&photo_reply, "t-sync-q", "9999", None, &g2u, &names).unwrap();
+        let q2 = dto2.quote.expect("sync2 photo quote");
+        assert_eq!(q2.msg_type.as_deref(), Some("chat.photo"));
+        assert_eq!(q2.snippet, "[Hình ảnh]");
+        assert_eq!(q2.thumb_url.as_deref(), Some("https://f5-zpg-r.zdn.vn/sync2_thumb.jpg"));
     }
 }

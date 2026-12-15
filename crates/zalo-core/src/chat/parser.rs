@@ -387,6 +387,561 @@ fn unwrap_json_object(v: &Value) -> Option<Value> {
     }
 }
 
+/// Return `true` when a quote snippet is empty or an uninformative generic attachment placeholder.
+pub fn is_generic_quote_placeholder(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "[tin nhắn đính kèm]"
+            | "[tệp đính kèm]"
+            | "[tập tin]"
+            | "[tệp]"
+            | "[hình ảnh / tệp đính kèm]"
+            | "[đính kèm]"
+            | "[attachment]"
+            | "[file]"
+            | "[파일]"
+            | "[첨부파일]"
+    )
+}
+
+/// Return `true` when text is only a synthesized media-type label (not a real user caption).
+pub fn is_media_type_placeholder(raw: &str) -> bool {
+    if is_generic_quote_placeholder(raw) {
+        return true;
+    }
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "[hình ảnh]"
+            | "[ảnh]"
+            | "[photo]"
+            | "[image]"
+            | "[사진]"
+            | "[video]"
+            | "[đoạn phim]"
+            | "[동영상]"
+            | "[ảnh gif]"
+            | "[gif]"
+            | "[nhãn dán]"
+            | "[sticker]"
+            | "[스티커]"
+            | "[hình vẽ]"
+            | "[doodle]"
+            | "[tin nhắn thoại]"
+            | "[voice]"
+            | "[voice message]"
+            | "[음성 메시지]"
+            | "[danh thiếp]"
+            | "[vị trí]"
+            | "[liên kết]"
+            | "[tin nhắn]"
+    )
+}
+
+/// Normalize Zalo `cliMsgType` / `msg_type` strings into a canonical message type for quotes.
+pub fn normalize_quote_msg_type(
+    cli_msg_type: Option<i32>,
+    raw_msg_type: Option<&str>,
+) -> Option<String> {
+    if let Some(code) = cli_msg_type {
+        let mapped = match code {
+            1 => Some("chat.text"),
+            3 | 31 => Some("chat.voice"),
+            2 | 11 | 32 => Some("chat.photo"),
+            4 | 13 | 35 | 36 => Some("chat.sticker"),
+            5 | 37 => Some("chat.doodle"),
+            6 | 38 => Some("chat.card"),
+            40 => Some("chat.link"),
+            17 | 43 => Some("chat.location"),
+            18 | 44 => Some("chat.video.msg"),
+            19 | 22 | 46 => Some("share.file"),
+            7 | 49 => Some("chat.gif"),
+            _ => None,
+        };
+        if let Some(m) = mapped {
+            return Some(m.to_string());
+        }
+    }
+    let mt = raw_msg_type.map(str::trim).filter(|s| !s.is_empty())?;
+    let lower = mt.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "webchat" | "chat.text" | "text" | "1" => "chat.text",
+        "chat.voice" | "voice" | "chat.audio" | "audio" | "3" | "31" => "chat.voice",
+        "chat.photo" | "photo" | "2" | "11" | "32" => "chat.photo",
+        "chat.sticker" | "sticker" | "4" | "13" | "35" | "36" => "chat.sticker",
+        "chat.doodle" | "doodle" | "5" | "37" => "chat.doodle",
+        "chat.recommended" | "recommended" | "chat.card" | "card" | "chat.contact" | "6" | "38" => {
+            "chat.card"
+        }
+        "chat.link" | "link" | "share.link" | "40" => "chat.link",
+        "chat.location" | "chat.location.new" | "location" | "17" | "43" => "chat.location",
+        "chat.video.msg" | "chat.video" | "video" | "18" | "44" => "chat.video.msg",
+        "share.file" | "chat.file" | "file" | "group.file" | "19" | "22" | "46" => "share.file",
+        "chat.gif" | "gif" | "7" | "49" => "chat.gif",
+        "chat.poll" => "chat.poll",
+        "chat.reminder" => "chat.reminder",
+        "chat.call" => "chat.call",
+        other if other.ends_with(".link") => "chat.link",
+        other => return Some(other.to_string()),
+    };
+    Some(mapped.to_string())
+}
+
+fn looks_like_sticker_cache_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("sticker_") {
+        let mut parts = rest.split(['_', '.']);
+        return parts
+            .next()
+            .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+            && parts
+                .next()
+                .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    }
+    false
+}
+
+fn looks_like_image_url_or_name(s: &str) -> bool {
+    let clean = s
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif", ".jfif"]
+        .iter()
+        .any(|ext| clean.ends_with(ext))
+}
+
+fn looks_like_video_url_or_name(s: &str) -> bool {
+    let clean = s
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    [".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp"]
+        .iter()
+        .any(|ext| clean.ends_with(ext))
+}
+
+/// Sanitize a candidate filename for quote display, rejecting internal sentinels and sticker IDs.
+pub fn sanitize_quote_attachment_name(
+    raw: Option<&str>,
+    msg_type: Option<&str>,
+) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("teza-")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || looks_like_sticker_cache_name(trimmed)
+    {
+        return None;
+    }
+    if matches!(
+        msg_type,
+        Some(
+            "chat.sticker"
+                | "chat.voice"
+                | "chat.poll"
+                | "chat.reminder"
+                | "chat.card"
+                | "chat.location"
+                | "chat.call"
+        )
+    ) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn default_quote_media_label(msg_type: &str) -> Option<&'static str> {
+    match msg_type {
+        "chat.photo" => Some("[Hình ảnh]"),
+        "chat.video.msg" => Some("[Video]"),
+        "chat.gif" => Some("[Ảnh GIF]"),
+        "chat.doodle" => Some("[Hình vẽ]"),
+        "chat.voice" => Some("[Tin nhắn thoại]"),
+        "chat.sticker" => Some("[Nhãn dán]"),
+        "chat.card" => Some("[Danh thiếp]"),
+        "chat.location" => Some("[Vị trí]"),
+        "chat.link" => Some("[Liên kết]"),
+        "share.file" => Some("[Tập tin]"),
+        "chat.poll" => Some("[Bình chọn]"),
+        "chat.reminder" => Some("[Nhắc hẹn]"),
+        _ => None,
+    }
+}
+
+fn strip_file_snippet_prefix<'a>(text: &'a str, filename: &str) -> Option<&'a str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case(filename) {
+        return None;
+    }
+    for prefix in ["[Tập tin] ", "[tập tin] ", "[File] ", "[file] ", "[Tệp] ", "[tệp] "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if rest.eq_ignore_ascii_case(filename) {
+                return None;
+            }
+            if let Some(after_sep) = rest
+                .strip_prefix(filename)
+                .and_then(|s| s.trim_start().strip_prefix('·'))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(after_sep);
+            }
+        }
+    }
+    Some(trimmed)
+}
+
+fn format_file_quote_snippet(filename: Option<&str>, caption: Option<&str>) -> String {
+    match filename {
+        Some(name) => {
+            let clean_cap = caption.and_then(|c| strip_file_snippet_prefix(c, name));
+            match clean_cap {
+                Some(cap) => format!("[Tập tin] {name} · {cap}"),
+                None => format!("[Tập tin] {name}"),
+            }
+        }
+        None => caption
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "[Tập tin]".to_string()),
+    }
+}
+
+/// Build an enriched `QuoteRef` from raw Zalo quote payload fields (WebSocket / HTTP / Sync2).
+pub fn build_quote_ref_from_raw(
+    msg_id: String,
+    sender_name: String,
+    raw_msg: Option<&Value>,
+    raw_attach: Option<&Value>,
+    cli_msg_type: Option<i32>,
+    raw_outer_quote: Option<&Value>,
+) -> QuoteRef {
+    let attach_obj = raw_attach
+        .and_then(unwrap_json_object)
+        .or_else(|| raw_msg.and_then(unwrap_json_object));
+    let params_obj = attach_obj
+        .as_ref()
+        .and_then(|att| att.get("params"))
+        .and_then(unwrap_json_object);
+
+    let attach_title = attach_obj
+        .as_ref()
+        .and_then(|att| pick_str(att, &["title", "fileName", "filename", "name"]))
+        .or_else(|| {
+            params_obj
+                .as_ref()
+                .and_then(|p| pick_str(p, &["fileName", "filename", "title", "name"]))
+        });
+    let attach_desc = attach_obj
+        .as_ref()
+        .and_then(|att| pick_str(att, &["description", "desc", "caption"]));
+    let attach_href = attach_obj
+        .as_ref()
+        .and_then(|att| pick_str(att, &["href", "url", "oriUrl", "hdUrl", "normalUrl"]))
+        .or_else(|| {
+            params_obj
+                .as_ref()
+                .and_then(|p| pick_str(p, &["oriUrl", "hdUrl", "href", "url"]))
+        });
+    let attach_thumb = attach_obj
+        .as_ref()
+        .and_then(|att| pick_str(att, &["thumb", "thumbUrl", "thumbSrc", "thumbnail", "src"]))
+        .or_else(|| {
+            params_obj
+                .as_ref()
+                .and_then(|p| pick_str(p, &["thumb", "thumbUrl", "thumbSrc", "thumbnail"]))
+        });
+
+    let raw_caption = raw_msg
+        .and_then(extract_content_text)
+        .or_else(|| {
+            raw_msg
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !(s.starts_with('{') && s.ends_with('}')))
+                .map(str::to_string)
+        });
+
+    let mut norm_mt = normalize_quote_msg_type(cli_msg_type, None);
+    if norm_mt.is_none() || norm_mt.as_deref() == Some("chat.text") {
+        let has_file_params = params_obj.as_ref().is_some_and(|p| {
+            p.get("checksum").is_some() || p.get("fileSize").is_some() || p.get("fType").is_some()
+        });
+        let clean_title = sanitize_quote_attachment_name(attach_title.as_deref(), None);
+        if has_file_params {
+            norm_mt = Some("share.file".to_string());
+        } else if let Some(ref href) = attach_href {
+            if looks_like_video_url_or_name(href) {
+                norm_mt = Some("chat.video.msg".to_string());
+            } else if attach_thumb.is_some()
+                && clean_title.is_none()
+                && (looks_like_image_url_or_name(href) || is_zalo_cdn_or_direct_media_asset(href))
+            {
+                norm_mt = Some("chat.photo".to_string());
+            } else if clean_title.is_some() && is_zalo_cdn_or_direct_media_asset(href) {
+                norm_mt = Some("share.file".to_string());
+            } else if !is_zalo_cdn_or_direct_media_asset(href)
+                && (href.starts_with("http://") || href.starts_with("https://"))
+            {
+                norm_mt = Some("chat.link".to_string());
+            }
+        } else if clean_title.is_some() && raw_attach.is_some() {
+            norm_mt = Some("share.file".to_string());
+        } else if attach_thumb.is_some() {
+            norm_mt = Some("chat.photo".to_string());
+        }
+    }
+
+    let attachment_name = if norm_mt.as_deref() == Some("share.file") {
+        sanitize_quote_attachment_name(attach_title.as_deref(), norm_mt.as_deref())
+    } else {
+        None
+    };
+
+    let thumb_url = match norm_mt.as_deref() {
+        Some("chat.video.msg") => attach_thumb
+            .as_deref()
+            .map(normalize_media_url)
+            .filter(|u| !u.is_empty()),
+        Some("chat.photo" | "chat.gif" | "chat.doodle") => attach_thumb
+            .as_deref()
+            .map(normalize_media_url)
+            .filter(|u| !u.is_empty())
+            .or_else(|| {
+                attach_href
+                    .as_deref()
+                    .filter(|h| !looks_like_video_url_or_name(h))
+                    .map(normalize_media_url)
+                    .filter(|u| !u.is_empty())
+            }),
+        _ => None,
+    };
+
+    let real_caption = raw_caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !is_media_type_placeholder(s))
+        .map(str::to_string)
+        .or_else(|| {
+            attach_desc
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !is_media_type_placeholder(s))
+                .map(str::to_string)
+        });
+
+    let snippet = match norm_mt.as_deref() {
+        Some("share.file") => {
+            format_file_quote_snippet(attachment_name.as_deref(), real_caption.as_deref())
+        }
+        Some("chat.link") => real_caption
+            .or_else(|| {
+                attach_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| extract_link_href(raw_msg, raw_outer_quote))
+            .or_else(|| attach_href.clone())
+            .unwrap_or_else(|| "[Liên kết]".to_string()),
+        Some(mt) if default_quote_media_label(mt).is_some() => real_caption
+            .unwrap_or_else(|| default_quote_media_label(mt).unwrap_or("[Tin nhắn đính kèm]").to_string()),
+        _ => raw_caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !is_generic_quote_placeholder(s))
+            .map(str::to_string)
+            .or_else(|| sanitize_quote_attachment_name(attach_title.as_deref(), None))
+            .or_else(|| extract_link_href(raw_msg, raw_outer_quote))
+            .unwrap_or_else(|| "[Tin nhắn đính kèm]".to_string()),
+    };
+
+    let stored_mt = norm_mt.filter(|t| t != "chat.text");
+    QuoteRef {
+        msg_id,
+        sender_name,
+        snippet,
+        msg_type: stored_mt,
+        attachment_name,
+        thumb_url,
+    }
+}
+
+/// Build an enriched `QuoteRef` directly from a local/stored `MessageDto`.
+pub fn build_quote_ref_from_message(quoted: &MessageDto) -> QuoteRef {
+    let mut norm_mt = normalize_quote_msg_type(None, Some(&quoted.msg_type));
+    let raw_att_name = quoted.attachment_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let raw_att_url = quoted.attachment_url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    if norm_mt.is_none() || norm_mt.as_deref() == Some("chat.text") {
+        if let Some(name) = sanitize_quote_attachment_name(raw_att_name, None) {
+            if raw_att_url.is_some() {
+                if looks_like_video_url_or_name(&name)
+                    || raw_att_url.is_some_and(looks_like_video_url_or_name)
+                {
+                    norm_mt = Some("chat.video.msg".to_string());
+                } else if looks_like_image_url_or_name(&name)
+                    && raw_att_url.is_some_and(looks_like_image_url_or_name)
+                {
+                    norm_mt = Some("chat.photo".to_string());
+                } else {
+                    norm_mt = Some("share.file".to_string());
+                }
+            }
+        }
+    }
+
+    let attachment_name = if norm_mt.as_deref() == Some("share.file") {
+        sanitize_quote_attachment_name(raw_att_name, norm_mt.as_deref())
+    } else {
+        None
+    };
+
+    let thumb_url = match norm_mt.as_deref() {
+        Some("chat.video.msg") => quoted
+            .thumb_url
+            .as_deref()
+            .map(normalize_media_url)
+            .filter(|u| !u.is_empty()),
+        Some("chat.photo" | "chat.gif" | "chat.doodle") => quoted
+            .thumb_url
+            .as_deref()
+            .map(normalize_media_url)
+            .filter(|u| !u.is_empty())
+            .or_else(|| {
+                raw_att_url
+                    .filter(|u| !looks_like_video_url_or_name(u))
+                    .map(normalize_media_url)
+                    .filter(|u| !u.is_empty())
+            }),
+        _ => None,
+    };
+
+    let raw_text = quoted.text.trim();
+    let real_caption = (!is_media_type_placeholder(raw_text)).then(|| raw_text.to_string());
+
+    let snippet = match norm_mt.as_deref() {
+        Some("share.file") => {
+            format_file_quote_snippet(attachment_name.as_deref(), real_caption.as_deref())
+        }
+        Some("chat.link") => real_caption
+            .or_else(|| raw_att_name.map(str::to_string))
+            .or_else(|| raw_att_url.map(str::to_string))
+            .unwrap_or_else(|| "[Liên kết]".to_string()),
+        Some(mt) if default_quote_media_label(mt).is_some() => real_caption
+            .unwrap_or_else(|| default_quote_media_label(mt).unwrap_or("[Tin nhắn đính kèm]").to_string()),
+        _ => {
+            if !is_generic_quote_placeholder(raw_text) {
+                raw_text.to_string()
+            } else if let Some(name) = sanitize_quote_attachment_name(raw_att_name, None) {
+                format_file_quote_snippet(Some(&name), None)
+            } else {
+                "[Tin nhắn đính kèm]".to_string()
+            }
+        }
+    };
+
+    let stored_mt = norm_mt.filter(|t| t != "chat.text");
+    QuoteRef {
+        msg_id: quoted.msg_id.clone(),
+        sender_name: quoted.sender_name.clone(),
+        snippet,
+        msg_type: stored_mt,
+        attachment_name,
+        thumb_url,
+    }
+}
+
+/// Return `true` if a stored `QuoteRef` can benefit from looking up the original message in SQLite.
+pub fn quote_needs_enrichment(q: &QuoteRef) -> bool {
+    if q.msg_id.trim().is_empty() {
+        return false;
+    }
+    if is_generic_quote_placeholder(&q.snippet) {
+        return true;
+    }
+    match q.msg_type.as_deref() {
+        None => q.attachment_name.is_none() && q.thumb_url.is_none(),
+        Some("share.file") => q.attachment_name.is_none(),
+        Some("chat.photo" | "chat.video.msg" | "chat.gif" | "chat.doodle") => {
+            q.thumb_url.is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Enrich a legacy/incomplete `QuoteRef` in-place using the resolved original `MessageDto`.
+pub fn enrich_quote_from_original(quote: &mut QuoteRef, original: &MessageDto) {
+    if original.is_recalled {
+        return;
+    }
+    let derived = build_quote_ref_from_message(original);
+    if quote.sender_name.trim().is_empty() && !derived.sender_name.trim().is_empty() {
+        quote.sender_name = derived.sender_name;
+    }
+    if quote.msg_type.is_none() {
+        quote.msg_type = derived.msg_type;
+    }
+    if quote.attachment_name.is_none() {
+        quote.attachment_name = derived.attachment_name;
+    }
+    if quote.thumb_url.is_none() {
+        quote.thumb_url = derived.thumb_url;
+    }
+    let should_upgrade_snippet = is_generic_quote_placeholder(&quote.snippet)
+        || (quote.msg_type.as_deref() == Some("share.file")
+            && quote.attachment_name.is_some()
+            && is_media_type_placeholder(&quote.snippet));
+    if should_upgrade_snippet && !derived.snippet.trim().is_empty() {
+        quote.snippet = derived.snippet;
+    }
+}
+
+fn parse_quote_object(q: &Value) -> QuoteRef {
+    let q_raw_msg = q
+        .get("msg")
+        .or_else(|| q.get("message"))
+        .or_else(|| q.get("content"));
+    let q_raw_attach = q.get("attach").or_else(|| q.get("qmsgAttach"));
+    let q_cli_type = q
+        .get("cliMsgType")
+        .or_else(|| q.get("qmsgType"))
+        .or_else(|| q.get("msgType"))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str()?.trim().parse::<i64>().ok())
+        })
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|&n| n > 0);
+    let q_msg_id = pick_str(q, &["globalMsgId", "msgId", "cliMsgId"]).unwrap_or_default();
+    let q_sender_name = pick_str(q, &["fromD", "dName", "ownerId", "fromUid"]).unwrap_or_default();
+    build_quote_ref_from_raw(
+        q_msg_id,
+        q_sender_name,
+        q_raw_msg,
+        q_raw_attach,
+        q_cli_type,
+        Some(q),
+    )
+}
+
 fn unwrap_json_array(v: &Value) -> Option<Vec<Value>> {
     match v {
         Value::Array(arr) => Some(arr.clone()),
@@ -5191,23 +5746,10 @@ pub fn parse_chat_message(
             }
         });
 
-    let quote = it.get("quote").filter(|q| q.is_object()).map(|q| {
-        let q_raw = q
-            .get("msg")
-            .or_else(|| q.get("message"))
-            .or_else(|| q.get("content"));
-        let snippet = q_raw
-            .and_then(extract_content_text)
-            .or_else(|| extract_link_href(q_raw, Some(q)))
-            .or_else(|| pick_str(q, &["msg", "message", "content"]))
-            .filter(|s| !(s.trim_start().starts_with('{') && s.trim_end().ends_with('}')))
-            .unwrap_or_else(|| "[Tin nhắn đính kèm]".to_string());
-        QuoteRef {
-            msg_id: pick_str(q, &["globalMsgId", "msgId", "cliMsgId"]).unwrap_or_default(),
-            sender_name: pick_str(q, &["fromD", "dName", "ownerId", "fromUid"]).unwrap_or_default(),
-            snippet,
-        }
-    });
+    let quote = it
+        .get("quote")
+        .filter(|q| q.is_object())
+        .map(parse_quote_object);
 
     let ttl_ms = it
         .get("ttl")
@@ -8955,6 +9497,122 @@ mod tests {
         let q = msg.quote.unwrap();
         assert_eq!(q.msg_id, "cm0");
         assert_eq!(q.snippet, "Tin goc");
+        assert_eq!(q.msg_type, None);
+    }
+
+    #[test]
+    fn parses_attachment_quotes_with_filename_media_label_and_thumbnail() {
+        // 1. File quote with empty `msg` and stringified `attach` JSON (`cliMsgType = 46`)
+        let file_quote = json!({
+            "msgId": "q-reply-1",
+            "uidFrom": "123",
+            "idTo": "456",
+            "content": "Em đã xem file rồi",
+            "ts": 1_796_000_100_000_i64,
+            "quote": {
+                "globalMsgId": "q-file-orig",
+                "fromD": "Minh",
+                "msg": "",
+                "cliMsgType": 46,
+                "attach": "{\"title\":\"BaoCao_Thang12.xlsx\",\"href\":\"https://f10-zpc.zdn.vn/BaoCao_Thang12.xlsx\",\"params\":\"{\\\"fileSize\\\":\\\"42000\\\"}\"}"
+            }
+        });
+        let m_file = parse_chat_message(&file_quote, None, "999", "cloud-1", false).unwrap();
+        let qf = m_file.quote.expect("file quote");
+        assert_eq!(qf.msg_id, "q-file-orig");
+        assert_eq!(qf.sender_name, "Minh");
+        assert_eq!(qf.msg_type.as_deref(), Some("share.file"));
+        assert_eq!(qf.attachment_name.as_deref(), Some("BaoCao_Thang12.xlsx"));
+        assert_eq!(qf.snippet, "[Tập tin] BaoCao_Thang12.xlsx");
+        assert_eq!(qf.thumb_url, None);
+
+        // 2. File quote with caption preserves both filename and caption without duplicating prefix
+        let file_cap_quote = json!({
+            "msgId": "q-reply-2",
+            "uidFrom": "123",
+            "idTo": "456",
+            "content": "Ok anh",
+            "ts": 1_796_000_101_000_i64,
+            "quote": {
+                "globalMsgId": "q-file-cap",
+                "fromD": "Minh",
+                "msg": "Bản chốt sáng nay",
+                "cliMsgType": 46,
+                "attach": "{\"title\":\"BaoCao_Thang12.xlsx\"}"
+            }
+        });
+        let m_file_cap = parse_chat_message(&file_cap_quote, None, "999", "cloud-1", false).unwrap();
+        let qfc = m_file_cap.quote.expect("file caption quote");
+        assert_eq!(qfc.attachment_name.as_deref(), Some("BaoCao_Thang12.xlsx"));
+        assert_eq!(qfc.snippet, "[Tập tin] BaoCao_Thang12.xlsx · Bản chốt sáng nay");
+
+        // 3. Photo quote extracts thumbnail and `[Hình ảnh]` label
+        let photo_quote = json!({
+            "msgId": "q-reply-3",
+            "uidFrom": "123",
+            "idTo": "456",
+            "content": "Ảnh đẹp quá",
+            "ts": 1_796_000_102_000_i64,
+            "quote": {
+                "globalMsgId": "q-photo-orig",
+                "fromD": "Lan",
+                "msg": "",
+                "cliMsgType": 32,
+                "attach": "{\"thumb\":\"https://f5-zpg-r.zdn.vn/p_thumb.jpg\",\"href\":\"https://f5-zpg-r.zdn.vn/p_full.jpg\"}"
+            }
+        });
+        let m_photo = parse_chat_message(&photo_quote, None, "999", "cloud-1", false).unwrap();
+        let qp = m_photo.quote.expect("photo quote");
+        assert_eq!(qp.msg_type.as_deref(), Some("chat.photo"));
+        assert_eq!(qp.snippet, "[Hình ảnh]");
+        assert_eq!(qp.thumb_url.as_deref(), Some("https://f5-zpg-r.zdn.vn/p_thumb.jpg"));
+        assert_eq!(qp.attachment_name, None);
+
+        // 4. Video quote uses `thumb` and never `.mp4` `href`
+        let video_quote = json!({
+            "msgId": "q-reply-4",
+            "uidFrom": "123",
+            "idTo": "456",
+            "content": "Đã xem video",
+            "ts": 1_796_000_103_000_i64,
+            "quote": {
+                "globalMsgId": "q-video-orig",
+                "fromD": "Lan",
+                "msg": "",
+                "cliMsgType": 44,
+                "attach": "{\"thumb\":\"https://f5-zpg-r.zdn.vn/v_thumb.jpg\",\"href\":\"https://f5-zpg-r.zdn.vn/clip.mp4\"}"
+            }
+        });
+        let m_video = parse_chat_message(&video_quote, None, "999", "cloud-1", false).unwrap();
+        let qv = m_video.quote.expect("video quote");
+        assert_eq!(qv.msg_type.as_deref(), Some("chat.video.msg"));
+        assert_eq!(qv.snippet, "[Video]");
+        assert_eq!(qv.thumb_url.as_deref(), Some("https://f5-zpg-r.zdn.vn/v_thumb.jpg"));
+
+        // 5. `build_quote_ref_from_message` strips internal `teza-*` / sticker cache names
+        let poll_msg = MessageDto {
+            msg_id: "p-1".into(),
+            sender_name: "An".into(),
+            text: "Bình chọn: Ăn gì?".into(),
+            msg_type: "chat.poll".into(),
+            attachment_name: Some("teza-poll:{\"poll_id\":1}".into()),
+            ..Default::default()
+        };
+        let poll_q = build_quote_ref_from_message(&poll_msg);
+        assert_eq!(poll_q.attachment_name, None);
+        assert_eq!(poll_q.snippet, "Bình chọn: Ăn gì?");
+
+        let sticker_msg = MessageDto {
+            msg_id: "s-1".into(),
+            sender_name: "An".into(),
+            text: "[Nhãn dán]".into(),
+            msg_type: "chat.sticker".into(),
+            attachment_name: Some("sticker_42_999_t1.webp".into()),
+            ..Default::default()
+        };
+        let sticker_q = build_quote_ref_from_message(&sticker_msg);
+        assert_eq!(sticker_q.attachment_name, None);
+        assert_eq!(sticker_q.snippet, "[Nhãn dán]");
     }
 
     #[test]

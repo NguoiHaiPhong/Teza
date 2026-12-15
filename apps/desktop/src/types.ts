@@ -226,6 +226,9 @@ export interface QuoteRef {
   msg_id: string;
   sender_name: string;
   snippet: string;
+  msg_type?: string | null;
+  attachment_name?: string | null;
+  thumb_url?: string | null;
 }
 
 export interface ReactionSummary {

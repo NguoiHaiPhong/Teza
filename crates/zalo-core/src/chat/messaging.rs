@@ -19,7 +19,7 @@ use crate::chat::parser::{
 };
 use crate::chat::threads::{ensure_not_expired, is_expired_err, protocol_service_hosts};
 use crate::chat::{
-    sanitize_text_styles, LinkPreviewDto, MessageDto, MessageMention, PhotoAlbumBundle, QuoteRef,
+    sanitize_text_styles, LinkPreviewDto, MessageDto, MessageMention, PhotoAlbumBundle,
     TextStyleSpanDto, ThreadKind,
 };
 use crate::session::{
@@ -3530,15 +3530,27 @@ pub fn quote_cli_msg_type(msg_type: &str) -> i32 {
 
 fn build_default_quote_attach_json(quoted: &MessageDto, qmsg_type: i32) -> String {
     let mut m = Map::new();
-    if let Some(url) = quoted
+    let att_url = quoted
         .attachment_url
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    let thumb_url = quoted
+        .thumb_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(url) = att_url {
         m.insert("href".into(), json!(url));
-        if matches!(qmsg_type, 32 | 36 | 37 | 44 | 49) {
-            m.insert("thumb".into(), json!(url));
+    }
+    if matches!(qmsg_type, 32 | 36 | 37 | 44 | 49) {
+        let preferred_thumb = if qmsg_type == 44 {
+            thumb_url
+        } else {
+            thumb_url.or(att_url)
+        };
+        if let Some(t) = preferred_thumb {
+            m.insert("thumb".into(), json!(t));
         }
     }
     if let Some(name) = quoted
@@ -3873,11 +3885,7 @@ pub async fn send_quote_with_styles_and_ttl(
         is_outgoing: true,
         is_recalled: false,
         is_pinned: false,
-        quote: Some(QuoteRef {
-            msg_id: quoted.msg_id.clone(),
-            sender_name: quoted.sender_name.clone(),
-            snippet: quoted.text.clone(),
-        }),
+        quote: Some(crate::chat::parser::build_quote_ref_from_message(quoted)),
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: None,

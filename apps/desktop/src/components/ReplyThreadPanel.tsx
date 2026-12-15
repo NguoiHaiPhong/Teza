@@ -254,6 +254,15 @@ export function ReplyThreadPanel({
   const prevCountRef = useRef(replies.length);
   const highlightTimerRef = useRef<number | null>(null);
 
+  const replyById = useMemo(() => {
+    const map = new Map<string, MessageDto>();
+    map.set(rootMessage.msg_id, rootMessage);
+    for (const r of replies) {
+      map.set(r.msg_id, r);
+    }
+    return map;
+  }, [rootMessage, replies]);
+
   const visibleReplies = useMemo(() => {
     if (
       blockedStickerMode !== "hide" ||
@@ -597,6 +606,7 @@ export function ReplyThreadPanel({
                   translation={translationsByMsg[m.msg_id]}
                   replaceWithTranslation={replaceWithTranslation}
                   hideQuote={m.quote?.msg_id === rootMessage.msg_id}
+                  quotedMessage={m.quote?.msg_id ? replyById.get(m.quote.msg_id) ?? null : null}
                   onReply={(target) => {
                     setReplyTarget(target);
                     setReplyFocusSeq((n) => n + 1);

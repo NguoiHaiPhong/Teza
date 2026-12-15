@@ -38,6 +38,7 @@ import {
   MapPin,
   MessageSquare,
   MessagesSquare,
+  Mic,
   Newspaper,
   Phone,
   PhoneIncoming,
@@ -78,6 +79,7 @@ import {
   formatTezaAppPreview,
   parseTezaAppMessage,
 } from "../utils/tezaAppMessage";
+import { resolveQuoteDisplay } from "../utils/quoteDisplay";
 import { formatTtlLabel, formatTtlRemaining } from "../utils/ttl";
 import { useI18n } from "../i18n";
 import {
@@ -206,6 +208,7 @@ interface Props {
   replaceWithTranslation?: boolean;
   replyCount?: number;
   hideQuote?: boolean;
+  quotedMessage?: MessageDto | null;
   highlightQuery?: string;
   selectMode?: boolean;
   selected?: boolean;
@@ -1347,6 +1350,7 @@ export const MessageBubble = memo(function MessageBubble({
   replaceWithTranslation = false,
   replyCount = 0,
   hideQuote = false,
+  quotedMessage = null,
   highlightQuery = "",
   selectMode = false,
   selected = false,
@@ -3265,28 +3269,61 @@ export const MessageBubble = memo(function MessageBubble({
           </button>
         )}
 
-        {!hideQuote && msg.quote && !isRecalledTombstoneOnly && (
-          <button
-            type="button"
-            data-no-copy="true"
-            onClick={() => msg.quote?.msg_id && onJumpToMsg(msg.quote.msg_id)}
-            className="mb-1 block w-full select-none rounded-lg border-l-2 px-2.5 py-1 text-left text-[12.5px] transition hover:opacity-85"
-            style={{
-              borderColor: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
-              background: "var(--quote-bg)",
-            }}
-          >
-            <div
-              className="font-semibold"
-              style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
+        {!hideQuote && msg.quote && !isRecalledTombstoneOnly && (() => {
+          const quoteDisplay = resolveQuoteDisplay(msg.quote, quotedMessage, lang);
+          return (
+            <button
+              type="button"
+              data-no-copy="true"
+              data-testid="msg-quote-box"
+              onClick={() => msg.quote?.msg_id && onJumpToMsg(msg.quote.msg_id)}
+              className="mb-1 flex w-full select-none items-center gap-2 rounded-lg border-l-2 px-2.5 py-1 text-left text-[12.5px] transition hover:opacity-85"
+              style={{
+                borderColor: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
+                background: "var(--quote-bg)",
+              }}
             >
-              {msg.quote.sender_name || t("originalMessageFallback")}
-            </div>
-            <div className="truncate" style={{ color: "var(--text-secondary)" }}>
-              {formatTezaAppPreview(msg.quote.snippet)}
-            </div>
-          </button>
-        )}
+              {quoteDisplay.thumbUrl && (
+                <RelayImage
+                  src={quoteDisplay.thumbUrl}
+                  threadId={msg.thread_id}
+                  msgId={msg.quote.msg_id || msg.msg_id}
+                  alt={quoteDisplay.primaryText}
+                  referrerPolicy="no-referrer"
+                  className="h-8 w-8 shrink-0 rounded object-cover"
+                />
+              )}
+              <div className="min-w-0 flex-1">
+                <div
+                  className="truncate font-semibold"
+                  style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
+                >
+                  {msg.quote.sender_name || t("originalMessageFallback")}
+                </div>
+                <div
+                  className="flex min-w-0 items-center gap-1"
+                  style={{ color: "var(--text-secondary)" }}
+                  title={quoteDisplay.tooltipText}
+                >
+                  {quoteDisplay.kind === "file" && (
+                    <FileText className="h-3.5 w-3.5 shrink-0 opacity-85" />
+                  )}
+                  {(quoteDisplay.kind === "photo" || quoteDisplay.kind === "gif") &&
+                    !quoteDisplay.thumbUrl && (
+                      <ImageIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />
+                    )}
+                  {quoteDisplay.kind === "video" && !quoteDisplay.thumbUrl && (
+                    <Video className="h-3.5 w-3.5 shrink-0 opacity-85" />
+                  )}
+                  {quoteDisplay.kind === "voice" && (
+                    <Mic className="h-3.5 w-3.5 shrink-0 opacity-85" />
+                  )}
+                  <span className="truncate">{quoteDisplay.primaryText}</span>
+                </div>
+              </div>
+            </button>
+          );
+        })()}
 
         {isSticker && normalizedAttachmentUrl && (
           <div className="group/sticker relative mb-1 inline-block">

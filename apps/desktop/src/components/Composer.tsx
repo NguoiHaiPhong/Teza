@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RefreshCw, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Table2, Underline, Undo2, Upload, Users, X, Zap } from "lucide-react";
+import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RefreshCw, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Table2, Underline, Undo2, Upload, Users, Video, X, Zap } from "lucide-react";
 import { bridge, isTauri } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
 import type {
@@ -42,7 +42,7 @@ import {
   MAX_QUICK_MESSAGES,
 } from "../utils/quickMessages";
 import { shouldFocusComposerOnReply } from "../utils/downloadState";
-import { formatTezaAppPreview } from "../utils/tezaAppMessage";
+import { describeReplyPreview } from "../utils/quoteDisplay";
 import {
   buildBilingualDraftWithMentions,
   collectDraftMentionSpans,
@@ -152,77 +152,6 @@ function isExternalGifCdnUrl(raw: string): boolean {
   }
 }
 
-function describeReplyPreview(
-  msg: MessageDto,
-  lang: string,
-): { text: string; thumbUrl: string | null } {
-  const formattedText = formatTezaAppPreview(msg.text).trim();
-  const mt = (msg.msg_type || "").toLowerCase();
-  const isSticker =
-    mt.includes("sticker") || mt === "4" || mt === "13" || mt === "35" || mt === "36";
-  const isVideo = mt.includes("video") || mt === "18" || mt === "44";
-  const isVoice = mt.includes("voice") || mt.includes("audio") || mt === "3" || mt === "31";
-  const rawThumb = (msg.thumb_url || "").trim();
-  const rawAtt = (msg.attachment_url || "").trim();
-  const isPhoto =
-    !isSticker &&
-    !isVideo &&
-    !isVoice &&
-    (mt.includes("photo") ||
-      mt.includes("image") ||
-      mt.includes("doodle") ||
-      mt.includes("gif") ||
-      mt === "2" ||
-      mt === "5" ||
-      mt === "7" ||
-      mt === "11" ||
-      mt === "32" ||
-      mt === "37" ||
-      Boolean(rawAtt && /\.(?:jpe?g|png|gif|webp|bmp|avif)(?:[?#].*)?$/i.test(rawAtt)));
-
-  const thumbUrl = isPhoto ? rawThumb || rawAtt || null : isVideo ? rawThumb || null : null;
-
-  if (formattedText) {
-    return { text: formattedText, thumbUrl };
-  }
-  const attName = (msg.attachment_name || "").trim();
-  if (attName && !isSticker) {
-    return { text: attName, thumbUrl };
-  }
-  if (isPhoto) {
-    return {
-      text: lang === "en" ? "[Photo]" : lang === "ko" ? "[사진]" : "[Hình ảnh]",
-      thumbUrl,
-    };
-  }
-  if (isSticker) {
-    return {
-      text: lang === "en" ? "[Sticker]" : lang === "ko" ? "[스티커]" : "[Sticker]",
-      thumbUrl: null,
-    };
-  }
-  if (isVideo) {
-    return {
-      text: lang === "en" ? "[Video]" : lang === "ko" ? "[동영상]" : "[Video]",
-      thumbUrl,
-    };
-  }
-  if (isVoice) {
-    return {
-      text:
-        lang === "en"
-          ? "[Voice message]"
-          : lang === "ko"
-            ? "[음성 메시지]"
-            : "[Tin nhắn thoại]",
-      thumbUrl: null,
-    };
-  }
-  return {
-    text: lang === "en" ? "[File]" : lang === "ko" ? "[파일]" : "[Tệp]",
-    thumbUrl: null,
-  };
-}
 const STICKER_CAT_LABEL_KEYS: Record<(typeof STICKER_CATEGORY_TABS)[number], TranslationKey> = {
   "Tất cả": "folderAll",
   "Gần đây": "recentUsedLabel",
@@ -3812,8 +3741,25 @@ export function Composer({
                   <div className="font-semibold" style={{ color: "var(--accent)" }}>
                     {t("replyingTo")} {replyTo.sender_name}
                   </div>
-                  <div className="truncate" style={{ color: "var(--text-secondary)" }}>
-                    {replyPreview.text}
+                  <div
+                    className="flex min-w-0 items-center gap-1"
+                    style={{ color: "var(--text-secondary)" }}
+                    title={replyPreview.text}
+                  >
+                    {replyPreview.kind === "file" && (
+                      <FileText className="h-3.5 w-3.5 shrink-0 opacity-85" />
+                    )}
+                    {(replyPreview.kind === "photo" || replyPreview.kind === "gif") &&
+                      !replyPreview.thumbUrl && (
+                        <ImageIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />
+                      )}
+                    {replyPreview.kind === "video" && !replyPreview.thumbUrl && (
+                      <Video className="h-3.5 w-3.5 shrink-0 opacity-85" />
+                    )}
+                    {replyPreview.kind === "voice" && (
+                      <Mic className="h-3.5 w-3.5 shrink-0 opacity-85" />
+                    )}
+                    <span className="truncate">{replyPreview.text}</span>
                   </div>
                 </div>
               </div>
@@ -4187,7 +4133,7 @@ export function Composer({
                       >
                         <CornerUpLeft className="h-3 w-3 shrink-0" style={{ color: "var(--accent)" }} />
                         <span className="truncate">
-                          {t("replyingTo")} {replyTo.sender_name}: {formatTezaAppPreview(replyTo.text)}
+                          {t("replyingTo")} {replyTo.sender_name}: {describeReplyPreview(replyTo, lang).text}
                         </span>
                       </div>
                     )}

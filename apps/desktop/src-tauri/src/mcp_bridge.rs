@@ -8483,6 +8483,7 @@ mod tests {
                         msg_id: "m-100".into(),
                         sender_name: "Tôi".into(),
                         snippet: "Nhớ gửi báo cáo".into(),
+                        ..Default::default()
                     }),
                     reactions: Vec::new(),
                     attachment_url: None,

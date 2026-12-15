@@ -8,7 +8,8 @@ use super::{
     MEDIA_CDN_STATUS_EXPIRED,
 };
 use crate::chat::parser::{
-    canonicalize_reaction_emoji, clean_group_id, format_thread_preview, normalize_ts_ms,
+    canonicalize_reaction_emoji, clean_group_id, enrich_quote_from_original, format_thread_preview,
+    normalize_ts_ms, quote_needs_enrichment,
 };
 use crate::chat::{
     sanitize_text_styles, strip_vi_accents, MessageDto, MessageMention, PollDto, QuoteRef,
@@ -4482,7 +4483,133 @@ impl MessageStore {
             params![thread_id, now_ms, limit as i64],
         )?;
         msgs.reverse();
+        Self::enrich_messages_quotes_with_conn(conn, cipher, &mut msgs)?;
         Ok(msgs)
+    }
+
+    /// Batch-enrich legacy/incomplete `QuoteRef` entries on a slice of loaded messages by resolving
+    /// their quoted original messages (first in-memory from the same slice, then in 1 batched SQLite
+    /// query per thread respecting `is_recalled = 0` and TTL expiry).
+    pub(super) fn enrich_messages_quotes_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        msgs: &mut [MessageDto],
+    ) -> Result<()> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        let mut target_indices: Vec<usize> = Vec::new();
+        for (idx, m) in msgs.iter().enumerate() {
+            if !m.is_recalled && m.quote.as_ref().is_some_and(quote_needs_enrichment) {
+                target_indices.push(idx);
+            }
+        }
+        if target_indices.is_empty() {
+            return Ok(());
+        }
+
+        // Phase 1: resolve originals already present in the returned page (zero SQL).
+        let mut in_slice_originals: HashMap<(String, String), MessageDto> = HashMap::new();
+        for m in msgs.iter() {
+            if m.is_recalled {
+                continue;
+            }
+            in_slice_originals.insert((m.thread_id.clone(), m.msg_id.clone()), m.clone());
+            if let Some(cid) = m.cli_msg_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                in_slice_originals
+                    .entry((m.thread_id.clone(), cid.to_string()))
+                    .or_insert_with(|| m.clone());
+            }
+        }
+
+        let mut missing_by_thread: HashMap<String, Vec<String>> = HashMap::new();
+        let mut remaining_indices: Vec<usize> = Vec::new();
+        for idx in target_indices {
+            let thread_id = msgs[idx].thread_id.clone();
+            let qid = msgs[idx]
+                .quote
+                .as_ref()
+                .map(|q| q.msg_id.trim().to_string())
+                .unwrap_or_default();
+            if qid.is_empty() {
+                continue;
+            }
+            if let Some(orig) = in_slice_originals.get(&(thread_id.clone(), qid.clone())) {
+                if let Some(ref mut quote) = msgs[idx].quote {
+                    enrich_quote_from_original(quote, orig);
+                }
+            } else {
+                missing_by_thread.entry(thread_id).or_default().push(qid);
+                remaining_indices.push(idx);
+            }
+        }
+
+        if remaining_indices.is_empty() {
+            return Ok(());
+        }
+
+        // Phase 2: batch-fetch remaining originals from SQLite per thread (capped chunks <= 200).
+        let now_ms = super::current_store_now_ms();
+        let mut fetched_originals: HashMap<(String, String), MessageDto> = HashMap::new();
+        for (thread_id, mut ids) in missing_by_thread {
+            ids.sort();
+            ids.dedup();
+            for chunk in ids.chunks(200) {
+                let placeholders: Vec<String> =
+                    (0..chunk.len()).map(|i| format!("?{}", i + 3)).collect();
+                let in_clause = placeholders.join(", ");
+                let sql = format!(
+                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
+                     FROM messages
+                     WHERE thread_id = ?1
+                       AND is_recalled = 0
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
+                       AND (msg_id IN ({in_clause}) OR cli_msg_id IN ({in_clause}))"
+                );
+                let mut sql_params: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(chunk.len() + 2);
+                sql_params.push(rusqlite::types::Value::Text(thread_id.clone()));
+                sql_params.push(rusqlite::types::Value::Integer(now_ms));
+                for id in chunk {
+                    sql_params.push(rusqlite::types::Value::Text(id.clone()));
+                }
+                let rows = Self::query_messages_with_conn(
+                    conn,
+                    cipher,
+                    &sql,
+                    rusqlite::params_from_iter(sql_params),
+                )?;
+                for orig in rows {
+                    fetched_originals
+                        .insert((orig.thread_id.clone(), orig.msg_id.clone()), orig.clone());
+                    if let Some(cid) = orig
+                        .cli_msg_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        fetched_originals
+                            .entry((orig.thread_id.clone(), cid.to_string()))
+                            .or_insert(orig);
+                    }
+                }
+            }
+        }
+
+        for idx in remaining_indices {
+            let thread_id = msgs[idx].thread_id.clone();
+            let qid = msgs[idx]
+                .quote
+                .as_ref()
+                .map(|q| q.msg_id.trim().to_string())
+                .unwrap_or_default();
+            if let Some(orig) = fetched_originals.get(&(thread_id, qid)) {
+                if let Some(ref mut quote) = msgs[idx].quote {
+                    enrich_quote_from_original(quote, orig);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn list_pinned_messages(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageDto>> {
@@ -4526,6 +4653,7 @@ impl MessageStore {
             )?,
         };
         msgs.reverse();
+        Self::enrich_messages_quotes_with_conn(conn, cipher, &mut msgs)?;
         Ok(msgs)
     }
 
@@ -4623,6 +4751,7 @@ impl MessageStore {
             after.truncate(max_after);
         }
         msgs.extend(after);
+        Self::enrich_messages_quotes_with_conn(conn, cipher, &mut msgs)?;
         Ok((msgs, has_newer))
     }
 

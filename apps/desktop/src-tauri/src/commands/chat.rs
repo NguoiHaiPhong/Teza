@@ -4095,11 +4095,7 @@ pub(crate) async fn message_send_quote(
             is_outgoing: true,
             is_recalled: false,
             is_pinned: false,
-            quote: Some(zalo_core::chat::QuoteRef {
-                msg_id: quoted.msg_id,
-                sender_name: quoted.sender_name,
-                snippet: quoted.text,
-            }),
+            quote: Some(zalo_core::chat::parser::build_quote_ref_from_message(&quoted)),
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
