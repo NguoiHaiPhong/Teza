@@ -153,8 +153,6 @@ export interface SettingsModalProps {
   onFontSizeChange: (f: FontSizeScale) => void;
   density: DensityMode;
   onDensityChange: (d: DensityMode) => void;
-  fxEnabled: boolean;
-  onFxChange: (v: boolean) => void;
   sendOnEnter: boolean;
   onSendOnEnterChange: (v: boolean) => void;
   stickerSuggestEnabled: boolean;
@@ -230,6 +228,7 @@ const THEMES: { id: ThemeMode; labelKey: TranslationKey; dot: string }[] = [
   { id: "night-blue", labelKey: "themeNightBlue", dot: "#4c82b8" },
   { id: "dark", labelKey: "themeDarkViolet", dot: "#7c68cf" },
   { id: "light", labelKey: "themeLight", dot: "#2e6da4" },
+  { id: "zalo-light", labelKey: "themeZaloLight", dot: "#0091ff" },
 ];
 
 const NAV_TABS: { id: SettingsTab; labelKey: TranslationKey; icon: typeof Bell }[] = [
@@ -337,8 +336,6 @@ export function SettingsModal({
   onFontSizeChange,
   density,
   onDensityChange,
-  fxEnabled,
-  onFxChange,
   sendOnEnter,
   onSendOnEnterChange,
   stickerSuggestEnabled,
@@ -1937,17 +1934,7 @@ export function SettingsModal({
                     {t("effectsComposerHeading")}
                   </h4>
                   <div className="space-y-2 rounded-xl p-2" style={{ background: "var(--bg-surface)" }}>
-                    <ToggleRow
-                      icon={<Sparkles className="h-4 w-4" />}
-                      label={t("fxLabel")}
-                      desc={t("fxDesc")}
-                      checked={fxEnabled}
-                      onChange={onFxChange}
-                    />
-                    <div
-                      className="border-t px-2 pt-2.5"
-                      style={{ borderColor: "var(--border-subtle)" }}
-                    >
+                    <div className="px-2 pt-1">
                       <div className="mb-1 flex items-center justify-between gap-2 text-xs font-medium">
                         <span>{t("emojiStyleHeading")}</span>
                         <div className="flex items-center gap-1">

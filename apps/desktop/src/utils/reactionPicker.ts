@@ -594,10 +594,23 @@ export interface BubbleDoubleClickReplyParams {
   selectedText: string;
 }
 
+export interface BubbleCtrlClickReplyParams {
+  selectMode: boolean;
+  isRecalled: boolean;
+  hasSendStatus: boolean;
+  isInteractiveTarget: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  button: number;
+  selectedText: string;
+}
+
 /**
- * Decide whether a double-click on a message row or bubble should trigger quick Reply
- * (Telegram Desktop style): always reply on empty row background / bubble chrome, while
- * never hijacking an explicit word selection inside readable message text.
+ * Decide whether a double-click on a message row should trigger quick Reply:
+ * strictly limited to empty row background outside the bubble so double/triple-click
+ * word & line selection inside message text is never hijacked.
  */
 export function shouldTriggerBubbleDoubleClickReply(
   params: BubbleDoubleClickReplyParams,
@@ -608,8 +621,23 @@ export function shouldTriggerBubbleDoubleClickReply(
   if (params.isInteractiveTarget) {
     return false;
   }
-  if (params.isRowBackground) {
-    return true;
+  return params.isRowBackground;
+}
+
+/**
+ * Decide whether a Ctrl + Left-Click anywhere on a message row/bubble should trigger quick Reply.
+ */
+export function shouldTriggerBubbleCtrlClickReply(
+  params: BubbleCtrlClickReplyParams,
+): boolean {
+  if (params.selectMode || params.isRecalled || params.hasSendStatus) {
+    return false;
+  }
+  if (params.isInteractiveTarget) {
+    return false;
+  }
+  if (params.button !== 0 || !params.ctrlKey || params.metaKey || params.altKey || params.shiftKey) {
+    return false;
   }
   return params.selectedText.trim().length === 0;
 }

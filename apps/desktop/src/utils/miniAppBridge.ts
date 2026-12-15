@@ -412,7 +412,7 @@ export function buildMiniAppThemePayload(
     dangerText: string;
   };
 } {
-  const isDark = theme !== "light";
+  const isDark = theme !== "light" && theme !== "zalo-light";
   return {
     theme,
     mode: isDark ? "dark" : "light",

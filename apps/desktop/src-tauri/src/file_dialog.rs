@@ -1627,9 +1627,7 @@ pub fn is_dangerous_executable_ext(path: &Path) -> bool {
             | "search-ms"
             | "searchconnector-ms"
             | "docm"
-            | "xlsm"
             | "pptm"
-            | "xlsb"
             | "py"
             | "pyw"
             | "reg"
@@ -2817,15 +2815,27 @@ mod tests {
             "scriptlet.sct",
             "component.wsc",
             "report.docm",
-            "sheet.xlsm",
             "slides.pptm",
-            "binary.xlsb",
             "tool.py",
             "gui.pyw",
         ] {
             assert!(
                 is_dangerous_executable_ext(Path::new(dangerous)),
                 "expected blocked: {dangerous}"
+            );
+        }
+        // Excel .xls* workbooks (including .xlsm / .xlsb) are allowed to open directly
+        // without blocking or forcing Protected View.
+        for excel_file in [
+            "report.xls",
+            "report.xlsx",
+            "sheet.xlsm",
+            "binary.xlsb",
+            "template.xltm",
+        ] {
+            assert!(
+                !is_dangerous_executable_ext(Path::new(excel_file)),
+                "expected Excel file allowed: {excel_file}"
             );
         }
     }

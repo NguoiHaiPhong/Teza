@@ -293,6 +293,87 @@
   --sender-color-9: #a16207;
 }
 
+[data-theme="zalo-light"] {
+  color-scheme: light;
+  --gold-100: #e5efff;
+  --gold-300: #1a85ff;
+  --gold-500: #0068ff;
+  --gold-700: #0054cc;
+
+  --bg-rail: #0091ff;
+  --rail-text: rgba(255, 255, 255, 0.84);
+  --rail-text-active: #ffffff;
+  --rail-active-bg: #006edc;
+  --rail-hover-bg: rgba(255, 255, 255, 0.16);
+
+  --bg-sidebar: #ffffff;
+  --bg-stage: #ebecf0;
+  --stage-glow: none;
+  --bg-surface: #f3f5f6;
+  --bg-elevated: #ffffff;
+  --bg-input: #ffffff;
+  --bg-bubble-in: #ffffff;
+  --bg-bubble-out: #e5efff;
+  --bubble-in-border: rgba(8, 28, 54, 0.08);
+  --bubble-out-border: rgba(0, 104, 255, 0.16);
+  --bg-hover: #f3f5f6;
+  --bg-active: #e5efff;
+  --border-subtle: #e5e7eb;
+  --border: var(--border-subtle);
+
+  --text-primary: #081c36;
+  --list-title: #081c36;
+  --text-secondary: #5a6981;
+  --text-muted: #7589a3;
+  --text-bubble-out-meta: #476285;
+  --text-on-active: #081c36;
+  --text-secondary-on-active: #476285;
+
+  --accent: #0068ff;
+  --accent-soft: rgba(0, 104, 255, 0.12);
+  --text-on-accent: #ffffff;
+  --link-in: #0068ff;
+  --link-out: #005ae0;
+
+  --pill-bg: rgba(255, 255, 255, 0.92);
+  --pill-text: #394e60;
+  --quote-bg: rgba(0, 104, 255, 0.075);
+  --card-bg: #f4f6f9;
+  --chip-bg: #f1f4f8;
+  --chip-border: #dce3ec;
+  --menu-hover: #f3f5f6;
+
+  --danger-bg: rgba(220, 38, 38, 0.1);
+  --danger-text: #dc2626;
+  --bg-panel-solid: #ffffff;
+  --status-success-text: #15803d;
+  --status-warn-text: #b45309;
+  --status-info-text: #0068ff;
+  --status-purple-text: #6d28d9;
+  --recalled-border: rgba(8, 28, 54, 0.25);
+  --recalled-self-border: rgba(0, 104, 255, 0.32);
+  --recalled-self-bg: rgba(0, 104, 255, 0.08);
+  --recalled-self-text: #394e60;
+  --rail-badge-bg: #ef4444;
+  --rail-badge-text: #ffffff;
+
+  --sender-color-0: #b45309;
+  --sender-color-1: #0068ff;
+  --sender-color-2: #047857;
+  --sender-color-3: #be185d;
+  --sender-color-4: #6d28d9;
+  --sender-color-5: #c2410c;
+  --sender-color-6: #0e7490;
+  --sender-color-7: #dc2626;
+  --sender-color-8: #4d7c0f;
+  --sender-color-9: #9a3412;
+}
+
+[data-theme="zalo-light"] .tf-rail-btn-active::before {
+  background: #ffffff;
+  box-shadow: 0 0 6px rgba(255, 255, 255, 0.7);
+}
+
 .scrollbar-none {
   scrollbar-width: none;
 }
@@ -453,192 +534,6 @@ textarea {
   background: var(--accent);
   box-shadow: 0 0 8px var(--accent);
   pointer-events: none;
-}
-
-/* ==================== HIỆU ỨNG TIÊN SÁNG (TỪ HƯỚNG DẪN SỬ DỤNG) ==================== */
-#dust {
-  position: fixed;
-  inset: 0;
-  z-index: 1;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-}
-
-.torch {
-  position: fixed;
-  left: 0;
-  top: 0;
-  width: 520px;
-  height: 520px;
-  z-index: 2;
-  pointer-events: none;
-  opacity: 0;
-  will-change: transform;
-  contain: strict;
-  transition: opacity 0.6s;
-  background: radial-gradient(
-    circle,
-    rgba(255, 226, 150, 0.07),
-    rgba(224, 178, 62, 0.03) 42%,
-    transparent 72%
-  );
-}
-
-[data-theme="light"] .torch {
-  background: radial-gradient(
-    circle,
-    rgba(46, 109, 164, 0.055),
-    transparent 70%
-  );
-}
-
-body.lit .torch {
-  opacity: 1;
-}
-
-body.fx-off #dust,
-body.fx-off .torch,
-body.fx-off .fay,
-body.fx-off .fay-trail {
-  display: none !important;
-}
-
-.fay {
-  position: fixed;
-  left: 0;
-  top: 0;
-  z-index: 25;
-  width: 0;
-  height: 0;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 0.45s;
-  will-change: transform;
-}
-
-.fay.on {
-  opacity: 1;
-}
-
-.fay .b {
-  position: absolute;
-  left: 0;
-  top: 0;
-  transition: opacity 0.28s;
-}
-
-.fay .b2,
-.fay.hot .b1 {
-  opacity: 0;
-}
-
-.fay.hot .b2 {
-  opacity: 1;
-}
-
-.fay .glow {
-  position: absolute;
-  left: -46px;
-  top: -46px;
-  width: 92px;
-  height: 92px;
-  border-radius: 50%;
-  background: radial-gradient(circle, rgba(var(--c), 0.30), rgba(var(--c), 0.08) 42%, transparent 70%);
-  animation: fay-breathe 2.2s ease-in-out infinite;
-}
-
-.fay svg {
-  position: absolute;
-  left: -42px;
-  top: -34px;
-  overflow: visible;
-}
-
-.fay .flap {
-  transform-origin: 0 0;
-  animation: fay-flap 0.14s ease-in-out infinite alternate;
-}
-
-.fay .flap.lo {
-  animation-delay: -0.07s;
-}
-
-.fay .core {
-  position: absolute;
-  left: -5.5px;
-  top: -5.5px;
-  width: 11px;
-  height: 11px;
-  border-radius: 50%;
-  background: radial-gradient(circle, #fff 0 42%, rgb(var(--c)) 78%);
-  box-shadow: 0 0 8px 2px rgba(var(--c), 0.85), 0 0 18px 6px rgba(var(--c), 0.4);
-}
-
-.fay .glint {
-  position: absolute;
-  left: -22px;
-  top: -0.75px;
-  width: 44px;
-  height: 1.5px;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.85), transparent);
-  animation: fay-glint 2.2s ease-in-out infinite;
-}
-
-@keyframes fay-breathe {
-  50% {
-    transform: scale(1.15);
-    opacity: 0.74;
-  }
-}
-
-@keyframes fay-flap {
-  from {
-    transform: scaleX(1) rotate(0deg);
-  }
-  to {
-    transform: scaleX(0.36) rotate(-7deg);
-  }
-}
-
-@keyframes fay-glint {
-  0%,
-  100% {
-    transform: scaleX(0.5);
-    opacity: 0.3;
-  }
-  50% {
-    transform: scaleX(1);
-    opacity: 0.9;
-  }
-}
-
-.fay-trail {
-  position: fixed;
-  inset: 0;
-  z-index: 24;
-  pointer-events: none;
-  overflow: hidden;
-}
-
-.fay-trail i {
-  position: absolute;
-  border-radius: 50%;
-  margin: -2px 0 0 -2px;
-  background: rgb(var(--c));
-  box-shadow: 0 0 6px 2px rgba(var(--c), 0.65);
-  animation: fay-spark var(--t) ease-out forwards;
-}
-
-@keyframes fay-spark {
-  from {
-    opacity: 0.9;
-    transform: translate(0, 0) scale(1);
-  }
-  to {
-    opacity: 0;
-    transform: translate(var(--dx), var(--dy)) scale(0.15);
-  }
 }
 
 /* Nút chính có quét sáng dịu (sheen) khi hover */

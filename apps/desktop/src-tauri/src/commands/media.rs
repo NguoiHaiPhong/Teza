@@ -557,6 +557,12 @@ pub struct SavedFileResult {
     pub can_open_directly: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SavedFileOpenResult {
+    pub status: String,
+    pub path: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct BatchSaveFileItemInput {
     pub url: String,
@@ -812,6 +818,19 @@ pub(crate) fn validate_approved_attachment_path(
         .ok_or_else(|| {
             "Tệp không nằm trong danh sách tệp đã chọn hoặc kéo thả trong phiên này".to_string()
         })
+}
+
+pub(crate) fn is_excel_workbook_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    lower.starts_with("xls") || matches!(lower.as_str(), "xlt" | "xltx" | "xltm" | "xla" | "xlam")
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn should_apply_mark_of_the_web(path: &Path) -> bool {
+    !is_excel_workbook_ext(path)
 }
 
 #[cfg(target_os = "windows")]
@@ -1299,7 +1318,7 @@ pub(crate) async fn save_remote_file(
     }
 
     #[cfg(target_os = "windows")]
-    {
+    if should_apply_mark_of_the_web(&path) {
         let ads_path = mark_of_the_web_ads_path(&path);
         let _ = tokio::fs::write(&ads_path, b"[ZoneTransfer]\r\nZoneId=3\r\n").await;
     }
@@ -1356,6 +1375,7 @@ pub(crate) async fn save_remote_files_batch(
     state: State<'_, AppState>,
     items: Vec<BatchSaveFileItemInput>,
 ) -> Result<BatchSaveFilesResultDto, String> {
+    let auth_epoch = state.account.current_epoch();
     let total = items.len();
     if total == 0 {
         return Ok(BatchSaveFilesResultDto {
@@ -1401,6 +1421,12 @@ pub(crate) async fn save_remote_files_batch(
     let mut errors: Vec<String> = Vec::new();
 
     for (idx, item) in items.into_iter().enumerate() {
+        let item_msg_id = item
+            .msg_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let safe_base_name = sanitize_batch_file_name(&item.file_name, idx + 1);
         let raw_url = item.url.trim();
         let mut progress_name = safe_base_name.clone();
@@ -1500,7 +1526,7 @@ pub(crate) async fn save_remote_files_batch(
             Ok((target, saved_name)) => {
                 progress_name = saved_name;
                 #[cfg(target_os = "windows")]
-                {
+                if should_apply_mark_of_the_web(&target) {
                     let ads_path = mark_of_the_web_ads_path(&target);
                     let _ = tokio::fs::write(&ads_path, b"[ZoneTransfer]\r\nZoneId=3\r\n").await;
                 }
@@ -1511,6 +1537,14 @@ pub(crate) async fn save_remote_files_batch(
                 let display_path = file_dialog::normalize_os_display_path(&target)
                     .to_string_lossy()
                     .into_owned();
+                if let (Some(ref tid), Some(ref mid)) = (&active_tid, &item_msg_id) {
+                    if !tid.trim().is_empty() && state.account.current_epoch() == auth_epoch {
+                        let store = state.store.lock().await;
+                        if state.account.current_epoch() == auth_epoch {
+                            let _ = store.set_message_saved_path(tid, mid, &display_path);
+                        }
+                    }
+                }
                 saved_paths.push(display_path);
             }
             Err(err) => {
@@ -1549,7 +1583,13 @@ pub(crate) async fn open_saved_file(state: State<'_, AppState>, path: String) ->
         let recent = state.recent_saved_files.lock().await;
         validate_open_saved_file(&recent, Path::new(trimmed))?
     };
-    tokio::task::spawn_blocking(move || file_dialog::open_local_file(&canonical))
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        if is_excel_workbook_ext(&canonical) {
+            let _ = std::fs::remove_file(mark_of_the_web_ads_path(&canonical));
+        }
+        file_dialog::open_local_file(&canonical)
+    })
         .await
         .map_err(|e| format!("Không thể mở tệp: {e}"))?
 }
@@ -1567,6 +1607,144 @@ pub(crate) async fn reveal_saved_file(state: State<'_, AppState>, path: String) 
     tokio::task::spawn_blocking(move || file_dialog::reveal_local_file(&canonical))
         .await
         .map_err(|e| format!("Không thể mở thư mục chứa tệp: {e}"))?
+}
+
+/// Safely open a previously downloaded/sent message attachment using its encrypted `saved_user_path`
+/// stored in SQLite (persists across restarts and never trusts arbitrary paths from the WebView).
+#[tauri::command]
+pub(crate) async fn open_message_saved_file(
+    state: State<'_, AppState>,
+    thread_id: String,
+    msg_id: String,
+) -> Result<SavedFileOpenResult, String> {
+    let tid = thread_id.trim().to_string();
+    let mid = msg_id.trim().to_string();
+    if tid.is_empty() || mid.is_empty() {
+        return Ok(SavedFileOpenResult {
+            status: "missing".into(),
+            path: None,
+        });
+    }
+    let saved_opt = {
+        let store = state.store.lock().await;
+        store
+            .get_message_saved_path(&tid, &mid)
+            .map_err(|e| format!("Không đọc được thông tin tệp đã lưu: {e}"))?
+    };
+    let Some(raw_path) = saved_opt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Ok(SavedFileOpenResult {
+            status: "missing".into(),
+            path: None,
+        });
+    };
+
+    let candidate = PathBuf::from(&raw_path);
+    let exists = tokio::fs::metadata(&candidate)
+        .await
+        .is_ok_and(|m| m.is_file());
+    if !exists {
+        let store = state.store.lock().await;
+        let _ = store.clear_message_saved_path(&tid, &mid);
+        return Ok(SavedFileOpenResult {
+            status: "missing".into(),
+            path: None,
+        });
+    }
+
+    let canonical = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+    let display_path = file_dialog::normalize_os_display_path(&canonical)
+        .to_string_lossy()
+        .into_owned();
+    let is_dangerous = file_dialog::is_dangerous_executable_ext(&canonical);
+    let open_target = canonical.clone();
+    tokio::task::spawn_blocking(move || {
+        if is_dangerous {
+            file_dialog::reveal_local_file(&open_target)
+        } else {
+            #[cfg(target_os = "windows")]
+            if is_excel_workbook_ext(&open_target) {
+                let _ = std::fs::remove_file(mark_of_the_web_ads_path(&open_target));
+            }
+            file_dialog::open_local_file(&open_target)
+        }
+    })
+    .await
+    .map_err(|e| format!("Không thể mở tệp: {e}"))??;
+
+    Ok(SavedFileOpenResult {
+        status: if is_dangerous {
+            "revealed_unsafe".into()
+        } else {
+            "opened".into()
+        },
+        path: Some(display_path),
+    })
+}
+
+/// Safely highlight a previously downloaded/sent message attachment in File Explorer.
+#[tauri::command]
+pub(crate) async fn reveal_message_saved_file(
+    state: State<'_, AppState>,
+    thread_id: String,
+    msg_id: String,
+) -> Result<SavedFileOpenResult, String> {
+    let tid = thread_id.trim().to_string();
+    let mid = msg_id.trim().to_string();
+    if tid.is_empty() || mid.is_empty() {
+        return Ok(SavedFileOpenResult {
+            status: "missing".into(),
+            path: None,
+        });
+    }
+    let saved_opt = {
+        let store = state.store.lock().await;
+        store
+            .get_message_saved_path(&tid, &mid)
+            .map_err(|e| format!("Không đọc được thông tin tệp đã lưu: {e}"))?
+    };
+    let Some(raw_path) = saved_opt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Ok(SavedFileOpenResult {
+            status: "missing".into(),
+            path: None,
+        });
+    };
+
+    let candidate = PathBuf::from(&raw_path);
+    let exists = tokio::fs::metadata(&candidate)
+        .await
+        .is_ok_and(|m| m.is_file());
+    if !exists {
+        let store = state.store.lock().await;
+        let _ = store.clear_message_saved_path(&tid, &mid);
+        return Ok(SavedFileOpenResult {
+            status: "missing".into(),
+            path: None,
+        });
+    }
+
+    let canonical = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+    let display_path = file_dialog::normalize_os_display_path(&canonical)
+        .to_string_lossy()
+        .into_owned();
+    let reveal_target = canonical.clone();
+    tokio::task::spawn_blocking(move || file_dialog::reveal_local_file(&reveal_target))
+        .await
+        .map_err(|e| format!("Không thể mở thư mục chứa tệp: {e}"))??;
+
+    Ok(SavedFileOpenResult {
+        status: "revealed".into(),
+        path: Some(display_path),
+    })
 }
 
 pub(crate) const MAX_PASSTHROUGH_DATA_URL_BYTES: usize = 15 * 1024 * 1024;
@@ -2284,6 +2462,24 @@ pub(crate) async fn message_send_attachment_path(
 
     if state.account.current_epoch() != auth_epoch {
         return Err("Phiên đăng nhập đã thay đổi, hủy lưu tệp đính kèm.".into());
+    }
+
+    // Record the user's real local source path (excluding internal temp captures) so clicking
+    // their own sent file opens it directly without re-downloading from Zalo.
+    let mut msg = msg;
+    let tmp_captures_dir = state.paths.root.join("tmp_captures");
+    let is_temp_capture = path.starts_with(&tmp_captures_dir);
+    if !is_temp_capture {
+        let display_source_path = file_dialog::normalize_os_display_path(&path)
+            .to_string_lossy()
+            .into_owned();
+        if !display_source_path.is_empty() {
+            let store = state.store.lock().await;
+            if state.account.current_epoch() == auth_epoch {
+                let _ = store.set_message_saved_path(&msg.thread_id, &msg.msg_id, &display_source_path);
+                msg.saved_path = Some(display_source_path);
+            }
+        }
     }
 
     // Guard MediaVault auto-ingest with `<= 100 MiB` threshold so sending e.g. an 800 MB file

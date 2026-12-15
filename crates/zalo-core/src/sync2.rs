@@ -1441,6 +1441,7 @@ pub fn sync2_message_to_dto(
         reaction_actors: Vec::new(),
         text_styles: None,
         ttl_ms,
+        saved_path: None,
     })
 }
 

@@ -250,7 +250,6 @@ import { QrLoginModal } from "./components/QrLoginModal";
 import { RelayImage } from "./components/RelayImage";
 import type { DensityMode, FontSizeScale, SettingsTab } from "./components/SettingsModal";
 import { ThreadAvatar } from "./components/ThreadAvatar";
-import { TriforceEffects } from "./components/TriforceEffects";
 import { UpdateBanner } from "./components/UpdateBanner";
 import type { UpdateInstallProgress } from "./components/UpdateModal";
 import {
@@ -686,13 +685,14 @@ export default function App({
   const { lang, translateCode, t } = useI18n();
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem("litechat.theme");
-    return saved === "night-blue" || saved === "dark" || saved === "light" || saved === "triforce"
+    return saved === "night-blue" ||
+      saved === "dark" ||
+      saved === "light" ||
+      saved === "zalo-light" ||
+      saved === "triforce"
       ? saved
       : "triforce";
   });
-  const [fxEnabled, setFxEnabled] = useState<boolean>(
-    () => localStorage.getItem("litechat.fx") === "1",
-  );
   const [authChecking, setAuthChecking] = useState(true);
   const [authed, setAuthed] = useState(false);
   const [qrSvg, setQrSvg] = useState("");
@@ -1711,7 +1711,13 @@ export default function App({
     const onStorage = (e: StorageEvent) => {
       if (e.key === "litechat.theme") {
         const next = e.newValue;
-        if (next === "night-blue" || next === "dark" || next === "light" || next === "triforce") {
+        if (
+          next === "night-blue" ||
+          next === "dark" ||
+          next === "light" ||
+          next === "zalo-light" ||
+          next === "triforce"
+        ) {
           setTheme(next);
         }
       } else if (e.key === "litechat.fontSize") {
@@ -1724,8 +1730,6 @@ export default function App({
         if (next === "compact" || next === "comfortable") {
           setDensity(next);
         }
-      } else if (e.key === "litechat.fx") {
-        setFxEnabled(e.newValue === "1");
       }
     };
     window.addEventListener("storage", onStorage);
@@ -1767,10 +1771,6 @@ export default function App({
   }, [density]);
 
   useEffect(() => {
-    localStorage.setItem("litechat.fx", fxEnabled ? "1" : "0");
-  }, [fxEnabled]);
-
-  useEffect(() => {
     saveNotifyPrefs(notifyPrefs);
   }, [notifyPrefs]);
 
@@ -1793,25 +1793,40 @@ export default function App({
   }, [closeToTray, isPopoutMode]);
 
   useEffect(() => {
+    const popThread = isPopoutMode ? threads.find((th) => th.id === popoutThreadId) : null;
+    const totalUnread = authed ? computeTotalUnreadBadge(threads, notifyPrefs) : 0;
+    const windowUnread = !authed
+      ? 0
+      : isPopoutMode
+        ? Math.max(0, popThread?.unread_count ?? 0)
+        : totalUnread;
     const title = isPopoutMode
-      ? (() => {
-          const popThread = threads.find((th) => th.id === popoutThreadId);
-          return formatPopoutWindowTitle(
-            popThread?.title || popoutTitleHint || "Teza",
-            popThread?.unread_count ?? 0,
-          );
-        })()
-      : (() => {
-          const totalUnread = computeTotalUnreadBadge(threads, notifyPrefs);
-          return totalUnread > 0 ? `(${totalUnread}) Teza` : "Teza";
-        })();
+      ? formatPopoutWindowTitle(
+          popThread?.title || popoutTitleHint || "Teza",
+          popThread?.unread_count ?? 0,
+        )
+      : totalUnread > 0
+        ? `(${totalUnread}) Teza`
+        : "Teza";
     document.title = title;
     if (isTauri()) {
       void getCurrentWindow()
         .setTitle(title)
         .catch(() => undefined);
+      void bridge
+        .setUnreadBadge(windowUnread, isPopoutMode ? null : totalUnread, effectiveLocked)
+        .catch(() => undefined);
     }
-  }, [threads, notifyPrefs, muteTickNow, isPopoutMode, popoutThreadId, popoutTitleHint]);
+  }, [
+    authed,
+    effectiveLocked,
+    threads,
+    notifyPrefs,
+    muteTickNow,
+    isPopoutMode,
+    popoutThreadId,
+    popoutTitleHint,
+  ]);
 
   const flushDraftsToStorage = useCallback(() => {
     if (draftsPersistTimerRef.current !== null) {
@@ -5159,6 +5174,7 @@ export default function App({
       setAiChatOpen(false);
       setContactsOpen(false);
       setSelectedId(tid);
+      setReplyFocusSeq((n) => n + 1);
     },
     [],
   );
@@ -10406,6 +10422,13 @@ export default function App({
             handledDoneDownloadIdsRef.current.add(downloadId);
             setCompletedDownload(res);
           }
+          if (res?.path && opts?.msgId) {
+            const savedPath = res.path;
+            const targetMsgId = opts.msgId;
+            setMessages((prev) =>
+              prev.map((m) => (m.msg_id === targetMsgId ? { ...m, saved_path: savedPath } : m)),
+            );
+          }
         })
         .catch((err) => {
           setActiveDownloads((prev) => prev.filter((item) => item.id !== downloadId));
@@ -10413,6 +10436,54 @@ export default function App({
         });
     },
     [showError],
+  );
+
+  const handleOpenSavedMessageFile = useCallback(
+    (msg: MessageDto) => {
+      void bridge
+        .openMessageSavedFile(msg.thread_id, msg.msg_id)
+        .then((res) => {
+          if (res.status === "missing") {
+            setMessages((prev) =>
+              prev.map((m) => (m.msg_id === msg.msg_id ? { ...m, saved_path: null } : m)),
+            );
+            const url = normalizeMediaRequestUrl(msg.attachment_url);
+            if (url) {
+              handleSaveRemoteFile(url, msg.attachment_name || "download", {
+                threadId: msg.thread_id,
+                msgId: msg.msg_id,
+              });
+            }
+          } else if (res.status === "revealed_unsafe") {
+            showSocialNotice(tRef.current("savedFileExecutableRevealedNotice"), "info");
+          }
+        })
+        .catch(showError);
+    },
+    [handleSaveRemoteFile, showError, showSocialNotice],
+  );
+
+  const handleRevealSavedMessageFile = useCallback(
+    (msg: MessageDto) => {
+      void bridge
+        .revealMessageSavedFile(msg.thread_id, msg.msg_id)
+        .then((res) => {
+          if (res.status === "missing") {
+            setMessages((prev) =>
+              prev.map((m) => (m.msg_id === msg.msg_id ? { ...m, saved_path: null } : m)),
+            );
+            const url = normalizeMediaRequestUrl(msg.attachment_url);
+            if (url) {
+              handleSaveRemoteFile(url, msg.attachment_name || "download", {
+                threadId: msg.thread_id,
+                msgId: msg.msg_id,
+              });
+            }
+          }
+        })
+        .catch(showError);
+    },
+    [handleSaveRemoteFile, showError],
   );
 
   const handleOpenGroupInviteLink = useCallback((url: string) => {
@@ -12537,7 +12608,12 @@ export default function App({
               }
             }
             if (att.kind === "raw" && !cachedRawBytes) {
-              if (att.isImage && att.sizeBytes > 0 && att.sizeBytes <= 25 * 1024 * 1024) {
+              if (
+                att.isImage &&
+                !att.skipNormalize &&
+                att.sizeBytes > 0 &&
+                att.sizeBytes <= 25 * 1024 * 1024
+              ) {
                 const rawBytes = new Uint8Array(await att.file.arrayBuffer());
                 const prepared = await normalizePhotoBytesForUpload(
                   rawBytes,
@@ -12547,8 +12623,8 @@ export default function App({
                 cachedRawBytes = prepared.bytes;
                 effectiveFileName = prepared.fileName;
               } else {
-                // Stream large non-image files and huge images directly from Blob in 2 MiB chunks
-                // without materializing the full file into WebView RAM.
+                // Stream large non-image files, huge images, and already-optimized screenshots
+                // directly without re-decoding in WebView.
                 effectiveFileName = att.fileName;
               }
               if (
@@ -12579,6 +12655,7 @@ export default function App({
             } else if (
               att.kind === "path" &&
               att.isImage &&
+              !att.skipNormalize &&
               !cachedRawBytes &&
               !/\.gif$/i.test(att.fileName) &&
               att.sizeBytes > 0 &&
@@ -13220,13 +13297,11 @@ export default function App({
         showSocialNotice(t("screenshotCopiedNotice"), "info");
         return;
       }
-      if (!res.data_url) {
-        return;
-      }
       if (!authedRef.current || selectedIdRef.current !== capturedTid) {
         return;
       }
       if (res.action === "edit") {
+        if (!res.data_url) return;
         setScreenshotEditor((prev) => {
           if (prev?.revokeUrl) {
             URL.revokeObjectURL(prev.revokeUrl);
@@ -13242,6 +13317,25 @@ export default function App({
         });
         return;
       }
+      if (res.file_path) {
+        const previewUrl = await buildTezaLocalAttachmentUrl(res.file_path).catch(() => null);
+        const attachment: PendingAttachment = {
+          id: `path-${Date.now()}-${++outboxSeqRef.current}`,
+          kind: "path",
+          path: res.file_path,
+          fileName: res.file_name || buildScreenshotFileName(new Date(), "jpg"),
+          sizeBytes: res.size_bytes ?? 0,
+          isImage: true,
+          previewUrl,
+          skipNormalize: true,
+        };
+        addPendingAttachments([attachment]);
+        setReplyFocusSeq((n) => n + 1);
+        return;
+      }
+      if (!res.data_url) {
+        return;
+      }
       const fileName = buildScreenshotFileName();
       const file = dataUrlToPngFile(res.data_url, fileName);
       const attachment: PendingAttachment = {
@@ -13254,6 +13348,7 @@ export default function App({
         previewUrl: res.data_url,
       };
       addPendingAttachments([attachment]);
+      setReplyFocusSeq((n) => n + 1);
     } catch (err) {
       if (selectedIdRef.current === capturedTid) {
         showError(t("screenshotCaptureError", { err: String(err) }));
@@ -13843,7 +13938,9 @@ export default function App({
           ? "dark"
           : prev === "dark"
             ? "light"
-            : "triforce",
+            : prev === "light"
+              ? "zalo-light"
+              : "triforce",
     );
   };
 
@@ -14397,6 +14494,8 @@ export default function App({
             onDiscardFailed={handleDiscardFailedMessage}
             discardDisabled={activeAttachmentUploadIds.has(m.msg_id)}
             onSaveFile={handleSaveRemoteFile}
+            onOpenSavedFile={handleOpenSavedMessageFile}
+            onRevealSavedFile={handleRevealSavedMessageFile}
             onOpenExternal={handleOpenExternalUrl}
             onOpenGroupInviteLink={handleOpenGroupInviteLink}
             onReminderRsvp={handleReminderRsvp}
@@ -14450,6 +14549,8 @@ export default function App({
       handleForwardSingle,
       handleOpenMiniAppFromCard,
       handleSaveRemoteFile,
+      handleOpenSavedMessageFile,
+      handleRevealSavedMessageFile,
       showError,
       showSocialNotice,
       translationsByMsg,
@@ -14622,8 +14723,6 @@ export default function App({
             onFontSizeChange={setFontSize}
             density={density}
             onDensityChange={setDensity}
-            fxEnabled={fxEnabled}
-            onFxChange={setFxEnabled}
             sendOnEnter={sendOnEnter}
             onSendOnEnterChange={setSendOnEnter}
             stickerSuggestEnabled={stickerSuggestEnabled}
@@ -14887,51 +14986,45 @@ export default function App({
 
   if (authChecking) {
     return (
-      <>
-        <TriforceEffects enabled={fxEnabled} dustEnabled={fxEnabled && theme === "triforce"} />
-        <div
-          className="relative z-10 flex h-full w-full flex-col items-center justify-center gap-3 text-sm"
-          style={{ background: "var(--bg-stage)", color: "var(--text-secondary)" }}
-        >
-          <RefreshCw className="h-6 w-6 animate-spin" style={{ color: "var(--accent)" }} />
-          <span>{t("authCheckingSession")}</span>
-        </div>
-      </>
+      <div
+        className="relative z-10 flex h-full w-full flex-col items-center justify-center gap-3 text-sm"
+        style={{ background: "var(--bg-stage)", color: "var(--text-secondary)" }}
+      >
+        <RefreshCw className="h-6 w-6 animate-spin" style={{ color: "var(--accent)" }} />
+        <span>{t("authCheckingSession")}</span>
+      </div>
     );
   }
 
   if (!authed) {
     return (
-      <>
-        <TriforceEffects enabled={fxEnabled} dustEnabled={fxEnabled && theme === "triforce"} />
-        <div className="relative z-10 flex h-full w-full flex-col">
-          {showUpdateBanner && availableUpdate && (
-            <UpdateBanner
-              availableUpdate={availableUpdate}
-              onOpenUpdateModal={() => setUpdateModalOpen(true)}
-              onDismiss={handleDismissUpdateBanner}
-            />
-          )}
-          <div className="min-h-0 flex-1">
-            <QrLoginModal
-              qrSvg={qrSvg}
-              statusText={qrStatus}
-              errorText={qrError}
-              qrTimeoutSec={qrTimeoutSec}
-              qrIssuedAtMs={qrIssuedAtMs}
-              refreshing={qrRefreshing}
-              relayCfg={relayCfg}
-              onOpenRelaySettings={() => {
-                setFocusRelaySettings(true);
-                setSettingsOpen(true);
-              }}
-              onRefresh={() => void refreshQr()}
-              onEnterDemo={() => setAuthed(true)}
-            />
-          </div>
-          {utilityModals}
+      <div className="relative z-10 flex h-full w-full flex-col">
+        {showUpdateBanner && availableUpdate && (
+          <UpdateBanner
+            availableUpdate={availableUpdate}
+            onOpenUpdateModal={() => setUpdateModalOpen(true)}
+            onDismiss={handleDismissUpdateBanner}
+          />
+        )}
+        <div className="min-h-0 flex-1">
+          <QrLoginModal
+            qrSvg={qrSvg}
+            statusText={qrStatus}
+            errorText={qrError}
+            qrTimeoutSec={qrTimeoutSec}
+            qrIssuedAtMs={qrIssuedAtMs}
+            refreshing={qrRefreshing}
+            relayCfg={relayCfg}
+            onOpenRelaySettings={() => {
+              setFocusRelaySettings(true);
+              setSettingsOpen(true);
+            }}
+            onRefresh={() => void refreshQr()}
+            onEnterDemo={() => setAuthed(true)}
+          />
         </div>
-      </>
+        {utilityModals}
+      </div>
     );
   }
 
@@ -14939,7 +15032,6 @@ export default function App({
     <TezaPresenceProvider getPeerStatus={getTezaPeerStatus}>
     <div className={`relative flex h-full w-full overflow-hidden ${buzzShaking ? "buzz-shaking" : ""}`}>
       <div ref={appShellRef} className="relative flex h-full w-full min-w-0 flex-1 overflow-hidden">
-      <TriforceEffects enabled={fxEnabled} dustEnabled={fxEnabled && theme === "triforce"} />
       <Suspense fallback={null}>
         <NavDrawer
           open={navDrawerOpen}
@@ -17192,6 +17284,8 @@ export default function App({
               hasBlockingOverlay={hasBlockingOverlay}
               getSenderAvatar={(uid) => avatarByUserId.get(uid)}
               onSaveFile={handleSaveRemoteFile}
+              onOpenSavedFile={handleOpenSavedMessageFile}
+              onRevealSavedFile={handleRevealSavedMessageFile}
               onOpenExternal={handleOpenExternalUrl}
               onRetrySend={handleRetryFailedMessage}
               onDiscardFailed={handleDiscardFailedMessage}

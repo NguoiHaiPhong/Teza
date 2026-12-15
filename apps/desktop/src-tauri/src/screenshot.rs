@@ -57,7 +57,7 @@ impl Default for RegionOverlayLabels {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct RegionCaptureDto {
     pub cancelled: bool,
     /// `"attach"` | `"edit"` | `"copy"` | `"cancel"`
@@ -67,6 +67,12 @@ pub struct RegionCaptureDto {
     pub height: u32,
     pub monitors: Vec<MonitorInfoDto>,
     pub active_monitor_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -432,6 +438,170 @@ pub fn encode_rgba_png_data_url(width: u32, height: u32, rgba: &[u8]) -> Result<
     Ok(format!("data:image/png;base64,{}", B64.encode(&png_bytes)))
 }
 
+const MAX_CAPTURE_SEND_DIMENSION: u32 = 2560;
+const CAPTURE_JPEG_PIXEL_THRESHOLD: u64 = 400_000;
+const CAPTURE_JPEG_QUALITY: u8 = 92;
+
+static CAPTURE_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Downscale an RGBA buffer proportionally using bilinear interpolation when either dimension
+/// exceeds `max_dim`, keeping desktop captures sharp and within Zalo's 2560px HD photo limit.
+pub fn downscale_rgba_if_needed(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    max_dim: u32,
+) -> (u32, u32, std::borrow::Cow<'_, [u8]>) {
+    if width <= max_dim && height <= max_dim {
+        return (width, height, std::borrow::Cow::Borrowed(rgba));
+    }
+    let scale = (max_dim as f64 / width.max(height) as f64).min(1.0);
+    let dst_w = ((width as f64 * scale).round() as u32).clamp(1, max_dim);
+    let dst_h = ((height as f64 * scale).round() as u32).clamp(1, max_dim);
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let x_ratio = width as f64 / dst_w as f64;
+    let y_ratio = height as f64 / dst_h as f64;
+    let src_w_max = (width - 1) as usize;
+    let src_h_max = (height - 1) as usize;
+    let src_stride = width as usize;
+
+    for dy in 0..dst_h as usize {
+        let sy_f = (dy as f64 + 0.5) * y_ratio - 0.5;
+        let y0 = sy_f.floor().max(0.0) as usize;
+        let y1 = (y0 + 1).min(src_h_max);
+        let fy = (sy_f - y0 as f64).clamp(0.0, 1.0);
+        let row0 = y0 * src_stride;
+        let row1 = y1 * src_stride;
+        for dx in 0..dst_w as usize {
+            let sx_f = (dx as f64 + 0.5) * x_ratio - 0.5;
+            let x0 = sx_f.floor().max(0.0) as usize;
+            let x1 = (x0 + 1).min(src_w_max);
+            let fx = (sx_f - x0 as f64).clamp(0.0, 1.0);
+
+            let i00 = (row0 + x0) * 4;
+            let i10 = (row0 + x1) * 4;
+            let i01 = (row1 + x0) * 4;
+            let i11 = (row1 + x1) * 4;
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let dst_i = (dy * dst_w as usize + dx) * 4;
+            for c in 0..3 {
+                let v = f64::from(rgba[i00 + c]) * w00
+                    + f64::from(rgba[i10 + c]) * w10
+                    + f64::from(rgba[i01 + c]) * w01
+                    + f64::from(rgba[i11 + c]) * w11;
+                out[dst_i + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+            out[dst_i + 3] = 255;
+        }
+    }
+    (dst_w, dst_h, std::borrow::Cow::Owned(out))
+}
+
+/// Encode an opaque desktop screenshot RGBA buffer into an optimized upload-ready payload:
+/// JPEG (Q92, max 2560px) for full/medium screenshots so Zalo chunked upload takes 1-2 chunks,
+/// or lossless PNG for small crops (`<= 400k` px).
+pub fn encode_rgba_optimized_bytes(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(Vec<u8>, &'static str, u32, u32), String> {
+    if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+        return Err("Kích thước ảnh chụp màn hình vượt giới hạn cho phép".into());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Kích thước ảnh vượt giới hạn bộ nhớ".to_string())?;
+    if rgba.len() != expected {
+        return Err("Dữ liệu pixel RGBA không khớp kích thước ảnh".into());
+    }
+
+    let (eff_w, eff_h, eff_rgba) =
+        downscale_rgba_if_needed(width, height, rgba, MAX_CAPTURE_SEND_DIMENSION);
+    let pixels = u64::from(eff_w) * u64::from(eff_h);
+
+    if pixels > CAPTURE_JPEG_PIXEL_THRESHOLD {
+        let mut jpeg_bytes = Vec::with_capacity(((pixels as usize) / 4).max(16 * 1024));
+        let encoder = jpeg_encoder::Encoder::new(&mut jpeg_bytes, CAPTURE_JPEG_QUALITY);
+        encoder
+            .encode(
+                &eff_rgba,
+                eff_w as u16,
+                eff_h as u16,
+                jpeg_encoder::ColorType::Rgba,
+            )
+            .map_err(|e| format!("Lỗi nén ảnh JPEG: {e}"))?;
+        if !jpeg_bytes.is_empty() {
+            return Ok((jpeg_bytes, "jpg", eff_w, eff_h));
+        }
+    }
+
+    let mut png_bytes = Vec::with_capacity(((pixels as usize) / 2).max(4096));
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, eff_w, eff_h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("Lỗi tạo header PNG: {e}"))?;
+        writer
+            .write_image_data(&eff_rgba)
+            .map_err(|e| format!("Lỗi nén ảnh PNG: {e}"))?;
+    }
+    Ok((png_bytes, "png", eff_w, eff_h))
+}
+
+fn prune_stale_capture_files(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(3600));
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if let (Some(c), Ok(modified)) = (cutoff, meta.modified()) {
+            if modified < c {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// Write an optimized screenshot directly to `out_dir`, bypassing WebView Base64 IPC round-trips.
+pub fn write_rgba_optimized_capture_file(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    out_dir: &std::path::Path,
+) -> Result<(std::path::PathBuf, String, u64, u32, u32), String> {
+    let (bytes, ext, eff_w, eff_h) = encode_rgba_optimized_bytes(width, height, rgba)?;
+    zalo_core::data_dir::ensure_private_dir(out_dir)
+        .map_err(|e| format!("Không tạo được thư mục ảnh chụp tạm: {e}"))?;
+    prune_stale_capture_files(out_dir);
+    let seq = CAPTURE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let file_name = format!("screenshot_{ts_ms}.{ext}");
+    let disk_name = format!("screenshot_{ts_ms}_{seq}.{ext}");
+    let out_path = out_dir.join(disk_name);
+    std::fs::write(&out_path, &bytes)
+        .map_err(|e| format!("Không ghi được ảnh chụp màn hình: {e}"))?;
+    Ok((out_path, file_name, bytes.len() as u64, eff_w, eff_h))
+}
+
 pub fn capture_screen(
     owner_hwnd: Option<usize>,
     monitor_index: Option<usize>,
@@ -450,7 +620,10 @@ pub fn capture_screen(
 
 /// Freeze the entire virtual desktop across all monitors and launch the native
 /// interactive region-selection overlay.
-pub fn capture_screen_region(labels: RegionOverlayLabels) -> Result<RegionCaptureDto, String> {
+pub fn capture_screen_region(
+    labels: RegionOverlayLabels,
+    capture_dir: Option<std::path::PathBuf>,
+) -> Result<RegionCaptureDto, String> {
     if REGION_CAPTURE_ACTIVE
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -458,22 +631,18 @@ pub fn capture_screen_region(labels: RegionOverlayLabels) -> Result<RegionCaptur
         return Ok(RegionCaptureDto {
             cancelled: true,
             action: "cancel".into(),
-            data_url: None,
-            width: 0,
-            height: 0,
-            monitors: Vec::new(),
-            active_monitor_index: None,
+            ..Default::default()
         });
     }
     let _guard = RegionCaptureGuard;
 
     #[cfg(target_os = "windows")]
     {
-        win32::capture_screen_region(labels)
+        win32::capture_screen_region(labels, capture_dir)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = labels;
+        let _ = (labels, capture_dir);
         Err("Chụp vùng màn hình trực tiếp hiện chỉ hỗ trợ Windows".into())
     }
 }
@@ -483,6 +652,7 @@ mod win32 {
     use super::{
         apply_move_rect, apply_resize_handle, bgra_to_rgba_opaque, compute_size_badge_pos,
         compute_toolbar_rect, crop_bgra_to_rgba, dim_bgra_pixels, encode_rgba_png_data_url,
+        write_rgba_optimized_capture_file,
         find_monitor_at_point, hit_test_selection_handle, MonitorInfoDto, PixelRect,
         RegionCaptureDto, RegionOverlayLabels, ResizeHandle, ScreenCaptureDto, SelectionHit,
     };
@@ -1997,7 +2167,10 @@ mod win32 {
         drained
     }
 
-    pub fn capture_screen_region(labels: RegionOverlayLabels) -> Result<RegionCaptureDto, String> {
+    pub fn capture_screen_region(
+        labels: RegionOverlayLabels,
+        capture_dir: Option<std::path::PathBuf>,
+    ) -> Result<RegionCaptureDto, String> {
         let _dpi = DpiAwarenessGuard::enter_per_monitor_v2();
         let monitors = enumerate_monitors();
         let monitor_scales: Vec<f32> = monitors
@@ -2249,22 +2422,16 @@ mod win32 {
             return Ok(RegionCaptureDto {
                 cancelled: true,
                 action: "cancel".into(),
-                data_url: None,
-                width: 0,
-                height: 0,
                 monitors,
-                active_monitor_index: None,
+                ..Default::default()
             });
         }
         let Some(sel) = selection_opt else {
             return Ok(RegionCaptureDto {
                 cancelled: true,
                 action: "cancel".into(),
-                data_url: None,
-                width: 0,
-                height: 0,
                 monitors,
-                active_monitor_index: None,
+                ..Default::default()
             });
         };
 
@@ -2279,12 +2446,36 @@ mod win32 {
             return Ok(RegionCaptureDto {
                 cancelled: false,
                 action: "copy".into(),
-                data_url: None,
                 width: crop_w,
                 height: crop_h,
                 monitors,
                 active_monitor_index,
+                ..Default::default()
             });
+        }
+
+        if action != OverlayAction::Edit {
+            if let Some(ref dir) = capture_dir {
+                if let Ok((saved_path, file_name, size_bytes, eff_w, eff_h)) =
+                    write_rgba_optimized_capture_file(crop_w, crop_h, &rgba, dir)
+                {
+                    let display_path = crate::file_dialog::normalize_os_display_path(&saved_path)
+                        .to_string_lossy()
+                        .into_owned();
+                    return Ok(RegionCaptureDto {
+                        cancelled: false,
+                        action: "attach".into(),
+                        data_url: None,
+                        width: eff_w,
+                        height: eff_h,
+                        monitors,
+                        active_monitor_index,
+                        file_path: Some(display_path),
+                        file_name: Some(file_name),
+                        size_bytes: Some(size_bytes),
+                    });
+                }
+            }
         }
 
         let data_url = encode_rgba_png_data_url(crop_w, crop_h, &rgba)?;
@@ -2300,6 +2491,9 @@ mod win32 {
             height: crop_h,
             monitors,
             active_monitor_index,
+            file_path: None,
+            file_name: None,
+            size_bytes: None,
         })
     }
 }
@@ -2330,6 +2524,35 @@ mod tests {
         let b64 = url.strip_prefix("data:image/png;base64,").unwrap();
         let decoded = B64.decode(b64).unwrap();
         assert!(decoded.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn optimized_screenshot_encoder_uses_png_for_small_crops_and_jpeg_for_large_captures() {
+        // Small crop (100x100 = 10k px <= 400k threshold) -> crisp lossless PNG
+        let small_rgba = vec![200u8; 100 * 100 * 4];
+        let (small_bytes, small_ext, sw, sh) =
+            encode_rgba_optimized_bytes(100, 100, &small_rgba).unwrap();
+        assert_eq!((small_ext, sw, sh), ("png", 100, 100));
+        assert!(small_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Large screenshot (1000x600 = 600k px > 400k threshold) -> high-quality JPEG Q92
+        let mut large_rgba = vec![0u8; 1000 * 600 * 4];
+        for (idx, px) in large_rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (idx % 251) as u8;
+            px[1] = ((idx / 7) % 251) as u8;
+            px[2] = ((idx / 19) % 251) as u8;
+            px[3] = 255;
+        }
+        let (large_bytes, large_ext, lw, lh) =
+            encode_rgba_optimized_bytes(1000, 600, &large_rgba).unwrap();
+        assert_eq!((large_ext, lw, lh), ("jpg", 1000, 600));
+        assert!(large_bytes.starts_with(&[0xff, 0xd8, 0xff]));
+
+        // Downscaling preserves aspect ratio within max_dim
+        let oversized = vec![128u8; 3200 * 1600 * 4];
+        let (dw, dh, scaled) = downscale_rgba_if_needed(3200, 1600, &oversized, 2560);
+        assert_eq!((dw, dh), (2560, 1280));
+        assert_eq!(scaled.len(), 2560 * 1280 * 4);
     }
 
     #[test]

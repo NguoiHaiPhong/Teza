@@ -205,12 +205,15 @@ export function mapAnnotationsAfterCrop(ops: AnnotationOp[], crop: CropRect): An
   });
 }
 
-export function buildScreenshotFileName(date: Date = new Date()): string {
+export function buildScreenshotFileName(
+  date: Date = new Date(),
+  ext: "png" | "jpg" = "png",
+): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   const stamp =
     `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}_` +
     `${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
-  return `screenshot_${stamp}.png`;
+  return `screenshot_${stamp}.${ext}`;
 }
 
 export function dataUrlToPngFile(dataUrl: string, fileName: string = buildScreenshotFileName()): File {

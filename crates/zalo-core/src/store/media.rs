@@ -960,6 +960,107 @@ impl MessageStore {
         Ok(Some(plain))
     }
 
+    pub fn clear_message_saved_path(&self, thread_id: &str, msg_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE message_media
+             SET saved_user_path = NULL
+             WHERE thread_id = ?1 AND msg_id = ?2 AND saved_user_path IS NOT NULL",
+            params![thread_id, msg_id],
+        )?;
+        Ok(())
+    }
+
+    /// Batch-populate `MessageDto.saved_path` for attachment messages that have a persisted
+    /// user download/source path which still exists as a file on disk.
+    pub(super) fn enrich_messages_saved_paths_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        msgs: &mut [crate::chat::MessageDto],
+    ) -> Result<()> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        let mut by_thread: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, m) in msgs.iter().enumerate() {
+            if m.is_recalled || m.saved_path.is_some() {
+                continue;
+            }
+            let has_attachment = m
+                .attachment_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+                || m.attachment_name
+                    .as_deref()
+                    .is_some_and(|n| !n.trim().is_empty() && !n.trim().starts_with("teza-"));
+            if has_attachment {
+                by_thread.entry(m.thread_id.clone()).or_default().push(idx);
+            }
+        }
+        if by_thread.is_empty() {
+            return Ok(());
+        }
+
+        for (thread_id, indices) in by_thread {
+            let mut ids: Vec<String> = indices
+                .iter()
+                .map(|&i| msgs[i].msg_id.clone())
+                .filter(|id| !id.trim().is_empty())
+                .collect();
+            ids.sort();
+            ids.dedup();
+            if ids.is_empty() {
+                continue;
+            }
+
+            let mut resolved: HashMap<String, String> = HashMap::new();
+            for chunk in ids.chunks(200) {
+                let placeholders: Vec<String> =
+                    (0..chunk.len()).map(|i| format!("?{}", i + 2)).collect();
+                let in_clause = placeholders.join(", ");
+                let sql = format!(
+                    "SELECT msg_id, variant, saved_user_path
+                     FROM message_media
+                     WHERE thread_id = ?1
+                       AND saved_user_path IS NOT NULL
+                       AND msg_id IN ({in_clause})
+                     ORDER BY CASE WHEN variant = 'primary' THEN 0 ELSE 1 END, updated_ts DESC"
+                );
+                let mut sql_params: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(chunk.len() + 1);
+                sql_params.push(rusqlite::types::Value::Text(thread_id.clone()));
+                for id in chunk {
+                    sql_params.push(rusqlite::types::Value::Text(id.clone()));
+                }
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
+                while let Some(row) = rows.next()? {
+                    let msg_id: String = row.get(0)?;
+                    if resolved.contains_key(&msg_id) {
+                        continue;
+                    }
+                    let variant: String = row.get(1)?;
+                    let enc_path: String = row.get(2)?;
+                    let aad = message_media_aad(&thread_id, &msg_id, &variant);
+                    if let Ok(plain) = cipher.decrypt_str(&aad, &enc_path) {
+                        let trimmed = plain.trim();
+                        if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
+                            resolved.insert(msg_id, trimmed.to_string());
+                        }
+                    }
+                }
+            }
+
+            if !resolved.is_empty() {
+                for idx in indices {
+                    if let Some(p) = resolved.get(&msgs[idx].msg_id) {
+                        msgs[idx].saved_path = Some(p.clone());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn compute_media_stats(&self) -> Result<MediaVaultStatsDto> {
         let stats = self.conn.query_row(
             r#"

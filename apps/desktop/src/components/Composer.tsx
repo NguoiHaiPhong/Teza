@@ -1194,6 +1194,31 @@ export function Composer({
     });
   }, [mentionMembers]);
 
+  const prevThreadKeyRef = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    if (!threadKey) {
+      prevThreadKeyRef.current = threadKey;
+      return;
+    }
+    if (prevThreadKeyRef.current === threadKey) return;
+    prevThreadKeyRef.current = threadKey;
+    if (isLocked || hasBlockingOverlay) return;
+    const rafId = window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el || isLocked || hasBlockingOverlay) return;
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && active.closest('[data-keep-focus="true"]')) {
+        return;
+      }
+      el.focus();
+      const len = draftRef.current.length;
+      el.setSelectionRange(len, len);
+      setCursorPos(len);
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [threadKey, isLocked, hasBlockingOverlay]);
+
   useEffect(() => {
     const nextReplyId = replyTo?.msg_id ?? null;
     const shouldFocus = shouldFocusComposerOnReply(
@@ -1205,16 +1230,17 @@ export function Composer({
     prevReplyIdRef.current = nextReplyId;
     prevFocusSignalRef.current = focusSignal;
     if (!shouldFocus) return;
+    if (isLocked || hasBlockingOverlay) return;
     const rafId = window.requestAnimationFrame(() => {
       const el = textareaRef.current;
-      if (!el || isLocked) return;
+      if (!el || isLocked || hasBlockingOverlay) return;
       el.focus();
       const len = draftRef.current.length;
       el.setSelectionRange(len, len);
       setCursorPos(len);
     });
     return () => window.cancelAnimationFrame(rafId);
-  }, [replyTo?.msg_id, focusSignal]);
+  }, [replyTo?.msg_id, focusSignal, isLocked, hasBlockingOverlay]);
 
   useEffect(() => {
     if (!emojiOpen || isLocked) return;

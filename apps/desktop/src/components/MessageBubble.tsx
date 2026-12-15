@@ -19,6 +19,7 @@ import {
   CalendarClock,
   Check,
   CheckCheck,
+  CheckCircle2,
   CheckSquare,
   ChevronDown,
   ChevronRight,
@@ -30,6 +31,7 @@ import {
   Eye,
   EyeOff,
   FileText,
+  FolderOpen,
   Forward,
   Image as ImageIcon,
   Languages,
@@ -166,6 +168,7 @@ import {
   loadRecentReactions,
   recordRecentReaction,
   shouldToggleCloseReactionPopoverOnClick,
+  shouldTriggerBubbleCtrlClickReply,
   shouldTriggerBubbleDoubleClickReply,
   subscribeRecentReactions,
   summarizeBubbleReactions,
@@ -258,6 +261,8 @@ interface Props {
   onDiscardFailed?: (msgId: string) => void;
   discardDisabled?: boolean;
   onSaveFile?: (url: string, name: string, opts?: { threadId?: string; msgId?: string }) => void;
+  onOpenSavedFile?: (msg: MessageDto) => void;
+  onRevealSavedFile?: (msg: MessageDto) => void;
   onOpenExternal?: (url: string) => void;
   onOpenGroupInviteLink?: (url: string) => void;
   onReminderRsvp?: (
@@ -1384,6 +1389,8 @@ export const MessageBubble = memo(function MessageBubble({
   onDiscardFailed,
   discardDisabled = false,
   onSaveFile,
+  onOpenSavedFile,
+  onRevealSavedFile,
   onOpenExternal,
   onOpenGroupInviteLink,
   onReminderRsvp,
@@ -2601,6 +2608,40 @@ export const MessageBubble = memo(function MessageBubble({
     );
   }
 
+  const handleRowClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (selectMode && !msg.send_status) {
+      onToggleSelect?.(msg.msg_id, e.shiftKey);
+      return;
+    }
+    if (!e.ctrlKey) return;
+    const target = e.target instanceof Element ? e.target : null;
+    const isInteractiveTarget = Boolean(
+      target?.closest(
+        'a, button, input, textarea, select, audio, video, [contenteditable="true"], [data-no-dblclick-reply="true"]',
+      ),
+    );
+    const selectedText = window.getSelection()?.toString() ?? "";
+    if (
+      shouldTriggerBubbleCtrlClickReply({
+        selectMode,
+        isRecalled: msg.is_recalled,
+        hasSendStatus: Boolean(msg.send_status),
+        isInteractiveTarget,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+        button: e.button,
+        selectedText,
+      })
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      window.getSelection()?.removeAllRanges();
+      onReply(msg);
+    }
+  };
+
   const handleRowDoubleClick = (e: ReactMouseEvent<HTMLDivElement>) => {
     const target = e.target instanceof Element ? e.target : null;
     const isInteractiveTarget = Boolean(
@@ -2649,11 +2690,7 @@ export const MessageBubble = memo(function MessageBubble({
       ref={rowRef}
       id={`msg-${msg.msg_id}`}
       data-msg-row-id={msg.msg_id}
-      onClick={
-        selectMode && !msg.send_status
-          ? (e) => onToggleSelect?.(msg.msg_id, e.shiftKey)
-          : undefined
-      }
+      onClick={handleRowClick}
       onDoubleClick={handleRowDoubleClick}
       onMouseEnter={
         canInteractReactions
@@ -3633,39 +3670,92 @@ export const MessageBubble = memo(function MessageBubble({
               onShowNotice={onShowNotice}
             />
           ) : safeDownloadUrl && onSaveFile ? (
-            <button
-              type="button"
-              onClick={(e) => {
-                if (selectMode) return;
-                e.stopPropagation();
-                onSaveFile(safeDownloadUrl, msg.attachment_name || "download", {
-                  threadId: msg.thread_id,
-                  msgId: msg.msg_id,
-                });
-              }}
-              title={t("clickToDownloadFile")}
-              className="mb-1 flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition hover:brightness-95"
-              style={{ background: "var(--card-bg)" }}
-            >
-              <FileText
-                className="h-5 w-5 shrink-0"
-                style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
-              />
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-[13.5px] font-medium">
-                  {msg.attachment_name || t("attachedFileTitle")}
-                </div>
-                <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                  {t("attachedFileHint")}
-                </div>
-              </div>
-              <span
-                className="rounded-lg p-1.5"
-                style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
+            msg.saved_path && onOpenSavedFile ? (
+              <div
+                className="mb-1 flex w-full items-center gap-1 rounded-xl pr-1.5"
+                style={{ background: "var(--card-bg)" }}
               >
-                <Download className="h-4 w-4" />
-              </span>
-            </button>
+                <button
+                  type="button"
+                  data-testid="msg-saved-file-open-btn"
+                  onClick={(e) => {
+                    if (selectMode) return;
+                    e.stopPropagation();
+                    onOpenSavedFile(msg);
+                  }}
+                  title={`${t("clickToOpenSavedFile")}\n${msg.saved_path}`}
+                  className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-3 py-2 text-left transition hover:brightness-95"
+                >
+                  <FileText
+                    className="h-5 w-5 shrink-0"
+                    style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[13.5px] font-medium">
+                      {msg.attachment_name || t("attachedFileTitle")}
+                    </div>
+                    <div
+                      className="flex items-center gap-1 text-xs"
+                      style={{ color: "var(--status-success-text)" }}
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{t("attachedFileSavedHint")}</span>
+                    </div>
+                  </div>
+                </button>
+                {onRevealSavedFile && (
+                  <button
+                    type="button"
+                    data-testid="msg-saved-file-reveal-btn"
+                    onClick={(e) => {
+                      if (selectMode) return;
+                      e.stopPropagation();
+                      onRevealSavedFile(msg);
+                    }}
+                    title={t("revealSavedFileFolder")}
+                    aria-label={t("revealSavedFileFolder")}
+                    className="hover-surface shrink-0 rounded-lg p-1.5 transition"
+                    style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
+                  >
+                    <FolderOpen className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={(e) => {
+                  if (selectMode) return;
+                  e.stopPropagation();
+                  onSaveFile(safeDownloadUrl, msg.attachment_name || "download", {
+                    threadId: msg.thread_id,
+                    msgId: msg.msg_id,
+                  });
+                }}
+                title={t("clickToDownloadFile")}
+                className="mb-1 flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition hover:brightness-95"
+                style={{ background: "var(--card-bg)" }}
+              >
+                <FileText
+                  className="h-5 w-5 shrink-0"
+                  style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[13.5px] font-medium">
+                    {msg.attachment_name || t("attachedFileTitle")}
+                  </div>
+                  <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                    {t("attachedFileHint")}
+                  </div>
+                </div>
+                <span
+                  className="rounded-lg p-1.5"
+                  style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
+                >
+                  <Download className="h-4 w-4" />
+                </span>
+              </button>
+            )
           ) : (
             <div
               className="mb-1 flex items-center gap-2.5 rounded-xl px-3 py-2"

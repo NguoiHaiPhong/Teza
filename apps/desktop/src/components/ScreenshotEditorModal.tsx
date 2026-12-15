@@ -403,12 +403,7 @@ export function ScreenshotEditorModal({
     return { x: 0, y: 0, w: natSize.w, h: natSize.h };
   }, [tool, cropDraft, appliedCrop, natSize]);
 
-  const exportPng = useCallback(async (): Promise<{
-    file: File;
-    dataUrl: string;
-    fileName: string;
-    sizeBytes: number;
-  }> => {
+  const exportPng = useCallback(async () => {
     if (!imgEl || natSize.w <= 0 || natSize.h <= 0) {
       throw new Error("Ảnh chưa sẵn sàng để xuất");
     }
@@ -452,23 +447,43 @@ export function ScreenshotEditorModal({
         : rect;
     renderAnnotatedCanvas(ctx, imgEl, off.width, off.height, pendingOps, cropArg);
 
-    const blob = await new Promise<Blob>((resolve, reject) => {
-      off.toBlob(
-        (b) => (b ? resolve(b) : reject(new Error("Không thể đóng gói PNG"))),
-        "image/png",
-      );
-    });
-    const dataUrl = off.toDataURL("image/png");
-    const fileName = buildScreenshotFileName();
-    const file = new File([blob], fileName, { type: "image/png" });
-    return { file, dataUrl, fileName, sizeBytes: file.size };
+    // Encode once via async `toBlob` (eliminating the redundant synchronous `toDataURL` re-encode).
+    // Use high-quality JPEG (0.92) for medium/large opaque desktop captures so Zalo uploads finish
+    // in 1-2 chunks instead of 10-20 chunks; keep lossless PNG for small crops or clipboard/save.
+    const exportCanvasBlob = async (preferJpeg: boolean) => {
+      const useJpeg = preferJpeg && off.width * off.height > 400_000;
+      const mime = useJpeg ? "image/jpeg" : "image/png";
+      const ext: "jpg" | "png" = useJpeg ? "jpg" : "png";
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        off.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error("Không thể đóng gói ảnh"))),
+          mime,
+          useJpeg ? 0.92 : undefined,
+        );
+      });
+      const fileName = buildScreenshotFileName(new Date(), ext);
+      const file = new File([blob], fileName, { type: mime });
+      return { blob, file, fileName, sizeBytes: file.size };
+    };
+
+    const blobToDataUrl = (blob: Blob): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+        reader.onerror = () => reject(new Error("Không thể đọc dữ liệu ảnh"));
+        reader.readAsDataURL(blob);
+      });
+
+    return { exportCanvasBlob, blobToDataUrl };
   }, [imgEl, natSize, textDraft, ops, color, sizeIdx, resScale, effectiveExportRect]);
 
   const handleCopy = useCallback(async () => {
     if (busyAction || !imgEl) return;
     setBusyAction("copy");
     try {
-      const { dataUrl } = await exportPng();
+      const { exportCanvasBlob, blobToDataUrl } = await exportPng();
+      const { blob } = await exportCanvasBlob(false);
+      const dataUrl = await blobToDataUrl(blob);
       await copyImageReliable(dataUrl);
       showTransientNotice(t("screenshotCopiedNotice"));
     } catch (err) {
@@ -482,7 +497,9 @@ export function ScreenshotEditorModal({
     if (busyAction || !imgEl) return;
     setBusyAction("save");
     try {
-      const { dataUrl, fileName } = await exportPng();
+      const { exportCanvasBlob, blobToDataUrl } = await exportPng();
+      const { blob, fileName } = await exportCanvasBlob(false);
+      const dataUrl = await blobToDataUrl(blob);
       const savedPath = await bridge.saveRemoteFile(dataUrl, fileName);
       if (savedPath) {
         showTransientNotice(t("screenshotSavedNotice"));
@@ -498,7 +515,9 @@ export function ScreenshotEditorModal({
     if (busyAction || !imgEl) return;
     setBusyAction("attach");
     try {
-      const { file, dataUrl, fileName, sizeBytes } = await exportPng();
+      const { exportCanvasBlob } = await exportPng();
+      const { file, fileName, sizeBytes } = await exportCanvasBlob(true);
+      const previewUrl = URL.createObjectURL(file);
       const attached = await onAttach(
         {
           kind: "raw",
@@ -506,11 +525,15 @@ export function ScreenshotEditorModal({
           fileName,
           sizeBytes,
           isImage: true,
-          previewUrl: dataUrl,
+          previewUrl,
+          skipNormalize: true,
         },
         caption.trim(),
       );
-      if (attached === false) return;
+      if (attached === false) {
+        URL.revokeObjectURL(previewUrl);
+        return;
+      }
       onClose();
     } catch (err) {
       onError(err);
@@ -523,7 +546,8 @@ export function ScreenshotEditorModal({
     if (busyAction || !imgEl) return;
     setBusyAction("send");
     try {
-      const { file, dataUrl, fileName, sizeBytes } = await exportPng();
+      const { exportCanvasBlob } = await exportPng();
+      const { file, fileName, sizeBytes } = await exportCanvasBlob(true);
       const sent = await onSend(
         {
           kind: "raw",
@@ -531,7 +555,8 @@ export function ScreenshotEditorModal({
           fileName,
           sizeBytes,
           isImage: true,
-          previewUrl: dataUrl,
+          previewUrl: null,
+          skipNormalize: true,
         },
         caption.trim(),
       );

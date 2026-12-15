@@ -741,12 +741,14 @@ pub(crate) async fn capture_screen(
 #[tauri::command]
 pub(crate) async fn capture_screen_region(
     app: AppHandle,
+    state: State<'_, AppState>,
     hide_window: Option<bool>,
     labels: Option<screenshot::RegionOverlayLabels>,
 ) -> Result<screenshot::RegionCaptureDto, String> {
     let main_win = app.get_window("main");
     let mut hid_window = false;
     let should_hide = hide_window.unwrap_or(true);
+    let capture_dir = state.paths.root.join("tmp_captures");
 
     if should_hide {
         if let Some(ref win) = main_win {
@@ -764,10 +766,20 @@ pub(crate) async fn capture_screen_region(
     }
 
     let overlay_labels = labels.unwrap_or_default();
-    let res = tokio::task::spawn_blocking(move || screenshot::capture_screen_region(overlay_labels))
-        .await
-        .map_err(|e| format!("Lỗi tác vụ chụp vùng màn hình: {e}"))
-        .and_then(|inner| inner);
+    let res = tokio::task::spawn_blocking(move || {
+        screenshot::capture_screen_region(overlay_labels, Some(capture_dir))
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ chụp vùng màn hình: {e}"))
+    .and_then(|inner| inner);
+
+    if let Ok(ref dto) = res {
+        if let Some(ref fpath) = dto.file_path {
+            if let Ok(mut approved) = state.approved_attachment_paths.lock() {
+                crate::record_approved_attachment_path(&mut approved, std::path::Path::new(fpath));
+            }
+        }
+    }
 
     if hid_window {
         if let Some(ref win) = main_win {

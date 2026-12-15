@@ -5782,6 +5782,7 @@ pub fn parse_chat_message(
             reaction_actors: Vec::new(),
             text_styles: None,
             ttl_ms,
+            saved_path: None,
         });
     }
 
@@ -5837,6 +5838,7 @@ pub fn parse_chat_message(
         reaction_actors: Vec::new(),
         text_styles,
         ttl_ms,
+        saved_path: None,
     })
 }
 

@@ -2110,6 +2110,7 @@ impl MessageStore {
             reaction_actors,
             text_styles,
             ttl_ms,
+            saved_path: None,
         })
     }
 
@@ -4255,7 +4256,9 @@ impl MessageStore {
             }
             out
         };
-        Ok((normalize_rows(media_rows), normalize_rows(file_rows)))
+        let mut out_files = normalize_rows(file_rows);
+        Self::enrich_messages_saved_paths_with_conn(conn, cipher, &mut out_files)?;
+        Ok((normalize_rows(media_rows), out_files))
     }
 
     pub fn list_thread_media(
@@ -4484,6 +4487,7 @@ impl MessageStore {
         )?;
         msgs.reverse();
         Self::enrich_messages_quotes_with_conn(conn, cipher, &mut msgs)?;
+        Self::enrich_messages_saved_paths_with_conn(conn, cipher, &mut msgs)?;
         Ok(msgs)
     }
 
@@ -4654,6 +4658,7 @@ impl MessageStore {
         };
         msgs.reverse();
         Self::enrich_messages_quotes_with_conn(conn, cipher, &mut msgs)?;
+        Self::enrich_messages_saved_paths_with_conn(conn, cipher, &mut msgs)?;
         Ok(msgs)
     }
 
@@ -4752,6 +4757,7 @@ impl MessageStore {
         }
         msgs.extend(after);
         Self::enrich_messages_quotes_with_conn(conn, cipher, &mut msgs)?;
+        Self::enrich_messages_saved_paths_with_conn(conn, cipher, &mut msgs)?;
         Ok((msgs, has_newer))
     }
 

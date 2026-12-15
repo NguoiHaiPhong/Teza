@@ -247,7 +247,7 @@ export function useTimelineDragSelect({
   const handleTimelineMouseDown = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
       if (!enabledRef.current) return;
-      if (e.button !== 0 || e.altKey || e.metaKey) return;
+      if (e.button !== 0 || e.altKey || e.metaKey || e.ctrlKey) return;
       if (selectModeRef.current && e.shiftKey) return;
 
       const scroller = scrollContainerRef.current;

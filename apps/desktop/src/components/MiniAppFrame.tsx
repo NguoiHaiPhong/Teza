@@ -79,14 +79,18 @@ function readThemePalettePayload(theme: ThemeMode) {
   }
   const style = window.getComputedStyle(document.documentElement);
   const readVar = (name: string) => style.getPropertyValue(name).trim();
-  const colorMode: "light" | "dark" = theme === "light" ? "light" : "dark";
   const vars: Record<string, string> = {
     "--accent": readVar("--accent"),
     "--accent-soft": readVar("--accent-soft"),
     "--text-on-accent": readVar("--text-on-accent"),
     "--bg-stage": readVar("--bg-stage"),
     "--bg-sidebar": readVar("--bg-sidebar"),
-    "--bg-surface": colorMode === "light" ? "#faf7f2" : readVar("--bg-surface"),
+    "--bg-surface":
+      theme === "light"
+        ? "#faf7f2"
+        : theme === "zalo-light"
+          ? "#ffffff"
+          : readVar("--bg-surface"),
     "--text-primary": readVar("--text-primary"),
     "--text-secondary": readVar("--text-secondary"),
     "--border-subtle": readVar("--border-subtle"),

@@ -2639,6 +2639,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "futures-util",
+ "jpeg-encoder",
  "minisign-verify",
  "png",
  "ring",

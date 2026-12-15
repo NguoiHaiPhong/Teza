@@ -507,6 +507,7 @@ mod tests {
                 }],
                 text_styles: None,
                 ttl_ms: 86_400_000,
+                saved_path: None,
             },
             MessageDto {
                 msg_id: "m102".into(),
@@ -532,6 +533,7 @@ mod tests {
                 reaction_actors: vec![],
                 text_styles: None,
                 ttl_ms: 604_800_000,
+                saved_path: None,
             },
         ];
         (thread, msgs)

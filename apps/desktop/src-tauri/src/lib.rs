@@ -15,6 +15,7 @@ mod runtime;
 mod scheduler;
 mod screen_shake;
 mod screenshot;
+mod taskbar_badge;
 mod webapp_accounts;
 #[cfg(test)]
 mod tests;
@@ -211,6 +212,7 @@ pub fn run() {
         mcp_bridge,
         miniapps,
         lan_presence,
+        taskbar_badge: Arc::new(Mutex::new(taskbar_badge::TaskbarBadgeState::default())),
     };
 
     let builder = tauri::Builder::default();
@@ -350,6 +352,8 @@ pub fn run() {
             commands::media::save_remote_files_batch,
             commands::media::open_saved_file,
             commands::media::reveal_saved_file,
+            commands::media::open_message_saved_file,
+            commands::media::reveal_message_saved_file,
             commands::media::fetch_image_data_url,
             commands::media::fetch_zinstant_content,
             commands::media::fetch_xml_file_text,
@@ -395,6 +399,7 @@ pub fn run() {
             commands::settings::app_check_update,
             commands::settings::app_install_update,
             commands::settings::app_set_close_to_tray,
+            taskbar_badge::app_set_unread_badge,
             commands::settings::app_set_passcode_locked,
             commands::settings::app_get_passcode_locked,
             commands::popout::open_chat_popout_window,
@@ -657,7 +662,7 @@ pub fn run() {
             let quit_item = MenuItem::with_id(app, "quit", "Thoát Teza", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
             let exit_flag = allow_exit.clone();
-            let mut tray = TrayIconBuilder::new()
+            let mut tray = TrayIconBuilder::with_id(taskbar_badge::MAIN_TRAY_ID)
                 .tooltip("Teza")
                 .menu(&menu)
                 .show_menu_on_left_click(false)

@@ -25,6 +25,7 @@ import {
   loadRecentReactions,
   recordRecentReaction,
   shouldToggleCloseReactionPopoverOnClick,
+  shouldTriggerBubbleCtrlClickReply,
   shouldTriggerBubbleDoubleClickReply,
   subscribeRecentReactions,
   summarizeBubbleReactions,
@@ -111,7 +112,7 @@ test("computeReactionPopoverPosition opens above by default, flips below near to
   assert.ok(narrow.left + narrow.width <= 320 - 12);
 });
 
-test("shouldTriggerBubbleDoubleClickReply replies on row background and non-selected bubble area without hijacking text selection or buttons", () => {
+test("shouldTriggerBubbleDoubleClickReply only replies on empty row background so bubble text selection is never hijacked", () => {
   // Empty row background beside bubble -> always reply
   assert.equal(
     shouldTriggerBubbleDoubleClickReply({
@@ -125,7 +126,7 @@ test("shouldTriggerBubbleDoubleClickReply replies on row background and non-sele
     true,
   );
 
-  // Bubble padding / image with no text selected -> reply
+  // Inside bubble (even with no selection yet) -> do NOT trigger double-click reply
   assert.equal(
     shouldTriggerBubbleDoubleClickReply({
       selectMode: false,
@@ -135,7 +136,7 @@ test("shouldTriggerBubbleDoubleClickReply replies on row background and non-sele
       isRowBackground: false,
       selectedText: "",
     }),
-    true,
+    false,
   );
 
   // Double-clicking a word inside readable text -> preserve word selection
@@ -198,6 +199,69 @@ test("shouldTriggerBubbleDoubleClickReply replies on row background and non-sele
     }),
     false,
   );
+});
+
+test("shouldTriggerBubbleCtrlClickReply triggers on plain Ctrl+Left-Click without conflicting with links, selection, or selectMode", () => {
+  assert.equal(
+    shouldTriggerBubbleCtrlClickReply({
+      selectMode: false,
+      isRecalled: false,
+      hasSendStatus: false,
+      isInteractiveTarget: false,
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      button: 0,
+      selectedText: "",
+    }),
+    true,
+  );
+
+  // Plain click without Ctrl -> false
+  assert.equal(
+    shouldTriggerBubbleCtrlClickReply({
+      selectMode: false,
+      isRecalled: false,
+      hasSendStatus: false,
+      isInteractiveTarget: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      button: 0,
+      selectedText: "",
+    }),
+    false,
+  );
+
+  // Ctrl+Click on link/button, active text selection, selectMode, or recalled -> false
+  for (const override of [
+    { isInteractiveTarget: true },
+    { selectedText: "selected" },
+    { selectMode: true },
+    { isRecalled: true },
+    { hasSendStatus: true },
+    { shiftKey: true },
+    { button: 2 },
+  ]) {
+    assert.equal(
+      shouldTriggerBubbleCtrlClickReply({
+        selectMode: false,
+        isRecalled: false,
+        hasSendStatus: false,
+        isInteractiveTarget: false,
+        ctrlKey: true,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        button: 0,
+        selectedText: "",
+        ...override,
+      }),
+      false,
+    );
+  }
 });
 
 test("hover reaction dwell timing and movement threshold prevent accidental flicker while passing over bubbles", () => {

@@ -15504,3 +15504,79 @@ fn load_messages_auto_enriches_legacy_attachment_quotes_from_sqlite_and_respects
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn load_messages_populates_existing_saved_path_and_skips_missing_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-saved-path-enrich-{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let db_path = dir.join("store.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t-saved-files".into(),
+            title: "Tài liệu dự án".into(),
+            kind: ThreadKind::Direct,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let real_file = dir.join("BaoCao.xlsx");
+    std::fs::write(&real_file, b"xlsx-bytes").unwrap();
+    let missing_file = dir.join("DaBiXoa.pdf");
+
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-exists".into(),
+            thread_id: "t-saved-files".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Tập tin] BaoCao.xlsx".into(),
+            msg_type: "share.file".into(),
+            ts: 1_796_200_001_000,
+            attachment_url: Some("https://f10-zpc.zdn.vn/BaoCao.xlsx".into()),
+            attachment_name: Some("BaoCao.xlsx".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-missing".into(),
+            thread_id: "t-saved-files".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Tập tin] DaBiXoa.pdf".into(),
+            msg_type: "share.file".into(),
+            ts: 1_796_200_002_000,
+            attachment_url: Some("https://f10-zpc.zdn.vn/DaBiXoa.pdf".into()),
+            attachment_name: Some("DaBiXoa.pdf".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let real_str = real_file.to_string_lossy().into_owned();
+    let missing_str = missing_file.to_string_lossy().into_owned();
+    store
+        .set_message_saved_path("t-saved-files", "m-exists", &real_str)
+        .unwrap();
+    store
+        .set_message_saved_path("t-saved-files", "m-missing", &missing_str)
+        .unwrap();
+
+    let loaded = store.load_messages("t-saved-files", None, 10).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[0].saved_path.as_deref(), Some(real_str.as_str()));
+    assert_eq!(loaded[1].saved_path, None);
+
+    store
+        .clear_message_saved_path("t-saved-files", "m-exists")
+        .unwrap();
+    let after_clear = store.load_messages("t-saved-files", None, 10).unwrap();
+    assert_eq!(after_clear[0].saved_path, None);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

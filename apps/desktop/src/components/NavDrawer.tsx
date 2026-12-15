@@ -202,6 +202,7 @@ export function NavDrawer({
     "night-blue": t("themeNightBlue"),
     dark: t("themeDarkViolet"),
     light: t("themeLight"),
+    "zalo-light": t("themeZaloLight"),
   };
 
   const statusText =

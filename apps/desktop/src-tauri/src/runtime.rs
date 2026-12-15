@@ -242,6 +242,7 @@ pub struct AppState {
     pub mcp_bridge: Arc<mcp_bridge::TezaMcpBridge>,
     pub miniapps: Arc<crate::commands::miniapps::MiniAppManager>,
     pub lan_presence: Arc<crate::lan_presence::LanPresenceManager>,
+    pub taskbar_badge: Arc<Mutex<crate::taskbar_badge::TaskbarBadgeState>>,
 }
 
 impl std::ops::Deref for AppState {

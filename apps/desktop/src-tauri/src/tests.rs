@@ -329,6 +329,20 @@ fn mark_of_the_web_ads_path_appends_zone_identifier() {
         ads.to_string_lossy(),
         r"C:\Users\Demo\Downloads\report.pdf:Zone.Identifier"
     );
+    assert!(super::commands::media::should_apply_mark_of_the_web(p));
+    assert!(super::commands::media::should_apply_mark_of_the_web(Path::new(r"C:\a\setup.exe")));
+    for excel in [
+        r"C:\a\report.xls",
+        r"C:\a\report.xlsx",
+        r"C:\a\macro.xlsm",
+        r"C:\a\binary.xlsb",
+        r"C:\a\tpl.xltm",
+    ] {
+        assert!(
+            !super::commands::media::should_apply_mark_of_the_web(Path::new(excel)),
+            "Excel workbook should not be tagged with Zone.Identifier: {excel}"
+        );
+    }
 }
 
 #[test]

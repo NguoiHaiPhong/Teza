@@ -146,6 +146,7 @@ import type {
   RelayTestResult,
   ReminderRsvpListDto,
   ReviewPendingMembersResultDto,
+  SavedFileOpenResultDto,
   SavedFileResultDto,
   ScheduledMessageDto,
   ScreenCaptureDto,
@@ -3026,6 +3027,14 @@ export const bridge = {
     if (!isTauri()) return;
     return invoke("reveal_saved_file", { path });
   },
+  async openMessageSavedFile(threadId: string, msgId: string): Promise<SavedFileOpenResultDto> {
+    if (!isTauri()) return { status: "missing", path: null };
+    return invoke<SavedFileOpenResultDto>("open_message_saved_file", { threadId, msgId });
+  },
+  async revealMessageSavedFile(threadId: string, msgId: string): Promise<SavedFileOpenResultDto> {
+    if (!isTauri()) return { status: "missing", path: null };
+    return invoke<SavedFileOpenResultDto>("reveal_message_saved_file", { threadId, msgId });
+  },
   async fetchImageDataUrl(url: string): Promise<string> {
     const trimmed = url.trim();
     if (
@@ -3356,6 +3365,19 @@ export const bridge = {
   async setCloseToTray(enabled: boolean): Promise<void> {
     if (!isTauri()) return;
     return invoke("app_set_close_to_tray", { enabled });
+  },
+  async setUnreadBadge(
+    windowUnread: number,
+    totalUnread?: number | null,
+    isLocked?: boolean,
+  ): Promise<void> {
+    if (!isTauri()) return;
+    return invoke("app_set_unread_badge", {
+      windowUnread: Math.max(0, Math.floor(windowUnread)),
+      totalUnread:
+        typeof totalUnread === "number" ? Math.max(0, Math.floor(totalUnread)) : null,
+      isLocked: Boolean(isLocked),
+    });
   },
   async appSetPasscodeLocked(locked: boolean): Promise<void> {
     if (!isTauri()) return;

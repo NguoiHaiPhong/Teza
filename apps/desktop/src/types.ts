@@ -1,4 +1,4 @@
-export type ThemeMode = "triforce" | "night-blue" | "dark" | "light";
+export type ThemeMode = "triforce" | "night-blue" | "dark" | "light" | "zalo-light";
 
 export type TranslateProvider = "deepl";
 
@@ -337,6 +337,12 @@ export interface MessageDto {
   send_retry_attempt?: number;
   send_retry_max?: number;
   ttl_ms?: number;
+  saved_path?: string | null;
+}
+
+export interface SavedFileOpenResultDto {
+  status: "opened" | "revealed_unsafe" | "revealed" | "missing";
+  path: string | null;
 }
 
 export interface MessagesAroundResult {
@@ -459,6 +465,7 @@ export type PendingAttachment =
       sizeBytes: number;
       isImage: boolean;
       previewUrl?: string | null;
+      skipNormalize?: boolean;
     }
   | {
       id?: string;
@@ -468,6 +475,7 @@ export type PendingAttachment =
       sizeBytes: number;
       isImage: boolean;
       previewUrl: string | null;
+      skipNormalize?: boolean;
     };
 
 export interface MonitorInfoDto {
@@ -505,6 +513,9 @@ export interface RegionCaptureDto {
   height: number;
   monitors: MonitorInfoDto[];
   active_monitor_index: number | null;
+  file_path?: string | null;
+  file_name?: string | null;
+  size_bytes?: number | null;
 }
 
 export type DownloadStage = "downloading" | "saving" | "done" | "cancelled" | "error";

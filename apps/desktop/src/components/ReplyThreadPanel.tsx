@@ -95,6 +95,8 @@ interface Props {
   hasBlockingOverlay?: boolean;
   getSenderAvatar?: (senderId: string) => string | undefined;
   onSaveFile?: (url: string, name: string, opts?: { threadId?: string; msgId?: string }) => void;
+  onOpenSavedFile?: (msg: MessageDto) => void;
+  onRevealSavedFile?: (msg: MessageDto) => void;
   onOpenExternal?: (url: string) => void;
   onRetrySend?: (msg: MessageDto) => void;
   onDiscardFailed?: (msgId: string) => void;
@@ -204,6 +206,8 @@ export function ReplyThreadPanel({
   hasBlockingOverlay = false,
   getSenderAvatar,
   onSaveFile,
+  onOpenSavedFile,
+  onRevealSavedFile,
   onOpenExternal,
   onRetrySend,
   onDiscardFailed,
@@ -629,6 +633,8 @@ export function ReplyThreadPanel({
                   onHideTranslation={onHideTranslation}
                   onTogglePin={onTogglePin}
                   onSaveFile={onSaveFile}
+                  onOpenSavedFile={onOpenSavedFile}
+                  onRevealSavedFile={onRevealSavedFile}
                   onOpenExternal={onOpenExternal}
                   onReminderRsvp={onReminderRsvp}
                   onVotePoll={onVotePoll}
