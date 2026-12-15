@@ -2,6 +2,20 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.23] - 2026-12-15
+
+### Trải nghiệm soạn thảo & Sao chép tin nhắn
+- **Tự động focus vào ô soạn thảo khi dán hoặc đính kèm ảnh/tệp:** Khi dán ảnh từ clipboard (`Ctrl+V`), kéo-thả tệp, chọn tệp đính kèm, dán bảng Excel dạng ảnh/XML, hoặc bấm Đính kèm từ trình chỉnh sửa ảnh chụp màn hình, Teza tự động đặt con trỏ sẵn vào ô nhập chú thích để gõ nội dung hoặc nhấn `Enter` gửi ngay lập tức không cần click tay (vẫn giữ nguyên vị trí con trỏ nếu đang gõ sẵn bên trong ô nhập).
+- **Chặn triệt để lỗi copy tin nhắn dính 7 biểu tượng cảm xúc:** Gắn thuộc tính chặn chọn/chặn sao chép (`data-no-copy="true"`, `user-select: none`) cho thanh 7 biểu tượng reaction nổi khi rê chuột ở cả tin nhắn đơn và album ảnh, ô avatar nhóm và nút *"N trả lời · Xem luồng"*; đồng thời bổ sung bộ lọc `onCopy` sạch cho cửa sổ luồng trả lời (`ReplyThreadPanel`).
+
+### Bảng Thông tin Hội thoại mới — Gọn gàng & Kéo chỉnh độ rộng
+- **Cho phép kéo chỉnh độ rộng bảng thông tin (`280px – 560px`):** Bổ sung thanh kéo dọc ở mép trái bảng thông tin (tự giới hạn không lấn khung chat, nháy đúp vào thanh kéo để đặt lại mặc định `340px`, lưu bền cấu hình trên máy). Lưới ảnh trong tab **Ảnh** tự động điều chỉnh số cột (3 → 4 → 5 ảnh/hàng) theo độ rộng bảng.
+- **Tái cấu trúc bố cục theo thứ tự ưu tiên:**
+  - Chỉ ghim thanh tiêu đề trên cùng; đưa toàn bộ khối Hồ sơ + 4 nút thao tác nhanh + vùng thao tác cuối trang (Xóa lịch sử, Rời nhóm) vào chung 1 vùng cuộn thống nhất giúp không gian xem rộng thoáng hơn hẳn trên màn hình laptop.
+  - Đưa **Kho Ảnh · Tệp · Link** lên ưu tiên hàng đầu và mở sẵn ngay dưới 4 nút nhanh, tích hợp gọn thông tin dung lượng cục bộ cùng nút **Kho Media** / **Dọn dẹp**.
+  - Thu gọn mặc định các mục phụ ít dùng hơn (**Bảng tin nhóm / Nhắc hẹn**, **Thành viên nhóm** kèm nút `+ Thêm` ngay tiêu đề, và mục **Thiết lập & Quản trị** gộp *Tin nhắn tự xóa TTL* cùng *Quản trị nhóm & Mini App*); tự động bung mở khi nhảy nhanh tới cài đặt TTL.
+  - Gộp `ID` thành nút pill sao chép 1 chạm kèm nút **Xem hồ sơ** cùng hàng.
+
 ## [0.14.22] - 2026-12-15
 
 ### Giao diện & Chủ đề

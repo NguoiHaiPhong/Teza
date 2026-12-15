@@ -2634,7 +2634,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litechat-desktop"
-version = "0.14.22"
+version = "0.14.23"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2663,7 +2663,7 @@ dependencies = [
 
 [[package]]
 name = "litechat-relay"
-version = "0.14.22"
+version = "0.14.23"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5178,7 +5178,7 @@ dependencies = [
 
 [[package]]
 name = "teza-call"
-version = "0.14.22"
+version = "0.14.23"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5195,7 +5195,7 @@ dependencies = [
 
 [[package]]
 name = "teza-hub"
-version = "0.14.22"
+version = "0.14.23"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5217,7 +5217,7 @@ dependencies = [
 
 [[package]]
 name = "teza-sqlite3mc"
-version = "0.14.22"
+version = "0.14.23"
 dependencies = [
  "cc",
  "rusqlite",
@@ -5226,7 +5226,7 @@ dependencies = [
 
 [[package]]
 name = "teza-video"
-version = "0.14.22"
+version = "0.14.23"
 dependencies = [
  "anyhow",
  "serde",
@@ -6530,7 +6530,7 @@ dependencies = [
 
 [[package]]
 name = "zalo-core"
-version = "0.14.22"
+version = "0.14.23"
 dependencies = [
  "aes",
  "aes-gcm",
