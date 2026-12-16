@@ -46,7 +46,9 @@ use crate::commands::media::{
 use crate::commands::phone_sync::{PhoneSyncRuntime, Sync2WsEvent};
 use crate::commands::sync::GDriveRuntime;
 use crate::delta::{emit_core_delta_for_app, CoreDeltaOp, ThreadDeltaPatch};
-use crate::{call, local_api, mcp_bridge, notify_popup, scheduler, webapp_accounts};
+use crate::{
+    call, capture_overlay, local_api, mcp_bridge, notify_popup, scheduler, webapp_accounts,
+};
 
 pub(crate) const MAX_STAGED_RAW_UPLOADS: usize = 16;
 pub(crate) const STAGED_RAW_UPLOAD_TTL_MS: i64 = 30 * 60 * 1000;
@@ -219,6 +221,7 @@ pub struct AppState {
     pub allow_exit: Arc<AtomicBool>,
     pub passcode_locked: Arc<AtomicBool>,
     pub notify_popup: notify_popup::NotifyPopupController,
+    pub capture_overlay: capture_overlay::CaptureOverlayController,
     pub webapp_op_lock: Arc<Mutex<()>>,
     pub webapp_epoch: Arc<AtomicU64>,
     pub webapp_base_urls: Arc<Mutex<HashMap<String, String>>>,
@@ -592,10 +595,10 @@ pub(crate) async fn cancel_all_upload_flags(
 }
 
 pub(crate) fn expired_code(err: &anyhow::Error) -> Option<i64> {
-    match err.downcast_ref::<SessionError>() {
+    err.chain().find_map(|cause| match cause.downcast_ref::<SessionError>() {
         Some(SessionError::Expired { code }) => Some(*code),
         _ => None,
-    }
+    })
 }
 
 pub(crate) async fn rebind_store_and_reader(

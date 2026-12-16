@@ -93,9 +93,11 @@ import {
   BUZZ_COOLDOWN_MS,
   BUZZ_TEXT,
   type BuzzStreakMap,
+  computeBuzzCooldownSec,
   evaluateIncomingBuzzEffect,
   isBuzzMessage,
   playBuzzSound,
+  pruneExpiredBuzzCooldowns,
   recordIncomingBuzz,
   resetBuzzStreak,
 } from "./utils/buzz";
@@ -149,6 +151,10 @@ import {
 } from "./utils/automationHelpers";
 import { stripAntigravityAuthMarker } from "./utils/antigravity";
 import {
+  formatTranslateProviderLabel,
+  splitNewestFirstTranslateWaves,
+} from "./utils/translateBatch";
+import {
   computeTotalUnreadBadge,
   formatNotificationContent,
   isMessageRecentForNotification,
@@ -184,7 +190,13 @@ import {
   shouldAutoMarkReadOnFocus,
   upsertMsg,
 } from "./utils/threadState";
-import { isImeComposingEvent, matchesSearchQuery, scoreSearchMatch } from "./utils/searchNormalize";
+import {
+  compareThreadSearchRank,
+  isImeComposingEvent,
+  matchesSearchQuery,
+  normalizeSearchEpochMs,
+  scoreSearchMatch,
+} from "./utils/searchNormalize";
 import { resolveClearCategoryTarget } from "./utils/folderCategoryBar";
 import ConversationCategoryBar from "./components/ConversationCategoryBar";
 import {
@@ -338,6 +350,7 @@ import {
   removeOutboxEntry,
   removeStagedAttachmentAt,
   runAttachmentSendWithAutoRetry,
+  shouldRegenerateAttachmentClientIdOnRetry,
   summarizeThreadOutbox,
   updateOutboxRetryState,
   upsertOutboxEntry,
@@ -360,10 +373,12 @@ import {
   resolveAppRailFolderClick,
   supportsFolderKeyUnreadFilter,
 } from "./utils/folderUnreadFilter";
+import { buildScreenshotFileName } from "./utils/screenshotEditor";
 import {
-  buildScreenshotFileName,
-  dataUrlToPngFile,
-} from "./utils/screenshotEditor";
+  DEFAULT_CAPTURE_HIDE_HOTKEY,
+  DEFAULT_CAPTURE_INCLUDE_HOTKEY,
+  matchesCaptureHotkeyEvent,
+} from "./utils/captureHotkeys";
 import {
   extractVideoMetaFromFile,
   extractVideoMetaFromUrl,
@@ -536,6 +551,7 @@ const FindUserModal = lazy(() =>
 const FolderEditorModal = lazy(() =>
   import("./components/FolderEditorModal").then((m) => ({ default: m.FolderEditorModal })),
 );
+import type { ForwardCaptureAttachment } from "./components/ForwardModal";
 const ForwardModal = lazy(() =>
   import("./components/ForwardModal").then((m) => ({ default: m.ForwardModal })),
 );
@@ -697,7 +713,7 @@ export default function App({
       saved === "zalo-light" ||
       saved === "triforce"
       ? saved
-      : "triforce";
+      : "zalo-light";
   });
   const [authChecking, setAuthChecking] = useState(true);
   const [authed, setAuthed] = useState(false);
@@ -895,6 +911,15 @@ export default function App({
   const [sendContactCardOpen, setSendContactCardOpen] = useState(false);
   const [createPollOpen, setCreatePollOpen] = useState(false);
   const [capturingScreen, setCapturingScreen] = useState(false);
+  const [captureHotkeys, setCaptureHotkeys] = useState<{
+    hide_hotkey: string;
+    include_hotkey: string;
+  }>({
+    hide_hotkey: DEFAULT_CAPTURE_HIDE_HOTKEY,
+    include_hotkey: DEFAULT_CAPTURE_INCLUDE_HOTKEY,
+  });
+  const captureHotkeysRef = useRef(captureHotkeys);
+  captureHotkeysRef.current = captureHotkeys;
   const [hideWindowOnCapture, setHideWindowOnCapture] = useState(
     () => localStorage.getItem("teza.screenshotHideWindow") !== "0",
   );
@@ -908,6 +933,8 @@ export default function App({
     canRecapture: boolean;
   } | null>(null);
   const [forwardMessages, setForwardMessages] = useState<MessageDto[]>([]);
+  const [forwardCaptureAttachment, setForwardCaptureAttachment] =
+    useState<ForwardCaptureAttachment | null>(null);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedMsgIds, setSelectedMsgIds] = useState<Set<string>>(() => new Set());
   const [bulkRecalling, setBulkRecalling] = useState(false);
@@ -1348,6 +1375,7 @@ export default function App({
   } | null>(null);
   const translationsRef = useRef(translationsByMsg);
   const translateCfgRef = useRef<TranslateConfigSummary | null>(translateCfg);
+  const threadAutoTranslateRef = useRef<Record<string, string>>(threadAutoTranslate);
   const translationCacheRef = useRef<Map<string, MessageTranslationState>>(new Map());
   const inFlightTranslateRef = useRef<Set<string>>(new Set());
   const prevConnStatusRef = useRef<ConnectionStatus>(connStatus);
@@ -1362,7 +1390,7 @@ export default function App({
   const authedRef = useRef<boolean>(authed);
   const capturingScreenRef = useRef<boolean>(capturingScreen);
   const screenshotEditorRef = useRef(screenshotEditor);
-  const handleCaptureScreenRef = useRef<() => void>(() => {});
+  const handleCaptureScreenRef = useRef<(opts?: { hideWindow?: boolean }) => void>(() => {});
   const handleSendAttachmentRef = useRef<
     (
       att: PendingAttachment,
@@ -1415,6 +1443,7 @@ export default function App({
   activeThreadRootIdRef.current = activeThreadRootId;
   translationsRef.current = translationsByMsg;
   translateCfgRef.current = translateCfg;
+  threadAutoTranslateRef.current = threadAutoTranslate;
   pinnedMsgIdsRef.current = new Set(pinnedMessages.map((p) => p.msg_id));
   isLockedRef.current = isLocked;
   passcodeEnabledRef.current = passcodeCfg.enabled;
@@ -1488,6 +1517,7 @@ export default function App({
       profileUid ||
       lightboxState ||
       forwardMessages.length > 0 ||
+    Boolean(forwardCaptureAttachment) ||
       updateModalOpen ||
       translateModalOpen ||
       Boolean(completedDownload) ||
@@ -2102,20 +2132,45 @@ export default function App({
   }, [availableUpdate]);
 
   const activeBuzzUntil = selectedId ? buzzCooldownUntil[selectedId] ?? 0 : 0;
-  const buzzCooldownSec =
-    activeBuzzUntil > buzzNow ? Math.ceil((activeBuzzUntil - buzzNow) / 1000) : 0;
+  const buzzCooldownSec = computeBuzzCooldownSec(activeBuzzUntil, buzzNow);
 
   useEffect(() => {
-    if (activeBuzzUntil <= Date.now()) return;
-    const timer = window.setInterval(() => {
+    if (activeBuzzUntil <= 0) return;
+    const syncNow = () => {
       const now = Date.now();
       setBuzzNow(now);
       if (now >= activeBuzzUntil) {
-        window.clearInterval(timer);
+        setBuzzCooldownUntil((prev) => pruneExpiredBuzzCooldowns(prev, now));
+        return true;
       }
-    }, 500);
-    return () => window.clearInterval(timer);
-  }, [activeBuzzUntil]);
+      return false;
+    };
+    if (syncNow()) return;
+
+    const remainingMs = Math.max(0, activeBuzzUntil - Date.now());
+    const intervalId = window.setInterval(() => {
+      if (syncNow()) {
+        window.clearInterval(intervalId);
+      }
+    }, 250);
+    const exactExpiryId = window.setTimeout(() => {
+      window.clearInterval(intervalId);
+      syncNow();
+    }, remainingMs + 25);
+    const onResume = () => {
+      if (syncNow()) {
+        window.clearInterval(intervalId);
+      }
+    };
+    window.addEventListener("focus", onResume);
+    document.addEventListener("visibilitychange", onResume);
+    return () => {
+      window.clearInterval(intervalId);
+      window.clearTimeout(exactExpiryId);
+      window.removeEventListener("focus", onResume);
+      document.removeEventListener("visibilitychange", onResume);
+    };
+  }, [selectedId, activeBuzzUntil]);
 
   useEffect(() => {
     saveTezaPresenceShareEnabled(shareTezaPresence);
@@ -2195,33 +2250,29 @@ export default function App({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isLockedRef.current || isImeComposingEvent(e)) return;
+      if (isImeComposingEvent(e)) return;
       const keyLower = e.key.toLowerCase();
       const isCodeOrKey = (code: string, key: string) => e.code === code || keyLower === key;
+      const isHideScreenshotShortcut = matchesCaptureHotkeyEvent(
+        e,
+        captureHotkeysRef.current.hide_hotkey,
+      );
+      const isIncludeScreenshotShortcut = matchesCaptureHotkeyEvent(
+        e,
+        captureHotkeysRef.current.include_hotkey,
+      );
+      if (isHideScreenshotShortcut || isIncludeScreenshotShortcut) {
+        if (!capturingScreenRef.current && !screenshotEditorRef.current) {
+          e.preventDefault();
+          handleCaptureScreenRef.current({ hideWindow: isHideScreenshotShortcut });
+        }
+        return;
+      }
+      if (isLockedRef.current) return;
       if ((e.ctrlKey || e.metaKey) && isCodeOrKey("KeyL", "l")) {
         if (passcodeEnabledRef.current) {
           e.preventDefault();
           setIsLocked(true);
-        }
-        return;
-      }
-      if (
-        (e.ctrlKey || e.metaKey) &&
-        e.shiftKey &&
-        !e.altKey &&
-        isCodeOrKey("KeyS", "s")
-      ) {
-        if (hasBlockingOverlayRef.current) return;
-        if (
-          authedRef.current &&
-          selectedIdRef.current &&
-          !hasActiveWebAppRef.current &&
-          !webAppHubOpenRef.current &&
-          !capturingScreenRef.current &&
-          !screenshotEditorRef.current
-        ) {
-          e.preventDefault();
-          handleCaptureScreenRef.current();
         }
         return;
       }
@@ -3136,6 +3187,7 @@ export default function App({
     recentlyLeftTimersRef.current.clear();
     recentlyLeftGroupIdsRef.current.clear();
     setForwardMessages([]);
+    setForwardCaptureAttachment(null);
     setSelectMode(false);
     setSelectedMsgIds(new Set());
     setPinnedIdx(0);
@@ -4323,6 +4375,11 @@ export default function App({
       }
       if (toFetch.length === 0) return;
 
+      const activeProvider = translateCfgRef.current?.provider ?? "deepl";
+      const waves = splitNewestFirstTranslateWaves(toFetch, activeProvider);
+      const originThreadId = selectedIdRef.current;
+      const pendingSet = new Set(toFetch.map(({ msg: m }) => m.msg_id));
+
       for (const { msg: m } of toFetch) {
         inFlightTranslateRef.current.add(`${m.msg_id}:${targetLang}`);
       }
@@ -4336,70 +4393,95 @@ export default function App({
       if (!singleMode) setThreadTranslating(true);
 
       try {
-        const results = await bridge.translateMessages(
-          toFetch.map(({ msg: m, text }) => ({ msg_id: m.msg_id, text })),
-          targetLang,
-          undefined,
-          forceRefresh,
-        );
-        const byId = new Map(results.map((r) => [r.msg_id, r]));
-        const fetchedEntries: Record<string, MessageTranslationState> = {};
-        const missingIds: string[] = [];
-        for (const { msg: m, text } of toFetch) {
-          const hit = byId.get(m.msg_id);
-          const cacheKey = `${m.msg_id}:${targetLang}`;
-          if (!hit) {
-            missingIds.push(m.msg_id);
-            continue;
+        for (let waveIdx = 0; waveIdx < waves.length; waveIdx += 1) {
+          const wave = waves[waveIdx];
+          if (
+            waveIdx > 0 &&
+            !singleMode &&
+            originThreadId &&
+            (selectedIdRef.current !== originThreadId ||
+              threadAutoTranslateRef.current[originThreadId] !== targetLang)
+          ) {
+            break;
           }
-          const isSkipped =
-            Boolean(hit.skipped) ||
-            isSameLangCode(hit.detected_source_lang, targetLang) ||
-            isEffectivelySameText(text, hit.translated_text);
-          if (isSkipped) {
-            const baseEntry: MessageTranslationState = {
-              targetLang,
-              loading: false,
-              skipped: true,
-              src: hit.detected_source_lang,
-            };
-            translationCacheRef.current.set(cacheKey, baseEntry);
-            fetchedEntries[m.msg_id] = singleMode
-              ? { ...baseEntry, note: t("alreadyInTargetLang", { lang: targetLang }) }
-              : baseEntry;
-          } else {
-            const entry: MessageTranslationState = {
-              text: hit.translated_text,
-              src: hit.detected_source_lang,
-              targetLang,
-              loading: false,
-            };
-            translationCacheRef.current.set(cacheKey, entry);
-            fetchedEntries[m.msg_id] = entry;
+          const results = await bridge.translateMessages(
+            wave.map(({ msg: m, text }) => ({ msg_id: m.msg_id, text })),
+            targetLang,
+            undefined,
+            forceRefresh,
+          );
+          const byId = new Map(results.map((r) => [r.msg_id, r]));
+          const fetchedEntries: Record<string, MessageTranslationState> = {};
+          const missingIds: string[] = [];
+          for (const { msg: m, text } of wave) {
+            pendingSet.delete(m.msg_id);
+            inFlightTranslateRef.current.delete(`${m.msg_id}:${targetLang}`);
+            const hit = byId.get(m.msg_id);
+            const cacheKey = `${m.msg_id}:${targetLang}`;
+            if (!hit) {
+              missingIds.push(m.msg_id);
+              continue;
+            }
+            const isSkipped =
+              Boolean(hit.skipped) ||
+              isSameLangCode(hit.detected_source_lang, targetLang) ||
+              isEffectivelySameText(text, hit.translated_text);
+            if (isSkipped) {
+              const baseEntry: MessageTranslationState = {
+                targetLang,
+                loading: false,
+                skipped: true,
+                src: hit.detected_source_lang,
+              };
+              translationCacheRef.current.set(cacheKey, baseEntry);
+              fetchedEntries[m.msg_id] = singleMode
+                ? { ...baseEntry, note: t("alreadyInTargetLang", { lang: targetLang }) }
+                : baseEntry;
+            } else {
+              const entry: MessageTranslationState = {
+                text: hit.translated_text,
+                src: hit.detected_source_lang,
+                targetLang,
+                loading: false,
+              };
+              translationCacheRef.current.set(cacheKey, entry);
+              fetchedEntries[m.msg_id] = entry;
+            }
           }
+          setTranslationsByMsg((prev) => {
+            const next = { ...prev, ...fetchedEntries };
+            for (const mid of missingIds) {
+              delete next[mid];
+            }
+            return next;
+          });
         }
-        setTranslationsByMsg((prev) => {
-          const next = { ...prev, ...fetchedEntries };
-          for (const mid of missingIds) {
-            delete next[mid];
-          }
-          return next;
-        });
       } catch (err) {
         const msg = String(err);
         setTranslationsByMsg((prev) => {
           const next = { ...prev };
-          for (const { msg: m } of toFetch) {
+          for (const mid of pendingSet) {
             if (singleMode) {
-              next[m.msg_id] = { targetLang, loading: false, error: msg };
+              next[mid] = { targetLang, loading: false, error: msg };
             } else {
-              delete next[m.msg_id];
+              delete next[mid];
             }
           }
           return next;
         });
         showError(msg);
       } finally {
+        if (pendingSet.size > 0) {
+          setTranslationsByMsg((prev) => {
+            const next = { ...prev };
+            for (const mid of pendingSet) {
+              if (next[mid]?.loading) {
+                delete next[mid];
+              }
+            }
+            return next;
+          });
+        }
         for (const { msg: m } of toFetch) {
           inFlightTranslateRef.current.delete(`${m.msg_id}:${targetLang}`);
         }
@@ -4791,6 +4873,7 @@ export default function App({
       setSelectMode(false);
       setSelectedMsgIds(new Set());
       setForwardMessages([]);
+      setForwardCaptureAttachment(null);
       setInChatSearchOpen(false);
       setInChatSearchQuery("");
       setUnreadDividerCount(0);
@@ -7720,25 +7803,46 @@ export default function App({
     }
     if (hiddenListUnlocked) {
       if (!q) return hiddenThreads;
-      const scoredHidden: Array<{ t: ThreadDto; score: number }> = [];
+      const scoredHidden: Array<{ t: ThreadDto; score: number; titleMatched: boolean }> = [];
       for (const t of hiddenThreads) {
         const haystack = buildThreadSearchHaystack(t);
-        const sc = Math.max(
+        const titleScore = Math.max(
           scoreSearchMatch(t.title || "", q),
           t.alias ? scoreSearchMatch(t.alias, q) : 0,
           t.original_name ? scoreSearchMatch(t.original_name, q) : 0,
           scoreSearchMatch(haystack, q),
-          scoreSearchMatch(t.last_preview || "", q) * 0.5,
         );
-        if (sc > 0) scoredHidden.push({ t, score: sc });
+        const previewScore =
+          titleScore === 0 ? scoreSearchMatch(t.last_preview || "", q) * 0.5 : 0;
+        const sc = Math.max(titleScore, previewScore);
+        if (sc > 0) scoredHidden.push({ t, score: sc, titleMatched: titleScore > 0 });
       }
-      scoredHidden.sort((a, b) => b.score - a.score || compareThreads(a.t, b.t));
+      scoredHidden.sort((a, b) =>
+        compareThreadSearchRank(
+          {
+            id: a.t.id,
+            score: a.score,
+            titleMatched: a.titleMatched,
+            lastTs: a.t.last_ts,
+            isHidden: false,
+            isPinned: a.t.is_pinned,
+          },
+          {
+            id: b.t.id,
+            score: b.score,
+            titleMatched: b.titleMatched,
+            lastTs: b.t.last_ts,
+            isHidden: false,
+            isPinned: b.t.is_pinned,
+          },
+        ),
+      );
       return scoredHidden.map((item) => item.t);
     }
     if (q) {
       // Cross-folder %% substring search across ALL threads (including locked hidden threads
       // matched strictly on title/alias/original_name/id so hidden message previews never leak before PIN unlock).
-      const scored: Array<{ t: ThreadDto; score: number }> = [];
+      const scored: Array<{ t: ThreadDto; score: number; titleMatched: boolean }> = [];
       for (const t of threads) {
         const haystack = buildThreadSearchHaystack(t);
         const titleScore = Math.max(
@@ -7751,14 +7855,28 @@ export default function App({
           !t.is_hidden && titleScore === 0 ? scoreSearchMatch(t.last_preview || "", q) * 0.5 : 0;
         const best = Math.max(titleScore, previewScore);
         if (best > 0) {
-          scored.push({ t, score: best });
+          scored.push({ t, score: best, titleMatched: titleScore > 0 });
         }
       }
-      scored.sort(
-        (a, b) =>
-          b.score - a.score ||
-          (a.t.is_hidden ? 1 : 0) - (b.t.is_hidden ? 1 : 0) ||
-          compareThreads(a.t, b.t),
+      scored.sort((a, b) =>
+        compareThreadSearchRank(
+          {
+            id: a.t.id,
+            score: a.score,
+            titleMatched: a.titleMatched,
+            lastTs: a.t.last_ts,
+            isHidden: a.t.is_hidden,
+            isPinned: a.t.is_pinned,
+          },
+          {
+            id: b.t.id,
+            score: b.score,
+            titleMatched: b.titleMatched,
+            lastTs: b.t.last_ts,
+            isHidden: b.t.is_hidden,
+            isPinned: b.t.is_pinned,
+          },
+        ),
       );
       return scored.map((item) => item.t);
     }
@@ -7886,7 +8004,9 @@ export default function App({
     return Array.from(byGroupId.values())
       .sort(
         (a, b) =>
-          b.memberNames.length - a.memberNames.length || compareThreads(a.thread, b.thread),
+          normalizeSearchEpochMs(b.thread.last_ts) - normalizeSearchEpochMs(a.thread.last_ts) ||
+          b.memberNames.length - a.memberNames.length ||
+          compareThreads(a.thread, b.thread),
       )
       .slice(0, 15);
   }, [
@@ -8600,6 +8720,7 @@ export default function App({
       folderMenu ||
       lightboxState ||
       forwardMessages.length > 0 ||
+    Boolean(forwardCaptureAttachment) ||
       createGroupOpen ||
       joinGroupLinkOpen ||
       addMembersOpen ||
@@ -10367,7 +10488,11 @@ export default function App({
       removeLocalThreadLink(failedMsg.msg_id);
       setMessages((prev) => prev.filter((m) => m.msg_id !== failedMsg.msg_id));
 
-      const retryClientId = isDuplicateClientIdError(failedMsg.send_error)
+      const retryClientId = (
+        removed.attachment
+          ? shouldRegenerateAttachmentClientIdOnRetry(failedMsg.send_error, { manual: true })
+          : isDuplicateClientIdError(failedMsg.send_error)
+      )
         ? generateStableClientId(Date.now() + serverClockOffsetMsRef.current)
         : removed.clientId;
 
@@ -12820,7 +12945,7 @@ export default function App({
                   !cancelledUploadIdsRef.current.has(uploadId) &&
                   Boolean(findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)),
                 onBeforeRetry: (retryNumber, retryMax, err) => {
-                  if (isDuplicateClientIdError(err)) {
+                  if (shouldRegenerateAttachmentClientIdOnRetry(err)) {
                     activeClientId = generateStableClientId(
                       Date.now() + serverClockOffsetMsRef.current,
                     );
@@ -13122,7 +13247,7 @@ export default function App({
                   !reconciledOutboxIdsRef.current.has(tempId) &&
                   Boolean(findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)),
                 onBeforeRetry: (retryNumber, retryMax, err) => {
-                  if (isDuplicateClientIdError(err)) {
+                  if (shouldRegenerateAttachmentClientIdOnRetry(err)) {
                     activeClientId = generateStableClientId(
                       Date.now() + serverClockOffsetMsRef.current,
                     );
@@ -13313,8 +13438,7 @@ export default function App({
   };
 
   const handleCaptureScreenRegion = async (opts?: { hideWindow?: boolean }) => {
-    const capturedTid = selectedIdRef.current;
-    if (!authedRef.current || !capturedTid || capturingScreenRef.current) {
+    if (capturingScreenRef.current) {
       return;
     }
     const hideWin = opts?.hideWindow ?? hideWindowOnCapture;
@@ -13326,83 +13450,26 @@ export default function App({
         // Ignore storage quota errors
       }
     }
+    const canSendToChat =
+      authedRef.current &&
+      !effectiveLockedRef.current &&
+      Boolean(selectedIdRef.current) &&
+      chatPaneVisibleRef.current &&
+      !aiChatOpenRef.current &&
+      !contactsOpenRef.current &&
+      !hasActiveWebAppRef.current &&
+      !webAppHubOpenRef.current;
+
     capturingScreenRef.current = true;
     setCapturingScreen(true);
     try {
-      const res = await bridge.captureScreenRegion({
+      await bridge.captureOverlayStart({
         hideWindow: hideWin,
-        labels: {
-          hint: t("screenshotOverlayHint"),
-          attach: t("screenshotAttachBtn"),
-          edit: t("screenshotOverlayEditBtn"),
-          copy: t("screenshotCopyBtn"),
-          cancel: t("cancel"),
-          monitor_prefix: t("screenshotOverlayMonitorPrefix"),
-        },
+        threadId: canSendToChat ? selectedIdRef.current : null,
+        theme: themeRef.current,
       });
-      if (res.cancelled || res.action === "cancel") {
-        return;
-      }
-      if (res.action === "copy") {
-        showSocialNotice(t("screenshotCopiedNotice"), "info");
-        return;
-      }
-      if (!authedRef.current || selectedIdRef.current !== capturedTid) {
-        return;
-      }
-      if (res.action === "edit") {
-        if (!res.data_url) return;
-        setScreenshotEditor((prev) => {
-          if (prev?.revokeUrl) {
-            URL.revokeObjectURL(prev.revokeUrl);
-          }
-          return {
-            sourceUrl: res.data_url!,
-            initialMode: "annotate",
-            editingAttachmentId: null,
-            monitors: res.monitors,
-            activeMonitorIndex: res.active_monitor_index,
-            canRecapture: true,
-          };
-        });
-        return;
-      }
-      if (res.file_path) {
-        const previewUrl = await buildTezaLocalAttachmentUrl(res.file_path).catch(() => null);
-        const attachment: PendingAttachment = {
-          id: `path-${Date.now()}-${++outboxSeqRef.current}`,
-          kind: "path",
-          path: res.file_path,
-          fileName: res.file_name || buildScreenshotFileName(new Date(), "jpg"),
-          sizeBytes: res.size_bytes ?? 0,
-          isImage: true,
-          previewUrl,
-          skipNormalize: true,
-        };
-        addPendingAttachments([attachment]);
-        setReplyFocusSeq((n) => n + 1);
-        return;
-      }
-      if (!res.data_url) {
-        return;
-      }
-      const fileName = buildScreenshotFileName();
-      const file = dataUrlToPngFile(res.data_url, fileName);
-      const attachment: PendingAttachment = {
-        id: `raw-${Date.now()}-${++outboxSeqRef.current}`,
-        kind: "raw",
-        file,
-        fileName,
-        sizeBytes: file.size,
-        isImage: true,
-        previewUrl: res.data_url,
-      };
-      addPendingAttachments([attachment]);
-      setReplyFocusSeq((n) => n + 1);
     } catch (err) {
-      if (selectedIdRef.current === capturedTid) {
-        showError(t("screenshotCaptureError", { err: String(err) }));
-      }
+      showError(t("screenshotCaptureError", { err: String(err) }));
     } finally {
       capturingScreenRef.current = false;
       setCapturingScreen(false);
@@ -13899,9 +13966,204 @@ export default function App({
     [],
   );
 
-  handleCaptureScreenRef.current = () => {
-    void handleCaptureScreenRegion();
+  handleCaptureScreenRef.current = (opts) => {
+    void handleCaptureScreenRegion(opts);
   };
+
+  // Keep Rust's global screenshot hotkey controller aware of which window/chat can receive captures
+  useEffect(() => {
+    if (!isTauri()) return;
+    const syncActiveCaptureChat = () => {
+      const canSend =
+        authed &&
+        !effectiveLocked &&
+        Boolean(selectedId) &&
+        chatPaneVisible &&
+        !aiChatOpen &&
+        !contactsOpen &&
+        !activeWebApp &&
+        !webAppHubOpen;
+      void bridge
+        .captureSetActiveChat({
+          threadId: canSend ? selectedId : null,
+          threadTitle: canSend ? (activeThread?.title ?? "") : "",
+          theme,
+          authed: authed && !effectiveLocked,
+        })
+        .catch(() => undefined);
+    };
+    syncActiveCaptureChat();
+    window.addEventListener("focus", syncActiveCaptureChat);
+    return () => {
+      window.removeEventListener("focus", syncActiveCaptureChat);
+    };
+  }, [
+    authed,
+    effectiveLocked,
+    selectedId,
+    activeThread?.title,
+    chatPaneVisible,
+    aiChatOpen,
+    contactsOpen,
+    activeWebApp,
+    webAppHubOpen,
+    theme,
+  ]);
+
+  // Receive finalized actions from the Zalo-PC-style fullscreen capture overlay
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlistenFn: (() => void) | null = null;
+    void bridge
+      .onCaptureOverlayResult((ev) => {
+        if (disposed || !ev) return;
+        capturingScreenRef.current = false;
+        setCapturingScreen(false);
+
+        if (ev.action === "cancel") return;
+        if (ev.action === "copy") {
+          showSocialNotice(tRef.current("screenshotCopiedNotice"), "info");
+          return;
+        }
+        if (ev.action === "save") {
+          showSocialNotice(tRef.current("screenshotSavedNotice"), "success");
+          return;
+        }
+        if (ev.action === "pin") {
+          showSocialNotice(tRef.current("capturePinnedNotice"), "info");
+          return;
+        }
+
+        if (!authedRef.current || effectiveLockedRef.current) return;
+
+        if (ev.action === "forward" && ev.file_path) {
+          const filePath = ev.file_path;
+          void buildTezaLocalAttachmentUrl(filePath)
+            .catch(() => null)
+            .then((previewUrl) => {
+              if (disposed || !authedRef.current || effectiveLockedRef.current) return;
+              const attachment: PendingAttachment = {
+                id: `path-${Date.now()}-${++outboxSeqRef.current}`,
+                kind: "path",
+                path: filePath,
+                fileName: ev.file_name || buildScreenshotFileName(new Date(), "jpg"),
+                sizeBytes: ev.size_bytes ?? 0,
+                isImage: true,
+                previewUrl,
+                skipNormalize: true,
+              };
+              setForwardMessages([]);
+              setForwardCaptureAttachment({
+                attachment,
+                width: ev.width,
+                height: ev.height,
+              });
+            });
+          return;
+        }
+
+        const targetTid = ev.target_thread_id || selectedIdRef.current;
+        if (!targetTid) return;
+
+        if (ev.action === "ocr_insert") {
+          const text = (ev.ocr_text ?? "").trim();
+          if (!text) return;
+          const draftKey =
+            selectedIdRef.current === targetTid && activeThreadRootIdRef.current
+              ? `${targetTid}:thread:${activeThreadRootIdRef.current}`
+              : targetTid;
+          const cur = draftsSnapshotRef.current[draftKey] ?? "";
+          setDraftForThread(draftKey, mergeComposerInsertText(cur, text, "append"));
+          setReplyFocusSeq((n) => n + 1);
+          showSocialNotice(tRef.current("miniAppComposerInsertedToast"), "info");
+          return;
+        }
+
+        if ((ev.action === "attach" || ev.action === "send") && ev.file_path) {
+          const filePath = ev.file_path;
+          void buildTezaLocalAttachmentUrl(filePath)
+            .catch(() => null)
+            .then(async (previewUrl) => {
+              if (disposed || !authedRef.current || effectiveLockedRef.current) return;
+              const attachment: PendingAttachment = {
+                id: `path-${Date.now()}-${++outboxSeqRef.current}`,
+                kind: "path",
+                path: filePath,
+                fileName: ev.file_name || buildScreenshotFileName(new Date(), "jpg"),
+                sizeBytes: ev.size_bytes ?? 0,
+                isImage: true,
+                previewUrl,
+                skipNormalize: true,
+              };
+              if (ev.action === "attach") {
+                if (selectedIdRef.current !== targetTid) return;
+                addPendingAttachments([attachment]);
+                setReplyFocusSeq((n) => n + 1);
+                return;
+              }
+              const rootMsgId =
+                selectedIdRef.current === targetTid
+                  ? (activeThreadRootIdRef.current ?? undefined)
+                  : undefined;
+              await handleSendAttachmentRef.current(attachment, ev.caption ?? "", {
+                threadId: targetTid,
+                rootMsgId,
+              });
+            });
+        }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenFn = fn;
+        }
+      });
+
+    return () => {
+      disposed = true;
+      unlistenFn?.();
+    };
+  }, [addPendingAttachments, setDraftForThread, showSocialNotice]);
+
+  // Keep local capture shortcut labels & in-app fallback synced with Settings changes
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlistenFn: (() => void) | null = null;
+    void bridge
+      .captureGetHotkeys()
+      .then((st) => {
+        if (!disposed) {
+          setCaptureHotkeys({
+            hide_hotkey: st.hide_hotkey,
+            include_hotkey: st.include_hotkey,
+          });
+        }
+      })
+      .catch(() => undefined);
+    void bridge
+      .onCaptureHotkeysUpdated((st) => {
+        if (!disposed) {
+          setCaptureHotkeys({
+            hide_hotkey: st.hide_hotkey,
+            include_hotkey: st.include_hotkey,
+          });
+        }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenFn = fn;
+        }
+      });
+    return () => {
+      disposed = true;
+      unlistenFn?.();
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -13952,8 +14214,9 @@ export default function App({
     setBuzzNow(now);
     try {
       const msg = await bridge.sendText(targetTid, BUZZ_TEXT);
-      setBuzzCooldownUntil((prev) => ({ ...prev, [targetTid]: Date.now() + BUZZ_COOLDOWN_MS }));
-      setBuzzNow(Date.now());
+      const sentAt = Date.now();
+      setBuzzCooldownUntil((prev) => ({ ...prev, [targetTid]: sentAt + BUZZ_COOLDOWN_MS }));
+      setBuzzNow(sentAt);
       setThreads((prev) => bumpThreadList(prev, msg, false));
       if (selectedIdRef.current === targetTid) {
         setMessages((prev) => upsertMsg(prev, msg));
@@ -14947,7 +15210,13 @@ export default function App({
             open={translateModalOpen}
             isLocked={effectiveLocked}
             config={translateCfg}
+            aiConfig={aiConfig}
             relayEnabled={Boolean(relayCfg?.enabled)}
+            onOpenAiSettings={() => {
+              setTranslateModalOpen(false);
+              setSettingsInitialTab("ai");
+              setSettingsOpen(true);
+            }}
             onClose={() => setTranslateModalOpen(false)}
             onSaved={(cfg) => {
               const prevCfg = translateCfgRef.current;
@@ -17303,6 +17572,8 @@ export default function App({
               onClearPendingAttachments={clearPendingAttachments}
               onCaptureScreen={(opts) => void handleCaptureScreenRegion(opts)}
               capturingScreen={capturingScreen}
+              captureHideHotkey={captureHotkeys.hide_hotkey}
+              captureIncludeHotkey={captureHotkeys.include_hotkey}
               onEditPendingImage={(attId) => void handleEditPendingImage(attId)}
               shareFileLimits={shareFileLimits}
               activeUploads={activeUploads}
@@ -18419,7 +18690,7 @@ export default function App({
                     style={{ color: "var(--text-secondary)" }}
                   >
                     <Settings className="h-3.5 w-3.5" />
-                    API: {translateCfg?.provider?.toUpperCase() || "DEEPL"}
+                    {formatTranslateProviderLabel(translateCfg?.provider, aiConfig)}
                   </button>
                   <button
                     type="button"
@@ -18907,6 +19178,8 @@ export default function App({
                 globalPasteFallback={!activeThreadRootId && !effectiveLocked && !hasBlockingOverlay}
                 onCaptureScreen={(opts) => void handleCaptureScreenRegion(opts)}
                 capturingScreen={capturingScreen}
+                captureHideHotkey={captureHotkeys.hide_hotkey}
+                captureIncludeHotkey={captureHotkeys.include_hotkey}
                 onEditPendingImage={(attId) => void handleEditPendingImage(attId)}
                 onError={showError}
               />
@@ -21446,13 +21719,49 @@ export default function App({
         </Suspense>
       )}
 
-      {forwardMessages.length > 0 && (
+      {(forwardMessages.length > 0 || forwardCaptureAttachment !== null) && (
         <Suspense fallback={null}>
           <ForwardModal
             messages={forwardMessages}
+            captureAttachment={forwardCaptureAttachment}
             threads={nonHiddenThreads}
             isLocked={effectiveLocked}
-            onClose={() => setForwardMessages([])}
+            onClose={() => {
+              setForwardMessages([]);
+              setForwardCaptureAttachment(null);
+            }}
+            onSendAttachmentTo={async (targetThreadIds, attachment, caption) => {
+              try {
+                let sentCount = 0;
+                let lastErr: unknown = null;
+                for (const targetThreadId of targetThreadIds) {
+                  try {
+                    const sent = await handleSendAttachmentRef.current(attachment, caption, {
+                      threadId: targetThreadId,
+                    });
+                    if (sent) {
+                      sentCount += 1;
+                    }
+                  } catch (err) {
+                    lastErr = err;
+                  }
+                }
+                if (sentCount === 0) {
+                  throw lastErr ?? new Error("Gửi ảnh chụp màn hình thất bại");
+                }
+                showSocialNotice(
+                  tRef.current("forwardSuccessToast", { count: sentCount }),
+                  "success",
+                );
+                if (lastErr && sentCount < targetThreadIds.length) {
+                  showError(lastErr);
+                }
+                return true;
+              } catch (err) {
+                showError(err);
+                return false;
+              }
+            }}
             onForwardTo={async (targetThreadIds, msgs) => {
               try {
                 let forwardedCount = 0;

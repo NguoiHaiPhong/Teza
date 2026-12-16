@@ -2,6 +2,7 @@
 
 mod autostart;
 mod call;
+mod capture_overlay;
 mod clipboard;
 mod commands;
 mod delta;
@@ -12,6 +13,7 @@ mod local_api;
 mod mcp_bridge;
 pub(crate) mod miniapps;
 mod notify_popup;
+mod ocr;
 mod runtime;
 mod scheduler;
 mod screen_shake;
@@ -192,6 +194,7 @@ pub fn run() {
         allow_exit: allow_exit.clone(),
         passcode_locked,
         notify_popup: notify_popup::NotifyPopupController::new(),
+        capture_overlay: capture_overlay::CaptureOverlayController::new(),
         webapp_op_lock: Arc::new(Mutex::new(())),
         webapp_epoch: Arc::new(AtomicU64::new(0)),
         webapp_base_urls: Arc::new(Mutex::new(HashMap::new())),
@@ -416,6 +419,21 @@ pub fn run() {
             commands::settings::clipboard_copy_rgba_image_b64,
             commands::settings::capture_screen,
             commands::settings::capture_screen_region,
+            capture_overlay::capture_set_active_chat,
+            capture_overlay::capture_overlay_start,
+            capture_overlay::capture_overlay_ready,
+            capture_overlay::capture_overlay_get_session,
+            capture_overlay::capture_overlay_complete,
+            capture_overlay::capture_save_rgba_temp,
+            capture_overlay::capture_save_rgba_dialog,
+            capture_overlay::capture_ocr_rgba,
+            capture_overlay::capture_pin_rgba,
+            capture_overlay::capture_pin_get_meta,
+            capture_overlay::capture_pin_close,
+            capture_overlay::capture_pin_resize,
+            capture_overlay::capture_pin_forward,
+            capture_overlay::capture_get_hotkeys,
+            capture_overlay::capture_set_hotkeys,
             commands::webapp::webapp_open,
             commands::webapp::webapp_set_bounds,
             commands::webapp::webapp_hide_all,
@@ -599,6 +617,19 @@ pub fn run() {
                 });
             }
             // Defer non-critical startup disk scrub & secondary servers off the first-paint critical path.
+            {
+                let app_capture = app.handle().clone();
+                if let Some(st) = app_capture.try_state::<AppState>() {
+                    st.capture_overlay
+                        .install_global_hotkeys(app_capture.clone(), &st.paths.root);
+                }
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+                    if let Some(st) = app_capture.try_state::<AppState>() {
+                        st.capture_overlay.prewarm_overlay_window(&app_capture);
+                    }
+                });
+            }
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                 let _ = tokio::task::spawn_blocking(move || {
@@ -691,6 +722,7 @@ pub fn run() {
                         tauri::async_runtime::spawn(async move {
                             commands::popout::close_all_chat_popout_windows(&quit_app);
                             if let Some(st) = quit_app.try_state::<AppState>() {
+                                st.capture_overlay.force_close_all_sync(&quit_app);
                                 notify_popup::force_hide_or_destroy(&quit_app, &st.notify_popup)
                                     .await;
                                 graceful_shutdown_services(&st).await;
@@ -735,6 +767,7 @@ pub fn run() {
                             let _ = window.hide();
                         } else {
                             commands::popout::close_all_chat_popout_windows(window.app_handle());
+                            st.capture_overlay.force_close_all_sync(window.app_handle());
                             notify_popup::force_destroy_sync(window.app_handle(), &st.notify_popup);
                         }
                     }
@@ -786,6 +819,7 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 commands::popout::close_all_chat_popout_windows(app_handle);
                 if let Some(st) = app_handle.try_state::<AppState>() {
+                    st.capture_overlay.force_close_all_sync(app_handle);
                     notify_popup::force_destroy_sync(app_handle, &st.notify_popup);
                     tauri::async_runtime::block_on(graceful_shutdown_services(&st));
                 }

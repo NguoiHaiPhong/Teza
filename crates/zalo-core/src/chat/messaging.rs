@@ -4551,14 +4551,105 @@ fn photo_candidate_hosts(session: &Session) -> (Vec<String>, bool) {
     (file_candidate_hosts(session), false)
 }
 
+/// Transparent error wrapper that preserves the inner `SessionError` chain while appending
+/// concise diagnostic stage & host context (`[upload 1/2 · tt-files-wpa.zaloapp.com]`).
+#[derive(Debug)]
+struct UploadStageError {
+    stage: String,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for UploadStageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} [{}]", self.source, self.stage)
+    }
+}
+
+impl std::error::Error for UploadStageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn find_session_error(err: &anyhow::Error) -> Option<&SessionError> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<SessionError>())
+}
+
+fn find_duplicate_client_id_error(err: &anyhow::Error) -> Option<&DuplicateNeedsNewClientId> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<DuplicateNeedsNewClientId>())
+}
+
+fn is_upload_stage_retryable_protocol_error(err: &anyhow::Error) -> bool {
+    let is_upload_stage = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<UploadStageError>())
+        .is_some_and(|u| u.stage.starts_with("upload "));
+    if !is_upload_stage {
+        return false;
+    }
+    matches!(
+        find_session_error(err),
+        Some(SessionError::Protocol {
+            code: 112 | 201 | 220 | 272,
+            ..
+        })
+    )
+}
+
+fn compact_host_for_diag(raw_host: &str) -> &str {
+    raw_host
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+}
+
+fn wrap_upload_stage_error(err: anyhow::Error, stage: String) -> anyhow::Error {
+    if is_expired_err(&err)
+        || is_upload_cancelled_error(&err)
+        || find_duplicate_client_id_error(&err).is_some()
+        || err
+            .chain()
+            .any(|cause| cause.downcast_ref::<UploadStageError>().is_some())
+    {
+        return err;
+    }
+    anyhow::Error::new(UploadStageError { stage, source: err })
+}
+
+/// Live-verified hard maximum chunk size accepted by Zalo `asyncfile/upload` (`3 MiB`;
+/// larger chunks such as `4 MiB` are rejected by Zalo with `error_code: 201`).
+const ZALO_UPLOAD_MAX_CHUNK_BYTES: usize = 3 * 1024 * 1024;
+/// Step-down chunk cap on outer retry #1 for flaky/MTU-constrained Wi-Fi links (`512 KiB`).
+const WIFI_RETRY_STEP1_CHUNK_BYTES: usize = 512 * 1024;
+/// Step-down chunk cap on outer retry >= #2 matching Zalo PC's `getDefaultChunkSize()` fallback (`256 KB`).
+const WIFI_RETRY_STEP2_CHUNK_BYTES: usize = crate::session::DEFAULT_SHAREFILE_CHUNK_SIZE_BYTES;
+/// Files up to 16 MiB are snapshotted into memory before upload so live edits (e.g. Excel
+/// auto-save on an open `.xlsx` workbook) can never shift `totalSize` mid-upload and trigger Zalo `112`.
+const ATOMIC_UPLOAD_SNAPSHOT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+fn resolve_effective_upload_chunk_size(base_chunk_size: usize, attempt_idx: usize) -> usize {
+    let capped = base_chunk_size.clamp(
+        crate::session::MIN_SHAREFILE_CHUNK_SIZE_BYTES,
+        ZALO_UPLOAD_MAX_CHUNK_BYTES,
+    );
+    match attempt_idx {
+        0 => capped,
+        1 => capped.min(WIFI_RETRY_STEP1_CHUNK_BYTES),
+        _ => capped.min(WIFI_RETRY_STEP2_CHUNK_BYTES),
+    }
+}
+
 /// Returns `true` for permanent errors that will not succeed on automatic retry
 /// (expired session, missing/invalid local file, size/auth/relay-policy blocks,
 /// permanent HTTP 4xx, or permanent Zalo business protocol errors).
 pub fn is_non_retryable_attachment_error(err: &anyhow::Error) -> bool {
-    if err.downcast_ref::<DuplicateNeedsNewClientId>().is_some() {
+    if find_duplicate_client_id_error(err).is_some() {
         return false;
     }
-    match err.downcast_ref::<SessionError>() {
+    match find_session_error(err) {
         Some(SessionError::Expired { .. }) => return true,
         Some(SessionError::Http { status, .. }) => {
             if matches!(
@@ -4578,17 +4669,22 @@ pub fn is_non_retryable_attachment_error(err: &anyhow::Error) -> bool {
                 || msg_lower.contains("rate limit")
                 || msg_lower.contains("too many request")
                 || msg_lower.contains("invalid json");
-            // Match Zalo PC `UploadFileManager` (`["in2_112"].includes(n.code)`) and Zalo's
-            // transient unknown-exception / busy protocol codes (`112`, `272`).
-            let is_transient_code =
-                matches!(*code, -7..=1 | 112 | 272 | 408 | 429 | 500 | 502 | 503 | 504);
+            // Match Zalo PC 26.12.10 `UploadFileManager` (`["in2_112"]`, `[112, 220]`),
+            // `RETRY_LATER_ERROR_CODE: [112]`, `201` (oversized chunk step-down), and `272` (busy).
+            let is_transient_code = matches!(
+                *code,
+                -7..=1 | 112 | 201 | 220 | 272 | 408 | 429 | 500 | 502 | 503 | 504
+            );
             if !is_transient_code && !is_transient_msg {
                 return true;
             }
         }
         _ => {}
     }
-    if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+    if let Some(io_err) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+    {
         if matches!(
             io_err.kind(),
             std::io::ErrorKind::NotFound
@@ -4810,10 +4906,7 @@ async fn race_replay_with_oneshot<T>(
 
 fn is_fatal_replay_error(err: &anyhow::Error) -> bool {
     is_upload_cancelled_error(err)
-        || matches!(
-            err.downcast_ref::<SessionError>(),
-            Some(SessionError::Expired { .. })
-        )
+        || matches!(find_session_error(err), Some(SessionError::Expired { .. }))
 }
 
 fn extract_photo_done_from_upload_response(
@@ -5665,12 +5758,12 @@ fn build_upload_chunk_params(
 const SINGLE_SHOT_PHOTO_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 /// Returns `true` for transient Zalo chunk-upload protocol errors that should be retried at the
-/// individual chunk level (matching Zalo PC's `UploadFileManager` `["in2_112"].includes(n.code)`).
+/// individual chunk level (matching Zalo PC 26.12.10 `UploadFileManager` `in2_112` / `[112, 220]`).
 fn is_transient_upload_chunk_error(err: &anyhow::Error) -> bool {
     matches!(
-        err.downcast_ref::<SessionError>(),
+        find_session_error(err),
         Some(SessionError::Protocol {
-            code: 112 | 272 | 408 | 429 | 500 | 502 | 503 | 504,
+            code: 112 | 220 | 272 | 408 | 429 | 500 | 502 | 503 | 504,
             ..
         })
     )
@@ -5708,7 +5801,7 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
 ) -> Result<StreamUploadResult> {
     let eff_chunk = chunk_size.clamp(
         crate::session::MIN_SHAREFILE_CHUNK_SIZE_BYTES,
-        crate::session::MAX_SHAREFILE_CHUNK_SIZE_BYTES,
+        ZALO_UPLOAD_MAX_CHUNK_BYTES,
     );
     let total_chunks = ctx.total_size.div_ceil(eff_chunk as u64).max(1) as usize;
     let mut last_up = Value::Null;
@@ -5728,7 +5821,7 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
         cb(0, ctx.total_size, "uploading");
     }
 
-    const CHUNK_TRANSIENT_RETRY_DELAYS_MS: [u64; 2] = [800, 1800];
+    const CHUNK_TRANSIENT_RETRY_DELAYS_MS: [u64; 3] = [1_500, 3_500, 7_000];
     let mut bytes_sent: u64 = 0;
     for idx in 0..total_chunks {
         if is_upload_cancelled(cancel) {
@@ -5736,6 +5829,14 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
         }
         let chunk = read_chunk_exact(reader, eff_chunk).await?;
         if chunk.is_empty() {
+            if bytes_sent < ctx.total_size {
+                anyhow::bail!(
+                    "Kích thước tệp thay đổi trong lúc tải lên ({bytes_sent}/{} bytes) [upload {}/{total_chunks} · {}]",
+                    ctx.total_size,
+                    idx + 1,
+                    compact_host_for_diag(ctx.file_host)
+                );
+            }
             break;
         }
         if is_upload_cancelled(cancel) {
@@ -5760,20 +5861,44 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
             ctx.target_type,
         );
 
+        let stage_tag = format!(
+            "upload {}/{total_chunks} · {}",
+            idx + 1,
+            compact_host_for_diag(ctx.file_host)
+        );
         let mut chunk_attempt = 0usize;
         let (up, code) = loop {
+            let nretry = chunk_attempt as u32;
+            let close_conn = chunk_attempt > 0;
             let raw = if let Some(flag) = cancel {
                 tokio::select! {
                     biased;
                     _ = wait_until_upload_cancelled(flag) => {
                         anyhow::bail!(UPLOAD_CANCELLED_ERR);
                     }
-                    res = session.post_multipart(&url, "chunkContent", ctx.file_name, part_mime, &chunk) => res?,
+                    res = session.post_multipart_with_options(
+                        &url,
+                        "chunkContent",
+                        ctx.file_name,
+                        part_mime,
+                        &chunk,
+                        nretry,
+                        close_conn,
+                    ) => res.map_err(|e| wrap_upload_stage_error(e, stage_tag.clone()))?,
                 }
             } else {
                 session
-                    .post_multipart(&url, "chunkContent", ctx.file_name, part_mime, &chunk)
-                    .await?
+                    .post_multipart_with_options(
+                        &url,
+                        "chunkContent",
+                        ctx.file_name,
+                        part_mime,
+                        &chunk,
+                        nretry,
+                        close_conn,
+                    )
+                    .await
+                    .map_err(|e| wrap_upload_stage_error(e, stage_tag.clone()))?
             };
             let dec_res = decrypt_response_strict(session, raw)
                 .and_then(|up| check_upload_error_code(&up).map(|code| (up, code)));
@@ -5786,15 +5911,16 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
                     let delay_ms = CHUNK_TRANSIENT_RETRY_DELAYS_MS[chunk_attempt];
                     chunk_attempt += 1;
                     eprintln!(
-                        "[teza][upload] chunk {}/{total_chunks} transient protocol error (host={}, ep={upload_ep}, client_id={}): {err}; retrying chunk {chunk_attempt}/{} after {delay_ms}ms",
+                        "[teza][upload] chunk {}/{total_chunks} transient protocol error (host={}, ep={upload_ep}, chunk_bytes={}, client_id={}): {err}; retrying chunk {chunk_attempt}/{} after {delay_ms}ms",
                         idx + 1,
                         ctx.file_host,
+                        chunk.len(),
                         ctx.client_id,
                         CHUNK_TRANSIENT_RETRY_DELAYS_MS.len()
                     );
                     sleep_upload_backoff(Duration::from_millis(delay_ms), cancel).await?;
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(wrap_upload_stage_error(err, stage_tag)),
             }
         };
         let data_node = up.get("data").unwrap_or(&up);
@@ -5861,6 +5987,14 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
         }
     }
 
+    if !is_duplicate && bytes_sent != ctx.total_size {
+        anyhow::bail!(
+            "Kích thước tệp thay đổi trong lúc tải lên ({bytes_sent}/{} bytes) [upload · {}]",
+            ctx.total_size,
+            compact_host_for_diag(ctx.file_host)
+        );
+    }
+
     Ok(StreamUploadResult {
         response: resolved_up.unwrap_or(last_up),
         last_chunk,
@@ -5870,8 +6004,15 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
 
 /// Execute one finalize POST + strict AES decryption + Zalo error code check so transient
 /// HTTP/network/decrypt/protocol errors can all be retried cleanly without re-uploading bytes.
-async fn post_finalize_once(session: &Session, url: &str, form_body: String) -> Result<Value> {
-    let raw = session.post_form_idempotent(url, form_body).await?;
+async fn post_finalize_once_with_close(
+    session: &Session,
+    url: &str,
+    form_body: String,
+    close_connection: bool,
+) -> Result<Value> {
+    let raw = session
+        .post_form_idempotent_with_close(url, form_body, close_connection)
+        .await?;
     let dec = decrypt_response_strict(session, raw)?;
     check_error_code(&dec)?;
     Ok(dec)
@@ -5991,7 +6132,7 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     if let Err(ref first_err) = upload_attempt {
         if upload_ep.ends_with("/upload/photo")
             && !is_non_retryable_attachment_error(first_err)
-            && first_err.downcast_ref::<DuplicateNeedsNewClientId>().is_none()
+            && find_duplicate_client_id_error(first_err).is_none()
         {
             let legacy_ep = if ctx.is_group {
                 "/api/group/photo_original/upload"
@@ -6143,19 +6284,21 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         attach_ttl(&mut send_payload, safe_ttl);
         let params = session.encoded_params(&send_payload)?;
         let form_body = format!("params={params}");
-        const FINALIZE_RETRY_DELAYS_MS: [u64; 2] = [450, 1200];
+        const FINALIZE_RETRY_DELAYS_MS: [u64; 3] = [1_200, 3_500, 7_000];
         let mut finalize_attempt = 0usize;
         let dec = loop {
-            // Keep retry #1 on the same upload edge host; rotate host on retry #2 if available.
+            // Keep retry #1 on the same upload edge host; rotate host on retries >= #2 if available.
             let host_step = if finalize_attempt >= 2 && file_hosts.len() > 1 {
-                1
+                finalize_attempt - 1
             } else {
                 0
             };
             let active_host =
                 file_hosts[(send_host_idx + host_step) % file_hosts.len()].trim_end_matches('/');
             let url = format!("{active_host}{send_ep}?{}", session.common_params());
-            match post_finalize_once(session, &url, form_body.clone()).await {
+            let close_conn = finalize_attempt > 0;
+            match post_finalize_once_with_close(session, &url, form_body.clone(), close_conn).await
+            {
                 Ok(dec) => break dec,
                 Err(err)
                     if finalize_attempt < FINALIZE_RETRY_DELAYS_MS.len()
@@ -6171,7 +6314,12 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
                     );
                     sleep_upload_backoff(Duration::from_millis(delay_ms), cancel).await?;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    return Err(wrap_upload_stage_error(
+                        err,
+                        format!("finalize photo · {}", compact_host_for_diag(active_host)),
+                    ));
+                }
             }
         };
         (dec, Some(photo_urls))
@@ -6434,18 +6582,19 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
 
     let params = session.encoded_params(&send_payload)?;
     let form_body = format!("params={params}");
-    const FINALIZE_RETRY_DELAYS_MS: [u64; 2] = [450, 1200];
+    const FINALIZE_RETRY_DELAYS_MS: [u64; 3] = [1_200, 3_500, 7_000];
     let mut finalize_attempt = 0usize;
     let send_dec = loop {
         let host_step = if finalize_attempt >= 2 && file_hosts.len() > 1 {
-            1
+            finalize_attempt - 1
         } else {
             0
         };
         let active_host =
             file_hosts[(send_host_idx + host_step) % file_hosts.len()].trim_end_matches('/');
         let url = format!("{active_host}{send_ep}?{}", session.common_params());
-        match post_finalize_once(session, &url, form_body.clone()).await {
+        let close_conn = finalize_attempt > 0;
+        match post_finalize_once_with_close(session, &url, form_body.clone(), close_conn).await {
             Ok(dec) => break dec,
             Err(err)
                 if finalize_attempt < FINALIZE_RETRY_DELAYS_MS.len()
@@ -6460,7 +6609,12 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
                 );
                 sleep_upload_backoff(Duration::from_millis(delay_ms), cancel).await?;
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                return Err(wrap_upload_stage_error(
+                    err,
+                    format!("finalize file · {}", compact_host_for_diag(active_host)),
+                ));
+            }
         }
     };
 
@@ -6570,13 +6724,15 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
         if attempt > 0 {
             reader.seek(SeekFrom::Start(0)).await?;
         }
-        let send_host_idx = (opts.host_offset + attempt) % file_hosts.len();
+        let effective_attempt = opts.host_offset.saturating_add(attempt);
+        let send_host_idx = effective_attempt % file_hosts.len();
         let send_host = &file_hosts[send_host_idx];
         let upload_host = if send_as_image && !photo_upload_hosts.is_empty() {
-            &photo_upload_hosts[(opts.host_offset + attempt) % photo_upload_hosts.len()]
+            &photo_upload_hosts[effective_attempt % photo_upload_hosts.len()]
         } else {
             send_host
         };
+        let attempt_chunk_size = resolve_effective_upload_chunk_size(chunk_size, effective_attempt);
         let ctx = UploadTarget::new_with_host_and_client_id(
             upload_host,
             thread_id,
@@ -6597,7 +6753,7 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
                 photo_upload_ep,
                 &file_hosts,
                 send_host_idx,
-                chunk_size,
+                attempt_chunk_size,
                 allow_fallback,
                 opts.album.as_ref(),
                 ttl_ms,
@@ -6613,7 +6769,7 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
                 &ctx,
                 &file_hosts,
                 send_host_idx,
-                chunk_size,
+                attempt_chunk_size,
                 ttl_ms,
                 cancel,
                 on_progress,
@@ -6625,7 +6781,7 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
             Ok(msg) => {
                 if attempt > 0 {
                     eprintln!(
-                        "[teza][attachment] recovered on retry {attempt}/{} (image={send_as_image}, host={upload_host}, size={total_size})",
+                        "[teza][attachment] recovered on retry {attempt}/{} (image={send_as_image}, host={upload_host}, chunk={attempt_chunk_size}, size={total_size})",
                         opts.max_retries
                     );
                 }
@@ -6633,16 +6789,18 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
             }
             Err(err) => {
                 eprintln!(
-                    "[teza][attachment] attempt {}/{total_attempts} failed (image={send_as_image}, host={upload_host}, size={total_size}): {err}",
+                    "[teza][attachment] attempt {}/{total_attempts} failed (image={send_as_image}, host={upload_host}, chunk={attempt_chunk_size}, size={total_size}): {err}",
                     attempt + 1
                 );
                 if is_final_attempt || is_non_retryable_attachment_error(&err) {
                     return Err(err);
                 }
-                if err.downcast_ref::<DuplicateNeedsNewClientId>().is_some() {
+                if find_duplicate_client_id_error(&err).is_some()
+                    || is_upload_stage_retryable_protocol_error(&err)
+                {
                     active_client_id = next_client_id();
                 }
-                let backoff_ms = if attempt == 0 { 450 } else { 1100 };
+                let backoff_ms = if attempt == 0 { 1_500 } else { 4_000 };
                 if let Some(flag) = cancel {
                     tokio::select! {
                         biased;
@@ -6713,11 +6871,12 @@ where
     if is_upload_cancelled(cancel.as_deref()) {
         anyhow::bail!(UPLOAD_CANCELLED_ERR);
     }
-    let meta = tokio::fs::metadata(path).await?;
+    let mut file = tokio::fs::File::open(path).await?;
+    let meta = file.metadata().await?;
     if !meta.is_file() {
         anyhow::bail!("Đường dẫn không phải tệp hợp lệ");
     }
-    let total_size = meta.len();
+    let initial_size = meta.len();
     let limits = session.sharefile_limits();
     let effective_name = Path::new(file_name.trim())
         .file_name()
@@ -6732,14 +6891,37 @@ where
         })
         .unwrap_or("attachment.bin");
     validate_attachment_extension(effective_name, &limits)?;
-    validate_attachment_size_with_limits(total_size, &limits)?;
-    let mut file = tokio::fs::File::open(path).await?;
+    validate_attachment_size_with_limits(initial_size, &limits)?;
+    if initial_size <= ATOMIC_UPLOAD_SNAPSHOT_MAX_BYTES {
+        let mut snapshot = Vec::with_capacity(initial_size as usize);
+        file.read_to_end(&mut snapshot).await?;
+        let exact_size = snapshot.len() as u64;
+        validate_attachment_size_with_limits(exact_size, &limits)?;
+        let mut cursor = std::io::Cursor::new(snapshot);
+        return send_attachment_reader_with_options(
+            session,
+            thread_id,
+            kind,
+            effective_name,
+            exact_size,
+            caption,
+            force_image,
+            opts,
+            &limits,
+            None,
+            ttl_ms,
+            cancel.as_deref(),
+            Some(&on_progress),
+            &mut cursor,
+        )
+        .await;
+    }
     send_attachment_reader_with_options(
         session,
         thread_id,
         kind,
         effective_name,
-        total_size,
+        initial_size,
         caption,
         force_image,
         opts,
@@ -11799,5 +11981,57 @@ mod tests {
             .lock()
             .unwrap()
             .cancel_waiter(&fid, tok2);
+    }
+
+    #[test]
+    fn upload_stage_error_preserves_session_error_chain_and_chunk_step_down() {
+        assert_eq!(
+            resolve_effective_upload_chunk_size(4 * 1024 * 1024, 0),
+            3 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_effective_upload_chunk_size(3 * 1024 * 1024, 1),
+            512 * 1024
+        );
+        assert_eq!(
+            resolve_effective_upload_chunk_size(3 * 1024 * 1024, 2),
+            256_000
+        );
+        assert_eq!(resolve_effective_upload_chunk_size(128_000, 1), 128_000);
+
+        let wrapped_112 = wrap_upload_stage_error(
+            anyhow::Error::new(SessionError::Protocol {
+                code: 112,
+                message: "Lỗi không xác định".into(),
+            }),
+            "upload 1/2 · tt-files-wpa.zaloapp.com".into(),
+        );
+        assert_eq!(
+            wrapped_112.to_string(),
+            "Lỗi giao thức (112): Lỗi không xác định [upload 1/2 · tt-files-wpa.zaloapp.com]"
+        );
+        assert!(is_transient_upload_chunk_error(&wrapped_112));
+        assert!(!is_non_retryable_attachment_error(&wrapped_112));
+        assert!(is_upload_stage_retryable_protocol_error(&wrapped_112));
+        assert!(!is_expired_err(&wrapped_112));
+
+        let finalize_112 = wrap_upload_stage_error(
+            anyhow::Error::new(SessionError::Protocol {
+                code: 112,
+                message: "Lỗi không xác định".into(),
+            }),
+            "finalize file · tt-files-wpa.zaloapp.com".into(),
+        );
+        assert!(!is_upload_stage_retryable_protocol_error(&finalize_112));
+        assert!(!is_non_retryable_attachment_error(&finalize_112));
+
+        // SessionError::Expired is never wrapped and remains detected via chain.
+        let exp = wrap_upload_stage_error(
+            anyhow::Error::new(SessionError::Expired { code: 600 }),
+            "upload 1/1 · tt-files-wpa.zaloapp.com".into(),
+        );
+        assert!(is_expired_err(&exp));
+        assert!(is_non_retryable_attachment_error(&exp));
+        assert!(!exp.to_string().contains("[upload"));
     }
 }

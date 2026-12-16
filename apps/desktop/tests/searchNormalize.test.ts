@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  compareThreadSearchRank,
   extractKoreanChoseong,
   filterThreadsBySearchQuery,
   isImeComposingEvent,
@@ -288,4 +289,31 @@ test("matchesSearchQuery and scoreSearchMatch support %% substring, space-stripp
   assert.ok(compact > 0, `expected compact (${compact}) > 0`);
   assert.ok(initials > 0, `expected initials (${initials}) > 0`);
   assert.equal(scoreSearchMatch("Nguyễn Văn An", "xyz"), 0);
+});
+
+test("thread search ranking prioritizes most recent interaction first while keeping title matches above preview matches", () => {
+  // Even when "Nam Cu" starts with "nam" (higher prefix score 80), "HS. Nam IVI" (word match 65)
+  // with a much newer last_ts MUST appear first.
+  const threads = [
+    { id: "old-prefix", title: "Nam Cũ 2024", last_ts: 1_700_000_000_000 },
+    { id: "recent-word", title: "HS. Nam IVI", last_ts: 1_796_900_000_000 },
+    { id: "mid-sub", title: "Lê Quang Nam", last_ts: 1_796_500_000_000 },
+    { id: "never-chatted-exact", title: "Nam", last_ts: 0 },
+  ];
+  assert.deepEqual(
+    filterThreadsBySearchQuery(threads, "nam").map((t) => t.id),
+    ["recent-word", "mid-sub", "old-prefix", "never-chatted-exact"],
+  );
+
+  // Title-matched threads always stay above preview-only matches, and visible threads stay above hidden threads.
+  const ranked = [
+    { id: "preview-newest", score: 40, titleMatched: false, lastTs: 1_797_000_000_000, isHidden: false },
+    { id: "hidden-recent", score: 80, titleMatched: true, lastTs: 1_796_950_000_000, isHidden: true },
+    { id: "title-old", score: 100, titleMatched: true, lastTs: 1_700_000_000_000, isHidden: false },
+    { id: "title-recent", score: 65, titleMatched: true, lastTs: 1_796_900_000_000, isHidden: false },
+  ].sort(compareThreadSearchRank);
+  assert.deepEqual(
+    ranked.map((r) => r.id),
+    ["title-recent", "title-old", "hidden-recent", "preview-newest"],
+  );
 });

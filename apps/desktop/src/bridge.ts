@@ -112,8 +112,16 @@ import type {
   MiniAppJumpToMessageEvent,
   MiniAppManifestDto,
   MiniAppOpenSessionInput,
+  CaptureHotkeysStatusDto,
+  CaptureOcrMode,
+  CaptureOverlayCompletePayload,
+  CaptureOverlayResultEvent,
+  CaptureSavedFileDto,
+  DesktopCaptureSessionDto,
   MiniAppPermissionDecision,
   LanTezaPeerDto,
+  OcrResultDto,
+  PinnedCaptureDto,
   MiniAppPermissionDto,
   MiniAppPreviewDraftEvent,
   MiniAppRpcResponseDto,
@@ -3858,6 +3866,199 @@ export const bridge = {
     return invoke<RegionCaptureDto>("capture_screen_region", {
       hideWindow: opts?.hideWindow ?? true,
       labels: opts?.labels ?? null,
+    });
+  },
+  async captureSetActiveChat(opts: {
+    threadId?: string | null;
+    threadTitle?: string | null;
+    theme?: string | null;
+    authed?: boolean;
+  }): Promise<void> {
+    if (!isTauri()) return;
+    await invoke("capture_set_active_chat", {
+      threadId: opts.threadId ?? null,
+      threadTitle: opts.threadTitle ?? null,
+      theme: opts.theme ?? null,
+      authed: opts.authed ?? Boolean(opts.threadId),
+    });
+  },
+  async captureOverlayStart(opts?: {
+    hideWindow?: boolean;
+    threadId?: string | null;
+    theme?: string | null;
+  }): Promise<DesktopCaptureSessionDto> {
+    if (!isTauri()) {
+      throw new Error("Chức năng chụp ảnh màn hình chỉ khả dụng trên ứng dụng desktop");
+    }
+    return invoke<DesktopCaptureSessionDto>("capture_overlay_start", {
+      hideWindow: opts?.hideWindow ?? true,
+      threadId: opts?.threadId ?? null,
+      theme: opts?.theme ?? null,
+    });
+  },
+  async captureOverlayGetSession(): Promise<DesktopCaptureSessionDto | null> {
+    if (!isTauri()) return null;
+    return invoke<DesktopCaptureSessionDto | null>("capture_overlay_get_session");
+  },
+  async captureOverlayReady(sessionId: string): Promise<void> {
+    if (!isTauri()) return;
+    await invoke("capture_overlay_ready", { sessionId });
+  },
+  async captureOverlayComplete(payload: CaptureOverlayCompletePayload): Promise<void> {
+    if (!isTauri()) return;
+    await invoke("capture_overlay_complete", { payload });
+  },
+  async onCaptureOverlayResult(
+    cb: (event: CaptureOverlayResultEvent) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<CaptureOverlayResultEvent>("teza://capture-result", (event) => {
+      cb(event.payload);
+    });
+  },
+  async captureSaveRgbaTemp(
+    width: number,
+    height: number,
+    rgba: Uint8Array,
+  ): Promise<CaptureSavedFileDto> {
+    if (!isTauri()) {
+      throw new Error("Chỉ khả dụng trên ứng dụng desktop");
+    }
+    return invoke<CaptureSavedFileDto>("capture_save_rgba_temp", rgba, {
+      headers: {
+        "x-teza-width": String(width),
+        "x-teza-height": String(height),
+      },
+    });
+  },
+  async captureSaveRgbaDialog(
+    width: number,
+    height: number,
+    rgba: Uint8Array,
+    fileName?: string,
+  ): Promise<string | null> {
+    if (!isTauri()) return null;
+    return invoke<string | null>("capture_save_rgba_dialog", rgba, {
+      headers: {
+        "x-teza-width": String(width),
+        "x-teza-height": String(height),
+        ...(fileName ? { "x-teza-filename": fileName } : {}),
+      },
+    });
+  },
+  async captureCopyRgbaNative(width: number, height: number, rgba: Uint8Array): Promise<void> {
+    if (!isTauri()) return;
+    await invoke("clipboard_copy_rgba_image", rgba, {
+      headers: {
+        "x-width": String(width),
+        "x-height": String(height),
+      },
+    });
+  },
+  async captureOcrRgba(
+    width: number,
+    height: number,
+    rgba: Uint8Array,
+    preferredLang?: string | null,
+    mode?: CaptureOcrMode,
+  ): Promise<OcrResultDto> {
+    if (!isTauri()) {
+      throw new Error("Quét chữ OCR chỉ khả dụng trên ứng dụng desktop");
+    }
+    return invoke<OcrResultDto>("capture_ocr_rgba", rgba, {
+      headers: {
+        "x-teza-width": String(width),
+        "x-teza-height": String(height),
+        ...(preferredLang ? { "x-teza-ocr-lang": preferredLang } : {}),
+        ...(mode ? { "x-teza-ocr-mode": mode } : {}),
+      },
+    });
+  },
+  async capturePinRgba(
+    width: number,
+    height: number,
+    rgba: Uint8Array,
+    opts?: { screenX?: number; screenY?: number; theme?: string },
+  ): Promise<PinnedCaptureDto> {
+    if (!isTauri()) {
+      throw new Error("Ghim ảnh lên màn hình chỉ khả dụng trên ứng dụng desktop");
+    }
+    return invoke<PinnedCaptureDto>("capture_pin_rgba", rgba, {
+      headers: {
+        "x-teza-width": String(width),
+        "x-teza-height": String(height),
+        "x-teza-pin-x": String(Math.round(opts?.screenX ?? 120)),
+        "x-teza-pin-y": String(Math.round(opts?.screenY ?? 120)),
+        "x-teza-theme": opts?.theme || "zalo-light",
+      },
+    });
+  },
+  async capturePinGetMeta(pinId: string): Promise<PinnedCaptureDto | null> {
+    if (!isTauri()) return null;
+    return invoke<PinnedCaptureDto | null>("capture_pin_get_meta", { pinId });
+  },
+  async capturePinClose(pinId: string): Promise<void> {
+    if (!isTauri()) return;
+    await invoke("capture_pin_close", { pinId });
+  },
+  async capturePinResize(width: number, height: number): Promise<void> {
+    if (!isTauri()) return;
+    await invoke("capture_pin_resize", {
+      width: Math.round(width),
+      height: Math.round(height),
+    });
+  },
+  async capturePinForward(width: number, height: number, rgba: Uint8Array): Promise<void> {
+    if (!isTauri()) return;
+    await invoke("capture_pin_forward", rgba, {
+      headers: {
+        "x-teza-width": String(width),
+        "x-teza-height": String(height),
+      },
+    });
+  },
+  async captureGetHotkeys(): Promise<CaptureHotkeysStatusDto> {
+    if (!isTauri()) {
+      return {
+        hide_hotkey: "Ctrl+Shift+S",
+        include_hotkey: "Ctrl+Alt+D",
+        hide_registered: true,
+        include_registered: true,
+        hide_conflict: false,
+        include_conflict: false,
+        default_hide_hotkey: "Ctrl+Shift+S",
+        default_include_hotkey: "Ctrl+Alt+D",
+      };
+    }
+    return invoke<CaptureHotkeysStatusDto>("capture_get_hotkeys");
+  },
+  async captureSetHotkeys(
+    hideHotkey: string,
+    includeHotkey: string,
+  ): Promise<CaptureHotkeysStatusDto> {
+    if (!isTauri()) {
+      return {
+        hide_hotkey: hideHotkey,
+        include_hotkey: includeHotkey,
+        hide_registered: Boolean(hideHotkey),
+        include_registered: Boolean(includeHotkey),
+        hide_conflict: false,
+        include_conflict: false,
+        default_hide_hotkey: "Ctrl+Shift+S",
+        default_include_hotkey: "Ctrl+Alt+D",
+      };
+    }
+    return invoke<CaptureHotkeysStatusDto>("capture_set_hotkeys", {
+      hideHotkey,
+      includeHotkey,
+    });
+  },
+  async onCaptureHotkeysUpdated(
+    cb: (status: CaptureHotkeysStatusDto) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<CaptureHotkeysStatusDto>("teza://capture-hotkeys-updated", (event) => {
+      cb(event.payload);
     });
   },
   async callGetState(): Promise<CallStateDto> {

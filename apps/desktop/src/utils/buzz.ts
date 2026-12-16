@@ -5,6 +5,49 @@ export const BUZZ_COOLDOWN_MS = 5_000;
 export const BUZZ_STREAK_WINDOW_MS = 120_000;
 export const BUZZ_FULL_SCREEN_THRESHOLD = 3;
 
+/**
+ * Compute remaining BUZZ cooldown seconds using the freshest timestamp between React state
+ * (`stateNowMs`) and current wall-clock time (`wallNowMs`), preventing a stale `buzzNow` state
+ * from freezing the badge at `1s` after thread switches or throttled ticks.
+ */
+export function computeBuzzCooldownSec(
+  untilMs: number,
+  stateNowMs: number,
+  wallNowMs = Date.now(),
+): number {
+  if (!Number.isFinite(untilMs) || untilMs <= 0) return 0;
+  const effectiveNow = Math.max(
+    Number.isFinite(stateNowMs) ? stateNowMs : 0,
+    Number.isFinite(wallNowMs) ? wallNowMs : 0,
+  );
+  return untilMs > effectiveNow ? Math.ceil((untilMs - effectiveNow) / 1000) : 0;
+}
+
+/**
+ * Remove expired per-thread cooldown timestamps so expired entries never linger or re-activate
+ * stale UI state when revisiting a conversation. Returns the original object if nothing expired.
+ */
+export function pruneExpiredBuzzCooldowns(
+  map: Record<string, number>,
+  nowMs = Date.now(),
+): Record<string, number> {
+  let changed = false;
+  for (const until of Object.values(map)) {
+    if (!Number.isFinite(until) || until <= nowMs) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return map;
+  const next: Record<string, number> = {};
+  for (const [tid, until] of Object.entries(map)) {
+    if (Number.isFinite(until) && until > nowMs) {
+      next[tid] = until;
+    }
+  }
+  return next;
+}
+
 export interface BuzzStreakEntry {
   count: number;
   lastAt: number;

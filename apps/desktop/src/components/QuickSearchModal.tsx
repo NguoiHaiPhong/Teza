@@ -4,7 +4,12 @@ import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
 import type { MessageDto, ThreadDto } from "../types";
 import { buildThreadSearchHaystack, formatDisplayNameWithOriginal } from "../utils/contactsHelpers";
-import { isImeComposingEvent, scoreSearchMatch } from "../utils/searchNormalize";
+import {
+  compareThreadSearchRank,
+  isImeComposingEvent,
+  normalizeSearchEpochMs,
+  scoreSearchMatch,
+} from "../utils/searchNormalize";
 import { formatTezaAppPreview } from "../utils/tezaAppMessage";
 import { looksLikePhoneQuery } from "../utils/threadState";
 import { ThreadAvatar } from "./ThreadAvatar";
@@ -81,7 +86,7 @@ export function QuickSearchModal({
 
   const matchedThreads = useMemo(() => {
     if (!trimmedQuery || (!onSelectThread && !onRequestUnlockHiddenThread)) return [];
-    const scored: Array<{ th: ThreadDto; score: number }> = [];
+    const scored: Array<{ th: ThreadDto; score: number; titleMatched: boolean }> = [];
     for (const th of threads) {
       if (th.is_hidden && !onRequestUnlockHiddenThread) continue;
       // For hidden threads, only match against title/alias/original_name/id (never leak hidden message preview).
@@ -98,14 +103,28 @@ export function QuickSearchModal({
           : 0;
       const best = Math.max(titleScore, previewScore);
       if (best > 0) {
-        scored.push({ th, score: best });
+        scored.push({ th, score: best, titleMatched: titleScore > 0 });
       }
     }
-    scored.sort(
-      (a, b) =>
-        b.score - a.score ||
-        (a.th.is_hidden ? 1 : 0) - (b.th.is_hidden ? 1 : 0) ||
-        b.th.last_ts - a.th.last_ts,
+    scored.sort((a, b) =>
+      compareThreadSearchRank(
+        {
+          id: a.th.id,
+          score: a.score,
+          titleMatched: a.titleMatched,
+          lastTs: a.th.last_ts,
+          isHidden: a.th.is_hidden,
+          isPinned: a.th.is_pinned,
+        },
+        {
+          id: b.th.id,
+          score: b.score,
+          titleMatched: b.titleMatched,
+          lastTs: b.th.last_ts,
+          isHidden: b.th.is_hidden,
+          isPinned: b.th.is_pinned,
+        },
+      ),
     );
     return scored.slice(0, 30).map((item) => item.th);
   }, [threads, trimmedQuery, onSelectThread, onRequestUnlockHiddenThread]);
@@ -207,8 +226,8 @@ export function QuickSearchModal({
     return Array.from(byGroupId.values())
       .sort(
         (a, b) =>
+          normalizeSearchEpochMs(b.thread.last_ts) - normalizeSearchEpochMs(a.thread.last_ts) ||
           b.memberNames.length - a.memberNames.length ||
-          b.thread.last_ts - a.thread.last_ts ||
           a.thread.title.localeCompare(b.thread.title),
       )
       .slice(0, 12);

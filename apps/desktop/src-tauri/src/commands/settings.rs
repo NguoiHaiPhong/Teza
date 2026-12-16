@@ -6,6 +6,10 @@ use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
+use zalo_core::ai::{
+    ai_translate_batch_with_relay, ai_translate_text_with_tone_and_relay, check_ai_relay_policy,
+    AiBackend, AiOperation,
+};
 use zalo_core::chat::profile_settings;
 use zalo_core::chat::ZaloPrivacySettingsDto;
 use zalo_core::relay::{RelayConfigSummary, RelayConfigUpdate, RelayMode};
@@ -18,11 +22,12 @@ use zalo_core::translate::{
 };
 
 use crate::commands::ai::cancel_all_ai_tokens;
+use crate::commands::chat::merge_refreshed_server_info;
 use crate::commands::webapp::hide_all_webapp_children;
 use crate::local_api;
 use crate::notify_popup;
 use crate::runtime::{
-    extract_invoke_body_bytes, graceful_shutdown_services, main_window_hwnd, restart_ws_worker,
+    extract_invoke_body_bytes, graceful_shutdown_services, restart_ws_worker, webview_window_hwnd,
     AppState, NotifyToastPayload,
 };
 use crate::{clipboard, screen_shake, screenshot};
@@ -87,7 +92,7 @@ pub(crate) async fn app_set_keep_recalled_messages(
     Ok(enabled)
 }
 
-pub(crate) const MAX_TRANSLATE_BATCH_ITEMS: usize = 100;
+pub(crate) const MAX_TRANSLATE_BATCH_ITEMS: usize = 200;
 pub(crate) const MAX_DRAFT_TRANSLATE_CHARS: usize = 4000;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -281,15 +286,53 @@ pub(crate) async fn translate_messages(
         .iter()
         .map(|it| (it.msg_id.clone(), it.text.clone()))
         .collect();
-    let api_res = translate_api_only_with_relay(
-        &cfg,
-        &relay,
-        &api_items,
-        Some(&eff_target),
-        Some(eff_provider),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let api_res = match eff_provider {
+        TranslateProvider::Ai => {
+            let ai_cfg = state.ai_config.lock().await.clone();
+            if !ai_cfg.enabled {
+                return Err(
+                    "Trợ lý AI đang tắt. Hãy bật Trợ lý AI trong Cài đặt trước khi dùng dịch bằng AI."
+                        .into(),
+                );
+            }
+            if ai_cfg.backend == AiBackend::Zeroclaw
+                && state.zeroclaw_installing.load(Ordering::SeqCst)
+            {
+                return Err(
+                    "Đang tải và cài đặt ZeroClaw, vui lòng đợi hoàn tất trước khi tiếp tục."
+                        .into(),
+                );
+            }
+            if ai_cfg.backend == AiBackend::Antigravity
+                && state.antigravity_installing.load(Ordering::SeqCst)
+            {
+                return Err(
+                    "Đang tải và cài đặt Antigravity CLI, vui lòng đợi hoàn tất trước khi tiếp tục."
+                        .into(),
+                );
+            }
+            check_ai_relay_policy(&ai_cfg, &relay, AiOperation::Translate)
+                .map_err(|e| e.to_string())?;
+            ai_translate_batch_with_relay(
+                &ai_cfg,
+                &relay,
+                Some(&state.paths.root),
+                &api_items,
+                &eff_target,
+            )
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        TranslateProvider::Deepl => translate_api_only_with_relay(
+            &cfg,
+            &relay,
+            &api_items,
+            Some(&eff_target),
+            Some(eff_provider),
+        )
+        .await
+        .map_err(|e| e.to_string())?,
+    };
 
     let to_persist: Vec<(String, String, TranslationResult)> = api_res
         .iter()
@@ -348,30 +391,79 @@ pub(crate) async fn translate_draft_text(
 
     // Ephemeral pre-send draft translation: call provider API directly without reading
     // or writing SQLite `message_translations`.
-    let item = TranslateInputItem {
-        msg_id: "draft".to_string(),
-        text: text.clone(),
-    };
-    let api_res = translate_api_only_with_relay(
-        &cfg,
-        &relay,
-        &[item],
-        Some(&eff_target),
-        Some(eff_provider),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let (translated_text, detected_source_lang) = match eff_provider {
+        TranslateProvider::Ai => {
+            let ai_cfg = state.ai_config.lock().await.clone();
+            if !ai_cfg.enabled {
+                return Err(
+                    "Trợ lý AI đang tắt. Hãy bật Trợ lý AI trong Cài đặt trước khi dùng dịch bằng AI."
+                        .into(),
+                );
+            }
+            if ai_cfg.backend == AiBackend::Zeroclaw
+                && state.zeroclaw_installing.load(Ordering::SeqCst)
+            {
+                return Err(
+                    "Đang tải và cài đặt ZeroClaw, vui lòng đợi hoàn tất trước khi tiếp tục."
+                        .into(),
+                );
+            }
+            if ai_cfg.backend == AiBackend::Antigravity
+                && state.antigravity_installing.load(Ordering::SeqCst)
+            {
+                return Err(
+                    "Đang tải và cài đặt Antigravity CLI, vui lòng đợi hoàn tất trước khi tiếp tục."
+                        .into(),
+                );
+            }
+            check_ai_relay_policy(&ai_cfg, &relay, AiOperation::Translate)
+                .map_err(|e| e.to_string())?;
+            let translated = ai_translate_text_with_tone_and_relay(
+                &ai_cfg,
+                &relay,
+                Some(&state.paths.root),
+                &text,
+                &eff_target,
+                None,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            (
+                if translated.trim().is_empty() {
+                    text
+                } else {
+                    translated
+                },
+                None,
+            )
+        }
+        TranslateProvider::Deepl => {
+            let item = TranslateInputItem {
+                msg_id: "draft".to_string(),
+                text: text.clone(),
+            };
+            let api_res = translate_api_only_with_relay(
+                &cfg,
+                &relay,
+                &[item],
+                Some(&eff_target),
+                Some(eff_provider),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
 
-    let (translated_text, detected_source_lang) = match api_res.into_iter().next() {
-        Some(tr) => (
-            if tr.translated_text.trim().is_empty() {
-                text
-            } else {
-                tr.translated_text
-            },
-            tr.detected_source_lang,
-        ),
-        None => (text, None),
+            match api_res.into_iter().next() {
+                Some(tr) => (
+                    if tr.translated_text.trim().is_empty() {
+                        text
+                    } else {
+                        tr.translated_text
+                    },
+                    tr.detected_source_lang,
+                ),
+                None => (text, None),
+            }
+        }
     };
 
     Ok(DraftTranslationResult {
@@ -447,6 +539,36 @@ pub(crate) async fn relay_save_config(
     state.antigravity_acp.shutdown_all().await;
 
     if is_authed {
+        let refresh_epoch = state.account.current_epoch();
+        let refresh_epoch_counter = state.account.account_epoch.clone();
+        let refresh_session = state.session.clone();
+        let refresh_session_path = state.paths.session_file();
+        tauri::async_runtime::spawn(async move {
+            let mut snap = {
+                let s = refresh_session.lock().await;
+                if !s.is_authenticated() {
+                    return;
+                }
+                s.clone_shallow()
+            };
+            if let Ok(Ok(())) = tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                zalo_core::login::refresh_server_info(&mut snap),
+            )
+            .await
+            {
+                if refresh_epoch_counter.load(Ordering::Acquire) != refresh_epoch {
+                    return;
+                }
+                let mut live = refresh_session.lock().await;
+                if live.is_authenticated()
+                    && refresh_epoch_counter.load(Ordering::Acquire) == refresh_epoch
+                {
+                    merge_refreshed_server_info(&mut live, &snap);
+                    let _ = live.save_to_file(&refresh_session_path);
+                }
+            }
+        });
         restart_ws_worker(
             app.clone(),
             state.session.clone(),
@@ -605,6 +727,7 @@ pub(crate) async fn app_install_update(app: AppHandle, state: State<'_, AppState
     // services (ZeroClaw ACP, local API, GDrive, media vault, calls, notify popup)
     // BEFORE `upd.install(&bytes)` launches the Windows installer and calls `process::exit(0)`.
     state.allow_exit.store(true, Ordering::SeqCst);
+    state.capture_overlay.force_close_all_sync(&app);
     notify_popup::force_hide_or_destroy(&app, &state.notify_popup).await;
     graceful_shutdown_services(&state).await;
 
@@ -650,12 +773,14 @@ pub(crate) async fn clipboard_copy_rgba_image(request: tauri::ipc::Request<'_>) 
     let width = request
         .headers()
         .get("x-width")
+        .or_else(|| request.headers().get("x-teza-width"))
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u32>().ok())
         .ok_or_else(|| "Thiếu chiều rộng ảnh để sao chép".to_string())?;
     let height = request
         .headers()
         .get("x-height")
+        .or_else(|| request.headers().get("x-teza-height"))
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u32>().ok())
         .ok_or_else(|| "Thiếu chiều cao ảnh để sao chép".to_string())?;
@@ -697,26 +822,33 @@ pub(crate) async fn clipboard_copy_rgba_image_b64(
         .map_err(|e| format!("Lỗi tác vụ clipboard ảnh: {e}"))?
 }
 
+fn is_capture_hideable_window(label: &str) -> bool {
+    label == "main" || label.starts_with("chat-popout-")
+}
+
 #[tauri::command]
 pub(crate) async fn capture_screen(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     hide_window: Option<bool>,
     monitor_index: Option<usize>,
     capture_all: Option<bool>,
 ) -> Result<screenshot::ScreenCaptureDto, String> {
-    let owner_hwnd = main_window_hwnd(&app);
-    let main_win = app.get_window("main");
-    let mut hid_window = false;
+    let owner_hwnd = webview_window_hwnd(&window, &app);
+    let mut hidden_windows: Vec<tauri::Window> = Vec::new();
 
     if hide_window.unwrap_or(true) {
-        if let Some(ref win) = main_win {
-            if win.is_visible().unwrap_or(false) {
-                hide_all_webapp_children(&app);
-                if win.hide().is_ok() {
-                    hid_window = true;
-                    tokio::time::sleep(std::time::Duration::from_millis(240)).await;
-                }
+        hide_all_webapp_children(&app);
+        for (label, win) in app.windows() {
+            if is_capture_hideable_window(&label)
+                && win.is_visible().unwrap_or(false)
+                && win.hide().is_ok()
+            {
+                hidden_windows.push(win);
             }
+        }
+        if !hidden_windows.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(240)).await;
         }
     }
 
@@ -727,13 +859,14 @@ pub(crate) async fn capture_screen(
     .map_err(|e| format!("Lỗi tác vụ chụp màn hình: {e}"))
     .and_then(|inner| inner);
 
-    if hid_window {
-        if let Some(ref win) = main_win {
-            let _ = win.show();
-            let _ = win.unminimize();
-            let _ = win.set_focus();
-        }
+    for win in hidden_windows {
+        let _ = win.show();
+        let _ = win.unminimize();
     }
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    screenshot::force_focus_window(owner_hwnd);
 
     res
 }
@@ -741,24 +874,28 @@ pub(crate) async fn capture_screen(
 #[tauri::command]
 pub(crate) async fn capture_screen_region(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     hide_window: Option<bool>,
     labels: Option<screenshot::RegionOverlayLabels>,
 ) -> Result<screenshot::RegionCaptureDto, String> {
-    let main_win = app.get_window("main");
-    let mut hid_window = false;
+    let owner_hwnd = webview_window_hwnd(&window, &app);
+    let mut hidden_windows: Vec<tauri::Window> = Vec::new();
     let should_hide = hide_window.unwrap_or(true);
     let capture_dir = state.paths.root.join("tmp_captures");
 
     if should_hide {
-        if let Some(ref win) = main_win {
-            if win.is_visible().unwrap_or(false) {
-                hide_all_webapp_children(&app);
-                if win.hide().is_ok() {
-                    hid_window = true;
-                    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
-                }
+        hide_all_webapp_children(&app);
+        for (label, win) in app.windows() {
+            if is_capture_hideable_window(&label)
+                && win.is_visible().unwrap_or(false)
+                && win.hide().is_ok()
+            {
+                hidden_windows.push(win);
             }
+        }
+        if !hidden_windows.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(220)).await;
         }
     } else {
         // Give the React dropdown menu one paint frame to close before freezing the screen.
@@ -781,15 +918,14 @@ pub(crate) async fn capture_screen_region(
         }
     }
 
-    if hid_window {
-        if let Some(ref win) = main_win {
-            let _ = win.show();
-            let _ = win.unminimize();
-            let _ = win.set_focus();
-        }
-    } else if let Some(ref win) = main_win {
-        let _ = win.set_focus();
+    for win in hidden_windows {
+        let _ = win.show();
+        let _ = win.unminimize();
     }
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    screenshot::force_focus_window(owner_hwnd);
 
     res
 }

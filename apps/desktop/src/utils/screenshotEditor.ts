@@ -237,23 +237,52 @@ function applyMosaicBlock(
   y2: number,
   blockSize: number,
 ) {
-  const rect = normalizeRect(x1, y1, x2, y2, canvasW, canvasH);
-  if (rect.w < 2 || rect.h < 2) return;
-  const imgData = ctx.getImageData(rect.x, rect.y, rect.w, rect.h);
-  const data = imgData.data;
-  const step = Math.max(8, Math.round(blockSize));
+  const localRect = normalizeRect(x1, y1, x2, y2, canvasW, canvasH);
+  if (localRect.w < 2 || localRect.h < 2) return;
 
-  for (let by = 0; by < rect.h; by += step) {
-    const bh = Math.min(step, rect.h - by);
-    for (let bx = 0; bx < rect.w; bx += step) {
-      const bw = Math.min(step, rect.w - bx);
+  // `getImageData` / `putImageData` operate strictly in backing-store device pixels and ignore
+  // the 2D canvas transform (such as `ctx.translate(crop.x, crop.y)` used by CaptureOverlayWindow).
+  // Map `localRect` through the current transform and clamp to the actual backing canvas bounds.
+  const transform =
+    typeof ctx.getTransform === "function"
+      ? ctx.getTransform()
+      : { a: 1, d: 1, e: 0, f: 0 };
+  const scaleX = Number.isFinite(transform.a) && transform.a > 0 ? transform.a : 1;
+  const scaleY = Number.isFinite(transform.d) && transform.d > 0 ? transform.d : 1;
+  const offX = Number.isFinite(transform.e) ? transform.e : 0;
+  const offY = Number.isFinite(transform.f) ? transform.f : 0;
+
+  const backingW = ctx.canvas?.width || canvasW;
+  const backingH = ctx.canvas?.height || canvasH;
+  const devLeft = Math.max(0, Math.min(backingW, Math.round(localRect.x * scaleX + offX)));
+  const devTop = Math.max(0, Math.min(backingH, Math.round(localRect.y * scaleY + offY)));
+  const devRight = Math.max(
+    devLeft,
+    Math.min(backingW, Math.round((localRect.x + localRect.w) * scaleX + offX)),
+  );
+  const devBottom = Math.max(
+    devTop,
+    Math.min(backingH, Math.round((localRect.y + localRect.h) * scaleY + offY)),
+  );
+  const devW = devRight - devLeft;
+  const devH = devBottom - devTop;
+  if (devW < 2 || devH < 2) return;
+
+  const imgData = ctx.getImageData(devLeft, devTop, devW, devH);
+  const data = imgData.data;
+  const step = Math.max(8, Math.round(blockSize * Math.max(scaleX, scaleY)));
+
+  for (let by = 0; by < devH; by += step) {
+    const bh = Math.min(step, devH - by);
+    for (let bx = 0; bx < devW; bx += step) {
+      const bw = Math.min(step, devW - bx);
       let rSum = 0;
       let gSum = 0;
       let bSum = 0;
       let aSum = 0;
       let count = 0;
       for (let py = by; py < by + bh; py += 1) {
-        const rowOff = py * rect.w;
+        const rowOff = py * devW;
         for (let px = bx; px < bx + bw; px += 1) {
           const idx = (rowOff + px) * 4;
           rSum += data[idx];
@@ -269,7 +298,7 @@ function applyMosaicBlock(
       const bAvg = Math.round(bSum / count);
       const aAvg = Math.round(aSum / count);
       for (let py = by; py < by + bh; py += 1) {
-        const rowOff = py * rect.w;
+        const rowOff = py * devW;
         for (let px = bx; px < bx + bw; px += 1) {
           const idx = (rowOff + px) * 4;
           data[idx] = rAvg;
@@ -280,7 +309,7 @@ function applyMosaicBlock(
       }
     }
   }
-  ctx.putImageData(imgData, rect.x, rect.y);
+  ctx.putImageData(imgData, devLeft, devTop);
 }
 
 function drawFreehand(ctx: CanvasRenderingContext2D, points: Point[]) {

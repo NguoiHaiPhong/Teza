@@ -12,19 +12,31 @@ import {
   X,
 } from "lucide-react";
 import { useI18n, type TranslationKey, type UiLanguage } from "../i18n";
-import type { MessageDto, ThreadDto } from "../types";
+import type { MessageDto, PendingAttachment, ThreadDto } from "../types";
 import { isExternalLinkMessageType } from "../utils/mediaCache";
 import { CALL_PREFIX, POLL_PREFIX, REMINDER_PREFIX } from "../utils/richMessage";
 import { filterThreadsBySearchQuery, isImeComposingEvent } from "../utils/searchNormalize";
 import { getDisplayBodyText } from "../utils/threadState";
 import { ThreadAvatar } from "./ThreadAvatar";
 
+export interface ForwardCaptureAttachment {
+  attachment: PendingAttachment;
+  width?: number | null;
+  height?: number | null;
+}
+
 interface Props {
   messages: MessageDto[];
+  captureAttachment?: ForwardCaptureAttachment | null;
   threads: ThreadDto[];
   isLocked?: boolean;
   onClose: () => void;
   onForwardTo: (targetThreadIds: string[], messages: MessageDto[]) => Promise<boolean>;
+  onSendAttachmentTo?: (
+    targetThreadIds: string[],
+    attachment: PendingAttachment,
+    caption: string,
+  ) => Promise<boolean>;
 }
 
 type ForwardMediaKind = "image" | "gif" | "video" | "voice" | "file" | "sticker" | "text";
@@ -178,16 +190,26 @@ function renderForwardKindIcon(kind: ForwardMediaKind) {
   }
 }
 
-export function ForwardModal({ messages, threads, isLocked = false, onClose, onForwardTo }: Props) {
+export function ForwardModal({
+  messages,
+  captureAttachment = null,
+  threads,
+  isLocked = false,
+  onClose,
+  onForwardTo,
+  onSendAttachmentTo,
+}: Props) {
   const { t, lang } = useI18n();
   const [query, setQuery] = useState("");
+  const [captureCaption, setCaptureCaption] = useState("");
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
   const sendingRef = useRef(false);
   const itemRefs = useRef<(HTMLDivElement | null)[]>([]);
 
-  const active = messages.length > 0;
+  const isCaptureMode = Boolean(captureAttachment && onSendAttachmentTo);
+  const active = messages.length > 0 || isCaptureMode;
   const busy = sendingId !== null;
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
@@ -205,6 +227,7 @@ export function ForwardModal({ messages, threads, isLocked = false, onClose, onF
   useEffect(() => {
     if (!active) {
       setQuery("");
+      setCaptureCaption("");
       setSendingId(null);
       setSelectedIds([]);
       setActiveIndex(0);
@@ -224,7 +247,11 @@ export function ForwardModal({ messages, threads, isLocked = false, onClose, onF
     if (sendingRef.current || busy || targetIds.length === 0) return;
     sendingRef.current = true;
     setSendingId(labelKey);
-    void onForwardTo(targetIds, messages)
+    const task =
+      captureAttachment && onSendAttachmentTo
+        ? onSendAttachmentTo(targetIds, captureAttachment.attachment, captureCaption)
+        : onForwardTo(targetIds, messages);
+    void task
       .then((ok) => {
         if (ok) {
           onClose();
@@ -275,7 +302,20 @@ export function ForwardModal({ messages, threads, isLocked = false, onClose, onF
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [active, isLocked, busy, filtered, activeIndex, selectedIds, onClose]);
+  }, [
+    active,
+    isLocked,
+    busy,
+    filtered,
+    activeIndex,
+    selectedIds,
+    captureCaption,
+    captureAttachment,
+    onSendAttachmentTo,
+    onForwardTo,
+    messages,
+    onClose,
+  ]);
 
   if (!active) return null;
 
@@ -304,9 +344,11 @@ export function ForwardModal({ messages, threads, isLocked = false, onClose, onF
           <div className="flex items-center gap-2 text-[15px] font-semibold">
             <Forward className="h-4 w-4" style={{ color: "var(--accent)" }} />
             <span>
-              {messages.length > 1
-                ? t("forwardManyTitle", { count: messages.length })
-                : t("forwardOneTitle")}
+              {isCaptureMode
+                ? t("captureForwardModalTitle")
+                : messages.length > 1
+                  ? t("forwardManyTitle", { count: messages.length })
+                  : t("forwardOneTitle")}
             </span>
           </div>
           <button
@@ -324,39 +366,87 @@ export function ForwardModal({ messages, threads, isLocked = false, onClose, onF
         </div>
 
         <div className="px-4 pt-3">
-          <div
-            className="mb-3 space-y-1 rounded-xl px-3 py-2 text-[13px]"
-            style={{ background: "var(--quote-bg)", color: "var(--text-secondary)" }}
-          >
-            <div className="font-semibold" style={{ color: "var(--text-primary)" }}>
-              {messages.length > 1
-                ? t("forwardSelectedPrefix", { count: messages.length })
-                : t("forwardContentPrefix")}
-            </div>
-            {previewItems.map(({ id, preview }) => (
-              <div key={id} className="flex items-start gap-1.5">
-                {preview.kind !== "text" && (
-                  <span className="mt-0.5 inline-flex shrink-0 items-center">
-                    {renderForwardKindIcon(preview.kind)}
-                  </span>
+          {isCaptureMode && captureAttachment ? (
+            <div
+              className="mb-3 space-y-2 rounded-xl p-2.5 text-[13px]"
+              style={{ background: "var(--quote-bg)", color: "var(--text-secondary)" }}
+            >
+              <div className="flex items-center gap-3">
+                {captureAttachment.attachment.previewUrl ? (
+                  <img
+                    src={captureAttachment.attachment.previewUrl}
+                    alt={captureAttachment.attachment.fileName}
+                    className="h-16 w-24 shrink-0 rounded-lg border object-contain bg-black/25"
+                    style={{ borderColor: "var(--border-subtle)" }}
+                  />
+                ) : (
+                  <div
+                    className="flex h-16 w-24 shrink-0 items-center justify-center rounded-lg border"
+                    style={{ borderColor: "var(--border-subtle)" }}
+                  >
+                    <ImageIcon className="h-6 w-6 opacity-60" />
+                  </div>
                 )}
-                <span className="line-clamp-1 min-w-0 break-words">
-                  {preview.label && (
-                    <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-                      {preview.label}
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-semibold" style={{ color: "var(--text-primary)" }}>
+                    {captureAttachment.attachment.fileName}
+                  </div>
+                  {captureAttachment.width && captureAttachment.height ? (
+                    <div className="mt-0.5 text-xs">
+                      {captureAttachment.width} × {captureAttachment.height} px
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+              <input
+                type="text"
+                disabled={busy}
+                value={captureCaption}
+                onChange={(e) => setCaptureCaption(e.target.value)}
+                placeholder={t("captureForwardCaptionPlaceholder")}
+                className="w-full rounded-lg border px-2.5 py-1.5 text-[13px] outline-none disabled:opacity-60"
+                style={{
+                  background: "var(--bg-surface)",
+                  borderColor: "var(--border-subtle)",
+                  color: "var(--text-primary)",
+                }}
+              />
+            </div>
+          ) : (
+            <div
+              className="mb-3 space-y-1 rounded-xl px-3 py-2 text-[13px]"
+              style={{ background: "var(--quote-bg)", color: "var(--text-secondary)" }}
+            >
+              <div className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                {messages.length > 1
+                  ? t("forwardSelectedPrefix", { count: messages.length })
+                  : t("forwardContentPrefix")}
+              </div>
+              {previewItems.map(({ id, preview }) => (
+                <div key={id} className="flex items-start gap-1.5">
+                  {preview.kind !== "text" && (
+                    <span className="mt-0.5 inline-flex shrink-0 items-center">
+                      {renderForwardKindIcon(preview.kind)}
                     </span>
                   )}
-                  {preview.label && preview.detail ? " · " : ""}
-                  {preview.detail}
-                </span>
-              </div>
-            ))}
-            {remainingPreviewCount > 0 && (
-              <div className="text-[11.5px] font-medium" style={{ color: "var(--accent)" }}>
-                +{remainingPreviewCount}
-              </div>
-            )}
-          </div>
+                  <span className="line-clamp-1 min-w-0 break-words">
+                    {preview.label && (
+                      <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+                        {preview.label}
+                      </span>
+                    )}
+                    {preview.label && preview.detail ? " · " : ""}
+                    {preview.detail}
+                  </span>
+                </div>
+              ))}
+              {remainingPreviewCount > 0 && (
+                <div className="text-[11.5px] font-medium" style={{ color: "var(--accent)" }}>
+                  +{remainingPreviewCount}
+                </div>
+              )}
+            </div>
+          )}
 
           <div
             className="flex items-center gap-2 rounded-xl px-3 py-2"

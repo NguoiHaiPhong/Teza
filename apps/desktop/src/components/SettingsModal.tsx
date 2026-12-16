@@ -56,6 +56,12 @@ import {
 } from "lucide-react";
 import { bridge } from "../bridge";
 import { UI_LANGUAGE_OPTIONS, useI18n, type TranslationKey } from "../i18n";
+import {
+  DEFAULT_CAPTURE_HIDE_HOTKEY,
+  DEFAULT_CAPTURE_INCLUDE_HOTKEY,
+  formatHotkeyDisplay,
+  recordCaptureHotkeyFromEvent,
+} from "../utils/captureHotkeys";
 import { useEmojiStyle } from "../utils/emojiStyleContext";
 import { RetroEmoticon } from "./RetroEmoticon";
 import type {
@@ -73,6 +79,7 @@ import type {
   BuiltInRailFolderId,
   CallAudioTestResultDto,
   CallDevicesDto,
+  CaptureHotkeysStatusDto,
   ConnectionStatus,
   LocalApiConfigDto,
   LocalApiStatusDto,
@@ -104,6 +111,7 @@ import type {
 import { hashPasscode, validatePasscodeCandidate, verifyPasscode } from "../utils/passcode";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import { searchSettingsEntries } from "../utils/settingsSearch";
+import { formatTranslateProviderLabel } from "../utils/translateBatch";
 import {
   extractWebAppDomain,
   normalizeWebUrl,
@@ -225,11 +233,11 @@ export interface SettingsModalProps {
 }
 
 const THEMES: { id: ThemeMode; labelKey: TranslationKey; dot: string }[] = [
+  { id: "zalo-light", labelKey: "themeZaloLight", dot: "#0091ff" },
+  { id: "light", labelKey: "themeLight", dot: "#2e6da4" },
   { id: "triforce", labelKey: "themeObsidianGold", dot: "#cfa13a" },
   { id: "night-blue", labelKey: "themeNightBlue", dot: "#4c82b8" },
   { id: "dark", labelKey: "themeDarkViolet", dot: "#7c68cf" },
-  { id: "light", labelKey: "themeLight", dot: "#2e6da4" },
-  { id: "zalo-light", labelKey: "themeZaloLight", dot: "#0091ff" },
 ];
 
 const NAV_TABS: { id: SettingsTab; labelKey: TranslationKey; icon: typeof Bell }[] = [
@@ -449,6 +457,19 @@ export function SettingsModal({
   const [autoStartStatus, setAutoStartStatus] = useState<AutoStartStatusDto | null>(null);
   const [autoStartSaving, setAutoStartSaving] = useState(false);
   const [autoStartError, setAutoStartError] = useState<string | null>(null);
+  const [captureHotkeys, setCaptureHotkeys] = useState<CaptureHotkeysStatusDto>({
+    hide_hotkey: DEFAULT_CAPTURE_HIDE_HOTKEY,
+    include_hotkey: DEFAULT_CAPTURE_INCLUDE_HOTKEY,
+    hide_registered: true,
+    include_registered: true,
+    hide_conflict: false,
+    include_conflict: false,
+    default_hide_hotkey: DEFAULT_CAPTURE_HIDE_HOTKEY,
+    default_include_hotkey: DEFAULT_CAPTURE_INCLUDE_HOTKEY,
+  });
+  const [recordingCaptureKey, setRecordingCaptureKey] = useState<"hide" | "include" | null>(null);
+  const [captureHotkeySaving, setCaptureHotkeySaving] = useState(false);
+  const [captureHotkeyError, setCaptureHotkeyError] = useState<string | null>(null);
   const [keepRecalledMessages, setKeepRecalledMessages] = useState<boolean>(true);
   const [keepRecalledSaving, setKeepRecalledSaving] = useState(false);
   const [storageFeedback, setStorageFeedback] = useState<{ ok: boolean; text: string } | null>(
@@ -591,6 +612,8 @@ export function SettingsModal({
     setWaMode("embedded");
     setWaError(null);
     setStorageFeedback(null);
+    setRecordingCaptureKey(null);
+    setCaptureHotkeyError(null);
     if (focusRelay) {
       const timer = window.setTimeout(() => {
         relaySectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -621,6 +644,13 @@ export function SettingsModal({
     if (!open || activeTab !== "system") return;
     let cancelled = false;
     setAutoStartError(null);
+    setCaptureHotkeyError(null);
+    void bridge
+      .captureGetHotkeys()
+      .then((st) => {
+        if (!cancelled && mountedRef.current) setCaptureHotkeys(st);
+      })
+      .catch(() => undefined);
     void bridge
       .getAutoStartConfig()
       .then((status) => {
@@ -637,6 +667,70 @@ export function SettingsModal({
       cancelled = true;
     };
   }, [open, activeTab]);
+
+  const saveCaptureHotkeys = async (nextHide: string, nextInclude: string) => {
+    if (captureHotkeySaving) return;
+    setCaptureHotkeySaving(true);
+    setCaptureHotkeyError(null);
+    try {
+      const updated = await bridge.captureSetHotkeys(nextHide, nextInclude);
+      if (mountedRef.current) {
+        setCaptureHotkeys(updated);
+        setRecordingCaptureKey(null);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setCaptureHotkeyError(String(err));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setCaptureHotkeySaving(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!open || !recordingCaptureKey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setRecordingCaptureKey(null);
+        setCaptureHotkeyError(null);
+        return;
+      }
+      if (!e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "Backspace" || e.key === "Delete")) {
+        const nextHide = recordingCaptureKey === "hide" ? "" : captureHotkeys.hide_hotkey;
+        const nextInclude = recordingCaptureKey === "include" ? "" : captureHotkeys.include_hotkey;
+        void saveCaptureHotkeys(nextHide, nextInclude);
+        return;
+      }
+      const res = recordCaptureHotkeyFromEvent(e);
+      if (res.ignored) return;
+      if (res.error === "meta_unsupported") {
+        setCaptureHotkeyError(t("captureHotkeyErrMeta"));
+        return;
+      }
+      if (res.error === "modifier_required") {
+        setCaptureHotkeyError(t("captureHotkeyErrModifier"));
+        return;
+      }
+      if (res.error === "unsupported_key" || !res.hotkey) {
+        setCaptureHotkeyError(t("captureHotkeyErrKey"));
+        return;
+      }
+      const nextHide = recordingCaptureKey === "hide" ? res.hotkey : captureHotkeys.hide_hotkey;
+      const nextInclude =
+        recordingCaptureKey === "include" ? res.hotkey : captureHotkeys.include_hotkey;
+      if (nextHide && nextInclude && nextHide === nextInclude) {
+        setCaptureHotkeyError(t("captureHotkeyErrDuplicate"));
+        return;
+      }
+      void saveCaptureHotkeys(nextHide, nextInclude);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, recordingCaptureKey, captureHotkeys, captureHotkeySaving, t]);
 
   useEffect(() => {
     if (!open || activeTab !== "storage") return;
@@ -3066,7 +3160,7 @@ export function SettingsModal({
                       <div className="text-[14px] font-semibold">{t("translateConfigTitle")}</div>
                       <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
                         {t("translateConfigSummary", {
-                          provider: "DeepL",
+                          provider: formatTranslateProviderLabel(translateCfg?.provider, aiConfig),
                           lang: translateCfg?.target_lang || "VI",
                           uiLang: translateCode,
                         })}
@@ -5629,14 +5723,188 @@ export function SettingsModal({
                   </div>
                 </section>
 
-                <section data-setting-id="system-shortcuts" className="space-y-2">
-                  <h4
-                    className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
-                    style={{ color: "var(--text-secondary)" }}
+                <section data-setting-id="system-shortcuts" className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4
+                      className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <Keyboard className="h-3.5 w-3.5" />
+                      {t("shortcutsHeading")}
+                    </h4>
+                  </div>
+
+                  {/* Customizable global Windows screenshot hotkeys */}
+                  <div
+                    className="space-y-2.5 rounded-xl p-3 text-xs"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
                   >
-                    <Keyboard className="h-3.5 w-3.5" />
-                    {t("shortcutsHeading")}
-                  </h4>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                        {t("captureHotkeysHeading")}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={
+                          captureHotkeySaving ||
+                          (captureHotkeys.hide_hotkey === captureHotkeys.default_hide_hotkey &&
+                            captureHotkeys.include_hotkey === captureHotkeys.default_include_hotkey)
+                        }
+                        onClick={() =>
+                          void saveCaptureHotkeys(
+                            captureHotkeys.default_hide_hotkey,
+                            captureHotkeys.default_include_hotkey,
+                          )
+                        }
+                        className="hover-menu inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium disabled:opacity-40"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>{t("captureHotkeysResetBtn")}</span>
+                      </button>
+                    </div>
+
+                    {(
+                      [
+                        {
+                          slot: "hide" as const,
+                          icon: EyeOff,
+                          label: t("shortcutScreenshotHideWindow"),
+                          value: captureHotkeys.hide_hotkey,
+                          registered: captureHotkeys.hide_registered,
+                          conflict: captureHotkeys.hide_conflict,
+                        },
+                        {
+                          slot: "include" as const,
+                          icon: Monitor,
+                          label: t("shortcutScreenshotIncludeWindow"),
+                          value: captureHotkeys.include_hotkey,
+                          registered: captureHotkeys.include_registered,
+                          conflict: captureHotkeys.include_conflict,
+                        },
+                      ] as const
+                    ).map((row) => {
+                      const Icon = row.icon;
+                      const isRec = recordingCaptureKey === row.slot;
+                      return (
+                        <div
+                          key={row.slot}
+                          className="space-y-1.5 rounded-lg p-2.5"
+                          style={{
+                            background: "var(--bg-sidebar)",
+                            border: isRec
+                              ? "1px solid var(--accent)"
+                              : row.conflict
+                                ? "1px solid rgba(245, 158, 11, 0.55)"
+                                : "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <Icon
+                                className="h-3.5 w-3.5 shrink-0"
+                                style={{ color: "var(--text-secondary)" }}
+                              />
+                              <span
+                                className="truncate font-medium"
+                                style={{ color: "var(--text-primary)" }}
+                              >
+                                {row.label}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              {isRec ? (
+                                <span
+                                  className="animate-pulse rounded-md px-2.5 py-1 font-mono text-[11px] font-semibold"
+                                  style={{
+                                    background: "var(--accent-soft)",
+                                    color: "var(--accent)",
+                                    border: "1px solid var(--accent)",
+                                  }}
+                                >
+                                  {t("captureHotkeyRecordingPrompt")}
+                                </span>
+                              ) : (
+                                <kbd
+                                  className="rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold"
+                                  style={{
+                                    background: "var(--bg-surface)",
+                                    border: "1px solid var(--border-subtle)",
+                                    color: row.value ? "var(--accent)" : "var(--text-secondary)",
+                                  }}
+                                >
+                                  {row.value ? formatHotkeyDisplay(row.value) : t("captureHotkeyDisabled")}
+                                </kbd>
+                              )}
+                              <button
+                                type="button"
+                                disabled={captureHotkeySaving}
+                                onClick={() => {
+                                  setCaptureHotkeyError(null);
+                                  setRecordingCaptureKey((cur) => (cur === row.slot ? null : row.slot));
+                                }}
+                                className="hover-menu rounded-md px-2 py-1 text-[11px] font-medium disabled:opacity-45"
+                                style={{
+                                  background: isRec ? "var(--accent-soft)" : "var(--bg-surface)",
+                                  border: "1px solid var(--border-subtle)",
+                                  color: isRec ? "var(--accent)" : "var(--text-primary)",
+                                }}
+                              >
+                                {isRec ? t("cancel") : t("captureHotkeyChangeBtn")}
+                              </button>
+                              {row.value && !isRec && (
+                                <button
+                                  type="button"
+                                  disabled={captureHotkeySaving}
+                                  title={t("captureHotkeyClearBtn")}
+                                  onClick={() => {
+                                    const nextHide =
+                                      row.slot === "hide" ? "" : captureHotkeys.hide_hotkey;
+                                    const nextInclude =
+                                      row.slot === "include" ? "" : captureHotkeys.include_hotkey;
+                                    void saveCaptureHotkeys(nextHide, nextInclude);
+                                  }}
+                                  className="hover-menu rounded-md p-1 text-[11px] disabled:opacity-45"
+                                  style={{ color: "var(--text-secondary)" }}
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 text-[11px]">
+                            {row.conflict ? (
+                              <span className="inline-flex items-center gap-1 font-medium text-amber-500">
+                                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                                <span>{t("captureHotkeyConflictWarn")}</span>
+                              </span>
+                            ) : row.value && row.registered ? (
+                              <span className="inline-flex items-center gap-1 text-emerald-500">
+                                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                                <span>{t("captureHotkeyActiveGlobal")}</span>
+                              </span>
+                            ) : (
+                              <span style={{ color: "var(--text-secondary)" }}>
+                                {t("captureHotkeyDisabledHint")}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {captureHotkeyError && (
+                      <div className="flex items-center gap-1.5 rounded-lg bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-medium text-rose-500">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <span>{captureHotkeyError}</span>
+                      </div>
+                    )}
+                  </div>
+
                   <div
                     className="space-y-1.5 rounded-xl p-3 text-xs"
                     style={{ background: "var(--bg-surface)" }}
@@ -5644,7 +5912,6 @@ export function SettingsModal({
                     {[
                       { key: "Ctrl + K", desc: t("shortcutGlobalSearch") },
                       { key: "Ctrl + F", desc: t("shortcutInChatSearch") },
-                      { key: "Ctrl + Shift + S", desc: t("shortcutScreenshot") },
                       { key: "Ctrl + 1..9", desc: t("shortcutSwitchFolder") },
                       { key: "Ctrl + L", desc: t("shortcutLockApp") },
                       {

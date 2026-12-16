@@ -694,6 +694,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
       "ctrl+k",
       "ctrl+f",
       "ctrl+shift+s",
+      "ctrl+alt+d",
       "screenshot",
       "chup man hinh",
       "단축키",

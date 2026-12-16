@@ -11,7 +11,7 @@ import { applyTezaClientIdWatermark, loadTezaPresenceShareEnabled } from "./teza
 
 export const MAX_STAGED_ATTACHMENTS = 20;
 export const ATTACHMENT_AUTO_RETRY_MAX = 2;
-export const ATTACHMENT_AUTO_RETRY_DELAYS_MS = [550, 1300] as const;
+export const ATTACHMENT_AUTO_RETRY_DELAYS_MS = [2_000, 5_000] as const;
 
 const NON_RETRYABLE_ATTACHMENT_ERROR_PATTERNS = [
   "chưa đăng nhập",
@@ -106,6 +106,37 @@ export function isDuplicateClientIdError(err: unknown): boolean {
     lower.includes("duplicateneedsnewclientid") ||
     lower.includes("duplicate_client_id")
   );
+}
+
+/**
+ * Determine whether retrying a failed attachment upload should mint a fresh `clientId`:
+ * - Always on duplicate-clientId collisions or mid-upload file size shifts.
+ * - Always on upload-stage protocol `112`/`201`/`220`/`272` (`[upload ...]`), since `asyncfile/msg`
+ *   / `photo_original/send` never ran and rotating `clientId` avoids poisoned partial upload state
+ *   while cleanly pairing with stepped-down Wi-Fi chunk sizes.
+ * - On explicit manual retry (`manual: true`) for protocol `112`/`201`/`220`/`272` failures so a
+ *   poisoned server-side `clientId` never traps the user when clicking "Thử lại".
+ */
+export function shouldRegenerateAttachmentClientIdOnRetry(
+  err: unknown,
+  opts?: { manual?: boolean },
+): boolean {
+  if (isDuplicateClientIdError(err)) return true;
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return false;
+  if (lower.includes("kích thước tệp thay đổi")) return true;
+  const hasTransientProtoCode = /\b(?:112|201|220|272)\b/.test(lower);
+  if (lower.includes("[upload ") && hasTransientProtoCode) {
+    return true;
+  }
+  if (
+    opts?.manual &&
+    /(?:lỗi giao thức\s*\((?:112|201|220|272)\)|protocol\s*\(?(?:112|201|220|272)\)?)/.test(lower)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export interface AttachmentAutoRetryOptions {

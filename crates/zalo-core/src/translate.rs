@@ -1,4 +1,4 @@
-//! Message translation (DeepL) with DPAPI-sealed API keys and local smart-skip heuristics.
+//! Message translation (DeepL + configured AI Assistant) with DPAPI-sealed API keys and local smart-skip heuristics.
 
 use std::path::Path;
 use std::time::Duration;
@@ -17,6 +17,8 @@ pub enum TranslateProvider {
     #[default]
     #[serde(alias = "opencode_zen", alias = "gemini", alias = "azure")]
     Deepl,
+    #[serde(alias = "antigravity", alias = "antigravity_cli")]
+    Ai,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -30,14 +32,25 @@ pub enum TranslateDetectMode {
 pub fn provider_name(p: TranslateProvider) -> &'static str {
     match p {
         TranslateProvider::Deepl => "deepl",
+        TranslateProvider::Ai => "ai",
     }
 }
 
-/// Enforce intranet Relay policy for translation (DeepL is permitted over Relay).
+/// DeepL API v2 hard limit is 50 strings and 128 KiB per request.
+/// We pack up to 50 messages while keeping serialized payload comfortably under 80 KiB.
+pub const DEEPL_MAX_BATCH_ITEMS: usize = 50;
+pub const DEEPL_MAX_BATCH_BYTES: usize = 80 * 1024;
+
+/// Enforce intranet Relay policy for translation (DeepL is permitted over Relay; AI is blocked).
 pub fn check_translate_relay_policy(
-    _provider: TranslateProvider,
-    _relay: &RelayConfig,
+    provider: TranslateProvider,
+    relay: &RelayConfig,
 ) -> Result<()> {
+    if relay.enabled && provider == TranslateProvider::Ai {
+        bail!(
+            "Dịch hội thoại bằng Trợ lý AI tạm khóa khi đang bật chế độ kết nối qua mạng nội bộ công ty. Hãy chuyển sang DeepL."
+        );
+    }
     Ok(())
 }
 
@@ -165,10 +178,13 @@ impl TranslateConfig {
         let Ok(file) = serde_json::from_str::<SealedTranslateFile>(&raw) else {
             return Self::default();
         };
-        // Legacy "opencode_zen" / "gemini" / "azure" safely migrate to DeepL without leaking keys.
-        let _ = file.provider;
+        let provider = match file.provider.trim().to_ascii_lowercase().as_str() {
+            "ai" | "antigravity" | "antigravity_cli" => TranslateProvider::Ai,
+            // Legacy "opencode_zen" / "gemini" / "azure" safely migrate to DeepL without leaking keys.
+            _ => TranslateProvider::Deepl,
+        };
         Self {
-            provider: TranslateProvider::Deepl,
+            provider,
             detect_mode: file.detect_mode,
             target_lang: if file.target_lang.trim().is_empty() {
                 default_target_lang()
@@ -181,7 +197,7 @@ impl TranslateConfig {
 
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
         let payload = SealedTranslateFile {
-            provider: provider_name(TranslateProvider::Deepl).to_string(),
+            provider: provider_name(self.provider).to_string(),
             detect_mode: self.detect_mode,
             target_lang: self.target_lang.trim().to_uppercase(),
             sealed_deepl_key: dpapi::protect_secret(self.deepl_key.trim())?,
@@ -192,7 +208,7 @@ impl TranslateConfig {
 
     pub fn summary(&self) -> TranslateConfigSummary {
         TranslateConfigSummary {
-            provider: TranslateProvider::Deepl,
+            provider: self.provider,
             detect_mode: self.detect_mode,
             target_lang: self.target_lang.clone(),
             has_deepl_key: !self.deepl_key.trim().is_empty(),
@@ -201,7 +217,7 @@ impl TranslateConfig {
     }
 
     pub fn apply_update(&mut self, upd: TranslateConfigUpdate) {
-        self.provider = TranslateProvider::Deepl;
+        self.provider = upd.provider;
         if let Some(m) = upd.detect_mode {
             self.detect_mode = m;
         }
@@ -1383,6 +1399,64 @@ pub async fn translate_batch(
     translate_batch_with_relay(cfg, &RelayConfig::default(), items, target_lang_override, provider_override).await
 }
 
+/// Split translation items into chunks bounded by both maximum item count and UTF-8 JSON byte budget.
+/// Always places at least one item in every chunk so oversized single messages never stall.
+pub fn chunk_translate_items_by_byte_budget(
+    items: &[TranslateInputItem],
+    max_items: usize,
+    max_bytes: usize,
+) -> Vec<&[TranslateInputItem]> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let eff_max_items = max_items.max(1);
+    let eff_max_bytes = max_bytes.max(1);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut cur_bytes = 0usize;
+
+    for (idx, item) in items.iter().enumerate() {
+        let est_bytes = serde_json::to_string(&item.text)
+            .map(|s| s.len() + 2)
+            .unwrap_or_else(|_| item.text.len() + 16);
+        let cur_len = idx - start;
+        if cur_len > 0 && (cur_len >= eff_max_items || cur_bytes.saturating_add(est_bytes) > eff_max_bytes) {
+            chunks.push(&items[start..idx]);
+            start = idx;
+            cur_bytes = est_bytes;
+        } else {
+            cur_bytes = cur_bytes.saturating_add(est_bytes);
+        }
+    }
+    if start < items.len() {
+        chunks.push(&items[start..]);
+    }
+    chunks
+}
+
+/// Normalize provider translation results against original texts: drop unknown/empty entries
+/// and mark same-language or unchanged texts as `skipped = true`.
+pub fn finalize_translation_results(
+    orig_items: &[TranslateInputItem],
+    results: &mut Vec<TranslationResult>,
+    target_lang: &str,
+) {
+    results.retain_mut(|r| {
+        let Some(orig) = orig_items.iter().find(|it| it.msg_id == r.msg_id) else {
+            return false;
+        };
+        let same_lang = is_same_lang_code(r.detected_source_lang.as_deref(), target_lang);
+        if r.translated_text.trim().is_empty() && !same_lang {
+            return false;
+        }
+        if same_lang || is_effectively_same_text(&orig.text, &r.translated_text) {
+            r.skipped = true;
+            r.translated_text = orig.text.clone();
+        }
+        true
+    });
+}
+
 pub async fn translate_api_only_with_relay(
     cfg: &TranslateConfig,
     relay: &RelayConfig,
@@ -1403,30 +1477,19 @@ pub async fn translate_api_only_with_relay(
         .unwrap_or(cfg.target_lang.as_str())
         .to_ascii_uppercase();
 
+    if provider == TranslateProvider::Ai {
+        bail!("Nhà cung cấp dịch AI phải được định tuyến qua Trợ lý AI của Teza");
+    }
+
     let client = relay
-        .apply_to_client_builder(Client::builder().timeout(Duration::from_secs(20)))?
+        .apply_to_client_builder(Client::builder().timeout(Duration::from_secs(25)))?
         .build()
         .context("Không khởi tạo được HTTP client dịch thuật")?;
 
     let mut results = Vec::with_capacity(items.len());
-    for chunk in items.chunks(25) {
-        let mut part = match provider {
-            TranslateProvider::Deepl => translate_deepl(&client, &cfg.deepl_key, chunk, &target_lang).await?,
-        };
-        part.retain_mut(|r| {
-            let Some(orig) = chunk.iter().find(|it| it.msg_id == r.msg_id) else {
-                return false;
-            };
-            let same_lang = is_same_lang_code(r.detected_source_lang.as_deref(), &target_lang);
-            if r.translated_text.trim().is_empty() && !same_lang {
-                return false;
-            }
-            if same_lang || is_effectively_same_text(&orig.text, &r.translated_text) {
-                r.skipped = true;
-                r.translated_text = orig.text.clone();
-            }
-            true
-        });
+    for chunk in chunk_translate_items_by_byte_budget(items, DEEPL_MAX_BATCH_ITEMS, DEEPL_MAX_BATCH_BYTES) {
+        let mut part = translate_deepl(&client, &cfg.deepl_key, chunk, &target_lang).await?;
+        finalize_translation_results(chunk, &mut part, &target_lang);
         results.append(&mut part);
     }
     Ok(results)
@@ -1926,5 +1989,83 @@ mod tests {
         assert!(!reloaded.summary().has_deepl_key);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_provider_persists_and_respects_relay_policy() {
+        let dir = std::env::temp_dir().join(format!("litechat-tr-ai-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("translate.json");
+
+        let mut cfg = TranslateConfig::default();
+        let upd: TranslateConfigUpdate =
+            serde_json::from_str(r#"{"provider":"ai","target_lang":"VI"}"#).unwrap();
+        cfg.apply_update(upd);
+        assert_eq!(cfg.provider, TranslateProvider::Ai);
+        assert_eq!(cfg.summary().provider, TranslateProvider::Ai);
+
+        cfg.save_to_file(&file).unwrap();
+        let reloaded = TranslateConfig::load_from_file(&file);
+        assert_eq!(reloaded.provider, TranslateProvider::Ai);
+        assert_eq!(provider_name(reloaded.provider), "ai");
+
+        let relay_on = RelayConfig {
+            enabled: true,
+            ..RelayConfig::default()
+        };
+        assert!(check_translate_relay_policy(TranslateProvider::Ai, &relay_on).is_err());
+        assert!(check_translate_relay_policy(TranslateProvider::Ai, &RelayConfig::default()).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deepl_dynamic_budget_chunking_packs_up_to_50_items_and_respects_byte_cap() {
+        // 65 short messages -> 50 + 15
+        let short_items: Vec<TranslateInputItem> = (0..65)
+            .map(|i| TranslateInputItem {
+                msg_id: format!("m{i}"),
+                text: "Hello team".into(),
+            })
+            .collect();
+        let chunks = chunk_translate_items_by_byte_budget(
+            &short_items,
+            DEEPL_MAX_BATCH_ITEMS,
+            DEEPL_MAX_BATCH_BYTES,
+        );
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 50);
+        assert_eq!(chunks[1].len(), 15);
+
+        // Large messages hit the 80 KiB byte budget before 50 items
+        let big_text = "a".repeat(30_000);
+        let big_items: Vec<TranslateInputItem> = (0..4)
+            .map(|i| TranslateInputItem {
+                msg_id: format!("b{i}"),
+                text: big_text.clone(),
+            })
+            .collect();
+        let big_chunks = chunk_translate_items_by_byte_budget(
+            &big_items,
+            DEEPL_MAX_BATCH_ITEMS,
+            DEEPL_MAX_BATCH_BYTES,
+        );
+        assert_eq!(big_chunks.len(), 2);
+        assert_eq!(big_chunks[0].len(), 2);
+        assert_eq!(big_chunks[1].len(), 2);
+
+        // Single oversized message still emits 1 chunk instead of stalling
+        let huge = vec![TranslateInputItem {
+            msg_id: "h0".into(),
+            text: "x".repeat(100_000),
+        }];
+        let huge_chunks = chunk_translate_items_by_byte_budget(
+            &huge,
+            DEEPL_MAX_BATCH_ITEMS,
+            DEEPL_MAX_BATCH_BYTES,
+        );
+        assert_eq!(huge_chunks.len(), 1);
+        assert_eq!(huge_chunks[0].len(), 1);
     }
 }

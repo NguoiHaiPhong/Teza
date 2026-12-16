@@ -22,6 +22,7 @@ import {
   removeOutboxEntry,
   removeStagedAttachmentAt,
   runAttachmentSendWithAutoRetry,
+  shouldRegenerateAttachmentClientIdOnRetry,
   summarizeThreadOutbox,
   updateOutboxRetryState,
   upsertOutboxEntry,
@@ -840,4 +841,26 @@ test("isDuplicateClientIdError detects duplicate clientId collisions and keeps t
   assert.equal(isDuplicateClientIdError(new Error("HTTP 403 Forbidden")), false);
   assert.equal(isRetryableAttachmentSendError(rustDupPhoto), true);
   assert.equal(isRetryableAttachmentError(rustDupFile), true);
+});
+
+test("shouldRegenerateAttachmentClientIdOnRetry rotates clientId on upload-stage 112 and manual 112 retries", () => {
+  const upload112 = new Error(
+    "Gửi tệp thất bại: Lỗi giao thức (112): Lỗi không xác định [upload 1/2 · tt-files-wpa.zaloapp.com]",
+  );
+  const finalize112 = new Error(
+    "Gửi tệp thất bại: Lỗi giao thức (112): Lỗi không xác định [finalize file · tt-files-wpa.zaloapp.com]",
+  );
+  const legacy112 = new Error("Gửi tệp thất bại: Lỗi giao thức (112): Lỗi không xác định");
+  const sizeShifted = new Error(
+    "Gửi tệp thất bại: Kích thước tệp thay đổi trong lúc tải lên (100/200 bytes)",
+  );
+  const netTimeout = new Error("Gửi tệp thất bại: timeout: operation timed out");
+
+  assert.equal(shouldRegenerateAttachmentClientIdOnRetry(upload112), true);
+  assert.equal(shouldRegenerateAttachmentClientIdOnRetry(sizeShifted), true);
+  assert.equal(shouldRegenerateAttachmentClientIdOnRetry(finalize112), false);
+  assert.equal(shouldRegenerateAttachmentClientIdOnRetry(finalize112, { manual: true }), true);
+  assert.equal(shouldRegenerateAttachmentClientIdOnRetry(legacy112, { manual: true }), true);
+  assert.equal(shouldRegenerateAttachmentClientIdOnRetry(netTimeout), false);
+  assert.equal(shouldRegenerateAttachmentClientIdOnRetry(netTimeout, { manual: true }), false);
 });

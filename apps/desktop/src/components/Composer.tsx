@@ -264,6 +264,8 @@ interface Props {
   onOpenQuickMessagesModal?: () => void;
   onCaptureScreen?: (opts?: { hideWindow?: boolean }) => void;
   capturingScreen?: boolean;
+  captureHideHotkey?: string;
+  captureIncludeHotkey?: string;
   onEditPendingImage?: (attachmentId?: string) => void;
   draftTranslateConfig?: DraftTranslateConfig;
   onOpenTranslateSettings?: () => void;
@@ -329,6 +331,8 @@ export function Composer({
   onOpenQuickMessagesModal,
   onCaptureScreen,
   capturingScreen = false,
+  captureHideHotkey = "Ctrl+Shift+S",
+  captureIncludeHotkey = "Ctrl+Alt+D",
   onEditPendingImage,
   draftTranslateConfig,
   onOpenTranslateSettings,
@@ -6188,7 +6192,7 @@ export function Composer({
                   role="menu"
                   data-teza-floating-popup="true"
                   data-testid="composer-screenshot-menu"
-                  className="teza-anim-pop absolute bottom-full left-0 z-30 mb-2 w-64 max-w-[calc(100vw-2rem)] rounded-2xl p-1.5 shadow-2xl"
+                  className="teza-anim-pop absolute bottom-full left-0 z-30 mb-2 w-80 max-w-[calc(100vw-2rem)] rounded-2xl p-1.5 shadow-2xl"
                   style={{
                     background: "var(--bg-panel-solid)",
                     border: "1px solid var(--border-subtle)",
@@ -6209,6 +6213,18 @@ export function Composer({
                     <span className="min-w-0 flex-1 truncate">
                       {t("screenshotMenuHideWindow")}
                     </span>
+                    {captureHideHotkey && (
+                      <kbd
+                        className="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-medium"
+                        style={{
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        {captureHideHotkey}
+                      </kbd>
+                    )}
                   </button>
                   <button
                     type="button"
@@ -6224,6 +6240,18 @@ export function Composer({
                     <span className="min-w-0 flex-1 truncate">
                       {t("screenshotMenuIncludeWindow")}
                     </span>
+                    {captureIncludeHotkey && (
+                      <kbd
+                        className="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-medium"
+                        style={{
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        {captureIncludeHotkey}
+                      </kbd>
+                    )}
                   </button>
                 </div>
               )}

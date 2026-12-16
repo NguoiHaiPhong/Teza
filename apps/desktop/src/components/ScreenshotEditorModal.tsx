@@ -152,6 +152,7 @@ export function ScreenshotEditorModal({
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textInputRef = useRef<HTMLInputElement | null>(null);
+  const sendBtnRef = useRef<HTMLButtonElement | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const drawDragRef = useRef<
     | null
@@ -257,6 +258,30 @@ export function ScreenshotEditorModal({
     }
   }, [open]);
 
+  // Auto-focus the "Send now" button as soon as the captured image is ready so the user
+  // can press Enter immediately without touching the mouse if no edits are needed.
+  useEffect(() => {
+    if (!open || !imgEl || isLocked) return;
+    let cancelled = false;
+    const focusSend = () => {
+      if (cancelled) return;
+      const btn = sendBtnRef.current;
+      if (!btn || btn.disabled) return;
+      const active = document.activeElement;
+      if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+        return;
+      }
+      btn.focus({ preventScroll: true });
+    };
+    const rafId = window.requestAnimationFrame(focusSend);
+    const timerId = window.setTimeout(focusSend, 60);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(timerId);
+    };
+  }, [open, imgEl, isLocked]);
+
   const activeView: CropRect = useMemo(() => {
     if (natSize.w <= 0 || natSize.h <= 0) {
       return { x: 0, y: 0, w: 0, h: 0 };
@@ -314,6 +339,9 @@ export function ScreenshotEditorModal({
     setAppliedCrop(clamped);
     setCropDraft(clamped);
     setTool("arrow");
+    window.requestAnimationFrame(() => {
+      sendBtnRef.current?.focus({ preventScroll: true });
+    });
   }, [cropDraft, natSize]);
 
   const handleResetCrop = useCallback(() => {
@@ -612,13 +640,23 @@ export function ScreenshotEditorModal({
         handleRedo();
       } else if (
         e.key === "Enter" &&
-        tool === "crop" &&
-        cropDraft &&
-        cropDraft.w >= 8 &&
-        cropDraft.h >= 8
+        !e.shiftKey &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey
       ) {
-        e.preventDefault();
-        applyCropSelection();
+        if (tool === "crop" && cropDraft && cropDraft.w >= 8 && cropDraft.h >= 8) {
+          e.preventDefault();
+          applyCropSelection();
+        } else {
+          const active = document.activeElement;
+          const onOtherButton =
+            active instanceof HTMLButtonElement && active !== sendBtnRef.current;
+          if (!onOtherButton && !textDraft) {
+            e.preventDefault();
+            void handleSendNow();
+          }
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -1272,6 +1310,13 @@ export function ScreenshotEditorModal({
         <input
           value={caption}
           onChange={(e) => setCaption(e.target.value)}
+          onKeyDown={(e) => {
+            if (isImeComposingEvent(e)) return;
+            if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
+              e.preventDefault();
+              void handleSendNow();
+            }
+          }}
           placeholder={t("screenshotCaptionPlaceholder")}
           className="min-w-[220px] flex-1 rounded-xl px-3.5 py-2 text-sm outline-none"
           style={{
@@ -1352,10 +1397,12 @@ export function ScreenshotEditorModal({
             <span>{t("screenshotAttachBtn")}</span>
           </button>
           <button
+            ref={sendBtnRef}
             type="button"
+            data-testid="screenshot-send-now-btn"
             disabled={!imgEl || busyAction !== null}
             onClick={() => void handleSendNow()}
-            className="tf-btn flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition disabled:opacity-50"
+            className="tf-btn flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition focus:outline-none focus:ring-2 focus:ring-white/80 focus:ring-offset-2 focus:ring-offset-[var(--bg-sidebar)] disabled:opacity-50"
           >
             {busyAction === "send" ? (
               <Loader2 className="h-4 w-4 animate-spin" />

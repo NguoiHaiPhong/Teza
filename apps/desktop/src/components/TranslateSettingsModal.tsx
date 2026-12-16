@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, KeyRound, Languages, Loader2, Trash2, X } from "lucide-react";
+import { AlertCircle, Check, KeyRound, Languages, Loader2, Sparkles, Trash2, X } from "lucide-react";
 import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
 import type {
+  AiConfigDto,
   TranslateConfigSummary,
   TranslateConfigUpdate,
   TranslateDetectMode,
+  TranslateProvider,
 } from "../types";
 import { isImeComposingEvent } from "../utils/searchNormalize";
+import { formatTranslateProviderLabel } from "../utils/translateBatch";
 
 type TranslateConfigUpdatePayload = TranslateConfigUpdate & {
   clear_deepl_key?: boolean;
@@ -30,7 +33,9 @@ interface Props {
   open: boolean;
   isLocked?: boolean;
   config: TranslateConfigSummary | null;
+  aiConfig?: AiConfigDto | null;
   relayEnabled?: boolean;
+  onOpenAiSettings?: () => void;
   onClose: () => void;
   onSaved: (cfg: TranslateConfigSummary) => void;
   onCacheCleared?: () => void;
@@ -40,11 +45,15 @@ export function TranslateSettingsModal({
   open,
   isLocked = false,
   config,
+  aiConfig = null,
+  relayEnabled = false,
+  onOpenAiSettings,
   onClose,
   onSaved,
   onCacheCleared,
 }: Props) {
   const { t } = useI18n();
+  const [provider, setProvider] = useState<TranslateProvider>("deepl");
   const [detectMode, setDetectMode] = useState<TranslateDetectMode>("api_cache");
   const [targetLang, setTargetLang] = useState("VI");
   const [deeplKey, setDeeplKey] = useState("");
@@ -69,6 +78,7 @@ export function TranslateSettingsModal({
     prevOpenRef.current = open;
     if (!open) return;
     if (config) {
+      setProvider(config.provider === "ai" ? "ai" : "deepl");
       setDetectMode(config.detect_mode || "api_cache");
       setTargetLang(config.target_lang || "VI");
     }
@@ -114,7 +124,7 @@ export function TranslateSettingsModal({
     setCacheNotice(null);
     try {
       const payload: TranslateConfigUpdatePayload = {
-        provider: "deepl",
+        provider,
         detect_mode: detectMode,
         target_lang: targetLang,
       };
@@ -140,7 +150,7 @@ export function TranslateSettingsModal({
     setCacheNotice(null);
     try {
       const payload: TranslateConfigUpdatePayload = {
-        provider: "deepl",
+        provider,
         detect_mode: detectMode,
         target_lang: targetLang,
         clear_deepl_key: true,
@@ -214,6 +224,71 @@ export function TranslateSettingsModal({
         </div>
 
         <form onSubmit={handleSave} className="space-y-4 overflow-y-auto p-5">
+          <div>
+            <label
+              className="mb-1.5 block text-[13px] font-medium"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              {t("translateProviderLabel")}
+            </label>
+            <div className="space-y-2">
+              {(
+                [
+                  {
+                    id: "deepl" as const,
+                    title: t("translateProviderDeeplTitle"),
+                    desc: t("translateProviderDeeplDesc"),
+                    icon: KeyRound,
+                  },
+                  {
+                    id: "ai" as const,
+                    title: t("translateProviderAiTitle"),
+                    desc: t("translateProviderAiDesc"),
+                    icon: Sparkles,
+                  },
+                ]
+              ).map((opt) => {
+                const active = provider === opt.id;
+                const Icon = opt.icon;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    data-testid={`translate-provider-${opt.id}`}
+                    onClick={() => setProvider(opt.id)}
+                    className="flex w-full items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition"
+                    style={{
+                      background: active ? "var(--accent-soft)" : "var(--bg-surface)",
+                      border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                    }}
+                  >
+                    <span
+                      className="mt-1 h-2.5 w-2.5 shrink-0 rounded-full"
+                      style={{
+                        background: active ? "var(--accent)" : "var(--border)",
+                      }}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className="flex items-center gap-1.5 text-[13.5px] font-semibold"
+                        style={{ color: active ? "var(--accent)" : "var(--text-primary)" }}
+                      >
+                        <Icon className="h-3.5 w-3.5 shrink-0" />
+                        <span>{opt.title}</span>
+                      </div>
+                      <div
+                        className="mt-0.5 text-[12px] leading-snug"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {opt.desc}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div>
             <label
               className="mb-1.5 block text-[13px] font-medium"
@@ -299,65 +374,123 @@ export function TranslateSettingsModal({
             </div>
           </div>
 
-          <div
-            className="space-y-2 rounded-xl p-3.5"
-            style={{
-              background: "var(--bg-surface)",
-              border: "1px solid var(--border)",
-            }}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
-              <span className="flex items-center gap-1.5 font-medium">
-                <KeyRound className="h-3.5 w-3.5" />
-                DeepL API Key
-              </span>
-              <div className="flex items-center gap-2">
-                <span style={{ color: "var(--text-secondary)" }}>
-                  {config?.has_deepl_key
-                    ? t("keySavedPreview", { preview: config.deepl_preview || "" })
-                    : t("keyMissing")}
+          {provider === "ai" ? (
+            <div
+              className="space-y-2.5 rounded-xl p-3.5"
+              style={{
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border)",
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
+                <span className="flex items-center gap-1.5 font-medium">
+                  <Sparkles className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                  {t("translateAiStatusReady", {
+                    backend: formatTranslateProviderLabel("ai", aiConfig),
+                  })}
                 </span>
-                {config?.has_deepl_key && (
+                {onOpenAiSettings && (
                   <button
                     type="button"
-                    disabled={isBusy}
-                    onClick={() => void handleClearSavedKey()}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11.5px] font-medium transition hover:opacity-85 disabled:opacity-50"
+                    onClick={() => onOpenAiSettings()}
+                    className="rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-85"
                     style={{
-                      background: "var(--danger-bg)",
-                      color: "var(--danger-text)",
+                      background: "var(--accent-soft)",
+                      color: "var(--accent)",
                     }}
                   >
-                    {clearingKey ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <Trash2 className="h-3 w-3" />
-                    )}
-                    <span>{t("translateClearKeyBtn")}</span>
+                    {t("translateOpenAiSettingsBtn")}
                   </button>
                 )}
               </div>
+              {relayEnabled ? (
+                <div
+                  className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-xs leading-relaxed"
+                  style={{
+                    background: "var(--danger-bg)",
+                    color: "var(--danger-text)",
+                  }}
+                >
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{t("translateAiRelayBlocked")}</span>
+                </div>
+              ) : !aiConfig?.enabled ? (
+                <div
+                  className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-xs leading-relaxed"
+                  style={{
+                    background: "var(--danger-bg)",
+                    color: "var(--danger-text)",
+                  }}
+                >
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{t("translateAiStatusDisabled")}</span>
+                </div>
+              ) : null}
+              <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                {t("translateAiBatchHint")}
+              </p>
             </div>
-            <input
-              type="password"
-              value={deeplKey}
-              onChange={(e) => setDeeplKey(e.target.value)}
-              placeholder={
-                config?.has_deepl_key
-                  ? t("keepExistingKeyPlaceholder")
-                  : t("deeplKeyPlaceholder")
-              }
-              className="w-full rounded-lg px-3 py-2 text-[14px] outline-none"
+          ) : (
+            <div
+              className="space-y-2 rounded-xl p-3.5"
               style={{
-                background: "var(--bg-sidebar)",
+                background: "var(--bg-surface)",
                 border: "1px solid var(--border)",
-                color: "var(--text-primary)",
               }}
-            />
-            <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
-              {t("deeplKeyHint")}
-            </p>
-          </div>
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
+                <span className="flex items-center gap-1.5 font-medium">
+                  <KeyRound className="h-3.5 w-3.5" />
+                  DeepL API Key
+                </span>
+                <div className="flex items-center gap-2">
+                  <span style={{ color: "var(--text-secondary)" }}>
+                    {config?.has_deepl_key
+                      ? t("keySavedPreview", { preview: config.deepl_preview || "" })
+                      : t("keyMissing")}
+                  </span>
+                  {config?.has_deepl_key && (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleClearSavedKey()}
+                      className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11.5px] font-medium transition hover:opacity-85 disabled:opacity-50"
+                      style={{
+                        background: "var(--danger-bg)",
+                        color: "var(--danger-text)",
+                      }}
+                    >
+                      {clearingKey ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3 w-3" />
+                      )}
+                      <span>{t("translateClearKeyBtn")}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+              <input
+                type="password"
+                value={deeplKey}
+                onChange={(e) => setDeeplKey(e.target.value)}
+                placeholder={
+                  config?.has_deepl_key
+                    ? t("keepExistingKeyPlaceholder")
+                    : t("deeplKeyPlaceholder")
+                }
+                className="w-full rounded-lg px-3 py-2 text-[14px] outline-none"
+                style={{
+                  background: "var(--bg-sidebar)",
+                  border: "1px solid var(--border)",
+                  color: "var(--text-primary)",
+                }}
+              />
+              <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                {t("deeplKeyHint")}
+              </p>
+            </div>
+          )}
 
           {error && (
             <div

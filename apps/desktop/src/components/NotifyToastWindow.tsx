@@ -103,7 +103,7 @@ export function NotifyToastWindow() {
       if (next.is_buzz) {
         setBuzzPulseKey((k) => k + 1);
       }
-      document.documentElement.setAttribute("data-theme", next.theme || "triforce");
+      document.documentElement.setAttribute("data-theme", next.theme || "zalo-light");
     },
     [clearFailsafeTimer, resetQuickReplyState],
   );

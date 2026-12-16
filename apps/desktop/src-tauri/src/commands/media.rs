@@ -22,7 +22,7 @@ use zalo_core::store::{
     ThreadMediaCleanupResultDto,
 };
 
-use crate::commands::chat::persist_and_emit_sent_message;
+use crate::commands::chat::{merge_refreshed_server_info, persist_and_emit_sent_message};
 use crate::commands::sync::resolve_media_with_tier2_gdrive;
 use crate::delta::{emit_core_delta, CoreDeltaOp};
 use crate::file_dialog;
@@ -2334,6 +2334,45 @@ fn make_upload_progress_callback(
     }
 }
 
+/// Best-effort bounded `/api/login/getServerInfo` refresh on outer attachment retry #1 so users
+/// who switched networks (e.g. LAN/Relay -> Wi-Fi or wake-from-sleep) pick up fresh upload hosts
+/// and `sharefile_limits` before retrying with stepped-down chunk sizes.
+async fn maybe_refresh_session_for_attachment_retry(
+    state: &State<'_, AppState>,
+    auth_epoch: u64,
+    attempt_idx: usize,
+    sess_snapshot: &mut zalo_core::session::Session,
+) {
+    if attempt_idx != 1 || !sess_snapshot.is_authenticated() {
+        return;
+    }
+    let mut refreshed = sess_snapshot.clone_shallow();
+    match tokio::time::timeout(
+        Duration::from_secs(4),
+        zalo_core::login::refresh_server_info(&mut refreshed),
+    )
+    .await
+    {
+        Ok(Ok(())) => {
+            if state.account.current_epoch() != auth_epoch {
+                return;
+            }
+            let mut live = state.session.lock().await;
+            if live.is_authenticated() && state.account.current_epoch() == auth_epoch {
+                merge_refreshed_server_info(&mut live, &refreshed);
+                let _ = live.save_to_file(&state.paths.session_file());
+                *sess_snapshot = live.clone_shallow();
+            }
+        }
+        Ok(Err(err)) => {
+            eprintln!("[teza][attachment] retry getServerInfo refresh warning: {err}");
+        }
+        Err(_) => {
+            eprintln!("[teza][attachment] retry getServerInfo refresh timed out");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn message_send_attachment_path(
@@ -2359,10 +2398,13 @@ pub(crate) async fn message_send_attachment_path(
     };
 
     let auth_epoch = state.account.current_epoch();
-    let sess_snapshot = {
+    let attempt_idx = attempt.unwrap_or(0);
+    let mut sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
     };
+    maybe_refresh_session_for_attachment_retry(&state, auth_epoch, attempt_idx, &mut sess_snapshot)
+        .await;
     let limits = sess_snapshot.sharefile_limits();
     let meta = attachment_meta_from_path_with_limits_no_preview(&path, &limits)?;
 
@@ -2390,7 +2432,6 @@ pub(crate) async fn message_send_attachment_path(
         (kind, ttl)
     };
 
-    let attempt_idx = attempt.unwrap_or(0);
     let send_opts = messaging::AttachmentSendOptions {
         max_retries: 0,
         host_offset: attempt_idx,
@@ -3647,10 +3688,12 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
         (kind, ttl)
     };
     let auth_epoch = state.account.current_epoch();
-    let sess_snapshot = {
+    let mut sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
     };
+    maybe_refresh_session_for_attachment_retry(state, auth_epoch, attempt, &mut sess_snapshot)
+        .await;
 
     let send_opts = messaging::AttachmentSendOptions {
         max_retries: 0,
@@ -4182,10 +4225,13 @@ pub(crate) async fn raw_attachment_stage_send(
         (kind, ttl)
     };
     let auth_epoch = state.account.current_epoch();
-    let sess_snapshot = {
+    let attempt_idx = attempt.unwrap_or(0);
+    let mut sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
     };
+    maybe_refresh_session_for_attachment_retry(&state, auth_epoch, attempt_idx, &mut sess_snapshot)
+        .await;
 
     let effective_progress_id = progress_upload_id
         .as_deref()
@@ -4199,7 +4245,6 @@ pub(crate) async fn raw_attachment_stage_send(
     )
     .await;
 
-    let attempt_idx = attempt.unwrap_or(0);
     let is_video_staged = album.is_none() && is_video_file_name(&staged_file_name);
     let send_opts = messaging::AttachmentSendOptions {
         max_retries: 0,

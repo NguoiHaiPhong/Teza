@@ -60,6 +60,8 @@ pub const ANTIGRAVITY_WINDOWS_MANIFEST_URL: &str =
 
 pub const ANTIGRAVITY_SUMMARY_JSON_SCHEMA: &str = r#"{"type":"object","properties":{"summary":{"type":"string"},"bullet_points":{"type":"array","items":{"type":"string"}},"action_items":{"type":"array","items":{"type":"string"}}},"required":["summary","bullet_points","action_items"]}"#;
 
+pub const ANTIGRAVITY_BATCH_TRANSLATE_JSON_SCHEMA: &str = r#"{"type":"object","properties":{"translations":{"type":"array","items":{"type":"object","properties":{"i":{"type":"integer"},"lang":{"type":"string"},"text":{"type":"string"}},"required":["i","text"]}}},"required":["translations"]}"#;
+
 const ALLOWED_ANTIGRAVITY_HOSTS: &[&str] = &[
     "antigravity-cli-auto-updater-974169037036.us-central1.run.app",
     "storage.googleapis.com",
@@ -1119,6 +1121,35 @@ pub fn build_agy_session_prompt_request(
                 "type": "text",
                 "text": prompt_text
             }]
+        }
+    });
+    format!("{payload}\n")
+}
+
+pub fn build_agy_session_prompt_with_image_request(
+    id: u64,
+    acp_session_id: &str,
+    image_base64: &str,
+    mime_type: &str,
+    prompt_text: &str,
+) -> String {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": acp_session_id,
+            "prompt": [
+                {
+                    "type": "image",
+                    "data": image_base64,
+                    "mimeType": mime_type
+                },
+                {
+                    "type": "text",
+                    "text": prompt_text
+                }
+            ]
         }
     });
     format!("{payload}\n")
@@ -4186,6 +4217,318 @@ pub async fn run_antigravity_headless(
     }
 }
 
+/// Run an isolated, sandboxed one-shot Antigravity ACP vision OCR turn with an inline image
+/// content block (`{"type": "image", "data": "<b64>", "mimeType": "image/png"}`).
+///
+/// Zero MCP servers, `--sandbox` enabled, auto-rejects any unexpected tool permission requests,
+/// and enforces a bounded timeout so OCR never hangs or accesses local files.
+pub async fn run_antigravity_vision_ocr(
+    cfg: &AiConfig,
+    data_dir_hint: Option<&Path>,
+    image_base64: &str,
+    mime_type: &str,
+    prompt_text: &str,
+) -> Result<String> {
+    const AGY_OCR_TIMEOUT: Duration = Duration::from_secs(45);
+
+    let validated = validate_antigravity_path(&cfg.antigravity_path)?;
+    let Some(resolved) = resolve_antigravity_executable_in_dir(&validated, data_dir_hint) else {
+        bail!(
+            "Chưa cài đặt Antigravity CLI (agy). Hãy mở Cài đặt → Trợ lý AI và bấm \"Tải & Cài đặt Antigravity CLI\"."
+        );
+    };
+
+    let ephemeral_dir = EphemeralDirGuard::create(data_dir_hint, "ocr_ephemeral")?;
+    let mut cmd = Command::new(&resolved);
+    cmd.args([
+        "acp",
+        "--process-per-session",
+        "--disable-telemetry",
+        "--sandbox",
+    ])
+    .current_dir(ephemeral_dir.path())
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    configure_background_command(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .context("Không khởi chạy được Antigravity ACP cho OCR")?;
+    let child_pid = child.id();
+
+    let Some(child_stdin) = child.stdin.take() else {
+        kill_and_reap_acp_child(&mut child, child_pid).await;
+        bail!("Không mở được stdin tới Antigravity ACP");
+    };
+    let Some(child_stdout) = child.stdout.take() else {
+        kill_and_reap_acp_child(&mut child, child_pid).await;
+        bail!("Không mở được stdout từ Antigravity ACP");
+    };
+
+    let stderr_buf = spawn_bounded_stderr_drain(child.stderr.take());
+    let stdin = Arc::new(AsyncMutex::new(child_stdin));
+    let mut stdout_reader =
+        AgyLineReader::new(child_stdout, MAX_STREAM_OUTPUT_BYTES.saturating_mul(2));
+
+    let overall_deadline = tokio::time::Instant::now() + AGY_OCR_TIMEOUT;
+
+    // 1. initialize
+    let init_line = build_agy_initialize_request(1);
+    if let Err(err) = write_agy_stdin_line(&stdin, &init_line, None, None).await {
+        kill_and_reap_acp_child(&mut child, child_pid).await;
+        return Err(err);
+    }
+    let init_res = match read_agy_rpc_response(
+        &mut stdout_reader,
+        1,
+        overall_deadline.min(tokio::time::Instant::now() + AGY_INIT_TIMEOUT),
+        None,
+    )
+    .await
+    {
+        Ok(val) => val,
+        Err(err) => {
+            kill_and_reap_acp_child(&mut child, child_pid).await;
+            return Err(match err {
+                AgyRpcFailure::AuthRequired(_) => anyhow!("{}", format_agy_auth_required_error()),
+                AgyRpcFailure::RpcError(m) => anyhow!("{}", format_agy_generic_error(&m, "")),
+                AgyRpcFailure::IoOrTimeout(m) => anyhow!("{m}"),
+                AgyRpcFailure::Cancelled => anyhow!("Đã hủy quét chữ OCR."),
+            });
+        }
+    };
+
+    let supports_image = init_res
+        .pointer("/agentCapabilities/promptCapabilities/image")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if !supports_image {
+        kill_and_reap_acp_child(&mut child, child_pid).await;
+        bail!("Phiên bản Antigravity CLI hiện tại chưa hỗ trợ đầu vào hình ảnh (Vision OCR).");
+    }
+
+    // 2. session/new (zero MCP servers, isolated ephemeral cwd)
+    let new_sess_line = build_agy_session_new_request(2, ephemeral_dir.path(), json!([]));
+    if let Err(err) = write_agy_stdin_line(&stdin, &new_sess_line, None, None).await {
+        kill_and_reap_acp_child(&mut child, child_pid).await;
+        return Err(err);
+    }
+    let sess_res = match read_agy_rpc_response(
+        &mut stdout_reader,
+        2,
+        overall_deadline.min(tokio::time::Instant::now() + AGY_INIT_TIMEOUT),
+        None,
+    )
+    .await
+    {
+        Ok(val) => val,
+        Err(err) => {
+            kill_and_reap_acp_child(&mut child, child_pid).await;
+            return Err(match err {
+                AgyRpcFailure::AuthRequired(_) => anyhow!("{}", format_agy_auth_required_error()),
+                AgyRpcFailure::RpcError(m) => anyhow!("{}", format_agy_generic_error(&m, "")),
+                AgyRpcFailure::IoOrTimeout(m) => {
+                    let tail = stderr_buf.lock().map(|s| s.clone()).unwrap_or_default();
+                    if is_auth_required_rpc_error(None, &tail) {
+                        anyhow!("{}", format_agy_auth_required_error())
+                    } else if tail.trim().is_empty() {
+                        anyhow!("{m}")
+                    } else {
+                        anyhow!("{}", format_agy_generic_error(&tail, ""))
+                    }
+                }
+                AgyRpcFailure::Cancelled => anyhow!("Đã hủy quét chữ OCR."),
+            });
+        }
+    };
+
+    let Some(acp_session_id) = sess_res
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        kill_and_reap_acp_child(&mut child, child_pid).await;
+        bail!("Antigravity ACP không trả về mã phiên hợp lệ cho OCR.");
+    };
+
+    let meta = parse_agy_session_metadata(&sess_res);
+    let mut next_req_id = 3u64;
+
+    // 3. Best-effort select configured model and low thought_level for fast, crisp OCR.
+    let desired_model = cfg.model.trim();
+    if !desired_model.is_empty()
+        && !desired_model.eq_ignore_ascii_case(DEFAULT_ZEROCLAW_MODEL)
+        && meta.current_model.as_deref() != Some(desired_model)
+        && (!meta.has_config_options || meta.has_model_config)
+    {
+        let req_id = next_req_id;
+        next_req_id += 1;
+        let line = build_agy_set_config_option_request(req_id, &acp_session_id, "model", desired_model);
+        if write_agy_stdin_line(&stdin, &line, None, None).await.is_ok() {
+            let _ = read_agy_rpc_response(
+                &mut stdout_reader,
+                req_id,
+                overall_deadline.min(tokio::time::Instant::now() + AGY_SET_CONFIG_TIMEOUT),
+                None,
+            )
+            .await;
+        }
+    }
+    if !meta.has_config_options || meta.has_effort_config {
+        let req_id = next_req_id;
+        next_req_id += 1;
+        let line = build_agy_set_config_option_request(req_id, &acp_session_id, "thought_level", "low");
+        if write_agy_stdin_line(&stdin, &line, None, None).await.is_ok() {
+            let _ = read_agy_rpc_response(
+                &mut stdout_reader,
+                req_id,
+                overall_deadline.min(tokio::time::Instant::now() + AGY_SET_CONFIG_TIMEOUT),
+                None,
+            )
+            .await;
+        }
+    }
+
+    // 4. Send multimodal `session/prompt` with inline PNG image + verbatim OCR prompt
+    let prompt_req_id = next_req_id;
+    let prompt_line = build_agy_session_prompt_with_image_request(
+        prompt_req_id,
+        &acp_session_id,
+        image_base64,
+        mime_type,
+        prompt_text,
+    );
+    if let Err(err) = write_agy_stdin_line(&stdin, &prompt_line, None, None).await {
+        kill_and_reap_acp_child(&mut child, child_pid).await;
+        return Err(err);
+    }
+
+    let mut turn = AgyTurnAccumulator::new();
+    let mut noop_event = |_ev: AiStreamEvent| {};
+
+    loop {
+        if tokio::time::Instant::now() >= overall_deadline {
+            turn.io_or_timeout_err = Some(anyhow!(
+                "AI Vision OCR (Antigravity) quá thời gian phản hồi ({}s).",
+                AGY_OCR_TIMEOUT.as_secs()
+            ));
+            break;
+        }
+        match stdout_reader.pop_complete_line() {
+            Ok(Some(line)) => {
+                if let Some(msg) = parse_agy_inbound_line(&line) {
+                    match msg {
+                        AgyInboundMessage::PermissionRequest {
+                            id: perm_req_id,
+                            options,
+                            ..
+                        } => {
+                            let reply = build_acp_permission_response(
+                                &perm_req_id,
+                                &options,
+                                AcpPermissionDecision::Deny,
+                            );
+                            let _ = write_agy_line_with_timeout(
+                                &stdin,
+                                &reply,
+                                AGY_STDIN_WRITE_TIMEOUT,
+                                None,
+                                None,
+                            )
+                            .await;
+                        }
+                        AgyInboundMessage::UnknownServerRequest { id: srv_req_id, .. } => {
+                            let reply = build_agy_method_not_found_response(&srv_req_id);
+                            let _ = write_agy_line_with_timeout(
+                                &stdin,
+                                &reply,
+                                AGY_CANCEL_WRITE_TIMEOUT,
+                                None,
+                                None,
+                            )
+                            .await;
+                        }
+                        other => {
+                            if turn.apply_non_permission_message(
+                                other,
+                                &acp_session_id,
+                                prompt_req_id,
+                                "",
+                                &mut noop_event,
+                            ) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            Err(err) => {
+                turn.io_or_timeout_err = Some(err);
+                break;
+            }
+            Ok(None) => {}
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep_until(overall_deadline) => {
+                turn.io_or_timeout_err = Some(anyhow!(
+                    "AI Vision OCR (Antigravity) quá thời gian phản hồi ({}s).",
+                    AGY_OCR_TIMEOUT.as_secs()
+                ));
+                break;
+            }
+            read_res = stdout_reader.read_more() => {
+                match read_res {
+                    Ok(0) => {
+                        if let Some(trailing) = stdout_reader.take_trailing_eof_line() {
+                            if let Some(msg) = parse_agy_inbound_line(&trailing) {
+                                if turn.apply_non_permission_message(
+                                    msg,
+                                    &acp_session_id,
+                                    prompt_req_id,
+                                    "",
+                                    &mut noop_event,
+                                ) {
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        turn.io_or_timeout_err = Some(anyhow!("Lỗi đọc phản hồi OCR Antigravity: {err}"));
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+
+    kill_and_reap_acp_child(&mut child, child_pid).await;
+
+    if let Some((code, msg)) = turn.rpc_error {
+        if is_auth_required_rpc_error(code, &msg) {
+            bail!("{}", format_agy_auth_required_error());
+        }
+        bail!("{}", format_agy_generic_error(&msg, ""));
+    }
+    if let Some(err) = turn.io_or_timeout_err {
+        return Err(err);
+    }
+
+    let text = if !turn.accumulated.trim().is_empty() {
+        turn.accumulated
+    } else {
+        turn.final_result_content.unwrap_or_default()
+    };
+    Ok(text)
+}
+
 // ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
@@ -5269,5 +5612,29 @@ mod tests {
         assert!(should_evict_agy_slot(false, false, false, false, None));
         assert!(should_evict_agy_slot(true, true, false, false, None));
         assert!(should_evict_agy_slot(true, false, true, true, None));
+    }
+
+    #[test]
+    fn build_agy_session_prompt_with_image_request_emits_valid_multimodal_jsonrpc() {
+        let line = build_agy_session_prompt_with_image_request(
+            7,
+            "sess-ocr-1",
+            "iVBORw0KGgo=",
+            "image/png",
+            "Extract verbatim Vietnamese text",
+        );
+        assert!(line.ends_with('\n'));
+        let parsed: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(parsed["id"], 7);
+        assert_eq!(parsed["method"], "session/prompt");
+        assert_eq!(parsed["params"]["sessionId"], "sess-ocr-1");
+        assert_eq!(parsed["params"]["prompt"][0]["type"], "image");
+        assert_eq!(parsed["params"]["prompt"][0]["data"], "iVBORw0KGgo=");
+        assert_eq!(parsed["params"]["prompt"][0]["mimeType"], "image/png");
+        assert_eq!(parsed["params"]["prompt"][1]["type"], "text");
+        assert_eq!(
+            parsed["params"]["prompt"][1]["text"],
+            "Extract verbatim Vietnamese text"
+        );
     }
 }

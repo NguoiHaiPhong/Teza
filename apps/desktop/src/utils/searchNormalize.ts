@@ -200,12 +200,63 @@ export function scoreSearchMatch(title: string, rawQuery: string): number {
   return 0;
 }
 
+export interface ThreadSearchRankEntry {
+  id: string;
+  score: number;
+  titleMatched: boolean;
+  lastTs?: number;
+  isHidden?: boolean;
+  isPinned?: boolean;
+  originalIndex?: number;
+}
+
+export function normalizeSearchEpochMs(ts?: number | null): number {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return 0;
+  return ts > 1e12 ? ts : ts * 1000;
+}
+
+/**
+ * Ranks thread search results by most recent interaction first (`lastTs` descending) while
+ * keeping title/alias/id matches above preview-only matches and visible threads above locked
+ * hidden threads. Match relevance score and pin status serve as tiebreakers when timestamps match.
+ */
+export function compareThreadSearchRank(
+  a: ThreadSearchRankEntry,
+  b: ThreadSearchRankEntry,
+): number {
+  if (a.titleMatched !== b.titleMatched) {
+    return a.titleMatched ? -1 : 1;
+  }
+  const hiddenDiff = (a.isHidden ? 1 : 0) - (b.isHidden ? 1 : 0);
+  if (hiddenDiff !== 0) return hiddenDiff;
+
+  const tsDiff = normalizeSearchEpochMs(b.lastTs) - normalizeSearchEpochMs(a.lastTs);
+  if (tsDiff !== 0) return tsDiff;
+
+  if (b.score !== a.score) return b.score - a.score;
+
+  const pinDiff = (b.isPinned ? 1 : 0) - (a.isPinned ? 1 : 0);
+  if (pinDiff !== 0) return pinDiff;
+
+  if (
+    a.originalIndex !== undefined &&
+    b.originalIndex !== undefined &&
+    a.originalIndex !== b.originalIndex
+  ) {
+    return a.originalIndex - b.originalIndex;
+  }
+  return a.id.localeCompare(b.id);
+}
+
 /**
  * Filters thread/recipient picker items using diacritic-insensitive Vietnamese/Latin `%%`
- * and Korean Hangul/Choseong search against `title` and `id`, ranked by title match strength
- * and applying any optional result cap *after* filtering & ranking so deep matches are never hidden.
+ * and Korean Hangul/Choseong search against `title` and `id`, ranked by most recent
+ * interaction (`last_ts` descending) first and title match strength as tiebreaker, applying
+ * any optional result cap *after* filtering & ranking so deep matches are never hidden.
  */
-export function filterThreadsBySearchQuery<T extends { id: string; title: string }>(
+export function filterThreadsBySearchQuery<
+  T extends { id: string; title: string; last_ts?: number; is_hidden?: boolean; is_pinned?: boolean },
+>(
   threads: readonly T[],
   rawQuery: string,
   limit?: number,
@@ -214,17 +265,24 @@ export function filterThreadsBySearchQuery<T extends { id: string; title: string
   if (!q) {
     return limit !== undefined ? threads.slice(0, limit) : [...threads];
   }
-  const scored: Array<{ item: T; score: number; idx: number }> = [];
+  const scored: Array<{ item: T; rank: ThreadSearchRankEntry }> = [];
   for (let i = 0; i < threads.length; i += 1) {
     const t = threads[i];
     if (!matchesSearchQuery(`${t.title ?? ""}\n${t.id ?? ""}`, q)) continue;
     scored.push({
       item: t,
-      score: scoreSearchMatch(t.title ?? "", q),
-      idx: i,
+      rank: {
+        id: t.id,
+        score: scoreSearchMatch(t.title ?? "", q),
+        titleMatched: true,
+        lastTs: t.last_ts,
+        isHidden: t.is_hidden,
+        isPinned: t.is_pinned,
+        originalIndex: i,
+      },
     });
   }
-  scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx));
+  scored.sort((a, b) => compareThreadSearchRank(a.rank, b.rank));
   const ordered = scored.map((entry) => entry.item);
   return limit !== undefined ? ordered.slice(0, limit) : ordered;
 }

@@ -49,10 +49,12 @@ pub(super) fn ensure_error_code_zero(resp: &Value, context_label: &str) -> Resul
 }
 
 pub(super) fn is_expired_err(err: &anyhow::Error) -> bool {
-    matches!(
-        err.downcast_ref::<SessionError>(),
-        Some(SessionError::Expired { .. })
-    )
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<SessionError>(),
+            Some(SessionError::Expired { .. })
+        )
+    })
 }
 
 pub(super) fn obj(pairs: &[(&str, Value)]) -> Value {

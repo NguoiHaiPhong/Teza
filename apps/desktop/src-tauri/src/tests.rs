@@ -400,8 +400,8 @@ fn search_global_limit_translate_batch_and_webapp_bounds_are_enforced() {
     assert_eq!(super::clamp_search_global_limit(Some(99_999)), 200);
 
     assert!(super::validate_translate_batch_len(0).is_ok());
-    assert!(super::validate_translate_batch_len(100).is_ok());
-    assert!(super::validate_translate_batch_len(101).is_err());
+    assert!(super::validate_translate_batch_len(200).is_ok());
+    assert!(super::validate_translate_batch_len(201).is_err());
 
     assert_eq!(
         super::validate_webapp_bounds(10.0, 20.0, 800.0, 600.0).unwrap(),

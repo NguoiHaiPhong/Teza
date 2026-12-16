@@ -1,6 +1,6 @@
 export type ThemeMode = "triforce" | "night-blue" | "dark" | "light" | "zalo-light";
 
-export type TranslateProvider = "deepl";
+export type TranslateProvider = "deepl" | "ai";
 
 export type TranslateDetectMode = "api_cache" | "local_smart_skip";
 
@@ -516,6 +516,115 @@ export interface RegionCaptureDto {
   file_path?: string | null;
   file_name?: string | null;
   size_bytes?: number | null;
+}
+
+export interface WindowSnapRectDto {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  title: string;
+}
+
+export interface DesktopCaptureSessionDto {
+  session_id: string;
+  origin_window_label: string;
+  target_thread_id: string | null;
+  target_thread_title: string;
+  can_send_to_chat: boolean;
+  can_forward_to_chat: boolean;
+  vx: number;
+  vy: number;
+  vw: number;
+  vh: number;
+  image_path: string;
+  monitors: MonitorInfoDto[];
+  window_rects: WindowSnapRectDto[];
+  initial_cursor_x: number;
+  initial_cursor_y: number;
+  theme: string;
+}
+
+export type CaptureOverlayAction =
+  | "cancel"
+  | "attach"
+  | "send"
+  | "forward"
+  | "copy"
+  | "save"
+  | "pin"
+  | "ocr_insert";
+
+export interface CaptureOverlayCompletePayload {
+  session_id: string;
+  action: CaptureOverlayAction;
+  file_path?: string | null;
+  file_name?: string | null;
+  size_bytes?: number | null;
+  width?: number | null;
+  height?: number | null;
+  caption?: string | null;
+  ocr_text?: string | null;
+  saved_path?: string | null;
+}
+
+export interface CaptureOverlayResultEvent {
+  session_id: string;
+  action: CaptureOverlayAction;
+  target_thread_id: string | null;
+  file_path: string | null;
+  file_name: string | null;
+  size_bytes: number | null;
+  width: number | null;
+  height: number | null;
+  caption: string | null;
+  ocr_text: string | null;
+  saved_path: string | null;
+}
+
+export interface CaptureSavedFileDto {
+  file_path: string;
+  file_name: string;
+  size_bytes: number;
+  width: number;
+  height: number;
+}
+
+export interface OcrLanguageDto {
+  tag: string;
+  display_name: string;
+}
+
+export type CaptureOcrMode = "auto" | "ai" | "windows";
+
+export interface OcrResultDto {
+  text: string;
+  lines: string[];
+  language_tag: string;
+  available_languages: OcrLanguageDto[];
+  engine: "ai_vision" | "windows_ocr" | string;
+  engine_label: string;
+  ai_available: boolean;
+  warning: string | null;
+}
+
+export interface PinnedCaptureDto {
+  pin_id: string;
+  image_path: string;
+  width: number;
+  height: number;
+  theme: string;
+}
+
+export interface CaptureHotkeysStatusDto {
+  hide_hotkey: string;
+  include_hotkey: string;
+  hide_registered: boolean;
+  include_registered: boolean;
+  hide_conflict: boolean;
+  include_conflict: boolean;
+  default_hide_hotkey: string;
+  default_include_hotkey: string;
 }
 
 export type DownloadStage = "downloading" | "saving" | "done" | "cancelled" | "error";

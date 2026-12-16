@@ -9,7 +9,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use reqwest::cookie::{CookieStore, Jar};
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, COOKIE, DATE, ORIGIN, REFERER};
+use reqwest::header::{
+    HeaderMap, HeaderValue, CONNECTION, CONTENT_TYPE, COOKIE, DATE, ORIGIN, REFERER,
+};
 use reqwest::multipart::{Form, Part};
 use reqwest::{redirect, Client, Method};
 use serde::{Deserialize, Serialize};
@@ -1761,14 +1763,31 @@ impl Session {
     /// Idempotent form POST (e.g. `photo_original/send` / `asyncfile/msg` carrying a `clientId`
     /// deduplication key) that retries transient keep-alive EOF / connection resets / 5xx errors.
     pub async fn post_form_idempotent(&self, url: &str, body: String) -> Result<Value> {
-        self.post_form_idempotent_with_validator(url, body, is_allowed_zalo_http_url)
-            .await
+        self.post_form_idempotent_with_close(url, body, false).await
+    }
+
+    /// Idempotent form POST that optionally sends `Connection: close` to bypass potentially stale
+    /// pooled Wi-Fi/NAT keep-alive sockets on retry attempts.
+    pub async fn post_form_idempotent_with_close(
+        &self,
+        url: &str,
+        body: String,
+        close_connection: bool,
+    ) -> Result<Value> {
+        self.post_form_idempotent_with_validator(
+            url,
+            body,
+            close_connection,
+            is_allowed_zalo_http_url,
+        )
+        .await
     }
 
     async fn post_form_idempotent_with_validator<F>(
         &self,
         url: &str,
         body: String,
+        close_connection: bool,
         validate_url: F,
     ) -> Result<Value>
     where
@@ -1786,11 +1805,14 @@ impl Session {
             message: format!("URL không hợp lệ: {e}"),
         })?;
         const RETRY_DELAYS_MS: [Option<u64>; 3] = [Some(250), Some(600), None];
-        for retry_delay_ms in RETRY_DELAYS_MS {
-            let req = self
+        for (attempt_idx, retry_delay_ms) in RETRY_DELAYS_MS.into_iter().enumerate() {
+            let mut req = self
                 .attach_zalo_auth_headers(self.http.post(parsed.clone()), &parsed)
                 .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(body.clone());
+            if close_connection || attempt_idx > 0 {
+                req = req.header(CONNECTION, "close");
+            }
             match req.send().await {
                 Ok(resp) => match Self::decode_http_response(resp).await {
                     Ok(v) => return Ok(v),
@@ -1831,24 +1853,46 @@ impl Session {
         mime: &str,
         bytes: &[u8],
     ) -> Result<Value> {
-        self.post_multipart_with_validator(
-            url,
-            field_name,
-            file_name,
-            mime,
-            bytes,
-            is_allowed_zalo_http_url,
-        )
-        .await
+        self.post_multipart_with_options(url, field_name, file_name, mime, bytes, 0, false)
+            .await
     }
 
-    async fn post_multipart_with_validator<F>(
+    /// Multipart upload POST with optional Zalo PC `nretry` header (`UploadFileManager::__incRetryHeaders`)
+    /// and `Connection: close` socket isolation for Wi-Fi / transient retry recovery.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_multipart_with_options(
         &self,
         url: &str,
         field_name: &str,
         file_name: &str,
         mime: &str,
         bytes: &[u8],
+        nretry: u32,
+        close_connection: bool,
+    ) -> Result<Value> {
+        self.post_multipart_with_validator_and_options(
+            url,
+            field_name,
+            file_name,
+            mime,
+            bytes,
+            nretry,
+            close_connection,
+            is_allowed_zalo_http_url,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn post_multipart_with_validator_and_options<F>(
+        &self,
+        url: &str,
+        field_name: &str,
+        file_name: &str,
+        mime: &str,
+        bytes: &[u8],
+        nretry: u32,
+        close_connection: bool,
         validate_url: F,
     ) -> Result<Value>
     where
@@ -1868,15 +1912,22 @@ impl Session {
         const RETRY_DELAYS_MS: [Option<u64>; 3] = [Some(250), Some(600), None];
         const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
-        for retry_delay_ms in RETRY_DELAYS_MS {
+        for (attempt_idx, retry_delay_ms) in RETRY_DELAYS_MS.into_iter().enumerate() {
             let part = Part::bytes(bytes.to_vec())
                 .file_name(file_name.to_string())
                 .mime_str(mime)
                 .context("Invalid MIME type")?;
             let form = Form::new().part(field_name.to_string(), part);
-            let req = self
+            let mut req = self
                 .attach_zalo_auth_headers(self.http.post(parsed.clone()).multipart(form), &parsed)
                 .timeout(UPLOAD_TIMEOUT);
+            let effective_nretry = nretry.saturating_add(attempt_idx as u32);
+            if effective_nretry > 0 {
+                req = req.header("nretry", effective_nretry.to_string());
+            }
+            if close_connection || attempt_idx > 0 {
+                req = req.header(CONNECTION, "close");
+            }
             match req.send().await {
                 Ok(resp) => match Self::decode_http_response(resp).await {
                     Ok(v) => return Ok(v),
@@ -3063,38 +3114,17 @@ pub fn seed_zpw_sek_cookies(jar: &Jar, sek: &str) {
     if sek.is_empty() || sek == "EXPIRED" {
         return;
     }
-    let domain_seeds = [
+    // Seed ONLY the two root Zalo parent domains so every `*.zaloapp.com` and `*.zalo.me`
+    // host matches RFC 6265 domain-matching with exactly one `zpw_sek` and one `_zlang` cookie
+    // (avoiding duplicate `Cookie: zpw_sek=...; zpw_sek=...` headers on `*.chat.zalo.me` hosts).
+    let root_domain_seeds = [
         ("https://wpa.zaloapp.com", "zaloapp.com"),
-        ("https://qr-id.zaloapp.com", "zaloapp.com"),
-        ("https://chat.zalo.me", "chat.zalo.me"),
         ("https://chat.zalo.me", "zalo.me"),
     ];
-    for (base_url, domain) in domain_seeds {
+    for (base_url, domain) in root_domain_seeds {
         if let Ok(url) = reqwest::Url::parse(base_url) {
             jar.add_cookie_str(&format!("zpw_sek={sek}; Domain={domain}; Path=/"), &url);
-            jar.add_cookie_str(&format!("zpw_sek={sek}; Domain=.{domain}; Path=/"), &url);
             jar.add_cookie_str(&format!("_zlang=vi; Domain={domain}; Path=/"), &url);
-            jar.add_cookie_str(&format!("_zlang=vi; Domain=.{domain}; Path=/"), &url);
-        }
-    }
-    for host in [
-        "https://chat.zalo.me",
-        "https://wpa.zaloapp.com",
-        "https://qr-id.zaloapp.com",
-        "https://wpa.chat.zalo.me",
-        "https://tt-chat3-wpa.api.zaloapp.com",
-        "https://tt-group-cm.api.zaloapp.com",
-        "https://reaction.api.zaloapp.com",
-    ] {
-        if let Ok(url) = reqwest::Url::parse(host) {
-            jar.add_cookie_str(&format!("zpw_sek={sek}; Path=/"), &url);
-            jar.add_cookie_str("_zlang=vi; Path=/", &url);
-        }
-    }
-    for (_, host) in endpoints::SERVICE_MAP_V3 {
-        if let Ok(url) = reqwest::Url::parse(host) {
-            jar.add_cookie_str(&format!("zpw_sek={sek}; Path=/"), &url);
-            jar.add_cookie_str("_zlang=vi; Path=/", &url);
         }
     }
 }
@@ -4291,12 +4321,14 @@ mod tests {
         let allow_local = |u: &str| u.starts_with("http://127.0.0.1:");
 
         let up = session
-            .post_multipart_with_validator(
+            .post_multipart_with_validator_and_options(
                 &format!("http://{addr}/upload"),
                 "chunkContent",
                 "photo.png",
                 "image/png",
                 b"fake-png-bytes",
+                0,
+                false,
                 allow_local,
             )
             .await
@@ -4308,6 +4340,7 @@ mod tests {
             .post_form_idempotent_with_validator(
                 &format!("http://{addr}/send"),
                 "params=abc".into(),
+                false,
                 allow_local,
             )
             .await
@@ -4316,12 +4349,14 @@ mod tests {
         assert_eq!(sent["data"]["msgId"], "999");
 
         let exp_err = session
-            .post_multipart_with_validator(
+            .post_multipart_with_validator_and_options(
                 &format!("http://{addr}/expired"),
                 "chunkContent",
                 "photo.png",
                 "image/png",
                 b"fake-png-bytes",
+                0,
+                false,
                 allow_local,
             )
             .await
@@ -4913,5 +4948,88 @@ mod tests {
         assert!(decoded.ends_with(".xlsx"));
         let parsed = reqwest::Url::parse(&decoded).unwrap();
         assert_eq!(parsed.host_str(), Some("dlfl.vn"));
+    }
+
+    #[test]
+    fn seed_zpw_sek_cookies_emits_single_cookie_per_zalo_subdomain() {
+        let jar = Jar::default();
+        seed_zpw_sek_cookies(&jar, "sek_unique_token_123");
+        for raw_url in [
+            "https://tt-files-wpa.zaloapp.com/api/message/asyncfile/upload",
+            "https://tt-files-wpa.chat.zalo.me/api/message/asyncfile/upload",
+            "https://tt-nfiles-wpa.zaloapp.com/api/message/upload/photo",
+            "https://tt-chat1-wpa.api.zaloapp.com/api/message/sms",
+            "https://wpa.zaloapp.com/api/login/getServerInfo",
+            "https://chat.zalo.me/",
+        ] {
+            let url = reqwest::Url::parse(raw_url).unwrap();
+            let header = jar
+                .cookies(&url)
+                .expect("expected seeded cookie")
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                header.matches("zpw_sek=sek_unique_token_123").count(),
+                1,
+                "duplicate or missing zpw_sek on {raw_url}: {header}"
+            );
+            assert_eq!(
+                header.matches("_zlang=vi").count(),
+                1,
+                "duplicate or missing _zlang on {raw_url}: {header}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn post_multipart_with_options_sends_nretry_and_connection_close_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let cap_srv = captured.clone();
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                *cap_srv.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = r#"{"error_code":0,"data":{"fileId":"42"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let session = Session::new().unwrap();
+        let allow_local = |u: &str| u.starts_with("http://127.0.0.1:");
+        let res = session
+            .post_multipart_with_validator_and_options(
+                &format!("http://{addr}/retry-chunk"),
+                "chunkContent",
+                "report.xlsx",
+                "application/octet-stream",
+                b"xlsx-bytes",
+                2,
+                true,
+                allow_local,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["data"]["fileId"], "42");
+        server.await.unwrap();
+
+        let raw_req = captured.lock().unwrap().to_ascii_lowercase();
+        assert!(raw_req.contains("nretry: 2\r\n"), "missing nretry header: {raw_req}");
+        assert!(
+            raw_req.contains("connection: close\r\n"),
+            "missing Connection: close header: {raw_req}"
+        );
     }
 }

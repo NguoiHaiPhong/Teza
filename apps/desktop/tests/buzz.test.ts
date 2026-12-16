@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import {
   BUZZ_STREAK_WINDOW_MS,
   type BuzzStreakMap,
+  computeBuzzCooldownSec,
   evaluateIncomingBuzzEffect,
   isBuzzMessage,
+  pruneExpiredBuzzCooldowns,
   recordIncomingBuzz,
   resetBuzzStreak,
 } from "../src/utils/buzz.ts";
@@ -229,4 +231,23 @@ test("evaluateIncomingBuzzEffect bypasses notification mute/off and escalates fu
       false,
     );
   }
+});
+
+test("computeBuzzCooldownSec and pruneExpiredBuzzCooldowns never freeze at 1s on stale buzzNow", () => {
+  const until = 1_700_000_005_000;
+  // Normal countdown while active
+  assert.equal(computeBuzzCooldownSec(until, until - 5_000, until - 5_000), 5);
+  assert.equal(computeBuzzCooldownSec(until, until - 400, until - 400), 1);
+
+  // Stale React buzzNow frozen at `until - 400` (1s) when wall clock has already passed `until`
+  // MUST return 0 immediately instead of sticking at 1s forever.
+  assert.equal(computeBuzzCooldownSec(until, until - 400, until), 0);
+  assert.equal(computeBuzzCooldownSec(until, until - 400, until + 60_000), 0);
+
+  // Pruning removes expired threads and preserves active ones; returns same ref if none expired.
+  const activeOnly = { a: until + 2_000 };
+  assert.equal(pruneExpiredBuzzCooldowns(activeOnly, until), activeOnly);
+
+  const mixed = { expired: until, stillActive: until + 2_000, old: until - 5_000 };
+  assert.deepEqual(pruneExpiredBuzzCooldowns(mixed, until), { stillActive: until + 2_000 });
 });
