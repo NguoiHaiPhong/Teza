@@ -1,68 +1,56 @@
 # Teza — Kiến trúc Hệ thống
 
 ## 1. Mục tiêu sản phẩm
-**Teza** là ứng dụng nhắn tin desktop gọn nhẹ cho Windows, tối ưu hiệu năng soạn thảo/đồng bộ và khả năng tùy biến không gian làm việc (bố cục 3 cột, thư mục phân loại, `Ctrl+K` tìm kiếm toàn văn không dấu, Media Lightbox, thông báo nổi 4 góc, dịch tự động, nhắc hẹn, bình chọn và Web App nhúng), giao tiếp trực tiếp thông qua lõi Rust độc lập.
+**Teza** là ứng dụng nhắn tin desktop gọn nhẹ và ưu tiên bảo mật cục bộ cho Windows, kết hợp lõi **Rust** độc lập với giao diện **Tauri v2 + React 19 + TypeScript + Tailwind CSS** (WebView2 trên Windows 10/11).
 
-- **Stack UI:** Tauri v2 + React 19 + TypeScript + Tailwind CSS (WebView2 trên Windows 10/11).
-- **Lõi giao thức:** Rust crate `zalo-core` (`MIT OR Apache-2.0`), tách biệt hoàn toàn khỏi giao diện.
-- **Relay Proxy:** Rust crate `litechat-relay` hỗ trợ SOCKS5 và HTTP CONNECT cho môi trường mạng doanh nghiệp.
-- **Lưu trữ cục bộ (Windows):** Mặc định `%LOCALAPPDATA%\Teza\` (hỗ trợ `--data-dir` và `--profile <name>`, tự động di trú dữ liệu từ `%LOCALAPPDATA%\litechat\` nếu tồn tại), tuyệt đối **không** lưu dữ liệu người dùng vào thư mục cài đặt (`Program Files`).
+- **Lưu trữ cục bộ (Windows):** Mặc định tại `%LOCALAPPDATA%\Teza\` (hỗ trợ `--data-dir` và `--profile <name>`, tự động di trú từ `%LOCALAPPDATA%\litechat\` nếu tồn tại); tuyệt đối không ghi dữ liệu người dùng vào thư mục cài đặt (`Program Files`).
+- **Mã hóa tại chỗ (At-Rest):**
+  - Lịch sử hội thoại & chỉ mục tìm kiếm không dấu: **SQLite3MultipleCiphers** (mã hóa cấp trang `ChaCha20-Poly1305` + `FTS5`).
+  - Kho Media cục bộ (`MediaVault`): mã hóa theo khối `64 KiB` bằng **AES-256-GCM** có hạn mức LRU và tùy chọn đồng bộ **Google Drive E2EE** (`drive.file`).
+  - Khóa phiên, khóa CSDL, API key dịch thuật/AI và OAuth token: niêm phong qua **Windows DPAPI** (`CryptProtectData`).
 
 ## 2. Cấu trúc Monorepo
 
 ```text
 litechat/
-├── Cargo.toml                  # Rust workspace root (resolver = "2")
+├── Cargo.toml                  # Rust workspace root (resolver = "2", MIT OR Apache-2.0)
+├── LICENSE-MIT / LICENSE-APACHE / THIRD_PARTY_NOTICES.md / SECURITY.md
 ├── crates/
-│   ├── litechat-relay/         # Máy chủ Relay Proxy (SOCKS5 / HTTP CONNECT)
-│   │   ├── Cargo.toml
-│   │   └── src/main.rs
-│   └── zalo-core/              # Tầng giao thức, crypto, SQLite, worker bất đồng bộ
-│       ├── Cargo.toml
-│       └── src/
-│           ├── lib.rs
-│           ├── endpoints.rs    # Danh sách host hợp lệ
-│           ├── crypto.rs       # AES-CBC/GCM, MD5 signkey
-│           ├── param_cipher.rs # ParamCipher v2 (dùng CSPRNG getrandom)
-│           ├── data_dir.rs     # Phân giải %LOCALAPPDATA%\Teza\ & ghi atomic
-│           ├── dpapi.rs        # Mã hóa khóa phiên trên Windows bằng DPAPI
-│           ├── relay.rs        # Cấu hình & kết nối Relay Proxy
-│           ├── translate.rs    # Cấu hình DeepL / Gemini / Azure Translator (niêm phong DPAPI)
-│           ├── session.rs      # Quản lý phiên, cookie jar, phân biệt lỗi mạng vs 600/-102
-│           ├── qr.rs           # Đăng nhập QR
-│           ├── login.rs        # Khởi tạo phiên & getServerInfo/getLoginInfo
-│           ├── socket.rs       # WebSocket (AES-GCM/deflate)
-│           ├── store.rs        # SQLite + FTS5 tìm kiếm không dấu
-│           └── chat/           # Các module xử lý hội thoại, tin nhắn & parser
+│   ├── zalo-core/              # Giao thức mạng, crypto, DPAPI, SQLite FTS5, dịch thuật, GDrive E2EE, Relay client
+│   ├── teza-sqlite3mc/         # Liên kết tĩnh SQLite3MultipleCiphers (ChaCha20-Poly1305 + FTS5)
+│   ├── teza-call/              # Động cơ gọi thoại 1-1 thuần Rust (signaling, UDP ZRTP relay, Opus/RTP)
+│   ├── teza-video/             # Pipeline gọi video 1-1 thuần Rust (H.264/RTP/ZFrag/RTCP)
+│   ├── teza-hub/               # Máy chủ Teza Mini Apps Hub (Store, duyệt nhóm & GroupDB realtime)
+│   └── litechat-relay/         # Máy chủ Relay Proxy hai giao thức (SOCKS5h + HTTP CONNECT)
 ├── apps/
-│   └── desktop/                # Tauri v2 Desktop App (productName: Teza)
+│   └── desktop/                # Ứng dụng Tauri v2 Desktop (productName: Teza)
 │       ├── package.json
-│       ├── src/                # React + TypeScript + Tailwind UI + i18n (vi/en/ko)
-│       └── src-tauri/          # Lớp cầu nối Tauri Commands, Event Stream & Child WebViews
+│       ├── src/                # React 19 + TypeScript + Tailwind UI + i18n (vi/en/ko)
+│       └── src-tauri/          # Tauri Commands, Event Delta Bus, MiniApp protocol, Capture/OCR, Local API/MCP
+├── site/                       # Trang chủ, Privacy Policy & Terms of Service (GitHub Pages)
+├── deploy/relay-windows/       # Script & hướng dẫn triển khai Relay nội bộ trên Windows
 └── docs/
     ├── ARCHITECTURE.md
-    └── LEGAL_AND_SECURITY.md
+    ├── LEGAL_AND_SECURITY.md
+    ├── OFFLINE_INSTALL.md
+    └── GDRIVE_OAUTH_SETUP.md
 ```
 
-## 3. Ranh giới IPC (`CoreBridge`)
+## 3. Ranh giới IPC, Sandbox & Bảo mật
 
-Mọi giao tiếp giữa Frontend (WebView2) và Backend (`zalo-core`) đi qua **Tauri Commands + Typed Event Stream**, **không** mở cổng HTTP REST với `Access-Control-Allow-Origin: *`:
+### Tauri IPC & Event Delta Bus (`core://delta`)
+Mọi giao tiếp giữa Frontend (`WebView2`) và Backend Rust đi qua **Tauri Commands** định kiểu chặt và **Event Delta Bus** (`core://delta`, `core://auth-state`, `core://connection-status`), gồm các nhóm lệnh chính:
+- **Xác thực & Phiên:** `auth_check_session`, `auth_start_qr`, `auth_logout`, quản lý đa cửa sổ pop-out và hồ sơ tài khoản cô lập (`AccountRuntime`).
+- **Hội thoại & Tin nhắn:** tải phân trang, gửi văn bản/đính kèm (snapshot nguyên tử & tự thử lại), phản ứng, thu hồi, chuyển tiếp, nhắc hẹn, bình chọn, tìm kiếm toàn văn FTS5 và đồng bộ lịch sử điện thoại/tệp cục bộ.
+- **Chụp ảnh màn hình & OCR:** cửa sổ phủ toàn cục (`teza-capture-overlay`), cửa sổ ghim nổi (`teza-pin-*`), AI Vision OCR (Antigravity CLI / Cloud API) và Windows OCR fallback.
+- **Kho Media & Đồng bộ:** giao thức nội bộ `teza-media://` có token xác thực phiên, sao lưu `.tezabak` và đồng bộ Google Drive E2EE.
 
-### Commands (UI -> Core)
-- `auth_check_session()` -> `SessionState` (`LoggedOut | NeedsQr | Authenticated { uin, name, avatar }`)
-- `auth_start_qr()` -> trả về `qr_png_base64` / SVG + bắt đầu poll nền
-- `auth_logout()` -> xóa phiên xác thực (giữ hoặc xóa DB theo tùy chọn)
-- `threads_list(folder_filter)` -> danh sách hội thoại + unread count
-- `messages_load(thread_id, before_ts, limit)` -> tin nhắn phân trang từ SQLite / server
-- `message_send_text(thread_id, text, quote_id?)`
-- `message_send_attachment(thread_id, file_path)`
-- `message_react(thread_id, msg_id, reaction)`
-- `message_recall(thread_id, msg_id)`
-- `search_global(query)` -> kết quả hội thoại + tin nhắn (SQLite FTS5)
+### Hộp cát Mini Apps (`teza-app://`)
+- Mỗi Mini App chạy trong `<iframe sandbox="allow-scripts allow-forms">` (opaque `null` origin, CSP nghiêm ngặt `connect-src 'none'`), không truy cập trực tiếp `window.__TAURI__`, `localStorage` hay mạng ngoài.
+- Giao tiếp qua `window.Teza` SDK → xác thực `channelToken` 256-bit → kiểm tra quyền chi tiết phía Rust (`commands/miniapps.rs`).
+- Mọi thao tác gửi tin nhắn/ảnh ra hội thoại (`chat.postSummary`, `chat.postImage`) luôn đi qua hộp thoại xem trước để người dùng xác nhận trực tiếp.
+- Gói tải từ Kho Mini App chính thức bắt buộc xác thực chữ ký **Minisign Ed25519** và mã băm **SHA-256**.
 
-### Events (Core -> UI)
-- `core://auth-state` (`QrScanned`, `Authenticated`, `SessionExpired`, `NetworkError`)
-- `core://message-new` (`MessageDto`)
-- `core://message-updated` (`msg_id`, reactions / recalled)
-- `core://thread-updated` (`ThreadDto`)
-- `core://connection-status` (`Connected`, `Reconnecting`, `Offline`)
+### Local API & MCP cho Trợ lý AI
+- Mặc định tắt; khi bật chỉ lắng nghe trên loopback `127.0.0.1` với xác thực **Bearer Token** ngẫu nhiên lưu bằng DPAPI.
+- Áp dụng ma trận phân quyền 2 trục (**Quyền Teza `T0–T3`** × **Quyền Hệ thống `S0–S2`**) cùng nhật ký kiểm toán và cơ chế duyệt từng hành động nhạy cảm trước khi thực thi.

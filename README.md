@@ -1,14 +1,29 @@
 <div align="center">
   <img src="apps/desktop/src-tauri/icons/128x128.png" width="76" height="76" alt="Teza Logo" />
   <h1>Teza</h1>
-  <p><strong>Ứng dụng nhắn tin desktop gọn nhẹ, tốc độ cao và bảo mật cho Windows</strong></p>
+  <p><strong>Ứng dụng nhắn tin desktop mã nguồn mở cho Windows — nhanh, mã hóa cục bộ, tích hợp AI &amp; Mini Apps</strong></p>
+
   <p>
-    <a href="https://github.com/NguoiHaiPhong/Teza/releases/latest">Tải bản phát hành mới nhất</a> ·
+    <a href="https://github.com/NguoiHaiPhong/Teza/releases/latest">
+      <img src="https://img.shields.io/github/v/release/NguoiHaiPhong/Teza?style=flat-square&color=0091ff&label=Phiên%20bản" alt="Latest Release" />
+    </a>
+    <a href="LICENSE-MIT">
+      <img src="https://img.shields.io/badge/Giấy%20phép-MIT%20OR%20Apache--2.0-10b981?style=flat-square" alt="License: MIT OR Apache-2.0" />
+    </a>
+    <img src="https://img.shields.io/badge/Nền%20tảng-Windows%2010%2F11%20x64-2563eb?style=flat-square" alt="Windows 10/11 x64" />
+    <img src="https://img.shields.io/badge/Công%20nghệ-Rust%20%2B%20Tauri%20v2%20%2B%20React%2019-f59e0b?style=flat-square" alt="Rust + Tauri v2 + React 19" />
+    <a href="https://github.com/NguoiHaiPhong/Teza/releases">
+      <img src="https://img.shields.io/github/downloads/NguoiHaiPhong/Teza/total?style=flat-square&color=6366f1&label=Lượt%20tải" alt="Total Downloads" />
+    </a>
+  </p>
+
+  <p>
+    <a href="https://github.com/NguoiHaiPhong/Teza/releases/latest">Tải bản mới nhất</a> ·
+    <a href="CHANGELOG.md">Lịch sử thay đổi</a> ·
     <a href="#cài-đặt-trên-máy-không-có-internet-offline--mạng-nội-bộ">Cài đặt Offline</a> ·
-    <a href="#hướng-dẫn-sử-dụng">Hướng dẫn sử dụng</a> ·
-    <a href="docs/OFFLINE_INSTALL.md">Tài liệu Offline</a> ·
     <a href="docs/ARCHITECTURE.md">Kiến trúc hệ thống</a> ·
-    <a href="docs/LEGAL_AND_SECURITY.md">Pháp lý &amp; Bảo mật</a>
+    <a href="docs/LEGAL_AND_SECURITY.md">Pháp lý &amp; Bảo mật</a> ·
+    <a href="https://nguoihaiphong.github.io/Teza/privacy.html">Chính sách riêng tư</a>
   </p>
 </div>
 
@@ -16,41 +31,46 @@
 
 ## Giới thiệu sản phẩm
 
-**Teza** là ứng dụng nhắn tin desktop mã nguồn mở (**unofficial client**) dành cho Windows, kết nối tới tài khoản **Zalo** thông qua giao thức Zalo Web trên nền tảng lõi **Rust (`zalo-core`)** kết hợp giao diện **Tauri v2 + React + TypeScript + Tailwind CSS**.
+**Teza** là ứng dụng nhắn tin desktop mã nguồn mở (**unofficial client**) dành cho Windows, tương thích giao thức **Zalo Web/PC** với lõi **Rust (`zalo-core`)** kết hợp giao diện **Tauri v2 + React 19 + TypeScript + Tailwind CSS**.
 
-Thay vì phụ thuộc vào trình duyệt nặng nề, Teza tối ưu tốc độ phản hồi khi soạn thảo và chuyển hội thoại, mã hóa cục bộ dữ liệu nhạy cảm bằng **Windows DPAPI**, lưu trữ lịch sử trò chuyện bằng **SQLite FTS5** (hỗ trợ tìm kiếm không dấu), đồng thời bổ sung nhiều tiện ích làm việc chuyên sâu như thư mục phân loại hội thoại, thông báo nổi 4 góc màn hình, dịch tự động đa nhà cung cấp, nhắc hẹn, bình chọn và **Web App nhúng**.
+Thay vì tiêu tốn nhiều tài nguyên trình duyệt, Teza hướng tới trải nghiệm làm việc nhanh, bảo mật tại chỗ (**SQLite3MultipleCiphers ChaCha20-Poly1305**, **Kho Media AES-256-GCM**, **Windows DPAPI**), hỗ trợ mạng doanh nghiệp qua **Relay Proxy**, cùng loạt công cụ năng suất chuyên sâu: **Chụp ảnh màn hình toàn cục có Ghim & AI Vision OCR**, **Trợ lý AI & dịch thuật lô lớn**, **Hệ sinh thái Mini Apps hộp cát offline**, **Gọi thoại/Video 1-1** và **Sao lưu Google Drive mã hóa đầu cuối (E2EE)**.
 
-> **Lưu ý về lưu trữ dữ liệu:** Teza được phát triển từ nền tảng dự án `litechat`. Khi chạy lần đầu, ứng dụng tự động di trú dữ liệu từ `%LOCALAPPDATA%\litechat\` (nếu có) sang `%LOCALAPPDATA%\Teza\`.
+> **Lưu ý:** Teza được phát triển từ nền tảng kỹ thuật `litechat`. Khi khởi chạy lần đầu, dữ liệu cục bộ từ `%LOCALAPPDATA%\litechat\` (nếu có) sẽ tự động di trú sang `%LOCALAPPDATA%\Teza\`.
 
 ---
 
 ## Tính năng nổi bật
 
-- **Giao diện 3 cột thích ứng & cá nhân hóa sâu:**
-  - Tự động co giãn theo kích thước cửa sổ; kéo thanh phân cách để đổi độ rộng danh sách hội thoại.
-  - **4 chủ đề màu:** *Obsidian Vàng Kim*, *Night Blue*, *Dark Violet*, *Light*.
-  - Tùy chỉnh cỡ chữ (`Nhỏ / Vừa / Lớn`), mật độ dòng hội thoại (`Thoáng / Gọn`), hiệu ứng hạt sáng ánh kim (*Hiệu ứng Tiên Sáng*), và **3 chế độ hiển thị thanh thư mục bên trái** (*Icon + Chữ*, *Chỉ Icon*, *Chỉ Chữ* căn lề trái).
-- **Đa ngôn ngữ & Dịch hội thoại:**
-  - Giao diện hỗ trợ **Tiếng Việt**, **English** và **한국어 (Tiếng Hàn)**.
-  - Hỗ trợ dịch từng tin nhắn hoặc toàn bộ hội thoại qua **DeepL**, **Google Gemini**, **Azure Translator**; tự động đồng bộ ngôn ngữ đích theo ngôn ngữ giao diện đang chọn.
-- **Nhắn tin & Cộng tác nhóm:**
-  - Trích dẫn trả lời, **Trả lời dạng chuỗi (Thread)** ở bảng phụ bên phải, thả cảm xúc với hơn **300 emoji** và bộ nhãn dán (*Sticker*).
-  - Dán trực tiếp ảnh chụp màn hình hoặc tệp từ Clipboard (`Ctrl + V`), xem ảnh độ phân giải cao bằng **Media Lightbox**.
-  - Ghim tin nhắn, chọn nhiều tin nhắn để chuyển tiếp/xóa, nhắc tên thành viên bằng `@`, **Thêm thành viên vào nhóm**.
-  - Tạo và bỏ phiếu **Bình chọn (Poll)** trong nhóm; tạo **Nhắc hẹn (Reminder)** và hiển thị dưới dạng thẻ nhắc hẹn gọn gàng.
-- **Phân loại & Tìm kiếm tốc độ cao:**
-  - Thư mục mặc định (*Tất cả*, *Chưa đọc*, *Cá nhân*, *Nhóm*, *Cloud / Saved*) + **Thư mục tùy chỉnh** (tùy biến icon, sắp xếp thứ tự, ẩn/hiện thư mục, loại trừ hội thoại).
-  - **Hội thoại đã lưu trữ (Archive)**, ghim hội thoại quan trọng lên đầu, tìm kiếm toàn văn không dấu bằng SQLite FTS5 (`Ctrl + K`), tìm bạn mới qua số điện thoại.
-- **Thông báo nổi & Tập trung:**
-  - Cửa sổ thông báo nổi độc lập có thể đặt ở **4 góc màn hình** (trên-trái, trên-phải, dưới-trái, dưới-phải); bấm vào thông báo sẽ đưa cửa sổ chính lên và mở thẳng vào cuộc hội thoại đó.
-  - Bật/tắt riêng thông báo cho chat 1-1, nhóm, hoặc chỉ báo khi được nhắc tên (`@`); tùy chọn ẩn nội dung trên thông báo; tắt tiếng có thời hạn (`1 giờ / 4 giờ / 8 giờ / 24 giờ / Mãi mãi`); chạy nền qua khay hệ thống (*System Tray*).
-- **Web App nhúng ngay trong Teza:**
-  - Bảng quản lý Web App truy cập trực tiếp từ thanh công cụ bên trái, cho phép ghim trang web công việc (Notion, Jira, Drive, trang nội bộ...) để mở **nhúng trực tiếp trong khung chính Teza** hoặc mở bằng trình duyệt ngoài.
-- **Bảo mật cục bộ, Relay Proxy & Auto-Update:**
-  - Khóa phiên và API key dịch thuật được mã hóa bằng **Windows DPAPI** (`CryptProtectData`).
-  - **Khóa ứng dụng bằng mã PIN** (băm cục bộ PBKDF2-SHA256, hỗ trợ tự động khóa sau 1/5/15/60 phút hoặc khóa nhanh bằng `Ctrl + L`).
-  - Hỗ trợ kết nối qua **Mạng Relay** (SOCKS5 / HTTP CONNECT kèm công cụ `litechat-relay`) cho môi trường mạng hạn chế.
-  - Cập nhật tự động có xác thực chữ ký **Ed25519**.
+### Nhắn tin, Đa cửa sổ & Tổ chức công việc
+- **Giao diện 3 cột thích ứng & 5 chủ đề màu:** *Trắng sáng (Zalo)* *(mặc định cài mới)*, *Sáng dịu (Light)*, *Obsidian Vàng Kim*, *Night Blue*, *Dark Violet*; tùy chỉnh cỡ chữ (`Nhỏ / Vừa / Lớn`), mật độ hiển thị (`Thoáng / Gọn`), kéo chỉnh độ rộng cả **Danh sách hội thoại** lẫn **Bảng thông tin hội thoại (`280–560 px`)**.
+- **Mở nhiều cửa sổ chat nổi (Pop-out):** Tách cùng lúc nhiều cuộc hội thoại thành cửa sổ độc lập để theo dõi song song.
+- **Nhắn tin & cộng tác nhóm trọn vẹn:** Trích dẫn trả lời (`Ctrl + Click` hoặc nút nhanh), **Luồng trả lời (Thread)**, thả cảm xúc 300+ emoji & nhãn dán (*Sticker*), **Gọi thoại & Gọi video 1-1** (`teza-call` / `teza-video`), tạo **Bình chọn (Poll)**, **Nhắc hẹn (Reminder)**, **Bảng tin nhóm**, **Tin nhắn tự xóa (TTL)**, **Buzz**, kéo chuột chọn nhiều tin nhắn để chuyển tiếp/sao chép/thu hồi hàng loạt.
+- **Lưu trữ & 3 chế độ hiển thị tin nhắn đã thu hồi:** Giữ bản lưu cục bộ của tin đã thu hồi kèm 3 chế độ hiển thị đồng bộ toàn app (**Hiện đầy đủ** / **Che nội dung như Zalo** có nút *Xem gốc* an toàn khi chia sẻ màn hình / **Ẩn hoàn toàn** khỏi luồng chat & tìm kiếm mà không xóa dữ liệu DB).
+- **Tự động tải tệp `< 20 MB` & phục hồi gửi tệp Wi-Fi:** Tự động tải ngầm tài liệu văn phòng/PDF/ZIP dưới 20 MB vào `%USERPROFILE%\Downloads\Teza Received Files` (chặn tuyệt đối tệp thực thi nguy hiểm), mở trực tiếp tệp `.xls*`, và cơ chế snapshot + xoay `clientId` + hạ chunk tự động phục hồi lỗi mạng Wi-Fi (`112`).
+- **Phân loại & Tìm kiếm siêu nhanh:** Thư mục mặc định + **Thư mục tùy chỉnh** (kéo sắp xếp, đồng bộ nhãn), hội thoại đã lưu trữ (*Archive*), **Trò chuyện ẩn khóa PIN**, tìm kiếm toàn văn không dấu SQLite FTS5 (`Ctrl + K`) ưu tiên tương tác gần nhất.
+
+### Chụp ảnh màn hình toàn cục — Ghim màn hình & AI Vision OCR
+- Hoạt động toàn cục từ bất kỳ ứng dụng Windows nào với phím tắt mặc định **`Ctrl + Shift + S`** (chụp ẩn Teza) và **`Ctrl + Alt + D`** (chụp kèm Teza — có thể tùy chỉnh trong Cài đặt).
+- Tự nhận diện khung cửa sổ Windows, kính lúp `3.5×` kèm mã màu `#HEX`, thanh công cụ chữ L (thanh vẽ dọc cạnh phải gồm Chữ nhật, Elip, Mũi tên, Bút, Highlight, Làm mờ Mosaic, Chữ tiếng Việt IME; thanh thao tác ngang cạnh dưới).
+- **Ghim ảnh nổi lên màn hình (`P`)** với thu phóng `40%–300%` và đổi độ mờ; **Chuyển tiếp ảnh chụp tới nhiều hội thoại (`F`)**; **AI Vision OCR tiếng Việt** giữ chuẩn dấu tiếng Việt (kèm nút chuyển nhanh sang Windows OCR).
+
+### Trợ lý AI, Dịch thuật & Tự động hóa
+- **Trợ lý AI đa động cơ:** Kết nối **Antigravity CLI (ACP)**, **Cloud API** (OpenAI-compatible / Gemini / Anthropic), hoặc **ZeroClaw**, hỗ trợ **MCP**, đọc/ghi **Obsidian Vault**, phân quyền 2 trục (`T0–T3` / `S0–S2`) và hộp thoại duyệt hành động rõ ràng.
+- **Tin nhắn hẹn giờ:** Lên lịch gửi tin nhắn văn bản hoặc đính kèm tự động ngay trên máy.
+- **Đa ngôn ngữ & Dịch hội thoại lô lớn:** Giao diện **Tiếng Việt**, **English**, **한국어**; dịch từng tin hoặc cả luồng hội thoại qua **Trợ lý AI**, **DeepL**, **Gemini**, **Azure Translator** với cơ chế gom lô dung lượng lớn.
+
+### Hệ sinh thái Mini Apps hộp cát offline
+- Chạy hoàn toàn trong `<iframe sandbox="allow-scripts allow-forms">` cách ly (opaque `null` origin), giao tiếp qua `window.Teza` SDK có kiểm soát quyền và hỗ trợ **Kho Mini App** xác thực chữ ký **Minisign Ed25519 + SHA-256**.
+- **5 Mini App tích hợp sẵn:**
+  1. **Đăng ký tăng ca (Manpower Daily `v2.3.0`):** Lưu Manpower chuẩn & lý do OT gợi ý, cập nhật gộp 1 tin duy nhất cho cả nhóm, xuất đúng mẫu Excel (`.xlsx`), **Copy ảnh**, **Xuất ảnh `.png`** và **Gửi ảnh báo cáo trực tiếp vào nhóm**.
+  2. **Bảng tin Ghim (`v1.3.0`):** Ghim tin không giới hạn (độc lập trần 3 ghim), hỗ trợ cả Ghim cá nhân riêng tư và Bảng tin dùng chung cả nhóm kèm bình luận & nhảy về tin gốc.
+  3. **Ghi chú hội thoại**, **Báo giá nhanh** và **Chia hóa đơn nhóm**.
+- **Web App nhúng:** Ghim Notion, Jira, Google Drive hoặc cổng nội bộ ngay trên thanh bên Teza.
+
+### Kho Media mã hóa, Đồng bộ & Bảo mật doanh nghiệp
+- **Mã hóa tại chỗ toàn diện:** SQLite mã hóa cấp trang (**SQLite3MultipleCiphers ChaCha20-Poly1305**), Kho Media mã hóa khối `64 KiB` (**AES-256-GCM**), khóa phiên/API key niêm phong bằng **Windows DPAPI**, khóa ứng dụng bằng **mã PIN** (`Ctrl + L`).
+- **Đồng bộ lịch sử & Sao lưu E2EE:** Đồng bộ lịch sử từ điện thoại, khớp ảnh/tệp cục bộ từ thư mục người dùng chọn, sao lưu/khôi phục tệp **`.tezabak`** cục bộ hoặc đồng bộ mã hóa đầu cuối lên **Google Drive** (chỉ xin quyền hẹp `drive.file` trong `Teza Vault/`).
+- **Mạng nội bộ Relay & Auto-Update:** Định tuyến qua **Mạng Relay** (`SOCKS5` / `HTTP CONNECT` cùng máy chủ `litechat-relay`), tự khởi động cùng Windows (tùy chọn trong Cài đặt), thông báo nổi 4 góc màn hình, và tự động cập nhật xác thực chữ ký **Ed25519**.
 
 ---
 
@@ -58,117 +78,60 @@ Thay vì phụ thuộc vào trình duyệt nặng nề, Teza tối ưu tốc đ�
 
 ### Yêu cầu hệ thống
 - **Hệ điều hành:** Windows 10 hoặc Windows 11 (64-bit).
-- **Thành phần phụ thuộc:** SQLite và TLS/Crypto đã được đóng gói tĩnh bên trong ứng dụng. **Microsoft Edge WebView2 Runtime** là thành phần bắt buộc (bộ cài Teza sẽ tự động tải nếu máy có Internet). Một số máy Windows 10 đời cũ, bản LTSC hoặc Windows Server cũng có thể cần cài thêm **Microsoft Visual C++ 2015–2022 Redistributable (x64)**.
+- **Thành phần đi kèm:** SQLite mã hóa và TLS/Crypto đã đóng gói tĩnh trong Teza. **Microsoft Edge WebView2 Runtime** là thành phần bắt buộc (bộ cài tự tải khi có Internet). Máy Windows 10 đời cũ, LTSC hoặc Windows Server có thể cần thêm **Microsoft Visual C++ 2015–2022 Redistributable (x64)**.
 
 ### Tải và cài đặt
-1. Truy cập trang [Releases](https://github.com/NguoiHaiPhong/Teza/releases/latest).
-2. Tải về tệp cài đặt Windows mới nhất:
-   - `Teza_<phiên_bản>_x64-setup.exe` *(khuyến nghị cho cài đặt cá nhân)*, hoặc
-   - `Teza_<phiên_bản>_x64_en-US.msi`
-3. Chạy tệp cài đặt và làm theo hướng dẫn trên màn hình.
+1. Truy cập trang [Releases mới nhất](https://github.com/NguoiHaiPhong/Teza/releases/latest).
+2. Tải về tệp cài đặt Windows:
+   - `Teza_<phiên_bản>_x64-setup.exe` *(khuyến nghị cài đặt cá nhân)*, hoặc
+   - `Teza_<phiên_bản>_x64_en-US.msi` *(triển khai hàng loạt / GPO)*.
+3. Chạy bộ cài và đăng nhập bằng cách quét mã QR từ ứng dụng Zalo trên điện thoại (Teza không yêu cầu mật khẩu).
 
 ### Cài đặt trên máy không có Internet (Offline / Mạng nội bộ)
-Nếu máy không có kết nối Internet hoặc báo thiếu thư viện khi cài/khởi chạy (`WebView2`, `VCRUNTIME140.dll`, `MSVCP140.dll`, `api-ms-win-crt-runtime-l1-1-0.dll`), hãy tải sẵn các gói chính thức từ Microsoft trên một máy có mạng rồi chép sang:
+Chuẩn bị sẵn 2 gói chính thức của Microsoft cùng bộ cài Teza trên máy có mạng:
 
-| Thành phần cần chuẩn bị | Link tải trực tiếp (Microsoft) | Trang tải chính thức |
+| Thành phần cần chuẩn bị | Link tải trực tiếp (Microsoft) | Ghi chú |
 | :--- | :--- | :--- |
-| **Microsoft Edge WebView2 Runtime** *(Evergreen Standalone x64, ~280 MB)* | [Tải trực tiếp `MicrosoftEdgeWebView2RuntimeInstallerX64.exe`](https://go.microsoft.com/fwlink/?linkid=2124701) | [Microsoft Edge WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) *(chọn **Evergreen Standalone Installer → x64**, không chọn Bootstrapper)* |
-| **Visual C++ 2015–2022 Redistributable** *(x64, ~24.4 MB)* | [Tải trực tiếp `VC_redist.x64.exe`](https://aka.ms/vs/17/release/vc_redist.x64.exe) | [Microsoft Docs VC++ Redist](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) |
+| **Microsoft Edge WebView2 Runtime** *(Evergreen Standalone x64, ~280 MB)* | [Tải `MicrosoftEdgeWebView2RuntimeInstallerX64.exe`](https://go.microsoft.com/fwlink/?linkid=2124701) | Bắt buộc dùng **Standalone Installer**, không dùng Bootstrapper |
+| **Visual C++ 2015–2022 Redistributable** *(x64, ~24.4 MB)* | [Tải `VC_redist.x64.exe`](https://aka.ms/vs/17/release/vc_redist.x64.exe) | Cần cho Windows 10 cũ, LTSC, Windows Server |
 
-**Thứ tự cài đặt khuyến nghị trên máy offline:**
-1. Chạy **`VC_redist.x64.exe`** để bổ sung thư viện C++ / Universal CRT (nếu máy chưa có).
-2. Chuột phải **`MicrosoftEdgeWebView2RuntimeInstallerX64.exe`** → **Run as administrator** để cài WebView2 dùng chung cho toàn máy.
-3. Chạy bộ cài **`Teza_<phiên_bản>_x64-setup.exe`** (hoặc `.msi`).
-4. Nếu máy chỉ thông mạng nội bộ LAN, bấm **Mạng Relay** ngay trên màn hình QR để kết nối qua máy chủ `litechat-relay`.
-
-> Xem thêm: [Hướng dẫn cài đặt Offline chi tiết (kèm lệnh kiểm tra Registry & cài tự động hàng loạt)](docs/OFFLINE_INSTALL.md) · [Hướng dẫn triển khai máy chủ Relay nội bộ](deploy/relay-windows/README.md)
-
-### Kiểm tra & cài đặt bản cập nhật
-Mở **Menu chính (`☰`) → Kiểm tra cập nhật**, hoặc vào **Cài đặt → Hệ thống & Phím tắt → Khay hệ thống & Cập nhật** để kiểm tra và nâng cấp phiên bản mới trực tiếp trong ứng dụng.
+> Xem chi tiết thứ tự cài, lệnh kiểm tra Registry và script Silent Install tại [docs/OFFLINE_INSTALL.md](docs/OFFLINE_INSTALL.md) · Hướng dẫn máy chủ Relay nội bộ tại [deploy/relay-windows/README.md](deploy/relay-windows/README.md).
 
 ---
 
-## Hướng dẫn sử dụng
-
-### 1. Đăng nhập lần đầu (Quét mã QR trên Zalo)
-- Mở **Teza**, ứng dụng sẽ hiển thị màn hình đăng nhập bằng **mã QR**.
-- Trên điện thoại, mở ứng dụng **Zalo** → bấm biểu tượng **Quét mã QR** (ở góc trên bên phải) → đưa camera quét mã QR trên màn hình **Teza** → bấm **Đăng nhập** trên điện thoại để xác nhận.
-- Teza **không** yêu cầu nhập mật khẩu tài khoản Zalo; khóa phiên đăng nhập chỉ được lưu cục bộ trên máy của bạn và mã hóa bằng **Windows DPAPI**.
-- Nếu máy tính đang ở trong mạng doanh nghiệp/nội bộ cần đi qua proxy, bấm nút **Mạng Relay** ngay trên màn hình QR để cấu hình trước khi đăng nhập.
-
-### 2. Bố cục 3 cột & Menu chính (`☰`)
-- **Cột 1 (Thanh thư mục ngoài cùng bên trái):** Chứa nút **Menu chính (`☰`)**, các thư mục lọc hội thoại, nút **Thư mục** (quản lý thư mục) và nút **Web App** (nếu đã bật).
-- **Cột 2 (Danh sách hội thoại):** Kéo đường viền giữa Cột 2 và Cột 3 để thay đổi độ rộng theo ý muốn. Dùng ô tìm kiếm phía trên để lọc nhanh hoặc tìm theo số điện thoại.
-- **Cột 3 (Khung trò chuyện chính & Bảng thông tin bên phải):** Hiển thị nội dung tin nhắn, khung soạn thảo và nút mở bảng thông tin chi tiết hội thoại ở góc trên bên phải.
-- Bấm **`☰` (Menu chính)** để truy cập nhanh: *Saved Messages / Cloud cá nhân*, *Tìm bạn mới*, *Quản lý thư mục*, *Hội thoại đã lưu trữ*, *Khóa ứng dụng*, *Cài đặt*, *Dịch hội thoại*, đổi nhanh chủ đề màu, kiểm tra cập nhật và đăng xuất.
-
-### 3. Phân loại hội thoại, Ghim, Tắt thông báo & Lưu trữ
-- **Chuột phải lên một cuộc hội thoại** để mở menu thao tác:
-  - **Ghim / Bỏ ghim** hội thoại lên đầu danh sách.
-  - **Đánh dấu đã đọc / chưa đọc**.
-  - **Tắt thông báo** trong `1 giờ`, `4 giờ`, `8 giờ`, `24 giờ` hoặc `Mãi mãi`.
-  - **Gán vào thư mục tùy chỉnh** hoặc **Lưu trữ hội thoại** (đưa vào mục *Hội thoại đã lưu trữ* để gọn danh sách chính).
-- Vào **Cài đặt → Thư mục hội thoại** để tạo/sắp xếp thư mục tùy chỉnh, ẩn/hiện các thư mục mặc định (*Chưa đọc*, *Cá nhân*, *Nhóm*, *Cloud*) và đổi kiểu hiển thị trên thanh bên (*Icon + Chữ*, *Chỉ Icon*, *Chỉ Chữ*).
-
-### 4. Nhắn tin, Luồng trả lời, Nhắc hẹn, Bình chọn & Nhóm
-- **Thao tác trên tin nhắn:** Di chuột vào tin nhắn để *Trả lời trích dẫn*, *Trả lời dạng chuỗi (Thread)*, *Dịch tin nhắn*, *Chuyển tiếp*, *Thả cảm xúc* hoặc bấm chọn nhiều tin nhắn.
-- **Gửi ảnh/tệp nhanh:** Nhấn nút ghim kẹp giấy ở khung soạn thảo hoặc nhấn `Ctrl + V` để dán thẳng ảnh chụp màn hình / tệp từ Clipboard.
-- **Tạo Nhắc hẹn (Reminder):** Trong cuộc trò chuyện cá nhân hoặc nhóm, bấm biểu tượng **Lịch đồng hồ** trên thanh công cụ soạn thảo để đặt tiêu đề và thời gian nhắc hẹn.
-- **Tạo Bình chọn (Poll):** Trong cuộc trò chuyện **Nhóm**, bấm biểu tượng **Biểu đồ cột** trên thanh soạn thảo để tạo bình chọn nhiều lựa chọn, cho phép chọn một hoặc nhiều phương án.
-- **Thêm thành viên vào nhóm:** Mở bảng thông tin nhóm (bên phải khung chat) và bấm nút **Thêm** cạnh tiêu đề danh sách thành viên.
-
-### 5. Cài đặt Thông báo nổi 4 góc & Quyền riêng tư
-Vào **Cài đặt → Thông báo & Âm thanh**:
-- Bật thông báo nổi, chọn **vị trí hiển thị** ở 1 trong 4 góc màn hình (*Trên-trái*, *Trên-phải*, *Dưới-trái*, *Dưới-phải*) và dùng nút **Thử thông báo** để xem trước.
-- Khi có thông báo nổi xuất hiện, **bấm trực tiếp vào khung thông báo** để tự động đưa Teza lên trước và mở đúng cuộc hội thoại đó.
-- Tùy chỉnh thông báo riêng cho tin nhắn 1-1, tin nhắn nhóm, chế độ *chỉ báo khi được nhắc tên*, chế độ *ẩn nội dung tin nhắn trên thông báo*, âm lượng và kiểu đếm badge chưa đọc.
-
-### 6. Đổi ngôn ngữ giao diện & Dịch tự động
-1. Vào **Cài đặt → Giao diện & Chat → Ngôn ngữ giao diện** để chọn **Tiếng Việt**, **English** hoặc **한국어**. Ngôn ngữ đích của tính năng dịch hội thoại sẽ tự động đồng bộ theo ngôn ngữ giao diện bạn chọn.
-2. Vào **Cài đặt → Dịch thuật → Cấu hình API** để chọn nhà cung cấp (**DeepL**, **Gemini**, hoặc **Azure Translator**), nhập API key và ngôn ngữ mặc định.
-3. Trong khung chat, bạn có thể dịch từng tin nhắn bằng nút biểu tượng ngôn ngữ hoặc bật dịch tự động toàn bộ hội thoại trên thanh tiêu đề phòng chat.
-
-### 7. Tích hợp & mở Web App nhúng
-1. Vào **Cài đặt → Web App**, bật tùy chọn hiển thị **Web App** trên thanh bên.
-2. Nhập tên hiển thị (ví dụ: *Notion*, *Jira*, *Google Drive*), địa chỉ `https://...` và chọn chế độ:
-   - **Mở nhúng trong Teza:** Hiển thị trang web trực tiếp bên trong khung chính của ứng dụng.
-   - **Mở bằng trình duyệt ngoài:** Mở bằng trình duyệt mặc định của Windows.
-3. Sau khi bật, bấm vào nút **Web App** trên thanh thư mục bên trái để mở bảng quản lý và chuyển đổi nhanh giữa các trang web đã lưu.
-
-### 8. Khóa mã PIN, System Tray & Mạng Relay
-- **Khóa mã PIN & Chạy nền:** Vào **Cài đặt → Hệ thống & Phím tắt**:
-  - Đặt mã PIN (tối thiểu 4 ký tự) và chọn thời gian tự động khóa khi không thao tác; dùng `Ctrl + L` để khóa màn hình chat ngay lập tức khi rời máy.
-  - Bật **Thu nhỏ xuống khay hệ thống khi bấm đóng** để ứng dụng tiếp tục chạy nền nhận tin nhắn trong System Tray.
-- **Mạng Relay (Proxy nội bộ):** Vào **Cài đặt → Mạng & Relay**, chọn giao thức (`SOCKS5` hoặc `HTTP CONNECT`), nhập địa chỉ máy chủ/cổng/xác thực (nếu có) và bật định tuyến tải ảnh/avatar/nhãn dán qua Relay nếu cần.
-
-### 9. Bảng phím tắt nhanh
+## Bảng phím tắt nhanh
 
 | Phím tắt | Chức năng |
 | :--- | :--- |
-| `Ctrl + K` | Tìm kiếm nhanh hội thoại và nội dung tin nhắn toàn văn (SQLite FTS5) |
-| `Ctrl + F` | Tìm kiếm tin nhắn trong cuộc trò chuyện đang mở |
-| `Ctrl + 1` – `Ctrl + 9` | Chuyển nhanh giữa các thư mục trên thanh bên trái |
-| `Alt + ↑` / `Alt + ↓` | Di chuyển nhanh lên/xuống giữa các cuộc hội thoại |
-| `Ctrl + L` | Khóa ứng dụng ngay bằng mã PIN (khi đã bật khóa PIN) |
-| `Esc` | Đóng tuần tự: menu đang mở → tìm kiếm trong chat → bảng luồng trả lời → trích dẫn / chế độ chọn nhiều tin nhắn |
-| `Enter` | Gửi tin nhắn *(hoặc xuống dòng nếu tắt chế độ "Nhấn Enter để gửi" trong Cài đặt)* |
-| `Shift + Enter` | Xuống dòng khi soạn tin *(dùng `Ctrl + Enter` để gửi khi tắt "Nhấn Enter để gửi")* |
-| `Ctrl + V` | Dán trực tiếp ảnh chụp màn hình hoặc tệp từ Clipboard vào khung soạn thảo |
-| `@` | Mở danh sách gợi ý nhắc tên thành viên trong nhóm |
+| `Ctrl + Shift + S` | Chụp ảnh màn hình toàn cục (ẩn Teza) — có thể đổi trong Cài đặt |
+| `Ctrl + Alt + D` | Chụp ảnh màn hình toàn cục (kèm cửa sổ Teza) |
+| `Ctrl + K` | Tìm kiếm nhanh hội thoại & tin nhắn toàn văn không dấu (SQLite FTS5) |
+| `Ctrl + F` | Tìm kiếm tin nhắn trong hội thoại đang mở |
+| `Ctrl + Click` | Mở nhanh trả lời trích dẫn cho tin nhắn |
+| `Ctrl + 1` – `Ctrl + 9` | Chuyển nhanh giữa các thư mục trên thanh bên |
+| `Alt + ↑` / `Alt + ↓` | Di chuyển giữa các cuộc hội thoại |
+| `Ctrl + L` | Khóa ứng dụng ngay lập tức bằng mã PIN |
+| `Ctrl + V` | Dán trực tiếp ảnh / bảng Excel / tệp từ Clipboard vào khung soạn thảo |
+| `Esc` | Đóng tuần tự lớp phủ / menu / khung tìm kiếm / bảng phụ / chế độ chọn nhiều |
 
 ---
 
 ## Dành cho nhà phát triển
 
 ### Yêu cầu môi trường build
-- **Node.js** 22+ và **pnpm** 10+
-- **Rust** toolchain (`stable`, target Windows MSVC)
-- Microsoft Edge WebView2 (có sẵn trên Windows 10/11)
+- **Node.js 22+** và **pnpm 10+**
+- **Rust stable** (target `x86_64-pc-windows-msvc`)
+- **Microsoft Edge WebView2 Runtime**
 
 ### Cấu trúc Monorepo
-- `crates/zalo-core`: Lõi giao thức mạng, mã hóa (`ParamCipher v2`, `signkey`, AES-CBC/GCM), DPAPI, phiên đăng nhập, dịch thuật, proxy client và lưu trữ SQLite + FTS5.
-- `crates/litechat-relay`: Binary máy chủ relay trung gian hỗ trợ SOCKS5 và HTTP CONNECT.
-- `apps/desktop`: Ứng dụng desktop Tauri v2 (backend Rust tại `apps/desktop/src-tauri` + frontend React/TypeScript/Tailwind tại `apps/desktop/src`).
+- `crates/zalo-core`: Lõi giao thức mạng, mã hóa (`ParamCipher v2`, `signkey`, AES-CBC/GCM), DPAPI, phiên đăng nhập, dịch thuật, Google Drive E2EE, Relay client và SQLite + FTS5.
+- `crates/teza-sqlite3mc`: Tích hợp tĩnh **SQLite3MultipleCiphers** (mã hóa cấp trang ChaCha20-Poly1305 + FTS5).
+- `crates/teza-call`: Động cơ gọi thoại 1-1 thuần Rust (signaling, UDP ZRTP relay, Opus/RTP).
+- `crates/teza-video`: Pipeline gọi video 1-1 thuần Rust (H.264/RTP/ZFrag/RTCP).
+- `crates/teza-hub`: Máy chủ **Teza Mini Apps Hub** độc lập (Store, duyệt nhóm & GroupDB thời gian thực).
+- `crates/litechat-relay`: Máy chủ Relay Proxy hai giao thức (`SOCKS5h` + `HTTP CONNECT`) cho mạng nội bộ.
+- `apps/desktop`: Ứng dụng desktop Tauri v2 (`src-tauri` backend Rust + `src` React/TypeScript/Tailwind).
+- `site`: Trang giới thiệu, [Privacy Policy](site/privacy.html) và [Terms of Service](site/terms.html) (GitHub Pages).
 
 ### Lệnh phát triển & kiểm thử
 
@@ -177,17 +140,19 @@ Vào **Cài đặt → Thông báo & Âm thanh**:
 cd apps/desktop
 pnpm install
 
-# Chạy chế độ phát triển (dev server / Tauri desktop)
+# Chạy phát triển (Vite / Tauri Desktop)
 pnpm dev
 pnpm tauri dev
 
-# Kiểm thử & build frontend
+# Kiểm thử, kiểm tra kiểu & build frontend
 pnpm test
+pnpm exec tsc --noEmit
 pnpm build
 
-# Kiểm thử toàn bộ workspace Rust
+# Kiểm thử & clippy toàn bộ workspace Rust
 cd ../..
 cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 
 # Đóng gói bộ cài Windows (.exe NSIS / .msi)
 cd apps/desktop
@@ -196,16 +161,19 @@ pnpm tauri build
 
 ---
 
-## Ghi nhận nguồn gốc, Miễn trừ trách nhiệm & Giấy phép
+## Ghi nhận, Miễn trừ trách nhiệm & Giấy phép
 
-### Ghi nhận tham khảo (Acknowledgments)
-- Lõi giao thức `zalo-core` được viết mới bằng Rust dựa trên quá trình nghiên cứu giao thức Zalo Web của cộng đồng mã nguồn mở (bao gồm cả các bài học kỹ thuật được ghi nhận từ dự án `ctdozlite`, xem chi tiết trong [Kiến trúc hệ thống](docs/ARCHITECTURE.md) và [Pháp lý & Bảo mật](docs/LEGAL_AND_SECURITY.md)).
-- Dự án **không** sao chép mã nguồn GPLv3 và **không** phân phối tài sản độc quyền hay gói web/binary của bên thứ ba.
+### Ghi nhận nguồn mở (Acknowledgments)
+- Dự án được viết mới bằng Rust và TypeScript, có tham khảo cấu trúc giao thức từ cộng đồng mã nguồn mở (gồm **`ctdozlite`** theo giấy phép `MIT OR Apache-2.0` và **`zca-js`** theo giấy phép `MIT`). Danh sách đầy đủ các thư viện và thông báo bản quyền bên thứ ba được ghi nhận tại [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Dự án **không** sao chép mã nguồn GPLv3 và **không** phân phối tệp đóng gói, khóa bí mật hay tài sản đồ họa độc quyền của bên thứ ba (xem thêm [docs/LEGAL_AND_SECURITY.md](docs/LEGAL_AND_SECURITY.md) và [SECURITY.md](SECURITY.md)).
 
 ### Miễn trừ trách nhiệm (Disclaimer)
-- **Teza** là phần mềm **bên thứ ba không chính thức (unofficial client)**, hoàn toàn độc lập và **không** liên kết, tài trợ, xác nhận hay đại diện cho **Zalo / Công ty Cổ phần VNG**.
+- **Teza** là phần mềm **bên thứ ba không chính thức (unofficial client)**, phát triển độc lập cho mục đích nghiên cứu kỹ thuật và khả năng tương thích (*interoperability*), hoàn toàn **không** liên kết, tài trợ, xác nhận hay đại diện cho **Zalo / Công ty Cổ phần VNG**.
 - Tên gọi và thương hiệu **"Zalo"** thuộc quyền sở hữu của chủ sở hữu hợp pháp tương ứng.
-- Người dùng tự chịu trách nhiệm khi sử dụng client bên thứ ba theo Điều khoản dịch vụ (ToS) của nền tảng.
+- Việc sử dụng ứng dụng khách bên thứ ba có thể không nằm trong phạm vi hỗ trợ chính thức của nền tảng gốc; người dùng tự chịu trách nhiệm tuân thủ Điều khoản dịch vụ (ToS) của nền tảng và không sử dụng phần mềm cho mục đích spam hay lạm dụng tự động hóa.
 
-### Giấy phép
-- Phân phối theo giấy phép kép **`MIT OR Apache-2.0`**.
+### Giấy phép (License)
+Phân phối theo giấy phép kép **`MIT OR Apache-2.0`** — bạn có thể chọn tuân thủ theo một trong hai giấy phép:
+- [MIT License (`LICENSE-MIT`)](LICENSE-MIT)
+- [Apache License, Version 2.0 (`LICENSE-APACHE`)](LICENSE-APACHE)
+- Thông báo bản quyền thư viện bên thứ ba: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
