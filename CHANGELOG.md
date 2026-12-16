@@ -2,6 +2,22 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.26] - 2026-12-16
+
+### Mini App Đăng ký tăng ca (Manpower Daily) `v2.3.0` — Copy, Xuất & Gửi ảnh báo cáo vào nhóm
+- **Bỏ xuất CSV, thay bằng bộ 3 thao tác ảnh PNG sắc nét:**
+  - **Copy ảnh (`Teza.ui.copyImage`):** vẽ bảng báo cáo *Manpower Control Daily* 100% offline trên `<canvas>` tỷ lệ `2×` (nền trắng, rộng `1720 px`, giữ chuẩn bố cục Excel gồm bảng tóm tắt *Sản xuất / VP*, thẻ KPI tổng, màu `SUB Total` `#DCE6F1`, `TOTAL / SUM` `#F2F2F2`, tô đỏ `Bal < 0`, tự động xuống dòng cho lý do OT dài và phần chú giải) rồi sao chép trực tiếp vào Clipboard Windows bản địa để dán tức thì bằng `Ctrl+V`.
+  - **Xuất ảnh `.png` (`Teza.ui.exportImage`):** lưu ảnh báo cáo PNG độ phân giải cao qua hộp thoại *Save As* bản địa của Windows (giữ nguyên tính năng xuất bảng tính Excel `.xlsx`).
+  - **Gửi ảnh vào nhóm (`Teza.chat.postImage`):** mở hộp thoại xem trước ảnh PNG kèm chú thích tùy chọn (có thể để trống) và tự động focus nút **Gửi ảnh vào hội thoại** để người dùng xác nhận 1 chạm, gửi ảnh trực tiếp vào nhóm Zalo kèm cơ chế tự thử lại chống lỗi Wi-Fi.
+- **Bảo mật & Tự động nâng cấp:** kiểm tra chặt magic header PNG, giới hạn kích thước tối đa `8 MiB / 8192×8192 px`, chặn gửi thật trong Sandbox Preview, và tự động nâng cấp liền mạch từ `2.2.0` → `2.3.0` cho các nhóm đã cài bản mẫu built-in ngay khi mở Mini App.
+
+### Tùy chọn 3 chế độ hiển thị tin nhắn đã thu hồi
+- **Tách riêng hiển thị khỏi lưu trữ gốc (không xóa dữ liệu trong máy):** bổ sung 3 chế độ ngay dưới mục *Lưu trữ tin nhắn đã thu hồi* trong **Cài đặt → Lưu trữ** và nút chuyển nhanh trong **Bảng thông tin hội thoại → Thiết lập hội thoại**:
+  - **Hiện đầy đủ *(mặc định)*:** giữ nguyên nội dung gốc kèm huy hiệu `Đã thu hồi` nếu đã lưu.
+  - **Che nội dung (an toàn khi chia sẻ màn hình):** hiển thị gọn như Zalo (*«Tin nhắn đã được thu hồi»*), che cả khung trích dẫn và ẩn khỏi tìm kiếm; bấm **`Xem gốc`** để hé lộ tạm từng tin riêng lẻ và **`Ẩn lại`** ngay trên bong bóng tin.
+  - **Ẩn hoàn toàn:** ẩn hẳn tin nhắn đã thu hồi khỏi luồng chat chính, luồng trả lời (`ReplyThreadPanel`), tìm kiếm trong chat và tìm nhanh (`Ctrl+K`), kèm gợi ý **`Hiện lại`** 1 chạm nếu toàn bộ tin đang tải đều bị ẩn hoặc khi nhảy vào trích dẫn của tin đang ẩn.
+- **Đồng bộ tức thì giữa mọi cửa sổ:** thay đổi chế độ hiển thị tự cập nhật đồng bộ sang toàn bộ cửa sổ chat nổi (pop-out).
+
 ## [0.14.25] - 2026-12-16
 
 ### Chụp ảnh màn hình toàn cục phong cách Zalo PC — Ghim màn hình & AI Vision OCR
