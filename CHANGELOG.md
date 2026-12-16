@@ -2,6 +2,32 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.25] - 2026-12-16
+
+### Chụp ảnh màn hình toàn cục phong cách Zalo PC — Ghim màn hình & AI Vision OCR
+- **Chụp màn hình bất cứ lúc nào từ mọi ứng dụng Windows:** Hỗ trợ phím tắt toàn cục (Global Hotkey) hoạt động ngay cả khi Teza đang thu gọn xuống khay hệ thống hoặc không active, mở lớp phủ toàn màn hình không viền (`teza-capture-overlay`) khởi động tức thì không chớp trắng.
+- **Tự động bám cửa sổ, kính lúp & thanh công cụ chữ L chuẩn Zalo PC:**
+  - Tự nhận diện khung cửa sổ Windows khi rê chuột kèm kính lúp phóng đại `3.5×` và mã màu `#HEX`.
+  - Bố cục thanh công cụ tách đúng phong cách Zalo PC: **thanh vẽ dọc bên cạnh phải** (Chữ nhật, Elip, Mũi tên, Bút vẽ, Bút nhớ, Làm mờ/che thông tin Mosaic đã sửa lỗi lệch hệ tọa độ, Chữ hỗ trợ gõ tiếng Việt IME, Hoàn tác/Làm lại + bảng nét/màu) và **thanh thao tác ngang bên cạnh dưới** (OCR, Ghim màn hình `P`, Lưu tệp `Ctrl+S`, Chép ảnh & đóng `Ctrl+C`, Hủy `Esc`, **Chuyển tiếp tới nhiều hội thoại bất kỳ `F`**, Đính kèm `Shift+Enter`, Gửi ngay `Enter` hoặc nháy đúp trong vùng chọn).
+- **Ghim ảnh chụp lên màn hình (Pin to Screen):** Hỗ trợ ghim nhiều ảnh chụp nổi trên mọi cửa sổ, kéo di chuyển tự do, lăn chuột phóng to/thu nhỏ `40%–300%`, đổi độ mờ `100% / 65%`, trích xuất chữ (OCR), chuyển tiếp, sao chép hoặc lưu trực tiếp từ cửa sổ ghim.
+- **Nhận diện chữ tiếng Việt chính xác bằng AI Vision OCR:** Ưu tiên dùng **AI Vision** (Antigravity CLI ACP hỗ trợ khối ảnh đa phương thức trực tiếp & Cloud API `image_url`, tuân thủ chặt chính sách Relay/Isolated) giúp giữ trọn dấu tiếng Việt thay vì phụ thuộc vào Windows OCR vốn thiếu gói `vi-VN`, kèm nút chuyển đổi nhanh `AI Vision / Windows` ngay trên khung kết quả OCR.
+- **Tùy chỉnh phím tắt chụp ảnh không xung đột Zalo PC:** Đổi phím tắt mặc định sang **`Ctrl+Shift+S`** (chụp ẩn Teza) và **`Ctrl+Alt+D`** (chụp kèm Teza) để tránh đụng `Ctrl+Alt+S` của Zalo PC; bổ sung bộ ghi phím tắt trực tiếp kèm kiểm tra xung đột hệ thống ngay trong **Cài đặt → Hệ thống → Phím tắt**.
+
+### Dịch thuật bằng Trợ lý AI & Gửi theo lô dung lượng lớn
+- **Thêm động cơ dịch bằng Trợ lý AI:** Cho phép chọn trực tiếp **Antigravity CLI**, **Cloud API** hoặc **ZeroClaw** ngay trong cài đặt Dịch thuật để dịch hội thoại và soạn thảo đa ngôn ngữ không cần phụ thuộc duy nhất khóa DeepL.
+- **Gom lô dịch lớn thông minh:** Mở rộng gói dịch nhiều tin nhắn trong một lượt tối ưu theo giới hạn ngữ cảnh (**DeepL tới 50 tin / 80 KB**, **AI tới 80 tin / 16.000 ký tự**) giúp dịch lịch sử hội thoại nhanh, mượt và tiết kiệm yêu cầu hơn.
+
+### Khắc phục lỗi gửi tệp `Lỗi giao thức (112)` trên mạng Wi-Fi
+- **Snapshot tệp nguyên tử (`≤ 16 MB`):** Đọc cố định dữ liệu tệp vào bộ nhớ trước khi tải lên giúp đảm bảo `totalSize` luôn khớp 100% dung lượng thực, loại bỏ lỗi `112` khi tệp Excel `.xlsx` đang mở bị tự lưu hoặc đọc từ OneDrive/SMB.
+- **Hồi phục chuẩn Zalo PC 26.12.10 cho mạng Wi-Fi:**
+  - Khóa trần chunk `3 MiB` (tránh bị Zalo từ chối mã `201`) và tự động hạ kích thước chunk xuống `512 KiB` → `256 KB` ở các lần thử lại kèm xoay `clientId` mới ở bước upload (và khi bấm **Thử lại** sau lỗi `112`).
+  - Gửi kèm header `nretry` + `Connection: close` khi retry để loại bỏ socket keep-alive bị đứt trên Wi-Fi/NAT, mở rộng nhịp backoff cho `112 / 220 / 272`, tự động làm mới `getServerInfo` khi retry và khi bật/tắt Relay, khử trùng lặp cookie `zpw_sek` trên `*.zalo.me`, và gắn nhãn chẩn đoán `[upload/finalize · host]` nếu vẫn gặp lỗi mạng.
+
+### Cải tiến giao diện & Sửa lỗi khác
+- **Tìm kiếm hội thoại ưu tiên tương tác gần nhất:** Sắp xếp kết quả tìm kiếm hội thoại theo lịch sử nhắn tin gần nhất lên đầu tại Thanh bên, Tìm nhanh (`Ctrl+K`), Chuyển tiếp, Thư mục và Tin nhắn hẹn giờ.
+- **Đặt chủ đề "Trắng sáng (Zalo)" làm mặc định** cho lần cài đặt Teza đầu tiên.
+- **Sửa lỗi bộ đếm ngược Buzz bị đứng ở `1s`** sau khi gửi Buzz.
+
 ## [0.14.24] - 2026-12-16
 
 ### Tự động tải tệp đính kèm dưới 20 MB như Zalo PC
