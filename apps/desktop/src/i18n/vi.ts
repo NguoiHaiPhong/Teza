@@ -1349,6 +1349,23 @@ export const vi = {
     "Đã bật lưu trữ tin nhắn bị thu hồi (các tin nhắn thu hồi tiếp theo sẽ giữ nguyên nội dung gốc kèm nhãn Đã thu hồi).",
   storageKeepRecalledSavedOff:
     "Đã tắt lưu trữ tin nhắn bị thu hồi (các tin nhắn thu hồi tiếp theo sẽ xóa nội dung cục bộ).",
+  recalledMessagePlaceholder: "Tin nhắn đã được thu hồi",
+  recalledRevealOriginalBtn: "Xem gốc",
+  recalledRemaskOriginalBtn: "Ẩn lại",
+  recalledDisplayModeTitle: "Hiển thị tin nhắn đã thu hồi",
+  recalledDisplayModeShow: "Hiện đầy đủ",
+  recalledDisplayModeMask: "Che nội dung",
+  recalledDisplayModeHide: "Ẩn hoàn toàn",
+  recalledDisplayModeShowDesc:
+    "Hiển thị đầy đủ nội dung gốc (kèm nhãn Đã thu hồi nếu đã lưu) ngay trong cuộc hội thoại.",
+  recalledDisplayModeMaskDesc:
+    "Hiển thị gọn như Zalo («Tin nhắn đã được thu hồi»), an toàn khi chia sẻ màn hình; có thể bấm Xem gốc từng tin khi cần.",
+  recalledDisplayModeHideDesc:
+    "Ẩn hoàn toàn tin nhắn đã thu hồi khỏi luồng chat và tìm kiếm (không xóa dữ liệu đã lưu trong máy).",
+  recalledHiddenEmptyNotice: "Đã ẩn {count} tin nhắn đã thu hồi trong cuộc hội thoại này.",
+  recalledShowAgainBtn: "Hiện lại",
+  recalledHiddenJumpNotice: "Tin nhắn này đã bị thu hồi và đang bị ẩn theo chế độ hiển thị.",
+  recalledCountInChatBadge: "{count} tin đã thu hồi",
 
   // Obsidian Vault MCP
   aiObsidianVaultTitle: "Kho ghi chú Obsidian (Obsidian Vault)",
@@ -1970,6 +1987,8 @@ export const vi = {
   miniAppMessageForwardedToast: "Đã gửi tin nhắn sang Mini App",
   miniAppNoForwardTargetNotice: "Chưa có Mini App nào đang bật có quyền nhận tin nhắn gửi sang.",
   miniAppPostSummarySentToast: "Đã gửi bảng tổng hợp vào hội thoại",
+  miniAppPostImageSentToast: "Đã gửi ảnh báo cáo vào hội thoại",
+  miniAppPostImageInvalidError: "Dữ liệu ảnh PNG không hợp lệ để gửi.",
   miniAppAiBuilderEnableHint: "Hãy bật \"Cho phép AI xây dựng Mini App\" trong Cài đặt AI để AI tự tạo & xem trước Mini App.",
   miniAppAiQuickPromptPersonal: "Hãy gọi miniapp_get_sdk_spec trước, sau đó xây dựng cho tôi 1 Mini App cá nhân gọn đẹp dùng teza-ui.css, kiểm định bằng miniapp_validate_draft và mở xem trước bằng miniapp_preview_draft.",
   miniAppAiQuickPromptGroup: "Hãy gọi miniapp_get_sdk_spec trước, sau đó xây dựng 1 Mini App nhóm dùng Teza.groupDb cho nhóm \"{group}\" (ID: {groupId}), kiểm định 0 lỗi bằng miniapp_validate_draft rồi mở xem trước bằng miniapp_preview_draft.",
@@ -1992,7 +2011,7 @@ export const vi = {
   miniAppStoreDescThreadNotes: "Ghi chú & đầu việc tự lọc theo từng hội thoại, nhận nhanh tin nhắn chuột phải để tạo việc cần làm.",
   miniAppStoreDescQuickQuote: "Lưu mẫu trả lời nhanh và tính bảng báo giá có chiết khấu/VAT, 1 chạm chèn vào ô soạn thảo.",
   miniAppStoreDescBillSplit: "Chia đều hoặc chia tỉ lệ hóa đơn nhóm và chèn bảng kê rõ ràng ngay vào khung chat.",
-  miniAppStoreDescOvertime: "Nhân viên đăng ký tăng ca theo ngày/ca, trưởng nhóm duyệt/từ chối, xuất Excel UTF-8 BOM và gửi tổng hợp vào nhóm.",
+  miniAppStoreDescOvertime: "Nhân viên đăng ký tăng ca theo ngày/ca, lưu Manpower chuẩn & lý do gợi ý, xuất Excel (.xlsx), copy hoặc xuất ảnh PNG và gửi trực tiếp vào nhóm.",
   miniAppStoreCustomUrlTitle: "URL Kho ứng dụng nội bộ (Store Registry)",
   miniAppStorePhase3Badge: "Sẵn sàng Pha 3",
   miniAppStoreCustomUrlDesc: "Cấu hình đường dẫn registry.json nội bộ của doanh nghiệp để đồng bộ Mini App đã ký số khi Kho ứng dụng trực tuyến kích hoạt.",
@@ -2046,6 +2065,11 @@ export const vi = {
   miniAppPostSummaryConfirmNote: "Teza không bao giờ tự động gửi tin nhắn thay Mini App nếu chưa có xác nhận trực tiếp từ bạn.",
   miniAppPostSummaryInsertDraftBtn: "Đưa vào ô soạn thảo",
   miniAppPostSummarySendBtn: "Gửi vào hội thoại",
+  miniAppPostImageTitle: "Xác nhận gửi ảnh vào hội thoại",
+  miniAppPostImageSubtitle: "Mini App \"{app}\" muốn gửi ảnh tới \"{thread}\"",
+  miniAppPostImageCaptionLabel: "Chú thích kèm ảnh (tùy chọn):",
+  miniAppPostImageCaptionPlaceholder: "Nhập chú thích ngắn kèm ảnh (có thể để trống)...",
+  miniAppPostImageSendBtn: "Gửi ảnh vào hội thoại",
 
   // Group Admin Panel: Group Mini Apps Tab
   groupMiniAppsTabTitle: "Mini Apps của nhóm",

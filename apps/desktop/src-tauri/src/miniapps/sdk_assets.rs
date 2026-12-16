@@ -344,6 +344,24 @@ pub const TEZA_SDK_JS: &str = r#"(function () {
     chat: Object.freeze({
       postSummary: function (text) {
         return rpcCall('chat.postSummary', { text: String(text == null ? '' : text) }, 120000);
+      },
+      postImage: function (imageDataUrl, opts) {
+        var options = opts && typeof opts === 'object' ? opts : {};
+        var safeName = typeof options.filename === 'string' && options.filename.trim()
+          ? options.filename.trim()
+          : 'report.png';
+        if (!/\.png$/i.test(safeName)) {
+          safeName += '.png';
+        }
+        return rpcCall(
+          'chat.postImage',
+          {
+            imageDataUrl: typeof imageDataUrl === 'string' ? imageDataUrl : '',
+            filename: safeName,
+            caption: typeof options.caption === 'string' ? options.caption : ''
+          },
+          120000
+        );
       }
     }),
 
@@ -402,6 +420,31 @@ pub const TEZA_SDK_JS: &str = r#"(function () {
           {
             filename: safeName,
             payload: payload && typeof payload === 'object' ? payload : {}
+          },
+          120000
+        );
+      },
+      copyImage: function (imageDataUrl) {
+        return rpcCall(
+          'ui.copyImage',
+          {
+            imageDataUrl: typeof imageDataUrl === 'string' ? imageDataUrl : ''
+          },
+          30000
+        );
+      },
+      exportImage: function (filename, imageDataUrl) {
+        var safeName = typeof filename === 'string' && filename.trim()
+          ? filename.trim()
+          : 'export.png';
+        if (!/\.png$/i.test(safeName)) {
+          safeName += '.png';
+        }
+        return rpcCall(
+          'ui.exportImage',
+          {
+            filename: safeName,
+            imageDataUrl: typeof imageDataUrl === 'string' ? imageDataUrl : ''
           },
           120000
         );
@@ -931,11 +974,14 @@ pub const SDK_SPEC_MARKDOWN: &str = r#"# Teza Mini Apps SDK v1 Specification
 - `Teza.groupDb.list(collection, filter?) -> Promise<Array<Record>>`
 - `Teza.groupDb.delete(collection, recordId, { summary?: string }?) -> Promise<void>`
 - `Teza.groupDb.onChange(cb) -> unsubscribe`
-- `Teza.chat.postSummary(text) -> Promise<{ posted: boolean }>` (always shows user confirmation popup)
+- `Teza.chat.postSummary(text) -> Promise<{ pendingConfirmation: boolean, requestId?: string }>` (always shows user confirmation popup)
+- `Teza.chat.postImage(pngDataUrl, { filename?, caption? }?) -> Promise<{ pendingConfirmation: boolean, requestId?: string, sandbox?: boolean }>` (always shows image preview & confirmation popup before sending PNG to chat; requires `chat:post_summary`)
 - `Teza.net.fetch(url, { method?, headers?, body?, timeoutMs? }) -> Promise<{ status, headers, body }>` (strictly gated by `networkAllowlist`)
 - `Teza.ui.toast(message, tone?: "info"|"success"|"warn"|"error") -> Promise<void>`
 - `Teza.ui.exportCsv(filename, headers, rows) -> Promise<void>` (UTF-8 BOM Excel-safe CSV)
 - `Teza.ui.exportXlsx(filename, payload) -> Promise<{ saved: boolean, cancelled?: boolean, path?: string, fileName?: string }>` (Native `.xlsx` OpenXML workbook saved via OS Save File dialog; supports `{ template: "manpower_daily", date, dept, dayShiftCode, nightShiftCode, vpNightOt, rows }` and `{ template: "table", sheetName?, headers, rows }`)
+- `Teza.ui.copyImage(pngDataUrl) -> Promise<{ copied: boolean, width?: number, height?: number }>` (Copies a validated PNG `data:image/png;base64,...` to the native OS clipboard; requires `ui:export_xlsx` or `ui:export_csv`)
+- `Teza.ui.exportImage(filename, pngDataUrl) -> Promise<{ saved: boolean, cancelled?: boolean, path?: string, fileName?: string }>` (Saves a validated PNG via OS Save File dialog; requires `ui:export_xlsx` or `ui:export_csv`)
 
 ## 5. Offline UI Kit Classes (`teza-app://_sdk/teza-ui.css`)
 Layout: `.tz-app`, `.tz-header`, `.tz-title`, `.tz-subtitle`, `.tz-card`, `.tz-row`, `.tz-row-between`, `.tz-stack`, `.tz-grid-2`, `.tz-grow`, `.tz-divider`, `.tz-empty`.
@@ -1074,7 +1120,7 @@ Follow this exact workflow whenever creating or modifying a Teza Mini App:
    - Include `<link rel="stylesheet" href="teza-app://_sdk/teza-ui.css">` — NEVER use external CDN `<script>` or `<link>` URLs.
    - Put JavaScript in separate `app.js` files (`<script src="app.js" defer></script>`).
    - NEVER access `window.__TAURI__`, `window.parent`, `window.top`, `localStorage`, `document.cookie`, `eval()`, or raw `fetch()`.
-   - Use `Teza.local` for personal persistence, `Teza.groupDb` for group data, `Teza.composer.insertText` for chat templates, `Teza.chat.postSummary` for confirmed summaries, `Teza.ui.exportCsv` / `Teza.ui.exportXlsx` for Excel exports, and `Teza.net.fetch` ONLY for declared `networkAllowlist` domains.
+   - Use `Teza.local` for personal persistence, `Teza.groupDb` for group data, `Teza.composer.insertText` for chat templates, `Teza.chat.postSummary` / `Teza.chat.postImage` for confirmed summaries/images, `Teza.ui.exportXlsx` / `Teza.ui.copyImage` / `Teza.ui.exportImage` / `Teza.ui.exportCsv` for exports, and `Teza.net.fetch` ONLY for declared `networkAllowlist` domains.
    - Escape all untrusted text via `textContent` (never inject raw message text into `innerHTML`).
 5. **Validate until 0 errors**:
    - Run `miniapp_validate_draft` and fix every reported error (and address warnings).
@@ -1129,10 +1175,13 @@ mod tests {
             "groupDb.list",
             "groupDb.delete",
             "chat.postSummary",
+            "chat.postImage",
             "net.fetch",
             "ui.toast",
             "ui.exportCsv",
             "ui.exportXlsx",
+            "ui.copyImage",
+            "ui.exportImage",
         ] {
             assert!(TEZA_SDK_JS.contains(method), "missing RPC method {method}");
         }

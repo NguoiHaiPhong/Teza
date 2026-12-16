@@ -11,6 +11,10 @@ import {
   scoreSearchMatch,
 } from "../utils/searchNormalize";
 import { formatTezaAppPreview } from "../utils/tezaAppMessage";
+import {
+  shouldIncludeRecalledInSearch,
+  type RecalledMessageDisplayMode,
+} from "../utils/recalledDisplay";
 import { looksLikePhoneQuery } from "../utils/threadState";
 import { ThreadAvatar } from "./ThreadAvatar";
 
@@ -18,6 +22,7 @@ interface Props {
   open: boolean;
   isLocked?: boolean;
   threads: ThreadDto[];
+  recalledDisplayMode?: RecalledMessageDisplayMode;
   onClose: () => void;
   onSelectMessage: (msg: MessageDto) => void;
   onSelectThread?: (threadId: string) => void;
@@ -40,6 +45,7 @@ export function QuickSearchModal({
   open,
   isLocked = false,
   threads,
+  recalledDisplayMode = "show",
   onClose,
   onSelectMessage,
   onSelectThread,
@@ -67,8 +73,15 @@ export function QuickSearchModal({
   const trimmedQuery = query.trim();
   const resultsAreFresh = Boolean(trimmedQuery) && resultsQuery === trimmedQuery;
   const freshResults = useMemo(
-    () => (resultsAreFresh ? results.filter((hit) => !hiddenThreadIds.has(hit.thread_id)) : []),
-    [resultsAreFresh, results, hiddenThreadIds],
+    () =>
+      resultsAreFresh
+        ? results.filter(
+            (hit) =>
+              !hiddenThreadIds.has(hit.thread_id) &&
+              shouldIncludeRecalledInSearch(hit, recalledDisplayMode),
+          )
+        : [],
+    [resultsAreFresh, results, hiddenThreadIds, recalledDisplayMode],
   );
 
   const threadTitleMap = useMemo(() => {

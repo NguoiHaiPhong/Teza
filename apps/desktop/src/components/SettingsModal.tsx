@@ -108,6 +108,10 @@ import type {
   BlockedStickerDisplayMode,
   BlockedStickersConfig,
 } from "../utils/blockedStickers";
+import {
+  RECALLED_DISPLAY_MODES,
+  type RecalledMessageDisplayMode,
+} from "../utils/recalledDisplay";
 import { hashPasscode, validatePasscodeCandidate, verifyPasscode } from "../utils/passcode";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import { searchSettingsEntries } from "../utils/settingsSearch";
@@ -170,6 +174,8 @@ export interface SettingsModalProps {
   onBlockedStickerModeChange?: (mode: BlockedStickerDisplayMode) => void;
   onUnblockStickerRule?: (ruleId: string) => void;
   onClearBlockedStickers?: () => void;
+  recalledDisplayMode?: RecalledMessageDisplayMode;
+  onRecalledDisplayModeChange?: (mode: RecalledMessageDisplayMode) => void;
   notifyPrefs: NotificationPrefs;
   onNotifyPrefsChange: (next: NotificationPrefs) => void;
   onTestNotification: () => void;
@@ -353,6 +359,8 @@ export function SettingsModal({
   onBlockedStickerModeChange,
   onUnblockStickerRule,
   onClearBlockedStickers,
+  recalledDisplayMode = "show",
+  onRecalledDisplayModeChange,
   notifyPrefs,
   onNotifyPrefsChange,
   onTestNotification,
@@ -3538,6 +3546,55 @@ export function SettingsModal({
                           />
                         </button>
                       </div>
+
+                      {onRecalledDisplayModeChange && (
+                        <div
+                          className="space-y-2.5 rounded-xl p-3.5"
+                          style={{ background: "var(--bg-surface)" }}
+                        >
+                          <div className="text-[13px] font-medium">
+                            {t("recalledDisplayModeTitle")}
+                          </div>
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {RECALLED_DISPLAY_MODES.map((modeOpt) => {
+                              const active = recalledDisplayMode === modeOpt;
+                              const label =
+                                modeOpt === "show"
+                                  ? t("recalledDisplayModeShow")
+                                  : modeOpt === "mask"
+                                    ? t("recalledDisplayModeMask")
+                                    : t("recalledDisplayModeHide");
+                              return (
+                                <button
+                                  key={modeOpt}
+                                  type="button"
+                                  onClick={() => onRecalledDisplayModeChange(modeOpt)}
+                                  className="rounded-lg px-2.5 py-1.5 text-xs font-semibold transition"
+                                  style={{
+                                    background: active ? "var(--accent)" : "var(--bg-panel-solid)",
+                                    color: active
+                                      ? "var(--text-on-accent)"
+                                      : "var(--text-primary)",
+                                    border: `1px solid ${active ? "var(--accent)" : "var(--border-subtle)"}`,
+                                  }}
+                                >
+                                  {label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <p
+                            className="text-xs leading-relaxed"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {recalledDisplayMode === "show"
+                              ? t("recalledDisplayModeShowDesc")
+                              : recalledDisplayMode === "mask"
+                                ? t("recalledDisplayModeMaskDesc")
+                                : t("recalledDisplayModeHideDesc")}
+                          </p>
+                        </div>
+                      )}
                     </section>
 
                     {/* Local Vault Usage */}

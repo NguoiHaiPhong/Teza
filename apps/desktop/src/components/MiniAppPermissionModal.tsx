@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
   Globe,
+  Image as ImageIcon,
   MessageSquarePlus,
   Send,
   Shield,
@@ -387,10 +388,22 @@ export function MiniAppPostSummaryModal({
 }: MiniAppPostSummaryModalProps) {
   const { t } = useI18n();
   const [draftText, setDraftText] = useState("");
+  const sendBtnRef = useRef<HTMLButtonElement | null>(null);
+  const isImagePost = Boolean(
+    request?.image_data_url && /^data:image\/png;base64,/i.test(request.image_data_url),
+  );
 
   useEffect(() => {
     setDraftText(request?.text ?? "");
   }, [request?.request_id, request?.text]);
+
+  useEffect(() => {
+    if (!request || !isImagePost) return;
+    const id = window.requestAnimationFrame(() => {
+      sendBtnRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [request?.request_id, isImagePost, request]);
 
   useEffect(() => {
     if (!request) return;
@@ -407,6 +420,17 @@ export function MiniAppPostSummaryModal({
   if (!request) return null;
 
   const trimmed = draftText.trim();
+  const canSend = isImagePost || Boolean(trimmed);
+  const modalTitle = isImagePost ? t("miniAppPostImageTitle") : t("miniAppPostSummaryTitle");
+  const modalSubtitle = isImagePost
+    ? t("miniAppPostImageSubtitle", {
+        app: request.app_name || request.app_id,
+        thread: targetThreadTitle,
+      })
+    : t("miniAppPostSummarySubtitle", {
+        app: request.app_name || request.app_id,
+        thread: targetThreadTitle,
+      });
 
   return (
     <div
@@ -416,9 +440,9 @@ export function MiniAppPostSummaryModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={t("miniAppPostSummaryTitle")}
+        aria-label={modalTitle}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg overflow-hidden rounded-2xl shadow-2xl"
+        className={`w-full ${isImagePost ? "max-w-2xl" : "max-w-lg"} overflow-hidden rounded-2xl shadow-2xl`}
         style={{
           background: "var(--bg-panel-solid)",
           border: "1px solid var(--border-subtle)",
@@ -434,15 +458,12 @@ export function MiniAppPostSummaryModal({
               className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
               style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
             >
-              <Send className="h-5 w-5" />
+              {isImagePost ? <ImageIcon className="h-5 w-5" /> : <Send className="h-5 w-5" />}
             </div>
             <div className="min-w-0">
-              <h3 className="truncate text-[15px] font-bold">{t("miniAppPostSummaryTitle")}</h3>
+              <h3 className="truncate text-[15px] font-bold">{modalTitle}</h3>
               <p className="truncate text-xs" style={{ color: "var(--text-secondary)" }}>
-                {t("miniAppPostSummarySubtitle", {
-                  app: request.app_name || request.app_id,
-                  thread: targetThreadTitle,
-                })}
+                {modalSubtitle}
               </p>
             </div>
           </div>
@@ -459,14 +480,46 @@ export function MiniAppPostSummaryModal({
         </div>
 
         <div className="space-y-2.5 px-5 py-4">
+          {isImagePost && request.image_data_url ? (
+            <>
+              <div
+                className="flex max-h-[50vh] flex-col items-center overflow-auto rounded-xl p-2.5"
+                style={{
+                  background: "#ffffff",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <img
+                  src={request.image_data_url}
+                  alt={request.image_filename || "report.png"}
+                  className="h-auto max-w-full rounded object-contain"
+                />
+              </div>
+              <div
+                className="flex items-center justify-between gap-2 text-[11px]"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <span className="truncate font-medium">
+                  {request.image_filename || "report.png"}
+                </span>
+                {request.image_width && request.image_height ? (
+                  <span className="shrink-0 tabular-nums">
+                    {request.image_width} × {request.image_height} px
+                  </span>
+                ) : null}
+              </div>
+            </>
+          ) : null}
+
           <div className="text-xs font-semibold" style={{ color: "var(--text-secondary)" }}>
-            {t("miniAppPostSummaryPreviewLabel")}
+            {isImagePost ? t("miniAppPostImageCaptionLabel") : t("miniAppPostSummaryPreviewLabel")}
           </div>
           <textarea
             value={draftText}
             onChange={(e) => setDraftText(e.target.value)}
-            rows={7}
+            rows={isImagePost ? 2 : 7}
             disabled={sending}
+            placeholder={isImagePost ? t("miniAppPostImageCaptionPlaceholder") : undefined}
             className="w-full resize-y rounded-xl p-3 text-xs leading-relaxed outline-none"
             style={{
               background: "var(--bg-surface)",
@@ -492,27 +545,30 @@ export function MiniAppPostSummaryModal({
           >
             {t("cancel")}
           </button>
+          {!isImagePost ? (
+            <button
+              type="button"
+              disabled={sending || !trimmed}
+              onClick={() => onInsertToComposer(trimmed)}
+              className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold disabled:opacity-50"
+              style={{
+                background: "var(--accent-soft)",
+                color: "var(--accent)",
+              }}
+            >
+              <MessageSquarePlus className="h-3.5 w-3.5" />
+              <span>{t("miniAppPostSummaryInsertDraftBtn")}</span>
+            </button>
+          ) : null}
           <button
+            ref={sendBtnRef}
             type="button"
-            disabled={sending || !trimmed}
-            onClick={() => onInsertToComposer(trimmed)}
-            className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold disabled:opacity-50"
-            style={{
-              background: "var(--accent-soft)",
-              color: "var(--accent)",
-            }}
-          >
-            <MessageSquarePlus className="h-3.5 w-3.5" />
-            <span>{t("miniAppPostSummaryInsertDraftBtn")}</span>
-          </button>
-          <button
-            type="button"
-            disabled={sending || !trimmed}
+            disabled={sending || !canSend}
             onClick={() => onConfirmSend(trimmed)}
             className="tf-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
           >
             <Send className="h-3.5 w-3.5" />
-            <span>{t("miniAppPostSummarySendBtn")}</span>
+            <span>{isImagePost ? t("miniAppPostImageSendBtn") : t("miniAppPostSummarySendBtn")}</span>
           </button>
         </div>
       </div>

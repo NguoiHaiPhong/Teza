@@ -1339,6 +1339,23 @@ export const ko: Record<TranslationKey, string> = {
     "회수된 메시지 보관이 켜졌습니다 (앞으로 회수되는 메시지는 «회수됨» 배지와 함께 원본이 유지됩니다).",
   storageKeepRecalledSavedOff:
     "회수된 메시지 보관이 꺼졌습니다 (앞으로 회수되는 메시지는 로컬 내용이 삭제됩니다).",
+  recalledMessagePlaceholder: "메시지가 회수되었습니다",
+  recalledRevealOriginalBtn: "원본 보기",
+  recalledRemaskOriginalBtn: "다시 숨기기",
+  recalledDisplayModeTitle: "회수된 메시지 표시 방식",
+  recalledDisplayModeShow: "전체 표시",
+  recalledDisplayModeMask: "내용 가리기",
+  recalledDisplayModeHide: "모두 숨기기",
+  recalledDisplayModeShowDesc:
+    "대화창에 보관된 원본 내용과 '회수됨' 배지를 그대로 표시합니다.",
+  recalledDisplayModeMaskDesc:
+    "화면 공유 시 안전하게 «메시지가 회수되었습니다»로 가려 표시하며, 필요 시 개별 메시지의 원본을 볼 수 있습니다.",
+  recalledDisplayModeHideDesc:
+    "로컬 보관 데이터를 삭제하지 않고 대화창과 검색 결과에서 회수된 메시지를 완전히 숨깁니다.",
+  recalledHiddenEmptyNotice: "이 대화에서 회수된 메시지 {count}개를 숨겼습니다.",
+  recalledShowAgainBtn: "다시 표시",
+  recalledHiddenJumpNotice: "이 메시지는 회수되어 현재 표시 설정에 따라 숨겨져 있습니다.",
+  recalledCountInChatBadge: "회수 {count}건",
 
   // Obsidian Vault MCP
   aiObsidianVaultTitle: "Obsidian 볼트 (Markdown 노트)",
@@ -1963,6 +1980,8 @@ export const ko: Record<TranslationKey, string> = {
   miniAppMessageForwardedToast: "메시지를 미니 앱으로 전달했습니다",
   miniAppNoForwardTargetNotice: "전달된 메시지를 받을 권한이 있는 활성화된 미니 앱이 없습니다.",
   miniAppPostSummarySentToast: "요약 메시지를 대화에 전송했습니다",
+  miniAppPostImageSentToast: "보고서 이미지를 대화에 전송했습니다",
+  miniAppPostImageInvalidError: "전송할 PNG 이미지 데이터가 올바르지 않습니다.",
   miniAppAiBuilderEnableHint: "AI 설정에서 \"AI의 미니 앱 제작 허용\"을 켜면 AI가 미니 앱을 생성하고 미리볼 수 있습니다.",
   miniAppAiQuickPromptPersonal: "먼저 miniapp_get_sdk_spec을 호출한 뒤 teza-ui.css를 사용해 깔끔한 개인 미니 앱을 작성하고, miniapp_validate_draft로 검증 후 miniapp_preview_draft로 미리보기를 열어주세요.",
   miniAppAiQuickPromptGroup: "먼저 miniapp_get_sdk_spec을 호출한 뒤 그룹 \"{group}\"(ID: {groupId})용 Teza.groupDb 협업 미니 앱을 작성하고, miniapp_validate_draft로 오류 0건을 확인한 뒤 miniapp_preview_draft로 미리보기를 열어주세요.",
@@ -1985,7 +2004,7 @@ export const ko: Record<TranslationKey, string> = {
   miniAppStoreDescThreadNotes: "대화별 메모 및 할 일을 관리하고 우클릭 메뉴로 메시지를 바로 작업으로 추가합니다.",
   miniAppStoreDescQuickQuote: "자주 쓰는 답변 템플릿과 부가세/할인 견적 계산기를 원클릭으로 입력창에 삽입합니다.",
   miniAppStoreDescBillSplit: "모임 비용을 균등 또는 비율로 정산하고 깔끔한 내역을 채팅에 바로 삽입합니다.",
-  miniAppStoreDescOvertime: "직원이 연장근무를 신청하고 관리자가 승인/거부하며 Excel UTF-8 BOM CSV 내보내기 및 그룹 요약을 전송합니다.",
+  miniAppStoreDescOvertime: "일일 연장근무 및 인력 현황 협업 시트 — 기준 인력 저장, Excel(.xlsx) 내보내기, PNG 이미지 복사/저장 및 그룹 바로 전송을 지원합니다.",
   miniAppStoreCustomUrlTitle: "사용자 지정 스토어 레지스트리 URL (사내 스토어)",
   miniAppStorePhase3Badge: "3단계 준비됨",
   miniAppStoreCustomUrlDesc: "사내 registry.json 주소를 설정해 온라인 스토어 동기화 활성화 시 서명된 미니 앱을 배포할 수 있습니다.",
@@ -2039,6 +2058,11 @@ export const ko: Record<TranslationKey, string> = {
   miniAppPostSummaryConfirmNote: "Teza는 사용자의 직접 확인 없이 미니 앱 대신 메시지를 자동 전송하지 않습니다.",
   miniAppPostSummaryInsertDraftBtn: "입력창에 넣기",
   miniAppPostSummarySendBtn: "대화에 전송",
+  miniAppPostImageTitle: "이미지 전송 확인",
+  miniAppPostImageSubtitle: "미니 앱 \"{app}\"이(가) \"{thread}\"에 이미지를 보내려 합니다",
+  miniAppPostImageCaptionLabel: "이미지 설명 (선택 사항):",
+  miniAppPostImageCaptionPlaceholder: "짧은 설명을 입력하세요 (비워 둘 수 있음)...",
+  miniAppPostImageSendBtn: "대화방에 이미지 전송",
 
   // Group Admin Panel: Group Mini Apps Tab
   groupMiniAppsTabTitle: "그룹 미니 앱",

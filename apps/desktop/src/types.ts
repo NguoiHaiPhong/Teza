@@ -1560,6 +1560,10 @@ export interface MiniAppChatPostSummaryEvent {
   app_name: string;
   thread_id: string;
   text: string;
+  image_data_url?: string | null;
+  image_filename?: string | null;
+  image_width?: number | null;
+  image_height?: number | null;
 }
 
 export interface MiniAppToastEvent {

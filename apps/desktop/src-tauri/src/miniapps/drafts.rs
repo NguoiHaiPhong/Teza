@@ -1159,6 +1159,11 @@ fn check_manifest_permission_usage(
             "chat:post_summary",
         ),
         (
+            "Teza.chat.postImage(",
+            MiniAppPermission::ChatPostSummary,
+            "chat:post_summary",
+        ),
+        (
             "Teza.ui.exportCsv(",
             MiniAppPermission::UiExportCsv,
             "ui:export_csv",
@@ -1182,17 +1187,25 @@ fn check_manifest_permission_usage(
             ));
         }
     }
-    if line.contains("Teza.ui.exportXlsx(")
-        && !manifest.has_permission(MiniAppPermission::UiExportXlsx)
-        && !manifest.has_permission(MiniAppPermission::UiExportCsv)
-    {
-        warnings.push(issue(
-            ValidationSeverity::Warning,
-            "UNDECLARED_PERMISSION_USAGE",
-            path,
-            Some(line_no),
-            "Mã nguồn gọi 'Teza.ui.exportXlsx(' nhưng manifest.json chưa khai báo quyền 'ui:export_xlsx' (hoặc 'ui:export_csv').",
-        ));
+    for needle in [
+        "Teza.ui.exportXlsx(",
+        "Teza.ui.copyImage(",
+        "Teza.ui.exportImage(",
+    ] {
+        if line.contains(needle)
+            && !manifest.has_permission(MiniAppPermission::UiExportXlsx)
+            && !manifest.has_permission(MiniAppPermission::UiExportCsv)
+        {
+            warnings.push(issue(
+                ValidationSeverity::Warning,
+                "UNDECLARED_PERMISSION_USAGE",
+                path,
+                Some(line_no),
+                format!(
+                    "Mã nguồn gọi '{needle}' nhưng manifest.json chưa khai báo quyền 'ui:export_xlsx' (hoặc 'ui:export_csv')."
+                ),
+            ));
+        }
     }
 }
 

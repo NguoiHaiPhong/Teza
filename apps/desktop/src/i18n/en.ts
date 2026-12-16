@@ -1339,6 +1339,23 @@ export const en: Record<TranslationKey, string> = {
     "Recalled message archiving enabled (future recalls will preserve original content with a Recalled badge).",
   storageKeepRecalledSavedOff:
     "Recalled message archiving disabled (future recalls will wipe local message content).",
+  recalledMessagePlaceholder: "Message was recalled",
+  recalledRevealOriginalBtn: "View original",
+  recalledRemaskOriginalBtn: "Hide",
+  recalledDisplayModeTitle: "Recalled message display",
+  recalledDisplayModeShow: "Show full",
+  recalledDisplayModeMask: "Mask content",
+  recalledDisplayModeHide: "Hide all",
+  recalledDisplayModeShowDesc:
+    "Show preserved original content with a Recalled badge directly in conversations.",
+  recalledDisplayModeMaskDesc:
+    "Show compact \"Message was recalled\" placeholders (safe for screen sharing) with click-to-reveal per message.",
+  recalledDisplayModeHideDesc:
+    "Hide recalled messages completely from chat timelines and search without deleting local archived data.",
+  recalledHiddenEmptyNotice: "Hidden {count} recalled message(s) in this conversation.",
+  recalledShowAgainBtn: "Show again",
+  recalledHiddenJumpNotice: "This message was recalled and is currently hidden by your display setting.",
+  recalledCountInChatBadge: "{count} recalled",
 
   // Obsidian Vault MCP
   aiObsidianVaultTitle: "Obsidian Vault (Markdown Notes)",
@@ -1962,6 +1979,8 @@ export const en: Record<TranslationKey, string> = {
   miniAppMessageForwardedToast: "Forwarded message to Mini App",
   miniAppNoForwardTargetNotice: "No enabled Mini App declares permission to receive forwarded messages.",
   miniAppPostSummarySentToast: "Posted summary message to conversation",
+  miniAppPostImageSentToast: "Sent report image to conversation",
+  miniAppPostImageInvalidError: "Invalid PNG image data.",
   miniAppAiBuilderEnableHint: "Enable \"Allow AI to build Mini Apps\" in AI Settings so AI can create & preview Mini Apps.",
   miniAppAiQuickPromptPersonal: "Please call miniapp_get_sdk_spec first, then build a clean personal Mini App using teza-ui.css, validate with miniapp_validate_draft, and open it with miniapp_preview_draft.",
   miniAppAiQuickPromptGroup: "Please call miniapp_get_sdk_spec first, then build a collaborative group Mini App using Teza.groupDb for group \"{group}\" (ID: {groupId}), validate with miniapp_validate_draft until 0 errors, and open preview with miniapp_preview_draft.",
@@ -1984,7 +2003,7 @@ export const en: Record<TranslationKey, string> = {
   miniAppStoreDescThreadNotes: "Per-thread notes & to-dos with right-click message forwarding to create tasks instantly.",
   miniAppStoreDescQuickQuote: "Reusable quick replies and line-item quote calculator with VAT/discount and 1-click composer insert.",
   miniAppStoreDescBillSplit: "Split group bills evenly or by custom shares and insert clean breakdowns into chat.",
-  miniAppStoreDescOvertime: "Employees register overtime shifts, admins approve/reject, export Excel UTF-8 BOM CSV, and post group summaries.",
+  miniAppStoreDescOvertime: "Collaborative daily overtime & Manpower Control sheet with baseline presets, Excel (.xlsx) export, PNG image copy/export, and direct group image posting.",
   miniAppStoreCustomUrlTitle: "Custom Store Registry URL (Enterprise / Internal)",
   miniAppStorePhase3Badge: "Phase 3 Ready",
   miniAppStoreCustomUrlDesc: "Configure your company's internal registry.json URL to sync signed Mini Apps when online Store sync activates.",
@@ -2038,6 +2057,11 @@ export const en: Record<TranslationKey, string> = {
   miniAppPostSummaryConfirmNote: "Teza never posts messages from a Mini App without your explicit confirmation.",
   miniAppPostSummaryInsertDraftBtn: "Insert into composer",
   miniAppPostSummarySendBtn: "Send to chat",
+  miniAppPostImageTitle: "Confirm Image Message",
+  miniAppPostImageSubtitle: "Mini App \"{app}\" wants to send an image to \"{thread}\"",
+  miniAppPostImageCaptionLabel: "Image caption (optional):",
+  miniAppPostImageCaptionPlaceholder: "Add a short caption (optional)...",
+  miniAppPostImageSendBtn: "Send image to chat",
 
   // Group Admin Panel: Group Mini Apps Tab
   groupMiniAppsTabTitle: "Group Mini Apps",

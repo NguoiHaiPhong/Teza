@@ -1621,9 +1621,9 @@ const OVERTIME_MANIFEST: &str = r#"{
   "schemaVersion": 1,
   "id": "vn.teza.overtime-register",
   "name": "Đăng ký tăng ca (Manpower Daily)",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "author": "Teza Official",
-  "description": "Lưu sẵn Manpower chuẩn (N Working) & lý do OT gợi ý; điền xong bấm 1 nút Cập nhật để gửi duy nhất 1 tin đồng bộ nhóm, xuất đúng mẫu Excel Manpower control daily (.xlsx).",
+  "description": "Lưu sẵn Manpower chuẩn (N Working) & lý do OT gợi ý; điền xong bấm 1 nút Cập nhật để gửi duy nhất 1 tin đồng bộ nhóm, xuất Excel (.xlsx), copy hoặc xuất ảnh PNG và gửi trực tiếp vào nhóm.",
   "scope": "group",
   "placements": ["side-panel", "full"],
   "entry": "index.html",
@@ -2195,9 +2195,11 @@ const OVERTIME_HTML: &str = r#"<!doctype html>
         <span id="dateDisplayBadge" class="tz-badge tz-badge-info">--</span>
       </div>
       <div class="mp-actions">
-        <button id="exportXlsxBtn" class="tz-btn" type="button">Xuất Excel (.xlsx)</button>
-        <button id="exportCsvBtn" class="tz-btn" type="button">Xuất CSV</button>
-        <button id="postSummaryBtn" class="tz-btn" type="button">Gửi tóm tắt vào nhóm</button>
+        <button id="exportXlsxBtn" class="tz-btn tz-btn-sm" type="button">Xuất Excel (.xlsx)</button>
+        <button id="copyImageBtn" class="tz-btn tz-btn-sm" type="button">Copy ảnh</button>
+        <button id="exportImageBtn" class="tz-btn tz-btn-sm" type="button">Xuất ảnh</button>
+        <button id="postImageBtn" class="tz-btn tz-btn-primary tz-btn-sm" type="button">Gửi ảnh vào nhóm</button>
+        <button id="postSummaryBtn" class="tz-btn tz-btn-sm" type="button">Gửi tóm tắt</button>
       </div>
     </section>
 
@@ -2820,7 +2822,9 @@ const OVERTIME_JS: &str = r#"(function () {
     todayBtn: document.getElementById('todayBtn'),
     dateDisplayBadge: document.getElementById('dateDisplayBadge'),
     exportXlsxBtn: document.getElementById('exportXlsxBtn'),
-    exportCsvBtn: document.getElementById('exportCsvBtn'),
+    copyImageBtn: document.getElementById('copyImageBtn'),
+    exportImageBtn: document.getElementById('exportImageBtn'),
+    postImageBtn: document.getElementById('postImageBtn'),
     postSummaryBtn: document.getElementById('postSummaryBtn'),
     commitBar: document.getElementById('commitBar'),
     commitBarText: document.getElementById('commitBarText'),
@@ -4819,37 +4823,551 @@ const OVERTIME_JS: &str = r#"(function () {
     }
   });
 
-  el.exportCsvBtn.addEventListener('click', async function () {
-    var dept = (state.meta.dept || '').trim() || 'WH';
-    var totals = computeAllTotals();
-    var headers = ['Dept', 'Section', 'Shift', 'Position', 'N Working', 'OT', 'Bal', 'Remark'];
-    var csvRows = [];
+  function wrapCanvasLines(ctx, rawText, maxWidth) {
+    var clean = String(rawText || '').replace(/\r\n/g, '\n');
+    if (!clean.trim()) return [];
+    var paragraphs = clean.split('\n');
+    var lines = [];
+    for (var p = 0; p < paragraphs.length; p += 1) {
+      var para = paragraphs[p].trim();
+      if (!para) {
+        lines.push('');
+        continue;
+      }
+      var words = para.split(/\s+/);
+      var current = '';
+      for (var w = 0; w < words.length; w += 1) {
+        var word = words[w];
+        var candidate = current ? (current + ' ' + word) : word;
+        if (ctx.measureText(candidate).width <= maxWidth) {
+          current = candidate;
+        } else {
+          if (current) {
+            lines.push(current);
+            current = '';
+          }
+          if (ctx.measureText(word).width <= maxWidth) {
+            current = word;
+          } else {
+            // Hard-break long unbroken token so it never overflows the cell
+            var chunk = '';
+            for (var chIdx = 0; chIdx < word.length; chIdx += 1) {
+              var nextChunk = chunk + word.charAt(chIdx);
+              if (chunk && ctx.measureText(nextChunk).width > maxWidth) {
+                lines.push(chunk);
+                chunk = word.charAt(chIdx);
+              } else {
+                chunk = nextChunk;
+              }
+            }
+            current = chunk;
+          }
+        }
+      }
+      if (current) lines.push(current);
+    }
+    return lines;
+  }
 
+  function renderSheetToPngDataUrl() {
+    var dept = (state.meta.dept || '').trim() || 'WH';
+    var dateText = formatExcelDate(state.date);
+    var weekdayText = formatExcelWeekday(state.date);
+    var totals = computeAllTotals();
+    var vpNight = toNonNegInt(state.meta.vpNightOt);
+
+    var FONT_FAMILY = 'Tahoma, "Segoe UI", Arial, sans-serif';
+    var SCALE = 2;
+    var PAD_X = 20;
+    var PAD_Y = 18;
+    var COL_W = [88, 132, 86, 74, 74, 366];
+    var TABLE_W = 0;
+    for (var ci = 0; ci < COL_W.length; ci += 1) {
+      TABLE_W += COL_W[ci];
+    }
+    var CANVAS_W = TABLE_W + PAD_X * 2;
+    var REMARK_PAD_X = 8;
+    var REMARK_MAX_W = COL_W[5] - REMARK_PAD_X * 2;
+    var LINE_H = 16;
+
+    // Measure wrapped remark lines for every data row before finalizing canvas height
+    var measureCanvas = document.createElement('canvas');
+    var mCtx = measureCanvas.getContext('2d');
+    if (!mCtx) {
+      throw new Error('Trình duyệt không hỗ trợ vẽ bảng sang ảnh PNG.');
+    }
+    mCtx.font = '11.5px ' + FONT_FAMILY;
+
+    var bodyRows = [];
     for (var sIdx = 0; sIdx < SECTIONS.length; sIdx += 1) {
       var sec = SECTIONS[sIdx];
       var secDefs = ROW_DEFS.filter(function (d) { return d.section === sec; });
-      for (var i = 0; i < secDefs.length; i += 1) {
-        var def = secDefs[i];
+      for (var rIdx = 0; rIdx < secDefs.length; rIdx += 1) {
+        var def = secDefs[rIdx];
         var r = state.rows[def.key] || emptyRowState(0);
         var nw = toNonNegInt(r.nWorking);
         var ot = toNonNegInt(r.ot);
-        var shiftCode = def.shiftField ? (state.meta[def.shiftField] || '') : '';
-        csvRows.push([dept, def.section, shiftCode, def.position, nw, ot, ot - nw, r.remark || '']);
+        var bal = ot - nw;
+        var remLines = wrapCanvasLines(mCtx, r.remark || '', REMARK_MAX_W);
+        var rowH = Math.max(24, remLines.length * LINE_H + 8);
+        var secText = def.isFirst
+          ? def.section
+          : (def.shiftField ? String(state.meta[def.shiftField] || '') : '');
+        bodyRows.push({
+          kind: 'data',
+          secText: secText,
+          secTopBorder: Boolean(def.isFirst),
+          secBottomBorder: false,
+          position: def.position,
+          nw: nw,
+          ot: ot,
+          bal: bal,
+          remLines: remLines,
+          height: rowH,
+          fillBg: null,
+          boldRow: false
+        });
       }
-      csvRows.push([dept, sec, '', 'SUB Total', totals[sec].nw, totals[sec].ot, totals[sec].bal, '']);
+      bodyRows.push({
+        kind: 'subtotal',
+        secText: '',
+        secTopBorder: false,
+        secBottomBorder: true,
+        position: 'SUB Total',
+        nw: totals[sec].nw,
+        ot: totals[sec].ot,
+        bal: totals[sec].bal,
+        remLines: [],
+        height: 25,
+        fillBg: '#dce6f1',
+        boldRow: true
+      });
     }
-    csvRows.push([dept, 'TOTAL', '', 'SUM', totals.totalNw, totals.totalOt, totals.totalBal, 'OT Ratio: ' + totals.ratioPct + '%']);
 
-    var filename = 'Manpower_control_daily_' + state.date + '.csv';
-    try {
-      var res = await Teza.ui.exportCsv(filename, headers, csvRows);
-      if (res && res.cancelled) {
-        await Teza.ui.toast('Đã hủy lưu tệp CSV', 'info');
+    var totalMetaRows = [
+      { key: 'Direct', label: 'Direct', first: true, bg: null },
+      { key: 'Day', label: 'Day', first: false, bg: '#f2f2f2' },
+      { key: 'Night', label: 'Night', first: false, bg: null }
+    ];
+    for (var tIdx = 0; tIdx < totalMetaRows.length; tIdx += 1) {
+      var tm = totalMetaRows[tIdx];
+      bodyRows.push({
+        kind: 'total',
+        secText: tm.first ? 'TOTAL' : '',
+        secTopBorder: tm.first,
+        secBottomBorder: false,
+        position: tm.label,
+        nw: totals[tm.key].nw,
+        ot: totals[tm.key].ot,
+        bal: totals[tm.key].bal,
+        remLines: [],
+        height: 24,
+        fillBg: tm.bg,
+        boldRow: Boolean(tm.bg)
+      });
+    }
+    bodyRows.push({
+      kind: 'sum',
+      secText: '',
+      secTopBorder: false,
+      secBottomBorder: true,
+      position: 'SUM',
+      nw: totals.totalNw,
+      ot: totals.totalOt,
+      bal: totals.totalBal,
+      remLines: [],
+      height: 26,
+      fillBg: '#f2f2f2',
+      boldRow: true
+    });
+
+    var TITLE_H = 30;
+    var TOP_ROW_H = 23;
+    var TOP_TABLE_H = TOP_ROW_H * 4;
+    var GAP_AFTER_TOP = 14;
+    var HEADER_H = 24 * 2;
+    var BODY_H = 0;
+    for (var bi = 0; bi < bodyRows.length; bi += 1) {
+      BODY_H += bodyRows[bi].height;
+    }
+    var RATIO_H = 24;
+    var LEGEND_H = 74;
+    var CANVAS_H = PAD_Y + TITLE_H + TOP_TABLE_H + GAP_AFTER_TOP + HEADER_H + BODY_H + RATIO_H + LEGEND_H + PAD_Y;
+
+    var canvas = document.createElement('canvas');
+    canvas.width = Math.round(CANVAS_W * SCALE);
+    canvas.height = Math.round(CANVAS_H * SCALE);
+    var ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Không thể khởi tạo vùng vẽ ảnh PNG.');
+    }
+    ctx.scale(SCALE, SCALE);
+
+    // Crisp white paper background
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+    function drawLine(x1, y1, x2, y2, color, width) {
+      ctx.save();
+      ctx.strokeStyle = color || '#a6a6a6';
+      ctx.lineWidth = width || 1;
+      ctx.beginPath();
+      var offset = (width || 1) % 2 === 1 ? 0.5 : 0;
+      ctx.moveTo(Math.round(x1) + offset, Math.round(y1) + offset);
+      ctx.lineTo(Math.round(x2) + offset, Math.round(y2) + offset);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawRectBorder(x, y, w, h, color, width) {
+      ctx.save();
+      ctx.strokeStyle = color || '#a6a6a6';
+      ctx.lineWidth = width || 1;
+      var offset = (width || 1) % 2 === 1 ? 0.5 : 0;
+      ctx.strokeRect(
+        Math.round(x) + offset,
+        Math.round(y) + offset,
+        Math.round(w),
+        Math.round(h)
+      );
+      ctx.restore();
+    }
+
+    function drawCellText(text, x, y, w, h, align, font, color) {
+      ctx.save();
+      ctx.font = font;
+      ctx.fillStyle = color || '#111827';
+      ctx.textBaseline = 'middle';
+      var str = String(text == null ? '' : text);
+      if (align === 'center') {
+        ctx.textAlign = 'center';
+        ctx.fillText(str, x + w / 2, y + h / 2);
+      } else if (align === 'right') {
+        ctx.textAlign = 'right';
+        ctx.fillText(str, x + w - 8, y + h / 2);
       } else {
-        await Teza.ui.toast('Đã xuất tệp CSV (UTF-8 BOM)', 'success');
+        ctx.textAlign = 'left';
+        ctx.fillText(str, x + 8, y + h / 2);
+      }
+      ctx.restore();
+    }
+
+    // 1. Compact Header Banner
+    var curY = PAD_Y;
+    ctx.save();
+    ctx.font = 'bold 15px ' + FONT_FAMILY;
+    ctx.fillStyle = '#0f172a';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('MANPOWER CONTROL DAILY — ' + dept, PAD_X, curY + 11);
+
+    ctx.font = '11.5px ' + FONT_FAMILY;
+    ctx.fillStyle = '#475569';
+    ctx.textAlign = 'right';
+    var groupTag = (state.groupInfo && state.groupInfo.name) ? (' • ' + state.groupInfo.name) : '';
+    ctx.fillText(dateText + ' (' + weekdayText + ')' + groupTag, PAD_X + TABLE_W, curY + 11);
+    ctx.restore();
+    curY += TITLE_H;
+
+    // 2. Top Summary Mini-Table (4 cols)
+    var topCols = [88, 108, 78, 78];
+    var topX = [
+      PAD_X,
+      PAD_X + topCols[0],
+      PAD_X + topCols[0] + topCols[1],
+      PAD_X + topCols[0] + topCols[1] + topCols[2]
+    ];
+    var TOP_BORDER = '#7f7f7f';
+
+    // Row 0: [dateText spanning col 2..3]
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(topX[2], curY, topCols[2] + topCols[3], TOP_ROW_H);
+    drawRectBorder(topX[2], curY, topCols[2] + topCols[3], TOP_ROW_H, TOP_BORDER, 1);
+    drawCellText(dateText, topX[2], curY, topCols[2] + topCols[3], TOP_ROW_H, 'center', 'bold 12px ' + FONT_FAMILY, '#111827');
+
+    // Row 1: [Day] [Night]
+    var tr1Y = curY + TOP_ROW_H;
+    ctx.fillStyle = '#f2f2f2';
+    ctx.fillRect(topX[2], tr1Y, topCols[2], TOP_ROW_H);
+    ctx.fillRect(topX[3], tr1Y, topCols[3], TOP_ROW_H);
+    drawRectBorder(topX[2], tr1Y, topCols[2], TOP_ROW_H, TOP_BORDER, 1);
+    drawRectBorder(topX[3], tr1Y, topCols[3], TOP_ROW_H, TOP_BORDER, 1);
+    drawCellText('Day', topX[2], tr1Y, topCols[2], TOP_ROW_H, 'left', 'bold 12px ' + FONT_FAMILY, '#111827');
+    drawCellText('Night', topX[3], tr1Y, topCols[3], TOP_ROW_H, 'left', 'bold 12px ' + FONT_FAMILY, '#111827');
+
+    // Row 2..3: [dept rowspan 2] | [Sản xuất / VP] | [Day OT] | [Night OT]
+    var tr2Y = curY + TOP_ROW_H * 2;
+    var tr3Y = curY + TOP_ROW_H * 3;
+    drawRectBorder(topX[0], tr2Y, topCols[0], TOP_ROW_H * 2, TOP_BORDER, 1);
+    drawCellText(dept, topX[0], tr2Y, topCols[0], TOP_ROW_H * 2, 'center', 'bold 13px ' + FONT_FAMILY, '#111827');
+
+    var prodDayStr = totals.Day.ot === 0 ? '-' : String(totals.Day.ot);
+    var prodNightStr = totals.Night.ot === 0 ? '-' : String(totals.Night.ot);
+    var vpDayStr = totals.Direct.ot === 0 ? '-' : String(totals.Direct.ot);
+    var vpNightStr = vpNight === 0 ? '-' : String(vpNight);
+
+    drawRectBorder(topX[1], tr2Y, topCols[1], TOP_ROW_H, TOP_BORDER, 1);
+    drawRectBorder(topX[2], tr2Y, topCols[2], TOP_ROW_H, TOP_BORDER, 1);
+    drawRectBorder(topX[3], tr2Y, topCols[3], TOP_ROW_H, TOP_BORDER, 1);
+    drawCellText('Sản xuất', topX[1], tr2Y, topCols[1], TOP_ROW_H, 'center', '12px ' + FONT_FAMILY, '#111827');
+    drawCellText(prodDayStr, topX[2], tr2Y, topCols[2], TOP_ROW_H, 'center', 'bold 12px ' + FONT_FAMILY, '#111827');
+    drawCellText(prodNightStr, topX[3], tr2Y, topCols[3], TOP_ROW_H, 'center', 'bold 12px ' + FONT_FAMILY, '#111827');
+
+    drawRectBorder(topX[1], tr3Y, topCols[1], TOP_ROW_H, TOP_BORDER, 1);
+    drawRectBorder(topX[2], tr3Y, topCols[2], TOP_ROW_H, TOP_BORDER, 1);
+    drawRectBorder(topX[3], tr3Y, topCols[3], TOP_ROW_H, TOP_BORDER, 1);
+    drawCellText('VP', topX[1], tr3Y, topCols[1], TOP_ROW_H, 'center', '12px ' + FONT_FAMILY, '#111827');
+    drawCellText(vpDayStr, topX[2], tr3Y, topCols[2], TOP_ROW_H, 'center', 'bold 12px ' + FONT_FAMILY, '#111827');
+    drawCellText(vpNightStr, topX[3], tr3Y, topCols[3], TOP_ROW_H, 'center', 'bold 12px ' + FONT_FAMILY, '#111827');
+
+    // Quick KPI pill box on the right side of the top summary row
+    var kpiX = PAD_X + TABLE_W - 250;
+    var kpiY = curY + 12;
+    var kpiW = 250;
+    var kpiH = TOP_TABLE_H - 18;
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(kpiX, kpiY, kpiW, kpiH);
+    drawRectBorder(kpiX, kpiY, kpiW, kpiH, '#cbd5e1', 1);
+    drawCellText(
+      'Tổng MP: ' + totals.totalNw + '  |  Tổng OT: ' + totals.totalOt,
+      kpiX,
+      kpiY + 6,
+      kpiW,
+      24,
+      'center',
+      'bold 12.5px ' + FONT_FAMILY,
+      '#0f172a'
+    );
+    drawCellText(
+      'Tỷ lệ OT: ' + totals.ratioPct + '%  |  Bal: ' + totals.totalBal,
+      kpiX,
+      kpiY + 34,
+      kpiW,
+      24,
+      'center',
+      'bold 12px ' + FONT_FAMILY,
+      totals.totalBal < 0 ? '#dc2626' : '#15803d'
+    );
+
+    curY += TOP_TABLE_H + GAP_AFTER_TOP;
+
+    // 3. Main Manpower Control Daily Table
+    var tableTopY = curY;
+    var colX = [PAD_X];
+    for (var cx = 0; cx < COL_W.length; cx += 1) {
+      colX.push(colX[cx] + COL_W[cx]);
+    }
+    var GRID_COLOR = '#a6a6a6';
+    var OUTER_BORDER = '#595959';
+
+    // Header background (#f2f2f2)
+    ctx.fillStyle = '#f2f2f2';
+    ctx.fillRect(PAD_X, tableTopY, TABLE_W, HEADER_H);
+
+    // Header text
+    drawCellText(dept, colX[0], tableTopY, COL_W[0] + COL_W[1], HEADER_H, 'center', 'bold 13.5px ' + FONT_FAMILY, '#111827');
+    drawCellText(weekdayText, colX[2], tableTopY, TABLE_W - COL_W[0] - COL_W[1], 24, 'center', 'bold 13px ' + FONT_FAMILY, '#111827');
+    drawCellText('N Working', colX[2], tableTopY + 24, COL_W[2], 24, 'center', 'bold 12px ' + FONT_FAMILY, '#111827');
+    drawCellText('OT', colX[3], tableTopY + 24, COL_W[3], 24, 'center', 'bold 12px ' + FONT_FAMILY, '#111827');
+    drawCellText('Bal', colX[4], tableTopY + 24, COL_W[4], 24, 'center', 'bold 12px ' + FONT_FAMILY, '#111827');
+    drawCellText('Remark (Lý do OT)', colX[5], tableTopY + 24, COL_W[5], 24, 'center', 'bold 12px ' + FONT_FAMILY, '#111827');
+
+    // Header internal lines
+    drawLine(colX[2], tableTopY, colX[2], tableTopY + HEADER_H, GRID_COLOR, 1);
+    drawLine(colX[2], tableTopY + 24, colX[6], tableTopY + 24, GRID_COLOR, 1);
+    drawLine(colX[3], tableTopY + 24, colX[3], tableTopY + HEADER_H, GRID_COLOR, 1);
+    drawLine(colX[4], tableTopY + 24, colX[4], tableTopY + HEADER_H, GRID_COLOR, 1);
+    drawLine(colX[5], tableTopY + 24, colX[5], tableTopY + HEADER_H, GRID_COLOR, 1);
+    drawLine(colX[0], tableTopY + HEADER_H, colX[6], tableTopY + HEADER_H, OUTER_BORDER, 1);
+
+    // Body rows
+    var y = tableTopY + HEADER_H;
+    for (var ri = 0; ri < bodyRows.length; ri += 1) {
+      var row = bodyRows[ri];
+      var rh = row.height;
+
+      if (row.fillBg) {
+        ctx.fillStyle = row.fillBg;
+        ctx.fillRect(colX[1], y, COL_W[1] + COL_W[2] + COL_W[3] + COL_W[4], rh);
+      }
+
+      // Section label / shift code in col 0
+      if (row.secText) {
+        drawCellText(
+          row.secText,
+          colX[0],
+          y,
+          COL_W[0],
+          rh,
+          'center',
+          'bold 12px ' + FONT_FAMILY,
+          '#111827'
+        );
+      }
+
+      var textFont = (row.boldRow ? 'bold ' : '') + '12px ' + FONT_FAMILY;
+      var otFont = (row.boldRow || row.ot > 0 ? 'bold ' : '') + '12px ' + FONT_FAMILY;
+      var balFont = (row.boldRow || row.bal < 0 ? 'bold ' : '') + '12px ' + FONT_FAMILY;
+      var balColor = row.bal < 0 ? '#dc2626' : '#111827';
+
+      drawCellText(row.position, colX[1], y, COL_W[1], rh, 'left', textFont, '#111827');
+      drawCellText(String(row.nw), colX[2], y, COL_W[2], rh, 'center', textFont, '#111827');
+      drawCellText(String(row.ot), colX[3], y, COL_W[3], rh, 'center', otFont, '#111827');
+      drawCellText(String(row.bal), colX[4], y, COL_W[4], rh, 'center', balFont, balColor);
+
+      if (row.remLines && row.remLines.length > 0) {
+        ctx.save();
+        ctx.font = '11.5px ' + FONT_FAMILY;
+        ctx.fillStyle = '#111827';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        var blockH = row.remLines.length * LINE_H;
+        var startLineY = y + (rh - blockH) / 2 + LINE_H / 2;
+        for (var li = 0; li < row.remLines.length; li += 1) {
+          ctx.fillText(row.remLines[li], colX[5] + REMARK_PAD_X, startLineY + li * LINE_H);
+        }
+        ctx.restore();
+      }
+
+      // Horizontal borders: col 0 only gets borders at section boundaries; col 1..5 always have grid lines
+      if (row.secTopBorder && ri > 0) {
+        drawLine(colX[0], y, colX[1], y, OUTER_BORDER, 1);
+      }
+      var bottomY = y + rh;
+      if (row.secBottomBorder) {
+        drawLine(colX[0], bottomY, colX[6], bottomY, OUTER_BORDER, 1);
+      } else {
+        drawLine(colX[1], bottomY, colX[6], bottomY, GRID_COLOR, 1);
+      }
+
+      y = bottomY;
+    }
+
+    // Vertical borders across body rows
+    for (var vx = 1; vx <= 5; vx += 1) {
+      drawLine(colX[vx], tableTopY + HEADER_H, colX[vx], y, GRID_COLOR, 1);
+    }
+
+    // Thick outer border around Main Table
+    drawRectBorder(PAD_X, tableTopY, TABLE_W, y - tableTopY, OUTER_BORDER, 2);
+
+    // 4. OT Ratio centered under OT column (Col 3)
+    drawCellText(
+      totals.ratioPct + '%',
+      colX[3],
+      y + 2,
+      COL_W[3],
+      RATIO_H,
+      'center',
+      'bold 12.5px ' + FONT_FAMILY,
+      '#111827'
+    );
+    y += RATIO_H + 4;
+
+    // 5. Legend (bottom-left) & status stamp (bottom-right)
+    var legendLines = [
+      'Annual leave : Permission leave',
+      'Bal : Lack of manpower compared to TO',
+      'Results : Actual number of employees absent',
+      'Unexpected : Not Permission leave'
+    ];
+    ctx.save();
+    ctx.font = 'bold 11.5px ' + FONT_FAMILY;
+    ctx.fillStyle = '#111827';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    for (var lgi = 0; lgi < legendLines.length; lgi += 1) {
+      ctx.fillText(legendLines[lgi], PAD_X, y + lgi * 16);
+    }
+
+    ctx.font = '10.5px ' + FONT_FAMILY;
+    ctx.fillStyle = '#64748b';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'bottom';
+    var stampLabel = hasPendingChanges()
+      ? 'Bản nháp chưa đồng bộ nhóm'
+      : (state.lastSyncTime ? ('Đồng bộ lúc ' + formatTimeShort(state.lastSyncTime)) : 'Teza Manpower Daily');
+    ctx.fillText(stampLabel + ' • ' + dateText, PAD_X + TABLE_W, y + 60);
+    ctx.restore();
+
+    return canvas.toDataURL('image/png');
+  }
+
+  function buildImageCaption() {
+    var dept = (state.meta.dept || '').trim() || 'WH';
+    var totals = computeAllTotals();
+    return (
+      'Manpower Control Daily — ' + dept +
+      ' (' + formatExcelDate(state.date) + ' / ' + formatExcelWeekday(state.date) + ') • ' +
+      'Tổng OT: ' + totals.totalOt + ' / MP: ' + totals.totalNw + ' (' + totals.ratioPct + '%)'
+    );
+  }
+
+  el.copyImageBtn.addEventListener('click', async function () {
+    el.copyImageBtn.disabled = true;
+    try {
+      var dataUrl = renderSheetToPngDataUrl();
+      var res = await Teza.ui.copyImage(dataUrl);
+      if (res && res.demoMode) {
+        await Teza.ui.toast('Chế độ xem thử trình duyệt: mở trên Teza Desktop để copy ảnh bảng', 'info');
+      } else {
+        await Teza.ui.toast('Đã copy ảnh bảng Manpower vào Clipboard (dán bằng Ctrl+V)', 'success');
       }
     } catch (err) {
-      await Teza.ui.toast('Lỗi xuất CSV: ' + (err && err.message ? err.message : String(err)), 'error');
+      await Teza.ui.toast(
+        'Lỗi copy ảnh: ' + (err && err.message ? err.message : String(err)),
+        'error'
+      );
+    } finally {
+      el.copyImageBtn.disabled = false;
+    }
+  });
+
+  el.exportImageBtn.addEventListener('click', async function () {
+    el.exportImageBtn.disabled = true;
+    try {
+      var filename = 'Manpower_control_daily_' + state.date + '.png';
+      var dataUrl = renderSheetToPngDataUrl();
+      var res = await Teza.ui.exportImage(filename, dataUrl);
+      if (res && res.cancelled) {
+        await Teza.ui.toast('Đã hủy lưu ảnh PNG', 'info');
+      } else if (res && res.demoMode) {
+        await Teza.ui.toast('Chế độ xem thử trình duyệt: mở trên Teza Desktop để lưu ảnh .png', 'info');
+      } else {
+        await Teza.ui.toast(
+          'Đã xuất ảnh: ' + ((res && res.fileName) ? res.fileName : filename),
+          'success'
+        );
+      }
+    } catch (err) {
+      await Teza.ui.toast(
+        'Lỗi xuất ảnh PNG: ' + (err && err.message ? err.message : String(err)),
+        'error'
+      );
+    } finally {
+      el.exportImageBtn.disabled = false;
+    }
+  });
+
+  el.postImageBtn.addEventListener('click', async function () {
+    el.postImageBtn.disabled = true;
+    try {
+      var filename = 'Manpower_control_daily_' + state.date + '.png';
+      var dataUrl = renderSheetToPngDataUrl();
+      var res = await Teza.chat.postImage(dataUrl, {
+        filename: filename,
+        caption: buildImageCaption()
+      });
+      if (res && res.sandbox) {
+        await Teza.ui.toast('Sandbox Preview: đã tạo ảnh bảng hợp lệ (không gửi thật vào nhóm)', 'info');
+      }
+    } catch (err) {
+      await Teza.ui.toast(
+        'Lỗi gửi ảnh vào nhóm: ' + (err && err.message ? err.message : String(err)),
+        'error'
+      );
+    } finally {
+      el.postImageBtn.disabled = false;
     }
   });
 
@@ -8085,24 +8603,29 @@ mod tests {
         }
 
         // Overtime / Manpower Daily app declares storage:local, group:info, group:db, chat:post_summary, ui:export_csv
-        // (ui:export_csv grants both CSV and native .xlsx export while staying 100% compatible with Teza Hub v1)
+        // (ui:export_csv grants native .xlsx, copy image, and export image while staying 100% compatible with Teza Hub v1)
         let ot = get_builtin_miniapp(BUILTIN_ID_OVERTIME_REGISTER)
             .unwrap()
             .manifest()
             .unwrap();
-        assert_eq!(ot.version, "2.2.0");
+        assert_eq!(ot.version, "2.3.0");
         assert!(ot.has_permission(MiniAppPermission::StorageLocal));
         assert!(ot.has_permission(MiniAppPermission::GroupInfo));
         assert!(ot.has_permission(MiniAppPermission::GroupDb));
         assert!(ot.has_permission(MiniAppPermission::ChatPostSummary));
         assert!(ot.has_permission(MiniAppPermission::UiExportCsv));
 
-        // Verify zero innerHTML usage, native xlsx export, saved Manpower baseline, OT reason presets,
-        // and v2.2.0 manual commit button + single-message batch sync with local draft persistence.
+        // Verify zero innerHTML usage, CSV export removed, native xlsx + PNG copy/export/send image,
+        // saved Manpower baseline, OT reason presets, and manual commit button + local draft persistence.
         let ot_html = std::str::from_utf8(
             get_builtin_asset(BUILTIN_ID_OVERTIME_REGISTER, "index.html").unwrap(),
         )
         .unwrap();
+        assert!(!ot_html.contains("id=\"exportCsvBtn\""));
+        assert!(ot_html.contains("id=\"exportXlsxBtn\""));
+        assert!(ot_html.contains("id=\"copyImageBtn\""));
+        assert!(ot_html.contains("id=\"exportImageBtn\""));
+        assert!(ot_html.contains("id=\"postImageBtn\""));
         assert!(ot_html.contains("id=\"tabSetupBtn\""));
         assert!(ot_html.contains("id=\"saveBaselineBtn\""));
         assert!(ot_html.contains("id=\"quickAdjustNwToggle\""));
@@ -8118,9 +8641,15 @@ mod tests {
         )
         .unwrap();
         assert!(!ot_js.contains("innerHTML"));
+        assert!(!ot_js.contains("Teza.ui.exportCsv("));
+        assert!(!ot_js.contains("exportCsvBtn"));
         assert!(!ot_js.contains("scheduleSaveRow"));
         assert!(!ot_js.contains("scheduleSaveMeta"));
         assert!(ot_js.contains("Teza.ui.exportXlsx("));
+        assert!(ot_js.contains("Teza.ui.copyImage("));
+        assert!(ot_js.contains("Teza.ui.exportImage("));
+        assert!(ot_js.contains("Teza.chat.postImage("));
+        assert!(ot_js.contains("renderSheetToPngDataUrl"));
         assert!(ot_js.contains("manpower_daily"));
         assert!(ot_js.contains("baseline_manpower"));
         assert!(ot_js.contains("reason_presets"));

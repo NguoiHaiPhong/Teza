@@ -90,6 +90,10 @@ import {
   type BlockedStickerKind,
   type BlockedStickerRule,
 } from "../utils/blockedStickers";
+import {
+  resolveRecalledBubblePresentation,
+  type RecalledMessageDisplayMode,
+} from "../utils/recalledDisplay";
 import { isBuzzMessage } from "../utils/buzz";
 import { formatCallDuration, type CallStartDisabledReason } from "../utils/callState";
 import { copyImageReliable, copyTextReliable } from "../utils/clipboard";
@@ -295,6 +299,7 @@ interface Props {
   callDisabledReason?: CallStartDisabledReason | null;
   blockedStickerRule?: BlockedStickerRule | null;
   blockedStickerMode?: BlockedStickerDisplayMode;
+  recalledDisplayMode?: RecalledMessageDisplayMode;
   onBlockSticker?: (
     msg: MessageDto,
     opts: { kind: BlockedStickerKind; global: boolean },
@@ -1407,6 +1412,7 @@ export const MessageBubble = memo(function MessageBubble({
   callDisabledReason = null,
   blockedStickerRule = null,
   blockedStickerMode = "collapse",
+  recalledDisplayMode = "show",
   onBlockSticker,
   onUnblockSticker,
   onOpenStickerPack,
@@ -1452,6 +1458,7 @@ export const MessageBubble = memo(function MessageBubble({
   const [mediaRetryKey, setMediaRetryKey] = useState(0);
   const [showOriginal, setShowOriginal] = useState(false);
   const [tempRevealed, setTempRevealed] = useState(false);
+  const [recalledRevealed, setRecalledRevealed] = useState(false);
   const [pollBusy, setPollBusy] = useState(false);
   const [pollError, setPollError] = useState<string | null>(null);
   const [rsvpState, setRsvpState] = useState<{
@@ -1541,15 +1548,23 @@ export const MessageBubble = memo(function MessageBubble({
     setMediaError(false);
     setMediaRetryKey(0);
   }, [msg.attachment_url, msg.msg_type]);
+  useEffect(() => {
+    setRecalledRevealed(false);
+  }, [msg.msg_id, recalledDisplayMode]);
   const normalizedAttachmentUrl = normalizeMediaRequestUrl(msg.attachment_url);
-  const trimmedRecalledRaw = (msg.text || "").trim();
-  const isRecalledTombstoneOnly =
-    msg.is_recalled &&
-    (!trimmedRecalledRaw || trimmedRecalledRaw === "[Tin nhắn đã thu hồi]") &&
-    !normalizedAttachmentUrl &&
-    !msg.attachment_name &&
-    !msg.quote;
-  const showArchivedRecalledBody = msg.is_recalled && !isRecalledTombstoneOnly;
+  const recalledView = resolveRecalledBubblePresentation(
+    {
+      is_recalled: msg.is_recalled,
+      text: msg.text,
+      attachment_url: normalizedAttachmentUrl || null,
+      attachment_name: msg.attachment_name,
+      quote: msg.quote,
+    },
+    recalledDisplayMode,
+    recalledRevealed,
+  );
+  const isRecalledTombstoneOnly = recalledView.renderAsTombstone;
+  const showArchivedRecalledBody = recalledView.showArchivedBadge;
   const hasVisibleTranslation = Boolean(translation?.text && !translation?.skipped);
   const isReplaced = Boolean(replaceWithTranslation && hasVisibleTranslation && !showOriginal);
   const reminderData = !isRecalledTombstoneOnly ? parseReminderPayload(msg) : null;
@@ -1849,7 +1864,7 @@ export const MessageBubble = memo(function MessageBubble({
   const isFileAttachment =
     nonMediaAction === "save_file" || nonMediaAction === "file_no_url";
   const displayText = isRecalledTombstoneOnly
-    ? msg.text
+    ? t("recalledMessagePlaceholder")
     : isReplaced && translation?.text
       ? translation.text
       : getDisplayBodyText(msg);
@@ -3280,19 +3295,38 @@ export const MessageBubble = memo(function MessageBubble({
           </div>
         )}
         {showArchivedRecalledBody && (
-          <div
-            data-no-copy="true"
-            className="mb-1 inline-flex select-none items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
-            style={{
-              background: msg.is_outgoing
-                ? "var(--recalled-self-bg)"
-                : "rgba(245, 158, 11, 0.16)",
-              color: msg.is_outgoing ? "var(--recalled-self-text)" : "var(--status-warn-text)",
-            }}
-            title={t("recalledArchivedTooltip")}
-          >
-            <RotateCcw className="h-3 w-3 shrink-0" />
-            <span>{t("recalledArchivedBadge")}</span>
+          <div className="mb-1 flex flex-wrap items-center gap-1.5" data-no-copy="true">
+            <div
+              className="inline-flex select-none items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+              style={{
+                background: msg.is_outgoing
+                  ? "var(--recalled-self-bg)"
+                  : "rgba(245, 158, 11, 0.16)",
+                color: msg.is_outgoing ? "var(--recalled-self-text)" : "var(--status-warn-text)",
+              }}
+              title={t("recalledArchivedTooltip")}
+            >
+              <RotateCcw className="h-3 w-3 shrink-0" />
+              <span>{t("recalledArchivedBadge")}</span>
+            </div>
+            {recalledView.canRemaskOriginal && !selectMode && (
+              <button
+                type="button"
+                data-testid="recalled-remask-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setRecalledRevealed(false);
+                }}
+                className="inline-flex select-none items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium transition hover:opacity-85"
+                style={{
+                  background: msg.is_outgoing ? "var(--recalled-self-bg)" : "var(--bg-hover)",
+                  color: msg.is_outgoing ? "var(--recalled-self-text)" : "var(--text-secondary)",
+                }}
+              >
+                <EyeOff className="h-3 w-3 shrink-0" />
+                <span>{t("recalledRemaskOriginalBtn")}</span>
+              </button>
+            )}
           </div>
         )}
 
@@ -3311,7 +3345,16 @@ export const MessageBubble = memo(function MessageBubble({
         )}
 
         {!hideQuote && msg.quote && !isRecalledTombstoneOnly && (() => {
-          const quoteDisplay = resolveQuoteDisplay(msg.quote, quotedMessage, lang);
+          const maskQuotedRecalled =
+            recalledDisplayMode !== "show" && Boolean(quotedMessage?.is_recalled);
+          const quoteDisplay = maskQuotedRecalled
+            ? {
+                kind: "text" as const,
+                primaryText: t("recalledMessagePlaceholder"),
+                tooltipText: t("recalledMessagePlaceholder"),
+                thumbUrl: null,
+              }
+            : resolveQuoteDisplay(msg.quote, quotedMessage, lang);
           return (
             <button
               type="button"
@@ -5825,6 +5868,26 @@ export const MessageBubble = memo(function MessageBubble({
               )}
             </div>
           )
+        )}
+
+        {recalledView.canRevealOriginal && !selectMode && (
+          <button
+            type="button"
+            data-no-copy="true"
+            data-testid="recalled-reveal-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              setRecalledRevealed(true);
+            }}
+            className="mt-1 inline-flex select-none items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition hover:opacity-85"
+            style={{
+              background: msg.is_outgoing ? "var(--recalled-self-bg)" : "var(--bg-hover)",
+              color: msg.is_outgoing ? "var(--recalled-self-text)" : "var(--text-secondary)",
+            }}
+          >
+            <Eye className="h-3 w-3 shrink-0" />
+            <span>{t("recalledRevealOriginalBtn")}</span>
+          </button>
         )}
 
         {hasTranslationPanel && translation && (

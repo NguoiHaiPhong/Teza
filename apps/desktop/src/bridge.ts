@@ -7354,6 +7354,46 @@ export const bridge = {
           for (const fn of DEMO_MINIAPP_POST_SUMMARY_LISTENERS) fn(ev);
           return { ok: true, result: { pendingConfirmation: true } };
         }
+        case "chat.postImage":
+        case "chat:postImage":
+        case "chat:post_image": {
+          const imageDataUrl =
+            typeof p.imageDataUrl === "string"
+              ? p.imageDataUrl.trim()
+              : typeof p.dataUrl === "string"
+                ? p.dataUrl.trim()
+                : "";
+          if (!/^data:image\/png;base64,/i.test(imageDataUrl)) {
+            return {
+              ok: false,
+              error: {
+                code: "INVALID_IMAGE",
+                message: "Chỉ hỗ trợ dữ liệu ảnh định dạng PNG (data:image/png;base64,...).",
+              },
+            };
+          }
+          const caption =
+            typeof p.caption === "string"
+              ? p.caption
+              : typeof p.text === "string"
+                ? p.text
+                : "";
+          const filename =
+            typeof p.filename === "string" && p.filename.trim()
+              ? p.filename.trim()
+              : "report.png";
+          const ev: MiniAppChatPostSummaryEvent = {
+            request_id: `demo-post-img-${Date.now()}`,
+            app_id: session.app_id,
+            app_name: session.manifest.name,
+            thread_id: session.thread_id || session.group_id || "grp-rust-vn",
+            text: caption,
+            image_data_url: imageDataUrl,
+            image_filename: filename,
+          };
+          for (const fn of DEMO_MINIAPP_POST_SUMMARY_LISTENERS) fn(ev);
+          return { ok: true, result: { pendingConfirmation: true } };
+        }
         case "group.getInfo":
         case "group:getInfo": {
           const gid = session.group_id || resolvedDemoTid || "";
@@ -7520,6 +7560,28 @@ export const bridge = {
               cancelled: false,
               demoMode: true,
               fileName: typeof p.filename === "string" ? p.filename : "teza-export.xlsx",
+            },
+          };
+        case "ui.copyImage":
+        case "ui:copyImage":
+        case "ui:copy_image":
+          return {
+            ok: true,
+            result: {
+              copied: false,
+              demoMode: true,
+            },
+          };
+        case "ui.exportImage":
+        case "ui:exportImage":
+        case "ui:export_image":
+          return {
+            ok: true,
+            result: {
+              saved: false,
+              cancelled: false,
+              demoMode: true,
+              fileName: typeof p.filename === "string" ? p.filename : "teza-export.png",
             },
           };
         default:

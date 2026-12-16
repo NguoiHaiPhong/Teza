@@ -36,12 +36,14 @@ import {
   isTrustedMiniAppIframeSource,
   isUserGroupAdmin,
   isValidMinisignPublicKey,
+  isValidPngDataUrl,
   mergeComposerInsertText,
   normalizeGroupBindingStatus,
   normalizeStoreSourceUrl,
   partitionGroupBindings,
   resolveMiniAppRpcThreadId,
   sanitizeCsvFilename,
+  sanitizePngFilename,
   sanitizeXlsxFilename,
   shouldCloseMiniAppSessionOnThreadChange,
   validateMiniAppRpcRequest,
@@ -772,4 +774,36 @@ test("resolveMiniAppRpcThreadId isolates per-thread storage and prevents switch-
     ),
     { ok: true, threadId: "thread-B" },
   );
+});
+
+test("PNG filename sanitization, data URL validation, and image RPC methods work cleanly", () => {
+  assert.equal(sanitizePngFilename(""), "teza-export.png");
+  assert.equal(sanitizePngFilename("../../Manpower:Daily*2026"), "Manpower_Daily_2026.png");
+  assert.equal(sanitizePngFilename("Manpower_2026-12-16.PNG"), "Manpower_2026-12-16.PNG");
+
+  assert.equal(isValidPngDataUrl("data:image/png;base64,iVBORw0KGgo="), true);
+  assert.equal(isValidPngDataUrl("data:image/svg+xml;base64,PHN2Zz4="), false);
+  assert.equal(isValidPngDataUrl("javascript:alert(1)"), false);
+  assert.equal(isValidPngDataUrl(""), false);
+
+  for (const method of ["ui.copyImage", "ui.exportImage", "chat.postImage"]) {
+    const validated = validateMiniAppRpcRequest(
+      {
+        type: MINIAPP_RPC_REQ_TYPE,
+        channelToken: "secret-tok-123",
+        requestId: `req-${method}`,
+        method,
+        params: { imageDataUrl: "data:image/png;base64,iVBORw0KGgo=" },
+      },
+      "secret-tok-123",
+    );
+    assert.equal(validated.ok, true);
+    if (validated.ok) {
+      assert.equal(validated.request.method, method);
+    }
+    assert.deepEqual(
+      resolveMiniAppRpcThreadId(method, {}, "thread-other", "group-ot", new Set()),
+      { ok: true, threadId: "group-ot" },
+    );
+  }
 });

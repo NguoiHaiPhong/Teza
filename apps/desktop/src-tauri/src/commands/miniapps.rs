@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as B64_STANDARD;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -24,6 +26,7 @@ use zalo_core::store::{
     MINIAPP_PERMISSION_ALLOW, MINIAPP_PERMISSION_DENY, MINIAPP_PERMISSION_PROMPT,
 };
 
+use crate::clipboard;
 use crate::commands::chat::persist_and_emit_sent_message;
 use crate::commands::media::{record_recent_saved_file, SavedFileResult};
 use crate::file_dialog;
@@ -76,6 +79,9 @@ const MAX_COMPOSER_INSERT_BYTES: usize = 64 * 1024;
 const MAX_POST_SUMMARY_BYTES: usize = 16 * 1024;
 const MAX_CSV_EXPORT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_XLSX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_IMAGE_EXPORT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION: u32 = 8192;
+const MAX_IMAGE_DECODED_RGBA_BYTES: usize = 64 * 1024 * 1024;
 const MAX_NET_FETCH_REDIRECTS: usize = 5;
 const ZALO_NATIVE_SCAN_LIMIT: usize = 1000;
 
@@ -262,6 +268,14 @@ pub struct MiniAppChatPostSummaryEvent {
     pub app_name: String,
     pub thread_id: String,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_data_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_filename: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2814,6 +2828,121 @@ pub(crate) async fn miniapp_rpc(
                     app_name: session.manifest.name.clone(),
                     thread_id: target_tid,
                     text: text.to_string(),
+                    image_data_url: None,
+                    image_filename: None,
+                    image_width: None,
+                    image_height: None,
+                },
+            );
+            Ok(MiniAppRpcResponseDto::ok(json!({
+                "pendingConfirmation": true,
+                "requestId": request_id,
+            })))
+        }
+
+        "chat.postImage" | "chat:postImage" | "chat:post_image" => {
+            if !session
+                .manifest
+                .has_permission(MiniAppPermission::ChatPostSummary)
+            {
+                return Ok(MiniAppRpcResponseDto::perm_err(
+                    "PERMISSION_NOT_DECLARED",
+                    MiniAppPermission::ChatPostSummary.as_str(),
+                    "Mini App không khai báo quyền 'chat:post_summary'.",
+                ));
+            }
+            if !session.is_sandbox_preview {
+                let store = state.store.lock().await;
+                if let Ok(Some(rec)) = store.resolve_miniapp_permission(
+                    &session.app_id,
+                    active_tid.as_deref(),
+                    MiniAppPermission::ChatPostSummary.as_str(),
+                ) {
+                    if rec.decision == MINIAPP_PERMISSION_DENY {
+                        return Ok(MiniAppRpcResponseDto::perm_err(
+                            "PERMISSION_DENIED",
+                            MiniAppPermission::ChatPostSummary.as_str(),
+                            "Người dùng đã chặn quyền gửi tóm tắt/ảnh cho Mini App này.",
+                        ));
+                    }
+                }
+            }
+
+            let raw_img = params_val
+                .get("imageDataUrl")
+                .or_else(|| params_val.get("dataUrl"))
+                .or_else(|| params_val.get("pngBase64"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let caption = params_val
+                .get("caption")
+                .or_else(|| params_val.get("text"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if caption.len() > MAX_POST_SUMMARY_BYTES {
+                return Ok(MiniAppRpcResponseDto::err(
+                    "TEXT_TOO_LARGE",
+                    "Chú thích kèm ảnh vượt quá giới hạn 16 KiB.",
+                ));
+            }
+            let raw_name = params_val
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("report.png");
+            let safe_name = sanitize_png_filename(raw_name);
+
+            let decoded = match tokio::task::spawn_blocking(move || {
+                decode_validated_miniapp_png(&raw_img)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            {
+                Ok(v) => v,
+                Err(err_msg) => {
+                    return Ok(MiniAppRpcResponseDto::err("INVALID_IMAGE", err_msg));
+                }
+            };
+
+            if session.is_sandbox_preview {
+                return Ok(MiniAppRpcResponseDto::ok(json!({
+                    "pendingConfirmation": false,
+                    "sandbox": true,
+                    "width": decoded.width,
+                    "height": decoded.height,
+                })));
+            }
+
+            let target_tid = session
+                .group_id
+                .clone()
+                .or(active_tid)
+                .unwrap_or_default();
+            if target_tid.trim().is_empty() {
+                return Ok(MiniAppRpcResponseDto::err(
+                    "NO_THREAD_CONTEXT",
+                    "Không xác định được hội thoại đích để gửi ảnh.",
+                ));
+            }
+
+            let canonical_data_url =
+                format!("data:image/png;base64,{}", B64_STANDARD.encode(&decoded.png_bytes));
+            let seq = MINIAPP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let request_id = format!("ma-post-img-{}-{seq}", chrono_now_ms());
+            // NEVER silently send to Zalo — always emit to frontend confirmation modal!
+            let _ = app.emit(
+                "miniapp://chat-post-summary-request",
+                MiniAppChatPostSummaryEvent {
+                    request_id: request_id.clone(),
+                    app_id: session.app_id.clone(),
+                    app_name: session.manifest.name.clone(),
+                    thread_id: target_tid,
+                    text: caption.to_string(),
+                    image_data_url: Some(canonical_data_url),
+                    image_filename: Some(safe_name),
+                    image_width: Some(decoded.width),
+                    image_height: Some(decoded.height),
                 },
             );
             Ok(MiniAppRpcResponseDto::ok(json!({
@@ -3030,6 +3159,126 @@ pub(crate) async fn miniapp_rpc(
                 "saved": true,
                 "path": dest_path.to_string_lossy(),
                 "fileName": file_name,
+            })))
+        }
+
+        "ui.copyImage" | "ui:copyImage" | "ui:copy_image" => {
+            let export_perm = resolve_export_xlsx_permission(&session.manifest);
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                export_perm,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            let raw_img = params_val
+                .get("imageDataUrl")
+                .or_else(|| params_val.get("dataUrl"))
+                .or_else(|| params_val.get("pngBase64"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            let copy_res = tokio::task::spawn_blocking(move || -> Result<(u32, u32), String> {
+                let decoded = decode_validated_miniapp_png(&raw_img)?;
+                clipboard::copy_rgba_image_native(decoded.width, decoded.height, &decoded.rgba)?;
+                Ok((decoded.width, decoded.height))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+
+            match copy_res {
+                Ok((width, height)) => Ok(MiniAppRpcResponseDto::ok(json!({
+                    "copied": true,
+                    "width": width,
+                    "height": height,
+                }))),
+                Err(err_msg) => Ok(MiniAppRpcResponseDto::err("COPY_IMAGE_ERROR", err_msg)),
+            }
+        }
+
+        "ui.exportImage" | "ui:exportImage" | "ui:export_image" => {
+            let export_perm = resolve_export_xlsx_permission(&session.manifest);
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                export_perm,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            let raw_name = params_val
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("teza-export.png");
+            let safe_name = sanitize_png_filename(raw_name);
+            let raw_img = params_val
+                .get("imageDataUrl")
+                .or_else(|| params_val.get("dataUrl"))
+                .or_else(|| params_val.get("pngBase64"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            let decoded = match tokio::task::spawn_blocking(move || {
+                decode_validated_miniapp_png(&raw_img)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            {
+                Ok(v) => v,
+                Err(err_msg) => {
+                    return Ok(MiniAppRpcResponseDto::err("EXPORT_IMAGE_ERROR", err_msg));
+                }
+            };
+
+            let hwnd = main_window_hwnd(&app);
+            let name_for_dialog = safe_name.clone();
+            let save_res = tokio::task::spawn_blocking(move || {
+                file_dialog::pick_save_file(hwnd, &name_for_dialog, Some("png"))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            let save_target = match save_res {
+                Ok(opt) => opt,
+                Err(err_msg) => {
+                    return Ok(MiniAppRpcResponseDto::err("EXPORT_IMAGE_ERROR", err_msg));
+                }
+            };
+
+            let Some(dest_path) = save_target else {
+                return Ok(MiniAppRpcResponseDto::ok(json!({
+                    "saved": false,
+                    "cancelled": true,
+                })));
+            };
+
+            let png_bytes = decoded.png_bytes;
+            let dest_clone = dest_path.clone();
+            tokio::task::spawn_blocking(move || write_bytes_atomic(&dest_clone, &png_bytes))
+                .await
+                .map_err(|e| e.to_string())??;
+
+            {
+                let mut saved = state.recent_saved_files.lock().await;
+                record_recent_saved_file(&mut saved, &dest_path);
+            }
+            let file_name = dest_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&safe_name)
+                .to_string();
+            Ok(MiniAppRpcResponseDto::ok(json!({
+                "saved": true,
+                "path": dest_path.to_string_lossy(),
+                "fileName": file_name,
+                "width": decoded.width,
+                "height": decoded.height,
             })))
         }
 
@@ -4972,6 +5221,170 @@ pub(crate) async fn execute_net_fetch(
 // ============================================================================
 // UTF-8 BOM CSV Sanitization & Generation (Formula-Injection Hardened)
 // ============================================================================
+
+pub(crate) fn sanitize_png_filename(raw: &str) -> String {
+    let base = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>();
+    let cleaned = base.trim_start_matches('.').trim();
+    if cleaned.is_empty() {
+        "teza-export.png".to_string()
+    } else if cleaned.to_ascii_lowercase().ends_with(".png") {
+        cleaned.to_string()
+    } else {
+        format!("{cleaned}.png")
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ValidatedMiniAppPng {
+    pub png_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Strictly validates and decodes a Mini App supplied PNG (`data:image/png;base64,...` or raw base64),
+/// enforcing byte limits, PNG magic header, safe dimensions, and expanding any color mode to 8-bit RGBA.
+pub(crate) fn decode_validated_miniapp_png(raw_input: &str) -> Result<ValidatedMiniAppPng, String> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Err("Dữ liệu ảnh PNG không được để trống.".into());
+    }
+    let b64 = if let Some(rest) = trimmed.strip_prefix("data:") {
+        let lower_prefix = rest
+            .split_once(',')
+            .map(|(meta, _)| meta.to_ascii_lowercase());
+        match (lower_prefix.as_deref(), rest.split_once(',')) {
+            (Some("image/png;base64"), Some((_, payload))) => payload.trim(),
+            _ => {
+                return Err(
+                    "Chỉ hỗ trợ dữ liệu ảnh định dạng PNG (data:image/png;base64,...).".into(),
+                );
+            }
+        }
+    } else {
+        trimmed
+    };
+
+    let max_b64_len = MAX_IMAGE_EXPORT_BYTES.div_ceil(3).saturating_mul(4);
+    if b64.is_empty() || b64.len() > max_b64_len {
+        return Err("Ảnh PNG vượt quá giới hạn dung lượng 8 MiB.".into());
+    }
+
+    let png_bytes = B64_STANDARD
+        .decode(b64)
+        .map_err(|e| format!("Dữ liệu ảnh base64 không hợp lệ: {e}"))?;
+    if png_bytes.len() > MAX_IMAGE_EXPORT_BYTES {
+        return Err("Ảnh PNG vượt quá giới hạn dung lượng 8 MiB.".into());
+    }
+    if png_bytes.len() < 8 || !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("Dữ liệu không phải tệp ảnh PNG hợp lệ.".into());
+    }
+
+    let mut decoder = png::Decoder::new_with_limits(
+        std::io::Cursor::new(&png_bytes),
+        png::Limits {
+            bytes: MAX_IMAGE_DECODED_RGBA_BYTES,
+        },
+    );
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("Không đọc được tiêu đề ảnh PNG: {e}"))?;
+    let out_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| "Kích thước bộ đệm ảnh PNG vượt giới hạn.".to_string())?;
+    if out_len == 0 || out_len > MAX_IMAGE_DECODED_RGBA_BYTES {
+        return Err("Ảnh PNG sau giải mã vượt quá giới hạn bộ nhớ cho phép.".into());
+    }
+
+    let mut buf = vec![0u8; out_len];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("Không giải mã được khung ảnh PNG: {e}"))?;
+    let width = info.width;
+    let height = info.height;
+    if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return Err("Kích thước ảnh PNG vượt giới hạn cho phép (tối đa 8192×8192 px).".into());
+    }
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "Kích thước ảnh PNG tràn số.".to_string())?;
+    let rgba_len = pixel_count
+        .checked_mul(4)
+        .filter(|&n| n <= MAX_IMAGE_DECODED_RGBA_BYTES)
+        .ok_or_else(|| "Ảnh PNG sau giải mã vượt quá giới hạn 64 MiB.".to_string())?;
+
+    let frame = buf
+        .get(..info.buffer_size())
+        .ok_or_else(|| "Dữ liệu khung ảnh PNG bị thiếu.".to_string())?;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => {
+            if frame.len() < rgba_len {
+                return Err("Dữ liệu pixel RGBA của ảnh PNG không đầy đủ.".into());
+            }
+            frame[..rgba_len].to_vec()
+        }
+        png::ColorType::Rgb => {
+            let expected = pixel_count
+                .checked_mul(3)
+                .ok_or_else(|| "Kích thước ảnh RGB tràn số.".to_string())?;
+            if frame.len() < expected {
+                return Err("Dữ liệu pixel RGB của ảnh PNG không đầy đủ.".into());
+            }
+            let mut out = Vec::with_capacity(rgba_len);
+            for px in frame[..expected].as_chunks::<3>().0 {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            if frame.len() < pixel_count {
+                return Err("Dữ liệu pixel Grayscale của ảnh PNG không đầy đủ.".into());
+            }
+            let mut out = Vec::with_capacity(rgba_len);
+            for &g in &frame[..pixel_count] {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let expected = pixel_count
+                .checked_mul(2)
+                .ok_or_else(|| "Kích thước ảnh GrayscaleAlpha tràn số.".to_string())?;
+            if frame.len() < expected {
+                return Err("Dữ liệu pixel GrayscaleAlpha của ảnh PNG không đầy đủ.".into());
+            }
+            let mut out = Vec::with_capacity(rgba_len);
+            for px in frame[..expected].as_chunks::<2>().0 {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            out
+        }
+        _ => return Err("Định dạng màu của ảnh PNG không được hỗ trợ.".into()),
+    };
+
+    Ok(ValidatedMiniAppPng {
+        png_bytes,
+        width,
+        height,
+        rgba,
+    })
+}
 
 pub(crate) fn sanitize_csv_filename(raw: &str) -> String {
     let base = raw
@@ -7105,5 +7518,61 @@ mod tests {
         assert!(after_logout.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_png_filename_and_decode_validated_miniapp_png_enforce_safety() {
+        assert_eq!(sanitize_png_filename(""), "teza-export.png");
+        assert_eq!(
+            sanitize_png_filename("../../Manpower:Daily*2026"),
+            "Manpower_Daily_2026.png"
+        );
+        assert_eq!(
+            sanitize_png_filename("report.PNG"),
+            "report.PNG"
+        );
+
+        // Build a valid 2x1 RGBA PNG
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 2, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer
+                .write_image_data(&[255, 0, 0, 255, 0, 128, 255, 255])
+                .unwrap();
+        }
+        let data_url = format!("data:image/png;base64,{}", B64_STANDARD.encode(&png_bytes));
+        let decoded = decode_validated_miniapp_png(&data_url).unwrap();
+        assert_eq!(decoded.width, 2);
+        assert_eq!(decoded.height, 1);
+        assert_eq!(decoded.rgba, vec![255, 0, 0, 255, 0, 128, 255, 255]);
+        assert_eq!(decoded.png_bytes, png_bytes);
+
+        // Also accepts RGB PNG and expands to opaque RGBA
+        let mut rgb_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut rgb_png, 1, 1);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&[10, 20, 30]).unwrap();
+        }
+        let decoded_rgb = decode_validated_miniapp_png(&B64_STANDARD.encode(&rgb_png)).unwrap();
+        assert_eq!(decoded_rgb.width, 1);
+        assert_eq!(decoded_rgb.height, 1);
+        assert_eq!(decoded_rgb.rgba, vec![10, 20, 30, 255]);
+
+        // Rejects SVG, empty, non-PNG data URLs, and corrupt bytes
+        assert!(decode_validated_miniapp_png("").is_err());
+        assert!(decode_validated_miniapp_png("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=").is_err());
+        assert!(decode_validated_miniapp_png("data:image/jpeg;base64,/9j/4AAQ").is_err());
+        assert!(decode_validated_miniapp_png("data:image/png;base64,not-a-png").is_err());
+        assert!(decode_validated_miniapp_png(&format!(
+            "data:image/png;base64,{}",
+            B64_STANDARD.encode(b"<html>not png</html>")
+        ))
+        .is_err());
     }
 }

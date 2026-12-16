@@ -281,6 +281,22 @@ export function sanitizeXlsxFilename(rawFilename: string | null | undefined): st
   return /\.xlsx$/i.test(base) ? base : `${base}.xlsx`;
 }
 
+export function sanitizePngFilename(rawFilename: string | null | undefined): string {
+  const base = (rawFilename || "")
+    .trim()
+    .replace(/.*[\\/]/, "")
+    .replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, "_")
+    .replace(/^\.+/, "")
+    .trim();
+  if (!base) return "teza-export.png";
+  return /\.png$/i.test(base) ? base : `${base}.png`;
+}
+
+export function isValidPngDataUrl(raw: string | null | undefined): boolean {
+  if (typeof raw !== "string") return false;
+  return /^data:image\/png;base64,[A-Za-z0-9+/=\s]+$/i.test(raw.trim());
+}
+
 // ==================== Permission Display Categorization ====================
 
 export type MiniAppPermissionCategory = "basic" | "sensitive" | "network";

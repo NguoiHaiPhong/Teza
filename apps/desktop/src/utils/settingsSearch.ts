@@ -405,7 +405,12 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
       "chong thu hoi",
       "deleted",
       "giu tin",
+      "an tin nhan",
+      "hide recalled",
+      "che noi dung",
+      "chia se man hinh",
       "회수",
+      "숨기기",
     ],
   },
   {

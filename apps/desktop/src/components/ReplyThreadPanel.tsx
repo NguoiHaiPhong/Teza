@@ -23,6 +23,10 @@ import {
   type BlockedStickerKind,
   type BlockedStickerRule,
 } from "../utils/blockedStickers";
+import {
+  shouldIncludeRecalledInTimeline,
+  type RecalledMessageDisplayMode,
+} from "../utils/recalledDisplay";
 import { extractCleanSelectionText } from "../utils/clipboard";
 import type { MentionCandidate } from "../utils/mentions";
 import { isImeComposingEvent } from "../utils/searchNormalize";
@@ -157,6 +161,7 @@ interface Props {
   onTogglePin?: (msg: MessageDto) => void;
   blockedStickerRules?: readonly BlockedStickerRule[];
   blockedStickerMode?: BlockedStickerDisplayMode;
+  recalledDisplayMode?: RecalledMessageDisplayMode;
   onBlockSticker?: (
     msg: MessageDto,
     opts: { kind: BlockedStickerKind; global: boolean },
@@ -245,6 +250,7 @@ export function ReplyThreadPanel({
   onTogglePin,
   blockedStickerRules,
   blockedStickerMode = "collapse",
+  recalledDisplayMode = "show",
   onBlockSticker,
   onUnblockSticker,
   onOpenStickerPack,
@@ -273,20 +279,22 @@ export function ReplyThreadPanel({
   }, [rootMessage, replies]);
 
   const visibleReplies = useMemo(() => {
-    if (
-      blockedStickerMode !== "hide" ||
-      !blockedStickerRules ||
-      blockedStickerRules.length === 0
-    ) {
+    const hideBlocked =
+      blockedStickerMode === "hide" &&
+      Boolean(blockedStickerRules && blockedStickerRules.length > 0);
+    if (!hideBlocked && recalledDisplayMode !== "hide") {
       return replies;
     }
-    return replies.filter(
-      (m) =>
+    return replies.filter((m) => {
+      if (!shouldIncludeRecalledInTimeline(m, recalledDisplayMode)) return false;
+      if (!hideBlocked) return true;
+      return (
         m.is_outgoing ||
         m.is_recalled ||
-        matchBlockedStickerRule(m, blockedStickerRules) === null,
-    );
-  }, [replies, blockedStickerMode, blockedStickerRules]);
+        matchBlockedStickerRule(m, blockedStickerRules!) === null
+      );
+    });
+  }, [replies, blockedStickerMode, blockedStickerRules, recalledDisplayMode]);
 
   useEffect(() => {
     return () => {
@@ -444,8 +452,10 @@ export function ReplyThreadPanel({
                 ? "[파일]"
                 : "[Tệp]"
             : t("msgFallbackLabel");
-  const rawRootText =
-    replaceWithTranslation && rootTr?.text && !rootTr.skipped
+  const maskRootRecalled = rootMessage.is_recalled && recalledDisplayMode !== "show";
+  const rawRootText = maskRootRecalled
+    ? t("recalledMessagePlaceholder")
+    : replaceWithTranslation && rootTr?.text && !rootTr.skipped
       ? rootTr.text
       : formatTezaAppPreview(rootMessage.text) || rootMessage.attachment_name || "";
   const rootText = rawRootText.trim() || rootMediaFallback;
@@ -518,7 +528,7 @@ export function ReplyThreadPanel({
           className="flex items-start gap-3 border-l-2 pl-3"
           style={{ borderColor: "var(--accent)" }}
         >
-          {isRootImage && rootMessage.attachment_url && (
+          {isRootImage && !maskRootRecalled && rootMessage.attachment_url && (
             <button
               type="button"
               onClick={() =>
@@ -679,6 +689,7 @@ export function ReplyThreadPanel({
                     blockedStickerRules ? matchBlockedStickerRule(m, blockedStickerRules) : null
                   }
                   blockedStickerMode={blockedStickerMode}
+                  recalledDisplayMode={recalledDisplayMode}
                   onBlockSticker={onBlockSticker}
                   onUnblockSticker={onUnblockSticker}
                   onOpenStickerPack={onOpenStickerPack}

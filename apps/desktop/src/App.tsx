@@ -145,6 +145,18 @@ import {
   type BlockedStickersConfig,
 } from "./utils/blockedStickers";
 import {
+  RECALLED_DISPLAY_MODES,
+  RECALLED_DISPLAY_MODE_KEY,
+  countHiddenRecalledMessages,
+  countRecalledMessages,
+  loadRecalledDisplayMode,
+  normalizeRecalledDisplayMode,
+  saveRecalledDisplayMode,
+  shouldIncludeRecalledInSearch,
+  shouldIncludeRecalledInTimeline,
+  type RecalledMessageDisplayMode,
+} from "./utils/recalledDisplay";
+import {
   getAiBackendBadgeLabel,
   type AiCommandResultDto,
   type AiSessionDto,
@@ -619,6 +631,7 @@ import {
   isMiniAppPermissionDeclared,
   mergeComposerInsertText,
   partitionGroupBindings,
+  sanitizePngFilename,
   shouldCloseMiniAppSessionOnThreadChange,
 } from "./utils/miniAppBridge";
 import { formatTezaAppPreview, parseTezaAppMessage } from "./utils/tezaAppMessage";
@@ -1041,6 +1054,9 @@ export default function App({
   const [blockedStickersCfg, setBlockedStickersCfg] = useState<BlockedStickersConfig>(() =>
     loadBlockedStickersConfig(),
   );
+  const [recalledDisplayMode, setRecalledDisplayMode] = useState<RecalledMessageDisplayMode>(() =>
+    loadRecalledDisplayMode(),
+  );
   const [sendOnEnter, setSendOnEnter] = useState<boolean>(
     () => localStorage.getItem("teza.sendOnEnter") !== "0",
   );
@@ -1254,6 +1270,7 @@ export default function App({
   const reactionSeqByMsgRef = useRef<Map<string, number>>(new Map());
   const notifyPrefsRef = useRef<NotificationPrefs>(notifyPrefs);
   const blockedStickersCfgRef = useRef<BlockedStickersConfig>(blockedStickersCfg);
+  const recalledDisplayModeRef = useRef<RecalledMessageDisplayMode>(recalledDisplayMode);
   const serverClockOffsetMsRef = useRef<number>(0);
   const themeRef = useRef<ThemeMode>(theme);
   const tRef = useRef(t);
@@ -1436,6 +1453,7 @@ export default function App({
   threadsRef.current = threads;
   notifyPrefsRef.current = notifyPrefs;
   blockedStickersCfgRef.current = blockedStickersCfg;
+  recalledDisplayModeRef.current = recalledDisplayMode;
   themeRef.current = theme;
   tRef.current = t;
   myProfileRef.current = myProfile;
@@ -1824,6 +1842,25 @@ export default function App({
   useEffect(() => {
     saveBlockedStickersConfig(blockedStickersCfg);
   }, [blockedStickersCfg]);
+
+  const handleRecalledDisplayModeChange = useCallback((nextMode: RecalledMessageDisplayMode) => {
+    const normalized = normalizeRecalledDisplayMode(nextMode);
+    recalledDisplayModeRef.current = normalized;
+    setRecalledDisplayMode(normalized);
+    saveRecalledDisplayMode(normalized);
+  }, []);
+
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === RECALLED_DISPLAY_MODE_KEY) {
+        const synced = normalizeRecalledDisplayMode(e.newValue);
+        recalledDisplayModeRef.current = synced;
+        setRecalledDisplayMode(synced);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
 
   useEffect(() => {
     localStorage.setItem("teza.sendOnEnter", sendOnEnter ? "1" : "0");
@@ -4167,7 +4204,15 @@ export default function App({
 
     register(
       bridge.onMiniAppChatPostSummaryRequest((ev) => {
-        if (disposed || isPopoutMode || !ev || !ev.text || effectiveLockedRef.current) return;
+        if (
+          disposed ||
+          isPopoutMode ||
+          !ev ||
+          (!ev.text && !ev.image_data_url) ||
+          effectiveLockedRef.current
+        ) {
+          return;
+        }
         setMiniAppPostSummaryReq(ev);
       }),
     );
@@ -7131,12 +7176,37 @@ export default function App({
         return false;
       };
       if (highlightEl(msgId)) return;
+      if (recalledDisplayModeRef.current === "hide") {
+        const localRecalled = messagesRef.current.find(
+          (m) => m.msg_id === msgId && m.is_recalled,
+        );
+        if (localRecalled) {
+          showSocialNotice(tRef.current("recalledHiddenJumpNotice"), "info", {
+            label: tRef.current("recalledShowAgainBtn"),
+            onClick: () => {
+              handleRecalledDisplayModeChange("show");
+              window.setTimeout(() => void jumpToMsg(msgId), 60);
+            },
+          });
+          return;
+        }
+      }
       const tid = selectedIdRef.current;
       if (!tid) return;
       try {
         const found = await bridge.getMessageById(tid, msgId);
         if (jumpSeqRef.current !== seq || selectedIdRef.current !== tid) return;
         if (found) {
+          if (found.is_recalled && recalledDisplayModeRef.current === "hide") {
+            showSocialNotice(tRef.current("recalledHiddenJumpNotice"), "info", {
+              label: tRef.current("recalledShowAgainBtn"),
+              onClick: () => {
+                handleRecalledDisplayModeChange("show");
+                window.setTimeout(() => void jumpToMsg(msgId), 60);
+              },
+            });
+            return;
+          }
           const around = await bridge.loadMessagesAround(tid, found.ts);
           if (jumpSeqRef.current !== seq || selectedIdRef.current !== tid) return;
           setMessages(
@@ -7167,7 +7237,7 @@ export default function App({
         showError(err);
       }
     },
-    [showError, scrollVirtualToMsgId],
+    [showError, showSocialNotice, handleRecalledDisplayModeChange, scrollVirtualToMsgId],
   );
 
   useEffect(() => {
@@ -7440,15 +7510,22 @@ export default function App({
             );
           }
           setHasMoreHistory(page.has_more);
-          const visibleForUnread =
+          const hideBlockedStickers =
             blockedStickersCfgRef.current.mode === "hide" &&
-            blockedStickersCfgRef.current.rules.length > 0
-              ? cleanMessages.filter(
-                  (m) =>
+            blockedStickersCfgRef.current.rules.length > 0;
+          const visibleForUnread =
+            hideBlockedStickers || recalledDisplayModeRef.current === "hide"
+              ? cleanMessages.filter((m) => {
+                  if (!shouldIncludeRecalledInTimeline(m, recalledDisplayModeRef.current)) {
+                    return false;
+                  }
+                  if (!hideBlockedStickers) return true;
+                  return (
                     m.is_outgoing ||
                     m.is_recalled ||
-                    matchBlockedStickerRule(m, blockedStickersCfgRef.current.rules) === null,
-                )
+                    matchBlockedStickerRule(m, blockedStickersCfgRef.current.rules) === null
+                  );
+                })
               : cleanMessages;
           const targetUnreadId = findFirstUnreadMsgId(visibleForUnread, initWatermark, initUnread);
           if (targetUnreadId) {
@@ -8203,7 +8280,9 @@ export default function App({
   const inChatMatches = useMemo(() => {
     if (!inChatSearchOpen || !hasInChatSearchCriteria) return [];
     if (inChatDeepResults !== null) {
-      return inChatDeepResults.map((m) => m.msg_id);
+      return inChatDeepResults
+        .filter((m) => shouldIncludeRecalledInSearch(m, recalledDisplayMode))
+        .map((m) => m.msg_id);
     }
     const q = inChatSearchQuery.trim();
     const fromTs = inChatSearchFromDate
@@ -8215,15 +8294,7 @@ export default function App({
     const toTs = toStart !== null ? toStart + 86_400_000 - 1 : null;
     return messages
       .filter((m) => {
-        if (m.is_recalled) {
-          const txt = (m.text || "").trim();
-          const isTombstone =
-            (!txt || txt === "[Tin nhắn đã thu hồi]") &&
-            !m.attachment_url &&
-            !m.attachment_name &&
-            !m.quote;
-          if (isTombstone) return false;
-        }
+        if (!shouldIncludeRecalledInSearch(m, recalledDisplayMode)) return false;
         if (inChatSearchSender && m.sender_id !== inChatSearchSender) return false;
         if (fromTs !== null && m.ts < fromTs) return false;
         if (toTs !== null && m.ts > toTs) return false;
@@ -8256,6 +8327,7 @@ export default function App({
     inChatSearchToDate,
     inChatSearchUrgentOnly,
     messages,
+    recalledDisplayMode,
   ]);
 
   const inChatActiveMatchId =
@@ -8295,16 +8367,30 @@ export default function App({
   }, [inChatActiveMatchId, scrollVirtualToMsgId, jumpToMsg]);
 
   const visibleMessages = useMemo(() => {
-    if (blockedStickersCfg.mode !== "hide" || blockedStickersCfg.rules.length === 0) {
+    const hideBlocked =
+      blockedStickersCfg.mode === "hide" && blockedStickersCfg.rules.length > 0;
+    if (!hideBlocked && recalledDisplayMode !== "hide") {
       return messages;
     }
-    return messages.filter(
-      (m) =>
+    return messages.filter((m) => {
+      if (!shouldIncludeRecalledInTimeline(m, recalledDisplayMode)) return false;
+      if (!hideBlocked) return true;
+      return (
         m.is_outgoing ||
         m.is_recalled ||
-        matchBlockedStickerRule(m, blockedStickersCfg.rules) === null,
-    );
-  }, [messages, blockedStickersCfg.mode, blockedStickersCfg.rules]);
+        matchBlockedStickerRule(m, blockedStickersCfg.rules) === null
+      );
+    });
+  }, [messages, blockedStickersCfg.mode, blockedStickersCfg.rules, recalledDisplayMode]);
+
+  const recalledCountInActiveChat = useMemo(
+    () => countRecalledMessages(messages),
+    [messages],
+  );
+  const hiddenRecalledCountInActiveChat = useMemo(
+    () => countHiddenRecalledMessages(messages, recalledDisplayMode),
+    [messages, recalledDisplayMode],
+  );
 
   const firstUnreadMsgId = useMemo(
     () => findFirstUnreadMsgId(visibleMessages, unreadWatermarkTs, unreadDividerCount),
@@ -9781,9 +9867,54 @@ export default function App({
       if (!targetTid) return;
       setMiniAppPostSummarySending(true);
       try {
-        await bridge.sendText(targetTid, finalText);
-        setMiniAppPostSummaryReq(null);
-        showSocialNotice(tRef.current("miniAppPostSummarySentToast"), "info");
+        if (miniAppPostSummaryReq.image_data_url) {
+          const decoded = decodeBase64DataUrl(miniAppPostSummaryReq.image_data_url);
+          if (!decoded || decoded.bytes.byteLength === 0) {
+            throw new Error(tRef.current("miniAppPostImageInvalidError"));
+          }
+          const safeName = sanitizePngFilename(miniAppPostSummaryReq.image_filename);
+          let activeClientId = generateStableClientId(
+            Date.now() + serverClockOffsetMsRef.current,
+          );
+          const stagedUploadRef: { stageId: string | null } = { stageId: null };
+          try {
+            await runAttachmentSendWithAutoRetry(
+              (attempt) =>
+                bridge.sendRawAttachment(
+                  targetTid,
+                  safeName,
+                  decoded.bytes,
+                  finalText,
+                  miniAppPostSummaryReq.image_data_url,
+                  attempt,
+                  undefined,
+                  activeClientId,
+                  stagedUploadRef,
+                ),
+              {
+                maxRetries: ATTACHMENT_AUTO_RETRY_MAX,
+                isRetryable: (err) => isRetryableAttachmentSendError(err),
+                onBeforeRetry: (_retryNum, _retryMax, err) => {
+                  if (shouldRegenerateAttachmentClientIdOnRetry(err)) {
+                    activeClientId = generateStableClientId(
+                      Date.now() + serverClockOffsetMsRef.current,
+                    );
+                  }
+                },
+              },
+            );
+          } finally {
+            if (stagedUploadRef.stageId) {
+              void bridge.abortStagedRawUpload(stagedUploadRef.stageId);
+            }
+          }
+          setMiniAppPostSummaryReq(null);
+          showSocialNotice(tRef.current("miniAppPostImageSentToast"), "info");
+        } else {
+          await bridge.sendText(targetTid, finalText);
+          setMiniAppPostSummaryReq(null);
+          showSocialNotice(tRef.current("miniAppPostSummarySentToast"), "info");
+        }
       } catch (err) {
         showError(err);
       } finally {
@@ -14825,6 +14956,7 @@ export default function App({
             callDisabledReason={activeCallCheck.disabledReason}
             blockedStickerRule={matchBlockedStickerRule(m, blockedStickersCfg.rules)}
             blockedStickerMode={blockedStickersCfg.mode}
+            recalledDisplayMode={recalledDisplayMode}
             onBlockSticker={handleBlockSticker}
             onUnblockSticker={handleUnblockSticker}
             onOpenStickerPack={handleOpenStickerPack}
@@ -14898,6 +15030,7 @@ export default function App({
       activeCallCheck.disabledReason,
       blockedStickersCfg.rules,
       blockedStickersCfg.mode,
+      recalledDisplayMode,
       handleBlockSticker,
       handleUnblockSticker,
     ],
@@ -15134,6 +15267,8 @@ export default function App({
             onBlockedStickerModeChange={handleBlockedStickerModeChange}
             onUnblockStickerRule={handleUnblockSticker}
             onClearBlockedStickers={handleClearBlockedStickers}
+            recalledDisplayMode={recalledDisplayMode}
+            onRecalledDisplayModeChange={handleRecalledDisplayModeChange}
             showTezaAiCard={showTezaAiCard}
             onToggleShowTezaAiCard={handleToggleShowTezaAiCard}
             relayCfg={relayCfg}
@@ -17647,6 +17782,7 @@ export default function App({
               onTogglePin={handleTogglePinMessage}
               blockedStickerRules={blockedStickersCfg.rules}
               blockedStickerMode={blockedStickersCfg.mode}
+              recalledDisplayMode={recalledDisplayMode}
               onBlockSticker={handleBlockSticker}
               onRtfExpandedChange={setThreadRtfModalOpen}
               onUnblockSticker={handleUnblockSticker}
@@ -18844,6 +18980,29 @@ export default function App({
                   {t("noMessagesYet")}
                 </div>
               )}
+              {!loadingMessages &&
+                messages.length > 0 &&
+                visibleMessages.length === 0 &&
+                hiddenRecalledCountInActiveChat > 0 && (
+                  <div className="flex h-full flex-col items-center justify-center gap-2.5 text-center text-[13.5px]">
+                    <span style={{ color: "var(--text-secondary)" }}>
+                      {t("recalledHiddenEmptyNotice", {
+                        count: hiddenRecalledCountInActiveChat,
+                      })}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleRecalledDisplayModeChange("show")}
+                      className="rounded-full px-3.5 py-1 text-xs font-semibold transition hover:opacity-85"
+                      style={{
+                        background: "var(--accent-soft)",
+                        color: "var(--accent)",
+                      }}
+                    >
+                      {t("recalledShowAgainBtn")}
+                    </button>
+                  </div>
+                )}
               {hasMoreHistory && (
                 <div className="mb-3 flex justify-center">
                   <button
@@ -21003,6 +21162,82 @@ export default function App({
                       </p>
                     </div>
 
+                    <div
+                      data-testid="drawer-recalled-display-section"
+                      className="rounded-xl p-2.5 transition"
+                      style={{
+                        background: "var(--bg-panel-solid)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5 text-[12px] font-semibold">
+                          <RotateCcw
+                            className="h-3.5 w-3.5 shrink-0"
+                            style={{
+                              color:
+                                recalledDisplayMode !== "show"
+                                  ? "var(--accent)"
+                                  : "var(--text-secondary)",
+                            }}
+                          />
+                          <span className="truncate">{t("recalledDisplayModeTitle")}</span>
+                        </div>
+                        {recalledCountInActiveChat > 0 && (
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
+                            style={{
+                              background: "var(--bg-surface)",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            {t("recalledCountInChatBadge", {
+                              count: recalledCountInActiveChat,
+                            })}
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-2 grid grid-cols-3 gap-1">
+                        {RECALLED_DISPLAY_MODES.map((modeOpt) => {
+                          const active = recalledDisplayMode === modeOpt;
+                          const label =
+                            modeOpt === "show"
+                              ? t("recalledDisplayModeShow")
+                              : modeOpt === "mask"
+                                ? t("recalledDisplayModeMask")
+                                : t("recalledDisplayModeHide");
+                          return (
+                            <button
+                              key={modeOpt}
+                              type="button"
+                              disabled={effectiveLocked}
+                              onClick={() => handleRecalledDisplayModeChange(modeOpt)}
+                              className="rounded-lg px-1.5 py-1 text-[11px] font-semibold transition disabled:opacity-50"
+                              style={{
+                                background: active ? "var(--accent)" : "var(--bg-surface)",
+                                color: active
+                                  ? "var(--text-on-accent)"
+                                  : "var(--text-primary)",
+                                border: `1px solid ${active ? "var(--accent)" : "var(--border-subtle)"}`,
+                              }}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <p
+                        className="mt-1.5 text-[11px] leading-relaxed"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {recalledDisplayMode === "show"
+                          ? t("recalledDisplayModeShowDesc")
+                          : recalledDisplayMode === "mask"
+                            ? t("recalledDisplayModeMaskDesc")
+                            : t("recalledDisplayModeHideDesc")}
+                      </p>
+                    </div>
+
                     {activeThread.kind === "group" && activeThreadDetails && (() => {
                       const drawerPerms = computeGroupPermissions(
                         myProfile?.uid?.trim() || "",
@@ -21599,6 +21834,7 @@ export default function App({
             open={quickSearchOpen}
             isLocked={effectiveLocked}
             threads={threads}
+            recalledDisplayMode={recalledDisplayMode}
             onClose={() => setQuickSearchOpen(false)}
             onSelectMessage={(hit) => void handleSelectSearchResult(hit)}
             onSelectThread={(threadId) => openThreadById(threadId)}
