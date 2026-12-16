@@ -1,6 +1,3 @@
-//! Encrypted SQLite caching (`main.sticker_cache` + `main.store_meta`) for
-//! animated sticker metadata, personalized sticker pack lists, and store categories.
-
 use std::collections::HashMap;
 
 use anyhow::Result;

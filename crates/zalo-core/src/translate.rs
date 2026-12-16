@@ -1,5 +1,3 @@
-//! Message translation (DeepL + configured AI Assistant) with DPAPI-sealed API keys and local smart-skip heuristics.
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -36,12 +34,9 @@ pub fn provider_name(p: TranslateProvider) -> &'static str {
     }
 }
 
-/// DeepL API v2 hard limit is 50 strings and 128 KiB per request.
-/// We pack up to 50 messages while keeping serialized payload comfortably under 80 KiB.
 pub const DEEPL_MAX_BATCH_ITEMS: usize = 50;
 pub const DEEPL_MAX_BATCH_BYTES: usize = 80 * 1024;
 
-/// Enforce intranet Relay policy for translation (DeepL is permitted over Relay; AI is blocked).
 pub fn check_translate_relay_policy(
     provider: TranslateProvider,
     relay: &RelayConfig,
@@ -180,7 +175,6 @@ impl TranslateConfig {
         };
         let provider = match file.provider.trim().to_ascii_lowercase().as_str() {
             "ai" | "antigravity" | "antigravity_cli" => TranslateProvider::Ai,
-            // Legacy "opencode_zen" / "gemini" / "azure" safely migrate to DeepL without leaking keys.
             _ => TranslateProvider::Deepl,
         };
         Self {
@@ -243,11 +237,6 @@ pub fn deepl_endpoint_for_key(key: &str) -> &'static str {
     }
 }
 
-/// Normalize target language codes into canonical DeepL API v2 `target_lang` values.
-///
-/// DeepL API v2 deprecates bare `EN`/`PT` and rejects `ZH-CN`/`ZH-TW`/`ZH-HK` with HTTP 400.
-/// Callers can still store/compare short codes (`EN`, `ZH-CN`, ...) for SQLite cache keys and
-/// `is_same_lang_code`, while outbound DeepL requests send the accepted variant code.
 pub fn normalize_deepl_target_lang(code: &str) -> String {
     let upper = code.trim().to_ascii_uppercase();
     match upper.as_str() {
@@ -451,7 +440,6 @@ fn compose_vi_combining_pair(base: char, mark: char) -> Option<char> {
         ('Y', '\u{0303}') => 'Ỹ',
         ('Y', '\u{0309}') => 'Ỷ',
         ('Y', '\u{0323}') => 'Ỵ',
-        // Canonical NFD puts U+0323 (CCC 220) before U+0302/U+0306 (CCC 230)
         ('ạ', '\u{0302}') => 'ậ',
         ('Ạ', '\u{0302}') => 'Ậ',
         ('ạ', '\u{0306}') => 'ặ',
@@ -1399,8 +1387,6 @@ pub async fn translate_batch(
     translate_batch_with_relay(cfg, &RelayConfig::default(), items, target_lang_override, provider_override).await
 }
 
-/// Split translation items into chunks bounded by both maximum item count and UTF-8 JSON byte budget.
-/// Always places at least one item in every chunk so oversized single messages never stall.
 pub fn chunk_translate_items_by_byte_budget(
     items: &[TranslateInputItem],
     max_items: usize,
@@ -1434,8 +1420,6 @@ pub fn chunk_translate_items_by_byte_budget(
     chunks
 }
 
-/// Normalize provider translation results against original texts: drop unknown/empty entries
-/// and mark same-language or unchanged texts as `skipped = true`.
 pub fn finalize_translation_results(
     orig_items: &[TranslateInputItem],
     results: &mut Vec<TranslationResult>,
@@ -1628,7 +1612,6 @@ mod tests {
         assert_eq!(normalize_deepl_target_lang("vi"), "VI");
         assert_eq!(normalize_deepl_target_lang("ja"), "JA");
 
-        // Cache key / same-language comparisons remain consistent across raw & normalized codes.
         assert!(is_same_lang_code(Some("EN"), "EN"));
         assert!(is_same_lang_code(Some("EN"), "EN-US"));
         assert!(is_same_lang_code(Some("PT"), "PT-PT"));
@@ -1662,7 +1645,6 @@ mod tests {
         assert_eq!(loaded.detect_mode, TranslateDetectMode::LocalSmartSkip);
         assert_eq!(loaded.deepl_key, "secret-deepl-test:fx");
 
-        // Legacy OpenCode/Gemini/Azure translate files migrate cleanly to DeepL default.
         let legacy_file = dir.join("translate_legacy.json");
         std::fs::write(
             &legacy_file,
@@ -1678,13 +1660,11 @@ mod tests {
 
     #[test]
     fn classify_skip_reason_skips_same_language_and_non_linguistic() {
-        // Already Vietnamese -> VI skipped
         assert_eq!(classify_skip_reason("Hôm nay họp lúc 2 giờ chiều nhé", "VI"), Some("same_language"));
         assert_eq!(classify_skip_reason("minh gui file cho ban roi nha", "VI"), Some("same_language"));
         assert_eq!(classify_skip_reason("ban cho toi xem", "VI"), None);
         assert_eq!(classify_skip_reason("khong duoc dau nha hom nay ban roi", "VI"), Some("same_language"));
 
-        // Mixed VI + short tech loanword stays VI (skipped), long EN clause translates
         assert_eq!(classify_skip_reason("Mình deploy server mới rồi nhé", "VI"), Some("same_language"));
         assert_eq!(
             classify_skip_reason(
@@ -1694,15 +1674,12 @@ mod tests {
             None
         );
 
-        // English -> VI translates, English -> EN skips
         assert_eq!(classify_skip_reason("The meeting is scheduled for tomorrow morning", "VI"), None);
         assert_eq!(classify_skip_reason("The meeting is scheduled for tomorrow morning", "EN"), Some("same_language"));
         assert_eq!(classify_skip_reason("Thank you", "EN-US"), Some("same_language"));
 
-        // French should NOT be treated as Vietnamese
         assert_eq!(classify_skip_reason("Très bien à bientôt mon ami", "VI"), None);
 
-        // Non-Latin scripts
         assert_eq!(classify_skip_reason("안녕하세요 오늘 회의 있어요?", "KO"), Some("same_language"));
         assert_eq!(classify_skip_reason("안녕하세요 오늘 회의 있어요?", "VI"), None);
         assert_eq!(classify_skip_reason("明日の会議は10時です", "JA"), Some("same_language"));
@@ -1711,7 +1688,6 @@ mod tests {
         assert_eq!(classify_skip_reason("Привет, как дела сегодня?", "RU"), Some("same_language"));
         assert_eq!(classify_skip_reason("สวัสดีครับ วันนี้ว่างไหม", "TH"), Some("same_language"));
 
-        // Non-linguistic messages
         assert_eq!(classify_skip_reason("https://teza.app/docs?v=1", "VI"), Some("non_linguistic"));
         assert_eq!(classify_skip_reason("👍 🎉 :)) =)) 12345", "VI"), Some("non_linguistic"));
         assert_eq!(classify_skip_reason("@Minh 100%", "VI"), Some("non_linguistic"));
@@ -1725,7 +1701,6 @@ mod tests {
         assert_eq!(classify_skip_reason("ICON25", "VI"), Some("non_linguistic"));
         assert_eq!(classify_skip_reason("ICON25 SF", "EN"), Some("non_linguistic"));
 
-        // Multi-word @mentions & proper nouns must not pollute target language detection
         assert_eq!(classify_skip_reason("@Đào Nụ please share moving plan", "VI"), None);
         assert_eq!(classify_skip_reason("@Đào Nụ please share moving plan", "EN"), Some("same_language"));
         assert_eq!(classify_skip_reason("Dear Ms. Đào Nụ, please verify this", "VI"), None);
@@ -1754,7 +1729,6 @@ mod tests {
             classify_skip_reason("@Vu Thi Anh ??. PICKUP LOSS 중 7~10월 증가한 사유 분석해서 보고 할 것.", "KO"),
             Some("same_language")
         );
-        // NFD Vietnamese message with multi-word @mentions
         assert_eq!(
             classify_skip_reason(
                 "@HCường , @Doan Hoan , @Thang ND mn va\u{0300}o ho\u{0323}p vơ\u{0301}i mr Kang nhe\u{0301}.",
@@ -1826,7 +1800,6 @@ mod tests {
         assert!(res[1].skipped);
         assert_eq!(res[1].detected_source_lang, None);
 
-        // Default ApiCache mode still short-circuits non-linguistic items with zero API keys
         let cfg_api = TranslateConfig::default();
         let non_ling_only = vec![TranslateInputItem {
             msg_id: "m2".into(),
@@ -1839,7 +1812,6 @@ mod tests {
         assert!(res_non_ling[0].skipped);
         assert_eq!(res_non_ling[0].detected_source_lang, None);
 
-        // Default ApiCache mode sends natural text to API (failing cleanly when API key is missing)
         let err = translate_batch(&cfg_api, &items, Some("VI"), None)
             .await
             .unwrap_err()
@@ -1849,7 +1821,6 @@ mod tests {
 
     #[test]
     fn all_caps_english_not_misclassified_while_factory_bom_codes_skip() {
-        // ALL-CAPS English sentences containing alphanumeric times/codes must still translate
         assert_eq!(
             classify_skip_reason_for_mode(
                 "MEETING AT 10AM TOMORROW",
@@ -1875,7 +1846,6 @@ mod tests {
             None
         );
 
-        // Factory part-number / BOM rows stay non_linguistic
         assert_eq!(
             classify_skip_reason_for_mode(
                 "EBR28193301\t6L1T03X6-0003\t351",
@@ -1965,7 +1935,6 @@ mod tests {
             deepl_key: "existing-secret-key:fx".into(),
         };
 
-        // Omitting clear_deepl_key (legacy JSON payload) preserves existing key when deepl_key is empty/missing.
         let keep_upd: TranslateConfigUpdate =
             serde_json::from_str(r#"{"target_lang":"EN","deepl_key":"   "}"#).unwrap();
         assert_eq!(keep_upd.clear_deepl_key, None);
@@ -1974,7 +1943,6 @@ mod tests {
         assert_eq!(cfg.deepl_key, "existing-secret-key:fx");
         assert!(cfg.summary().has_deepl_key);
 
-        // Explicit clear_deepl_key = true clears the stored key even if deepl_key is absent.
         let clear_upd: TranslateConfigUpdate =
             serde_json::from_str(r#"{"target_lang":"VI","clear_deepl_key":true}"#).unwrap();
         cfg.apply_update(clear_upd);
@@ -1982,7 +1950,6 @@ mod tests {
         assert!(!cfg.summary().has_deepl_key);
         assert!(cfg.summary().deepl_preview.is_empty());
 
-        // Persisting and reloading keeps the cleared key empty.
         cfg.save_to_file(&file).unwrap();
         let reloaded = TranslateConfig::load_from_file(&file);
         assert!(reloaded.deepl_key.is_empty());
@@ -2022,7 +1989,6 @@ mod tests {
 
     #[test]
     fn deepl_dynamic_budget_chunking_packs_up_to_50_items_and_respects_byte_cap() {
-        // 65 short messages -> 50 + 15
         let short_items: Vec<TranslateInputItem> = (0..65)
             .map(|i| TranslateInputItem {
                 msg_id: format!("m{i}"),
@@ -2038,7 +2004,6 @@ mod tests {
         assert_eq!(chunks[0].len(), 50);
         assert_eq!(chunks[1].len(), 15);
 
-        // Large messages hit the 80 KiB byte budget before 50 items
         let big_text = "a".repeat(30_000);
         let big_items: Vec<TranslateInputItem> = (0..4)
             .map(|i| TranslateInputItem {
@@ -2055,7 +2020,6 @@ mod tests {
         assert_eq!(big_chunks[0].len(), 2);
         assert_eq!(big_chunks[1].len(), 2);
 
-        // Single oversized message still emits 1 chunk instead of stalling
         let huge = vec![TranslateInputItem {
             msg_id: "h0".into(),
             text: "x".repeat(100_000),

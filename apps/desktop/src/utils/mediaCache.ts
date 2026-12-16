@@ -41,11 +41,6 @@ export function isBlobUrl(raw?: string | null): boolean {
   return /^blob:/i.test((raw ?? "").trim());
 }
 
-/**
- * Normalize media/file URLs before rendering or forwarding to Rust:
- * trims whitespace, unescapes JSON `\/`, expands protocol-relative `//` to `https://`,
- * and canonicalizes `http://` / `https://` scheme casing while preserving `data:`/`blob:`.
- */
 export function normalizeMediaRequestUrl(raw?: string | null): string {
   const trimmed = (raw ?? "").trim();
   if (!trimmed) return "";
@@ -141,12 +136,6 @@ export async function getMediaProtocolToken(): Promise<string | null> {
   return pending;
 }
 
-/**
- * Convert an `http://` or `https://` media URL into a `teza-media` local vault
- * protocol URL with session token auth. Passes `data:` and `blob:` through
- * unchanged, avoids double-wrapping existing `teza-media` URLs, and rejects
- * non-http schemes (e.g. `file://`, `javascript:`, raw OS paths) for safety.
- */
 export function buildTezaMediaUrl(
   rawUrl: string,
   kind: TezaMediaKind,
@@ -195,10 +184,6 @@ export function buildTezaMediaUrl(
   return `${base}?${params.join("&")}`;
 }
 
-/**
- * Build a token-authenticated `teza-media` URL for an approved local attachment path
- * so HTML5 `<video>` can probe duration/dimensions/poster frame without FFmpeg.
- */
 export async function buildTezaLocalAttachmentUrl(
   filePath: string,
   platform?: string,
@@ -273,10 +258,6 @@ const ZALO_MEDIA_CDN_HOST_RE =
 const DIRECT_MEDIA_EXT_RE =
   /\.(?:png|jpe?g|webp|gif|bmp|avif|mp4|mov|webm|mkv|aac|m4a|mp3|ogg|opus|wav|amr)$/i;
 
-/**
- * Returns true iff `raw` is a standalone external `http(s)://` webpage URL (not a Zalo media
- * CDN asset and not a direct image/video/audio file URL).
- */
 export function isExternalWebPageUrl(raw?: string | null): boolean {
   const normalized = normalizeMediaRequestUrl(raw);
   if (!normalized || !isRemoteMediaUrl(normalized) || /\s/.test(normalized)) {
@@ -295,11 +276,6 @@ export function isExternalWebPageUrl(raw?: string | null): boolean {
   }
 }
 
-/**
- * Returns true for explicit link/recommended/location/ecard messages AND for mislabeled
- * messages (e.g. legacy cached `chat.recommended`/`webchat`/`chat.photo` rows) whose
- * `attachment_name` or non-file `attachment_url` is an external web page URL.
- */
 export function isExternalLinkMessage(msg: {
   msg_type?: string | null;
   attachment_url?: string | null;
@@ -322,12 +298,6 @@ export function isExternalLinkMessage(msg: {
 
 export type NonMediaAttachmentAction = "save_file" | "file_no_url" | "open_external" | "none";
 
-/**
- * Classify how a non-media (non-image/video/voice/sticker/rich-card) message attachment
- * should behave in MessageBubble: explicit file messages save locally, while link/location/
- * recommended/ecard or arbitrary non-file URLs open in the external browser instead of
- * invoking `saveRemoteFile`.
- */
 export function classifyNonMediaAttachment(msg: {
   msg_type?: string | null;
   attachment_url?: string | null;
@@ -353,9 +323,6 @@ export function classifyNonMediaAttachment(msg: {
 
 export type DrawerFileAction = "save_file" | "open_external" | "jump";
 
-/**
- * Classify click action in the Right Info Drawer "Files" tab.
- */
 export function classifyDrawerFileAction(msg: {
   msg_type?: string | null;
   attachment_url?: string | null;

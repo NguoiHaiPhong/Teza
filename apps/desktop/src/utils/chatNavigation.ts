@@ -4,15 +4,11 @@ import { dayKey } from "./threadState.ts";
 
 export interface MessageDaySummary {
   dayKey: string;
-  /** Timestamp (ms) of the first message on this day. */
   ts: number;
   firstMsgId: string;
   count: number;
 }
 
-/**
- * Collect unique local calendar days present in `messages` (preserving chronological order).
- */
 export function extractAvailableMessageDays(messages: MessageDto[]): MessageDaySummary[] {
   const days: MessageDaySummary[] = [];
   const byKey = new Map<string, MessageDaySummary>();
@@ -36,9 +32,6 @@ export function extractAvailableMessageDays(messages: MessageDto[]): MessageDayS
   return days;
 }
 
-/**
- * Format a timestamp (ms) into local `YYYY-MM-DD` suitable for `<input type="date">`.
- */
 export function formatLocalInputDate(ts: number): string {
   const d = new Date(ts);
   if (Number.isNaN(d.getTime())) return "";
@@ -48,9 +41,6 @@ export function formatLocalInputDate(ts: number): string {
   return `${y}-${m}-${day}`;
 }
 
-/**
- * Parse a `YYYY-MM-DD` string into local midnight timestamp (ms).
- */
 export function parseLocalDateToStartMs(yyyyMmDd: string): number | null {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(yyyyMmDd.trim());
   if (!match) return null;
@@ -67,10 +57,6 @@ export function parseLocalDateToStartMs(yyyyMmDd: string): number | null {
   return d.getTime();
 }
 
-/**
- * Find the first message on the requested local `YYYY-MM-DD` date, or (when `allowNearest` is true)
- * the first message on or after that date (falling back to the last message before it if none).
- */
 export function findMessageForLocalDate(
   messages: MessageDto[],
   yyyyMmDd: string,
@@ -93,10 +79,6 @@ export function findMessageForLocalDate(
 
 const MENTION_ALL_TOKENS = ["@all", "@tat ca", "@tatca", "@everyone", "@channel", "@모두", "@전체"];
 
-/**
- * Return true when an incoming, non-recalled message text explicitly mentions the current user
- * via `@<displayName>` or `@all` / `@Tất cả` / `@everyone` / `@모두` (accent-insensitive).
- */
 export function messageMentionsCurrentUser(
   msg: Pick<MessageDto, "text" | "is_outgoing" | "is_recalled" | "sender_id">,
   opts: {
@@ -149,12 +131,6 @@ export function messageMentionsCurrentUser(
   return false;
 }
 
-/**
- * Collect chronological `msg_id`s of unread incoming messages mentioning the current user.
- * Includes messages newer than `unreadWatermarkTs` (when `unreadCount > 0`), plus any live
- * message IDs received while the user is scrolled up (`extraUnreadIds`), excluding already
- * visited mention IDs (`visitedIds`).
- */
 export function findUnreadMentionMessageIds(
   messages: MessageDto[],
   opts: {
@@ -172,7 +148,6 @@ export function findUnreadMentionMessageIds(
   const hasExtra = Boolean(opts.extraUnreadIds && opts.extraUnreadIds.size > 0);
   if (!hasBaselineUnread && !hasExtra) return result;
 
-  // When unreadWatermarkTs === 0 and unreadCount > 0, treat the last `unreadCount` incoming msgs as unread.
   let fallbackCutoffTs = opts.unreadWatermarkTs;
   if (hasBaselineUnread && fallbackCutoffTs <= 0) {
     const incoming = messages.filter((m) => !m.is_outgoing && !m.is_recalled);

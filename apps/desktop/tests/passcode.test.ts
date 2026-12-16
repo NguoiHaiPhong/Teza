@@ -154,25 +154,21 @@ test("progressive exponential lockout persists across reloads and resets on unlo
     assert.equal(f3.failedAttempts, 3);
     assert.equal(f3.lockoutUntilMs, t0 + 2000 + PASSCODE_BASE_LOCKOUT_MS);
 
-    // Reload from localStorage verifies persistence
     const reloaded = loadPasscodeConfig();
     assert.equal(reloaded.failedAttempts, 3);
     assert.equal(reloaded.lockoutUntilMs, t0 + 2000 + PASSCODE_BASE_LOCKOUT_MS);
     assert.equal(getPasscodeLockoutRemainingMs(reloaded, t0 + 7000), PASSCODE_BASE_LOCKOUT_MS - 5000);
     assert.equal(getPasscodeLockoutRemainingMs(reloaded, t0 + 2000 + PASSCODE_BASE_LOCKOUT_MS + 1), 0);
 
-    // 4th failure doubles cooldown
     const f4 = recordPasscodeFailure(undefined, t0 + 20_000);
     assert.equal(f4.failedAttempts, 4);
     assert.equal(f4.lockoutUntilMs, t0 + 20_000 + PASSCODE_BASE_LOCKOUT_MS * 2);
 
-    // Clock skew protection clamps absurd future lockoutUntilMs
     assert.equal(
       getPasscodeLockoutRemainingMs({ lockoutUntilMs: t0 + 365 * 24 * 3600_000 }, t0),
       PASSCODE_MAX_LOCKOUT_MS,
     );
 
-    // Reset clears both counters and persists
     const reset = resetPasscodeLockout();
     assert.equal(reset.failedAttempts, 0);
     assert.equal(reset.lockoutUntilMs, 0);

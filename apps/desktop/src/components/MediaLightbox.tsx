@@ -629,7 +629,6 @@ export function MediaLightbox({
                   try {
                     e.currentTarget.currentTime = current.initialTime;
                   } catch {
-                    // Ignore seek failure
                   }
                 }
               }}
@@ -752,7 +751,6 @@ export function MediaLightbox({
         )}
       </div>
 
-      {/* Bottom Thumbnail Filmstrip */}
       {items.length > 1 && (
         <div
           data-testid="lightbox-filmstrip"

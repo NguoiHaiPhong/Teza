@@ -222,7 +222,6 @@ export function ScheduledMessagesModal({
     onClose();
   };
 
-  // Initialize form whenever modal opens (read threads via ref so incoming messages never wipe form state)
   useEffect(() => {
     if (!open) return;
     setEditingItem(null);
@@ -264,7 +263,6 @@ export function ScheduledMessagesModal({
     }
   }, [open, initialThreadId]);
 
-  // Escape to close (suppressed while app is locked or IME is composing)
   useEffect(() => {
     if (!open || isLocked) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -747,7 +745,6 @@ export function ScheduledMessagesModal({
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Modal Header */}
         <div
           className="flex shrink-0 items-center justify-between gap-3 px-5 py-3.5"
           style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -823,9 +820,7 @@ export function ScheduledMessagesModal({
           </div>
         )}
 
-        {/* 2-Column Body */}
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:flex-row md:overflow-hidden">
-          {/* Left Column: Create / Edit Form */}
           <form
             onSubmit={(e) => void handleSubmit(e)}
             onKeyDown={(e) => {
@@ -856,7 +851,6 @@ export function ScheduledMessagesModal({
               )}
             </div>
 
-            {/* Task kind switcher: Message/File vs Scheduled AI Job */}
             <div className="space-y-1.5">
               <div
                 className="grid grid-cols-2 gap-1.5 rounded-xl p-1"
@@ -911,7 +905,6 @@ export function ScheduledMessagesModal({
               )}
             </div>
 
-            {/* Recipient section */}
             {editingItem ? (
               <div
                 className="rounded-xl p-3 text-xs"
@@ -1161,7 +1154,6 @@ export function ScheduledMessagesModal({
               </div>
             )}
 
-            {/* Message text / AI prompt */}
             <div>
               <div className="mb-1 flex items-center justify-between text-xs">
                 <label className="font-medium" style={{ color: "var(--text-secondary)" }}>
@@ -1194,7 +1186,6 @@ export function ScheduledMessagesModal({
               />
             </div>
 
-            {/* Attachment picker (#31) */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="font-medium" style={{ color: "var(--text-secondary)" }}>
@@ -1304,7 +1295,6 @@ export function ScheduledMessagesModal({
               )}
             </div>
 
-            {/* Date & Time */}
             <div>
               <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1">
                 <label className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
@@ -1358,7 +1348,6 @@ export function ScheduledMessagesModal({
               )}
             </div>
 
-            {/* Recurrence */}
             <div>
               <label
                 className="mb-1 block text-xs font-medium"
@@ -1388,7 +1377,6 @@ export function ScheduledMessagesModal({
               </div>
             </div>
 
-            {/* Misfire Policy & Grace Window */}
             <div className="space-y-2">
               <div>
                 <label
@@ -1446,7 +1434,6 @@ export function ScheduledMessagesModal({
               </div>
             </div>
 
-            {/* Feedback */}
             {feedback && (
               <div
                 className="flex items-start gap-2 rounded-xl px-3 py-2 text-xs font-medium"
@@ -1490,9 +1477,7 @@ export function ScheduledMessagesModal({
             </button>
           </form>
 
-          {/* Right Column: Scheduled Messages List */}
           <div className="flex min-h-[300px] flex-1 flex-col md:min-h-0 md:overflow-hidden">
-            {/* Filter Tabs */}
             <div
               className="flex shrink-0 items-center gap-1.5 overflow-x-auto px-4 py-3"
               style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -1530,7 +1515,6 @@ export function ScheduledMessagesModal({
               })}
             </div>
 
-            {/* List Content */}
             <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-4">
               {loading && schedules.length === 0 ? (
                 <div
@@ -1587,7 +1571,6 @@ export function ScheduledMessagesModal({
                         }`,
                       }}
                     >
-                      {/* Top row */}
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -1636,7 +1619,6 @@ export function ScheduledMessagesModal({
                         </span>
                       </div>
 
-                      {/* Message & attachment preview */}
                       <div
                         className="space-y-1.5 rounded-lg px-3 py-2 text-xs leading-relaxed"
                         style={{
@@ -1685,7 +1667,6 @@ export function ScheduledMessagesModal({
                         ) : null}
                       </div>
 
-                      {/* Last AI run result */}
                       {item.last_result && item.last_result.trim() && (
                         <div
                           className="selectable-text wrap-anywhere flex items-start gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] leading-relaxed"
@@ -1711,7 +1692,6 @@ export function ScheduledMessagesModal({
                         </div>
                       )}
 
-                      {/* Metadata row */}
                       <div
                         className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px]"
                         style={{ color: "var(--text-secondary)" }}
@@ -1734,7 +1714,6 @@ export function ScheduledMessagesModal({
                         )}
                       </div>
 
-                      {/* Error notice */}
                       {item.last_error && (
                         <div
                           className="selectable-text wrap-anywhere flex items-start gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px]"
@@ -1753,7 +1732,6 @@ export function ScheduledMessagesModal({
                         </div>
                       )}
 
-                      {/* Actions */}
                       <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
                         {canSendNow &&
                           (confirmRowAction?.id === item.id &&

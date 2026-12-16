@@ -1,5 +1,3 @@
-//! Real-time `zpw_ws` WebSocket client with AES-GCM + zlib/gzip frame decryption.
-
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
@@ -68,8 +66,6 @@ pub const CMD_MAX_CONNECTION: u16 = 3000;
 
 const PING_SECS: u64 = 15;
 const WS_LIVENESS_TICK_SECS: u64 = 5;
-/// Allow up to 15s for server pong/activity so parallel Sync V2 HTTPS downloads and SQLite
-/// commits do not trigger false-positive zombie disconnects while keeping stale detection snappy.
 const WS_PONG_TIMEOUT_SECS: u64 = 15;
 const WS_WALL_CLOCK_SLEEP_JUMP_MS: i64 = 45_000;
 const WS_WRITE_TIMEOUT_SECS: u64 = 10;
@@ -204,8 +200,6 @@ impl WsEvent {
     }
 }
 
-/// Persistent WebSocket offline-queue pull cursor (`lastActionId` + up to 10 `preIds`),
-/// matching Zalo PC 26.11.12 `queueIds.getLastActionIdsForSocket`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WsQueueCursor {
     pub last_id: Value,
@@ -236,7 +230,6 @@ enum WsRunOutcome {
     UntrustedHost,
 }
 
-/// Encode `u8 version | u16 LE cmd | u8 subCmd | JSON body`.
 pub fn encode_frame(cmd: u16, sub_cmd: u8, version: u8, body: Option<&Value>) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     out.push(version);
@@ -248,7 +241,6 @@ pub fn encode_frame(cmd: u16, sub_cmd: u8, version: u8, body: Option<&Value>) ->
     out
 }
 
-/// Decode `u8 version | u16 LE cmd | u8 subCmd | JSON body`.
 pub fn decode_frame(buf: &[u8]) -> Option<(u8, u16, u8, Value)> {
     if buf.len() < 4 {
         return None;
@@ -343,7 +335,6 @@ fn inflate(buf: &[u8]) -> Result<Vec<u8>> {
     inflate_with_limit(buf, MAX_WS_INFLATE_BYTES)
 }
 
-/// AES-GCM with 16-byte nonce: `iv(16) | aad(16) | ciphertext||tag(16)`.
 fn gcm_decrypt(key: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
     if blob.len() < 48 {
         bail!("aes-gcm blob too short ({})", blob.len());
@@ -573,11 +564,6 @@ fn merge_cursor_monotonically(
     }
 }
 
-/// Update persistent per-queue cursors from BOTH offline pull responses (`510..517, 603, 604, 610, 611`)
-/// AND live push frames (`501, 521, 502, 522, 504, 524, 534, 570, 601, 612, 613`), matching Zalo PC 26.11.12:
-/// - `resetLastActionId` anchors THAT queue's `last_id` to `+resetLastActionId` (NEVER clears all queues back to 1!).
-/// - Every `data.queueStatus[q]` entry advances `queue_cursors[q]` monotonically (`max(old, new)`) with rolling 10 `preIds`.
-/// - Detects `queueStatus[q].evict == 1` queue overflow so the runtime can trigger HTTP catch-up.
 fn update_queue_cursors_from_payload(
     cmd: u16,
     sub_cmd: u8,
@@ -590,7 +576,6 @@ fn update_queue_cursors_from_payload(
 
     let self_qkey = format!("{cmd}_{sub_cmd}");
 
-    // 1. Official Zalo PC `resetLastActionId`: anchor THIS queue at the server-assigned head ID.
     if is_offline_pull_cursor_cmd(cmd) && !is_none_ids_queue(cmd) {
         if let Some(reset_id) = extract_reset_last_action_id(payload) {
             let anchored = WsQueueCursor {
@@ -605,7 +590,6 @@ fn update_queue_cursors_from_payload(
         }
     }
 
-    // 2. Merge ALL entries in `data.queueStatus` (present on live pushes AND offline pulls).
     if let Some(qs) = payload.pointer("/data/queueStatus").and_then(Value::as_object) {
         for (raw_key, entry) in qs {
             if entry.get("evict").is_some_and(is_truthy_flag) {
@@ -636,7 +620,6 @@ fn update_queue_cursors_from_payload(
         }
     }
 
-    // 3. Fallback top-level `lastActionId` / `lastId` / `lastMsgId` for offline pull responses.
     if is_offline_pull_cursor_cmd(cmd)
         && !is_none_ids_queue(cmd)
         && !updated_keys.contains(&self_qkey)
@@ -768,7 +751,6 @@ fn compute_backoff_after_run(
     (sleep_secs, next_backoff)
 }
 
-/// Client-initiated outbound WebSocket frame command (e.g. Sync V2 `cmd 590/591/592`).
 #[derive(Debug)]
 pub struct WsOutboundCommand {
     pub frame: Vec<u8>,
@@ -776,14 +758,12 @@ pub struct WsOutboundCommand {
     pub ack_tx: Option<tokio::sync::oneshot::Sender<Result<Value>>>,
 }
 
-/// Sender handle for pushing client-initiated binary frames into the active `zpw_ws` connection.
 #[derive(Clone, Debug)]
 pub struct WsCommandSender {
     tx: mpsc::UnboundedSender<WsOutboundCommand>,
 }
 
 impl WsCommandSender {
-    /// Send a raw binary WS frame and optionally wait for its `reqId`-correlated ACK response.
     pub async fn send_request(
         &self,
         frame: Vec<u8>,
@@ -804,7 +784,6 @@ impl WsCommandSender {
             .map_err(|_| anyhow!("Kết nối WebSocket bị ngắt trong lúc chờ phản hồi"))?
     }
 
-    /// Fire-and-forget binary WS frame (best effort, e.g. cancel/wakeup).
     pub fn send_fire_and_forget(&self, frame: Vec<u8>) -> Result<()> {
         self.tx
             .send(WsOutboundCommand {
@@ -816,14 +795,10 @@ impl WsCommandSender {
     }
 }
 
-/// Spawn background `zpw_ws` loop. Dropping the returned receiver terminates the loop.
 pub fn spawn(sess: Session) -> mpsc::UnboundedReceiver<WsSignal> {
     spawn_with_cursors(sess, HashMap::new())
 }
 
-/// Spawn background `zpw_ws` loop initialized with persisted per-queue offline pull cursors
-/// (`"{cmd}_{sub_cmd}" -> WsQueueCursor`) so restarts resume cleanly from the last acknowledged
-/// `lastActionId` like Zalo PC 26.11.12.
 pub fn spawn_with_cursors(
     sess: Session,
     initial_cursors: HashMap<String, WsQueueCursor>,
@@ -832,8 +807,6 @@ pub fn spawn_with_cursors(
     rx
 }
 
-/// Spawn background `zpw_ws` loop returning both the inbound [`WsSignal`] receiver AND an
-/// outbound [`WsCommandSender`] for bidirectional commands such as Sync V2 (`cmd 590/591/592`).
 pub fn spawn_with_cursors_and_commands(
     sess: Session,
     initial_cursors: HashMap<String, WsQueueCursor>,
@@ -841,8 +814,6 @@ pub fn spawn_with_cursors_and_commands(
     spawn_with_session_and_cursors(Arc::new(Mutex::new(sess)), initial_cursors)
 }
 
-/// Spawn background `zpw_ws` loop backed by a shared live [`Session`] lock so every reconnect
-/// picks up freshly refreshed `domains.ws` and `zpw_sek` credentials.
 pub fn spawn_with_session_and_cursors(
     sess_arc: Arc<Mutex<Session>>,
     initial_cursors: HashMap<String, WsQueueCursor>,
@@ -998,7 +969,6 @@ fn unwrap_data_str(mut v: Value) -> Value {
             }
         }
     }
-    // Also unwrap one nested level (`data.data` stringified JSON, e.g. encrypt=0 inner envelopes).
     if let Some(inner_obj) = v.get_mut("data").and_then(Value::as_object_mut) {
         if let Some(nested_str) = inner_obj.get("data").and_then(Value::as_str) {
             let trimmed = nested_str.trim();
@@ -1081,9 +1051,6 @@ fn extract_ws_req_id(v: &Value) -> Option<String> {
     None
 }
 
-/// For `encrypt == 0` Sync2 ACKs, Zalo wraps the inner JSON envelope `{ error_code, error_message, data: { reqId } }`
-/// inside the outer `{ error_code: 0, encrypt: 0, data: "<inner>" }`. Promote the inner envelope so callers
-/// always see the real inner `error_code` and `reqId` (matching Zalo PC `0/DH._onRawData`).
 fn normalize_sync2_ack_payload(payload: &Value) -> Value {
     let outer_ok = payload
         .get("error_code")
@@ -1125,8 +1092,6 @@ fn deliver_pending_ack(
             return;
         }
     }
-    // Only fall back to single-waiter delivery when exactly one waiter is registered for the SAME `cmd`
-    // (prevents a fire-and-forget `cmd 591` dispose ACK from resolving a pending `cmd 590` request).
     let matching_keys: Vec<String> = pending_acks
         .iter()
         .filter(|(_, (pending_cmd, _))| *pending_cmd == cmd)
@@ -1826,7 +1791,6 @@ mod tests {
         let df_err = inflate(&df_bytes).unwrap_err().to_string();
         assert!(df_err.contains("exceeds limit"), "unexpected deflate err: {df_err}");
 
-        // Exact boundary passes, boundary + 1 fails
         let mut exact_enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         std::io::Write::write_all(&mut exact_enc, &[b'A'; 64]).unwrap();
         let exact_bytes = exact_enc.finish().unwrap();
@@ -1846,13 +1810,11 @@ mod tests {
         assert_eq!(sleeps, vec![2, 4, 8, 16, 30]);
         assert_eq!(backoff, 30);
 
-        // Error-terminated session that previously reached authed=true MUST reset sleep to 2s
         let (sleep_after_healthy_err, next_after_healthy_err) =
             compute_backoff_after_run(backoff, false, true);
         assert_eq!(sleep_after_healthy_err, 2);
         assert_eq!(next_after_healthy_err, 4);
 
-        // Clean disconnect also resets to 2s
         let (sleep_clean, next_clean) = compute_backoff_after_run(30, true, false);
         assert_eq!(sleep_clean, 2);
         assert_eq!(next_clean, 4);
@@ -1868,7 +1830,6 @@ mod tests {
             tokio_tungstenite::client_async("ws://localhost/", client_io)
                 .await
                 .unwrap();
-        // Hold server stream open without reading so client duplex buffer fills and blocks writes.
         let _server_ws = server_task.await.unwrap();
 
         let big_msg = Message::Binary(vec![0xAB; 4096]);
@@ -1888,7 +1849,6 @@ mod tests {
 
     #[tokio::test]
     async fn ws_loop_exits_on_dropped_rx_without_sending_auth_pulls_and_propagates_write_errors() {
-        // 1. Idle ws_loop exits immediately when rx is dropped (no server frames needed).
         {
             let (client_io, server_io) = tokio::io::duplex(4096);
             let srv = tokio::spawn(async move {
@@ -1913,7 +1873,6 @@ mod tests {
             assert!(!reached_authed);
         }
 
-        // 2. CMD_AUTHEN with dropped rx MUST NOT send any pull frames.
         {
             let (client_io, server_io) = tokio::io::duplex(4096);
             let srv = tokio::spawn(async move {
@@ -1928,7 +1887,6 @@ mod tests {
                 });
                 let frame = encode_frame(CMD_AUTHEN, 0, 1, Some(&auth_envelope));
                 server_ws.send(Message::Binary(frame)).await.unwrap();
-                // Wait briefly to confirm client sends no pull frame before closing.
                 tokio::time::timeout(Duration::from_millis(120), server_ws.next()).await
             });
             let (client_ws, _) = tokio_tungstenite::client_async("ws://localhost/", client_io)
@@ -1936,8 +1894,6 @@ mod tests {
                 .unwrap();
 
             let (tx, rx) = mpsc::unbounded_channel();
-            // Keep rx alive briefly until client is inside ws_loop, wait: dropping rx right now
-            // exercises the biased select / CMD_AUTHEN guard cleanly.
             drop(rx);
             let mut reached_authed = false;
             let outcome = ws_loop(client_ws, &tx, &mut reached_authed).await.unwrap();
@@ -1949,7 +1905,6 @@ mod tests {
             );
         }
 
-        // 3. Authenticated session sets reached_authed=true and propagates CMD_GET_MSG write errors.
         {
             let (client_io, server_io) = tokio::io::duplex(4096);
             let srv = tokio::spawn(async move {
@@ -1984,7 +1939,6 @@ mod tests {
                     )))
                     .await
                     .unwrap();
-                // Immediately drop server stream so client's CMD_GET_MSG write hits broken pipe.
                 drop(server_ws);
             });
             let (client_ws, _) = tokio_tungstenite::client_async("ws://localhost/", client_io)
@@ -2067,7 +2021,6 @@ mod tests {
                 .await
                 .unwrap();
 
-            // 1. Frame with more=1 and NO cursor -> client MUST NOT send pull_next.
             let no_cursor = json!({ "encrypt": 0, "data": { "more": 1, "groupMsgs": [] } });
             server_ws
                 .send(Message::Binary(encode_frame(
@@ -2079,7 +2032,6 @@ mod tests {
                 .await
                 .unwrap();
 
-            // 2. Two consecutive frames with the EXACT same cursor -> client sends pull_next ONCE.
             let same_cursor = json!({
                 "encrypt": 0,
                 "data": { "more": 1, "lastActionId": "424242", "groupMsgs": [] }
@@ -2204,7 +2156,6 @@ mod tests {
             }
         }
 
-        // CMD_MAX_CONNECTION (3000) returns Kicked { code: 3000, reason: "max_connection" }.
         let (client_io, server_io) = tokio::io::duplex(4096);
         let srv = tokio::spawn(async move {
             let mut server_ws = tokio_tungstenite::accept_async(server_io).await.unwrap();
@@ -2237,7 +2188,6 @@ mod tests {
 
     #[tokio::test]
     async fn ws_loop_checks_outer_error_code_before_decrypt_and_skips_undecryptable_frames() {
-        // 1. Outer error_code on CMD_AUTHEN returns Expired BEFORE decrypting garbage data.
         {
             let (client_io, server_io) = tokio::io::duplex(4096);
             let srv = tokio::spawn(async move {
@@ -2274,8 +2224,6 @@ mod tests {
             );
         }
 
-        // 2. Non-AUTHEN frames with outer error_code != 0 or bad ciphertext are skipped,
-        // never forwarded as raw ciphertext, while valid frames still arrive.
         {
             let (client_io, server_io) = tokio::io::duplex(4096);
             let srv = tokio::spawn(async move {
@@ -2380,7 +2328,6 @@ mod tests {
                 .await
                 .unwrap();
 
-            // 45 message IDs -> must be chunked into 3 CMD_GET_MSG frames (20 + 20 + 5).
             let ids: Vec<u64> = (1..=45).collect();
             let has_msg = json!({
                 "encrypt": 0,
@@ -2396,7 +2343,6 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Pagination with `more: true` (bool) and `more: "1"` (string) must emit pull_next.
             let pull_bool = json!({
                 "encrypt": 0,
                 "data": { "more": true, "lastId": "700001", "msgs": [] }
@@ -2489,7 +2435,6 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Capture the 2 initial pull frames sent by client
             let mut initial_pulls = Vec::new();
             for _ in 0..2 {
                 if let Some(Ok(Message::Binary(frame))) = server_ws.next().await {
@@ -2499,7 +2444,6 @@ mod tests {
                 }
             }
 
-            // Send offline pull response advancing 510_0 cursor
             let pull_resp = json!({
                 "encrypt": 0,
                 "data": {
@@ -2521,7 +2465,6 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Send resetLastActionId frame on 510_0
             let reset_resp = json!({
                 "encrypt": 0,
                 "data": {
@@ -2576,7 +2519,6 @@ mod tests {
         assert_eq!(p510.2["lastId"], json!(880011));
         assert_eq!(p510.2["preIds"], json!(["p1", "p2"]));
 
-        // `519` is in `none_ids_queue`, so it MUST always send lastId=1, preIds=[]
         let p519 = initial_pulls.iter().find(|(c, _, _)| *c == 519).unwrap();
         assert_eq!(p519.2["lastId"], json!(1));
         assert_eq!(p519.2["preIds"], json!([]));
@@ -2594,9 +2536,6 @@ mod tests {
                 _ => {}
             }
         }
-        // First pull advances 510_0 to 990022 with pre_ids merged, then resetLastActionId
-        // MUST anchor 510_0 at 999999 (matching Zalo PC `T.resetId(+r.resetLastActionId)`)
-        // instead of clearing all cursors back to empty / lastId=1!
         assert!(!saw_reset, "resetLastActionId must NOT emit ResetQueueCursors wipe");
         assert!(cursor_events.len() >= 2);
         assert_eq!(cursor_events[0].0, "510_0");
@@ -2609,7 +2548,6 @@ mod tests {
         assert_eq!(last_ev.1.last_id, json!(999999));
         assert!(last_ev.1.pre_ids.is_empty());
         assert_eq!(cursors.get("510_0").unwrap().last_id, json!(999999));
-        // Other queues must stay intact (never globally cleared)
         assert!(cursors.contains_key("519_0"));
     }
 
@@ -2631,9 +2569,6 @@ mod tests {
             },
         );
 
-        // Live push frame (CMD_PUSH_MSG_1_1 = 501) carrying multi-key queueStatus:
-        // - 510_0 advances to 1050 with new IDs
-        // - 511_0 has stale out-of-order 4900 (MUST NOT regress below 5000!)
         let live_push = json!({
             "data": {
                 "queueStatus": {
@@ -2654,7 +2589,6 @@ mod tests {
         );
         assert_eq!(cursors["511_0"].last_id, json!(5000));
 
-        // Eviction flag (`evict: 1`) triggers QueueOverflow signal
         let evict_push = json!({
             "data": {
                 "queueStatus": {
@@ -2671,7 +2605,6 @@ mod tests {
 
     #[test]
     fn sync2_ack_normalization_and_cmd_scoped_delivery_preserve_inner_errors() {
-        // 1. Two-level stringified JSON `data` unwraps cleanly (encrypt=0 inner envelope)
         let raw = json!({
             "error_code": 0,
             "encrypt": 0,
@@ -2685,7 +2618,6 @@ mod tests {
             Some("req_100001")
         );
 
-        // 2. A fire-and-forget cmd 591 (dispose) ACK must NEVER resolve a pending cmd 590 (request)
         let mut pending: HashMap<String, (u16, tokio::sync::oneshot::Sender<Result<Value>>)> =
             HashMap::new();
         let (tx_req, mut rx_req) = tokio::sync::oneshot::channel();
@@ -2699,7 +2631,6 @@ mod tests {
         );
         assert!(rx_req.try_recv().is_err());
 
-        // 3. Matching cmd 590 ACK with inner 211 resolves the waiter with real error_code=211
         deliver_pending_ack(&mut pending, CMD_SYNC2_REQUEST, &unwrapped);
         assert!(pending.is_empty());
         let delivered = rx_req.try_recv().unwrap().unwrap();
@@ -2717,7 +2648,6 @@ mod tests {
         let (live_tx, mut live_rx) = tokio::sync::oneshot::channel();
         pending.insert("req_live".to_string(), (CMD_SYNC2_REQUEST, live_tx));
 
-        // Server ACK without reqId must prune `req_timed_out` and deliver to `req_live`.
         let ack_without_req_id = json!({
             "error_code": 0,
             "data": { "status": "ok" }
@@ -2784,7 +2714,6 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
 
-        // Queue a timed-out/abandoned cmd 590 (receiver dropped before WS authed)
         let (stale_ack_tx, stale_ack_rx) = tokio::sync::oneshot::channel();
         drop(stale_ack_rx);
         let stale_body = json!({ "reqId": "req_abandoned" });
@@ -2796,7 +2725,6 @@ mod tests {
             })
             .unwrap();
 
-        // Queue a live cmd 590 whose waiter is still listening
         let (live_ack_tx, live_ack_rx) = tokio::sync::oneshot::channel();
         let live_body = json!({ "reqId": "req_live_590" });
         cmd_tx

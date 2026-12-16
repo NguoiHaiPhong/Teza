@@ -119,13 +119,11 @@ test("validateFileAgainstLimits blocks restricted extensions and oversized files
     { ok: false, reason: "restricted_ext", ext: "exe" },
   );
 
-  // Restricted extension takes priority even when file also exceeds max_bytes
   assert.deepEqual(
     validateFileAgainstLimits("huge_tool.msi", 500 * MB, limits),
     { ok: false, reason: "restricted_ext", ext: "msi" },
   );
 
-  // No artificial client-side upper cap: multi-GB files pass local validation.
   assert.deepEqual(
     validateFileAgainstLimits("video.mp4", 300 * MB + 1, limits),
     { ok: true },
@@ -135,7 +133,6 @@ test("validateFileAgainstLimits blocks restricted extensions and oversized files
     { ok: true },
   );
 
-  // Even unnormalized caller limits work safely
   const rawLimits: ShareFileLimitsDto = {
     max_size_mb: 100,
     max_bytes: 100 * MB,
@@ -191,7 +188,6 @@ test("computeUploadPercent clamps 0..100 and caps finalizing at 99", () => {
     0,
   );
 
-  // Finalizing stage distinguishes server assembly from finished (99 instead of 100)
   assert.equal(
     computeUploadPercent({ bytes_sent: 1000, total_bytes: 1000, stage: "finalizing" }),
     99,
@@ -248,7 +244,6 @@ test("upsertUploadProgress and removeUploadProgress maintain active list immutab
     ["u2"],
   );
 
-  // Terminal stages ("done" / "error" / "cancelled") clear finalizing 99% entries across all windows
   assert.equal(isTerminalUploadStage("uploading"), false);
   assert.equal(isTerminalUploadStage("finalizing"), false);
   assert.equal(isTerminalUploadStage("done"), true);

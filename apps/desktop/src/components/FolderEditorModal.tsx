@@ -300,7 +300,6 @@ export function FolderEditorModal({
         </div>
 
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-          {/* Left: Folder list + create/sync */}
           <div
             className="flex w-full shrink-0 flex-col gap-2 p-3.5 md:w-64"
             style={{ borderRight: "1px solid var(--border-subtle)" }}
@@ -471,7 +470,6 @@ export function FolderEditorModal({
             </div>
           </div>
 
-          {/* Right: Folder form */}
           <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
             {errorMsg && (
               <div

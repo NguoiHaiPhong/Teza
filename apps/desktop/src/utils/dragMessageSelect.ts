@@ -7,23 +7,14 @@ import {
 } from "./blockedStickers.ts";
 import type { TimelineEntry } from "./albumLayout.ts";
 
-/** Minimum pointer travel (px) before a gutter or in-select-mode drag activates. */
 export const DRAG_SELECT_DEADZONE_PX = 6;
 
-/** Minimum total pointer travel (px) before a text-bubble drag can escalate to multi-select. */
 export const TEXT_ESCALATION_DEADZONE_PX = 8;
 
-/**
- * Minimum vertical pointer travel (px) required when escalating from inside a text bubble
- * to multi-message selection so sloppy horizontal text highlighting on 1-line messages
- * never accidentally switches into selectMode.
- */
 export const TEXT_ESCALATION_MIN_VERTICAL_PX = 12;
 
-/** Distance from scroll container top/bottom edge (px) where drag auto-scroll starts. */
 export const AUTO_SCROLL_EDGE_PX = 48;
 
-/** Maximum auto-scroll step per normalized 60fps frame (px). */
 export const AUTO_SCROLL_MAX_PX_PER_FRAME = 20;
 
 export type DragStartIntent = "ignore" | "gutter" | "text-escalation" | "in-select-mode";
@@ -35,11 +26,6 @@ export interface EntrySelectabilityOptions {
   blockedStickerMode?: BlockedStickerDisplayMode;
 }
 
-/**
- * Returns the selectable message IDs contained in a single timeline entry (1 for normal
- * message rows, N for photo albums), filtering out unsent/failed optimistic rows and
- * hidden blocked stickers.
- */
 export function getEntrySelectableMsgIds(
   entry: TimelineEntry,
   opts?: EntrySelectabilityOptions,
@@ -70,10 +56,6 @@ export function getEntrySelectableMsgIds(
   return [m.msg_id];
 }
 
-/**
- * True when an entry has at least one selectable message and every selectable message
- * in that entry is currently selected.
- */
 export function isEntryFullySelected(
   entryMsgIds: ReadonlyArray<string>,
   selected: ReadonlySet<string>,
@@ -85,13 +67,6 @@ export function isEntryFullySelected(
   return true;
 }
 
-/**
- * Pure range-derivation for drag multi-selection.
- *
- * Always derives the next selection from `(baseSelection, mode, anchorIndex, currentIndex)`
- * so reversing drag direction shrinks the highlighted range smoothly without leaving
- * stale messages behind and without losing previously selected items outside the active sweep.
- */
 export function computeDragSelectionSet(params: {
   baseSelection: ReadonlySet<string>;
   mode: DragPaintMode;
@@ -122,11 +97,6 @@ export function computeDragSelectionSet(params: {
   return next;
 }
 
-/**
- * Pure Shift+Click contiguous range toggle across the flat ordered selectable message list.
- * If `targetMsgId` is currently unselected, selects `[anchor..target]`; if already selected,
- * deselects `[anchor..target]` (falling back to single-item toggle if anchor is missing).
- */
 export function computeShiftClickSelection(params: {
   currentSelection: ReadonlySet<string>;
   anchorMsgId: string | null;
@@ -156,10 +126,6 @@ export function computeShiftClickSelection(params: {
   return next;
 }
 
-/**
- * Determines whether a left-mouse drag that began inside selectable bubble text should
- * escalate into Telegram-style multi-message selection.
- */
 export function shouldEscalateTextDrag(params: {
   startX: number;
   startY: number;
@@ -177,10 +143,6 @@ export function shouldEscalateTextDrag(params: {
   return dist >= TEXT_ESCALATION_DEADZONE_PX;
 }
 
-/**
- * Computes normalized vertical auto-scroll delta (px) when the pointer is within
- * `AUTO_SCROLL_EDGE_PX` of (or beyond) the scroll container's top/bottom edges.
- */
 export function computeEdgeAutoScrollDelta(
   clientY: number,
   containerTop: number,
@@ -213,10 +175,6 @@ export function computeEdgeAutoScrollDelta(
   return 0;
 }
 
-/**
- * True when the pointer lies on the scroll container's native vertical or horizontal scrollbar
- * track so dragging the scrollbar never triggers drag multi-selection.
- */
 export function isPointOnScrollbar(
   clientX: number,
   clientY: number,
@@ -237,10 +195,6 @@ export function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boole
   return true;
 }
 
-/**
- * Filters a list of selected messages down to those eligible for Zalo message recall
- * (outgoing, non-cloud, finalized, non-recalled, and within `timeUndoMsgSecs`).
- */
 export function collectRecallableMessages(
   messages: ReadonlyArray<MessageDto>,
   threadKind: ThreadKind,

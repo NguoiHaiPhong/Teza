@@ -63,7 +63,6 @@ test("computeGroupPermissions handles Creator, Deputy/Admin, Regular Member, and
   const memberId = "10003";
   const adminIds = [deputyId];
 
-  // Creator with block_name=true still gets full permissions
   const creatorPerms = computeGroupPermissions(creatorId, creatorId, adminIds, {
     ...DEFAULT_GROUP_SETTINGS,
     block_name: true,
@@ -79,7 +78,6 @@ test("computeGroupPermissions handles Creator, Deputy/Admin, Regular Member, and
     canManageDeputies: true,
   });
 
-  // Creator also listed in adminIds (real Zalo payload pattern) + numeric _0 suffix
   const creatorAlsoInAdmins = computeGroupPermissions(
     "10001_0",
     "10001",
@@ -92,7 +90,6 @@ test("computeGroupPermissions handles Creator, Deputy/Admin, Regular Member, and
   assert.equal(creatorAlsoInAdmins.canManageDeputies, true);
   assert.equal(creatorAlsoInAdmins.canEditInfo, true);
 
-  // Deputy/Admin: manages settings/pending/link/info, CANNOT manage deputies
   const deputyPerms = computeGroupPermissions(deputyId, creatorId, adminIds, {
     ...DEFAULT_GROUP_SETTINGS,
     block_name: true,
@@ -108,7 +105,6 @@ test("computeGroupPermissions handles Creator, Deputy/Admin, Regular Member, and
     canManageDeputies: false,
   });
 
-  // Regular member when block_name is false -> canEditInfo=true, all admin powers false
   const memberUnlocked = computeGroupPermissions(memberId, creatorId, adminIds, {
     ...DEFAULT_GROUP_SETTINGS,
     block_name: false,
@@ -124,7 +120,6 @@ test("computeGroupPermissions handles Creator, Deputy/Admin, Regular Member, and
     canManageDeputies: false,
   });
 
-  // Regular member when settings is omitted/null -> Zalo default block_name=false -> canEditInfo=true
   const memberUnknownSettings = computeGroupPermissions(memberId, creatorId, adminIds);
   assert.equal(memberUnknownSettings.canEditInfo, true);
   assert.equal(memberUnknownSettings.isLeaderOrDeputy, false);
@@ -132,7 +127,6 @@ test("computeGroupPermissions handles Creator, Deputy/Admin, Regular Member, and
   const memberNullSettings = computeGroupPermissions(memberId, creatorId, adminIds, null);
   assert.equal(memberNullSettings.canEditInfo, true);
 
-  // Regular member when block_name is true -> canEditInfo=false
   const memberLocked = computeGroupPermissions(memberId, creatorId, adminIds, {
     ...DEFAULT_GROUP_SETTINGS,
     block_name: true,
@@ -141,7 +135,6 @@ test("computeGroupPermissions handles Creator, Deputy/Admin, Regular Member, and
   assert.equal(memberLocked.canManageSettings, false);
   assert.equal(memberLocked.canManageDeputies, false);
 
-  // Missing myUid yields no admin/creator roles
   const emptyUidPerms = computeGroupPermissions("", creatorId, adminIds, { block_name: true });
   assert.equal(emptyUidPerms.isCreator, false);
   assert.equal(emptyUidPerms.isAdmin, false);
@@ -160,7 +153,6 @@ test("canPromoteMember, canDemoteMember, and canKickMember enforce exact Zalo ro
   const deputyPerms = computeGroupPermissions(deputyA, creatorId, adminIds);
   const memberPerms = computeGroupPermissions(memberA, creatorId, adminIds);
 
-  // Creator promote/demote/kick
   assert.equal(canPromoteMember(creatorPerms, memberA, creatorId, creatorId, adminIds), true);
   assert.equal(canPromoteMember(creatorPerms, deputyA, creatorId, creatorId, adminIds), false);
   assert.equal(canPromoteMember(creatorPerms, creatorId, creatorId, creatorId, adminIds), false);
@@ -174,7 +166,6 @@ test("canPromoteMember, canDemoteMember, and canKickMember enforce exact Zalo ro
   assert.equal(canKickMember(creatorPerms, deputyA, creatorId, creatorId, adminIds), true);
   assert.equal(canKickMember(creatorPerms, creatorId, creatorId, creatorId, adminIds), false);
 
-  // Deputy promote/demote/kick: cannot promote/demote anyone, can kick ONLY regular members
   assert.equal(canPromoteMember(deputyPerms, memberA, deputyA, creatorId, adminIds), false);
   assert.equal(canDemoteMember(deputyPerms, deputyB, deputyA, creatorId, adminIds), false);
   assert.equal(canKickMember(deputyPerms, memberA, deputyA, creatorId, adminIds), true);
@@ -182,14 +173,12 @@ test("canPromoteMember, canDemoteMember, and canKickMember enforce exact Zalo ro
   assert.equal(canKickMember(deputyPerms, creatorId, deputyA, creatorId, adminIds), false);
   assert.equal(canKickMember(deputyPerms, deputyA, deputyA, creatorId, adminIds), false);
 
-  // Regular member cannot promote, demote, or kick anyone
   assert.equal(canPromoteMember(memberPerms, deputyA, memberA, creatorId, adminIds), false);
   assert.equal(canDemoteMember(memberPerms, deputyA, memberA, creatorId, adminIds), false);
   assert.equal(canKickMember(memberPerms, deputyA, memberA, creatorId, adminIds), false);
   assert.equal(canKickMember(memberPerms, creatorId, memberA, creatorId, adminIds), false);
   assert.equal(canKickMember(memberPerms, "user_5", memberA, creatorId, adminIds), false);
 
-  // Numeric _0 suffixed IDs still resolve properly
   const numCreatorPerms = computeGroupPermissions("5001_0", "5001", ["5002_0"]);
   assert.equal(canDemoteMember(numCreatorPerms, "5002", "5001_0", "5001", ["5002_0"]), true);
   assert.equal(canPromoteMember(numCreatorPerms, "5002_0", "5001", "5001", ["5002"]), false);
@@ -197,16 +186,13 @@ test("canPromoteMember, canDemoteMember, and canKickMember enforce exact Zalo ro
 });
 
 test("validateGroupName validates optional/required emptiness, trimming, and 100-char boundary", () => {
-  // Optional empty & whitespace
   assert.deepEqual(validateGroupName(""), { ok: true, value: "" });
   assert.deepEqual(validateGroupName("   \t\n  "), { ok: true, value: "" });
   assert.deepEqual(validateGroupName("", false), { ok: true, value: "" });
 
-  // Required empty & whitespace
   assert.deepEqual(validateGroupName("", true), { ok: false, value: "", reason: "empty" });
   assert.deepEqual(validateGroupName("   ", true), { ok: false, value: "", reason: "empty" });
 
-  // Trimming valid Unicode names
   assert.deepEqual(validateGroupName("  Nhóm Dự Án Teza  ", true), {
     ok: true,
     value: "Nhóm Dự Án Teza",
@@ -216,12 +202,10 @@ test("validateGroupName validates optional/required emptiness, trimming, and 100
     value: "개발팀 회의방",
   });
 
-  // Exact 100-char boundary (with surrounding whitespace trimmed first)
   const exact100 = "a".repeat(100);
   assert.deepEqual(validateGroupName(`  ${exact100}  `, true), { ok: true, value: exact100 });
   assert.deepEqual(validateGroupName(exact100, false), { ok: true, value: exact100 });
 
-  // > 100 chars rejected
   const over100 = "b".repeat(101);
   assert.deepEqual(validateGroupName(over100, false), {
     ok: false,
@@ -236,7 +220,6 @@ test("validateGroupName validates optional/required emptiness, trimming, and 100
 });
 
 test("validateGroupAvatarFile checks supported image MIME/extension, non-empty size, and 10 MiB cap", () => {
-  // Valid MIME types
   assert.deepEqual(
     validateGroupAvatarFile({ name: "photo.jpg", size: 120_000, type: "image/jpeg" }),
     { ok: true },
@@ -253,19 +236,16 @@ test("validateGroupAvatarFile checks supported image MIME/extension, non-empty s
     validateGroupAvatarFile({ name: "anim.gif", size: 500_000, type: "image/gif" }),
     { ok: true },
   );
-  // Case-insensitive MIME with parameter and clipboard file without extension
   assert.deepEqual(
     validateGroupAvatarFile({ name: "blob", size: 2048, type: "IMAGE/PNG; charset=binary" }),
     { ok: true },
   );
 
-  // Oversized (> 10 MiB)
   assert.deepEqual(
     validateGroupAvatarFile({ name: "huge.png", size: 10 * MIB + 1, type: "image/png" }),
     { ok: false, reason: "too_large" },
   );
 
-  // Empty / invalid size
   assert.deepEqual(
     validateGroupAvatarFile({ name: "empty.jpg", size: 0, type: "image/jpeg" }),
     { ok: false, reason: "empty" },
@@ -279,7 +259,6 @@ test("validateGroupAvatarFile checks supported image MIME/extension, non-empty s
     { ok: false, reason: "empty" },
   );
 
-  // Unsupported files (.exe, .pdf, svg, spoofed extension with bad MIME)
   assert.deepEqual(
     validateGroupAvatarFile({
       name: "setup.exe",
@@ -301,7 +280,6 @@ test("validateGroupAvatarFile checks supported image MIME/extension, non-empty s
     { ok: false, reason: "unsupported_type" },
   );
 
-  // Extension fallback when MIME is empty, omitted, or generic application/octet-stream
   for (const name of [
     "avatar.jpg",
     "avatar.JPEG",
@@ -338,7 +316,6 @@ test("mergeGroupSettingsPatch always produces all 9 flags and preserves untouche
     lock_view_member: true,
   };
 
-  // Flip a single flag to true while preserving all 8 siblings (including lock_view_member)
   const patched = mergeGroupSettingsPatch(initial, { lock_send_msg: true });
   assert.deepEqual(patched, {
     block_name: true,
@@ -351,10 +328,8 @@ test("mergeGroupSettingsPatch always produces all 9 flags and preserves untouche
     lock_send_msg: true,
     lock_view_member: true,
   });
-  // Must not mutate original
   assert.equal(initial.lock_send_msg, false);
 
-  // Flip a true flag back to false (false must NOT fall back to true!)
   const turnedOff = mergeGroupSettingsPatch(initial, { join_appr: false, block_name: false });
   assert.equal(turnedOff.join_appr, false);
   assert.equal(turnedOff.block_name, false);
@@ -363,7 +338,6 @@ test("mergeGroupSettingsPatch always produces all 9 flags and preserves untouche
   assert.equal(turnedOff.enable_msg_history, true);
   assert.equal(turnedOff.lock_create_poll, true);
 
-  // Null / undefined current defaults all untouched flags to false
   const fromNull = mergeGroupSettingsPatch(null, { join_appr: true });
   assert.deepEqual(fromNull, {
     ...DEFAULT_GROUP_SETTINGS,
@@ -413,14 +387,12 @@ test("summarizePendingReview buckets 0, 170, 178, 166, and unknown error statuse
 });
 
 test("fileToBase64Payload encodes File bytes cleanly and strips FileReader data URL prefix", async () => {
-  // Node fallback path (no DOM FileReader)
   const sample = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a])], "icon.png", {
     type: "image/png",
   });
   const encoded = await fileToBase64Payload(sample);
   assert.equal(encoded, "iVBORw0K");
 
-  // Browser FileReader path strips data:...;base64, prefix
   const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, "FileReader");
   class MockFileReader {
     result: string | ArrayBuffer | null = null;
@@ -487,7 +459,6 @@ test("CreateGroupModal enforces dialog accessibility, lifecycle cleanup, theme t
     assert.ok(modalSrc.includes(snippet), `CreateGroupModal must include ${snippet}`);
   }
 
-  // Ensure no hardcoded static string aria-label="..." slipped in
   assert.equal(
     /aria-label="[^"]+"/.test(modalSrc),
     false,

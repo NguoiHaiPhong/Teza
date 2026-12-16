@@ -1,6 +1,6 @@
 export const GROUP_NAME_MAX_CHARS = 100;
 export const GROUP_CREATE_MIN_MEMBERS = 2;
-export const GROUP_AVATAR_MAX_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const GROUP_AVATAR_MAX_BYTES = 10 * 1024 * 1024;
 
 export const GROUP_AVATAR_ALLOWED_MIMES = [
   "image/jpeg",
@@ -95,11 +95,6 @@ export interface PendingReviewSummary {
   failedCount: number;
 }
 
-/**
- * Normalizes a Zalo user ID by trimming whitespace and stripping numeric
- * `_{device}` suffixes (e.g. `"123456_0"` -> `"123456"`) while leaving
- * non-numeric identifiers intact.
- */
 export function normalizeGroupMemberUid(uid: string | null | undefined): string {
   if (typeof uid !== "string") return "";
   const trimmed = uid.trim();
@@ -118,15 +113,6 @@ function buildAdminUidSet(adminIds: readonly string[] | null | undefined): Set<s
   return set;
 }
 
-/**
- * Computes effective group management permissions for the current user.
- *
- * - Only the group creator (`isCreator`) can promote/demote deputies (`canManageDeputies`).
- * - Both creator and deputies (`isLeaderOrDeputy`) can manage settings, review pending
- *   members, and manage the invite link.
- * - Editing group name/avatar (`canEditInfo`) is allowed for leaders/deputies OR for all
- *   members when `settings.block_name` is false/unset (matching Zalo defaults).
- */
 export function computeGroupPermissions(
   myUid: string | null | undefined,
   creatorId: string | null | undefined,
@@ -154,10 +140,6 @@ export function computeGroupPermissions(
   };
 }
 
-/**
- * Returns `true` if the current user can promote `targetUid` to group deputy.
- * Only the group creator can promote non-self regular members who are not already deputies.
- */
 export function canPromoteMember(
   perms: GroupPermissions,
   targetUid: string | null | undefined,
@@ -177,10 +159,6 @@ export function canPromoteMember(
   return !adminSet.has(cleanTarget);
 }
 
-/**
- * Returns `true` if the current user can demote `targetUid` from group deputy.
- * Only the group creator can demote non-self, non-creator current deputies.
- */
 export function canDemoteMember(
   perms: GroupPermissions,
   targetUid: string | null | undefined,
@@ -200,12 +178,6 @@ export function canDemoteMember(
   return adminSet.has(cleanTarget);
 }
 
-/**
- * Returns `true` if the current user can remove `targetUid` from the group.
- * - Creator can remove any non-self, non-creator member (including deputies).
- * - Deputies can remove non-self regular members only (not the creator or other deputies).
- * - Regular members cannot remove anyone.
- */
 export function canKickMember(
   perms: GroupPermissions,
   targetUid: string | null | undefined,
@@ -228,9 +200,6 @@ export function canKickMember(
   return !adminSet.has(cleanTarget);
 }
 
-/**
- * Validates and trims a group name against Zalo's 100-character maximum.
- */
 export function validateGroupName(raw: string, required = false): GroupNameValidationResult {
   const value = typeof raw === "string" ? raw.trim() : "";
   if (required && value.length === 0) {
@@ -252,10 +221,6 @@ function extractLowerDotExtension(fileName: string): string {
   return base.slice(dotIdx).toLowerCase();
 }
 
-/**
- * Validates a candidate group avatar file for non-empty size (<= 10 MiB) and supported
- * image MIME type (falling back to file extension when MIME is empty or generic octet-stream).
- */
 export function validateGroupAvatarFile(file: GroupAvatarFileLike): GroupAvatarValidationResult {
   if (!file || typeof file.size !== "number" || !Number.isFinite(file.size) || file.size <= 0) {
     return { ok: false, reason: "empty" };
@@ -283,10 +248,6 @@ export function validateGroupAvatarFile(file: GroupAvatarFileLike): GroupAvatarV
   return { ok: true };
 }
 
-/**
- * Merges a partial group-settings update into a complete 9-flag object so full-overwrite
- * `/api/group/setting/update` requests never clobber sibling settings flags.
- */
 export function mergeGroupSettingsPatch(
   current: Partial<GroupSettingsShape> | null | undefined,
   patch: Partial<GroupSettingsShape>,
@@ -321,9 +282,6 @@ export function mergeGroupSettingsPatch(
   };
 }
 
-/**
- * Aggregates per-user pending membership review outcomes into mutually exclusive buckets.
- */
 export function summarizePendingReview(
   items: readonly PendingReviewItemLike[] | null | undefined,
 ): PendingReviewSummary {
@@ -353,10 +311,6 @@ export function summarizePendingReview(
   return summary;
 }
 
-/**
- * Encodes an image `File` to a clean base64 string (stripping any `data:...;base64,` prefix)
- * ready for Tauri `group_create` / `group_change_avatar` commands.
- */
 export async function fileToBase64Payload(file: File): Promise<string> {
   if (typeof FileReader !== "undefined") {
     return new Promise<string>((resolve, reject) => {

@@ -645,10 +645,6 @@ function remapTextAndOffsetsForNfc(
   };
 }
 
-/**
- * Normalizes `rawText` to Unicode NFC and remaps every UTF-16 code-unit style offset
- * through NFD->NFC prefix lengths so styles stay aligned with `buildOutgoingMentions`.
- */
 export function remapStyleSpansForNfc(
   rawText: string,
   spans?: readonly TextStyleSpanDto[] | null,
@@ -807,10 +803,6 @@ function remapTextAndOffsetsForRetro(
   };
 }
 
-/**
- * Converts retro emoticon shortcuts (e.g. `:)` / `:D`) with exact per-match UTF-16 offset
- * remapping so multiple non-contiguous shortcuts never wipe intervening style spans.
- */
 export function convertRetroShortcutsPreservingStyles(
   text: string,
   spans?: readonly TextStyleSpanDto[] | null,
@@ -856,7 +848,6 @@ function findIntersectingLines(text: string, selStart: number, selEnd: number): 
     }
   }
   if (hit.length === 0 && lines.length > 0) {
-    // Cursor on \r of \r\n or boundary edge case
     for (const line of lines) {
       if (s <= line.lineEnd + 1) {
         hit.push(line);
@@ -927,7 +918,6 @@ export function adjustStyleSpansForEdit(
       ns = s;
       ne = prefix;
     } else {
-      // s >= prefix && s < prevEnd && e > prevEnd
       ns = nextEnd;
       ne = e + delta;
     }
@@ -987,7 +977,6 @@ export function adjustStyleSpansForEdit(
     }
 
     if (ne <= ns) continue;
-    // Split block spans cleanly across line bounds so `\n` is not included and each line keeps its block tokens.
     for (const line of nextLines) {
       if (line.lineEnd <= line.lineStart) continue;
       if (line.lineEnd > ns && line.lineStart < ne) {
@@ -1187,7 +1176,6 @@ function mutateBlockPlaneOnLines(
     }
   }
 
-  // Preserve any standalone `br` tokens sitting directly on newline characters.
   for (const sp of blockSpans) {
     if (!sp.state.br) continue;
     for (let i = sp.start; i < sp.end; i++) {
@@ -1404,7 +1392,6 @@ function findFencedCodeRanges(
     const nlIdx = text.indexOf("\n", afterOpen);
     const sameLineClose = text.indexOf("```", afterOpen);
 
-    // Single-line triple backtick: ```code```
     if (sameLineClose >= 0 && (nlIdx < 0 || sameLineClose < nlIdx)) {
       const inner = text.slice(afterOpen, sameLineClose);
       if (inner.length > 0) {
@@ -1430,13 +1417,11 @@ function findFencedCodeRanges(
       continue;
     }
 
-    // Search for closing ``` starting at nlIdx + 1
     let searchFrom = nlIdx + 1;
     let closeStart = -1;
     while (searchFrom < text.length) {
       const cand = text.indexOf("```", searchFrom);
       if (cand < 0) break;
-      // Check if cand is at start of line (only spaces/tabs before it on that line) or at end of text
       let lineStart = cand;
       while (lineStart > 0 && text.charCodeAt(lineStart - 1) !== 10) {
         lineStart -= 1;
@@ -1450,7 +1435,6 @@ function findFencedCodeRanges(
     }
 
     if (closeStart < 0) {
-      // Unclosed fence — treat as plain text
       i = afterOpen;
       continue;
     }
@@ -1463,7 +1447,6 @@ function findFencedCodeRanges(
     }
 
     let closeEnd = closeStart + 3;
-    // Consume trailing spaces on closing fence line (keep newline outside if followed by more text)
     while (closeEnd < text.length && (text[closeEnd] === " " || text[closeEnd] === "\t" || text[closeEnd] === "\r")) {
       closeEnd += 1;
     }
@@ -1491,7 +1474,6 @@ export function splitMessageCodeSegments(text: string): MessageCodeSegment[] {
 
     while (cursor < sliceEnd) {
       if (text.charCodeAt(cursor) === 96) {
-        // Inline code: single backtick, not followed immediately by another backtick
         if (cursor + 1 < sliceEnd && text.charCodeAt(cursor + 1) !== 96) {
           let closeIdx = -1;
           for (let j = cursor + 1; j < sliceEnd; j++) {
@@ -1576,7 +1558,6 @@ export function convertMarkdownToZaloRichText(
   const fencedMask = new Uint8Array(n);
   const removed = new Uint8Array(n);
 
-  // 1. Protect fenced code blocks & inline code spans
   const codeSegs = splitMessageCodeSegments(text);
   for (const seg of codeSegs) {
     if (seg.kind === "code_block") {
@@ -1591,7 +1572,6 @@ export function convertMarkdownToZaloRichText(
     }
   }
 
-  // 2. Protect URLs so asterisks/underscores inside links are never mangled
   URL_PROTECT_RE.lastIndex = 0;
   let urlMatch: RegExpExecArray | null;
   while ((urlMatch = URL_PROTECT_RE.exec(text)) !== null) {
@@ -1605,7 +1585,6 @@ export function convertMarkdownToZaloRichText(
     }
   }
 
-  // 3. Protect mention bodies from marker stripping (outer wrappers like **@An** still convert!)
   for (const m of safeMentions) {
     const ms = Math.max(0, Math.min(n, Math.floor(m.pos)));
     const me = Math.max(ms, Math.min(n, Math.floor(m.pos + m.len)));
@@ -1652,7 +1631,6 @@ export function convertMarkdownToZaloRichText(
       if (protectedMask[j] || protectedMask[j + 1] || removed[j] || removed[j + 1]) continue;
       if (text[j] !== markerCh || text[j + 1] !== markerCh) continue;
 
-      // For `**` when hitting `***` at close (e.g. `**bold *and italic***`), prefer the outer `**`
       let closeIdx = j;
       if (
         markerCh === "*" &&
@@ -1685,7 +1663,6 @@ export function convertMarkdownToZaloRichText(
         continue;
       }
       if (text[j] === "*") {
-        // Skip paired `**` inside `*italic **bold** text*`
         if (j + 1 < limit && text[j + 1] === "*" && !protectedMask[j + 1] && !removed[j + 1]) {
           j += 2;
           continue;
@@ -1715,7 +1692,6 @@ export function convertMarkdownToZaloRichText(
 
       const ch = text[i];
 
-      // Triple asterisk ***bold italic***
       if (
         ch === "*" &&
         !active.has("b") &&
@@ -1765,7 +1741,6 @@ export function convertMarkdownToZaloRichText(
         }
       }
 
-      // Bold: **text**
       if (
         ch === "*" &&
         !active.has("b") &&
@@ -1791,7 +1766,6 @@ export function convertMarkdownToZaloRichText(
         }
       }
 
-      // Underline: __text__ (respect word boundaries to avoid mangling identifiers)
       if (
         ch === "_" &&
         !active.has("u") &&
@@ -1819,7 +1793,6 @@ export function convertMarkdownToZaloRichText(
         }
       }
 
-      // Strike: ~~text~~
       if (
         ch === "~" &&
         !active.has("s") &&
@@ -1846,7 +1819,6 @@ export function convertMarkdownToZaloRichText(
         }
       }
 
-      // Italic: *text* (single asterisk, word-boundary guarded so foo*bar*baz is untouched)
       if (
         ch === "*" &&
         !active.has("i") &&
@@ -1873,7 +1845,6 @@ export function convertMarkdownToZaloRichText(
     }
   };
 
-  // 4. Process each line for list prefix & inline Markdown
   for (const line of lines) {
     if (line.lineEnd <= line.lineStart) continue;
     if (fencedMask[line.lineStart]) continue;
@@ -1915,7 +1886,6 @@ export function convertMarkdownToZaloRichText(
     parseInlineRange(contentStart, line.lineEnd, new Set());
   }
 
-  // 5. Build output text + prefix sum index map origToOut
   const origToOut = new Int32Array(n + 1);
   let outLen = 0;
   let outChunks: string[] = [];
@@ -1940,7 +1910,6 @@ export function convertMarkdownToZaloRichText(
     ? (runStart < n ? [...outChunks, text.slice(runStart)] : outChunks).join("")
     : text;
 
-  // 6. Remap existing spans + newly created Markdown spans
   const remappedSpans: TextStyleSpanDto[] = [];
 
   if (existingSpans && existingSpans.length > 0) {
@@ -1964,7 +1933,6 @@ export function convertMarkdownToZaloRichText(
     }
   }
 
-  // 7. Remap outgoing mentions (& optional completed mention spans)
   const remappedMentions: OutgoingMention[] = [];
   for (const m of safeMentions) {
     const s = Math.max(0, Math.min(n, Math.floor(m.pos)));
@@ -2004,16 +1972,6 @@ export function convertMarkdownToZaloRichText(
   return result;
 }
 
-/**
- * Runs the canonical composer submit pipeline in order:
- * 1. Trim leading/trailing whitespace & shift styles + completed mention positions.
- * 2. Convert retro emoticons (when enabled) with exact per-match UTF-16 offset remapping.
- * 3. Normalize text to NFC & remap styles + completed mention positions.
- * 4. Convert Markdown to Zalo rich-text spans (when enabled) BEFORE mention resolution so
- *    Markdown-wrapped mentions (`**@An**`, `*@An*`, `__@An__`, `~~@An~~`, `__Hello @An__`,
- *    `**@Nguyễn Văn Bình**`) sit at clean word boundaries.
- * 5. Resolve outgoing mentions against the final trimmed NFC text.
- */
 export function prepareComposerRichTextSubmit({
   rawText,
   rawStyles,
@@ -2065,7 +2023,6 @@ export function prepareComposerRichTextSubmit({
     curStyles = mdRes.styles;
     curCompleted = mdRes.completedMentions ?? curCompleted;
 
-    // Guard against residual leading/trailing whitespace introduced by list-prefix stripping (e.g. `- \tfoo`).
     if (curText !== curText.trim()) {
       const postLead = curText.length - curText.trimStart().length;
       const postTrimmed = shiftStyleSpansForTrim(curText, curStyles);
@@ -2093,11 +2050,6 @@ export function prepareComposerRichTextSubmit({
   };
 }
 
-/**
- * Slices a line's inline style runs to `[subStart, subEnd)` in the same coordinate space,
- * enabling entity-first rendering (URLs, mentions, phones, inline code, search highlights)
- * with accurate inline formatting inside each entity.
- */
 export function sliceInlineRunsForSubrange(
   runs: readonly RichTextInlineRun[],
   subStart: number,
@@ -2123,7 +2075,6 @@ export function sliceInlineRunsForSubrange(
 
 export function hasConvertibleMarkdown(text: string): boolean {
   if (!text) return false;
-  // Quick pre-check before full parse
   if (
     !text.includes("*") &&
     !text.includes("__") &&
@@ -2261,10 +2212,6 @@ export function buildRichTextBlocks(
   return blocks;
 }
 
-/**
- * Returns a CSS color expression that preserves the intended hue while ensuring
- * legible contrast on both dark/accent and light message bubbles via CSS `color-mix`.
- */
 export function resolveRichTextColorCss(hexColor: string, isOutgoing = false): string {
   const match = RAW_HEX_RE.exec(hexColor.trim());
   if (!match) return "inherit";
@@ -2276,7 +2223,6 @@ export function resolveRichTextColorCss(hexColor: string, isOutgoing = false): s
 
   const cssHex = `#${hex}`;
   if (lum < 0.12 || lum > 0.82) {
-    // Extreme dark (e.g. #000000) or extreme bright (e.g. #ffffff) — blend strongly toward theme foreground
     return `color-mix(in srgb, ${cssHex} 56%, var(--text-primary))`;
   }
   const weight = isOutgoing ? 78 : 84;

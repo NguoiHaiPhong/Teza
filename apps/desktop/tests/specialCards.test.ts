@@ -32,7 +32,6 @@ test("parseZInstantPayload extracts data_url, structured rows, blocks, and bundl
   assert.equal(parsed.blocks?.length, 2);
   assert.deepEqual(parsed.bundle_data, { customer: "An" });
 
-  // Reject javascript: data_url
   const bad = parseZInstantPayload(
     `teza-zinstant:${JSON.stringify({
       title: "Test",
@@ -77,7 +76,7 @@ test("mergeZInstantHydratedContent merges remote full text, rows, images, and de
         { label: "Phạm vi", value: "Toàn hệ thống" },
       ],
       images: [
-        "https://res-zalo.zadn.vn/icon.png", // should skip duplicate icon
+        "https://res-zalo.zadn.vn/icon.png",
         "https://res-zalo.zadn.vn/banner.jpg",
       ],
       buttons: [{ title: "Xem hướng dẫn", href: "https://zalo.me/help" }],

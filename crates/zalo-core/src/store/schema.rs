@@ -81,7 +81,6 @@ fn ensure_column_on_conn(
 }
 
 fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
-    // 1. Metadata & light-state tables in `main` (`<uid>_meta.db`)
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS main.store_meta (
@@ -333,7 +332,6 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
         "#,
     )?;
 
-    // 2. Heavy history, FTS5, media, translation & AI tables in `hist` (`<uid>_history_v5.db`)
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS hist.messages (
@@ -480,7 +478,6 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
         "#,
     )?;
 
-    // Defensive column checks for future forward-compatible v5 evolutions.
     ensure_column_on_conn(conn, "main", "threads", "original_name", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column_on_conn(conn, "main", "threads", "alias", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column_on_conn(conn, "main", "threads", "last_read_in_ts", "INTEGER NOT NULL DEFAULT 0")?;
@@ -557,9 +554,6 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
 }
 
 impl MessageStore {
-    /// Atomically migrate a legacy monolithic SQLite DB (v1..v4, plaintext SQLite pages with
-    /// row-level `enc:v1:` AES-GCM) into split page-encrypted v5 (`meta.db` + `history_v5.db`)
-    /// powered by SQLite3MultipleCiphers ChaCha20-Poly1305, preserving `<legacy>.v4.bak`.
     pub(super) fn migrate_legacy_v4_to_v5_if_needed(
         split: &SplitDbPaths,
         v5_cipher: &DbCipher,
@@ -570,7 +564,6 @@ impl MessageStore {
         if !split.legacy_v4_path.exists() {
             return Ok(());
         }
-        // Clean up any partial half from an interrupted prior migration while legacy v4 is still intact.
         if split.meta_path.exists() {
             remove_sqlite_with_sidecars(&split.meta_path);
         }
@@ -587,13 +580,11 @@ impl MessageStore {
         })?;
         let _ = legacy_conn.pragma_update(None, "busy_timeout", 5000);
 
-        // Verify legacy DB header & readability before touching anything.
         let _: Option<String> = legacy_conn
             .query_row("SELECT name FROM sqlite_master LIMIT 1", [], |r| r.get(0))
             .optional()
             .context("Tệp cơ sở dữ liệu cũ không hợp lệ hoặc bị hỏng")?;
 
-        // Verify the DPAPI-unwrapped key matches the legacy DB BEFORE creating v5 files.
         let has_store_meta = legacy_table_exists(&legacy_conn, "store_meta")?;
         if has_store_meta {
             let existing_check: Option<String> = legacy_conn
@@ -646,7 +637,6 @@ impl MessageStore {
 
             let tx = dst.transaction()?;
 
-            // 1. `store_meta`
             let mut keep_recalled = true;
             let mut had_fixed_outgoing_unread = false;
             let mut had_backfill_watermarks = false;
@@ -704,7 +694,6 @@ impl MessageStore {
                 }
             }
 
-            // 2. `threads` -> `main.threads`
             if legacy_table_exists(&legacy_conn, "threads")? {
                 let col_or_zero = |col: &str| -> Result<String> {
                     if legacy_has_col(&legacy_conn, "threads", col)? {
@@ -766,7 +755,6 @@ impl MessageStore {
                 }
             }
 
-            // 3. `chat_folders` -> `main.chat_folders`
             if legacy_table_exists(&legacy_conn, "chat_folders")? {
                 let mut stmt = legacy_conn
                     .prepare("SELECT id, name, icon, config_json, position FROM chat_folders")?;
@@ -787,7 +775,6 @@ impl MessageStore {
                 }
             }
 
-            // 4. `thread_clear_watermarks` -> `main.thread_clear_watermarks`
             if legacy_table_exists(&legacy_conn, "thread_clear_watermarks")? {
                 let mut stmt = legacy_conn
                     .prepare("SELECT thread_id, cleared_before_ts FROM thread_clear_watermarks")?;
@@ -801,7 +788,6 @@ impl MessageStore {
                 }
             }
 
-            // 5. `scheduled_messages` -> `main.scheduled_messages`
             if legacy_table_exists(&legacy_conn, "scheduled_messages")? {
                 let next_att_expr = if legacy_has_col(&legacy_conn, "scheduled_messages", "next_attempt_ts")? {
                     "next_attempt_ts"
@@ -878,7 +864,6 @@ impl MessageStore {
                 }
             }
 
-            // 6. GDrive sync metadata tables -> `main.*`
             if legacy_table_exists(&legacy_conn, "gdrive_applied_deltas")? {
                 let mut stmt =
                     legacy_conn.prepare("SELECT delta_file_id, applied_ts FROM gdrive_applied_deltas")?;
@@ -970,7 +955,6 @@ impl MessageStore {
                 }
             }
 
-            // 7. Local API tables -> `main.*`
             if legacy_table_exists(&legacy_conn, "api_clients")? {
                 let mut stmt = legacy_conn.prepare(
                     "SELECT id, name, token_hash, token_prefix, scopes, allowed_thread_ids_json, rate_limit_per_min, enabled, created_at, last_used_at FROM api_clients",
@@ -1054,7 +1038,6 @@ impl MessageStore {
                 }
             }
 
-            // 8. `messages` -> `hist.messages` + persistent encrypted `hist.messages_fts`
             if legacy_table_exists(&legacy_conn, "messages")? {
                 let quote_col = if legacy_has_col(&legacy_conn, "messages", "quote_json")? {
                     "quote_json"
@@ -1180,7 +1163,6 @@ impl MessageStore {
                 }
             }
 
-            // 9. `message_translations` -> `hist.message_translations`
             if legacy_table_exists(&legacy_conn, "message_translations")? {
                 let mut stmt = legacy_conn.prepare(
                     "SELECT msg_id, target_lang, text_hash, provider, translated_text, detected_source_lang, skipped, updated_at FROM message_translations",
@@ -1210,7 +1192,6 @@ impl MessageStore {
                 }
             }
 
-            // 10. `media_objects` -> `hist.media_objects`
             if legacy_table_exists(&legacy_conn, "media_objects")? {
                 let ex_col = if legacy_has_col(&legacy_conn, "media_objects", "cloud_excluded")? {
                     "cloud_excluded"
@@ -1265,7 +1246,6 @@ impl MessageStore {
                 }
             }
 
-            // 11. `message_media` -> `hist.message_media`
             if legacy_table_exists(&legacy_conn, "message_media")? {
                 let mut stmt = legacy_conn.prepare(
                     "SELECT thread_id, msg_id, variant, url_hash, sha256, original_name, saved_user_path, cdn_status, updated_ts FROM message_media",
@@ -1303,7 +1283,6 @@ impl MessageStore {
                 }
             }
 
-            // 12. `ai_sessions` & `ai_messages` -> `hist.*`
             if legacy_table_exists(&legacy_conn, "ai_sessions")? {
                 let mut stmt = legacy_conn
                     .prepare("SELECT id, title, created_ts, updated_ts FROM ai_sessions")?;
@@ -1344,7 +1323,6 @@ impl MessageStore {
                 }
             }
 
-            // 13. Run any pending legacy unread/watermark repairs inside the migration tx
             if !had_fixed_outgoing_unread {
                 tx.execute_batch(
                     "UPDATE main.threads
@@ -1446,11 +1424,9 @@ impl MessageStore {
             return Err(err);
         }
 
-        // Flush legacy WAL before creating the self-contained `.v4.bak` backup.
         let _ = legacy_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         drop(legacy_conn);
 
-        // Remove temp WAL/SHM sidecars before atomic rename.
         let _ = std::fs::remove_file(append_suffix(&meta_tmp, "-wal"));
         let _ = std::fs::remove_file(append_suffix(&meta_tmp, "-shm"));
         let _ = std::fs::remove_file(append_suffix(&hist_tmp, "-wal"));
@@ -1475,7 +1451,6 @@ impl MessageStore {
             });
         }
 
-        // Preserve original legacy v4 DB safely as `<legacy>.v4.bak` (without overwriting prior backups).
         let backup_target = if split.legacy_v4_backup_path.exists() {
             append_suffix(
                 &split.legacy_v4_backup_path,
@@ -1544,8 +1519,6 @@ impl MessageStore {
         ) {
             Ok(s) => s,
             Err(err) => {
-                // If the DB file exists and page 1 failed ChaCha20-Poly1305 authentication
-                // (e.g. wrong `.key` file or corrupt ciphertext), propagate the error immediately!
                 let msg = err.to_string().to_ascii_lowercase();
                 if msg.contains("not a database") || msg.contains("encrypted") || msg.contains("malformed") {
                     return Err(err.into());
@@ -1610,7 +1583,6 @@ impl MessageStore {
         if val != KEY_CHECK_VALUE {
             bail!("Khóa mã hóa database không khớp");
         }
-        // Verify attached `hist` DB also authenticates cleanly under `hist_key`.
         let hist_ok: i64 = self
             .conn
             .query_row(
@@ -1622,8 +1594,6 @@ impl MessageStore {
         if hist_ok == 0 {
             return Ok(false);
         }
-        // Belt-and-suspenders: verify all evolved `main.threads` columns exist before accepting the
-        // fast path so existing v5 DBs always run `ensure_column_on_conn`.
         {
             let mut tcol_stmt = self.conn.prepare("PRAGMA main.table_info(threads)")?;
             let tcols: std::collections::HashSet<String> = tcol_stmt
@@ -1646,8 +1616,6 @@ impl MessageStore {
                 }
             }
         }
-        // Belt-and-suspenders: verify all evolved `main.scheduled_messages` columns exist before
-        // accepting the fast path (fixes upgraded v5 DBs missing `task_kind` / snapshot columns).
         {
             let mut scol_stmt = self
                 .conn
@@ -1670,7 +1638,6 @@ impl MessageStore {
                 }
             }
         }
-        // Belt-and-suspenders: verify `allowed_attachment_roots_json` exists on `main.api_clients`.
         {
             let mut acol_stmt = self.conn.prepare("PRAGMA main.table_info(api_clients)")?;
             let acols: std::collections::HashSet<String> = acol_stmt
@@ -1681,9 +1648,6 @@ impl MessageStore {
                 return Ok(false);
             }
         }
-        // Belt-and-suspenders: verify all rich message columns (including `text_styles_json` & `ttl_ms`)
-        // exist on `hist.messages` before accepting the fast path so pre-migration v5/v6 DBs
-        // always run `ensure_column_on_conn`.
         {
             let mut col_stmt = self.conn.prepare("PRAGMA hist.table_info(messages)")?;
             let cols: std::collections::HashSet<String> = col_stmt
@@ -1708,9 +1672,6 @@ impl MessageStore {
                 }
             }
         }
-        // Belt-and-suspenders: verify all Mini Apps metadata tables, `group_member_index`, and
-        // `quick_messages` exist in `main` before accepting the fast path so existing v5 DBs
-        // always run `init_v5_schema_on_conn`.
         {
             let mut tbl_stmt = self
                 .conn
@@ -1735,7 +1696,6 @@ impl MessageStore {
                 }
             }
         }
-        // Belt-and-suspenders: verify critical partial indexes exist on `hist.messages`.
         {
             let idx_count: i64 = self.conn.query_row(
                 "SELECT COUNT(*) FROM hist.sqlite_master
@@ -1748,7 +1708,6 @@ impl MessageStore {
                 return Ok(false);
             }
         }
-        // Ensure one-time replayed-reaction repair sentinel has run on existing v5 DBs too.
         let repaired_reactions_v2: Option<String> = self
             .conn
             .query_row(
@@ -1790,7 +1749,6 @@ impl MessageStore {
             )?;
         }
 
-        // Idempotent self-healing sentinel 1: backfill `updated_ts` on recalled messages.
         let backfilled_recalled_updated_ts: Option<String> = self
             .conn
             .query_row(
@@ -1820,7 +1778,6 @@ impl MessageStore {
             tx.commit()?;
         }
 
-        // Idempotent self-healing sentinel 2: backfill `index_mask` if missing.
         let backfilled_index_mask: Option<String> = self
             .conn
             .query_row(
@@ -1887,7 +1844,6 @@ impl MessageStore {
             tx.commit()?;
         }
 
-        // Idempotent self-healing sentinel 3: repair inflated unread counters if missing.
         let repaired_inflated_unread: Option<String> = self
             .conn
             .query_row(
@@ -1926,8 +1882,6 @@ impl MessageStore {
                  ON seen_reaction_events(created_ts);",
         )?;
 
-        // Idempotent self-healing sentinel 4: heal reaction counts previously inflated by
-        // unacknowledged `cmd=611` replays across app restarts before persistent dedup existed.
         let repaired_replayed_reactions: Option<String> = self
             .conn
             .query_row(
@@ -1945,8 +1899,6 @@ impl MessageStore {
             )?;
         }
 
-        // If `hist.messages` has rows while `hist.messages_fts` is empty (e.g. recovered schema),
-        // rebuild persistent FTS5 once inside a transaction.
         let msg_count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM hist.messages", [], |r| r.get(0))?;

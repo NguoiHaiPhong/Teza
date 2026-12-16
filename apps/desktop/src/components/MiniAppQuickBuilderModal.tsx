@@ -95,7 +95,6 @@ export function MiniAppQuickBuilderModal({
   const groupOptionsRef = useRef(groupOptions);
   groupOptionsRef.current = groupOptions;
 
-  // Reset cleanly ONLY on false -> true open transition so live chat updates never clobber edits
   useEffect(() => {
     const justOpened = open && !wasOpenRef.current;
     wasOpenRef.current = open;
@@ -113,7 +112,6 @@ export function MiniAppQuickBuilderModal({
     setSubmitting(false);
   }, [open, initialGroupId, lang]);
 
-  // Escape to close
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -287,7 +285,6 @@ export function MiniAppQuickBuilderModal({
           color: "var(--text-primary)",
         }}
       >
-        {/* Header */}
         <div
           className="flex shrink-0 items-center justify-between gap-3 px-5 py-3.5"
           style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -318,11 +315,8 @@ export function MiniAppQuickBuilderModal({
           </button>
         </div>
 
-        {/* Body */}
         <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto p-5 lg:grid-cols-12">
-          {/* Left 7 cols: Template picker + config + field editor */}
           <div className="space-y-4 lg:col-span-7">
-            {/* Step 1: 5 Workplace Templates */}
             <div className="space-y-2">
               <div
                 className="text-[11px] font-semibold uppercase tracking-wider"
@@ -363,7 +357,6 @@ export function MiniAppQuickBuilderModal({
               </div>
             </div>
 
-            {/* Step 2: App Title, Description & Scope */}
             <div
               className="space-y-3 rounded-2xl p-3.5"
               style={{
@@ -507,7 +500,6 @@ export function MiniAppQuickBuilderModal({
               </div>
             </div>
 
-            {/* Step 3: Customizable Form Fields */}
             <div
               className="space-y-2.5 rounded-2xl p-3.5"
               style={{
@@ -668,7 +660,6 @@ export function MiniAppQuickBuilderModal({
               </div>
             </div>
 
-            {/* Step 4: Feature Toggles */}
             <div
               className="space-y-2 rounded-2xl p-3.5"
               style={{
@@ -746,9 +737,7 @@ export function MiniAppQuickBuilderModal({
             </div>
           </div>
 
-          {/* Right 5 cols: Live Form Preview + Generated Permissions */}
           <div className="space-y-4 lg:col-span-5">
-            {/* Live Form Mockup */}
             <div
               className="space-y-3 rounded-2xl p-3.5"
               style={{
@@ -861,7 +850,6 @@ export function MiniAppQuickBuilderModal({
               </div>
             </div>
 
-            {/* Generated Permissions Breakdown */}
             <div
               className="space-y-2.5 rounded-2xl p-3.5"
               style={{
@@ -932,7 +920,6 @@ export function MiniAppQuickBuilderModal({
           </div>
         </div>
 
-        {/* Footer */}
         <div
           className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-5 py-3.5"
           style={{ borderTop: "1px solid var(--border-subtle)" }}

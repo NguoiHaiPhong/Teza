@@ -29,7 +29,6 @@ test("supportsRailUnreadFilter & supportsFolderKeyUnreadFilter include priority/
 });
 
 test("resolveAppRailFolderClick switches inactive tabs with unreadOnly=false and toggles active tabs false->true->false", () => {
-  // First click on inactive tab switches to low_priority with unreadOnly=false
   const firstClick = resolveAppRailFolderClick({
     targetFolderKey: "low_priority",
     currentFolderKey: "priority",
@@ -42,7 +41,6 @@ test("resolveAppRailFolderClick switches inactive tabs with unreadOnly=false and
     shouldScrollToTop: true,
   });
 
-  // Second click on already-active low_priority enables unread filter
   const secondClick = resolveAppRailFolderClick({
     targetFolderKey: "low_priority",
     currentFolderKey: "low_priority",
@@ -55,7 +53,6 @@ test("resolveAppRailFolderClick switches inactive tabs with unreadOnly=false and
     shouldScrollToTop: true,
   });
 
-  // Third click on already-active low_priority clears unread filter back to all threads
   const thirdClick = resolveAppRailFolderClick({
     targetFolderKey: "low_priority",
     currentFolderKey: "low_priority",
@@ -68,7 +65,6 @@ test("resolveAppRailFolderClick switches inactive tabs with unreadOnly=false and
     shouldScrollToTop: true,
   });
 
-  // Switching to another folder while unreadOnly=true auto-resets unreadOnly=false
   const switchWhileFiltered = resolveAppRailFolderClick({
     targetFolderKey: "priority",
     currentFolderKey: "low_priority",
@@ -83,7 +79,6 @@ test("resolveAppRailFolderClick switches inactive tabs with unreadOnly=false and
 });
 
 test("resolveAppRailFolderClick handles custom folders, cloud exclusion, archived view, and overlayOpen (WebAppHub / AI Chat)", () => {
-  // Custom folder: click inactive -> unreadOnly=false; click active -> toggles true -> false
   const enterCustom = resolveAppRailFolderClick({
     targetFolderKey: "custom:vip",
     currentFolderKey: "priority",
@@ -108,7 +103,6 @@ test("resolveAppRailFolderClick handles custom folders, cloud exclusion, archive
     shouldScrollToTop: true,
   });
 
-  // Clicking cloud twice never enables unreadOnly
   const cloudAgain = resolveAppRailFolderClick({
     targetFolderKey: "cloud",
     currentFolderKey: "cloud",
@@ -121,7 +115,6 @@ test("resolveAppRailFolderClick handles custom folders, cloud exclusion, archive
     shouldScrollToTop: true,
   });
 
-  // Clicking the same folder while WebAppHub or AI Chat overlay is open returns with unreadOnly=false
   const returnFromOverlay = resolveAppRailFolderClick({
     targetFolderKey: "priority",
     currentFolderKey: "priority",
@@ -134,7 +127,6 @@ test("resolveAppRailFolderClick handles custom folders, cloud exclusion, archive
     shouldScrollToTop: true,
   });
 
-  // Clicking priority while viewing archived switches out of archived with unreadOnly=false
   const leaveArchived = resolveAppRailFolderClick({
     targetFolderKey: "priority",
     currentFolderKey: "archived",
@@ -147,7 +139,6 @@ test("resolveAppRailFolderClick handles custom folders, cloud exclusion, archive
     shouldScrollToTop: true,
   });
 
-  // Direct resolveRailFolderClick + parseAppFolderKey sanity checks
   assert.deepEqual(parseAppFolderKey("archived"), {
     folder: "priority",
     customFolderId: null,
@@ -172,32 +163,28 @@ test("resolveAppRailFolderClick handles custom folders, cloud exclusion, archive
 test("applyFolderUnreadFilter preserves selectedId after it becomes read and countUnreadThreadsInFolder counts strictly unread", () => {
   const sample = [
     { id: "t1", unread_count: 3 },
-    { id: "t2", unread_count: 0 }, // currently selected, just read
+    { id: "t2", unread_count: 0 },
     { id: "t3", unread_count: 1 },
     { id: "t4", unread_count: 0 },
   ];
 
   assert.equal(countUnreadThreadsInFolder(sample), 2);
 
-  // Filter OFF returns all threads unchanged
   assert.deepEqual(
     applyFolderUnreadFilter(sample, false, "t2").map((t) => t.id),
     ["t1", "t2", "t3", "t4"],
   );
 
-  // Filter ON keeps unread threads AND currently selected read thread t2
   assert.deepEqual(
     applyFolderUnreadFilter(sample, true, "t2").map((t) => t.id),
     ["t1", "t2", "t3"],
   );
 
-  // Once user selects another thread (t1), previously read t2 disappears
   assert.deepEqual(
     applyFolderUnreadFilter(sample, true, "t1").map((t) => t.id),
     ["t1", "t3"],
   );
 
-  // Zero unread threads + no selected thread -> empty array (triggers empty state)
   const allRead = [
     { id: "r1", unread_count: 0 },
     { id: "r2", unread_count: 0 },

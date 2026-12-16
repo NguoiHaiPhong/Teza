@@ -130,7 +130,6 @@ test("buildOptimisticQuoteRef preserves filename, media type, and thumbnail", ()
 });
 
 test("resolveQuoteDisplay strips redundant prefix, recovers legacy placeholders, and respects recall", () => {
-  // 1. Enriched backend quote strips `[Tập tin] ` so icon + filename renders cleanly
   const enrichedQuote: QuoteRef = {
     msg_id: "f-1",
     sender_name: "An",
@@ -143,7 +142,6 @@ test("resolveQuoteDisplay strips redundant prefix, recovers legacy placeholders,
   assert.equal(d1.primaryText, "BaoCao_T12.xlsx");
   assert.equal(d1.thumbUrl, null);
 
-  // 2. Legacy quote with generic placeholder recovers filename from loaded originalMsg
   const legacyQuote: QuoteRef = {
     msg_id: "f-2",
     sender_name: "An",
@@ -159,7 +157,6 @@ test("resolveQuoteDisplay strips redundant prefix, recovers legacy placeholders,
   assert.equal(d2.kind, "file");
   assert.equal(d2.primaryText, "KeHoach_2026.docx");
 
-  // 3. Recalled original must NEVER leak filename back into quote
   const recalledOrig = makeMsg({
     msg_id: "f-2",
     msg_type: "share.file",
@@ -169,7 +166,6 @@ test("resolveQuoteDisplay strips redundant prefix, recovers legacy placeholders,
   const d3 = resolveQuoteDisplay(legacyQuote, recalledOrig, "vi");
   assert.notEqual(d3.primaryText, "BiMat.pdf");
 
-  // 4. Photo quote shows thumbnail + caption
   const photoQuote: QuoteRef = {
     msg_id: "p-1",
     sender_name: "An",

@@ -1,5 +1,3 @@
-//! Domain models for Telegram-style folders, threads, messages, and Zalo chat/sync APIs.
-
 pub mod autodelete;
 pub mod board;
 pub mod groups;
@@ -754,8 +752,6 @@ fn sanitize_single_style_token(raw: &str) -> Option<String> {
     }
 }
 
-/// Sanitize Zalo PC 26.11.12 rich-text style spans against a strict token allowlist
-/// and clamp UTF-16 `start`/`len` offsets safely to `text_utf16_len` (capped at 512 spans).
 pub fn sanitize_text_styles(
     styles: &[TextStyleSpanDto],
     text_utf16_len: usize,
@@ -909,7 +905,6 @@ pub struct ZaloPrivacySettingsDto {
     pub raw: std::collections::HashMap<String, i32>,
 }
 
-/// Result summary returned by `history_preload_convers` (`10053` last-msgs + `12009` last-seen).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PreloadConversResultDto {
     pub updated_threads: usize,
@@ -924,9 +919,9 @@ const HANGUL_T_BASE: u32 = 0x11A7;
 const HANGUL_L_COUNT: u32 = 19;
 const HANGUL_V_COUNT: u32 = 21;
 const HANGUL_T_COUNT: u32 = 28;
-const HANGUL_N_COUNT: u32 = HANGUL_V_COUNT * HANGUL_T_COUNT; // 588
-const HANGUL_S_COUNT: u32 = HANGUL_L_COUNT * HANGUL_N_COUNT; // 11_172
-const HANGUL_S_END: u32 = HANGUL_S_BASE + HANGUL_S_COUNT - 1; // 0xD7A3
+const HANGUL_N_COUNT: u32 = HANGUL_V_COUNT * HANGUL_T_COUNT;
+const HANGUL_S_COUNT: u32 = HANGUL_L_COUNT * HANGUL_N_COUNT;
+const HANGUL_S_END: u32 = HANGUL_S_BASE + HANGUL_S_COUNT - 1;
 
 const KOREAN_CHOSEONG: [char; 19] = [
     'ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ',
@@ -938,11 +933,6 @@ fn is_korean_choseong_char(ch: char) -> bool {
     KOREAN_CHOSEONG.contains(&ch)
 }
 
-/// Canonical Unicode Hangul Jamo composition pass (NFD -> NFC).
-///
-/// Composes `L` (`U+1100..=U+1112`) + `V` (`U+1161..=U+1175`) + optional `T`
-/// (`U+11A8..=U+11C2`), as well as precomposed `LV` + `T`, into precomposed
-/// Hangul syllables (`U+AC00..=U+D7A3`) without touching any other script.
 pub fn compose_hangul_nfc(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -981,8 +971,6 @@ pub fn compose_hangul_nfc(input: &str) -> String {
     out
 }
 
-/// Returns `true` if `s` contains Hangul (Syllables, Jamo, or Compatibility Jamo),
-/// CJK Unified Ideographs, or Japanese Hiragana/Katakana.
 pub fn contains_cjk_or_hangul(s: &str) -> bool {
     s.chars().any(|ch| {
         let cp = ch as u32;
@@ -995,9 +983,6 @@ pub fn contains_cjk_or_hangul(s: &str) -> bool {
     })
 }
 
-/// Maps each Hangul syllable (`U+AC00..=U+D7A3`, composing NFD Jamo first) to its
-/// compatibility initial consonant (`ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ`),
-/// preserving non-Hangul characters in place.
 pub fn extract_korean_choseong(s: &str) -> String {
     let composed = compose_hangul_nfc(s);
     let mut out = String::with_capacity(composed.len());
@@ -1015,8 +1000,6 @@ pub fn extract_korean_choseong(s: &str) -> String {
     out
 }
 
-/// Returns `true` when `s` has at least one non-whitespace character and every
-/// non-whitespace character is a Korean compatibility choseong consonant.
 pub fn is_korean_choseong_query(s: &str) -> bool {
     let mut has_choseong = false;
     for ch in s.chars() {
@@ -1031,13 +1014,10 @@ pub fn is_korean_choseong_query(s: &str) -> bool {
     has_choseong
 }
 
-/// Compose NFD Hangul to NFC, strip Latin/Vietnamese diacritics (both NFC and NFD
-/// combining marks `U+0300..=U+036F`), and lowercase for accent-insensitive search (`Ctrl+K`).
 pub fn strip_vi_accents(input: &str) -> String {
     let composed = compose_hangul_nfc(input);
     let mut out = String::with_capacity(composed.len());
     for ch in composed.chars() {
-        // Strip Latin combining diacritical marks (NFD Vietnamese/Latin) without touching Hangul/CJK.
         if ('\u{0300}'..='\u{036F}').contains(&ch) {
             continue;
         }
@@ -1069,9 +1049,6 @@ pub fn strip_vi_accents(input: &str) -> String {
     out
 }
 
-/// Formats an epoch timestamp (seconds or milliseconds) into a local-time,
-/// filename-safe `YYYY-MM-DD_HH-MM-SS` string. Falls back to the current local
-/// clock when `ts_ms <= 0` or out of representable range.
 pub fn format_local_filename_timestamp(ts_ms: i64) -> String {
     let norm_ms = parser::normalize_ts_ms(ts_ms);
     let dt = if norm_ms > 0 {
@@ -1193,50 +1170,41 @@ mod tests {
 
     #[test]
     fn compose_hangul_nfc_composes_nfd_jamo_and_lv_plus_t_without_corrupting_other_scripts() {
-        // "한글" decomposed as NFD Jamo: ᄒ (1112) ᅡ (1161) ᆫ (11AB) ᄀ (1100) ᅳ (1173) ᆯ (11AF)
         let nfd_hangul = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}";
         assert_eq!(compose_hangul_nfc(nfd_hangul), "한글");
 
-        // Precomposed LV ("하" = U+D558) + T (U+11AB) -> "한" (U+D55C)
         assert_eq!(compose_hangul_nfc("\u{D558}\u{11AB}"), "한");
 
-        // Already-composed LVT ("한") + stray T (U+11AB) must NOT double-compose
         assert_eq!(compose_hangul_nfc("한\u{11AB}"), "한\u{11AB}");
 
-        // Boundary syllables: first "가" (L=0,V=0) and last "힣" (L=18,V=20,T=27)
         assert_eq!(compose_hangul_nfc("\u{1100}\u{1161}"), "가");
         assert_eq!(compose_hangul_nfc("\u{1112}\u{1175}\u{11C2}"), "힣");
 
-        // Mixed Korean NFD + Vietnamese + ASCII + emoji preserved cleanly
         let mixed = "Hello \u{1112}\u{116C}\u{110B}\u{1174}\u{1109}\u{1175}\u{11AF} Nguyễn 🎉";
         assert_eq!(compose_hangul_nfc(mixed), "Hello 회의실 Nguyễn 🎉");
     }
 
     #[test]
     fn strip_vi_accents_handles_nfc_and_nfd_vietnamese_and_preserves_nfc_hangul() {
-        // NFC Vietnamese
         assert_eq!(strip_vi_accents("Nguyễn Văn Minh — Đà Nẵng"), "nguyen van minh — da nang");
-        // NFD Vietnamese (e + combining circumflex + combining dot below; a + combining acute)
         let nfd_vi = "Nguy\u{0065}\u{0302}\u{0303}n Va\u{0306}n \u{0110}u\u{031B}\u{0301}c";
         assert_eq!(strip_vi_accents(nfd_vi), "nguyen van duc");
-        // NFD Hangul normalizes to identical NFC Hangul without decomposing syllables
         let nfd_ko = "\u{1100}\u{1175}\u{11B7}\u{1106}\u{1175}\u{11AB}\u{1109}\u{116E}";
         assert_eq!(strip_vi_accents(nfd_ko), "김민수");
         assert_eq!(strip_vi_accents("김민수"), "김민수");
         assert_ne!(strip_vi_accents("안"), strip_vi_accents("아"));
-        // Mixed Korean NFD + Vietnamese NFD + English uppercase
         let mixed = "Team \u{1112}\u{116C}\u{110B}\u{1174} Ba\u{0301}o Ca\u{0301}o";
         assert_eq!(strip_vi_accents(mixed), "team 회의 bao cao");
     }
 
     #[test]
     fn contains_cjk_or_hangul_detects_hangul_cjk_and_kana_ranges() {
-        assert!(contains_cjk_or_hangul("김부장님")); // Hangul Syllables
-        assert!(contains_cjk_or_hangul("\u{1112}\u{1161}\u{11AB}")); // Hangul Jamo
-        assert!(contains_cjk_or_hangul("ㅎㅇ")); // Compatibility Jamo
-        assert!(contains_cjk_or_hangul("会議室")); // CJK Unified
-        assert!(contains_cjk_or_hangul("こんにちは")); // Hiragana
-        assert!(contains_cjk_or_hangul("カタカナ")); // Katakana
+        assert!(contains_cjk_or_hangul("김부장님"));
+        assert!(contains_cjk_or_hangul("\u{1112}\u{1161}\u{11AB}"));
+        assert!(contains_cjk_or_hangul("ㅎㅇ"));
+        assert!(contains_cjk_or_hangul("会議室"));
+        assert!(contains_cjk_or_hangul("こんにちは"));
+        assert!(contains_cjk_or_hangul("カタカナ"));
         assert!(contains_cjk_or_hangul("abc 한글 123"));
 
         assert!(!contains_cjk_or_hangul(""));
@@ -1250,15 +1218,12 @@ mod tests {
         assert_eq!(extract_korean_choseong("회의실"), "ㅎㅇㅅ");
         assert_eq!(extract_korean_choseong("회의실에서 만나요"), "ㅎㅇㅅㅇㅅ ㅁㄴㅇ");
         assert_eq!(extract_korean_choseong("김민수 부장님"), "ㄱㅁㅅ ㅂㅈㄴ");
-        // NFD Hangul input also composes and extracts identical choseong
         let nfd_hoeuishil = "\u{1112}\u{116C}\u{110B}\u{1174}\u{1109}\u{1175}\u{11AF}";
         assert_eq!(extract_korean_choseong(nfd_hoeuishil), "ㅎㅇㅅ");
-        // Verify all 19 choseong initials in order
         assert_eq!(
             extract_korean_choseong("가까나다따라마바빠사싸아자짜차카타파하"),
             "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
         );
-        // Non-Hangul text passes through untouched
         assert_eq!(extract_korean_choseong("Nguyễn 123"), "Nguyễn 123");
 
         assert!(is_korean_choseong_query("ㄱㅁㅅ"));
@@ -1270,8 +1235,8 @@ mod tests {
         assert!(!is_korean_choseong_query("   \t\n"));
         assert!(!is_korean_choseong_query("김민수"));
         assert!(!is_korean_choseong_query("ㄱㅁ1"));
-        assert!(!is_korean_choseong_query("ㅏㅓㅗㅜ")); // vowels, not choseong
-        assert!(!is_korean_choseong_query("ㄳ")); // compound jongseong, not choseong
+        assert!(!is_korean_choseong_query("ㅏㅓㅗㅜ"));
+        assert!(!is_korean_choseong_query("ㄳ"));
         assert!(!is_korean_choseong_query("hello"));
     }
 
@@ -1291,8 +1256,7 @@ mod tests {
 
     #[test]
     fn sanitize_text_styles_validates_tokens_clamps_utf16_and_caps_512() {
-        // 1. Valid tokens, case-normalized hex color, deduplication, and XSS/invalid stripping
-        let text = "Hello 😀 World"; // UTF-16 len: 6 ("Hello ") + 2 ("😀") + 6 (" World") = 14
+        let text = "Hello 😀 World";
         let utf16_len = text.encode_utf16().count();
         assert_eq!(utf16_len, 14);
 
@@ -1302,25 +1266,21 @@ mod tests {
                 len: 5,
                 st: "b, i, b, u, s, c_DB342E, c_db342e, f_18, ind_20, lst_1, br".into(),
             },
-            // XSS & out-of-range tokens mixed with one valid token
             TextStyleSpanDto {
                 start: 6,
-                len: 20, // clamps to 14 - 6 = 8
+                len: 20,
                 st: "<script>alert(1)</script>,javascript:void(0),f_9,f_49,f_014,c_fff,c_gggggg,c_123456;color:red,ind_5,ind_60,lst_3,lst_2,f_10,f_48,ind_10,ind_50".into(),
             },
-            // Only invalid tokens -> dropped
             TextStyleSpanDto {
                 start: 0,
                 len: 3,
                 st: "expression(alert(1)),url(https://evil.test),color:red".into(),
             },
-            // Zero length -> dropped
             TextStyleSpanDto {
                 start: 2,
                 len: 0,
                 st: "b".into(),
             },
-            // Start >= text_utf16_len -> dropped
             TextStyleSpanDto {
                 start: 14,
                 len: 1,
@@ -1352,10 +1312,8 @@ mod tests {
             }
         );
 
-        // 2. Empty text always returns empty
         assert!(sanitize_text_styles(&input, 0).is_empty());
 
-        // 3. Hard cap at 512 spans
         let many: Vec<TextStyleSpanDto> = (0..600)
             .map(|i| TextStyleSpanDto {
                 start: i % 10,
@@ -1366,7 +1324,6 @@ mod tests {
         let capped = sanitize_text_styles(&many, 20);
         assert_eq!(capped.len(), MAX_TEXT_STYLE_SPANS);
 
-        // 4. MessageDto omits text_styles when None and roundtrips when Some
         let plain_dto = MessageDto {
             msg_id: "m1".into(),
             text: "hi".into(),

@@ -1,5 +1,3 @@
-//! Standalone CLI entrypoint for `teza-hub`.
-
 use std::net::SocketAddr;
 
 use anyhow::Result;

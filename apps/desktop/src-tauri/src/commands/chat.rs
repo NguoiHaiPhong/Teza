@@ -1,5 +1,3 @@
-//! Authentication, thread management, messaging, reminders, polls, stickers, GIFs, contact cards, search, and schedules.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -165,7 +163,6 @@ fn spawn_authenticated_background_boot(
                     }
                 }
 
-                // Best-effort initial sync of disappearing-message (TTL) settings per thread.
                 if is_same_epoch() {
                     if let Ok(ttl_map) = autodelete::get_autodelete_convers(&sess_snapshot).await {
                         if is_same_epoch() {
@@ -309,9 +306,6 @@ pub(crate) async fn auth_get_status(app: AppHandle, state: State<'_, AppState>) 
         return Ok(AuthStatusDto::NeedsQr);
     }
 
-    // Local-first startup: return the cached authenticated profile immediately (< 1ms) so
-    // the UI renders local SQLite threads & history without blocking on a Zalo HTTPS roundtrip,
-    // while verifying the session and launching WS / Call services asynchronously in the background.
     spawn_authenticated_background_boot(app, &state, profile.clone(), sess_snapshot);
 
     Ok(AuthStatusDto::Authenticated { profile })
@@ -322,8 +316,6 @@ pub(crate) async fn auth_start_qr(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<QrStartDto, String> {
-    // #50b: Monotonic generation prevents concurrent `auth_start_qr` calls from leaking
-    // an older polling task or emitting stale `core://auth-error` / `core://auth-authenticated`.
     let my_gen = state.qr_generation.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(prev) = state.qr_task.lock().await.take() {
         prev.abort();
@@ -359,7 +351,6 @@ pub(crate) async fn auth_start_qr(
 
     let mut qr_guard = state.qr_task.lock().await;
     if qr_gen_arc.load(Ordering::SeqCst) != my_gen {
-        // Superseded by a newer `auth_start_qr` or `auth_logout` while `request_qr().await` ran.
         return Ok(dto);
     }
     if let Some(prev) = qr_guard.take() {
@@ -427,7 +418,6 @@ pub(crate) async fn auth_start_qr(
                     prev_vault.flush_access_touches(&store_arc).await;
                     let db_path = paths.history_db(Some(&profile.uid));
                     rebind_store_and_reader(&store_arc, &store_reader_arc, &db_path, true).await;
-                    // Fresh QR session starts a fresh server-side WS queue; clear stale cursors.
                     {
                         let store = store_arc.lock().await;
                         let _ = store.clear_ws_queue_cursors();
@@ -1406,8 +1396,6 @@ pub(crate) fn extract_created_remote_label_id(
         }
     }
     if let Some(ld) = data.get("labelData") {
-        // Match Zalo PC `_parseLabelData`: `labelData` can be a JSON string or raw value,
-        // and either a single label object or an array containing all account labels.
         let parsed_owned;
         let resolved = match ld {
             serde_json::Value::String(s) => {
@@ -3252,8 +3240,6 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
         return None;
     }
 
-    // Recover preview-vs-messages gaps via `get_last_msgs` (especially for 1-1 Direct chats
-    // where `/api/cm/getrecentv2` returns empty / error_code 10002 or -69).
     let needs_last_msgs_recovery = {
         let store = ctx.store.lock().await;
         if !is_same_epoch() {
@@ -3779,8 +3765,6 @@ pub(crate) async fn messages_list_pinned(
                 if present.contains(&pm.msg_id) {
                     continue;
                 }
-                // Respect local recall/delete if row exists in SQLite; otherwise still display
-                // the active Zalo pinned banner even when older than local clear-history watermark.
                 let is_recalled_locally = reader
                     .get_message(&tid, &pm.msg_id)
                     .ok()
@@ -4281,8 +4265,6 @@ pub(crate) async fn message_forward(
         sess.clone_shallow()
     };
 
-    // Fast path (Phase B4): Try native Zalo PC server-side `/api/{message,group}/forward` first
-    // (zero download / zero re-upload). Falls through to local re-upload if unsupported or failed.
     if sess_snapshot.is_authenticated()
         && messaging::build_native_forward_msg_type_and_info(&src).is_some()
     {
@@ -4330,7 +4312,6 @@ pub(crate) async fn message_forward(
         "chat.sticker" | "sticker" | "4" | "13" | "35" | "36"
     ) || mt_lower.contains("sticker");
 
-    // Branch A — Sticker
     if is_sticker {
         if let Some((cate_id, sticker_id, sticker_type)) =
             messaging::parse_sticker_ids_and_type_from_message(
@@ -4402,7 +4383,6 @@ pub(crate) async fn message_forward(
         return Err("Không xác định được mã nhãn dán để chuyển tiếp".into());
     }
 
-    // Branch B — Real Media / File Attachment
     let forward_att_name_for_check =
         effective_forward_attachment_name(src.attachment_name.as_deref(), source_media_rec.as_ref());
     if messaging::is_forwardable_media_message(
@@ -4683,7 +4663,6 @@ pub(crate) async fn message_forward(
         return Ok(saved);
     }
 
-    // Branch C — Text / Links / Cards (never append CDN thumbnail URLs)
     let recovered_link_fallback = {
         let trimmed = src.text.trim();
         let is_placeholder = trimmed.is_empty()
@@ -5114,7 +5093,6 @@ pub(crate) async fn message_toggle_pin(
     Ok(updated)
 }
 
-/// Multi-recipient native forward (`POST /api/{message,group}/mforward`, zero re-upload).
 #[tauri::command]
 pub(crate) async fn messages_forward_batch(
     app: AppHandle,
@@ -5219,7 +5197,6 @@ pub(crate) async fn messages_forward_batch(
             }
         }
     }
-    // Fallback per missing/failed target ONLY via `message_forward`
     for (tid, _, _) in targets {
         if succeeded_tids.contains(&tid) {
             continue;
@@ -5302,7 +5279,6 @@ pub(crate) async fn contact_set_alias(
             .flatten()
     };
     if let Some(mut updated) = updated_thread {
-        // Fallback ONLY if clearing an alias on a brand-new row whose `original_name` was never populated.
         if clean_alias.is_empty() && updated.original_name.trim().is_empty() {
             let mut restored_name: Option<String> = None;
             if sess_snapshot.is_authenticated() {
@@ -5979,7 +5955,6 @@ async fn resolve_local_sticker_suggest_fallback(
         push_key(&folded);
     }
 
-    // 1. Lazy-load persisted SQLite suggest index into RAM cache once per account epoch
     let cached_index = {
         let mut cache = state.account.sticker_cache.lock().await;
         cache.ensure_epoch(epoch);
@@ -6016,7 +5991,6 @@ async fn resolve_local_sticker_suggest_fallback(
         }
     }
 
-    // 2. Match installed / cached sticker pack names & descriptions locally
     let search_terms: Vec<String> = lookup_keys
         .iter()
         .map(|k| messaging::fold_vietnamese_for_search(k))
@@ -6086,8 +6060,6 @@ async fn resolve_local_sticker_suggest_fallback(
         }
     }
 
-    // 3. Last-resort offline fallback for recognized common emotion triggers ONLY:
-    // surface the user's own recently used stickers so normal non-emotion messages never spam unrelated stickers.
     if out.is_empty() && bucket.is_some() {
         let recent_cap = limit.min(12);
         let store = state.store.lock().await;
@@ -6502,7 +6474,6 @@ pub(crate) async fn sticker_detail_get(
     }
     let epoch = state.account.current_epoch();
 
-    // 1. RAM cache hit
     {
         let mut cache = state.account.sticker_cache.lock().await;
         cache.ensure_epoch(epoch);
@@ -6511,7 +6482,6 @@ pub(crate) async fn sticker_detail_get(
         }
     }
 
-    // 2. Encrypted SQLite `main.sticker_cache` hit
     {
         let reader = state.account.store_reader.read().await.clone();
         if let Ok(Some(hit)) = reader.get_cached_sticker(sticker_id) {
@@ -6523,7 +6493,6 @@ pub(crate) async fn sticker_detail_get(
         }
     }
 
-    // 3. Remote fetch (`GET /api/message/sticker/sticker_detail`, `11279`)
     let sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
@@ -6545,7 +6514,6 @@ pub(crate) async fn sticker_detail_get(
                 if let Some(reason) = handle_sticker_session_expired(&app, &state, &err).await {
                     return Err(reason);
                 }
-                // Graceful static fallback when offline or deleted sticker
             }
         }
     }
@@ -7383,7 +7351,6 @@ pub(crate) async fn schedule_update(
             } else if want_snapshot
                 && existing.as_ref().is_some_and(|cur| !cur.snapshot_attachment)
             {
-                // Same source path, user just opted into creating a frozen snapshot copy.
                 let src_path = Path::new(trimmed);
                 let (snap_path, orig_name) =
                     crate::scheduler::create_attachment_snapshot(&state.paths.root, src_path)
@@ -7395,7 +7362,6 @@ pub(crate) async fn schedule_update(
             }
         }
     } else if input.snapshot_attachment == Some(true) {
-        // User toggled snapshot ON without re-picking attachment path.
         if let Some(ref cur) = existing {
             if !cur.snapshot_attachment && !cur.attachment_path.trim().is_empty() {
                 let (snap_path, orig_name) = crate::scheduler::create_attachment_snapshot(
@@ -8179,7 +8145,6 @@ mod tests {
             ..Default::default()
         };
 
-        // Stored non-text msg_type wins over generic fallback; valid JSON object passes through.
         let (mt, att) = resolve_quote_send_meta(
             &quoted,
             Some("chat.text"),
@@ -8191,13 +8156,11 @@ mod tests {
             Some(r#"{"href":"https://f5-zpg-r.zdn.vn/a.jpg"}"#)
         );
 
-        // Generic stored chat.text accepts caller override; invalid JSON falls back to None.
         quoted.msg_type = "chat.text".into();
         let (mt2, att2) = resolve_quote_send_meta(&quoted, Some("chat.file"), Some("not-json"));
         assert_eq!(mt2.as_deref(), Some("chat.file"));
         assert!(att2.is_none());
 
-        // Delete owner resolution: outgoing -> my_uid, incoming DM -> sender or thread_id, group -> sender.
         assert_eq!(
             resolve_delete_owner_id(Some("me"), true, "999", ThreadKind::Direct, "12345"),
             "12345"
@@ -8221,19 +8184,16 @@ mod tests {
         let raw = "  Hello World  ";
         let trimmed = raw.trim();
         let styles = vec![
-            // Entirely inside leading spaces -> dropped
             TextStyleSpanDto {
                 start: 0,
                 len: 2,
                 st: "b".into(),
             },
-            // Starts inside leading spaces and crosses into "Hello" -> shifts to 0..5
             TextStyleSpanDto {
                 start: 1,
                 len: 6,
                 st: "b,c_DB342E,bad_tok".into(),
             },
-            // Extends into trailing spaces -> clamps to end of trimmed text (6..11)
             TextStyleSpanDto {
                 start: 8,
                 len: 7,
@@ -8294,7 +8254,6 @@ mod tests {
                 ttl_ms: 0,
             })
             .unwrap();
-        // Existing synthetic optimistic reminder with older ts
         store
             .upsert_message(&MessageDto {
                 msg_id: "rem-9901".into(),

@@ -29,7 +29,7 @@ import {
 import { markOutboxFailed, upsertOutboxEntry, type OutboxByThread } from "../src/utils/outboxState.ts";
 import { upsertMsg } from "../src/utils/threadState.ts";
 
-test("parseStyleTokens enforces strict Zalo PC 26.11.12 allowlist and rejects XSS/invalid tokens", () => {
+test("parseStyleTokens enforces strict rich-text style allowlist and rejects XSS/invalid tokens", () => {
   const valid = parseStyleTokens(" B , i, u, s, f_18, c_DB342E, lst_1, ind_20, br ");
   assert.equal(valid.bold, true);
   assert.equal(valid.italic, true);
@@ -57,19 +57,18 @@ test("parseStyleTokens enforces strict Zalo PC 26.11.12 allowlist and rejects XS
 test("sanitizeTextStyleSpans clamps UTF-16 bounds, merges adjacent identical spans, preserves whole-line list spans, and caps at 512", () => {
   const text = "Hello world";
   const cleaned = sanitizeTextStyleSpans(text, [
-    { start: -5, len: 8, st: "b" }, // clamps to 0..3
-    { start: 3, len: 2, st: "b" }, // merges adjacent 0..5
-    { start: 0, len: 99, st: "lst_1" }, // clamps to 0..11, kept whole-line!
-    { start: 5, len: 0, st: "i" }, // dropped (zero len)
-    { start: 2, len: 3, st: "c_javascript:alert(1)" }, // dropped (invalid token)
-    { start: Number.NaN, len: 2, st: "u" }, // dropped (non-finite)
+    { start: -5, len: 8, st: "b" },
+    { start: 3, len: 2, st: "b" },
+    { start: 0, len: 99, st: "lst_1" },
+    { start: 5, len: 0, st: "i" },
+    { start: 2, len: 3, st: "c_javascript:alert(1)" },
+    { start: Number.NaN, len: 2, st: "u" },
   ]);
   assert.deepEqual(cleaned, [
     { start: 0, len: 11, st: "lst_1" },
     { start: 0, len: 5, st: "b" },
   ]);
 
-  // Cap at MAX_TEXT_STYLE_SPANS (512)
   const longText = "a ".repeat(600);
   const manySpans: TextStyleSpanDto[] = [];
   for (let i = 0; i < 600; i++) {
@@ -92,41 +91,35 @@ test("shiftStyleSpansForTrim shifts spans accurately when both leading and trail
 });
 
 test("adjustStyleSpansForEdit shifts, expands, shrinks, and handles Vietnamese diacritics & emoji surrogate pairs", () => {
-  // 1. Insert before
   const s1 = adjustStyleSpansForEdit("world", "hello world", [{ start: 0, len: 5, st: "b" }]);
   assert.deepEqual(s1, [{ start: 6, len: 5, st: "b" }]);
 
-  // 2. Insert inside
   const s2 = adjustStyleSpansForEdit("hello", "heXYZllo", [{ start: 0, len: 5, st: "b" }]);
   assert.deepEqual(s2, [{ start: 0, len: 8, st: "b" }]);
 
-  // 3. Typing right after an inline span does not bleed style onto subsequent plain text
   const s3 = adjustStyleSpansForEdit("hello", "hello world", [{ start: 0, len: 5, st: "b" }]);
   assert.deepEqual(s3, [{ start: 0, len: 5, st: "b" }]);
 
-  // 4. Delete across left & right boundaries
   const s4 = adjustStyleSpansForEdit("abcdef", "af", [{ start: 1, len: 4, st: "u" }]);
   assert.deepEqual(s4, []);
   const s5 = adjustStyleSpansForEdit("abcdef", "abef", [
-    { start: 0, len: 3, st: "b" }, // "abc" -> "ab"
-    { start: 3, len: 3, st: "i" }, // "def" -> "ef"
+    { start: 0, len: 3, st: "b" },
+    { start: 3, len: 3, st: "i" },
   ]);
   assert.deepEqual(s5, [
     { start: 0, len: 2, st: "b" },
     { start: 2, len: 2, st: "i" },
   ]);
 
-  // 5. Vietnamese diacritics + emoji surrogate pairs (👋 has UTF-16 length 2)
   const prevVi = "Xin chào 👋 bạn";
-  const emojiStart = prevVi.indexOf("👋"); // 9
-  const emojiSpan: TextStyleSpanDto[] = [{ start: emojiStart, len: 6, st: "b,c_0068ff" }]; // "👋 bạn"
+  const emojiStart = prevVi.indexOf("👋");
+  const emojiSpan: TextStyleSpanDto[] = [{ start: emojiStart, len: 6, st: "b,c_0068ff" }];
   const afterInsertBefore = adjustStyleSpansForEdit(prevVi, "🎉 " + prevVi, emojiSpan);
   assert.deepEqual(afterInsertBefore, [{ start: emojiStart + 3, len: 6, st: "b,c_0068ff" }]);
 
   const afterInsertInside = adjustStyleSpansForEdit(prevVi, "Xin chào 👋 rất bạn", emojiSpan);
   assert.deepEqual(afterInsertInside, [{ start: emojiStart, len: 10, st: "b,c_0068ff" }]);
 
-  // 6. Block span expands while typing on same line and splits cleanly on Enter
   const listExpanded = adjustStyleSpansForEdit("Mục 1", "Mục 1 mới", [{ start: 0, len: 5, st: "lst_1" }]);
   assert.deepEqual(listExpanded, [{ start: 0, len: 9, st: "lst_1" }]);
   const listSplit = adjustStyleSpansForEdit("Mục 1", "Mục\n1", [{ start: 0, len: 5, st: "lst_1" }]);
@@ -140,36 +133,30 @@ test("inline, color, fontSize, list, indent, clear, and getActiveFormatState ope
   const text = "Dòng một\nDòng hai";
   let spans: TextStyleSpanDto[] = [];
 
-  // Toggle bold on "Dòng" (0..4)
   spans = toggleInlineStyleOnRange(text, spans, 0, 4, "b");
   assert.deepEqual(spans, [{ start: 0, len: 4, st: "b" }]);
   assert.equal(getActiveFormatState(text, spans, 0, 4).bold, true);
-  assert.equal(getActiveFormatState(text, spans, 2, 2).bold, true); // collapsed cursor inside bold
-  assert.equal(getActiveFormatState(text, spans, 0, 8).bold, false); // only half covered
+  assert.equal(getActiveFormatState(text, spans, 2, 2).bold, true);
+  assert.equal(getActiveFormatState(text, spans, 0, 8).bold, false);
 
-  // Toggle bold across 0..8 fills remaining chars; toggling again clears 0..8
   spans = toggleInlineStyleOnRange(text, spans, 0, 8, "b");
   assert.deepEqual(spans, [{ start: 0, len: 8, st: "b" }]);
   spans = toggleInlineStyleOnRange(text, spans, 0, 8, "b");
   assert.deepEqual(spans, []);
 
-  // Color & fontSize
   spans = setColorOnRange(text, spans, 0, 8, "#DB342E");
   spans = setFontSizeOnRange(text, spans, 0, 8, 22);
   let state = getActiveFormatState(text, spans, 0, 8);
   assert.equal(state.color, "db342e");
   assert.equal(state.fontSize, 22);
 
-  // Invalid color rejected
   spans = setColorOnRange(text, spans, 0, 8, "javascript:alert(1)");
   assert.equal(getActiveFormatState(text, spans, 0, 8).color, "db342e");
 
-  // Clear color & font size with null
   spans = setColorOnRange(text, spans, 0, 8, null);
   spans = setFontSizeOnRange(text, spans, 0, 8, null);
   assert.deepEqual(spans, []);
 
-  // Multi-line list toggle: apply lst_1 -> switch to lst_2 -> toggle off
   spans = toggleLineListStyle(text, spans, 2, 12, "lst_1");
   assert.deepEqual(spans, [
     { start: 0, len: 8, st: "lst_1" },
@@ -183,7 +170,6 @@ test("inline, color, fontSize, list, indent, clear, and getActiveFormatState ope
   spans = toggleLineListStyle(text, spans, 2, 12, "lst_2");
   assert.deepEqual(spans, []);
 
-  // Indent stepping 0 -> 1 -> 2 -> ... -> 5 (clamped) -> down to 0
   for (let step = 1; step <= 6; step++) {
     spans = adjustLineIndent(text, spans, 0, 0, 1);
     assert.equal(getActiveFormatState(text, spans, 0, 0).indentLevel, Math.min(5, step));
@@ -195,7 +181,6 @@ test("inline, color, fontSize, list, indent, clear, and getActiveFormatState ope
   }
   assert.deepEqual(spans, []);
 
-  // Clear styles in range preserves styles outside range
   spans = toggleInlineStyleOnRange(text, [], 0, 17, "i");
   spans = toggleLineListStyle(text, spans, 0, 17, "lst_1");
   spans = clearStylesInRange(text, spans, 0, 8);
@@ -206,7 +191,6 @@ test("inline, color, fontSize, list, indent, clear, and getActiveFormatState ope
 });
 
 test("convertMarkdownToZaloRichText converts inline & list Markdown, remaps mentions & existing styles, and protects code/URLs/snake_case", () => {
-  // 1. Inline styles + mention offset remapping + existing explicit color span
   const input1 = "Chào **@An** và *nhóm* __Teza__ ~~cũ~~!";
   const anPos = input1.indexOf("@An");
   const mentions1: OutgoingMention[] = [{ pos: anPos, len: 3, uid: "u2", type: 0 }];
@@ -224,7 +208,6 @@ test("convertMarkdownToZaloRichText converts inline & list Markdown, remaps ment
     { start: 22, len: 2, st: "s" },
   ]);
 
-  // 2. Bullet & ordered lists + nested indent
   const input2 = "- Mục **A**\n  - Con B\n1. Bước 1\n2. Bước 2";
   const res2 = convertMarkdownToZaloRichText(input2);
   assert.equal(res2.text, "Mục A\nCon B\nBước 1\nBước 2");
@@ -236,7 +219,6 @@ test("convertMarkdownToZaloRichText converts inline & list Markdown, remaps ment
     { start: 19, len: 6, st: "lst_2" },
   ]);
 
-  // 3. URLs, snake_case, mid-word asterisks, arithmetic, and unmatched markers are untouched
   const safeText =
     "Xem https://example.com/**path**/foo_bar/a*b*c và foo_bar_baz cùng foo__bar__baz và foo*bar*baz và 2 * 3 * 4 và *unmatched";
   const resSafe = convertMarkdownToZaloRichText(safeText);
@@ -244,7 +226,6 @@ test("convertMarkdownToZaloRichText converts inline & list Markdown, remaps ment
   assert.deepEqual(resSafe.styles, []);
   assert.equal(hasConvertibleMarkdown(safeText), false);
 
-  // 4. Fenced code blocks & inline code are preserved untouched while surrounding Markdown converts
   const codeMsg = "**Chú ý:** chạy `npm **run** dev`\n```ts\nconst a = **1**;\n- not_a_list\n```\n*Xong*";
   const resCode = convertMarkdownToZaloRichText(codeMsg);
   assert.equal(
@@ -261,9 +242,9 @@ test("convertMarkdownToZaloRichText converts inline & list Markdown, remaps ment
 test("buildRichTextBlocks groups consecutive bullet/ordered lists with indents and clamps fontSize to 12..=24px", () => {
   const text = "Tiêu đề\nMục 1\nMục con\nBước 1\nBước 2";
   const spans: TextStyleSpanDto[] = [
-    { start: 0, len: 7, st: "b,f_40,c_0068ff" }, // f_40 clamped to 24px
+    { start: 0, len: 7, st: "b,f_40,c_0068ff" },
     { start: 8, len: 5, st: "lst_1" },
-    { start: 8, len: 3, st: "f_10" }, // f_10 clamped to 12px
+    { start: 8, len: 3, st: "f_10" },
     { start: 14, len: 7, st: "lst_1,ind_20" },
     { start: 22, len: 6, st: "lst_2" },
     { start: 29, len: 6, st: "lst_2,ind_10" },
@@ -316,7 +297,6 @@ test("splitMessageCodeSegments parses fenced code blocks and inline code with ex
     assert.equal(segs[5].code, "echo ok");
   }
 
-  // Unclosed fence stays plain text
   const unclosed = "```ts\nconst x = 1;";
   const unclosedSegs = splitMessageCodeSegments(unclosed);
   assert.deepEqual(unclosedSegs, [{ kind: "text", text: unclosed, start: 0, end: unclosed.length }]);
@@ -435,7 +415,6 @@ test("prepareComposerRichTextSubmit preserves both styles and outgoing mentions 
     );
   }
 
-  // Dropdown-selected duplicate display name retains exact UID even after trim + retro + Markdown
   const dupRes = prepareComposerRichTextSubmit({
     rawText: "  :-) **@An** xin chào :D  ",
     completedMentions: [{ start: 8, text: "@An ", userId: "1002", isAll: false }],
@@ -449,7 +428,6 @@ test("prepareComposerRichTextSubmit preserves both styles and outgoing mentions 
 });
 
 test("convertRetroShortcutsPreservingStyles preserves intervening styles across multiple non-contiguous shortcuts", () => {
-  // Exact scenario from audit: ":) Hello World :D" with Bold on "Hello World"
   const raw1 = ":) Hello World :D";
   const boldStart1 = raw1.indexOf("Hello World");
   const res1 = convertRetroShortcutsPreservingStyles(raw1, [
@@ -462,7 +440,6 @@ test("convertRetroShortcutsPreservingStyles preserves intervening styles across 
     "Hello World",
   );
 
-  // Length-changing shortcuts (3 chars -> 2 UTF-16, 5 chars -> 2 UTF-16) shift styles accurately
   const raw2 = ":-) Hello World :-)))";
   const boldStart2 = raw2.indexOf("Hello World");
   const res2 = convertRetroShortcutsPreservingStyles(raw2, [
@@ -477,7 +454,6 @@ test("convertRetroShortcutsPreservingStyles preserves intervening styles across 
   assert.equal(res2.text.slice(res2.styles[0].start, res2.styles[0].start + res2.styles[0].len), "😀");
   assert.equal(res2.text.slice(res2.styles[1].start, res2.styles[1].start + res2.styles[1].len), "Hello World");
 
-  // Custom converter callback also preserves non-contiguous styles
   const customRes = convertRetroShortcutsPreservingStyles(
     ":) Hello World :D",
     [{ start: 3, len: 11, st: "i" }],
@@ -503,7 +479,6 @@ test("remapStyleSpansForNfc remaps NFD Vietnamese offsets cleanly to NFC", () =>
   assert.equal(res.text.slice(res.styles[0].start, res.styles[0].start + res.styles[0].len), "Tiếng");
   assert.equal(res.text.slice(res.styles[1].start, res.styles[1].start + res.styles[1].len), "bold");
 
-  // End-to-end submit pipeline with NFD Vietnamese + bold + mention
   const submitted = prepareComposerRichTextSubmit({
     rawText: `  ${nfd} @An  `,
     rawStyles: [{ start: 2 + boldStart, len: 4, st: "b" }],
@@ -516,7 +491,6 @@ test("remapStyleSpansForNfc remaps NFD Vietnamese offsets cleanly to NFC", () =>
 });
 
 test("sliceInlineRunsForSubrange intersects inline runs cleanly inside URLs, mentions, and highlights crossing style boundaries", () => {
-  // 1. Style boundary inside a URL: bold on "https://exam", normal on "ple.com/path"
   const urlLine = "Xem https://example.com/path nhé";
   const urlStart = urlLine.indexOf("https://");
   const urlEnd = urlStart + "https://example.com/path".length;
@@ -535,7 +509,6 @@ test("sliceInlineRunsForSubrange intersects inline runs cleanly inside URLs, men
     assert.equal(urlSlices.map((r) => r.text).join(""), "https://example.com/path");
   }
 
-  // 2. Search highlight "hello world" spanning bold "hello" + plain " world"
   const hiLine = "hello world!";
   const hiBlocks = buildRichTextBlocks(hiLine, [{ start: 0, len: 5, st: "b,c_0068ff" }]);
   if (hiBlocks[0].kind === "paragraph") {
@@ -548,7 +521,6 @@ test("sliceInlineRunsForSubrange intersects inline runs cleanly inside URLs, men
     assert.equal(hiSlices[1].bold, false);
   }
 
-  // 3. Mention "@Nguyễn Văn Bình" crossing bold & italic runs
   const mLine = "Gọi @Nguyễn Văn Bình nhé";
   const mStart = mLine.indexOf("@Nguyễn");
   const mEnd = mStart + "@Nguyễn Văn Bình".length;
@@ -568,12 +540,11 @@ test("sliceInlineRunsForSubrange intersects inline runs cleanly inside URLs, men
   }
 });
 
-test("buildRichTextBlocks snaps mid-surrogate offsets cleanly and merges Zalo PC br continuation list lines", () => {
-  // 1. Mid-surrogate snapping on "A😀B" (emoji occupies indices 1..3)
+test("buildRichTextBlocks snaps mid-surrogate offsets cleanly and merges br continuation list lines", () => {
   const emojiText = "A😀B";
   const sanitized = sanitizeTextStyleSpans(emojiText, [
-    { start: 0, len: 2, st: "b" }, // ends mid-surrogate -> snaps to 0..3 ("A😀")
-    { start: 2, len: 2, st: "i" }, // starts mid-surrogate -> snaps to 1..4 ("😀B")
+    { start: 0, len: 2, st: "b" },
+    { start: 2, len: 2, st: "i" },
   ]);
   assert.deepEqual(sanitized, [
     { start: 0, len: 1, st: "b" },
@@ -581,7 +552,7 @@ test("buildRichTextBlocks snaps mid-surrogate offsets cleanly and merges Zalo PC
     { start: 3, len: 1, st: "i" },
   ]);
   const emojiBlocks = buildRichTextBlocks(emojiText, [
-    { start: 1, len: 1, st: "b" }, // targets only high surrogate -> expands to full emoji 1..3
+    { start: 1, len: 1, st: "b" },
   ]);
   assert.equal(emojiBlocks.length, 1);
   if (emojiBlocks[0].kind === "paragraph") {
@@ -594,19 +565,17 @@ test("buildRichTextBlocks snaps mid-surrogate offsets cleanly and merges Zalo PC
       ],
     );
     for (const run of emojiBlocks[0].runs) {
-      // Zero lone surrogates in any emitted run
       assert.equal(run.text.isWellFormed(), true);
     }
   }
 
-  // 2. Zalo PC `br` continuation line inside an ordered list merges into preceding <li>
   const listText = "Bước 1\nChi tiết bước 1\nBước 2";
-  const brNewlinePos = listText.indexOf("\n"); // 6
+  const brNewlinePos = listText.indexOf("\n");
   const step2Start = listText.indexOf("Bước 2");
   const brBlocks = buildRichTextBlocks(listText, [
     { start: 0, len: 6, st: "lst_2" },
     { start: brNewlinePos, len: 1, st: "br" },
-    { start: 7, len: 8, st: "i" }, // "Chi tiết" italic on continuation line
+    { start: 7, len: 8, st: "i" },
     { start: step2Start, len: 6, st: "lst_2" },
   ]);
   assert.equal(brBlocks.length, 1);
@@ -623,7 +592,6 @@ test("buildRichTextBlocks snaps mid-surrogate offsets cleanly and merges Zalo PC
     assert.equal(brBlocks[0].items[1].runs.map((r) => r.text).join(""), "Bước 2");
   }
 
-  // 3. `br` token placed directly on the continuation line itself also merges into preceding <li>
   const brLineBlocks = buildRichTextBlocks(listText, [
     { start: 0, len: 6, st: "lst_1" },
     { start: 7, len: 15, st: "br" },

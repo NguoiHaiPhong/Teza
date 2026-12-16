@@ -304,7 +304,6 @@ export default function MediaHubModal({
       }
       setThreadStorageMap(map);
     } catch {
-      // Non-fatal metadata load
     }
   }, []);
 
@@ -639,7 +638,6 @@ export default function MediaHubModal({
           color: "var(--text-primary)",
         }}
       >
-        {/* Header */}
         <div
           className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
           style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -687,7 +685,6 @@ export default function MediaHubModal({
           </div>
         </div>
 
-        {/* Category tabs + Filter toolbar */}
         <div
           className="space-y-2.5 px-5 py-3"
           style={{ borderBottom: "1px solid var(--border-subtle)", background: "var(--bg-sidebar)" }}
@@ -738,7 +735,6 @@ export default function MediaHubModal({
           </div>
 
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
-            {/* Search */}
             <div
               className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 sm:col-span-4"
               style={{ background: "var(--bg-surface)", border: "1px solid var(--border-subtle)" }}
@@ -762,7 +758,6 @@ export default function MediaHubModal({
               )}
             </div>
 
-            {/* Thread filter */}
             <select
               value={threadId}
               onChange={(e) => {
@@ -785,7 +780,6 @@ export default function MediaHubModal({
               ))}
             </select>
 
-            {/* Sender filter */}
             <select
               value={senderId}
               onChange={(e) => setSenderId(e.target.value)}
@@ -804,7 +798,6 @@ export default function MediaHubModal({
               ))}
             </select>
 
-            {/* Min size + Local only */}
             <div className="flex items-center gap-1.5 sm:col-span-3">
               <select
                 value={minSizeBytes}
@@ -841,7 +834,6 @@ export default function MediaHubModal({
             </div>
           </div>
 
-          {/* Bulk selection action bar */}
           {selectMode && (
             <div
               className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
@@ -895,7 +887,6 @@ export default function MediaHubModal({
           )}
         </div>
 
-        {/* Inline 2-step cache eviction confirmation banner */}
         {pendingEvictItems && pendingEvictItems.length > 0 && (
           <div
             role="alertdialog"
@@ -954,7 +945,6 @@ export default function MediaHubModal({
           </div>
         )}
 
-        {/* Body */}
         <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
           {loading && items.length === 0 ? (
             <div className="flex h-48 flex-col items-center justify-center gap-2 text-xs opacity-70">
@@ -1034,7 +1024,6 @@ export default function MediaHubModal({
                         )
                       )}
 
-                      {/* Top badges */}
                       <div className="absolute left-1.5 top-1.5 flex items-center gap-1">
                         {selectMode && (
                           <span
@@ -1142,7 +1131,6 @@ export default function MediaHubModal({
                       </button>
                     )}
 
-                    {/* Preview / Icon */}
                     <button
                       type="button"
                       onClick={() => handleOpenItemPrimary(item)}
@@ -1172,7 +1160,6 @@ export default function MediaHubModal({
                       )}
                     </button>
 
-                    {/* Details */}
                     <button
                       type="button"
                       onClick={() => handleOpenItemPrimary(item)}
@@ -1239,7 +1226,6 @@ export default function MediaHubModal({
                       </div>
                     </button>
 
-                    {/* Row quick actions */}
                     <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
@@ -1353,7 +1339,6 @@ export default function MediaHubModal({
           )}
         </div>
 
-        {/* Inline voice playback bar */}
         {activeVoiceItem && activeVoiceItem.attachment_url && (
           <div
             data-testid="media-hub-voice-player"
@@ -1449,7 +1434,6 @@ export default function MediaHubModal({
           </div>
         )}
 
-        {/* Footer */}
         <div
           className="flex flex-wrap items-center justify-between gap-2 px-5 py-2.5 text-[11.5px]"
           style={{
@@ -1468,7 +1452,6 @@ export default function MediaHubModal({
         </div>
       </div>
 
-      {/* Right-click context menu */}
       {contextMenu && (
         <div
           data-teza-floating-popup="true"

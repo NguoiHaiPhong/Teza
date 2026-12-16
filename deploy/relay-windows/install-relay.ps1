@@ -10,7 +10,6 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Verify Administrator privilege
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Error "Vui long mo PowerShell voi quyen Administrator de cai dat LiteChat Relay."
@@ -66,10 +65,8 @@ $json = $cfg | ConvertTo-Json -Depth 3
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($configPath, $json, $utf8NoBom)
 
-# Lock permissions to SYSTEM and Builtin Administrators only
 icacls $installDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
 
-# Configure Windows Firewall rule
 Get-NetFirewallRule -DisplayName "LiteChat Relay Proxy*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
 if ($AllowedSubnet -eq "Any") {
     New-NetFirewallRule -DisplayName $fwRuleName -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile Private,Domain,Public | Out-Null
@@ -77,7 +74,6 @@ if ($AllowedSubnet -eq "Any") {
     New-NetFirewallRule -DisplayName $fwRuleName -Direction Inbound -Protocol TCP -LocalPort $Port -RemoteAddress $AllowedSubnet -Action Allow -Profile Private,Domain,Public | Out-Null
 }
 
-# Register Scheduled Task running silently as SYSTEM at boot
 $action = New-ScheduledTaskAction -Execute $targetExe -Argument "--config `"$configPath`"" -WorkingDirectory $installDir
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $settings = New-ScheduledTaskSettingsSet `

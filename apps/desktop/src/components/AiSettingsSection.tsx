@@ -208,7 +208,6 @@ export function AiSettingsSection({
   const [enabled, setEnabled] = useState(false);
   const [backend, setBackend] = useState<AiBackendKind>("zeroclaw");
 
-  // Cloud API state (Groq / OpenRouter / xAI Grok / custom HTTPS)
   const [apiBaseUrl, setApiBaseUrl] = useState(DEFAULT_CLOUD_API_BASE_URL);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
@@ -223,7 +222,6 @@ export function AiSettingsSection({
     text: string;
   } | null>(null);
 
-  // ZeroClaw local & 2-axis MCP permission state
   const [zeroclawPath, setZeroclawPath] = useState(DEFAULT_ZEROCLAW_PATH);
   const [zeroclawGatewayUrl, setZeroclawGatewayUrl] = useState("");
   const [zeroclawTokenInput, setZeroclawTokenInput] = useState("");
@@ -250,7 +248,6 @@ export function AiSettingsSection({
   const [refreshingAudit, setRefreshingAudit] = useState(false);
   const [localEstopBusy, setLocalEstopBusy] = useState(false);
 
-  // Antigravity CLI (agy acp) state
   const [antigravityPath, setAntigravityPath] = useState(DEFAULT_ANTIGRAVITY_PATH);
   const [antigravityModel, setAntigravityModel] = useState("");
   const [antigravityEffort, setAntigravityEffort] = useState<AntigravityEffortLevel>("");
@@ -265,7 +262,6 @@ export function AiSettingsSection({
   const agyProbeReqSeqRef = useRef(0);
   const agyCopyTimerRef = useRef<number | null>(null);
 
-  // Shared preferences
   const [systemPrompt, setSystemPrompt] = useState(DEFAULT_AI_SYSTEM_PROMPT);
   const [summaryLanguage, setSummaryLanguage] = useState("vi");
   const [maxSummaryMessages, setMaxSummaryMessages] = useState(40);
@@ -297,7 +293,6 @@ export function AiSettingsSection({
   useEffect(() => {
     if (!config) return;
     if (hydratedConfigRef.current && !shouldHydrateNextConfigRef.current) {
-      // Preserve unsaved form edits across non-save config refreshes (e.g. 1-click CLI installs).
       setZeroclawPath(config.zeroclaw_path || DEFAULT_ZEROCLAW_PATH);
       setAntigravityPath(config.antigravity_path || DEFAULT_ANTIGRAVITY_PATH);
       return;
@@ -562,7 +557,6 @@ export function AiSettingsSection({
     [onProbeCli],
   );
 
-  // Auto-check ZeroClaw status when ZeroClaw backend is active.
   useEffect(() => {
     if (!config || backend !== "zeroclaw") return;
     void runProbe(config.zeroclaw_path || DEFAULT_ZEROCLAW_PATH, config.zeroclaw_gateway_url || "");
@@ -624,7 +618,6 @@ export function AiSettingsSection({
     [onProbeAntigravity, relayEnabled],
   );
 
-  // Auto-probe Antigravity CLI when Antigravity backend is selected (skipped under intranet relay).
   useEffect(() => {
     if (!config || backend !== "antigravity" || relayEnabled || !onProbeAntigravity) return;
     void runAgyProbe(config.antigravity_path || DEFAULT_ANTIGRAVITY_PATH);
@@ -701,8 +694,6 @@ export function AiSettingsSection({
     [onListModels],
   );
 
-  // Auto-scan live models in BOTH Cloud API and ZeroClaw modes when OpenRouter (keyless) is
-  // selected or when a key is saved / typed for Groq or xAI Grok (debounced 450ms while typing).
   useEffect(() => {
     if (!onListModels || backend === "antigravity") return;
     const targetUrl = apiBaseUrl.trim() || DEFAULT_CLOUD_API_BASE_URL;
@@ -918,7 +909,6 @@ export function AiSettingsSection({
         agyCopyTimerRef.current = window.setTimeout(() => setCopiedAgyManualCmd(false), 1800);
       })
       .catch(() => {
-        // Ignore clipboard failures silently
       });
   };
 
@@ -1375,7 +1365,6 @@ export function AiSettingsSection({
 
   return (
     <form onSubmit={(e) => void handleSubmit(e)} className="@container space-y-4">
-      {/* 1. Bật / Tắt Trợ lý AI */}
       <section className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h4
@@ -1487,7 +1476,6 @@ export function AiSettingsSection({
         )}
       </section>
 
-      {/* 2. Chọn cách sử dụng Trợ lý AI (3 thẻ rõ ràng) */}
       <section className="space-y-2">
         <div
           className="text-xs font-semibold uppercase tracking-wider"
@@ -1640,7 +1628,6 @@ export function AiSettingsSection({
         </div>
       </section>
 
-      {/* 3-AGY. Antigravity CLI (agy acp) */}
       {backend === "antigravity" && (
         <section
           className="space-y-3.5 rounded-xl p-4"
@@ -1716,7 +1703,6 @@ export function AiSettingsSection({
             )}
           </div>
 
-          {/* Readiness-specific status card */}
           {agyReadiness === "ready" && (
             <div
               className="space-y-2.5 rounded-xl p-3"
@@ -1947,7 +1933,6 @@ export function AiSettingsSection({
                 </p>
               )}
 
-              {/* Secondary collapsible manual PowerShell install snippet */}
               <div className="pt-0.5">
                 <button
                   type="button"
@@ -2004,7 +1989,6 @@ export function AiSettingsSection({
             </div>
           )}
 
-          {/* Live 1-click installer progress bar */}
           {installingAgy && (
             <div className="space-y-1.5 pt-0.5">
               <div
@@ -2033,7 +2017,6 @@ export function AiSettingsSection({
             </div>
           )}
 
-          {/* Model & Thinking Level pickers */}
           <div
             className="grid grid-cols-1 gap-3 border-t pt-3.5 @md:grid-cols-2"
             style={{ borderColor: "var(--border-subtle)" }}
@@ -2096,7 +2079,6 @@ export function AiSettingsSection({
         </section>
       )}
 
-      {/* 3B. Bộ xử lý ZeroClaw trên máy (chỉ hiện khi chọn ZeroClaw) */}
       {backend === "zeroclaw" && (
         <section
           className="space-y-3 rounded-xl p-4"
@@ -2212,7 +2194,6 @@ export function AiSettingsSection({
             </p>
           )}
 
-          {/* Tìm kiếm web & công cụ an toàn cho ZeroClaw */}
           <div
             className="rounded-xl p-3"
             style={{
@@ -2263,7 +2244,6 @@ export function AiSettingsSection({
         </section>
       )}
 
-      {/* 3C. Phân quyền 2 trục cho ZeroClaw & Antigravity CLI (Teza MCP & Hệ thống Windows) */}
       {isLocalAgentBackend && (
         <section
           className="space-y-4 rounded-xl p-4"
@@ -2297,7 +2277,6 @@ export function AiSettingsSection({
             </div>
           </div>
 
-            {/* Trục 1 — Quyền với Teza */}
             <div className="space-y-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold">
                 <MessageSquare className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
@@ -2353,7 +2332,6 @@ export function AiSettingsSection({
               </div>
             </div>
 
-            {/* Trục 2 — Quyền Hệ thống Windows & ZeroClaw */}
             <div className="space-y-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold">
                 <Terminal className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
@@ -2416,7 +2394,6 @@ export function AiSettingsSection({
               </div>
             </div>
 
-            {/* Cảnh báo rủi ro tổ hợp (Prompt Injection / T3 / S2) */}
             {highRiskCombo && (
               <div
                 className="flex items-start gap-2.5 rounded-xl p-3 text-xs leading-relaxed"
@@ -2447,7 +2424,6 @@ export function AiSettingsSection({
               </div>
             )}
 
-            {/* Thư mục Windows được phép truy cập (zeroclaw_allowed_roots) */}
             {systemAccessLevel !== "safe" && (
               <div
                 className="space-y-2.5 rounded-xl p-3"
@@ -2618,7 +2594,6 @@ export function AiSettingsSection({
                   </div>
                 )}
 
-                {/* Read-only note showing workspace_dir & protected forbidden_paths */}
                 <div
                   className="space-y-1 rounded-lg px-2.5 py-2 text-[11px] leading-relaxed"
                   style={{
@@ -2655,7 +2630,6 @@ export function AiSettingsSection({
               </div>
             )}
 
-            {/* Obsidian Vault Integration (ZeroClaw MCP) */}
             <div
               className="space-y-2 rounded-xl p-3"
               style={{
@@ -2753,7 +2727,6 @@ export function AiSettingsSection({
               </div>
             </div>
 
-            {/* Independent AI Mini App Builder Toggle (isolated ai_workspace/miniapps/) */}
             <div
               data-testid="ai-miniapp-builder-section"
               className="space-y-2 rounded-xl p-3"
@@ -2838,7 +2811,6 @@ export function AiSettingsSection({
               </div>
             </div>
 
-            {/* Giới hạn hội thoại cho T3 Autonomous (zeroclaw_allowed_thread_ids) */}
             {tezaAccessLevel === "autonomous" && (
               <div
                 className="space-y-2.5 rounded-xl p-3"
@@ -2988,7 +2960,6 @@ export function AiSettingsSection({
               </div>
             )}
 
-            {/* Trạng thái MCP Bridge & Nhật ký hành động AI thu gọn */}
             <div
               className="overflow-hidden rounded-xl"
               style={{
@@ -3218,7 +3189,6 @@ export function AiSettingsSection({
         </section>
       )}
 
-      {/* 3A. Thiết lập dịch vụ AI, khóa API & mẫu AI (dùng chung cho cả Cloud API và ZeroClaw) */}
       {backend !== "antigravity" && (
       <section
         className="space-y-4 rounded-xl p-4"
@@ -3238,7 +3208,6 @@ export function AiSettingsSection({
           </div>
         )}
 
-        {/* 3 nút chọn nhà cung cấp */}
         <div className="space-y-2">
           <label className="text-xs font-semibold">{t("aiProviderSelectLabel")}</label>
           <div className="grid grid-cols-3 gap-2">
@@ -3270,7 +3239,6 @@ export function AiSettingsSection({
           )}
         </div>
 
-        {/* Ô dán Khóa API */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2">
             <label className="text-xs font-semibold">{t("aiApiKeyLabel")}</label>
@@ -3340,7 +3308,6 @@ export function AiSettingsSection({
           </p>
         </div>
 
-        {/* Chọn mẫu AI */}
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="text-xs font-semibold">{t("aiModelSelectLabel")}</label>
@@ -3393,7 +3360,6 @@ export function AiSettingsSection({
             </p>
           )}
 
-          {/* Quick clickable model chips (remote if loaded, else curated presets) */}
           {remoteModels.length > 0 ? (
             <div className="space-y-2">
               {remoteModels.length > 12 && (
@@ -3502,7 +3468,6 @@ export function AiSettingsSection({
       </section>
       )}
 
-      {/* 4. Tùy chỉnh cách trả lời & tóm tắt */}
       <section
         className="space-y-3.5 rounded-xl p-4"
         style={{
@@ -3578,7 +3543,6 @@ export function AiSettingsSection({
         </div>
       </section>
 
-      {/* 5. Tùy chọn nâng cao (thu gọn mặc định để không làm rối người dùng phổ thông) */}
       <section
         className="rounded-xl"
         style={{

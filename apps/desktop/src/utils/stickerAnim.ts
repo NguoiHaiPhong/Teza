@@ -9,11 +9,6 @@ export interface SpriteFrameStyle {
   backgroundPosition: string;
 }
 
-/**
- * Returns true when a sticker animation URL is a natively animated non-sprite image
- * format (currently `.gif`), which must render via `object-contain` rather than as a
- * stretched CSS horizontal sprite strip.
- */
 export function isNonSpriteAnimatedStickerUrl(rawUrl: string | null | undefined): boolean {
   const trimmed = (rawUrl ?? "").trim();
   if (!trimmed) return false;
@@ -21,14 +16,6 @@ export function isNonSpriteAnimatedStickerUrl(rawUrl: string | null | undefined)
   return pathOnly.endsWith(".gif");
 }
 
-/**
- * Verify whether a decoded sprite-sheet image actually matches a `1 x totalFrames`
- * horizontal sprite strip before applying `background-size: (size * totalFrames)px size`.
- *
- * Prevents square/single-frame images (e.g. animated WebP/GIF with `ext !== 2`, Tenor
- * stickers, or static fallback thumbnails) from being stretched `totalFrames`x wide into
- * corrupted horizontal color bands.
- */
 export function classifySpriteSheetDimensions(
   naturalWidth: number,
   naturalHeight: number,
@@ -49,17 +36,12 @@ export function classifySpriteSheetDimensions(
   }
   const aspect = naturalWidth / naturalHeight;
   const frameAspect = aspect / safeFrames;
-  // A genuine `1 x N` horizontal sprite strip (N >= 2) has overall width/height >= 1.45
-  // and each frame is roughly square (frameAspect within [0.45, 2.2]).
   if (aspect >= 1.45 && frameAspect >= 0.45 && frameAspect <= 2.2) {
     return "strip";
   }
   return "single";
 }
 
-/**
- * Clamp a sticker keyframe index into `[0, max(0, totalFrames - 1)]`.
- */
 export function clampStickerKeyframe(
   totalFrames: number | undefined,
   fkey: number | undefined,
@@ -73,9 +55,6 @@ export function clampStickerKeyframe(
   return Math.max(0, Math.min(safeTotal - 1, rawKey));
 }
 
-/**
- * Compute CSS background sizing & horizontal offset for a `1 x totalFrames` sprite strip.
- */
 export function computeSpriteFrameStyle(
   totalFrames: number,
   frameIndex: number,
@@ -93,12 +72,6 @@ export function computeSpriteFrameStyle(
   };
 }
 
-/**
- * Determine how a `StickerItem` should render:
- * - `"webp"`: animated WebP (`ext === 2` with sprite or webp URL) or natively animated `.gif`
- * - `"sprite"`: horizontal sprite sheet (`total_frames >= 2` with `sticker_sprite_url`)
- * - `"static"`: standard static image
- */
 export function resolveStickerAnimMode(
   item?: Pick<
     StickerItem,
@@ -124,10 +97,6 @@ export function resolveStickerAnimMode(
   return "static";
 }
 
-/**
- * Extract numeric `stickerId` and `cateId` from a `chat.sticker` message
- * (handles both `sticker_{cateId}_{stickerId}.ext` filenames and `?eid=...` / `/thumb/...` URLs).
- */
 export function extractStickerIdsFromMessage(
   msg: Pick<MessageDto, "msg_type" | "attachment_name" | "attachment_url">,
 ): { stickerId: number | null; cateId: number | null } {

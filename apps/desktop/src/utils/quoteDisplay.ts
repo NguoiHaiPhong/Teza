@@ -202,7 +202,6 @@ function classifyMsgType(
     return "text";
   }
 
-  // Fallback inference when msg_type is generic/empty
   if (attUrl && looksLikeVideoUrlOrName(attUrl)) {
     return "video";
   }

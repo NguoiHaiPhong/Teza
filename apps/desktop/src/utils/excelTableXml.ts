@@ -74,7 +74,6 @@ export function loadExcelPasteDefault(): ExcelPasteDefaultPref {
       return raw;
     }
   } catch {
-    // ignore storage errors in non-browser contexts
   }
   return "ask";
 }
@@ -87,7 +86,6 @@ export function saveExcelPasteDefault(pref: ExcelPasteDefaultPref): void {
       localStorage.setItem(EXCEL_PASTE_DEFAULT_STORAGE_KEY, pref);
     }
   } catch {
-    // ignore storage errors
   }
 }
 
@@ -113,7 +111,6 @@ export function sanitizeHexColor(raw?: string | null): string | undefined {
   if (!raw) return undefined;
   let cleaned = raw.trim().replace(/\s*!important\s*$/i, "").trim();
   if (!cleaned) return undefined;
-  // Extract color token if shorthand like `background: #D9E1F2 none repeat`
   const hexMatch = cleaned.match(/#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b/);
   if (hexMatch) {
     const h = hexMatch[1].toUpperCase();
@@ -152,10 +149,6 @@ function normalizeDisplayTextColor(hex?: string): string | undefined {
   return hex;
 }
 
-/**
- * Compute readable text contrast color (`#111827` or `#F9FAFB`) on top of an explicit `#RRGGBB`
- * background fill so Excel highlights remain legible in both light and dark themes.
- */
 export function contrastTextForHexBg(hexBg: string): string {
   const m = /^#([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})$/i.exec(hexBg.trim());
   if (!m) return "#111827";
@@ -200,7 +193,6 @@ function decodeXmlEntities(raw: string): string {
 }
 
 function escapeXmlText(raw: string): string {
-  // Strip illegal XML 1.0 control characters while keeping \t, \n, \r
   const safe = raw.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "");
   return safe
     .replace(/&/g, "&amp;")
@@ -319,10 +311,6 @@ function htmlFragmentToPlainText(fragment: string): string {
     .trim();
 }
 
-/**
- * Pure parser for clipboard HTML tables (Microsoft Excel, Google Sheets, LibreOffice, web pages).
- * Works identically in WebView2 and Node test runtime without touching `innerHTML`.
- */
 export function parseHtmlTableToData(html: string): ParsedTableData | null {
   if (!html || html.length > MAX_XML_INPUT_CHARS) return null;
   const tableMatch = /<table\b[^>]*>([\s\S]*?)<\/table>/i.exec(html);
@@ -415,10 +403,6 @@ export function parseHtmlTableToData(html: string): ParsedTableData | null {
   };
 }
 
-/**
- * Parse TSV (`\t`-delimited rows, supporting Excel double-quoted cells with embedded newlines)
- * into `ParsedTableData`. Requires at least 2 cells with genuine tab separation.
- */
 export function parseTsvToTableData(plain: string): ParsedTableData | null {
   if (!plain || !plain.includes("\t") || plain.length > MAX_XML_INPUT_CHARS) return null;
   const normalized = plain.replace(/\r\n?/g, "\n").replace(/\n+$/, "");
@@ -488,10 +472,6 @@ export function parseTsvToTableData(plain: string): ParsedTableData | null {
   };
 }
 
-/**
- * Inspect a Clipboard `DataTransfer` to determine whether the user is pasting an Excel /
- * spreadsheet / HTML table selection. Returns `null` for plain text or standalone screenshots.
- */
 export function inspectClipboardForExcelTable(
   dt: Pick<DataTransfer, "getData" | "items" | "files"> | null | undefined,
 ): ClipboardTablePayload | null {
@@ -539,11 +519,6 @@ export function inspectClipboardForExcelTable(
   };
 }
 
-/**
- * Serialize `ParsedTableData` into a standards-compliant Microsoft Excel 2003 SpreadsheetML
- * `.xml` document (`urn:schemas-microsoft-com:office:spreadsheet`).
- * Opens cleanly in Microsoft Excel on Windows while remaining compact, safe UTF-8 XML for Teza.
- */
 export function serializeTableToExcelXml(table: ParsedTableData): string {
   const safeSheetName =
     (table.sheetName || "Sheet1")
@@ -609,7 +584,6 @@ export function serializeTableToExcelXml(table: ParsedTableData): string {
 
       const styleId = getStyleId(cell);
       const attrs: string[] = [`ss:StyleID="${styleId}"`];
-      // Excel SpreadsheetML requires 1-based ss:Index whenever a cell skips over an occupied merged cell
       if (c > prevWrittenCol + 1) {
         attrs.push(`ss:Index="${c + 1}"`);
       }
@@ -694,13 +668,9 @@ export function buildExcelXmlFile(table: ParsedTableData, suggestedBaseName?: st
   return new File([xml], fileName, { type: "application/xml;charset=utf-8" });
 }
 
-// ============================================================================
-// Safe, zero-dependency XML tree parser (works identically in Browser & Node)
-// ============================================================================
-
 interface SimpleXmlNode {
-  tag: string; // local name, lowercased
-  attrs: Record<string, string>; // both full and local attribute names lowercased
+  tag: string;
+  attrs: Record<string, string>;
   children: SimpleXmlNode[];
   text: string;
 }
@@ -728,7 +698,6 @@ function parseXmlAttributesSafe(raw: string): Record<string, string> {
 
 function parseSimpleXmlTree(xmlRaw: string): SimpleXmlNode | null {
   if (!xmlRaw || xmlRaw.length > MAX_XML_INPUT_CHARS) return null;
-  // Strip UTF-8 BOM, comments, PIs, and DOCTYPE declarations (no entity expansion -> zero XXE)
   const cleaned = xmlRaw
     .replace(/^\uFEFF/, "")
     .replace(/<!--[\s\S]*?-->/g, "")
@@ -754,7 +723,6 @@ function parseSimpleXmlTree(xmlRaw: string): SimpleXmlNode | null {
     if (lt > pos && stack.length > 1) {
       stack[stack.length - 1].text += decodeXmlEntities(cleaned.slice(pos, lt));
     }
-    // CDATA section
     if (cleaned.startsWith("<![CDATA[", lt)) {
       const endCdata = cleaned.indexOf("]]>", lt + 9);
       if (endCdata < 0) break;
@@ -980,24 +948,16 @@ function parseSpreadsheetMlNode(root: SimpleXmlNode): ParsedTableData | null {
   };
 }
 
-/**
- * Safely parse an `.xml` document into `ParsedTableData`:
- * 1. Microsoft Excel SpreadsheetML 2003 (`<Workbook><Worksheet><Table><Row><Cell><Data>`)
- * 2. XHTML/HTML `<table><tr><td>` XML
- * 3. Generic `<rows><row><cell>` or repeated uniform record XML (`<items><item><a/><b/></item></items>`)
- */
 export function parseXmlToTableData(xmlText: string): ParsedTableData | null {
   if (!xmlText || xmlText.length > MAX_XML_INPUT_CHARS) return null;
   const root = parseSimpleXmlTree(xmlText);
   if (!root) return null;
 
-  // 1. Excel SpreadsheetML 2003
   if (root.tag === "workbook" || findFirstDescendant(root, "worksheet")) {
     const ml = parseSpreadsheetMlNode(root);
     if (ml) return ml;
   }
 
-  // 2. HTML/XHTML <table> XML
   const tableNode = root.tag === "table" ? root : findFirstDescendant(root, "table");
   if (tableNode) {
     const trNodes: SimpleXmlNode[] = [];
@@ -1039,7 +999,6 @@ export function parseXmlToTableData(xmlText: string): ParsedTableData | null {
     }
   }
 
-  // 3. Generic <row><cell> XML or repeated record elements (<root><record><col1>..</col1></record>...</root>)
   const childGroups = new Map<string, SimpleXmlNode[]>();
   for (const ch of root.children) {
     const arr = childGroups.get(ch.tag) ?? [];
@@ -1074,7 +1033,6 @@ export function parseXmlToTableData(xmlText: string): ParsedTableData | null {
         return { sheetName: root.tag, rows, rowCount, colCount, sourceKind: "generic-xml" };
       }
     } else if (bestGroup.length >= 2) {
-      // Uniform record list: infer columns from child tag names across records
       const colOrder: string[] = [];
       const colSet = new Set<string>();
       for (const rec of bestGroup.slice(0, 50)) {
@@ -1194,7 +1152,6 @@ export async function copyTableForExcel(table: ParsedTableData): Promise<void> {
         await navigator.clipboard.write([item]);
         return;
       } catch {
-        // Fallback to plain TSV if rich clipboard write is restricted
       }
     }
     if (typeof navigator.clipboard.writeText === "function") {
@@ -1202,7 +1159,6 @@ export async function copyTableForExcel(table: ParsedTableData): Promise<void> {
         await navigator.clipboard.writeText(tsv);
         return;
       } catch {
-        // Fallback to reliable Tauri/DOM clipboard helper below
       }
     }
   }
@@ -1210,10 +1166,6 @@ export async function copyTableForExcel(table: ParsedTableData): Promise<void> {
   await copyTextReliable(tsv);
 }
 
-/**
- * Fallback PNG renderer for spreadsheet tables pasted without a native `image/png`
- * (e.g. Google Sheets, LibreOffice Calc, or HTML tables copied from a browser).
- */
 export async function renderTableToPngFile(table: ParsedTableData): Promise<File | null> {
   if (typeof document === "undefined") return null;
   const maxRenderRows = Math.min(table.rows.length, 120);
@@ -1231,7 +1183,6 @@ export async function renderTableToPngFile(table: ParsedTableData): Promise<File
   const minColW = 54;
   const maxColW = 280;
 
-  // Build logical grid placement for measuring & drawing merged cells
   interface PlacedCell {
     cell: TableCell;
     r: number;
@@ -1296,7 +1247,6 @@ export async function renderTableToPngFile(table: ParsedTableData): Promise<File
   if (!ctx) return null;
   ctx.scale(dpr, dpr);
 
-  // Crisp white spreadsheet background
   ctx.fillStyle = "#FFFFFF";
   ctx.fillRect(0, 0, totalW, totalH);
 
@@ -1349,10 +1299,6 @@ export async function renderTableToPngFile(table: ParsedTableData): Promise<File
   });
 }
 
-/**
- * Read tabular data directly from the system clipboard via the Async Clipboard API
- * (used when the user clicks Image / Text / XML inside the Composer utility dropdown menu).
- */
 export async function readClipboardForExcelTable(): Promise<ClipboardTablePayload | null> {
   if (typeof navigator === "undefined" || !navigator.clipboard) return null;
   let htmlText = "";
@@ -1383,7 +1329,6 @@ export async function readClipboardForExcelTable(): Promise<ClipboardTablePayloa
         }
       }
     } catch {
-      // Fall back to readText below
     }
   }
 
@@ -1391,7 +1336,6 @@ export async function readClipboardForExcelTable(): Promise<ClipboardTablePayloa
     try {
       plainText = (await navigator.clipboard.readText()).replace(/\r\n?/g, "\n");
     } catch {
-      // ignore
     }
   }
 

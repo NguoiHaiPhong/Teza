@@ -509,7 +509,6 @@ export function AiChatPanel({
   const [copiedCodeKey, setCopiedCodeKey] = useState<string | null>(null);
   const [cancellingStream, setCancellingStream] = useState(false);
 
-  // Live approvals & E-Stop local state
   const [approvalNowMs, setApprovalNowMs] = useState(() => Date.now());
   const [busyApprovalDecisions, setBusyApprovalDecisions] = useState<
     Record<string, AiApprovalDecision>
@@ -518,7 +517,6 @@ export function AiChatPanel({
   const [localEstopBusy, setLocalEstopBusy] = useState(false);
   const busyApprovalSetRef = useRef<Set<string>>(new Set());
 
-  // Multi-session switcher popover state
   const [sessionPickerOpen, setSessionPickerOpen] = useState(false);
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -526,13 +524,11 @@ export function AiChatPanel({
   const [sessionBusy, setSessionBusy] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
 
-  // Slash command autocomplete & local command output card state
   const [slashSelectedIndex, setSlashSelectedIndex] = useState(0);
   const [slashMenuDismissed, setSlashMenuDismissed] = useState(false);
   const [commandRunning, setCommandRunning] = useState<string | null>(null);
   const [commandOutput, setCommandOutput] = useState<LocalCommandCardState | null>(null);
 
-  // In-chat source & model picker state
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerPos, setPickerPos] = useState<PopoverViewportPos | null>(null);
   const [sessionPickerPos, setSessionPickerPos] = useState<PopoverViewportPos | null>(null);
@@ -545,7 +541,6 @@ export function AiChatPanel({
   const [pickerBusy, setPickerBusy] = useState(false);
   const [pickerNotice, setPickerNotice] = useState<string | null>(null);
 
-  // Antigravity CLI (agy acp) picker, inline login, and quick-install state
   const [agyPickerProbe, setAgyPickerProbe] = useState<AntigravityProbeDto | null>(null);
   const [agyPickerLoading, setAgyPickerLoading] = useState(false);
   const [agyLoggingIn, setAgyLoggingIn] = useState(false);
@@ -555,7 +550,6 @@ export function AiChatPanel({
     useState<AntigravityInstallProgressDto | null>(null);
   const [quickAgyInstallError, setQuickAgyInstallError] = useState<string | null>(null);
 
-  // Instant-start 1-click ZeroClaw install state (welcome card)
   const [quickInstalling, setQuickInstalling] = useState(false);
   const [quickInstallProgress, setQuickInstallProgress] =
     useState<ZeroClawInstallProgressDto | null>(null);
@@ -648,7 +642,6 @@ export function AiChatPanel({
     };
   }, [otherSessionApprovals, sessions]);
 
-  // Live 1s countdown tick only while at least one approval card is pending
   useEffect(() => {
     if (pendingApprovals.length === 0) return;
     setApprovalNowMs(Date.now());
@@ -658,7 +651,6 @@ export function AiChatPanel({
     return () => window.clearInterval(timer);
   }, [pendingApprovals.length]);
 
-  // Prune stale per-card errors/busy states when approvals are resolved or expire
   useEffect(() => {
     const activeIds = new Set(pendingApprovals.map((a) => a.approval_id));
     for (const id of Array.from(busyApprovalSetRef.current)) {
@@ -753,7 +745,6 @@ export function AiChatPanel({
     }
   }, [isStreaming]);
 
-  // Clear local command result & clear banner when switching sessions
   useEffect(() => {
     commandReqSeqRef.current += 1;
     setCommandRunning(null);
@@ -761,7 +752,6 @@ export function AiChatPanel({
     setConfirmClear(false);
   }, [activeSessionId]);
 
-  // Close session picker on outside click or Escape
   useEffect(() => {
     if (!sessionPickerOpen) return;
     const onMouseDown = (ev: MouseEvent) => {
@@ -794,7 +784,6 @@ export function AiChatPanel({
     };
   }, [sessionPickerOpen, renamingSessionId]);
 
-  // Keep portaled session picker aligned & viewport-clamped across resizes
   useLayoutEffect(() => {
     if (!sessionPickerOpen) {
       setSessionPickerPos(null);
@@ -821,7 +810,6 @@ export function AiChatPanel({
     };
   }, [sessionPickerOpen]);
 
-  // Sync picker tab with current saved provider whenever config updates
   useEffect(() => {
     const detected = detectAiCloudProvider(config?.api_base_url || DEFAULT_CLOUD_API_BASE_URL);
     if (detected !== "custom") {
@@ -829,7 +817,6 @@ export function AiChatPanel({
     }
   }, [config?.api_base_url]);
 
-  // Close picker on outside click or Escape
   useEffect(() => {
     if (!pickerOpen) return;
     const onMouseDown = (ev: MouseEvent) => {
@@ -853,7 +840,6 @@ export function AiChatPanel({
     };
   }, [pickerOpen]);
 
-  // Keep portaled model picker aligned & viewport-clamped across resizes
   useLayoutEffect(() => {
     if (!pickerOpen) {
       setPickerPos(null);
@@ -880,7 +866,6 @@ export function AiChatPanel({
     };
   }, [pickerOpen]);
 
-  // Subscribe to live ZeroClaw install progress while installing from onboarding card
   useEffect(() => {
     if (!onSubscribeInstallProgress) return;
     let active = true;
@@ -897,7 +882,6 @@ export function AiChatPanel({
     };
   }, [onSubscribeInstallProgress]);
 
-  // Subscribe to live Antigravity install progress while installing from onboarding card or popover
   useEffect(() => {
     if (!onSubscribeAntigravityInstallProgress) return;
     let active = true;
@@ -914,7 +898,6 @@ export function AiChatPanel({
     };
   }, [onSubscribeAntigravityInstallProgress]);
 
-  // Clear stale inline login error whenever error changes
   useEffect(() => {
     setAgyLoginError(null);
   }, [error]);
@@ -978,7 +961,6 @@ export function AiChatPanel({
     [onListModels],
   );
 
-  // Auto-scan live models whenever the picker opens or switches provider/backend
   useEffect(() => {
     if (!pickerOpen) {
       pickerReqSeqRef.current += 1;
@@ -1273,7 +1255,6 @@ export function AiChatPanel({
       : error
     : null;
 
-  // Auto-scroll to bottom on new messages, streaming chunks, tool activities, or command results
   useEffect(() => {
     const el = listRef.current;
     if (!el) return;
@@ -1296,14 +1277,12 @@ export function AiChatPanel({
     commandRunning,
   ]);
 
-  // Reset clear confirmation when messages empty
   useEffect(() => {
     if (messages.length === 0) {
       setConfirmClear(false);
     }
   }, [messages.length]);
 
-  // Auto-resize composer textarea
   useEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
@@ -1319,7 +1298,6 @@ export function AiChatPanel({
         copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1800);
       })
       .catch(() => {
-        // Ignore clipboard failure silently
       });
   };
 
@@ -1331,7 +1309,6 @@ export function AiChatPanel({
         codeCopyTimerRef.current = window.setTimeout(() => setCopiedCodeKey(null), 1800);
       })
       .catch(() => {
-        // Ignore clipboard failure silently
       });
   };
 
@@ -1581,7 +1558,6 @@ export function AiChatPanel({
       className="@container flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden"
       style={{ background: "var(--bg-stage)", color: "var(--text-primary)" }}
     >
-      {/* Top Bar — 2-tier container-responsive layout so controls never collide on narrow windows */}
       <header
         className="flex shrink-0 flex-col gap-2 px-3.5 py-2.5 @md:px-5 @md:py-3"
         style={{
@@ -1589,7 +1565,6 @@ export function AiChatPanel({
           borderBottom: "1px solid var(--border-subtle)",
         }}
       >
-        {/* Row 1: Brand Title + Compact Action Buttons */}
         <div className="flex min-w-0 items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 items-center gap-2.5 @md:gap-3">
             <div
@@ -1713,7 +1688,6 @@ export function AiChatPanel({
           </div>
         </div>
 
-        {/* Row 2: Dedicated Wrapping Context Strip (Model Picker · Session Switcher · Permissions · Obsidian) */}
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               {onQuickSwitchConfig ? (
                 <div ref={pickerRef} className="relative min-w-0 max-w-full">
@@ -1764,7 +1738,6 @@ export function AiChatPanel({
                           color: "var(--text-primary)",
                         }}
                       >
-                      {/* Execution mode toggle: Antigravity CLI vs ZeroClaw (local) vs direct Cloud API */}
                       <div className="space-y-1.5">
                         <div
                           className="px-1 text-[10.5px] font-semibold uppercase tracking-wider"
@@ -2018,7 +1991,6 @@ export function AiChatPanel({
                             </div>
                           ) : (
                             <>
-                              {/* Thinking level selector pills */}
                               <div className="space-y-1">
                                 <div
                                   className="px-1 text-[10px] font-semibold uppercase tracking-wide"
@@ -2086,7 +2058,6 @@ export function AiChatPanel({
                                 </div>
                               </div>
 
-                              {/* Live Antigravity model list */}
                               <div className="max-h-48 space-y-1 overflow-y-auto pr-0.5">
                                 {(() => {
                                   const currentAgyModel = (config?.model || "").trim();
@@ -2182,7 +2153,6 @@ export function AiChatPanel({
                           )}
                         </div>
                       ) : (
-                      /* Provider tabs + live/free model selector (works for both ZeroClaw and Cloud API) */
                       <div
                         className="mt-3 space-y-2 border-t pt-2.5"
                         style={{ borderColor: "var(--border-subtle)" }}
@@ -2379,7 +2349,6 @@ export function AiChatPanel({
                 </span>
               )}
 
-              {/* Multi-Session Switcher Pill & Popover */}
               {enabled && hasSessionControls && (
                 <div ref={sessionPickerRef} className="relative min-w-0 max-w-full">
                   <button
@@ -2684,7 +2653,6 @@ export function AiChatPanel({
                 </div>
               )}
 
-              {/* 2-Axis Permission Status Pills (clickable to open AI Settings) */}
               {showPermissionPills && (
                 <button
                   type="button"
@@ -2718,7 +2686,6 @@ export function AiChatPanel({
                 </button>
               )}
 
-              {/* Connected Obsidian Vault pill */}
               {enabled && isLocalAgentMode && !relayBlocksChat && Boolean(config?.obsidian_vault_path?.trim()) && (
                 <button
                   type="button"
@@ -2738,7 +2705,6 @@ export function AiChatPanel({
         </div>
       </header>
 
-      {/* Clear history inline confirmation bar */}
       {confirmClear && (
         <div
           className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
@@ -2777,7 +2743,6 @@ export function AiChatPanel({
         </div>
       )}
 
-      {/* Body */}
       {enabled && relayBlocksChat && (
         <div
           className="mx-5 mt-3 flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-xs"
@@ -3043,7 +3008,6 @@ export function AiChatPanel({
         </div>
       ) : (
         <>
-          {/* Conversation Scroll Area */}
           <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3 @md:px-5 @md:py-4">
             <div className="flex w-full flex-col gap-3">
               {messages.length === 0 && !isStreaming && (
@@ -3150,7 +3114,6 @@ export function AiChatPanel({
                 );
               })}
 
-              {/* Streaming assistant response */}
               {isStreaming && (() => {
                 const hasPendingToolActivity = currentSessionActivities.some(
                   (act) => act.status === "pending",
@@ -3248,7 +3211,6 @@ export function AiChatPanel({
                 );
               })()}
 
-              {/* Error banner */}
               {displayError && (
                 <div
                   className="space-y-2 rounded-xl px-3.5 py-2.5 text-xs"
@@ -3316,7 +3278,6 @@ export function AiChatPanel({
                 </div>
               )}
 
-              {/* Running slash command indicator */}
               {commandRunning && (
                 <div
                   className="flex w-full items-center gap-2 rounded-2xl px-3.5 py-2.5 text-xs shadow-xs"
@@ -3331,7 +3292,6 @@ export function AiChatPanel({
                 </div>
               )}
 
-              {/* Slash command output card */}
               {commandOutput && (
                 <div
                   className="w-full rounded-2xl p-3.5 text-[13.5px] shadow-xs"
@@ -3425,7 +3385,6 @@ export function AiChatPanel({
             </div>
           </div>
 
-          {/* Pinned Interactive Action Approval Cards (right above composer) */}
           {pendingApprovals.length > 0 && (
             <div
               className="max-h-[45%] shrink-0 space-y-2.5 overflow-y-auto px-5 py-3"
@@ -3434,7 +3393,6 @@ export function AiChatPanel({
                 borderTop: "1px solid var(--border-subtle)",
               }}
             >
-              {/* Notice when another AI session has pending approval(s) */}
               {otherSessionApprovals.length > 0 && firstOtherApprovalSession && (
                 <div
                   className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
@@ -3474,7 +3432,6 @@ export function AiChatPanel({
                 </div>
               )}
 
-              {/* Current session pending approval cards */}
               {currentSessionApprovals.map((req) => {
                 const isHighRisk = req.risk === "high";
                 const allowSessionOk = isAllowSessionPermitted(req);
@@ -3506,7 +3463,6 @@ export function AiChatPanel({
                       color: "var(--text-primary)",
                     }}
                   >
-                    {/* Header badges & live countdown */}
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span
@@ -3587,7 +3543,6 @@ export function AiChatPanel({
                       </span>
                     </div>
 
-                    {/* Title & summary */}
                     <div className="space-y-0.5">
                       <div className="text-[13px] font-semibold leading-snug">
                         {displayTitle}
@@ -3602,7 +3557,6 @@ export function AiChatPanel({
                       )}
                     </div>
 
-                    {/* Structured detail box tailored per tool kind */}
                     {detailView.kind === "powershell" && (
                       <div
                         className="overflow-hidden rounded-xl"
@@ -3918,7 +3872,6 @@ export function AiChatPanel({
                       </div>
                     )}
 
-                    {/* Action buttons with per-card busy lock */}
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <button
@@ -4003,7 +3956,6 @@ export function AiChatPanel({
             </div>
           )}
 
-          {/* Composer */}
           <div
             className="shrink-0 px-3.5 py-2.5 @md:px-5 @md:py-3"
             style={{
@@ -4012,7 +3964,6 @@ export function AiChatPanel({
             }}
           >
             <div className="relative flex w-full flex-col gap-1.5">
-              {/* Floating Slash Command Autocomplete Menu */}
               {slashSuggestions.length > 0 && (
                 <div
                   className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-2xl shadow-2xl"

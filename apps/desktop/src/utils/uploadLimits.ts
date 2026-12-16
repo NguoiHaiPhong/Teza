@@ -1,8 +1,3 @@
-/**
- * Dynamic file upload limits & streaming upload progress helpers (Gói 3).
- * Mirrors `ShareFileLimitsDto` and `UploadProgressPayload` from the Rust backend.
- */
-
 export const MIN_SHARE_FILE_SIZE_MB = 1;
 export const MAX_SHARE_FILE_SIZE_MB = 1024;
 export const DEFAULT_SHAREFILE_CHUNK_SIZE_BYTES = 256_000;
@@ -69,10 +64,6 @@ function normalizeExtensionList(raw: unknown): string[] {
   return out;
 }
 
-/**
- * Extract the normalized lowercase extension (without leading dot) from a filename or path.
- * Dotfiles like `.gitignore` or names without an extension return `""`.
- */
 export function extractFileExtension(fileName: string): string {
   const trimmed = fileName.trim();
   if (!trimmed) {
@@ -87,13 +78,6 @@ export function extractFileExtension(fileName: string): string {
   return base.slice(dotIdx + 1).toLowerCase();
 }
 
-/**
- * Normalize raw/partial server `ShareFileLimitsDto` into safe clamped limits.
- * - Clamps `max_size_mb` to `1..1024` (hard 1 GiB ceiling) and keeps `max_bytes` synchronized.
- * - Clamps `chunk_size_bytes` to `64_000..8 MiB` (default `256_000`, matching Zalo PC & Rust).
- * - Preserves optional `max_size_photo_mb` (`1..100`) and `enable_new_endpoint_upload_photo` when provided.
- * - Normalizes `restricted_ext` to lowercase deduplicated extensions without leading dots.
- */
 export function normalizeShareFileLimits(
   raw?: Partial<ShareFileLimitsDto> | null,
 ): ShareFileLimitsDto {
@@ -170,10 +154,6 @@ export function normalizeShareFileLimits(
   return normalized;
 }
 
-/**
- * Validate a candidate upload file against dynamic share-file limits.
- * Checks blocked extensions only — no artificial client-side file size cap.
- */
 export function validateFileAgainstLimits(
   fileName: string,
   _sizeBytes: number,
@@ -194,9 +174,6 @@ function formatTrimmedDecimal(value: number, maxDecimals: number): string {
     .replace(/(\.\d*?[1-9])0+$/, "$1");
 }
 
-/**
- * Format a byte size limit into a concise human-readable string (e.g. `"100 MB"`, `"1 GB"`).
- */
 export function formatFileSizeLimit(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) {
     return "0 B";
@@ -213,10 +190,6 @@ export function formatFileSizeLimit(bytes: number): string {
   return `${formatTrimmedDecimal(bytes / BYTES_PER_GB, 2)} GB`;
 }
 
-/**
- * Compute upload progress percentage clamped to `0..100`.
- * Caps at `99` during `"finalizing"` so the UI distinguishes server assembly from completion.
- */
 export function computeUploadPercent(
   entry: Pick<UploadProgressEntry, "bytes_sent" | "total_bytes" | "stage">,
 ): number {
@@ -235,18 +208,10 @@ export function computeUploadPercent(
   return clamped;
 }
 
-/**
- * Returns `true` when an upload progress event signals that the upload has finished
- * (completed, failed, or cancelled) and should be cleared across all open windows.
- */
 export function isTerminalUploadStage(stage: string | null | undefined): boolean {
   return stage === "done" || stage === "error" || stage === "cancelled";
 }
 
-/**
- * Immutably upsert an active upload entry into the progress list by `upload_id`.
- * Terminal stages (`"done"`, `"error"`, `"cancelled"`) automatically remove the entry.
- */
 export function upsertUploadProgress(
   list: readonly UploadProgressEntry[],
   entry: UploadProgressEntry,
@@ -261,9 +226,6 @@ export function upsertUploadProgress(
   return list.map((item, i) => (i === idx ? entry : item));
 }
 
-/**
- * Immutably remove a finished or cancelled upload entry from the progress list.
- */
 export function removeUploadProgress(
   list: readonly UploadProgressEntry[],
   uploadId: string,

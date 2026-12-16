@@ -17,11 +17,6 @@ function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
 
-/**
- * Parses Zalo's `sdob` display string (`DD/MM/YYYY`, `D/M/YYYY`, `YYYY-MM-DD`,
- * `DD-MM-YYYY`, or `YYYY/MM/DD`) into HTML `<input type="date">` / backend `YYYY-MM-DD` format.
- * Returns `""` when empty, masked, or not a valid calendar date.
- */
 export function parseSdobToIsoDate(sdob: string | null | undefined): string {
   const trimmed = (sdob ?? "").trim();
   if (!trimmed) return "";
@@ -47,10 +42,6 @@ export function parseSdobToIsoDate(sdob: string | null | undefined): string {
   return "";
 }
 
-/**
- * Formats an ISO `YYYY-MM-DD` date string back into Zalo's `DD/MM/YYYY` display string.
- * Returns `""` if invalid.
- */
 export function formatIsoDateToSdob(isoDate: string | null | undefined): string {
   const trimmed = (isoDate ?? "").trim();
   const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);

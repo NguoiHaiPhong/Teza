@@ -98,7 +98,6 @@ export function PasscodeLockScreen({
     return () => window.clearTimeout(timer);
   }, [open]);
 
-  // Live countdown ticker while locked out
   useEffect(() => {
     if (!open || !isLockedOut) return;
     const interval = window.setInterval(() => {
@@ -107,7 +106,6 @@ export function PasscodeLockScreen({
     return () => window.clearInterval(interval);
   }, [open, isLockedOut]);
 
-  // Re-focus PIN input automatically as soon as lockout cooldown expires
   useEffect(() => {
     if (!open) return;
     if (wasLockedOutRef.current && !isLockedOut) {
@@ -121,7 +119,6 @@ export function PasscodeLockScreen({
     wasLockedOutRef.current = isLockedOut;
   }, [open, isLockedOut]);
 
-  // Strict keyboard focus trap & Escape isolation while locked
   useEffect(() => {
     if (!open) return;
 

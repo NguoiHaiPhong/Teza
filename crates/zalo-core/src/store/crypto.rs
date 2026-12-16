@@ -19,7 +19,6 @@ pub(super) struct DbCipher {
 
 fn volatile_zeroize(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {
-        // SAFETY: `b` is a valid, aligned mutable reference to a byte inside `bytes`.
         unsafe {
             std::ptr::write_volatile(b, 0);
         }
@@ -34,10 +33,6 @@ impl Drop for DbCipher {
 }
 
 impl DbCipher {
-    /// Create a v5 page-encrypted cipher: SQLite3MultipleCiphers ChaCha20-Poly1305
-    /// encrypts every 4 KB page and WAL frame on disk using domain-separated 256-bit
-    /// keys derived from `key`, while row values avoid redundant per-row AES-GCM + Base64
-    /// overhead. Still transparently decrypts any legacy `enc:v1:` string if encountered.
     pub(super) fn from_raw_key_page_encrypted(key: &[u8; 32]) -> Self {
         Self {
             cipher: Aes256Gcm::new_from_slice(key).expect("32-byte AES-256 key"),
@@ -46,7 +41,6 @@ impl DbCipher {
         }
     }
 
-    /// Legacy v4 row-level AES-256-GCM cipher (used for one-time v4 -> v5 migration).
     pub(super) fn from_raw_key_legacy_v4(key: &[u8; 32]) -> Self {
         Self {
             cipher: Aes256Gcm::new_from_slice(key).expect("32-byte AES-256 key"),

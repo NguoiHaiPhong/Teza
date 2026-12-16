@@ -30,7 +30,6 @@ export function saveUiLanguage(lang: UiLanguage): void {
       localStorage.setItem(UI_LANG_STORAGE_KEY, lang);
     }
   } catch {
-    // ignore storage failures
   }
 }
 

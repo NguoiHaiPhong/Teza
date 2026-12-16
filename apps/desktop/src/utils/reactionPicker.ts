@@ -2,13 +2,10 @@ import type { ReactionSummary } from "../types.ts";
 import { EMOJI_CATEGORIES, searchEmojis } from "./emojiCatalog.ts";
 import { normalizeReactionEmoji, normalizeReactions } from "./threadState.ts";
 
-/** Legacy primary 2-button constant kept exported for backwards compatibility. */
 export const PRIMARY_HOVER_REACTIONS = ["❤️", "👍"] as const;
 
-/** Maximum number of direct 1-click reactions shown in the message hover bar. */
 export const MAX_DIRECT_HOVER_REACTIONS = 7;
 
-/** Default 7 classic Zalo quick reactions used to backfill the MRU hover bar. */
 export const DEFAULT_DIRECT_HOVER_REACTIONS = [
   "❤️",
   "👍",
@@ -19,13 +16,8 @@ export const DEFAULT_DIRECT_HOVER_REACTIONS = [
   "🙏",
 ] as const;
 
-/** Classic 6 Zalo quick reactions pinned across the top of the reaction popover. */
 export const PINNED_POPOVER_REACTIONS = ["❤️", "👍", "😆", "😮", "😢", "😠"] as const;
 
-/**
- * Complete set of 36 Zalo-native reaction emojis backed by dedicated `rType` codes
- * in `zalo-core` (`messaging.rs` + `parser.rs`), ordered by everyday usefulness.
- */
 export const ZALO_NATIVE_REACTION_EMOJIS = [
   "❤️",
   "👍",
@@ -65,10 +57,6 @@ export const ZALO_NATIVE_REACTION_EMOJIS = [
   "🙅",
 ] as const;
 
-/**
- * Curated high-frequency extended Unicode reactions (`rType = 75` on Zalo)
- * inspired by Telegram Desktop's rich reaction selector.
- */
 export const POPULAR_EXTENDED_REACTION_EMOJIS = [
   "🔥",
   "🎉",
@@ -164,7 +152,6 @@ function getDefaultStorage(): ReactionStorageLike | null {
       return window.localStorage;
     }
   } catch {
-    // Ignore restricted storage environments
   }
   return null;
 }
@@ -174,11 +161,6 @@ type RecentReactionsListener = (next: string[]) => void;
 const recentReactionsListeners = new Set<RecentReactionsListener>();
 let memoryRecentReactions: string[] = [];
 
-/**
- * Subscribe to live updates whenever `recordRecentReaction` records a new MRU
- * reaction against the default storage, keeping every mounted bubble hover bar
- * synchronized instantaneously without reloading.
- */
 export function subscribeRecentReactions(listener: RecentReactionsListener): () => void {
   recentReactionsListeners.add(listener);
   return () => {
@@ -192,7 +174,6 @@ function notifyRecentReactions(next: readonly string[]): void {
     try {
       listener([...next]);
     } catch {
-      // Isolate listener errors so every mounted bubble stays synchronized
     }
   }
 }
@@ -243,7 +224,6 @@ export function recordRecentReaction(
     try {
       targetStorage.setItem(RECENT_REACTIONS_STORAGE_KEY, JSON.stringify(next));
     } catch {
-      // Ignore quota / privacy mode errors
     }
   } else if (usingDefaultStorage) {
     memoryRecentReactions = [...next];
@@ -254,11 +234,6 @@ export function recordRecentReaction(
   return next;
 }
 
-/**
- * Build the direct 1-click hover reaction list (up to `maxCount`, default 7):
- * puts deduplicated & normalized MRU reactions first, then backfills remaining slots
- * from `DEFAULT_DIRECT_HOVER_REACTIONS` without duplicates.
- */
 export function getDirectHoverReactions(
   recentReactions: readonly string[],
   maxCount = MAX_DIRECT_HOVER_REACTIONS,
@@ -298,12 +273,6 @@ export interface BubbleReactionSummary {
   breakdownLabel: string;
 }
 
-/**
- * Summarize normalized bubble reactions for the Zalo PC compact summary pill:
- * sorts by count descending (tie-breaking with user's own reactions first, then
- * original canonical order), caps top stacked icons at `maxIcons` (default 3),
- * and produces a crisp breakdown label (e.g. `"❤️ 5 · 👍 4 · 😆 3"`).
- */
 export function summarizeBubbleReactions(
   reactions: readonly ReactionSummary[] | null | undefined,
   maxIcons = 3,
@@ -345,10 +314,6 @@ export function summarizeBubbleReactions(
   };
 }
 
-/**
- * Full deduplicated extended Unicode reaction list: curated popular reactions first,
- * followed by all remaining emojis from `EMOJI_CATEGORIES` not already in the native Zalo set.
- */
 export function buildExtendedReactionCatalog(): string[] {
   const nativeSet = new Set<string>(ZALO_NATIVE_REACTION_EMOJIS);
   const seen = new Set<string>();
@@ -383,10 +348,6 @@ function normalizeSearchQuery(raw: string): string {
     .toLowerCase();
 }
 
-/**
- * Search across both Zalo-native reactions and the full Unicode emoji catalog
- * using accent-insensitive Vietnamese / English keywords or exact emoji matching.
- */
 export function filterReactionEmojis(query: string): string[] {
   const nq = normalizeSearchQuery(query);
   if (!nq) return [];
@@ -447,20 +408,14 @@ export const REACTION_POPOVER_HEIGHT = 340;
 export const REACTION_DETAIL_POPOVER_WIDTH = 304;
 export const REACTION_DETAIL_POPOVER_HEIGHT = 320;
 
-/** Telegram-inspired hover dwell timings for the message quick-reaction pill. */
 export const HOVER_REACTION_SHOW_DELAY_MS = 250;
 export const HOVER_REACTION_HIDE_DELAY_MS = 100;
 export const HOVER_REACTION_MOVE_RESET_PX = 12;
 
-/** Hover timings for auto-opening/closing the expanded reaction popover on the `+ / ▾` trigger. */
 export const REACTION_POPOVER_HOVER_OPEN_DELAY_MS = 100;
 export const REACTION_POPOVER_HOVER_CLOSE_DELAY_MS = 220;
 export const REACTION_POPOVER_CLICK_GUARD_MS = 350;
 
-/**
- * Avoid immediately closing the reaction popover if the user clicks the trigger button
- * right after hovering already auto-opened it out of muscle memory.
- */
 export function shouldToggleCloseReactionPopoverOnClick(
   isOpen: boolean,
   openedViaHoverAtMs: number | null,
@@ -479,10 +434,6 @@ export interface PointLike {
   y: number;
 }
 
-/**
- * Returns `true` when the pointer moved farther than `thresholdPx` from the last
- * dwell anchor, indicating active cursor travel rather than resting on a message.
- */
 export function exceededHoverDwellThreshold(
   origin: PointLike | null,
   next: PointLike,
@@ -494,10 +445,6 @@ export function exceededHoverDwellThreshold(
   return dx * dx + dy * dy > thresholdPx * thresholdPx;
 }
 
-/**
- * Clamp the floating Telegram-style reaction popover cleanly inside the viewport,
- * opening above the trigger button when space allows and flipping below otherwise.
- */
 export function computeReactionPopoverPosition(
   anchor: RectLike,
   viewport: ViewportSize,
@@ -531,11 +478,6 @@ export interface HoverReactionBarPlacement {
   offsetPx: number;
 }
 
-/**
- * Position the floating 7-emoji hover bar beside the bubble when horizontal space
- * permits, and float it over the bubble's outer corner when the bubble is wide in a
- * narrow pane so it never squeezes the bubble or clips outside the chat row.
- */
 export function computeHoverReactionBarPlacement(params: {
   isOutgoing: boolean;
   rowWidth: number;
@@ -607,11 +549,6 @@ export interface BubbleCtrlClickReplyParams {
   selectedText: string;
 }
 
-/**
- * Decide whether a double-click on a message row should trigger quick Reply:
- * strictly limited to empty row background outside the bubble so double/triple-click
- * word & line selection inside message text is never hijacked.
- */
 export function shouldTriggerBubbleDoubleClickReply(
   params: BubbleDoubleClickReplyParams,
 ): boolean {
@@ -624,9 +561,6 @@ export function shouldTriggerBubbleDoubleClickReply(
   return params.isRowBackground;
 }
 
-/**
- * Decide whether a Ctrl + Left-Click anywhere on a message row/bubble should trigger quick Reply.
- */
 export function shouldTriggerBubbleCtrlClickReply(
   params: BubbleCtrlClickReplyParams,
 ): boolean {

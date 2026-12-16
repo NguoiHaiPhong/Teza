@@ -118,7 +118,6 @@ export function CaptureOverlayWindow() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  // OCR state (AI Vision primary + Windows OCR offline fallback)
   const [ocrOpen, setOcrOpen] = useState(false);
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrResult, setOcrResult] = useState<OcrResultDto | null>(null);
@@ -200,7 +199,6 @@ export function CaptureOverlayWindow() {
     }
   }, []);
 
-  // Hydrate initial session & subscribe to pre-warmed capture events
   useEffect(() => {
     let disposed = false;
     void getMediaProtocolToken();
@@ -232,7 +230,6 @@ export function CaptureOverlayWindow() {
     };
   }, [applyNewSession]);
 
-  // Load lossless BMP virtual-desktop snapshot via secure local `teza-media://` protocol
   useEffect(() => {
     if (!session?.image_path) return;
     let cancelled = false;
@@ -262,8 +259,6 @@ export function CaptureOverlayWindow() {
           }
           sourceCanvasRef.current = off;
 
-          // Synchronously paint the first frozen desktop frame onto the stage canvas BEFORE
-          // signaling Rust to reveal the overlay, guaranteeing zero white/blank flash.
           const stage = stageCanvasRef.current;
           if (stage && drawW > 0 && drawH > 0) {
             if (stage.width !== drawW || stage.height !== drawH) {
@@ -364,7 +359,6 @@ export function CaptureOverlayWindow() {
     [activeMonitorInfo.box, scaleX, scaleY],
   );
 
-  // Render full-desktop frozen canvas (dimmed veil + crisp selection cutout + inline annotations)
   useEffect(() => {
     const canvas = stageCanvasRef.current;
     if (!canvas || !imgEl || vw <= 0 || vh <= 0) return;
@@ -375,13 +369,11 @@ export function CaptureOverlayWindow() {
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) return;
 
-    // 1. Draw full frozen desktop and 48% dark veil
     ctx.clearRect(0, 0, vw, vh);
     ctx.drawImage(imgEl, 0, 0, vw, vh);
     ctx.fillStyle = "rgba(8, 13, 24, 0.48)";
     ctx.fillRect(0, 0, vw, vh);
 
-    // 2. Cutout bright full-resolution region + inline annotations clipped strictly inside selection
     if (activeHighlightRect && activeHighlightRect.w >= 2 && activeHighlightRect.h >= 2) {
       const r = clampCropRect(activeHighlightRect, vw, vh, 2);
       ctx.save();
@@ -418,14 +410,12 @@ export function CaptureOverlayWindow() {
     }
   }, [imgEl, vw, vh, activeHighlightRect, selection, ops, activeOp]);
 
-  // Show pixel magnifier loupe during idle hover, initial drag-select, and corner handle resizing
   const showLoupe = Boolean(
     imgEl &&
       session &&
       (!selection || (isDragging && (dragRef.current?.kind === "select-draw" || resizingHandle))),
   );
 
-  // Draw 3.5x zoomed pixel loupe + read exact center RGB/HEX color
   useEffect(() => {
     if (!showLoupe) return;
     const loupe = loupeCanvasRef.current;
@@ -446,7 +436,6 @@ export function CaptureOverlayWindow() {
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(src, sx, sy, sampleW, sampleH, 0, 0, loupe.width, loupe.height);
 
-    // Center pixel crosshair
     const midX = Math.floor(loupe.width / 2);
     const midY = Math.floor(loupe.height / 2);
     ctx.strokeStyle = "rgba(0, 104, 255, 0.9)";
@@ -522,7 +511,6 @@ export function CaptureOverlayWindow() {
     setTextDraft(null);
   }, [textDraft, selection, sizeIdx, resScale, color, pushAnnotationOp]);
 
-  // Render final cropped + annotated RGBA pixels cleanly in physical desktop resolution
   const renderExportRgba = useCallback(
     (rectOverride?: CropRect): {
       width: number;
@@ -769,7 +757,6 @@ export function CaptureOverlayWindow() {
     }
   }, [session, ocrText, busyAction]);
 
-  // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isImeComposingEvent(e)) return;
@@ -883,10 +870,9 @@ export function CaptureOverlayWindow() {
     handleForwardToChats,
   ]);
 
-  // Pointer handlers on main overlay stage
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!session || !imgEl) return;
-    if (e.button === 2) return; // Handled on contextmenu
+    if (e.button === 2) return;
     if (e.button !== 0) return;
 
     if (textDraft) {
@@ -897,7 +883,6 @@ export function CaptureOverlayWindow() {
     const { px, py } = clientToPhysical(e.clientX, e.clientY);
     setCursorPx({ x: px, y: py });
 
-    // If a selection exists and a drawing tool is active, draw inside selection
     if (selection && activeTool) {
       const inside =
         px >= selection.x &&
@@ -953,7 +938,6 @@ export function CaptureOverlayWindow() {
       return;
     }
 
-    // If selection exists and NO drawing tool active: drag interior to move, else start fresh drag
     if (selection) {
       const inside =
         px >= selection.x &&
@@ -973,7 +957,6 @@ export function CaptureOverlayWindow() {
         setResizingHandle(false);
         return;
       }
-      // Clicked outside selection -> start fresh region
       e.currentTarget.setPointerCapture(e.pointerId);
       setHistory(EMPTY_HISTORY);
       setOcrOpen(false);
@@ -984,7 +967,6 @@ export function CaptureOverlayWindow() {
       return;
     }
 
-    // Idle mode: allow 1-click smart window snap OR free drag
     e.currentTarget.setPointerCapture(e.pointerId);
     const snap = snappedWindow
       ? { x: snappedWindow.x, y: snappedWindow.y, w: snappedWindow.w, h: snappedWindow.h }
@@ -1157,7 +1139,6 @@ export function CaptureOverlayWindow() {
       return;
     }
     if (selection) {
-      // Zalo PC muscle memory: right-click clears selection so you can immediately re-drag
       setSelection(null);
       setActiveTool(null);
       setHistory(EMPTY_HISTORY);
@@ -1174,7 +1155,6 @@ export function CaptureOverlayWindow() {
   const selCss = selection ? physToCss(selection) : null;
   const highlightCss = activeHighlightRect ? physToCss(activeHighlightRect) : null;
 
-  // Zalo PC split L-layout: Horizontal Action Bar along BOTTOM edge + Vertical Drawing Bar along RIGHT edge
   const actionBarWidthEst = session.can_send_to_chat
     ? session.can_forward_to_chat
       ? 402
@@ -1263,13 +1243,11 @@ export function CaptureOverlayWindow() {
               : "crosshair",
       }}
     >
-      {/* Frozen virtual desktop + dimmed veil + bright selection + inline annotations */}
       <canvas
         ref={stageCanvasRef}
         className="pointer-events-none block h-full w-full"
       />
 
-      {/* Crisp selection / snapped-window border + 8 resize handles */}
       {highlightCss && highlightCss.w >= 2 && highlightCss.h >= 2 && (
         <div
           className="pointer-events-none absolute"
@@ -1284,7 +1262,6 @@ export function CaptureOverlayWindow() {
               : "0 0 0 1px rgba(56,189,248,0.55), 0 0 16px rgba(0,104,255,0.45)",
           }}
         >
-          {/* Dimension + optional snapped window title pill */}
           <div
             className="pointer-events-none absolute flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-semibold text-white shadow-md"
             style={{
@@ -1304,7 +1281,6 @@ export function CaptureOverlayWindow() {
             )}
           </div>
 
-          {/* 8 resize handles when selection is finalized and no drawing tool is active */}
           {selection && !activeTool && !isDragging &&
             HANDLES.map((h) => (
               <div
@@ -1320,7 +1296,6 @@ export function CaptureOverlayWindow() {
         </div>
       )}
 
-      {/* Idle crosshair guides when hovering empty desktop */}
       {!selection && !isDragging && !snappedWindow && (
         <>
           <div
@@ -1346,7 +1321,6 @@ export function CaptureOverlayWindow() {
         </>
       )}
 
-      {/* Top instruction pill on active monitor */}
       {showHintPill && (
         <div
           className="pointer-events-none absolute -translate-x-1/2 rounded-full px-4 py-1.5 text-xs font-medium text-slate-100 shadow-xl backdrop-blur-md"
@@ -1361,7 +1335,6 @@ export function CaptureOverlayWindow() {
         </div>
       )}
 
-      {/* 3.5x Live Pixel Magnifier Loupe */}
       {showLoupe && loupePos && (
         <div
           className="pointer-events-none absolute z-20 overflow-hidden rounded-xl shadow-2xl"
@@ -1397,7 +1370,6 @@ export function CaptureOverlayWindow() {
         </div>
       )}
 
-      {/* Inline Text Placement Input */}
       {textDraft && (
         <div
           className="absolute z-30"
@@ -1443,7 +1415,6 @@ export function CaptureOverlayWindow() {
         </div>
       )}
 
-      {/* Zalo-PC RIGHT-EDGE Vertical Drawing & Annotation Toolbar */}
       {drawBarLayout && selection && (
         <>
           <div
@@ -1501,7 +1472,6 @@ export function CaptureOverlayWindow() {
             </button>
           </div>
 
-          {/* Vertical Stroke Size & Color Palette beside the Right Drawing Toolbar */}
           {activeTool && (
             <div
               data-testid="capture-tool-options"
@@ -1525,7 +1495,6 @@ export function CaptureOverlayWindow() {
         </>
       )}
 
-      {/* Zalo-PC BOTTOM-EDGE Horizontal Action Toolbar */}
       {actionBarLayout && selection && (
         <div
           data-testid="capture-floating-toolbar"
@@ -1545,7 +1514,6 @@ export function CaptureOverlayWindow() {
               color: "#f1f5f9",
             }}
           >
-            {/* OCR / Pin / Save / Copy */}
             <button
               type="button"
               disabled={busyAction !== null}
@@ -1605,7 +1573,6 @@ export function CaptureOverlayWindow() {
 
             <div className="mx-1 h-5 w-px bg-white/15" />
 
-            {/* Cancel */}
             <button
               type="button"
               disabled={busyAction !== null}
@@ -1616,7 +1583,6 @@ export function CaptureOverlayWindow() {
               <X className="h-4 w-4" />
             </button>
 
-            {/* Primary finalize actions */}
             {session.can_send_to_chat ? (
               <>
                 {session.can_forward_to_chat && (
@@ -1701,7 +1667,6 @@ export function CaptureOverlayWindow() {
         </div>
       )}
 
-      {/* AI Vision & Windows OCR Floating Result Card */}
       {ocrOpen && ocrPos && (
         <div
           data-testid="capture-ocr-popover"
@@ -1845,7 +1810,6 @@ export function CaptureOverlayWindow() {
         </div>
       )}
 
-      {/* Transient toast inside overlay */}
       {toastMsg && (
         <div
           className="pointer-events-none absolute bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-1.5 text-xs font-medium text-white shadow-xl"

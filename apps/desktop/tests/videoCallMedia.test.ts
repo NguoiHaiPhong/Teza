@@ -13,7 +13,6 @@ import {
   type RemoteKeyframeReason,
 } from "../src/utils/videoCallMedia.ts";
 
-// Valid Constrained Baseline SPS (avc1.42C01E), PPS, IDR, and P-slice NAL units
 const SAMPLE_SPS_BASELINE = new Uint8Array([
   0x67, 0x42, 0xc0, 0x1e, 0xda, 0x05, 0x07, 0xec, 0x04, 0x40,
 ]);
@@ -50,18 +49,18 @@ function buildAvcC(
 ): Uint8Array {
   return concatBytes(
     new Uint8Array([
-      1, // configurationVersion
-      sps[1] ?? 0x42, // AVCProfileIndication
-      sps[2] ?? 0xc0, // profile_compatibility
-      sps[3] ?? 0x1e, // AVCLevelIndication
+      1,
+      sps[1] ?? 0x42,
+      sps[2] ?? 0xc0,
+      sps[3] ?? 0x1e,
       0xfc | (lengthSizeMinusOne & 0x03),
-      0xe1, // 1 SPS
+      0xe1,
       (sps.byteLength >> 8) & 0xff,
       sps.byteLength & 0xff,
     ]),
     sps,
     new Uint8Array([
-      1, // 1 PPS
+      1,
       (pps.byteLength >> 8) & 0xff,
       pps.byteLength & 0xff,
     ]),
@@ -136,10 +135,6 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// ---------------------------------------------------------------------------
-// 1. Base64 encode/decode tests
-// ---------------------------------------------------------------------------
-
 test("base64 roundtrips empty, all 256 byte values, unaligned lengths, and 256 KiB buffers without stack overflow", () => {
   assert.equal(encodeBytesToBase64(new Uint8Array(0)), "");
   assert.deepEqual(decodeBase64ToBytes(""), new Uint8Array(0));
@@ -152,14 +147,12 @@ test("base64 roundtrips empty, all 256 byte values, unaligned lengths, and 256 K
   const allB64 = encodeBytesToBase64(allBytes);
   assert.deepEqual(decodeBase64ToBytes(allB64), allBytes);
 
-  // Unaligned lengths (1, 2, 3, 5, 7)
   for (const len of [1, 2, 3, 5, 7]) {
     const sample = allBytes.subarray(10, 10 + len);
     const encoded = encodeBytesToBase64(sample);
     assert.deepEqual(decodeBase64ToBytes(` ${encoded}\n`), sample);
   }
 
-  // Large buffer (256 KiB) exceeds single-call String.fromCharCode spread stack limit
   const large = new Uint8Array(256 * 1024 + 13);
   for (let i = 0; i < large.byteLength; i += 1) {
     large[i] = (i * 31 + 17) & 0xff;
@@ -170,17 +163,13 @@ test("base64 roundtrips empty, all 256 byte values, unaligned lengths, and 256 K
   assert.deepEqual(decodedLarge, large);
 });
 
-// ---------------------------------------------------------------------------
-// 2. SPS codec extraction & Annex-B / AVCC normalization tests
-// ---------------------------------------------------------------------------
-
 test("extractAvcCodecFromAnnexB parses 4-byte and 3-byte Annex-B SPS profiles accurately", () => {
   const baselineAu = annexB4(SAMPLE_SPS_BASELINE, SAMPLE_PPS, SAMPLE_IDR);
   assert.equal(extractAvcCodecFromAnnexB(baselineAu), "avc1.42C01E");
 
   const highAu3Byte = concatBytes(
     new Uint8Array([0x00, 0x00, 0x01]),
-    new Uint8Array([0x09, 0xf0]), // AUD before SPS
+    new Uint8Array([0x09, 0xf0]),
     new Uint8Array([0x00, 0x00, 0x01]),
     SAMPLE_SPS_HIGH,
     new Uint8Array([0x00, 0x00, 0x01]),
@@ -188,16 +177,13 @@ test("extractAvcCodecFromAnnexB parses 4-byte and 3-byte Annex-B SPS profiles ac
   );
   assert.equal(extractAvcCodecFromAnnexB(highAu3Byte), "avc1.64001F");
 
-  // Delta frame with no SPS returns null
   assert.equal(extractAvcCodecFromAnnexB(annexB4(SAMPLE_PSLICE)), null);
 
-  // Truncated SPS (< 4 bytes) returns null
   const truncatedSps = annexB4(new Uint8Array([0x67, 0x42, 0xc0]));
   assert.equal(extractAvcCodecFromAnnexB(truncatedSps), null);
 });
 
 test("normalizeWebCodecsChunkToAnnexB normalizes 3-byte Annex-B, converts 4-byte/2-byte AVCC, and prepends avcC SPS/PPS on keyframes", () => {
-  // Mixed 3-byte and 4-byte Annex-B normalized to canonical 4-byte start codes
   const mixedAnnexB = concatBytes(
     new Uint8Array([0x00, 0x00, 0x01]),
     SAMPLE_SPS_BASELINE,
@@ -212,7 +198,6 @@ test("normalizeWebCodecsChunkToAnnexB normalizes 3-byte Annex-B, converts 4-byte
     expectedKey,
   );
 
-  // 4-byte AVCC delta frame (no SPS/PPS prepended)
   const avccDelta = buildAvccPayload([SAMPLE_PSLICE], 4);
   const avcC = buildAvcC(SAMPLE_SPS_BASELINE, SAMPLE_PPS, 3);
   assert.deepEqual(
@@ -220,14 +205,12 @@ test("normalizeWebCodecsChunkToAnnexB normalizes 3-byte Annex-B, converts 4-byte
     annexB4(SAMPLE_PSLICE),
   );
 
-  // 4-byte AVCC keyframe missing SPS/PPS -> prepended from avcC (ArrayBuffer input)
   const avccIdrOnly = buildAvccPayload([SAMPLE_IDR], 4);
   assert.deepEqual(
     normalizeWebCodecsChunkToAnnexB(avccIdrOnly, true, avcC.buffer),
     expectedKey,
   );
 
-  // 4-byte AVCC keyframe that ALREADY contains SPS/PPS -> no duplicate SPS/PPS
   const avccWithSpsPps = buildAvccPayload(
     [SAMPLE_SPS_BASELINE, SAMPLE_PPS, SAMPLE_IDR],
     4,
@@ -237,7 +220,6 @@ test("normalizeWebCodecsChunkToAnnexB normalizes 3-byte Annex-B, converts 4-byte
     expectedKey,
   );
 
-  // 2-byte AVCC (lengthSizeMinusOne = 1)
   const avcC2 = buildAvcC(SAMPLE_SPS_HIGH, SAMPLE_PPS, 1);
   const avcc2Idr = buildAvccPayload([SAMPLE_IDR], 2);
   assert.deepEqual(
@@ -249,10 +231,8 @@ test("normalizeWebCodecsChunkToAnnexB normalizes 3-byte Annex-B, converts 4-byte
 test("normalizeWebCodecsChunkToAnnexB does not misdetect 261-byte (0x00 00 01 05), 300-byte, or 1-byte AVCC chunks as Annex-B", () => {
   const avcC = buildAvcC(SAMPLE_SPS_BASELINE, SAMPLE_PPS, 3);
 
-  // 261-byte P-slice NAL -> 4-byte AVCC length prefix is [0x00, 0x00, 0x01, 0x05]
-  // Previously matched 3-byte Annex-B start code [0x00, 0x00, 0x01] and corrupted the NAL header to 0x05 (false IDR)!
   const pSlice261 = new Uint8Array(261);
-  pSlice261[0] = 0x41; // non-IDR slice
+  pSlice261[0] = 0x41;
   for (let i = 1; i < pSlice261.byteLength; i += 1) {
     pSlice261[i] = (i * 13 + 7) & 0xff;
   }
@@ -260,7 +240,6 @@ test("normalizeWebCodecsChunkToAnnexB does not misdetect 261-byte (0x00 00 01 05
   assert.deepEqual(avcc261.subarray(0, 4), new Uint8Array([0x00, 0x00, 0x01, 0x05]));
   const expected261 = annexB4(pSlice261);
 
-  // With explicit formatHint = "avc" (with and without avcC description)
   const norm261Hinted = normalizeWebCodecsChunkToAnnexB(avcc261, false, avcC, "avc");
   assert.deepEqual(norm261Hinted, expected261);
   assert.equal(norm261Hinted[4], 0x41);
@@ -269,13 +248,11 @@ test("normalizeWebCodecsChunkToAnnexB does not misdetect 261-byte (0x00 00 01 05
     expected261,
   );
 
-  // Without formatHint, valid avcC description prefers exact AVCC framing
   assert.deepEqual(
     normalizeWebCodecsChunkToAnnexB(avcc261, false, avcC),
     expected261,
   );
 
-  // 300-byte P-slice NAL -> 4-byte AVCC length prefix is [0x00, 0x00, 0x01, 0x2c]
   const pSlice300 = new Uint8Array(300);
   pSlice300[0] = 0x41;
   for (let i = 1; i < pSlice300.byteLength; i += 1) {
@@ -293,7 +270,6 @@ test("normalizeWebCodecsChunkToAnnexB does not misdetect 261-byte (0x00 00 01 05
     expected300,
   );
 
-  // Multi-NAL AVCC starting with 1-byte NAL (prefix [0x00, 0x00, 0x00, 0x01]) + 261-byte P-slice
   const aud1Byte = new Uint8Array([0x09]);
   const avccMulti = buildAvccPayload([aud1Byte, pSlice261], 4);
   assert.deepEqual(avccMulti.subarray(0, 4), new Uint8Array([0x00, 0x00, 0x00, 0x01]));
@@ -307,7 +283,6 @@ test("normalizeWebCodecsChunkToAnnexB does not misdetect 261-byte (0x00 00 01 05
     expectedMulti,
   );
 
-  // 261-byte keyframe IDR in AVCC prepends SPS/PPS cleanly
   const idr261 = new Uint8Array(261);
   idr261[0] = 0x65;
   idr261.fill(0xab, 1);
@@ -316,17 +291,12 @@ test("normalizeWebCodecsChunkToAnnexB does not misdetect 261-byte (0x00 00 01 05
     annexB4(SAMPLE_SPS_BASELINE, SAMPLE_PPS, idr261),
   );
 
-  // Genuine Annex-B chunk passed alongside an avcC description still parses as Annex-B
   const genuineAnnexB = annexB4(SAMPLE_IDR);
   assert.deepEqual(
     normalizeWebCodecsChunkToAnnexB(genuineAnnexB, true, avcC),
     annexB4(SAMPLE_SPS_BASELINE, SAMPLE_PPS, SAMPLE_IDR),
   );
 });
-
-// ---------------------------------------------------------------------------
-// 3. Capabilities & listBrowserCameras
-// ---------------------------------------------------------------------------
 
 test("getVideoCallMediaCapabilities and listBrowserCameras handle presence, filtering, and fallback", async () => {
   await withMockedGlobals(
@@ -375,10 +345,6 @@ test("getVideoCallMediaCapabilities and listBrowserCameras handle presence, filt
     },
   );
 });
-
-// ---------------------------------------------------------------------------
-// 4. RemoteH264Renderer tests
-// ---------------------------------------------------------------------------
 
 interface MockDecodedChunkRecord {
   type: "key" | "delta";
@@ -565,13 +531,11 @@ test("RemoteH264Renderer gates keyframes, configures SPS codec dynamically, alwa
         annexB4(SAMPLE_SPS_BASELINE, SAMPLE_PPS, SAMPLE_IDR),
       );
 
-      // 1. Delta frames before first keyframe are gated/dropped
       renderer.pushFrame({ timestamp: 90000, is_keyframe: false, data_b64: deltaB64 });
       assert.equal(createdDecoders.length, 0);
       assert.equal(drawCalls, 0);
       assert.equal(firstFrameCount, 0);
 
-      // 2. First keyframe configures exact High Profile SPS codec and draws
       renderer.pushFrame({
         timestamp: 96000,
         is_keyframe: true,
@@ -592,8 +556,6 @@ test("RemoteH264Renderer gates keyframes, configures SPS codec dynamically, alwa
       assert.equal(drawCalls, 1);
       assert.equal(emittedFrames[0].closed, true);
 
-      // 3. Subsequent delta frame decodes and does not re-fire onFirstFrame;
-      //    even if drawImage throws, VideoFrame.close() MUST run in finally.
       throwOnDraw = true;
       renderer.pushFrame({ timestamp: 102000, is_keyframe: false, data_b64: deltaB64 });
       assert.equal(dec1.decodedChunks.length, 2);
@@ -602,7 +564,6 @@ test("RemoteH264Renderer gates keyframes, configures SPS codec dynamically, alwa
       assert.equal(emittedFrames[1].closed, true);
       assert.equal(errors.length, 1);
 
-      // 4. Keyframe with a new SPS profile reconfigures decoder dynamically
       nextFrameWidth = 480;
       nextFrameHeight = 640;
       renderer.pushFrame({ timestamp: 108000, is_keyframe: true, data_b64: keyBaseB64 });
@@ -614,27 +575,23 @@ test("RemoteH264Renderer gates keyframes, configures SPS codec dynamically, alwa
       ]);
       assert.equal(emittedFrames[2].closed, true);
 
-      // 5. Queue overflow (> 6) drops delta frame, resets decoder, requests keyframe, and gates until next keyframe
       dec1.decodeQueueSize = 7;
       renderer.pushFrame({ timestamp: 114000, is_keyframe: false, data_b64: deltaB64 });
       assert.equal(dec1.resetCount, 1);
-      assert.equal(dec1.decodedChunks.length, 3); // delta was dropped!
+      assert.equal(dec1.decodedChunks.length, 3);
       assert.deepEqual(keyframeReasons, ["overflow"]);
 
-      // Next delta is also gated while awaiting keyframe
       renderer.pushFrame({ timestamp: 120000, is_keyframe: false, data_b64: deltaB64 });
       assert.equal(dec1.decodedChunks.length, 3);
 
-      // Keyframe resumes decoding after overflow reset
       renderer.pushFrame({ timestamp: 126000, is_keyframe: true, data_b64: keyBaseB64 });
       assert.equal(dec1.decodedChunks.length, 4);
 
-      // 6. Async decoder error recovery: discards closed decoder, requests keyframe, drops delta, recreates on next keyframe
       dec1.triggerAsyncError("Hardware decoder lost");
       assert.equal(errors.length, 2);
       assert.deepEqual(keyframeReasons, ["overflow", "decode_error"]);
       renderer.pushFrame({ timestamp: 132000, is_keyframe: false, data_b64: deltaB64 });
-      assert.equal(createdDecoders.length, 1); // still gated
+      assert.equal(createdDecoders.length, 1);
 
       renderer.pushFrame({ timestamp: 138000, is_keyframe: true, data_b64: keyHighB64 });
       assert.equal(createdDecoders.length, 2);
@@ -642,7 +599,6 @@ test("RemoteH264Renderer gates keyframes, configures SPS codec dynamically, alwa
       assert.equal(dec2.configuredCodecs[0].codec, "avc1.64001F");
       assert.equal(dec2.decodedChunks.length, 1);
 
-      // 6b. Synchronous decode() throw also triggers onKeyframeNeeded("decode_error")
       throwOnNextDecode = true;
       renderer.pushFrame({ timestamp: 141000, is_keyframe: false, data_b64: deltaB64 });
       assert.equal(errors.length, 3);
@@ -651,18 +607,16 @@ test("RemoteH264Renderer gates keyframes, configures SPS codec dynamically, alwa
       assert.equal(createdDecoders.length, 3);
       const dec3Recovered = createdDecoders[2];
 
-      // 7. reset() closes decoder, clears canvas, and resets onFirstFrame gate
       renderer.reset();
       assert.equal(dec3Recovered.closeCount, 1);
       assert.equal(clearCalls, 1);
       renderer.pushFrame({ timestamp: 144000, is_keyframe: false, data_b64: deltaB64 });
-      assert.equal(createdDecoders.length, 3); // gated after reset
+      assert.equal(createdDecoders.length, 3);
 
       renderer.pushFrame({ timestamp: 150000, is_keyframe: true, data_b64: keyBaseB64 });
       assert.equal(createdDecoders.length, 4);
       assert.equal(firstFrameCount, 2);
 
-      // 8. destroy() closes decoder and closes any stale late VideoFrame without drawing
       const dec4 = createdDecoders[3];
       renderer.destroy();
       assert.equal(dec4.closeCount, 1);
@@ -672,7 +626,6 @@ test("RemoteH264Renderer gates keyframes, configures SPS codec dynamically, alwa
       assert.equal(staleFrame.closed, true);
       assert.equal(drawCalls, drawsBefore);
 
-      // Every VideoFrame ever emitted was closed exactly once
       for (const f of emittedFrames) {
         assert.equal(f.closeCount, 1);
       }
@@ -680,12 +633,7 @@ test("RemoteH264Renderer gates keyframes, configures SPS codec dynamically, alwa
   );
 });
 
-// ---------------------------------------------------------------------------
-// 5. LocalCameraEncoder tests
-// ---------------------------------------------------------------------------
-
 test("LocalCameraEncoder reports unsupported, unavailable, denied, and error statuses cleanly", async () => {
-  // Missing capabilities -> "unsupported"
   await withMockedGlobals(
     {
       VideoEncoder: undefined,
@@ -704,7 +652,6 @@ test("LocalCameraEncoder reports unsupported, unavailable, denied, and error sta
     },
   );
 
-  // Error mappings for getUserMedia
   const errorCases: Array<{
     errName: string;
     devices: Array<{ kind: string; deviceId: string; label: string }>;
@@ -779,7 +726,6 @@ test("LocalCameraEncoder negotiates H.264 codec, handles PLI requestKeyframe, no
     readonly init: VideoEncoderInit;
 
     static async isConfigSupported(cfg: VideoEncoderConfig): Promise<VideoEncoderSupport> {
-      // Reject avc1.42E01E to verify fallback to avc1.42001E
       return {
         config: cfg,
         supported: cfg.codec === "avc1.42001E" && cfg.avc?.format === "annexb",
@@ -799,8 +745,6 @@ test("LocalCameraEncoder negotiates H.264 codec, handles PLI requestKeyframe, no
     encode(frame: MockVideoFrame, options?: VideoEncoderEncodeOptions): void {
       const isKey = Boolean(options?.keyFrame);
       this.encodeCalls.push({ keyFrame: isKey, timestamp: frame.timestamp });
-      // Emit AVCC payload; provide decoderConfig.description ONLY on the very first keyframe
-      // to verify avcDescription caching for subsequent PLI keyframes!
       const payload = isKey
         ? buildAvccPayload([SAMPLE_IDR], 4)
         : buildAvccPayload([SAMPLE_PSLICE], 4);
@@ -880,7 +824,7 @@ test("LocalCameraEncoder negotiates H.264 codec, handles PLI requestKeyframe, no
       const encoder = new LocalCameraEncoder({
         targetWidth: 640,
         targetHeight: 480,
-        targetFps: 50, // 20ms interval for fast deterministic testing
+        targetFps: 50,
         bitrateBps: 450_000,
         onEncodedAu: (b64, isKeyFrame) => {
           encodedAus.push({ bytes: decodeBase64ToBytes(b64), isKeyFrame });
@@ -895,12 +839,10 @@ test("LocalCameraEncoder negotiates H.264 codec, handles PLI requestKeyframe, no
       assert.equal(streams.length, 1);
       assert.equal(streams[0], fakeStream as unknown as MediaStream);
 
-      // Verify exact constraints (including exact deviceId & audio: false)
       assert.equal(capturedConstraints?.audio, false);
       const vConstraints = capturedConstraints?.video as MediaTrackConstraints;
       assert.deepEqual(vConstraints.deviceId, { exact: "cam-usb-1" });
 
-      // Verify codec fallback + aspect-preserving even dimensions (1280x720 scaled into 640x480 -> 640x360)
       assert.equal(createdEncoders.length, 1);
       const mockEnc = createdEncoders[0];
       assert.equal(mockEnc.configuredConfig?.codec, "avc1.42001E");
@@ -910,7 +852,6 @@ test("LocalCameraEncoder negotiates H.264 codec, handles PLI requestKeyframe, no
       assert.equal(mockEnc.configuredConfig?.latencyMode, "realtime");
       assert.equal(mockEnc.configuredConfig?.bitrateMode, "variable");
 
-      // Wait for at least 2 frames (frame 0 = keyframe, frame 1 = delta)
       const deadline1 = Date.now() + 1000;
       while (encodedAus.length < 2 && Date.now() < deadline1) {
         await delay(10);
@@ -924,7 +865,6 @@ test("LocalCameraEncoder negotiates H.264 codec, handles PLI requestKeyframe, no
       assert.equal(encodedAus[1].isKeyFrame, false);
       assert.deepEqual(encodedAus[1].bytes, annexB4(SAMPLE_PSLICE));
 
-      // Trigger PLI requestKeyframe() and verify the next encoded frame is a keyframe with cached SPS+PPS!
       const countBeforePli = encodedAus.length;
       encoder.requestKeyframe();
       const deadline2 = Date.now() + 1000;
@@ -939,14 +879,12 @@ test("LocalCameraEncoder negotiates H.264 codec, handles PLI requestKeyframe, no
         annexB4(SAMPLE_SPS_BASELINE, SAMPLE_PPS, SAMPLE_IDR),
       );
 
-      // Backpressure guard: encodeQueueSize > 3 skips encoding
       mockEnc.encodeQueueSize = 4;
       const callsWhileBackpressured = mockEnc.encodeCalls.length;
       await delay(50);
       assert.equal(mockEnc.encodeCalls.length, callsWhileBackpressured);
       mockEnc.encodeQueueSize = 0;
 
-      // readyState < 2 guard skips encoding until video element has frame data
       if (videoElRef) {
         videoElRef.readyState = 1;
       }
@@ -957,7 +895,6 @@ test("LocalCameraEncoder negotiates H.264 codec, handles PLI requestKeyframe, no
         videoElRef.readyState = 4;
       }
 
-      // Stop cleanly: stops tracks, cancels timer, clears video.srcObject, closes encoder, emits stream(null) & "off"
       encoder.stop();
       assert.equal(trackStoppedCount, 1);
       assert.equal(videoElRef?.srcObject, null);
@@ -966,13 +903,11 @@ test("LocalCameraEncoder negotiates H.264 codec, handles PLI requestKeyframe, no
       assert.equal(streams[streams.length - 1], null);
       assert.equal(statuses[statuses.length - 1], "off");
 
-      // Every created VideoFrame must have been closed in finally
       assert.ok(createdFrames.length >= 3);
       for (const vf of createdFrames) {
         assert.equal(vf.closeCount, 1);
       }
 
-      // No post-stop callbacks (neither timer ticks nor late VideoEncoder output/error callbacks)
       const auCountAfterStop = encodedAus.length;
       const statusCountAfterStop = statuses.length;
       await delay(50);
@@ -1059,7 +994,6 @@ test("LocalCameraEncoder in AVCC fallback mode preserves 261-byte (0x00 00 01 05
     readonly init: VideoEncoderInit;
 
     static async isConfigSupported(cfg: VideoEncoderConfig): Promise<VideoEncoderSupport> {
-      // Reject annexb configs so LocalCameraEncoder falls back to AVCC mode
       return {
         config: cfg,
         supported: !cfg.avc && cfg.codec === "avc1.42E01E",
@@ -1088,8 +1022,6 @@ test("LocalCameraEncoder in AVCC fallback mode preserves 261-byte (0x00 00 01 05
         timestamp: frame.timestamp,
         data: payload,
       });
-      // Intentionally omit decoderConfig.description on delta frames to ensure
-      // LocalCameraEncoder's stored avcFormat = "avc" handles 261B/300B chunks even without per-chunk metadata
       const metadata: EncodedVideoChunkMetadata | undefined =
         idx === 0
           ? { decoderConfig: { codec: "avc1.42E01E", description: avcC } }
@@ -1168,7 +1100,6 @@ test("LocalCameraEncoder stops cleanly and reports unavailable when video track 
         this.state = "configured";
       }
       encode(): void {
-        // no-op
       }
       close(): void {
         encoderCloseCount += 1;
@@ -1304,32 +1235,27 @@ test("RemoteH264Renderer.pushFrame skips base64 decoding for dropped delta frame
         annexB4(SAMPLE_SPS_BASELINE, SAMPLE_PPS, SAMPLE_IDR),
       );
 
-      // 1. Delta frames while waitingForKeyframe MUST skip base64 decoding entirely
       renderer.pushFrame({ timestamp: 3000, is_keyframe: false, data_b64: deltaB64 });
       renderer.pushFrame({ timestamp: 6000, is_keyframe: false, data_b64: "!!!invalid-base64!!!" });
       assert.equal(atobCalls, 0);
       assert.equal(errors.length, 0);
       assert.equal(createdDecoders.length, 0);
 
-      // 2. Keyframe decodes base64 once and unlocks delta decoding
       renderer.pushFrame({ timestamp: 9000, is_keyframe: true, data_b64: keyB64 });
       assert.equal(atobCalls, 1);
       assert.equal(createdDecoders.length, 1);
       assert.equal(createdDecoders[0].decodedCount, 1);
 
-      // 3. Normal delta after sync decodes base64
       renderer.pushFrame({ timestamp: 12000, is_keyframe: false, data_b64: deltaB64 });
       assert.equal(atobCalls, 2);
       assert.equal(createdDecoders[0].decodedCount, 2);
 
-      // 4. Queue overflow drop on delta MUST reset decoder & request keyframe BEFORE base64 decoding
       createdDecoders[0].decodeQueueSize = 7;
       renderer.pushFrame({ timestamp: 15000, is_keyframe: false, data_b64: deltaB64 });
       assert.equal(atobCalls, 2);
       assert.equal(createdDecoders[0].resetCount, 1);
       assert.deepEqual(keyframeReasons, ["overflow"]);
 
-      // 5. Subsequent delta while re-gated also skips base64 decoding
       renderer.pushFrame({ timestamp: 18000, is_keyframe: false, data_b64: deltaB64 });
       assert.equal(atobCalls, 2);
 
@@ -1356,7 +1282,6 @@ test("LocalCameraEncoder waits for video metadata and falls back to videoEl dime
     }
 
     encode(): void {
-      // no-op
     }
 
     close(): void {
@@ -1367,7 +1292,6 @@ test("LocalCameraEncoder waits for video metadata and falls back to videoEl dime
   const fakeTrack = {
     kind: "video",
     readyState: "live",
-    // Intentionally omit width & height to test fallback to videoEl.videoWidth/videoHeight
     getSettings: () => ({}),
     stop: () => undefined,
   };
@@ -1404,7 +1328,6 @@ test("LocalCameraEncoder waits for video metadata and falls back to videoEl dime
               }
             },
             play: async () => {
-              // Simulate async loadedmetadata delivering 16:9 1280x720 intrinsic dimensions
               setTimeout(() => {
                 el.videoWidth = 1280;
                 el.videoHeight = 720;
@@ -1437,7 +1360,6 @@ test("LocalCameraEncoder waits for video metadata and falls back to videoEl dime
       assert.equal(status, "active");
       const cfg = configuredConfig as VideoEncoderConfig | null;
       assert.ok(cfg, "VideoEncoder should have been configured");
-      // 1280x720 scaled into 640x480 must preserve 16:9 aspect ratio -> 640x360 (not 640x480!)
       assert.equal(cfg.width, 640);
       assert.equal(cfg.height, 360);
       assert.ok(removedMetaListeners >= 1, "metadata listeners must be cleaned up");
@@ -1538,7 +1460,6 @@ test("RemoteH264Renderer caches last decoded frame and repaints immediately on c
 
       const first = makeMockCanvas();
       renderer.attachCanvas(first.canvas as unknown as HTMLCanvasElement);
-      // Initial attach before any frame must not trigger keyframe request
       assert.deepEqual(keyframeReasons, []);
 
       const keyB64 = encodeBytesToBase64(
@@ -1547,7 +1468,6 @@ test("RemoteH264Renderer caches last decoded frame and repaints immediately on c
       renderer.pushFrame({ timestamp: 90000, is_keyframe: true, data_b64: keyB64 });
       assert.equal(first.draws.length, 1);
 
-      // Detach canvas (e.g. remount) and attach a fresh canvas -> immediate cached repaint + PLI request
       renderer.attachCanvas(null);
       const second = makeMockCanvas();
       renderer.attachCanvas(second.canvas as unknown as HTMLCanvasElement);
@@ -1557,7 +1477,6 @@ test("RemoteH264Renderer caches last decoded frame and repaints immediately on c
       assert.ok(second.draws[0].source instanceof FakeOffscreenCanvas);
       assert.deepEqual(keyframeReasons, ["reattach"]);
 
-      // After reset(), cached frame is cleared so reattaching does not repaint stale frame
       renderer.reset();
       renderer.attachCanvas(null);
       const third = makeMockCanvas();

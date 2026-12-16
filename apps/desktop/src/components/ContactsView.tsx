@@ -57,7 +57,6 @@ export interface ContactsViewProps {
   onOpenCreateGroup: () => void;
   onOpenJoinGroupByLink?: () => void;
   onRefreshThreads: () => Promise<void> | void;
-  /** Called with the latest count of pending group invitations whenever loaded or updated. */
   onInvitesCountChanged?: (count: number) => void;
 }
 
@@ -329,7 +328,6 @@ export function ContactsView({
   const [activeTab, setActiveTab] = useState<ContactsSubTab>("friends");
   const [notice, setNotice] = useState<BannerNotice | null>(null);
 
-  // Friends tab state
   const [friends, setFriends] = useState<ContactFriendDto[]>([]);
   const [friendsLoaded, setFriendsLoaded] = useState(false);
   const [friendsLoading, setFriendsLoading] = useState(false);
@@ -341,12 +339,10 @@ export function ContactsView({
     Record<string, { is_online: boolean; last_online_ts: number }>
   >({});
 
-  // Groups tab state
   const [groupQuery, setGroupQuery] = useState("");
   const [groupSortBy, setGroupSortBy] = useState<GroupSortBy>("recent");
   const [groupsRefreshing, setGroupsRefreshing] = useState(false);
 
-  // Friend requests tab state
   const [reqSubTab, setReqSubTab] = useState<FriendRequestsSubTab>("received");
   const [receivedRequests, setReceivedRequests] = useState<FriendRequestItemDto[]>([]);
   const [sentRequests, setSentRequests] = useState<FriendRequestItemDto[]>([]);
@@ -355,7 +351,6 @@ export function ContactsView({
   const [requestsError, setRequestsError] = useState<string | null>(null);
   const [busyRequestKey, setBusyRequestKey] = useState<string | null>(null);
 
-  // Group invites tab state
   const [groupInvites, setGroupInvites] = useState<GroupInvitationItemDto[]>([]);
   const [groupInvitesTotal, setGroupInvitesTotal] = useState(0);
   const [groupInvitesHasMore, setGroupInvitesHasMore] = useState(false);
@@ -371,7 +366,6 @@ export function ContactsView({
   } | null>(null);
   const [blockOnRejectByGroup, setBlockOnRejectByGroup] = useState<Record<string, boolean>>({});
 
-  // Blocked users tab state
   const [blockedUsers, setBlockedUsers] = useState<BlockedUserDto[]>([]);
   const [blockedLoaded, setBlockedLoaded] = useState(false);
   const [blockedLoading, setBlockedLoading] = useState(false);
@@ -403,8 +397,6 @@ export function ContactsView({
     };
   }, []);
 
-  // Reconcile prop onlineByUid updates: if a specific uid changed in onlineByUid,
-  // clear any older local WS override for that uid so fresh prop data takes precedence.
   useEffect(() => {
     const prevMap = prevOnlineByUidRef.current;
     prevOnlineByUidRef.current = onlineByUid;
@@ -544,13 +536,11 @@ export function ContactsView({
     }
   }, []);
 
-  // Initial load for friends & group invites (populates contacts and invites badge)
   useEffect(() => {
     void loadFriends();
     void loadGroupInvites(false, 0, null);
   }, [loadFriends, loadGroupInvites]);
 
-  // Lazy load friend requests & blocked list on first visit to those tabs
   useEffect(() => {
     if (activeTab === "friend_requests" && !requestsLoaded && !requestsLoading && !requestsError) {
       void loadFriendRequests();
@@ -569,7 +559,6 @@ export function ContactsView({
     loadBlockedUsers,
   ]);
 
-  // Subscribe to realtime presence and social events (stable subscription without tab-switch churn)
   useEffect(() => {
     let unlistenPresence: (() => void) | null = null;
     let unlistenSocial: (() => void) | null = null;
@@ -630,7 +619,6 @@ export function ContactsView({
     };
   }, [loadFriends, loadFriendRequests, loadGroupInvites, loadBlockedUsers]);
 
-  // Merge live presence onto friend records (falling back to last_action_ts when last_online_ts is 0)
   const mergedFriends = useMemo(() => {
     return friends.map((friend) => {
       const live = wsPresenceByUid[friend.uid] ?? onlineByUid[friend.uid];
@@ -696,7 +684,6 @@ export function ContactsView({
     }
   };
 
-  // Friend request inline handlers
   const handleAcceptFriendRequest = async (item: FriendRequestItemDto) => {
     if (busyRequestKey) return;
     const name = item.display_name?.trim() || item.account_name?.trim() || item.user_id;
@@ -769,7 +756,6 @@ export function ContactsView({
     }
   };
 
-  // Group invite handlers
   const handleAcceptGroupInvite = async (invite: GroupInvitationItemDto) => {
     if (busyInviteAction || invite.is_pending_review) return;
     setBusyInviteAction({ groupId: invite.group_id, kind: "accept" });
@@ -846,7 +832,6 @@ export function ContactsView({
     }
   };
 
-  // Blocked users handler
   const handleUnblockUser = async (user: BlockedUserDto) => {
     if (unblockingUid) return;
     setUnblockingUid(user.uid);
@@ -924,7 +909,6 @@ export function ContactsView({
         color: "var(--text-primary)",
       }}
     >
-      {/* Desktop Inner Left Menu */}
       <aside
         className="hidden w-64 shrink-0 flex-col md:flex lg:w-72"
         style={{
@@ -1012,7 +996,6 @@ export function ContactsView({
         </nav>
       </aside>
 
-      {/* Compact Top Bar for Narrow Viewports */}
       <div
         className="flex shrink-0 flex-col md:hidden"
         style={{
@@ -1083,9 +1066,7 @@ export function ContactsView({
         </div>
       </div>
 
-      {/* Main Content Workspace */}
       <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Content Header */}
         <header
           className="flex h-14 shrink-0 items-center justify-between gap-3 px-5"
           style={{
@@ -1224,7 +1205,6 @@ export function ContactsView({
           </div>
         </header>
 
-        {/* Action Feedback Banner */}
         {notice && (
           <div className="shrink-0 px-5 pt-3">
             <div
@@ -1264,10 +1244,8 @@ export function ContactsView({
           </div>
         )}
 
-        {/* ==================== TAB 1: FRIENDS LIST (A-Z) ==================== */}
         {activeTab === "friends" && (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            {/* Toolbar */}
             <div
               className="flex shrink-0 flex-wrap items-center gap-2 px-5 py-3"
               style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -1345,7 +1323,6 @@ export function ContactsView({
               </button>
             </div>
 
-            {/* Summary sub-bar */}
             <div
               className="flex shrink-0 items-center justify-between px-5 py-2 text-xs"
               style={{ color: "var(--text-secondary)" }}
@@ -1358,7 +1335,6 @@ export function ContactsView({
               </span>
             </div>
 
-            {/* Friends List */}
             <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-5">
               {friendsLoading && !friendsLoaded ? (
                 <div
@@ -1571,10 +1547,8 @@ export function ContactsView({
           </div>
         )}
 
-        {/* ==================== TAB 2: GROUPS & COMMUNITIES ==================== */}
         {activeTab === "groups" && (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            {/* Toolbar */}
             <div
               className="flex shrink-0 flex-wrap items-center gap-2 px-5 py-3"
               style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -1768,7 +1742,6 @@ export function ContactsView({
           </div>
         )}
 
-        {/* ==================== TAB 3: FRIEND REQUESTS ==================== */}
         {activeTab === "friend_requests" && (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <div
@@ -2021,7 +1994,6 @@ export function ContactsView({
           </div>
         )}
 
-        {/* ==================== TAB 4: GROUP INVITATIONS ==================== */}
         {activeTab === "group_invites" && (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <div
@@ -2242,7 +2214,6 @@ export function ContactsView({
           </div>
         )}
 
-        {/* ==================== TAB 5: BLOCKED USERS ==================== */}
         {activeTab === "blocked" && (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {blockedUsers.length > 0 && (

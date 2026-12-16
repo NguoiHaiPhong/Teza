@@ -12,10 +12,6 @@ function normalizeCaseKey(value: string): string {
   return value.normalize("NFC").replace(/\s+/g, " ").trim().toLocaleLowerCase();
 }
 
-/**
- * Formats a contact/thread display name along with its original Zalo name when
- * an alias (or custom title) differs case-insensitively from the original name.
- */
 export function formatDisplayNameWithOriginal(
   title: string,
   alias?: string,
@@ -45,10 +41,6 @@ export function formatDisplayNameWithOriginal(
   return { primary, secondary: null };
 }
 
-/**
- * Combines a thread's title, alias, original_name, and id into a single
- * deduplicated search haystack for multi-token `%%` matching.
- */
 export function buildThreadSearchHaystack(
   thread: Pick<ThreadDto, "id" | "title" | "alias" | "original_name">,
 ): string {
@@ -63,12 +55,6 @@ export function buildThreadSearchHaystack(
   return parts.join("\n");
 }
 
-/**
- * Computes a Vietnamese/Korean diacritic-safe alphabetical section bucket:
- * - Latin/Vietnamese letters (including `Đ`/`đ`, accented vowels) -> `A`..`Z`
- * - Korean Hangul syllables/initial consonants -> Choseong `ㄱ`..`ㅎ`
- * - Numbers, symbols, empty strings -> `#`
- */
 export function getContactBucketLetter(name: string): string {
   const trimmed = (name ?? "").trim();
   if (!trimmed) return "#";
@@ -118,10 +104,6 @@ function getFriendPrimaryLabel(friend: ContactFriendDto): string {
   return formatted.primary || friend.uid;
 }
 
-/**
- * Filters, ranks (via `scoreSearchMatch`), and groups friends alphabetically
- * into section buckets (`A`..`Z`, Korean `ㄱ`..`ㅎ`, `#`).
- */
 export function groupFriendsAlphabetically(
   friends: readonly ContactFriendDto[],
   sortOrder: "asc" | "desc",
@@ -207,10 +189,6 @@ export function groupFriendsAlphabetically(
   });
 }
 
-/**
- * Formats online / last-seen presence text in Vietnamese, English, or Korean.
- * Handles both Unix seconds and milliseconds timestamps.
- */
 export function formatOnlinePresence(
   isOnline: boolean,
   lastOnlineTs: number,
@@ -266,10 +244,6 @@ export function formatOnlinePresence(
   return `Truy cập ${dd}/${mm}`;
 }
 
-/**
- * Filters group threads (excluding hidden groups) via `%%` search across
- * title/alias/original_name/id and sorts by recent activity or alphabetical order.
- */
 export function filterAndSortGroups(
   threads: readonly ThreadDto[],
   query: string,

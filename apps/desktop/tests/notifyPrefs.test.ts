@@ -86,7 +86,6 @@ test("shouldNotifyMessage filters direct/group, focus state, and muted mention o
   const grpMuted = makeThread({ id: "g1", title: "Nhom Dev", kind: "group", is_muted: true, muted_until_ts: 0 });
   const cloud = makeThread({ id: "cloud-me", kind: "cloud" });
 
-  // Cloud and outgoing never notify
   assert.deepEqual(
     shouldNotifyMessage({
       msg: makeMsg({ is_outgoing: true }),
@@ -112,7 +111,6 @@ test("shouldNotifyMessage filters direct/group, focus state, and muted mention o
     { showPopup: false, playSound: false },
   );
 
-  // Disabled notifyDirect blocks 1-1 notifications
   assert.deepEqual(
     shouldNotifyMessage({
       msg: makeMsg({ thread_id: "u2" }),
@@ -126,7 +124,6 @@ test("shouldNotifyMessage filters direct/group, focus state, and muted mention o
     { showPopup: false, playSound: false },
   );
 
-  // Muted group blocks normal messages but allows @mention or reply to me
   assert.deepEqual(
     shouldNotifyMessage({
       msg: makeMsg({ thread_id: "g1", text: "Hop chieu nay" }),
@@ -153,7 +150,6 @@ test("shouldNotifyMessage filters direct/group, focus state, and muted mention o
     { showPopup: true, playSound: true },
   );
 
-  // When window focused on another chat: sound plays, popup respects notifyWhenFocused
   assert.deepEqual(
     shouldNotifyMessage({
       msg: makeMsg({ thread_id: "u2" }),
@@ -218,7 +214,6 @@ test("formatNotificationContent and computeTotalUnreadBadge support privacy & ba
 });
 
 test("isMessageMentioningMe handles boundaries, emails, Vietnamese folding/NFD, @everyone, and @tất cả", () => {
-  // Email addresses must NOT trigger @all or user mentions
   assert.equal(
     isMessageMentioningMe(
       makeMsg({ text: "Liên hệ contact@allianz.com hoặc foo@an.com nhé" }),
@@ -232,7 +227,6 @@ test("isMessageMentioningMe handles boundaries, emails, Vietnamese folding/NFD, 
     false,
   );
 
-  // Prefix word-boundary guard: @Anh must NOT match user named "An"
   assert.equal(
     isMessageMentioningMe(makeMsg({ text: "@Anh xem giúp PR nhé" }), "u-an", "An"),
     false,
@@ -242,7 +236,6 @@ test("isMessageMentioningMe handles boundaries, emails, Vietnamese folding/NFD, 
     true,
   );
 
-  // Vietnamese accent-folding and NFD decomposed input match identically
   assert.equal(
     isMessageMentioningMe(makeMsg({ text: "@Dao Nu please check" }), "u-nu", "Đào Nụ"),
     true,
@@ -256,7 +249,6 @@ test("isMessageMentioningMe handles boundaries, emails, Vietnamese folding/NFD, 
     true,
   );
 
-  // All-mention aliases: @All, @everyone, @Mọi người, @tất cả, @tat ca
   for (const text of [
     "@All họp 3h nhé",
     "@everyone please join",
@@ -271,7 +263,6 @@ test("isMessageMentioningMe handles boundaries, emails, Vietnamese folding/NFD, 
     );
   }
 
-  // Quoted reply to me still triggers mention override
   assert.equal(
     isMessageMentioningMe(
       makeMsg({
@@ -287,10 +278,8 @@ test("isMessageMentioningMe handles boundaries, emails, Vietnamese folding/NFD, 
 
 test("isMessageRecentForNotification handles offline Relay PC clock drift and live WS flags", () => {
   const realServerTs = 1_700_000_000_000;
-  // Simulate an offline intranet Relay PC whose clock is 15 minutes behind server UTC
   const driftedLocalNow = realServerTs - 15 * 60 * 1000;
 
-  // Live WS push MUST notify even when local PC clock is off by 15 minutes or 2 hours
   assert.equal(
     isMessageRecentForNotification({ ts: realServerTs, is_live: true }, driftedLocalNow, 0),
     true,
@@ -304,13 +293,11 @@ test("isMessageRecentForNotification handles offline Relay PC clock drift and li
     true,
   );
 
-  // Duplicate / already-read messages marked is_live: false are always suppressed
   assert.equal(
     isMessageRecentForNotification({ ts: realServerTs, is_live: false }, realServerTs, 0),
     false,
   );
 
-  // Pull/catchup messages without is_live use clock-skew-compensated server offset
   const observedOffset = realServerTs - driftedLocalNow;
   assert.equal(
     isMessageRecentForNotification(
@@ -320,7 +307,6 @@ test("isMessageRecentForNotification handles offline Relay PC clock drift and li
     ),
     true,
   );
-  // Old historical backlog (10 minutes old in real server time) stays suppressed
   assert.equal(
     isMessageRecentForNotification(
       { ts: realServerTs - 10 * 60 * 1000 },
@@ -373,7 +359,6 @@ test("shouldNotifyMessage suppresses popup and sound for blocked received sticke
     attachment_url: "https://stickers.example.invalid/webpc?eid=3333&size=130",
   });
 
-  // Thread-scoped blocked sticker in t-a is completely silent
   assert.deepEqual(
     shouldNotifyMessage({
       msg: stickerInA,
@@ -388,7 +373,6 @@ test("shouldNotifyMessage suppresses popup and sound for blocked received sticke
     { showPopup: false, playSound: false },
   );
 
-  // Same sticker in unblocked thread t-b still notifies normally
   assert.deepEqual(
     shouldNotifyMessage({
       msg: sameStickerInB,
@@ -403,7 +387,6 @@ test("shouldNotifyMessage suppresses popup and sound for blocked received sticke
     { showPopup: true, playSound: true },
   );
 
-  // Global category-blocked sticker in t-b is completely silent
   assert.deepEqual(
     shouldNotifyMessage({
       msg: globalPackStickerInB,
@@ -418,7 +401,6 @@ test("shouldNotifyMessage suppresses popup and sound for blocked received sticke
     { showPopup: false, playSound: false },
   );
 
-  // Normal text message in t-a still notifies normally
   assert.deepEqual(
     shouldNotifyMessage({
       msg: makeMsg({ thread_id: "t-a", text: "Họp lúc 3h nhé" }),
@@ -473,7 +455,6 @@ test("isMessageMentioningMe and shouldNotifyMessage disable @all/@everyone/@mọ
       true,
     );
 
-    // Muted 1:1 direct chat MUST NOT wake up on @all / @everyone / @mọi người
     assert.deepEqual(
       shouldNotifyMessage({
         msg: makeMsg({ thread_id: "u2", text: broadcastText }),
@@ -487,7 +468,6 @@ test("isMessageMentioningMe and shouldNotifyMessage disable @all/@everyone/@mọ
       { showPopup: false, playSound: false },
     );
 
-    // Muted group chat STILL wakes up on @all / @everyone / @mọi người when mentionOverride is on
     assert.deepEqual(
       shouldNotifyMessage({
         msg: makeMsg({ thread_id: "g1", text: broadcastText }),
@@ -502,7 +482,6 @@ test("isMessageMentioningMe and shouldNotifyMessage disable @all/@everyone/@mọ
     );
   }
 
-  // Direct mention of my own name in a muted 1:1 chat still triggers mentionOverride
   assert.deepEqual(
     shouldNotifyMessage({
       msg: makeMsg({ thread_id: "u2", text: "Nhờ @Tuan check giúp" }),

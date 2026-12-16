@@ -75,7 +75,6 @@ test("word-order reversal (Vietnamese -> Korean & Japanese) preserves @mentions,
     "[[TZ0]] gửi báo cáo ở [[TZ1]] trước 5h nhé",
   );
 
-  // Korean reverses object & recipient order and attaches particles directly to placeholders
   const simulatedKo = "[[TZ1]]에 있는 보고서를 5시 전까지 [[TZ0]]님께 보내 주세요";
   const koDetailed = restoreDraftTokensDetailed(simulatedKo, tokens);
   assert.equal(
@@ -86,7 +85,6 @@ test("word-order reversal (Vietnamese -> Korean & Japanese) preserves @mentions,
   assert.equal(koDetailed.mentions.length, 1);
   assert.equal(koDetailed.mentions[0].userId, "987654321");
 
-  // Verify Zalo mentionInfo (`buildOutgoingMentions`) resolves the exact UID & UTF-16 span
   const koOutgoing = buildOutgoingMentions(koDetailed.text, members, koDetailed.mentions);
   assert.equal(koOutgoing.mentions.length, 1);
   assert.equal(koOutgoing.mentions[0].uid, "987654321");
@@ -98,7 +96,6 @@ test("word-order reversal (Vietnamese -> Korean & Japanese) preserves @mentions,
     "@Nguyễn Thanh Tùng",
   );
 
-  // Japanese also reverses order and puts particle directly before/after placeholder
   const simulatedJa = "5時までに[[TZ1]]のレポートを[[TZ0]]さんへ送ってください";
   const jaRestored = restoreDraftTokens(simulatedJa, tokens);
   assert.equal(
@@ -138,7 +135,6 @@ test("missing-mention safety fallback re-prepends dropped @mentions and recovers
   ];
   const { tokens } = protectDraftTokens(draft, mentions);
 
-  // Translator drops [[TZ0]] completely, keeps [[TZ1]], and drops [[TZ2]]
   const translated = "Urgent meeting at 3pm with [[TZ1]]";
   const detailed = restoreDraftTokensDetailed(translated, tokens);
   assert.equal(
@@ -156,7 +152,6 @@ test("missing-mention safety fallback re-prepends dropped @mentions and recovers
     "@Minh",
   );
 
-  // Translator drops ALL mentions
   const allDropped = restoreDraftTokens("Urgent meeting at 3pm [[TZ2]]", tokens);
   assert.equal(allDropped, "@Đào Nụ @Minh Urgent meeting at 3pm https://meet.teza.app/room1");
 });
@@ -176,7 +171,6 @@ test("protectDraftTokens avoids literal placeholder collisions and handles URL p
     "Code [[TZ0]] ref (see [[TZ1]]). Email a@b.com",
   );
 
-  // Restoring must preserve literal [[TZ0]] untouched while restoring [[TZ1]]
   const restored = restoreDraftTokens(
     "Mã [[TZ0]] tham khảo (xem [[TZ1]]). Email a@b.com",
     tokens,
@@ -198,18 +192,15 @@ test("formatBilingualDraft formats single-line, multi-line, and identical drafts
     "Line 1\nLine 2\n(Dòng 1\nDòng 2)",
   );
 
-  // Identical text (exact, whitespace-normalized, or case-only diff) returns single copy
   assert.equal(formatBilingualDraft("OK", "OK"), "OK");
   assert.equal(formatBilingualDraft("  Hello world ", "hello   world"), "Hello world");
 
-  // Empty edge cases
   assert.equal(formatBilingualDraft("Hello", "   "), "Hello");
   assert.equal(formatBilingualDraft("", "Xin chào"), "Xin chào");
   assert.equal(formatBilingualDraft("  ", "  "), "");
 });
 
 test("resolveDefaultDraftEngine enforces Relay policy and fallback preference order", () => {
-  // Relay enabled: AI is blocked -> DeepL if key exists, else none
   assert.equal(
     resolveDefaultDraftEngine({ hasDeeplKey: true, aiEnabled: true, relayEnabled: true }),
     "deepl",
@@ -227,7 +218,6 @@ test("resolveDefaultDraftEngine enforces Relay policy and fallback preference or
     "none",
   );
 
-  // Relay disabled: prefer DeepL -> AI -> none
   assert.equal(
     resolveDefaultDraftEngine({ hasDeeplKey: true, aiEnabled: true, relayEnabled: false }),
     "deepl",
@@ -260,18 +250,15 @@ test("per-thread outgoing language localStorage helpers persist, clear, and fail
   assert.equal(readOutgoingTranslateLang("thread-2", storage), "EN-US");
   assert.equal(readOutgoingTranslateLang("thread-3", storage), null);
 
-  // Clearing a single thread leaves other threads intact
   writeOutgoingTranslateLang("thread-1", null, storage);
   assert.equal(readOutgoingTranslateLang("thread-1", storage), null);
   assert.equal(readOutgoingTranslateLang("thread-2", storage), "EN-US");
 
-  // Corrupt JSON does not throw
   storage.setItem(OUTGOING_TRANSLATE_LANG_STORAGE_KEY, "{not-valid-json");
   assert.equal(readOutgoingTranslateLang("thread-2", storage), null);
   writeOutgoingTranslateLang("thread-2", "JA", storage);
   assert.equal(readOutgoingTranslateLang("thread-2", storage), "JA");
 
-  // Storage throwing errors (SecurityError / QuotaExceededError) must not throw
   const brokenStorage = {
     getItem(): string | null {
       throw new Error("SecurityError");
@@ -283,7 +270,6 @@ test("per-thread outgoing language localStorage helpers persist, clear, and fail
   assert.equal(readOutgoingTranslateLang("thread-1", brokenStorage), null);
   assert.doesNotThrow(() => writeOutgoingTranslateLang("thread-1", "KO", brokenStorage));
 
-  // Verify default language catalog covers all 10 required target languages
   const codes = DRAFT_TRANSLATE_LANG_OPTIONS.map((o) => o.code);
   assert.deepEqual(codes, ["EN", "KO", "JA", "ZH", "VI", "FR", "DE", "RU", "TH", "ID"]);
 });
@@ -318,7 +304,6 @@ test("collectDraftMentionSpans & mergeDraftMentionSpans protect mixed dropdown +
     { id: "300001", name: "An" },
   ];
 
-  // User picked second Minh (100002) from dropdown, then manually typed @Đào Nụ, and @An at EOL
   const draft = "@Minh và @Đào Nụ, gửi giúp @An";
   const explicitFromDropdown: CompletedMentionSpan[] = [
     { start: 0, text: "@Minh ", userId: "100002" },
@@ -331,19 +316,16 @@ test("collectDraftMentionSpans & mergeDraftMentionSpans protect mixed dropdown +
   assert.equal(merged[1].text, "@Đào Nụ");
   assert.equal(merged[2].text, "@An");
 
-  // All 3 mentions are protected before translation
   const { protectedText, tokens } = protectDraftTokens(draft, merged);
   assert.equal(protectedText, "[[TZ0]] và [[TZ1]], gửi giúp [[TZ2]]");
   assert.equal(tokens.length, 3);
   assert.equal(tokens[0].mention?.userId, "100002");
 
-  // Reorder during translation (Korean): [[TZ2]] moves first, [[TZ0]] moves last
   const simulatedKo = "[[TZ2]]님께 보내주세요, [[TZ1]]님과 [[TZ0]]님";
   const restored = restoreDraftTokensDetailed(simulatedKo, tokens);
   assert.equal(restored.text, "@An 님께 보내주세요, @Đào Nụ 님과 @Minh 님");
   assert.equal(restored.mentions.length, 3);
 
-  // buildOutgoingMentions preserves exact UID 100002 for duplicate-name @Minh
   const outgoing = buildOutgoingMentions(restored.text, members, restored.mentions);
   assert.deepEqual(
     outgoing.mentions.map((m) => ({
@@ -357,7 +339,6 @@ test("collectDraftMentionSpans & mergeDraftMentionSpans protect mixed dropdown +
     ],
   );
 
-  // Stale explicit span that no longer matches sourceText must not shadow valid extracted span
   const cleaned = mergeDraftMentionSpans(
     [{ start: 0, text: "@Stale ", userId: "999999" }],
     [{ start: 0, text: "@Minh " }],
@@ -396,7 +377,6 @@ test("buildBilingualDraftWithMentions preserves duplicate-name UIDs on both tran
     "@Minh",
   );
 
-  // Identical text collapses to single line with single preserved mention
   const same = buildBilingualDraftWithMentions("@Minh OK", "@Minh ok", [{ start: 0, text: "@Minh", userId: "100002" }], []);
   assert.equal(same.text, "@Minh OK");
   assert.equal(same.mentions.length, 1);

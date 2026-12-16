@@ -6,22 +6,10 @@ import {
   isReminderMessage,
 } from "./richMessage.ts";
 
-/**
- * Minimum number of timeline entries before DOM windowing kicks in.
- * Short threads render directly with zero spacer overhead; threads with 40+ entries
- * (normal 50-message page and any scrolled-back history of hundreds/thousands of entries)
- * keep mounted DOM nodes bounded to ~30–70 elements.
- */
 export const VIRTUALIZATION_MIN_ITEMS = 40;
 
-/** Default vertical overscan (px) mounted above and below the scroll viewport. */
 export const DEFAULT_VIRTUAL_OVERSCAN_PX = 1400;
 
-/**
- * Hysteresis buffer (px): once a virtual window is mounted with `DEFAULT_VIRTUAL_OVERSCAN_PX`,
- * we do NOT re-render on scroll until the viewport approaches within this margin of the
- * mounted top or bottom boundary — giving ~900px of zero-re-render native 60/120fps scroll.
- */
 export const DEFAULT_VIRTUAL_REWINDOW_MARGIN_PX = 480;
 
 export interface VirtualTimelineLayout {
@@ -142,9 +130,6 @@ export function buildVirtualOffsets(
   return { offsets, heights, totalHeight: cursor };
 }
 
-/**
- * O(log N) binary search for the first entry whose bottom edge extends past `scrollTop`.
- */
 export function findFirstVisibleIndex(
   offsets: ReadonlyArray<number>,
   heights: ReadonlyArray<number>,
@@ -243,20 +228,11 @@ export function computeScrollTopForIndex(
   return Math.max(0, Math.min(maxScroll, Math.round(target)));
 }
 
-/**
- * Exact scroll compensation delta when prepending items or when an already-rendered item
- * above the current scroll anchor resizes dynamically (e.g. image/album decode completes).
- */
 export function computeAnchorScrollDelta(prevAnchorOffset: number, nextAnchorOffset: number): number {
   if (!Number.isFinite(prevAnchorOffset) || !Number.isFinite(nextAnchorOffset)) return 0;
   return nextAnchorOffset - prevAnchorOffset;
 }
 
-/**
- * Hysteresis check: returns `false` while the already-mounted overscan range still comfortably
- * covers `[scrollTop - minMarginPx, scrollTop + viewportHeight + minMarginPx]`.
- * Prevents per-wheel-tick React re-renders during continuous native scrolling.
- */
 export function shouldRecomputeVirtualWindow(
   prev: VirtualTimelineWindow,
   layout: VirtualTimelineLayout,
@@ -286,12 +262,6 @@ export function shouldRecomputeVirtualWindow(
   return !(topCovered && bottomCovered);
 }
 
-/**
- * Absorb height drift of rows above the viewport into `topSpacerPx` rather than mutating
- * `scrollContainer.scrollTop`, keeping visible content pixel-locked without cancelling
- * Chromium's compositor smooth-scroll momentum. Only falls back to `scrollTopFallbackDelta`
- * when `topSpacerPx` cannot absorb the full shift (at the very top of history).
- */
 export function absorbHeightDeltaIntoTopSpacer(
   topSpacerPx: number,
   heightDelta: number,
@@ -307,7 +277,6 @@ export function absorbHeightDeltaIntoTopSpacer(
       scrollTopFallbackDelta: heightDelta - absorbed,
     };
   }
-  // Row shrank: if topSpacerPx > 0 we can expand topSpacerPx to absorb 100% of the shrink.
   if (safeTop > 0) {
     return {
       nextTopSpacerPx: safeTop - heightDelta,

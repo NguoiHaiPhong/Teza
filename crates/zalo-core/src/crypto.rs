@@ -1,14 +1,10 @@
-//! Cryptographic primitives compatible with Zalo Web/PC protocol contracts.
-
 use aes::{Aes128, Aes256};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use md5::{Digest, Md5};
 
-/// Zalo `params` AES-CBC contract uses a fixed 16-byte zero IV.
 const ZERO_IV: [u8; 16] = [0u8; 16];
 
-/// Encode UTF-8 text with AES-128/256-CBC (zero IV, PKCS#7) and return Base64.
 pub fn encode_aes(key: &[u8], text: &str) -> anyhow::Result<String> {
     let mut buf = vec![0u8; text.len() + 16];
     buf[..text.len()].copy_from_slice(text.as_bytes());
@@ -48,8 +44,6 @@ fn percent_decode_base64_str(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Normalize a possibly percent-encoded or whitespace-padded Base64 AES payload
-/// (matching Zalo PC 26.11.12 `decodeAES` which runs `decodeURIComponent(e)` before Base64 parse).
 pub fn decode_aes_base64_bytes(b64: &str) -> anyhow::Result<Vec<u8>> {
     let trimmed = b64.trim();
     if trimmed.is_empty() {
@@ -73,7 +67,6 @@ pub fn decode_aes_base64_bytes(b64: &str) -> anyhow::Result<Vec<u8>> {
     if let Ok(raw) = B64.decode(clean.as_ref()) {
         return Ok(raw);
     }
-    // Fallback for URL-safe Base64 (`-`/`_`) or missing `=` padding.
     let mut normalized = clean.replace('-', "+").replace('_', "/");
     let rem = normalized.len() % 4;
     if rem != 0 {
@@ -82,7 +75,6 @@ pub fn decode_aes_base64_bytes(b64: &str) -> anyhow::Result<Vec<u8>> {
     Ok(B64.decode(&normalized)?)
 }
 
-/// Decode Base64 AES-128/256-CBC (zero IV, PKCS#7) ciphertext into UTF-8.
 pub fn decode_aes(key: &[u8], b64: &str) -> anyhow::Result<String> {
     let mut buf = decode_aes_base64_bytes(b64)?;
     let pt = match key.len() {
@@ -101,7 +93,6 @@ pub fn decode_aes(key: &[u8], b64: &str) -> anyhow::Result<String> {
     Ok(String::from_utf8(pt.to_vec())?)
 }
 
-/// Parse `zpw_enk` as raw 16/32 ASCII bytes or Base64-encoded 16/32-byte key.
 pub fn parse_secret_key(zpw_enk: &str) -> Vec<u8> {
     let trimmed = zpw_enk.trim();
     if trimmed.len() == 16 || trimmed.len() == 32 {
@@ -115,7 +106,6 @@ pub fn parse_secret_key(zpw_enk: &str) -> Vec<u8> {
     trimmed.as_bytes().to_vec()
 }
 
-/// Compute lowercase MD5 hex digest (used strictly for protocol `signkey` compatibility).
 pub fn md5_hex(s: &str) -> String {
     let mut h = Md5::new();
     h.update(s.as_bytes());
@@ -127,7 +117,6 @@ pub fn md5_hex(s: &str) -> String {
     })
 }
 
-/// `getSignKey(tag, params)` = `md5("zsecure" + tag + sorted_values_concat)`.
 pub fn sign_key(tag: &str, params: &serde_json::Map<String, serde_json::Value>) -> String {
     let mut keys: Vec<&String> = params.keys().collect();
     keys.sort();
@@ -142,7 +131,6 @@ pub fn sign_key(tag: &str, params: &serde_json::Map<String, serde_json::Value>) 
     md5_hex(&s)
 }
 
-/// Constant-time equality check for secret tokens and MACs.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;

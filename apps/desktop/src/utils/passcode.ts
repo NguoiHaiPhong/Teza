@@ -126,7 +126,6 @@ export function savePasscodeConfig(cfg: PasscodeConfigWithLockout): void {
       localStorage.setItem(PASSCODE_KEY, JSON.stringify(normalized));
     }
   } catch {
-    // ignore storage quota failures
   }
 }
 

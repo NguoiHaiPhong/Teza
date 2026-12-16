@@ -14,7 +14,6 @@ pub(super) const DAY_MS: i64 = 86_400_000;
 #[cfg(test)]
 pub(super) const WEEK_MS: i64 = 7 * DAY_MS;
 
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledMessageDto {
     pub id: String,
@@ -142,7 +141,6 @@ pub struct UpdateScheduledMessageInput {
     pub misfire_grace_secs: Option<i64>,
 }
 
-
 fn days_in_month(year: i32, month: u32) -> Option<u32> {
     let next_month_first = if month == 12 {
         NaiveDate::from_ymd_opt(year.checked_add(1)?, 1, 1)?
@@ -177,9 +175,6 @@ pub(super) fn resolve_local_datetime_in_tz<Tz: TimeZone>(
         }
         chrono::LocalResult::None => {}
     }
-    // Spring-forward DST gap (`LocalResult::None`): advance minute-by-minute (up to 4 hours)
-    // to the earliest valid local instant right after the skipped window so recurring schedules
-    // never degrade into `None` (one-off).
     for mins in 1..=240_i64 {
         let shifted = naive.checked_add_signed(ChronoDuration::minutes(mins))?;
         match tz.from_local_datetime(&shifted) {
@@ -197,11 +192,6 @@ pub(super) fn local_day_of_month(ts_ms: i64) -> Option<u32> {
     DateTime::<Utc>::from_timestamp_millis(ms).map(|dt| dt.with_timezone(&Local).day())
 }
 
-/// Computes the next occurrence timestamp (in Unix ms) strictly after `max(send_at_ts_ms, now_ms)`
-/// for recurring schedules (`"daily"`, `"weekly"`, `"monthly"`) in the given timezone `tz`,
-/// preserving local wall-clock `HH:MM:SS` across DST transitions and clamping `anchor_day`
-/// (`1..=31`) to each target month's last day.
-/// Returns `None` for `"once"` or unrecognized recurrence values.
 pub fn compute_next_occurrence_in_tz<Tz: TimeZone>(
     tz: &Tz,
     send_at_ts_ms: i64,
@@ -290,8 +280,6 @@ pub fn compute_next_occurrence_in_tz<Tz: TimeZone>(
     }
 }
 
-/// Computes the next occurrence timestamp (in Unix ms) strictly after `max(send_at_ts_ms, now_ms)`
-/// in `chrono::Local` time using an optional persisted `anchor_day` (`1..=31`) for monthly schedules.
 pub fn compute_next_occurrence_ts_with_anchor(
     send_at_ts_ms: i64,
     anchor_day: Option<u32>,
@@ -301,9 +289,6 @@ pub fn compute_next_occurrence_ts_with_anchor(
     compute_next_occurrence_in_tz(&Local, send_at_ts_ms, anchor_day, recurrence, now_ms)
 }
 
-/// Computes the next occurrence timestamp (in Unix ms) strictly after `max(send_at_ts_ms, now_ms)`
-/// for recurring schedules (`"daily"`, `"weekly"`, `"monthly"`) in `chrono::Local` time.
-/// Returns `None` for `"once"` or unrecognized recurrence values.
 pub fn compute_next_occurrence_ts(
     send_at_ts_ms: i64,
     recurrence: &str,
@@ -311,7 +296,6 @@ pub fn compute_next_occurrence_ts(
 ) -> Option<i64> {
     compute_next_occurrence_ts_with_anchor(send_at_ts_ms, None, recurrence, now_ms)
 }
-
 
 fn normalize_sched_thread_kind(raw: &str) -> Result<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -362,11 +346,7 @@ fn normalize_sched_status_token(raw: &str) -> Option<&'static str> {
     }
 }
 
-
 impl MessageStore {
-    // -------------------------------------------------------------------------
-    // Item 2: Scheduled Messages
-    // -------------------------------------------------------------------------
 
     fn lookup_thread_title_and_kind(&self, thread_id: &str) -> Result<Option<(String, String)>> {
         let row: Option<(String, String)> = self
@@ -763,11 +743,6 @@ impl MessageStore {
         self.list_scheduled_messages_filtered(status_filter, None, limit)
     }
 
-    /// Lists scheduled messages filtered by optional status CSV and optional `allowed_thread_ids`
-    /// BEFORE applying `LIMIT`.
-    ///
-    /// Following [`ApiClientDto::allowed_thread_ids`] semantics, `None` or an empty slice means
-    /// unrestricted (all threads); a non-empty slice restricts results via `thread_id IN (...)`.
     pub fn list_scheduled_messages_filtered(
         &self,
         status_filter: Option<&str>,
@@ -903,9 +878,6 @@ impl MessageStore {
         Ok(next_ts)
     }
 
-    /// Recovers crash-interrupted `'sending'` rows on startup: rows with `retry_count >= 2`
-    /// transition to `'failed'`, while earlier attempts reset to `'pending'` with incremented
-    /// `retry_count`.
     pub fn recover_stuck_sending_schedules(&self, now_ms: i64) -> Result<usize> {
         let now_ms = normalize_ts_ms(now_ms);
         self.conn.execute_batch("BEGIN IMMEDIATE;")?;
@@ -971,9 +943,6 @@ impl MessageStore {
         }
     }
 
-    /// Atomically claims up to `max_batch` due `'pending'` rows
-    /// (`COALESCE(next_attempt_ts, send_at_ts) <= now_ms`) by marking them `'sending'` inside
-    /// an `IMMEDIATE` transaction so double-send is impossible.
     pub fn claim_due_scheduled_messages(
         &self,
         now_ms: i64,
@@ -1031,11 +1000,6 @@ impl MessageStore {
         }
     }
 
-    /// Marks a scheduled message as completed. For recurring schedules (`"daily"`, `"weekly"`,
-    /// `"monthly"`), computes the next occurrence from canonical `send_at_ts` (preserving
-    /// `anchor_day`), clears `next_attempt_ts` / `bypass_misfire`, and resets
-    /// `status = 'pending'`, `retry_count = 0`, `last_error = ''`, `sent_at_ts = now_ms`.
-    /// For `"once"`, transitions to `status = 'sent'`.
     pub fn complete_scheduled_message(
         &self,
         id: &str,
@@ -1132,9 +1096,6 @@ impl MessageStore {
         }
     }
 
-    /// Records a delivery failure. When `next_retry_ts` is `Some(retry_ts)`, requeues the
-    /// item by setting `next_attempt_ts = retry_ts` WITHOUT overwriting canonical `send_at_ts`.
-    /// When `next_retry_ts` is `None`, marks the schedule permanently `'failed'`.
     pub fn fail_or_retry_scheduled_message(
         &self,
         id: &str,
@@ -1190,9 +1151,6 @@ impl MessageStore {
         Ok(Some(cur))
     }
 
-    /// Reverts a `'sending'` schedule back to `'pending'` without incrementing `retry_count`
-    /// and clears `next_attempt_ts` / `bypass_misfire` (used when `SessionError::Expired`
-    /// interrupts delivery so `misfire_policy` evaluates cleanly after re-authentication).
     pub fn revert_scheduled_message_to_pending(
         &self,
         id: &str,
@@ -1213,9 +1171,6 @@ impl MessageStore {
         self.get_scheduled_message(id)
     }
 
-    /// Marks a misfired schedule as `'missed'`. For recurring schedules configured with
-    /// `misfire_policy == "skip"`, skips the missed occurrence and advances `send_at_ts`
-    /// to the next future occurrence (preserving `anchor_day`) with `status = 'pending'`.
     pub fn mark_scheduled_message_missed(
         &self,
         id: &str,
@@ -1283,9 +1238,6 @@ impl MessageStore {
         Ok(Some(cur))
     }
 
-    /// Re-queues a missed/failed/cancelled/pending schedule for immediate sending by setting
-    /// `next_attempt_ts = now_ms` and `bypass_misfire = true` WITHOUT overwriting canonical
-    /// `send_at_ts` so recurring cadences never drift.
     pub fn reschedule_now(&self, id: &str, now_ms: i64) -> Result<Option<ScheduledMessageDto>> {
         let now_ms = normalize_ts_ms(now_ms);
         let Some(mut cur) = self.get_scheduled_message(id)? else {

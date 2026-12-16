@@ -12,10 +12,6 @@ export const OA_LIST_PREFIX = "teza-oa:";
 export const ZINSTANT_PREFIX = "teza-zinstant:";
 export const LOCATION_CARD_PREFIX = "teza-location:";
 
-/**
- * Only allows explicit `http://` or `https://` URLs.
- * Rejects `javascript:`, `data:`, `vbscript:`, `file:`, relative paths, and malformed inputs.
- */
 export function sanitizeSafeExternalHttpUrl(raw: unknown): string {
   if (typeof raw !== "string") return "";
   const trimmed = raw.trim().replace(/\\\//g, "/");
@@ -53,9 +49,6 @@ export function isDoodleMessageType(msgType: string | null | undefined): boolean
   return t.includes("doodle") || t === "5" || t === "37";
 }
 
-/**
- * Safely parses `teza-oa:<json>` OA list action payloads and strips unsafe href/thumb schemes.
- */
 export function parseOaListActionPayload(
   attachmentName: string | null | undefined,
 ): OaListActionPayload | null {
@@ -95,9 +88,6 @@ export function parseOaListActionPayload(
   }
 }
 
-/**
- * Safely parses `teza-zinstant:<json>` ZInstant rich notification payloads and strips unsafe hrefs.
- */
 export function parseZInstantPayload(
   attachmentName: string | null | undefined,
 ): ZInstantPayload | null {
@@ -204,10 +194,6 @@ export interface MergedZInstantView {
   copyText: string;
 }
 
-/**
- * Merges inline `ZInstantPayload` metadata with remotely hydrated `data_url` content
- * so long OA / Bot / ZNS messages render completely without duplicating fields.
- */
 export function mergeZInstantHydratedContent(
   base: ZInstantPayload,
   hydrated: ZInstantHydratedContentDto | null | undefined,
@@ -247,7 +233,6 @@ export function mergeZInstantHydratedContent(
     if (!text) return;
     if (title && text.toLowerCase() === title.toLowerCase()) return;
     if (paragraphs.some((p) => p === text || p.includes(text))) return;
-    // If the new paragraph strictly supersedes a shorter 1-line stub, replace the stub
     const replacedIdx = paragraphs.findIndex((p) => text.includes(p) && text.length > p.length + 12);
     if (replacedIdx >= 0) {
       paragraphs[replacedIdx] = text;
@@ -256,7 +241,6 @@ export function mergeZInstantHydratedContent(
     paragraphs.push(text);
   };
 
-  // Prefer richer hydrated blocks first when available, then supplement with inline blocks/message
   if (hydrated?.blocks && hydrated.blocks.length > 0) {
     for (const blk of hydrated.blocks) pushPara(blk);
   } else if (hydrated?.full_text) {
@@ -298,10 +282,6 @@ export function mergeZInstantHydratedContent(
   };
 }
 
-/**
- * Safely parses `teza-location:<json>` location share payloads.
- * Validates latitude/longitude bounds and enforces `http(s)` on `maps_url` & `thumb`.
- */
 export function parseLocationCardPayload(
   attachmentName: string | null | undefined,
 ): LocationCardPayload | null {

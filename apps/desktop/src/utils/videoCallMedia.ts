@@ -1,11 +1,3 @@
-/**
- * WebCodecs H.264 media utilities for desktop 1-1 video calls:
- * - Chunk-safe base64 encoding/decoding
- * - H.264 Annex-B / AVCC normalization & SPS codec extraction
- * - RemoteH264Renderer (VideoDecoder -> HTMLCanvasElement)
- * - LocalCameraEncoder (getUserMedia -> VideoEncoder -> Annex-B base64 AUs)
- */
-
 export type LocalCameraStatus =
   | "idle"
   | "starting"
@@ -226,7 +218,6 @@ function parseAvcDescription(
     return result;
   }
 
-  // Defensive fallback: if description itself is Annex-B, extract SPS/PPS directly.
   if (startsWithAnnexBStartCode(desc)) {
     const nals = splitAnnexBNals(desc);
     for (const nal of nals) {
@@ -238,7 +229,6 @@ function parseAvcDescription(
     return result;
   }
 
-  // ISO/IEC 14496-15 AVCDecoderConfigurationRecord (avcC)
   if (desc.byteLength < 7 || desc[0] !== 1) {
     return result;
   }
@@ -459,10 +449,6 @@ export function encodeBytesToBase64(bytes: Uint8Array): string {
   return btoa(parts.join(""));
 }
 
-/**
- * Extract an RFC 6381 AVC codec string (e.g. "avc1.42C01E" or "avc1.64001F")
- * from the first SPS NAL unit present in an H.264 Annex-B byte stream.
- */
 export function extractAvcCodecFromAnnexB(annexb: Uint8Array): string | null {
   if (annexb.byteLength < 7) {
     return null;
@@ -477,17 +463,6 @@ export function extractAvcCodecFromAnnexB(annexb: Uint8Array): string | null {
   return null;
 }
 
-/**
- * Normalize an H.264 WebCodecs EncodedVideoChunk payload into a 4-byte start-code
- * Annex-B Access Unit. Converts length-prefixed AVCC buffers using `avcDescription`
- * and prepends SPS/PPS from `avcC` on keyframes when missing.
- *
- * When `formatHint === "avc"`, chunks are always parsed as length-prefixed AVCC
- * so 4-byte lengths 256..511 (`0x00 00 01 xx`) or 1 (`0x00 00 00 01`) are never
- * mistaken for Annex-B start codes. When `formatHint` is omitted and a valid
- * `avcC` description is provided, exact AVCC framing takes precedence over
- * Annex-B start-code sniffing.
- */
 export function normalizeWebCodecsChunkToAnnexB(
   chunkBytes: Uint8Array,
   isKeyFrame: boolean,
@@ -666,13 +641,11 @@ export class RemoteH264Renderer {
       return;
     }
 
-    // Resync point from transport: discard stale decoder references and require keyframe.
     if (frame.just_synced) {
       this.waitingForKeyframe = true;
       this.resetDecoderForResync();
     }
 
-    // Backpressure guard: prevent latency buildup when decode queue overflows.
     if (
       this.decoder &&
       this.decoder.state === "configured" &&
@@ -686,8 +659,6 @@ export class RemoteH264Renderer {
       }
     }
 
-    // Gate until a keyframe arrives BEFORE base64 decoding so dropped delta frames
-    // never waste main-thread CPU or throw VideoDecoder DataError.
     if (this.waitingForKeyframe && !frame.is_keyframe) {
       return;
     }
@@ -773,7 +744,6 @@ export class RemoteH264Renderer {
       try {
         this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
       } catch {
-        // Ignore canvas clear failures
       }
     }
   }
@@ -802,7 +772,6 @@ export class RemoteH264Renderer {
             this.frameCacheCtx = ctx;
           }
         } catch {
-          // Fall through to HTMLCanvasElement fallback
         }
       }
       if (!this.frameCacheCanvas) {
@@ -820,7 +789,6 @@ export class RemoteH264Renderer {
               this.frameCacheCtx = ctx;
             }
           } catch {
-            // No offscreen canvas available in headless environment
           }
         }
       }
@@ -868,7 +836,6 @@ export class RemoteH264Renderer {
           this.frameCacheCanvas.height,
         );
       } catch {
-        // Ignore clear errors
       }
     }
     if (releaseCanvas) {
@@ -933,7 +900,6 @@ export class RemoteH264Renderer {
       try {
         videoFrame.close();
       } catch {
-        // Ignore already-closed frames
       }
     }
   }
@@ -974,7 +940,6 @@ export class RemoteH264Renderer {
         dec.close();
       }
     } catch {
-      // Ignore decoder close errors
     }
   }
 
@@ -1034,7 +999,6 @@ export class LocalCameraEncoder {
       return "off";
     }
 
-    // Stop any previous capture cleanly before starting a fresh session.
     this.cleanupResources(true);
     const gen = ++this.sessionGen;
 
@@ -1191,7 +1155,6 @@ export class LocalCameraEncoder {
           encoder.close();
         }
       } catch {
-        // Ignore close error
       }
       this.cleanupResources(true);
       this.setStatus("error", configured.error);
@@ -1319,7 +1282,6 @@ export class LocalCameraEncoder {
           videoEl.removeEventListener?.("loadedmetadata", onMeta);
           videoEl.removeEventListener?.("loadeddata", onMeta);
         } catch {
-          // Ignore listener cleanup errors
         }
         resolveMeta?.();
       };
@@ -1341,7 +1303,6 @@ export class LocalCameraEncoder {
       try {
         await Promise.resolve(videoEl.play());
       } catch {
-        // Autoplay promise may reject in headless/background tabs; readyState check guards pumping.
       }
     }
 
@@ -1430,7 +1391,6 @@ export class LocalCameraEncoder {
           return cfg;
         }
       } catch {
-        // Try next candidate configuration
       }
     }
     return null;
@@ -1524,7 +1484,6 @@ export class LocalCameraEncoder {
         try {
           vf.close();
         } catch {
-          // Ignore already-closed VideoFrame
         }
       }
     }
@@ -1601,7 +1560,6 @@ export class LocalCameraEncoder {
       try {
         track.removeEventListener("ended", handler);
       } catch {
-        // Ignore listener removal errors
       }
     }
   }
@@ -1628,11 +1586,9 @@ export class LocalCameraEncoder {
         try {
           track.stop();
         } catch {
-          // Ignore track stop errors
         }
       }
     } catch {
-      // Ignore
     }
   }
 
@@ -1663,12 +1619,10 @@ export class LocalCameraEncoder {
       try {
         this.videoEl.pause?.();
       } catch {
-        // Ignore pause errors
       }
       try {
         this.videoEl.srcObject = null;
       } catch {
-        // Ignore srcObject clear errors
       }
       this.videoEl = null;
     }
@@ -1681,7 +1635,6 @@ export class LocalCameraEncoder {
           prevEncoder.close();
         }
       } catch {
-        // Ignore close errors
       }
     }
 

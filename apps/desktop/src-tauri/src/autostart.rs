@@ -1,7 +1,3 @@
-//! Windows launch-at-login (Auto-Start) manager using direct Win32 `advapi32` Registry APIs
-//! (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) with first-run default enablement,
-//! Task Manager `StartupApproved` reconciliation, dev-build protection, and `--autostart` detection.
-
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -17,14 +13,10 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoStartConfig {
-    /// Marks whether first-run default autostart setup has already been executed.
-    /// Ensures Auto-Update never re-enables autostart if the user manually turned it off.
     #[serde(default)]
     pub initialized: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// When `true` and launched with `--autostart`, Teza starts hidden in the system tray.
-    /// Default `false` (opens main window directly like Zalo PC).
     #[serde(default)]
     pub start_minimized: bool,
 }
@@ -64,8 +56,6 @@ pub struct AutoStartStatusDto {
     pub is_dev_build: bool,
 }
 
-/// Returns `true` when the executable belongs to a local development / Cargo build directory
-/// so `cargo run` / `tauri dev` never registers a dev binary into Windows Startup.
 pub fn is_dev_executable_path_for_build(exe_path: &Path, is_debug_build: bool) -> bool {
     if is_debug_build {
         return true;
@@ -80,20 +70,16 @@ pub fn is_current_dev_executable(exe_path: &Path) -> bool {
     is_dev_executable_path_for_build(exe_path, cfg!(debug_assertions))
 }
 
-/// Formats the Windows `Run` Registry command line: `"C:\...\Teza.exe" --autostart`.
 pub fn build_run_command_line(exe_path: &Path) -> String {
     let display = file_dialog::normalize_os_display_path(exe_path);
     let clean = display.to_string_lossy().replace('"', "");
     format!("\"{clean}\" {AUTOSTART_ARG}")
 }
 
-/// Returns `true` if `StartupApproved\Run` binary payload marks the entry as disabled
-/// in Windows Task Manager / Settings (`0x03`, `0x05`, `0x07`, ... vs enabled `0x02`/`0x06`).
 pub fn is_startup_approved_disabled(raw: &[u8]) -> bool {
     matches!(raw.first(), Some(&b) if (b & 0x01) == 1)
 }
 
-/// Detects whether Teza was launched by Windows auto-start (`--autostart` CLI argument).
 pub fn launched_with_autostart_arg<I, S>(args: I) -> bool
 where
     I: IntoIterator<Item = S>,
@@ -114,7 +100,6 @@ mod win_reg {
 
     type HKey = isize;
 
-    // Win32 `HKEY_CURRENT_USER` = `(HKEY)(ULONG_PTR)((LONG)0x80000001)` (sign-extended on 64-bit).
     const HKEY_CURRENT_USER: HKey = (-2_147_483_647_i32) as isize;
     const KEY_QUERY_VALUE: u32 = 0x0001;
     const KEY_SET_VALUE: u32 = 0x0002;
@@ -178,7 +163,6 @@ mod win_reg {
     impl Drop for RegKeyGuard {
         fn drop(&mut self) {
             if self.0 != 0 {
-                // SAFETY: `self.0` was returned by `RegOpenKeyExW` or `RegCreateKeyExW`.
                 unsafe {
                     let _ = RegCloseKey(self.0);
                 }
@@ -194,7 +178,6 @@ mod win_reg {
         let subkey = to_wide_nul(RUN_SUBKEY);
         let value_name = to_wide_nul(RUN_VALUE_NAME);
         let mut hkey: HKey = 0;
-        // SAFETY: Valid NUL-terminated UTF-16 subkey pointer and stack output handle.
         let open_rc =
             unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) };
         if open_rc != ERROR_SUCCESS {
@@ -204,7 +187,6 @@ mod win_reg {
 
         let mut val_type: u32 = 0;
         let mut byte_len: u32 = 0;
-        // SAFETY: Size query with null data buffer per Win32 docs.
         let probe_rc = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -219,7 +201,6 @@ mod win_reg {
             return None;
         }
         let mut buf = vec![0u8; byte_len as usize];
-        // SAFETY: `buf` has exact size `byte_len`.
         let read_rc = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -248,7 +229,6 @@ mod win_reg {
         let subkey = to_wide_nul(STARTUP_APPROVED_SUBKEY);
         let value_name = to_wide_nul(RUN_VALUE_NAME);
         let mut hkey: HKey = 0;
-        // SAFETY: Valid NUL-terminated UTF-16 subkey pointer.
         let open_rc =
             unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) };
         if open_rc != ERROR_SUCCESS {
@@ -259,7 +239,6 @@ mod win_reg {
         let mut val_type: u32 = 0;
         let mut buf = [0u8; 32];
         let mut byte_len: u32 = buf.len() as u32;
-        // SAFETY: Stack buffer size passed via `byte_len`.
         let rc = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -280,14 +259,12 @@ mod win_reg {
         let subkey = to_wide_nul(STARTUP_APPROVED_SUBKEY);
         let value_name = to_wide_nul(RUN_VALUE_NAME);
         let mut hkey: HKey = 0;
-        // SAFETY: Valid NUL-terminated UTF-16 pointers.
         let open_rc =
             unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
         if open_rc != ERROR_SUCCESS {
             return;
         }
         let _guard = RegKeyGuard(hkey);
-        // SAFETY: Best-effort cleanup of stale Task Manager disabled flag.
         unsafe {
             let _ = RegDeleteValueW(hkey, value_name.as_ptr());
         }
@@ -301,7 +278,6 @@ mod win_reg {
             .map_err(|_| "Đường dẫn thực thi quá dài".to_string())?;
 
         let mut hkey: HKey = 0;
-        // SAFETY: Valid NUL-terminated UTF-16 subkey pointer and stack output handle.
         let create_rc = unsafe {
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
@@ -322,7 +298,6 @@ mod win_reg {
         }
         let _guard = RegKeyGuard(hkey);
 
-        // SAFETY: `data_wide` is NUL-terminated UTF-16 with exact byte length `byte_len`.
         let set_rc = unsafe {
             RegSetValueExW(
                 hkey,
@@ -345,7 +320,6 @@ mod win_reg {
         let subkey = to_wide_nul(RUN_SUBKEY);
         let value_name = to_wide_nul(RUN_VALUE_NAME);
         let mut hkey: HKey = 0;
-        // SAFETY: Valid NUL-terminated UTF-16 subkey pointer.
         let open_rc =
             unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
         if open_rc == ERROR_FILE_NOT_FOUND {
@@ -357,7 +331,6 @@ mod win_reg {
             ));
         }
         let _guard = RegKeyGuard(hkey);
-        // SAFETY: Valid NUL-terminated UTF-16 value name.
         let del_rc = unsafe { RegDeleteValueW(hkey, value_name.as_ptr()) };
         if del_rc != ERROR_SUCCESS && del_rc != ERROR_FILE_NOT_FOUND {
             return Err(format!(
@@ -368,11 +341,6 @@ mod win_reg {
     }
 }
 
-/// Runs once on startup inside `lib.rs::run()`:
-/// - On first run of an installed Windows release build, enables Launch with Windows automatically
-///   and records `initialized = true` so later Auto-Updates never override a user who turned it off.
-/// - On subsequent launches where `enabled == true`, self-heals the Registry exe path if the app
-///   moved during update (without overriding a user's Task Manager disable toggle).
 pub fn bootstrap_on_launch(paths: &StoragePaths) -> AutoStartConfig {
     let cfg_path = paths.autostart_config_file();
     let mut cfg = AutoStartConfig::load_from_file(&cfg_path);
@@ -506,7 +474,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("autostart_config.json");
 
-        // Missing file returns Option-A defaults: enabled=true, start_minimized=false, initialized=false.
         let def = AutoStartConfig::load_from_file(&file);
         assert!(!def.initialized);
         assert!(def.enabled);
@@ -552,7 +519,6 @@ mod tests {
 
     #[test]
     fn startup_approved_and_cli_arg_detection_are_accurate() {
-        // Windows 10/11 StartupApproved\Run byte 0: 0x02/0x06 = enabled; 0x03/0x05/0x07 = disabled.
         assert!(!is_startup_approved_disabled(&[]));
         assert!(!is_startup_approved_disabled(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         assert!(!is_startup_approved_disabled(&[0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
@@ -560,7 +526,7 @@ mod tests {
         assert!(is_startup_approved_disabled(&[0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
 
         assert!(!launched_with_autostart_arg(["Teza.exe"]));
-        assert!(!launched_with_autostart_arg(["--autostart"])); // skips argv[0]
+        assert!(!launched_with_autostart_arg(["--autostart"]));
         assert!(launched_with_autostart_arg(["Teza.exe", "--autostart"]));
         assert!(launched_with_autostart_arg(["Teza.exe", "--AUTOSTART"]));
         assert!(!launched_with_autostart_arg(["Teza.exe", "--profile", "work"]));

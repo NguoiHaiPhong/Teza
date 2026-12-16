@@ -1,9 +1,3 @@
-//! Isolated 1-1 H.264/RTP/ZFrag/RTCP video pipeline and [`VideoMediaHook`] integrating
-//! with `teza-call` without affecting voice calls.
-//!
-//! Exposes a zero-dependency Annex-B H.264 queue/callback interface (`push_outbound_au` and
-//! `on_inbound_frame`) ready for WebView2 `WebCodecs` (`VideoEncoder`/`VideoDecoder`) in Phase 2.
-
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
@@ -40,8 +34,6 @@ type ActiveVideoSlotInner = Mutex<Option<(i64, Arc<VideoSession>)>>;
 type ActiveVideoSlot = Arc<ActiveVideoSlotInner>;
 type WeakVideoSlot = Weak<ActiveVideoSlotInner>;
 
-/// Extract `(sender_ssrc, middle_32bit_ntp)` from the first RTCP Sender Report (`PT = 200`)
-/// in a single or compound RFC 3550 RTCP packet.
 fn rtcp_sr_sender_and_middle_ntp(rtcp: &[u8]) -> Option<(u32, u32)> {
     let mut off = 0usize;
     while off + 4 <= rtcp.len() {
@@ -74,7 +66,6 @@ fn rtcp_sr_sender_and_middle_ntp(rtcp: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// Decoded/reassembled inbound H.264 Annex-B Access Unit delivered to a renderer (e.g. WebCodecs or recorder).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboundVideoFrame {
     pub call_id: i64,
@@ -89,7 +80,6 @@ pub struct InboundVideoFrame {
 pub type InboundFrameCallback = Arc<dyn Fn(InboundVideoFrame) + Send + Sync>;
 pub type KeyframeRequestCallback = Arc<dyn Fn(i64) + Send + Sync>;
 
-/// Live telemetry snapshot exposed by [`VideoSession`] and [`VideoMediaHook`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VideoTelemetry {
     pub cam_enabled: bool,
@@ -110,14 +100,11 @@ pub struct VideoTelemetry {
     pub pli_received: u64,
 }
 
-/// Configuration for [`VideoSession`] and [`VideoMediaHook`].
 #[derive(Clone)]
 pub struct VideoSessionConfig {
     pub target_fps: u32,
     pub max_payload_bytes: usize,
     pub remb_bitrate_bps: u32,
-    /// When `true` and no external frames have been pushed yet, emit valid Constrained Baseline
-    /// synthetic H.264 frames while camera is enabled (used for offline loopback / `--cam` tests).
     pub send_synthetic_when_no_external_frames: bool,
     pub on_inbound_frame: Option<InboundFrameCallback>,
     pub on_keyframe_requested: Option<KeyframeRequestCallback>,
@@ -244,8 +231,6 @@ impl VideoRuntimeState {
     }
 }
 
-/// Active 1-1 video pipeline handling TX pacing, H.264/ZFrag framing, RTCP SR/PLI/REMB,
-/// ZRTP `IncallNegotiateInfo`, and inbound video depacketization.
 pub struct VideoSession {
     stop: Arc<AtomicBool>,
     state: Arc<VideoRuntimeState>,
@@ -256,7 +241,6 @@ pub struct VideoSession {
 }
 
 impl VideoSession {
-    /// Start a live video session over the provided negotiated UDP relay context.
     pub fn start(ctx: MediaTransportContext, cfg: VideoSessionConfig) -> Self {
         Self::start_inner(ctx, cfg, None)
     }
@@ -293,15 +277,10 @@ impl VideoSession {
         }
     }
 
-    /// Returns `true` once [`stop`](AuxiliaryMediaSession::stop) has been invoked on this session.
     pub fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
 
-    /// Push a raw or normalized H.264 Annex-B Access Unit into the outbound send queue.
-    ///
-    /// Once called, `has_external_source` is marked true so synthetic frames are never
-    /// interleaved with a real encoder's reference chain.
     pub fn push_outbound_au(&self, annexb_au: &[u8]) -> bool {
         if self.is_stopped() {
             return false;
@@ -340,7 +319,6 @@ impl VideoSession {
         pushed
     }
 
-    /// Reset inbound depacketizer sync and schedule an immediate RTCP PLI to the remote peer.
     pub fn request_remote_keyframe(&self) {
         if self.is_stopped() {
             return;
@@ -364,8 +342,6 @@ impl VideoSession {
                 let _ = h.join();
             }
         }
-        // Clear any owning `VideoMediaHook::active` slot pointing to this stopped session,
-        // dropping the detached `Arc<VideoSession>` outside the mutex to prevent re-entrancy.
         let evicted = self
             .owner_slot
             .as_ref()
@@ -585,7 +561,6 @@ fn run_video_tx_loop(
         let now = Instant::now();
         let cam_on = state.cam_enabled.load(Ordering::Relaxed);
 
-        // 1. Paced frame TX (15 fps default)
         if now >= next_frame_at {
             if now.saturating_duration_since(next_frame_at) > Duration::from_millis(250) {
                 next_frame_at = now;
@@ -657,7 +632,6 @@ fn run_video_tx_loop(
             }
         }
 
-        // 2. Peer video idle reset (> 1.8 s with no inbound video RTP)
         if let Ok(mut rx) = state.rx_state.lock() {
             if rx
                 .last_rx_video_at
@@ -669,8 +643,6 @@ fn run_video_tx_loop(
             }
         }
 
-        // 3. Periodic compound RTCP SR/RR + SDES + REMB + ZRTP IncallNegotiateInfo (every 2s),
-        //    sent for active DirectVideo sessions even when local camera is off (receive-only).
         if last_rtcp.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
             last_rtcp = Some(Instant::now());
             let sr_info = state.rx_state.lock().ok().map(|mut rx| {
@@ -711,8 +683,6 @@ fn run_video_tx_loop(
             }
         }
 
-        // 4. Rate-limited PLI when unsynced or after incoming RTP sequence gap (<= 2 Hz),
-        //    or immediately on explicit keyframe recovery request (coalesced at >= 50 ms).
         let want_immediate = state.immediate_pli.load(Ordering::Relaxed);
         let pli_due = last_pli.is_none_or(|t| {
             let elapsed = t.elapsed();
@@ -752,8 +722,6 @@ fn run_video_tx_loop(
     }
 }
 
-/// [`AuxiliaryMediaHook`] factory attaching [`VideoSession`] onto `CallType::DirectVideo` calls
-/// while leaving `CallType::DirectVoice` audio calls untouched (`None`).
 pub struct VideoMediaHook {
     config: VideoSessionConfig,
     active: ActiveVideoSlot,
@@ -771,7 +739,6 @@ impl VideoMediaHook {
         Self::new(VideoSessionConfig::default())
     }
 
-    /// Return the `call_id` of the currently running (non-stopped) [`VideoSession`], if any.
     pub fn active_call_id(&self) -> Option<i64> {
         self.active.lock().ok().and_then(|g| {
             g.as_ref()
@@ -779,7 +746,6 @@ impl VideoMediaHook {
         })
     }
 
-    /// Push an encoded Annex-B Access Unit into the currently active [`VideoSession`].
     pub fn push_outbound_au(&self, annexb_au: &[u8]) -> bool {
         let sess = self
             .active
@@ -789,8 +755,6 @@ impl VideoMediaHook {
         sess.is_some_and(|s| s.push_outbound_au(annexb_au))
     }
 
-    /// Push an encoded Annex-B Access Unit only when a live (non-stopped) [`VideoSession`]
-    /// matches `call_id` (or any live session when `call_id <= 0`).
     pub fn push_outbound_au_for_call(&self, call_id: i64, annexb_au: &[u8]) -> bool {
         let sess = self.active.lock().ok().and_then(|g| {
             g.as_ref().and_then(|(cid, s)| {
@@ -808,7 +772,6 @@ impl VideoMediaHook {
         sess.map(|s| s.telemetry())
     }
 
-    /// Return live telemetry only when an active (non-stopped) [`VideoSession`] matches `call_id`.
     pub fn telemetry_for_call(&self, call_id: i64) -> Option<VideoTelemetry> {
         let sess = self.active.lock().ok().and_then(|g| {
             g.as_ref()
@@ -828,8 +791,6 @@ impl VideoMediaHook {
         }
     }
 
-    /// Reset decoder sync and trigger an immediate RTCP PLI on the active (non-stopped)
-    /// [`VideoSession`] matching `call_id` (or any live session when `call_id` is `None` or `<= 0`).
     pub fn request_remote_keyframe(&self, call_id: Option<i64>) -> bool {
         let target_id = call_id.unwrap_or(0);
         let sess = self.active.lock().ok().and_then(|g| {
@@ -877,8 +838,6 @@ impl AuxiliaryMediaHook for VideoMediaHook {
     }
 }
 
-/// Self-contained local UDP mock-relay loopback verifying `0x0D` TX -> `0x0E` RX, `0x0F` RTCP,
-/// `VideoDepacketizer` SPS/IDR sync, and optional raw Annex-B dump to `dump_path`.
 pub fn run_local_video_loopback(
     duration: Duration,
     dump_path: Option<&Path>,
@@ -1039,7 +998,6 @@ mod tests {
         };
         let sess = VideoSession::start(ctx, cfg);
 
-        // Inject a P-frame at seq=1 then seq=5 (gap -> pli_gap=true) so outbound PLI fires
         let p_pkt1 = build_rtp_packet(
             crate::framing::VIDEO_PT_DELTA,
             true,
@@ -1059,8 +1017,6 @@ mod tests {
         sess.on_incoming_rtp(RELAY_INCOMING_VIDEO_RTP, &p_pkt1);
         sess.on_incoming_rtp(RELAY_INCOMING_VIDEO_RTP, &p_pkt5);
 
-        // Wait for the initial GOP keyframe (PT 98) and first P-frame (PT 97) to leave TX first,
-        // then inject incoming PLI so we genuinely test mid-GOP forced IDR recovery.
         let mut pt98_tx = 0usize;
         let mut pt97_tx = 0usize;
         let mut saw_pli_tx = false;
@@ -1083,7 +1039,6 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
 
-        // Feed an incoming RTCP PLI for our SSRC -> must trigger keyframe callback & next IDR frame
         let pli = build_rtcp_rr_pli(0x9988_7766, 0x1234_5678);
         sess.on_incoming_rtcp(RELAY_WRAP_VIDEO_RTCP, &pli);
 
@@ -1221,7 +1176,6 @@ mod tests {
         };
         let aux = hook.on_media_start(ctx).expect("video session should start");
 
-        // Sync the depacketizer with a valid keyframe from peer SSRC 0x9988_7766
         let kf = crate::framing::annexb_au(&[
             crate::framing::H264_SYNTH_SPS,
             crate::framing::H264_SYNTH_PPS,
@@ -1238,12 +1192,10 @@ mod tests {
         aux.on_incoming_rtp(RELAY_INCOMING_VIDEO_RTP, &kf_rtp);
         assert!(hook.telemetry_for_call(505).unwrap().video_synced);
 
-        // Drain any initial startup RTCP/negotiate packets
         let mut buf = [0u8; 4096];
         thread::sleep(Duration::from_millis(40));
         while relay_sock.recv_from(&mut buf).is_ok() {}
 
-        // Wrong call_id is rejected; matching call_id resets sync and sends immediate PLI
         assert!(!hook.request_remote_keyframe(Some(999)));
         assert!(hook.request_remote_keyframe(Some(505)));
         assert!(!hook.telemetry_for_call(505).unwrap().video_synced);
@@ -1264,7 +1216,6 @@ mod tests {
         assert!(saw_pli, "expected immediate RTCP PLI after request_remote_keyframe");
         assert!(telem.pli_sent >= 1);
 
-        // Calling via trait method also works; after stop, hook returns false
         aux.request_remote_keyframe();
         aux.stop();
         assert!(!hook.request_remote_keyframe(Some(505)));
@@ -1376,7 +1327,6 @@ mod tests {
             },
         );
 
-        // Wait briefly past the initial t=0 tick so next_frame_at is ~1s in the future
         thread::sleep(Duration::from_millis(40));
 
         let idr = crate::framing::annexb_au(&[
@@ -1386,14 +1336,12 @@ mod tests {
         ]);
         let p_frame = crate::framing::annexb_au(&[crate::framing::H264_SYNTH_PSLICES[0]]);
 
-        // Fill queue to exact capacity: [IDR, P, P, P, P, P, P, P]
         assert!(sess.push_outbound_au(&idr));
         for _ in 0..(OUTBOUND_AU_QUEUE_CAP - 1) {
             assert!(sess.push_outbound_au(&p_frame));
         }
         assert_eq!(kf_cb_count.load(Ordering::Relaxed), 0);
 
-        // Overflow by 2 delta frames -> must evict non-IDR deltas (keeping IDR intact) and fire callback
         assert!(sess.push_outbound_au(&p_frame));
         assert!(sess.push_outbound_au(&p_frame));
 
@@ -1444,7 +1392,6 @@ mod tests {
             },
         );
 
-        // Learn video peer SSRC = 0x7777_8888 from an inbound video RTP packet
         let vid_rtp = build_rtp_packet(
             crate::framing::VIDEO_PT_DELTA,
             true,
@@ -1455,7 +1402,6 @@ mod tests {
         );
         sess.on_incoming_rtp(RELAY_INCOMING_VIDEO_RTP, &vid_rtp);
 
-        // 1. Video RTCP SR (0x0F) with matching SSRC updates video last_peer_sr
         let video_sr = crate::rtcp::build_rtcp_sr(
             0x7777_8888,
             (0x1111_2222, 0x3333_4444),
@@ -1470,7 +1416,6 @@ mod tests {
             Some(0x2222_3333)
         );
 
-        // 2. Audio RTCP SR (0x05) — even with the SAME SSRC — must NOT clobber video last_peer_sr
         let audio_sr = crate::rtcp::build_rtcp_sr(
             0x7777_8888,
             (0x1111_AAAA, 0xBBBB_4444),
@@ -1486,7 +1431,6 @@ mod tests {
             "0x05 audio RTCP SR must never clobber video last_peer_sr"
         );
 
-        // 3. Raw (P2P) RTCP SR from audio SSRC (0x9999_0000 != 0x7777_8888) must NOT clobber
         let raw_audio_sr = crate::rtcp::build_rtcp_sr(
             0x9999_0000,
             (0x1111_CCCC, 0xDDDD_4444),
@@ -1501,7 +1445,6 @@ mod tests {
             Some(0x2222_3333)
         );
 
-        // 4. Raw (P2P) RTCP SR from matching video SSRC DOES update video last_peer_sr
         let raw_video_sr = crate::rtcp::build_rtcp_sr(
             0x7777_8888,
             (0x1111_5555, 0x6666_4444),
@@ -1553,12 +1496,10 @@ mod tests {
 
         let old_aux = hook.on_media_start(make_ctx(901)).unwrap();
         let new_aux = hook.on_media_start(make_ctx(902)).unwrap();
-        // Stopping old_aux again after replacement must NOT clear call 902 from hook.active
         old_aux.stop();
         assert_eq!(hook.active_call_id(), Some(902));
         assert!(hook.telemetry().is_some());
 
-        // Push a large keyframe (>24 packets at max_payload_bytes=200) to verify burst pacing path
         let mut big_idr = vec![0x65u8; 6_000];
         big_idr[0] = 0x65;
         let big_au = crate::framing::annexb_au(&[

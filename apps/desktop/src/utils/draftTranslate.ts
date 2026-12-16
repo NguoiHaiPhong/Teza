@@ -106,14 +106,6 @@ function allocatePlaceholderIndex(textUpper: string, startIndex: number): number
   return idx;
 }
 
-/**
- * Replaces completed `@mention` spans and `http(s)://...` URLs with opaque,
- * translator-safe placeholders (`[[TZ0]]`, `[[TZ1]]`, ...) so DeepL and AI models
- * never translate display names, corrupt URLs, or lose mention structure.
- *
- * Trailing spaces on `CompletedMentionSpan.text` (e.g. `"@Đào Nụ "`) are left outside
- * the placeholder so the surrounding sentence keeps natural word spacing.
- */
 export function protectDraftTokens(
   text: string,
   mentions: ReadonlyArray<CompletedMentionSpan> = [],
@@ -163,7 +155,6 @@ export function protectDraftTokens(
     return { protectedText: text, tokens: [] };
   }
 
-  // Sort by start offset asc, mentions before URLs, longest match first.
   candidates.sort((a, b) => {
     if (a.start !== b.start) return a.start - b.start;
     if (a.kind !== b.kind) return a.kind === "mention" ? -1 : 1;
@@ -209,15 +200,6 @@ export function protectDraftTokens(
   return { protectedText, tokens };
 }
 
-/**
- * Restores `[[TZ<n>]]` placeholders back to exact original `@mention` and URL strings,
- * tolerating translator-added whitespace, casing changes, or CJK fullwidth brackets.
- *
- * Also enforces word-boundary spacing around restored `@mention`s and URLs (critical
- * when translating Vietnamese into agglutinative/particle languages like Korean or
- * Japanese) and re-prepends any `@mention` dropped by the translator so mentions are
- * never lost.
- */
 export function restoreDraftTokensDetailed(
   translated: string,
   tokens: ReadonlyArray<ProtectedDraftToken>,
@@ -360,9 +342,6 @@ export function restoreDraftTokensDetailed(
   };
 }
 
-/**
- * Restores protected `@mention` and URL placeholders back into the translated string.
- */
 export function restoreDraftTokens(
   translated: string,
   tokens: ReadonlyArray<ProtectedDraftToken>,
@@ -374,11 +353,6 @@ function normalizeForComparison(text: string): string {
   return text.normalize("NFC").trim().replace(/\s+/g, " ").toLowerCase();
 }
 
-/**
- * Merges explicitly tracked dropdown mention spans (which preserve exact `userId` / `isAll`)
- * with auto-extracted spans from the draft text, deduplicated by `start` offset.
- * Explicit spans with `userId` / `isAll` always win over extracted spans at the same `start`.
- */
 export function mergeDraftMentionSpans(
   explicitSpans: ReadonlyArray<CompletedMentionSpan>,
   extractedSpans: ReadonlyArray<CompletedMentionSpan>,
@@ -420,11 +394,6 @@ export function mergeDraftMentionSpans(
   return Array.from(byStart.values()).sort((a, b) => a.start - b.start);
 }
 
-/**
- * Collects all `@mention` spans in `sourceText` to protect before draft translation by
- * merging explicitly selected dropdown spans with auto-extracted spans (including
- * `@Name` at end-of-message or followed by punctuation).
- */
 export function collectDraftMentionSpans(
   sourceText: string,
   members: ReadonlyArray<Pick<MentionCandidate, "id" | "name">>,
@@ -437,10 +406,6 @@ export function collectDraftMentionSpans(
   return mergeDraftMentionSpans(explicitSpans, extracted, sourceText);
 }
 
-/**
- * Formats a bilingual outgoing message as `<translated>\n(<original>)`.
- * Returns just `<translated>` when translated and original are identical (or one is empty).
- */
 export function formatBilingualDraft(translated: string, original: string): string {
   const tr = translated.trim();
   const orig = original.trim();
@@ -452,11 +417,6 @@ export function formatBilingualDraft(translated: string, original: string): stri
   return `${tr}\n(${orig})`;
 }
 
-/**
- * Builds a bilingual outgoing message together with offset-adjusted `CompletedMentionSpan`
- * entries from both the translated text and the original draft so duplicate-name group
- * members retain exact UID disambiguation on both lines.
- */
 export function buildBilingualDraftWithMentions(
   translated: string,
   original: string,
@@ -523,7 +483,6 @@ function getDefaultStorage(): StorageLike | null {
       return globalThis.localStorage;
     }
   } catch {
-    // Restricted webviews or sandboxes may throw when accessing localStorage.
   }
   return null;
 }
@@ -561,10 +520,6 @@ function readLangMap(storage: StorageLike | null): Record<string, string> {
   }
 }
 
-/**
- * Reads the persisted outgoing draft translation target language for a thread.
- * Safe against storage errors and corrupt JSON.
- */
 export function readOutgoingTranslateLang(
   threadId: string | null | undefined,
   storage?: StorageLike | null,
@@ -576,11 +531,6 @@ export function readOutgoingTranslateLang(
   return map[tid] ?? null;
 }
 
-/**
- * Persists (or clears when `lang` is null/empty) the outgoing draft translation target
- * language for a thread under `teza.outgoingTranslateLangByThread`.
- * Safe against storage quota or security errors.
- */
 export function writeOutgoingTranslateLang(
   threadId: string | null | undefined,
   lang: string | null,
@@ -594,7 +544,6 @@ export function writeOutgoingTranslateLang(
   const map = readLangMap(store);
   const normalized = normalizeStoredLang(lang);
   if (normalized) {
-    // Refresh insertion order for LRU eviction when over cap.
     delete map[tid];
     map[tid] = normalized;
     const keys = Object.keys(map);
@@ -611,7 +560,6 @@ export function writeOutgoingTranslateLang(
   try {
     store.setItem(OUTGOING_TRANSLATE_LANG_STORAGE_KEY, JSON.stringify(map));
   } catch {
-    // Ignore storage quota or restricted-context errors cleanly.
   }
 }
 
@@ -621,10 +569,6 @@ export interface ResolveDraftEngineInput {
   relayEnabled: boolean;
 }
 
-/**
- * Resolves the default pre-send draft translation engine while enforcing Corporate Relay
- * policy (AI translation is blocked when Relay is enabled).
- */
 export function resolveDefaultDraftEngine({
   hasDeeplKey,
   aiEnabled,

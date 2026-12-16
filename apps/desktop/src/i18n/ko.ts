@@ -359,7 +359,6 @@ export const ko: Record<TranslationKey, string> = {
   qrRelayBtn: "네트워크 릴레이",
   qrPreviewBtn: "화면 미리보기",
 
-  // App extra UI labels
   backToAllThreads: "전체 대화로 돌아가기",
   myCloudShort: "내 클라우드",
   groupMembersLine: "그룹 · {count}명",
@@ -380,7 +379,6 @@ export const ko: Record<TranslationKey, string> = {
   jumpToMsgTitle: "대화에서 해당 메시지로 이동",
   sendErrorFallback: "전송 실패",
 
-  // MessageBubble & Composer extras
   viewProfileTitle: "계정 프로필 보기",
   reactToggleRemoveTitle: "클릭하여 반응 취소",
   reactWithTitle: "{emoji} 반응 남기기",
@@ -428,7 +426,6 @@ export const ko: Record<TranslationKey, string> = {
   emojiCatWork: "업무",
   emojiCatActivities: "활동",
 
-  // Settings: Notifications, Network & Account
   notifyGeneralHeading: "일반 알림 및 소리",
   notifyEnableLabel: "데스크톱 알림 사용",
   notifyEnableDesc: "새 메시지가 오면 알림 표시",
@@ -490,7 +487,6 @@ export const ko: Record<TranslationKey, string> = {
   viewProfileBtn: "프로필 보기",
   logoutAccountBtn: "계정 로그아웃",
 
-  // Translate Modal
   translateModalTitle: "메시지 번역 설정",
   translateProviderLabel: "메시지 번역 엔진",
   translateProviderDeeplTitle: "DeepL API",
@@ -523,7 +519,6 @@ export const ko: Record<TranslationKey, string> = {
   viewMemberProfileTitle: "계정 정보 보기",
   saveSettingsBtn: "설정 저장",
 
-  // Other Modals
   addMembersModalTitle: "멤버 추가 · {title}",
   filterFriendsPlaceholder: "이름으로 친구 필터링...",
   searchPhoneShortPlaceholder: "또는 전화번호로 새 사용자 찾기...",
@@ -639,7 +634,6 @@ export const ko: Record<TranslationKey, string> = {
   prevPhotoTitle: "이전 사진 (←)",
   nextPhotoTitle: "다음 사진 (→)",
 
-  // Web App Hub
   webappMenuLabel: "Mini Apps",
   webappHubTitle: "웹 앱 관리 및 실행",
   webappHubSubtitle: "웹 앱을 선택해 Teza 작업 공간에 임베드하거나 외부 브라우저로 여세요",
@@ -651,7 +645,6 @@ export const ko: Record<TranslationKey, string> = {
   webappCountSubtitle: "등록된 웹 앱 {count}개",
   webappNoMatch: "일치하는 웹 앱이 없습니다",
 
-  // Web App Saved Accounts
   webappAccountsBtn: "계정",
   webappAccountsBtnTitle: "저장된 계정 관리 및 자동 입력",
   webappAccountsPanelTitle: "저장된 계정",
@@ -692,7 +685,6 @@ export const ko: Record<TranslationKey, string> = {
   webappAccountsOriginMismatchBadge: "다른 출처 ({origin})",
   webappAccountsConfirmDelete: "삭제?",
 
-  // Screenshot capture & editor
   composerScreenshotTitle: "화면 캡처 및 편집",
   screenshotMenuHideWindow: "Teza 창 없이 캡처",
   screenshotMenuIncludeWindow: "Teza 창 포함 캡처",
@@ -765,7 +757,6 @@ export const ko: Record<TranslationKey, string> = {
   captureHotkeyErrKey: "지원 키: A-Z, 0-9, F1-F12, PrintScreen",
   captureHotkeyErrDuplicate: "두 스크린샷 단축키는 서로 달라야 합니다",
 
-  // Retro emoticons & emoji style
   emojiStyleHeading: "이모지 스타일",
   emojiStyleRetro: "레트로 (클래식 애니메이션)",
   emojiStyleSystem: "시스템 (기본값)",
@@ -773,7 +764,6 @@ export const ko: Record<TranslationKey, string> = {
   emojiCatRetro: "레트로 클래식",
   retroShortcutHint: "단축키 :), :D, :)), =)), :((, ;), >:), :-*, B-)...",
 
-  // File download progress & completion popup
   downloadInProgress: "파일 다운로드 중...",
   downloadChoosingLocation: "저장 위치 선택 중...",
   downloadCompleteTitle: "다운로드 완료",
@@ -783,7 +773,6 @@ export const ko: Record<TranslationKey, string> = {
   downloadExecutableBlocked:
     "보안을 위해 실행 파일은 직접 열 수 없습니다. 폴더를 열어 확인하세요.",
 
-  // Calling & audio devices
   callVoiceTitle: "음성 통화",
   callDisabledRelayTooltip: "릴레이 모드에서는 통화할 수 없습니다 (직접 연결 필요)",
   callAlreadyActiveTooltip: "다른 통화가 진행 중입니다",
@@ -926,7 +915,6 @@ export const ko: Record<TranslationKey, string> = {
     "보호된 이전 기록: {size} (캐시 용량 제한 제외)",
   storageRefreshStats: "통계 새로고침",
 
-  // Cloud Storage (Google Drive E2EE & Storage Manager)
   gdriveOAuthToggle: "고급 OAuth 설정 (개발자용)",
   gdriveClientIdLabel: "Google OAuth 클라이언트 ID",
   gdriveClientIdPlaceholder: "예: 1234567890-xxxx.apps.googleusercontent.com",
@@ -1022,7 +1010,6 @@ export const ko: Record<TranslationKey, string> = {
   gdriveLocalAndCloudBadge: "로컬 + 클라우드",
   gdriveCloudOnlyBadge: "클라우드 전용",
 
-  // Friend & Group Management
   friendRequestsMenu: "친구 요청",
   friendRequestsTitle: "친구 요청",
   friendRequestsReceivedTab: "받은 요청",
@@ -1075,7 +1062,6 @@ export const ko: Record<TranslationKey, string> = {
   socialConfirmActionBtn: "확인",
   socialCancelBtn: "취소",
 
-  // Media save context menu & Automation / AI / Scheduler / Local API
   saveImageMenu: "이미지 저장",
   saveVideoMenu: "동영상 저장",
   saveVoiceMenu: "음성 메시지 저장",
@@ -1097,7 +1083,6 @@ export const ko: Record<TranslationKey, string> = {
   aiSummaryRetryBtn: "다시 요약",
   aiSummarySettingsBtn: "AI 설정",
 
-  // Korean search, +82 phone lookup & full poll actions
   findUserCountryCodeLabel: "국가 코드",
   findUserCountryOverrideHint: "+... 입력 시 국가 코드 자동 적용",
   findUserEmptyPhoneError: "검색할 전화번호를 입력하세요",
@@ -1113,7 +1098,6 @@ export const ko: Record<TranslationKey, string> = {
   pollTotalVotes: "{count}표",
   pollLoadingOptionsHint: "투표 항목 불러오는 중...",
 
-  // Outbox & multi-file attachment staging
   sendFailedPrefix: "[전송 실패]",
   threadFailedMessagesTooltip: "전송 실패 메시지 {count}건 — 대화를 열어 다시 시도하세요",
   sendFailedInThreadToast: "{title}에서 메시지 전송 실패: {error}",
@@ -1127,7 +1111,6 @@ export const ko: Record<TranslationKey, string> = {
   composerAttachmentEmptyError: "첨부 파일이 비어 있습니다 (0바이트)",
   composerAttachmentTooLargeError: "\"{name}\" 파일이 너무 큽니다 ({size}, 최대 {maxMb} MB)",
 
-  // Local received sticker blocking
   blockedStickerHiddenPill: "차단된 스티커가 숨겨졌습니다",
   blockedStickerShowOnce: "임시 보기",
   blockedStickerHideAgain: "다시 숨기기",
@@ -1147,13 +1130,11 @@ export const ko: Record<TranslationKey, string> = {
   blockedStickersKindPack: "스티커 팩",
   blockedStickersClearAll: "모두 차단 해제",
 
-  // Outside update banner & rail button
   updateBannerText: "새 Teza 버전 v{version}을(를) 사용할 수 있습니다",
   updateLaterTitle: "나중에",
   railUpdateLabel: "업데이트",
   railUpdateTooltip: "Teza를 새 버전 v{version}(으)로 업데이트",
 
-  // Round-2 UX workflow fixes (Automation, Modals, Lock, Chat)
   schedAttachmentLabel: "첨부 파일/이미지 (선택)",
   schedAttachFileBtn: "파일/이미지 선택",
   schedChangeAttachmentBtn: "파일 변경",
@@ -1230,7 +1211,6 @@ export const ko: Record<TranslationKey, string> = {
   gdriveVaultLockedNotice: "E2EE 금고가 잠기고 캐시된 키가 지워졌습니다.",
   navSchedulesAttentionTitle: "확인이 필요한 예약 메시지 {count}건",
 
-  // ZeroClaw Teza MCP Bridge & 2-Axis Permissions
   aiPermSectionTitle: "ZeroClaw 2축 권한 설정 (Teza MCP)",
   aiPermSectionSubtitle:
     "Teza 대화 권한과 Windows 시스템 도구 권한을 분리하여 제어합니다. 설정을 저장해야 적용됩니다.",
@@ -1327,7 +1307,6 @@ export const ko: Record<TranslationKey, string> = {
   aiComposeDraftToast:
     "Teza AI가 {title} 대화에 초안을 작성했습니다 — 확인 후 Enter를 눌러 전송하세요.",
 
-  // Recalled Message Archive
   recalledArchivedBadge: "회수됨",
   recalledArchivedTooltip:
     "회수된 메시지입니다 — Teza가 원본 내용의 로컬 사본을 보관하고 있습니다.",
@@ -1357,7 +1336,6 @@ export const ko: Record<TranslationKey, string> = {
   recalledHiddenJumpNotice: "이 메시지는 회수되어 현재 표시 설정에 따라 숨겨져 있습니다.",
   recalledCountInChatBadge: "회수 {count}건",
 
-  // Obsidian Vault MCP
   aiObsidianVaultTitle: "Obsidian 볼트 (Markdown 노트)",
   aiObsidianVaultConnected: "Obsidian 도구 4개 활성",
   aiObsidianVaultDesc:
@@ -1366,7 +1344,6 @@ export const ko: Record<TranslationKey, string> = {
   aiObsidianVaultClearBtn: "Obsidian 볼트 연결 해제",
   aiObsidianVaultClearShort: "해제",
 
-  // Background AI Assistant UX
   aiBackgroundRunningShort: "실행 중",
   aiBackgroundDoneShort: "새 응답",
   aiRailBackgroundRunningTooltip: "Teza AI가 백그라운드에서 작업 중입니다...",
@@ -1386,7 +1363,6 @@ export const ko: Record<TranslationKey, string> = {
   aiSafeToolsDescElevated:
     "켜면 ZeroClaw가 웹 검색(DuckDuckGo), 웹페이지 읽기, 계산 및 메모리 검색을 수행할 수 있습니다. 파일 및 시스템 접근은 아래에서 선택한 축 2 권한 수준을 따릅니다.",
 
-  // Audit UX Polish (Folders, Sidebar, Drawer, Settings, Schedules)
   folderErrEmptyName: "폴더 이름을 입력해 주세요",
   folderSavedStatus: "\"{name}\" 폴더가 저장되었습니다",
   folderSyncedStatus: "계정에서 분류 폴더 {count}개를 동기화했습니다",
@@ -1534,7 +1510,6 @@ export const ko: Record<TranslationKey, string> = {
   hiddenChatPinResetBtn: "PIN 초기화 및 모두 숨김 해제",
   hiddenChatPinResetConfirmPrompt: "모든 대화의 숨김을 해제하고 PIN을 삭제할까요?",
 
-  // Dynamic large file upload & progress (Gói 3)
   composerAttachMenuLabel: "파일 또는 이미지 첨부",
   composerAttachTitleDynamic: "파일 또는 이미지 첨부 (최대 {limit})",
   composerAttachmentTooLargeDynamicError: "파일 \"{name}\"이(가) 너무 큽니다 ({size}, 최대 {limit})",
@@ -1545,7 +1520,6 @@ export const ko: Record<TranslationKey, string> = {
   uploadProgressCancelTitle: "업로드 취소",
   uploadProgressCancelled: "업로드가 취소되었습니다",
 
-  // Voice recorder (Gói 4)
   composerVoiceRecordTitle: "음성 메시지 녹음",
   voiceRecorderRecording: "녹음 중",
   voiceRecorderPaused: "일시정지됨",
@@ -1580,7 +1554,6 @@ export const ko: Record<TranslationKey, string> = {
   voiceRecorderErrGenericHint:
     "마이크를 초기화하는 중 오류가 발생했습니다. 오디오 장치를 확인하고 다시 시도하세요.",
 
-  // Pre-send draft translation
   composerDraftTranslateTitle: "전송 전 메시지 번역 (Ctrl+Shift+T)",
   draftTranslateRegionLabel: "전송 전 메시지 번역",
   draftTranslateTitle: "전송 전 번역",
@@ -1619,7 +1592,6 @@ export const ko: Record<TranslationKey, string> = {
   draftTranslateUndoNotice: "초안이 번역문으로 변경되었습니다",
   draftTranslateUndoBtn: "실행 취소",
 
-  // Group creation & basic group administration (Gói 5)
   createGroupBtnTitle: "새 그룹 만들기",
   createGroupTitle: "새 그룹 만들기",
   createGroupCloseAria: "새 그룹 만들기 창 닫기",
@@ -1729,7 +1701,6 @@ export const ko: Record<TranslationKey, string> = {
   groupRenamedSuccess: "그룹 이름을 \"{name}\"(으)로 변경했습니다.",
   groupAvatarUpdatedSuccess: "그룹 프로필 사진을 변경했습니다.",
 
-  // Antigravity CLI (agy acp)
   aiAgyCardTitle: "Antigravity CLI (agy acp)",
   aiAgyCardDesc:
     "API 키 없이 Google 계정으로 agy acp를 바로 사용합니다. 원클릭 설치와 2축 권한을 지원합니다.",
@@ -1828,7 +1799,6 @@ export const ko: Record<TranslationKey, string> = {
   aiAgyWelcomeCardRelayBlocked:
     "사내망 중계 사용 중에는 제한됩니다. 옆의 API 키를 사용해 주세요.",
 
-  // Phase A & B: E2EE, Alias, Delete for everyone, Urgency, Link Preview, Typing, Multi-tap Reactions, Poll Voters, Deep Search, Media Store
   youLabel: "나",
   e2eeUnsupportedNotice: "종단간 암호화 메시지는 아직 Teza에서 지원되지 않습니다",
   deleteForEveryone: "모두에게 삭제",
@@ -1867,7 +1837,6 @@ export const ko: Record<TranslationKey, string> = {
   mediaStoreLoading: "보관함 불러오는 중...",
   mediaStoreEmpty: "일치하는 항목이 없습니다.",
 
-  // Left Rail Click-Again Unread Filter
   railUnreadHintClickToFilter: "{label} — 다시 클릭하면 안 읽은 대화만 필터링",
   railUnreadHintActive: "{label} — 안 읽은 대화 필터 중 (다시 클릭하면 전체 보기)",
   unreadFilterBanner: "안 읽은 대화 필터 중 ({count})",
@@ -1876,7 +1845,6 @@ export const ko: Record<TranslationKey, string> = {
   unreadFilterEmptyTitle: "안 읽은 대화가 없습니다",
   unreadFilterEmptyDesc: "이 폴더의 모든 대화를 읽었습니다.",
 
-  // Rich Text Formatting (Zalo PC 26.11.12 + Telegram Markdown)
   rtfToolbarToggleTitle: "텍스트 서식 (Aa)",
   rtfToolbarAriaLabel: "텍스트 서식 도구 모음",
   rtfBoldTitle: "굵게 (Ctrl+B)",
@@ -1927,7 +1895,6 @@ export const ko: Record<TranslationKey, string> = {
   rtfContextSelectAll: "모두 선택",
   rtfContextOpenModal: "큰 편집기 열기 (Aa)",
 
-  // Teza Mini Apps (Phase 1 + Phase 2)
   retry: "다시 시도",
   sendToMiniApp: "미니 앱으로 보내기...",
   pinToBulletinBoard: "Teza 게시판에 고정",
@@ -1991,7 +1958,6 @@ export const ko: Record<TranslationKey, string> = {
   miniAppAiEditPromptPersonal: "미니 앱 \"{name}\"(원본 ID: {sourceAppId})을(를) 초안 \"{draftId}\"(manifest id: {manifestId} v{version}, 파일: {files})로 복사했습니다. miniapp_read_draft_file로 초안 코드를 읽고 아래 요청대로 수정한 뒤, miniapp_validate_draft로 오류 0건을 확인하고 miniapp_preview_draft로 미리보기를 열어주세요. 제가 승인한 후에만 miniapp_pack_and_install로 설치해주세요.\n\n수정 요청 사항: ",
   miniAppAiEditPromptGroup: "그룹 미니 앱 \"{name}\"(원본 ID: {sourceAppId})을(를) 그룹 \"{group}\"(ID: {groupId})용 초안 \"{draftId}\"(manifest id: {manifestId} v{version}, 파일: {files})로 복사했습니다. miniapp_read_draft_file로 초안 코드를 읽고 아래 요청대로 수정한 뒤, miniapp_validate_draft로 오류 0건을 확인하고 miniapp_preview_draft로 미리보기를 열어주세요. 제가 승인한 후에만 miniapp_submit_to_group으로 제출해주세요.\n\n수정 요청 사항: ",
 
-  // Mini App Store Scaffold
   miniAppStoreSearchPlaceholder: "스토어에서 미니 앱 검색...",
   miniAppStoreCatAll: "전체",
   miniAppStoreCatPersonal: "개인",
@@ -2013,7 +1979,6 @@ export const ko: Record<TranslationKey, string> = {
   miniAppStoreUrlCleared: "사용자 지정 스토어 URL을 지웠습니다.",
   miniAppStoreUrlInvalid: "올바른 http:// 또는 https:// 스토어 URL을 입력하세요.",
 
-  // Mini App Permissions & Post Summary Modal
   miniAppPermModalTitle: "미니 앱 권한 승인",
   miniAppPermRequestedHeading: "요청된 권한",
   miniAppPermBadgeBasic: "기본",
@@ -2064,7 +2029,6 @@ export const ko: Record<TranslationKey, string> = {
   miniAppPostImageCaptionPlaceholder: "짧은 설명을 입력하세요 (비워 둘 수 있음)...",
   miniAppPostImageSendBtn: "대화방에 이미지 전송",
 
-  // Group Admin Panel: Group Mini Apps Tab
   groupMiniAppsTabTitle: "그룹 미니 앱",
   groupMiniAppUploadActivateBtn: "업로드 및 활성화",
   groupMiniAppInstallOvertimeBtn: "연장근무 신청 샘플 앱 설치",
@@ -2103,7 +2067,6 @@ export const ko: Record<TranslationKey, string> = {
   groupMiniAppRemovedNotice: "그룹에서 \"{name}\"을(를) 제거했습니다.",
   groupMiniAppActionError: "그룹 미니 앱 작업을 완료하지 못했습니다.",
 
-  // AI Settings: Independent Mini App Builder Toggle
   aiMiniAppBuilderTitle: "AI의 미니 앱 제작 허용",
   aiMiniAppBuilderActiveBadge: "미니 앱 도구 8개 활성화",
   aiMiniAppBuilderDesc: "S1/S2 시스템 권한을 열지 않고도 Antigravity 및 ZeroClaw가 SDK 명세를 읽고, 미니 앱 초안을 작성·검증하며 Sandbox Preview를 열 수 있습니다.",
@@ -2115,11 +2078,9 @@ export const ko: Record<TranslationKey, string> = {
   miniAppAiBuilderEnableModalEnabling: "활성화 중...",
   miniAppAiBuilderEnabledToast: "AI 미니 앱 제작 도구 8개가 활성화되었습니다.",
 
-  // Teza Mini Apps (Phases 3, 4 & 5)
   miniAppSourceStore: "Teza 스토어",
   miniAppQuickBuilderBtn: "템플릿으로 빠르게 만들기 (30초)",
 
-  // Phase 3: Interactive Teza Store
   miniAppStoreLoading: "앱 스토어 카탈로그 불러오는 중...",
   miniAppStoreEmptyTitle: "일치하는 미니 앱이 없습니다",
   miniAppStoreEmptyDesc: "다른 검색어나 카테고리를 선택하거나 사내 스토어 소스를 추가해 보세요.",
@@ -2155,7 +2116,6 @@ export const ko: Record<TranslationKey, string> = {
   miniAppStoreAddSourceBtn: "소스 추가",
   miniAppStoreUpdateSourceBtn: "소스 업데이트",
 
-  // Phase 4: Teza Hub Driver Setup & Challenge-Response
   groupMiniAppHubUrlLabel: "Teza Hub 서버 URL",
   groupMiniAppHubUrlInvalid: "올바른 http:// 또는 https:// Teza Hub 주소를 입력하세요.",
   groupMiniAppHubTokenLabel: "Bearer 인증 토큰 (쓰기 전용, 로컬 암호화)",
@@ -2182,7 +2142,6 @@ export const ko: Record<TranslationKey, string> = {
   groupMiniAppHubChallengeVerifiedNotice: "그룹 방장 인증이 완료되었습니다 (UID: {uid}).",
   groupMiniAppHubChallengeVerifyFailed: "인증에 실패했습니다. 코드가 만료되지 않았는지, 관리자가 전송했는지 확인하세요.",
 
-  // Phase 5: No-Code Form Builder
   miniAppBuilderModalTitle: "템플릿으로 미니 앱 빠르게 만들기 (30초)",
   miniAppBuilderModalSubtitle: "업무 템플릿을 고르고 필드를 조정해 100% 오프라인 미니 앱을 즉시 게시하세요.",
   miniAppBuilderStepTemplate: "1. 템플릿 선택",
@@ -2222,7 +2181,6 @@ export const ko: Record<TranslationKey, string> = {
   miniAppBuilderCreatedPersonalToast: "개인 미니 앱 \"{name}\"을(를) 생성하고 설치했습니다",
   miniAppBuilderCreatedGroupToast: "그룹 미니 앱 \"{name}\"을(를) 생성하고 활성화했습니다",
 
-  // Phase 3 — A2: Quick Messages (/shortcut)
   qmModalTitle: "빠른 메시지",
   qmModalSubtitle: "입력창 맨 앞에 / 를 입력하여 저장된 템플릿을 빠르게 삽입하세요.",
   qmCountBadge: "{count}/{max}",
@@ -2266,7 +2224,6 @@ export const ko: Record<TranslationKey, string> = {
   qmSettingsDesc: "최대 50개의 빠른 메시지(이미지 포함 가능)를 관리하며 Zalo 계정과 직접 동기화됩니다.",
   qmSettingsOpenBtn: "빠른 메시지 관리",
 
-  // Phase 3 — A5: Disappearing Messages (TTL)
   ttlSectionTitle: "사라지는 메시지",
   ttlSectionDesc: "이 대화에서 새로 보내는 메시지는 설정한 시간이 지나면 자동으로 삭제됩니다.",
   ttlOff: "꺼짐",
@@ -2278,7 +2235,6 @@ export const ko: Record<TranslationKey, string> = {
   ttlContextMenuLabel: "사라지는 메시지",
   ttlSavingLabel: "업데이트 중...",
 
-  // Phase 3 — B9: Self Profile Editing & Zalo Privacy Settings
   profileEditBtn: "프로필 편집",
   profileEditCancelBtn: "취소",
   profileEditSaveBtn: "변경 사항 저장",
@@ -2337,7 +2293,6 @@ export const ko: Record<TranslationKey, string> = {
   zaloPrivacyRecommendFriendLabel: "\"알 수도 있는 친구\"에 표시",
   zaloPrivacyRecommendFriendDesc: "Zalo 친구 추천 목록에 내 프로필을 표시합니다.",
 
-  // Phase 4 — B8: Special Message Cards
   oaListCardBadge: "공식 계정",
   oaListOpenLinkTitle: "링크 열기",
   zInstantCardBadge: "알림",
@@ -2348,7 +2303,6 @@ export const ko: Record<TranslationKey, string> = {
   locationCopyCoordsBtn: "좌표 복사",
   locationCoordsCopied: "좌표가 복사되었습니다",
 
-  // Phase 4 — B10: Sticker Store & Animated Stickers
   stickerStoreTitle: "스티커 스토어",
   stickerStoreSearchPlaceholder: "이름 또는 설명으로 스티커 팩 검색...",
   stickerStoreOpenBtnTitle: "스티커 스토어 열기",
@@ -2369,7 +2323,6 @@ export const ko: Record<TranslationKey, string> = {
   stickerPackRailRecent: "최근 및 기본",
   stickerAnimatedBadge: "움직임",
 
-  // Phase 4 — B11: Multi-Select Batch Download / Save-to-Cloud & Notify Quick Reply
   batchDownloadSelectedBtn: "다운로드 ({count})",
   batchDownloadingProgress: "다운로드 중 {done}/{total}...",
   batchDownloadSuccessToast: "{saved}개 파일을 저장했습니다.",
@@ -2386,7 +2339,6 @@ export const ko: Record<TranslationKey, string> = {
   notifyQuickReplyCancelTitle: "빠른 답장 닫기 (Esc)",
   notifyQuickReplyFailed: "전송 실패, 다시 시도하세요.",
 
-  // Phase 5 — A6-1: New-Device 1-1 History Restore & Local Encrypted Backup (.tezabak)
   historyRestoreBannerTitle: "이 기기에 이전 대화 기록이 아직 없습니다",
   historyRestoreBannerDesc:
     "Zalo 서버는 새 기기에서 로그인하기 이전의 1:1 메시지 기록을 보관하지 않습니다. 지금부터 모든 메시지는 Teza의 암호화된 로컬 SQLite 데이터베이스에 영구 저장됩니다. 기존 백업이 있다면 아래에서 바로 복원할 수 있습니다.",
@@ -2627,7 +2579,6 @@ export const ko: Record<TranslationKey, string> = {
   tezaSourceClientId: "Teza 메시지",
   tezaMembersSummary: "Teza {count}명",
 
-  // Scheduled Messages Modal (complete i18n)
   schedFormCreateHeading: "새 예약 만들기",
   schedFormEditHeading: "예약 수정",
   schedCancelEditBtn: "수정 취소",

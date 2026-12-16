@@ -254,7 +254,6 @@ export function XmlTableCard({
         ? "일치하는 행이 없습니다"
         : "Không tìm thấy dòng phù hợp";
 
-  // Loading state
   if (loading) {
     return (
       <div
@@ -289,7 +288,6 @@ export function XmlTableCard({
     );
   }
 
-  // Fallback to standard file attachment button if fetch failed or XML is not tabular
   if (failed || !table) {
     return (
       <button
@@ -344,7 +342,6 @@ export function XmlTableCard({
           color: "var(--text-primary)",
         }}
       >
-        {/* Header bar */}
         <div
           className="select-none flex items-center justify-between gap-2 px-2.5 py-1.5"
           style={{
@@ -413,7 +410,6 @@ export function XmlTableCard({
           )}
         </div>
 
-        {/* Inline table preview */}
         <div className="max-h-[260px] overflow-auto">
           <table
             className={`w-full border-collapse text-[12px] leading-snug ${
@@ -448,7 +444,6 @@ export function XmlTableCard({
           </table>
         </div>
 
-        {/* Footer expand CTA */}
         {(hasMoreRows || table.colCount > 6) && !selectMode && (
           <button
             type="button"
@@ -470,7 +465,6 @@ export function XmlTableCard({
         )}
       </div>
 
-      {/* Fullscreen Modal Viewer */}
       {modalOpen &&
         createPortal(
           <div
@@ -497,7 +491,6 @@ export function XmlTableCard({
                 color: "var(--text-primary)",
               }}
             >
-              {/* Modal header */}
               <div
                 className="select-none flex flex-wrap items-center justify-between gap-2 px-4 py-3"
                 style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -599,7 +592,6 @@ export function XmlTableCard({
                 </div>
               </div>
 
-              {/* Search bar on Table tab */}
               {modalTab === "table" && (
                 <div
                   className="flex items-center justify-between gap-2 px-4 py-2"
@@ -632,7 +624,6 @@ export function XmlTableCard({
                 </div>
               )}
 
-              {/* Modal Body */}
               <div className="min-h-0 flex-1 overflow-auto p-3">
                 {modalTab === "table" ? (
                   <table className="selectable-text w-full border-collapse text-[13px] leading-snug">

@@ -323,7 +323,6 @@ export function useTimelineDragSelect({
           ? "remove"
           : "add";
 
-      // Clean up any stray previous drag session before starting a new one.
       if (sessionRef.current) {
         finishDrag(false);
       }

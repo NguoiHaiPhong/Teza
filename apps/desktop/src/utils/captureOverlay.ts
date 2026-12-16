@@ -8,10 +8,6 @@ export interface RectBox {
   h: number;
 }
 
-/**
- * Find the front-most visible window under virtual-desktop-relative coordinate `(px, py)`.
- * `windowRects` is ordered front-to-back by Win32 `EnumWindows`.
- */
 export function findSnappedWindowRect(
   windowRects: readonly WindowSnapRectDto[],
   px: number,
@@ -25,10 +21,6 @@ export function findSnappedWindowRect(
   return null;
 }
 
-/**
- * Locate the monitor containing virtual-desktop-relative coordinate `(px, py)` and return its
- * bounds in virtual-desktop-relative coordinates (`0..vw`, `0..vh`).
- */
 export function findMonitorBoxForPoint(
   monitors: readonly MonitorInfoDto[],
   vx: number,
@@ -49,7 +41,6 @@ export function findMonitorBoxForPoint(
       return { box: { x, y, w: m.width, h: m.height }, index: i };
     }
   }
-  // Nearest monitor fallback
   let bestIdx = 0;
   let bestDist = Number.POSITIVE_INFINITY;
   for (let i = 0; i < monitors.length; i += 1) {
@@ -71,10 +62,6 @@ export function findMonitorBoxForPoint(
   };
 }
 
-/**
- * Position the Zalo-PC-style floating toolbar (and optional stroke/color sub-bar) cleanly around
- * the active selection while guaranteeing it stays 100% inside the monitor bounds.
- */
 export function computeFloatingToolbarLayout(
   sel: CropRect,
   monitor: RectBox,
@@ -103,17 +90,12 @@ export function computeFloatingToolbarLayout(
   if (aboveContainerTop >= monitor.y + margin) {
     return { left, top: Math.round(aboveContainerTop), subBarPlacement: "above" };
   }
-  // Full-monitor or tight-vertical selection fallback: dock entire bar+sub-bar inside bottom-right
   const minY = monitor.y + margin;
   const maxY = Math.max(minY, monitor.y + monitor.h - totalH - margin);
   const dockedTop = Math.max(minY, Math.min(maxY, sel.y + sel.h - totalH - gap));
   return { left, top: Math.round(dockedTop), subBarPlacement: "above" };
 }
 
-/**
- * Position the live pixel magnifier loupe beside the cursor while keeping it completely inside
- * the active monitor.
- */
 export function computeMagnifierPosition(
   cursorX: number,
   cursorY: number,
@@ -140,11 +122,6 @@ export function computeMagnifierPosition(
   };
 }
 
-/**
- * Position the horizontal bottom action toolbar (Zalo PC style: OCR / Pin / Save / Copy / Cancel /
- * Forward / Attach / Send) right underneath the selection, flipping above when near the bottom
- * monitor edge, or docking inside bottom-right on full-screen selections.
- */
 export function computeBottomActionToolbarLayout(
   sel: CropRect,
   monitor: RectBox,
@@ -177,14 +154,6 @@ export function computeBottomActionToolbarLayout(
   return { left, top: Math.round(dockedTop), placement: "inside" };
 }
 
-/**
- * Position the vertical drawing toolbar (Zalo PC style: Rect / Ellipse / Arrow / Pen / Highlighter
- * / Mosaic / Text / Undo / Redo) along the right edge of the selection, flipping to the left edge
- * near the monitor's right boundary or docking inside the right edge on full-screen selections
- * without colliding with the bottom action toolbar.
- *
- * Also computes the position of the optional stroke/color sub-palette beside the vertical bar.
- */
 export function computeRightDrawingToolbarLayout(
   sel: CropRect,
   monitor: RectBox,
@@ -223,17 +192,14 @@ export function computeRightDrawingToolbarLayout(
 
   const minY = monitor.y + margin;
   const maxYDefault = Math.max(minY, monitor.y + monitor.h - barH - margin);
-  // Prevent collision with the horizontal bottom bar when both dock inside a full-screen crop
   const maxY =
     placement === "inside" && bottomBar?.placement === "inside"
       ? Math.max(minY, Math.min(maxYDefault, bottomBar.top - barH - gap))
       : maxYDefault;
 
-  // Align bottom of the vertical drawing bar cleanly to the selection's bottom-right corner
   const preferredTop = sel.y + sel.h - barH;
   const top = Math.round(Math.max(minY, Math.min(maxY, preferredTop)));
 
-  // Place vertical stroke/color sub-palette beside the drawing bar, preferring outward side
   const subRightX = left + barW + subGap;
   const subLeftX = left - subGap - subBarW;
   let subLeft: number;
@@ -265,10 +231,6 @@ export function computeRightDrawingToolbarLayout(
   };
 }
 
-/**
- * Position the OCR result card right beside the selected region (preferring right -> left ->
- * centered inside the active monitor), leaving clearance for the vertical drawing toolbar.
- */
 export function computeOcrPopoverPosition(
   sel: CropRect,
   monitor: RectBox,

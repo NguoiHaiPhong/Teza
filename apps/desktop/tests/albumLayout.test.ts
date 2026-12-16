@@ -33,12 +33,10 @@ test("isAlbumPhotoCandidate accepts captionless finalized photos and rejects cap
   assert.equal(isAlbumPhotoCandidate(mkPhoto({ msg_id: "p1", ts: baseTs })), true);
   assert.equal(isAlbumPhotoCandidate(mkPhoto({ msg_id: "p2", ts: baseTs, text: "" })), true);
 
-  // Real caption disqualifies
   assert.equal(
     isAlbumPhotoCandidate(mkPhoto({ msg_id: "p3", ts: baseTs, text: "Check this out" })),
     false,
   );
-  // GIFs stay standalone
   assert.equal(
     isAlbumPhotoCandidate(
       mkPhoto({
@@ -50,7 +48,6 @@ test("isAlbumPhotoCandidate accepts captionless finalized photos and rejects cap
     ),
     false,
   );
-  // Quotes, recalls, pins, pending send status, and thread roots stay standalone
   assert.equal(
     isAlbumPhotoCandidate(
       mkPhoto({
@@ -73,9 +70,7 @@ test("groupTimelineEntries groups consecutive 2..10 photos and respects sender, 
     mkPhoto({ msg_id: "a1", ts: t0 }),
     mkPhoto({ msg_id: "a2", ts: t0 + 2_000 }),
     mkPhoto({ msg_id: "a3", ts: t0 + 5_000 }),
-    // Sender changes -> new standalone photo
     mkPhoto({ msg_id: "b1", ts: t0 + 6_000, sender_id: "u2", is_outgoing: true }),
-    // Time gap > 90s -> splits
     mkPhoto({ msg_id: "b2", ts: t0 + 6_000 + ALBUM_GROUP_WINDOW_MS + 1000, sender_id: "u2", is_outgoing: true }),
     mkPhoto({ msg_id: "b3", ts: t0 + 6_000 + ALBUM_GROUP_WINDOW_MS + 3000, sender_id: "u2", is_outgoing: true }),
   ];
@@ -98,7 +93,6 @@ test("groupTimelineEntries groups consecutive 2..10 photos and respects sender, 
     );
   }
 
-  // Unread divider splits an otherwise contiguous run
   const splitEntries = groupTimelineEntries(msgs.slice(0, 3), {
     firstUnreadMsgId: "a3",
     unreadDividerCount: 1,
@@ -107,7 +101,6 @@ test("groupTimelineEntries groups consecutive 2..10 photos and respects sender, 
   assert.equal(splitEntries[0].kind, "album");
   assert.equal(splitEntries[1].kind, "message");
 
-  // 12 consecutive photos split into 10 + 2
   const twelve = Array.from({ length: 12 }, (_, idx) =>
     mkPhoto({ msg_id: `p${idx}`, ts: t0 + idx * 1_000 }),
   );
@@ -128,14 +121,12 @@ test("computeAlbumMosaicLayout produces balanced grids with exact outer-edge cor
     assert.ok(layout.columns >= 2);
     assert.ok(layout.rows >= 1);
 
-    // Every layout has exactly 1 outer corner per corner direction
     assert.equal(layout.tiles.filter((t) => t.corners.tl).length, 1, `tl corner for n=${n}`);
     assert.equal(layout.tiles.filter((t) => t.corners.tr).length, 1, `tr corner for n=${n}`);
     assert.equal(layout.tiles.filter((t) => t.corners.br).length, 1, `br corner for n=${n}`);
     assert.equal(layout.tiles.filter((t) => t.corners.bl).length, 1, `bl corner for n=${n}`);
   }
 
-  // Specific check for iconic 3-photo Telegram mosaic (1 big left spanning 2 rows + 2 small right)
   const three = computeAlbumMosaicLayout(3);
   assert.equal(three.tiles[0].rowSpan, 2);
   assert.equal(three.tiles[0].colSpan, 2);
@@ -156,13 +147,13 @@ test("groupTimelineEntries groups photos sharing group_layout_id even across >90
     }),
     mkPhoto({
       msg_id: "gl2",
-      ts: t0 + ALBUM_GROUP_WINDOW_MS + 60_000, // >90s later, same album id
+      ts: t0 + ALBUM_GROUP_WINDOW_MS + 60_000,
       text: "[Hình ảnh]",
       group_layout_id: "1770000123456",
     }),
     mkPhoto({
       msg_id: "gl3",
-      ts: t0 + ALBUM_GROUP_WINDOW_MS + 61_000, // 1s later, DIFFERENT album id
+      ts: t0 + ALBUM_GROUP_WINDOW_MS + 61_000,
       text: "[Hình ảnh]",
       group_layout_id: "1770000999999",
     }),

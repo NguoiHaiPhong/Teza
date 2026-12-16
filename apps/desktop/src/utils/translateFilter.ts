@@ -635,10 +635,6 @@ function extractWordMetas(cleaned: string): WordMeta[] {
   return words;
 }
 
-/**
- * Classifies whether a message should skip calling the translation API
- * because it contains no translatable text or is already in `targetLang`.
- */
 export function classifySkipTranslation(
   text: string,
   targetLang: string,

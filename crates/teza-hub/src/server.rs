@@ -1,5 +1,3 @@
-//! Pure-Tokio hardened HTTP/1.1 + WebSocket (`tokio-tungstenite`) server for `teza-hub`.
-
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -158,7 +156,6 @@ impl HubServerHandle {
     }
 }
 
-/// Start `teza-hub` bound to `config.listen` and return a live handle for shutdown/inspection.
 pub async fn start_hub_server(config: HubConfig) -> Result<HubServerHandle> {
     config.validate()?;
     std::fs::create_dir_all(&config.data_dir)
@@ -235,7 +232,6 @@ pub async fn start_hub_server(config: HubConfig) -> Result<HubServerHandle> {
     })
 }
 
-/// Run `teza-hub` until Ctrl+C / SIGINT and shut down gracefully.
 pub async fn run_hub_server_until_ctrl_c(config: HubConfig) -> Result<()> {
     let auth_mode = config.auth_mode;
     let e2ee_required = config.e2ee_required;
@@ -260,10 +256,6 @@ pub async fn run_hub_server_until_ctrl_c(config: HubConfig) -> Result<()> {
     Ok(())
 }
 
-// ============================================================================
-// Pure-Tokio Minimal HTTP/1.1 Parser, Security Validators & Response Writer
-// ============================================================================
-
 #[derive(Debug)]
 struct HttpRequest {
     method: String,
@@ -271,7 +263,6 @@ struct HttpRequest {
     query: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
-    /// Exact raw bytes read for WebSocket upgrade handoff (only populated on WS upgrade).
     raw_ws_prefix: Option<Vec<u8>>,
 }
 
@@ -424,8 +415,6 @@ fn max_body_limit_for_request(
         if is_binary {
             cfg.max_package_bytes
         } else {
-            // Allow base64 inflation (4/3) + JSON metadata envelope overhead;
-            // decoded archive bytes are strictly capped at `cfg.max_package_bytes`.
             (cfg.max_package_bytes / 3)
                 .saturating_mul(4)
                 .saturating_add(256 * 1024)
@@ -618,7 +607,6 @@ async fn read_http_request(stream: &mut TcpStream, cfg: &HubConfig) -> ReadReque
         headers.insert(name, val.to_string());
     }
 
-    // Preserve raw handshake bytes for WebSocket upgrades before splitting body.
     let has_upgrade_connection = headers
         .get("connection")
         .map(|v| {
@@ -787,7 +775,6 @@ async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std
     }
 }
 
-/// DNS rebinding protection: validates `Host` header against bound address and configured `allowed_hosts`.
 pub fn is_valid_hub_host(host: &str, bound_addr: SocketAddr, allowed_hosts: &[String]) -> bool {
     let normalized = host.trim().to_ascii_lowercase();
     if normalized.is_empty()
@@ -873,7 +860,6 @@ fn is_syntactically_valid_host_port(host_port: &str) -> bool {
     })
 }
 
-/// Decision returned by [`validate_origin_policy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OriginDecision {
     AllowNoCors,
@@ -881,7 +867,6 @@ pub enum OriginDecision {
     Deny,
 }
 
-/// Evaluate browser `Origin` and `Sec-Fetch-Site` headers against `allowed_origins`.
 pub fn validate_origin_policy(
     origin: Option<&str>,
     sec_fetch_site: Option<&str>,
@@ -986,10 +971,6 @@ fn percent_decode_query(raw: &str) -> Result<String, ()> {
     String::from_utf8(out).map_err(|_| ())
 }
 
-// ============================================================================
-// Connection & Route Dispatcher
-// ============================================================================
-
 async fn handle_connection(mut stream: TcpStream, peer: SocketAddr, state: Arc<HubState>) {
     let req = match read_http_request(&mut stream, &state.config).await {
         ReadRequestResult::Request(r) => r,
@@ -1009,7 +990,6 @@ async fn handle_connection(mut stream: TcpStream, peer: SocketAddr, state: Arc<H
         );
     }
 
-    // 1. Host header validation (DNS rebinding guard)
     let Some(host) = req.headers.get("host").map(String::as_str) else {
         let resp = HttpResponse::error(400, "missing_host", "Missing Host header");
         let _ = write_http_response(&mut stream, &resp).await;
@@ -1021,7 +1001,6 @@ async fn handle_connection(mut stream: TcpStream, peer: SocketAddr, state: Arc<H
         return;
     }
 
-    // 2. Origin / CSRF policy check
     let matched_origin = match validate_origin_policy(
         req.headers.get("origin").map(String::as_str),
         req.headers.get("sec-fetch-site").map(String::as_str),
@@ -1040,7 +1019,6 @@ async fn handle_connection(mut stream: TcpStream, peer: SocketAddr, state: Arc<H
         }
     };
 
-    // 3. CORS preflight when Origin is explicitly allowlisted
     if req.method == "OPTIONS" {
         if let Some(origin) = matched_origin {
             let resp = HttpResponse::empty(204)
@@ -1063,7 +1041,6 @@ async fn handle_connection(mut stream: TcpStream, peer: SocketAddr, state: Arc<H
         return;
     }
 
-    // 4. WebSocket upgrade on GET /v1/ws
     if req.path == "/v1/ws" {
         if req.method != "GET" {
             let resp = HttpResponse::error(405, "method_not_allowed", "Use GET for /v1/ws");
@@ -1100,7 +1077,6 @@ async fn handle_connection(mut stream: TcpStream, peer: SocketAddr, state: Arc<H
         return;
     }
 
-    // 5. Normal HTTP route dispatch
     let mut resp = dispatch_http_request(&req, &state);
     if let Some(origin) = matched_origin {
         resp = resp
@@ -1130,7 +1106,6 @@ fn dispatch_http_request(req: &HttpRequest, state: &HubState) -> HttpResponse {
     let auth_header = req.headers.get("authorization").map(String::as_str);
 
     match (req.method.as_str(), seg_refs.as_slice()) {
-        // Health
         ("GET", ["v1", "health"]) => HttpResponse::json(
             200,
             &json!({
@@ -1145,7 +1120,6 @@ fn dispatch_http_request(req: &HttpRequest, state: &HubState) -> HttpResponse {
             }),
         ),
 
-        // Store API
         ("GET", ["v1", "store", "registry.json"]) => {
             if let Some(resp) = check_store_read_auth(state, auth_header) {
                 return resp;
@@ -1169,7 +1143,6 @@ fn dispatch_http_request(req: &HttpRequest, state: &HubState) -> HttpResponse {
             handle_store_publish(req, &user, state)
         }
 
-        // Admin & Audit API
         ("POST", ["v1", "admin", "users"]) => {
             let user = match authenticate_bearer(&state.db, auth_header) {
                 Ok(u) => u,
@@ -1199,7 +1172,6 @@ fn dispatch_http_request(req: &HttpRequest, state: &HubState) -> HttpResponse {
             }
         }
 
-        // Group Challenge-Response & Admins & Audit
         ("POST", ["v1", "groups", gid, "challenge"]) => {
             let user = match authenticate_bearer(&state.db, auth_header) {
                 Ok(u) => u,
@@ -1282,7 +1254,6 @@ fn dispatch_http_request(req: &HttpRequest, state: &HubState) -> HttpResponse {
             }
         }
 
-        // Group Approval API
         ("GET", ["v1", "groups", gid, "apps"]) => {
             let user = match authenticate_bearer(&state.db, auth_header) {
                 Ok(u) => u,
@@ -1322,7 +1293,6 @@ fn dispatch_http_request(req: &HttpRequest, state: &HubState) -> HttpResponse {
             handle_group_download_app(gid, app_id, version, &user, state)
         }
 
-        // GroupDB Realtime API
         ("GET", ["v1", "groups", gid, "db", app_id, collection]) => {
             let user = match authenticate_bearer(&state.db, auth_header) {
                 Ok(u) => u,
@@ -1364,10 +1334,6 @@ fn check_store_read_auth(state: &HubState, auth_header: Option<&str>) -> Option<
     }
     None
 }
-
-// ============================================================================
-// Store Handlers
-// ============================================================================
 
 fn handle_store_registry(query: &HashMap<String, String>, state: &HubState) -> HttpResponse {
     let category = query
@@ -1671,7 +1637,6 @@ fn handle_store_publish(req: &HttpRequest, user: &HubUser, state: &HubState) -> 
         return HttpResponse::error(400, "invalid_scope", "Invalid package scope");
     }
 
-    // Check immutability BEFORE touching disk.
     if let Ok(Some(existing)) = state
         .db
         .get_store_package(&verified.manifest.id, &verified.manifest.version)
@@ -1745,10 +1710,6 @@ fn handle_store_publish(req: &HttpRequest, user: &HubUser, state: &HubState) -> 
         }),
     )
 }
-
-// ============================================================================
-// Admin & Group Challenge Handlers
-// ============================================================================
 
 #[derive(Debug, Deserialize)]
 struct CreateUserRequest {
@@ -1931,8 +1892,6 @@ fn handle_group_set_admins(
     }
 }
 
-/// Enforce strict group membership for any tenant-scoped group endpoint.
-/// Logs an audit entry and returns `403 Forbidden` if `user` is not a member or admin of `gid`.
 fn require_group_membership(
     state: &HubState,
     user: &HubUser,
@@ -2087,10 +2046,6 @@ fn handle_group_list_members(gid: &str, user: &HubUser, state: &HubState) -> Htt
     )
 }
 
-// ============================================================================
-// Group Approval API Handlers
-// ============================================================================
-
 fn binding_to_json(binding: &GroupBinding) -> Value {
     let manifest_val: Value =
         serde_json::from_str(&binding.manifest_json).unwrap_or_else(|_| json!({}));
@@ -2159,7 +2114,6 @@ fn handle_group_submit_app(
     user: &HubUser,
     state: &HubState,
 ) -> HttpResponse {
-    // Enforce membership BEFORE parsing archive bytes to prevent unprivileged CPU/storage abuse.
     let group = match require_group_membership(state, user, gid, "group.apps.submit") {
         Ok(g) => g,
         Err(resp) => return resp,
@@ -2206,7 +2160,6 @@ fn handle_group_submit_app(
 
     let caller_is_admin = is_group_admin(user, group.as_ref(), state.config.auth_mode);
 
-    // Check approved SHA-256 immutability BEFORE overwriting disk file!
     if let Ok(Some(existing)) =
         state
             .db
@@ -2572,10 +2525,6 @@ fn handle_group_download_app(
     }
 }
 
-// ============================================================================
-// GroupDB Realtime API Handlers
-// ============================================================================
-
 fn group_db_record_to_json(rec: &GroupDbRecord) -> Value {
     let payload_val: Value =
         serde_json::from_str(&rec.payload_json).unwrap_or(Value::Null);
@@ -2897,10 +2846,6 @@ fn handle_group_db_delete(
     }
 }
 
-// ============================================================================
-// WebSocket Upgrade (PrefixedStream + tokio-tungstenite)
-// ============================================================================
-
 struct PrefixedStream {
     prefix: Vec<u8>,
     pos: usize,
@@ -3049,7 +2994,7 @@ async fn handle_websocket_connection(
     let mut events_rx = state.events_tx.subscribe();
     let mut shutdown_rx = state.shutdown_rx.clone();
     let mut heartbeat = tokio::time::interval(WS_HEARTBEAT_INTERVAL);
-    heartbeat.tick().await; // consume initial immediate tick
+    heartbeat.tick().await;
 
     let mut initial_groups: Vec<String> = subscribed.iter().cloned().collect();
     initial_groups.sort();
@@ -3082,7 +3027,6 @@ async fn handle_websocket_connection(
                 match recv_ev {
                     Ok(ev) => {
                         if subscribed.contains(&ev.group_id) {
-                            // Re-verify live membership before forwarding so revoked members stop receiving events immediately.
                             if !is_user_authorized_for_group_ws(&state, &user, &ev.group_id) {
                                 subscribed.remove(&ev.group_id);
                                 let revoke_notice = json!({

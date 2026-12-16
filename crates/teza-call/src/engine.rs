@@ -1,9 +1,3 @@
-//! 1-1 VoIP call state machine and async runtime engine.
-//!
-//! Splits pure state transitions ([`CallStateMachine`]) from async I/O execution ([`CallEngine`])
-//! so every call lifecycle path — including passive ringing, benign `status=5` packets, and
-//! `dismissed_by_peer` multi-device handling — is deterministically unit-testable.
-
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -34,7 +28,6 @@ const STALE_INVITE_MAX_AGE_MS: i64 = 90_000;
 const EARLY_STATUS5_GRACE_MS: i64 = 8_000;
 const INCOMING_RING_TIMEOUT_SECS: u64 = 60;
 
-/// Lifecycle phase of a 1-1 VoIP call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallPhase {
@@ -46,7 +39,6 @@ pub enum CallPhase {
     Connected,
 }
 
-/// Reason a call ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallEndReason {
@@ -62,7 +54,6 @@ pub enum CallEndReason {
     Error(String),
 }
 
-/// Snapshot of the currently active (or ringing) 1-1 call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallSnapshot {
     pub call_id: i64,
@@ -84,7 +75,6 @@ pub struct CallSnapshot {
     pub duration_secs: u64,
 }
 
-/// High-level events emitted by [`CallStateMachine`] / [`CallEngine`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CallEvent {
@@ -144,7 +134,6 @@ pub enum CallEvent {
     },
 }
 
-/// Internal active call record owned by [`CallStateMachine`].
 #[derive(Debug, Clone)]
 pub struct ActiveCallRecord {
     pub call_id: i64,
@@ -195,7 +184,6 @@ impl ActiveCallRecord {
     }
 }
 
-/// Side-effect commands produced by pure [`CallStateMachine`] transitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallEffect {
     SendAnswerAck408 {
@@ -249,22 +237,17 @@ pub enum CallEffect {
     StopMediaAndZrtp,
 }
 
-/// Output bundle of one state-machine step.
 #[derive(Debug, Default)]
 pub struct TransitionOutput {
     pub events: Vec<CallEvent>,
     pub effects: Vec<CallEffect>,
 }
 
-/// Deterministic, sans-IO 1-1 VoIP call state machine.
 #[derive(Debug, Default)]
 pub struct CallStateMachine {
     self_uid: String,
     self_uid_u32: u32,
     active: Option<ActiveCallRecord>,
-    /// Call IDs dismissed because another logged-in device (e.g. mobile) handled the call or
-    /// because the peer already cancelled/ended it. Any subsequent local decline/hangup for these
-    /// IDs MUST NOT send `402` to the server.
     dismissed_by_peer: HashSet<i64>,
     dismissed_order: VecDeque<i64>,
 }
@@ -326,7 +309,6 @@ impl CallStateMachine {
         }
     }
 
-    /// Begin an outgoing 1-1 call (transition `Idle -> Dialing`).
     pub fn begin_outgoing(
         &mut self,
         call_id: i64,
@@ -377,11 +359,6 @@ impl CallStateMachine {
         })
     }
 
-    /// Bind the real server-assigned `call_id`, UIDs, session token, and `401` payload immediately
-    /// after `401` succeeds (while still `Dialing`), so concurrent cancels send `405` with the real
-    /// `call_id` and early WS `ring_ring`/`answer` events match before `416` returns.
-    ///
-    /// Returns `false` if the outgoing call was already cancelled while awaiting `401`.
     pub fn bind_outgoing_401(
         &mut self,
         req_call_id: i64,
@@ -404,7 +381,6 @@ impl CallStateMachine {
         false
     }
 
-    /// Update the outgoing call after `401` + ZRTP probe + `416` succeed (`Dialing -> RingingOutgoing`).
     #[allow(clippy::too_many_arguments)]
     pub fn mark_outgoing_ringing(
         &mut self,
@@ -436,7 +412,6 @@ impl CallStateMachine {
         out
     }
 
-    /// Abort a failed outgoing dial attempt cleanly (`Dialing -> Idle`).
     pub fn fail_outgoing(&mut self, call_id: i64, reason: CallEndReason) -> TransitionOutput {
         let mut out = TransitionOutput::default();
         let matches = self.active.as_ref().is_some_and(|st| {
@@ -463,7 +438,6 @@ impl CallStateMachine {
         out
     }
 
-    /// Abort a failed incoming accept attempt cleanly (`Connecting -> Idle`).
     pub fn fail_connecting(&mut self, call_id: i64, reason: CallEndReason) -> TransitionOutput {
         let mut out = TransitionOutput::default();
         let matches = self.active.as_ref().is_some_and(|st| {
@@ -488,9 +462,6 @@ impl CallStateMachine {
         out
     }
 
-    /// Begin accepting an incoming call locally (`IncomingRinging -> Connecting`).
-    ///
-    /// Returns `Ok(None)` if the call was already dismissed by another device.
     pub fn begin_accept_incoming(
         &mut self,
         target_call_id: Option<i64>,
@@ -534,7 +505,6 @@ impl CallStateMachine {
         Ok(Some((rec, out)))
     }
 
-    /// Finalize callee connection after `407` + ZRTP probe + `402` accept (`Connecting -> Connected`).
     pub fn complete_callee_connected(
         &mut self,
         call_id: i64,
@@ -569,10 +539,6 @@ impl CallStateMachine {
         out
     }
 
-    /// Decline an incoming call locally.
-    ///
-    /// If `call_id` was already handled on another device (`dismissed_by_peer`), this strictly
-    /// emits NO `SendAnswerDecline402` effect!
     pub fn decline_incoming(&mut self, target_call_id: Option<i64>) -> TransitionOutput {
         let mut out = TransitionOutput::default();
         if let Some(cid) = target_call_id {
@@ -619,7 +585,6 @@ impl CallStateMachine {
         out
     }
 
-    /// Terminate the active call from the local side.
     pub fn end_call(&mut self, now_ms: i64) -> TransitionOutput {
         let mut out = TransitionOutput::default();
         let Some(st) = self.active.take() else {
@@ -678,13 +643,11 @@ impl CallStateMachine {
         out
     }
 
-    /// Update microphone mute state during an active call.
     pub fn set_mic_muted(&mut self, muted: bool) -> TransitionOutput {
         let mut out = TransitionOutput::default();
         if let Some(st) = self.active.as_mut() {
             st.mic_muted = muted;
             out.effects.push(CallEffect::ApplyLocalMute(muted));
-            // Respect passive ringing: never transmit 12006 to server before local accept.
             if st.phase != CallPhase::IncomingRinging {
                 out.effects.push(CallEffect::SendMediaConf12006 {
                     callee_id: st.partner_id.clone(),
@@ -701,7 +664,6 @@ impl CallStateMachine {
         out
     }
 
-    /// Update local camera state during an active call.
     pub fn set_cam_enabled(&mut self, enabled: bool) -> TransitionOutput {
         let mut out = TransitionOutput::default();
         if let Some(st) = self.active.as_mut() {
@@ -726,7 +688,6 @@ impl CallStateMachine {
         out
     }
 
-    /// Handle passive 60-second incoming ring timeout (does NOT send `402`).
     pub fn handle_incoming_ring_timeout(&mut self, call_id: i64) -> TransitionOutput {
         let mut out = TransitionOutput::default();
         let should_timeout = self.active.as_ref().is_some_and(|st| {
@@ -753,7 +714,6 @@ impl CallStateMachine {
         out
     }
 
-    /// Process an incoming Zalo VoIP control event (`act_type == "voip"`).
     pub fn handle_voip_event(&mut self, ev: &VoipControlEvent, now_ms: i64) -> TransitionOutput {
         let act = ev.act.as_str();
         let data = &ev.data;
@@ -793,8 +753,6 @@ impl CallStateMachine {
                         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
                         .or_else(|| v.as_bool().map(i64::from))
                 })
-                // Mobile clients send `type: 1` when camera is on/resumed, `type: 0` when turned off,
-                // and `type: 2` (e.g. `reason: 2`) when camera is paused/backgrounded.
                 .map(|t| t == 1)
                 .or_else(|| {
                     src.get("isOnCam")
@@ -928,9 +886,6 @@ impl CallStateMachine {
         let data = &ev.data;
 
         if self.active.is_none() {
-            // If we have no active call yet, distinguish our own other device answering/declining
-            // (mark dismissed so a reordered late `request` won't ghost-ring) from a peer-originated
-            // invite delivered as `act:"answer"` (status=5 or carrying invite media).
             if ev_call_id != 0 && !self.dismissed_by_peer.contains(&ev_call_id) {
                 let uid_n = data
                     .get("uidN")
@@ -979,15 +934,10 @@ impl CallStateMachine {
             return out;
         }
 
-        // Callee path: receiving `answer` while ringing/not yet connected locally
         if !st_ref.is_caller {
-            // Native Zalo sends benign `status=5` ~0–1s into an incoming call: stay ringing!
             if status == 5 {
                 return out;
             }
-            // Otherwise the call was answered (status==0) or declined/ended (status!=0) on
-            // another device (e.g. mobile phone). Dismiss locally and mark `dismissed_by_peer`
-            // so we NEVER send `402` to the server.
             let Some(st) = self.active.take() else {
                 return out;
             };
@@ -1015,7 +965,6 @@ impl CallStateMachine {
             return out;
         }
 
-        // Caller path: callee answered or rejected
         let ans_media = ev.media_params();
         if status == 0 {
             if let Some(st) = self.active.as_mut() {
@@ -1086,7 +1035,6 @@ impl CallStateMachine {
             return out;
         }
 
-        // Caller benign early status=5 within 8s when `extendData` is present
         let elapsed_ms = now_ms.saturating_sub(st_ref.started_at_ms);
         let has_ext = !ans_media
             .get("extendData")
@@ -1097,7 +1045,6 @@ impl CallStateMachine {
             return out;
         }
 
-        // Rejected / busy / unavailable
         let Some(st) = self.active.take() else {
             return out;
         };
@@ -1175,14 +1122,12 @@ impl CallStateMachine {
             return out;
         }
 
-        // Ignore self-originated `request` echoes (e.g. own outgoing invite echoed over WS/lp_control).
         let uid_n = value_as_string(data.get("uidN"));
         let uid_from = value_as_string(data.get("uidFrom"));
         if self.is_self_id(&uid_n) || self.is_self_id(&uid_from) {
             return out;
         }
 
-        // Reject historical replays older than 90 seconds
         if let Some(raw_ts) = data.get("ts").and_then(|v| {
             v.as_i64()
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
@@ -1262,9 +1207,6 @@ impl CallStateMachine {
             .map(|s| s.rtcp.clone())
             .unwrap_or_else(|| init_rtp.clone());
 
-        // Re-invite for an already-ringing call: upgrade invite payload ONLY when incoming is richer
-        // (never allow a stripped `lp_control` stub to clobber a rich WS invite), and refresh all
-        // derived invite metadata when upgrading without re-emitting IncomingCall.
         if let Some(st) = self.active.as_mut() {
             if st.call_id == call_id {
                 if st.phase == CallPhase::IncomingRinging {
@@ -1307,7 +1249,6 @@ impl CallStateMachine {
                     } else if st.sess_id.is_empty() && !sess_id.is_empty() {
                         st.sess_id = sess_id;
                     }
-                    // Prefer 19-digit `uidN` if current partner_id was empty or shorter 32-bit `uidFrom`.
                     if !caller_id.is_empty()
                         && (st.partner_id.is_empty()
                             || (caller_id.len() > st.partner_id.len() && !uid_n.trim().is_empty()))
@@ -1317,11 +1258,9 @@ impl CallStateMachine {
                 }
                 return out;
             }
-            // Busy with another call
             return out;
         }
 
-        // Passive ringing: create state + emit IncomingCall ONLY — do NOT send 407 or probe UDP yet!
         self.active = Some(ActiveCallRecord {
             call_id,
             partner_id: caller_id.clone(),
@@ -1420,9 +1359,6 @@ async fn stop_aux_session_blocking(aux: Arc<dyn AuxiliaryMediaSession>) {
     let _ = tokio::task::spawn_blocking(move || aux.stop()).await;
 }
 
-/// Disarms `ZrtpRelaySession::keepalive_task`'s RTP socket receiver before `aux_media_hook` or
-/// OS audio startup begins so early video/audio RTP/RTCP packets are never swallowed before
-/// `AudioMediaSession` takes ownership of the socket.
 struct PendingMediaAttachGuard {
     flag: Arc<AtomicBool>,
     notify: Arc<tokio::sync::Notify>,
@@ -1460,13 +1396,10 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// Configuration for [`CallEngine`].
 #[derive(Debug, Clone)]
 pub struct CallEngineConfig {
-    /// Whether to start hardware audio (`cpal` + Opus) on connect. Set `false` for signaling-only tests.
     pub enable_audio: bool,
     pub devices: AudioDeviceSelection,
-    /// Optional sanitized wire trace sink (never logs `zpw_sek`/`zpw_enk`/cookies).
     pub trace: Option<TraceSink>,
 }
 
@@ -1520,7 +1453,6 @@ pub(crate) fn format_virtual_audio_warning(telem: &AudioTelemetry) -> Option<Str
 
 type AuxMediaSlot = Arc<Mutex<Option<(i64, Arc<dyn AuxiliaryMediaSession>)>>>;
 
-/// Live 1-1 VoIP call engine orchestrating signaling, UDP ZRTP relay, and Opus audio pipeline.
 pub struct CallEngine {
     transport: Arc<dyn SignalingTransport>,
     config: CallEngineConfig,
@@ -1536,14 +1468,10 @@ pub struct CallEngine {
 }
 
 impl CallEngine {
-    /// Construct a new 1-1 call engine bound to `session`.
-    ///
-    /// Immediately rejects with [`CallError::RelayUnsupported`] when `session.relay.enabled == true`.
     pub fn new(session: Session, config: CallEngineConfig) -> CallResult<Self> {
         Self::with_signaling_client(session, SignalingClient::new(), config)
     }
 
-    /// Construct a new 1-1 call engine using a customized [`SignalingClient`] (e.g. `with_zpw_override`).
     pub fn with_signaling_client(
         session: Session,
         client: SignalingClient,
@@ -1553,8 +1481,6 @@ impl CallEngine {
         Self::with_transport(Arc::new(transport), config)
     }
 
-    /// Construct a new 1-1 call engine backed by any [`SignalingTransport`] (enables deterministic
-    /// mock-signaling integration tests of the full async call lifecycle).
     pub fn with_transport(
         transport: Arc<dyn SignalingTransport>,
         config: CallEngineConfig,
@@ -1579,7 +1505,6 @@ impl CallEngine {
         })
     }
 
-    /// Attach an auxiliary media factory hook (such as `VideoMediaHook` from `teza-video`).
     pub fn with_aux_media_hook(mut self, hook: Arc<dyn AuxiliaryMediaHook>) -> Self {
         self.aux_media_hook = Some(hook);
         self
@@ -1623,22 +1548,18 @@ impl CallEngine {
         self.media.lock().await.as_ref().map(|(_, m)| m.telemetry())
     }
 
-    /// Diagnostic helper: returns `true` when an active UDP ZRTP relay session is currently held.
     pub async fn has_active_zrtp(&self) -> bool {
         self.zrtp.lock().await.is_some()
     }
 
-    /// Diagnostic helper: returns the `call_id` owning the currently active ZRTP session, if any.
     pub async fn active_zrtp_call_id(&self) -> Option<i64> {
         self.zrtp.lock().await.as_ref().map(|(cid, _)| *cid)
     }
 
-    /// Diagnostic helper: returns `true` when an active audio media thread is currently running.
     pub async fn has_active_media(&self) -> bool {
         self.media.lock().await.is_some()
     }
 
-    /// Diagnostic helper: returns `true` when an auxiliary media session (e.g. video) is attached.
     pub async fn has_active_aux_media(&self) -> bool {
         self.aux_media.lock().await.is_some()
     }
@@ -1960,8 +1881,6 @@ impl CallEngine {
             return;
         }
 
-        // Send immediate Ping to lock in the selected relay address before media begins when
-        // this server already acknowledged InitZRTP.
         if token != 0 {
             let ping = crate::zrtp::build_zrtp_ping_packet(from_uid_u32, token, sess_id);
             let _ = rtp_sock.send_to(&ping, rtp_target).await;
@@ -1975,9 +1894,6 @@ impl CallEngine {
         if !self.config.enable_audio && existing_aux.is_none() && self.aux_media_hook.is_none() {
             return;
         }
-        // Disarm `keepalive_task`'s RTP socket receiver BEFORE `aux_media_hook.on_media_start`
-        // transmits or receives initial video/RTCP packets so those datagrams stay queued on the
-        // UDP socket until `AudioMediaSession` starts draining it.
         let attach_guard =
             PendingMediaAttachGuard::acquire(media_attached.clone(), media_attached_notify.clone());
         tokio::task::yield_now().await;
@@ -2096,9 +2012,6 @@ impl CallEngine {
                 let virtual_warn = (!pump_only)
                     .then(|| format_virtual_audio_warning(&telem))
                     .flatten();
-                // Re-verify the call wasn't ended or replaced while OS audio devices were opening,
-                // re-syncing latest mute/cam flags and storing `(call_id, session)` / `(call_id, aux)`
-                // atomically under `sm` so toggles made during `Connecting -> Connected` are never lost.
                 let (prev, prev_aux) = {
                     let sm_g = self.sm.lock().await;
                     let live_flags = sm_g.active().and_then(|st| {
@@ -2172,7 +2085,6 @@ impl CallEngine {
         }
     }
 
-    /// Initiate an outgoing 1-1 call (`401` -> UDP ZRTP probe -> `416`).
     pub async fn make_call(
         &self,
         partner_id: impl Into<String>,
@@ -2193,7 +2105,6 @@ impl CallEngine {
         )?;
         self.emit_events(begin_out.events);
 
-        // Step 1: 401 requestcall
         let resp_401 = match self
             .transport
             .request_call_401(&RequestCallParams::initial(
@@ -2273,8 +2184,6 @@ impl CallEngine {
             }
         }
 
-        // Immediately bind `real_call_id` into state machine so any concurrent cancel sends `405`
-        // with `real_call_id` and any early WS `ring_ring`/`answer` matches before `416` returns.
         let bound = self.sm.lock().await.bind_outgoing_401(
             req_call_id,
             real_call_id,
@@ -2284,7 +2193,6 @@ impl CallEngine {
             resp_401.clone(),
         );
         if !bound {
-            // Cancelled concurrently while awaiting `401`: also send best-effort 405 for `real_call_id`.
             if real_call_id != req_call_id {
                 if let Err(err) = self
                     .transport
@@ -2299,7 +2207,6 @@ impl CallEngine {
             ));
         }
 
-        // Step 2: UDP ZRTP relay probe & keepalive
         let zrtp_sess = match ZrtpRelaySession::start_from_payload_with_trace(
             &resp_401,
             from_uid_u32,
@@ -2337,9 +2244,6 @@ impl CallEngine {
         };
         let actual_token = zrtp_sess.token_for(&invite.rtp_ip);
 
-        // Store ZRTP + relay metadata atomically under `sm` -> `zrtp` BEFORE `416` fires so an
-        // early WS `answer` arriving during `416` already has sockets ready, and a stale dial can
-        // never clobber a newer call's ZRTP handle.
         let prev_zrtp = {
             let mut sm_g = self.sm.lock().await;
             let Some(st) = sm_g.active_mut() else {
@@ -2369,7 +2273,6 @@ impl CallEngine {
             old.shutdown().await;
         }
 
-        // Step 3: 416 request (media + ringing)
         let req_416 = RequestMediaParams {
             callee_id: partner_id,
             call_id: real_call_id,
@@ -2437,10 +2340,6 @@ impl CallEngine {
             });
         }
 
-        // Final atomic phase check + transition under a single `sm` lock after `416` returns:
-        // - Still `Dialing` -> transition to `RingingOutgoing` (no TOCTOU window!).
-        // - Already `RingingOutgoing` / `Connected` (early WS event during `416`) -> keep it!
-        // - Absent or different call -> cancelled concurrently; tear down ONLY `real_call_id`.
         let post_result = {
             let mut sm_g = self.sm.lock().await;
             let phase = sm_g
@@ -2479,13 +2378,10 @@ impl CallEngine {
         }
     }
 
-    /// Accept (`accept == true`) or decline (`accept == false`) the currently ringing incoming call.
     pub async fn answer_call(&self, accept: bool) -> CallResult<()> {
         self.answer_call_by_id(None, accept).await
     }
 
-    /// Accept (`accept == true`) or decline (`accept == false`) a specific incoming `call_id`
-    /// (or whichever call is currently ringing when `target_call_id == None`).
     pub async fn answer_call_by_id(
         &self,
         target_call_id: Option<i64>,
@@ -2500,12 +2396,10 @@ impl CallEngine {
 
         let Some((rec, conn_out)) = self.sm.lock().await.begin_accept_incoming(target_call_id)?
         else {
-            // Already dismissed by another device: do nothing!
             return Ok(());
         };
         self.emit_events(conn_out.events);
 
-        // Passive ringing -> send 407 ringing ONLY now that the user explicitly accepted
         if let Err(err) = self
             .transport
             .ring_ring_407(&rec.partner_id, rec.call_id)
@@ -2538,8 +2432,6 @@ impl CallEngine {
             }
         };
 
-        // Guard against race: if mobile answered/ended during the 407 + 280ms probe window,
-        // shut down UDP cleanly and NEVER start audio or send 402!
         let still_connecting = {
             let sm_g = self.sm.lock().await;
             !sm_g.is_dismissed_by_peer(rec.call_id)
@@ -2594,8 +2486,6 @@ impl CallEngine {
         );
         let actual_token = zrtp_sess.token_for(&rtp_ip);
 
-        // Atomically verify `rec.call_id` is still connecting and store `(rec.call_id, zrtp_sess)`
-        // under `sm` -> `zrtp` so a stale accept can never overwrite a newer call's ZRTP handle.
         let prev_zrtp = {
             let sm_g = self.sm.lock().await;
             let live = !sm_g.is_dismissed_by_peer(rec.call_id)
@@ -2676,8 +2566,6 @@ impl CallEngine {
             .iter()
             .any(|e| matches!(e, CallEvent::Connected { .. }));
         if !transitioned {
-            // Dismissed/cancelled while `402` was in flight: tear down ONLY `rec.call_id` so a
-            // newer active call's ZRTP/media session is never disturbed.
             self.stop_media_and_zrtp_for_call(rec.call_id).await;
             return Ok(());
         }
@@ -2693,7 +2581,6 @@ impl CallEngine {
         Ok(())
     }
 
-    /// Toggle local microphone mute and notify the peer via `12006` `/api/voicecall/conf`.
     pub async fn set_mic_muted(&self, muted: bool) -> CallResult<()> {
         self.transport.check_callable()?;
         let out = self.sm.lock().await.set_mic_muted(muted);
@@ -2701,7 +2588,6 @@ impl CallEngine {
         Ok(())
     }
 
-    /// Toggle local camera transmission and notify the peer via `12006` `/api/voicecall/conf`.
     pub async fn set_cam_enabled(&self, enabled: bool) -> CallResult<()> {
         self.transport.check_callable()?;
         let out = self.sm.lock().await.set_cam_enabled(enabled);
@@ -2709,7 +2595,6 @@ impl CallEngine {
         Ok(())
     }
 
-    /// End or cancel the current call cleanly.
     pub async fn end_call(&self) -> CallResult<()> {
         self.transport.check_callable()?;
         let out = self.sm.lock().await.end_call(now_ms());
@@ -2717,16 +2602,10 @@ impl CallEngine {
         Ok(())
     }
 
-    /// Return the currently configured audio input/output device selection.
     pub async fn devices(&self) -> AudioDeviceSelection {
         self.devices.lock().await.clone()
     }
 
-    /// Update the preferred audio input/output devices.
-    ///
-    /// If a call is currently `Connected` with an active audio media session, the audio stream
-    /// restarts immediately using the newly selected devices while preserving the live ZRTP relay
-    /// session and current microphone mute state.
     pub async fn set_devices(&self, devices: AudioDeviceSelection) {
         *self.devices.lock().await = devices;
         let restart_params = {
@@ -2760,8 +2639,6 @@ impl CallEngine {
         }
     }
 
-    /// Force-stop any active call, ZRTP relay, and local audio streams without sending HTTP
-    /// signaling requests (used when shutting down, logging out, or switching into Relay mode).
     pub async fn force_stop(&self, reason: Option<CallEndReason>) {
         let ended = {
             let mut sm_g = self.sm.lock().await;
@@ -2792,7 +2669,6 @@ impl CallEngine {
         }
     }
 
-    /// Feed a parsed [`VoipControlEvent`] (from `zalo-core` WS or `lp_control` polling) into the engine.
     pub async fn handle_voip_event(&self, ev: &VoipControlEvent) -> CallResult<()> {
         self.transport.check_callable()?;
         let (out, next_phase) = {
@@ -2816,7 +2692,6 @@ impl CallEngine {
     }
 }
 
-/// Convenience helper for converting a raw JSON VoIP event `{ act, data }` into [`VoipControlEvent`].
 pub fn voip_event_from_parts(act: impl Into<String>, data: Value) -> VoipControlEvent {
     VoipControlEvent {
         act: act.into(),
@@ -2824,7 +2699,6 @@ pub fn voip_event_from_parts(act: impl Into<String>, data: Value) -> VoipControl
     }
 }
 
-/// Helper to build a synthetic `request` VoIP event JSON payload (useful in tests & `call_lab`).
 pub fn make_test_invite_event(call_id: i64, caller_id: &str, caller_name: &str, ts_ms: i64) -> VoipControlEvent {
     VoipControlEvent {
         act: "request".to_string(),
@@ -2858,7 +2732,6 @@ mod tests {
             Some(CallEvent::StateChanged { phase: CallPhase::Dialing, .. })
         ));
 
-        // Cannot start a second call concurrently
         assert!(sm
             .begin_outgoing(999, "3000".into(), "Bob".into(), CallType::DirectVoice, t0)
             .is_err());
@@ -2875,7 +2748,6 @@ mod tests {
         assert_eq!(sm.phase(), CallPhase::RingingOutgoing);
         assert!(!o2.events.is_empty());
 
-        // Remote ring_ring
         let ring_ev = voip_event_from_parts("ring_ring", json!({ "callId": 464_564_007 }));
         let o_ring = sm.handle_voip_event(&ring_ev, t0 + 500);
         assert!(o_ring
@@ -2883,7 +2755,6 @@ mod tests {
             .iter()
             .any(|e| matches!(e, CallEvent::RemoteRinging { call_id: 464_564_007 })));
 
-        // Benign early status=5 with extendData is ignored
         let s5_ev = voip_event_from_parts(
             "answer",
             json!({
@@ -2896,7 +2767,6 @@ mod tests {
         assert_eq!(sm.phase(), CallPhase::RingingOutgoing);
         assert!(o_s5.events.is_empty());
 
-        // Callee answers (status=0) and redirects to rtpSerIp
         let ans_ev = voip_event_from_parts(
             "answer",
             json!({
@@ -2916,7 +2786,6 @@ mod tests {
             CallEffect::StartCallerMedia { rtp_ip, .. } if rtp_ip == "171.244.128.62:4200"
         )));
 
-        // Toggle mute
         let o_mute = sm.set_mic_muted(true);
         assert!(o_mute.effects.contains(&CallEffect::ApplyLocalMute(true)));
         assert!(o_mute.effects.iter().any(|e| matches!(
@@ -2924,7 +2793,6 @@ mod tests {
             CallEffect::SendMediaConf12006 { is_on_mic: false, is_on_cam: false, .. }
         )));
 
-        // Hangup after 15 seconds sends 409 + 406 with role=1 (caller)
         let o_end = sm.end_call(t0 + 17_000);
         assert_eq!(sm.phase(), CallPhase::Idle);
         assert!(o_end.effects.contains(&CallEffect::StopMediaAndZrtp));
@@ -2962,7 +2830,6 @@ mod tests {
         let mut sm = CallStateMachine::new("1000", 1000);
         let now = 1_700_000_000_000_i64;
 
-        // 1. Incoming request enters passive ringing (NO 407, NO 402)
         let invite = make_test_invite_event(998_877, "1000000000000000002", "Caller", now);
         let o_inv = sm.handle_voip_event(&invite, now);
         assert_eq!(sm.phase(), CallPhase::IncomingRinging);
@@ -2975,7 +2842,6 @@ mod tests {
             .iter()
             .any(|e| matches!(e, CallEffect::SendAnswerDecline402 { .. })));
 
-        // 2. Benign status=5 while ringing MUST NOT dismiss or connect
         let s5 = voip_event_from_parts(
             "answer",
             json!({ "callId": 998_877, "status": 5, "uidFrom": "1000000000000000002" }),
@@ -2984,7 +2850,6 @@ mod tests {
         assert_eq!(sm.phase(), CallPhase::IncomingRinging);
         assert!(o_s5.events.is_empty());
 
-        // 3. Answered on mobile (status=0) dismisses ringing and records `dismissed_by_peer`
         let mobile_ans = voip_event_from_parts(
             "answer",
             json!({ "callId": 998_877, "status": 0, "uidFrom": "1000000000000000002" }),
@@ -3004,7 +2869,6 @@ mod tests {
             .iter()
             .any(|e| matches!(e, CallEffect::SendAnswerDecline402 { .. })));
 
-        // 4. Subsequent local decline OR accept OR re-invite for dismissed call_id MUST NOT send 402 or re-ring!
         let o_late_decline = sm.decline_incoming(Some(998_877));
         assert!(o_late_decline.effects.is_empty());
         assert!(o_late_decline.events.is_empty());
@@ -3022,13 +2886,11 @@ mod tests {
         let mut sm = CallStateMachine::new("1000", 1000);
         let now = 1_700_000_100_000_i64;
 
-        // Stale invite (> 90s old) is ignored
         let stale = make_test_invite_event(111, "2000", "Old", now - 120_000);
         let o_stale = sm.handle_voip_event(&stale, now);
         assert_eq!(sm.phase(), CallPhase::Idle);
         assert!(o_stale.events.is_empty());
 
-        // Fresh invite -> local decline DOES send 402
         let fresh = make_test_invite_event(222, "2000", "Fresh", now);
         let _ = sm.handle_voip_event(&fresh, now);
         assert_eq!(sm.phase(), CallPhase::IncomingRinging);
@@ -3104,12 +2966,10 @@ mod tests {
         .unwrap();
         let mut rx = engine.subscribe();
 
-        // 1. Incoming request arrives -> passive ringing
         let invite = make_test_invite_event(777_888, "2000000000000000002", "Alice", now_ms());
         engine.handle_voip_event(&invite).await.unwrap();
         assert_eq!(engine.phase().await, CallPhase::IncomingRinging);
 
-        // 2. Benign status=5 -> stays IncomingRinging
         let s5 = voip_event_from_parts(
             "answer",
             json!({ "callId": 777_888, "status": 5, "uidFrom": "2000000000000000002" }),
@@ -3117,7 +2977,6 @@ mod tests {
         engine.handle_voip_event(&s5).await.unwrap();
         assert_eq!(engine.phase().await, CallPhase::IncomingRinging);
 
-        // 3. Answered on mobile -> Idle + DismissedByOtherDevice
         let mobile = voip_event_from_parts(
             "answer",
             json!({ "callId": 777_888, "status": 0, "uidFrom": "2000000000000000002" }),
@@ -3125,12 +2984,10 @@ mod tests {
         engine.handle_voip_event(&mobile).await.unwrap();
         assert_eq!(engine.phase().await, CallPhase::Idle);
 
-        // 4. Subsequent decline / end_call is a pure local no-op (never sends 402!)
         engine.answer_call(false).await.unwrap();
         engine.end_call().await.unwrap();
         assert_eq!(engine.phase().await, CallPhase::Idle);
 
-        // 5. Re-invite for dismissed call_id is ignored
         engine.handle_voip_event(&invite).await.unwrap();
         assert_eq!(engine.phase().await, CallPhase::Idle);
 
@@ -3183,8 +3040,6 @@ mod tests {
         let mut sm = CallStateMachine::new("1000000000000000001", 435_550_501);
         let now = 1_700_000_000_000_i64;
 
-        // Our own mobile answers a call before desktop ever sees `request`, sending our 19-digit
-        // UID in BOTH `uidN` and `uidFrom`. Must NOT synthesize a ghost call from ourselves!
         let self_ans = voip_event_from_parts(
             "answer",
             json!({
@@ -3200,7 +3055,6 @@ mod tests {
         assert!(o1.events.is_empty());
         assert!(sm.is_dismissed_by_peer(888_111));
 
-        // A late/reordered `request` for that same call must also be ignored!
         let late_req = make_test_invite_event(888_111, "2000000000000000002", "Alice", now);
         let o2 = sm.handle_voip_event(&late_req, now + 200);
         assert_eq!(sm.phase(), CallPhase::Idle);
@@ -3216,7 +3070,6 @@ mod tests {
         let _ = sm.handle_voip_event(&inv, now);
         assert_eq!(sm.phase(), CallPhase::IncomingRinging);
 
-        // Local decline sends 402 once and marks call_id dismissed
         let dec = sm.decline_incoming(Some(444_555));
         assert_eq!(sm.phase(), CallPhase::Idle);
         assert!(dec
@@ -3224,7 +3077,6 @@ mod tests {
             .iter()
             .any(|e| matches!(e, CallEffect::SendAnswerDecline402 { call_id: 444_555, .. })));
 
-        // Duplicate <90s request replay MUST NOT re-ring!
         let dup = sm.handle_voip_event(&inv, now + 1000);
         assert_eq!(sm.phase(), CallPhase::Idle);
         assert!(dup.events.is_empty());
@@ -3235,7 +3087,6 @@ mod tests {
         let mut sm = CallStateMachine::new("1000", 1000);
         let t0 = 1_700_000_000_000_i64;
 
-        // 1. Passive incoming ringing: toggling mute must NOT send 12006 to server
         let inv = make_test_invite_event(101, "2000", "Caller", t0);
         let _ = sm.handle_voip_event(&inv, t0);
         let o_mute_passive = sm.set_mic_muted(true);
@@ -3246,7 +3097,6 @@ mod tests {
             .any(|e| matches!(e, CallEffect::SendMediaConf12006 { .. })));
         let _ = sm.decline_incoming(Some(101));
 
-        // 2. Caller answer carrying `rtpSerIp` matching a 401 server preserves its distinct RTCP port
         sm.begin_outgoing(200, "2000".into(), "Bob".into(), CallType::DirectVoice, t0)
             .unwrap();
         let resp_401 = json!({
@@ -3280,10 +3130,6 @@ mod tests {
                 if rtp_ip == "42.113.206.4:10490" && rtcp_ip == "42.113.206.4:12490"
         )));
     }
-
-    // -----------------------------------------------------------------------
-    // Mock SignalingTransport + real localhost UDP ZRTP relay integration tests
-    // -----------------------------------------------------------------------
 
     #[derive(Debug, Clone)]
     enum RecordedSignal {
@@ -3551,7 +3397,6 @@ mod tests {
                     _ = stop_rx.changed() => break,
                     Ok((n, peer)) = rtp.recv_from(&mut b1) => {
                         if n >= 5 && b1[0] == crate::zrtp::RELAY_WRAP_AUDIO_RTP {
-                            // Loop back wrapped audio RTP as 1-byte 0x04 relay-downstream RTP
                             let mut down = Vec::with_capacity(1 + n - 5);
                             down.push(0x04);
                             down.extend_from_slice(&b1[5..n]);
@@ -3630,7 +3475,6 @@ mod tests {
         assert_eq!(snap.rtp_ip, rtp_addr);
         assert_eq!(snap.rtcp_ip, rtcp_addr);
 
-        // Callee answers with rtpSerIp matching our 401 server -> must preserve distinct rtcp_ip
         let ans = voip_event_from_parts(
             "answer",
             json!({
@@ -3686,7 +3530,6 @@ mod tests {
 
         let eng_cancel = engine.clone();
         let cancel_task = tokio::spawn(async move {
-            // Wait until 401 has bound real_call_id and 416 is in flight, then cancel
             tokio::time::sleep(Duration::from_millis(360)).await;
             eng_cancel.end_call().await.unwrap();
         });
@@ -3753,7 +3596,6 @@ mod tests {
     async fn call_engine_answer_call_happy_path_and_race_dismissals_never_leak_or_send_402() {
         let (rtp_addr, rtcp_addr, stop_tx, relay_task) = spawn_mock_zrtp_relay().await;
 
-        // Case A: Happy path incoming accept (407 -> UDP ZRTP probe -> 402 -> Connected -> 409+406)
         let transport_a = Arc::new(MockSignalingTransport::new(json!({})));
         let engine_a = CallEngine::with_transport(
             transport_a.clone(),
@@ -3780,7 +3622,6 @@ mod tests {
         engine_a.handle_voip_event(&invite_a).await.unwrap();
         assert_eq!(engine_a.phase().await, CallPhase::IncomingRinging);
 
-        // Stale call_id mismatch is cleanly rejected without disturbing ringing call
         assert!(engine_a.answer_call_by_id(Some(111_111), true).await.is_err());
         assert_eq!(engine_a.phase().await, CallPhase::IncomingRinging);
 
@@ -3798,7 +3639,6 @@ mod tests {
         assert!(rec_a.iter().any(|r| matches!(r, RecordedSignal::EndCall409(940_001, _))));
         assert!(rec_a.iter().any(|r| matches!(r, RecordedSignal::LogEndCall406 { call_id: 940_001, role: 0 })));
 
-        // Case B: Mobile answers DURING 407 + ZRTP probe window -> ZERO 402 sent & ZERO ZRTP leak!
         let mut mock_b = MockSignalingTransport::new(json!({}));
         mock_b.delay_407 = Duration::from_millis(120);
         let transport_b = Arc::new(mock_b);
@@ -3849,7 +3689,6 @@ mod tests {
             "must NEVER send 402 after mobile answered during 407/probe!"
         );
 
-        // Case C: Caller cancels WHILE 402 is in flight -> ZRTP/media cleaned up (no Idle leak!)
         let mut mock_c = MockSignalingTransport::new(json!({}));
         mock_c.delay_402 = Duration::from_millis(120);
         let transport_c = Arc::new(mock_c);
@@ -3879,7 +3718,6 @@ mod tests {
         engine_c.handle_voip_event(&invite_c).await.unwrap();
         let eng_c_cancel = engine_c.clone();
         let cancel_task = tokio::spawn(async move {
-            // Wait until 407 + 280ms probe finishes and 402 is in flight
             tokio::time::sleep(Duration::from_millis(340)).await;
             let remote_cancel = voip_event_from_parts("cancel", json!({ "callId": 940_003 }));
             eng_c_cancel.handle_voip_event(&remote_cancel).await.unwrap();
@@ -3897,9 +3735,6 @@ mod tests {
 
     #[tokio::test]
     async fn call_engine_live_audio_media_preserves_pre_connect_mute_over_udp_relay() {
-        // Exercises `AudioMediaSession` + `ZrtpRelaySession` + `CallEngine` simultaneously on real
-        // OS audio streams when at least an output device is present (receive-only fallback allows
-        // speaker-only machines; gracefully no-ops on fully headless runners).
         let has_output = crate::audio::list_output_devices().is_ok_and(|v| !v.is_empty());
         if !has_output {
             return;
@@ -3930,7 +3765,6 @@ mod tests {
             .unwrap();
         assert_eq!(cid, 950_001);
 
-        // Mute BEFORE callee answers: audio session must start muted from frame 0!
         engine.set_mic_muted(true).await.unwrap();
 
         let ans = voip_event_from_parts(
@@ -3945,7 +3779,6 @@ mod tests {
         assert_eq!(engine.phase().await, CallPhase::Connected);
         assert!(engine.has_active_media().await);
 
-        // Let real WASAPI + Opus + UDP relay run for 250ms
         tokio::time::sleep(Duration::from_millis(250)).await;
         let telem = engine.audio_telemetry().await.expect("live audio telemetry");
         assert!(telem.mic_muted, "pre-connect mute was lost when AudioMediaSession started!");
@@ -4071,13 +3904,11 @@ mod tests {
             .unwrap(),
         );
 
-        // Start Call #1 whose 416 will stay in flight for 550ms
         let eng1 = engine.clone();
         let call1_task = tokio::spawn(async move {
             eng1.make_call("2000", "Call1", CallType::DirectVoice).await
         });
 
-        // Wait until Call #1 has stored its ZRTP handle and entered 416
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while tokio::time::Instant::now() < deadline {
             if engine.active_zrtp_call_id().await == Some(970_001) {
@@ -4087,7 +3918,6 @@ mod tests {
         }
         assert_eq!(engine.active_zrtp_call_id().await, Some(970_001));
 
-        // Cancel Call #1 and immediately start Call #2 while Call #1's 416 is still in flight
         engine.end_call().await.unwrap();
         assert_eq!(engine.phase().await, CallPhase::Idle);
 
@@ -4099,11 +3929,9 @@ mod tests {
         assert_eq!(engine.phase().await, CallPhase::RingingOutgoing);
         assert_eq!(engine.active_zrtp_call_id().await, Some(970_002));
 
-        // Wait for stale Call #1's 416 to return and run its stale-abort path
         let res1 = call1_task.await.unwrap();
         assert!(res1.is_err(), "stale Call #1 should return InvalidState");
 
-        // Call #2 MUST STILL BE ALIVE with its own ZRTP session intact!
         assert_eq!(engine.phase().await, CallPhase::RingingOutgoing);
         assert_eq!(engine.snapshot().await.unwrap().call_id, 970_002);
         assert_eq!(
@@ -4152,7 +3980,6 @@ mod tests {
             }),
         };
 
-        // Incoming Call #1 -> accept -> enters slow 402
         engine.handle_voip_event(&make_invite(980_001)).await.unwrap();
         let eng1 = engine.clone();
         let ans1_task = tokio::spawn(async move {
@@ -4168,7 +3995,6 @@ mod tests {
         }
         assert_eq!(engine.active_zrtp_call_id().await, Some(980_001));
 
-        // Call #1 is remotely cancelled while 402 is in flight -> then Call #2 arrives and connects!
         let cancel1 = voip_event_from_parts("cancel", json!({ "callId": 980_001 }));
         engine.handle_voip_event(&cancel1).await.unwrap();
         assert_eq!(engine.phase().await, CallPhase::Idle);
@@ -4178,10 +4004,8 @@ mod tests {
         assert_eq!(engine.phase().await, CallPhase::Connected);
         assert_eq!(engine.active_zrtp_call_id().await, Some(980_002));
 
-        // Stale Call #1's 402 completes and observes `!transitioned`
         ans1_task.await.unwrap().unwrap();
 
-        // Call #2 MUST STILL BE CONNECTED with its own ZRTP session intact!
         assert_eq!(engine.phase().await, CallPhase::Connected);
         assert_eq!(engine.snapshot().await.unwrap().call_id, 980_002);
         assert_eq!(
@@ -4286,7 +4110,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Callee answers selecting ServerB (`addr_b`), whose token is TOKEN_B != TOKEN_A
         let ans = voip_event_from_parts(
             "answer",
             json!({
@@ -4323,7 +4146,6 @@ mod tests {
 
         engine.end_call().await.unwrap();
 
-        // Also verify `CallEvent::MediaWarning` is emitted when media cannot start (invalid RTP addr)
         let warn_transport = Arc::new(MockSignalingTransport::new(json!({
             "id": 990_002,
             "status": 0,
@@ -4434,8 +4256,6 @@ mod tests {
                         if n < crate::zrtp::ZRTP_HEADER_LEN { continue; }
                         let cmd = u16::from_le_bytes([bb[18], bb[19]]);
                         if matches!(cmd, crate::zrtp::ZRTP_CMD_INIT_CALLER | crate::zrtp::ZRTP_CMD_INIT_CALLEE) {
-                            // Drop the first InitZRTP from `ensure_target_registered`; reply on
-                            // keepalive_task's per-server InitZRTP retry!
                             let k = cb_init.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                             if k >= 2 {
                                 let cid = u32::from_le_bytes(bb[21..25].try_into().unwrap());
@@ -4462,7 +4282,6 @@ mod tests {
         });
 
         let has_output = crate::audio::list_output_devices().is_ok_and(|v| !v.is_empty());
-        // 401 lists only ServerA; callee answers with a brand-new ServerB (`addr_b`).
         let transport = Arc::new(MockSignalingTransport::new(json!({
             "id": 990_003,
             "status": 0,
@@ -4498,9 +4317,6 @@ mod tests {
         );
         engine.handle_voip_event(&ans).await.unwrap();
         assert_eq!(engine.phase().await, CallPhase::Connected);
-        // Immediately after switching to unacked ServerB, snapshot MUST NOT show TOKEN_A
-        // (or TOKEN_A_SPURIOUS); it is either still 0 or already TOKEN_B_LATE if OS audio startup
-        // took longer than keepalive_task's 400ms InitZRTP retry.
         let snap_initial = engine.snapshot().await.unwrap();
         assert_eq!(snap_initial.rtp_ip, addr_b);
         assert_ne!(snap_initial.relay_token, TOKEN_A);
@@ -4511,8 +4327,6 @@ mod tests {
             snap_initial.relay_token
         );
 
-        // Wait for keepalive_task's per-server InitZRTP retry (400ms) -> ServerB acks TOKEN_B_LATE
-        // -> AudioMediaSession activates 5-byte wrapping with TOKEN_B_LATE & keepalive switches to Ping!
         let deadline = tokio::time::Instant::now() + Duration::from_millis(1600);
         while tokio::time::Instant::now() < deadline {
             let tok = engine.snapshot().await.unwrap().relay_token;
@@ -4555,8 +4369,6 @@ mod tests {
         let mut sm = CallStateMachine::new("1000", 1000);
         let t0 = 1_700_000_000_000_i64;
 
-        // 1. Call #2 is currently in Dialing; a stale mark_outgoing_ringing(Call #1) MUST NOT
-        // overwrite Call #2's record or transition it to RingingOutgoing!
         sm.begin_outgoing(2002, "3000".into(), "Call2".into(), CallType::DirectVoice, t0)
             .unwrap();
         let stale_out = sm.mark_outgoing_ringing(
@@ -4576,8 +4388,6 @@ mod tests {
         assert_eq!(active.relay_token, 0);
         let _ = sm.end_call(t0 + 100);
 
-        // 2. When incoming accept fails with RemoteRejected (non-zero 402 status), call_id is
-        // marked dismissed so a duplicate <90s request replay does not re-ring.
         let inv = make_test_invite_event(555_777, "2000", "Caller", t0);
         let _ = sm.handle_voip_event(&inv, t0);
         assert!(sm.begin_accept_incoming(Some(555_777)).unwrap().is_some());
@@ -4601,8 +4411,6 @@ mod tests {
     async fn call_engine_receive_only_and_audio_start_error_surface_media_warnings() {
         let (rtp_addr, rtcp_addr, stop_tx, relay_task) = spawn_mock_zrtp_relay().await;
 
-        // Case A: AudioMediaSession::start returns Err (e.g., output device start failure) ->
-        // CallEngine stays Connected, has_active_media == false, emits CallEvent::MediaWarning.
         let transport_err = Arc::new(MockSignalingTransport::new(json!({
             "id": 995_001,
             "status": 0,
@@ -4653,9 +4461,6 @@ mod tests {
         );
         engine_err.end_call().await.unwrap();
 
-        // Case B: Missing microphone (`TestAudioFault::MissingInput`) on a host with speakers ->
-        // CallEngine starts in receive-only mode, emits MediaWarning, reports `has_input_device == false`,
-        // and streams 20 ms silence RTP packets over UDP.
         let has_output = crate::audio::list_output_devices().is_ok_and(|v| !v.is_empty());
         if has_output {
             let transport_rx = Arc::new(MockSignalingTransport::new(json!({
@@ -4751,7 +4556,6 @@ mod tests {
 
         let eng_ring = engine.clone();
         let ring_task = tokio::spawn(async move {
-            // Wait until 401 binds real_call_id=996_001 (during the 280ms ZRTP probe)
             let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
             while tokio::time::Instant::now() < deadline {
                 if eng_ring
@@ -4791,7 +4595,6 @@ mod tests {
         let mut sm = CallStateMachine::new("1000000000000000001", 1000);
         let now = 1_700_000_000_000_i64;
 
-        // Case 1: Rich WS invite arrives first, followed by stripped lp_control stub -> MUST NOT downgrade!
         let rich_ws = VoipControlEvent {
             act: "request".into(),
             data: json!({
@@ -4835,7 +4638,6 @@ mod tests {
         );
         let _ = sm.decline_incoming(Some(700_001));
 
-        // Case 2: Stub arrives first, then rich WS invite arrives -> MUST upgrade all metadata!
         let stub_first = VoipControlEvent {
             act: "request".into(),
             data: json!({
@@ -4896,7 +4698,6 @@ mod tests {
         let mut sm = CallStateMachine::new("1000000000000000001", 435_550_501);
         let t0 = 1_700_000_000_000_i64;
 
-        // 1. Self-originated `request` echo (by 19-digit uidN or 32-bit uidFrom) is ignored!
         let self_req1 = VoipControlEvent {
             act: "request".into(),
             data: json!({ "callId": 810_001, "uidN": "1000000000000000001", "ts": t0 }),
@@ -4909,7 +4710,6 @@ mod tests {
         assert!(sm.handle_voip_event(&self_req2, t0).events.is_empty());
         assert_eq!(sm.phase(), CallPhase::Idle);
 
-        // 2. Duplicate `ring_ring` (WS + poll) emits RemoteRinging only ONCE.
         sm.begin_outgoing(810_003, "2000".into(), "Bob".into(), CallType::DirectVoice, t0)
             .unwrap();
         let rr = voip_event_from_parts("ring_ring", json!({ "callId": 810_003 }));
@@ -4924,8 +4724,6 @@ mod tests {
             "duplicate ring_ring must not re-emit RemoteRinging or StateChanged"
         );
 
-        // 3. Caller rejection marks call_id dismissed so duplicate WS+poll `answer` (status=3 with
-        // media) NEVER synthesizes a ghost incoming call after returning to Idle!
         let rej = voip_event_from_parts(
             "answer",
             json!({
@@ -4971,7 +4769,6 @@ mod tests {
         .unwrap();
         let mut rx = engine.subscribe();
 
-        // 1. Incoming invite whose distinct RTCP port ONLY lives inside `extendData.serverAddr`
         let invite_ext = VoipControlEvent {
             act: "request".into(),
             data: json!({
@@ -4997,7 +4794,6 @@ mod tests {
             "callee accept must preserve distinct RTCP port nested in extendData.serverAddr"
         );
 
-        // 2. Failing 12006 surfaces CallEvent::SignalingWarning instead of silent swallowing
         engine.set_mic_muted(true).await.unwrap();
         let mut saw_sig_warn = false;
         while let Ok(ev) = rx.try_recv() {
@@ -5019,7 +4815,6 @@ mod tests {
         );
         engine.end_call().await.unwrap();
 
-        // 3. Local decline sends 402 carrying codec + rtpAddress + rtcpAddress + session_id
         let invite_dec = VoipControlEvent {
             act: "request".into(),
             data: json!({
@@ -5094,7 +4889,6 @@ mod tests {
         engine.handle_voip_event(&ans).await.unwrap();
         assert!(!engine.snapshot().await.unwrap().peer_mic_muted);
 
-        // Peer mutes microphone (`act: "mute_audio"`, `params.type: 1`)
         let peer_mute = voip_event_from_parts(
             "mute_audio",
             json!({
@@ -5105,7 +4899,6 @@ mod tests {
         engine.handle_voip_event(&peer_mute).await.unwrap();
         assert!(engine.snapshot().await.unwrap().peer_mic_muted);
 
-        // Repeated identical state does not spam duplicate event, unmute (`type: 0`) clears it
         engine.handle_voip_event(&peer_mute).await.unwrap();
         let peer_unmute = voip_event_from_parts(
             "mute_audio",
@@ -5124,7 +4917,6 @@ mod tests {
         engine.set_devices(next_dev.clone()).await;
         assert_eq!(engine.devices().await, next_dev);
 
-        // force_stop tears down state and ZRTP without sending HTTP 409/406
         let sig_before = transport.recorded().len();
         engine
             .force_stop(Some(CallEndReason::Error("relay turned on".into())))
@@ -5307,7 +5099,6 @@ mod tests {
             }
         )));
 
-        // Mobile sends `type: 2, reason: 2` when camera pauses/backgrounds; must disable peer cam.
         let peer_cam_paused = voip_event_from_parts(
             "onoff_camera",
             json!({
@@ -5325,7 +5116,6 @@ mod tests {
             }
         )));
 
-        // Resuming with `type: 1` restores `peer_cam_enabled = true`.
         let o_pc_resumed = sm.handle_voip_event(&peer_cam_on, t0 + 5000);
         assert!(sm.snapshot(t0 + 5000).unwrap().peer_cam_enabled);
         assert!(o_pc_resumed.events.iter().any(|ev| matches!(
@@ -5407,7 +5197,6 @@ mod tests {
         }
 
         let (rtp_addr, rtcp_addr, stop_tx, relay_task) = spawn_mock_zrtp_relay().await;
-        // Wrap relay echo in this test by spinning a small reflector so down_vid + RR echo back
         let reflector = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let ref_addr = reflector.local_addr().unwrap();
         let ref_stop = stop_tx.clone();
@@ -5420,7 +5209,6 @@ mod tests {
                     Ok((n, peer)) = reflector.recv_from(&mut buf) => {
                         if n >= 1 && buf[0] == RELAY_INCOMING_VIDEO_RTP {
                             let _ = reflector.send_to(&buf[..n], peer).await;
-                            // Also echo an RTCP RR packet back
                             let rr = [0x05u8, 1, 2, 3, 4, 0x80, 201, 0x00, 0x01, 0x22, 0x22, 0x33, 0x33];
                             let _ = reflector.send_to(&rr, peer).await;
                         }
@@ -5524,7 +5312,6 @@ mod tests {
         assert!(sm.snapshot(t0 + 500).unwrap().peer_cam_enabled);
         assert!(!sm.snapshot(t0 + 500).unwrap().peer_mic_muted);
 
-        // 1. Self-originated echoes (by 19-digit uidN or 32-bit uidFrom) must be ignored
         let self_cam_off_n = voip_event_from_parts(
             "onoff_camera",
             json!({
@@ -5564,7 +5351,6 @@ mod tests {
         assert!(sm.snapshot(t0 + 900).unwrap().peer_cam_enabled);
         assert!(!sm.snapshot(t0 + 900).unwrap().peer_mic_muted);
 
-        // 2. Peer turns camera OFF -> PeerCameraChanged(false), NO RequestRemoteKeyframe
         let peer_cam_off = voip_event_from_parts(
             "onoff_camera",
             json!({
@@ -5584,8 +5370,6 @@ mod tests {
             }
         )));
 
-        // 3. Outer `ev.data.type: 3` must NOT shadow `params.isOnCam: 1`, AND false->true
-        //    transition must emit `CallEffect::RequestRemoteKeyframe`!
         let peer_cam_on_shadow = voip_event_from_parts(
             "onoff_camera",
             json!({
@@ -5610,7 +5394,6 @@ mod tests {
             }
         )));
 
-        // 4. Outer `ev.data.type: 3` must NOT shadow `params.isOnMic: 1` (unmuted) or `params.mute: false`
         let peer_mute_on = voip_event_from_parts(
             "mute_audio",
             json!({
@@ -5684,7 +5467,6 @@ mod tests {
                 &self,
                 ctx: MediaTransportContext,
             ) -> Option<Arc<dyn AuxiliaryMediaSession>> {
-                // Verify CallEvent::Connected has NOT been emitted yet when callee media starts!
                 if let Ok(mut rx) = self.rx_for_check.lock() {
                     while let Ok(ev) = rx.try_recv() {
                         if matches!(ev, CallEvent::Connected { .. }) {
@@ -5696,8 +5478,6 @@ mod tests {
                 self.cam_flag
                     .store(ctx.initial_cam_enabled, Ordering::Relaxed);
 
-                // Toggle mic mute + cam off concurrently on a dedicated thread BEFORE self.media /
-                // self.aux_media are inserted, reproducing the Connecting->Connected privacy race.
                 if let Some(eng) = self.engine_slot.lock().unwrap().clone() {
                     std::thread::spawn(move || {
                         let rt = tokio::runtime::Builder::new_current_thread()
@@ -5795,7 +5575,6 @@ mod tests {
             "mic-mute toggle made during media init must be re-applied under sm_g"
         );
 
-        // Peer turns camera off then back on -> must invoke aux.request_remote_keyframe()
         let peer_off = voip_event_from_parts(
             "onoff_camera",
             json!({ "callId": 995_100, "uidFrom": "2000", "params": r#"{"type":0}"# }),
@@ -5824,7 +5603,6 @@ mod tests {
         let mut sm = CallStateMachine::new("1000", 1000);
         let t0 = 1_700_000_500_000_i64;
 
-        // 1. In Dialing, fail_outgoing cleanly aborts Dialing -> Idle
         sm.begin_outgoing(700_001, "2000".into(), "Alice".into(), CallType::DirectVoice, t0)
             .unwrap();
         let out_fail = sm.fail_outgoing(700_001, CallEndReason::Error("416 timeout".into()));
@@ -5838,7 +5616,6 @@ mod tests {
             }
         )));
 
-        // 2. Once early WS `ring_ring` moves the call to RingingOutgoing, fail_outgoing is a no-op
         sm.begin_outgoing(700_002, "2000".into(), "Alice".into(), CallType::DirectVoice, t0)
             .unwrap();
         let ring_ev = voip_event_from_parts("ring_ring", json!({ "callId": 700_002 }));
@@ -5851,7 +5628,6 @@ mod tests {
         assert!(out_ring_noop.effects.is_empty());
         assert_eq!(sm.phase(), CallPhase::RingingOutgoing);
 
-        // 3. Once early WS `answer` moves the call to Connected, late fail_outgoing MUST NOT kill it
         let ans_ev = voip_event_from_parts(
             "answer",
             json!({
@@ -5900,7 +5676,6 @@ mod tests {
     fn incoming_request_parses_numeric_string_call_type_and_video_enable() {
         let t0 = 1_700_000_700_000_i64;
 
-        // 1. data.callType as numeric string "3" -> DirectVideo
         let mut sm1 = CallStateMachine::new("1000", 1000);
         let ev1 = voip_event_from_parts(
             "request",
@@ -5923,7 +5698,6 @@ mod tests {
             }
         )));
 
-        // 2. extendData.callType as numeric string "1" -> DirectVideo
         let mut sm2 = CallStateMachine::new("1000", 1000);
         let ev2 = voip_event_from_parts(
             "request",
@@ -5939,7 +5713,6 @@ mod tests {
         let _ = sm2.handle_voip_event(&ev2, t0);
         assert_eq!(sm2.snapshot(t0).unwrap().call_type, CallType::DirectVideo);
 
-        // 3. zrtc_config.video.enable as numeric string "1" -> DirectVideo
         let mut sm3 = CallStateMachine::new("1000", 1000);
         let ev3 = voip_event_from_parts(
             "request",
@@ -5958,7 +5731,6 @@ mod tests {
         let _ = sm3.handle_voip_event(&ev3, t0);
         assert_eq!(sm3.snapshot(t0).unwrap().call_type, CallType::DirectVideo);
 
-        // 4. zrtc_config.callType as numeric string "3" -> DirectVideo
         let mut sm4 = CallStateMachine::new("1000", 1000);
         let ev4 = voip_event_from_parts(
             "request",
@@ -5974,7 +5746,6 @@ mod tests {
         let _ = sm4.handle_voip_event(&ev4, t0);
         assert_eq!(sm4.snapshot(t0).unwrap().call_type, CallType::DirectVideo);
 
-        // 5. Numeric strings indicating voice ("1" / "0" / "0") stay DirectVoice
         let mut sm5 = CallStateMachine::new("1000", 1000);
         let ev5 = voip_event_from_parts(
             "request",

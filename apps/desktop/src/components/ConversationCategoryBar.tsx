@@ -298,7 +298,6 @@ export default function ConversationCategoryBar({
       className="relative mt-2 flex items-center justify-between gap-1.5 pb-1.5"
       style={{ borderBottom: "1px solid var(--border-subtle)" }}
     >
-      {/* Left: 1-click unread filter toggle for current view/category */}
       <div className="flex min-w-0 items-center">
         {canFilterCurrentFolderUnread && (
           <button
@@ -333,7 +332,6 @@ export default function ConversationCategoryBar({
         )}
       </div>
 
-      {/* Right: `Phân loại ▾` dropdown (user-created custom categories only) */}
       <div className="flex min-w-0 shrink-0 items-center">
         {activeCustomCategory ? (
           <div

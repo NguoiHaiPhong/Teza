@@ -49,7 +49,6 @@ test("pickSupportedVoiceMime selects first supported MIME in priority order", ()
   );
   assert.equal(pickSupportedVoiceMime(() => false), "");
 
-  // Gracefully skips candidates whose probe throws
   assert.equal(
     pickSupportedVoiceMime((m) => {
       if (m.startsWith("audio/mp4")) {
@@ -60,7 +59,6 @@ test("pickSupportedVoiceMime selects first supported MIME in priority order", ()
     "audio/webm",
   );
 
-  // In Node without global MediaRecorder, returns empty string cleanly
   assert.equal(pickSupportedVoiceMime(), "");
 });
 
@@ -112,7 +110,6 @@ test("appendWaveformBar enforces sliding window and clamps values immutably", ()
   assert.deepEqual(appendWaveformBar([0.5], Number.NaN, 4), [0.5, 0]);
   assert.deepEqual(appendWaveformBar([0.5], 0.8, 0), []);
 
-  // Default maxBars = 36
   let bars: number[] = [];
   for (let i = 0; i < 50; i += 1) {
     bars = appendWaveformBar(bars, i / 50);
@@ -156,7 +153,6 @@ test("classifyMicError maps DOMException names and fallback messages accurately"
 test("uint8ArrayToBase64 roundtrips boundary lengths and multi-KB payloads safely", () => {
   assert.equal(uint8ArrayToBase64(new Uint8Array(0)), "");
 
-  // Test edge sizes around the 6144-byte chunk boundary and mod-3 padding cases
   const edgeSizes = [1, 2, 3, 4, 5, 6143, 6144, 6145, 6146, 6147, 12288, 12289];
   for (const size of edgeSizes) {
     const bytes = new Uint8Array(size);
@@ -168,7 +164,6 @@ test("uint8ArrayToBase64 roundtrips boundary lengths and multi-KB payloads safel
     assert.equal(actual, expected, `mismatch for length ${size}`);
   }
 
-  // Multi-KB audio-sized payload (320 KiB + 7 bytes) — must not overflow call stack
   const largeLen = 320 * 1024 + 7;
   const large = new Uint8Array(largeLen);
   for (let i = 0; i < largeLen; i += 1) {
@@ -196,7 +191,6 @@ test("VoiceRecorderBar preserves recording on send retry, extracts Tauri string 
     "utf8",
   );
 
-  // P1 #1: Tauri plain-string rejection extraction + sendFailed retry calls handleSend()
   assert.ok(
     src.includes('typeof err === "string" && err.trim()'),
     "VoiceRecorderBar must extract plain string Tauri errors",
@@ -206,7 +200,6 @@ test("VoiceRecorderBar preserves recording on send retry, extracts Tauri string 
     "VoiceRecorderBar preview Retry must call handleSend() after send failure instead of wiping recording",
   );
 
-  // P1 #3: Escape must not hijack open dialogs/modals in capture phase
   assert.equal(
     src.includes('window.addEventListener("keydown", onKeyDown, true)'),
     false,
@@ -217,13 +210,11 @@ test("VoiceRecorderBar preserves recording on send retry, extracts Tauri string 
     "VoiceRecorderBar Escape listener must ignore keypresses while modals/popups are open",
   );
 
-  // P1 #7: Container-query responsive classes instead of viewport sm:
   assert.equal(src.includes("sm:flex"), false, "VoiceRecorderBar should use @[540px]:flex");
   assert.equal(src.includes("sm:inline"), false, "VoiceRecorderBar should use @[540px]:inline");
   assert.ok(src.includes("@[540px]:flex"));
   assert.ok(src.includes("@[540px]:inline"));
 
-  // P2 polish: AudioContext resume, tooLargeError hint decoupling, notice title tooltip
   assert.ok(src.includes('ctx.state === "suspended"'));
   assert.ok(src.includes("customErrorText === l.tooLargeError"));
   assert.ok(src.includes("title={notice ?? undefined}"));

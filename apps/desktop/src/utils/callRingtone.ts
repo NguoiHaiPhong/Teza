@@ -7,7 +7,6 @@ function getAudioContextCtor(): typeof AudioContext | null {
   );
 }
 
-/** Play a soft, non-intrusive repeating incoming ringtone via Web Audio API. */
 export function startIncomingRingtone(enabled: boolean): () => void {
   if (!enabled || typeof window === "undefined") {
     return () => undefined;
@@ -51,7 +50,6 @@ export function startIncomingRingtone(enabled: boolean): () => void {
         osc.stop(now + offset + dur + 0.015);
       }
     } catch {
-      // Ignore WebAudio autoplay restrictions gracefully
     }
   };
 
@@ -72,7 +70,6 @@ export function startIncomingRingtone(enabled: boolean): () => void {
   };
 }
 
-/** Play a subtle brief connect or hangup cue via Web Audio API. */
 export function playCallCueTone(kind: "connect" | "end", enabled: boolean): void {
   if (!enabled || typeof window === "undefined") return;
   const AudioCtx = getAudioContextCtor();
@@ -108,6 +105,5 @@ export function playCallCueTone(kind: "connect" | "end", enabled: boolean): void
       void ctx.close().catch(() => undefined);
     }, 450);
   } catch {
-    // Ignore autoplay errors silently
   }
 }

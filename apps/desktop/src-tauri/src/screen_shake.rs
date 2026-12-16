@@ -1,5 +1,3 @@
-//! Native full-screen damped-oscillation shake effect for urgent consecutive BUZZ alerts.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static SCREEN_SHAKE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -11,7 +9,6 @@ impl Drop for ActiveGuard {
     }
 }
 
-/// Compute a sequence of damped `(dx, dy)` pixel offsets ending strictly at `(0, 0)`.
 pub fn compute_screen_shake_offsets(frames: usize, max_amp_px: i32) -> Vec<(i32, i32)> {
     if frames == 0 {
         return Vec::new();
@@ -38,7 +35,6 @@ pub fn compute_screen_shake_offsets(frames: usize, max_amp_px: i32) -> Vec<(i32,
     out
 }
 
-/// Trigger a short non-blocking full-screen shake on a background thread.
 pub fn trigger_screen_shake() -> Result<(), String> {
     if SCREEN_SHAKE_ACTIVE
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -454,7 +450,6 @@ mod win_impl {
         };
 
         unsafe {
-            // Keep overlay transparent until initial frame is blitted, avoiding a black flash.
             SetLayeredWindowAttributes(hwnd.0, 0, 0, LWA_ALPHA);
             ShowWindow(hwnd.0, SW_SHOWNOACTIVATE);
         }

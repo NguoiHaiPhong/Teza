@@ -1,19 +1,3 @@
-//! Google Drive End-to-End Encrypted (E2EE) Media Backup, Delta Message History Sync,
-//! and Cloud Storage Manager engine.
-//!
-//! ## Security & Architecture Invariants
-//! 1. **Strict Relay Exclusion**: Every network entry point checks `relay_enabled` and immediately
-//!    returns `Err(GDriveError::RelayBlocked)` if LAN Relay is enabled. The internal HTTP client
-//!    always sets `.no_proxy()`.
-//! 2. **Minimal OAuth Scope**: Uses OAuth 2.0 Authorization Code + PKCE (`S256`) on an ephemeral
-//!    loopback port (`127.0.0.1:0`) requesting ONLY `https://www.googleapis.com/auth/drive.file`.
-//! 3. **2-Layer E2EE**: A random 256-bit `CloudMasterKey` encrypts media blobs (`TZMB` v1) and
-//!    compressed history deltas (gzip + AES-256-GCM). The master key is wrapped in `manifest.enc.json`
-//!    using PBKDF2-HMAC-SHA256 (600,000 iterations) derived from the user's vault passphrase.
-//! 4. **O(1) RAM Streaming & Zero Size Caps**: Resumable uploads stream files in exact 4 MiB
-//!    (`4 * 1024 * 1024`, multiple of 256 KiB) chunks, and downloads stream chunk-by-chunk to disk
-//!    with no artificial per-file size cap or artificial cloud quota cap.
-
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Write};
@@ -67,7 +51,6 @@ const MAX_DECOMPRESSED_DELTA_BYTES: u64 = 128 * 1024 * 1024;
 const HISTORY_DELTA_MSG_LIMIT: usize = 2000;
 const MAX_HISTORY_UPLOAD_PAGES_PER_CYCLE: usize = 10;
 
-/// Exact 4 MiB chunk size (16 * 256 KiB) required by Google Drive Resumable Upload API.
 pub const RESUMABLE_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 const SMALL_UPLOAD_LIMIT: usize = RESUMABLE_CHUNK_SIZE;
 const MAX_API_RETRIES: usize = 4;
@@ -138,7 +121,6 @@ pub type GDriveResult<T> = std::result::Result<T, GDriveError>;
 
 fn volatile_zeroize(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {
-        // SAFETY: `b` is a valid, aligned mutable reference to a single byte inside `bytes`.
         unsafe {
             std::ptr::write_volatile(b, 0);
         }
@@ -147,7 +129,6 @@ fn volatile_zeroize(bytes: &mut [u8]) {
 }
 
 fn zeroize_string(s: &mut String) {
-    // SAFETY: Overwriting UTF-8 string bytes with NUL bytes keeps valid UTF-8 and clears RAM before drop.
     unsafe {
         volatile_zeroize(s.as_bytes_mut());
     }
@@ -171,7 +152,6 @@ fn default_auto_sync_interval_secs() -> u64 {
     DEFAULT_AUTO_SYNC_INTERVAL_SECS
 }
 
-/// Immediate strict Relay guard invoked at the start of every Google Drive network entry point.
 pub fn ensure_relay_disabled(relay_enabled: bool) -> GDriveResult<()> {
     if relay_enabled {
         Err(GDriveError::RelayBlocked)
@@ -180,23 +160,18 @@ pub fn ensure_relay_disabled(relay_enabled: bool) -> GDriveResult<()> {
     }
 }
 
-/// Compile-time optional built-in OAuth client ID (`TEZA_GDRIVE_CLIENT_ID`).
 pub fn builtin_oauth_client_id() -> Option<&'static str> {
     option_env!("TEZA_GDRIVE_CLIENT_ID")
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
-/// Compile-time optional built-in OAuth client secret (`TEZA_GDRIVE_CLIENT_SECRET`).
 pub fn builtin_oauth_client_secret() -> Option<&'static str> {
     option_env!("TEZA_GDRIVE_CLIENT_SECRET")
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
-/// Compile-time optional built-in zero-secret OAuth token broker base URL (`TEZA_GDRIVE_TOKEN_BROKER_URL`).
-/// When configured alongside `TEZA_GDRIVE_CLIENT_ID`, the desktop binary embeds NO `client_secret`:
-/// `/token` and `/refresh` exchange requests go through the broker, which injects the secret server-side.
 pub fn builtin_oauth_token_broker_url() -> Option<String> {
     option_env!("TEZA_GDRIVE_TOKEN_BROKER_URL")
         .map(str::trim)
@@ -204,9 +179,6 @@ pub fn builtin_oauth_token_broker_url() -> Option<String> {
         .and_then(|u| validate_token_broker_url(u).ok().flatten())
 }
 
-/// Validates and normalizes an OAuth Token Broker base URL.
-/// Empty strings clear the broker (`Ok(None)`). Non-empty URLs must be `https://`
-/// (or `http://127.0.0.1` / `http://localhost` for local testing) with no credentials, query, or fragment.
 pub fn validate_token_broker_url(raw: &str) -> GDriveResult<Option<String>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -422,8 +394,6 @@ impl GDriveStoredConfig {
             .map_err(|e| GDriveError::Other(format!("Failed to persist gdrive config: {e}")))
     }
 
-    /// Seals a BYO client secret using Windows DPAPI (or 0600 fallback on non-Windows).
-    /// Passing `Some("")` clears the stored client secret.
     pub fn set_client_secret(&mut self, plain_secret: Option<&str>) -> GDriveResult<()> {
         match plain_secret.map(str::trim) {
             None => {}
@@ -440,7 +410,6 @@ impl GDriveStoredConfig {
         Ok(())
     }
 
-    /// Sets or clears a custom OAuth Token Broker base URL (must be HTTPS, or loopback for dev).
     pub fn set_token_broker_url(&mut self, raw_url: Option<&str>) -> GDriveResult<()> {
         if let Some(raw) = raw_url {
             self.token_broker_url = validate_token_broker_url(raw)?.unwrap_or_default();
@@ -448,7 +417,6 @@ impl GDriveStoredConfig {
         Ok(())
     }
 
-    /// Clears all custom BYO OAuth overrides so the app falls back to built-in Teza OAuth defaults.
     pub fn reset_custom_oauth(&mut self) {
         self.client_id.clear();
         self.client_secret_dpapi_b64 = None;
@@ -481,8 +449,6 @@ impl GDriveStoredConfig {
         }
     }
 
-    /// Resolves effective OAuth config (`client_id`, optional `client_secret`, optional `token_broker_url`)
-    /// preferring user BYO credentials and falling back to compile-time `TEZA_GDRIVE_*` env vars.
     pub fn resolve_oauth_config(&self) -> GDriveResult<ResolvedOAuthConfig> {
         let custom_id = self.client_id.trim();
         if !custom_id.is_empty() {
@@ -537,8 +503,6 @@ impl GDriveStoredConfig {
         Err(GDriveError::NotConfigured)
     }
 
-    /// Resolves effective `(client_id, optional_client_secret)` preferring user BYO credentials
-    /// and falling back to compile-time `TEZA_GDRIVE_CLIENT_ID`/`TEZA_GDRIVE_CLIENT_SECRET`.
     pub fn resolve_oauth_credentials(&self) -> GDriveResult<(String, Option<String>)> {
         let resolved = self.resolve_oauth_config()?;
         Ok((resolved.client_id, resolved.client_secret))
@@ -563,7 +527,6 @@ impl GDriveStoredConfig {
     }
 }
 
-/// Loads or lazily generates a stable per-installation random device identifier for delta naming.
 pub fn load_or_create_device_id(path: &Path) -> GDriveResult<String> {
     if let Ok(raw) = std::fs::read_to_string(path) {
         let clean: String = raw
@@ -585,7 +548,6 @@ pub fn load_or_create_device_id(path: &Path) -> GDriveResult<String> {
     Ok(id)
 }
 
-/// DPAPI-sealed OAuth token set & cached Drive folder IDs with redacted `Debug` and zeroized `Drop`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct GDriveTokens {
     pub access_token: String,
@@ -741,7 +703,6 @@ impl GDriveTokens {
     }
 }
 
-/// 256-bit cloud vault master key with volatile zeroization on `Drop` and redacted `Debug`.
 #[derive(Clone)]
 pub struct CloudMasterKey([u8; 32]);
 
@@ -814,7 +775,6 @@ impl Drop for CloudMasterKey {
     }
 }
 
-/// Passphrase-wrapped 2-layer E2EE manifest stored as `Teza Vault/<uid>/manifest.enc.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultManifest {
     pub version: u32,
@@ -835,8 +795,6 @@ fn history_aad(uid: &str) -> Vec<u8> {
     format!("teza-gdrive-history-v1:{uid}").into_bytes()
 }
 
-/// Wraps an existing `CloudMasterKey` into a `VaultManifest` using PBKDF2-HMAC-SHA256 (600,000 iters)
-/// inside `spawn_blocking` so the async runtime is never blocked.
 pub async fn wrap_master_key_manifest(
     uid: &str,
     passphrase: &str,
@@ -894,7 +852,6 @@ pub async fn wrap_master_key_manifest(
     })
 }
 
-/// Generates a fresh 256-bit `CloudMasterKey` and wraps it into a `VaultManifest`.
 pub async fn create_vault_manifest(
     uid: &str,
     passphrase: &str,
@@ -904,8 +861,6 @@ pub async fn create_vault_manifest(
     Ok((manifest, master_key))
 }
 
-/// Unwraps `CloudMasterKey` from a remote `VaultManifest` using PBKDF2-HMAC-SHA256 in `spawn_blocking`.
-/// Rejects wrong passphrases, wrong `uid` (AAD mismatch), or tampered manifest fields.
 pub async fn unwrap_master_key_manifest(
     uid: &str,
     passphrase: &str,
@@ -976,8 +931,6 @@ pub async fn unwrap_master_key_manifest(
     .map_err(|e| GDriveError::Other(format!("PBKDF2 unwrap task failed: {e}")))?
 }
 
-/// Serializes, gzip-compresses, and AES-256-GCM encrypts a `HistoryDeltaBatch`.
-/// Wire format: `version(1B) || nonce(12B) || ciphertext+tag`.
 pub fn encrypt_history_delta(
     batch: &HistoryDeltaBatch,
     master_key: &CloudMasterKey,
@@ -1015,7 +968,6 @@ pub fn encrypt_history_delta(
     Ok(out)
 }
 
-/// Decrypts, gunzips, and deserializes an encrypted `HistoryDeltaBatch`.
 pub fn decrypt_history_delta(
     bytes: &[u8],
     master_key: &CloudMasterKey,
@@ -1048,7 +1000,6 @@ pub fn decrypt_history_delta(
         .map_err(|_| GDriveError::IntegrityMismatch)
 }
 
-/// Computes the RFC 7636 `S256` PKCE `code_challenge = BASE64URL-NOPAD(SHA256(code_verifier))`.
 pub fn compute_pkce_s256_challenge(code_verifier: &str) -> String {
     let digest = Sha256::digest(code_verifier.as_bytes());
     B64URL.encode(digest)
@@ -1097,7 +1048,6 @@ pub fn generate_pkce_challenge() -> GDriveResult<PkceChallenge> {
     })
 }
 
-/// Builds the Google OAuth 2.0 consent URL strictly requesting `drive.file` scope with PKCE `S256`.
 pub fn build_oauth_authorize_url(
     client_id: &str,
     redirect_uri: &str,
@@ -1126,7 +1076,6 @@ pub fn build_oauth_authorize_url(
     Ok(url.into())
 }
 
-/// Ephemeral loopback OAuth 2.0 PKCE receiver bound to `127.0.0.1:0`.
 pub struct OAuthLoopbackFlow {
     listener: TcpListener,
     pub redirect_uri: String,
@@ -1168,8 +1117,6 @@ impl OAuthLoopbackFlow {
         })
     }
 
-    /// Awaits the browser loopback callback (timeout 180s) and validates `state` in constant time.
-    /// Returns `(authorization_code, code_verifier, redirect_uri)`.
     pub async fn wait_for_code(
         self,
         cancel: Option<Arc<Notify>>,
@@ -1348,7 +1295,6 @@ async fn write_oauth_html(
     let _ = stream.shutdown().await;
 }
 
-/// Safely escapes string literals for Google Drive `q=` query parameters (`\` and `'`, stripping controls).
 pub fn escape_drive_query_literal(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -1447,7 +1393,6 @@ pub struct VaultFolderIds {
     pub manifest_file_id: Option<String>,
 }
 
-/// Builds a safe Google Drive web URL for a validated Drive folder ID (`[A-Za-z0-9_-]`).
 pub fn drive_folder_web_url(folder_id: &str) -> Option<String> {
     let trimmed = folder_id.trim();
     if trimmed.is_empty()
@@ -1582,7 +1527,6 @@ fn token_fingerprint(token: &str) -> String {
     encode_hex_lower(&digest)
 }
 
-/// Direct (`.no_proxy()`) Google Drive v3 + OAuth2 client with strict Relay exclusion.
 #[derive(Clone, Debug)]
 pub struct GDriveClient {
     http: Client,
@@ -1610,8 +1554,6 @@ impl GDriveClient {
         })
     }
 
-    /// Caches a wrapped `VaultManifest` locally on this client so `verify_or_recover_vault_folders`
-    /// can safely re-upload the exact same manifest if `Teza Vault` is deleted/recreated on Drive.
     pub fn cache_vault_manifest(&self, uid: &str, manifest: &VaultManifest) -> GDriveResult<()> {
         let raw = serde_json::to_vec_pretty(manifest)
             .map_err(|e| GDriveError::Other(format!("Failed serializing vault manifest: {e}")))?;
@@ -1703,8 +1645,6 @@ impl GDriveClient {
         entry.1 |= reset_history;
     }
 
-    /// Consumes any pending `(reset_blobs, reset_history)` store reset queued by
-    /// `verify_or_recover_vault_folders` when remote vault folders were newly recreated.
     pub fn take_pending_store_recovery_reset(&self, uid: &str) -> Option<(bool, bool)> {
         let uid_seg = sanitize_uid_folder_name(uid);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1781,8 +1721,6 @@ impl GDriveClient {
             )
         };
 
-        // Serialize concurrent 401 refresh attempts for the same failed access token so
-        // waiting callers immediately reuse the fresh token instead of failing with Unauthorized.
         let _refresh_guard = lock.lock().await;
 
         let ctx = {
@@ -1821,8 +1759,6 @@ impl GDriveClient {
             )
             .await
         {
-            // Keep `oauth_contexts` intact on transient network/5xx errors so callers can retry;
-            // only remove on permanent auth revocation.
             if matches!(err, GDriveError::Unauthorized | GDriveError::NotConnected) {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.oauth_contexts.remove(&fp);
@@ -1855,9 +1791,6 @@ impl GDriveClient {
         Ok(Some(new_access))
     }
 
-    /// Exchanges an OAuth 2.0 PKCE authorization code for access + refresh tokens.
-    /// When `token_broker_url` is `Some(base)`, exchanges via `{base}/token` JSON endpoint
-    /// so no `client_secret` ever needs to reside on the desktop client.
     #[allow(clippy::too_many_arguments)]
     pub async fn exchange_oauth_code_with_broker(
         &self,
@@ -1960,7 +1893,6 @@ impl GDriveClient {
         })
     }
 
-    /// Direct OAuth 2.0 PKCE code exchange helper (no token broker).
     #[allow(clippy::too_many_arguments)]
     pub async fn exchange_oauth_code(
         &self,
@@ -1983,8 +1915,6 @@ impl GDriveClient {
         .await
     }
 
-    /// Refreshes the OAuth access token if it expires within 60 seconds, optionally via Token Broker.
-    /// Returns `Ok(true)` if the token was refreshed (caller should re-seal DPAPI tokens file).
     pub async fn refresh_access_token_with_broker(
         &self,
         relay_enabled: bool,
@@ -2004,8 +1934,6 @@ impl GDriveClient {
         .await
     }
 
-    /// Unconditionally forces an OAuth access token refresh regardless of local wall-clock
-    /// `expires_at_epoch_secs` (used after an HTTP 401 Unauthorized response).
     pub async fn force_refresh_access_token_with_broker(
         &self,
         relay_enabled: bool,
@@ -2025,8 +1953,6 @@ impl GDriveClient {
         .await
     }
 
-    /// Executes an async Drive API operation, forcing one OAuth refresh + retry on `GDriveError::Unauthorized`.
-    /// Returns `(output, token_was_refreshed)`.
     pub async fn run_with_401_refresh<T, F, Fut>(
         &self,
         relay_enabled: bool,
@@ -2185,7 +2111,6 @@ impl GDriveClient {
         Ok(true)
     }
 
-    /// Direct OAuth access token refresh helper (no token broker).
     pub async fn refresh_access_token(
         &self,
         relay_enabled: bool,
@@ -2203,7 +2128,6 @@ impl GDriveClient {
         .await
     }
 
-    /// Fetches Google Drive storage quota and connected user profile via `GET /about`.
     pub async fn fetch_drive_quota(
         &self,
         relay_enabled: bool,
@@ -2273,7 +2197,6 @@ impl GDriveClient {
         Ok((quota, email, name))
     }
 
-    /// Finds a single non-trashed file or folder inside `parent_id` (use `"root"` for Drive root).
     pub async fn find_file_in_folder(
         &self,
         relay_enabled: bool,
@@ -2314,7 +2237,6 @@ impl GDriveClient {
         Ok(files.into_iter().next())
     }
 
-    /// Lists all non-trashed files inside `folder_id`, following `nextPageToken` across all pages.
     pub async fn list_folder_files(
         &self,
         relay_enabled: bool,
@@ -2361,7 +2283,6 @@ impl GDriveClient {
         Ok(out)
     }
 
-    /// Creates a Google Drive folder inside `parent_id` (`"root"` for Drive root).
     pub async fn create_folder(
         &self,
         relay_enabled: bool,
@@ -2427,8 +2348,6 @@ impl GDriveClient {
         }
     }
 
-    /// Idempotently finds or creates `Teza Vault/` -> `README.txt` + `<uid>/` -> `blobs/`, `history/`
-    /// and probes `manifest.enc.json`. Updates folder/manifest IDs on `tokens`.
     pub async fn ensure_vault_folders(
         &self,
         relay_enabled: bool,
@@ -2455,8 +2374,6 @@ impl GDriveClient {
             }
         };
 
-        // Best-effort README.txt inside Teza Vault/ — never fail sign-in or folder setup
-        // (e.g. if the user's Google Drive is currently at 100% storage quota).
         if let Ok(None) = self
             .find_file_in_folder(
                 relay_enabled,
@@ -2567,9 +2484,6 @@ impl GDriveClient {
         })
     }
 
-    /// Lightweight folder liveness probe (`GET /files/{id}?fields=id,trashed,mimeType`).
-    /// Returns `Ok(true)` only when the folder exists, is not trashed, and has Drive folder MIME.
-    /// Maps `404 NotFound` or `trashed == true` cleanly to `Ok(false)`.
     pub async fn is_folder_alive(
         &self,
         relay_enabled: bool,
@@ -2616,9 +2530,6 @@ impl GDriveClient {
         Ok(has_id && !trashed && mime_ok)
     }
 
-    /// Lightweight file liveness probe (`GET /files/{id}?fields=id,trashed`).
-    /// Returns `Ok(true)` only when the file exists and is not trashed.
-    /// Maps `404 NotFound` or `trashed == true` cleanly to `Ok(false)`.
     pub async fn is_file_alive(
         &self,
         relay_enabled: bool,
@@ -2659,13 +2570,6 @@ impl GDriveClient {
         Ok(has_id && !trashed)
     }
 
-    /// Verifies cached vault folder IDs (`root`, `uid_dir`, `blobs`, `history`) and `manifest.enc.json`
-    /// are still alive & non-trashed. If any cached folder is missing or trashed, invalidates the cache
-    /// and recreates/re-resolves `Teza Vault/<uid>/{blobs,history}` via `ensure_vault_folders`.
-    /// When `manifest.enc.json` is missing after recovery, automatically re-uploads the locally cached
-    /// wrapped `VaultManifest` (matching the cached `master_key`) if available; otherwise blocks
-    /// encrypted uploads to those recovered folders until re-unlock.
-    /// Returns `(folders, folders_updated_on_tokens)`.
     pub async fn verify_or_recover_vault_folders(
         &self,
         relay_enabled: bool,
@@ -2728,9 +2632,6 @@ impl GDriveClient {
                     ));
                 }
 
-                // All folders are alive, but `manifest_file_id` was missing or trashed/deleted:
-                // probe Drive for an existing `manifest.enc.json` first, then fall back to the
-                // locally cached wrapped manifest if available.
                 let found_manifest = self
                     .find_file_in_folder(
                         relay_enabled,
@@ -2782,7 +2683,6 @@ impl GDriveClient {
                     changed,
                 ));
             }
-            // Cached folder was trashed or permanently deleted -> invalidate & recreate cleanly.
             tokens.root_folder_id = None;
             tokens.uid_folder_id = None;
             tokens.blobs_folder_id = None;
@@ -2840,8 +2740,6 @@ impl GDriveClient {
         Ok((folders, true))
     }
 
-    /// Unlocks an existing remote `manifest.enc.json` or initializes & uploads a new vault manifest
-    /// on first device. Returns `(CloudMasterKey, created_new)`.
     pub async fn unlock_or_init_vault(
         &self,
         relay_enabled: bool,
@@ -2908,8 +2806,6 @@ impl GDriveClient {
         Ok((master_key, true))
     }
 
-    /// Uploads a small in-memory payload (such as `README.txt`, `manifest.enc.json`, or a delta)
-    /// using Drive multipart/related upload (or falls back to resumable bytes if > 4 MiB).
     #[allow(clippy::too_many_arguments)]
     pub async fn upload_small_bytes(
         &self,
@@ -3227,8 +3123,6 @@ impl GDriveClient {
         ))
     }
 
-    /// Streams any-size file to Google Drive using O(1) RAM 4 MiB chunked resumable `PUT`s
-    /// (exact multiple of 256 KiB, zero per-file size cap). Returns the created Drive `file_id`.
     #[allow(clippy::too_many_arguments)]
     pub async fn upload_file_resumable(
         &self,
@@ -3449,8 +3343,6 @@ impl GDriveClient {
             if is_retryable_drive_error(status, &body) && retries < MAX_API_RETRIES {
                 tokio::time::sleep(compute_retry_delay(retries, retry_after.as_deref())).await;
                 retries += 1;
-                // Query server upload progress so we resume at the exact committed byte offset
-                // (or detect that the final chunk actually completed with 200/201).
                 match self
                     .query_resumable_offset(relay_enabled, &session_uri, total_len)
                     .await
@@ -3521,8 +3413,6 @@ impl GDriveClient {
         Err(map_drive_http_error(status, &body))
     }
 
-    /// Streams a Google Drive file directly to `dst_path` in O(1) RAM.
-    /// Maps HTTP 404 to `GDriveError::NotFound` and deletes partial `dst_path` on failure.
     pub async fn download_file_to_path(
         &self,
         relay_enabled: bool,
@@ -3612,7 +3502,6 @@ impl GDriveClient {
             }
             .await;
 
-            // Ensure the OS file handle is closed before deleting partial files on Windows.
             let std_file = file.into_std().await;
             drop(std_file);
 
@@ -3624,7 +3513,6 @@ impl GDriveClient {
         }
     }
 
-    /// Downloads a small Drive file (e.g., `manifest.enc.json` or `.delta.enc`) into memory.
     pub async fn download_file_bytes(
         &self,
         relay_enabled: bool,
@@ -3686,7 +3574,6 @@ impl GDriveClient {
         }
     }
 
-    /// Permanently deletes a Google Drive file. Treats `404 Not Found` as already deleted (`Ok(())`).
     pub async fn delete_drive_file(
         &self,
         relay_enabled: bool,
@@ -3741,12 +3628,6 @@ impl GDriveClient {
         }
     }
 
-    /// Drains queued unreferenced cloud media deletions (`gdrive_pending_cloud_deletes`),
-    /// skipping pruning unless remote history sync has completed since the item was queued
-    /// (preventing cross-device shared-blob deletion when `sync_history` is disabled),
-    /// re-verifying `store.is_media_unreferenced(sha256)` immediately before deleting each file,
-    /// qualifying `complete_pending_cloud_delete_for_file` with `cloud_file_id`, and applying
-    /// per-row retry backoff (dropping permanent 400/403 poison rows after 3 attempts).
     pub async fn drain_pending_cloud_deletes(
         &self,
         relay_enabled: bool,
@@ -3836,11 +3717,6 @@ impl GDriveClient {
         Ok(report)
     }
 
-    /// Pulls unseen `.delta.enc` history files from Drive `history/`, decrypts & merges them
-    /// idempotently into `store`, then exports & uploads any local deltas (new messages,
-    /// recalls/mutations via `updated_ts`, and message/thread deletion tombstones)
-    /// in bounded pages without ever jumping past truncated rows or local wall-clock skew.
-    /// Never holds the `MessageStore` mutex across network or crypto I/O.
     #[allow(clippy::too_many_arguments)]
     pub async fn sync_history_deltas(
         &self,
@@ -3970,8 +3846,6 @@ impl GDriveClient {
                 .extend(import_rep.orphaned_local_paths);
         }
 
-        // Record that all remote deltas currently on Drive have been pulled & merged into `store`,
-        // unblocking safe cloud orphan pruning for deletions queued before or during this pull.
         {
             let pull_now_ms = chrono::Utc::now().timestamp_millis();
             let guard = store.lock().await;
@@ -3983,9 +3857,6 @@ impl GDriveClient {
             report.orphaned_local_paths.dedup();
         }
 
-        // Export local changes since `(cursor_ts, mutation_cursor_ts)` in bounded pages so DBs with
-        // >2,000 messages, PC clock skew ahead of server timestamps, recalls, and deletion tombstones
-        // never drop rows or contaminate the server-clock cursor.
         let mut cursor_ts = effective_last_history_sync_ts;
         let mut mutation_cursor_ts = initial_mutation_cursor;
         let safe_dev = sanitize_uid_folder_name(device_id);
@@ -4134,9 +4005,6 @@ fn compute_history_batch_watermarks(
     mutation_cursor_ts: i64,
     batch: &HistoryDeltaBatch,
 ) -> (i64, i64, i64) {
-    // 1. Server-clock history watermark (`gdrive_last_history_sync_ts`):
-    //    Strictly derived from server-clock messages & threads, NEVER contaminated by local PC
-    //    wall-clock `cloud_media` or mutation timestamps.
     let (ts_to, next_ts_watermark) = if batch.messages_truncated {
         if let Some(cap_ts) = batch.max_message_ts_cursor {
             let next = cap_ts.saturating_add(1).max(cursor_ts.saturating_add(1));
@@ -4163,17 +4031,12 @@ fn compute_history_batch_watermarks(
                 || !batch.threads.is_empty()
                 || !batch.messages.is_empty())
         {
-            // Initial batch containing only 0-timestamp rows (e.g. stub threads from
-            // `ensure_direct_thread` or folders-only): advance 0 -> 1 without touching PC clock.
             (1, 1)
         } else {
-            // Mutation/tombstone/cloud_media-only batch: keep server-clock cursor unchanged.
             (cursor_ts, cursor_ts)
         }
     };
 
-    // 2. Local monotonic mutation watermark (`gdrive_last_mutation_sync_ts`):
-    //    Tracks mutated messages, deletion tombstones, AND `cloud_media` links together.
     let mut_cap = if batch.mutations_truncated {
         batch.max_mutation_ts_cursor
     } else {
@@ -4458,31 +4321,26 @@ mod tests {
         assert_eq!(manifest.kdf, VAULT_MANIFEST_KDF_NAME);
         assert_eq!(manifest.kdf_iterations, 600_000);
 
-        // Correct passphrase + uid succeeds
         let restored = unwrap_master_key_manifest("uid-999", "MySuperSecretPass!2026", &manifest)
             .await
             .unwrap();
         assert_eq!(restored.as_bytes(), master.as_bytes());
 
-        // Short passphrase rejected on wrap
         assert!(matches!(
             create_vault_manifest("uid-999", "short").await,
             Err(GDriveError::InvalidPassphrase)
         ));
 
-        // Wrong passphrase rejected
         assert!(matches!(
             unwrap_master_key_manifest("uid-999", "WrongPassphrase!2026", &manifest).await,
             Err(GDriveError::InvalidPassphrase)
         ));
 
-        // Wrong UID (AAD mismatch) rejected
         assert!(matches!(
             unwrap_master_key_manifest("uid-other", "MySuperSecretPass!2026", &manifest).await,
             Err(GDriveError::InvalidPassphrase)
         ));
 
-        // Tampered ciphertext rejected
         let mut tampered = manifest.clone();
         let mut raw_ct = B64.decode(&tampered.wrapped_key_b64).unwrap();
         raw_ct[0] ^= 0x55;
@@ -4564,7 +4422,6 @@ mod tests {
             "ciphertext must not leak plaintext"
         );
 
-        // Wrong key or wrong UID or tampered byte rejected
         let wrong_key = CloudMasterKey::generate().unwrap();
         assert!(matches!(
             decrypt_history_delta(&encrypted, &wrong_key, "u-alice"),
@@ -4581,7 +4438,6 @@ mod tests {
             Err(GDriveError::IntegrityMismatch)
         ));
 
-        // Decrypt and merge into a fresh SQLite DB
         let decrypted = decrypt_history_delta(&encrypted, &master, "u-alice").unwrap();
         let dst = MessageStore::open(&dir.join("dst.db")).unwrap();
         assert_eq!(dst.import_history_delta_idempotent(&decrypted).unwrap(), 1);
@@ -4591,7 +4447,6 @@ mod tests {
             dst.get_message("t-eng", "m-101").unwrap().unwrap().text,
             "Encrypted history backup payload with Vietnamese: Chào buổi sáng!"
         );
-        // Re-applying identical delta is a clean no-op
         assert_eq!(dst.import_history_delta_idempotent(&decrypted).unwrap(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -4599,7 +4454,6 @@ mod tests {
 
     #[test]
     fn secrets_redact_debug_dpapi_roundtrip_escape_query_and_pkce_rfc7636_vector() {
-        // RFC 7636 Appendix B test vector
         let rfc_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let expected_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
         assert_eq!(
@@ -4607,13 +4461,11 @@ mod tests {
             expected_challenge
         );
 
-        // Drive query escaping prevents injection via quotes, backslashes, or newlines
         assert_eq!(
             escape_drive_query_literal("O'Brien\\Vault\r\n' or '1'='1"),
             "O\\'Brien\\\\Vault\\' or \\'1\\'=\\'1"
         );
 
-        // Authorize URL strictly requests ONLY drive.file scope
         let auth_url = build_oauth_authorize_url(
             "my-client.apps.googleusercontent.com",
             "http://127.0.0.1:45678/callback",
@@ -4625,7 +4477,6 @@ mod tests {
         assert!(auth_url.contains("code_challenge_method=S256"));
         assert!(auth_url.contains("access_type=offline"));
 
-        // Redacted Debug for tokens, master key, and stored config
         let tokens = GDriveTokens {
             access_token: "ya29.super_secret_access".into(),
             refresh_token: "1//super_secret_refresh".into(),
@@ -4667,7 +4518,6 @@ mod tests {
         assert_eq!(cid, "client-123.apps.googleusercontent.com");
         assert_eq!(csec.as_deref(), Some("GOCSPX-super-secret-value"));
 
-        // Tokens & master key DPAPI persistence round-trip
         let tok_path = dir.join("gdrive_tokens_u1.dpapi");
         tokens.save_to_file(&tok_path).unwrap();
         let raw_tok = std::fs::read_to_string(&tok_path).unwrap();
@@ -4681,19 +4531,16 @@ mod tests {
         let loaded_mk = CloudMasterKey::load_from_file(&mk_path).unwrap().unwrap();
         assert_eq!(loaded_mk.as_bytes(), master.as_bytes());
 
-        // Stable device ID creation
         let dev_path = dir.join("gdrive_device_id.txt");
         let dev1 = load_or_create_device_id(&dev_path).unwrap();
         let dev2 = load_or_create_device_id(&dev_path).unwrap();
         assert_eq!(dev1, dev2);
         assert!(dev1.starts_with("dev-"));
 
-        // Range header parser for 308 Resume Incomplete
         assert_eq!(parse_drive_range_next_offset("bytes=0-4194303"), Some(4_194_304));
         assert_eq!(parse_drive_range_next_offset("bytes=0-0"), Some(1));
         assert_eq!(parse_drive_range_next_offset("invalid"), None);
 
-        // 403 storageQuotaExceeded maps to dedicated non-retryable StorageQuotaExceeded error
         let quota_body = r#"{"error":{"code":403,"message":"The user's Drive storage quota has been exceeded.","errors":[{"reason":"storageQuotaExceeded"}]}}"#;
         assert!(!is_retryable_drive_error(StatusCode::FORBIDDEN, quota_body));
         assert!(matches!(
@@ -4741,7 +4588,6 @@ mod tests {
         use tokio::sync::Mutex;
 
         let dir = temp_test_dir("resumable-mock");
-        // 600 KiB payload (> 2 chunks of 256 KiB!) to verify multi-chunk 308 -> 200 streaming
         let payload: Vec<u8> = (0..(600 * 1024 + 123))
             .map(|i| ((i * 37 + 13) % 251) as u8)
             .collect();
@@ -4760,7 +4606,6 @@ mod tests {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
-                // Read HTTP headers
                 let mut raw = Vec::new();
                 let mut tmp = [0u8; 4096];
                 let header_end = loop {
@@ -4884,8 +4729,6 @@ mod tests {
         ));
         let master = CloudMasterKey::generate().unwrap();
 
-        // Populate 9 messages with timestamps far behind current PC clock (simulating severe PC clock lead)
-        // and 3 siblings sharing identical boundary millisecond 1_600_000_002_000.
         let initial_msgs = [
             ("t1", "m1", 1_600_000_001_000i64),
             ("t1", "m2", 1_600_000_001_500),
@@ -4923,7 +4766,6 @@ mod tests {
             }
         }
 
-        // Mock Drive server supporting list, multipart upload, and alt=media download
         type MockFilesStore = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4998,7 +4840,6 @@ mod tests {
                     );
                     sock.write_all(resp.as_bytes()).await.unwrap();
                 } else if first_line.starts_with("POST /upload/files") {
-                    // Extract boundary, metadata name, and binary second part from multipart/related
                     let boundary = head_str
                         .lines()
                         .find_map(|l| l.split("boundary=").nth(1))
@@ -5080,7 +4921,6 @@ mod tests {
         })
         .unwrap();
 
-        // Cycle 1 on Device A with tiny page limit=3 -> must upload multiple pages and stop at 1_600_000_006_001 (NOT PC now!)
         let rep1 = client
             .sync_history_deltas_with_limit(
                 false,
@@ -5098,7 +4938,6 @@ mod tests {
         assert_eq!(rep1.new_last_history_sync_ts, 1_600_000_006_001);
         assert!(files_store.lock().await.len() >= 2);
 
-        // New message arrives with server ts STILL far behind PC wall-clock -> must NOT be skipped!
         {
             let mut guard = store_a.lock().await;
             guard
@@ -5139,7 +4978,6 @@ mod tests {
         assert_eq!(rep2.new_last_history_sync_ts, 1_600_000_009_001);
         assert!(rep2.uploaded_delta_id.is_some());
 
-        // Device B pulls all uploaded delta pages into a fresh DB -> ALL 10 messages restored!
         let rep_b = client
             .sync_history_deltas_with_limit(
                 false,
@@ -5183,7 +5021,6 @@ mod tests {
             validate_token_broker_url("http://127.0.0.1:8787/").unwrap(),
             Some("http://127.0.0.1:8787".to_string())
         );
-        // Reject insecure remote HTTP, userinfo, query, fragment
         assert!(validate_token_broker_url("http://evil.example.com").is_err());
         assert!(validate_token_broker_url("https://user:pass@oauth.example.com").is_err());
         assert!(validate_token_broker_url("https://oauth.example.com?x=1").is_err());
@@ -5200,7 +5037,6 @@ mod tests {
         assert_eq!(resolved_direct.client_secret.as_deref(), Some("GOCSPX-secret"));
         assert!(resolved_direct.token_broker_url.is_none());
 
-        // Setting a token broker switches to zero-secret broker mode (client_secret omitted!)
         cfg.set_token_broker_url(Some("https://broker.teza.example.com/"))
             .unwrap();
         assert_eq!(cfg.oauth_mode(), "custom_broker");
@@ -5213,7 +5049,6 @@ mod tests {
         );
         assert!(!format!("{resolved_broker:?}").contains("GOCSPX"));
 
-        // Reset custom OAuth clears client_id, secret, and broker URL
         cfg.reset_custom_oauth();
         assert!(cfg.client_id.is_empty());
         assert!(cfg.client_secret_dpapi_b64.is_none());
@@ -5258,7 +5093,6 @@ mod tests {
         let client = GDriveClient::new().unwrap();
         let broker_base = format!("http://{addr}");
 
-        // Strict Relay guard applies to Token Broker too
         let blocked = client
             .exchange_oauth_code_with_broker(
                 true,
@@ -5287,7 +5121,6 @@ mod tests {
         assert_eq!(tokens.access_token, "ya29.broker_access_1");
         assert_eq!(tokens.refresh_token, "1//broker_refresh");
 
-        // Force expiry and refresh via broker
         tokens.expires_at_epoch_secs = 0;
         let refreshed = client
             .refresh_access_token_with_broker(
@@ -5317,7 +5150,6 @@ mod tests {
     async fn is_folder_alive_and_verify_or_recover_recreates_trashed_or_missing_vault_folders() {
         use tokio::sync::Mutex;
 
-        // Validate drive_folder_web_url helper & injection rejection
         assert_eq!(
             drive_folder_web_url("1aBcD_ef-90"),
             Some("https://drive.google.com/drive/folders/1aBcD_ef-90".to_string())
@@ -5329,7 +5161,6 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        // State map: file_or_folder_id -> Option<bool> (None = 404, Some(false) = alive, Some(true) = trashed)
         let folder_states: Arc<Mutex<std::collections::HashMap<String, Option<bool>>>> =
             Arc::new(Mutex::new(std::collections::HashMap::from([
                 ("root-old".to_string(), Some(false)),
@@ -5473,7 +5304,6 @@ mod tests {
             manifest_file_id: Some("manifest-old".into()),
         };
 
-        // Strict relay exclusion
         assert!(matches!(
             client.is_folder_alive(true, "tok", "root-old").await,
             Err(GDriveError::RelayBlocked)
@@ -5485,7 +5315,6 @@ mod tests {
             Err(GDriveError::RelayBlocked)
         ));
 
-        // 1) All cached folders alive -> fast hit, 0 recreations
         let (f1, updated1) = client
             .verify_or_recover_vault_folders(false, "tok", "u1", &mut tokens)
             .await
@@ -5494,7 +5323,6 @@ mod tests {
         assert_eq!(f1.root_folder_id, "root-old");
         assert!(created_names.lock().await.is_empty());
 
-        // 2) User trashes Teza Vault -> is_folder_alive returns false & auto-recovers new folders!
         folder_states
             .lock()
             .await
@@ -5512,7 +5340,6 @@ mod tests {
             vec!["Teza Vault", "u1", "blobs", "history"]
         );
 
-        // 3) Permanently deleted (404) blobs folder -> is_folder_alive returns false & auto-recovers!
         folder_states.lock().await.remove(&f2.blobs_folder_id);
         assert!(!client
             .is_folder_alive(false, "tok", &f2.blobs_folder_id)
@@ -5525,7 +5352,6 @@ mod tests {
         assert!(updated3);
         assert_ne!(f3.blobs_folder_id, f2.blobs_folder_id);
 
-        // 4) Trashed uid_folder_id is also detected & recovered; find_file_in_folder uses deterministic orderBy!
         folder_states
             .lock()
             .await
@@ -5673,7 +5499,6 @@ mod tests {
             a.link_message_media(&mk_link("t1", "m3", &sha_shared)).unwrap();
         }
 
-        // Mock Drive server supporting list, multipart upload, alt=media download, and DELETE
         type MockFiles = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -5837,7 +5662,6 @@ mod tests {
         })
         .unwrap();
 
-        // Cycle 1: Device A uploads initial state; Device B pulls it
         let rep_a1 = client
             .sync_history_deltas(false, "tok", "hist-f", &store_a, &master, "u1", "dev-A", 0)
             .await
@@ -5851,7 +5675,6 @@ mod tests {
             .unwrap();
         assert_eq!(rep_b1.applied_messages, 4);
 
-        // Device A recalls OLD m1 (in explicit wipe mode), deletes OLD m2 locally, and deletes OLD thread t_gone
         {
             let mut a = store_a.lock().await;
             a.set_keep_recalled_messages(false).unwrap();
@@ -5864,7 +5687,6 @@ mod tests {
             b.set_keep_recalled_messages(false).unwrap();
         }
 
-        // Cycle 2 on Device A: exports recall & tombstones WITHOUT jumping server-clock history watermark!
         let rep_a2 = client
             .sync_history_deltas(
                 false,
@@ -5885,7 +5707,6 @@ mod tests {
         );
         assert!(rep_a2.new_last_mutation_sync_ts > 0);
 
-        // Drain cloud deletes on Device A: drv-blob-rec deleted, drv-blob-shared preserved (m3 still refs it)!
         let prune_rep = client
             .drain_pending_cloud_deletes(false, "tok", &store_a, 50)
             .await
@@ -5894,7 +5715,6 @@ mod tests {
         assert_eq!(prune_rep.failed_count, 0);
         assert_eq!(*deleted_file_ids.lock().await, vec!["drv-blob-rec"]);
 
-        // New message arrives under severe PC clock skew (ts STILL < PC clock) -> MUST still sync!
         {
             let mut a = store_a.lock().await;
             a.upsert_message(&MessageDto {
@@ -5933,7 +5753,6 @@ mod tests {
         assert_eq!(rep_a3.new_last_history_sync_ts, 1_600_000_004_001);
         assert!(rep_a3.uploaded_delta_id.is_some());
 
-        // Device B syncs -> m1 recalled, m2 deleted, t_gone deleted, m3 & m4 intact!
         let rep_b2 = client
             .sync_history_deltas(
                 false,
@@ -5972,7 +5791,6 @@ mod tests {
     {
         use crate::store::HistoryCloudMediaRecord;
 
-        // 1) PC wall-clock cloud_media far ahead of server messages must NOT jump next_ts_watermark!
         let batch_skew = HistoryDeltaBatch {
             version: HistoryDeltaBatch::CURRENT_VERSION,
             uid: "u1".into(),
@@ -6028,7 +5846,6 @@ mod tests {
         assert_eq!(next_ts, 1_600_000_005_001);
         assert_eq!(next_mut, 1_900_000_000_001);
 
-        // 2) Stub thread with last_ts == 0 at initial cursor_ts == 0 advances 0 -> 1 so it won't loop!
         let stub_batch = HistoryDeltaBatch {
             version: HistoryDeltaBatch::CURRENT_VERSION,
             uid: "u1".into(),
@@ -6255,7 +6072,6 @@ mod tests {
             manifest_file_id: None,
         };
 
-        // 1) Initial unlock creates manifest.enc.json and caches it locally + sidecar on save_to_file!
         let (mk1, created_new) = client1
             .unlock_or_init_vault(false, "tok", "u_rec", "strong-passphrase-1", &mut tokens)
             .await
@@ -6264,11 +6080,9 @@ mod tests {
         let tok_path = dir.join("gdrive_tokens_u_rec.dpapi");
         tokens.save_to_file(&tok_path).unwrap();
 
-        // Simulate app restart with a brand-new GDriveClient loading tokens + sidecar manifest
         let mut reloaded_tokens = GDriveTokens::load_from_file(&tok_path).unwrap().unwrap();
         let client2 = GDriveClient::with_endpoints(endpoints.clone()).unwrap();
 
-        // Trash everything on Drive -> recovery MUST recreate folders AND re-upload the SAME wrapped manifest!
         alive_ids.lock().await.clear();
         let (recovered, updated) = client2
             .verify_or_recover_vault_folders(false, "tok", "u_rec", &mut reloaded_tokens)
@@ -6280,7 +6094,6 @@ mod tests {
             .clone()
             .expect("cached manifest must be automatically re-uploaded after recovery");
 
-        // Unwrap the re-uploaded manifest bytes -> MUST match original CloudMasterKey `mk1`!
         let reuploaded_bytes = files
             .lock()
             .await
@@ -6294,7 +6107,6 @@ mod tests {
             .unwrap();
         assert_eq!(mk_unwrapped.as_bytes(), mk1.as_bytes());
 
-        // Next sync_history_deltas MUST reset stale store cloud links & cursors cleanly!
         let store = Arc::new(AsyncMutex::new(
             MessageStore::open(&dir.join("rec.db")).unwrap(),
         ));
@@ -6371,7 +6183,6 @@ mod tests {
                 .is_none());
         }
 
-        // 2) Fresh client WITHOUT cached manifest recovering a trashed vault MUST refuse encrypted uploads!
         let client_no_cache = GDriveClient::with_endpoints(endpoints).unwrap();
         let mut uncached_tokens = GDriveTokens {
             access_token: "tok".into(),
@@ -6528,7 +6339,6 @@ mod tests {
         })
         .unwrap();
 
-        // Without prior history sync pull, drain_pending_cloud_deletes MUST NOT delete anything!
         let rep0 = client
             .drain_pending_cloud_deletes(false, "tok", &store, 10)
             .await
@@ -6536,8 +6346,6 @@ mod tests {
         assert_eq!(rep0.deleted_count, 0);
         assert!(deleted.lock().await.is_empty());
 
-        // Mark remote history pull completed -> with limit=1, 1st call hits drv-403 and backs it off;
-        // 2nd call MUST NOT starve on drv-403 and immediately deletes drv-204!
         {
             let s = store.lock().await;
             s.record_gdrive_history_pull_completed(chrono::Utc::now().timestamp_millis())
@@ -6570,12 +6378,10 @@ mod tests {
         let payload = vec![0x5Au8; 300 * 1024];
         std::fs::write(&file_path, &payload).unwrap();
 
-        // Scenario A: Final chunk PUT returns 503, offset probe `bytes */N` returns 200 OK with file id!
         {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let srv = tokio::spawn(async move {
-                // 1) POST init
                 let (mut s1, _) = listener.accept().await.unwrap();
                 let mut b = vec![0u8; 4096];
                 let _ = s1.read(&mut b).await;
@@ -6586,7 +6392,6 @@ mod tests {
                 s1.write_all(r1.as_bytes()).await.unwrap();
                 let _ = s1.shutdown().await;
 
-                // 2) Chunk 1 (0..262143) -> 308 Range: bytes=0-262143
                 let (mut s2, _) = listener.accept().await.unwrap();
                 let mut raw = Vec::new();
                 let mut tmp = [0u8; 8192];
@@ -6607,7 +6412,6 @@ mod tests {
                     .unwrap();
                 let _ = s2.shutdown().await;
 
-                // 3) Final chunk PUT -> server commits but returns 503
                 let (mut s3, _) = listener.accept().await.unwrap();
                 let mut raw3 = Vec::new();
                 let remaining = 300 * 1024 - 262_144;
@@ -6628,7 +6432,6 @@ mod tests {
                     .unwrap();
                 let _ = s3.shutdown().await;
 
-                // 4) Offset probe PUT Content-Range: bytes */307200 -> 200 OK with final file ID!
                 let (mut s4, _) = listener.accept().await.unwrap();
                 let n4 = s4.read(&mut b).await.unwrap();
                 let req4 = String::from_utf8_lossy(&b[..n4]);
@@ -6664,7 +6467,6 @@ mod tests {
             srv.await.unwrap();
         }
 
-        // Scenario B: Repeated 308 without Range header MUST NOT skip bytes or loop infinitely!
         {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -6722,7 +6524,6 @@ mod tests {
                         sock.write_all(r.as_bytes()).await.unwrap();
                     } else {
                         put_count_srv.fetch_add(1, Ordering::Relaxed);
-                        // 308 with NO Range header! Must stay at offset 0 and terminate after MAX_API_RETRIES!
                         assert!(head.to_ascii_lowercase().contains("bytes 0-"));
                         sock.write_all(
                             b"HTTP/1.1 308 Permanent Redirect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -6828,20 +6629,16 @@ mod tests {
         })
         .unwrap();
 
-        // 1) Empty access_token from OAuth endpoint is rejected!
         assert!(client
             .exchange_oauth_code(false, "cid", None, "empty_code", "ver", "http://127.0.0.1/cb")
             .await
             .is_err());
 
-        // 2) Raw 401 without cached refresh context maps to GDriveError::Unauthorized
         assert!(matches!(
             client.fetch_drive_quota(false, "ya29.unknown_stale").await,
             Err(GDriveError::Unauthorized)
         ));
 
-        // 3) Wall-clock-fresh tokens (simulating backward clock skew) that get HTTP 401 automatically
-        //    force-refresh once, succeed, and report refreshed=true on next refresh_access_token_with_broker!
         let mut tokens = GDriveTokens {
             access_token: "ya29.revoked_early".into(),
             refresh_token: "1//valid-refresh".into(),
@@ -6866,7 +6663,6 @@ mod tests {
         assert_eq!(email.as_deref(), Some("ok@example.com"));
         assert_eq!(refresh_calls.load(Ordering::Relaxed), 1);
 
-        // Next call updates `tokens` in-place so caller persists the refreshed token!
         assert!(client
             .refresh_access_token_with_broker(false, "cid", None, None, &mut tokens)
             .await
@@ -6888,7 +6684,6 @@ mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 2048];
             let _ = sock.read(&mut buf).await;
-            // Advertise Content-Length: 4096 but abruptly close after 10 bytes -> stream error!
             sock.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n0123456789",
             )
@@ -6943,10 +6738,8 @@ mod tests {
                     let first = req.lines().next().unwrap_or("");
                     if first.starts_with("POST /token") {
                         let attempt = hits.fetch_add(1, Ordering::SeqCst);
-                        // Delay slightly so concurrent callers pile up on the singleflight lock.
                         tokio::time::sleep(Duration::from_millis(40)).await;
                         if attempt == 0 {
-                            // First attempt hits transient HTTP 503 -> must preserve oauth_contexts!
                             let body = r#"{"error":"temporarily_unavailable"}"#;
                             let resp = format!(
                                 "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -6992,16 +6785,12 @@ mod tests {
 
         client.record_oauth_context("ya29.stale_race", "cid", None, None, "1//refresh-ok");
 
-        // 1) First 401 refresh encounters transient 503 -> returns Api error, NOT Unauthorized,
-        //    and MUST keep oauth_contexts intact for subsequent callers!
         let err1 = client
             .try_force_refresh_on_401(false, "ya29.stale_race")
             .await
             .unwrap_err();
         assert!(!matches!(err1, GDriveError::Unauthorized));
 
-        // 2) Two concurrent callers hit 401 on the same stale token: singleflight refreshes ONCE
-        //    and BOTH callers receive the fresh token and succeed!
         let (r1, r2) = tokio::join!(
             client.fetch_drive_quota(false, "ya29.stale_race"),
             client.fetch_drive_quota(false, "ya29.stale_race"),
@@ -7010,7 +6799,6 @@ mod tests {
         let (q2, _, _) = r2.expect("second concurrent caller must reuse coalesced token");
         assert_eq!(q1.drive_usage_bytes, 456);
         assert_eq!(q2.drive_usage_bytes, 456);
-        // Total /token hits: 1 (initial transient 503) + 1 (coalesced success) = 2!
         assert_eq!(token_hits.load(Ordering::SeqCst), 2);
 
         stop_srv.notify_one();

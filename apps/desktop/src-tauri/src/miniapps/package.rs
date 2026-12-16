@@ -1,6 +1,3 @@
-//! Safe `.teza-app` (ZIP) & local directory packer/unpacker, deterministic FIPS 180-4 SHA-256,
-//! RFC 1951 bounded Deflate reader, zip-bomb defense, and symlink / path-traversal guards.
-
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -15,30 +12,21 @@ use crate::miniapps::manifest::{
     MiniAppManifest,
 };
 
-/// Maximum number of regular files allowed inside a `.teza-app` package or local Mini App directory.
 pub const MAX_PACKAGE_FILES: usize = 200;
-/// Maximum cumulative uncompressed payload across all files (10 MiB).
 pub const MAX_PACKAGE_UNCOMPRESSED_BYTES: u64 = 10 * 1024 * 1024;
-/// Maximum `.teza-app` compressed archive size accepted from disk/network (12 MiB).
 pub const MAX_PACKAGE_ARCHIVE_BYTES: u64 = 12 * 1024 * 1024;
-/// Maximum size of any single file inside a package (5 MiB).
 pub const MAX_SINGLE_FILE_BYTES: u64 = 5 * 1024 * 1024;
-/// Maximum raw ZIP Central Directory entries (including directory entries).
 const MAX_ZIP_RAW_ENTRIES: usize = 400;
 
-/// In-memory verified Mini App package contents.
 #[derive(Debug, Clone)]
 pub struct PackedMiniApp {
     pub manifest: MiniAppManifest,
-    /// Lowercase 64-hex SHA-256 digest of the canonical `.teza-app` archive bytes.
     pub sha256: String,
     pub total_uncompressed_bytes: u64,
     pub file_count: usize,
-    /// Normalized relative POSIX path -> raw file bytes.
     pub files: BTreeMap<String, Vec<u8>>,
 }
 
-/// Metadata returned when packing a draft/directory into a `.teza-app` file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackedMiniAppInfo {
@@ -50,7 +38,6 @@ pub struct PackedMiniAppInfo {
     pub output_path: PathBuf,
 }
 
-/// Metadata returned when unpacking a `.teza-app` archive to an isolated install directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnpackedMiniAppSummary {
@@ -60,10 +47,6 @@ pub struct UnpackedMiniAppSummary {
     pub file_count: usize,
     pub dest_dir: PathBuf,
 }
-
-// ============================================================================
-// Pure Rust FIPS 180-4 SHA-256
-// ============================================================================
 
 const SHA256_H0: [u32; 8] = [
     0x6a09_e667,
@@ -89,7 +72,6 @@ const SHA256_K: [u32; 64] = [
     0xc671_78f2,
 ];
 
-/// Streaming FIPS 180-4 SHA-256 hasher.
 #[derive(Debug, Clone)]
 pub struct Sha256Hasher {
     state: [u32; 8],
@@ -251,7 +233,6 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(out)
 }
 
-/// Validates that `expected` is a 64-char hex digest and matches `actual` in constant time.
 pub fn verify_sha256_hex(actual: &str, expected: &str) -> bool {
     let a = actual.trim().to_ascii_lowercase();
     let e = expected.trim().to_ascii_lowercase();
@@ -263,10 +244,6 @@ pub fn verify_sha256_hex(actual: &str, expected: &str) -> bool {
     }
     constant_time_eq(a.as_bytes(), e.as_bytes())
 }
-
-// ============================================================================
-// Pure Rust IEEE CRC-32 + RFC 1951 Bounded Inflate
-// ============================================================================
 
 pub fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
@@ -388,7 +365,6 @@ impl CanonicalHuffman {
             });
         }
 
-        // Check for oversubscribed Huffman tree.
         let mut left: i32 = 1;
         for &count in counts.iter().take(max_bits as usize + 1).skip(1) {
             left = (left << 1) - i32::from(count);
@@ -441,7 +417,6 @@ impl CanonicalHuffman {
     }
 }
 
-/// Decompresses a raw RFC 1951 Deflate stream while enforcing an immediate ceiling `max_out`.
 pub fn inflate_raw_bounded(src: &[u8], max_out: usize) -> Result<Vec<u8>> {
     const LENGTH_BASE: [usize; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
@@ -471,7 +446,6 @@ pub fn inflate_raw_bounded(src: &[u8], max_out: usize) -> Result<Vec<u8>> {
 
         match btype {
             0 => {
-                // Stored uncompressed block
                 let len = reader.read_aligned_u16_le()?;
                 let nlen = reader.read_aligned_u16_le()?;
                 if len != !nlen {
@@ -606,10 +580,6 @@ pub fn inflate_raw_bounded(src: &[u8], max_out: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-// ============================================================================
-// ZIP Archive Reader & Writer (`.teza-app`)
-// ============================================================================
-
 fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
     let s = buf.get(off..off + 2)?;
     Some(u16::from_le_bytes([s[0], s[1]]))
@@ -622,7 +592,6 @@ fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
 
 fn is_zip_symlink_entry(version_made_by: u16, external_attr: u32) -> bool {
     let host_os = version_made_by >> 8;
-    // Unix (3) or macOS/Darwin (19): top 16 bits hold POSIX st_mode.
     if host_os == 3 || host_os == 19 {
         let mode = (external_attr >> 16) & 0o170_000;
         if mode == 0o120_000 {
@@ -632,7 +601,6 @@ fn is_zip_symlink_entry(version_made_by: u16, external_attr: u32) -> bool {
     false
 }
 
-/// Validates and parses a `.teza-app` / `.zip` archive in memory with full security guards.
 pub fn parse_teza_app_zip_bytes(zip_bytes: &[u8]) -> Result<PackedMiniApp> {
     parse_teza_app_zip_bytes_with_options(zip_bytes, ManifestValidationOptions::default())
 }
@@ -732,7 +700,6 @@ pub fn parse_teza_app_zip_bytes_with_options(
             bail!("Từ chối symlink bên trong gói .teza-app: '{raw_name}'");
         }
 
-        // Directory entry (trailing '/'): validate its path safety, then skip creating empty files.
         if raw_name.ends_with('/') {
             let trimmed_dir = raw_name.trim_end_matches('/');
             if !trimmed_dir.is_empty() {
@@ -843,7 +810,6 @@ pub fn parse_teza_app_zip_bytes_with_options(
     })
 }
 
-/// Validates a canonical file map (`manifest.json`, `entry`, `icon`, limits) and returns the manifest.
 pub fn validate_package_file_map(
     files: &BTreeMap<String, Vec<u8>>,
     options: ManifestValidationOptions,
@@ -900,16 +866,10 @@ pub fn validate_package_file_map(
     Ok(manifest)
 }
 
-/// Deterministically builds a standard `.teza-app` (ZIP, method 0 STORED, UTF-8 names) byte vector.
-///
-/// Using deterministic sorted entry order and a fixed DOS timestamp guarantees identical inputs
-/// always yield the exact same `SHA-256` digest across machines and runs.
 pub fn build_teza_app_zip_bytes(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>> {
     build_teza_app_zip_bytes_with_options(files, ManifestValidationOptions::default())
 }
 
-/// Deterministically writes a standard ZIP archive (method 0 STORED, UTF-8 names, fixed DOS timestamp)
-/// from an ordered sequence of `(relative_posix_path, raw_bytes)` entries.
 pub fn build_stored_zip_bytes<'a, I>(entries: I) -> Result<Vec<u8>>
 where
     I: IntoIterator<Item = (&'a str, &'a [u8])>,
@@ -918,7 +878,6 @@ where
     let mut central_dir = Vec::new();
     let mut entry_count_usize: usize = 0;
 
-    // Fixed DOS date/time: 1980-01-01 00:00:00 for 100% deterministic SHA-256.
     const DOS_TIME: u16 = 0;
     const DOS_DATE: u16 = 0x0021;
     const UTF8_FLAG: u16 = 0x0800;
@@ -933,38 +892,35 @@ where
         let lfh_offset = u32::try_from(out.len())
             .map_err(|_| anyhow!("Vị trí Local File Header vượt quá ZIP32"))?;
 
-        // Local File Header (30 bytes + filename)
         out.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
-        out.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        out.extend_from_slice(&20u16.to_le_bytes());
         out.extend_from_slice(&UTF8_FLAG.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // method: 0 (STORED)
+        out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&DOS_TIME.to_le_bytes());
         out.extend_from_slice(&DOS_DATE.to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&data_len.to_le_bytes());
         out.extend_from_slice(&data_len.to_le_bytes());
         out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(name_bytes);
         out.extend_from_slice(content);
 
-        // Central Directory Header (46 bytes + filename)
         central_dir.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
-        central_dir.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // Unix + 2.0
+        central_dir.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
         central_dir.extend_from_slice(&20u16.to_le_bytes());
         central_dir.extend_from_slice(&UTF8_FLAG.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // method: 0
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
         central_dir.extend_from_slice(&DOS_TIME.to_le_bytes());
         central_dir.extend_from_slice(&DOS_DATE.to_le_bytes());
         central_dir.extend_from_slice(&crc.to_le_bytes());
         central_dir.extend_from_slice(&data_len.to_le_bytes());
         central_dir.extend_from_slice(&data_len.to_le_bytes());
         central_dir.extend_from_slice(&name_len.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk start
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        // Regular file 0o100644 in upper 16 bits
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
         central_dir.extend_from_slice(&((0o100_644u32) << 16).to_le_bytes());
         central_dir.extend_from_slice(&lfh_offset.to_le_bytes());
         central_dir.extend_from_slice(name_bytes);
@@ -980,15 +936,14 @@ where
 
     out.extend_from_slice(&central_dir);
 
-    // End of Central Directory Record (22 bytes)
     out.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
-    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
-    out.extend_from_slice(&0u16.to_le_bytes()); // start disk
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&entry_count.to_le_bytes());
     out.extend_from_slice(&entry_count.to_le_bytes());
     out.extend_from_slice(&cd_size.to_le_bytes());
     out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out.extend_from_slice(&0u16.to_le_bytes());
 
     Ok(out)
 }
@@ -1001,8 +956,6 @@ pub fn build_teza_app_zip_bytes_with_options(
     build_stored_zip_bytes(files.iter().map(|(k, v)| (k.as_str(), v.as_slice())))
 }
 
-/// Recursively reads a local Mini App directory (rejecting all symlinks & enforcing caps),
-/// validates `manifest.json`, and returns both the parsed package and canonical `.teza-app` bytes.
 pub fn load_miniapp_from_dir(dir: &Path) -> Result<(PackedMiniApp, Vec<u8>)> {
     load_miniapp_from_dir_with_options(dir, ManifestValidationOptions::default())
 }
@@ -1126,7 +1079,6 @@ fn collect_dir_files_recursive(
     Ok(())
 }
 
-/// Packs a local Mini App draft directory into a deterministic `.teza-app` ZIP file atomically.
 pub fn pack_draft_to_teza_app(draft_dir: &Path, out_path: &Path) -> Result<PackedMiniAppInfo> {
     let (packed, archive_bytes) = load_miniapp_from_dir(draft_dir)?;
 
@@ -1165,8 +1117,6 @@ pub fn pack_draft_to_teza_app(draft_dir: &Path, out_path: &Path) -> Result<Packe
     })
 }
 
-/// Loads either a `.teza-app`/`.zip` archive OR a local directory into a verified `PackedMiniApp`
-/// plus canonical `.teza-app` archive bytes.
 pub fn load_local_miniapp_package(source_path: &Path) -> Result<(PackedMiniApp, Vec<u8>)> {
     let meta = fs::symlink_metadata(source_path)
         .with_context(|| format!("Không tìm thấy nguồn Mini App: {}", source_path.display()))?;
@@ -1191,7 +1141,6 @@ pub fn load_local_miniapp_package(source_path: &Path) -> Result<(PackedMiniApp, 
     Ok((packed, bytes))
 }
 
-/// Safely unpacks a `.teza-app` archive into `dest_dir`, verifying `expected_sha256` if provided.
 pub fn unpack_teza_app_to_dir(
     archive_path: &Path,
     dest_dir: &Path,
@@ -1213,7 +1162,6 @@ pub fn unpack_teza_app_to_dir(
     unpack_teza_app_bytes_to_dir(&archive_bytes, dest_dir, expected_sha256)
 }
 
-/// Safely unpacks in-memory `.teza-app` archive bytes into `dest_dir`.
 pub fn unpack_teza_app_bytes_to_dir(
     archive_bytes: &[u8],
     dest_dir: &Path,
@@ -1303,9 +1251,7 @@ mod tests {
 
     type RawZipEntry<'a> = (&'a str, u16, u32, u16, &'a [u8], u32, u32);
 
-    /// Craft a raw ZIP entry with arbitrary entry name, method, external attributes, and payload.
     fn craft_raw_zip(entries: &[RawZipEntry<'_>]) -> Vec<u8> {
-        // tuple: (name, method, external_attr, version_made_by, payload, crc, declared_uncompressed)
         let mut out = Vec::new();
         let mut cd = Vec::new();
         for &(name, method, ext_attr, vmb, payload, crc, uncomp_len) in entries {
@@ -1391,23 +1337,10 @@ mod tests {
 
     #[test]
     fn inflate_handles_fixed_huffman_and_blocks_zip_bomb() {
-        // Raw RFC 1951 fixed-Huffman deflate stream for "hello hello hello hello hello"
-        // Using a stored deflate block (BTYPE=00) + fixed-Huffman block (BTYPE=01) with LZ77 repeat:
-        // First test fixed Huffman literal "Hello" -> encoded bits verified via standard stream:
-        // Known RFC 1951 raw deflate of b"Hello, Teza Mini Apps! Hello, Teza Mini Apps!"
-        // Let's also verify a stored RFC 1951 block + an RLE bomb that repeats 'A' 1024 times!
-        // Stored block: BFINAL=1, BTYPE=00 -> header byte 0x01, LEN=5, NLEN=!5, "hello"
         let stored_deflate = [0x01, 0x05, 0x00, 0xfa, 0xff, b'h', b'e', b'l', b'l', b'o'];
         assert_eq!(inflate_raw_bounded(&stored_deflate, 16).unwrap(), b"hello");
         assert!(inflate_raw_bounded(&stored_deflate, 4).is_err());
 
-        // Fixed-Huffman deflate encoding literal 'A' followed by length=258, dist=1 repeated 20 times:
-        // In fixed Huffman:
-        // - BFINAL=1 (1 bit: 1), BTYPE=01 (2 bits: 1, 0)
-        // - literal 'A' (65): 8-bit code = 0x30 + 65 = 0x71 = 0b0111_0001 -> reversed LSB-first
-        // - sym 285 (len=258, 0 extra bits): 8-bit code = 0b1100_0101 (192 + 5 = 197) -> reversed LSB-first
-        // - dist 0 (dist=1, 0 extra bits): 5-bit code 0b00000
-        // - EOB 256: 7-bit code 0b0000000
         struct BitWriter {
             bytes: Vec<u8>,
             cur: u8,
@@ -1452,14 +1385,14 @@ mod tests {
         }
 
         let mut bw = BitWriter::new();
-        bw.push_lsb(1, 1); // BFINAL=1
-        bw.push_lsb(1, 2); // BTYPE=01 (fixed Huffman)
-        bw.push_msb(0x30 + u32::from(b'A'), 8); // literal 'A'
+        bw.push_lsb(1, 1);
+        bw.push_lsb(1, 2);
+        bw.push_msb(0x30 + u32::from(b'A'), 8);
         for _ in 0..10 {
-            bw.push_msb(0b1100_0101, 8); // sym 285 => len 258
-            bw.push_msb(0, 5); // dist 0 => dist 1
+            bw.push_msb(0b1100_0101, 8);
+            bw.push_msb(0, 5);
         }
-        bw.push_msb(0, 7); // sym 256 => EOB
+        bw.push_msb(0, 7);
         let compressed = bw.finish();
         assert!(compressed.len() < 30);
 
@@ -1467,10 +1400,8 @@ mod tests {
         assert_eq!(expanded.len(), 1 + 10 * 258);
         assert!(expanded.iter().all(|&b| b == b'A'));
 
-        // Streaming zip-bomb defense aborts immediately when ceiling is smaller than decompressed output!
         assert!(inflate_raw_bounded(&compressed, 500).is_err());
 
-        // Cross-verify our crafted compressed stream also decodes identically in zalo_core's flate2 ZIP reader!
         let crc = crc32_ieee(&expanded);
         let zip = craft_raw_zip(&[(
             "bomb.txt",
@@ -1490,7 +1421,6 @@ mod tests {
         use base64::engine::general_purpose::STANDARD as B64;
         use base64::Engine as _;
 
-        // Real RFC 1951 BTYPE=10 (dynamic Huffman) stream generated by zlib level 9.
         let compressed = B64
             .decode("7cy9CsIwEADgVzlvPoL132xCBxe34CIOR3uVQ3IUEgup+O7ia0imb/uCzAwXNYXTOEJbjKN2cH4NQ2SDICkv4KqSjaMk8dCyPeBZIP/s2EGoQQ1qUIP/Cd6oPXqczGWZ2fXFkHBC3xBqlpjQ3xpa0Zo2tKUd7elAR2qW988X")
             .unwrap();
@@ -1505,10 +1435,8 @@ mod tests {
         let decoded = inflate_raw_bounded(&compressed, 4096).unwrap();
         assert_eq!(decoded, expected.as_bytes());
 
-        // Zip-bomb cap also halts dynamic Huffman streams mid-decompression!
         assert!(inflate_raw_bounded(&compressed, 100).is_err());
 
-        // Full `.teza-app` ZIP containing a method-8 dynamic Huffman entry parses & verifies CRC-32!
         let m = minimal_files();
         let manifest_b = &m["manifest.json"];
         let html_b = &m["index.html"];
@@ -1538,12 +1466,10 @@ mod tests {
         assert_eq!(info1.file_count, 3);
         assert_eq!(info1.sha256.len(), 64);
 
-        // Deterministic packing yields identical SHA-256.
         let out_pkg2 = dir.join("sample2.teza-app");
         let info2 = pack_draft_to_teza_app(&draft_dir, &out_pkg2).unwrap();
         assert_eq!(info1.sha256, info2.sha256);
 
-        // Cross-check compatibility with zalo_core's ZIP reader.
         let raw_zip = fs::read(&out_pkg).unwrap();
         let extracted_manifest =
             zalo_core::ai::extract_file_from_zip_bytes(&raw_zip, "manifest.json").unwrap();
@@ -1551,13 +1477,11 @@ mod tests {
             .unwrap()
             .contains("vn.teza.sample"));
 
-        // Unpack with valid SHA-256 succeeds.
         let dest = dir.join("installed");
         let unpacked = unpack_teza_app_to_dir(&out_pkg, &dest, Some(&info1.sha256)).unwrap();
         assert_eq!(unpacked.sha256, info1.sha256);
         assert!(dest.join("index.html").is_file());
 
-        // Flipping 1 byte causes SHA-256 tamper rejection!
         let mut tampered = raw_zip;
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
@@ -1574,7 +1498,6 @@ mod tests {
         let html_b = &m["index.html"];
         let icon_b = &m["icon.svg"];
 
-        // 1. Zip-slip (`../evil.txt`), absolute path (`/etc/passwd`), Windows drive (`C:/evil.txt`)
         for bad_name in ["../evil.txt", "/etc/passwd", "C:/evil.txt", "a\\b.txt"] {
             let zip = craft_raw_zip(&[
                 ("manifest.json", 0, 0o100_644 << 16, (3 << 8) | 20, manifest_b, crc32_ieee(manifest_b), manifest_b.len() as u32),
@@ -1586,7 +1509,6 @@ mod tests {
             );
         }
 
-        // 2. POSIX symlink entry (0o120777)
         let symlink_zip = craft_raw_zip(&[
             ("manifest.json", 0, 0o100_644 << 16, (3 << 8) | 20, manifest_b, crc32_ieee(manifest_b), manifest_b.len() as u32),
             ("index.html", 0, 0o100_644 << 16, (3 << 8) | 20, html_b, crc32_ieee(html_b), html_b.len() as u32),
@@ -1595,21 +1517,18 @@ mod tests {
         ]);
         assert!(parse_teza_app_zip_bytes(&symlink_zip).is_err());
 
-        // 3. > 200 files cap
         let mut too_many = minimal_files();
         for i in 0..200 {
             too_many.insert(format!("assets/f{i}.txt"), b"ok".to_vec());
         }
         assert!(build_teza_app_zip_bytes(&too_many).is_err());
 
-        // 4. Lying uncompressed size header (> 10 MiB total)
         let bomb_zip = craft_raw_zip(&[
             ("manifest.json", 0, 0o100_644 << 16, (3 << 8) | 20, manifest_b, crc32_ieee(manifest_b), manifest_b.len() as u32),
             ("index.html", 0, 0o100_644 << 16, (3 << 8) | 20, html_b, crc32_ieee(html_b), 11 * 1024 * 1024),
         ]);
         assert!(parse_teza_app_zip_bytes(&bomb_zip).is_err());
 
-        // 5. Forbidden executable extensions rejected in both ZIP and file maps (P1-4)
         for bad_ext in ["payload.exe", "assets/helper.dll", "run.bat", "setup.ps1", "drop.vbs"] {
             let exe_zip = craft_raw_zip(&[
                 ("manifest.json", 0, 0o100_644 << 16, (3 << 8) | 20, manifest_b, crc32_ieee(manifest_b), manifest_b.len() as u32),

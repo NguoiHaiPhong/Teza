@@ -1,5 +1,4 @@
 export const vi = {
-  // General & Navigation
   close: "Đóng",
   cancel: "Hủy",
   save: "Lưu",
@@ -18,7 +17,6 @@ export const vi = {
   lockApp: "Khóa ứng dụng",
   lockAppShortcut: "Khóa ứng dụng (Ctrl+L)",
 
-  // Built-in rail folders & thread list
   folderAll: "Tất cả",
   folderUnread: "Chưa đọc",
   folderDirect: "Cá nhân",
@@ -46,7 +44,6 @@ export const vi = {
   today: "Hôm nay",
   yesterday: "Hôm qua",
 
-  // Chat workspace & header
   selectConversationPrompt: "Chọn một cuộc trò chuyện để bắt đầu",
   directChatLabel: "Trò chuyện 1-1",
   groupMembersCount: "{count} thành viên",
@@ -78,7 +75,6 @@ export const vi = {
   openDomain: "Mở {domain}",
   loadingDomain: "Đang tải {domain}...",
 
-  // Context menu & Right drawer
   pinThread: "Ghim lên đầu",
   unpinThread: "Bỏ ghim hội thoại",
   pinShort: "Ghim",
@@ -126,7 +122,6 @@ export const vi = {
   noFilesYet: "Chưa có tệp nào",
   noLinksYet: "Chưa có liên kết nào",
 
-  // Composer
   composerPlaceholder: "Nhập tin nhắn...",
   composerCaptionPlaceholder: "Thêm chú thích cho tệp đính kèm...",
   composerAttachTitle: "Đính kèm tệp hoặc hình ảnh (tối đa 100 MB)",
@@ -166,7 +161,6 @@ export const vi = {
   replyingTo: "Đang trả lời",
   enterToNewlineHint: "Nhập chú thích bên dưới rồi nhấn Enter để gửi",
 
-  // Message Bubble
   stickerAlt: "Nhãn dán",
   photoAlt: "Hình ảnh",
   ecardAlt: "Thiệp điện tử",
@@ -213,7 +207,6 @@ export const vi = {
   deleteOnDevice: "Xóa phía tôi",
   originalMessageFallback: "Tin nhắn gốc",
 
-  // Nav Drawer
   statusOnline: "Đã kết nối trực tuyến",
   statusConnecting: "Đang kết nối...",
   statusReconnecting: "Đang kết nối lại...",
@@ -233,7 +226,6 @@ export const vi = {
   checkUpdatesMenu: "Kiểm tra cập nhật",
   logoutMenu: "Đăng xuất",
 
-  // Settings Modal
   tabNotifications: "Thông báo & Âm thanh",
   tabAppearance: "Giao diện & Chat",
   tabFolders: "Thư mục hội thoại",
@@ -243,7 +235,6 @@ export const vi = {
   tabAccount: "Tài khoản",
   tabSystem: "Hệ thống & Phím tắt",
 
-  // Settings: Appearance & Language
   uiLanguageHeading: "Ngôn ngữ giao diện (Language Pack)",
   uiLanguageDesc: "Thay đổi ngôn ngữ hiển thị toàn ứng dụng và tự động đồng bộ ngôn ngữ đích khi dịch hội thoại.",
   themeHeading: "Chủ đề màu sắc",
@@ -265,7 +256,6 @@ export const vi = {
   stickerSuggestSendTitle: "Nhấn để gửi nhãn dán ngay",
   stickerSuggestDismiss: "Ẩn gợi ý nhãn dán (Esc)",
 
-  // Settings: Folders & WebApps
   foldersSectionHeading: "Thư mục phân loại hội thoại",
   customFoldersCountText: "Đang có {count} thư mục tùy chỉnh",
   customFoldersCountDesc: "Tạo thư mục theo loại hội thoại, lọc tin chưa đọc, hoặc đồng bộ thẻ từ máy chủ",
@@ -298,7 +288,6 @@ export const vi = {
   webappErrNoName: "Vui lòng nhập tên hiển thị cho Web App",
   webappErrBadUrl: "URL phải hợp lệ (hỗ trợ http:// hoặc https://)",
 
-  // Settings: Translate, Notifications, System, Account
   translateConfigHeading: "Cấu hình dịch tin nhắn",
   translateConfigTitle: "Dịch thuật tin nhắn tự động",
   translateConfigSummary: "Nhà cung cấp: {provider} · Ngôn ngữ mặc định: {lang} · Tự chọn theo ngôn ngữ giao diện: {uiLang}",
@@ -350,7 +339,6 @@ export const vi = {
   updateNowBtn: "Cập nhật ngay",
   checkBtn: "Kiểm tra",
 
-  // Notify Toast & Passcode Screen & QR Login
   notifyClickHint: "Teza · Bấm để mở hội thoại",
   notifyCloseTitle: "Đóng thông báo",
   lockScreenTitle: "Teza đang được khóa",
@@ -369,7 +357,6 @@ export const vi = {
   qrRelayBtn: "Mạng Relay",
   qrPreviewBtn: "Xem trước giao diện",
 
-  // App extra UI labels
   backToAllThreads: "Quay lại Tất cả hội thoại",
   myCloudShort: "Cloud của tôi",
   groupMembersLine: "Nhóm · {count} thành viên",
@@ -390,7 +377,6 @@ export const vi = {
   jumpToMsgTitle: "Nhảy tới tin nhắn trong đoạn chat",
   sendErrorFallback: "Gửi thất bại",
 
-  // MessageBubble & Composer extras
   viewProfileTitle: "Xem thông tin tài khoản",
   reactToggleRemoveTitle: "Bấm để bỏ cảm xúc",
   reactWithTitle: "Thả {emoji}",
@@ -438,7 +424,6 @@ export const vi = {
   emojiCatWork: "Công việc",
   emojiCatActivities: "Hoạt động",
 
-  // Settings: Notifications, Network & Account
   notifyGeneralHeading: "Thông báo chung & Âm thanh",
   notifyEnableLabel: "Bật thông báo Desktop",
   notifyEnableDesc: "Hiển thị thông báo khi có tin nhắn mới",
@@ -500,7 +485,6 @@ export const vi = {
   viewProfileBtn: "Xem hồ sơ",
   logoutAccountBtn: "Đăng xuất khỏi tài khoản",
 
-  // Translate Modal
   translateModalTitle: "Cài đặt dịch thuật tin nhắn",
   translateProviderLabel: "Công cụ dịch tin nhắn",
   translateProviderDeeplTitle: "DeepL API",
@@ -533,7 +517,6 @@ export const vi = {
   viewMemberProfileTitle: "Xem thông tin tài khoản",
   saveSettingsBtn: "Lưu cài đặt",
 
-  // Other Modals
   addMembersModalTitle: "Thêm thành viên · {title}",
   filterFriendsPlaceholder: "Lọc bạn bè theo tên...",
   searchPhoneShortPlaceholder: "Hoặc nhập SĐT tìm người mới...",
@@ -649,7 +632,6 @@ export const vi = {
   prevPhotoTitle: "Ảnh trước (←)",
   nextPhotoTitle: "Ảnh tiếp theo (→)",
 
-  // Web App Hub
   webappMenuLabel: "Mini Apps",
   webappHubTitle: "Quản lý & mở Web App",
   webappHubSubtitle: "Chọn ứng dụng web để mở nhúng trực tiếp trong khung Teza hoặc trình duyệt ngoài",
@@ -661,7 +643,6 @@ export const vi = {
   webappCountSubtitle: "{count} ứng dụng web đã tích hợp",
   webappNoMatch: "Không tìm thấy Web App phù hợp",
 
-  // Web App Saved Accounts
   webappAccountsBtn: "Tài khoản",
   webappAccountsBtnTitle: "Quản lý tài khoản đã lưu & tự động điền",
   webappAccountsPanelTitle: "Tài khoản đã lưu",
@@ -702,7 +683,6 @@ export const vi = {
   webappAccountsOriginMismatchBadge: "Khác địa chỉ ({origin})",
   webappAccountsConfirmDelete: "Xóa?",
 
-  // Screenshot capture & editor
   composerScreenshotTitle: "Chụp & chỉnh sửa màn hình",
   screenshotMenuHideWindow: "Chụp không kèm cửa sổ Teza",
   screenshotMenuIncludeWindow: "Chụp kèm cửa sổ Teza",
@@ -775,7 +755,6 @@ export const vi = {
   captureHotkeyErrKey: "Chỉ hỗ trợ phím chính A-Z, 0-9, F1-F12 hoặc PrintScreen",
   captureHotkeyErrDuplicate: "Hai phím tắt chụp ảnh không được trùng nhau",
 
-  // Retro emoticons & emoji style
   emojiStyleHeading: "Phong cách Emoji",
   emojiStyleRetro: "Retro (Cổ điển động)",
   emojiStyleSystem: "Hệ thống (Mặc định)",
@@ -783,7 +762,6 @@ export const vi = {
   emojiCatRetro: "Retro Cổ điển",
   retroShortcutHint: "Gõ tắt :), :D, :)), =)), :((, ;), >:), :-*, B-)...",
 
-  // File download progress & completion popup
   downloadInProgress: "Đang tải tệp...",
   downloadChoosingLocation: "Đang chọn nơi lưu...",
   downloadCompleteTitle: "Tải tệp hoàn tất",
@@ -793,7 +771,6 @@ export const vi = {
   downloadExecutableBlocked:
     "Tệp thực thi không được mở trực tiếp vì lý do an toàn. Hãy mở thư mục để kiểm tra.",
 
-  // Calling & audio devices
   callVoiceTitle: "Gọi thoại",
   callDisabledRelayTooltip: "Không thể gọi khi đang bật Relay (cần mạng trực tiếp)",
   callAlreadyActiveTooltip: "Đang có cuộc gọi khác đang diễn ra",
@@ -936,7 +913,6 @@ export const vi = {
     "Lịch sử cũ được bảo vệ: {size} (không tính vào hạn mức cache)",
   storageRefreshStats: "Làm mới thống kê",
 
-  // Cloud Storage (Google Drive E2EE & Storage Manager)
   gdriveOAuthToggle: "Cấu hình OAuth nâng cao (Dành cho nhà phát triển)",
   gdriveClientIdLabel: "Google OAuth Client ID",
   gdriveClientIdPlaceholder: "Ví dụ: 1234567890-xxxx.apps.googleusercontent.com",
@@ -1032,7 +1008,6 @@ export const vi = {
   gdriveLocalAndCloudBadge: "Cục bộ + Cloud",
   gdriveCloudOnlyBadge: "Chỉ trên Cloud",
 
-  // Friend & Group Management
   friendRequestsMenu: "Lời mời kết bạn",
   friendRequestsTitle: "Lời mời kết bạn",
   friendRequestsReceivedTab: "Đã nhận",
@@ -1086,7 +1061,6 @@ export const vi = {
   socialConfirmActionBtn: "Xác nhận",
   socialCancelBtn: "Hủy",
 
-  // Media save context menu & Automation / AI / Scheduler / Local API
   saveImageMenu: "Lưu hình ảnh",
   saveVideoMenu: "Lưu video",
   saveVoiceMenu: "Lưu tin nhắn thoại",
@@ -1108,7 +1082,6 @@ export const vi = {
   aiSummaryRetryBtn: "Tóm tắt lại",
   aiSummarySettingsBtn: "Cài đặt AI",
 
-  // Korean search, +82 phone lookup & full poll actions
   findUserCountryCodeLabel: "Mã quốc gia",
   findUserCountryOverrideHint: "Nhập +... để dùng mã quốc gia tùy chỉnh",
   findUserEmptyPhoneError: "Vui lòng nhập số điện thoại cần tìm",
@@ -1124,7 +1097,6 @@ export const vi = {
   pollTotalVotes: "{count} lượt chọn",
   pollLoadingOptionsHint: "Đang tải các lựa chọn bình chọn...",
 
-  // Outbox & multi-file attachment staging
   sendFailedPrefix: "[Gửi lỗi]",
   threadFailedMessagesTooltip: "{count} tin nhắn gửi lỗi — mở cuộc trò chuyện để thử lại",
   sendFailedInThreadToast: "Không thể gửi tin nhắn trong {title}: {error}",
@@ -1138,7 +1110,6 @@ export const vi = {
   composerAttachmentEmptyError: "Tệp đính kèm rỗng (0 byte)",
   composerAttachmentTooLargeError: "Tệp \"{name}\" quá lớn ({size}, tối đa {maxMb} MB)",
 
-  // Local received sticker blocking
   blockedStickerHiddenPill: "Đã ẩn nhãn dán bị chặn",
   blockedStickerShowOnce: "Xem tạm",
   blockedStickerHideAgain: "Ẩn lại",
@@ -1159,13 +1130,11 @@ export const vi = {
   blockedStickersKindPack: "Bộ nhãn dán",
   blockedStickersClearAll: "Bỏ chặn tất cả",
 
-  // Outside update banner & rail button
   updateBannerText: "Đã có phiên bản Teza mới v{version}",
   updateLaterTitle: "Để sau",
   railUpdateLabel: "Cập nhật",
   railUpdateTooltip: "Cập nhật Teza lên phiên bản mới v{version}",
 
-  // Round-2 UX workflow fixes (Automation, Modals, Lock, Chat)
   schedAttachmentLabel: "Tệp / ảnh đính kèm (tùy chọn)",
   schedAttachFileBtn: "Chọn tệp / ảnh",
   schedChangeAttachmentBtn: "Đổi tệp",
@@ -1240,7 +1209,6 @@ export const vi = {
   gdriveVaultLockedNotice: "Đã khóa kho E2EE và xóa khóa khỏi bộ nhớ tạm.",
   navSchedulesAttentionTitle: "{count} tin nhắn hẹn giờ cần xử lý",
 
-  // ZeroClaw Teza MCP Bridge & 2-Axis Permissions
   aiPermSectionTitle: "Phân quyền 2 trục cho ZeroClaw (Teza MCP)",
   aiPermSectionSubtitle:
     "Tách riêng quyền thao tác với dữ liệu Teza và quyền chạy công cụ trên Windows. Luôn lưu cài đặt để áp dụng.",
@@ -1337,7 +1305,6 @@ export const vi = {
   aiComposeDraftToast:
     "Teza AI đã soạn bản nháp cho {title} — hãy kiểm tra và bấm Enter để gửi.",
 
-  // Recalled Message Archive
   recalledArchivedBadge: "Đã thu hồi",
   recalledArchivedTooltip:
     "Tin nhắn này đã bị thu hồi — Teza giữ lại bản lưu cục bộ của nội dung gốc.",
@@ -1367,7 +1334,6 @@ export const vi = {
   recalledHiddenJumpNotice: "Tin nhắn này đã bị thu hồi và đang bị ẩn theo chế độ hiển thị.",
   recalledCountInChatBadge: "{count} tin đã thu hồi",
 
-  // Obsidian Vault MCP
   aiObsidianVaultTitle: "Kho ghi chú Obsidian (Obsidian Vault)",
   aiObsidianVaultConnected: "Đã gắn 4 công cụ Obsidian",
   aiObsidianVaultDesc:
@@ -1376,7 +1342,6 @@ export const vi = {
   aiObsidianVaultClearBtn: "Gỡ liên kết Obsidian Vault",
   aiObsidianVaultClearShort: "Gỡ",
 
-  // Background AI Assistant UX
   aiBackgroundRunningShort: "Đang chạy",
   aiBackgroundDoneShort: "Mới",
   aiRailBackgroundRunningTooltip: "Teza AI đang xử lý yêu cầu ở nền...",
@@ -1396,7 +1361,6 @@ export const vi = {
   aiSafeToolsDescElevated:
     "Khi bật, ZeroClaw có thể tự tra cứu web (DuckDuckGo), đọc nội dung trang web, tính toán và tra cứu bộ nhớ. Quyền tệp và lệnh hệ thống tuân theo mức phân quyền Trục 2 bạn chọn bên dưới.",
 
-  // Audit UX Polish (Folders, Sidebar, Drawer, Settings, Schedules)
   folderErrEmptyName: "Vui lòng nhập tên thư mục",
   folderSavedStatus: "Đã lưu thư mục \"{name}\"",
   folderSyncedStatus: "Đã đồng bộ {count} thư mục phân loại từ tài khoản",
@@ -1544,7 +1508,6 @@ export const vi = {
   hiddenChatPinResetBtn: "Đặt lại PIN & bỏ ẩn tất cả",
   hiddenChatPinResetConfirmPrompt: "Bỏ ẩn mọi cuộc trò chuyện và xóa mã PIN?",
 
-  // Dynamic large file upload & progress (Gói 3)
   composerAttachMenuLabel: "Đính kèm tệp / hình ảnh",
   composerAttachTitleDynamic: "Đính kèm tệp hoặc hình ảnh (tối đa {limit})",
   composerAttachmentTooLargeDynamicError: "Tệp \"{name}\" quá lớn ({size}, tối đa {limit})",
@@ -1555,7 +1518,6 @@ export const vi = {
   uploadProgressCancelTitle: "Hủy tải tệp lên",
   uploadProgressCancelled: "Đã hủy tải tệp lên",
 
-  // Voice recorder (Gói 4)
   composerVoiceRecordTitle: "Ghi âm tin nhắn thoại",
   voiceRecorderRecording: "Đang ghi âm",
   voiceRecorderPaused: "Đã tạm dừng",
@@ -1590,7 +1552,6 @@ export const vi = {
   voiceRecorderErrGenericHint:
     "Đã xảy ra lỗi khi khởi tạo micro. Hãy kiểm tra thiết bị âm thanh và thử lại.",
 
-  // Pre-send draft translation
   composerDraftTranslateTitle: "Dịch tin nhắn trước khi gửi (Ctrl+Shift+T)",
   draftTranslateRegionLabel: "Dịch tin nhắn trước khi gửi",
   draftTranslateTitle: "Dịch trước khi gửi",
@@ -1629,7 +1590,6 @@ export const vi = {
   draftTranslateUndoNotice: "Đã thay bản nháp bằng bản dịch",
   draftTranslateUndoBtn: "Hoàn tác",
 
-  // Group creation & basic group administration (Gói 5)
   createGroupBtnTitle: "Tạo nhóm mới",
   createGroupTitle: "Tạo nhóm mới",
   createGroupCloseAria: "Đóng hộp thoại tạo nhóm",
@@ -1736,7 +1696,6 @@ export const vi = {
   groupRenamedSuccess: "Đã đổi tên nhóm thành \"{name}\".",
   groupAvatarUpdatedSuccess: "Đã cập nhật ảnh đại diện nhóm.",
 
-  // Antigravity CLI (agy acp)
   aiAgyCardTitle: "Antigravity CLI (agy acp)",
   aiAgyCardDesc:
     "Dùng trực tiếp tài khoản Google qua agy acp — không cần khóa API, cài 1 chạm và hỗ trợ phân quyền 2 trục.",
@@ -1835,7 +1794,6 @@ export const vi = {
   aiAgyWelcomeCardRelayBlocked:
     "Tạm khóa khi dùng mạng nội bộ công ty. Hãy dùng khóa API bên cạnh.",
 
-  // Phase A & B: E2EE, Alias, Delete for everyone, Urgency, Link Preview, Typing, Multi-tap Reactions, Poll Voters, Deep Search, Media Store
   youLabel: "Bạn",
   e2eeUnsupportedNotice: "Tin nhắn mã hóa đầu cuối chưa được hỗ trợ trên Teza",
   deleteForEveryone: "Xóa với mọi người",
@@ -1874,7 +1832,6 @@ export const vi = {
   mediaStoreLoading: "Đang tải kho lưu trữ...",
   mediaStoreEmpty: "Không có mục phù hợp.",
 
-  // Left Rail Click-Again Unread Filter
   railUnreadHintClickToFilter: "{label} — Bấm lại để lọc tin chưa đọc",
   railUnreadHintActive: "{label} — Đang lọc chưa đọc (bấm lại để xem tất cả)",
   unreadFilterBanner: "Đang lọc chưa đọc ({count})",
@@ -1883,7 +1840,6 @@ export const vi = {
   unreadFilterEmptyTitle: "Không có hội thoại chưa đọc",
   unreadFilterEmptyDesc: "Tất cả hội thoại trong mục này đã được đọc.",
 
-  // Rich Text Formatting (Zalo PC 26.11.12 + Telegram Markdown)
   rtfToolbarToggleTitle: "Định dạng văn bản (Aa)",
   rtfToolbarAriaLabel: "Thanh công cụ định dạng văn bản",
   rtfBoldTitle: "In đậm (Ctrl+B)",
@@ -1934,7 +1890,6 @@ export const vi = {
   rtfContextSelectAll: "Chọn tất cả",
   rtfContextOpenModal: "Mở khung soạn thảo lớn (Aa)",
 
-  // Teza Mini Apps (Phase 1 + Phase 2)
   retry: "Thử lại",
   sendToMiniApp: "Gửi vào Mini App...",
   pinToBulletinBoard: "Ghim vào Bảng tin Teza",
@@ -1998,7 +1953,6 @@ export const vi = {
   miniAppAiEditPromptPersonal: "Tôi vừa sao chép Mini App \"{name}\" (id nguồn: {sourceAppId}) sang bản nháp \"{draftId}\" (manifest id: {manifestId} v{version}, tệp: {files}). Hãy dùng miniapp_read_draft_file đọc mã nguồn bản nháp này, chỉnh sửa theo yêu cầu dưới đây, kiểm định 0 lỗi bằng miniapp_validate_draft, mở xem trước bằng miniapp_preview_draft và chỉ cài bằng miniapp_pack_and_install khi tôi xác nhận.\n\nYêu cầu chỉnh sửa của tôi: ",
   miniAppAiEditPromptGroup: "Tôi vừa sao chép Mini App nhóm \"{name}\" (id nguồn: {sourceAppId}) sang bản nháp \"{draftId}\" (manifest id: {manifestId} v{version}, tệp: {files}) cho nhóm \"{group}\" (ID: {groupId}). Hãy dùng miniapp_read_draft_file đọc mã nguồn bản nháp này, chỉnh sửa theo yêu cầu dưới đây, kiểm định 0 lỗi bằng miniapp_validate_draft, mở xem trước bằng miniapp_preview_draft và chỉ nộp lên nhóm bằng miniapp_submit_to_group khi tôi xác nhận.\n\nYêu cầu chỉnh sửa của tôi: ",
 
-  // Mini App Store Scaffold
   miniAppStoreSearchPlaceholder: "Tìm kiếm Mini App trong kho (hỗ trợ tiếng Việt không dấu)...",
   miniAppStoreCatAll: "Tất cả",
   miniAppStoreCatPersonal: "Cá nhân",
@@ -2020,7 +1974,6 @@ export const vi = {
   miniAppStoreUrlCleared: "Đã xóa địa chỉ Kho ứng dụng tùy chỉnh.",
   miniAppStoreUrlInvalid: "Địa chỉ Kho ứng dụng phải là URL http:// hoặc https:// hợp lệ.",
 
-  // Mini App Permissions & Post Summary Modal
   miniAppPermModalTitle: "Cấp quyền cho Mini App",
   miniAppPermRequestedHeading: "Quyền yêu cầu",
   miniAppPermBadgeBasic: "Cơ bản",
@@ -2071,7 +2024,6 @@ export const vi = {
   miniAppPostImageCaptionPlaceholder: "Nhập chú thích ngắn kèm ảnh (có thể để trống)...",
   miniAppPostImageSendBtn: "Gửi ảnh vào hội thoại",
 
-  // Group Admin Panel: Group Mini Apps Tab
   groupMiniAppsTabTitle: "Mini Apps của nhóm",
   groupMiniAppUploadActivateBtn: "Tải lên & kích hoạt",
   groupMiniAppInstallOvertimeBtn: "Cài app mẫu Đăng ký tăng ca",
@@ -2110,7 +2062,6 @@ export const vi = {
   groupMiniAppRemovedNotice: "Đã gỡ \"{name}\" khỏi nhóm.",
   groupMiniAppActionError: "Không thể hoàn tất thao tác Mini App của nhóm.",
 
-  // AI Settings: Independent Mini App Builder Toggle
   aiMiniAppBuilderTitle: "Cho phép AI xây dựng Mini App",
   aiMiniAppBuilderActiveBadge: "Đã bật 8 công cụ Mini App",
   aiMiniAppBuilderDesc: "Cho phép Antigravity và ZeroClaw đọc chuẩn SDK, viết mã nguồn Mini App, kiểm định tự động và mở Sandbox Preview trực tiếp mà không cần mở quyền hệ thống S1/S2.",
@@ -2122,11 +2073,9 @@ export const vi = {
   miniAppAiBuilderEnableModalEnabling: "Đang bật quyền...",
   miniAppAiBuilderEnabledToast: "Đã bật 8 công cụ AI xây dựng Mini App.",
 
-  // Teza Mini Apps (Phases 3, 4 & 5)
   miniAppSourceStore: "Teza Store",
   miniAppQuickBuilderBtn: "Tạo nhanh từ mẫu (30 giây)",
 
-  // Phase 3: Interactive Teza Store
   miniAppStoreLoading: "Đang tải danh mục Kho ứng dụng...",
   miniAppStoreEmptyTitle: "Không tìm thấy Mini App phù hợp",
   miniAppStoreEmptyDesc: "Hãy thử từ khóa khác, đổi danh mục hoặc bổ sung nguồn Kho ứng dụng doanh nghiệp.",
@@ -2162,7 +2111,6 @@ export const vi = {
   miniAppStoreAddSourceBtn: "Thêm nguồn Store",
   miniAppStoreUpdateSourceBtn: "Cập nhật nguồn",
 
-  // Phase 4: Teza Hub Driver Setup & Challenge-Response
   groupMiniAppHubUrlLabel: "Địa chỉ máy chủ Teza Hub",
   groupMiniAppHubUrlInvalid: "URL Teza Hub phải bắt đầu bằng http:// hoặc https:// hợp lệ.",
   groupMiniAppHubTokenLabel: "Bearer Token xác thực (chỉ ghi, mã hóa cục bộ)",
@@ -2189,7 +2137,6 @@ export const vi = {
   groupMiniAppHubChallengeVerifiedNotice: "Xác minh quyền Trưởng nhóm thành công (UID: {uid}).",
   groupMiniAppHubChallengeVerifyFailed: "Xác minh chưa thành công. Hãy đảm bảo mã còn hạn và đã được gửi bởi Trưởng/Phó nhóm.",
 
-  // Phase 5: No-Code Form Builder
   miniAppBuilderModalTitle: "Tạo nhanh Mini App từ mẫu (30 giây)",
   miniAppBuilderModalSubtitle: "Chọn mẫu biểu mẫu có sẵn, tùy biến cột dữ liệu và xuất bản Mini App 100% offline ngay lập tức.",
   miniAppBuilderStepTemplate: "1. Chọn mẫu ứng dụng",
@@ -2229,7 +2176,6 @@ export const vi = {
   miniAppBuilderCreatedPersonalToast: "Đã tạo và cài Mini App cá nhân \"{name}\"",
   miniAppBuilderCreatedGroupToast: "Đã tạo và kích hoạt Mini App \"{name}\" cho nhóm",
 
-  // Phase 3 — A2: Quick Messages (/shortcut)
   qmModalTitle: "Tin nhắn nhanh",
   qmModalSubtitle: "Gõ dấu / ở đầu ô nhập liệu để chèn nhanh các mẫu tin nhắn đã lưu.",
   qmCountBadge: "{count}/{max}",
@@ -2273,7 +2219,6 @@ export const vi = {
   qmSettingsDesc: "Tạo và quản lý tối đa 50 mẫu tin nhắn nhanh (có thể kèm ảnh), đồng bộ trực tiếp với tài khoản Zalo.",
   qmSettingsOpenBtn: "Quản lý tin nhắn nhanh",
 
-  // Phase 3 — A5: Disappearing Messages (TTL)
   ttlSectionTitle: "Tin nhắn tự xóa",
   ttlSectionDesc: "Tin nhắn mới gửi trong cuộc trò chuyện này sẽ tự động biến mất sau khoảng thời gian đã chọn.",
   ttlOff: "Không tự xóa",
@@ -2285,7 +2230,6 @@ export const vi = {
   ttlContextMenuLabel: "Tin nhắn tự xóa",
   ttlSavingLabel: "Đang cập nhật...",
 
-  // Phase 3 — B9: Self Profile Editing & Zalo Privacy Settings
   profileEditBtn: "Chỉnh sửa hồ sơ",
   profileEditCancelBtn: "Hủy",
   profileEditSaveBtn: "Lưu thay đổi",
@@ -2344,7 +2288,6 @@ export const vi = {
   zaloPrivacyRecommendFriendLabel: "Gợi ý \"Có thể bạn quen\"",
   zaloPrivacyRecommendFriendDesc: "Cho phép Zalo hiển thị bạn trong danh sách gợi ý kết bạn.",
 
-  // Phase 4 — B8: Special Message Cards
   oaListCardBadge: "Official Account",
   oaListOpenLinkTitle: "Mở liên kết",
   zInstantCardBadge: "Thông báo",
@@ -2355,7 +2298,6 @@ export const vi = {
   locationCopyCoordsBtn: "Sao chép tọa độ",
   locationCoordsCopied: "Đã sao chép tọa độ",
 
-  // Phase 4 — B10: Sticker Store & Animated Stickers
   stickerStoreTitle: "Kho nhãn dán",
   stickerStoreSearchPlaceholder: "Tìm bộ nhãn dán theo tên hoặc mô tả...",
   stickerStoreOpenBtnTitle: "Mở kho nhãn dán",
@@ -2376,7 +2318,6 @@ export const vi = {
   stickerPackRailRecent: "Gần đây & Mặc định",
   stickerAnimatedBadge: "Động",
 
-  // Phase 4 — B11: Multi-Select Batch Download / Save-to-Cloud & Notify Quick Reply
   batchDownloadSelectedBtn: "Tải về ({count})",
   batchDownloadingProgress: "Đang tải {done}/{total}...",
   batchDownloadSuccessToast: "Đã lưu {saved} tệp.",
@@ -2393,7 +2334,6 @@ export const vi = {
   notifyQuickReplyCancelTitle: "Đóng trả lời nhanh (Esc)",
   notifyQuickReplyFailed: "Gửi thất bại, thử lại.",
 
-  // Phase 5 — A6-1: New-Device 1-1 History Restore & Local Encrypted Backup (.tezabak)
   historyRestoreBannerTitle: "Chưa có lịch sử trò chuyện cũ trên thiết bị này",
   historyRestoreBannerDesc:
     "Máy chủ Zalo không lưu lại lịch sử tin nhắn 1-1 trước thời điểm đăng nhập trên thiết bị mới. Từ bây giờ, mọi tin nhắn sẽ được Teza tự động lưu vĩnh viễn trong cơ sở dữ liệu SQLite mã hóa. Nếu bạn đã sao lưu trước đó, hãy khôi phục ngay bên dưới.",
@@ -2634,7 +2574,6 @@ export const vi = {
   tezaSourceClientId: "tin nhắn Teza",
   tezaMembersSummary: "{count} Teza",
 
-  // Scheduled Messages Modal (complete i18n)
   schedFormCreateHeading: "Tạo lịch hẹn mới",
   schedFormEditHeading: "Chỉnh sửa lịch gửi",
   schedCancelEditBtn: "Hủy sửa",

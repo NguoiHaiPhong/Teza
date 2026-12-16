@@ -529,7 +529,6 @@ export function getMiniAppTemplatePresets(locale: UiLanguage = "vi"): MiniAppTem
     ];
   }
 
-  // Default: Vietnamese ("vi")
   return [
     {
       templateId: "overtime",
@@ -1553,7 +1552,6 @@ export function buildMiniAppFromTemplate(
   const scope: MiniAppScope = config.scope === "personal" ? "personal" : "group";
   const appId = sanitizeMiniAppId(config.appId, cleanTitle, config.templateId);
 
-  // Deduplicate & sanitize fields
   const seenFieldIds = new Set<string>();
   const normalizedFields: MiniAppTemplateField[] = (
     Array.isArray(config.fields) && config.fields.length > 0

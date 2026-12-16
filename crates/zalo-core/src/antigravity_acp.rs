@@ -1,18 +1,3 @@
-//! Antigravity CLI (`agy`) integration for `zalo-core`:
-//! - Official 1-click SHA-512 verified Windows installer & updater (`install_antigravity_latest`)
-//! - Binary discovery & live ACP capability/auth/model probe (`probe_antigravity_cli`)
-//! - Official Google OAuth login via ACP `authenticate` (`login_antigravity_via_acp`)
-//! - Resident multi-session ACP client (`AntigravityAcpManager`) with bidirectional
-//!   `session/request_permission` handling and Teza loopback HTTP MCP server integration
-//! - Hybrid headless one-shot execution (`run_antigravity_headless`) for unread summarization
-//!   (with strict JSON Schema `structured_output`) and translation
-//!
-//! Google ToS & Security invariants:
-//! - Executes ONLY the unmodified official `agy` binary (`agy acp --process-per-session` and
-//!   `agy --input-format text --output-format json`).
-//! - NEVER reads, parses, caches, or logs OAuth tokens or `~/.gemini/` credentials.
-//! - Blocked whenever intranet Relay (`relay.enabled == true`) is active via `check_ai_relay_policy`.
-
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
@@ -97,21 +82,14 @@ const AGY_HEADLESS_TIMEOUT: Duration = Duration::from_secs(75);
 
 static AGY_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-// ---------------------------------------------------------------------------
-// Public DTOs & Permission Types
-// ---------------------------------------------------------------------------
-
-/// Live progress event emitted during 1-click Antigravity CLI download & installation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AntigravityInstallProgressDto {
-    /// `"checking"` | `"downloading"` | `"verifying"` | `"installing"` | `"ready"`
     pub stage: String,
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub version: Option<String>,
 }
 
-/// Result returned when 1-click Antigravity CLI installation/update completes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AntigravityInstallResultDto {
     pub installed_path: String,
@@ -119,14 +97,12 @@ pub struct AntigravityInstallResultDto {
     pub sha512_verified: bool,
 }
 
-/// One selectable model or effort option advertised by `agy acp` `configOptions`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AntigravityModelOptionDto {
     pub value: String,
     pub name: String,
 }
 
-/// One official authentication method advertised by `agy acp` `initialize`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AntigravityAuthMethodDto {
     pub id: String,
@@ -134,7 +110,6 @@ pub struct AntigravityAuthMethodDto {
     pub description: String,
 }
 
-/// Live capability, authentication, tier, and model probe result for `agy`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AntigravityProbeDto {
     pub available: bool,
@@ -172,7 +147,6 @@ impl AntigravityProbeDto {
     }
 }
 
-/// Permission request surfaced from `agy acp` (`session/request_permission`) to Teza's approval UI.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AcpPermissionPrompt {
     pub session_id: String,
@@ -184,7 +158,6 @@ pub struct AcpPermissionPrompt {
     pub details: Value,
 }
 
-/// Decision returned by the user or security policy for an ACP permission prompt.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AcpPermissionDecision {
@@ -194,15 +167,12 @@ pub enum AcpPermissionDecision {
     Cancelled,
 }
 
-/// Async callback invoked by [`AntigravityAcpManager`] when a non-Teza native `agy` tool requests
-/// permission under `SystemAccessLevel::Supervised` or `SystemAccessLevel::Full`.
 pub type AcpPermissionCallback = Arc<
     dyn Fn(AcpPermissionPrompt) -> Pin<Box<dyn Future<Output = AcpPermissionDecision> + Send>>
         + Send
         + Sync,
 >;
 
-/// Parsed JSON output from `agy --input-format text --output-format json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AntigravityHeadlessOutput {
     pub status: String,
@@ -211,14 +181,6 @@ pub struct AntigravityHeadlessOutput {
     pub error: Option<String>,
 }
 
-// ---------------------------------------------------------------------------
-// Validation & Path Resolution
-// ---------------------------------------------------------------------------
-
-/// Validate a configured Antigravity CLI executable path or bare command name.
-///
-/// Rejects shell metacharacters, control characters, path traversal (`..`),
-/// batch/script wrappers, and arbitrary shell binaries.
 pub fn validate_antigravity_path(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -308,7 +270,6 @@ pub fn validate_antigravity_path(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Validate an optional Antigravity thinking/effort level (`""` for default, or `[A-Za-z0-9_-]{1,32}`).
 pub fn validate_antigravity_effort(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -326,12 +287,10 @@ pub fn validate_antigravity_effort(raw: &str) -> Result<String> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-/// Sanitize an optional Antigravity thinking/effort level, falling back to `""` on invalid input.
 pub fn sanitize_antigravity_effort(raw: &str) -> String {
     validate_antigravity_effort(raw).unwrap_or_default()
 }
 
-/// Strictly allowlist official Antigravity OAuth method IDs (`"oauth-personal"` or `"oauth-business"`).
 pub fn validate_antigravity_auth_method(raw: &str) -> Result<&'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "oauth-personal" {
@@ -343,10 +302,6 @@ pub fn validate_antigravity_auth_method(raw: &str) -> Result<&'static str> {
     }
 }
 
-/// Resolve the default managed Antigravity executable target path.
-///
-/// On Windows, uses `%LOCALAPPDATA%\agy\bin\agy.exe` (falling back to
-/// `<data_dir>/tools/antigravity/agy.exe` if `LOCALAPPDATA` is unset).
 pub fn managed_antigravity_binary_path(data_dir: &Path) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -388,13 +343,10 @@ fn find_executable_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
     }
 }
 
-/// Resolve the `agy` executable path from an optional configured path, `%LOCALAPPDATA%\agy\bin\agy.exe`,
-/// `~/.local/bin/agy`, and `PATH`.
 pub fn resolve_antigravity_executable(configured_path: &str) -> Option<PathBuf> {
     resolve_antigravity_executable_in_dir(configured_path, None)
 }
 
-/// Resolve the `agy` executable path, also checking Teza's fallback tools directory if provided.
 pub fn resolve_antigravity_executable_in_dir(
     configured_path: &str,
     data_dir_hint: Option<&Path>,
@@ -484,10 +436,6 @@ pub fn resolve_antigravity_executable_in_dir(
     None
 }
 
-// ---------------------------------------------------------------------------
-// Official 1-Click Windows Installer (SHA-512 verified)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 struct AntigravityManifest {
     version: String,
@@ -495,7 +443,6 @@ struct AntigravityManifest {
     sha512: String,
 }
 
-/// Strictly verify that a manifest or download URL uses HTTPS on an allowlisted Google host.
 pub fn is_allowed_antigravity_download_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -548,7 +495,6 @@ fn decode_sha512_hex(raw: &str) -> Result<[u8; 64]> {
     Ok(out)
 }
 
-/// Constant-time, case-insensitive SHA-512 verification against a 128-char hex manifest digest.
 pub fn verify_sha512_digest(computed: &[u8; 64], expected_hex: &str) -> Result<bool> {
     let expected = decode_sha512_hex(expected_hex)?;
     let mut diff = 0u8;
@@ -605,8 +551,6 @@ async fn swap_antigravity_binary_safely(
     Ok(())
 }
 
-/// Download, SHA-512 verify, and atomically install/update the official Antigravity CLI (`agy.exe`)
-/// into `%LOCALAPPDATA%\agy\bin\agy.exe` (falling back to `<data_dir>/tools/antigravity/agy.exe`).
 pub async fn install_antigravity_latest<F>(
     data_dir: &Path,
     relay: &RelayConfig,
@@ -808,7 +752,6 @@ where
 
         swap_antigravity_binary_safely(&temp_exe_path, &final_exe_path, &backup_exe_path).await?;
 
-        // Best-effort post-install hook so `agy` registers itself cleanly without touching shell aliases.
         let mut setup_cmd = Command::new(&final_exe_path);
         setup_cmd
             .args(["install", "--skip-aliases"])
@@ -832,10 +775,6 @@ where
         })
     }
 }
-
-// ---------------------------------------------------------------------------
-// Temp Dir Guard & ACP Wire Protocol Helpers
-// ---------------------------------------------------------------------------
 
 struct EphemeralDirGuard {
     path: PathBuf,
@@ -867,10 +806,6 @@ impl Drop for EphemeralDirGuard {
     }
 }
 
-/// Build the `mcpServers` JSON array for Antigravity ACP `session/new`.
-///
-/// Emits the HTTP bearer Teza MCP server entry ONLY when `mcp_bridge` is `Some` and exposes
-/// at least one non-empty tool name.
 pub fn build_antigravity_mcp_servers_param(mcp_bridge: Option<&ZeroClawMcpBridgeConfig>) -> Value {
     let Some(mcp) = mcp_bridge else {
         return json!([]);
@@ -897,7 +832,6 @@ pub fn build_antigravity_mcp_servers_param(mcp_bridge: Option<&ZeroClawMcpBridge
     }])
 }
 
-/// Build a concise system-context note injected into Antigravity prompts when Teza MCP bridge is active.
 pub fn build_antigravity_mcp_system_context_note(
     cfg: &AiConfig,
     mcp: &ZeroClawMcpBridgeConfig,
@@ -958,7 +892,6 @@ pub fn build_antigravity_mcp_system_context_note(
     note
 }
 
-/// Build a concise system-context note when Antigravity runs with Teza MCP disconnected (`T0 Isolated`).
 pub fn build_antigravity_isolated_system_context_note(cfg: &AiConfig) -> String {
     let sys_label = match cfg.system_access_level {
         SystemAccessLevel::Safe => "S0 safe (sandboxed, native host actions auto-denied)",
@@ -1038,8 +971,6 @@ pub fn build_antigravity_headless_args_with_effort(
     args
 }
 
-/// Detect whether an Antigravity headless CLI error indicates that the chosen model does not
-/// support `--effort` flags (so the caller can retry once without `--effort`).
 pub fn is_effort_unsupported_error(err_msg: &str) -> bool {
     let lower = err_msg.to_ascii_lowercase();
     lower.contains("--effort is not supported")
@@ -1178,10 +1109,6 @@ fn build_agy_method_not_found_response(req_id: &Value) -> String {
     format!("{payload}\n")
 }
 
-// ---------------------------------------------------------------------------
-// Bidirectional Permission Helpers
-// ---------------------------------------------------------------------------
-
 fn strip_teza_mcp_prefix(lower: &str) -> Option<&str> {
     lower
         .strip_prefix("mcp__teza__")
@@ -1233,9 +1160,6 @@ fn matches_exposed_teza_title(raw: &str, exposed_set: &HashSet<String>) -> bool 
     let trimmed = raw.trim();
     let head = trimmed.split('(').next().unwrap_or(trimmed).trim();
     let lower = head.to_ascii_lowercase();
-    // Antigravity CLI formats MCP tool titles as `"Run mcp_teza_<tool>"` (or `"Call ..."`).
-    // Only accept a leading verb when immediately followed by an explicit Teza MCP prefix so
-    // generic titles like `"Run read_file"` or `"echo teza__send_message"` stay fail-closed.
     if let Some(after_verb) = lower
         .strip_prefix("run ")
         .or_else(|| lower.strip_prefix("call "))
@@ -1251,12 +1175,6 @@ fn matches_exposed_teza_title(raw: &str, exposed_set: &HashSet<String>) -> bool 
     false
 }
 
-/// Determine whether a `session/request_permission` `toolCall` object refers to a Teza MCP tool
-/// currently exposed to this session.
-///
-/// Fail-closed: returns `false` whenever `exposed_teza_tools` is empty or the tool does not match
-/// the `"teza"` MCP server / `mcp_teza_` / `mcp__teza__` / `teza/` / `teza__` prefix or an exact
-/// exposed tool name.
 pub fn is_teza_mcp_tool_call(tool_call: &Value, exposed_teza_tools: &[String]) -> bool {
     let exposed_set: HashSet<String> = exposed_teza_tools
         .iter()
@@ -1289,7 +1207,6 @@ pub fn is_teza_mcp_tool_call(tool_call: &Value, exposed_teza_tools: &[String]) -
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    // Fail closed: if explicitly tagged as belonging to another MCP server, never auto-allow.
     if let Some(ref server) = explicit_server {
         if server != "teza" {
             return false;
@@ -1311,8 +1228,6 @@ pub fn is_teza_mcp_tool_call(tool_call: &Value, exposed_teza_tools: &[String]) -
     .filter(|s| !s.is_empty())
     .collect();
 
-    // When any structured name field is present, it is authoritative; never fall through to `title`
-    // (prevents non-Teza tools such as `toolName: "read_file", title: "list_threads"` from spoofing).
     if !structured_name_candidates.is_empty() {
         return structured_name_candidates
             .into_iter()
@@ -1350,11 +1265,6 @@ fn option_kind_lower(opt: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// Select the best matching ACP v1 `optionId` for a permission decision (`allow_once`,
-/// `allow_always`, `reject_once`, `reject_always`).
-///
-/// Returns `None` for [`AcpPermissionDecision::Cancelled`] or when no compatible option exists
-/// (signaling the caller to reply with `{"outcome":{"outcome":"cancelled"}}`).
 pub fn pick_acp_permission_option_id(
     options: &[Value],
     decision: AcpPermissionDecision,
@@ -1407,7 +1317,6 @@ pub fn pick_acp_permission_option_id(
     }
 }
 
-/// Build the newline-terminated JSON-RPC 2.0 response for `session/request_permission`.
 pub fn build_acp_permission_response(
     req_id: &Value,
     options: &[Value],
@@ -1543,10 +1452,6 @@ async fn resolve_permission_decision(
         decision = fut => (decision, false),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Inbound JSON-RPC Message Parsing & Line Reader
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgyInboundMessage {
@@ -1787,7 +1692,6 @@ fn format_agy_failed_tool_error(
     ))
 }
 
-/// Cancel-safe newline-delimited reader backed by a persistent `Vec<u8>` buffer.
 struct AgyLineReader<R> {
     reader: R,
     buf: Vec<u8>,
@@ -2061,10 +1965,6 @@ async fn read_agy_rpc_response<R: AsyncRead + Unpin>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// ACP Probe Metadata Parsing & Live Probe / OAuth Login
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedAgySessionMetadata {
     pub tier_name: Option<String>,
@@ -2077,7 +1977,6 @@ pub struct ParsedAgySessionMetadata {
     pub has_effort_config: bool,
 }
 
-/// Extract official auth methods from an ACP `initialize` response result.
 pub fn parse_agy_auth_methods(init_result: &Value) -> Vec<AntigravityAuthMethodDto> {
     let Some(arr) = init_result.get("authMethods").and_then(Value::as_array) else {
         return Vec::new();
@@ -2163,7 +2062,6 @@ fn collect_config_select_options(raw_options: &Value, out: &mut Vec<AntigravityM
     }
 }
 
-/// Extract tier, model options, effort levels, and active selections from an ACP `session/new` result.
 pub fn parse_agy_session_metadata(session_result: &Value) -> ParsedAgySessionMetadata {
     let mut meta = ParsedAgySessionMetadata {
         tier_name: session_result
@@ -2253,13 +2151,10 @@ pub fn parse_agy_session_metadata(session_result: &Value) -> ParsedAgySessionMet
     meta
 }
 
-/// Probe local Antigravity CLI (`agy`) availability, version, ACP support, authentication status,
-/// Google AI tier, and advertised model/effort options.
 pub async fn probe_antigravity_cli(configured_path: &str) -> AntigravityProbeDto {
     probe_antigravity_cli_in_dir(configured_path, None).await
 }
 
-/// Probe local Antigravity CLI (`agy`) checking Teza's optional data directory fallback as well.
 pub async fn probe_antigravity_cli_in_dir(
     configured_path: &str,
     data_dir_hint: Option<&Path>,
@@ -2280,7 +2175,6 @@ pub async fn probe_antigravity_cli_in_dir(
     };
     let resolved_str = resolved.to_string_lossy().into_owned();
 
-    // 1. Check `agy --version` (5s timeout, CREATE_NO_WINDOW).
     let mut ver_cmd = Command::new(&resolved);
     ver_cmd
         .arg("--version")
@@ -2324,7 +2218,6 @@ pub async fn probe_antigravity_cli_in_dir(
         );
     }
 
-    // 2. Check `agy acp --help` (5s timeout, CREATE_NO_WINDOW).
     let mut acp_help_cmd = Command::new(&resolved);
     acp_help_cmd
         .args(["acp", "--help"])
@@ -2359,7 +2252,6 @@ pub async fn probe_antigravity_cli_in_dir(
         };
     }
 
-    // 3. Live ACP probe: `initialize` + `session/new` inside an isolated empty temp directory (10s timeout).
     let probe_dir = match EphemeralDirGuard::create(data_dir_hint, "probe") {
         Ok(g) => g,
         Err(err) => {
@@ -2520,8 +2412,6 @@ pub async fn probe_antigravity_cli_in_dir(
     }
 }
 
-/// Trigger official Google OAuth login via `agy acp` `authenticate` (`oauth-personal` or
-/// `oauth-business`), then return a fresh live probe result.
 pub async fn login_antigravity_via_acp(
     configured_path: &str,
     method_id: &str,
@@ -2529,7 +2419,6 @@ pub async fn login_antigravity_via_acp(
     login_antigravity_via_acp_in_dir(configured_path, method_id, None).await
 }
 
-/// Trigger official Google OAuth login via `agy acp` `authenticate` with an optional Teza data dir hint.
 pub async fn login_antigravity_via_acp_in_dir(
     configured_path: &str,
     method_id: &str,
@@ -2639,16 +2528,11 @@ pub async fn login_antigravity_via_acp_in_dir(
     Ok(probe_antigravity_cli_in_dir(configured_path, data_dir_hint).await)
 }
 
-// ---------------------------------------------------------------------------
-// Resident Multi-Session ACP Client (`AntigravityAcpManager`)
-// ---------------------------------------------------------------------------
-
 fn update_hasher_field(hasher: &mut Sha256, field: &str) {
     hasher.update((field.len() as u64).to_le_bytes());
     hasher.update(field.as_bytes());
 }
 
-/// Compute a deterministic config fingerprint for a resident Antigravity ACP session slot.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_antigravity_fingerprint(
     resolved_exe: &Path,
@@ -2938,8 +2822,6 @@ async fn terminate_agy_slot(slot: &Arc<AgySessionSlot>) {
     }
 }
 
-/// Manages persistent per-session Antigravity CLI (`agy acp --process-per-session`) subprocesses
-/// with live text/tool streaming and bidirectional `session/request_permission` handling.
 pub struct AntigravityAcpManager {
     sessions: AsyncMutex<HashMap<String, Arc<AgySessionSlot>>>,
     shutdown_epoch: AtomicU64,
@@ -3021,7 +2903,6 @@ impl AntigravityAcpManager {
             AgyLineReader::new(child_stdout, MAX_STREAM_OUTPUT_BYTES.saturating_mul(2));
         let mcp_bearer_trimmed = mcp_bridge.map(|m| m.bearer_token.trim()).unwrap_or("");
 
-        // 1. initialize
         let init_line = build_agy_initialize_request(1);
         if let Err(err) = write_agy_stdin_line(&stdin, &init_line, Some(cancel), None).await {
             kill_and_reap_acp_child(&mut child, child_pid).await;
@@ -3049,7 +2930,6 @@ impl AntigravityAcpManager {
             });
         }
 
-        // 2. session/new
         let mcp_servers = build_antigravity_mcp_servers_param(mcp_bridge);
         let new_session_line = build_agy_session_new_request(2, workspace_dir, mcp_servers);
         if let Err(err) = write_agy_stdin_line(&stdin, &new_session_line, Some(cancel), None).await
@@ -3100,7 +2980,6 @@ impl AntigravityAcpManager {
         let mut active_model = meta.current_model.clone();
         let mut next_req_id = 3u64;
 
-        // 3. Best-effort `session/set_config_option` for user-selected model & thought_level.
         let desired_model = cfg.model.trim();
         if !desired_model.is_empty()
             && !desired_model.eq_ignore_ascii_case(DEFAULT_ZEROCLAW_MODEL)
@@ -3125,7 +3004,6 @@ impl AntigravityAcpManager {
                     active_model = Some(desired_model.to_string());
                 }
                 Err(AgyRpcFailure::RpcError(_)) => {
-                    // Best-effort: ignore invalid/unavailable model option so session never crashes.
                 }
                 Err(AgyRpcFailure::Cancelled) => {
                     kill_and_reap_acp_child(&mut child, child_pid).await;
@@ -3167,7 +3045,6 @@ impl AntigravityAcpManager {
                 .await
             {
                 Ok(_) | Err(AgyRpcFailure::RpcError(_)) => {
-                    // Best-effort: ignore invalid/unsupported thought_level option.
                 }
                 Err(AgyRpcFailure::Cancelled) => {
                     kill_and_reap_acp_child(&mut child, child_pid).await;
@@ -3214,7 +3091,6 @@ impl AntigravityAcpManager {
         }))
     }
 
-    /// Run a live-streaming interactive chat turn over a persistent per-session `agy acp` process.
     #[allow(clippy::too_many_arguments)]
     pub async fn chat_stream_with_mcp<F>(
         &self,
@@ -3381,7 +3257,6 @@ impl AntigravityAcpManager {
                 bail!("Tiến trình Antigravity ACP đã đóng bất ngờ. Vui lòng thử lại.");
             }
 
-            // Inject Teza's system prompt + history context on the first turn of a new ACP session.
             let prompt_text = if state.turns_completed == 0
                 && (!history.is_empty() || !system_prompt.trim().is_empty())
             {
@@ -3524,7 +3399,6 @@ impl AntigravityAcpManager {
                                             tokio::time::Instant::now() + AGY_CANCEL_GRACE_TIMEOUT,
                                         );
                                     } else {
-                                        // Do not charge user approval think-time against either idle or total turn budgets.
                                         turn_deadline.pause_for_approval(
                                             tokio::time::Instant::now(),
                                             wait_started.elapsed(),
@@ -3768,8 +3642,6 @@ impl AntigravityAcpManager {
         bail!("Không thể hoàn tất phiên trò chuyện Antigravity ACP")
     }
 
-    /// Immediately send `session/cancel` over the active session's stdin and cancel any pending
-    /// permission prompt without waiting on the streaming reader mutex.
     pub async fn cancel_session(&self, teza_session_id: &str) -> bool {
         let slug = sanitize_ai_session_slug(teza_session_id);
         let slot = {
@@ -3792,7 +3664,6 @@ impl AntigravityAcpManager {
             .is_ok()
     }
 
-    /// Remove and terminate the live ACP subprocess for a single chat session.
     pub async fn shutdown_session(&self, teza_session_id: &str) {
         let slug = sanitize_ai_session_slug(teza_session_id);
         let slot = {
@@ -3804,7 +3675,6 @@ impl AntigravityAcpManager {
         }
     }
 
-    /// Remove and terminate all live Antigravity ACP subprocesses.
     pub async fn shutdown_all(&self) {
         let slots: Vec<Arc<AgySessionSlot>> = {
             let mut guard = self.sessions.lock().await;
@@ -3816,10 +3686,6 @@ impl AntigravityAcpManager {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Hybrid Headless Mode (`run_antigravity_headless`) for Summary & Translate
-// ---------------------------------------------------------------------------
 
 fn extract_json_error_string(val: Option<&Value>) -> Option<String> {
     let v = val?;
@@ -3847,7 +3713,6 @@ fn extract_json_error_string(val: Option<&Value>) -> Option<String> {
         .filter(|s| s != "{}" && s != "null" && !s.is_empty())
 }
 
-/// Parse stdout JSON from `agy --input-format text --output-format json`.
 pub fn parse_antigravity_headless_json(
     stdout_raw: &str,
     stderr_raw: &str,
@@ -3930,8 +3795,6 @@ pub fn parse_antigravity_headless_json(
     })
 }
 
-/// Parse structured summary fields from `AntigravityHeadlessOutput::structured_output`,
-/// falling back to [`parse_ai_summary_output`] on `response` if structured output is absent.
 pub fn parse_antigravity_summary_output(
     structured_output: Option<&Value>,
     response: &str,
@@ -4068,7 +3931,6 @@ async fn run_antigravity_headless_once(
         Ok::<(), std::io::Error>(())
     })
     .await;
-    // Close stdin immediately so `agy` receives EOF and starts processing.
     drop(child_stdin);
 
     if let Err(err) = match write_res {
@@ -4142,7 +4004,6 @@ async fn run_antigravity_headless_once(
     };
 
     drop(child_stdout);
-    // Give stderr drain task a brief moment to collect final bytes before reading buffer.
     tokio::time::sleep(Duration::from_millis(20)).await;
     let stderr_text = stderr_buf.lock().map(|s| s.clone()).unwrap_or_default();
 
@@ -4150,10 +4011,6 @@ async fn run_antigravity_headless_once(
     parse_antigravity_headless_json(&stdout_text, &stderr_text, status.code())
 }
 
-/// Run an isolated, sandboxed one-shot Antigravity CLI headless invocation
-/// (`agy --input-format text --output-format json --sandbox --disable-slash-commands --print-timeout 60s --effort low`).
-///
-/// Automatically retries once without `--effort` when the chosen model does not support effort flags.
 pub async fn run_antigravity_headless(
     cfg: &AiConfig,
     data_dir_hint: Option<&Path>,
@@ -4217,11 +4074,6 @@ pub async fn run_antigravity_headless(
     }
 }
 
-/// Run an isolated, sandboxed one-shot Antigravity ACP vision OCR turn with an inline image
-/// content block (`{"type": "image", "data": "<b64>", "mimeType": "image/png"}`).
-///
-/// Zero MCP servers, `--sandbox` enabled, auto-rejects any unexpected tool permission requests,
-/// and enforces a bounded timeout so OCR never hangs or accesses local files.
 pub async fn run_antigravity_vision_ocr(
     cfg: &AiConfig,
     data_dir_hint: Option<&Path>,
@@ -4273,7 +4125,6 @@ pub async fn run_antigravity_vision_ocr(
 
     let overall_deadline = tokio::time::Instant::now() + AGY_OCR_TIMEOUT;
 
-    // 1. initialize
     let init_line = build_agy_initialize_request(1);
     if let Err(err) = write_agy_stdin_line(&stdin, &init_line, None, None).await {
         kill_and_reap_acp_child(&mut child, child_pid).await;
@@ -4308,7 +4159,6 @@ pub async fn run_antigravity_vision_ocr(
         bail!("Phiên bản Antigravity CLI hiện tại chưa hỗ trợ đầu vào hình ảnh (Vision OCR).");
     }
 
-    // 2. session/new (zero MCP servers, isolated ephemeral cwd)
     let new_sess_line = build_agy_session_new_request(2, ephemeral_dir.path(), json!([]));
     if let Err(err) = write_agy_stdin_line(&stdin, &new_sess_line, None, None).await {
         kill_and_reap_acp_child(&mut child, child_pid).await;
@@ -4357,7 +4207,6 @@ pub async fn run_antigravity_vision_ocr(
     let meta = parse_agy_session_metadata(&sess_res);
     let mut next_req_id = 3u64;
 
-    // 3. Best-effort select configured model and low thought_level for fast, crisp OCR.
     let desired_model = cfg.model.trim();
     if !desired_model.is_empty()
         && !desired_model.eq_ignore_ascii_case(DEFAULT_ZEROCLAW_MODEL)
@@ -4392,7 +4241,6 @@ pub async fn run_antigravity_vision_ocr(
         }
     }
 
-    // 4. Send multimodal `session/prompt` with inline PNG image + verbatim OCR prompt
     let prompt_req_id = next_req_id;
     let prompt_line = build_agy_session_prompt_with_image_request(
         prompt_req_id,
@@ -4529,10 +4377,6 @@ pub async fn run_antigravity_vision_ocr(
     Ok(text)
 }
 
-// ---------------------------------------------------------------------------
-// Unit Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4550,7 +4394,6 @@ mod tests {
             ANTIGRAVITY_WINDOWS_MANIFEST_URL
         ));
 
-        // Reject HTTP, spoofed subdomains, userinfo, non-standard ports, and unrelated hosts.
         assert!(!is_allowed_antigravity_download_url(
             "http://storage.googleapis.com/agy.exe"
         ));
@@ -4845,7 +4688,6 @@ mod tests {
         assert_eq!(meta.models[1].value, "claude-sonnet-4-6");
         assert_eq!(meta.effort_levels.len(), 3);
 
-        // Fallback to `models.availableModels` when `configOptions` is absent.
         let fallback_res = json!({
             "sessionId": "sess-456",
             "models": {
@@ -4868,7 +4710,6 @@ mod tests {
         let bearer = "super-secret-bearer-token";
 
         let lines = [
-            // Internal thought chunk -> MUST be ignored!
             json!({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -4881,7 +4722,6 @@ mod tests {
                 }
             })
             .to_string(),
-            // Ignorable metadata updates
             json!({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -4900,7 +4740,6 @@ mod tests {
                 }
             })
             .to_string(),
-            // Tool call start & update
             json!({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -4930,7 +4769,6 @@ mod tests {
                 }
             })
             .to_string(),
-            // Visible assistant message chunk
             json!({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -4943,7 +4781,6 @@ mod tests {
                 }
             })
             .to_string(),
-            // Final prompt result
             json!({
                 "jsonrpc": "2.0",
                 "id": 5,
@@ -5027,12 +4864,10 @@ mod tests {
             &exposed
         ));
 
-        // Fail-closed when no Teza tools are exposed.
         assert!(!is_teza_mcp_tool_call(
             &json!({"toolName": "mcp__teza__send_message"}),
             &[]
         ));
-        // Native destructive shell/file tools must never spoof Teza MCP auto-allow.
         assert!(!is_teza_mcp_tool_call(
             &json!({
                 "toolName": "run_shell_command",
@@ -5046,7 +4881,6 @@ mod tests {
             &exposed
         ));
 
-        // Option selection & JSON-RPC response format
         let options = vec![
             json!({"optionId": "opt-allow-once", "name": "Allow once", "kind": "allow_once"}),
             json!({"optionId": "opt-allow-always", "name": "Allow always", "kind": "allow_always"}),
@@ -5091,7 +4925,6 @@ mod tests {
         assert_eq!(cancelled_resp["id"], 78);
         assert_eq!(cancelled_resp["result"]["outcome"]["outcome"], "cancelled");
 
-        // Async policy enforcement: Teza MCP auto-allows, S0 auto-denies, S1 invokes callback, cancel cancels.
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let cb_calls = Arc::new(AtomicUsize::new(0));
@@ -5109,7 +4942,6 @@ mod tests {
             let turn_cancel = AiCancelToken::new();
             let shutdown = AiCancelToken::new();
 
-            // 1. Teza MCP tool -> auto AllowOnce without calling cb (even in S0!)
             let (dec, _) = resolve_permission_decision(
                 "sess-1",
                 &json!({"toolName": "mcp__teza__get_account_info"}),
@@ -5125,7 +4957,6 @@ mod tests {
             assert_eq!(dec, AcpPermissionDecision::AllowOnce);
             assert_eq!(cb_calls.load(Ordering::SeqCst), 0);
 
-            // 2. Native tool in S0 Safe -> auto Deny without calling cb!
             let (dec, _) = resolve_permission_decision(
                 "sess-1",
                 &json!({"toolName": "run_shell_command", "kind": "execute"}),
@@ -5141,7 +4972,6 @@ mod tests {
             assert_eq!(dec, AcpPermissionDecision::Deny);
             assert_eq!(cb_calls.load(Ordering::SeqCst), 0);
 
-            // 3. Native tool in S1 Supervised -> calls permission_cb!
             let (dec, _) = resolve_permission_decision(
                 "sess-1",
                 &json!({"toolName": "run_shell_command", "kind": "execute"}),
@@ -5157,7 +4987,6 @@ mod tests {
             assert_eq!(dec, AcpPermissionDecision::AllowOnce);
             assert_eq!(cb_calls.load(Ordering::SeqCst), 1);
 
-            // 4. Native tool in S1 with no callback -> Deny safely
             let (dec, _) = resolve_permission_decision(
                 "sess-1",
                 &json!({"toolName": "run_shell_command", "kind": "execute"}),
@@ -5172,7 +5001,6 @@ mod tests {
             .await;
             assert_eq!(dec, AcpPermissionDecision::Deny);
 
-            // 4b. Native tool in S2 Full -> auto AllowAlways without calling cb!
             let (dec, was_c) = resolve_permission_decision(
                 "sess-1",
                 &json!({"toolName": "run_shell_command", "kind": "execute"}),
@@ -5189,7 +5017,6 @@ mod tests {
             assert!(!was_c);
             assert_eq!(cb_calls.load(Ordering::SeqCst), 1);
 
-            // 5. Cancel firing while waiting on slow callback (S1 Supervised) -> immediately Cancelled
             let slow_cb: AcpPermissionCallback = Arc::new(|_| {
                 Box::pin(async {
                     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -5271,7 +5098,6 @@ mod tests {
         assert_eq!(summary.bullet_points.len(), 2);
         assert_eq!(summary.action_items, vec!["Lan gửi biên bản trước 14h45"]);
 
-        // Fallback to Markdown response when `structured_output` is absent.
         let md_json = json!({
             "status": "SUCCESS",
             "response": "## Tóm tắt\nTrao đổi ngắn.\n## Ý chính\n- Ý 1\n## Việc cần làm\n- Gửi báo cáo",
@@ -5288,7 +5114,6 @@ mod tests {
         assert_eq!(md_summary.bullet_points, vec!["Ý 1"]);
         assert_eq!(md_summary.action_items, vec!["Gửi báo cáo"]);
 
-        // Auth error maps to `[AGY_AUTH_REQUIRED]` sentinel.
         let auth_err_json = json!({
             "status": "ERROR",
             "response": "",
@@ -5300,7 +5125,6 @@ mod tests {
             .to_string()
             .contains(ANTIGRAVITY_AUTH_REQUIRED_MARKER));
 
-        // JSON-RPC -32000 also maps to auth required.
         let rpc_auth_line = json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -5388,7 +5212,6 @@ mod tests {
     fn is_teza_mcp_tool_call_blocks_foreign_server_and_title_spoofing_bypasses() {
         let exposed = vec!["list_threads".to_string(), "send_message".to_string()];
 
-        // (a) Non-Teza explicit server MUST fail closed even when bare tool name matches.
         assert!(!is_teza_mcp_tool_call(
             &json!({"server": "other_mcp", "name": "list_threads"}),
             &exposed
@@ -5402,7 +5225,6 @@ mod tests {
             &exposed
         ));
 
-        // (b) Non-empty non-matching structured name MUST NOT fall through to `title`!
         assert!(!is_teza_mcp_tool_call(
             &json!({"toolName": "read_file", "kind": "read", "title": "list_threads"}),
             &exposed
@@ -5420,8 +5242,6 @@ mod tests {
             &exposed
         ));
 
-        // Legitimate Teza MCP calls still pass — including Antigravity CLI v1.5+ single-underscore
-        // `mcp_teza_<tool>` wire names and `"Run mcp_teza_<tool>"` titles.
         assert!(is_teza_mcp_tool_call(
             &json!({"server": "teza", "toolName": "list_threads"}),
             &exposed
@@ -5445,8 +5265,6 @@ mod tests {
             &exposed
         ));
 
-        // Security regressions: `"Run <bare>"` without explicit Teza prefix, foreign server, or
-        // destructive native tools still fail closed.
         assert!(!is_teza_mcp_tool_call(
             &json!({"title": "Run list_threads", "kind": "other"}),
             &exposed

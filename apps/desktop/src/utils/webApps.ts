@@ -82,7 +82,6 @@ function parseIpv6Segments(rawHost: string): number[] | null {
   let addr = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
   if (!addr.includes(":")) return null;
 
-  // Handle embedded dotted-quad IPv4 suffix (e.g. ::ffff:10.7.12.233)
   const lastColon = addr.lastIndexOf(":");
   if (lastColon !== -1 && addr.slice(lastColon + 1).includes(".")) {
     const octets = parseIpv4Octets(addr.slice(lastColon + 1));
@@ -172,7 +171,6 @@ function hasSchemeSeparatorBeforeDelim(input: string): boolean {
   const sepIdx = input.indexOf("://");
   if (sepIdx <= 0) return false;
   const firstDelim = input.search(/[/?#]/);
-  // The "/" of "://" must be the earliest delimiter (so `://` is not inside path/query/hash)
   return firstDelim === sepIdx + 1;
 }
 
@@ -283,6 +281,5 @@ export function saveWebAppsConfig(cfg: WebAppsConfig): void {
       localStorage.setItem(WEBAPPS_STORAGE_KEY, JSON.stringify(cfg));
     }
   } catch {
-    // ignore storage quota errors
   }
 }

@@ -1,5 +1,3 @@
-//! Notifications, screen shake/capture, clipboard, translation, relay, updater, passcode, and Local API commands.
-
 use std::sync::atomic::Ordering;
 
 use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
@@ -389,8 +387,6 @@ pub(crate) async fn translate_draft_text(
         });
     }
 
-    // Ephemeral pre-send draft translation: call provider API directly without reading
-    // or writing SQLite `message_translations`.
     let (translated_text, detected_source_lang) = match eff_provider {
         TranslateProvider::Ai => {
             let ai_cfg = state.ai_config.lock().await.clone();
@@ -531,9 +527,6 @@ pub(crate) async fn relay_save_config(
         cfg.summary()
     };
 
-    // Cancel any active AI streams and shut down resident ZeroClaw / Antigravity ACP subprocesses
-    // whenever Relay configuration changes (especially when enabling Corporate Relay so
-    // direct AI requests cease immediately and no API keys remain resident in RAM).
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
     state.zeroclaw_acp.shutdown_all().await;
     state.antigravity_acp.shutdown_all().await;
@@ -637,8 +630,6 @@ pub(crate) async fn app_check_update(
             if let Some(st) = app_before_exit.try_state::<AppState>() {
                 st.allow_exit.store(true, Ordering::SeqCst);
                 notify_popup::force_destroy_sync(&app_before_exit, &st.notify_popup);
-                // Belt-and-suspenders shutdown right before `std::process::exit(0)` on Windows.
-                // Run on a fresh OS thread so `block_on` never panics inside a Tokio worker.
                 let app_cleanup = app_before_exit.clone();
                 let _ = std::thread::spawn(move || {
                     if let Some(st_inner) = app_cleanup.try_state::<AppState>() {
@@ -714,7 +705,6 @@ pub(crate) async fn app_install_update(app: AppHandle, state: State<'_, AppState
     {
         Ok(b) => b,
         Err(e) => {
-            // #18a: Restore pending update so Retry succeeds without requiring a fresh check.
             let mut pending = state.pending_update.lock().await;
             if pending.is_none() {
                 *pending = Some(upd);
@@ -723,9 +713,6 @@ pub(crate) async fn app_install_update(app: AppHandle, state: State<'_, AppState
         }
     };
 
-    // Download & signature verification succeeded. Gracefully tear down all background
-    // services (ZeroClaw ACP, local API, GDrive, media vault, calls, notify popup)
-    // BEFORE `upd.install(&bytes)` launches the Windows installer and calls `process::exit(0)`.
     state.allow_exit.store(true, Ordering::SeqCst);
     state.capture_overlay.force_close_all_sync(&app);
     notify_popup::force_hide_or_destroy(&app, &state.notify_popup).await;
@@ -898,7 +885,6 @@ pub(crate) async fn capture_screen_region(
             tokio::time::sleep(std::time::Duration::from_millis(220)).await;
         }
     } else {
-        // Give the React dropdown menu one paint frame to close before freezing the screen.
         tokio::time::sleep(std::time::Duration::from_millis(70)).await;
     }
 
@@ -1122,7 +1108,6 @@ pub(crate) async fn privacy_settings_update(
             dto
         }
     };
-    // Ensure the just-updated value is reflected even if Zalo's read replica lags slightly.
     let mut delta = std::collections::HashMap::new();
     delta.insert(allowed_key.to_string(), value);
     profile_settings::merge_privacy_settings(&mut updated, &delta);
@@ -1192,7 +1177,6 @@ mod tests {
         assert!(is_draft_non_translatable("[[TZ0]] [[TZ1]] !", "EN"));
         assert!(is_draft_non_translatable("https://teza.app/docs", "VI"));
 
-        // Actual linguistic drafts must translate cleanly even with placeholders or 1-char CJK.
         assert!(!is_draft_non_translatable("[[TZ0]] OK", "KO"));
         assert!(!is_draft_non_translatable("[[TZ0]] gửi file giúp mình", "KO"));
         assert!(!is_draft_non_translatable("네", "VI"));

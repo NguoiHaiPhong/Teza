@@ -5,7 +5,6 @@ use super::{
 
 #[test]
 fn compute_notify_position_places_all_four_corners_with_dpi_scaling() {
-    // 1920x1040 work area starting at (0, 0), scale 1.0 -> pw=320, ph=72, margin=16
     assert_eq!(
         compute_notify_position(0, 0, 1920, 1040, 1.0, "top-left"),
         (16, 16)
@@ -23,13 +22,11 @@ fn compute_notify_position_places_all_four_corners_with_dpi_scaling() {
         (1584, 952)
     );
 
-    // Scale 1.25 on 1920x1042 work area -> pw=400, ph=90, margin=20
     assert_eq!(
         compute_notify_position(0, 0, 1920, 1042, 1.25, "bottom-right"),
         (1500, 932)
     );
 
-    // Scale 1.5 with non-zero work area origin (taskbar top/left): pw=480, ph=108, margin=24
     assert_eq!(
         compute_notify_position(100, 40, 1920, 1080, 1.5, "top-left"),
         (124, 64)
@@ -42,14 +39,12 @@ fn compute_notify_position_places_all_four_corners_with_dpi_scaling() {
 
 #[test]
 fn compute_notify_position_for_size_stays_within_work_area_and_handles_secondary_monitors() {
-    // Negative X monitor on the left
     let (nx, ny) =
         compute_notify_position_for_size(-1920, 0, 1920, 1040, 340, 96, 1.0, "bottom-right");
     assert_eq!((nx, ny), (-356, 928));
     assert!(nx >= -1920 && nx + 340 <= 0);
     assert!(ny >= 0 && ny + 96 <= 1040);
 
-    // Constrained work area where margins must clamp inside [work_x..work_x+work_w]
     let (tx, ty) =
         compute_notify_position_for_size(50, 20, 350, 100, 340, 95, 1.0, "top-left");
     assert_eq!((tx, ty), (60, 25));
@@ -273,7 +268,6 @@ fn startup_recovery_handles_invalid_relay_and_corrupt_history_db() {
     let dir = std::env::temp_dir().join(format!("teza_startup_recovery_{stamp}"));
     std::fs::create_dir_all(&dir).unwrap();
 
-    // 1. Invalid saved relay config must not panic and must fall back to default relay
     let broken_relay = RelayConfig {
         enabled: true,
         host: "invalid host with spaces".into(),
@@ -286,7 +280,6 @@ fn startup_recovery_handles_invalid_relay_and_corrupt_history_db() {
     assert!(!effective_relay.enabled);
     assert!(!sess.relay.enabled);
 
-    // 2. Corrupt SQLite DB + corrupt .key must be quarantined and reopened cleanly
     let db_path = dir.join("history.db");
     let key_path = super::append_os_suffix(&db_path, ".key");
     std::fs::write(&db_path, b"not-a-sqlite-database").unwrap();
@@ -347,13 +340,11 @@ fn mark_of_the_web_ads_path_appends_zone_identifier() {
 
 #[test]
 fn fetch_image_data_url_passthrough_rejects_svg_non_media_and_oversized_payloads() {
-    // Non-data URLs return Ok(None) so caller proceeds to remote HTTP fetch
     assert_eq!(
         super::validate_media_data_url_passthrough("https://photo.zdn.vn/a.jpg").unwrap(),
         None
     );
 
-    // Valid raster image, audio, and video data URLs pass through
     for ok in [
         "data:image/png;base64,iVBORw0KGgo=",
         "  DATA:IMAGE/JPEG;base64,/9j/4AAQ  ",
@@ -364,7 +355,6 @@ fn fetch_image_data_url_passthrough_rejects_svg_non_media_and_oversized_payloads
         assert_eq!(out.as_deref(), Some(ok.trim()));
     }
 
-    // SVG (case-insensitive) and non-media data URLs must be rejected
     for blocked in [
         "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
         "DATA:IMAGE/SVG+XML,<svg onload=alert(1)>",
@@ -382,7 +372,6 @@ fn fetch_image_data_url_passthrough_rejects_svg_non_media_and_oversized_payloads
         );
     }
 
-    // Oversized data URL (> 15 MiB) must be rejected
     let oversized = format!(
         "data:image/png;base64,{}",
         "A".repeat(super::MAX_PASSTHROUGH_DATA_URL_BYTES)
@@ -455,7 +444,6 @@ fn approved_attachment_paths_allowlist_validates_dedups_and_enforces_cap() {
 
 #[test]
 fn classify_ws_message_unread_respects_window_focus_and_direction() {
-    // Outgoing messages (including self-echo from phone) always clear unread regardless of focus.
     assert_eq!(
         super::classify_ws_message_unread(true, None, "peer-1", false),
         (false, true)
@@ -469,17 +457,14 @@ fn classify_ws_message_unread_respects_window_focus_and_direction() {
         (false, true)
     );
 
-    // Incoming message on active thread is only marked read when main window is visible & focused.
     assert_eq!(
         super::classify_ws_message_unread(false, Some("peer-1"), "peer-1", true),
         (false, true)
     );
-    // Unfocused / minimized / hidden active thread must honestly increment SQLite unread.
     assert_eq!(
         super::classify_ws_message_unread(false, Some("peer-1"), "peer-1", false),
         (true, false)
     );
-    // Incoming message on another thread or when no thread is active increments unread.
     assert_eq!(
         super::classify_ws_message_unread(false, Some("peer-2"), "peer-1", true),
         (true, false)
@@ -594,11 +579,9 @@ fn read_sync_watermark_suppresses_late_offline_msgs_without_hiding_newer_ones() 
     assert!(!super::is_msg_cleared_by_read_sync(&map, "u1", "7451001"));
     assert!(!super::is_msg_cleared_by_read_sync(&map, "u2", "7451000"));
 
-    // Older clear watermark must not regress a newer watermark
     super::record_read_sync_watermark(&mut map, "u1", false, Some("7450500"));
     assert!(super::is_msg_cleared_by_read_sync(&map, "u1", "7451000"));
 
-    // Explicit mark-unread clears watermark
     super::record_read_sync_watermark(&mut map, "u1", true, None);
     assert!(!super::is_msg_cleared_by_read_sync(&map, "u1", "7451000"));
 }
@@ -657,7 +640,6 @@ fn teza_media_query_and_remote_url_validation_enforce_security_boundaries() {
     assert_eq!(parsed.tid.as_deref(), Some("t1"));
     assert_eq!(parsed.mid.as_deref(), Some("m2"));
 
-    // Default kind is "image" when omitted or unknown
     let uri_default: tauri::http::Uri =
         "teza-media://localhost/resolve?url=https%3A%2F%2Fphoto.zdn.vn%2Fx.png&kind=weird&t=tok"
             .parse()
@@ -667,16 +649,13 @@ fn teza_media_query_and_remote_url_validation_enforce_security_boundaries() {
     assert_eq!(parsed_def.tid, None);
     assert_eq!(parsed_def.mid, None);
 
-    // Wrong path must return 404
     let bad_path: tauri::http::Uri =
         "http://teza-media.localhost/etc/passwd?t=tok".parse().unwrap();
     assert_eq!(super::parse_teza_media_query(&bad_path).unwrap_err().0, 404);
 
-    // Valid remote URLs pass
     assert!(super::validate_teza_media_remote_url("https://photo.zdn.vn/pic.jpg").is_ok());
     assert!(super::validate_teza_media_remote_url("http://cdn.zdn.vn/v.mp4").is_ok());
 
-    // Local filesystem paths, non-http schemes, internal hosts, and credentials must fail
     for bad in [
         "",
         "   ",
@@ -707,7 +686,6 @@ fn http_byte_range_parser_handles_video_streaming_windows_and_edge_cases() {
         MEDIA_PROTOCOL_RANGE_WINDOW_BYTES,
     };
 
-    // Open-ended range on a 50 MiB video caps to 2 MiB slice for O(1) RAM streaming
     let total = 50 * 1024 * 1024;
     assert_eq!(
         parse_http_byte_range("bytes=0-", total),
@@ -716,7 +694,6 @@ fn http_byte_range_parser_handles_video_streaming_windows_and_edge_cases() {
             end_inclusive: MEDIA_PROTOCOL_RANGE_WINDOW_BYTES - 1,
         }
     );
-    // Second window near EOF clamps to total - 1
     assert_eq!(
         parse_http_byte_range(&format!("bytes={}-", total - 100), total),
         ParsedByteRange::Valid {
@@ -724,7 +701,6 @@ fn http_byte_range_parser_handles_video_streaming_windows_and_edge_cases() {
             end_inclusive: total - 1,
         }
     );
-    // Closed range within limit
     assert_eq!(
         parse_http_byte_range("bytes=1024-4095", total),
         ParsedByteRange::Valid {
@@ -732,7 +708,6 @@ fn http_byte_range_parser_handles_video_streaming_windows_and_edge_cases() {
             end_inclusive: 4095,
         }
     );
-    // Oversized explicit closed range is capped to max window
     assert_eq!(
         parse_http_byte_range("bytes=0-40000000", total),
         ParsedByteRange::Valid {
@@ -740,7 +715,6 @@ fn http_byte_range_parser_handles_video_streaming_windows_and_edge_cases() {
             end_inclusive: MEDIA_PROTOCOL_MAX_EXPLICIT_RANGE_BYTES - 1,
         }
     );
-    // Suffix range (e.g. MP4 moov atom at tail)
     assert_eq!(
         parse_http_byte_range("bytes=-4096", total),
         ParsedByteRange::Valid {
@@ -748,7 +722,6 @@ fn http_byte_range_parser_handles_video_streaming_windows_and_edge_cases() {
             end_inclusive: total - 1,
         }
     );
-    // Unsatisfiable ranges
     assert_eq!(
         parse_http_byte_range(&format!("bytes={total}-"), total),
         ParsedByteRange::Unsatisfiable
@@ -761,7 +734,6 @@ fn http_byte_range_parser_handles_video_streaming_windows_and_edge_cases() {
         parse_http_byte_range("bytes=0-0", 0),
         ParsedByteRange::Unsatisfiable
     );
-    // Ignored / malformed / multi-range
     assert_eq!(
         parse_http_byte_range("items=0-5", total),
         ParsedByteRange::Ignore
@@ -839,8 +811,6 @@ fn media_protocol_responses_set_security_and_range_headers() {
         .get("access-control-allow-origin")
         .is_none());
 
-    // Non-Range HEAD always returns 200 OK with full Content-Length (0 RAM body),
-    // even for >8 MiB videos/files; non-Range GET still caps large non-image payloads.
     let half_gib = 512 * 1024 * 1024;
     assert!(super::should_serve_full_without_range(
         true, "video", half_gib
@@ -896,7 +866,6 @@ fn custom_vault_dir_and_ws_auto_cache_classification_are_strict() {
     assert!(created.is_some());
     assert!(new_sub.is_dir());
 
-    // WS auto-cache classification & config gating
     let cfg = MediaVaultConfig::default();
     assert_eq!(super::classify_ws_auto_cache_kind("chat.photo"), Some("image"));
     assert_eq!(super::classify_ws_auto_cache_kind("chat.sticker"), Some("image"));
@@ -911,7 +880,6 @@ fn custom_vault_dir_and_ws_auto_cache_classification_are_strict() {
     assert!(!super::should_auto_cache_kind(&cfg, "video"));
     assert!(!super::should_auto_cache_kind(&cfg, "file"));
 
-    // Auto-download incoming files (< 20 MB default ON, strict executable guard)
     assert!(cfg.auto_download_files);
     assert_eq!(cfg.auto_download_max_mb, 20);
     let twenty_mb = 20 * 1024 * 1024;
@@ -931,9 +899,8 @@ fn custom_vault_dir_and_ws_auto_cache_classification_are_strict() {
         &cfg,
         Some("HoaDon.pdf"),
         "https://f10-zpc.zdn.vn/HoaDon.pdf",
-        None, // unknown metadata size still passes pre-gate; MediaVault enforces 20 MiB cap on wire
+        None,
     ));
-    // Oversized (> 20 MB) or empty (0 B) skipped at 0 network bytes
     assert!(!super::should_auto_download_incoming_file(
         &cfg,
         Some("BigArchive.zip"),
@@ -946,7 +913,6 @@ fn custom_vault_dir_and_ws_auto_cache_classification_are_strict() {
         "https://f10-zpc.zdn.vn/empty.txt",
         Some(0),
     ));
-    // Dangerous executable extensions blocked regardless of small size
     for dangerous in [
         "setup.exe",
         "patch.MSI",
@@ -971,7 +937,6 @@ fn custom_vault_dir_and_ws_auto_cache_classification_are_strict() {
         "https://f10-zpc.zdn.vn/trojan.exe",
         Some(1024),
     ));
-    // Inline Teza Excel XML table skips Downloads clutter while normal XML invoices are allowed
     assert!(!super::should_auto_download_incoming_file(
         &cfg,
         Some("Bang_Excel_20261216_001020.xml"),
@@ -984,7 +949,6 @@ fn custom_vault_dir_and_ws_auto_cache_classification_are_strict() {
         "https://f10-zpc.zdn.vn/HoaDonDienTu_001.xml",
         Some(12_000),
     ));
-    // Disabled config blocks everything
     let disabled_cfg = MediaVaultConfig {
         auto_download_files: false,
         ..MediaVaultConfig::default()
@@ -1021,7 +985,6 @@ fn media_vault_probe_and_streaming_export_roundtrip_encrypted_large_blob() {
     ));
     let vault = MediaVault::open(&paths, Some("u1"), MediaVaultConfig::default()).unwrap();
 
-    // Build >160 KiB synthetic ZIP/XLSX payload so probe reads head + tail in O(1) RAM
     let mut payload = b"PK\x03\x04\x14\x00\x00\x00\x00\x00".to_vec();
     payload.resize(170_000, 0x42);
     payload.extend_from_slice(b"xl/workbook.xml\x00PK\x05\x06");
@@ -1076,7 +1039,6 @@ fn gdrive_relay_exclusion_gate_and_status_snapshot_formatting() {
     };
     use zalo_core::store::CloudMediaBreakdown;
 
-    // 1. Strict Relay exclusion helper
     assert!(super::check_gdrive_relay_gate(false).is_ok());
     let blocked_err = super::check_gdrive_relay_gate(true).unwrap_err();
     assert!(
@@ -1084,7 +1046,6 @@ fn gdrive_relay_exclusion_gate_and_status_snapshot_formatting() {
         "unexpected error message: {blocked_err}"
     );
 
-    // 2. Status snapshot formatting when Relay is ON vs OFF
     let inner = super::GDriveInner {
         uid: Some("u42".into()),
         config: GDriveStoredConfig {
@@ -1150,7 +1111,6 @@ fn gdrive_relay_exclusion_gate_and_status_snapshot_formatting() {
     assert_eq!(active.pending_media_count, 4);
     assert_eq!(active.pending_media_bytes, 8192);
 
-    // Stale paused_relay phase normalizes back to idle once Relay is disabled
     let mut paused_inner = inner;
     paused_inner.syncing = false;
     paused_inner.phase = GDRIVE_PHASE_PAUSED_RELAY.to_string();
@@ -1162,7 +1122,6 @@ fn gdrive_relay_exclusion_gate_and_status_snapshot_formatting() {
 
 #[test]
 fn gdrive_passphrase_validation_and_prune_cutoff_calculation() {
-    // Passphrase validation (< 8 chars or whitespace-only rejected; >= 8 accepted)
     assert!(super::validate_gdrive_passphrase("").is_err());
     assert!(super::validate_gdrive_passphrase("short77").is_err());
     assert!(super::validate_gdrive_passphrase("        ").is_err());
@@ -1170,7 +1129,6 @@ fn gdrive_passphrase_validation_and_prune_cutoff_calculation() {
     assert!(super::validate_gdrive_passphrase("12345678").is_ok());
     assert!(super::validate_gdrive_passphrase("mật khẩu mạnh").is_ok());
 
-    // Prune age cutoff calculation
     let now_ms: i64 = 1_750_000_000_000;
     assert_eq!(super::compute_prune_cutoff_ts_ms(now_ms, 0), now_ms);
     assert_eq!(
@@ -1185,7 +1143,6 @@ fn gdrive_passphrase_validation_and_prune_cutoff_calculation() {
         super::compute_prune_cutoff_ts_ms(now_ms, 365),
         now_ms - 365 * 86_400_000
     );
-    // Must never panic on extreme day counts
     let _ = super::compute_prune_cutoff_ts_ms(now_ms, u32::MAX);
 }
 
@@ -1224,42 +1181,36 @@ fn gdrive_tier2_rehydration_gating_respects_relay_lock_and_expiry() {
     let local_cloud = make_obj(MEDIA_LOCAL_STATE_LOCAL, Some("gd-file-1"));
     let no_cloud = make_obj(MEDIA_LOCAL_STATE_MISSING, None);
 
-    // Relay active MUST ALWAYS block Tier 2 rehydration
     assert!(!super::should_trigger_gdrive_rehydration(
         true,
         true,
         &expired_err,
         Some(&evicted_cloud)
     ));
-    // Locked/disconnected Drive MUST block Tier 2 rehydration
     assert!(!super::should_trigger_gdrive_rehydration(
         false,
         false,
         &expired_err,
         Some(&evicted_cloud)
     ));
-    // No cloud_file_id -> cannot rehydrate
     assert!(!super::should_trigger_gdrive_rehydration(
         false,
         true,
         &expired_err,
         Some(&no_cloud)
     ));
-    // CDN expired + cloud_file_id + !relay + unlocked -> triggers rehydration
     assert!(super::should_trigger_gdrive_rehydration(
         false,
         true,
         &expired_err,
         Some(&local_cloud)
     ));
-    // Evicted local blob (local_state == 0) + cloud_file_id + !relay + unlocked -> triggers rehydration
     assert!(super::should_trigger_gdrive_rehydration(
         false,
         true,
         &transient_err,
         Some(&evicted_cloud)
     ));
-    // Present local state + non-expired transient error -> does not trigger Drive rehydration
     assert!(!super::should_trigger_gdrive_rehydration(
         false,
         true,
@@ -1283,9 +1234,7 @@ fn gdrive_rehydrate_singleflight_guard_never_loses_follower_wakeup() {
         sha: sha.clone(),
         tx: Some(tx),
     };
-    // Follower clones receiver while Leader is active
     let mut follower_rx = map.lock().unwrap().get(&sha).unwrap().clone();
-    // Leader finishes and drops BEFORE Follower begins awaiting `wait_for`
     drop(leader_guard);
     assert!(
         !map.lock().unwrap().contains_key(&sha),
@@ -1343,7 +1292,6 @@ fn social_ws_event_dto_serializes_and_deserializes_exact_contract() {
 
 #[test]
 fn social_input_validation_helpers_clean_and_reject_invalid_inputs() {
-    // User ID validation
     assert_eq!(
         super::validate_social_user_id("  123456_0 ").unwrap(),
         "123456"
@@ -1353,7 +1301,6 @@ fn social_input_validation_helpers_clean_and_reject_invalid_inputs() {
     assert!(super::validate_social_user_id("   ").is_err());
     assert!(super::validate_social_user_id("_0").is_err());
 
-    // Group ID validation
     assert_eq!(
         super::validate_social_group_id(" g123456789 ").unwrap(),
         "123456789"
@@ -1371,7 +1318,6 @@ fn social_input_validation_helpers_clean_and_reject_invalid_inputs() {
     assert!(super::validate_social_group_id("group_").is_err());
     assert!(super::validate_social_group_id("g").is_err());
 
-    // Member IDs normalization, dedup, and self-kick guard
     let cleaned = super::normalize_social_member_ids(
         &[
             " 111_0 ".to_string(),
@@ -1394,14 +1340,13 @@ fn social_input_validation_helpers_clean_and_reject_invalid_inputs() {
         .is_err()
     );
 
-    // Friend request message normalization and UTF-8 safe truncation
     assert_eq!(super::normalize_friend_request_message(None), None);
     assert_eq!(super::normalize_friend_request_message(Some("   \t\n ")), None);
     assert_eq!(
         super::normalize_friend_request_message(Some("  Xin chào bạn!  ")),
         Some("Xin chào bạn!".to_string())
     );
-    let long_vi = "Chào ".repeat(50); // 250 Unicode chars with diacritics
+    let long_vi = "Chào ".repeat(50);
     let truncated = super::normalize_friend_request_message(Some(&long_vi)).unwrap();
     assert_eq!(truncated.chars().count(), 150);
 }
@@ -1429,7 +1374,6 @@ fn build_media_success_response_emits_and_sanitizes_content_disposition() {
     assert!(hdr.contains(".png\""), "expected .png ASCII fallback in {hdr}");
     assert!(hdr.contains("filename*=UTF-8''"), "expected RFC 5987 UTF-8 param in {hdr}");
 
-    // None omits content-disposition
     let no_cd = super::build_media_success_response(
         200,
         "image/jpeg",
@@ -1441,7 +1385,6 @@ fn build_media_success_response_emits_and_sanitizes_content_disposition() {
     );
     assert!(no_cd.headers().get("content-disposition").is_none());
 
-    // Control characters (CRLF header injection attempt) must be suppressed cleanly
     let injected = super::build_media_success_response(
         200,
         "image/png",
@@ -1458,14 +1401,12 @@ fn build_media_success_response_emits_and_sanitizes_content_disposition() {
 
 #[test]
 fn unwrap_teza_media_url_extracts_remote_url_and_msg_ref_safely() {
-    // Direct HTTPS URL passes through untouched
     let (u, tid, mid) =
         super::unwrap_teza_media_url("https://photo.zdn.vn/original/pic.webp").unwrap();
     assert_eq!(u, "https://photo.zdn.vn/original/pic.webp");
     assert_eq!(tid, None);
     assert_eq!(mid, None);
 
-    // Windows WebView2 loopback protocol URL unwraps inner URL + tid/mid
     let (u2, tid2, mid2) = super::unwrap_teza_media_url(
         "http://teza-media.localhost/resolve?url=https%3A%2F%2Fphoto.zdn.vn%2Fimg_123&kind=image&t=secret&tid=thread-9&mid=msg-42",
     )
@@ -1474,7 +1415,6 @@ fn unwrap_teza_media_url_extracts_remote_url_and_msg_ref_safely() {
     assert_eq!(tid2.as_deref(), Some("thread-9"));
     assert_eq!(mid2.as_deref(), Some("msg-42"));
 
-    // HTTPS teza-media.localhost and custom teza-media:// scheme also unwrap cleanly
     let (u3, tid3, mid3) = super::unwrap_teza_media_url(
         "https://teza-media.localhost/resolve?url=https%3A%2F%2Fcdn.zdn.vn%2Fvoice.aac&kind=audio&t=tok",
     )
@@ -1491,7 +1431,6 @@ fn unwrap_teza_media_url_extracts_remote_url_and_msg_ref_safely() {
     assert_eq!(tid4.as_deref(), Some("t1"));
     assert_eq!(mid4.as_deref(), Some("m2"));
 
-    // Unsafe inner targets or wrong paths must be rejected
     for bad in [
         "http://teza-media.localhost/resolve?url=file%3A%2F%2F%2FC%3A%2FWindows%2Fwin.ini&t=tok",
         "http://teza-media.localhost/resolve?url=http%3A%2F%2Ftauri.localhost%2Findex.html&t=tok",
@@ -1586,7 +1525,6 @@ fn upsert_incoming_message_dedupes_optimistic_poll_and_merges_sparse_payload() {
     assert_eq!(super::real_poll_id_for_dedupe(&optimistic_msg), None);
     store.upsert_message(&optimistic_msg).unwrap();
 
-    // Real server message arrives with sparse poll payload (empty options + generic title)
     let sparse_server_poll = PollDto {
         poll_id: 777,
         question: "Bình chọn".into(),
@@ -1699,7 +1637,6 @@ fn apply_poll_update_to_store_finds_by_poll_id_merges_partial_and_locks() {
     };
     store.upsert_message(&msg).unwrap();
 
-    // Partial vote/add-option response without question/flags and without msg_id
     let partial_update = PollDto {
         poll_id: 888,
         question: "Bình chọn".into(),
@@ -1743,7 +1680,6 @@ fn apply_poll_update_to_store_finds_by_poll_id_merges_partial_and_locks() {
     assert!(merged.is_anonymous);
     assert!(!merged.closed);
 
-    // Lock update without msg_id marks closed = true while preserving metadata
     let lock_update = PollDto {
         closed: true,
         ..partial_update
@@ -1774,7 +1710,6 @@ fn poll_create_reverse_order_race_merges_into_existing_real_ws_row_without_dupli
     let paths = StoragePaths::from_dir(&dir).unwrap();
     let mut store = MessageStore::open(&paths.history_db(Some("u-poll-race"))).unwrap();
 
-    // 1. Real WS poll message arrives and is persisted BEFORE `poll_create` finishes.
     let sparse_ws_poll = PollDto {
         poll_id: 901,
         question: "Bình chọn".into(),
@@ -1808,7 +1743,6 @@ fn poll_create_reverse_order_race_merges_into_existing_real_ws_row_without_dupli
     };
     super::upsert_incoming_message(&mut store, &mut ws_real_msg).unwrap();
 
-    // 2. `poll_create` finishes later with synthetic `poll-901` carrying full metadata.
     let created_poll = PollDto {
         poll_id: 901,
         question: "Cuối tuần đi đâu?".into(),
@@ -1874,7 +1808,6 @@ fn poll_create_reverse_order_race_merges_into_existing_real_ws_row_without_dupli
     assert!(merged_poll.allow_add_option);
     assert!(merged_poll.is_anonymous);
 
-    // Verify zero duplicate rows in SQLite and messages_fts.
     assert!(store.get_message("300400", "poll-901").unwrap().is_none());
     assert!(store.get_message("g300400", "poll-901").unwrap().is_none());
     let thread_msgs = store.load_messages("300400", None, 20).unwrap();
@@ -1884,7 +1817,6 @@ fn poll_create_reverse_order_race_merges_into_existing_real_ws_row_without_dupli
     assert_eq!(fts_hits.len(), 1);
     assert_eq!(fts_hits[0].msg_id, "99001122");
 
-    // 3. Normal order (no real WS row yet) inserts the synthetic row as expected.
     let normal_poll = PollDto {
         poll_id: 902,
         question: "Uống trà sữa?".into(),
@@ -1948,7 +1880,6 @@ fn poll_create_reverse_order_race_merges_into_existing_real_ws_row_without_dupli
 fn extract_invoke_body_bytes_decodes_indexed_json_object_and_base64_string() {
     use tauri::ipc::InvokeBody;
 
-    // Cross-realm Uint8Array JSON.stringify produces contiguous "0".."N-1" object
     let indexed_obj = InvokeBody::Json(serde_json::json!({
         "2": 78,
         "0": 137,
@@ -1963,7 +1894,6 @@ fn extract_invoke_body_bytes_decodes_indexed_json_object_and_base64_string() {
     );
     assert!(super::extract_invoke_body_bytes(&indexed_obj, 3).is_err());
 
-    // Gaps, non-numeric keys, out-of-range bytes, and empty objects must be rejected
     let gapped = InvokeBody::Json(serde_json::json!({ "0": 1, "2": 3 }));
     assert!(super::extract_invoke_body_bytes(&gapped, 16).is_err());
     let bad_val = InvokeBody::Json(serde_json::json!({ "0": 256 }));
@@ -1971,7 +1901,6 @@ fn extract_invoke_body_bytes_decodes_indexed_json_object_and_base64_string() {
     let empty_obj = InvokeBody::Json(serde_json::json!({}));
     assert!(super::extract_invoke_body_bytes(&empty_obj, 16).is_err());
 
-    // Standard base64 JSON string decodes cleanly and enforces max_bytes
     let b64 = InvokeBody::Json(serde_json::json!("iVBORw=="));
     assert_eq!(
         super::extract_invoke_body_bytes(&b64, 16).unwrap().as_ref(),
@@ -2010,7 +1939,6 @@ fn should_dispatch_ws_event_accepts_e2ee_push_and_payload_bearing_unknown_cmds()
         serde_json::json!({})
     )));
 
-    // Unknown qCmds event carrying chat message payload must be dispatched
     let unknown_stranger_push = mk_ev(
         599,
         serde_json::json!({
@@ -2023,7 +1951,6 @@ fn should_dispatch_ws_event_accepts_e2ee_push_and_payload_bearing_unknown_cmds()
     );
     assert!(super::should_dispatch_ws_event(&unknown_stranger_push));
 
-    // Unknown event with empty payload stays ignored
     assert!(!super::should_dispatch_ws_event(&mk_ev(
         599,
         serde_json::json!({})
@@ -2100,7 +2027,6 @@ fn upsert_incoming_message_merges_real_vs_real_poll_votes_in_place() {
         "first real poll insertion must report was_updated_existing == false"
     );
 
-    // Second real server message arrives with a brand-new msg_id from someone voting
     let vote_poll = PollDto {
         poll_id: 5501,
         question: "Bình chọn".into(),
@@ -2154,7 +2080,6 @@ fn upsert_incoming_message_merges_real_vs_real_poll_votes_in_place() {
         second_was_updated,
         "real-vs-real poll vote must report was_updated_existing == true"
     );
-    // Caller receives canonical original msg_id/ts/sender with merged poll state
     assert_eq!(vote_msg.msg_id, "800001");
     assert_eq!(vote_msg.ts, 1_700_000_100_000);
     assert_eq!(vote_msg.sender_id, "u-creator");
@@ -2166,7 +2091,6 @@ fn upsert_incoming_message_merges_real_vs_real_poll_votes_in_place() {
     assert_eq!(merged_poll.options[1].votes, 2);
     assert!(merged_poll.allow_add_option);
 
-    // Only 1 row exists in SQLite — no duplicate created
     let rows = store.load_messages("g9001", None, 20).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].msg_id, "800001");
@@ -2193,7 +2117,6 @@ fn staged_raw_upload_helpers_sanitize_names_and_evict_stale_and_excess_entries()
 
     let mut map = HashMap::new();
     let now_ms: i64 = 10_000_000;
-    // 1 expired entry (> 30 min)
     map.insert(
         "expired".to_string(),
         super::StagedRawUpload {
@@ -2203,7 +2126,6 @@ fn staged_raw_upload_helpers_sanitize_names_and_evict_stale_and_excess_entries()
             created_ms: now_ms - super::STAGED_RAW_UPLOAD_TTL_MS - 1,
         },
     );
-    // 16 active entries (exceeds reserve_slot cap of 15)
     for i in 0..super::MAX_STAGED_RAW_UPLOADS {
         map.insert(
             format!("up-{i}"),
@@ -2222,7 +2144,6 @@ fn staged_raw_upload_helpers_sanitize_names_and_evict_stale_and_excess_entries()
     assert!(evicted.contains(&PathBuf::from("up-0.part")));
     assert_eq!(map.len(), super::MAX_STAGED_RAW_UPLOADS - 1);
 
-    // Direct peer thread ID helper
     assert!(super::is_direct_peer_thread_id("88997766", "111", "222"));
     assert!(!super::is_direct_peer_thread_id("g12345", "111", "222"));
     assert!(!super::is_direct_peer_thread_id("cloud_123", "111", "222"));
@@ -2270,7 +2191,6 @@ fn local_vault_only_forward_resolution_succeeds_without_attachment_url() {
         .build()
         .unwrap();
     rt.block_on(async {
-        // Ingest a local-only media attachment (url_opt = None -> url_hash = "", no original_name)
         let ingested = vault
             .ingest_bytes(
                 &store,
@@ -2293,8 +2213,6 @@ fn local_vault_only_forward_resolution_succeeds_without_attachment_url() {
         };
         assert!(mm_rec.url_hash.is_empty());
 
-        // Even with attachment_url == None, attachment_name == None, original_name == None,
-        // effective_forward_attachment_name + is_forwardable_media_message must classify it as media
         let eff_name = super::effective_forward_attachment_name(None, Some(&mm_rec));
         assert_eq!(eff_name, Some("attachment.bin"));
         assert!(messaging::is_forwardable_media_message(
@@ -2303,7 +2221,6 @@ fn local_vault_only_forward_resolution_succeeds_without_attachment_url() {
             eff_name
         ));
 
-        // Named message_media.original_name takes precedence over fallback "attachment.bin"
         let mut mm_named = mm_rec.clone();
         mm_named.original_name = Some("invoice.pdf".to_string());
         assert_eq!(
@@ -2315,7 +2232,6 @@ fn local_vault_only_forward_resolution_succeeds_without_attachment_url() {
             Some("explicit.png")
         );
 
-        // Local vault lookup resolves directly by (thread_id, msg_id) without any CDN URL
         let resolved = super::resolve_local_vault_media_by_msg(
             &vault,
             &store,
@@ -2333,7 +2249,6 @@ fn local_vault_only_forward_resolution_succeeds_without_attachment_url() {
             .unwrap();
         assert_eq!(std::fs::read(&exported_path).unwrap(), png_payload);
 
-        // Missing blob on disk must return None cleanly (so caller falls back to GDrive/error)
         if let Some(rel) = resolved.local_rel_path.as_deref() {
             let blob_path = vault.resolve_blob_path(rel).unwrap();
             std::fs::remove_file(&blob_path).unwrap();
@@ -2375,7 +2290,6 @@ fn ws_message_fallback_title_rejects_raw_and_suffixed_uids_while_preserving_real
         }
     };
 
-    // _0-suffixed and raw numeric UIDs must NEVER leak as thread fallback title
     assert_eq!(
         super::ws_message_fallback_title(&mk("777001", "777001_0", "777001_0", false)),
         None
@@ -2401,7 +2315,6 @@ fn ws_message_fallback_title_rejects_raw_and_suffixed_uids_while_preserving_real
         None
     );
 
-    // Real names (including underscores or mixed digits+letters) must pass through
     assert_eq!(
         super::ws_message_fallback_title(&mk("777001", "777001_0", "minh_anh", false)),
         Some("minh_anh")
@@ -2423,7 +2336,6 @@ fn ws_message_fallback_title_rejects_raw_and_suffixed_uids_while_preserving_real
 #[test]
 fn classify_ws_message_is_live_separates_live_push_catchup_pull_and_duplicates() {
     use zalo_core::socket;
-    // Brand-new real-time push messages always notify regardless of PC clock drift
     assert_eq!(
         super::classify_ws_message_is_live(socket::CMD_PUSH_MSG_1_1, false, false, false),
         Some(true)
@@ -2455,8 +2367,6 @@ fn classify_ws_message_is_live_separates_live_push_catchup_pull_and_duplicates()
         Some(true)
     );
 
-    // Offline missed-message push (CMD_PUSH_MISS_MSG = 534), pull catchup, auth,
-    // and fallback unknown commands must NEVER be forced to `is_live: true`.
     assert_eq!(
         super::classify_ws_message_is_live(socket::CMD_PUSH_MISS_MSG, false, false, false),
         None
@@ -2478,7 +2388,6 @@ fn classify_ws_message_is_live_separates_live_push_catchup_pull_and_duplicates()
         None
     );
 
-    // Already-stored, already-read-on-phone, or recalled frames are always suppressed
     assert_eq!(
         super::classify_ws_message_is_live(socket::CMD_PUSH_MSG_1_1, true, false, false),
         Some(false)
@@ -2513,8 +2422,6 @@ fn ai_session_id_and_cancel_token_registry_lifecycle() {
         "s-1700000000000-7"
     );
 
-    // Strict required validator (used by ai_delete_session / ai_rename_session)
-    // must explicitly reject empty/whitespace input instead of targeting "default".
     assert!(super::validate_required_ai_session_id("").is_err());
     assert!(super::validate_required_ai_session_id("   ").is_err());
     assert_eq!(
@@ -2522,8 +2429,6 @@ fn ai_session_id_and_cancel_token_registry_lifecycle() {
         "s-1700000000000-7"
     );
 
-    // Both validators must reject non-canonical IDs that would collide with or
-    // collapse into "default" inside `sanitize_ai_session_slug`.
     let long_id = "a".repeat(49);
     for bad in [
         "Session-1",
@@ -2547,7 +2452,6 @@ fn ai_session_id_and_cancel_token_registry_lifecycle() {
         );
     }
 
-    // Canonical IDs at the 48-char boundary must pass and match sanitize_ai_session_slug 1:1.
     let max_valid = "a".repeat(48);
     assert_eq!(
         super::normalize_ai_session_id(Some(&max_valid)).unwrap(),
@@ -2567,14 +2471,11 @@ fn ai_session_id_and_cancel_token_registry_lifecycle() {
             std::collections::HashMap::<String, zalo_core::ai::AiCancelToken>::new(),
         ));
 
-        // Normal register -> unregister removes entry cleanly.
         let t1 = super::register_ai_cancel_token(&tokens, "s-1").await;
         assert!(!t1.is_cancelled());
         super::unregister_ai_cancel_token(&tokens, "s-1", &t1).await;
         assert!(!super::cancel_ai_token_for_session(&tokens, "s-1").await);
 
-        // Replacing an active token cancels the stale token and keeps the new token intact
-        // even when the stale turn later runs unregister.
         let stale = super::register_ai_cancel_token(&tokens, "s-2").await;
         let current = super::register_ai_cancel_token(&tokens, "s-2").await;
         assert!(stale.is_cancelled());
@@ -2584,7 +2485,6 @@ fn ai_session_id_and_cancel_token_registry_lifecycle() {
         assert!(current.is_cancelled());
         assert!(!super::cancel_ai_token_for_session(&tokens, "s-2").await);
 
-        // Independent sessions and cancel_all_ai_tokens.
         let ta = super::register_ai_cancel_token(&tokens, "default").await;
         let tb = super::register_ai_cancel_token(&tokens, "s-3").await;
         assert!(super::cancel_ai_token_for_session(&tokens, "default").await);
@@ -2606,7 +2506,6 @@ fn ai_session_epoch_guard_prevents_resurrection_and_orphaned_turns() {
     use zalo_core::data_dir::StoragePaths;
     use zalo_core::store::{AiStoredMessageDto, MessageStore};
 
-    // Verify AtomicBoolResetGuard always clears installing flag on drop.
     let installing = Arc::new(AtomicBool::new(true));
     {
         let _guard = super::AtomicBoolResetGuard(installing.clone());
@@ -2649,7 +2548,6 @@ fn ai_session_epoch_guard_prevents_resurrection_and_orphaned_turns() {
         .build()
         .unwrap();
     rt.block_on(async {
-        // 1. Normal turn with unchanged epoch persists both user_msg and model_msg together.
         {
             let s = store.lock().await;
             s.create_ai_session("s-alpha", "Alpha", 1_000).unwrap();
@@ -2673,8 +2571,6 @@ fn ai_session_epoch_guard_prevents_resurrection_and_orphaned_turns() {
             assert_eq!(msgs[1].id, "m-1");
         }
 
-        // 2. Concurrent ai_delete_session mid-stream bumps epoch and deletes session;
-        //    finishing stream with partial text MUST NOT resurrect the deleted session!
         let alpha_ep2 = super::capture_ai_session_epoch(&epochs, "s-alpha").await;
         {
             let s = store.lock().await;
@@ -2699,7 +2595,6 @@ fn ai_session_epoch_guard_prevents_resurrection_and_orphaned_turns() {
             assert!(s.list_ai_messages("s-alpha", 10).unwrap().is_empty());
         }
 
-        // 3. Deleting s-alpha must NOT interfere with unrelated s-beta's epoch.
         let ub = mk_msg("u-b1", "s-beta", "user", "Beta?", 4_000);
         let mb = mk_msg("m-b1", "s-beta", "model", "Beta!", 4_001);
         assert!(super::persist_ai_turn_if_epoch_unchanged(
@@ -2708,7 +2603,6 @@ fn ai_session_epoch_guard_prevents_resurrection_and_orphaned_turns() {
         .await
         .unwrap());
 
-        // 4. Concurrent ai_clear_messages mid-stream prevents stale reply pollution.
         let beta_ep2 = super::capture_ai_session_epoch(&epochs, "s-beta").await;
         {
             let s = store.lock().await;
@@ -2727,7 +2621,6 @@ fn ai_session_epoch_guard_prevents_resurrection_and_orphaned_turns() {
             assert!(s.list_ai_messages("s-beta", 10).unwrap().is_empty());
         }
 
-        // 5. Global bump (logout/session-expiry) invalidates all active captured epochs.
         let beta_ep3 = super::capture_ai_session_epoch(&epochs, "s-beta").await;
         super::bump_all_ai_session_epochs(&epochs).await;
         let ub3 = mk_msg("u-b3", "s-beta", "user", "Sau logout", 6_000);
@@ -2752,30 +2645,25 @@ fn read_raster_image_file_as_data_url_validates_raster_and_rejects_svg() {
     let dir = std::env::temp_dir().join(format!("teza-raster-data-url-test-{ts}"));
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Valid PNG magic header
     let png_path = dir.join("sample.png");
     let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
     std::fs::write(&png_path, png_bytes).unwrap();
     let png_url = super::read_raster_image_file_as_data_url(&png_path).unwrap();
     assert!(png_url.starts_with("data:image/png;base64,"));
 
-    // Valid JPEG magic header
     let jpg_path = dir.join("sample.jpg");
     std::fs::write(&jpg_path, [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap();
     let jpg_url = super::read_raster_image_file_as_data_url(&jpg_path).unwrap();
     assert!(jpg_url.starts_with("data:image/jpeg;base64,"));
 
-    // SVG file must be rejected
     let svg_path = dir.join("evil.svg");
     std::fs::write(&svg_path, b"<svg xmlns='http://www.w3.org/2000/svg'></svg>").unwrap();
     assert!(super::read_raster_image_file_as_data_url(&svg_path).is_err());
 
-    // SVG disguised with .png extension must ALSO be rejected via magic-byte sniffing
     let fake_png_path = dir.join("disguised.png");
     std::fs::write(&fake_png_path, b"<svg><script>alert(1)</script></svg>").unwrap();
     assert!(super::read_raster_image_file_as_data_url(&fake_png_path).is_err());
 
-    // Plain text file must be rejected
     let txt_path = dir.join("notes.txt");
     std::fs::write(&txt_path, b"hello world").unwrap();
     assert!(super::read_raster_image_file_as_data_url(&txt_path).is_err());
@@ -2804,13 +2692,11 @@ fn ws_duplicate_replay_and_unread_watermark_suppress_inflation_and_flicker() {
         ..Default::default()
     };
 
-    // Unchanged replay (or replay with raw numeric sender_name fallback) -> duplicate skip
     assert!(super::is_duplicate_ws_message_replay(&base, &base));
     let mut raw_sender = base.clone();
     raw_sender.sender_name = "555111".into();
     assert!(super::is_duplicate_ws_message_replay(&base, &raw_sender));
 
-    // Recall transition or changed poll payload -> NOT a duplicate replay
     let mut recalled = base.clone();
     recalled.is_recalled = true;
     assert!(!super::is_duplicate_ws_message_replay(&base, &recalled));
@@ -2819,7 +2705,6 @@ fn ws_duplicate_replay_and_unread_watermark_suppress_inflation_and_flicker() {
     edited_poll.attachment_name = Some("teza-poll:{\"poll_id\":9,\"options\":[{\"votes\":2}]}".into());
     assert!(!super::is_duplicate_ws_message_replay(&base, &edited_poll));
 
-    // Already in store -> never increments or clears unread
     assert_eq!(
         super::classify_ws_message_unread_with_state(
             false,
@@ -2833,7 +2718,6 @@ fn ws_duplicate_replay_and_unread_watermark_suppress_inflation_and_flicker() {
         ),
         (false, false)
     );
-    // Already read by thread watermark (`msg_ts <= last_read_in_ts`) -> never increments unread
     assert_eq!(
         super::classify_ws_message_unread_with_state(
             false,
@@ -2847,7 +2731,6 @@ fn ws_duplicate_replay_and_unread_watermark_suppress_inflation_and_flicker() {
         ),
         (false, false)
     );
-    // Genuinely new incoming message strictly newer than watermark -> increments unread
     assert_eq!(
         super::classify_ws_message_unread_with_state(
             false,
@@ -2867,8 +2750,6 @@ fn ws_duplicate_replay_and_unread_watermark_suppress_inflation_and_flicker() {
 fn ws_reaction_dedup_pre_registers_own_echo_and_preserves_multi_entry_albums() {
     let mut buf = std::collections::VecDeque::new();
 
-    // Pre-registering our own outgoing cliMsgId before HTTP send skips fast WS echoes
-    // across single or multi-entry album messages.
     super::record_own_reaction_cli_id_in_buf(&mut buf, "177000111");
     assert!(super::should_skip_ws_reaction_event_in_buf(
         &mut buf,
@@ -2881,7 +2762,6 @@ fn ws_reaction_dedup_pre_registers_own_echo_and_preserves_multi_entry_albums() {
         "msg-b"
     ));
 
-    // If HTTP send fails, forgetting the pre-registered own cliMsgId allows server truth if echoed.
     super::record_own_reaction_cli_id_in_buf(&mut buf, "177000222");
     super::forget_own_reaction_cli_id_in_buf(&mut buf, "177000222");
     assert!(!super::should_skip_ws_reaction_event_in_buf(
@@ -2890,8 +2770,6 @@ fn ws_reaction_dedup_pre_registers_own_echo_and_preserves_multi_entry_albums() {
         "msg-a"
     ));
 
-    // A peer's multi-entry album reaction shares one outer `cliMsgId` across multiple target msg_ids:
-    // every target photo must be processed, while an exact redelivery of the same (cliMsgId, msg_id) is skipped!
     assert!(!super::should_skip_ws_reaction_event_in_buf(
         &mut buf,
         "177000333",
@@ -2920,7 +2798,6 @@ fn extract_created_remote_label_id_handles_single_object_and_multi_label_arrays(
     existing.insert("10".to_string());
     existing.insert("20".to_string());
 
-    // 1. Multi-label array response containing existing labels + newly created label at the end
     let resp_multi = serde_json::json!({
         "error_code": 0,
         "data": {
@@ -2933,7 +2810,6 @@ fn extract_created_remote_label_id_handles_single_object_and_multi_label_arrays(
         Some("42")
     );
 
-    // 2. Single JSON object in `labelData` (both stringified and raw object forms per Zalo PC `_parseLabelData`)
     let resp_single_str = serde_json::json!({
         "error_code": 0,
         "data": {
@@ -2955,7 +2831,6 @@ fn extract_created_remote_label_id_handles_single_object_and_multi_label_arrays(
         Some("88")
     );
 
-    // 3. Direct `data.id` and JSON-stringified `data.labelInfo`
     let resp_direct = serde_json::json!({ "data": { "id": 91 } });
     assert_eq!(
         super::extract_created_remote_label_id(&resp_direct, "Direct", &existing).as_deref(),
@@ -2990,7 +2865,6 @@ fn duplicate_ws_replay_does_not_drop_authoritative_server_timestamp_correction()
         &same_ts_replay
     ));
 
-    // WS echo carrying Zalo's real server timestamp must NOT be skipped as duplicate.
     let corrected_ws_echo = zalo_core::chat::MessageDto {
         ts: 1_796_500_001_000,
         ..local_sent.clone()
@@ -3068,7 +2942,6 @@ fn phase2_board_validation_and_ipc_dto_serialization_match_frontend_contract() {
 fn phase4_b11_batch_save_sanitizes_path_traversal_and_allocates_unique_suffixes() {
     use std::collections::HashSet;
 
-    // Path traversal, drive prefixes, reserved chars, control chars, and Windows reserved device names
     assert_eq!(
         super::sanitize_batch_file_name("../../etc/passwd", 1),
         "passwd"
@@ -3090,7 +2963,6 @@ fn phase4_b11_batch_save_sanitizes_path_traversal_and_allocates_unique_suffixes(
     assert_eq!(super::sanitize_batch_file_name("../../../", 7), "file_7");
     assert_eq!(super::sanitize_batch_file_name("   \r\n  ", 8), "file_8");
 
-    // Collision suffixing against both pre-existing files on disk and in-batch duplicates
     let dir = std::env::temp_dir().join(format!(
         "teza-batch-save-test-{}",
         std::process::id()
@@ -3107,7 +2979,6 @@ fn phase4_b11_batch_save_sanitizes_path_traversal_and_allocates_unique_suffixes(
     assert_eq!(p2.file_name().unwrap().to_str().unwrap(), "photo (2).jpg");
     assert_eq!(p3.file_name().unwrap().to_str().unwrap(), "PHOTO (3).JPG");
 
-    // Files without extension also suffix cleanly
     let n1 = super::allocate_unique_batch_path(&dir, "README", &mut reserved);
     let n2 = super::allocate_unique_batch_path(&dir, "README", &mut reserved);
     assert_eq!(n1.file_name().unwrap().to_str().unwrap(), "README");
@@ -3158,7 +3029,6 @@ fn phase5_a6_1_preload_convers_store_apply_monotonic_seen_and_no_downgrade() {
             ..Default::default()
         })
         .unwrap();
-    // Pre-existing richer message on 20001 that preloadconvers must NEVER downgrade.
     store
         .upsert_message(&MessageDto {
             msg_id: "900100".into(),
@@ -3226,7 +3096,6 @@ fn phase5_a6_1_preload_convers_store_apply_monotonic_seen_and_no_downgrade() {
         parse_preload_last_msgs_response(&last_msgs_resp, "10000", "cloud-me", &HashMap::new())
             .unwrap();
 
-    // Seen response includes advancing timestamps AND an older timestamp that must NOT regress!
     let seen_resp = serde_json::json!({
         "error_code": 0,
         "data": {
@@ -3250,27 +3119,23 @@ fn phase5_a6_1_preload_convers_store_apply_monotonic_seen_and_no_downgrade() {
     assert_eq!(result.updated_seen_threads, 2);
     assert_eq!(seen_updates.len(), 2);
 
-    // Richer pre-existing message 900100 stayed completely intact!
     let orig = store.get_message("20001", "900100").unwrap().unwrap();
     assert_eq!(orig.attachment_name.as_deref(), Some("spec_v2.pdf"));
     assert_eq!(orig.ttl_ms, 86_400_000);
     assert_eq!(orig.reactions.len(), 1);
 
-    // Thread 20001: last_read_in_ts resolved via msg 900101's ts, peer_read_ts did NOT regress below base_ts + 800!
     let t1 = store.get_thread_by_id("20001").unwrap().unwrap();
     assert_eq!(t1.last_ts, base_ts + 101_000);
     assert_eq!(t1.last_preview, "Tin nhắn mới từ preload");
     assert_eq!(t1.last_read_in_ts, base_ts + 101_000);
     assert_eq!(t1.peer_read_ts, base_ts + 800);
 
-    // Thread 888111: preview, last_ts, last_read_in_ts, and peer_read_ts all advanced cleanly!
     let t2 = store.get_thread_by_id("888111").unwrap().unwrap();
     assert_eq!(t2.last_ts, base_ts + 102_000);
     assert!(t2.last_preview.contains("Sprint review 10h"));
     assert_eq!(t2.last_read_in_ts, base_ts + 103_000);
     assert_eq!(t2.peer_read_ts, base_ts + 104_000);
 
-    // Re-applying older seen timestamps produces 0 updates (strictly monotonic).
     let older_seen = parse_preload_last_seen_response(&serde_json::json!({
         "error_code": 0,
         "data": {

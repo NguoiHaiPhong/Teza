@@ -359,7 +359,6 @@ export const en: Record<TranslationKey, string> = {
   qrRelayBtn: "Network Relay",
   qrPreviewBtn: "Preview Interface",
 
-  // App extra UI labels
   backToAllThreads: "Back to All conversations",
   myCloudShort: "My Cloud",
   groupMembersLine: "Group · {count} members",
@@ -380,7 +379,6 @@ export const en: Record<TranslationKey, string> = {
   jumpToMsgTitle: "Jump to message in chat",
   sendErrorFallback: "Failed to send",
 
-  // MessageBubble & Composer extras
   viewProfileTitle: "View account profile",
   reactToggleRemoveTitle: "Click to remove reaction",
   reactWithTitle: "React with {emoji}",
@@ -428,7 +426,6 @@ export const en: Record<TranslationKey, string> = {
   emojiCatWork: "Work",
   emojiCatActivities: "Activities",
 
-  // Settings: Notifications, Network & Account
   notifyGeneralHeading: "General Notifications & Sound",
   notifyEnableLabel: "Enable Desktop notifications",
   notifyEnableDesc: "Show alerts when new messages arrive",
@@ -490,7 +487,6 @@ export const en: Record<TranslationKey, string> = {
   viewProfileBtn: "View profile",
   logoutAccountBtn: "Log out of account",
 
-  // Translate Modal
   translateModalTitle: "Message Translation Settings",
   translateProviderLabel: "Message Translation Engine",
   translateProviderDeeplTitle: "DeepL API",
@@ -523,7 +519,6 @@ export const en: Record<TranslationKey, string> = {
   viewMemberProfileTitle: "View member profile",
   saveSettingsBtn: "Save settings",
 
-  // Other Modals
   addMembersModalTitle: "Add members · {title}",
   filterFriendsPlaceholder: "Filter contacts by name...",
   searchPhoneShortPlaceholder: "Or enter phone number to find user...",
@@ -639,7 +634,6 @@ export const en: Record<TranslationKey, string> = {
   prevPhotoTitle: "Previous photo (←)",
   nextPhotoTitle: "Next photo (→)",
 
-  // Web App Hub
   webappMenuLabel: "Mini Apps",
   webappHubTitle: "Manage & Open Web Apps",
   webappHubSubtitle: "Pick a web app to embed inside the Teza workspace or launch in external browser",
@@ -651,7 +645,6 @@ export const en: Record<TranslationKey, string> = {
   webappCountSubtitle: "{count} web apps configured",
   webappNoMatch: "No matching Web App found",
 
-  // Web App Saved Accounts
   webappAccountsBtn: "Accounts",
   webappAccountsBtnTitle: "Manage saved accounts & auto-fill",
   webappAccountsPanelTitle: "Saved Accounts",
@@ -692,7 +685,6 @@ export const en: Record<TranslationKey, string> = {
   webappAccountsOriginMismatchBadge: "Different origin ({origin})",
   webappAccountsConfirmDelete: "Delete?",
 
-  // Screenshot capture & editor
   composerScreenshotTitle: "Capture & edit screen",
   screenshotMenuHideWindow: "Capture without Teza window",
   screenshotMenuIncludeWindow: "Capture with Teza window",
@@ -765,7 +757,6 @@ export const en: Record<TranslationKey, string> = {
   captureHotkeyErrKey: "Supported main keys: A-Z, 0-9, F1-F12, or PrintScreen",
   captureHotkeyErrDuplicate: "The two screenshot shortcuts cannot be identical",
 
-  // Retro emoticons & emoji style
   emojiStyleHeading: "Emoji style",
   emojiStyleRetro: "Retro (Animated classic)",
   emojiStyleSystem: "System (Default)",
@@ -773,7 +764,6 @@ export const en: Record<TranslationKey, string> = {
   emojiCatRetro: "Retro Classic",
   retroShortcutHint: "Shortcuts :), :D, :)), =)), :((, ;), >:), :-*, B-)...",
 
-  // File download progress & completion popup
   downloadInProgress: "Downloading file...",
   downloadChoosingLocation: "Choosing save location...",
   downloadCompleteTitle: "Download complete",
@@ -783,7 +773,6 @@ export const en: Record<TranslationKey, string> = {
   downloadExecutableBlocked:
     "Executable files cannot be opened directly for safety. Open the folder to inspect it.",
 
-  // Calling & audio devices
   callVoiceTitle: "Voice call",
   callDisabledRelayTooltip: "Calling is unavailable while Relay mode is enabled (direct network required)",
   callAlreadyActiveTooltip: "Another call is already in progress",
@@ -926,7 +915,6 @@ export const en: Record<TranslationKey, string> = {
     "Protected history: {size} (excluded from cache quota)",
   storageRefreshStats: "Refresh stats",
 
-  // Cloud Storage (Google Drive E2EE & Storage Manager)
   gdriveOAuthToggle: "Advanced OAuth Settings (Developer)",
   gdriveClientIdLabel: "Google OAuth Client ID",
   gdriveClientIdPlaceholder: "e.g. 1234567890-xxxx.apps.googleusercontent.com",
@@ -1022,7 +1010,6 @@ export const en: Record<TranslationKey, string> = {
   gdriveLocalAndCloudBadge: "Local + Cloud",
   gdriveCloudOnlyBadge: "Cloud only",
 
-  // Friend & Group Management
   friendRequestsMenu: "Friend Requests",
   friendRequestsTitle: "Friend Requests",
   friendRequestsReceivedTab: "Received",
@@ -1076,7 +1063,6 @@ export const en: Record<TranslationKey, string> = {
   socialConfirmActionBtn: "Confirm",
   socialCancelBtn: "Cancel",
 
-  // Media save context menu & Automation / AI / Scheduler / Local API
   saveImageMenu: "Save image",
   saveVideoMenu: "Save video",
   saveVoiceMenu: "Save voice message",
@@ -1098,7 +1084,6 @@ export const en: Record<TranslationKey, string> = {
   aiSummaryRetryBtn: "Re-summarize",
   aiSummarySettingsBtn: "AI Settings",
 
-  // Korean search, +82 phone lookup & full poll actions
   findUserCountryCodeLabel: "Country code",
   findUserCountryOverrideHint: "Type +... to override country code",
   findUserEmptyPhoneError: "Please enter a phone number to search",
@@ -1114,7 +1099,6 @@ export const en: Record<TranslationKey, string> = {
   pollTotalVotes: "{count} votes",
   pollLoadingOptionsHint: "Loading poll options...",
 
-  // Outbox & multi-file attachment staging
   sendFailedPrefix: "[Failed]",
   threadFailedMessagesTooltip: "{count} failed message(s) — open chat to retry",
   sendFailedInThreadToast: "Failed to send message in {title}: {error}",
@@ -1128,7 +1112,6 @@ export const en: Record<TranslationKey, string> = {
   composerAttachmentEmptyError: "Attachment is empty (0 bytes)",
   composerAttachmentTooLargeError: "File \"{name}\" is too large ({size}, max {maxMb} MB)",
 
-  // Local received sticker blocking
   blockedStickerHiddenPill: "Blocked sticker hidden",
   blockedStickerShowOnce: "Show once",
   blockedStickerHideAgain: "Hide again",
@@ -1149,13 +1132,11 @@ export const en: Record<TranslationKey, string> = {
   blockedStickersKindPack: "Sticker pack",
   blockedStickersClearAll: "Unblock all",
 
-  // Outside update banner & rail button
   updateBannerText: "New Teza version v{version} is available",
   updateLaterTitle: "Later",
   railUpdateLabel: "Update",
   railUpdateTooltip: "Update Teza to new version v{version}",
 
-  // Round-2 UX workflow fixes (Automation, Modals, Lock, Chat)
   schedAttachmentLabel: "Attachment (optional)",
   schedAttachFileBtn: "Choose file / image",
   schedChangeAttachmentBtn: "Change file",
@@ -1230,7 +1211,6 @@ export const en: Record<TranslationKey, string> = {
   gdriveVaultLockedNotice: "E2EE vault locked and cached key cleared.",
   navSchedulesAttentionTitle: "{count} scheduled messages need attention",
 
-  // ZeroClaw Teza MCP Bridge & 2-Axis Permissions
   aiPermSectionTitle: "ZeroClaw 2-Axis Permissions (Teza MCP)",
   aiPermSectionSubtitle:
     "Separately control Teza chat permissions and Windows system tool access. Save settings to apply.",
@@ -1327,7 +1307,6 @@ export const en: Record<TranslationKey, string> = {
   aiComposeDraftToast:
     "Teza AI drafted a message for {title} — review and press Enter to send.",
 
-  // Recalled Message Archive
   recalledArchivedBadge: "Recalled",
   recalledArchivedTooltip:
     "This message was recalled — Teza preserved the local archived copy of the original content.",
@@ -1357,7 +1336,6 @@ export const en: Record<TranslationKey, string> = {
   recalledHiddenJumpNotice: "This message was recalled and is currently hidden by your display setting.",
   recalledCountInChatBadge: "{count} recalled",
 
-  // Obsidian Vault MCP
   aiObsidianVaultTitle: "Obsidian Vault (Markdown Notes)",
   aiObsidianVaultConnected: "4 Obsidian tools active",
   aiObsidianVaultDesc:
@@ -1366,7 +1344,6 @@ export const en: Record<TranslationKey, string> = {
   aiObsidianVaultClearBtn: "Unlink Obsidian Vault",
   aiObsidianVaultClearShort: "Clear",
 
-  // Background AI Assistant UX
   aiBackgroundRunningShort: "Running",
   aiBackgroundDoneShort: "New",
   aiRailBackgroundRunningTooltip: "Teza AI is working in the background...",
@@ -1386,7 +1363,6 @@ export const en: Record<TranslationKey, string> = {
   aiSafeToolsDescElevated:
     "When enabled, ZeroClaw can search the web (DuckDuckGo), read web pages, calculate, and search memory. File and system access follow the Axis 2 permission level selected below.",
 
-  // Audit UX Polish (Folders, Sidebar, Drawer, Settings, Schedules)
   folderErrEmptyName: "Please enter a folder name",
   folderSavedStatus: "Saved folder \"{name}\"",
   folderSyncedStatus: "Synced {count} label folder(s) from account",
@@ -1534,7 +1510,6 @@ export const en: Record<TranslationKey, string> = {
   hiddenChatPinResetBtn: "Reset PIN & unhide all",
   hiddenChatPinResetConfirmPrompt: "Unhide all conversations and clear the PIN?",
 
-  // Dynamic large file upload & progress (Gói 3)
   composerAttachMenuLabel: "Attach files or images",
   composerAttachTitleDynamic: "Attach files or images (up to {limit})",
   composerAttachmentTooLargeDynamicError: "File \"{name}\" is too large ({size}, max {limit})",
@@ -1545,7 +1520,6 @@ export const en: Record<TranslationKey, string> = {
   uploadProgressCancelTitle: "Cancel upload",
   uploadProgressCancelled: "Upload cancelled",
 
-  // Voice recorder (Gói 4)
   composerVoiceRecordTitle: "Record voice message",
   voiceRecorderRecording: "Recording",
   voiceRecorderPaused: "Paused",
@@ -1580,7 +1554,6 @@ export const en: Record<TranslationKey, string> = {
   voiceRecorderErrGenericHint:
     "An error occurred while initializing the microphone. Check your audio device and try again.",
 
-  // Pre-send draft translation
   composerDraftTranslateTitle: "Translate draft before sending (Ctrl+Shift+T)",
   draftTranslateRegionLabel: "Translate message before sending",
   draftTranslateTitle: "Pre-send translate",
@@ -1619,7 +1592,6 @@ export const en: Record<TranslationKey, string> = {
   draftTranslateUndoNotice: "Draft replaced with translation",
   draftTranslateUndoBtn: "Undo",
 
-  // Group creation & basic group administration (Gói 5)
   createGroupBtnTitle: "Create new group",
   createGroupTitle: "Create new group",
   createGroupCloseAria: "Close create group dialog",
@@ -1728,7 +1700,6 @@ export const en: Record<TranslationKey, string> = {
   groupRenamedSuccess: "Renamed group to \"{name}\".",
   groupAvatarUpdatedSuccess: "Group avatar updated.",
 
-  // Antigravity CLI (agy acp)
   aiAgyCardTitle: "Antigravity CLI (agy acp)",
   aiAgyCardDesc:
     "Use your Google account directly via agy acp — no API key needed, with 1-click setup and 2-axis permissions.",
@@ -1827,7 +1798,6 @@ export const en: Record<TranslationKey, string> = {
   aiAgyWelcomeCardRelayBlocked:
     "Disabled while using a company relay. Use an API key instead.",
 
-  // Phase A & B: E2EE, Alias, Delete for everyone, Urgency, Link Preview, Typing, Multi-tap Reactions, Poll Voters, Deep Search, Media Store
   youLabel: "You",
   e2eeUnsupportedNotice: "End-to-end encrypted messages are not yet supported on Teza",
   deleteForEveryone: "Delete for everyone",
@@ -1866,7 +1836,6 @@ export const en: Record<TranslationKey, string> = {
   mediaStoreLoading: "Loading media storage...",
   mediaStoreEmpty: "No matching items.",
 
-  // Left Rail Click-Again Unread Filter
   railUnreadHintClickToFilter: "{label} — Click again to filter unread",
   railUnreadHintActive: "{label} — Filtering unread (click again to show all)",
   unreadFilterBanner: "Filtering unread ({count})",
@@ -1875,7 +1844,6 @@ export const en: Record<TranslationKey, string> = {
   unreadFilterEmptyTitle: "No unread conversations",
   unreadFilterEmptyDesc: "All conversations in this folder have been read.",
 
-  // Rich Text Formatting (Zalo PC 26.11.12 + Telegram Markdown)
   rtfToolbarToggleTitle: "Text formatting (Aa)",
   rtfToolbarAriaLabel: "Rich text formatting toolbar",
   rtfBoldTitle: "Bold (Ctrl+B)",
@@ -1926,7 +1894,6 @@ export const en: Record<TranslationKey, string> = {
   rtfContextSelectAll: "Select all",
   rtfContextOpenModal: "Open spacious editor (Aa)",
 
-  // Teza Mini Apps (Phase 1 + Phase 2)
   retry: "Retry",
   sendToMiniApp: "Send to Mini App...",
   pinToBulletinBoard: "Pin to Teza Bulletin Board",
@@ -1990,7 +1957,6 @@ export const en: Record<TranslationKey, string> = {
   miniAppAiEditPromptPersonal: "I forked Mini App \"{name}\" (source: {sourceAppId}) into draft \"{draftId}\" (manifest id: {manifestId} v{version}, files: {files}). Please read this draft with miniapp_read_draft_file, apply the changes below, validate until 0 errors with miniapp_validate_draft, open preview with miniapp_preview_draft, and install via miniapp_pack_and_install only after I approve.\n\nRequested changes: ",
   miniAppAiEditPromptGroup: "I forked group Mini App \"{name}\" (source: {sourceAppId}) into draft \"{draftId}\" (manifest id: {manifestId} v{version}, files: {files}) for group \"{group}\" (ID: {groupId}). Please read this draft with miniapp_read_draft_file, apply the changes below, validate until 0 errors with miniapp_validate_draft, open preview with miniapp_preview_draft, and submit via miniapp_submit_to_group only after I approve.\n\nRequested changes: ",
 
-  // Mini App Store Scaffold
   miniAppStoreSearchPlaceholder: "Search Mini Apps in store...",
   miniAppStoreCatAll: "All",
   miniAppStoreCatPersonal: "Personal",
@@ -2012,7 +1978,6 @@ export const en: Record<TranslationKey, string> = {
   miniAppStoreUrlCleared: "Cleared custom Store URL.",
   miniAppStoreUrlInvalid: "Store URL must be a valid http:// or https:// address.",
 
-  // Mini App Permissions & Post Summary Modal
   miniAppPermModalTitle: "Approve Mini App Permissions",
   miniAppPermRequestedHeading: "Requested permissions",
   miniAppPermBadgeBasic: "Basic",
@@ -2063,7 +2028,6 @@ export const en: Record<TranslationKey, string> = {
   miniAppPostImageCaptionPlaceholder: "Add a short caption (optional)...",
   miniAppPostImageSendBtn: "Send image to chat",
 
-  // Group Admin Panel: Group Mini Apps Tab
   groupMiniAppsTabTitle: "Group Mini Apps",
   groupMiniAppUploadActivateBtn: "Upload & Activate",
   groupMiniAppInstallOvertimeBtn: "Install Overtime Register sample",
@@ -2102,7 +2066,6 @@ export const en: Record<TranslationKey, string> = {
   groupMiniAppRemovedNotice: "Removed \"{name}\" from group.",
   groupMiniAppActionError: "Could not complete group Mini App action.",
 
-  // AI Settings: Independent Mini App Builder Toggle
   aiMiniAppBuilderTitle: "Allow AI to build Mini Apps",
   aiMiniAppBuilderActiveBadge: "8 Mini App tools enabled",
   aiMiniAppBuilderDesc: "Allows Antigravity and ZeroClaw to read the SDK spec, write Mini App drafts, run security validation, and open Sandbox Previews without enabling S1/S2 system access.",
@@ -2114,11 +2077,9 @@ export const en: Record<TranslationKey, string> = {
   miniAppAiBuilderEnableModalEnabling: "Enabling...",
   miniAppAiBuilderEnabledToast: "Enabled 8 AI Mini App Builder tools.",
 
-  // Teza Mini Apps (Phases 3, 4 & 5)
   miniAppSourceStore: "Teza Store",
   miniAppQuickBuilderBtn: "Quick Build from Template (30s)",
 
-  // Phase 3: Interactive Teza Store
   miniAppStoreLoading: "Loading App Store catalog...",
   miniAppStoreEmptyTitle: "No matching Mini Apps found",
   miniAppStoreEmptyDesc: "Try another keyword, switch category, or add a custom enterprise Store source.",
@@ -2154,7 +2115,6 @@ export const en: Record<TranslationKey, string> = {
   miniAppStoreAddSourceBtn: "Add Source",
   miniAppStoreUpdateSourceBtn: "Update Source",
 
-  // Phase 4: Teza Hub Driver Setup & Challenge-Response
   groupMiniAppHubUrlLabel: "Teza Hub Server URL",
   groupMiniAppHubUrlInvalid: "Teza Hub URL must be a valid http:// or https:// address.",
   groupMiniAppHubTokenLabel: "Bearer Auth Token (write-only, encrypted locally)",
@@ -2181,7 +2141,6 @@ export const en: Record<TranslationKey, string> = {
   groupMiniAppHubChallengeVerifiedNotice: "Group owner verified successfully (UID: {uid}).",
   groupMiniAppHubChallengeVerifyFailed: "Verification failed. Ensure the code has not expired and was posted by a group admin.",
 
-  // Phase 5: No-Code Form Builder
   miniAppBuilderModalTitle: "Quick Build Mini App from Template (30s)",
   miniAppBuilderModalSubtitle: "Pick a ready-made workplace template, customize fields, and publish a 100% offline Mini App instantly.",
   miniAppBuilderStepTemplate: "1. Choose a template",
@@ -2221,7 +2180,6 @@ export const en: Record<TranslationKey, string> = {
   miniAppBuilderCreatedPersonalToast: "Created and installed personal Mini App \"{name}\"",
   miniAppBuilderCreatedGroupToast: "Created and activated group Mini App \"{name}\"",
 
-  // Phase 3 — A2: Quick Messages (/shortcut)
   qmModalTitle: "Quick Messages",
   qmModalSubtitle: "Type / at the start of the message box to quickly insert saved templates.",
   qmCountBadge: "{count}/{max}",
@@ -2265,7 +2223,6 @@ export const en: Record<TranslationKey, string> = {
   qmSettingsDesc: "Create and manage up to 50 quick message templates (with optional photos), synced directly with your Zalo account.",
   qmSettingsOpenBtn: "Manage quick messages",
 
-  // Phase 3 — A5: Disappearing Messages (TTL)
   ttlSectionTitle: "Disappearing messages",
   ttlSectionDesc: "New messages sent in this conversation will automatically disappear after the selected duration.",
   ttlOff: "Off",
@@ -2277,7 +2234,6 @@ export const en: Record<TranslationKey, string> = {
   ttlContextMenuLabel: "Disappearing messages",
   ttlSavingLabel: "Updating...",
 
-  // Phase 3 — B9: Self Profile Editing & Zalo Privacy Settings
   profileEditBtn: "Edit profile",
   profileEditCancelBtn: "Cancel",
   profileEditSaveBtn: "Save changes",
@@ -2336,7 +2292,6 @@ export const en: Record<TranslationKey, string> = {
   zaloPrivacyRecommendFriendLabel: "Show in \"People You May Know\"",
   zaloPrivacyRecommendFriendDesc: "Allow Zalo to recommend your profile to potential friends.",
 
-  // Phase 4 — B8: Special Message Cards
   oaListCardBadge: "Official Account",
   oaListOpenLinkTitle: "Open link",
   zInstantCardBadge: "Notification",
@@ -2347,7 +2302,6 @@ export const en: Record<TranslationKey, string> = {
   locationCopyCoordsBtn: "Copy coordinates",
   locationCoordsCopied: "Coordinates copied",
 
-  // Phase 4 — B10: Sticker Store & Animated Stickers
   stickerStoreTitle: "Sticker Store",
   stickerStoreSearchPlaceholder: "Search sticker packs by name or description...",
   stickerStoreOpenBtnTitle: "Open Sticker Store",
@@ -2368,7 +2322,6 @@ export const en: Record<TranslationKey, string> = {
   stickerPackRailRecent: "Recent & Default",
   stickerAnimatedBadge: "Animated",
 
-  // Phase 4 — B11: Multi-Select Batch Download / Save-to-Cloud & Notify Quick Reply
   batchDownloadSelectedBtn: "Download ({count})",
   batchDownloadingProgress: "Downloading {done}/{total}...",
   batchDownloadSuccessToast: "Saved {saved} file(s).",
@@ -2385,7 +2338,6 @@ export const en: Record<TranslationKey, string> = {
   notifyQuickReplyCancelTitle: "Close quick reply (Esc)",
   notifyQuickReplyFailed: "Failed to send, try again.",
 
-  // Phase 5 — A6-1: New-Device 1-1 History Restore & Local Encrypted Backup (.tezabak)
   historyRestoreBannerTitle: "No older chat history on this device yet",
   historyRestoreBannerDesc:
     "Zalo servers do not retain historical 1-1 messages from before you signed in on a new device. From now on, Teza automatically stores all messages permanently in your encrypted local SQLite database. If you have an existing backup, restore it below.",
@@ -2626,7 +2578,6 @@ export const en: Record<TranslationKey, string> = {
   tezaSourceClientId: "Teza message",
   tezaMembersSummary: "{count} Teza",
 
-  // Scheduled Messages Modal (complete i18n)
   schedFormCreateHeading: "Create new schedule",
   schedFormEditHeading: "Edit schedule",
   schedCancelEditBtn: "Cancel edit",

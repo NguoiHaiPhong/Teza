@@ -1,15 +1,3 @@
-//! Auto-detection and safe local relinking of unencrypted Zalo PC media folders
-//! (`ZaloDownloads` and `Zalo Received Files`) into Teza's encrypted [`MediaVault`].
-//!
-//! Security & privacy invariants:
-//! - NEVER reads SQLite databases, WAL/SHM files, key files, cookies, or account configs.
-//! - ONLY scans plain media/document files inside explicitly discovered or user-selected folders
-//!   (explicitly skipping internal UI/sticker caches and obfuscated `fileNoise` directories).
-//! - Uses deterministic multi-tier matching (`z<msgId>_*` / `video/<msgId>` -> URL basename /
-//!   hash stem -> `(filename, size)` and optional MD5 checksum) before ingesting into `MediaVault`.
-//! - Transcodes Zalo PC's JPEG XL (`.jxl`) cached photos into WebView2-compatible JPEG/PNG in
-//!   pure Rust (`jxl-oxide` + `jpeg-encoder` / `png`) so restored images render natively.
-
 use anyhow::{anyhow, bail, Result};
 use futures_util::stream::{self, StreamExt};
 use md5::{Digest as _, Md5};
@@ -27,31 +15,18 @@ use crate::chat::parser::{clean_group_id, normalize_ts_ms};
 use crate::media_vault::{mime_from_extension_safe, sniff_mime_from_bytes, MediaVault};
 use crate::store::MessageStore;
 
-/// Maximum number of local files indexed in one relink scan to keep memory bounded.
 const MAX_INDEXED_FILES: usize = 250_000;
-/// Maximum single local file size ingested into MediaVault during relink (512 MiB).
 const MAX_RELINK_FILE_BYTES: u64 = 512 * 1024 * 1024;
-/// Maximum raw `.jxl` file size decoded in RAM during transcoding (64 MiB).
 const MAX_JXL_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum decoded JXL image dimensions / pixel budget (anti-OOM).
 const MAX_JXL_DIMENSION: usize = 16_384;
 const MAX_JXL_PIXELS: u64 = 64_000_000;
-/// JPEG quality used when transcoding `.jxl` into WebView2-compatible JPEG (~35-45% smaller than Q90).
 const JXL_TO_JPEG_QUALITY: u8 = 82;
-/// Maximum directory depth when scanning local media folders.
 const MAX_SCAN_DEPTH: usize = 6;
-/// Messages older than 14 days are treated as expired on Zalo CDN when relinked from local disk
-/// so automatic LRU cache eviction never silently deletes irreplaceable local history.
 const ZALO_CDN_LIKELY_EXPIRED_AGE_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-/// Maximum `|file_mtime_ms - msg_ts|` window allowed for Tier 3 unique-basename document matching
-/// when neither size nor MD5 nor thread-folder hint is available.
 const TIER3_MTIME_PROXIMITY_MS: i64 = 14 * 86_400_000;
-/// Isolation window (ms) for Tier 1b 1-to-1 `(thread_id, sender_id, ts)` matching when `cli_msg_id` is absent.
 const TIER1B_SENDER_TS_ISOLATION_MS: i64 = 10_000;
-/// Maximum client-ahead clock skew (ms) tolerated for Tier 1b `file_ts - msg_ts`.
 const TIER1B_CLIENT_AHEAD_MAX_MS: i64 = 2_000;
 
-/// Extensions explicitly excluded from local media relinking (databases, keys, configs, logs).
 const EXCLUDED_EXTENSIONS: &[&str] = &[
     "db", "db-wal", "db-shm", "sqlite", "sqlite3", "sqlite-wal", "sqlite-shm", "wal", "shm",
     "ldb", "log", "key", "pem", "p12", "pfx", "cookie", "cookies", "tmp", "part", "crdownload",
@@ -59,10 +34,6 @@ const EXCLUDED_EXTENSIONS: &[&str] = &[
     "rescache",
 ];
 
-/// Internal Zalo PC UI/sticker/obfuscated subdirectories skipped during scan & count.
-/// Note: `resource`, `Cache`, `richThumb`, and `fileThumb` ARE scanned because Zalo PC stores
-/// tens of thousands of plain historical `.jxl`/`.jpg` chat photos inside `resource/<tid>/picture`
-/// and `resource/<tid>/Cache`, while `fileNoise` (XOR-obfuscated) stays strictly excluded.
 const EXCLUDED_SUBDIRS: &[&str] = &[
     "temp",
     "tmp",
@@ -217,7 +188,6 @@ impl LocalMediaIndex {
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            // Never follow symlinks / junction points to prevent escaping user media directories
             if ft.is_symlink() {
                 continue;
             }
@@ -305,7 +275,6 @@ impl LocalMediaIndex {
             let mut extra_basenames: Vec<String> = Vec::new();
             let mut resource_sender_ts: Option<(String, i64)> = None;
 
-            // 1a. Zalo PC photo naming convention `z<msgId>_<rest>` (e.g. `z6760797864186_<md5>.jxl`)
             if let Some((msg_id_key, rest)) = parse_zalo_pc_prefixed_filename(&lower_name) {
                 extra_msg_ids.push(msg_id_key);
                 if !rest.is_empty() {
@@ -316,15 +285,12 @@ impl LocalMediaIndex {
                     }
                 }
             }
-            // 1b. Zalo PC `Cache/<tid>/gen-{h,n,t}-<32hex>` JPEG cache
             else if let Some((gen_q, hash_stem)) = parse_zalo_gen_cache_filename(&lower_stem) {
                 file_quality = gen_q;
                 if is_strong_hash_or_unique_stem(&hash_stem) {
                     extra_stems.push(hash_stem);
                 }
             }
-            // 1c. Zalo PC `resource/<tid>/picture/<num>_<id1>_<id2>_<32hex>.jxl`
-            //     and `resource/<tid>/Cache/<num>_<id1>_<id2>_{h,n,t}`
             else if let Some(parsed) = parse_zalo_resource_filename(&lower_stem) {
                 if let Some(q) = parsed.quality_override {
                     file_quality = q;
@@ -335,7 +301,6 @@ impl LocalMediaIndex {
                 extra_msg_ids.push(parsed.msg_id_key);
                 extra_stems.extend(parsed.strong_hashes);
             }
-            // 1d. Zalo PC extensionless numeric `video/<msgId>` (or `video/group/<msgId>`)
             else if ext_lower.is_empty()
                 && lower_name.len() >= 8
                 && lower_name.chars().all(|c| c.is_ascii_digit())
@@ -376,7 +341,6 @@ impl LocalMediaIndex {
                 self.by_stem.entry(st).or_default().push(idx);
             }
 
-            // 2. Plain filename, stem (cross-extension `.jpg` <-> `.jxl` / extensionless MD5), and `(filename, size)`
             if is_strong_hash_or_unique_stem(&lower_stem) {
                 self.by_stem.entry(lower_stem).or_default().push(idx);
             }
@@ -452,19 +416,12 @@ impl LocalMediaIndex {
     }
 
     fn is_file_compatible_with_primary_kind(f: &IndexedLocalFile, cand_kind_hint: u8) -> bool {
-        if matches!(
+        !(matches!(
             cand_kind_hint,
             FOLDER_HINT_VIDEO | FOLDER_HINT_VOICE | FOLDER_HINT_FILE
-        ) {
-            // Never return a JPEG photo/thumbnail cache entry as the primary blob of a video/voice/document.
-            if f.folder_kind_hint == FOLDER_HINT_PHOTO || f.quality_rank < QUALITY_ORIGINAL {
-                return false;
-            }
-        }
-        true
+        ) && (f.folder_kind_hint == FOLDER_HINT_PHOTO || f.quality_rank < QUALITY_ORIGINAL))
     }
 
-    /// Resolve the best matching local file path for a media message candidate.
     pub fn find_match(
         &mut self,
         cand: &MediaRelinkCandidate,
@@ -482,8 +439,6 @@ impl LocalMediaIndex {
         let thumb_stem = thumb_base.as_deref().map(file_stem_lower);
         let cand_kind_hint = candidate_folder_kind_hint(&cand.msg_type);
 
-        // Tier 1: Exact `z<msgId>_*`, `resource/<tid>/*/<msgId>_*`, or `video/<msgId>` match
-        // (checks both `msg_id` and `cli_msg_id`, picking the highest-quality compatible match).
         let mut tier1_candidates: Vec<usize> = Vec::new();
         for id_key in [Some(cand.msg_id.as_str()), cand.cli_msg_id.as_deref()]
             .into_iter()
@@ -518,7 +473,6 @@ impl LocalMediaIndex {
             }
         }
 
-        // Tier 2a: Unique URL basename match (e.g. `.../8f4a2e1b.jpg` -> `8f4a2e1b.jpg`)
         if let Some(ref ub) = url_base {
             if ub.len() >= 8 && !is_generic_basename(ub) {
                 if let Some(indices) = self.by_basename.get(ub).cloned() {
@@ -571,10 +525,6 @@ impl LocalMediaIndex {
             }
         }
 
-        // Tier 2b: Cross-extension / extensionless strong stem match
-        // (e.g. CDN URL `.../<32-hex>.jpg` -> `picture/<tid>/z<id>_<32-hex>.jxl`,
-        // `resource/<tid>/picture/<num>_<id1>_<id2>_<32-hex>.jxl`, `Cache/<tid>/gen-h-<32-hex>`,
-        // or `file/<32-hex>`). For photos, also checks `thumb_url` stem if primary URL stem misses.
         let stem_probes: Vec<&str> = if cand_kind_hint == FOLDER_HINT_PHOTO {
             [url_stem.as_deref(), thumb_stem.as_deref()]
                 .into_iter()
@@ -616,7 +566,6 @@ impl LocalMediaIndex {
             }
         }
 
-        // Tier 3: Attachment filename match (`Zalo Received Files` / `ZaloDownloads/file`)
         if let Some(att_name) = cand
             .attachment_name
             .as_deref()
@@ -666,11 +615,6 @@ impl LocalMediaIndex {
                             }
                         }
                     }
-                    // Safe unique filename match for user documents (`BaoCao_Q3_2024.xlsx`):
-                    // ONLY when neither size nor MD5 was requested (a failed size/MD5 check must
-                    // never fall through to basename-only matching), and corroborated by either
-                    // a thread-folder hint match OR mtime proximity (<= 14 days) so common
-                    // filenames (`report.pdf`, `invoice.xlsx`) are never cross-linked across chats.
                     if expected_size.is_none()
                         && expected_md5.is_none()
                         && compat.len() == 1
@@ -705,12 +649,6 @@ impl LocalMediaIndex {
         None
     }
 
-    /// Safe 1-to-1 fallback for `cli_msg_id = None` photo messages: matches an unclaimed local
-    /// `resource/<tid>/{picture,Cache}/<cli_ts>_<sender>_*` file ONLY when:
-    /// - `clean_tid` and `sender_id` both match exactly,
-    /// - `file_ts` lies within `[msg_ts - 10s, msg_ts + 2s]`, and
-    /// - there is **exactly one** distinct unclaimed `file_ts` in that window (never cross-matches
-    ///   multi-photo bursts/albums).
     pub fn find_unique_sender_ts_photo_match(
         &self,
         clean_tid: &str,
@@ -737,7 +675,6 @@ impl LocalMediaIndex {
             match unique_fts {
                 None => unique_fts = Some(fts),
                 Some(prev) if prev != fts => {
-                    // More than one distinct local photo timestamp in window -> ambiguous, bail out.
                     return None;
                 }
                 _ => {}
@@ -754,8 +691,6 @@ impl LocalMediaIndex {
         Some((fts, self.files[idx].path.clone()))
     }
 
-    /// Resolve a local thumbnail/preview image file (e.g. from `richThumb`, `fileThumb`, or `Cache`)
-    /// for a video or media candidate's `thumb_url`.
     pub fn find_thumb_match(&self, cand: &MediaRelinkCandidate) -> Option<PathBuf> {
         let thumb_url = cand.thumb_url.as_deref()?.trim();
         if thumb_url.is_empty() {
@@ -935,12 +870,10 @@ fn is_strong_hash_or_unique_stem(stem: &str) -> bool {
     if stem.len() < 12 || is_generic_basename(stem) {
         return false;
     }
-    // 16..=64 hex hashes (MD5/SHA-1/SHA-256) or long opaque Zalo photo stems (`a1b2c3...`)
     let is_hex = stem.len() >= 16 && stem.chars().all(|c| c.is_ascii_hexdigit());
     if is_hex {
         return true;
     }
-    // Or hyphenated UUID / token with both letters and digits
     let has_alpha = stem.chars().any(|c| c.is_ascii_alphabetic());
     let has_digit = stem.chars().any(|c| c.is_ascii_digit());
     stem.len() >= 20 && has_alpha && has_digit
@@ -1028,13 +961,6 @@ fn quick_count_media_files(dir: &Path, depth: usize, cap: usize) -> usize {
     total
 }
 
-/// Auto-detect standard Zalo PC unencrypted media directories:
-/// - `%USERPROFILE%\Documents\Zalo Received Files` (+ OneDrive variants)
-/// - `%USERPROFILE%\Downloads\Zalo Received Files` (+ OneDrive variants)
-/// - `%APPDATA%\ZaloData\media\<account>\ZaloDownloads` (modern Zalo PC)
-/// - `%LocalAppData%\ZaloPC\<account>\ZaloDownloads` (legacy Zalo PC)
-///
-/// Strictly inspects ONLY media folders — never touches encrypted SQLite DBs, keys, or cookies.
 pub fn detect_local_zalo_media_dirs() -> Vec<DetectedZaloMediaDirDto> {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -1079,8 +1005,6 @@ pub(crate) fn detect_local_zalo_media_dirs_with_roots(
         });
     };
 
-    // 1. User Documents & Downloads `Zalo Received Files` (modern Zalo PC defaults to Downloads on
-    //    many setups, while legacy versions used Documents; also check OneDrive redirected roots).
     if let Some(home) = home {
         push_if_exists(
             home.join("Documents").join("Zalo Received Files"),
@@ -1106,7 +1030,6 @@ pub(crate) fn detect_local_zalo_media_dirs_with_roots(
         );
     }
 
-    // 2. Modern Zalo PC: `%APPDATA%\ZaloData\media\<account_dir>\ZaloDownloads`
     if let Some(roaming_app) = roaming_app {
         let zalo_media_root = roaming_app.join("ZaloData").join("media");
         if let Ok(entries) = fs::read_dir(&zalo_media_root) {
@@ -1131,7 +1054,6 @@ pub(crate) fn detect_local_zalo_media_dirs_with_roots(
         }
     }
 
-    // 3. Legacy Zalo PC: `%LocalAppData%\ZaloPC\<account_dir>\ZaloDownloads`
     if let Some(local_app) = local_app {
         let zalo_pc_root = local_app.join("ZaloPC");
         if let Ok(entries) = fs::read_dir(&zalo_pc_root) {
@@ -1156,7 +1078,6 @@ pub(crate) fn detect_local_zalo_media_dirs_with_roots(
         }
     }
 
-    // Sort folders with files first
     out.sort_by_key(|a| std::cmp::Reverse(a.estimated_files));
     out
 }
@@ -1204,13 +1125,11 @@ fn infer_media_kind_for_vault(msg_type: &str, path: &Path, mime: &str) -> &'stat
 }
 
 fn is_jxl_magic(head: &[u8]) -> bool {
-    // ISOBMFF JPEG XL container signature
     if head.starts_with(&[
         0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
     ]) {
         return true;
     }
-    // Bare JPEG XL codestream (`FF 0A`)
     head.len() >= 2 && head[0] == 0xFF && head[1] == 0x0A
 }
 
@@ -1379,8 +1298,6 @@ fn transcode_jxl_image(image: jxl_oxide::JxlImage) -> Result<(Vec<u8>, &'static 
     }
 }
 
-/// Decode an in-memory JPEG XL (`.jxl`) byte slice into a WebView2/Chromium-native JPEG (opaque)
-/// or PNG (alpha) using pure Rust (`jxl-oxide` + `jpeg-encoder` / `png`) with strict memory bounds.
 pub fn transcode_jxl_bytes_to_webview_image(bytes: &[u8]) -> Result<(Vec<u8>, &'static str)> {
     if bytes.is_empty() || (bytes.len() as u64) > MAX_JXL_SOURCE_BYTES {
         bail!(
@@ -1394,8 +1311,6 @@ pub fn transcode_jxl_bytes_to_webview_image(bytes: &[u8]) -> Result<(Vec<u8>, &'
     transcode_jxl_image(image)
 }
 
-/// Decode a local JPEG XL (`.jxl`) image into a WebView2/Chromium-native JPEG (opaque) or PNG (alpha)
-/// using pure Rust (`jxl-oxide` + `jpeg-encoder` / `png`) with strict memory bounds.
 pub fn transcode_jxl_to_webview_image(path: &Path) -> Result<(Vec<u8>, &'static str)> {
     let meta = fs::metadata(path)?;
     if meta.len() == 0 || meta.len() > MAX_JXL_SOURCE_BYTES {
@@ -1507,7 +1422,6 @@ fn is_isolated_sender_ts(sorted_ts: &[i64], target_ts: i64, window_ms: i64) -> b
     end.saturating_sub(start) == 1
 }
 
-/// Scan `dirs`, match uncached media messages in `store`, and ingest matched local files into `vault`.
 pub async fn relink_local_media_into_vault<F>(
     store: &Arc<AsyncMutex<MessageStore>>,
     vault: &Arc<MediaVault>,
@@ -1529,12 +1443,6 @@ where
     .await
 }
 
-/// Parallel, cancellable version of [`relink_local_media_into_vault`]:
-/// 1. Scans `dirs` once into a `LocalMediaIndex` (recognizing `resource/g<gid>` & sender timestamps).
-/// 2. Preloads all currently-cached local URL hashes in one SQLite query instead of N lock cycles.
-/// 3. Matches all candidates in memory (including safe 1-to-1 Tier 1b `(thread_id, sender_id, ts)`
-///    recovery for `cli_msg_id = None` photos).
-/// 4. Transcodes `.jxl` and encrypts matched blobs concurrently across a bounded worker pool.
 pub async fn relink_local_media_into_vault_cancellable<F>(
     store: &Arc<AsyncMutex<MessageStore>>,
     vault: &Arc<MediaVault>,
@@ -1580,7 +1488,6 @@ where
         return Ok(prog);
     }
 
-    // Batch-load all locally cached URL hashes in ONE SQLite query instead of 100k+ individual locks.
     let local_url_map = {
         let guard = store.lock().await;
         guard.load_local_media_url_map().unwrap_or_default()
@@ -1599,8 +1506,6 @@ where
     }
 
     let plan = tokio::task::spawn_blocking(move || -> RelinkPlan {
-        // Pre-index all claimed `cli_msg_id` timestamps per thread AND all photo timestamps per
-        // `(clean_tid, sender_id)` so Tier 1b fallback strictly enforces 1-to-1 isolation.
         let mut claimed_ts_by_thread: HashMap<String, HashSet<i64>> = HashMap::new();
         let mut photo_ts_by_thread_sender: HashMap<(String, String), Vec<i64>> = HashMap::new();
         for c in &candidates {
@@ -1626,7 +1531,6 @@ where
             ts_list.sort_unstable();
         }
 
-        // Verify disk presence lazily once per sha256 to avoid repeated stat() calls.
         let mut blob_exists_cache: HashMap<String, bool> = HashMap::new();
         let mut lookup_local = |url: &str| -> Option<crate::store::MediaObjectRecord> {
             let h = MediaVault::sha256_url(url);
@@ -1701,8 +1605,6 @@ where
 
             let mut matched = index.find_match(&cand, None, None);
 
-            // Tier 1b safe 1-to-1 fallback for `cli_msg_id = None` photos:
-            // Only when isolated within ±10s for the exact `(thread_id, sender_id)` pair.
             if matched.is_none()
                 && cand.cli_msg_id.is_none()
                 && cand_kind_hint == FOLDER_HINT_PHOTO
@@ -1791,8 +1693,6 @@ where
     prog.phase = "relinking".to_string();
     on_progress(&prog);
 
-    // Apply lightweight metadata repairs for already-cached objects (protecting >14d blobs from LRU
-    // and linking missing thumbnail aliases).
     for job in plan.cached_repairs {
         if cancel_flag.load(Ordering::Acquire) {
             prog.phase = "cancelled".to_string();
@@ -1871,7 +1771,6 @@ where
         .await;
     }
 
-    // Parallel worker pool for JXL transcoding + AES-256-GCM vault ingestion (4-6x faster than serial).
     let concurrency = std::thread::available_parallelism()
         .map(|n| (n.get() / 2).clamp(2, 6))
         .unwrap_or(4);
@@ -2064,7 +1963,6 @@ mod tests {
         let doc_path = rec_dir.join("BaoCao_Q4_2024.xlsx");
         fs::write(&doc_path, b"PK\x03\x04fake-xlsx-content-123456").unwrap();
 
-        // Modern Zalo PC `resource/<tid>/picture/<num>_<id1>_<id2>_<32hex>.jxl` & `resource/<tid>/Cache/*_{n,t}`
         let res_pic_path = res_pic_dir
             .join("1731111222333_1014401422666468184_1943001684283423421_aabbccddeeff00112233445566778899.jxl");
         fs::write(&res_pic_path, b"\xff\x0a\x1a\x49resource-jxl-original").unwrap();
@@ -2078,18 +1976,15 @@ mod tests {
             .join("1732222333444_1014401422666468184_1943001684283423421_t");
         fs::write(&res_cache_n_thumb, b"\xff\xd8\xff\xe0small-thumb").unwrap();
 
-        // Modern Zalo PC `Cache/<tid>/gen-{h,n,t}-<32hex>`
         let gen_t_path = gen_cache_dir.join("gen-t-11223344556677889900aabbccddeeff");
         fs::write(&gen_t_path, b"\xff\xd8\xff\xe0gen-t-jpeg").unwrap();
         let gen_h_path = gen_cache_dir.join("gen-h-11223344556677889900aabbccddeeff");
         fs::write(&gen_h_path, b"\xff\xd8\xff\xe0gen-h-jpeg").unwrap();
 
-        // Video poster in `richThumb`
         let vid_thumb_path =
             rich_thumb_dir.join("z6443429990142_99887766554433221100ffeeddccbbaa.jpg");
         fs::write(&vid_thumb_path, b"\xff\xd8\xff\xe0video-poster-jpeg").unwrap();
 
-        // Excluded DB, .rescache, sticker/, and both root + nested XOR-obfuscated fileNoise/ MUST all be ignored
         fs::write(tmp.join("ZaloDownloads").join("secret.db"), b"SQLite format 3\0").unwrap();
         fs::write(pic_dir.join(".rescache"), b"cache").unwrap();
         fs::write(sticker_dir.join("sticker_icon.png"), b"\x89PNG").unwrap();
@@ -2103,7 +1998,6 @@ mod tests {
         let mut idx = LocalMediaIndex::build(std::slice::from_ref(&tmp));
         assert_eq!(idx.file_count(), 11);
 
-        // 1. Photo matched by msgId (z<msgId>_*.jxl)
         let photo_cand = MediaRelinkCandidate {
             thread_id: "g554433".to_string(),
             msg_id: "777888999".to_string(),
@@ -2118,7 +2012,6 @@ mod tests {
         };
         assert_eq!(idx.find_match(&photo_cand, None, None), Some(photo_path.clone()));
 
-        // 2. Photo matched cross-extension by 32-hex hash stem even with different msgId (.jpg URL -> .jxl local file)
         let photo_by_stem = MediaRelinkCandidate {
             thread_id: "g554433".to_string(),
             msg_id: "111222333".to_string(),
@@ -2133,7 +2026,6 @@ mod tests {
         };
         assert_eq!(idx.find_match(&photo_by_stem, None, None), Some(photo_path));
 
-        // 3. Extensionless numeric video/<msgId> match + richThumb poster match (and never picks JPEG as video!)
         let vid_cand = MediaRelinkCandidate {
             thread_id: "g554433".to_string(),
             msg_id: "6443429990142".to_string(),
@@ -2154,7 +2046,6 @@ mod tests {
             "video/mp4"
         );
 
-        // 4. `resource/<tid>/picture/<num>_<id1>_<id2>_<32hex>.jxl` preferred over `resource/<tid>/Cache/*_t`
         let res_jxl_cand = MediaRelinkCandidate {
             thread_id: "1014401422666468184".to_string(),
             msg_id: "9000000001".to_string(),
@@ -2169,7 +2060,6 @@ mod tests {
         };
         assert_eq!(idx.find_match(&res_jxl_cand, None, None), Some(res_pic_path));
 
-        // 5. `resource/<tid>/Cache/*_n` preferred over `*_t` when original `.jxl` is absent
         let res_cache_cand = MediaRelinkCandidate {
             thread_id: "1014401422666468184".to_string(),
             msg_id: "9000000002".to_string(),
@@ -2183,7 +2073,6 @@ mod tests {
         };
         assert_eq!(idx.find_match(&res_cache_cand, None, None), Some(res_cache_n));
 
-        // 6. `Cache/<tid>/gen-h-<32hex>` preferred over `gen-t-<32hex>`
         let gen_cache_cand = MediaRelinkCandidate {
             thread_id: "2167762919749885278".to_string(),
             msg_id: "9000000003".to_string(),
@@ -2198,7 +2087,6 @@ mod tests {
         };
         assert_eq!(idx.find_match(&gen_cache_cand, None, None), Some(gen_h_path));
 
-        // 7. Video message must NEVER match a JPEG photo cache file in `resource/*/Cache`
         let missing_vid_cand = MediaRelinkCandidate {
             thread_id: "1014401422666468184".to_string(),
             msg_id: "9000000004".to_string(),
@@ -2212,7 +2100,6 @@ mod tests {
         };
         assert_eq!(idx.find_match(&missing_vid_cand, None, None), None);
 
-        // 8. Extensionless MD5-named file in ZaloDownloads/file matched by URL stem
         let md5_cand = MediaRelinkCandidate {
             thread_id: "1001".to_string(),
             msg_id: "555555".to_string(),
@@ -2231,7 +2118,6 @@ mod tests {
             "image/png"
         );
 
-        // 9. Document in Zalo Received Files matched by unique attachment filename + mtime proximity
         let now_ms = chrono::Utc::now().timestamp_millis();
         let doc_cand = MediaRelinkCandidate {
             thread_id: "1001".to_string(),
@@ -2246,8 +2132,6 @@ mod tests {
         };
         assert_eq!(idx.find_match(&doc_cand, None, None), Some(doc_path.clone()));
 
-        // 10. Tier 3 rejects unique basename without size/md5 when ts is stale (>14d) or missing (0)
-        //     and there is no matching thread-folder hint, preventing cross-chat mislinking.
         let stale_doc_cand = MediaRelinkCandidate {
             ts: now_ms - (30 * 86_400_000),
             ..doc_cand.clone()
@@ -2258,10 +2142,8 @@ mod tests {
             ..doc_cand.clone()
         };
         assert_eq!(idx.find_match(&zero_ts_doc_cand, None, None), None);
-        // If expected_size is provided and does NOT match, Tier 3 must not fall through to basename.
         assert_eq!(idx.find_match(&doc_cand, Some(999_999), None), None);
 
-        // 11. Tier 3 still matches a file under a matching thread-folder hint even when ts is stale.
         let thread_doc_dir = tmp.join("ZaloDownloads").join("file").join("2002001");
         fs::create_dir_all(&thread_doc_dir).unwrap();
         let thread_doc_path = thread_doc_dir.join("HopDong_2024.pdf");
@@ -2279,7 +2161,6 @@ mod tests {
             ts: now_ms - (90 * 86_400_000),
         };
         assert_eq!(idx2.find_match(&thread_doc_cand, None, None), Some(thread_doc_path));
-        // Wrong thread with stale ts must NOT match thread 2002001's document!
         let wrong_thread_doc_cand = MediaRelinkCandidate {
             thread_id: "9999001".to_string(),
             ..thread_doc_cand
@@ -2323,7 +2204,6 @@ mod tests {
         fs::create_dir_all(&group_pic_dir).unwrap();
         fs::create_dir_all(&group_cache_dir).unwrap();
 
-        // Isolated photo (both picture .jxl and Cache _t share the SAME file_ts -> must pick .jxl!)
         let iso_pic = group_pic_dir.join(
             "1795074472080_3948477506211801984_g7824449531222093021_28d756a1428e89afc55c8142f8c99e60.jxl",
         );
@@ -2332,7 +2212,6 @@ mod tests {
         fs::write(&iso_pic, b"\xff\x0a\x1a\x49isolated-jxl").unwrap();
         fs::write(&iso_thumb, b"\xff\xd8\xff\xe0isolated-thumb").unwrap();
 
-        // Ambiguous burst (two distinct file_ts 200ms apart from same sender -> MUST reject!)
         let burst_a = group_pic_dir.join(
             "1795094742100_3948477506211801984_g7824449531222093021_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jxl",
         );
@@ -2345,7 +2224,6 @@ mod tests {
         let idx = LocalMediaIndex::build(std::slice::from_ref(&tmp));
         let empty_claimed = HashSet::new();
 
-        // Exact isolated match (`msg_ts = 1795074473921`, `file_ts = 1795074472080`, dt = 1841ms)
         let matched = idx.find_unique_sender_ts_photo_match(
             "7824449531222093021",
             "3948477506211801984",
@@ -2354,7 +2232,6 @@ mod tests {
         );
         assert_eq!(matched, Some((1_795_074_472_080, iso_pic)));
 
-        // Wrong sender must NOT match
         assert_eq!(
             idx.find_unique_sender_ts_photo_match(
                 "7824449531222093021",
@@ -2365,7 +2242,6 @@ mod tests {
             None
         );
 
-        // Already-claimed file_ts must NOT match
         let claimed = HashSet::from([1_795_074_472_080]);
         assert_eq!(
             idx.find_unique_sender_ts_photo_match(
@@ -2377,7 +2253,6 @@ mod tests {
             None
         );
 
-        // Ambiguous burst (2 distinct timestamps in window) must return None!
         assert_eq!(
             idx.find_unique_sender_ts_photo_match(
                 "7824449531222093021",
@@ -2400,7 +2275,6 @@ mod tests {
                 dir.kind, dir.label, dir.estimated_files, dir.path
             );
         }
-        // If ZaloDownloads with `.jxl` photos exists on this machine, verify real pure-Rust decode!
         for dir in &detected {
             let pic_root = PathBuf::from(&dir.path).join("picture");
             if !pic_root.is_dir() {
@@ -2430,7 +2304,7 @@ mod tests {
             if let Some(jxl_path) = sample_jxl {
                 let started = std::time::Instant::now();
                 let (out_bytes, mime) = transcode_jxl_to_webview_image(&jxl_path)
-                    .expect("real Zalo PC .jxl must transcode cleanly");
+                    .expect("local .jxl image must transcode cleanly");
                 eprintln!(
                     "[sync2_media test] transcoded real .jxl ({} bytes) -> {} ({} bytes) in {:?}",
                     fs::metadata(&jxl_path).map(|m| m.len()).unwrap_or(0),
@@ -2480,7 +2354,6 @@ mod tests {
             None,
         );
         assert_eq!(detected.len(), 3);
-        // Sorted by file count descending -> Downloads (2 files) first!
         assert_eq!(detected[0].label, "Zalo Received Files (Downloads)");
         assert_eq!(detected[0].kind, "zalo_received_files");
         assert_eq!(detected[0].estimated_files, 2);

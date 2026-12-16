@@ -1,5 +1,3 @@
-//! Post-QR login handshake (`/api/login/getLoginInfo`, `/api/login/getServerInfo`).
-
 use anyhow::{bail, Result};
 use serde_json::{json, Map, Value};
 
@@ -48,8 +46,6 @@ fn build_server_info_url(host: &str, imei: &str, computer_name: &str) -> String 
     )
 }
 
-/// Call `/api/login/getLoginInfo` using `ParamCipher` (`tag = "getlogininfo"`)
-/// and decrypt the response using `cipher.encrypt_key`.
 pub async fn get_login_info(session: &Session) -> Result<Value> {
     let client_time = chrono::Utc::now().timestamp_millis();
     let mut payload = Map::new();
@@ -114,7 +110,6 @@ pub async fn get_login_info(session: &Session) -> Result<Value> {
     Err(last_err)
 }
 
-/// Call `/api/login/getServerInfo` with `signkey` (`tag = "getserverinfo"`).
 pub async fn get_server_info(session: &Session) -> Result<Value> {
     let hosts = [session.domains.auth.as_str(), session.domains.wpa_chat.as_str()];
     let mut last_err = anyhow::anyhow!("getServerInfo thất bại trên tất cả máy chủ");
@@ -155,8 +150,6 @@ pub async fn get_server_info(session: &Session) -> Result<Value> {
     Err(last_err)
 }
 
-/// Refresh server-provisioned domains and feature settings via `/api/login/getServerInfo`
-/// without clearing existing authentication tokens or profile fields.
 pub async fn refresh_server_info(session: &mut Session) -> Result<()> {
     let mut resp = get_server_info(session).await?;
     if let Some(d_str) = resp.get("data").and_then(Value::as_str) {
@@ -181,8 +174,6 @@ fn build_logout_url(host: &str, common_params: &str, imei: &str, computer_name: 
     )
 }
 
-/// Notify Zalo's auth server to terminate the PC web session (`GET /api/login/logOut`, cmd `11135`).
-/// Best-effort: returns `Ok(())` when any auth host acknowledges or when the session is already expired.
 pub async fn logout(session: &Session) -> Result<()> {
     if !session.is_authenticated() {
         return Ok(());
@@ -220,7 +211,6 @@ pub async fn logout(session: &Session) -> Result<()> {
     Err(last_err)
 }
 
-/// Complete authentication after QR confirmation or verify an existing session on startup.
 pub async fn complete_login(session: &mut Session) -> Result<()> {
     let mut resp = get_login_info(session).await?;
     if let Some(d_str) = resp.get("data").and_then(Value::as_str) {

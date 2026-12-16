@@ -1,36 +1,21 @@
-//! H.264 Annex-B normalization, Zalo `0x1C` video fragmentation (`PT 98`/`97`),
-//! RFC 6184 fallback depacketization, and Constrained Baseline synthetic test vectors.
-
 use std::collections::VecDeque;
 
-/// Delta video frame RTP payload type (`PT 97`).
 pub const VIDEO_PT_DELTA: u8 = 97;
 
-/// Keyframe (IDR-bearing AU) RTP payload type (`PT 98`).
-///
-/// Per `libzrtc.so` (`RTPSender::SendOutgoingData` / `RTPReceiverVideo::ParseRtpPacket`),
-/// all IDR access units MUST use `PT 98` (even unfragmented single-packet keyframes),
-/// otherwise the peer treats the frame as a delta frame (`DeltaFrame`) and emits PLIs.
 pub const VIDEO_PT_KEYFRAME: u8 = 98;
 
-/// Standard video RTP clock rate (90 kHz).
 pub const VIDEO_CLOCK_HZ: u32 = 90_000;
 
-/// 2-byte Zalo fragment indicator byte (`0x1C <flags> <annexb_chunk>`).
 pub const ZALO_FRAG_INDICATOR: u8 = 0x1C;
 pub const ZALO_FRAG_START: u8 = 0x80;
 pub const ZALO_FRAG_END: u8 = 0x40;
 
-/// Target max RTP payload per video packet (including the 2-byte `0x1C <flags>` header).
 pub const VIDEO_RTP_MAX_PAYLOAD: usize = 1200;
 
-/// Upper bound on an accumulated fragmented access unit before discarding (1 MiB).
 pub const ZALO_FRAG_BUF_MAX: usize = 1 << 20;
 
-/// Access Unit Delimiter NAL (`primary_pic_type = 7`), written before AUs for pipe decoders.
 pub const H264_AUD: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x09, 0xF0];
 
-// Valid libx264-encoded H.264 Constrained Baseline (320x240, 15 fps) SPS/PPS/IDR/P-slice NAL units.
 pub const H264_SYNTH_SPS: &[u8] = &[
     0x67, 0x42, 0xC0, 0x1E, 0xDA, 0x05, 0x07, 0xEC, 0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00,
     0x00, 0x07, 0x83, 0xC5, 0x8B, 0xA8,
@@ -89,22 +74,18 @@ pub const H264_SYNTH_PSLICES: [&[u8]; 14] = [
     &[0x41, 0x9B, 0xC1, 0x70, 0x09, 0x6C],
 ];
 
-/// Return `true` for RTP payload types used by 1-1 Zalo video streams.
 pub fn is_video_payload_type(pt: u8) -> bool {
     matches!(pt, 96 | 97 | 98 | 121 | 122)
 }
 
-/// Return `true` when `p` starts with a 3-byte or 4-byte Annex-B start code.
 pub fn is_annexb(p: &[u8]) -> bool {
     p.starts_with(&[0, 0, 0, 1]) || p.starts_with(&[0, 0, 1])
 }
 
-/// Return `true` when `p` uses Zalo's `0x1C <flags> <chunk>` fragmentation header.
 pub fn is_zalo_frag(p: &[u8]) -> bool {
     p.len() >= 2 && (p[0] & 0x1F) == ZALO_FRAG_INDICATOR && (p[1] & 0x1F) == 0
 }
 
-/// Concatenate raw H.264 NAL units (without start codes) into one 4-byte Annex-B Access Unit.
 pub fn annexb_au(nals: &[&[u8]]) -> Vec<u8> {
     let total: usize = nals.iter().map(|n| 4 + n.len()).sum();
     let mut v = Vec::with_capacity(total);
@@ -115,7 +96,6 @@ pub fn annexb_au(nals: &[&[u8]]) -> Vec<u8> {
     v
 }
 
-/// Return `true` when `au` contains any Annex-B NAL unit whose 5-bit `nal_unit_type` is in `types`.
 pub fn au_has_nal_type(au: &[u8], types: &[u8]) -> bool {
     let mut i = 0usize;
     while i + 3 < au.len() {
@@ -131,12 +111,10 @@ pub fn au_has_nal_type(au: &[u8], types: &[u8]) -> bool {
     false
 }
 
-/// Return `true` when the Annex-B access unit contains an IDR slice (`nal_unit_type == 5`).
 pub fn au_has_idr(au: &[u8]) -> bool {
     au_has_nal_type(au, &[5])
 }
 
-/// Return `true` when the access unit can start a decoder sync (contains an IDR slice, `nal_unit_type == 5`).
 pub fn au_is_sync_point(au: &[u8]) -> bool {
     au_has_idr(au)
 }
@@ -173,7 +151,6 @@ fn split_annexb_nals(au: &[u8]) -> Vec<&[u8]> {
     nals
 }
 
-/// Locate the next 4-byte Annex-B Access Unit Delimiter (`00 00 00 01 <type=9>`) at or after `start_from`.
 pub fn find_aud_delimiter(buf: &[u8], start_from: usize) -> Option<usize> {
     if buf.len() < start_from + 6 {
         return None;
@@ -187,8 +164,6 @@ pub fn find_aud_delimiter(buf: &[u8], start_from: usize) -> Option<usize> {
     })
 }
 
-/// Parse an Annex-B Access Unit, stripping SEI (`6`) and AUD (`9`) NAL units and rewriting every
-/// remaining NAL unit with a canonical 4-byte `00 00 00 01` start code.
 pub fn normalize_annexb_au_4byte(au: &[u8]) -> Vec<u8> {
     let mut nal_ranges: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
@@ -237,12 +212,10 @@ pub fn normalize_annexb_au_4byte(au: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Strip leading/embedded AUD & SEI NAL units and normalize all start codes to 4 bytes.
 pub fn strip_leading_aud(au: &[u8]) -> Vec<u8> {
     normalize_annexb_au_4byte(au)
 }
 
-/// Return a compact human-readable description of the NAL unit types in `au` (for diagnostics/tests).
 pub fn describe_nal_types(au: &[u8]) -> String {
     let mut labels: Vec<&'static str> = Vec::new();
     let mut i = 0usize;
@@ -270,13 +243,6 @@ pub fn describe_nal_types(au: &[u8]) -> String {
     }
 }
 
-/// Packetize one Annex-B Access Unit into `(payload_type, wire_payload)` chunks for RTP.
-///
-/// Matches Zalo `libzrtc.so`:
-/// - `au_has_idr(au)` -> `VIDEO_PT_KEYFRAME` (`98`), otherwise `VIDEO_PT_DELTA` (`97`), even when
-///   the keyframe fits inside a single RTP packet.
-/// - When `au.len() > max_payload`, splits `au` evenly into `ceil(len / (max_payload - 2))` parts,
-///   each prefixed with `[0x1C, flags]` (`0x80` start, `0x00` middle, `0x40` end).
 pub fn packetize_zalo_au(au: &[u8], max_payload: usize) -> Vec<(u8, Vec<u8>)> {
     if au.is_empty() {
         return Vec::new();
@@ -311,16 +277,11 @@ pub fn packetize_zalo_au(au: &[u8], max_payload: usize) -> Vec<(u8, Vec<u8>)> {
         .collect()
 }
 
-/// Result of feeding one incoming RTP video packet into [`VideoDepacketizer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DepacketizeOutcome {
-    /// Duplicate `(ssrc, seq)` datagram ignored.
     Duplicate,
-    /// Fragment buffered; awaiting subsequent fragment(s) to complete the Access Unit.
     Incomplete,
-    /// Complete P-frame arrived before the first SPS/IDR sync point and was dropped cleanly.
     DroppedBeforeSync,
-    /// Complete canonical 4-byte Annex-B Access Unit ready for H.264 decoding.
     AccessUnit {
         au: Vec<u8>,
         is_keyframe: bool,
@@ -360,9 +321,6 @@ impl FragAssembly {
     }
 }
 
-/// Reassembles incoming Zalo video RTP payloads (`Annex-B`, `0x1C` fragments, and RFC 6184 fallback),
-/// deduplicates `(ssrc, seq)`, enforces contiguous sequence/timestamp assembly, caches SPS/PPS
-/// parameter sets, and gates output until the first IDR (`nal_unit_type == 5`) sync point arrives.
 #[derive(Debug)]
 pub struct VideoDepacketizer {
     recent_seqs: VecDeque<(u32, u16)>,
@@ -421,8 +379,6 @@ impl VideoDepacketizer {
         self.keyframes_out
     }
 
-    /// Reset fragment, sequence deduplication, timestamp, and sync state (for example after peer
-    /// camera turn-off/turn-on, idle timeout, or SSRC switch).
     pub fn reset_sync(&mut self) {
         self.frag.clear();
         self.recent_seqs.clear();
@@ -445,7 +401,6 @@ impl VideoDepacketizer {
             .is_some_and(|last_ts| is_stale_ts(timestamp, last_ts))
     }
 
-    /// Feed one parsed incoming video RTP packet.
     pub fn push_rtp(
         &mut self,
         ssrc: u32,
@@ -746,8 +701,6 @@ impl VideoDepacketizer {
     }
 }
 
-/// Deterministic Constrained Baseline (320x240) H.264 Annex-B test-pattern generator used
-/// for offline loopback verification and CLI testing without a physical webcam.
 #[derive(Debug, Default)]
 pub struct SyntheticH264Generator {
     frame_no: u32,
@@ -804,7 +757,6 @@ mod tests {
     }
 
     fn build_big_kf_4pkts() -> (Vec<u8>, Vec<(u8, Vec<u8>)>) {
-        // Construct a ~3.6 KiB keyframe AU so it splits into 4 Zalo 0x1C fragments at max=1200.
         let big_idr: Vec<u8> = std::iter::once(0x65)
             .chain(std::iter::repeat_n(0xAB, 3600))
             .collect();
@@ -815,7 +767,6 @@ mod tests {
 
     #[test]
     fn zalo_frag_even_split_roundtrip_and_lost_start_safety() {
-        // Construct a ~2.5 KiB keyframe AU so it splits evenly across 3 fragments at max=1200.
         let big_idr: Vec<u8> = std::iter::once(0x65)
             .chain(std::iter::repeat_n(0xAB, 2400))
             .collect();
@@ -826,7 +777,6 @@ mod tests {
         assert_eq!(pkts[0].1[..2], [ZALO_FRAG_INDICATOR, ZALO_FRAG_START]);
         assert_eq!(pkts[1].1[..2], [ZALO_FRAG_INDICATOR, 0x00]);
         assert_eq!(pkts[2].1[..2], [ZALO_FRAG_INDICATOR, ZALO_FRAG_END]);
-        // Even split: sizes differ by at most `parts - 1` bytes (e.g. 816/816/814, matching 853/853/851)
         let min_len = pkts.iter().map(|(_, p)| p.len()).min().unwrap();
         let max_len = pkts.iter().map(|(_, p)| p.len()).max().unwrap();
         assert!(max_len - min_len < pkts.len(), "min={min_len} max={max_len}");
@@ -840,7 +790,6 @@ mod tests {
             dep.push_rtp(0x11, 11, 3000, &pkts[1].1),
             DepacketizeOutcome::Incomplete
         );
-        // Duplicate seq 11 ignored
         assert_eq!(
             dep.push_rtp(0x11, 11, 3000, &pkts[1].1),
             DepacketizeOutcome::Duplicate
@@ -858,7 +807,6 @@ mod tests {
             other => panic!("expected keyframe AU, got {other:?}"),
         }
 
-        // Lost start fragment -> trailing fragments must NOT emit garbage!
         assert_eq!(
             dep.push_rtp(0x11, 13, 6000, &pkts[1].1),
             DepacketizeOutcome::Incomplete
@@ -875,7 +823,6 @@ mod tests {
         assert_eq!(pkts.len(), 4);
 
         let mut dep = VideoDepacketizer::new();
-        // Drop seq 101 in the middle of ts=90_000
         assert_eq!(
             dep.push_rtp(0x11, 100, 90_000, &pkts[0].1),
             DepacketizeOutcome::Incomplete
@@ -891,7 +838,6 @@ mod tests {
         assert_eq!(dep.access_units_out(), 0);
         assert_eq!(dep.dropped_incomplete(), 0);
 
-        // Next complete frame (ts=93_000) evicts incomplete frame and emits cleanly
         let next_kf = annexb_au(&[H264_SYNTH_SPS, H264_SYNTH_PPS, H264_SYNTH_IDR]);
         match dep.push_rtp(0x11, 104, 93_000, &next_kf) {
             DepacketizeOutcome::AccessUnit {
@@ -914,7 +860,6 @@ mod tests {
         assert_eq!(pkts.len(), 4);
 
         let mut dep = VideoDepacketizer::new();
-        // Feed ts=90_000 out of order: 101, late straggler from ts=87_000, 100, 103, 102
         assert_eq!(
             dep.push_rtp(0x11, 101, 90_000, &pkts[1].1),
             DepacketizeOutcome::Incomplete
@@ -982,14 +927,12 @@ mod tests {
     #[test]
     fn depacketizer_drops_incomplete_rfc6184_fua_on_missing_middle() {
         let mut dep = VideoDepacketizer::new();
-        // Sync first with IDR
         let idr = annexb_au(&[H264_SYNTH_SPS, H264_SYNTH_PPS, H264_SYNTH_IDR]);
         assert!(matches!(
             dep.push_rtp(0x22, 199, 87_000, &idr),
             DepacketizeOutcome::AccessUnit { .. }
         ));
 
-        // 3-fragment FU-A P-slice where seq 201 is missing
         let p = H264_SYNTH_PSLICES[0];
         let fu_ind = (p[0] & 0xE0) | 28;
         let fu0 = vec![fu_ind, 0x80 | (p[0] & 0x1F), p[1], p[2]];
@@ -1006,7 +949,6 @@ mod tests {
         );
         assert_eq!(dep.access_units_out(), 1);
 
-        // Next complete P-frame arrives cleanly and records the dropped incomplete FU-A
         let next_p = annexb_au(&[H264_SYNTH_PSLICES[1]]);
         match dep.push_rtp(0x22, 203, 93_000, &next_p) {
             DepacketizeOutcome::AccessUnit { au, is_keyframe, .. } => {
@@ -1029,7 +971,6 @@ mod tests {
         assert_eq!(dep.dropped_before_sync(), 1);
         assert!(!dep.is_synced());
 
-        // Single-NAL IDR (RFC 6184 type 5 without start code) unlocks sync
         let rfc_idr = H264_SYNTH_IDR.to_vec();
         match dep.push_rtp(0x22, 2, 6000, &rfc_idr) {
             DepacketizeOutcome::AccessUnit {
@@ -1044,7 +985,6 @@ mod tests {
             other => panic!("expected RFC 6184 IDR, got {other:?}"),
         }
 
-        // STAP-A carrying SPS + PPS only is cached without emitting a VCL-less AU
         let mut stap_a = vec![24u8];
         stap_a.extend_from_slice(&(H264_SYNTH_SPS.len() as u16).to_be_bytes());
         stap_a.extend_from_slice(H264_SYNTH_SPS);
@@ -1054,7 +994,6 @@ mod tests {
             dep.push_rtp(0x22, 3, 9000, &stap_a),
             DepacketizeOutcome::Incomplete
         );
-        // Subsequent bare IDR prepends the cached SPS + PPS cleanly
         match dep.push_rtp(0x22, 4, 9000, &rfc_idr) {
             DepacketizeOutcome::AccessUnit {
                 au,
@@ -1068,7 +1007,6 @@ mod tests {
             other => panic!("expected IDR with cached SPS+PPS, got {other:?}"),
         }
 
-        // FU-A fragmented P-slice (type 1, 2 parts)
         let p = H264_SYNTH_PSLICES[1];
         let fu_ind = (p[0] & 0xE0) | 28;
         let fu1 = vec![fu_ind, 0x80 | (p[0] & 0x1F), p[1], p[2]];
@@ -1086,11 +1024,10 @@ mod tests {
             other => panic!("expected FU-A P-slice, got {other:?}"),
         }
 
-        // 3-byte start codes + SEI(6) + AUD(9) normalized cleanly to 4-byte without SEI/AUD
         let raw_with_sei = [
-            0, 0, 0, 1, 0x09, 0xF0, // AUD
-            0, 0, 0, 1, 0x06, 0x05, 0xAA, // SEI
-            0, 0, 1, 0x41, 0x9A, 0x24, // 3-byte P-slice
+            0, 0, 0, 1, 0x09, 0xF0,
+            0, 0, 0, 1, 0x06, 0x05, 0xAA,
+            0, 0, 1, 0x41, 0x9A, 0x24,
         ];
         assert_eq!(
             normalize_annexb_au_4byte(&raw_with_sei),
@@ -1120,7 +1057,6 @@ mod tests {
         assert!(au_is_sync_point(&annexb_au(&[H264_SYNTH_IDR])));
 
         let mut dep = VideoDepacketizer::new();
-        // Standalone SPS & PPS do NOT unlock sync and do NOT emit VCL-less AUs
         assert_eq!(
             dep.push_rtp(0x33, 1, 3000, H264_SYNTH_SPS),
             DepacketizeOutcome::Incomplete
@@ -1135,7 +1071,6 @@ mod tests {
         assert!(!dep.is_synced());
         assert_eq!(dep.access_units_out(), 0);
 
-        // Delta frame after parameter sets but before IDR is still dropped before sync
         assert_eq!(
             dep.push_rtp(0x33, 3, 6000, H264_SYNTH_PSLICES[0]),
             DepacketizeOutcome::DroppedBeforeSync
@@ -1143,7 +1078,6 @@ mod tests {
         assert!(!dep.is_synced());
         assert_eq!(dep.dropped_before_sync(), 1);
 
-        // Bare IDR unlocks sync and prepends cached SPS + PPS
         match dep.push_rtp(0x33, 4, 9000, H264_SYNTH_IDR) {
             DepacketizeOutcome::AccessUnit {
                 au,
@@ -1185,7 +1119,6 @@ mod tests {
             }
         ));
 
-        // After idle timeout or camera restart, peer restarts at seq=0 with same SSRC
         dep.reset_sync();
         assert!(!dep.is_synced());
         match dep.push_rtp(0x44, 0, 0, &kf) {
@@ -1208,12 +1141,10 @@ mod tests {
         assert_eq!(pkts.len(), 4);
 
         let mut dep = VideoDepacketizer::new();
-        // Start assembling fragmented ts=90_000
         assert_eq!(
             dep.push_rtp(0x55, 100, 90_000, &pkts[0].1),
             DepacketizeOutcome::Incomplete
         );
-        // Stale unfragmented packet at ts=87_000 MUST be dropped, NOT emitted out of order
         let stale_kf = annexb_au(&[H264_SYNTH_SPS, H264_SYNTH_PPS, H264_SYNTH_IDR]);
         assert_eq!(
             dep.push_rtp(0x55, 99, 87_000, &stale_kf),
@@ -1221,7 +1152,6 @@ mod tests {
         );
         assert_eq!(dep.access_units_out(), 0);
 
-        // Active ts=90_000 finishes cleanly
         assert_eq!(
             dep.push_rtp(0x55, 101, 90_000, &pkts[1].1),
             DepacketizeOutcome::Incomplete
@@ -1235,7 +1165,6 @@ mod tests {
             other => panic!("expected ts=90_000 AU, got {other:?}"),
         }
 
-        // Stale unfragmented packet arriving after ts=90_000 was emitted is also dropped
         let stale_p = annexb_au(&[H264_SYNTH_PSLICES[0]]);
         assert_eq!(
             dep.push_rtp(0x55, 104, 87_000, &stale_p),
@@ -1247,7 +1176,6 @@ mod tests {
         );
         assert_eq!(dep.access_units_out(), 1);
 
-        // FU-A fragments sharing a timestamp with mismatched NAL header MUST NOT combine
         let idr_fu_ind = (H264_SYNTH_IDR[0] & 0xE0) | 28;
         let idr_fu_start = vec![idr_fu_ind, 0x80 | (H264_SYNTH_IDR[0] & 0x1F), 0x88, 0x84];
         let p = H264_SYNTH_PSLICES[0];

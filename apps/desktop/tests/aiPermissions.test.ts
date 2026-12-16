@@ -27,7 +27,6 @@ import {
   type TezaAccessLevel,
 } from "../src/utils/aiPermissions.ts";
 
-// Construct forbidden legacy/stale branding regex dynamically so this test file stays 100% clean.
 const FORBIDDEN_BRAND_REGEX = new RegExp(
   [
     String.fromCharCode(122, 97, 108, 111),
@@ -169,7 +168,6 @@ test("formatToolDisplayName maps prefixed and unprefixed MCP tools across vi, en
   assert.equal(formatToolDisplayName("win_run_powershell", "en"), "Run PowerShell command");
   assert.equal(formatToolDisplayName("teza__send_message", "ko"), "메시지 보내기");
 
-  // Unknown and empty tool fallbacks
   assert.equal(formatToolDisplayName("teza__custom_report_export", "en"), "Custom report export");
   assert.equal(formatToolDisplayName("", "vi"), "Công cụ AI");
   assert.equal(formatToolDisplayName("   ", "en"), "AI Tool");
@@ -498,7 +496,6 @@ test("miniapp MCP tools format display names, block allow_session on install/sub
   assert.equal(formatToolDisplayName("miniapp_submit_to_group", "en"), "Submit Mini App to group");
   assert.equal(formatToolDisplayName("teza__miniapp_validate_draft", "ko"), "미니 앱 초안 검증");
 
-  // ALWAYS require 1-click per-action approval (allow_session MUST be forbidden)
   assert.equal(
     isAllowSessionPermitted({ risk: "medium", tool_name: "miniapp_pack_and_install" }),
     false,

@@ -970,12 +970,6 @@ function renderStyledSubrangeWithHighlights(
   return out;
 }
 
-/**
- * Entity-first rich-text line renderer: resolves inline code, URLs, mentions, phone numbers,
- * retro emoticons, and search highlights against the full line text FIRST, then intersects
- * inline style runs inside each entity so style boundaries never break links, mentions,
- * phones, inline code, or cross-run search highlights.
- */
 function renderRichTextLine(
   lineText: string,
   lineStart: number,
@@ -2800,7 +2794,6 @@ export const MessageBubble = memo(function MessageBubble({
         </div>
       )}
 
-      {/* Quick hover reaction pill (up to 7 MRU reactions + More picker; never squeezes or clips beside wide bubbles) */}
       {!selectMode && !msg.is_recalled && !msg.send_status && (
         <div
           ref={hoverPillRef}
@@ -2938,7 +2931,6 @@ export const MessageBubble = memo(function MessageBubble({
               maxHeight: `${pickerPos.maxHeight}px`,
             }}
           >
-            {/* Invisible hover-bridge across the 8px anchor gap so gliding into the panel never auto-closes */}
             <div
               aria-hidden="true"
               className={`pointer-events-auto absolute inset-x-0 h-3 ${
@@ -2953,7 +2945,6 @@ export const MessageBubble = memo(function MessageBubble({
                 border: "1px solid var(--border-subtle)",
               }}
             >
-            {/* Top classic 6 Zalo quick reaction strip */}
             <div
               className="flex items-center justify-between gap-1 border-b px-2.5 py-2"
               style={{ borderColor: "var(--border-subtle)" }}
@@ -2983,7 +2974,6 @@ export const MessageBubble = memo(function MessageBubble({
               })}
             </div>
 
-            {/* Compact keyword search */}
             <div
               className="border-b px-2.5 py-1.5"
               style={{ borderColor: "var(--border-subtle)" }}
@@ -3026,7 +3016,6 @@ export const MessageBubble = memo(function MessageBubble({
               </div>
             </div>
 
-            {/* Scrollable rich reaction catalog */}
             <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2">
               {reactionSearch.trim() ? (
                 reactionSearchResults.length > 0 ? (
@@ -6467,7 +6456,6 @@ export const MessageBubble = memo(function MessageBubble({
           </button>
         )}
 
-        {/* Fixed viewport-clamped Context menu */}
         {menuPos &&
           typeof document !== "undefined" &&
           createPortal(

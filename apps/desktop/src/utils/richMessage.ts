@@ -30,7 +30,6 @@ export function parseVietnameseScheduleTime(text: string, fallbackTsMs: number):
     return Number.isFinite(d.getTime()) ? d.getTime() : 0;
   };
 
-  // E.g. "Thứ Bảy, 21 tháng 11 lúc 15:00" or "21 tháng 11 năm 2026 15:00"
   const viLong = cleaned.match(
     /(\d{1,2})\s+tháng\s+(\d{1,2})(?:[,\s/.-]*(?:năm\s*)?(\d{4}))?(?:[^\d]+|\s+lúc\s+)(\d{1,2}):(\d{2})/i,
   );
@@ -43,7 +42,6 @@ export function parseVietnameseScheduleTime(text: string, fallbackTsMs: number):
     return buildLocalTs(year, month, day, hour, minute);
   }
 
-  // E.g. "21/11/2026 15:00" or "15:00 21/11/2026"
   const dmyTime = cleaned.match(/(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?\s+(\d{1,2}):(\d{2})/);
   if (dmyTime) {
     const day = Number.parseInt(dmyTime[1], 10);
@@ -132,7 +130,6 @@ export function parseCallPayload(
         durationSecs,
       };
     } catch {
-      // fall through to text/type fallback
     }
   }
 
@@ -332,17 +329,6 @@ export interface TextLinkOrPhonePart {
   phone?: string;
 }
 
-/**
- * Candidate regex for Vietnamese & international phone numbers:
- * - International `+<cc>` (e.g. `+84 912 345 678`, `(+84) 912 - 345 - 678`, `+82 10-1234-5678`)
- * - Vietnamese `84...` (`84912345678`, `84 912 345 678`, `84 931 - 567 - 555`)
- * - Vietnamese `0...` mobile & landline (`0912345678`, `0931 567 555`, `0931.567.555`,
- *   `0931-567-555`, `0931 - 567 - 555`, `(028) 3822 1234`)
- * - Vietnamese hotlines (`1900 1234`, `1800 - 1090`, `1900123456`)
- *
- * Final validation, VN prefix checks, and separator backtracking (so `"0912 345 678 - 0987 654 321"`
- * splits into two phones instead of swallowing both) are enforced by `findPhoneNumbersInText`.
- */
 export const PHONE_NUMBER_REGEX =
   /(?:\(\+[1-9]\d{0,2}\)|\+[1-9]\d{0,2})(?:(?:[ .-]?\(\d{1,4}\))?(?:(?:\s*-\s*|[ .])\d{2,4}(?![\d:])){1,5}|\d{7,13})|84(?:(?:\s*-\s*|[ .])[1-9]\d{1,3}(?:(?:\s*-\s*|[ .])\d{2,4}(?![\d:])){1,4}|[1-9]\d{7,9})|\(0[2-9]\d{0,2}\)(?:\s*-\s*|[ .])?\d{3,4}(?:(?:\s*-\s*|[ .])\d{2,4}(?![\d:])){1,3}|0[235789]\d{0,2}(?:(?:\s*-\s*|[ .])\d{2,4}(?![\d:])){2,5}|0[235789]\d{7,9}|1[89]00(?:(?:(?:\s*-\s*|[ .])\d{2,4}(?![\d:])){1,2}|\d{4,6})/g;
 
@@ -383,11 +369,9 @@ function isValidNumberBoundary(text: string, start: number, end: number): boolea
 
 function isDateLikeSequence(raw: string): boolean {
   const trimmed = raw.trim();
-  // YYYY-MM-DD / YYYY.MM.DD / YYYY/MM/DD (with optional spaces around `-`)
   if (/^(?:19|20)\d{2}\s*[-./]\s*(?:0?[1-9]|1[0-2])\s*[-./]\s*(?:0?[1-9]|[12]\d|3[01])$/.test(trimmed)) {
     return true;
   }
-  // DD-MM-YYYY / DD.MM.YYYY / DD/MM/YYYY
   if (/^(?:0?[1-9]|[12]\d|3[01])\s*[-./]\s*(?:0?[1-9]|1[0-2])\s*[-./]\s*(?:19|20)\d{2}$/.test(trimmed)) {
     return true;
   }
@@ -410,7 +394,6 @@ function isValidPhoneMatch(text: string, raw: string, start: number, end: number
   const hasPlus = normalized.startsWith("+");
   const digits = hasPlus ? normalized.slice(1) : normalized;
 
-  // Never match bare long numeric IDs (>= 12 contiguous digits without leading `+`).
   if (!hasPlus && /\d{12,}/.test(raw)) {
     return false;
   }
@@ -438,9 +421,7 @@ function isValidPhoneMatch(text: string, raw: string, start: number, end: number
   }
 
   if (digits.startsWith("0")) {
-    // Vietnamese mobile numbers: 03x, 05x, 07x, 08x, 09x (exact 10 digits)
     if (/^0[35789]\d{8}$/.test(digits)) return true;
-    // Vietnamese landlines: 02x (10..11 digits)
     if (/^02\d{8,9}$/.test(digits)) return true;
     return false;
   }
@@ -448,11 +429,6 @@ function isValidPhoneMatch(text: string, raw: string, start: number, end: number
   return false;
 }
 
-/**
- * Find validated Vietnamese & international phone numbers in plain text.
- * Automatically skips spans inside `http(s)://` URLs and trims greedy separator tails
- * so adjacent phones like `"0912 345 678 - 0987 654 321"` are both detected cleanly.
- */
 export function findPhoneNumbersInText(text: string): PhoneNumberMatch[] {
   if (!text) return [];
   const urlSpans: Array<{ start: number; end: number }> = [];
@@ -484,8 +460,6 @@ export function findPhoneNumbersInText(text: string): PhoneNumberMatch[] {
     if (isValidPhoneMatch(text, raw, start, end)) {
       acceptedRaw = raw;
     } else {
-      // Backtrack along internal separator boundaries (e.g. "0912 345 678 - 0987 654 321"
-      // where a greedy match swallowed the start of the next phone number).
       const sepPositions: number[] = [];
       for (const sep of raw.matchAll(/\s*-\s*|[ .]/g)) {
         if (typeof sep.index === "number" && sep.index > 0) {
@@ -519,11 +493,6 @@ export function findPhoneNumbersInText(text: string): PhoneNumberMatch[] {
 const COPYABLE_NUMBER_CANDIDATE_REGEX =
   /(?:\(\+[1-9]\d{0,2}\)|\+[1-9]\d{0,2}|\d+)(?:(?:\s*-\s*|[ .])\d+(?![\d:]))*/g;
 
-/**
- * Find copyable numeric sequences (>= 4 digits) in plain text, supporting digits
- * separated by spaces, hyphens (`-` or ` - `), or dots (e.g. OTPs, bank accounts,
- * order IDs, CCCDs, amounts), while excluding URLs, dates, times, and IPv4s.
- */
 export function findCopyableNumbersInText(text: string): CopyableNumberMatch[] {
   if (!text) return [];
   const urlSpans: Array<{ start: number; end: number }> = [];
@@ -551,10 +520,6 @@ export function findCopyableNumbersInText(text: string): CopyableNumberMatch[] {
   return matches;
 }
 
-/**
- * Split a plain-text (non-URL) segment into plain text, validated phone numbers
- * (underlined + clickable for Zalo lookup), and copyable numeric sequences (>= 4 digits).
- */
 export function splitTextPhonesAndCopyableNumbers(text: string): TextPhoneOrNumberPart[] {
   if (!text) return [];
   const phoneHits = findPhoneNumbersInText(text);
@@ -606,9 +571,6 @@ export function splitTextPhonesAndCopyableNumbers(text: string): TextPhoneOrNumb
   return parts;
 }
 
-/**
- * Split a plain-text (non-URL) segment into plain text and detected phone number parts.
- */
 export function splitTextPhoneNumbers(text: string): TextPhonePart[] {
   if (!text) return [];
   const hits = findPhoneNumbersInText(text);
@@ -629,10 +591,6 @@ export function splitTextPhoneNumbers(text: string): TextPhonePart[] {
   return parts;
 }
 
-/**
- * Split text into URL links, clickable phone numbers, and plain text segments.
- * URLs are matched first so phone-shaped path/query segments inside URLs are never split.
- */
 export function splitTextWithLinksAndPhones(input: string): TextLinkOrPhonePart[] {
   if (!input) return [];
   const urlRe = /https?:\/\/[^\s<>"']+/gi;
@@ -707,8 +665,6 @@ export function isContactCardMessage(
   const attUrl = (msg.attachment_url || "").trim();
   const textUrl = extractFirstHttpUrl(text);
 
-  // Rescue legacy already-cached `chat.recommended` contact card rows without ever
-  // hijacking forwarded third-party web links, call events, or sticker sets.
   if (mt === "chat.recommended" || mt === "recommended") {
     if (isNonCardRecommendedHint(msg)) {
       return false;
@@ -733,7 +689,6 @@ export function isContactCardMessage(
     return false;
   }
 
-  // Also rescue Zalo QR profile shares delivered as `chat.link` / `38` / `share.link`.
   if (mt === "chat.link" || mt === "link" || mt === "38" || mt === "share.link") {
     if (textUrl && isStrictZaloProfileQrUrl(textUrl)) {
       return true;
@@ -811,12 +766,9 @@ export function parseContactCardPayload(
         qrCodeUrl,
       };
     } catch {
-      // fall through to legacy text rescue
     }
   }
 
-  // Legacy SQLite `chat.recommended` / `chat.link` QR contact card rescue: strip Zalo QR/profile
-  // URLs and rescue displayName/avatar/phone/UID so they render cleanly as a contact card.
   const rawText = (msg.text || "").trim();
   const lines = rawText
     .split(/\r?\n/)
@@ -851,7 +803,6 @@ export function parseContactCardPayload(
       .trim();
     if (!stripped) continue;
 
-    // Labeled phone line, e.g. "SĐT: 0912 345 678" / "Phone: +84 912 345 678"
     const labeledPhone = stripped.match(
       /^(?:sđt|sdt|điện\s*thoại|số\s*điện\s*thoại|phone|tel)\s*[:：-]?\s*(.+)$/i,
     );
@@ -863,7 +814,6 @@ export function parseContactCardPayload(
       }
     }
 
-    // Inline "Name (0912345678)" format produced by Rust parser or legacy cards
     const paren = extractTrailingParenthesizedPhone(stripped);
     if (paren) {
       if (!phone) phone = paren.phone;
@@ -871,7 +821,6 @@ export function parseContactCardPayload(
       continue;
     }
 
-    // Standalone formatted or plain Vietnamese/international phone line
     const standalonePhone = extractStandalonePhoneCandidate(stripped);
     if (standalonePhone) {
       if (!phone) phone = standalonePhone;
@@ -879,7 +828,6 @@ export function parseContactCardPayload(
     }
 
     if (/^\d{6,24}$/.test(stripped)) {
-      // Non-phone numeric string -> Zalo UID
       if (!userId) {
         userId = stripped;
       }
@@ -957,13 +905,6 @@ function extractAvatarFileHash(url?: string | null): string {
   }
 }
 
-/**
- * Enrich a parsed ContactCardPayload with known contact candidates (self, direct threads,
- * cached group members). Rescues already-cached or sparse Zalo `recommened.user` cards whose
- * `userId` was omitted or overwritten earlier, matching first by deterministic avatar filename
- * hash (identical across `s120`/`s240` Zalo CDN hosts) and only falling back to an exact,
- * unambiguous `displayName` match.
- */
 export function enrichContactCardFromCandidates(
   card: ContactCardPayload,
   candidates?: ReadonlyArray<ContactCardCandidateLike>,
@@ -992,7 +933,6 @@ export function enrichContactCardFromCandidates(
     };
   }
 
-  // 1. Exact avatar URL or deterministic Zalo avatar filename hash match
   const cardAvatar = card.avatar.trim();
   const cardHash = extractAvatarFileHash(cardAvatar);
   if (cardAvatar || cardHash) {
@@ -1024,7 +964,6 @@ export function enrichContactCardFromCandidates(
     }
   }
 
-  // 2. Fallback: exact unambiguous normalized displayName match
   const normName = card.displayName.trim().toLowerCase();
   if (normName && !GENERIC_CONTACT_CARD_NAMES.has(normName)) {
     const byName = new Map<string, ContactCardCandidateLike>();
@@ -1089,7 +1028,6 @@ export function parseReminderPayload(
       }
       return payload;
     } catch {
-      // fall through to text/legacy summary
     }
   }
   const rawName = (msg.attachment_name || "").replace(/^⏰\s*/, "").trim();
@@ -1137,11 +1075,8 @@ export function parsePollPayload(
         closed: Boolean(raw.closed),
       };
     } catch {
-      // fall through to synthetic msg_id check only
     }
   }
-  // Never fabricate a `poll_id` from a real Zalo message ID (e.g. "8493995148731");
-  // only synthetic optimistic poll IDs (`poll-123` / `local-poll-123` / `demo-poll-123`) encode a poll ID.
   const synMatch = SYNTHETIC_POLL_MSG_ID_RE.exec((msg.msg_id || "").trim());
   if (!synMatch) {
     return null;

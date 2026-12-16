@@ -39,7 +39,6 @@ export function PinnedCaptureWindow() {
   const [toast, setToast] = useState<string | null>(null);
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
 
-  // OCR panel state (AI Vision + Windows OCR fallback)
   const [ocrOpen, setOcrOpen] = useState(false);
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrResult, setOcrResult] = useState<OcrResultDto | null>(null);
@@ -351,7 +350,6 @@ export function PinnedCaptureWindow() {
         if (menuPos) setMenuPos(null);
       }}
     >
-      {/* Draggable image surface */}
       <div
         data-tauri-drag-region
         onDoubleClick={() => handleClose()}
@@ -375,7 +373,6 @@ export function PinnedCaptureWindow() {
         )}
       </div>
 
-      {/* Hover mini toolbar (top-right) */}
       <div
         className={`absolute right-1.5 top-1.5 z-20 flex items-center gap-0.5 rounded-lg border border-white/15 bg-slate-900/90 px-1 py-0.5 text-slate-100 shadow-lg backdrop-blur-md transition-opacity duration-150 ${
           showControls ? "opacity-100" : "pointer-events-none opacity-0"
@@ -441,7 +438,6 @@ export function PinnedCaptureWindow() {
         </button>
       </div>
 
-      {/* Inline OCR overlay */}
       {ocrOpen && (
         <div
           className="absolute inset-x-1.5 bottom-1.5 top-9 z-30 flex flex-col overflow-hidden rounded-xl border border-white/15 bg-slate-900/95 text-slate-100 shadow-2xl backdrop-blur-md"
@@ -542,7 +538,6 @@ export function PinnedCaptureWindow() {
         </div>
       )}
 
-      {/* Right-click context menu */}
       {menuPos && (
         <div
           className="fixed z-40 min-w-[178px] rounded-xl border border-white/15 bg-slate-900/95 p-1 text-xs text-slate-100 shadow-2xl backdrop-blur-md"
@@ -624,7 +619,6 @@ export function PinnedCaptureWindow() {
         </div>
       )}
 
-      {/* Brief feedback toast */}
       {toast && (
         <div className="pointer-events-none absolute bottom-2 left-1/2 z-50 -translate-x-1/2 whitespace-nowrap rounded-full border border-sky-400/40 bg-slate-900/92 px-3 py-1 text-[11px] font-medium text-white shadow-lg">
           {toast}

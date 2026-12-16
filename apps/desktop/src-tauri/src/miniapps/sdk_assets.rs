@@ -1,12 +1,3 @@
-//! Embedded Teza Mini Apps SDK (`teza-sdk.js`), offline theme-aware UI kit (`teza-ui.css`),
-//! machine-readable AI Builder spec (`SDK_SPEC_MARKDOWN`), and exportable `SKILL.md`.
-
-/// Frozen `window.Teza` sandbox SDK served at `teza-app://_sdk/teza-sdk.js`.
-///
-/// Protocol contract (aligned with `MiniAppFrame.tsx`):
-/// - Request (iframe -> parent): `{ type: "teza:rpc:req", channelToken, requestId, method, params }`
-/// - Response (parent -> iframe): `{ type: "teza:rpc:res", channelToken, requestId, ok, result?, error?: { code, message } }`
-/// - Event push (parent -> iframe): `{ type: "teza:event", channelToken, event, payload }`
 pub const TEZA_SDK_JS: &str = r#"(function () {
   'use strict';
 
@@ -470,8 +461,6 @@ pub const TEZA_SDK_JS: &str = r#"(function () {
 })();
 "#;
 
-/// Crisp offline theme-aware CSS library synced to Teza's light/dark palette variables,
-/// served at `teza-app://_sdk/teza-ui.css`.
 pub const TEZA_UI_CSS: &str = r#"/* Teza Mini Apps Offline UI Kit (teza-ui.css) */
 :root,
 [data-theme="triforce"] {
@@ -910,7 +899,6 @@ body {
 }
 "#;
 
-/// Complete machine-readable SDK specification returned by the MCP tool `miniapp_get_sdk_spec`.
 pub const SDK_SPEC_MARKDOWN: &str = r#"# Teza Mini Apps SDK v1 Specification
 
 ## 1. Package Layout (`.teza-app` ZIP or Draft Directory)
@@ -1097,7 +1085,6 @@ await Teza.chat.postSummary('Tổng hợp tăng ca hôm nay: ' + records.length 
 - Read/modify files with `miniapp_read_draft_file` & `miniapp_write_draft_file`, validate with `miniapp_validate_draft`, preview with `miniapp_preview_draft`, and install/submit with `miniapp_pack_and_install` or `miniapp_submit_to_group`.
 "#;
 
-/// Exportable `teza-miniapp-builder/SKILL.md` for Antigravity IDE / ZeroClaw developers.
 pub const SKILL_MD_CONTENT: &str = r#"---
 name: teza-miniapp-builder
 description: Design, validate, preview, and package offline-first Teza Mini Apps (.teza-app) using the window.Teza SDK and teza-ui.css via Teza's MCP Builder tools.
@@ -1131,7 +1118,6 @@ Follow this exact workflow whenever creating or modifying a Teza Mini App:
    - Built-in IDs (e.g. `vn.teza.overtime-register`) cannot be overwritten directly; after submitting a forked custom ID to a group, remind the Group Admin they can remove the original built-in binding if they only want the customized version visible.
 "#;
 
-/// Resolve an embedded SDK asset under `/_sdk/<path>`.
 pub fn get_sdk_asset(rel_path: &str) -> Option<(&'static str, &'static [u8])> {
     match rel_path.trim_start_matches('/') {
         "teza-sdk.js" => Some(("application/javascript; charset=utf-8", TEZA_SDK_JS.as_bytes())),
@@ -1185,7 +1171,6 @@ mod tests {
         ] {
             assert!(TEZA_SDK_JS.contains(method), "missing RPC method {method}");
         }
-        // UTF-8 BOM and CSV formula-injection neutralization (P1-6)
         assert!(TEZA_SDK_JS.contains("\\uFEFF"));
         assert!(TEZA_SDK_JS.contains("/^[=+\\-@\\t\\r]/"));
     }

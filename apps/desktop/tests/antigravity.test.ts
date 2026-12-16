@@ -82,7 +82,6 @@ test("deriveAntigravityReadiness resolves unknown, not_installed, needs_update, 
     "not_installed",
   );
 
-  // Not installed takes precedence even if needs_update/authenticated flags are true
   assert.equal(
     deriveAntigravityReadiness(
       makeProbe({
@@ -95,7 +94,6 @@ test("deriveAntigravityReadiness resolves unknown, not_installed, needs_update, 
     "not_installed",
   );
 
-  // Installed CLI requiring update (explicit needs_update or missing ACP support)
   assert.equal(
     deriveAntigravityReadiness(
       makeProbe({
@@ -130,7 +128,6 @@ test("deriveAntigravityReadiness resolves unknown, not_installed, needs_update, 
     "needs_update",
   );
 
-  // Installed and ACP-capable, but unauthenticated
   assert.equal(
     deriveAntigravityReadiness(
       makeProbe({
@@ -143,12 +140,10 @@ test("deriveAntigravityReadiness resolves unknown, not_installed, needs_update, 
     "needs_login",
   );
 
-  // Fully ready
   assert.equal(deriveAntigravityReadiness(makeProbe()), "ready");
 });
 
 test("isAntigravityAuthRequiredError detects sentinel marker, -32000, and authentication required case-insensitively", () => {
-  // Sentinel marker variants
   assert.equal(
     isAntigravityAuthRequiredError("[AGY_AUTH_REQUIRED] Vui lòng đăng nhập Antigravity."),
     true,
@@ -159,7 +154,6 @@ test("isAntigravityAuthRequiredError detects sentinel marker, -32000, and authen
     true,
   );
 
-  // JSON-RPC -32000 variants
   assert.equal(isAntigravityAuthRequiredError("-32000"), true);
   assert.equal(isAntigravityAuthRequiredError(-32000), true);
   assert.equal(isAntigravityAuthRequiredError("JSON-RPC error -32000: unauthorized"), true);
@@ -171,7 +165,6 @@ test("isAntigravityAuthRequiredError detects sentinel marker, -32000, and authen
     true,
   );
 
-  // Phrase variants
   assert.equal(isAntigravityAuthRequiredError("Authentication required"), true);
   assert.equal(
     isAntigravityAuthRequiredError("session/new failed: AUTHENTICATION REQUIRED by server"),
@@ -182,7 +175,6 @@ test("isAntigravityAuthRequiredError detects sentinel marker, -32000, and authen
     true,
   );
 
-  // Non-auth errors & boundary negatives
   assert.equal(isAntigravityAuthRequiredError(null), false);
   assert.equal(isAntigravityAuthRequiredError(undefined), false);
   assert.equal(isAntigravityAuthRequiredError(""), false);
@@ -194,7 +186,6 @@ test("isAntigravityAuthRequiredError detects sentinel marker, -32000, and authen
   assert.equal(isAntigravityAuthRequiredError(false), false);
   assert.equal(isAntigravityAuthRequiredError({}), false);
 
-  // Circular object should never throw
   const circular: Record<string, unknown> = { message: "unrelated" };
   circular.error = circular;
   assert.equal(isAntigravityAuthRequiredError(circular), false);
@@ -262,7 +253,6 @@ test("mergeAntigravityModelOptions dedupes by value, preserves order, and append
     { value: "model-gamma", name: "   " },
   ];
 
-  // Appends custom selected model when missing
   const withCustom = mergeAntigravityModelOptions(probeModels, "  custom-model-v2  ");
   assert.deepEqual(withCustom, [
     { value: "model-alpha", name: "Model Alpha" },
@@ -271,7 +261,6 @@ test("mergeAntigravityModelOptions dedupes by value, preserves order, and append
     { value: "custom-model-v2", name: "custom-model-v2" },
   ]);
 
-  // Preserves existing option label & position when selectedModel is already present
   const withExisting = mergeAntigravityModelOptions(probeModels, " model-beta ");
   assert.deepEqual(withExisting, [
     { value: "model-alpha", name: "Model Alpha" },
@@ -279,14 +268,12 @@ test("mergeAntigravityModelOptions dedupes by value, preserves order, and append
     { value: "model-gamma", name: "model-gamma" },
   ]);
 
-  // Empty / null probe models with and without selectedModel
   assert.deepEqual(mergeAntigravityModelOptions(null, "custom-only"), [
     { value: "custom-only", name: "custom-only" },
   ]);
   assert.deepEqual(mergeAntigravityModelOptions(undefined, "   "), []);
   assert.deepEqual(mergeAntigravityModelOptions([], null), []);
 
-  // Does not mutate source option objects
   withCustom[0].name = "Mutated";
   assert.equal(probeModels[0].name, "Model Alpha");
 });
@@ -307,12 +294,10 @@ test("mergeAntigravityEffortOptions returns probe options when non-empty and fal
     standardExpected,
   );
 
-  // Returned fallback array is a fresh copy
   const fallbackA = mergeAntigravityEffortOptions(null);
   fallbackA[0].name = "Changed";
   assert.deepEqual(mergeAntigravityEffortOptions(null), standardExpected);
 
-  // Non-empty probe efforts are returned deduped and in order
   const probeEfforts: AntigravityModelOptionShape[] = [
     { value: "low", name: "Thấp" },
     { value: "max", name: "Tối đa" },
@@ -353,7 +338,6 @@ test("describeAntigravityInstallProgress formats all stages, byte sizes, percent
     }),
     "Đang tải Antigravity CLI — 5.0 MB / 20.0 MB (25%)",
   );
-  // Clamps percentage at 100% and handles negative/zero bytes cleanly
   assert.equal(
     describeAntigravityInstallProgress({
       stage: "downloading",
@@ -370,7 +354,6 @@ test("describeAntigravityInstallProgress formats all stages, byte sizes, percent
     }),
     "Đang tải Antigravity CLI — 0 MB / 10.0 MB (0%)",
   );
-  // Unknown total_bytes
   assert.equal(
     describeAntigravityInstallProgress({
       stage: "downloading",
@@ -404,13 +387,11 @@ test("describeAntigravityInstallProgress formats all stages, byte sizes, percent
     describeAntigravityInstallProgress({ stage: "unknown_stage", downloaded_bytes: 0 }),
     DEFAULT_ANTIGRAVITY_INSTALL_PROGRESS_LABELS.fallback,
   );
-  // Case-insensitive / padded stage
   assert.equal(
     describeAntigravityInstallProgress({ stage: "  VERIFYING ", downloaded_bytes: 0 }),
     DEFAULT_ANTIGRAVITY_INSTALL_PROGRESS_LABELS.verifying,
   );
 
-  // Custom localized labels override (partial & full)
   assert.equal(
     describeAntigravityInstallProgress(
       {
@@ -434,7 +415,6 @@ test("describeAntigravityInstallProgress formats all stages, byte sizes, percent
     ),
     "Installation complete!",
   );
-  // Undefined partial field safely falls back to default
   assert.equal(
     describeAntigravityInstallProgress(
       { stage: "checking", downloaded_bytes: 0 },
@@ -461,14 +441,11 @@ test("pickDefaultAntigravityAuthMethod prefers oauth-personal, then oauth-busine
     description: "SSO login",
   };
 
-  // Prefers oauth-personal regardless of order
   assert.equal(pickDefaultAntigravityAuthMethod([business, customSso, personal]), "oauth-personal");
   assert.equal(pickDefaultAntigravityAuthMethod([personal, business]), "oauth-personal");
 
-  // Prefers oauth-business when personal is absent
   assert.equal(pickDefaultAntigravityAuthMethod([customSso, business]), "oauth-business");
 
-  // Falls back to first non-empty available method
   assert.equal(
     pickDefaultAntigravityAuthMethod([
       { id: "   ", name: "Blank", description: "" },
@@ -478,7 +455,6 @@ test("pickDefaultAntigravityAuthMethod prefers oauth-personal, then oauth-busine
     "custom-sso",
   );
 
-  // Falls back to oauth-personal on null / undefined / empty / blank-only
   assert.equal(pickDefaultAntigravityAuthMethod(null), "oauth-personal");
   assert.equal(pickDefaultAntigravityAuthMethod(undefined), "oauth-personal");
   assert.equal(pickDefaultAntigravityAuthMethod([]), "oauth-personal");

@@ -520,7 +520,6 @@ function markAiAutoProbeCompleted(): void {
   try {
     localStorage.setItem(AI_AUTO_PROBE_COMPLETED_KEY, "1");
   } catch {
-    // Ignore storage quota errors
   }
 }
 
@@ -1108,7 +1107,6 @@ export default function App({
   const [lastOpenedWebAppId, setLastOpenedWebAppId] = useState<string | null>(null);
   const [webAppHubOpen, setWebAppHubOpen] = useState<boolean>(false);
 
-  // Teza Mini Apps state (Phase 1 + Phase 2)
   const [miniApps, setMiniApps] = useState<MiniAppInstallDto[]>([]);
   const [miniAppsLoading, setMiniAppsLoading] = useState<boolean>(false);
   const [miniAppSidePanelOpen, setMiniAppSidePanelOpen] = useState<boolean>(false);
@@ -1736,7 +1734,6 @@ export default function App({
         }
       }
     } catch {
-      // Ignore transient pin sync failures
     }
   }, []);
 
@@ -1932,7 +1929,6 @@ export default function App({
       const entries = Object.entries(draftsSnapshotRef.current).slice(-80);
       localStorage.setItem(key, JSON.stringify(Object.fromEntries(entries)));
     } catch {
-      // Ignore storage quota errors
     }
   }, [isPopoutMode, popoutThreadId]);
 
@@ -1952,7 +1948,6 @@ export default function App({
           return;
         }
       }
-      // First login after upgrade: migrate legacy unscoped drafts once and clear legacy key
       const legacy = localStorage.getItem("litechat.drafts");
       if (legacy) {
         const parsed = JSON.parse(legacy) as Record<string, string>;
@@ -1965,7 +1960,6 @@ export default function App({
         }
       }
     } catch {
-      // Ignore malformed storage
     }
     draftsSnapshotRef.current = {};
     setDraftsByThread({});
@@ -2836,7 +2830,6 @@ export default function App({
       }
 
       if (deviceId && (status === "error" || status === "unavailable")) {
-        // Saved camera device may have been unplugged; fall back to default camera once
         localStorage.removeItem("teza.callCameraId");
         setSelectedCameraId(null);
         encoderRunningDeviceIdRef.current = null;
@@ -3347,7 +3340,6 @@ export default function App({
     try {
       localStorage.removeItem("teza.aiActiveSessionId");
     } catch {
-      // Ignore storage errors
     }
     aiStreamStore.reset();
     setAiIsStreaming(false);
@@ -3387,7 +3379,6 @@ export default function App({
         setSchedules(list);
       }
     } catch {
-      // Ignore transient refresh failures
     } finally {
       if (seq === scheduleRefreshSeqRef.current) {
         setSchedulesLoading(false);
@@ -3400,7 +3391,6 @@ export default function App({
     try {
       localStorage.setItem("teza.showAiCard", show ? "1" : "0");
     } catch {
-      // Ignore storage quota errors
     }
   }, []);
 
@@ -3411,7 +3401,6 @@ export default function App({
     try {
       localStorage.setItem("teza.aiActiveSessionId", nextId);
     } catch {
-      // Ignore storage quota errors
     }
   }, []);
 
@@ -3997,7 +3986,6 @@ export default function App({
           selectActiveAiSessionId(targetSid);
         }
       } catch {
-        // Keep current targetSid if listing sessions fails transiently
       }
       if (cancelled || sessionsReqSeq !== aiSessionsReqSeqRef.current) return;
       const msgReqSeq = ++aiMsgFetchSeqRef.current;
@@ -4022,7 +4010,6 @@ export default function App({
           });
         }
       } catch {
-        // Ignore transient message fetch failure
       }
     })();
 
@@ -4266,7 +4253,6 @@ export default function App({
         try {
           fn();
         } catch {
-          // Ignore cleanup errors
         }
       }
     };
@@ -4784,7 +4770,6 @@ export default function App({
       }
       healSelectedThreadIfBehindPreview(list);
     } catch {
-      // Best-effort silent refresh
     } finally {
       silentSyncInFlightRef.current = false;
     }
@@ -4795,7 +4780,6 @@ export default function App({
       const res = await bridge.friendListRequests();
       setPendingFriendRequestsCount(Array.isArray(res.received) ? res.received.length : 0);
     } catch {
-      // Best-effort badge refresh
     }
   }, []);
 
@@ -4808,7 +4792,6 @@ export default function App({
       );
       setPendingGroupInvitesCount(count);
     } catch {
-      // Best-effort badge refresh
     }
   }, []);
 
@@ -4824,7 +4807,6 @@ export default function App({
         return next;
       });
     } catch {
-      // Best-effort presence refresh
     }
   }, []);
 
@@ -5313,8 +5295,6 @@ export default function App({
         setFolder(next.folder);
         setUnreadFilterPreservedId(null);
       } else if (folderUnreadOnlyRef.current) {
-        // Preserve a thread selected while unread-only filtering is active so marking it
-        // read does not abruptly remove it from the sidebar.
         setUnreadFilterPreservedId(tid);
       }
       if (opts?.forceScroll || next.shouldScrollSidebar) {
@@ -6408,7 +6388,6 @@ export default function App({
       if (!authedRef.current) return;
       setQuickMessages(res.items ?? []);
     } catch {
-      // Non-blocking best-effort quick messages hydration
     } finally {
       setQuickMessagesLoading(false);
     }
@@ -6430,7 +6409,6 @@ export default function App({
         return changed ? next : prev;
       });
     } catch {
-      // Non-blocking best-effort TTL hydration
     }
   }, [setThreads]);
 
@@ -7373,7 +7351,6 @@ export default function App({
     } else {
       setHasNewerHistory(false);
       setLoadingMessages(false);
-      // Kick off a quiet background remote history sync after first paint.
       const bootTid = selectedId;
       timers.push(
         window.setTimeout(() => {
@@ -7726,8 +7703,6 @@ export default function App({
     const prevCursor = lastOlderCursorRef.current;
     lastOlderCursorRef.current = oldest.msg_id;
 
-    // Only flip React `loadingOlder` state if the load takes > 120ms (remote fetch);
-    // local SQLite WAL page loads finish in < 5ms and avoid an unnecessary App re-render.
     const spinnerTimer = window.setTimeout(() => {
       if (loadingOlderRef.current) {
         setLoadingOlder(true);
@@ -7917,8 +7892,6 @@ export default function App({
       return scoredHidden.map((item) => item.t);
     }
     if (q) {
-      // Cross-folder %% substring search across ALL threads (including locked hidden threads
-      // matched strictly on title/alias/original_name/id so hidden message previews never leak before PIN unlock).
       const scored: Array<{ t: ThreadDto; score: number; titleMatched: boolean }> = [];
       for (const t of threads) {
         const haystack = buildThreadSearchHaystack(t);
@@ -8570,7 +8543,6 @@ export default function App({
         try {
           localStorage.setItem("litechat.hiddenBuiltInFolders", JSON.stringify(next));
         } catch {
-          // ignore storage quota errors
         }
         return next;
       });
@@ -8985,8 +8957,6 @@ export default function App({
     [layout.mode, showError],
   );
 
-  // ==================== Teza Mini Apps Loaders & Handlers ====================
-
   const refreshMiniApps = useCallback(async () => {
     setMiniAppsLoading(true);
     try {
@@ -9142,7 +9112,6 @@ export default function App({
             return;
           }
         } catch {
-          // Proceed to launch and let Rust Permission Gate enforce strictly
         }
       }
 
@@ -9190,9 +9159,6 @@ export default function App({
     setForwardedToMiniApp((prev) => (prev && prev.seq === seq ? null : prev));
   }, []);
 
-  // Strictly isolate group-scoped Mini Apps to the group they belong to:
-  // switching to another group or a 1-1 chat automatically closes the previous group's session.
-  // For personal Mini Apps that remain open across thread switches, refresh per-thread permissions.
   useEffect(() => {
     if (shouldCloseMiniAppSessionOnThreadChange(activeMiniAppSessionRef.current, activeThread)) {
       handleCloseMiniAppSidePanel();
@@ -9404,8 +9370,6 @@ export default function App({
           sender_name: msg.sender_name,
           text: msg.text,
           ts: msg.ts,
-          // Context-menu "Ghim vào Bảng tin Teza" ALWAYS defaults to a private personal pin
-          // so it never silently broadcasts to the group even if the side panel was open on the group tab.
           msg_type: "teza_bulletin_pin_personal",
           attachment_name: msg.attachment_name,
         },
@@ -10376,7 +10340,6 @@ export default function App({
       try {
         localStorage.setItem("litechat.threadLinks", JSON.stringify(next));
       } catch {
-        // Ignore quota limits
       }
       return next;
     });
@@ -10427,8 +10390,6 @@ export default function App({
         setMessages((prev) => upsertMsg(prev, optimistic, serverClockOffsetMsRef.current));
         setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 30);
       }
-      // Serialize text/quote sends per thread (FIFO) so rapid consecutive messages over
-      // higher-latency relay tunnels never overtake each other and arrive out of order.
       const prevSendChain = textSendQueueRef.current.get(targetThreadId) ?? Promise.resolve();
       const sendTask = prevSendChain
         .catch(() => undefined)
@@ -11366,7 +11327,6 @@ export default function App({
             try {
               localStorage.setItem("litechat.threadLinks", JSON.stringify(next));
             } catch {
-              // ignore storage quota errors
             }
             return next;
           });
@@ -11910,7 +11870,6 @@ export default function App({
           setActiveThreadStorageUsage(usage);
         }
       } catch {
-        // Non-fatal storage badge load
       }
     },
     [activeThread?.id],
@@ -12039,7 +11998,6 @@ export default function App({
           "success",
         );
         scheduleRefreshLocalThreads(true);
-        // Reload current thread messages, pinned banner, drawer details & media store after deleting media messages
         if (selectedIdRef.current === tid) {
           void bridge
             .loadMessages(tid, undefined, false)
@@ -12542,7 +12500,6 @@ export default function App({
     const dismissedIds = dismissedPinBannerByThread[activeThread.id];
     if (!dismissedIds || dismissedIds.length === 0) return false;
     const dismissedSet = new Set(dismissedIds);
-    // Automatically restore banner if any new pinned message arrived since dismissal
     return pinnedMessages.every((pm) => dismissedSet.has(pm.msg_id));
   }, [activeThread, pinnedMessages, dismissedPinBannerByThread]);
 
@@ -12706,7 +12663,6 @@ export default function App({
     },
   });
 
-  // Track viewport height of scrollContainerRef cleanly across window/drawer resizes.
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
@@ -12779,7 +12735,6 @@ export default function App({
       try {
         localStorage.setItem("litechat.threadLinks", JSON.stringify(next));
       } catch {
-        // Ignore quota limits
       }
       return next;
     });
@@ -12869,7 +12824,6 @@ export default function App({
       const uploadTask = prevQueue
         .catch(() => undefined)
         .then(async () => {
-          // Yield a paint tick so the cleared composer and optimistic photo render immediately.
           await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
           if (
             !authedRef.current ||
@@ -12929,8 +12883,6 @@ export default function App({
                 cachedRawBytes = prepared.bytes;
                 effectiveFileName = prepared.fileName;
               } else {
-                // Stream large non-image files, huge images, and already-optimized screenshots
-                // directly without re-decoding in WebView.
                 effectiveFileName = att.fileName;
               }
               if (
@@ -12940,7 +12892,6 @@ export default function App({
               ) {
                 return;
               }
-              // Cache prepared bytes & filename on the outbox entry so manual retry skips re-encoding.
               const curEntry = findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId);
               if (curEntry?.attachment && cachedRawBytes) {
                 commitOutbox(
@@ -12967,9 +12918,6 @@ export default function App({
               att.sizeBytes > 0 &&
               att.sizeBytes <= 25 * 1024 * 1024
             ) {
-              // Prepare oversized (>5 MiB / >2560px) or non-JPEG/PNG (.webp/.bmp/.jfif) photos
-              // selected from file picker / OS drag-drop via Canvas HD normalization; compliant
-              // JPEG/PNG files return `normalized: false` and keep streaming directly from disk.
               try {
                 const dataUrl = await bridge.readAttachmentImageDataUrl(att.path);
                 const decoded = decodeBase64DataUrl(dataUrl);
@@ -13006,7 +12954,6 @@ export default function App({
                   }
                 }
               } catch {
-                // Best-effort: fall back to direct path upload if preview decode fails.
               }
               if (
                 !authedRef.current ||
@@ -13578,7 +13525,6 @@ export default function App({
       try {
         localStorage.setItem("teza.screenshotHideWindow", hideWin ? "1" : "0");
       } catch {
-        // Ignore storage quota errors
       }
     }
     const canSendToChat =
@@ -14101,7 +14047,6 @@ export default function App({
     void handleCaptureScreenRegion(opts);
   };
 
-  // Keep Rust's global screenshot hotkey controller aware of which window/chat can receive captures
   useEffect(() => {
     if (!isTauri()) return;
     const syncActiveCaptureChat = () => {
@@ -14141,7 +14086,6 @@ export default function App({
     theme,
   ]);
 
-  // Receive finalized actions from the Zalo-PC-style fullscreen capture overlay
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
@@ -14258,7 +14202,6 @@ export default function App({
     };
   }, [addPendingAttachments, setDraftForThread, showSocialNotice]);
 
-  // Keep local capture shortcut labels & in-app fallback synced with Settings changes
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
@@ -15565,7 +15508,6 @@ export default function App({
           }}
         />
       </Suspense>
-      {/* Column 1: Folder Rail */}
       {!isPopoutMode && (
       <aside
         className={`tf-rail relative z-10 shrink-0 flex-col overflow-hidden ${
@@ -16186,7 +16128,6 @@ export default function App({
         </Suspense>
       ) : (
         <>
-      {/* Column 2: Resizable / Auto-Collapsing Thread List */}
       {!isPopoutMode && (
       <section
         className={`relative z-10 shrink-0 flex-col ${
@@ -17531,7 +17472,6 @@ export default function App({
         />
       )}
 
-      {/* Column 3: Chat Stage */}
       <main
         className={`@container relative z-10 min-w-0 flex-1 flex-col ${
           !isPopoutMode && layout.mode === "single" && mobilePane === "list" ? "hidden" : "flex"
@@ -19365,7 +19305,6 @@ export default function App({
         )}
       </main>
 
-      {/* Mini App Side Panel beside the chat view (overlay drawer on narrow windows < 1160px) */}
       {miniAppSidePanelOpen && !miniAppFullMode && !aiChatOpen && (() => {
         const panelNode = (
           <Suspense fallback={null}>
@@ -19428,7 +19367,6 @@ export default function App({
         return panelNode;
       })()}
 
-      {/* Right Info Drawer */}
       {drawerOpen && activeThread && !aiChatOpen && (() => {
         const effectiveDrawerWidth = clampDrawerWidth(
           drawerWidth,
@@ -19680,7 +19618,6 @@ export default function App({
           </div>
 
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3.5">
-            {/* 1. Identity & Quick Actions */}
             <div className="flex flex-col items-center text-center">
               {activeThread.kind === "direct" ? (
                 <button
@@ -20000,7 +19937,6 @@ export default function App({
               )}
             </div>
 
-            {/* 2. Media · Files · Links (Priority #1 — Open by default) */}
             <section
               data-testid="drawer-media-section"
               className="rounded-xl p-3"
@@ -20676,7 +20612,6 @@ export default function App({
               )}
             </section>
 
-            {/* 3. Group Board / Reminders (Collapsed by default) */}
             {(activeThread.kind === "group" || activeThread.kind === "direct") && (
               <Suspense fallback={null}>
                 <GroupBoardPanel
@@ -20717,7 +20652,6 @@ export default function App({
               </Suspense>
             )}
 
-            {/* 4. Group Members Accordion (Collapsed by default) */}
             {activeThread.kind === "group" && (
               <section
                 data-testid="drawer-members-section"
@@ -21035,7 +20969,6 @@ export default function App({
               </section>
             )}
 
-            {/* 5. Settings & Group Admin Accordion (TTL + GroupAdminPanel + Mini Apps) */}
             {activeThread.kind !== "cloud" && (
               <section
                 data-testid="drawer-settings-section"
@@ -21337,7 +21270,6 @@ export default function App({
               </section>
             )}
 
-            {/* 6. Destructive & Relationship Actions (Scrolled to bottom — never steals viewport height) */}
             {activeThread.kind !== "cloud" && (
               <div
                 className="space-y-2 pt-3"
@@ -22028,7 +21960,6 @@ export default function App({
                     } catch (err) {
                       lastForwardErr = err;
                     }
-                    // Fall back ONLY for targets missing from `batchSent` (never silently drop partial failures).
                     const missingTargets = targetThreadIds.filter(
                       (tid) => !batchSucceededTids.has(tid),
                     );
@@ -22735,7 +22666,6 @@ export default function App({
               try {
                 localStorage.setItem("teza.screenshotHideWindow", val ? "1" : "0");
               } catch {
-                // Ignore storage quota errors
               }
             }}
             onRecapture={(opts) => {

@@ -1,5 +1,3 @@
-//! Teza Mini App `manifest.json` (schema v1) types, permissions, and security validators.
-
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -12,13 +10,11 @@ pub const MAX_MANIFEST_AUTHOR_CHARS: usize = 80;
 pub const MAX_MANIFEST_DESCRIPTION_CHARS: usize = 400;
 pub const MAX_NETWORK_ALLOWLIST_ENTRIES: usize = 32;
 
-/// Executable / scriptable OS file extensions forbidden inside `.teza-app` packages and AI drafts.
 pub const FORBIDDEN_ASSET_EXTENSIONS: &[&str] = &[
     ".exe", ".dll", ".bat", ".cmd", ".ps1", ".sh", ".vbs", ".msi", ".com", ".scr", ".pif", ".hta",
     ".jar", ".sys", ".drv", ".cpl", ".reg", ".lnk", ".wsf", ".wsh",
 ];
 
-/// Rejects forbidden OS executable extensions in Mini App packages and drafts.
 pub fn check_allowed_asset_extension(rel_path: &str) -> Result<()> {
     let lower = rel_path.trim().to_ascii_lowercase();
     if FORBIDDEN_ASSET_EXTENSIONS
@@ -30,7 +26,6 @@ pub fn check_allowed_asset_extension(rel_path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Where a Mini App can run: personal chats, group chats, or both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MiniAppScope {
@@ -57,7 +52,6 @@ impl MiniAppScope {
     }
 }
 
-/// UI surfaces where a Mini App can be rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MiniAppPlacement {
@@ -74,7 +68,6 @@ impl MiniAppPlacement {
     }
 }
 
-/// Capabilities that a Mini App may request from the `window.Teza` SDK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MiniAppPermission {
     #[serde(rename = "theme:read")]
@@ -106,7 +99,6 @@ pub enum MiniAppPermission {
 }
 
 impl MiniAppPermission {
-    /// Returns `true` when this permission requires explicit user or group-admin consent.
     pub fn is_sensitive(self) -> bool {
         matches!(
             self,
@@ -120,7 +112,6 @@ impl MiniAppPermission {
         )
     }
 
-    /// Returns `true` for low-risk capabilities that can be auto-granted.
     pub fn is_basic(self) -> bool {
         !self.is_sensitive()
     }
@@ -189,15 +180,11 @@ fn default_entry() -> String {
     "index.html".to_string()
 }
 
-/// Optional validation knobs (default: strict public-internet allowlist only).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ManifestValidationOptions {
-    /// Allow explicit RFC1918/private LAN origins in `networkAllowlist` (for enterprise intranet apps).
-    /// Internal Tauri hosts (`*.localhost`, `tauri.localhost`, `ipc.localhost`, etc.) are ALWAYS blocked.
     pub allow_private_network_entries: bool,
 }
 
-/// Parsed and validated `manifest.json` (schema v1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MiniAppManifest {
@@ -223,12 +210,10 @@ pub struct MiniAppManifest {
 }
 
 impl MiniAppManifest {
-    /// Parse JSON text and validate using strict default rules.
     pub fn parse_and_validate(raw_json: &str) -> Result<Self> {
         Self::parse_and_validate_with_options(raw_json, ManifestValidationOptions::default())
     }
 
-    /// Parse JSON text and validate with explicit options.
     pub fn parse_and_validate_with_options(
         raw_json: &str,
         options: ManifestValidationOptions,
@@ -240,7 +225,6 @@ impl MiniAppManifest {
         Ok(manifest)
     }
 
-    /// Validate all fields against Teza Mini Apps v1 security policy.
     pub fn validate(&self) -> Result<()> {
         self.validate_with_options(ManifestValidationOptions::default())
     }
@@ -372,7 +356,6 @@ fn has_control_chars(s: &str) -> bool {
     s.chars().any(|c| c.is_control())
 }
 
-/// Validates a Mini App ID against `^[a-z0-9][a-z0-9.-]{2,63}$` plus structural hygiene.
 pub fn validate_app_id(id: &str) -> Result<()> {
     let bytes = id.as_bytes();
     if bytes.len() < 3 || bytes.len() > 64 {
@@ -402,7 +385,6 @@ pub fn validate_app_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validates a strict SemVer 2.0 version string (`MAJOR.MINOR.PATCH[-prerelease][+build]`).
 pub fn validate_semver(version: &str) -> Result<()> {
     if version.is_empty() || version.len() > 64 {
         bail!("version phải có độ dài 1..=64 ký tự");
@@ -467,10 +449,6 @@ pub fn validate_semver(version: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validates and normalizes a relative POSIX asset path inside a Mini App package or draft.
-///
-/// Rejects path traversal (`..`), `.`, leading `/` or `\`, Windows drive prefixes (`C:`),
-/// colons, NUL/control bytes, and reserved Windows device names.
 pub fn validate_relative_asset_path(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -542,7 +520,6 @@ pub fn is_windows_reserved_device_name(segment: &str) -> bool {
     )
 }
 
-/// Parsed HTTP(S) URL or allowlist origin pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHttpOriginPattern {
     pub scheme: String,
@@ -557,7 +534,6 @@ impl ParsedHttpOriginPattern {
         self.port.unwrap_or_else(|| default_port_for_scheme(&self.scheme))
     }
 
-    /// Checks whether a concrete parsed HTTP URL matches this allowlist pattern.
     pub fn matches_url(&self, url: &ParsedHttpUrl) -> bool {
         if self.scheme != url.scheme {
             return false;
@@ -566,8 +542,6 @@ impl ParsedHttpOriginPattern {
             return false;
         }
         let host_ok = if self.wildcard_subdomain {
-            // `*.example.com` matches `api.example.com` and `a.b.example.com`,
-            // NOT `evil-example.com` and NOT bare `example.com`.
             url.host.len() > self.host.len() + 1
                 && url.host.ends_with(&self.host)
                 && url.host.as_bytes()[url.host.len() - self.host.len() - 1] == b'.'
@@ -592,7 +566,6 @@ impl ParsedHttpOriginPattern {
     }
 }
 
-/// Concrete parsed HTTP(S) URL used by both manifest allowlist matching and `net_proxy`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHttpUrl {
     pub scheme: String,
@@ -616,7 +589,6 @@ pub fn default_port_for_scheme(scheme: &str) -> u16 {
     }
 }
 
-/// Parse a concrete HTTP/HTTPS URL strictly (rejecting userinfo, fragments, backslashes, control chars).
 pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
@@ -665,8 +637,6 @@ pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
         format!("/{raw_path}")
     };
 
-    // Reject dot-segments (raw or percent-encoded `%2e`) and encoded path separators (`%2f`/`%5c`)
-    // so `/v1/../admin` or `/v1/%2e%2e/admin` cannot bypass path-prefix allowlists.
     validate_http_url_path_no_traversal(&path)?;
 
     Ok(ParsedHttpUrl {
@@ -692,7 +662,6 @@ fn validate_http_url_path_no_traversal(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Parse and validate one `networkAllowlist` entry.
 pub fn validate_network_allowlist_entry(
     raw: &str,
     allow_private: bool,
@@ -741,11 +710,8 @@ pub fn validate_network_allowlist_entry(
 
     let (host, port) = parse_host_and_port(host_authority)?;
 
-    if wildcard_subdomain {
-        // Must be a real domain with at least 2 labels (e.g. `example.com`), never an IP or TLD.
-        if parse_ip_literal(&host).is_some() || host.split('.').count() < 2 {
-            bail!("Wildcard domain không hợp lệ (cần ít nhất 2 nhãn, ví dụ '*.example.com'): '{trimmed}'");
-        }
+    if wildcard_subdomain && (parse_ip_literal(&host).is_some() || host.split('.').count() < 2) {
+        bail!("Wildcard domain không hợp lệ (cần ít nhất 2 nhãn, ví dụ '*.example.com'): '{trimmed}'");
     }
 
     validate_target_host_policy(&host, allow_private)?;
@@ -794,7 +760,6 @@ fn parse_host_and_port(authority: &str) -> Result<(String, Option<u16>)> {
         return Ok((ip.to_string(), port));
     }
 
-    // Validate DNS hostname labels.
     if host.starts_with('.') || host.contains("..") {
         bail!("Tên miền không hợp lệ: '{host}'");
     }
@@ -813,7 +778,6 @@ fn parse_host_and_port(authority: &str) -> Result<(String, Option<u16>)> {
             bail!("Tên miền chứa ký tự không hợp lệ: '{host}'");
         }
     }
-    // Reject all-numeric final TLD label (blocks malformed/obfuscated numeric IPv4 shorthands).
     if labels
         .last()
         .is_some_and(|tld| !tld.is_empty() && tld.bytes().all(|b| b.is_ascii_digit()))
@@ -837,7 +801,6 @@ fn parse_port(p_str: &str) -> Result<u16> {
     Ok(port)
 }
 
-/// Returns `true` for internal Tauri / Teza / localhost hostnames that Mini Apps must NEVER reach.
 pub fn is_internal_tauri_or_localhost_host(host: &str) -> bool {
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
     matches!(
@@ -856,8 +819,6 @@ pub fn is_internal_tauri_or_localhost_host(host: &str) -> bool {
         || lower.ends_with(".localhost.localdomain")
 }
 
-/// Parses standard IPv4/IPv6 literals as well as obfuscated 1/2/3/4-part `inet_aton`
-/// decimal/hex/octal IPv4 shorthands (e.g. `2130706433`, `0x7f000001`, `127.1`, `127.0.1`, `0177.0.0.1`).
 pub fn parse_ip_literal(host: &str) -> Option<IpAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Some(ip);
@@ -898,15 +859,11 @@ pub fn parse_ip_literal(host: &str) -> Option<IpAddr> {
     }
 
     let addr = match parts.len() {
-        // `a` -> 32-bit integer
         1 => nums[0],
-        // `a.b` -> a (8-bit) + b (24-bit), e.g. `127.1` -> `127.0.0.1`
         2 if nums[0] <= 0xff && nums[1] <= 0x00ff_ffff => (nums[0] << 24) | nums[1],
-        // `a.b.c` -> a (8-bit) + b (8-bit) + c (16-bit), e.g. `127.0.1` -> `127.0.0.1`
         3 if nums[0] <= 0xff && nums[1] <= 0xff && nums[2] <= 0xffff => {
             (nums[0] << 24) | (nums[1] << 16) | nums[2]
         }
-        // `a.b.c.d` -> 4 octets
         4 if nums[0] <= 0xff && nums[1] <= 0xff && nums[2] <= 0xff && nums[3] <= 0xff => {
             (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
         }
@@ -915,8 +872,6 @@ pub fn parse_ip_literal(host: &str) -> Option<IpAddr> {
     Some(IpAddr::V4(Ipv4Addr::from(addr)))
 }
 
-/// Checks if an `IpAddr` is loopback, private (RFC1918 / ULA), link-local (including cloud metadata),
-/// CGNAT (`100.64.0.0/10`), multicast, broadcast, or unspecified.
 pub fn is_non_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_non_public_ipv4(v4),
@@ -928,11 +883,8 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                // Unique Local Address (fc00::/7)
                 || (segs[0] & 0xfe00) == 0xfc00
-                // Link-local unicast (fe80::/10)
                 || (segs[0] & 0xffc0) == 0xfe80
-                // Documentation (2001:db8::/32)
                 || (segs[0] == 0x2001 && segs[1] == 0x0db8)
         }
     }
@@ -947,18 +899,12 @@ fn is_non_public_ipv4(v4: Ipv4Addr) -> bool {
         || v4.is_documentation()
         || v4.is_multicast()
         || v4.is_unspecified()
-        // "This network" 0.0.0.0/8
         || o[0] == 0
-        // Shared address space / CGNAT 100.64.0.0/10
         || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
-        // Benchmarking 198.18.0.0/15
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-        // Reserved / Class E 240.0.0.0/4
         || o[0] >= 240
 }
 
-/// Checks whether a target IP is a loopback / link-local / metadata / unspecified address
-/// that must stay blocked even if private RFC1918 LAN access is explicitly opted in.
 pub fn is_always_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -982,7 +928,6 @@ pub fn is_always_blocked_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Validates a target host string against Teza's SSRF / internal-host policy.
 pub fn validate_target_host_policy(host: &str, allow_private: bool) -> Result<()> {
     if is_internal_tauri_or_localhost_host(host) {
         bail!("Bị chặn truy cập tên miền nội bộ/localhost: '{host}'");
@@ -997,7 +942,6 @@ pub fn validate_target_host_policy(host: &str, allow_private: bool) -> Result<()
     Ok(())
 }
 
-/// Validates a concrete (parsed or DNS-resolved) IP address against SSRF policy.
 pub fn validate_ip_policy(ip: IpAddr, allow_private: bool) -> Result<()> {
     if is_always_blocked_ip(ip) {
         bail!("Bị chặn truy cập địa chỉ loopback/link-local/metadata: '{ip}'");
@@ -1077,11 +1021,9 @@ mod tests {
 
     #[test]
     fn rejects_invalid_schema_id_version_and_paths() {
-        // Bad schemaVersion
         let bad_schema = sample_manifest_json().replace("\"schemaVersion\": 1", "\"schemaVersion\": 2");
         assert!(MiniAppManifest::parse_and_validate(&bad_schema).is_err());
 
-        // Bad IDs
         for bad_id in [
             "ab",
             "VN.Teza.App",
@@ -1098,14 +1040,12 @@ mod tests {
         assert!(validate_app_id("abc").is_ok());
         assert!(validate_app_id("vn.teza.app-01").is_ok());
 
-        // Bad semver
         for bad_ver in ["1.0", "01.0.0", "1.0.0.0", "v1.0.0", "1.0.0-", "1.0.0+"] {
             assert!(validate_semver(bad_ver).is_err(), "expected invalid semver: {bad_ver}");
         }
         assert!(validate_semver("1.0.0").is_ok());
         assert!(validate_semver("2.1.0-beta.1+build.42").is_ok());
 
-        // Bad entry paths
         let traversal = sample_manifest_json().replace("index.html", "../evil.html");
         assert!(MiniAppManifest::parse_and_validate(&traversal).is_err());
         let non_html = sample_manifest_json().replace("index.html", "app.js");
@@ -1114,19 +1054,16 @@ mod tests {
 
     #[test]
     fn network_allowlist_blocks_internal_loopback_private_and_requires_net_fetch() {
-        // Non-empty allowlist without `net:fetch` fails.
         let missing_perm = sample_manifest_json().replace(
             "\"networkAllowlist\": []",
             "\"networkAllowlist\": [\"https://api.example.com\"]",
         );
         assert!(MiniAppManifest::parse_and_validate(&missing_perm).is_err());
 
-        // Valid public allowlist entries.
         assert!(validate_network_allowlist_entry("https://api.example.com", false).is_ok());
         assert!(validate_network_allowlist_entry("https://*.example.com/v1/", false).is_ok());
         assert!(validate_network_allowlist_entry("http://api.example.org:8080/hooks", false).is_ok());
 
-        // Blocked internal Tauri / loopback / metadata / private IPs.
         for blocked in [
             "http://localhost:3000",
             "http://tauri.localhost",
@@ -1160,7 +1097,6 @@ mod tests {
             );
         }
 
-        // URL path traversal (`..` / `%2e%2e` / `%2f`) rejected by `parse_http_url` (P1-3).
         for bad_path_url in [
             "https://api.example.com/v1/../admin",
             "https://api.example.com/v1/%2e%2e/admin",
@@ -1179,7 +1115,6 @@ mod tests {
             }
         }
 
-        // Explicit private LAN opt-in allows RFC1918 while STILL blocking loopback/Tauri/metadata.
         assert!(validate_network_allowlist_entry("http://192.168.1.50:8080", true).is_ok());
         assert!(validate_network_allowlist_entry("http://10.0.0.5/api", true).is_ok());
         assert!(validate_network_allowlist_entry("http://127.0.0.1:8080", true).is_err());

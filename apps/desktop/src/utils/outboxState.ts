@@ -92,11 +92,6 @@ export function isRetryableAttachmentSendError(err: unknown): boolean {
 
 export const isRetryableAttachmentError = isRetryableAttachmentSendError;
 
-/**
- * Detect Rust `DuplicateNeedsNewClientId` errors (Zalo `error_code == 1` collision where
- * no reusable URL/photoId/fileId could be recovered), signaling the caller to regenerate
- * `clientId` before retrying.
- */
 export function isDuplicateClientIdError(err: unknown): boolean {
   const raw = err instanceof Error ? err.message : String(err ?? "");
   const lower = raw.trim().toLowerCase();
@@ -108,15 +103,6 @@ export function isDuplicateClientIdError(err: unknown): boolean {
   );
 }
 
-/**
- * Determine whether retrying a failed attachment upload should mint a fresh `clientId`:
- * - Always on duplicate-clientId collisions or mid-upload file size shifts.
- * - Always on upload-stage protocol `112`/`201`/`220`/`272` (`[upload ...]`), since `asyncfile/msg`
- *   / `photo_original/send` never ran and rotating `clientId` avoids poisoned partial upload state
- *   while cleanly pairing with stepped-down Wi-Fi chunk sizes.
- * - On explicit manual retry (`manual: true`) for protocol `112`/`201`/`220`/`272` failures so a
- *   poisoned server-side `clientId` never traps the user when clicking "Thử lại".
- */
 export function shouldRegenerateAttachmentClientIdOnRetry(
   err: unknown,
   opts?: { manual?: boolean },
@@ -221,10 +207,6 @@ export type OutboxByThread = Record<string, OutboxEntry[]>;
 
 let lastStableClientId = 0;
 
-/**
- * Generates a monotonically increasing 13-digit ms timestamp `clientId`
- * safe to reuse across automatic and manual retries of a single logical send.
- */
 export function generateStableClientId(
   nowMs: number = Date.now(),
   opts?: { watermark?: boolean },
@@ -473,9 +455,7 @@ function areMediaClassesCompatible(
   entryAttName: string,
 ): boolean {
   if (entryClass === incomingClass) return true;
-  // Local file picker sends videos as `chat.file`; Zalo server may echo them as `chat.video`.
   if (entryClass === "file" && incomingClass === "video") return true;
-  // Animated GIFs sent through attachment picker may echo as `chat.gif` or `chat.photo`.
   if (
     (entryClass === "gif" && incomingClass === "photo") ||
     (entryClass === "photo" && incomingClass === "gif" && /\.gif$/i.test(entryAttName))
@@ -490,17 +470,6 @@ function isPlaceholderMediaText(text: string): boolean {
   return !clean || clean === "[Hình ảnh]" || clean === "[Ảnh GIF]" || clean === "[Video]";
 }
 
-/**
- * Reconcile an incoming outgoing WS echo (`core://message-new`) against a thread's
- * outbox entries so an already-delivered photo/GIF/file never leaves behind a duplicate
- * or phantom `"failed"` bubble when its HTTP send promise resolves/rejects late.
- *
- * Matching priority:
- * 1. Exact `cli_msg_id` match against `entry.clientId` (or `entry.msg.cli_msg_id`).
- * 2. Fallback for `"sending"` (window `[-15s, +90s]`) or recent `"failed"` (window `[-15s, +60s]`)
- *    media/photo/gif/file/video entries in the same thread matching media class and timestamp
- *    adjusted by `clockOffsetMs` (`serverTs - localTs`).
- */
 export function reconcileOutboxWithIncomingMessage(
   entries: OutboxItem[],
   incoming: MessageDto,
@@ -513,7 +482,6 @@ export function reconcileOutboxWithIncomingMessage(
     return { entries, matchedEntry: null };
   }
 
-  // 1. Exact clientId / cli_msg_id match (highest priority, covers sending & failed)
   const incomingCliId = incoming.cli_msg_id?.trim() ?? "";
   if (incomingCliId) {
     const exactIdx = entries.findIndex((entry) => {
@@ -533,7 +501,6 @@ export function reconcileOutboxWithIncomingMessage(
     }
   }
 
-  // 2. Media class + clock-adjusted timestamp window fallback
   const incomingClass = classifyOutboxMediaClass(incoming);
   if (!incomingClass) {
     return { entries, matchedEntry: null };
@@ -552,8 +519,6 @@ export function reconcileOutboxWithIncomingMessage(
     const status = entry.msg.send_status;
     if (status !== "sending" && status !== "failed") continue;
 
-    // Never fuzzy-match two messages carrying distinct non-empty client IDs (prevents a
-    // back-to-back photo B echo from falsely reconciling still-uploading photo A).
     const entryCliId =
       entry.clientId !== undefined
         ? String(entry.clientId)
@@ -628,8 +593,6 @@ function isLikelyReconciledSendingEntry(
     return false;
   }
 
-  // Allow modest clock skew (both calibrated and pre-calibration local clock) while preventing
-  // an earlier identical message from hiding a new send.
   const safeOffset = Number.isFinite(clockOffsetMs) ? clockOffsetMs : 0;
   const rawMatch = candidate.ts >= entry.msg.ts - 5_000 && candidate.ts <= entry.msg.ts + 30_000;
   const offsetBase = entry.msg.ts + safeOffset;
@@ -680,9 +643,6 @@ export function mergeOutboxIntoMessages(
   for (const entry of entries) {
     const exactIdx = merged.findIndex((m) => m.msg_id === entry.msg.msg_id);
 
-    // Never drop failed entries based on heuristic content matching — only reconcile in-flight
-    // sending entries that already have an unmatched real server echo in baseMessages (including
-    // when both the optimistic sending bubble and the WS server echo are present).
     if (entry.msg.send_status === "sending") {
       const matchedReal = merged.find(
         (m) => !usedRealIds.has(m.msg_id) && isLikelyReconciledSendingEntry(entry, m, clockOffsetMs),

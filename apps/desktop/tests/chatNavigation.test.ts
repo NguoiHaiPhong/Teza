@@ -83,7 +83,6 @@ test("messageMentionsCurrentUser detects accented/unaccented user names and @all
     ),
     true,
   );
-  // Email address must NOT false-positive as @all or @name
   assert.equal(
     messageMentionsCurrentUser(
       mkMsg({ msg_id: "4", ts: 4, text: "contact sales@all.com or test@binh.vn" }),
@@ -91,7 +90,6 @@ test("messageMentionsCurrentUser detects accented/unaccented user names and @all
     ),
     false,
   );
-  // Outgoing or recalled messages never trigger unread mention badge
   assert.equal(
     messageMentionsCurrentUser(
       mkMsg({ msg_id: "5", ts: 5, text: "@all", is_outgoing: true }),

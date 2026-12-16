@@ -66,12 +66,8 @@ pub struct MediaVaultStatsDto {
     pub thumb_bytes: u64,
     pub cloud_synced_count: u64,
     pub cloud_total_bytes: u64,
-    /// Local non-thumbnail bytes whose Zalo CDN URL is expired and which have no Google Drive
-    /// backup (e.g., relinked Zalo PC history). Excluded from LRU cache quota eviction so old
-    /// irreplaceable history never starves or evicts recent `<14d` live media.
     #[serde(default)]
     pub protected_history_bytes: u64,
-    /// Local unpinned non-thumbnail bytes eligible for automatic LRU cache eviction.
     #[serde(default)]
     pub evictable_bytes: u64,
 }
@@ -265,7 +261,6 @@ fn load_thread_meta_map_on_conn(
     out
 }
 
-
 impl MessageStore {
     pub(super) fn cleanup_orphaned_media_for_shas_in_tx(
         tx: &rusqlite::Transaction<'_>,
@@ -453,7 +448,6 @@ impl MessageStore {
 
         Self::cleanup_orphaned_media_for_shas_in_tx(tx, shas, queue_cloud_delete_reason)
     }
-
 
     pub(super) fn decode_media_object_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaObjectRecord> {
         Ok(MediaObjectRecord {
@@ -720,8 +714,6 @@ impl MessageStore {
         Ok(obj)
     }
 
-    /// Looks up any non-empty decrypted `original_name` in `message_media` matching `url_hash`,
-    /// preferring `'primary'` rows and most recently updated records.
     pub fn find_media_original_name_by_hash(&self, url_hash: &str) -> Result<Option<String>> {
         let trimmed_hash = url_hash.trim();
         if trimmed_hash.is_empty() {
@@ -970,8 +962,6 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Batch-populate `MessageDto.saved_path` for attachment messages that have a persisted
-    /// user download/source path which still exists as a file on disk.
     pub(super) fn enrich_messages_saved_paths_with_conn(
         conn: &Connection,
         cipher: &DbCipher,
@@ -1140,9 +1130,6 @@ impl MessageStore {
         Ok(rows)
     }
 
-    /// Removes `message_media` rows for `(thread_id, msg_id)` and deletes/evicts any now-unreferenced
-    /// `media_objects` (plus their orphaned thumbnails), queueing unreferenced cloud blobs for Drive
-    /// pruning and returning `local_rel_path`s to unlink outside DB lock.
     pub fn cleanup_orphaned_media_for_msg(
         &self,
         thread_id: &str,
@@ -1159,8 +1146,6 @@ impl MessageStore {
         Ok(orphaned_paths)
     }
 
-    /// Removes poisoned cache links for `url_hash` (e.g. a 0-byte or non-image CDN edge response
-    /// accidentally stored as `local_state = 1`) and cleans up any unreferenced 0-byte object rows.
     pub fn invalidate_poisoned_media_url(&self, url_hash: &str) -> Result<Vec<String>> {
         let clean = url_hash.trim();
         if clean.is_empty() {
@@ -1357,14 +1342,6 @@ impl MessageStore {
         Self::get_thread_local_storage_usage_with_conn(&self.conn, &self.cipher, thread_id)
     }
 
-    /// Clear cached local media blobs (or delete media messages for me) scoped to a single `thread_id`.
-    ///
-    /// - When `delete_messages == false`: safely evicts local disk blobs belonging exclusively to
-    ///   `thread_id` (preserving blobs shared with other chats and keeping chat text/cloud links intact).
-    /// - When `delete_messages == true`: removes matching media messages from `messages` + FTS5,
-    ///   records deletion tombstones, unlinks orphaned local blobs, and queues cloud cleanup.
-    ///
-    /// Returns `(stats, local_rel_paths_to_unlink)` so caller unlinks files outside DB lock.
     pub fn clear_local_media_for_thread(
         &mut self,
         thread_id: &str,
@@ -1433,7 +1410,6 @@ impl MessageStore {
             let mut sha_sizes: HashMap<String, u64> = HashMap::new();
 
             for mid in &msg_ids {
-                // Skip if pinned media protection applies
                 if !include_pinned {
                     let has_pinned_media: bool = tx.query_row(
                         "SELECT EXISTS(
@@ -1450,7 +1426,6 @@ impl MessageStore {
                     }
                 }
 
-                // Collect sizes of local objects before cleanup
                 {
                     let mut stmt = tx.prepare_cached(
                         "SELECT DISTINCT o.sha256, o.size_bytes
@@ -1500,7 +1475,6 @@ impl MessageStore {
                 stats.removed_messages += 1;
             }
 
-            // Compute exact freed bytes for objects that were actually unreferenced/removed
             for sha in candidate_shas {
                 let still_local: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM media_objects WHERE sha256 = ?1 AND local_state = 1)",
@@ -1517,7 +1491,6 @@ impl MessageStore {
                 }
             }
 
-            // Recompute thread preview cleanly after deleting media messages
             if stats.removed_messages > 0 {
                 let latest: Option<(String, String, String, i64, i64)> = tx
                     .query_row(
@@ -1554,7 +1527,6 @@ impl MessageStore {
                 }
             }
         } else {
-            // Safe local cache eviction only (messages & cloud backups stay intact!)
             struct LocalCand {
                 sha256: String,
                 kind: String,
@@ -1591,8 +1563,6 @@ impl MessageStore {
             for c in cands {
                 let bucket = normalize_media_kind_bucket(&c.kind);
                 if bucket == "thumb" {
-                    // Only sweep standalone/orphan thumbs in full-thread cleanup (`kinds == None`);
-                    // in kind-filtered mode, only collect thumbs tied to primaries evicted below.
                     if allowed_buckets.is_none() && !thumb_candidates.contains(&c.sha256) {
                         thumb_candidates.push(c.sha256);
                     }
@@ -1637,8 +1607,6 @@ impl MessageStore {
                         thumb_candidates.push(tsha);
                     }
                 }
-                // Also collect `kind = 'thumb'` objects linked via `message_media` on messages
-                // whose primary object was actually evicted in this pass.
                 let sibling_thumbs: Vec<String> = {
                     let mut tstmt = tx.prepare_cached(
                         "SELECT DISTINCT mm_t.sha256
@@ -1666,8 +1634,6 @@ impl MessageStore {
                 }
             }
 
-            // Evict thumbnails that are unpinned (when `!include_pinned`) and no longer referenced
-            // by any remaining still-local primary object via `thumb_sha256` or `message_media`.
             for tsha in thumb_candidates {
                 let still_used_locally: bool = tx.query_row(
                     "SELECT EXISTS(
@@ -1724,10 +1690,6 @@ impl MessageStore {
         Ok((stats, paths_to_unlink))
     }
 
-    /// Evict local disk blobs for a specific batch of `(thread_id, msg_id)` messages while keeping
-    /// the chat messages intact. Respects deduplication across un-selected messages and pin protection.
-    ///
-    /// Returns `(stats, local_rel_paths_to_unlink)`.
     pub fn evict_local_media_for_messages(
         &mut self,
         items: &[(String, String)],
@@ -1789,7 +1751,6 @@ impl MessageStore {
                 res.skipped_pinned += 1;
                 continue;
             }
-            // Verify no un-selected message still references this SHA
             let refs: Vec<(String, String)> = {
                 let mut stmt = tx.prepare_cached(
                     "SELECT DISTINCT thread_id, msg_id FROM message_media
@@ -1825,9 +1786,6 @@ impl MessageStore {
             }
         }
 
-        // Evict deferred thumbnails only if unpinned (when `!include_pinned`), unreferenced by any
-        // remaining local primary object via `thumb_sha256` or `message_media`, and unreferenced by
-        // any unselected message in `message_media`.
         for tsha in thumb_candidates {
             let row: Option<(i64, Option<String>, i64)> = tx
                 .query_row(
@@ -1904,9 +1862,6 @@ impl MessageStore {
         Ok((res, paths_to_unlink))
     }
 
-    /// Reset all local disk media cache pointers (`local_state = 0, local_rel_path = NULL`) when
-    /// switching local vault encryption keys / locations while preserving cloud backup pointers
-    /// (`cloud_file_id`, `cloud_encrypted`), `media_url_map`, and `message_media`.
     pub fn reset_all_local_media_state_for_vault_switch(&self) -> Result<usize> {
         let updated = self.conn.execute(
             "UPDATE media_objects
@@ -1953,9 +1908,6 @@ impl MessageStore {
         let page_encrypted = cipher.is_page_encrypted();
         let sql_filters_sender = sender_filter.is_some() && page_encrypted;
 
-        // Bounded scan window so even filtered cross-thread queries complete in <30ms on WAL.
-        // When `sender_filter` is pushed down into SQL (all v5 DBs), SQLite filters by sender
-        // BEFORE `LIMIT` so we do not need an oversized post-filter scan window for sender alone.
         let sql_scan_limit = if (sender_filter.is_some() && !sql_filters_sender)
             || text_q.is_some()
             || subcat == "doc"
@@ -2016,9 +1968,6 @@ impl MessageStore {
         let mut sql_params: Vec<rusqlite::types::Value> = Vec::with_capacity(10);
 
         match (local_only, tid_filter) {
-            // Fast path 1: Global `local_only` ("Chỉ tệp trên PC") driven from `media_objects`
-            // (`idx_media_objects_lru` on `local_state = 1`) -> `message_media` -> `messages`,
-            // avoiding full scans of hundreds of thousands of uncached messages.
             (true, None) => {
                 sql_params.push(rusqlite::types::Value::Integer(mask));
                 sql_params.push(rusqlite::types::Value::Integer(now_ms));
@@ -2048,7 +1997,6 @@ impl MessageStore {
                     sql.push_str(&format!(" AND o.size_bytes >= ?{}", sql_params.len()));
                 }
             }
-            // Fast path 2: Single-thread `local_only` driven from `message_media` PK prefix `thread_id`.
             (true, Some(tid)) => {
                 sql_params.push(rusqlite::types::Value::Text(tid.to_string()));
                 sql_params.push(rusqlite::types::Value::Integer(mask));
@@ -2076,7 +2024,6 @@ impl MessageStore {
                     sql.push_str(&format!(" AND o.size_bytes >= ?{}", sql_params.len()));
                 }
             }
-            // Fast path 3: Single-thread Media Hub using per-thread partial indexes.
             (false, Some(tid)) => {
                 sql_params.push(rusqlite::types::Value::Text(tid.to_string()));
                 sql_params.push(rusqlite::types::Value::Integer(mask));
@@ -2116,9 +2063,6 @@ impl MessageStore {
                     ));
                 }
             }
-            // Fast path 4: Global Media Hub using lean partial index `idx_messages_global_media_ts`
-            // (literal `m.is_recalled = 0 AND (m.index_mask & 31) != 0` lets SQLite statically prove
-            // partial-index eligibility with zero temp B-tree sort + O(log N) cursor seek).
             (false, None) => {
                 sql_params.push(rusqlite::types::Value::Integer(mask));
                 sql_params.push(rusqlite::types::Value::Integer(now_ms));
@@ -2284,10 +2228,6 @@ impl MessageStore {
         if hit_item_limit {
             items.truncate(limit);
         }
-        // When we broke early after filling `limit + 1` matches, resume right after `items.last()`.
-        // When we exhausted `sql_scan_limit` rows without filling `limit + 1` matches, EVERY match
-        // down to `last_scanned_cursor` has already been returned, so advance the cursor to
-        // `last_scanned_cursor` instead of `items.last()` to avoid re-scanning rejected rows!
         let (next_before_ts, next_before_msg_id) = if hit_item_limit {
             items
                 .last()
@@ -2557,7 +2497,6 @@ mod media_management_tests {
             .upsert_thread(&mk_thread("t_other", "Anh Minh", ThreadKind::Direct))
             .unwrap();
 
-        // Messages in t_heavy
         store
             .upsert_message(&mk_msg(
                 "t_heavy",
@@ -2611,7 +2550,6 @@ mod media_management_tests {
             ))
             .unwrap();
 
-        // Shared file also referenced in t_other
         store
             .upsert_message(&mk_msg(
                 "t_other",
@@ -2626,7 +2564,6 @@ mod media_management_tests {
             ))
             .unwrap();
 
-        // Media objects
         store
             .upsert_media_object(&mk_obj(
                 "sha_thumb",
@@ -2694,7 +2631,6 @@ mod media_management_tests {
         link_msg(&store, "t_heavy", "m4", "sha_pinned", Some("backup.zip"));
         link_msg(&store, "t_other", "o1", "sha_shared", Some("hop-dong.pdf"));
 
-        // 1. Storage ranking & per-thread usage
         let ranking = store.list_local_storage_by_thread(10).unwrap();
         assert_eq!(ranking.len(), 2);
         assert_eq!(ranking[0].thread_id, "t_heavy");
@@ -2707,7 +2643,6 @@ mod media_management_tests {
         assert_eq!(ranking[1].thread_id, "t_other");
         assert_eq!(ranking[1].total_bytes, 4_000);
 
-        // 2. Kind-filtered safe cleanup: evict only video (+ orphaned thumb)
         let video_only = vec!["video".to_string()];
         let (res_vid, paths_vid) = store
             .clear_local_media_for_thread("t_heavy", Some(&video_only), false, false)
@@ -2716,29 +2651,24 @@ mod media_management_tests {
         assert_eq!(res_vid.freed_bytes, 10_500);
         assert!(paths_vid.contains(&"blobs/v1.bin".to_string()));
         assert!(paths_vid.contains(&"blobs/th.bin".to_string()));
-        // Photo still local
         assert_eq!(
             store.get_media_object("sha_photo").unwrap().unwrap().local_state,
             MEDIA_LOCAL_STATE_LOCAL
         );
-        // Video message itself still exists
         assert!(store.get_message("t_heavy", "m2").unwrap().is_some());
 
-        // 3. Full safe cleanup of t_heavy (include_pinned = false)
         let (res_all, paths_all) = store
             .clear_local_media_for_thread("t_heavy", None, false, false)
             .unwrap();
-        assert_eq!(res_all.removed_objects, 1); // sha_photo
+        assert_eq!(res_all.removed_objects, 1);
         assert_eq!(res_all.freed_bytes, 2_000);
-        assert_eq!(res_all.skipped_shared, 1); // sha_shared
-        assert_eq!(res_all.skipped_pinned, 1); // sha_pinned
+        assert_eq!(res_all.skipped_shared, 1);
+        assert_eq!(res_all.skipped_pinned, 1);
         assert_eq!(paths_all, vec!["blobs/p1.bin".to_string()]);
-        // Cloud link on sha_photo is preserved after local cache eviction
         let photo_after = store.get_media_object("sha_photo").unwrap().unwrap();
         assert_eq!(photo_after.local_state, MEDIA_LOCAL_STATE_MISSING);
         assert_eq!(photo_after.cloud_file_id.as_deref(), Some("gd_p1"));
 
-        // 4. Evicting specific messages respects shared & pinned guards
         let (ev_res, ev_paths) = store
             .evict_local_media_for_messages(
                 &[
@@ -2753,7 +2683,6 @@ mod media_management_tests {
         assert_eq!(ev_res.skipped_pinned, 1);
         assert!(ev_paths.is_empty());
 
-        // Selecting BOTH messages referencing sha_shared + include_pinned=true evicts both
         let (ev_res2, ev_paths2) = store
             .evict_local_media_for_messages(
                 &[
@@ -2938,7 +2867,6 @@ mod media_management_tests {
         link_msg(&store, "t1", "m2", "s2", Some("Báo Cáo Tháng 12.pdf"));
         link_msg(&store, "t2", "m3", "s3", Some("source-backup.zip"));
 
-        // Subcategory doc + Vietnamese accent-insensitive search
         let docs = store
             .query_media_hub(&MediaHubQueryDto {
                 category: Some("doc".into()),
@@ -2953,7 +2881,6 @@ mod media_management_tests {
         assert_eq!(docs.items[0].size_bytes, 6_000_000);
         assert_eq!(docs.total_local_bytes_in_page, 0);
 
-        // Archive + local_only + min_size >= 20MB
         let archives = store
             .query_media_hub(&MediaHubQueryDto {
                 category: Some("archive".into()),
@@ -2967,7 +2894,6 @@ mod media_management_tests {
         assert!(archives.items[0].is_pinned_media);
         assert_eq!(archives.total_local_bytes_in_page, 25_000_000);
 
-        // Link category
         let links = store
             .query_media_hub(&MediaHubQueryDto {
                 category: Some("link".into()),
@@ -2977,7 +2903,6 @@ mod media_management_tests {
         assert_eq!(links.items.len(), 1);
         assert_eq!(links.items[0].msg_id, "m4");
 
-        // Keyset pagination across all items (limit 2 -> page1 [m4, m3], page2 [m2, m1])
         let p1 = store
             .query_media_hub(&MediaHubQueryDto {
                 limit: Some(2),
@@ -3002,7 +2927,6 @@ mod media_management_tests {
         assert_eq!(p2.items[0].msg_id, "m2");
         assert_eq!(p2.items[1].msg_id, "m1");
 
-        // Sender filter + sender list
         let senders = store.list_media_hub_senders(None, None).unwrap();
         assert_eq!(senders.len(), 2);
         assert_eq!(senders[0].count, 2);

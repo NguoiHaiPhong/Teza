@@ -25,7 +25,6 @@ const MAX_MINIAPP_KV_VALUE_BYTES: usize = 512 * 1024;
 const MAX_MINIAPP_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_MINIAPP_REASON_CHARS: usize = 1000;
 
-/// Installed Mini App record persisted in `main.miniapp_installs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MiniAppInstallRecord {
     pub app_id: String,
@@ -39,10 +38,6 @@ pub struct MiniAppInstallRecord {
     pub updated_at: i64,
 }
 
-/// Permission grant/denial record persisted in `main.miniapp_permissions`.
-///
-/// `thread_id == ""` represents an app-wide permission; a non-empty `thread_id` scopes the
-/// decision to a single conversation thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MiniAppPermissionRecord {
     pub app_id: String,
@@ -52,7 +47,6 @@ pub struct MiniAppPermissionRecord {
     pub updated_at: i64,
 }
 
-/// Per-app (and optionally per-thread) local key-value entry persisted in `main.miniapp_local_kv`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MiniAppKvEntry {
     pub app_id: String,
@@ -62,7 +56,6 @@ pub struct MiniAppKvEntry {
     pub updated_at: i64,
 }
 
-/// Group Mini App submission/approval binding persisted in `main.miniapp_group_bindings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MiniAppGroupBindingRecord {
     pub group_id: String,
@@ -79,7 +72,6 @@ pub struct MiniAppGroupBindingRecord {
     pub updated_at: i64,
 }
 
-/// Selected storage driver configuration for a group persisted in `main.miniapp_group_drivers`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MiniAppGroupDriverConfig {
     pub group_id: String,
@@ -196,9 +188,6 @@ fn validate_json_payload(raw: &str, label: &str, max_bytes: usize) -> Result<Str
 }
 
 impl MessageStore {
-    // -------------------------------------------------------------------------
-    // Mini Apps — Installed packages (`main.miniapp_installs`)
-    // -------------------------------------------------------------------------
 
     fn decode_miniapp_install_row(
         row: &rusqlite::Row<'_>,
@@ -216,7 +205,6 @@ impl MessageStore {
         })
     }
 
-    /// Insert or update an installed Mini App record (preserving original `installed_at` on update).
     pub fn upsert_miniapp_install(
         &self,
         record: &MiniAppInstallRecord,
@@ -304,7 +292,6 @@ impl MessageStore {
         Ok(rows)
     }
 
-    /// Enable or disable an installed Mini App. Returns `true` if the app existed.
     pub fn set_miniapp_enabled(&self, app_id: &str, enabled: bool) -> Result<bool> {
         let app_id = normalize_non_empty(app_id, "app_id", MAX_MINIAPP_ID_LEN)?;
         let changed = self.conn.execute(
@@ -316,8 +303,6 @@ impl MessageStore {
         Ok(changed > 0)
     }
 
-    /// Remove an installed Mini App. When `purge_data` is `true`, also removes its
-    /// stored permissions and local KV entries atomically.
     pub fn delete_miniapp_install(&self, app_id: &str, purge_data: bool) -> Result<bool> {
         let trimmed = app_id.trim();
         if trimmed.is_empty() {
@@ -342,10 +327,6 @@ impl MessageStore {
         Ok(deleted > 0)
     }
 
-    // -------------------------------------------------------------------------
-    // Mini Apps — Permissions (`main.miniapp_permissions`)
-    // -------------------------------------------------------------------------
-
     fn decode_miniapp_permission_row(
         row: &rusqlite::Row<'_>,
     ) -> rusqlite::Result<MiniAppPermissionRecord> {
@@ -358,8 +339,6 @@ impl MessageStore {
         })
     }
 
-    /// Upsert a Mini App permission decision (`"allow"` | `"deny"` | `"prompt"`).
-    /// Pass `thread_id = None` (or `Some("")`) for an app-wide permission.
     pub fn set_miniapp_permission(
         &self,
         app_id: &str,
@@ -391,7 +370,6 @@ impl MessageStore {
         })
     }
 
-    /// Exact lookup for `(app_id, thread_id, permission)`.
     pub fn get_miniapp_permission(
         &self,
         app_id: &str,
@@ -418,8 +396,6 @@ impl MessageStore {
         Ok(rec)
     }
 
-    /// Resolve an effective permission decision: checks thread-specific override first when
-    /// `thread_id` is non-empty, then falls back to app-wide (`thread_id = ''`).
     pub fn resolve_miniapp_permission(
         &self,
         app_id: &str,
@@ -435,9 +411,6 @@ impl MessageStore {
         self.get_miniapp_permission(app_id, None, permission)
     }
 
-    /// List stored permissions for `app_id`.
-    /// When `thread_id` is `Some(tid)`, filters to that exact thread bucket (`Some("")` = app-wide).
-    /// When `thread_id` is `None`, returns all permission records for `app_id` across all threads.
     pub fn list_miniapp_permissions(
         &self,
         app_id: &str,
@@ -505,10 +478,6 @@ impl MessageStore {
         Ok(deleted)
     }
 
-    // -------------------------------------------------------------------------
-    // Mini Apps — Local KV (`main.miniapp_local_kv`)
-    // -------------------------------------------------------------------------
-
     fn decode_miniapp_kv_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MiniAppKvEntry> {
         Ok(MiniAppKvEntry {
             app_id: row.get(0)?,
@@ -519,7 +488,6 @@ impl MessageStore {
         })
     }
 
-    /// Upsert a JSON value in `main.miniapp_local_kv`, strictly isolated by `(app_id, thread_id, key)`.
     pub fn set_miniapp_kv(
         &self,
         app_id: &str,
@@ -597,8 +565,6 @@ impl MessageStore {
         Ok(deleted > 0)
     }
 
-    /// List KV entries strictly scoped to `(app_id, thread_id)` (where `None` means global `""`),
-    /// optionally filtering by an exact, case-sensitive key prefix.
     pub fn list_miniapp_kv(
         &self,
         app_id: &str,
@@ -637,9 +603,6 @@ impl MessageStore {
         Ok(rows)
     }
 
-    /// Clear KV entries for `app_id`.
-    /// When `thread_id` is `Some(tid)`, clears only that exact thread bucket (`Some("")` = global).
-    /// When `thread_id` is `None`, clears all KV buckets for `app_id`.
     pub fn clear_miniapp_kv(&self, app_id: &str, thread_id: Option<&str>) -> Result<usize> {
         let app_id = app_id.trim();
         if app_id.is_empty() {
@@ -660,10 +623,6 @@ impl MessageStore {
         Ok(deleted)
     }
 
-    // -------------------------------------------------------------------------
-    // Mini Apps — Group Bindings (`main.miniapp_group_bindings`)
-    // -------------------------------------------------------------------------
-
     fn decode_miniapp_group_binding_row(
         row: &rusqlite::Row<'_>,
     ) -> rusqlite::Result<MiniAppGroupBindingRecord> {
@@ -683,8 +642,6 @@ impl MessageStore {
         })
     }
 
-    /// Insert or update a group Mini App binding `(group_id, app_id, version)`,
-    /// preserving original `created_at` on update.
     pub fn upsert_miniapp_group_binding(
         &self,
         record: &MiniAppGroupBindingRecord,
@@ -872,8 +829,6 @@ impl MessageStore {
         Ok(rows)
     }
 
-    /// Atomically approve a group Mini App binding after verifying its `sha256` matches
-    /// `expected_sha256` (tamper-proof lock). Clears any previous `reject_reason`.
     pub fn approve_miniapp_group_binding(
         &self,
         group_id: &str,
@@ -930,8 +885,6 @@ impl MessageStore {
             .context("Không đọc lại được bản ghi Mini App nhóm sau khi duyệt")
     }
 
-    /// Atomically reject a group Mini App binding with an optional reason.
-    /// Clears `approved_by` so a rejected entry never appears approved.
     pub fn reject_miniapp_group_binding(
         &self,
         group_id: &str,
@@ -979,7 +932,6 @@ impl MessageStore {
             .context("Không đọc lại được bản ghi Mini App nhóm sau khi từ chối")
     }
 
-    /// Atomically revoke a previously approved/pending group Mini App binding.
     pub fn revoke_miniapp_group_binding(
         &self,
         group_id: &str,
@@ -1065,10 +1017,6 @@ impl MessageStore {
         Ok(deleted)
     }
 
-    // -------------------------------------------------------------------------
-    // Mini Apps — Group Storage Drivers (`main.miniapp_group_drivers`)
-    // -------------------------------------------------------------------------
-
     fn decode_miniapp_group_driver_row(
         row: &rusqlite::Row<'_>,
     ) -> rusqlite::Result<MiniAppGroupDriverConfig> {
@@ -1142,7 +1090,6 @@ impl MessageStore {
         Ok(rec)
     }
 
-    /// Return the configured group driver, falling back to zero-server `zalo_native`.
     pub fn get_or_default_miniapp_group_driver(
         &self,
         group_id: &str,

@@ -6,8 +6,6 @@ import {
   type BadgeTone,
 } from "./automationHelpers.ts";
 
-// ==================== Shared MCP & 2-Axis Permission Types ====================
-
 export type TezaAccessLevel = "isolated" | "read_only" | "supervised" | "autonomous";
 export type SystemAccessLevel = "safe" | "supervised" | "full";
 
@@ -123,8 +121,6 @@ export type ApprovalDetailView =
       entries: { key: string; value: string }[];
     };
 
-// ==================== Constants ====================
-
 export const DEFAULT_TEZA_ACCESS_LEVEL: TezaAccessLevel = "isolated";
 export const DEFAULT_SYSTEM_ACCESS_LEVEL: SystemAccessLevel = "safe";
 export const MAX_ALLOWED_ROOTS = 32;
@@ -140,8 +136,6 @@ export const DEFAULT_FORBIDDEN_PATHS_SUMMARY: readonly string[] = [
   "~/.aws",
   "Teza DB & DPAPI keys",
 ];
-
-// ==================== Normalization & Risk Helpers ====================
 
 export function normalizeTezaAccessLevel(raw: unknown): TezaAccessLevel {
   switch (raw) {
@@ -166,10 +160,6 @@ export function normalizeSystemAccessLevel(raw: unknown): SystemAccessLevel {
   }
 }
 
-/**
- * Returns `true` when ZeroClaw can read/act on Teza data while having Full Windows
- * privileges (Prompt Injection escalation surface) OR when Teza access is Autonomous (T3).
- */
 export function isHighRiskCombination(
   tezaLevel: TezaAccessLevel,
   systemLevel: SystemAccessLevel,
@@ -218,14 +208,12 @@ function cleanSingleAllowedRoot(raw: string): { display: string; dedupeKey: stri
   if (typeof raw !== "string") return null;
   let trimmed = raw.trim();
   if (!trimmed) return null;
-  // Strip wrapping double quotes commonly copied via Windows "Copy as path".
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
     trimmed = trimmed.slice(1, -1).trim();
   }
   if (!trimmed || trimmed.length > MAX_ALLOWED_ROOT_LENGTH) return null;
   if (/[\x00-\x1f\x7f]/.test(trimmed)) return null;
 
-  // Preserve Windows drive roots such as "C:\" while stripping trailing separators elsewhere.
   const driveRootMatch = /^([A-Za-z]:)[\\/]+$/.exec(trimmed);
   if (driveRootMatch) {
     const display = `${driveRootMatch[1]}\\`;
@@ -235,8 +223,6 @@ function cleanSingleAllowedRoot(raw: string): { display: string; dedupeKey: stri
     };
   }
 
-  // Handle bare drive letter with colon ("C:") -> normalize key with trailing slash? Keep exact trimmed
-  // except strip redundant trailing separators on nested paths ("C:\Users\Docs\" -> "C:\Users\Docs").
   let display = trimmed.replace(/[\\/]+$/, "");
   if (!display) return null;
   if (/^[A-Za-z]:$/.test(display)) {
@@ -247,10 +233,6 @@ function cleanSingleAllowedRoot(raw: string): { display: string; dedupeKey: stri
   return { display, dedupeKey };
 }
 
-/**
- * Trims, deduplicates Windows paths case-insensitively (ignoring slash style and trailing slashes),
- * filters invalid/oversized entries, and caps at 32 roots.
- */
 export function normalizeAllowedRoots(roots: readonly string[] | null | undefined): string[] {
   if (!Array.isArray(roots)) return [];
   const seen = new Set<string>();
@@ -282,8 +264,6 @@ export function normalizeAllowedThreadIds(ids: readonly string[] | null | undefi
   return out;
 }
 
-// ==================== Tool Naming & Display Helpers ====================
-
 export function stripToolPrefix(toolName: string | null | undefined): string {
   if (typeof toolName !== "string") return "";
   return toolName
@@ -292,7 +272,6 @@ export function stripToolPrefix(toolName: string | null | undefined): string {
 }
 
 const TOOL_LABELS: Readonly<Record<string, Record<UiLanguage, string>>> = {
-  // Teza Read & Draft (T1+)
   get_account_info: {
     vi: "Xem thông tin tài khoản",
     en: "Get account info",
@@ -344,7 +323,6 @@ const TOOL_LABELS: Readonly<Record<string, Record<UiLanguage, string>>> = {
     ko: "메시지 초안 작성",
   },
 
-  // Teza Action & Control (T2+)
   send_message: {
     vi: "Gửi tin nhắn",
     en: "Send message",
@@ -416,7 +394,6 @@ const TOOL_LABELS: Readonly<Record<string, Record<UiLanguage, string>>> = {
     ko: "그룹 멤버 내보내기",
   },
 
-  // Windows & Office MCP Tools (S1+)
   win_list_dir: {
     vi: "Liệt kê thư mục Windows",
     en: "List Windows folder",
@@ -448,7 +425,6 @@ const TOOL_LABELS: Readonly<Record<string, Record<UiLanguage, string>>> = {
     ko: "Windows 경로 열기",
   },
 
-  // Obsidian Vault MCP Tools
   obsidian_search_notes: {
     vi: "Tìm ghi chú Obsidian",
     en: "Search Obsidian notes",
@@ -470,7 +446,6 @@ const TOOL_LABELS: Readonly<Record<string, Record<UiLanguage, string>>> = {
     ko: "Obsidian 일일 노트에 추가",
   },
 
-  // Teza Mini App Builder MCP Tools
   miniapp_get_sdk_spec: {
     vi: "Đọc tài liệu SDK Mini App",
     en: "Read Mini App SDK spec",
@@ -522,7 +497,6 @@ const TOOL_LABELS: Readonly<Record<string, Record<UiLanguage, string>>> = {
     ko: "그룹에 미니 앱 제출",
   },
 
-  // ZeroClaw built-in safe & native tools
   web_search_tool: {
     vi: "Tìm kiếm web",
     en: "Web search",
@@ -650,8 +624,6 @@ export function getAuditDecisionTone(
   return "success";
 }
 
-// ==================== Approval & Activity Pure Helpers ====================
-
 const ALWAYS_CONFIRM_DESTRUCTIVE_TOOLS = new Set([
   "leave_group",
   "kick_group_member",
@@ -660,10 +632,6 @@ const ALWAYS_CONFIRM_DESTRUCTIVE_TOOLS = new Set([
   "miniapp_submit_to_group",
 ]);
 
-/**
- * Returns `false` for high-risk or permanently destructive actions where
- * "Always allow this type in session" must stay hidden.
- */
 export function isAllowSessionPermitted(
   req: Pick<AiToolApprovalRequest, "risk" | "tool_name">,
 ): boolean {
@@ -701,10 +669,6 @@ export function shouldShowEmergencyStop(opts: {
   );
 }
 
-/**
- * Deduplicates tool activity events by `tool_call_id`, preserving first-seen order
- * while updating status and summary from newer events.
- */
 export function mergeToolActivities(
   activities: readonly AiToolActivityEvent[] | null | undefined,
 ): AiToolActivityEvent[] {

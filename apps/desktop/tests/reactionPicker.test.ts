@@ -49,7 +49,6 @@ test("reaction catalog exposes Heart/Like hover buttons, 36 unique Zalo native r
   assert.equal(ZALO_NATIVE_REACTION_EMOJIS.length, 36);
   assert.equal(new Set(ZALO_NATIVE_REACTION_EMOJIS).size, 36);
 
-  // Extended catalog must be rich (Telegram-style) and never duplicate native Zalo entries.
   assert.ok(EXTENDED_REACTION_EMOJIS.length >= 150);
   const nativeSet = new Set<string>(ZALO_NATIVE_REACTION_EMOJIS);
   for (const emoji of EXTENDED_REACTION_EMOJIS) {
@@ -73,7 +72,6 @@ test("recordRecentReaction normalizes Zalo shortcodes, deduplicates, moves newes
   assert.equal(recent.length, MAX_RECENT_REACTIONS);
   assert.equal(recent[0], EXTENDED_REACTION_EMOJIS[MAX_RECENT_REACTIONS + 4]);
 
-  // Corrupt JSON in storage degrades safely to empty list.
   storage.setItem(RECENT_REACTIONS_STORAGE_KEY, "{broken");
   assert.deepEqual(loadRecentReactions(storage), []);
 });
@@ -113,7 +111,6 @@ test("computeReactionPopoverPosition opens above by default, flips below near to
 });
 
 test("shouldTriggerBubbleDoubleClickReply only replies on empty row background so bubble text selection is never hijacked", () => {
-  // Empty row background beside bubble -> always reply
   assert.equal(
     shouldTriggerBubbleDoubleClickReply({
       selectMode: false,
@@ -126,7 +123,6 @@ test("shouldTriggerBubbleDoubleClickReply only replies on empty row background s
     true,
   );
 
-  // Inside bubble (even with no selection yet) -> do NOT trigger double-click reply
   assert.equal(
     shouldTriggerBubbleDoubleClickReply({
       selectMode: false,
@@ -139,7 +135,6 @@ test("shouldTriggerBubbleDoubleClickReply only replies on empty row background s
     false,
   );
 
-  // Double-clicking a word inside readable text -> preserve word selection
   assert.equal(
     shouldTriggerBubbleDoubleClickReply({
       selectMode: false,
@@ -152,7 +147,6 @@ test("shouldTriggerBubbleDoubleClickReply only replies on empty row background s
     false,
   );
 
-  // Interactive buttons (hover reaction pill, links, quote, reactions) -> never reply
   assert.equal(
     shouldTriggerBubbleDoubleClickReply({
       selectMode: false,
@@ -165,7 +159,6 @@ test("shouldTriggerBubbleDoubleClickReply only replies on empty row background s
     false,
   );
 
-  // Select mode / recalled / pending send -> never reply
   assert.equal(
     shouldTriggerBubbleDoubleClickReply({
       selectMode: true,
@@ -218,7 +211,6 @@ test("shouldTriggerBubbleCtrlClickReply triggers on plain Ctrl+Left-Click withou
     true,
   );
 
-  // Plain click without Ctrl -> false
   assert.equal(
     shouldTriggerBubbleCtrlClickReply({
       selectMode: false,
@@ -235,7 +227,6 @@ test("shouldTriggerBubbleCtrlClickReply triggers on plain Ctrl+Left-Click withou
     false,
   );
 
-  // Ctrl+Click on link/button, active text selection, selectMode, or recalled -> false
   for (const override of [
     { isInteractiveTarget: true },
     { selectedText: "selected" },
@@ -269,14 +260,11 @@ test("hover reaction dwell timing and movement threshold prevent accidental flic
   assert.equal(HOVER_REACTION_HIDE_DELAY_MS, 100);
   assert.equal(HOVER_REACTION_MOVE_RESET_PX, 12);
 
-  // First point with no origin always arms dwell timer.
   assert.equal(exceededHoverDwellThreshold(null, { x: 100, y: 200 }), true);
 
-  // Subtle hand tremor inside 12px radius must NOT reset dwell timer.
   assert.equal(exceededHoverDwellThreshold({ x: 100, y: 200 }, { x: 108, y: 206 }), false);
   assert.equal(exceededHoverDwellThreshold({ x: 100, y: 200 }, { x: 112, y: 200 }), false);
 
-  // Active travel beyond 12px resets dwell timer until the cursor settles.
   assert.equal(exceededHoverDwellThreshold({ x: 100, y: 200 }, { x: 113, y: 200 }), true);
   assert.equal(exceededHoverDwellThreshold({ x: 100, y: 200 }, { x: 110, y: 210 }), true);
 });
@@ -286,14 +274,10 @@ test("hover-opened reaction popover timings and click guard prevent accidental i
   assert.equal(REACTION_POPOVER_HOVER_CLOSE_DELAY_MS, 220);
   assert.equal(REACTION_POPOVER_CLICK_GUARD_MS, 350);
 
-  // Never toggle-close when already closed.
   assert.equal(shouldToggleCloseReactionPopoverOnClick(false, null, 1000), false);
-  // Click-opened popover closes immediately on second click.
   assert.equal(shouldToggleCloseReactionPopoverOnClick(true, null, 1000), true);
-  // Hover-opened popover ignores click inside the 350ms guard window.
   assert.equal(shouldToggleCloseReactionPopoverOnClick(true, 1000, 1200), false);
   assert.equal(shouldToggleCloseReactionPopoverOnClick(true, 1000, 1349), false);
-  // Once past the guard window, clicking toggles it closed cleanly.
   assert.equal(shouldToggleCloseReactionPopoverOnClick(true, 1000, 1350), true);
 });
 
@@ -309,10 +293,8 @@ test("getDirectHoverReactions returns 7 classic Zalo defaults, prioritizes norma
     "🙏",
   ]);
 
-  // Empty recent list backfills all 7 defaults in order.
   assert.deepEqual(getDirectHoverReactions([]), [...DEFAULT_DIRECT_HOVER_REACTIONS]);
 
-  // MRU extended Unicode reactions lead, followed by remaining non-duplicate defaults.
   assert.deepEqual(getDirectHoverReactions(["🔥", "🎉"]), [
     "🔥",
     "🎉",
@@ -323,13 +305,11 @@ test("getDirectHoverReactions returns 7 classic Zalo defaults, prioritizes norma
     "😢",
   ]);
 
-  // Zalo shortcodes normalize and deduplicate against Unicode emojis and defaults.
   assert.deepEqual(
     getDirectHoverReactions(["/-heart", "❤️", "🔥", "/-strong", "  ", "/-none", "🙏"]),
     ["❤️", "🔥", "👍", "🙏", "😆", "😮", "😢"],
   );
 
-  // More than 7 MRU reactions are capped strictly at 7.
   const tenRecent = ["🔥", "🎉", "💯", "🚀", "🫶", "✨", "☕", "📌", "🏆", "🎯"];
   assert.deepEqual(getDirectHoverReactions(tenRecent), [
     "🔥",
@@ -342,7 +322,6 @@ test("getDirectHoverReactions returns 7 classic Zalo defaults, prioritizes norma
   ]);
   assert.equal(getDirectHoverReactions(tenRecent).length, MAX_DIRECT_HOVER_REACTIONS);
 
-  // Explicit maxCount overrides cap cleanly.
   assert.deepEqual(getDirectHoverReactions(["🔥"], 3), ["🔥", "❤️", "👍"]);
   assert.deepEqual(getDirectHoverReactions(["🔥"], 0), []);
 });
@@ -361,7 +340,6 @@ test("subscribeRecentReactions live-syncs all mounted bubbles on default storage
   const unsubB = subscribeRecentReactions((next) => bubbleBUpdates.push(next));
 
   try {
-    // Picking 🔥 on Message A immediately syncs Message B's 7-emoji hover bar.
     const next1 = recordRecentReaction("🔥");
     assert.deepEqual(next1, ["🔥"]);
     assert.deepEqual(bubbleAUpdates, [["🔥"]]);
@@ -373,16 +351,13 @@ test("subscribeRecentReactions live-syncs all mounted bubbles on default storage
     assert.deepEqual(bubbleBUpdates[1], ["❤️", "🔥"]);
     assert.deepEqual(loadRecentReactions(), ["❤️", "🔥"]);
 
-    // Invalid/empty emoji does not emit spurious notifications.
     recordRecentReaction("/-none");
     assert.equal(bubbleBUpdates.length, 2);
 
-    // Explicit custom storage does not broadcast to global UI listeners.
     const isolatedStorage = makeMemoryStorage();
     assert.deepEqual(recordRecentReaction("🚀", isolatedStorage), ["🚀"]);
     assert.equal(bubbleBUpdates.length, 2);
 
-    // Unsubscribing stops future updates cleanly.
     unsubB();
     recordRecentReaction("🎉");
     assert.equal(bubbleAUpdates.length, 3);
@@ -419,7 +394,6 @@ test("summarizeBubbleReactions sorts by count desc with me tie-break, caps top 3
     { emoji: "😢", count: 1, me: false },
   ]);
 
-  // ❤️ merged to 5 (me), 🔥 tied at 4 with 👍 so 🔥 (me) precedes 👍, then 😆 (3), 😢 (1).
   assert.deepEqual(
     summary.sorted.map((r) => [r.emoji, r.count, r.me]),
     [
@@ -437,7 +411,6 @@ test("summarizeBubbleReactions sorts by count desc with me tie-break, caps top 3
   assert.deepEqual(summary.myEmojis, ["❤️", "🔥"]);
   assert.equal(summary.breakdownLabel, "❤️ 5 · 🔥 4 · 👍 4 · 😆 3 · 😢 1");
 
-  // Simple 3-reaction breakdown matches Zalo PC hover tooltip format exactly.
   const simple = summarizeBubbleReactions([
     { emoji: "❤️", count: 5, me: false },
     { emoji: "👍", count: 4, me: false },
@@ -453,7 +426,6 @@ test("computeHoverReactionBarPlacement places 7-emoji bar beside short bubbles a
   assert.equal(REACTION_DETAIL_POPOVER_WIDTH, 304);
   assert.equal(REACTION_DETAIL_POPOVER_HEIGHT, 320);
 
-  // Incoming short bubble has plenty of right space -> beside on the right.
   assert.deepEqual(
     computeHoverReactionBarPlacement({
       isOutgoing: false,
@@ -466,7 +438,6 @@ test("computeHoverReactionBarPlacement places 7-emoji bar beside short bubbles a
     { mode: "beside", side: "left", offsetPx: 228 },
   );
 
-  // Incoming wide bubble leaves < pillWidth -> anchors flush to bubble's right corner without clipping.
   assert.deepEqual(
     computeHoverReactionBarPlacement({
       isOutgoing: false,
@@ -479,7 +450,6 @@ test("computeHoverReactionBarPlacement places 7-emoji bar beside short bubbles a
     { mode: "above-corner", side: "right", offsetPx: 140 },
   );
 
-  // Incoming medium-wide bubble just shy of pillWidth (spaceRight=224 < 228) stays attached to bubble corner (no gap).
   assert.deepEqual(
     computeHoverReactionBarPlacement({
       isOutgoing: false,
@@ -492,7 +462,6 @@ test("computeHoverReactionBarPlacement places 7-emoji bar beside short bubbles a
     { mode: "above-corner", side: "right", offsetPx: 232 },
   );
 
-  // Outgoing short bubble -> beside on the left.
   assert.deepEqual(
     computeHoverReactionBarPlacement({
       isOutgoing: true,
@@ -505,7 +474,6 @@ test("computeHoverReactionBarPlacement places 7-emoji bar beside short bubbles a
     { mode: "beside", side: "right", offsetPx: 208 },
   );
 
-  // Outgoing medium-wide bubble just shy of pillWidth (spaceLeft=224 < 228) anchors flush to bubble's left corner (x=232).
   assert.deepEqual(
     computeHoverReactionBarPlacement({
       isOutgoing: true,
@@ -518,7 +486,6 @@ test("computeHoverReactionBarPlacement places 7-emoji bar beside short bubbles a
     { mode: "above-corner", side: "left", offsetPx: 232 },
   );
 
-  // Outgoing wide bubble near top of viewport -> flips to below-corner aligned to bubble's left edge so it never clips under header.
   assert.deepEqual(
     computeHoverReactionBarPlacement({
       isOutgoing: true,
@@ -531,7 +498,6 @@ test("computeHoverReactionBarPlacement places 7-emoji bar beside short bubbles a
     { mode: "below-corner", side: "left", offsetPx: 168 },
   );
 
-  // Ultra-narrow pane clamps corner offset to [0, rowWidth - pillWidth] so the pill never overflows either row edge.
   assert.deepEqual(
     computeHoverReactionBarPlacement({
       isOutgoing: true,

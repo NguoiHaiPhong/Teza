@@ -102,7 +102,6 @@ export function QuickSearchModal({
     const scored: Array<{ th: ThreadDto; score: number; titleMatched: boolean }> = [];
     for (const th of threads) {
       if (th.is_hidden && !onRequestUnlockHiddenThread) continue;
-      // For hidden threads, only match against title/alias/original_name/id (never leak hidden message preview).
       const haystack = buildThreadSearchHaystack(th);
       const titleScore = Math.max(
         scoreSearchMatch(th.title || "", trimmedQuery),

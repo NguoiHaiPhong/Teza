@@ -1,26 +1,3 @@
-//! Serialized controller for the always-on-top `"teza-notify"` toast popup window.
-//!
-//! Eliminates concurrent `show` / `dismiss` / `click` / timer races that could
-//! leave an always-on-top notification window permanently stuck on screen, and
-//! guarantees the popup NEVER steals keyboard focus when revealed:
-//! - Every lifecycle transition (`show_popup`, `dismiss_popup`, `click_popup`,
-//!   `force_close_popup`, auto-hide timer, and watchdog timer) is serialized
-//!   through `op_lock`.
-//! - A monotonic generation counter is advanced inside `op_lock` and re-checked
-//!   immediately before revealing the window, so an invalidated show can never
-//!   pop back up after a dismiss, click, or newer notification.
-//! - The window is built with `.focused(false)` and `.focusable(false)`. On
-//!   Windows, revealing bypasses Tauri/tao's `win.show()` (which calls
-//!   `ShowWindow(SW_SHOW)` and activates the HWND) and instead enforces
-//!   `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` (clearing
-//!   `WS_EX_APPWINDOW`) and reveals with `ShowWindow(SW_SHOWNOACTIVATE)` plus
-//!   `SetWindowPos(..., HWND_TOPMOST, ..., SWP_NOACTIVATE | SWP_SHOWWINDOW)`.
-//! - Hiding clears the pending payload, strips topmost z-order, hides without
-//!   activating, and escalates to `destroy()` if hiding fails or the window
-//!   remains visible (hardening against hung WebView2 HWNDs on Windows).
-//! - Each shown notification spawns both its normal auto-hide timer and an
-//!   independent watchdog safety timer keyed to the same generation.
-
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -49,8 +26,6 @@ const DESTROY_WAIT_TIMEOUT_MS: u64 = 400;
 const DESTROY_POLL_INTERVAL_MS: u64 = 15;
 const SHOW_TIMEOUT_ERR_MSG: &str = "notify popup show timed out on UI thread";
 
-/// Win32 extended window style & positioning constants shared with unit tests
-/// so focus-safety invariants are verified deterministically.
 pub const WIN32_WS_EX_TOPMOST: isize = 0x0000_0008;
 pub const WIN32_WS_EX_TOOLWINDOW: isize = 0x0000_0080;
 pub const WIN32_WS_EX_APPWINDOW: isize = 0x0004_0000;
@@ -64,17 +39,11 @@ pub const WIN32_SWP_FRAMECHANGED: u32 = 0x0020;
 pub const WIN32_SWP_SHOWWINDOW: u32 = 0x0040;
 pub const WIN32_SWP_ASYNCWINDOWPOS: u32 = 0x4000;
 
-/// Compute the Windows `GWL_EXSTYLE` value for the notification popup HWND:
-/// adds `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` and clears
-/// `WS_EX_APPWINDOW` while preserving all other style bits.
 pub fn apply_non_activating_popup_ex_style(ex_style: isize) -> isize {
     (ex_style | WIN32_WS_EX_NOACTIVATE | WIN32_WS_EX_TOOLWINDOW | WIN32_WS_EX_TOPMOST)
         & !WIN32_WS_EX_APPWINDOW
 }
 
-/// Compute the Windows `GWL_EXSTYLE` value when explicit quick-reply typing mode is active:
-/// clears `WS_EX_NOACTIVATE` so keyboard input works, while keeping
-/// `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` and clearing `WS_EX_APPWINDOW`.
 pub fn apply_focusable_popup_ex_style(ex_style: isize) -> isize {
     (ex_style | WIN32_WS_EX_TOOLWINDOW | WIN32_WS_EX_TOPMOST)
         & !(WIN32_WS_EX_NOACTIVATE | WIN32_WS_EX_APPWINDOW)
@@ -88,11 +57,6 @@ pub struct PopupGeometry {
     pub height: u32,
 }
 
-/// Compute expanded physical window geometry when quick-reply mode is enabled:
-/// - Grows height by `+44` logical px (scaled & clamped to `work_h`).
-/// - For `"bottom-left"` / `"bottom-right"`, shifts `y` UP by the exact height delta
-///   so the bottom edge stays anchored, clamped to `work_y` (never above work-area top).
-/// - For `"top-left"` / `"top-right"`, expands downward while clamping within work area.
 pub fn compute_quick_reply_geometry(
     base: PopupGeometry,
     work_y: i32,
@@ -126,60 +90,38 @@ pub fn compute_quick_reply_geometry(
     }
 }
 
-/// `SetWindowPos` flags used on Windows to flush extended-style frame changes
-/// and position the popup as topmost without activating it.
 pub fn popup_frame_sync_swp_flags() -> u32 {
     WIN32_SWP_NOACTIVATE | WIN32_SWP_NOSIZE | WIN32_SWP_FRAMECHANGED
 }
 
-/// `SetWindowPos` flags used on Windows to reveal/keep the popup topmost
-/// without activating or stealing keyboard focus.
 pub fn popup_reveal_swp_flags() -> u32 {
     WIN32_SWP_NOACTIVATE | WIN32_SWP_SHOWWINDOW | WIN32_SWP_NOSIZE
 }
 
-/// `SetWindowPos` flags used on Windows to drop topmost z-order when hiding
-/// without activating any window.
 pub fn popup_hide_swp_flags() -> u32 {
     WIN32_SWP_NOACTIVATE | WIN32_SWP_NOMOVE | WIN32_SWP_NOSIZE
 }
 
-/// `SetWindowPos` flags used on Windows when force-hiding from a non-UI thread
-/// (e.g. Tokio worker timeout or shutdown path): includes `SWP_ASYNCWINDOWPOS`
-/// so cross-thread calls post asynchronously instead of blocking on a wedged
-/// UI thread while holding `op_lock`.
 pub fn popup_force_hide_async_swp_flags() -> u32 {
     popup_hide_swp_flags() | WIN32_SWP_ASYNCWINDOWPOS
 }
 
-/// Whether a failed `show_popup_window` attempt on a reused existing window
-/// should trigger one clean destroy-and-recreate retry (for example when an
-/// asynchronous `w.destroy()` invalidated the existing HWND just before show).
-///
-/// Never retries on a UI-thread timeout, where recreating a window on a stalled
-/// UI thread would compound contention instead of failing fast.
 pub fn should_recreate_popup_after_show_error(reused_existing: bool, err: &str) -> bool {
     reused_existing && !err.contains(SHOW_TIMEOUT_ERR_MSG)
 }
 
-/// Clamp a toast display duration to the safe `[2500ms, 15000ms]` range.
 pub fn clamp_toast_duration_ms(duration_ms: u64) -> u64 {
     duration_ms.clamp(MIN_TOAST_DURATION_MS, MAX_TOAST_DURATION_MS)
 }
 
-/// Compute the watchdog deadline (`clamped_duration_ms + 3000ms`) used as a
-/// secondary safety net for the same notification generation.
 pub fn compute_watchdog_duration_ms(clamped_duration_ms: u64) -> u64 {
     clamped_duration_ms.saturating_add(WATCHDOG_GRACE_MS)
 }
 
-/// Whether the popup window itself should run the short physical buzz shake
-/// (full-screen shake takes over when `full_screen_buzz` is set or at `buzz_streak >= 3`).
 pub fn should_shake_popup(payload: &NotifyToastPayload) -> bool {
     payload.is_buzz && !payload.full_screen_buzz && payload.buzz_streak < 3
 }
 
-/// Convert logical toast dimensions into clamped physical pixel dimensions.
 pub fn compute_physical_toast_size(
     logical_w: f64,
     logical_h: f64,
@@ -193,19 +135,10 @@ pub fn compute_physical_toast_size(
     (pw, ph)
 }
 
-/// Decide whether a window handle must be escalated to `destroy()` after a
-/// `hide()` attempt.
-///
-/// Escalates whenever `hide()` returned `Err`, or when `is_visible()` still
-/// reports `true` or errors out (`None`), ensuring a hung/broken HWND can
-/// never remain stuck on screen.
 pub fn should_destroy_after_hide(hide_succeeded: bool, visible_after_hide: Option<bool>) -> bool {
     !hide_succeeded || visible_after_hide.unwrap_or(true)
 }
 
-/// Guard inline quick-reply activation while the desktop passcode lock is engaged.
-/// Disabling quick-reply (`active == false`) is always permitted so any active input
-/// surface can be cleanly torn down.
 pub fn ensure_quick_reply_allowed_for_passcode(
     active: bool,
     passcode_locked: bool,
@@ -241,8 +174,6 @@ struct QuickReplyState {
     position: String,
 }
 
-/// Cloneable serialized controller stored in `AppState` for the `"teza-notify"`
-/// toast window.
 #[derive(Debug, Clone)]
 pub struct NotifyPopupController {
     op_lock: Arc<Mutex<()>>,
@@ -387,13 +318,10 @@ impl NotifyPopupController {
         next_gen
     }
 
-    /// Return the currently staged notification payload, if any.
     pub async fn get_current(&self) -> Option<NotifyToastPayload> {
         self.pending.lock().await.clone()
     }
 
-    /// Show or update the `"teza-notify"` popup window in a strictly serialized
-    /// critical section and arm both normal auto-hide and watchdog timers.
     pub async fn show_popup(
         &self,
         app: &AppHandle,
@@ -466,7 +394,6 @@ impl NotifyPopupController {
 
                 let _ = win.set_shadow(false);
                 let _ = win.set_focusable(false);
-                // Move to the target monitor first so DPI and outer_size reflect the destination monitor.
                 let _ = win.set_position(PhysicalPosition::new(est_x, est_y));
                 let _ = win.set_size(PhysicalSize::new(pw, ph));
                 let (actual_w, actual_h) = win
@@ -500,9 +427,6 @@ impl NotifyPopupController {
                     Err(err) => {
                         if attempt == 0 && should_recreate_popup_after_show_error(reused_existing, &err) {
                             attempt = 1;
-                            // Advance active_window_id BEFORE destroying the dying HWND so its
-                            // `WindowEvent::Destroyed` handler ignores cleanup and preserves our
-                            // current generation & staged payload for the recreated window.
                             let _ = self.next_window_instance_id();
                             force_destroy_webview_window_async(app, &win).await;
                             if !self.is_generation_current(generation) {
@@ -510,9 +434,6 @@ impl NotifyPopupController {
                             }
                             continue;
                         }
-                        // Bump generation (not just clear pending) so a late-running UI-thread
-                        // `show_popup_no_activate` closure after a timeout aborts instead of
-                        // revealing an empty toast.
                         self.invalidate_and_clear_pending().await;
                         force_destroy_webview_window_async(app, &win).await;
                         return Err(err);
@@ -597,8 +518,6 @@ impl NotifyPopupController {
         let watchdog_ms = compute_watchdog_duration_ms(hide_ms);
         let timer_gen = meta.generation;
 
-        // Primary auto-hide timer (does not bump `generation`, so the same-gen
-        // watchdog still verifies the window remained hidden).
         let ctrl_hide = self.clone();
         let app_hide = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -610,8 +529,6 @@ impl NotifyPopupController {
                 .await;
         });
 
-        // Secondary non-cancellable-on-same-gen watchdog timer: acquires `op_lock`
-        // and destroys the window if it is still visible or unresponsive.
         let ctrl_watchdog = self.clone();
         let app_watchdog = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -626,8 +543,6 @@ impl NotifyPopupController {
         Ok(())
     }
 
-    /// Dismiss the popup immediately: invalidate generation, clear pending
-    /// payload, drop always-on-top, hide (or destroy if still visible).
     pub async fn dismiss_popup(&self, app: &AppHandle) -> Result<(), String> {
         let _ = self
             .serialized_dismiss_async(|| async {
@@ -637,8 +552,6 @@ impl NotifyPopupController {
         Ok(())
     }
 
-    /// Handle clicking the popup: hide/dismiss the popup, restore & focus
-    /// `"main"`, and emit `"core://open-thread"`.
     pub async fn click_popup(&self, app: &AppHandle, thread_id: String) -> Result<(), String> {
         let _ = self
             .serialized_dismiss_async(|| async {
@@ -654,13 +567,6 @@ impl NotifyPopupController {
         Ok(())
     }
 
-    /// Pure controller-state transition for quick-reply mode (must be called under `op_lock`).
-    ///
-    /// - When `active == true`: advances generation so auto-hide, watchdog, and shake timers
-    ///   stop firing while the user types, marks `quick_reply.active = true`, and returns the
-    ///   expanded physical geometry computed from the recorded base geometry.
-    /// - When `active == false`: clears `quick_reply.active = false` and returns the original
-    ///   base geometry to restore.
     async fn transition_quick_reply_state(&self, active: bool) -> (bool, Option<PopupGeometry>) {
         let mut qr = self.quick_reply.lock().await;
         if active {
@@ -678,14 +584,6 @@ impl NotifyPopupController {
         }
     }
 
-    /// Toggle inline quick-reply typing mode on the notification popup window.
-    ///
-    /// - `active == true`: rejects when desktop passcode lock is engaged; otherwise cancels
-    ///   auto-hide/watchdog timers, expands height by `+44` logical px (shifting `y` upward when
-    ///   anchored to bottom corners, clamped to work-area top), clears `WS_EX_NOACTIVATE` on
-    ///   Windows, enables `set_focusable(true)`, and focuses the popup.
-    /// - `active == false`: restores `WS_EX_NOACTIVATE`, disables `set_focusable(false)`, and
-    ///   restores original popup height/position so subsequent toasts NEVER steal focus.
     pub async fn set_quick_reply_mode(
         &self,
         app: &AppHandle,
@@ -768,8 +666,6 @@ impl NotifyPopupController {
         Ok(built)
     }
 
-    /// Unconditionally invalidate state and destroy the `"teza-notify"` window
-    /// (used on app quit and main window close).
     pub async fn force_close_popup(&self, app: &AppHandle) {
         let _ = self
             .serialized_dismiss_async(|| async {
@@ -779,13 +675,10 @@ impl NotifyPopupController {
     }
 }
 
-/// Async entry point for Phase-2 shutdown hooks (tray quit / main window close).
 pub async fn force_hide_or_destroy(app: &AppHandle, ctrl: &NotifyPopupController) {
     ctrl.force_close_popup(app).await;
 }
 
-/// Non-blocking synchronous cleanup helper for `WindowEvent::CloseRequested`
-/// callbacks where `.await` is unavailable and the process may exit immediately.
 #[allow(dead_code)]
 pub fn force_destroy_sync(app: &AppHandle, ctrl: &NotifyPopupController) {
     ctrl.begin_generation();
@@ -802,8 +695,6 @@ fn attach_close_cleanup_handler(
     gen_ev: Arc<AtomicU64>,
     pending_ev: Arc<Mutex<Option<NotifyToastPayload>>>,
 ) {
-    // Allow OS/Alt+F4 close to proceed cleanly (never call `api.prevent_close()`),
-    // while invalidating generation & clearing stale payload for this window instance.
     win.on_window_event(move |event| {
         if !matches!(
             event,
@@ -1048,7 +939,6 @@ mod win32 {
                     if IsWindow(hwnd_ptr) == 0 {
                         (true, Some(false))
                     } else {
-                        // Always restore WS_EX_NOACTIVATE before hiding so future toasts never activate.
                         apply_ex_style_if_needed(hwnd_ptr);
                         let _ = SetWindowPos(
                             hwnd_ptr,
@@ -1314,7 +1204,6 @@ mod tests {
             assert_eq!(ctrl.current_generation(), 0);
             assert!(ctrl.get_current().await.is_none());
 
-            // Notification #1 staged at gen 1
             let g1 = ctrl.begin_generation();
             assert_eq!(g1, 1);
             ctrl.stage_pending(sample_payload("thread-1", 4000, false, 0))
@@ -1324,13 +1213,11 @@ mod tests {
                 Some("thread-1".to_string())
             );
 
-            // Notification #2 supersedes #1 at gen 2
             let g2 = ctrl.begin_generation();
             assert_eq!(g2, 2);
             ctrl.stage_pending(sample_payload("thread-2", 4000, false, 0))
                 .await;
 
-            // Stale auto-hide timer from gen 1 must be ignored completely
             let hide_calls = Arc::new(AtomicUsize::new(0));
             let c1 = hide_calls.clone();
             let ran_stale = ctrl
@@ -1345,8 +1232,6 @@ mod tests {
                 Some("thread-2".to_string())
             );
 
-            // Primary auto-hide for gen 2 runs, clears pending, and keeps gen == 2
-            // so the same-gen watchdog can still run its verification check.
             let c2 = hide_calls.clone();
             let ran_primary = ctrl
                 .serialized_hide_if_generation(g2, move || {
@@ -1358,7 +1243,6 @@ mod tests {
             assert!(ctrl.get_current().await.is_none());
             assert_eq!(ctrl.current_generation(), g2);
 
-            // Watchdog for gen 2 still passes gen check while no newer toast arrived.
             let c3 = hide_calls.clone();
             let ran_watchdog = ctrl
                 .serialized_hide_if_generation(g2, move || {
@@ -1394,11 +1278,9 @@ mod tests {
             assert!(ctrl.get_current().await.is_none());
             assert!(!ctrl.is_generation_current(g1));
 
-            // Neither primary auto-hide nor watchdog for g1 can run after dismiss.
             let timer_ran = ctrl.serialized_hide_if_generation(g1, || {}).await;
             assert!(!timer_ran);
 
-            // Clearing pending for an outdated generation must not clobber a newer payload.
             let g_new = ctrl.begin_generation();
             ctrl.stage_pending(sample_payload("thread-b", 5000, false, 0))
                 .await;
@@ -1424,12 +1306,10 @@ mod tests {
             ctrl.stage_pending(sample_payload("thread-race", 5000, false, 0))
                 .await;
 
-            // Hold op_lock to simulate an in-flight show/dismiss operation.
             let guard = ctrl.op_lock.lock().await;
             let ctrl_bg = ctrl.clone();
             let bg_task = tokio::spawn(async move { ctrl_bg.serialized_dismiss(|| {}).await });
 
-            // Yield briefly: dismiss must remain blocked while op_lock is held.
             tokio::task::yield_now().await;
             assert!(ctrl.is_generation_current(g1));
             assert!(ctrl.get_current().await.is_some());
@@ -1452,7 +1332,6 @@ mod tests {
 
     #[test]
     fn non_activating_popup_ex_style_enforces_noactivate_toolwindow_topmost_and_clears_appwindow() {
-        // Simulate tao default top-level window ex-style (WS_EX_APPWINDOW + WS_EX_WINDOWEDGE | WS_EX_ACCEPTFILES).
         let ws_ex_windowedge: isize = 0x0000_0100;
         let ws_ex_acceptfiles: isize = 0x0000_0010;
         let ws_ex_layered: isize = 0x0008_0000;
@@ -1464,7 +1343,6 @@ mod tests {
         assert_ne!(updated & WIN32_WS_EX_TOPMOST, 0, "must set WS_EX_TOPMOST");
         assert_eq!(updated & WIN32_WS_EX_APPWINDOW, 0, "must clear WS_EX_APPWINDOW");
 
-        // Unrelated style bits remain preserved, and applying twice is idempotent.
         assert_ne!(updated & ws_ex_windowedge, 0);
         assert_ne!(updated & ws_ex_acceptfiles, 0);
         assert_ne!(updated & ws_ex_layered, 0);
@@ -1473,7 +1351,6 @@ mod tests {
 
     #[test]
     fn win32_show_and_hide_flags_never_activate_popup_window() {
-        // SW_SHOWNOACTIVATE is 4 (never SW_SHOW=5 or SW_SHOWNORMAL=1).
         assert_eq!(WIN32_SW_SHOWNOACTIVATE, 4);
         assert_eq!(WIN32_SW_HIDE, 0);
 
@@ -1494,8 +1371,6 @@ mod tests {
         assert_eq!(hide & WIN32_SWP_SHOWWINDOW, 0);
         assert_eq!(hide & WIN32_SWP_ASYNCWINDOWPOS, 0);
 
-        // Cross-thread force_hide_sync must set SWP_ASYNCWINDOWPOS (0x4000) so
-        // non-UI threads post asynchronously instead of deadlocking on a wedged UI thread.
         assert_eq!(WIN32_SWP_ASYNCWINDOWPOS, 0x4000);
         let force_hide = popup_force_hide_async_swp_flags();
         assert_ne!(force_hide & WIN32_SWP_ASYNCWINDOWPOS, 0);
@@ -1537,14 +1412,10 @@ mod tests {
             ctrl.stage_pending(sample_payload("thread-timeout", 4000, false, 0))
                 .await;
 
-            // Simulate the show timeout branch in `show_popup`: calling
-            // `invalidate_and_clear_pending()` clears pending AND bumps generation.
             let gen_after_timeout = ctrl.invalidate_and_clear_pending().await;
             assert!(gen_after_timeout > gen_at_show);
             assert!(ctrl.get_current().await.is_none());
 
-            // When the stalled UI thread later executes the queued `show_popup_no_activate`
-            // closure, its generation guard rejects the stale `gen_at_show`.
             assert!(!ctrl.is_generation_current(gen_at_show));
         });
     }
@@ -1588,7 +1459,6 @@ mod tests {
 
     #[test]
     fn quick_reply_geometry_shifts_bottom_anchored_upward_and_clamps_to_work_area() {
-        // Bottom-right at 100% DPI: grows +44px height and moves y up by 44px keeping bottom anchored
         let base = PopupGeometry {
             x: 1580,
             y: 920,
@@ -1604,7 +1474,6 @@ mod tests {
             base.y + base.height as i32
         );
 
-        // Bottom-left at 150% DPI: grows +66px and shifts y up by 66px
         let scaled = compute_quick_reply_geometry(
             PopupGeometry {
                 x: 24,
@@ -1620,7 +1489,6 @@ mod tests {
         assert_eq!(scaled.height, 186);
         assert_eq!(scaled.y, 734);
 
-        // Bottom-anchored near top of short work area: y clamps to work_y (never goes above work area!)
         let clamped_top = compute_quick_reply_geometry(
             PopupGeometry {
                 x: 20,
@@ -1636,7 +1504,6 @@ mod tests {
         assert_eq!(clamped_top.height, 124);
         assert_eq!(clamped_top.y, 40);
 
-        // Top-right keeps y anchored and expands downward
         let top_right = compute_quick_reply_geometry(
             PopupGeometry {
                 x: 1580,
@@ -1655,7 +1522,6 @@ mod tests {
 
     #[test]
     fn quick_reply_ex_style_and_state_transitions_reset_focus_safety() {
-        // Enabling quick reply clears WS_EX_NOACTIVATE while keeping TOOLWINDOW | TOPMOST
         let non_act = apply_non_activating_popup_ex_style(WIN32_WS_EX_APPWINDOW);
         assert_ne!(non_act & WIN32_WS_EX_NOACTIVATE, 0);
 
@@ -1665,12 +1531,9 @@ mod tests {
         assert_ne!(focusable & WIN32_WS_EX_TOOLWINDOW, 0);
         assert_ne!(focusable & WIN32_WS_EX_TOPMOST, 0);
 
-        // Disabling restores exact non-activating ex-style
         let restored = apply_non_activating_popup_ex_style(focusable);
         assert_eq!(restored, non_act);
 
-        // Controller state machine: entering quick reply bumps generation (pausing timers) and
-        // disabling / dismissing resets active flag & returns base geometry cleanly.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1702,16 +1565,13 @@ mod tests {
                 })
             );
 
-            // Auto-hide timer armed at g_show can no longer fire while quick reply is active
             assert!(!ctrl.serialized_hide_if_generation(g_show, || {}).await);
 
-            // Turning quick reply off returns original base geometry and clears active flag
             let (was_active_off, restored_geom) = ctrl.transition_quick_reply_state(false).await;
             assert!(was_active_off);
             assert!(!ctrl.is_quick_reply_active().await);
             assert_eq!(restored_geom, Some(base));
 
-            // Dismissing while quick reply is active also resets quick_reply state
             let _ = ctrl.transition_quick_reply_state(true).await;
             assert!(ctrl.is_quick_reply_active().await);
             let _ = ctrl.serialized_dismiss(|| {}).await;
@@ -1721,14 +1581,10 @@ mod tests {
 
     #[test]
     fn quick_reply_mode_rejected_when_passcode_locked() {
-        // Activating quick reply while passcode lock is engaged MUST fail cleanly.
         assert!(ensure_quick_reply_allowed_for_passcode(true, true).is_err());
 
-        // Activating quick reply while unlocked is allowed.
         assert!(ensure_quick_reply_allowed_for_passcode(true, false).is_ok());
 
-        // Disabling quick reply is always allowed (even if passcode lock just engaged)
-        // so any open input popup can be cleanly restored to non-activating mode.
         assert!(ensure_quick_reply_allowed_for_passcode(false, true).is_ok());
         assert!(ensure_quick_reply_allowed_for_passcode(false, false).is_ok());
     }

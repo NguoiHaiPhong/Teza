@@ -237,7 +237,6 @@ export function NavDrawer({
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* User Profile Header */}
         <div
           className="relative px-4 pb-4 pt-5"
           style={{
@@ -290,7 +289,6 @@ export function NavDrawer({
           </button>
         </div>
 
-        {/* Navigation Items */}
         <nav className="flex-1 space-y-1 overflow-y-auto px-2.5 py-3 text-[13.5px]">
           <button
             type="button"
@@ -671,7 +669,6 @@ export function NavDrawer({
           )}
         </nav>
 
-        {/* Version Footer */}
         <div
           className="px-4 py-2.5 text-xs"
           style={{

@@ -3,10 +3,6 @@ export interface PopoutWindowParams {
   titleHint: string;
 }
 
-/**
- * Parses `?view=chat&threadId=...&title=...` query parameters for detached pop-out chat windows.
- * Returns `null` for the main window or notification toast window.
- */
 export function parsePopoutWindowParams(search: string): PopoutWindowParams | null {
   if (!search) return null;
   const params = new URLSearchParams(search);
@@ -17,19 +13,12 @@ export function parsePopoutWindowParams(search: string): PopoutWindowParams | nu
   return { threadId, titleHint };
 }
 
-/**
- * Formats the OS window title for a detached pop-out chat window.
- */
 export function formatPopoutWindowTitle(title: string, unreadCount: number): string {
   const cleanTitle = title.trim() || "Teza";
   const base = cleanTitle === "Teza" ? "Teza" : `${cleanTitle} — Teza`;
   return unreadCount > 0 ? `(${unreadCount}) ${base}` : base;
 }
 
-/**
- * Safely merges a single thread's draft into the persisted drafts JSON map without
- * overwriting drafts typed concurrently in other open chat windows.
- */
 export function mergeSingleThreadDraft(
   existingRawJson: string | null,
   threadId: string,
@@ -52,7 +41,6 @@ export function mergeSingleThreadDraft(
     }
   }
   if (draftText.trim().length > 0) {
-    // Delete & re-insert so updated entry stays at the tail when trimming to maxEntries
     delete map[threadId];
     map[threadId] = draftText;
   } else {

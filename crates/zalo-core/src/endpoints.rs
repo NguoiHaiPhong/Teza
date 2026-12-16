@@ -1,5 +1,3 @@
-//! Single source of truth for verified Zalo Web/PC service endpoints.
-
 pub const SERVICE_MAP_V3: &[(&str, &str)] = &[
     ("profile", "https://tt-profile-wpa.chat.zalo.me"),
     ("friend", "https://tt-friend-wpa.chat.zalo.me"),
@@ -29,9 +27,6 @@ pub const SERVICE_MAP_V3: &[(&str, &str)] = &[
     ("backuppcmobile", "https://bkpc2mb.zaloapp.com"),
 ];
 
-/// Full set of Zalo PC 26.11.12 `zpw_service_map_v3` service keys, including
-/// server-provisioned services (`media_store`, `chat_e2e`, `ai_features`, etc.)
-/// that have no hardcoded fallback URL and are resolved from server config.
 pub const KNOWN_SERVICE_MAP_KEYS: &[&str] = &[
     "profile",
     "friend",
@@ -82,7 +77,6 @@ pub const FRIEND_BOARD: &str = "https://friendboard-wpa.chat.zalo.me";
 pub const BOARD: &str = "https://board-wpa.chat.zalo.me";
 pub const REMINDER: &str = "https://reminder-wpa.chat.zalo.me";
 
-/// Look up an authoritative service base URL by key.
 pub fn service(key: &str) -> Option<&'static str> {
     let canonical = match key {
         "emoji_status" => "emoji_stt",

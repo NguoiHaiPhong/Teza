@@ -60,7 +60,6 @@ test("all 5 workplace templates generate valid schema v1 manifests, offline HTML
         "manifest.json",
       ]);
 
-      // Manifest schema v1 checks
       const parsedManifest = JSON.parse(built.files["manifest.json"]);
       assert.equal(parsedManifest.schemaVersion, 1);
       assert.ok(
@@ -80,14 +79,12 @@ test("all 5 workplace templates generate valid schema v1 manifests, offline HTML
         "manifest permissions must not contain duplicates",
       );
 
-      // HTML offline & security checks
       const html = built.files["index.html"];
       assert.ok(html.includes('href="teza-app://_sdk/teza-ui.css"'));
       assert.ok(html.includes('<script src="app.js" defer></script>'));
       assert.equal(/https?:\/\//i.test(html), false, `${templateId} HTML must contain zero external URLs`);
       assert.equal(/\bon[a-z]+\s*=/i.test(html), false, `${templateId} HTML must contain zero inline event handlers`);
 
-      // JS syntax & static security checks
       const js = built.files["app.js"];
       assert.doesNotThrow(
         () => new Function(js),
@@ -101,12 +98,10 @@ test("all 5 workplace templates generate valid schema v1 manifests, offline HTML
         );
       }
 
-      // Group scope uses groupDb and never touches local storage API
       assert.ok(js.includes("Teza.groupDb.list("));
       assert.ok(js.includes("Teza.group.getInfo("));
       assert.equal(js.includes("Teza.local."), false);
 
-      // Icon SVG check
       const svg = built.files["icon.svg"];
       assert.ok(svg.startsWith("<svg "));
       assert.ok(svg.includes("</svg>"));
@@ -200,7 +195,6 @@ test("custom fields, XSS title/description escaping, duplicate IDs, and Vietname
   assert.equal(built.files["icon.svg"].includes("javascript:"), false);
   assert.doesNotThrow(() => new Function(built.files["app.js"]));
 
-  // Validation errors on broken configs
   assert.ok(
     validateTemplateConfig({ ...customCfg, title: "   " }).includes("TITLE_REQUIRED"),
   );

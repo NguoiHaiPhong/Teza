@@ -132,22 +132,16 @@ pub struct HistoryDeltaBatch {
     pub deleted_messages: Vec<HistoryDeletedMessageTombstone>,
     #[serde(default)]
     pub deleted_threads: Vec<HistoryDeletedThreadTombstone>,
-    /// True when more messages exist strictly after `max_message_ts()` beyond `limit_msgs`.
     #[serde(skip)]
     pub messages_truncated: bool,
-    /// True when more cloud media links exist strictly after `max_cloud_media_cursor_ts`.
     #[serde(skip)]
     pub cloud_media_truncated: bool,
-    /// True when more message mutations or deletion tombstones exist strictly after `max_mutation_ts_cursor`.
     #[serde(skip)]
     pub mutations_truncated: bool,
-    /// Maximum `messages.ts` across messages selected via `ts >= since_ts` (server-clock cursor).
     #[serde(skip)]
     pub max_message_ts_cursor: Option<i64>,
-    /// Maximum `MAX(cloud_synced_ts, message_media.updated_ts)` across exported `cloud_media` rows.
     #[serde(skip)]
     pub max_cloud_media_cursor_ts: Option<i64>,
-    /// Maximum local mutation timestamp across mutated messages and deletion tombstones.
     #[serde(skip)]
     pub max_mutation_ts_cursor: Option<i64>,
 }
@@ -159,7 +153,6 @@ impl HistoryDeltaBatch {
         self.messages.iter().map(|m| m.ts).max()
     }
 }
-
 
 impl MessageStore {
     pub(super) fn get_gdrive_history_pull_seq_on_conn(conn: &Connection) -> Result<i64> {
@@ -174,7 +167,6 @@ impl MessageStore {
             .unwrap_or(0);
         Ok(seq.max(0))
     }
-
 
     pub fn list_pending_cloud_deletes(&self, limit: usize) -> Result<Vec<PendingCloudDeleteRecord>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -191,7 +183,6 @@ impl MessageStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        // Automatically cancel any queued delete whose blob was re-referenced by a live message or thumb.
         self.conn.execute(
             "DELETE FROM gdrive_pending_cloud_deletes
              WHERE EXISTS (SELECT 1 FROM message_media WHERE sha256 = gdrive_pending_cloud_deletes.sha256)
@@ -262,9 +253,6 @@ impl MessageStore {
         Self::get_gdrive_history_pull_seq_on_conn(&self.conn)
     }
 
-    /// Records a failed cloud delete attempt with exponential backoff so failing/poison rows yield
-    /// the queue head immediately. Permanent client errors (HTTP 400/403) are dropped after 3 attempts
-    /// and return `Ok(true)`.
     pub fn record_pending_cloud_delete_failure(
         &self,
         sha256: &str,
@@ -412,8 +400,6 @@ impl MessageStore {
         Ok(rows)
     }
 
-    /// Marks a pending local media blob upload failure with exponential backoff (5m -> 24h)
-    /// so a single unreadable/corrupted blob never starves newer pending uploads.
     pub fn record_media_cloud_upload_failure(&self, sha256: &str, now_ms: i64) -> Result<i64> {
         const BASE_UPLOAD_BACKOFF_MS: i64 = 5 * 60 * 1000;
         const MAX_UPLOAD_BACKOFF_MS: i64 = 24 * 60 * 60 * 1000;
@@ -510,8 +496,6 @@ impl MessageStore {
         Ok(affected)
     }
 
-    /// Resets stale cloud file links and/or delta sync cursors when remote Google Drive vault
-    /// folders (`Teza Vault/<uid>/{blobs,history}`) were newly recreated after deletion/trashing.
     pub fn reset_gdrive_sync_state_for_vault_recovery(
         &self,
         reset_media_links: bool,
@@ -557,8 +541,6 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Clears Google Drive cloud links after user-initiated Cloud Storage Manager deletion and
-    /// marks `cloud_excluded = 1` so auto-sync will not immediately re-upload the preserved local blob.
     pub fn mark_media_cloud_pruned(&self, sha256s: &[String]) -> Result<usize> {
         if sha256s.is_empty() {
             return Ok(0);
@@ -1005,8 +987,6 @@ impl MessageStore {
 
         let exported_ts = chrono::Utc::now().timestamp_millis();
 
-        // 1A. Export new/unexported messages ordered by server-clock `ts >= since_ts`,
-        // excluding already-expired disappearing messages.
         let (mut messages, messages_truncated) = if limit_msgs == 0 {
             let has_any: bool = self.conn.query_row(
                 "SELECT EXISTS(
@@ -1075,8 +1055,6 @@ impl MessageStore {
             .map(|m| (m.thread_id.clone(), m.msg_id.clone()))
             .collect();
 
-        // 1B. Export mutated existing messages (e.g. recalls, pins, reactions, poll updates)
-        // whose `updated_ts > 0 AND updated_ts >= since_mutation_ts`, independent of original `ts`.
         let (mut_msgs_max_ts, mut_msgs_truncated) = if limit_msgs == 0 {
             let has_any: bool = self.conn.query_row(
                 "SELECT EXISTS(
@@ -1165,7 +1143,6 @@ impl MessageStore {
             (max_upd, truncated)
         };
 
-        // 1C. Export local message deletion tombstones (`gdrive_deleted_messages`).
         let mut del_msg_stmt = self.conn.prepare(
             "SELECT thread_id, msg_id, deleted_ts, local_mutation_ts
              FROM gdrive_deleted_messages
@@ -1231,7 +1208,6 @@ impl MessageStore {
         let deleted_messages: Vec<HistoryDeletedMessageTombstone> =
             del_msg_rows.into_iter().map(|(t, _)| t).collect();
 
-        // 1D. Export local thread deletion tombstones (`gdrive_deleted_threads`).
         let mut del_thr_stmt = self.conn.prepare(
             "SELECT thread_id, deleted_ts, local_mutation_ts
              FROM gdrive_deleted_threads
@@ -1347,7 +1323,6 @@ impl MessageStore {
             }
         }
 
-        // Export cached translations for exported messages (re-encrypted on target device)
         let mut translations = Vec::new();
         if !messages.is_empty() {
             struct RawTrRow {
@@ -1399,8 +1374,6 @@ impl MessageStore {
             }
         }
 
-        // Export cloud-synced media links ordered deterministically by MAX(cloud_synced_ts, updated_ts),
-        // including sibling tie rows at the boundary millisecond whenever hitting the batch cap.
         struct RawCloudLinkRow {
             thread_id: String,
             msg_id: String,
@@ -1559,7 +1532,6 @@ impl MessageStore {
         let tx = self.conn.unchecked_transaction()?;
         let mut report = HistoryDeltaImportReport::default();
 
-        // 0A. Apply thread deletion tombstones first (with `local_mutation_ts = 0` to prevent re-export ping-pong).
         for dt in &batch.deleted_threads {
             let tid = dt.thread_id.trim();
             if tid.is_empty() {
@@ -1583,7 +1555,6 @@ impl MessageStore {
                 )?;
             }
 
-            // Collect & remove messages belonging to this thread up to `del_ts`.
             let doomed_msg_ids: Vec<String> = {
                 let mut stmt = tx.prepare(
                     "SELECT msg_id FROM messages WHERE thread_id = ?1 AND ts <= ?2",
@@ -1643,7 +1614,6 @@ impl MessageStore {
                 )
                 .optional()?;
             if !has_newer_msgs && cur_last_ts.is_none_or(|lt| lt <= del_ts) {
-                // Also remove any lingering thread media refs if messages table was already empty
                 let extra_shas: Vec<String> = {
                     let mut stmt = tx.prepare(
                         "SELECT DISTINCT sha256 FROM message_media
@@ -1700,7 +1670,6 @@ impl MessageStore {
                 }
                 fts_delete_thread_in_tx(&tx, tid)?;
 
-                // Scrub thread from local chat_folders
                 let folder_rows: Vec<(String, String)> = {
                     let mut stmt = tx.prepare("SELECT id, config_json FROM chat_folders")?;
                     let out = stmt
@@ -1732,7 +1701,6 @@ impl MessageStore {
             }
         }
 
-        // 0B. Apply message deletion tombstones (with `local_mutation_ts = 0` to prevent re-export ping-pong).
         let mut deleted_msg_threads: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         for dm in &batch.deleted_messages {
@@ -1771,8 +1739,6 @@ impl MessageStore {
             }
         }
 
-        // 1. Upsert threads without regressing newer local timestamps, previews, or read watermarks,
-        // and without resurrecting threads covered by a deletion tombstone.
         for t in &batch.threads {
             let last_ts = normalize_ts_ms(t.last_ts);
             let tombstoned_ts: Option<i64> = tx
@@ -1884,8 +1850,6 @@ impl MessageStore {
             )?;
         }
 
-        // 2. Idempotently merge folders + thread_folders without discarding existing local thread_ids
-        // and without re-adding threads that are deleted (tombstoned and absent from `threads`).
         if !batch.folders.is_empty() || !batch.thread_folders.is_empty() {
             let dead_tombstoned_threads: std::collections::HashSet<String> = {
                 let mut stmt = tx.prepare(
@@ -2000,7 +1964,6 @@ impl MessageStore {
             }
         }
 
-        // 3. Idempotently merge messages without un-recalling, duplicating, or resurrecting tombstoned items.
         struct ExistingMsgMeta {
             is_recalled: i64,
             is_pinned: i64,
@@ -2029,7 +1992,6 @@ impl MessageStore {
         for m in &batch.messages {
             let ts = normalize_ts_ms(m.ts);
 
-            // Never resurrect a message covered by a message or thread deletion tombstone.
             let msg_tombstoned: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM gdrive_deleted_messages WHERE thread_id = ?1 AND msg_id = ?2)",
                 params![&m.thread_id, &m.msg_id],
@@ -2259,7 +2221,6 @@ impl MessageStore {
                 }
                 Some(cur) => {
                     if cur.is_recalled != 0 {
-                        // Never un-recall a locally recalled message.
                         continue;
                     }
                     if m.is_recalled {
@@ -2339,7 +2300,6 @@ impl MessageStore {
                     let upgrade_reaction_actors = !incoming_actors_map.is_empty()
                         && (upgrade_reactions || cur.reaction_actors_json.trim().is_empty());
 
-                    // Merge poll JSON updates monotonically for `chat.poll` messages.
                     let merged_poll_att_name: Option<String> = if m
                         .msg_type
                         .eq_ignore_ascii_case("chat.poll")
@@ -2395,7 +2355,6 @@ impl MessageStore {
                                     || !cur.msg_type.eq_ignore_ascii_case("chat.card")
                             })
                         } else {
-                            // Upgrade legacy cached `chat.recommended` row to structured `chat.card`.
                             m.attachment_name
                                 .as_ref()
                                 .map(|att| (att.clone(), m.text.clone()))
@@ -2608,7 +2567,6 @@ impl MessageStore {
             }
         }
 
-        // 4. Import translations (re-computing keyed MAC with local DB cipher)
         for tr in &batch.translations {
             let lang = tr.target_lang.trim().to_ascii_uppercase();
             if lang.is_empty() {
@@ -2638,7 +2596,6 @@ impl MessageStore {
             )?;
         }
 
-        // 5. Import cloud media metadata (skipping recalled or tombstoned messages and respecting `cloud_excluded = 1`).
         for cm in &batch.cloud_media {
             if cm.sha256.is_empty() || cm.cloud_file_id.is_empty() {
                 continue;
@@ -2739,8 +2696,6 @@ impl MessageStore {
             )?;
         }
 
-        // 6. Recompute sidebar previews for any thread whose messages were deleted by incoming
-        // tombstones when `threads.last_ts` still points at a deleted message.
         for tid in &deleted_msg_threads {
             let needs_recompute: bool = tx
                 .query_row(

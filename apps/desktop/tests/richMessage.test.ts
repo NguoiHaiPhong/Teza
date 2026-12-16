@@ -111,7 +111,6 @@ test("parsePollPayload parses structured poll metadata cleanly", () => {
 });
 
 test("parsePollPayload never fabricates poll_id from real Zalo msg_id on unstructured Sync V2 poll rows or plain text", () => {
-  // Real Sync V2 row stored without `teza-poll:` payload (13-digit globalMsgId != poll_id)
   const sync2VoteNotice = makeMsg({
     msg_id: "8494552441377",
     msg_type: "chat.poll",
@@ -121,7 +120,6 @@ test("parsePollPayload never fabricates poll_id from real Zalo msg_id on unstruc
   assert.equal(isPollMessage(sync2VoteNotice), false);
   assert.equal(parsePollPayload(sync2VoteNotice), null);
 
-  // Plain text message starting with "Bình chọn:" must NOT be mistaken for an interactive poll
   const plainText = makeMsg({
     msg_id: "8580142450742",
     msg_type: "webchat",
@@ -131,7 +129,6 @@ test("parsePollPayload never fabricates poll_id from real Zalo msg_id on unstruc
   assert.equal(isPollMessage(plainText), false);
   assert.equal(parsePollPayload(plainText), null);
 
-  // Synthetic optimistic poll IDs (`poll-<id>`) still parse cleanly
   const syntheticPoll = makeMsg({
     msg_id: "poll-1201542488",
     msg_type: "chat.poll",
@@ -215,7 +212,6 @@ test("parseContactCardPayload parses structured teza-card, rescues legacy Zalo c
     qrCodeUrl: "https://qr-talk.zdn.vn/qr.png",
   });
 
-  // Legacy already-cached SQLite `chat.recommended` contact card with QR URL
   const legacyQr = makeMsg({
     msg_id: "cc2",
     msg_type: "chat.recommended",
@@ -232,7 +228,6 @@ test("parseContactCardPayload parses structured teza-card, rescues legacy Zalo c
     qrCodeUrl: "https://qr-talk.zdn.vn/1/2/qr.png",
   });
 
-  // Legacy `chat.recommended` with zalo.me phone link rescues phone without opening web
   const legacyZaloMe = makeMsg({
     msg_id: "cc3",
     msg_type: "chat.recommended",
@@ -249,7 +244,6 @@ test("parseContactCardPayload parses structured teza-card, rescues legacy Zalo c
     qrCodeUrl: "",
   });
 
-  // Forwarded external web link sent via `chat.recommended` must NOT be treated as contact card
   const forwardedLink = makeMsg({
     msg_id: "lnk1",
     msg_type: "chat.recommended",
@@ -260,8 +254,6 @@ test("parseContactCardPayload parses structured teza-card, rescues legacy Zalo c
   assert.equal(isContactCardMessage(forwardedLink), false);
   assert.equal(parseContactCardPayload(forwardedLink), null);
 
-  // Legacy cached SQLite `chat.recommended` with `zaloapp.com/qr/p/...`, numeric UID in text,
-  // avatar thumb on `zadn.vn`, and displayName in `attachment_name`
   const legacyZaloAppQr = makeMsg({
     msg_id: "cc4",
     msg_type: "chat.recommended",
@@ -278,7 +270,6 @@ test("parseContactCardPayload parses structured teza-card, rescues legacy Zalo c
     qrCodeUrl: "",
   });
 
-  // Legacy cached `chat.recommended` with real `mget-qr` CDN image (`f*-zpg-r.zdn.vn`)
   const legacyZpgQr = makeMsg({
     msg_id: "cc5",
     msg_type: "chat.recommended",
@@ -295,7 +286,6 @@ test("parseContactCardPayload parses structured teza-card, rescues legacy Zalo c
     qrCodeUrl: "https://f48-zpg-r.zdn.vn/999/qr.jpg",
   });
 
-  // Shared QR card delivered as `chat.link` with `zaloapp.com/qr/p/...`
   const linkQrCard = makeMsg({
     msg_id: "cc6",
     msg_type: "chat.link",
@@ -312,7 +302,6 @@ test("parseContactCardPayload parses structured teza-card, rescues legacy Zalo c
     qrCodeUrl: "",
   });
 
-  // Regular external `chat.link` must NEVER be hijacked
   const normalWebLink = makeMsg({
     msg_id: "lnk2",
     msg_type: "chat.link",
@@ -322,8 +311,6 @@ test("parseContactCardPayload parses structured teza-card, rescues legacy Zalo c
   });
   assert.equal(isContactCardMessage(normalWebLink), false);
 
-  // Real-world legacy cached `chat.recommended` from Zalo `recommened.user` with bare
-  // `https://zaloapp.com` and dot-form `s120.avatar.talk.zdn.vn` avatar thumb
   const legacyBareZaloApp = makeMsg({
     msg_id: "8544827769418",
     msg_type: "chat.recommended",
@@ -368,7 +355,6 @@ test("enrichContactCardFromCandidates rescues missing userId via avatar hash or 
     },
   ];
 
-  // 1. Matches across different Zalo CDN avatar sizes (s120.avatar.talk.zdn.vn vs s240-ava-talk.zadn.vn)
   const sparseByAvatar = enrichContactCardFromCandidates(
     {
       userId: "",
@@ -382,7 +368,6 @@ test("enrichContactCardFromCandidates rescues missing userId via avatar hash or 
   );
   assert.equal(sparseByAvatar.userId, "842918273645123456");
 
-  // 2. Falls back to unique normalized displayName when avatar is missing
   const sparseByName = enrichContactCardFromCandidates(
     {
       userId: "",
@@ -399,7 +384,6 @@ test("enrichContactCardFromCandidates rescues missing userId via avatar hash or 
     "https://s120-ava-talk.zadn.vn/a/3/33333333333333333333333333333333.jpg",
   );
 
-  // 3. Refuses ambiguous duplicate displayName without a distinguishing avatar hash
   const ambiguous = enrichContactCardFromCandidates(
     {
       userId: "",
@@ -412,7 +396,6 @@ test("enrichContactCardFromCandidates rescues missing userId via avatar hash or 
   );
   assert.equal(ambiguous.userId, "");
 
-  // 4. Existing userId is preserved and backfills missing avatar
   const alreadyHasUid = enrichContactCardFromCandidates(
     {
       userId: "999888777666",
@@ -453,7 +436,6 @@ test("chat.recommended web link with URL in attachment_name is never misclassifi
 });
 
 test("isContactCardMessage never blindly classifies plain chat.recommended, call, or stickerset rows as contact cards", () => {
-  // Plain text `chat.recommended` with no contact hints must return false
   assert.equal(
     isContactCardMessage({
       msg_type: "chat.recommended",
@@ -464,7 +446,6 @@ test("isContactCardMessage never blindly classifies plain chat.recommended, call
     false,
   );
 
-  // `chat.recommended` with generic non-avatar Zalo OG thumbnail must return false
   assert.equal(
     isContactCardMessage({
       msg_type: "chat.recommended",
@@ -475,7 +456,6 @@ test("isContactCardMessage never blindly classifies plain chat.recommended, call
     false,
   );
 
-  // `chat.recommended` call / receivecall / stickerset variants must return false
   assert.equal(
     isContactCardMessage({
       msg_type: "chat.recommended",
@@ -504,7 +484,6 @@ test("isContactCardMessage never blindly classifies plain chat.recommended, call
     false,
   );
 
-  // Valid legacy `chat.recommended` with Zalo avatar OR [Danh thiếp] prefix IS still recognized
   assert.equal(
     isContactCardMessage({
       msg_type: "chat.recommended",
@@ -526,7 +505,6 @@ test("isContactCardMessage never blindly classifies plain chat.recommended, call
 });
 
 test("parseContactCardPayload extracts phone cleanly from teza-card JSON and legacy formats while keeping displayName distinct", () => {
-  // Structured teza-card with phone missing from JSON rescued from text
   const jsonTextRescue = makeMsg({
     msg_id: "cc-json-1",
     msg_type: "chat.card",
@@ -542,7 +520,6 @@ test("parseContactCardPayload extracts phone cleanly from teza-card JSON and leg
     qrCodeUrl: "https://qr-talk.zdn.vn/qr.png",
   });
 
-  // Legacy text: "Danh thiếp: Name (0912345678)"
   const legacyParen = makeMsg({
     msg_id: "cc-leg-1",
     msg_type: "chat.recommended",
@@ -556,7 +533,6 @@ test("parseContactCardPayload extracts phone cleanly from teza-card JSON and leg
     qrCodeUrl: "",
   });
 
-  // Legacy text: "SĐT: +84 912-345-678"
   const legacyLabeled = makeMsg({
     msg_id: "cc-leg-2",
     msg_type: "chat.recommended",
@@ -570,7 +546,6 @@ test("parseContactCardPayload extracts phone cleanly from teza-card JSON and leg
     qrCodeUrl: "",
   });
 
-  // Legacy text: standalone dotted Vietnamese phone line
   const legacyStandalone = makeMsg({
     msg_id: "cc-leg-3",
     msg_type: "chat.recommended",
@@ -674,15 +649,12 @@ test("phone detection handles spaced hyphens (0931 - 567 - 555) and strict VN pr
     );
   }
 
-  // Non-VN invalid 01/04/06 prefixes must NOT be highlighted as phones,
-  // but ARE still copyable numeric sequences (>= 4 digits).
   assert.deepEqual(findPhoneNumbersInText("Mã nội bộ 0112233445 và 0412345678"), []);
   assert.deepEqual(
     findCopyableNumbersInText("Mã nội bộ 0112233445 và 0412345678").map((m) => m.normalized),
     ["0112233445", "0412345678"],
   );
 
-  // Copyable numbers >= 4 digits preserve raw (for Ctrl+Right-click) & normalized (for Right-click menu).
   const copyHits = findCopyableNumbersInText(
     "OTP 4829, STK 1903 4567 8901 23, mã 1234 - 5678, tiền 1.500.000, ít 123",
   );
@@ -696,7 +668,6 @@ test("phone detection handles spaced hyphens (0931 - 567 - 555) and strict VN pr
     ],
   );
 
-  // Dates, times, IPv4, URLs, and word-glued numbers are excluded from copyable numbers.
   const excluded = [
     "Ngày 2026-12-04 hoặc 04/12/2026 hoặc 04.12.2026",
     "Lúc 14:12 và 09:30:45",
@@ -712,8 +683,6 @@ test("phone detection handles spaced hyphens (0931 - 567 - 555) and strict VN pr
     );
   }
 
-  // Combined splitter marks valid phones with both `phone` and `copyableNumber`,
-  // and non-phone >=4 digit numbers with `copyableNumber` only.
   const combined = splitTextPhonesAndCopyableNumbers(
     "Gọi 0931 - 567 - 555 gửi OTP 4829 lúc 15:00",
   );

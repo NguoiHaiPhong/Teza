@@ -1,6 +1,3 @@
-//! `Teza.net.fetch` request validator enforcing manifest `networkAllowlist`,
-//! HTTP method/header/body/timeout limits, and strict SSRF protections.
-
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
@@ -22,7 +19,6 @@ pub const NET_PROXY_MAX_TIMEOUT_MS: u64 = 30_000;
 
 const ALLOWED_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
 
-/// Headers that Mini Apps are never permitted to spoof on outbound proxied requests.
 const FORBIDDEN_REQUEST_HEADERS: &[&str] = &[
     "host",
     "cookie",
@@ -83,7 +79,6 @@ impl Default for NetProxyPolicyOptions {
     }
 }
 
-/// Sanitized, policy-approved outbound HTTP request ready for execution by the host HTTP/relay client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedNetFetchRequest {
     pub url: String,
@@ -95,7 +90,6 @@ pub struct ValidatedNetFetchRequest {
     pub max_response_bytes: usize,
 }
 
-/// Validates a `Teza.net.fetch` call strictly against the Mini App manifest and SSRF rules.
 pub fn validate_net_fetch_request(
     manifest: &MiniAppManifest,
     req: &NetFetchRequest,
@@ -182,7 +176,6 @@ pub fn validate_net_fetch_request(
     })
 }
 
-/// Validates both initial request URLs and any HTTP redirect targets against the manifest allowlist + SSRF rules.
 pub fn validate_url_against_manifest(
     manifest: &MiniAppManifest,
     raw_url: &str,
@@ -210,7 +203,6 @@ pub fn validate_url_against_manifest(
     Ok(parsed_url)
 }
 
-/// Validates a DNS-resolved IP address right before opening a TCP socket to block DNS-rebinding SSRF.
 pub fn validate_resolved_ip_for_net_fetch(ip: IpAddr, allow_private: bool) -> Result<()> {
     validate_ip_policy(ip, allow_private)
 }
@@ -255,7 +247,6 @@ mod tests {
             "https://*.partner.example.org",
         ]);
 
-        // Matching URLs succeed.
         let ok1 = validate_net_fetch_request(
             &m,
             &NetFetchRequest {
@@ -285,7 +276,6 @@ mod tests {
         .unwrap();
         assert_eq!(ok2.timeout_ms, NET_PROXY_MAX_TIMEOUT_MS);
 
-        // Non-matching path, path traversal, scheme, port, host, or suffix spoofing rejected.
         for bad_url in [
             "https://api.example.com/v1/../admin",
             "https://api.example.com/v1/%2e%2e/admin",
@@ -304,7 +294,6 @@ mod tests {
             );
         }
 
-        // Disallowed method & GET with body rejected.
         assert!(validate_net_fetch_request(
             &m,
             &NetFetchRequest {
@@ -354,7 +343,6 @@ mod tests {
             );
         }
 
-        // CRLF header injection
         assert!(validate_net_fetch_request(
             &m,
             &NetFetchRequest {
@@ -368,7 +356,6 @@ mod tests {
         )
         .is_err());
 
-        // Oversized body (> 512 KiB)
         assert!(validate_net_fetch_request(
             &m,
             &NetFetchRequest {
@@ -382,7 +369,6 @@ mod tests {
         )
         .is_err());
 
-        // DNS-rebinding resolved IP checks
         assert!(validate_resolved_ip_for_net_fetch("93.184.216.34".parse().unwrap(), false).is_ok());
         for bad_ip in [
             "127.0.0.1",

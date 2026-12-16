@@ -23,11 +23,6 @@ function utf8ByteLength(text: string): number {
   return bytes;
 }
 
-/**
- * Split pending messages into newest-first waves so the messages currently visible at the bottom
- * of the chat translate first, while keeping chronological (oldest -> newest) order inside each
- * wave for natural conversation context.
- */
 export function splitNewestFirstTranslateWaves<T extends { text: string }>(
   items: T[],
   provider: TranslateProvider,
@@ -65,9 +60,6 @@ export function splitNewestFirstTranslateWaves<T extends { text: string }>(
   return waves;
 }
 
-/**
- * Format a compact display label for the active message translation provider.
- */
 export function formatTranslateProviderLabel(
   provider: TranslateProvider | undefined,
   aiConfig?: AiConfigDto | null,

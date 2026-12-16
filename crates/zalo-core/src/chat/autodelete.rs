@@ -1,9 +1,3 @@
-//! Zalo disappearing messages (auto-delete TTL) protocol (`12022` / `12023`).
-//!
-//! All TTL durations are expressed in **milliseconds** matching Zalo PC 26.11.12:
-//! `0` (off), `3_600_000` (1h), `86_400_000` (1d), `604_800_000` (7d),
-//! `1_209_600_000` (14d), `2_592_000_000` (30d).
-
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -37,7 +31,6 @@ pub const ALLOWED_TTL_MS: &[i64] = &[
 const GET_CONVERS_ENDPOINT: &str = "api/conv/autodelete/getConvers";
 const UPDATE_CONVERS_ENDPOINT: &str = "api/conv/autodelete/updateConvers";
 
-/// Validate a disappearing-message TTL preset in milliseconds.
 pub fn validate_ttl_ms(ttl_ms: i64) -> Result<i64> {
     if ALLOWED_TTL_MS.contains(&ttl_ms) {
         Ok(ttl_ms)
@@ -48,8 +41,6 @@ pub fn validate_ttl_ms(ttl_ms: i64) -> Result<i64> {
     }
 }
 
-/// Normalize a thread ID for Zalo's `autodelete/updateConvers` payload.
-/// Group thread IDs must strip any `g`/`group_` prefix when `isGroup = 1`.
 pub fn normalize_autodelete_thread_id(thread_id: &str, is_group: bool) -> Result<String> {
     let trimmed = thread_id.trim();
     if trimmed.is_empty() {
@@ -66,8 +57,6 @@ pub fn normalize_autodelete_thread_id(thread_id: &str, is_group: bool) -> Result
     Ok(normalized)
 }
 
-/// Build the plaintext JSON payload encrypted into `params` for
-/// `POST /api/conv/autodelete/updateConvers` (`12023`).
 pub fn build_update_convers_payload(
     thread_id: &str,
     is_group: bool,
@@ -83,8 +72,6 @@ pub fn build_update_convers_payload(
     }))
 }
 
-/// Build the exact query-string URL for `POST /api/conv/autodelete/updateConvers` (`12023`).
-/// Zalo PC sends AES `params` in the URL query string with an **empty POST body**.
 pub fn build_update_convers_url(
     host: &str,
     common_params: &str,
@@ -99,8 +86,6 @@ pub fn build_update_convers_url(
     )
 }
 
-/// Parse `{ data: { convers: [{ destId, isGroup, ttl }] } }` from
-/// `GET /api/conv/autodelete/getConvers` (`12022`).
 pub fn parse_autodelete_convers_response(resp: &Value) -> Result<HashMap<String, i64>> {
     ensure_not_expired(resp)?;
     let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
@@ -146,8 +131,6 @@ pub fn parse_autodelete_convers_response(resp: &Value) -> Result<HashMap<String,
     Ok(map)
 }
 
-/// Fetch active disappearing-message TTL settings across all conversations
-/// (`GET {conversation}/api/conv/autodelete/getConvers`, cmd `12022`).
 pub async fn get_autodelete_convers(session: &Session) -> Result<HashMap<String, i64>> {
     if !session.is_authenticated() {
         bail!("Chưa đăng nhập");
@@ -156,8 +139,6 @@ pub async fn get_autodelete_convers(session: &Session) -> Result<HashMap<String,
     parse_autodelete_convers_response(&resp)
 }
 
-/// Update disappearing-message TTL for a conversation
-/// (`POST {conversation}/api/conv/autodelete/updateConvers?common&params=AES(...)` with empty body, cmd `12023`).
 pub async fn update_autodelete_convers(
     session: &Session,
     thread_id: &str,
@@ -231,7 +212,7 @@ mod tests {
         }
         assert!(validate_ttl_ms(-1).is_err());
         assert!(validate_ttl_ms(60_000).is_err());
-        assert!(validate_ttl_ms(86_400).is_err()); // seconds instead of ms must be rejected
+        assert!(validate_ttl_ms(86_400).is_err());
         assert!(validate_ttl_ms(999_999_999).is_err());
     }
 

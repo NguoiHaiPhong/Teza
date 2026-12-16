@@ -272,7 +272,6 @@ export function FriendRequestsModal({
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header */}
         <div
           className="flex items-center justify-between px-5 py-3.5"
           style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -307,7 +306,6 @@ export function FriendRequestsModal({
           </div>
         </div>
 
-        {/* Tabs */}
         <div
           className="grid grid-cols-2 gap-2 px-4 pt-3 pb-2"
           style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -363,7 +361,6 @@ export function FriendRequestsModal({
           </button>
         </div>
 
-        {/* Status / Error Banners */}
         {(error || notice) && (
           <div className="space-y-2 px-4 pt-3">
             {error && (
@@ -420,7 +417,6 @@ export function FriendRequestsModal({
           </div>
         )}
 
-        {/* List Body */}
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
           {loading && activeItems.length === 0 ? (
             <div
@@ -593,7 +589,6 @@ export function FriendRequestsModal({
           )}
         </div>
 
-        {/* Footer */}
         <div
           className="flex items-center justify-end px-4 py-3"
           style={{ borderTop: "1px solid var(--border-subtle)" }}

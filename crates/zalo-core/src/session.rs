@@ -1,5 +1,3 @@
-//! HTTP session management, DPAPI-sealed persistence, and signed/encrypted request path.
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
@@ -30,26 +28,18 @@ use crate::relay::RelayConfig;
 pub const ZPW_VER: &str = "697";
 pub const ZPW_TYPE: &str = "30";
 
-/// Minimum plausible epoch ms (2020-01-01T00:00:00Z) for server clock calibration samples.
 const MIN_VALID_SERVER_EPOCH_MS: i64 = 1_577_836_800_000;
-/// Process-wide server clock offset (`server_ms - local_ms`), calibrated automatically from
-/// Zalo HTTP `Date` headers and live WebSocket message timestamps so workstations behind a
-/// corporate relay without NTP/Internet still produce chronologically accurate timestamps.
 static SERVER_CLOCK_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
-/// Calibration precision tier: `0` = uncalibrated, `1` = HTTP `Date` (±500ms), `2` = live WS ms.
 static SERVER_CLOCK_PRECISION: AtomicU8 = AtomicU8::new(0);
 
-/// Returns the estimated `server_ms - local_ms` clock offset in milliseconds (`0` when uncalibrated).
 pub fn server_clock_offset_ms() -> i64 {
     SERVER_CLOCK_OFFSET_MS.load(Ordering::Relaxed)
 }
 
-/// Returns `true` once at least one Zalo server clock sample (HTTP `Date` or live WS) was observed.
 pub fn is_server_clock_calibrated() -> bool {
     SERVER_CLOCK_PRECISION.load(Ordering::Relaxed) > 0
 }
 
-/// Returns current UTC time in milliseconds adjusted to Zalo's server clock.
 pub fn server_now_ms() -> i64 {
     chrono::Utc::now()
         .timestamp_millis()
@@ -63,9 +53,6 @@ pub(crate) fn compute_http_date_clock_update(
     cur_precision: u8,
 ) -> Option<(i64, u8)> {
     let dt = chrono::DateTime::parse_from_rfc2822(date_header.trim()).ok()?;
-    // HTTP `Date` truncates sub-second precision, so `dt.timestamp_millis()` is a safe
-    // lower bound (`<= real_server_ms`). Never add `+500ms` (which would push `server_now_ms()`
-    // up to +500ms into the future and cause Zalo `/undo` to reject immediate recall with 112).
     let server_ms = dt.timestamp_millis();
     if server_ms < MIN_VALID_SERVER_EPOCH_MS {
         return None;
@@ -73,7 +60,6 @@ pub(crate) fn compute_http_date_clock_update(
     let sample_offset = server_ms.saturating_sub(local_now_ms);
     if cur_precision == 0 {
         if sample_offset.abs() <= 1_500 {
-            // Preserve accurate local NTP clocks instead of injecting coarse 1-second HTTP Date jitter.
             Some((0, 1))
         } else {
             Some((sample_offset, 1))
@@ -96,7 +82,6 @@ pub(crate) fn compute_live_ts_clock_update(
         return None;
     }
     let sample_offset = norm_ts.saturating_sub(local_now_ms);
-    // When HTTP `Date` already anchored our clock, ignore WS pushes delayed by >5s (e.g. reconnect bursts).
     if cur_precision == 0 || sample_offset.saturating_sub(cur_offset_ms).abs() <= 5_000 {
         Some((sample_offset, 2))
     } else {
@@ -104,7 +89,6 @@ pub(crate) fn compute_live_ts_clock_update(
     }
 }
 
-/// Calibrate process-wide server clock offset from an HTTP `Date` header returned by Zalo.
 pub fn observe_http_date_header(date_header: &str) -> Option<i64> {
     let local_now_ms = chrono::Utc::now().timestamp_millis();
     let cur_offset = SERVER_CLOCK_OFFSET_MS.load(Ordering::Relaxed);
@@ -120,7 +104,6 @@ pub fn observe_http_date_header(date_header: &str) -> Option<i64> {
     }
 }
 
-/// Refine process-wide server clock offset from a freshly pushed live Zalo WebSocket message.
 pub fn observe_live_server_ts_ms(server_ts_ms: i64) -> Option<i64> {
     let local_now_ms = chrono::Utc::now().timestamp_millis();
     let cur_offset = SERVER_CLOCK_OFFSET_MS.load(Ordering::Relaxed);
@@ -136,7 +119,6 @@ pub fn observe_live_server_ts_ms(server_ts_ms: i64) -> Option<i64> {
     }
 }
 
-/// Returns `true` when `error_code` indicates an expired or invalid `zpw_sek` session key.
 pub fn is_session_expired_code(code: i64) -> bool {
     matches!(code, 600 | -102 | 102)
 }
@@ -148,7 +130,6 @@ pub enum SessionStatus {
     Unreachable,
 }
 
-/// Returns `true` only for official domains (`*.zalo.me`, `*.zaloapp.com`).
 pub fn is_allowed_zalo_host(host: &str) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if h.is_empty() {
@@ -160,7 +141,6 @@ pub fn is_allowed_zalo_host(host: &str) -> bool {
         || h.ends_with(".zaloapp.com")
 }
 
-/// Official Zalo / VNG media & CDN host suffixes (kept synchronized with `litechat-relay`).
 pub const ALLOWED_MEDIA_HOST_SUFFIXES: &[&str] = &[
     "zalo.me",
     "zaloapp.com",
@@ -191,8 +171,6 @@ fn host_matches_suffix(normalized_host: &str, suffix: &str) -> bool {
             .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
 }
 
-/// Trusted GIF CDN suffixes returned by Zalo's built-in `@GIF` / sticker suggest API.
-/// Kept strictly separate from `ALLOWED_MEDIA_HOST_SUFFIXES`; requests never attach Zalo cookies.
 const ALLOWED_GIF_CDN_HOST_SUFFIXES: &[&str] = &[
     "tenor.com",
     "giphy.com",
@@ -200,7 +178,6 @@ const ALLOWED_GIF_CDN_HOST_SUFFIXES: &[&str] = &[
     "klipy.com",
 ];
 
-/// Returns `true` for trusted official Zalo/VNG media & CDN hosts.
 pub fn is_allowed_media_host(host: &str) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if h.is_empty() {
@@ -211,7 +188,6 @@ pub fn is_allowed_media_host(host: &str) -> bool {
         .any(|suffix| host_matches_suffix(&h, suffix))
 }
 
-/// Returns `true` for trusted Zalo media hosts OR known third-party GIF CDNs used by Zalo.
 pub fn is_allowed_gif_host(host: &str) -> bool {
     if is_allowed_media_host(host) {
         return true;
@@ -479,18 +455,10 @@ fn normalize_allowed_url_with(
     }
 }
 
-/// Canonicalize a candidate media URL to HTTPS and validate against `is_allowed_media_host`.
-///
-/// - Trims whitespace, unescapes `\/` -> `/`, and expands protocol-relative `//...` to `https://...`.
-/// - Accepts `https` (default/443) and upgrades `http` (default/80) when the host is in
-///   `ALLOWED_MEDIA_HOST_SUFFIXES`.
-/// - Rejects userinfo, non-standard ports, and untrusted hosts, returning a privacy-safe
-///   origin-only diagnostic (`scheme://host[:port]` or generic parse reason — never paths/queries).
 pub fn normalize_allowed_media_url(raw: &str) -> std::result::Result<reqwest::Url, String> {
     normalize_allowed_url_with(raw, is_allowed_media_host)
 }
 
-/// Canonicalize a candidate GIF URL to HTTPS and validate against `is_allowed_gif_host`.
 pub fn normalize_allowed_gif_url(raw: &str) -> std::result::Result<reqwest::Url, String> {
     normalize_allowed_url_with(raw, is_allowed_gif_host)
 }
@@ -525,7 +493,6 @@ pub fn is_allowed_zalo_ws_url(raw: &str) -> bool {
     is_allowed_url_with(raw, "wss", is_allowed_zalo_host)
 }
 
-/// Decode a `data:<mime>;base64,<payload>` URL with a strict size limit.
 pub fn decode_data_url_bytes(raw: &str, max_bytes: usize) -> Result<(Vec<u8>, String)> {
     let trimmed = raw.trim();
     let rest = if trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
@@ -719,7 +686,6 @@ fn all_urls(v: &Value) -> Vec<String> {
 }
 
 impl Domains {
-    /// Enforce HTTPS + official Zalo host allowlist across all fields and candidates.
     pub fn sanitize(&mut self) {
         let def = Domains::default();
         for (slot, fallback) in [
@@ -763,8 +729,6 @@ impl Domains {
         });
     }
 
-    /// Backfill empty or invalid domain fields from `endpoints::SERVICE_MAP_V3`
-    /// without overwriting valid server-returned official Zalo domains.
     pub fn heal_from_verified(&mut self) {
         for (key, slot) in [
             ("chat", &mut self.chat),
@@ -971,8 +935,6 @@ fn parse_json_object_or_str(v: &Value) -> Option<std::borrow::Cow<'_, Value>> {
     }
 }
 
-/// Dynamic Zalo share-file & photo upload limits parsed from
-/// `setttings.features.{sharefile,file_photo_limit}` (or `settings.features.*`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareFileLimits {
     #[serde(default = "default_sharefile_max_size_mb")]
@@ -1006,23 +968,19 @@ impl Default for ShareFileLimits {
 }
 
 impl ShareFileLimits {
-    /// Minimum-floored maximum file size in MiB (no artificial client-side upper cap).
     pub fn effective_max_size_mb(&self) -> u64 {
         self.max_size_mb.max(MIN_SHAREFILE_MAX_SIZE_MB)
     }
 
-    /// Maximum upload size in bytes derived from server-reported `max_size_mb` (informational).
     pub fn max_bytes(&self) -> u64 {
         self.effective_max_size_mb().saturating_mul(1024 * 1024)
     }
 
-    /// Clamped maximum photo size in MiB (`1..=100`, default `10`).
     pub fn effective_max_size_photo_mb(&self) -> u64 {
         self.max_size_photo_mb
             .clamp(MIN_MAX_SIZE_PHOTO_MB, MAX_MAX_SIZE_PHOTO_MB)
     }
 
-    /// Message recall window in seconds (`settings.chat.time_undomsg`, default 24h = 86,400s).
     pub fn effective_time_undomsg_secs(&self) -> u64 {
         if self.time_undomsg_secs == 0 {
             DEFAULT_TIME_UNDOMSG_SECS
@@ -1031,13 +989,11 @@ impl ShareFileLimits {
         }
     }
 
-    /// Effective upload chunk size in bytes, clamped to `64_000..=8 MiB`.
     pub fn effective_chunk_size(&self) -> usize {
         self.chunk_size_bytes
             .clamp(MIN_SHAREFILE_CHUNK_SIZE_BYTES, MAX_SHAREFILE_CHUNK_SIZE_BYTES)
     }
 
-    /// Normalize a file extension token (trim whitespace, strip leading `.`, ASCII lowercase).
     pub fn normalize_ext(raw: &str) -> Option<String> {
         let cleaned = raw
             .trim()
@@ -1051,7 +1007,6 @@ impl ShareFileLimits {
         }
     }
 
-    /// Return a sanitized copy with clamped numeric bounds and deduplicated lowercase extensions.
     pub fn normalized(&self) -> Self {
         let mut restricted_ext = Vec::new();
         for ext in &self.restricted_ext {
@@ -1110,11 +1065,7 @@ impl ShareFileLimits {
         }
     }
 
-    /// Parse and merge fields from Zalo `getLoginInfo` / `getServerInfo` payload
-    /// (`setttings.features.{sharefile,file_photo_limit}`, `settings.features.*`,
-    /// `features.*`, or top-level `sharefile` / `file_photo_limit`).
     pub fn apply_from_server_json(&mut self, data: &Value) -> bool {
-        // Zalo's actual wire spelling is `"setttings"` (three `t`s); prefer it over `"settings"`.
         let settings_objs: Vec<Value> = ["setttings", "settings"]
             .into_iter()
             .filter_map(|k| {
@@ -1272,9 +1223,7 @@ struct SavedSession {
     computer_name: String,
     #[serde(default)]
     first_launch_time: i64,
-    /// DPAPI-sealed `zpw_sek` cookie token.
     sealed_zpw_sek: String,
-    /// DPAPI-sealed `zpw_enk` key (base64 inside DPAPI envelope).
     sealed_secret_key: String,
     domains: Domains,
     profile: AccountProfile,
@@ -1297,7 +1246,6 @@ pub struct Session {
     pub media_http: Client,
 }
 
-/// Redacted `Debug` implementation: never prints `zpw_sek`, `secret_key`, or relay password.
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
@@ -1345,10 +1293,6 @@ impl Session {
         })
     }
 
-    /// Load a machine-persistent Zalo client IMEI from `imei_path` (matching Zalo PC's
-    /// `getZaloClientID()`), seeding from `seed_imei` (e.g. an existing `session.json`) or
-    /// generating once and persisting atomically so session expiration or re-login keeps a
-    /// stable PC device identity.
     pub fn load_or_create_device_imei(imei_path: &Path, seed_imei: Option<&str>) -> Result<String> {
         if let Ok(raw) = std::fs::read_to_string(imei_path) {
             if let Some(valid) = sanitize_persisted_imei(&raw) {
@@ -1651,8 +1595,6 @@ impl Session {
         })
     }
 
-    /// Perform an authenticated GET with `ParamCipher v2` + `signkey`, distinguishing
-    /// genuine session expiration (`600` / `-102`) from transient network/HTTP errors.
     pub async fn get_encrypted(
         &self,
         base_url: &str,
@@ -1752,22 +1694,15 @@ impl Session {
             .await
     }
 
-    /// HTTP POST with an empty body (`Content-Length: 0`) and no `Content-Type: form` header,
-    /// used by endpoints such as `/api/conv/autodelete/updateConvers` that carry AES `params` in
-    /// the URL query string.
     pub async fn post_empty(&self, url: &str) -> Result<Value> {
         self.send_raw_with_timeout(Method::POST, url, None, None)
             .await
     }
 
-    /// Idempotent form POST (e.g. `photo_original/send` / `asyncfile/msg` carrying a `clientId`
-    /// deduplication key) that retries transient keep-alive EOF / connection resets / 5xx errors.
     pub async fn post_form_idempotent(&self, url: &str, body: String) -> Result<Value> {
         self.post_form_idempotent_with_close(url, body, false).await
     }
 
-    /// Idempotent form POST that optionally sends `Connection: close` to bypass potentially stale
-    /// pooled Wi-Fi/NAT keep-alive sockets on retry attempts.
     pub async fn post_form_idempotent_with_close(
         &self,
         url: &str,
@@ -1857,8 +1792,6 @@ impl Session {
             .await
     }
 
-    /// Multipart upload POST with optional Zalo PC `nretry` header (`UploadFileManager::__incRetryHeaders`)
-    /// and `Connection: close` socket isolation for Wi-Fi / transient retry recovery.
     #[allow(clippy::too_many_arguments)]
     pub async fn post_multipart_with_options(
         &self,
@@ -2095,15 +2028,10 @@ impl Session {
         Self::decode_http_body(status, &text)
     }
 
-    /// Verify with Zalo's `/api/social/profile/me-v2` whether the stored `zpw_sek` and `secret_key`
-    /// are still accepted by the server. Network/timeout errors map to `Unreachable` so offline
-    /// browsing of local history remains available.
     pub async fn check_session_status(&self) -> SessionStatus {
         self.check_session_inner().await.0
     }
 
-    /// Verify session via `/api/social/profile/me-v2` and refresh `self.profile`
-    /// (`uid`, `display_name`, `avatar`) so `my_uid` is guaranteed accurate.
     pub async fn verify_and_refresh_profile(&mut self) -> SessionStatus {
         let (status, profile_node) = self.check_session_inner().await;
         if status == SessionStatus::Valid {
@@ -2209,8 +2137,6 @@ impl Session {
         }
     }
 
-    /// Strict variant of [`Self::maybe_decrypt`] that refuses to silently mask undecryptable
-    /// AES ciphertext as `error_code: 0`. If `key` is `None`, uses `self.session_key_bytes()`.
     pub fn maybe_decrypt_strict(&self, v: Value, key: Option<&[u8]>) -> Result<Value> {
         let Some(data_b64) = v.get("data").and_then(Value::as_str) else {
             return Ok(v);
@@ -2256,8 +2182,6 @@ impl Session {
         Ok((media.bytes, media.mime))
     }
 
-    /// Download raw bytes from an allowed Zalo/VNG media CDN URL without cookies
-    /// (used by Phone-to-PC Sync V2 encrypted batch chunks).
     pub async fn download_media_bytes_unauthenticated(
         &self,
         url: &str,
@@ -2440,8 +2364,6 @@ impl Session {
             || host.ends_with(".zalo.cloud")
     }
 
-    /// Decode an HTTP `Location` redirect header even when Zalo's file CDN emits raw UTF-8
-    /// Vietnamese filename bytes (`>= 0x80`), which `HeaderValue::to_str()` rejects.
     pub(crate) fn decode_redirect_location_header(val: &HeaderValue) -> Option<String> {
         if let Ok(ascii) = val.to_str() {
             let trimmed = ascii.trim();
@@ -2528,9 +2450,6 @@ impl Session {
         })
     }
 
-    /// Streams a remote media URL directly into `tmp_path` in O(1) RAM with NO per-file size cap,
-    /// computing SHA-256 incrementally, rejecting SVG MIME types, and classifying HTTP 403/404/410
-    /// as [`MediaDownloadError::CdnExpired`].
     pub async fn download_media_to_temp_file<F>(
         &self,
         url: &str,
@@ -2580,8 +2499,6 @@ impl Session {
         Ok(format!("data:{final_mime};base64,{}", B64.encode(&bytes)))
     }
 
-    /// Download a remote GIF/WebP image from an allowlisted Zalo or GIF CDN host without
-    /// attaching Zalo auth cookies, enforcing `max_bytes` and animated/raster image magic bytes.
     pub async fn download_gif_bytes(&self, url: &str, max_bytes: usize) -> Result<(Vec<u8>, &'static str)> {
         let mut resp = self
             .send_media_get_with_validator(url, normalize_allowed_gif_url)
@@ -3114,9 +3031,6 @@ pub fn seed_zpw_sek_cookies(jar: &Jar, sek: &str) {
     if sek.is_empty() || sek == "EXPIRED" {
         return;
     }
-    // Seed ONLY the two root Zalo parent domains so every `*.zaloapp.com` and `*.zalo.me`
-    // host matches RFC 6265 domain-matching with exactly one `zpw_sek` and one `_zlang` cookie
-    // (avoiding duplicate `Cookie: zpw_sek=...; zpw_sek=...` headers on `*.chat.zalo.me` hosts).
     let root_domain_seeds = [
         ("https://wpa.zaloapp.com", "zaloapp.com"),
         ("https://chat.zalo.me", "zalo.me"),
@@ -3194,7 +3108,6 @@ pub fn truncate(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Build sorted URL-encoded query parameters with `signkey`.
 pub fn signed_query(params: &Map<String, Value>, tag: &str) -> String {
     let sig = crypto::sign_key(tag, params);
     let mut all = BTreeMap::new();
@@ -3282,7 +3195,6 @@ mod tests {
         assert!(s.domains.candidates("chat").iter().all(|u| is_allowed_zalo_http_url(u)));
         assert!(!s.domains.candidates("chat").iter().any(|u| u.contains("evil.com")));
 
-        // Non-slot service map entries such as `label` are retained and sanitized.
         s.apply_server_info(&serde_json::json!({
             "zpw_service_map_v3": {
                 "label": ["http://label-wpa.chat.zalo.me", "https://evil.com", "https://tt-label-wpa.chat.zalo.me"]
@@ -3387,11 +3299,9 @@ mod tests {
         ] {
             assert!(is_allowed_gif_host(ok_host), "expected GIF host allowed: {ok_host}");
         }
-        // Strict media allowlist must remain official Zalo/VNG only.
         assert!(!is_allowed_media_host("media.tenor.com"));
         assert!(!is_allowed_media_host("media0.giphy.com"));
 
-        // Untrusted / SSRF targets must always be rejected.
         for bad in [
             "http://127.0.0.1/a.gif",
             "https://evil.example/a.gif",
@@ -3406,7 +3316,6 @@ mod tests {
             );
         }
 
-        // Standard http -> https upgrade works for allowlisted GIF CDN hosts.
         let upgraded = normalize_allowed_gif_url("http://media.tenor.com/demo/cat.gif").unwrap();
         assert_eq!(upgraded.as_str(), "https://media.tenor.com/demo/cat.gif");
     }
@@ -3535,7 +3444,6 @@ mod tests {
             "https://video-stal-20.dlmd.me/v.mp4"
         );
 
-        // Non-standard ports rejected with origin-only diagnostic (no path/query leak)
         let port_err =
             normalize_allowed_media_url("https://f10-zpc.zdn.vn:8443/secret/path?token=topsecret")
                 .unwrap_err();
@@ -3548,7 +3456,6 @@ mod tests {
         assert_eq!(http_port_err, "http://f10-zpc.zdn.vn:8080");
         assert!(!http_port_err.contains("sig"));
 
-        // Userinfo rejected without leaking credentials or query
         let auth_err = normalize_allowed_media_url(
             "https://alice:hunter2@f10-zpc.zdn.vn/pic.jpg?token=leaked",
         )
@@ -3558,7 +3465,6 @@ mod tests {
         assert!(!auth_err.contains("hunter2"));
         assert!(!auth_err.contains("leaked"));
 
-        // External host diagnostic exposes ONLY scheme://host
         let ext_err = normalize_allowed_media_url(
             "https://vnexpress.net/private/article?auth_token=abc123",
         )
@@ -3567,7 +3473,6 @@ mod tests {
         assert!(!ext_err.contains("private"));
         assert!(!ext_err.contains("abc123"));
 
-        // Non-http(s) & malformed inputs never echo secrets
         let blob_err =
             normalize_allowed_media_url("blob:https://tauri.localhost/secret-uuid").unwrap_err();
         assert_eq!(blob_err, "blob:");
@@ -3611,13 +3516,10 @@ mod tests {
 
     #[test]
     fn decode_data_url_rejects_oversized_base64_before_decoding() {
-        // Exact boundary succeeds (5 bytes -> 8 base64 chars; 5.div_ceil(3)*4 = 8).
         let (bytes, mime) = decode_data_url_bytes("data:image/png;base64,aGVsbG8=", 5).unwrap();
         assert_eq!(bytes, b"hello");
         assert_eq!(mime, "image/png");
 
-        // Invalid base64 characters exceeding max_bytes.div_ceil(3)*4 must fail with size error
-        // BEFORE B64.decode runs (not a base64 syntax error).
         let oversized_invalid = format!("data:image/png;base64,{}", "!".repeat(13));
         let err = decode_data_url_bytes(&oversized_invalid, 9)
             .unwrap_err()
@@ -3627,14 +3529,12 @@ mod tests {
             "expected early size rejection before base64 decode, got: {err}"
         );
 
-        // Valid oversized base64 payload is also rejected early.
         let oversized_valid = format!("data:application/octet-stream;base64,{}", B64.encode([0x41u8; 64]));
         let err2 = decode_data_url_bytes(&oversized_valid, 16)
             .unwrap_err()
             .to_string();
         assert!(err2.contains("vượt quá giới hạn"));
 
-        // Zero max_bytes accepts empty payload and rejects non-empty payload early.
         let (empty_bytes, _) = decode_data_url_bytes("data:text/plain;base64,", 0).unwrap();
         assert!(empty_bytes.is_empty());
         let err_zero = decode_data_url_bytes("data:text/plain;base64,!!!!", 0)
@@ -3691,13 +3591,11 @@ mod tests {
             vec!["https://voicecall-wpa.chat.zalo.me".to_string()]
         );
 
-        // Legacy session JSON without `voice_call` must deserialize cleanly.
         let mut legacy = serde_json::to_value(&def).unwrap();
         legacy.as_object_mut().unwrap().remove("voice_call");
         let parsed: Domains = serde_json::from_value(legacy).unwrap();
         assert_eq!(parsed.voice_call, "https://voicecall-wpa.chat.zalo.me");
 
-        // Poisoned-only `voice_call` is sanitized back to the verified official host.
         let mut d_poisoned = Domains {
             voice_call: "https://evil.example".into(),
             ..Default::default()
@@ -3710,8 +3608,6 @@ mod tests {
         }));
         assert_eq!(d_poisoned.voice_call, "https://voicecall-wpa.chat.zalo.me");
 
-        // Valid server-returned official HTTPS host becomes authoritative while
-        // verified default remains as fallback and untrusted URLs are rejected.
         let mut d = Domains {
             voice_call: "https://evil.example".into(),
             ..Default::default()
@@ -3740,7 +3636,6 @@ mod tests {
         assert_eq!(ws_only["error_code"], 0);
         assert!(ws_only["data"].is_null());
 
-        // Bare base64 AES body is wrapped so `maybe_decrypt` can decode it transparently.
         let mut s = Session::new().unwrap();
         s.set_zpw_enk("0123456789abcdef0123456789abcdef");
         let b64_enc =
@@ -3751,14 +3646,12 @@ mod tests {
         let dec = s.maybe_decrypt(wrapped, s.session_key_bytes());
         assert_eq!(dec["data"]["ok"], 1);
 
-        // HTML error pages must still fail with Protocol(-1), never be mistaken for base64.
         let html_err = Session::decode_http_body(200, "<html><body>bad</body></html>").unwrap_err();
         assert!(matches!(
             html_err.downcast_ref::<SessionError>(),
             Some(SessionError::Protocol { code: -1, .. })
         ));
 
-        // Session expired code 600 propagates as SessionError::Expired.
         let exp_err =
             Session::decode_http_body(200, r#"{"error_code":600,"error_message":"expired"}"#)
                 .unwrap_err();
@@ -3773,7 +3666,6 @@ mod tests {
         let mut s = Session::new().unwrap();
         s.set_zpw_sek("test_sek_token_123".into());
 
-        // Jar contains both zpw_sek and _zlang=vi for lp_control and voice_call domains.
         for raw_url in [
             "https://p3-ctl-chat.zaloapp.com/",
             "https://voicecall-wpa.chat.zalo.me/api/voicecall/requestcall",
@@ -3884,7 +3776,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("teza-dl-stream-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
-        // 1. Streaming 200 OK with SHA-256 + progress + Content-Disposition filename
         let ok_path = dir.join("ok.part");
         let resp_ok = client.get(format!("http://{addr}/ok")).send().await.unwrap();
         let mut progress_calls = Vec::new();
@@ -3907,7 +3798,6 @@ mod tests {
         assert!(progress_calls.first().unwrap().0 == 0);
         assert_eq!(progress_calls.last().unwrap().0, payload.len() as u64);
 
-        // 2. Rejects image/svg+xml without creating temp file
         let svg_path = dir.join("svg.part");
         let resp_svg = client.get(format!("http://{addr}/svg")).send().await.unwrap();
         let svg_err =
@@ -3920,7 +3810,6 @@ mod tests {
         ));
         assert!(!svg_path.exists());
 
-        // 3. Classifies 410 and 403 as MediaDownloadError::CdnExpired
         for (route, expected_code) in [("/gone", 410u16), ("/forbidden", 403u16)] {
             let p = dir.join(format!("exp_{expected_code}.part"));
             let r = client.get(format!("http://{addr}{route}")).send().await.unwrap();
@@ -3975,7 +3864,6 @@ mod tests {
             route_webview_media: true,
         };
 
-        // 1. Relay policy block walks full source() chain and scrubs URL paths/tokens & relay credentials
         let policy_err = TestChainError {
             msg: "error sending request for url (https://file-stal-9.flchat.me/private/report.xlsx?token=TOP_SECRET_TOK)".into(),
             source: Some(Box::new(TestChainError {
@@ -3996,7 +3884,6 @@ mod tests {
         assert!(!policy_msg.contains("corp_user"));
         assert!(!policy_msg.contains("RelaySecretPassword!42"));
 
-        // 2. HTTP CONNECT unsuccessful tunnel also reports Relay policy block cleanly
         let tunnel_err = TestChainError {
             msg: "client error (Connect)".into(),
             source: Some(Box::new(TestChainError {
@@ -4008,7 +3895,6 @@ mod tests {
         assert!(tunnel_msg.contains("Máy chủ Relay (10.7.12.233:1088) từ chối kết nối tới https://file-stal-9.flchat.me"));
         assert!(tunnel_msg.contains("tunnel error: unsuccessful"));
 
-        // 3. Generic transport error (e.g. host unreachable / connection reset) uses generic message
         let generic_err = TestChainError {
             msg: "client error (Connect)".into(),
             source: Some(Box::new(TestChainError {
@@ -4023,7 +3909,6 @@ mod tests {
         assert!(!generic_msg.contains("leaked"));
         assert!(!generic_msg.contains("RelaySecretPassword!42"));
 
-        // 4. Proxy auth failure (407) is NOT misclassified as policy block
         let auth_err = TestChainError {
             msg: "tunnel error: proxy authorization required (407)".into(),
             source: None,
@@ -4032,7 +3917,6 @@ mod tests {
         assert!(auth_msg.starts_with("Không tải được từ https://file-stal-9.flchat.me ("));
         assert!(!auth_msg.contains("--extra-host"));
 
-        // 5. With relay disabled, even a 403-like transport text uses generic format
         let disabled_relay = RelayConfig::default();
         let disabled_msg = format_media_network_error(&url, &disabled_relay, &policy_err);
         assert!(disabled_msg.starts_with("Không tải được từ https://file-stal-9.flchat.me ("));
@@ -4053,8 +3937,6 @@ mod tests {
         let observed_headers_srv = observed_headers.clone();
 
         let server = tokio::spawn(async move {
-            // Serve 5 redirect-chain requests (/r0..=/r4 -> /final) + 2 transient-retry requests
-            // + 6 too-many-redirect requests (/loop0..=/loop5)
             for _ in 0..13 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut req_buf = [0u8; 2048];
@@ -4088,7 +3970,6 @@ mod tests {
                     "/flaky" => {
                         let attempt = transient_hits_srv.fetch_add(1, Ordering::SeqCst);
                         if attempt == 0 {
-                            // Drop immediately before writing any response bytes to trigger EOF retry.
                             drop(sock);
                         } else {
                             let body = b"retry-ok";
@@ -4121,7 +4002,6 @@ mod tests {
             reqwest::Url::parse(raw).map_err(|_| "invalid".to_string())
         };
 
-        // 1. 4 manual redirects succeed (above old cap of 3) and send Referer + Origin + ZaloPC UA on every hop
         let resp = session
             .send_media_get_with_validator(&format!("http://{addr}/r0"), allow_local)
             .await
@@ -4138,7 +4018,6 @@ mod tests {
         }
         drop(hdrs);
 
-        // 2. Transient EOF on first attempt retries once and succeeds
         let flaky = session
             .send_media_get_with_validator(&format!("http://{addr}/flaky"), allow_local)
             .await
@@ -4146,7 +4025,6 @@ mod tests {
         assert_eq!(flaky.bytes().await.unwrap().as_ref(), b"retry-ok");
         assert_eq!(transient_hits.load(Ordering::SeqCst), 2);
 
-        // 3. Exceeding MAX_MANUAL_REDIRECT_HOPS (5) fails cleanly
         let too_many = session
             .send_media_get_with_validator(&format!("http://{addr}/loop0"), allow_local)
             .await
@@ -4163,7 +4041,6 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        // 1. Mock SOCKS5 relay returning 0x02 (Connection not allowed by ruleset)
         let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socks_addr = socks_listener.local_addr().unwrap();
         let socks_attempts = Arc::new(AtomicUsize::new(0));
@@ -4205,7 +4082,6 @@ mod tests {
         assert!(!err.contains("TOPSECRET"));
         assert!(!err.contains("doc.pdf"));
 
-        // 2. Mock HTTP CONNECT relay returning 407 Proxy Authentication Required
         let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = http_listener.local_addr().unwrap();
         let http_attempts = Arc::new(AtomicUsize::new(0));
@@ -4263,9 +4139,6 @@ mod tests {
         let e_srv = expired_hits.clone();
 
         let server = tokio::spawn(async move {
-            // 3 attempts for /upload (EOF -> 502 -> 200),
-            // 2 attempts for /send (503 -> 200),
-            // 1 attempt for /expired (200 with error_code -10, must NOT retry).
             for _ in 0..6 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 8192];
@@ -4279,7 +4152,6 @@ mod tests {
                 if path == "/upload" {
                     let hit = u_srv.fetch_add(1, Ordering::SeqCst) + 1;
                     if hit == 1 {
-                        // Drop immediately to simulate stale keep-alive EOF
                         continue;
                     } else if hit == 2 {
                         let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\nConnection: close\r\n\r\n502";
@@ -4382,7 +4254,6 @@ mod tests {
         assert!(!def.enable_new_endpoint_upload_photo);
         assert!(def.restricted_ext.is_empty());
 
-        // Extreme values clamp cleanly to 1..=1024 MiB, 1..=100 MiB photo, and 64_000..=8 MiB chunks.
         let low = ShareFileLimits {
             max_size_mb: 0,
             chunk_size_bytes: 1024,
@@ -4417,7 +4288,6 @@ mod tests {
         assert_eq!(high.effective_max_size_photo_mb(), 100);
         assert!(high.normalized().enable_new_endpoint_upload_photo);
 
-        // Parse array-format restricted_ext_file via apply_login_config.
         let mut s = Session::new().unwrap();
         s.apply_login_config(&serde_json::json!({
             "settings": {
@@ -4444,7 +4314,6 @@ mod tests {
         assert!(parsed.enable_new_endpoint_upload_photo);
         assert_eq!(parsed.restricted_ext, vec!["exe", "bat", "msi"]);
 
-        // Partial server_info update without `sharefile` must preserve existing limits.
         s.apply_server_info(&serde_json::json!({
             "zpw_ws": ["wss://ws2-msg.chat.zalo.me"]
         }));
@@ -4452,7 +4321,6 @@ mod tests {
         assert_eq!(s.sharefile_limits().max_size_photo_mb, 25);
         assert!(s.sharefile_limits().enable_new_endpoint_upload_photo);
 
-        // Parse comma/semicolon-separated string + stringified numbers (preserve > 1024 MB without local ceiling; clamp chunks < 64_000 B).
         s.apply_server_info(&serde_json::json!({
             "settings": r#"{"features":{"sharefile":{"max_size_share_file_v3":"2048","chunk_size_file":"32000","max_file":"15","max_size_photo":"250","restricted_ext_file":".cmd, PS1 ; .vbs;cmd"},"file_photo_limit":{"enable_new_endpoint_upload_photo":0}}}"#
         }));
@@ -4514,7 +4382,6 @@ mod tests {
         assert_eq!(limits.max_file, 12);
         assert!(limits.enable_new_endpoint_upload_photo);
 
-        // Updating `file_photo_limit` alone (without `sharefile`) still applies cleanly.
         let mut standalone = ShareFileLimits::default();
         assert!(standalone.apply_from_server_json(&serde_json::json!({
             "setttings": {
@@ -4553,7 +4420,6 @@ mod tests {
             }
         }));
 
-        // `apply_login_config` calls `heal_from_verified()`, which MUST preserve valid server domains.
         assert_eq!(s.domains.chat, "https://tt-chat9-wpa.chat.zalo.me");
         assert_eq!(s.domains.photo, "https://tt-photo1-wpa.chat.zalo.me");
         assert_eq!(
@@ -4607,7 +4473,6 @@ mod tests {
             vec!["https://mediastore-wpa.chat.zalo.me".to_string()]
         );
 
-        // Save -> load roundtrip preserves server-returned domains and service_map_candidates.
         s.save_to_file(&paths.session_file()).unwrap();
         let loaded = Session::load_from_file(&paths.session_file()).unwrap();
         assert_eq!(loaded.domains.chat, "https://tt-chat9-wpa.chat.zalo.me");
@@ -4629,7 +4494,6 @@ mod tests {
             vec!["https://ai-wpa.chat.zalo.me".to_string()]
         );
 
-        // Poisoned persisted `service_map_candidates` and blank/invalid slots are healed on load.
         let raw = std::fs::read_to_string(paths.session_file()).unwrap();
         let mut disk_json: Value = serde_json::from_str(&raw).unwrap();
         disk_json["domains"]["chat"] = serde_json::json!("https://evil.example");
@@ -4666,7 +4530,6 @@ mod tests {
         )
         .unwrap();
 
-        // Valid ciphertext decrypts cleanly with both explicit key and `None` (session key).
         let dec = s
             .maybe_decrypt_strict(
                 serde_json::json!({ "error_code": 0, "data": good_ct }),
@@ -4675,7 +4538,6 @@ mod tests {
             .unwrap();
         assert_eq!(dec["data"]["hello"], "teza");
 
-        // Wrong key on encrypted ciphertext with outer error_code=0 returns Protocol(-1).
         let wrong_key_ct = crypto::encode_aes(
             b"fedcba9876543210fedcba9876543210",
             r#"{"error_code":0,"data":{"secret":1}}"#,
@@ -4693,7 +4555,6 @@ mod tests {
                 if message == "Không giải mã được phản hồi máy chủ"
         ));
 
-        // Empty key on encrypted ciphertext with outer error_code=0 also fails strictly.
         let err_empty = s
             .maybe_decrypt_strict(
                 serde_json::json!({ "error_code": 0, "data": wrong_key_ct.clone() }),
@@ -4705,7 +4566,6 @@ mod tests {
             Some(SessionError::Protocol { code: -1, .. })
         ));
 
-        // Non-zero outer error_code preserves the server error envelope without failing decrypt.
         let non_zero = s
             .maybe_decrypt_strict(
                 serde_json::json!({ "error_code": 114, "error_message": "bad req", "data": wrong_key_ct.clone() }),
@@ -4714,7 +4574,6 @@ mod tests {
             .unwrap();
         assert_eq!(non_zero["error_code"], 114);
 
-        // Backward-compatible `maybe_decrypt` keeps returning the original envelope on decrypt error.
         let compat = s.maybe_decrypt(
             serde_json::json!({ "error_code": 0, "data": wrong_key_ct }),
             s.session_key_bytes(),
@@ -4732,7 +4591,6 @@ mod tests {
         s.profile.avatar = "https://s160-ava-talk.zadn.vn/alice.jpg".into();
         s.profile.send2me_id = "send2me_900001".into();
 
-        // Simulated `getServerInfo` payload without auth tokens or profile fields.
         s.apply_login_config(&serde_json::json!({
             "zpw_sek": "",
             "zpw_enk": "",
@@ -4797,7 +4655,6 @@ mod tests {
         assert_eq!(limits.max_file, 12);
         assert_eq!(limits.restricted_ext, vec!["exe", "msi"]);
 
-        // Remove `sharefile_limits` from saved JSON to simulate a legacy v0.10 session.json.
         let raw_text = std::fs::read_to_string(paths.session_file()).unwrap();
         let mut val: Value = serde_json::from_str(&raw_text).unwrap();
         val.as_object_mut().unwrap().remove("sharefile_limits");
@@ -4815,46 +4672,39 @@ mod tests {
 
     #[test]
     fn server_clock_calibration_handles_relay_pc_drift_and_ignores_delayed_ws_pushes() {
-        // Simulated relay workstation whose local clock is 3 minutes (180_000ms) FAST.
-        let server_utc_sec = 1_796_200_000i64; // 2026-12-02T...
+        let server_utc_sec = 1_796_200_000i64;
         let date_hdr = chrono::DateTime::<chrono::Utc>::from_timestamp(server_utc_sec, 0)
             .unwrap()
             .to_rfc2822();
         let local_fast_ms = server_utc_sec * 1000 + 180_000;
 
-        // 1. First HTTP Date header immediately detects the -180_000ms offset (safe floor, never future).
         let (off1, prec1) = compute_http_date_clock_update(&date_hdr, local_fast_ms, 0, 0).unwrap();
         assert_eq!(prec1, 1);
         assert_eq!(off1, -180_000);
 
-        // 1b. An NTP-synced local clock within ±1.5s of HTTP Date keeps offset 0 (no +500ms future skew).
         let local_accurate_ms = server_utc_sec * 1000 + 102;
         assert_eq!(
             compute_http_date_clock_update(&date_hdr, local_accurate_ms, 0, 0),
             Some((0, 1))
         );
 
-        // 2. Subsequent HTTP Date within ±1.5s does not jitter precision-2 calibration.
         assert_eq!(
             compute_http_date_clock_update(&date_hdr, local_fast_ms + 300, off1, 2),
             None
         );
 
-        // 3. Live WS push within ±5s refines offset to millisecond precision (tier 2).
         let live_ws_ts = server_utc_sec * 1000 + 420;
         let (off2, prec2) = compute_live_ts_clock_update(live_ws_ts, local_fast_ms, off1, prec1)
             .unwrap();
         assert_eq!(prec2, 2);
         assert_eq!(off2, -179_580);
 
-        // 4. Delayed/replayed WS push from 60 seconds ago is rejected once HTTP Date anchored clock.
         let stale_ws_ts = server_utc_sec * 1000 - 60_000;
         assert_eq!(
             compute_live_ts_clock_update(stale_ws_ts, local_fast_ms, off2, prec2),
             None
         );
 
-        // 5. Invalid/pre-2020 dates are rejected.
         assert_eq!(
             compute_http_date_clock_update("Wed, 01 Jan 2010 00:00:00 GMT", local_fast_ms, 0, 0),
             None
@@ -4871,7 +4721,6 @@ mod tests {
         let paths = crate::data_dir::StoragePaths::from_dir(&dir).unwrap();
         let imei_file = paths.device_imei_file();
 
-        // First call seeds from existing session IMEI when present
         let seeded = Session::load_or_create_device_imei(
             &imei_file,
             Some("11112222-3333-4444-5555-666677778888"),
@@ -4879,7 +4728,6 @@ mod tests {
         .unwrap();
         assert_eq!(seeded, "11112222-3333-4444-5555-666677778888");
 
-        // Subsequent calls return the persisted IMEI even if a different seed is provided
         let reloaded = Session::load_or_create_device_imei(
             &imei_file,
             Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
@@ -4913,7 +4761,6 @@ mod tests {
             Some(&serde_json::json!("12"))
         );
 
-        // Corrupt ciphertext with percent-encoding still recognized as encrypted & rejected strictly
         let bad_key = b"fedcba9876543210fedcba9876543210";
         let wrong_ct = crypto::encode_aes(bad_key, r#"{"error_code":0}"#).unwrap();
         let wrong_pct = wrong_ct
@@ -4941,7 +4788,6 @@ mod tests {
             "https://dlfl.vn/files/Báo Cáo Tháng 12.xlsx".as_bytes(),
         )
         .unwrap();
-        // `to_str()` fails on raw UTF-8 >= 0x80, while our decoder percent-encodes safely!
         assert!(raw_utf8.to_str().is_err());
         let decoded = Session::decode_redirect_location_header(&raw_utf8).unwrap();
         assert!(decoded.starts_with("https://dlfl.vn/files/B%C3%A1o%20C%C3%A1o"));

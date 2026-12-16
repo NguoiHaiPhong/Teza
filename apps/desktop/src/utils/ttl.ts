@@ -1,10 +1,10 @@
 export const TTL_PRESETS = [
   0,
-  3_600_000, // 1 hour
-  86_400_000, // 1 day
-  604_800_000, // 7 days
-  1_209_600_000, // 14 days
-  2_592_000_000, // 30 days
+  3_600_000,
+  86_400_000,
+  604_800_000,
+  1_209_600_000,
+  2_592_000_000,
 ] as const;
 
 export type TtlPresetMs = (typeof TTL_PRESETS)[number];

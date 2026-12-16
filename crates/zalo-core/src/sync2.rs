@@ -1,15 +1,3 @@
-//! Pure-Rust implementation of Zalo PC `26.11.12` Phone-to-PC Message Sync V2 (`transfer_sync2`).
-//!
-//! Covers:
-//! - Curve25519 (RFC 7748 X25519) + Signal XEd25519 verification + X3DH + `ChaCha20Rng` +
-//!   HKDF-SHA256 + ChaCha20-Poly1305 decryption (`zprotoSync2` wire format, zero proprietary binaries).
-//! - Length-prefixed binary batch framing (`[u32_le len][frame]...`) + bounded Zstandard (`ruzstd`)
-//!   decompression.
-//! - Protobuf (`proto3`) decoding for `proto.Sync2.Conversation` and `proto.Sync2.Message`.
-//! - Global NoiseID ↔ PC UserID / GroupID conversion helpers (`/api/gid/encrypt`, `/api/gid/decrypt`,
-//!   and group `globalId` map from `getlg/v4` + `getmg-v2`).
-//! - WebSocket `cmd 590/591/592` outgoing frame builders.
-
 use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rand_chacha::ChaCha20Rng;
@@ -49,24 +37,18 @@ fn is_expired_err(err: &anyhow::Error) -> bool {
     )
 }
 
-/// Maximum encrypted batch download size (64 MiB).
 pub const MAX_SYNC2_BATCH_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum single decrypted/decompressed frame payload (64 MiB).
 pub const MAX_SYNC2_FRAME_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
-/// Default batch size requested per Sync V2 session (matches Zalo PC `26.11.12`).
 pub const DEFAULT_SYNC2_BATCH_SIZE: u32 = 2000;
 
-/// Sync V2 `batchType` values from `transfer_sync2/upload_batch`.
 pub const SYNC2_BATCH_TYPE_MESSAGE: i64 = 1;
 pub const SYNC2_BATCH_TYPE_METADATA_EMBEDDED: i64 = 2;
 
-/// Sync V2 `reason` values for WS `cmd: 591` (`ackDeleteSyncSession`).
 pub const SYNC2_REASON_USER_CANCEL: i64 = 0;
 pub const SYNC2_REASON_SYNC_SUCCESS: i64 = 1;
 pub const SYNC2_REASON_ERROR: i64 = 2;
 pub const SYNC2_REASON_OUTDATED: i64 = 3;
 
-/// Sync V2 `status` values from `transfer_sync2/transfer_status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sync2MobileStatus {
     Active = 1,
@@ -98,10 +80,6 @@ impl Sync2MobileStatus {
         }
     }
 }
-
-// ============================================================================
-// Pure-Rust GF(2^255 - 19) for RFC 7748 X25519 & Signal XEd25519 Verification
-// ============================================================================
 
 type Gf = [i64; 16];
 
@@ -223,7 +201,6 @@ fn ladder_step(a: &mut Gf, c: &mut Gf, b: &mut Gf, d: &mut Gf, f: &Gf, x: &Gf) {
     *b = gf_sq(&e);
 }
 
-/// RFC 7748 constant-time X25519 scalar multiplication.
 pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
     let mut z = *scalar;
     z[0] &= 248;
@@ -254,7 +231,6 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
     gf_pack(&res)
 }
 
-/// Derive 33-byte Signal-prefixed (`0x05`) Curve25519 public key from a 32-byte private key.
 pub fn x25519_public_from_private(priv_key: &[u8; 32]) -> [u8; 33] {
     let mut base = [0u8; 32];
     base[0] = 9;
@@ -265,7 +241,6 @@ pub fn x25519_public_from_private(priv_key: &[u8; 32]) -> [u8; 33] {
     out
 }
 
-/// Verify a 64-byte Signal XEd25519 signature against a 33-byte (`0x05`-prefixed) Curve25519 public key.
 pub fn xed25519_verify(mont_pub33: &[u8], msg: &[u8], sig64: &[u8]) -> Result<()> {
     if mont_pub33.len() != 33 || mont_pub33[0] != 0x05 {
         bail!("Sync2: khóa công khai Curve25519 không hợp lệ");
@@ -293,11 +268,6 @@ pub fn xed25519_verify(mont_pub33: &[u8], msg: &[u8], sig64: &[u8]) -> Result<()
         .map_err(|_| anyhow!("Sync2: xác thực chữ ký XEd25519 thất bại"))
 }
 
-// ============================================================================
-// Sync2 KeyPair, Session & Pure-Rust Decryptors
-// ============================================================================
-
-/// Ephemeral Curve25519 keypair (`0x05`-prefixed 33B public key + 32B clamped private key).
 #[derive(Clone)]
 pub struct Sync2KeyPair {
     pub public_key: [u8; 33],
@@ -323,7 +293,6 @@ impl Sync2KeyPair {
     }
 }
 
-/// Established symmetric session state produced by decrypting a `MetadataEmbedded` (`batchType = 2`) frame.
 #[derive(Debug, Clone)]
 pub struct Sync2Session {
     pub session_id: [u8; 32],
@@ -476,7 +445,6 @@ fn decode_metadata_cipher_proto(buf: &[u8]) -> Result<MetadataCipherProto> {
     Ok(out)
 }
 
-/// Decrypt a `MetadataEmbedded` (`batchType = 2`) ciphertext frame, establishing `Sync2Session`.
 pub fn decrypt_sync2_metadata(
     ciphertext: &[u8],
     recv_ik_pub: &[u8; 33],
@@ -503,7 +471,6 @@ pub fn decrypt_sync2_metadata(
     let mut sender_identity = [0u8; 33];
     sender_identity.copy_from_slice(&mp.identity_key);
 
-    // 1. Verify session_id = SHA-256(sIK_raw || rIK_raw || rEK_raw)
     let mut sid_input = [0u8; 96];
     sid_input[0..32].copy_from_slice(&s_ik_raw);
     sid_input[32..64].copy_from_slice(&recv_ik_pub[1..33]);
@@ -515,19 +482,16 @@ pub fn decrypt_sync2_metadata(
     let mut session_id = [0u8; 32];
     session_id.copy_from_slice(expected_sid.as_ref());
 
-    // 2. Verify XEd25519 signature over [0x06, 0x03] || session_aad.to_le_bytes() || ssk
     let mut sig_msg = Vec::with_capacity(10 + mp.ssk.len());
     sig_msg.extend_from_slice(&[0x06, 0x03]);
     sig_msg.extend_from_slice(&mp.session_aad.to_le_bytes());
     sig_msg.extend_from_slice(&mp.ssk);
     xed25519_verify(&mp.identity_key, &sig_msg, &mp.signature)?;
 
-    // 3. Deterministic ChaCha20Rng from session_aad -> (aad1, aad2)
     let mut rng = ChaCha20Rng::seed_from_u64(mp.session_aad);
     let aad1 = rng.next_u64();
     let aad2 = rng.next_u64();
 
-    // 4. Unwrap SSK via X3DH: DH(rEK, sIK) || DH(rIK, sIK) || DH(rEK, sEK)
     let salt_meta = &mp.ssk[0..32];
     let ssk_body = &mp.ssk[32..];
     if ssk_body[0] != 0x01 {
@@ -561,7 +525,6 @@ pub fn decrypt_sync2_metadata(
     aad_ssk.extend_from_slice(b"ZaloTrustedSync");
     let ssk_plain = chacha20_poly1305_decrypt(&key_ssk, nonce_ssk, ct_ssk, &aad_ssk)?;
 
-    // 5. Derive session_key and decrypt metadata payload
     let session_key = hkdf_sha256_32(salt_meta, &ssk_plain, b"ZaloSyncKey")?;
     let mut aad_meta = Vec::with_capacity(41);
     aad_meta.extend_from_slice(&session_id);
@@ -586,7 +549,6 @@ pub fn decrypt_sync2_metadata(
     ))
 }
 
-/// Decrypt a subsequent `Message` (`batchType = 1`) ciphertext frame using an established `Sync2Session`.
 pub fn decrypt_sync2_message(session: &Sync2Session, ciphertext: &[u8]) -> Result<Vec<u8>> {
     if ciphertext.len() < 44 + 16 {
         bail!("Sync2: message ciphertext quá ngắn");
@@ -605,11 +567,6 @@ pub fn decrypt_sync2_message(session: &Sync2Session, ciphertext: &[u8]) -> Resul
     chacha20_poly1305_decrypt(&msg_key, nonce, body, &aad)
 }
 
-// ============================================================================
-// Binary Frame Splitting + Bounded Zstd Decompression
-// ============================================================================
-
-/// Split a downloaded Sync V2 batch archive into `[u32_le frame_len][frame_bytes]...` chunks.
 pub fn split_sync2_length_prefixed_frames(raw: &[u8]) -> Result<Vec<&[u8]>> {
     let mut frames = Vec::new();
     let mut pos = 0usize;
@@ -631,7 +588,6 @@ pub fn split_sync2_length_prefixed_frames(raw: &[u8]) -> Result<Vec<&[u8]>> {
     Ok(frames)
 }
 
-/// Bounded Zstandard decompression via pure-Rust `ruzstd`.
 pub fn decompress_zstd_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
     let mut decoder = ruzstd::decoding::StreamingDecoder::new(compressed)
         .map_err(|e| anyhow!("Sync2: không mở được luồng Zstd: {e}"))?;
@@ -652,9 +608,6 @@ pub fn decompress_zstd_bounded(compressed: &[u8], max_bytes: usize) -> Result<Ve
     Ok(out)
 }
 
-/// Decrypt and decompress all frames inside a downloaded Sync V2 batch buffer.
-///
-/// Updates `session_slot` when `batch_type == SYNC2_BATCH_TYPE_METADATA_EMBEDDED`.
 pub fn decode_sync2_batch_payloads(
     raw_batch: &[u8],
     batch_type: i64,
@@ -682,7 +635,6 @@ pub fn decode_sync2_batch_payloads(
                 .ok_or_else(|| anyhow!("Sync2: nhận batch Message trước khi có Metadata session"))?;
             decrypt_sync2_message(sess, frame)?
         };
-        // Zalo Sync V2 compresses every frame with Zstd (magic `28 B5 2F FD`).
         let decompressed = if decrypted.len() >= 4
             && decrypted[0] == 0x28
             && decrypted[1] == 0xb5
@@ -698,14 +650,9 @@ pub fn decode_sync2_batch_payloads(
     Ok(payloads)
 }
 
-// ============================================================================
-// Protobuf Models & Decoders (`proto.Sync2.Conversation` & `proto.Sync2.Message`)
-// ============================================================================
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Sync2Conversation {
     pub conv_id: String,
-    /// `1` = OneOne, `2` = Group
     pub conv_type: i32,
     pub responded_by_me: bool,
     pub last_ts: u64,
@@ -1015,10 +962,6 @@ pub fn decode_sync2_message_chunk(buf: &[u8]) -> Result<Sync2MessageChunk> {
     Ok(chunk)
 }
 
-// ============================================================================
-// Sync2Message -> MessageDto Converter
-// ============================================================================
-
 pub fn map_sync2_msg_type(code: i32) -> &'static str {
     match code {
         0 => "webchat",
@@ -1077,7 +1020,6 @@ fn pick_json_str(v: &Value, keys: &[&str]) -> Option<String> {
     None
 }
 
-/// Convert a decoded `Sync2Message` into a Teza `MessageDto`.
 pub fn sync2_message_to_dto(
     msg: &Sync2Message,
     thread_id: &str,
@@ -1086,7 +1028,6 @@ pub fn sync2_message_to_dto(
     global_to_uid: &HashMap<String, String>,
     known_names: &HashMap<String, String>,
 ) -> Option<MessageDto> {
-    // Skip deleted / internal system tombstones
     if msg.msg_type == 33 {
         return None;
     }
@@ -1167,7 +1108,6 @@ pub fn sync2_message_to_dto(
                         attachment_name = Some(att.title.trim().to_string());
                     }
                 } else if msg.msg_type == 10 {
-                    // Sticker
                     let sid = att.id.max(0);
                     let cid = att.cat_id.max(0);
                     if sid > 0 {
@@ -1234,9 +1174,6 @@ pub fn sync2_message_to_dto(
                         };
                     }
                 } else if msg.msg_type == 26 {
-                    // Poll (`group.poll`): distinguish creation cards from vote/update/close
-                    // activity notices and extract structured `teza-poll:{json}` metadata whenever
-                    // `params` / `ext_info` carries a real `pollId`.
                     let action_low = att.action.trim().to_ascii_lowercase();
                     let is_explicit_create = matches!(
                         action_low.as_str(),
@@ -1302,8 +1239,6 @@ pub fn sync2_message_to_dto(
                             }
                         }
                     } else {
-                        // Never persist an unstructured `chat.poll` without `teza-poll:{poll_id}`;
-                        // downgrade to readable info notice so it never triggers invalid `poll_id` fetches.
                         msg_type = "chat.info".to_string();
                         if text.is_empty() && !candidate_text.is_empty() {
                             text = candidate_text;
@@ -1329,7 +1264,6 @@ pub fn sync2_message_to_dto(
                     text = att.title.trim().to_string();
                 }
             } else if msg.msg_type == 26 {
-                // `msg_type == 26` with no `attachs` entry (plain localized phone DB text).
                 if crate::chat::parser::is_poll_update_activity_text(&text) {
                     return None;
                 }
@@ -1400,8 +1334,6 @@ pub fn sync2_message_to_dto(
         }
     }
 
-    // Safety net: if `msg_type == 26` had `meta == None` (plain phone DB notice) or failed to
-    // yield a real `teza-poll:{poll_id}` payload, never persist an unstructured `chat.poll` row.
     if msg.msg_type == 26
         && !attachment_name
             .as_deref()
@@ -1445,8 +1377,6 @@ pub fn sync2_message_to_dto(
     })
 }
 
-/// Extract optional `(file_size, md5_checksum)` metadata from a Sync V2 message's first attachment
-/// so local media relinking can verify document files accurately.
 pub fn extract_sync2_attach_match_hints(msg: &Sync2Message) -> Option<(Option<u64>, Option<String>)> {
     let att = msg.meta.as_ref()?.attachs.first()?;
     let pv = parse_attach_params_json(&att.params)?;
@@ -1465,10 +1395,6 @@ pub fn extract_sync2_attach_match_hints(msg: &Sync2Message) -> Option<(Option<u6
     }
 }
 
-// ============================================================================
-// WebSocket `cmd 590 / 591 / 592` Outgoing Frame Builders
-// ============================================================================
-
 #[derive(Debug, Clone, Serialize)]
 pub struct Sync2PartitionQuery {
     pub partition: String,
@@ -1477,7 +1403,6 @@ pub struct Sync2PartitionQuery {
     pub limit: i64,
 }
 
-/// Build binary WebSocket frame for `cmd: 590, subCmd: 0` (`SYNC_MESSAGE.REQUEST`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_sync2_request_frame(
     req_id: &str,
@@ -1516,7 +1441,6 @@ pub fn build_sync2_request_frame(
     encode_frame(CMD_SYNC2_REQUEST, 0, 1, Some(&payload))
 }
 
-/// Build binary WebSocket frame for `cmd: 591, subCmd: 0` (`SYNC_MESSAGE.ACK_DELETE_SYNC_SESSION`).
 pub fn build_sync2_dispose_frame(req_id: &str, sync_id: &str, reason: i64) -> Vec<u8> {
     let payload = json!({
         "reqId": req_id,
@@ -1529,9 +1453,7 @@ pub fn build_sync2_dispose_frame(req_id: &str, sync_id: &str, reason: i64) -> Ve
     encode_frame(CMD_SYNC2_ACK_DELETE, 0, 1, Some(&payload))
 }
 
-/// Build binary WebSocket frame for `cmd: 592, subCmd: 0` (`SYNC_MESSAGE.REQUEST_MOBILE_WAKE_UP`).
 pub fn build_sync2_wakeup_frame(req_id: &str, sync_id: &str) -> Vec<u8> {
-    // Note: Zalo PC 26.11.12 sends `syncId` & `toDevice` flat at top level for cmd 592.
     let payload = json!({
         "reqId": req_id,
         "syncId": sync_id,
@@ -1540,7 +1462,6 @@ pub fn build_sync2_wakeup_frame(req_id: &str, sync_id: &str) -> Vec<u8> {
     encode_frame(CMD_SYNC2_WAKE_UP, 0, 1, Some(&payload))
 }
 
-/// Generate a 32-character alphanumeric `syncId` matching Zalo PC `generateRandomString(32)`.
 pub fn generate_sync_id() -> Result<String> {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut rnd = [0u8; 32];
@@ -1550,10 +1471,6 @@ pub fn generate_sync_id() -> Result<String> {
         .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
         .collect())
 }
-
-// ============================================================================
-// HTTP Helpers: GlobalID <-> UserID/GroupID & Sync2 Batch Downloader
-// ============================================================================
 
 fn unwrap_gid_map(resp: &Value) -> HashMap<String, String> {
     let mut out = HashMap::new();
@@ -1581,7 +1498,6 @@ fn unwrap_gid_map(resp: &Value) -> HashMap<String, String> {
     out
 }
 
-/// Convert PC-scoped noised UIDs -> global noised IDs via `GET <profile>/api/gid/encrypt` (`12053`).
 pub async fn fetch_global_uids_from_noise(
     session: &Session,
     noise_uids: &[String],
@@ -1617,8 +1533,6 @@ pub async fn fetch_global_uids_from_noise(
     Ok(out)
 }
 
-/// Convert global noised IDs -> PC-scoped UIDs via `GET <profile>/api/gid/decrypt` (`12054`).
-/// Note: Zalo PC double-JSON-stringifies `globalUids` inside the encrypted params object.
 pub async fn fetch_noise_uids_from_global(
     session: &Session,
     global_uids: &[String],
@@ -1673,8 +1587,6 @@ pub async fn fetch_noise_uids_from_global(
     Ok(out)
 }
 
-/// Fetch `globalId -> (canonical_group_id, group_name, group_avatar)` across all joined groups
-/// using `GET /api/group/getlg/v4` + `POST /api/group/getmg-v2`.
 pub async fn fetch_group_global_id_map(
     session: &Session,
 ) -> Result<HashMap<String, (String, String, String)>> {
@@ -1779,7 +1691,6 @@ pub async fn fetch_group_global_id_map(
                                             (clean.clone(), name.clone(), avatar.clone()),
                                         );
                                     }
-                                    // Also allow direct lookup if mobile sends plain or `g`-prefixed groupId
                                     local_map.entry(clean.clone()).or_insert_with(|| {
                                         (clean.clone(), name.clone(), avatar.clone())
                                     });
@@ -1804,7 +1715,6 @@ pub async fn fetch_group_global_id_map(
     Ok(out)
 }
 
-/// Download a Sync V2 encrypted batch binary from `msgUrl` (cookie-free HTTPS fetch, up to 3 retries).
 pub async fn download_sync2_batch_bytes(session: &Session, msg_url: &str) -> Result<Vec<u8>> {
     let parsed = normalize_allowed_media_url(msg_url)
         .map_err(|e| anyhow!("Sync2: URL batch không nằm trong danh sách host tin cậy ({e})"))?;
@@ -1830,7 +1740,6 @@ pub async fn download_sync2_batch_bytes(session: &Session, msg_url: &str) -> Res
     Err(last_err.unwrap_or_else(|| anyhow!("Sync2: tải batch thất bại")))
 }
 
-/// Helper to build a `ThreadKind` from Sync V2 `conv_type` (`2 => Group`, else `Direct`).
 pub fn sync2_conv_type_to_thread_kind(conv_type: i32, thread_id: &str, send2me_id: &str) -> ThreadKind {
     if conv_type == 2 {
         ThreadKind::Group
@@ -1854,7 +1763,6 @@ mod tests {
 
     #[test]
     fn rfc7748_x25519_test_vector_matches_spec() {
-        // RFC 7748 Section 6.1 test vector
         let alice_priv: [u8; 32] = hex_decode(
             "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
         )
@@ -1888,8 +1796,6 @@ mod tests {
 
     #[test]
     fn decodes_real_zalo_wasm_sync2_metadata_and_message_vectors() {
-        // Real end-to-end ciphertext vector generated directly by Zalo PC 26.11.12
-        // libzproto_wasm_bg.wasm (ZaloSyncCryptoSession::encrypt_metadata / encrypt_message)
         let recv_ik_pub: [u8; 33] =
             hex_decode("05bfed0a0bfcbdb271220ffc4c940dfbac6905b395ae982d9c9d057c202d387d20")
                 .try_into()
@@ -1967,14 +1873,10 @@ mod tests {
             "Teza Sync2 Message Vector #2: Ảnh & tệp đính kèm!"
         );
 
-        // Synthetic protobuf decode test for Conversation chunks
         let mut conv_item = Vec::new();
-        // field 1: conv_id = "g-123"
         conv_item.extend_from_slice(&[0x0a, 5]);
         conv_item.extend_from_slice(b"g-123");
-        // field 2: conv_type = 2 (Group)
         conv_item.extend_from_slice(&[0x10, 2]);
-        // field 4: last_ts = 1700000000000
         conv_item.push(0x20);
         let mut ts = 1_700_000_000_000u64;
         loop {
@@ -2000,12 +1902,11 @@ mod tests {
 
     #[test]
     fn sync2_message_chunk_and_dto_conversion_works() {
-        // Build a synthetic Sync2Message with content + quote + attachment
         let msg = Sync2Message {
             sender_id: "global-alice".to_string(),
             client_id: 1_700_000_000_111,
             msg_status: 5,
-            msg_type: 22, // File
+            msg_type: 22,
             timestamp: 1_700_000_000_222,
             global_id: 99887766,
             content: String::new(),
@@ -2063,7 +1964,6 @@ mod tests {
         let g2u = HashMap::new();
         let names = HashMap::new();
 
-        // 1. Poll creation with structured `params.pollId` -> `chat.poll` with `teza-poll:{...}`
         let create_msg = Sync2Message {
             sender_id: "1001".to_string(),
             client_id: 1_796_824_717_600,
@@ -2096,7 +1996,6 @@ mod tests {
         assert_eq!(parsed.poll_id, 1_201_542_488);
         assert_eq!(parsed.question, "Ăn gì trưa nay?");
 
-        // 2. Poll vote / update / close activity notices -> skipped (`None`)
         for (act, content) in [
             ("vote", "Lưu Văn Tài tham gia cuộc bình chọn: Đăng ký khóa học"),
             ("update", "Nam đổi lựa chọn trong cuộc bình chọn: Ăn gì trưa nay?"),
@@ -2132,7 +2031,6 @@ mod tests {
             );
         }
 
-        // 3. Plain phone DB poll creation without `pollId` -> downgraded to `chat.info` (never broken `chat.poll`)
         let plain_create = Sync2Message {
             sender_id: "1003".to_string(),
             client_id: 1_794_804_130_283,

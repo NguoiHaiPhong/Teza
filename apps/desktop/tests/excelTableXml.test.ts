@@ -48,7 +48,6 @@ test("parseHtmlTableToData extracts Excel CSS classes, merges, colors, alignment
   assert.equal(parsed.colCount, 3);
   assert.equal(parsed.sourceKind, "html-table");
 
-  // Header row with colspan & Excel class style
   assert.equal(parsed.rows[0][0].text, "Báo cáo MTL");
   assert.equal(parsed.rows[0][0].colSpan, 2);
   assert.equal(parsed.rows[0][0].bold, true);
@@ -56,7 +55,6 @@ test("parseHtmlTableToData extracts Excel CSS classes, merges, colors, alignment
   assert.equal(parsed.rows[0][0].bgColor, "#D9E1F2");
   assert.equal(parsed.rows[0][0].textColor, "#1F4E78");
 
-  // Row 1: leading-zero string NOT marked as number; pure decimal IS number; <br> preserved as \n
   assert.equal(parsed.rows[1][0].text, "00123");
   assert.equal(parsed.rows[1][0].rowSpan, 2);
   assert.equal(parsed.rows[1][0].isNumber, undefined);
@@ -66,7 +64,6 @@ test("parseHtmlTableToData extracts Excel CSS classes, merges, colors, alignment
   assert.equal(parsed.rows[1][1].align, "right");
   assert.equal(parsed.rows[1][2].text, "Dòng 1\nDòng 2");
 
-  // Row 2: phone number stays string; RGB color normalized to hex; HTML entities decoded
   assert.equal(parsed.rows[2][0].text, "0912345678");
   assert.equal(parsed.rows[2][0].isNumber, undefined);
   assert.equal(parsed.rows[2][1].text, "OK & <Test>");
@@ -85,14 +82,11 @@ test("serializeTableToExcelXml and parseXmlToTableData roundtrip SpreadsheetML 2
   const original = parseHtmlTableToData(html)!;
   const xml = serializeTableToExcelXml(original);
 
-  // Must carry Microsoft Excel SpreadsheetML headers so Windows Excel opens it directly
   assert.match(xml, /<\?mso-application progid="Excel\.Sheet"\?>/);
   assert.match(xml, /xmlns="urn:schemas-microsoft-com:office:spreadsheet"/);
   assert.match(xml, /ss:MergeAcross="1"/);
   assert.match(xml, /ss:MergeDown="1"/);
-  // Row 3 skips col 1 (occupied by row 2's MergeDown), so col 2 MUST have ss:Index="2"
   assert.match(xml, /ss:Index="2"/);
-  // Numeric cells use Number, string codes stay String
   assert.match(xml, /<Data ss:Type="Number">1500<\/Data>/);
   assert.match(xml, /<Data ss:Type="String">Mã 001<\/Data>/);
 
@@ -133,7 +127,6 @@ test("inspectClipboardForExcelTable detects Excel multi-format paste and ignores
     type: "image/png",
   });
 
-  // 1. Standalone screenshot (image only, no table HTML/TSV) -> null
   const screenshotDt = {
     getData: () => "",
     items: [{ kind: "file", type: "image/png", getAsFile: () => fakeImage }] as unknown as DataTransferItemList,
@@ -141,7 +134,6 @@ test("inspectClipboardForExcelTable detects Excel multi-format paste and ignores
   };
   assert.equal(inspectClipboardForExcelTable(screenshotDt), null);
 
-  // 2. Plain text message (no tabs, no table) -> null
   const proseDt = {
     getData: (t: string) => (t === "text/plain" ? "Họp lúc 14h nhé" : ""),
     items: [] as unknown as DataTransferItemList,
@@ -149,7 +141,6 @@ test("inspectClipboardForExcelTable detects Excel multi-format paste and ignores
   };
   assert.equal(inspectClipboardForExcelTable(proseDt), null);
 
-  // 3. Real Excel copy (image/png + text/html table + text/plain TSV) -> detected with all 3 payloads!
   const excelDt = {
     getData: (t: string) => {
       if (t === "text/html") return "<table><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>";
@@ -177,11 +168,10 @@ test("parseXmlToTableData supports generic record XML and neutralizes XXE / scri
   const parsed = parseXmlToTableData(genericXml);
   assert.ok(parsed);
   assert.equal(parsed.sourceKind, "generic-xml");
-  assert.equal(parsed.rowCount, 3); // header + 2 items
+  assert.equal(parsed.rowCount, 3);
   assert.equal(parsed.colCount, 2);
   assert.equal(parsed.rows[0][0].text, "code");
   assert.equal(parsed.rows[0][1].text, "note");
-  // Unknown entity is NOT expanded, and script tag stays inert text
   assert.equal(parsed.rows[1][1].text, "&xxe;<script>alert(1)</script>");
 });
 
@@ -199,7 +189,6 @@ test("isXmlAttachment, sanitizeHexColor, and contrastTextForHexBg handle edge ca
 });
 
 test("parseHtmlTableToData preserves row index alignment across empty/all-merged <tr> rows", () => {
-  // Case A: row 1 is completely covered by rowspans from row 0
   const htmlA = `
     <table>
       <tr>
@@ -224,7 +213,6 @@ test("parseHtmlTableToData preserves row index alignment across empty/all-merged
   assert.equal(parsedA.rows[2][0].text, "C");
   assert.equal(tableDataToTsv(parsedA), "A\tB\n\t\n\tC");
 
-  // Round-trip through SpreadsheetML XML preserves the empty merged row and C's column index
   const xmlA = serializeTableToExcelXml(parsedA);
   assert.match(xmlA, /<Row\/>/);
   assert.match(xmlA, /ss:Index="2"/);
@@ -236,7 +224,6 @@ test("parseHtmlTableToData preserves row index alignment across empty/all-merged
   assert.equal(reparsedA.rows[2].length, 1);
   assert.equal(reparsedA.rows[2][0].text, "C");
 
-  // Case B: staggered vertical merges leave row 2 completely occupied before row 3 resets to 2 cols
   const htmlB = `
     <table>
       <tr><td rowspan="3">A</td><td>B1</td></tr>
@@ -256,7 +243,6 @@ test("parseHtmlTableToData preserves row index alignment across empty/all-merged
 });
 
 test("parseXmlToTableData honors SpreadsheetML <Row ss:Index> and empty/all-merged <Row/> with ss:MergeDown", () => {
-  // Case A: Excel omits all-merged row 2 completely and jumps to <Row ss:Index="3">
   const xmlSkipWithIndex = `<?xml version="1.0" encoding="UTF-8"?>
     <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
               xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
@@ -284,7 +270,6 @@ test("parseXmlToTableData honors SpreadsheetML <Row ss:Index> and empty/all-merg
   assert.equal(parsedA.rows[2][0].text, "C");
   assert.equal(tableDataToTsv(parsedA), "A\tB\n\t\n\tC");
 
-  // Case B: explicit self-closing empty <Row/> advances rIdx so row 3 does not collide with row 2 merge
   const xmlEmptyRow = `<?xml version="1.0" encoding="UTF-8"?>
     <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
               xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
@@ -309,7 +294,6 @@ test("parseXmlToTableData honors SpreadsheetML <Row ss:Index> and empty/all-merg
   assert.equal(parsedB.rows[2].length, 1);
   assert.equal(parsedB.rows[2][0].text, "C");
 
-  // Case C: <Row ss:Index="4"> skips both an occupied merged row and a blank spacer row
   const xmlGapRow = `<?xml version="1.0" encoding="UTF-8"?>
     <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
               xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
@@ -335,7 +319,6 @@ test("parseXmlToTableData honors SpreadsheetML <Row ss:Index> and empty/all-merg
   assert.equal(parsedC.rows[3][0].text, "D1");
   assert.equal(parsedC.rows[3][1].text, "D2");
 
-  // Case D: XHTML <table> XML also preserves empty/all-merged <tr/> alignment
   const xhtmlTable = `<?xml version="1.0" encoding="UTF-8"?>
     <table>
       <tr><td rowspan="3">A</td><td rowspan="2">B</td></tr>

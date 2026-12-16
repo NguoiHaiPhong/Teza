@@ -1,8 +1,6 @@
 import type { ThreadKind } from "../types.ts";
 import type { SystemAccessLevel, TezaAccessLevel } from "./aiPermissions.ts";
 
-// ==================== Item #1: Optional AI Assistant DTOs ====================
-
 export type AiBackendKind = "zeroclaw" | "cloud_api";
 
 export const DEFAULT_ZEROCLAW_PATH = "zeroclaw";
@@ -461,8 +459,6 @@ export const AI_SUMMARY_LANGUAGES = [
 export const DEFAULT_AI_SYSTEM_PROMPT =
   "Bạn là Trợ lý AI tích hợp trong Teza. Hãy trả lời ngắn gọn, rõ ràng, lịch sự và hữu ích bằng ngôn ngữ của người dùng.";
 
-// ==================== Item #2: Scheduled Messages DTOs ====================
-
 export type ScheduleTaskKind = "message" | "ai_prompt";
 
 export type ScheduleRecurrence = "once" | "daily" | "weekdays" | "weekly" | "monthly";
@@ -528,8 +524,6 @@ export interface UpdateScheduledMessageInput {
   misfire_policy?: ScheduleMisfirePolicy;
   misfire_grace_secs?: number;
 }
-
-// ==================== Item #3: Local Automation API DTOs ====================
 
 export type ApiClientScope = "send" | "schedule" | "read_threads";
 
@@ -608,8 +602,6 @@ export const MAX_SCHEDULE_HORIZON_MS = 5 * 365 * 24 * 60 * 60 * 1000;
 
 export type BadgeTone = "neutral" | "info" | "success" | "warn" | "danger";
 
-// ==================== Pure Helper Functions ====================
-
 export function normalizeEpochMs(ts: number): number {
   if (!Number.isFinite(ts) || ts <= 0) return 0;
   return ts < 1_000_000_000_000 ? ts * 1000 : ts;
@@ -627,13 +619,6 @@ export function isImageAttachmentPath(filePath: string | null | undefined): bool
   return /\.(png|jpe?g|webp|gif|bmp)$/i.test(base);
 }
 
-/**
- * Formats an epoch timestamp for `<input type="datetime-local">` (`YYYY-MM-DDTHH:mm`).
- *
- * When `nowMsForFutureFloor` is provided and `ms` is in the future relative to it,
- * truncating seconds could turn a schedule due within <60s into a past timestamp;
- * in that case we round up to the next whole local minute so it stays valid.
- */
 export function toLocalDatetimeInputValue(ms: number, nowMsForFutureFloor?: number): string {
   const safe = normalizeEpochMs(ms);
   const safeNow =
@@ -1023,8 +1008,6 @@ export function getAuditStatusTone(statusCode: number): BadgeTone {
   return "neutral";
 }
 
-// ==================== Safe Markdown Parser (No HTML Injection) ====================
-
 export type InlineToken =
   | { kind: "text"; value: string }
   | { kind: "code"; value: string }
@@ -1077,7 +1060,6 @@ export function parseSimpleMarkdownBlocks(raw: string): MarkdownBlock[] {
   while (i < lines.length) {
     const line = lines[i];
 
-    // Fenced code block
     const fenceMatch = line.match(/^\s*```([A-Za-z0-9_+-]*)\s*$/);
     if (fenceMatch) {
       const lang = fenceMatch[1] || "";
@@ -1087,7 +1069,7 @@ export function parseSimpleMarkdownBlocks(raw: string): MarkdownBlock[] {
         codeLines.push(lines[i]);
         i += 1;
       }
-      if (i < lines.length) i += 1; // skip closing fence
+      if (i < lines.length) i += 1;
       blocks.push({ kind: "code", lang, code: codeLines.join("\n") });
       continue;
     }
@@ -1097,7 +1079,6 @@ export function parseSimpleMarkdownBlocks(raw: string): MarkdownBlock[] {
       continue;
     }
 
-    // Headings (#, ##, ###)
     const headingMatch = line.match(/^\s*(#{1,3})\s+(.+)$/);
     if (headingMatch) {
       const level = headingMatch[1].length as 1 | 2 | 3;
@@ -1106,7 +1087,6 @@ export function parseSimpleMarkdownBlocks(raw: string): MarkdownBlock[] {
       continue;
     }
 
-    // Unordered list (- , * , • )
     if (/^\s*[-*•]\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
@@ -1117,7 +1097,6 @@ export function parseSimpleMarkdownBlocks(raw: string): MarkdownBlock[] {
       continue;
     }
 
-    // Ordered list (1. , 2. )
     if (/^\s*\d+[.)]\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
@@ -1128,7 +1107,6 @@ export function parseSimpleMarkdownBlocks(raw: string): MarkdownBlock[] {
       continue;
     }
 
-    // Paragraph (collect consecutive plain lines)
     const paraLines: string[] = [];
     while (
       i < lines.length &&

@@ -1,6 +1,3 @@
-//! Isolated AI Mini App draft workspace (`<data_dir>/ai_workspace/miniapps/<draft_id>/`)
-//! and static security linter (`validate_draft`).
-
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
@@ -99,14 +96,12 @@ pub struct ForkDraftResult {
     pub files: Vec<String>,
 }
 
-/// Strict draft workspace manager rooted exclusively inside `<data_dir>/ai_workspace/miniapps/`.
 #[derive(Debug, Clone)]
 pub struct DraftWorkspace {
     root: PathBuf,
 }
 
 impl DraftWorkspace {
-    /// Creates a draft workspace rooted strictly at `<data_dir>/ai_workspace/miniapps`.
     pub fn from_data_dir(data_dir: &Path) -> Self {
         Self {
             root: data_dir.join("ai_workspace").join("miniapps"),
@@ -117,7 +112,6 @@ impl DraftWorkspace {
         &self.root
     }
 
-    /// Resolves and validates the root directory for a single `<draft_id>`.
     pub fn draft_dir(&self, draft_id: &str) -> Result<PathBuf> {
         validate_draft_id(draft_id)?;
         ensure_no_symlink_in_existing_ancestors(&self.root)?;
@@ -126,7 +120,6 @@ impl DraftWorkspace {
         Ok(dir)
     }
 
-    /// Resolves and locks `<draft_id>/<rel_path>` strictly inside `<data_dir>/ai_workspace/miniapps/<draft_id>/`.
     pub fn resolve_draft_file_path(&self, draft_id: &str, rel_path: &str) -> Result<(PathBuf, String)> {
         let draft_root = self.draft_dir(draft_id)?;
         let norm_rel = validate_relative_asset_path(rel_path)?;
@@ -138,7 +131,6 @@ impl DraftWorkspace {
         }
         ensure_no_symlink_on_path(&self.root, &target)?;
 
-        // Defense-in-depth: canonicalize deepest existing ancestor and confirm it sits inside `root`.
         if self.root.exists() {
             let canon_root = fs::canonicalize(&self.root)
                 .context("Không thể chuẩn hóa đường dẫn thư mục nháp Mini App")?;
@@ -160,7 +152,6 @@ impl DraftWorkspace {
         Ok((target, norm_rel))
     }
 
-    /// Lists all draft projects inside `<data_dir>/ai_workspace/miniapps/`.
     pub fn list_drafts(&self) -> Result<Vec<DraftSummary>> {
         if !self.root.exists() {
             return Ok(Vec::new());
@@ -224,14 +215,12 @@ impl DraftWorkspace {
         Ok(drafts)
     }
 
-    /// Reads a UTF-8 source file from an isolated draft workspace.
     pub fn read_draft_file(&self, draft_id: &str, rel_path: &str) -> Result<String> {
         let bytes = self.read_draft_file_bytes(draft_id, rel_path)?;
         String::from_utf8(bytes)
             .with_context(|| format!("Tệp '{rel_path}' không phải văn bản UTF-8 hợp lệ"))
     }
 
-    /// Reads raw asset bytes from an isolated draft workspace (used by `teza-app://_draft/`).
     pub fn read_draft_file_bytes(&self, draft_id: &str, rel_path: &str) -> Result<Vec<u8>> {
         let (target, norm_rel) = self.resolve_draft_file_path(draft_id, rel_path)?;
         let meta = fs::symlink_metadata(&target)
@@ -248,7 +237,6 @@ impl DraftWorkspace {
         fs::read(&target).with_context(|| format!("Không đọc được tệp '{norm_rel}'"))
     }
 
-    /// Writes a UTF-8 text file atomically into `<data_dir>/ai_workspace/miniapps/<draft_id>/<rel_path>`.
     pub fn write_draft_file(
         &self,
         draft_id: &str,
@@ -258,7 +246,6 @@ impl DraftWorkspace {
         self.write_draft_file_bytes(draft_id, rel_path, content.as_bytes())
     }
 
-    /// Writes raw bytes atomically into `<data_dir>/ai_workspace/miniapps/<draft_id>/<rel_path>`.
     pub fn write_draft_file_bytes(
         &self,
         draft_id: &str,
@@ -278,7 +265,6 @@ impl DraftWorkspace {
         let (target, norm_rel) = self.resolve_draft_file_path(draft_id, rel_path)?;
         let draft_root = self.draft_dir(draft_id)?;
 
-        // Compute current draft size and file count before writing so caps are strictly enforced.
         let mut existing_files = BTreeMap::new();
         let mut current_total = 0u64;
         let mut dummy_ts = 0i64;
@@ -315,7 +301,6 @@ impl DraftWorkspace {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        // Re-verify post-mkdir containment.
         let _ = self.resolve_draft_file_path(draft_id, &norm_rel)?;
 
         let tmp_name = format!(
@@ -349,7 +334,6 @@ impl DraftWorkspace {
         })
     }
 
-    /// Deletes a single file inside `<draft_id>`.
     pub fn delete_draft_file(&self, draft_id: &str, rel_path: &str) -> Result<()> {
         let (target, norm_rel) = self.resolve_draft_file_path(draft_id, rel_path)?;
         let meta = fs::symlink_metadata(&target)
@@ -361,7 +345,6 @@ impl DraftWorkspace {
         Ok(())
     }
 
-    /// Runs Teza's static security & manifest linter against `<draft_id>`.
     pub fn validate_draft(&self, draft_id: &str) -> Result<DraftValidationReport> {
         let draft_root = self.draft_dir(draft_id)?;
         if !draft_root.exists() {
@@ -376,8 +359,6 @@ impl DraftWorkspace {
         Ok(validate_draft_file_map(draft_id, &files))
     }
 
-    /// Picks a unique valid `<draft_id>` slug derived from `source_app_id` that does not collide
-    /// with any existing directory in this draft workspace.
     pub fn suggest_draft_id(&self, source_app_id: &str) -> String {
         let tail = source_app_id
             .trim()
@@ -429,9 +410,6 @@ impl DraftWorkspace {
         format!("app-edit-{ts}")
     }
 
-    /// Clones a verified source file map (built-in, installed personal, or group Mini App package)
-    /// into `<data_dir>/ai_workspace/miniapps/<draft_id>/`, safely rewriting `manifest.json` so
-    /// built-in IDs are never overwritten and custom apps get an upgraded SemVer by default.
     pub fn fork_from_file_map(
         &self,
         source_files: &BTreeMap<String, Vec<u8>>,
@@ -484,7 +462,6 @@ impl DraftWorkspace {
                 is_source_builtin,
             )?;
 
-        // Pre-validate every asset path, extension, and size cap before writing anything to disk.
         let mut prepared: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut total_bytes: u64 = 0;
         for (raw_path, bytes) in source_files {
@@ -551,7 +528,6 @@ impl DraftWorkspace {
     }
 }
 
-/// Generates a valid custom (non-builtin) Mini App ID from a source app ID.
 pub fn suggest_custom_app_id(source_app_id: &str) -> String {
     let lower = source_app_id.trim().to_ascii_lowercase();
     let candidate = if let Some(rest) = lower.strip_prefix("vn.teza.") {
@@ -577,7 +553,6 @@ pub fn suggest_custom_app_id(source_app_id: &str) -> String {
     }
 }
 
-/// Increments the patch number of a SemVer string (e.g. `1.2.3` -> `1.2.4`).
 pub fn bump_patch_semver(version: &str) -> String {
     let core = version
         .trim()
@@ -675,7 +650,6 @@ fn rewrite_forked_manifest_json(
     Ok((pretty, validated, manifest_id_rewritten))
 }
 
-/// Pure static linter over an in-memory map of draft files (reusable for tests & builtin audits).
 pub fn validate_draft_file_map(
     draft_id: &str,
     files: &BTreeMap<String, Vec<u8>>,
@@ -750,7 +724,6 @@ pub fn validate_draft_file_map(
         }
     }
 
-    // 1. Validate manifest.json
     let manifest = match files.get("manifest.json") {
         None => {
             errors.push(issue(
@@ -789,7 +762,6 @@ pub fn validate_draft_file_map(
         },
     };
 
-    // 2. Verify declared entry & icon exist
     if let Some(ref m) = manifest {
         if let Ok(entry) = m.normalized_entry() {
             if !files.contains_key(&entry) {
@@ -827,7 +799,6 @@ pub fn validate_draft_file_map(
         }
     }
 
-    // 3. Static security scan across HTML, JS, CSS source files
     for (path, content) in files {
         let lower = path.to_ascii_lowercase();
         let is_html = lower.ends_with(".html") || lower.ends_with(".htm");
@@ -1071,8 +1042,6 @@ fn contains_raw_fetch_or_network_api(line: &str) -> bool {
         return true;
     }
 
-    // Detect `fetch(` or `window.fetch(` / `globalThis.fetch(` / `self.fetch(`
-    // while explicitly allowing `Teza.net.fetch(`.
     let bytes = line.as_bytes();
     let mut i = 0;
     while i + 5 <= bytes.len() {
@@ -1090,7 +1059,6 @@ fn contains_raw_fetch_or_network_api(line: &str) -> bool {
                     let allowed_sdk_fetch = prefix.trim_end().ends_with("Teza.net.")
                         || prefix.trim_end().ends_with("net.");
                     if !allowed_sdk_fetch {
-                        // Also catch `window.fetch(`, `globalThis.fetch(`, `self.fetch(`, or bare `fetch(`.
                         let is_dot = prev_char == Some('.');
                         let is_global_dot = prefix.trim_end().ends_with("window.")
                             || prefix.trim_end().ends_with("globalThis.")
@@ -1209,7 +1177,6 @@ fn check_manifest_permission_usage(
     }
 }
 
-/// Validates a draft project identifier (`^[a-z0-9][a-z0-9._-]{1,63}$`, no `..`, no reserved names).
 pub fn validate_draft_id(draft_id: &str) -> Result<()> {
     let bytes = draft_id.as_bytes();
     if bytes.len() < 2 || bytes.len() > 64 {
@@ -1367,7 +1334,6 @@ mod tests {
         let data_dir = unique_temp_dir("crud");
         let ws = DraftWorkspace::from_data_dir(&data_dir);
 
-        // Path traversal & invalid draft_ids are strictly rejected.
         for bad_id in ["../escape", "a", "BAD_UPPER", "con", "a/b", "ends-"] {
             assert!(ws.write_draft_file(bad_id, "index.html", "x").is_err());
         }
@@ -1375,7 +1341,6 @@ mod tests {
             assert!(ws.write_draft_file("my-draft", bad_rel, "x").is_err());
         }
 
-        // Valid write/read/list cycle.
         ws.write_draft_file(
             "my-draft",
             "manifest.json",
@@ -1412,7 +1377,6 @@ mod tests {
         assert!(report.valid, "errors: {:?}", report.errors);
         assert!(report.warnings.is_empty(), "warnings: {:?}", report.warnings);
 
-        // P1-4: Oversized file dropped directly on disk is refused before full read.
         let oversized_path = ws.draft_dir("my-draft").unwrap().join("huge.txt");
         let f = File::create(&oversized_path).unwrap();
         f.set_len(MAX_DRAFT_SINGLE_FILE_BYTES + 1).unwrap();
@@ -1521,7 +1485,6 @@ localStorage.setItem('a', 'b');
         let ot_manifest = ot.manifest().unwrap();
         let files = ot.to_file_map();
 
-        // 1. Default fork rewrites builtin ID, keeps all 5 assets, and passes static validation.
         let forked = ws
             .fork_from_file_map(
                 &files,
@@ -1544,7 +1507,6 @@ localStorage.setItem('a', 'b');
         let report = ws.validate_draft(&forked.draft_id).unwrap();
         assert!(report.valid, "forked builtin failed validation: {:?}", report.errors);
 
-        // 2. Second default fork auto-picks unique suffix without clobbering first draft.
         let forked2 = ws
             .fork_from_file_map(
                 &files,
@@ -1557,7 +1519,6 @@ localStorage.setItem('a', 'b');
             .unwrap();
         assert_eq!(forked2.draft_id, "overtime-register-edit-2");
 
-        // 3. Explicit collision without overwrite fails closed.
         let dup_err = ws.fork_from_file_map(
             &files,
             ot.id,
@@ -1572,7 +1533,6 @@ localStorage.setItem('a', 'b');
         );
         assert!(dup_err.is_err());
 
-        // 4. Explicit builtin ID override fails closed.
         let builtin_id_err = ws.fork_from_file_map(
             &files,
             ot.id,
@@ -1587,7 +1547,6 @@ localStorage.setItem('a', 'b');
         );
         assert!(builtin_id_err.is_err());
 
-        // 5. Overwrite cleans stale extra files in the target draft.
         ws.write_draft_file(&forked.draft_id, "stale.js", "console.log('old');")
             .unwrap();
         let overwritten = ws

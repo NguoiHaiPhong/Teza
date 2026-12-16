@@ -17,7 +17,6 @@ use crate::chat::{
 };
 use crate::translate::TranslationResult;
 
-/// Per-actor reaction counts: `actor_key ("__me__" | "u:<uid>") -> { canonical_emoji -> tap_count }`.
 type ReactionActorsMap = BTreeMap<String, BTreeMap<String, u32>>;
 
 fn parse_reaction_actors_json(plain: &str) -> ReactionActorsMap {
@@ -110,12 +109,9 @@ pub(super) fn summaries_to_reaction_actors_map(
     out
 }
 
-/// `(ts, sender_norm, text_norm, orphaned_media_paths)` emitted when a message row is persisted.
 type UpsertMessageRowOutput = (i64, String, String, Vec<String>);
 
-/// `(persisted_keys, orphaned_media_paths)` returned by batch message upserts.
 pub type BatchUpsertPersistedOutput = (HashSet<(String, String)>, Vec<String>);
-
 
 pub const MSG_INDEX_PHOTO: i64 = 1 << 0;
 pub const MSG_INDEX_VIDEO: i64 = 1 << 1;
@@ -146,11 +142,6 @@ fn is_external_web_page_url(candidate: &str) -> bool {
     .any(|ext| path.ends_with(ext))
 }
 
-/// Compute the SQLite `index_mask` bitmask for a message row.
-///
-/// Matches the exact filtering rules of `list_thread_media`, `list_thread_links`,
-/// `list_pinned_messages`, and poll deduplication so SQLite partial indexes can
-/// satisfy those queries in O(log N) without scanning or decrypting non-matching rows.
 pub fn compute_message_index_mask(
     msg_id: &str,
     msg_type: &str,
@@ -273,7 +264,6 @@ pub fn compute_message_index_mask(
     mask
 }
 
-
 fn is_synthetic_poll_msg_id(msg_id: &str) -> bool {
     msg_id.starts_with("poll-") || msg_id.starts_with("local-poll-")
 }
@@ -378,7 +368,6 @@ fn parse_reminder_meta_from_message(msg: &MessageDto) -> ReminderPayloadMeta {
     if out.reminder_id.is_empty() {
         if let Some(rest) = msg.msg_id.strip_prefix("rem-") {
             let trimmed = rest.trim();
-            // Ignore fallback epoch-ms IDs like `rem-1764680000000` (13 digits starting with '1').
             let looks_like_epoch_ms = trimmed.len() == 13
                 && trimmed.starts_with('1')
                 && trimmed.chars().all(|c| c.is_ascii_digit());
@@ -416,7 +405,6 @@ fn reminders_match_for_dedupe(syn: &MessageDto, real: &MessageDto) -> bool {
         if syn_title == real_title {
             return true;
         }
-        // Some Zalo reminder notifications wrap title in extra text (e.g. `"Bạn đã tạo nhắc hẹn: <title>"`).
         if ts_delta <= 30_000 && (real_title.contains(&syn_title) || syn_title.contains(&real_title))
         {
             return true;
@@ -424,7 +412,6 @@ fn reminders_match_for_dedupe(syn: &MessageDto, real: &MessageDto) -> bool {
         return false;
     }
 
-    // If real ecard carries generic title, match only within a tight 15s echo window.
     if ts_delta <= 15_000 && !is_generic_reminder_title(&syn_title) {
         let sched_norm = normalize_reminder_title_for_dedupe(&real_meta.schedule_text);
         if sched_norm.contains(&syn_title) || is_generic_reminder_title(&real_title) {
@@ -524,8 +511,6 @@ fn format_contact_card_text(display_name: &str, phone: &str) -> String {
     }
 }
 
-/// Returns `true` when `incoming_att_name` is a structured `teza-card:{...}` carrying non-empty
-/// `phone` or `qrCodeUrl` (or `userId`) that `existing_att_name` was missing.
 fn contact_card_has_backfill(
     existing_att_name: Option<&str>,
     incoming_att_name: Option<&str>,
@@ -547,10 +532,6 @@ fn contact_card_has_backfill(
         || (cur_uid.is_empty() && !inc_uid.is_empty())
 }
 
-/// Monotonically merge `teza-card:{...}` metadata so a sparser WS echo or history sync
-/// never erases `userId`, `phone`, `avatar`, `qrCodeUrl`, or `displayName` previously
-/// stored when the contact card was sent, while allowing richer incoming syncs to backfill
-/// previously empty `phone` / `qrCodeUrl` fields and refresh the summary text.
 pub(super) fn merge_contact_card_attachment_name(
     existing_att_name: Option<&str>,
     incoming_att_name: Option<&str>,
@@ -641,7 +622,6 @@ fn poll_thread_id_candidates(thread_id: &str, extra_thread_id: Option<&str>) -> 
     tid_candidates
 }
 
-
 pub(super) fn fold_poll_dto(acc: Option<PollDto>, next: Option<PollDto>) -> Option<PollDto> {
     match (acc, next) {
         (Some(existing), Some(incoming)) => {
@@ -686,7 +666,6 @@ fn normalize_reaction_summaries(reactions: &mut Vec<ReactionSummary>) -> bool {
     *reactions = normalized;
     *reactions != original
 }
-
 
 impl MessageStore {
     fn upsert_message_row_in_tx(
@@ -1267,12 +1246,6 @@ impl MessageStore {
         Ok((true, orphaned_paths))
     }
 
-    /// Upsert a slice of non-poll messages inside a single SQLite transaction (updating persistent
-    /// on-disk encrypted FTS5 atomically inside the same transaction), pre-reading `store_meta`
-    /// and per-thread clear watermarks once per batch.
-    /// Returns `(persisted_keys, orphaned_media_paths)` where `persisted_keys` contains every
-    /// `(thread_id, msg_id)` actually written to `messages` (excluding rows skipped due to
-    /// `thread_clear_watermarks` or `gdrive_deleted_messages` tombstones).
     pub fn upsert_messages_batch_returning_persisted(
         &mut self,
         messages: &[MessageDto],
@@ -1341,22 +1314,11 @@ impl MessageStore {
         Ok((persisted_keys, orphaned_paths))
     }
 
-    /// Upsert a slice of non-poll messages inside a single SQLite transaction (updating persistent
-    /// on-disk encrypted FTS5 atomically inside the same transaction), pre-reading `store_meta`
-    /// and per-thread clear watermarks once per batch.
-    /// Returns orphaned media relative paths produced by recalled messages.
     pub fn upsert_messages_batch(&mut self, messages: &[MessageDto]) -> Result<Vec<String>> {
         self.upsert_messages_batch_returning_persisted(messages)
             .map(|(_, orphans)| orphans)
     }
 
-    /// Insert any message from `messages` that is NOT already persisted in `hist.messages`
-    /// and NOT suppressed by `thread_clear_watermarks`, `gdrive_deleted_messages`, or
-    /// `gdrive_deleted_threads` tombstones.
-    ///
-    /// Used when persisting `/api/message/lastmsg` snapshots from `threads_sync`: recovers
-    /// offline 1-1 direct messages and reminder notifications (which Zalo's `/api/cm/getrecentv2`
-    /// does not return for direct chats) without ever downgrading richer messages already stored.
     pub fn insert_missing_messages_batch(&mut self, messages: &[MessageDto]) -> Result<Vec<MessageDto>> {
         if messages.is_empty() {
             return Ok(Vec::new());
@@ -1554,14 +1516,6 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Atomically upserts or merges a poll message in `thread_id` keyed by `(thread_id, poll_id)`
-    /// so vote/update pushes referencing an existing real server poll NEVER create duplicate rows.
-    ///
-    /// Returns `(saved_message, was_updated_existing)`:
-    /// - `true` when an existing real server poll row was found and updated in place (preserving
-    ///   its original `msg_id`, `ts`, `sender_id`, `sender_name`, `is_outgoing`).
-    /// - `false` when no real server poll row existed yet (brand-new poll or replacing only
-    ///   synthetic optimistic `poll-*`/`local-poll-*` rows).
     pub fn upsert_or_merge_poll_message(
         &self,
         thread_id: &str,
@@ -1625,7 +1579,6 @@ impl MessageStore {
 
         let mut to_delete: Vec<(String, String)> = Vec::new();
         let (mut saved, was_updated_existing) = if !real_rows.is_empty() {
-            // Case 1: At least one real server poll row exists; keep earliest real row as canonical.
             let mut canonical = real_rows.remove(0);
             let mut merged_poll: Option<PollDto> = None;
 
@@ -1669,7 +1622,6 @@ impl MessageStore {
             }
             (canonical, true)
         } else {
-            // Case 2: No existing real server poll row; merge any synthetic row metadata & remove synthetics.
             let mut target = incoming.clone();
             let mut syn_poll: Option<PollDto> = None;
             for syn in &synthetic_rows {
@@ -1716,10 +1668,6 @@ impl MessageStore {
         Ok((saved, was_updated_existing))
     }
 
-    /// Cleans up pre-existing duplicate poll rows in SQLite for the same `(thread_id, poll_id)`,
-    /// keeping the earliest real row, merging newer `PollDto` state into it, and removing extra
-    /// duplicate rows from `messages`, `message_translations`, `message_media`, and `messages_fts`.
-    /// Returns the number of duplicate rows removed.
     pub fn dedupe_duplicate_poll_messages_in_thread(&self, thread_id: &str) -> Result<usize> {
         let tid_candidates = poll_thread_id_candidates(thread_id, None);
         if tid_candidates.is_empty() {
@@ -1813,10 +1761,6 @@ impl MessageStore {
         Ok(to_delete.len())
     }
 
-    /// Deduplicates an optimistic local poll message (`poll-{poll_id}`, `local-poll-{poll_id}`,
-    /// or a `local-poll-*` row whose `teza-poll:` payload carries `poll_id`) against the real
-    /// server message `real_msg`, removing the synthetic row from `messages` + `messages_fts`
-    /// and upserting `real_msg` atomically.
     pub fn replace_optimistic_poll_message(
         &self,
         thread_id: &str,
@@ -1855,14 +1799,6 @@ impl MessageStore {
         Ok(out)
     }
 
-    /// Atomically upserts a `chat.reminder` message while deduplicating synthetic optimistic
-    /// `rem-*` / `local-rem-*` rows against real server reminder cards in both arrival orders:
-    /// - Real server message arrives after synthetic `rem-*`: merges rich metadata (`startTime`,
-    ///   `repeat`, `reminderId`) into the real row and deletes the synthetic duplicate(s).
-    /// - Synthetic `rem-*` arrives after real server WS echo: merges into the existing real row
-    ///   in place and never inserts `rem-*`.
-    ///
-    /// Returns `(saved_message, was_updated_existing, deleted_synthetic_msg_ids)`.
     pub fn upsert_or_merge_reminder_message(
         &self,
         incoming: &MessageDto,
@@ -1873,7 +1809,6 @@ impl MessageStore {
 
         let mut deleted_ids: Vec<String> = Vec::new();
         let (mut saved, was_updated_existing) = if is_synthetic_reminder_msg_id(&incoming.msg_id) {
-            // Synthetic `rem-*` arrived (e.g. HTTP 200 returned after WS already delivered the real card).
             let existing_real = candidates
                 .into_iter()
                 .rev()
@@ -1890,7 +1825,6 @@ impl MessageStore {
                 (incoming.clone(), existed)
             }
         } else {
-            // Real server `chat.reminder` arrived: absorb and delete any matching synthetic `rem-*` rows.
             let existed_exact: Option<MessageDto> = candidates
                 .iter()
                 .find(|row| row.thread_id == incoming.thread_id && row.msg_id == incoming.msg_id)
@@ -1954,8 +1888,6 @@ impl MessageStore {
         Self::has_synthetic_reminder_messages_with_conn(&self.conn, thread_id)
     }
 
-    /// Cleans up pre-existing synthetic `rem-*` / `local-rem-*` duplicates in SQLite that have a
-    /// matching real server `chat.reminder` row in the same thread.
     pub fn dedupe_duplicate_reminder_messages_in_thread(&self, thread_id: &str) -> Result<usize> {
         let tid_candidates = poll_thread_id_candidates(thread_id, None);
         if tid_candidates.is_empty() {
@@ -2137,8 +2069,6 @@ impl MessageStore {
         Self::query_messages_with_conn(&self.conn, &self.cipher, sql, params)
     }
 
-    /// Internal point lookup without TTL filtering (used by write-merge paths to detect physical
-    /// primary-key collisions even when an expired row has not yet been swept).
     pub(super) fn get_message_raw_with_conn(
         conn: &Connection,
         cipher: &DbCipher,
@@ -2193,8 +2123,6 @@ impl MessageStore {
         Ok(total)
     }
 
-    /// Read-only check returning `true` iff `thread_id` actually contains two or more rows
-    /// sharing the same `poll_id` so UI reads never acquire the writer lock unnecessarily.
     pub(super) fn has_duplicate_poll_messages_with_conn(
         conn: &Connection,
         cipher: &DbCipher,
@@ -2249,8 +2177,6 @@ impl MessageStore {
         Self::has_duplicate_poll_messages_with_conn(&self.conn, &self.cipher, thread_id)
     }
 
-    /// Resolves thread title, message timestamp, same-second album index, and stored
-    /// `attachment_name` for building collision-free contextual image download filenames.
     pub fn get_image_download_context(
         &self,
         thread_id: &str,
@@ -2334,9 +2260,6 @@ impl MessageStore {
         })
     }
 
-    /// Look up a message in `thread_id` by server `msg_id` (`gMsgID`) and/or client `cli_msg_id` (`cMsgID`).
-    /// Also normalizes `group_`/`g`-prefixed group thread IDs and falls back to matching `ts == cMsgID`
-    /// for pre-migration rows that did not store `cli_msg_id`.
     pub fn get_message_by_ids(
         &self,
         thread_id: &str,
@@ -2397,8 +2320,6 @@ impl MessageStore {
             }
         }
 
-        // Legacy fallback for rows stored before `cli_msg_id` was persisted:
-        // outgoing Teza messages originally stored `client_id` as `ts`.
         let ts_probe = clean_cid
             .or_else(|| (!clean_mid.is_empty() && clean_mid != "0").then_some(clean_mid))
             .and_then(|s| s.parse::<i64>().ok())
@@ -2437,8 +2358,6 @@ impl MessageStore {
         .unwrap_or(true)
     }
 
-    /// Returns whether Teza preserves original message text & attachments locally
-    /// when a message is recalled (default: `true`).
     pub fn get_keep_recalled_messages(&self) -> bool {
         self.conn
             .query_row(
@@ -2526,9 +2445,6 @@ impl MessageStore {
         Ok((Some(msg), orphan_paths))
     }
 
-    /// Mark a stored message recalled by matching either its server `msg_id` OR its client
-    /// `cli_msg_id`, returning the matched canonical `msg_id` so UI state updates reliably even
-    /// when a recall event only carried `cliMsgId`.
     pub fn mark_recalled_by_any_id(
         &self,
         thread_id: &str,
@@ -2540,8 +2456,6 @@ impl MessageStore {
             .0)
     }
 
-    /// Same as [`Self::mark_recalled_by_any_id`], additionally returning any newly orphaned local
-    /// media blob relative paths so callers can unlink them from disk.
     pub fn mark_recalled_by_any_id_with_orphans(
         &self,
         thread_id: &str,
@@ -2609,14 +2523,6 @@ impl MessageStore {
         Ok((Some(canonical_mid), orphan_paths))
     }
 
-    /// Delete (or mark deleted-for-everyone) a message matching either `msg_id` OR `cli_msg_id`.
-    ///
-    /// - When `for_everyone` is `true`, marks the row recalled with `"[Tin nhắn đã bị xóa]"`,
-    ///   clears attachments/quote/translations/media, and updates thread preview if latest.
-    /// - When `for_everyone` is `false`, deletes the row from `messages`, FTS, translations,
-    ///   media links, and records a `gdrive_deleted_messages` tombstone.
-    ///
-    /// Returns the matched canonical `msg_id` if a row was found.
     pub fn delete_message_by_any_id(
         &self,
         thread_id: &str,
@@ -2629,8 +2535,6 @@ impl MessageStore {
             .0)
     }
 
-    /// Same as [`Self::delete_message_by_any_id`], additionally returning any newly orphaned local
-    /// media blob relative paths so callers can unlink them from disk.
     pub fn delete_message_by_any_id_with_orphans(
         &self,
         thread_id: &str,
@@ -2761,15 +2665,10 @@ impl MessageStore {
         Ok((Some(canonical_mid), orphan_paths))
     }
 
-    /// Delete all messages in `thread_id` with `ts <= max_ts` (handling Zalo `chat.delete`
-    /// conversation-clear sync `type == 2 | 4`), cleaning up FTS, translations, orphaned media,
-    /// recording tombstones, and advancing `thread_clear_watermarks`.
     pub fn delete_messages_up_to_ts(&self, thread_id: &str, max_ts: i64) -> Result<usize> {
         Ok(self.delete_messages_up_to_ts_with_orphans(thread_id, max_ts)?.0)
     }
 
-    /// Same as [`Self::delete_messages_up_to_ts`], additionally returning the deduplicated list of
-    /// newly orphaned local media blob relative paths so callers can unlink them from disk.
     pub fn delete_messages_up_to_ts_with_orphans(
         &self,
         thread_id: &str,
@@ -2901,8 +2800,6 @@ impl MessageStore {
         }
     }
 
-    /// Recomputes `threads.last_preview` and `threads.last_ts` for `thread_id` from the newest
-    /// surviving row in `hist.messages` (or clears them to `""` / `0` when no messages remain).
     pub(super) fn recompute_thread_preview_in_tx(
         tx: &Transaction<'_>,
         cipher: &DbCipher,
@@ -3029,10 +2926,6 @@ impl MessageStore {
             .unwrap_or(false)
     }
 
-    /// Strips `last_preview` / `last_ts` from synced thread snapshots whose winning remote
-    /// `lastmsgs` entry matches a local deletion tombstone in `gdrive_deleted_messages`, preventing
-    /// stale server caches (especially on `Cloud của tôi` or `onlyMe` deletes) from resurrecting a
-    /// deleted message in the sidebar thread list.
     pub fn filter_tombstoned_synced_threads(
         &self,
         threads: &mut [ThreadDto],
@@ -3072,11 +2965,6 @@ impl MessageStore {
         Ok(suppressed)
     }
 
-    /// Self-heals threads whose sidebar preview (`threads.last_preview` / `threads.last_ts`) is
-    /// stuck on a deleted message: targets ONLY threads that have a tombstone in
-    /// `gdrive_deleted_messages` covering `threads.last_ts` while no surviving message in
-    /// `hist.messages` reaches `threads.last_ts`, so fresh 1-1 threads without cached messages are
-    /// never wiped.
     pub fn repair_stale_deleted_thread_previews(&mut self) -> Result<usize> {
         let tx = self.conn.transaction()?;
         let stale_ids: Vec<String> = {
@@ -3109,10 +2997,6 @@ impl MessageStore {
         Ok(repaired)
     }
 
-    /// Reconciles `threads.last_preview` / `threads.last_ts` after an authoritative latest-page
-    /// remote history fetch (e.g. `Cloud của tôi` or `Group`) when `threads.last_ts` still points
-    /// past the newest surviving local message (for example after deleting the latest message on
-    /// Zalo mobile/PC).
     pub fn reconcile_authoritative_thread_preview(&mut self, thread_id: &str) -> Result<bool> {
         let tx = self.conn.transaction()?;
         let Some(thread_last_ts): Option<i64> = tx
@@ -3142,10 +3026,6 @@ impl MessageStore {
         Ok(false)
     }
 
-    /// Returns `true` when `threads.last_ts` for `thread_id` is strictly newer than the newest
-    /// message persisted in `messages` for that thread, AND `threads.last_ts` is not explained by
-    /// a local `thread_clear_watermarks` clear or a `gdrive_deleted_messages` / `gdrive_deleted_threads`
-    /// deletion tombstone.
     pub fn has_thread_preview_message_gap(&self, thread_id: &str) -> Result<bool> {
         let tid = thread_id.trim();
         if tid.is_empty() {
@@ -3253,12 +3133,6 @@ impl MessageStore {
         Ok((affected > 0, orphan_paths))
     }
 
-    /// Permanently delete all expired disappearing messages (`ttl_ms > 0 AND ts > 0 AND ts + ttl_ms <= now_ms`)
-    /// along with their FTS5 entries, translation cache rows, and unreferenced media vault entries,
-    /// record `gdrive_deleted_messages` tombstones so expirations propagate across synced devices,
-    /// and recompute previews for every affected thread.
-    ///
-    /// Returns `(affected_thread_ids, deleted_count, orphaned_media_rel_paths)`.
     pub fn purge_expired_messages(
         &mut self,
         now_ms: i64,
@@ -3329,7 +3203,6 @@ impl MessageStore {
         tx.commit()?;
         Ok((affected_thread_ids, deleted_count, orphaned_paths))
     }
-
 
     pub fn get_cached_translations(
         &self,
@@ -3571,9 +3444,6 @@ impl MessageStore {
         )
     }
 
-    /// Apply a reaction update supporting both single-tap toggle/switch semantics (preserving
-    /// WS echo idempotency) and Zalo multi-tap counts (`❤️ x5`) when `tap_count` is supplied
-    /// by server or `allow_multi_tap` is explicitly requested by the user.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_reaction_event_with_count(
         &mut self,
@@ -3800,7 +3670,6 @@ impl MessageStore {
                     }
                     return Ok(Some(msg));
                 }
-                // Switch reaction when single-tapping a different emoji via `toggle_reaction` / legacy echo
                 let prev_entries: Vec<(String, u32)> = actors
                     .remove("__me__")
                     .map(|m| m.into_iter().collect())
@@ -3868,7 +3737,6 @@ impl MessageStore {
                     return Ok(Some(msg));
                 }
             } else {
-                // Peer switching to a different single reaction (when !allow_multi_tap)
                 if !allow_multi_tap {
                     if let Some(prev_map) = actors.remove(ak) {
                         for (prev_emoji, prev_cnt) in prev_map {
@@ -3917,7 +3785,6 @@ impl MessageStore {
         Ok(Some(msg))
     }
 
-    /// Increment my reaction count on a message by 1 (Zalo multi-tap `❤️ x5`).
     pub fn tap_reaction(
         &mut self,
         thread_id: &str,
@@ -3967,10 +3834,6 @@ impl MessageStore {
         Ok(Some((updated, already_me)))
     }
 
-
-    /// Persistent SQLite deduplication for incoming WS reaction events (`cmd=611`/`cmd=612`).
-    /// Returns `Ok(true)` if ALL supplied `keys` are brand new (inserting them atomically),
-    /// or `Ok(false)` if ANY key was already processed in this or a prior app session.
     pub fn mark_reaction_event_seen(&self, keys: &[String]) -> Result<bool> {
         let clean_keys: Vec<&str> = keys
             .iter()
@@ -3999,7 +3862,6 @@ impl MessageStore {
                 params![k, now_ms],
             )?;
         }
-        // Keep table bounded to 25k most recent entries (~2 MB max).
         let count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM main.seen_reaction_events", [], |r| r.get(0))
@@ -4018,10 +3880,6 @@ impl MessageStore {
         Ok(!already_seen)
     }
 
-    /// One-time self-heal for messages whose reaction counts were previously inflated by
-    /// unacknowledged `cmd=611` reaction replays across app restarts (`1 -> 2 -> 23 -> 99`).
-    /// Preserves every distinct actor and emoji while resetting replay-inflated per-actor
-    /// counts back to `1` and recalculating totals cleanly.
     pub(super) fn heal_replayed_reaction_counts_in_db(&self) -> Result<usize> {
         let mut stmt = self.conn.prepare(
             "SELECT thread_id, msg_id, reactions_json, COALESCE(reaction_actors_json, '')
@@ -4164,8 +4022,6 @@ impl MessageStore {
         Ok(Some((msg_id, sender_id, msg_type)))
     }
 
-    /// Returns `(msg_id, cli_msg_id, sender_id, msg_type, ts)` for the latest incoming message
-    /// in `thread_id`, so `seenv2` can send the exact server/client IDs and timestamp.
     pub fn get_latest_incoming_message_for_seen(
         &self,
         thread_id: &str,
@@ -4201,7 +4057,6 @@ impl MessageStore {
         };
         Ok(Some((msg_id, cli_msg_id, sender_id, normalized_type, ts)))
     }
-
 
     pub(super) fn list_thread_media_with_conn(
         conn: &Connection,
@@ -4269,7 +4124,6 @@ impl MessageStore {
         Self::list_thread_media_with_conn(&self.conn, &self.cipher, thread_id, limit)
     }
 
-
     pub(super) fn list_thread_links_with_conn(
         conn: &Connection,
         cipher: &DbCipher,
@@ -4308,7 +4162,6 @@ impl MessageStore {
     pub fn list_thread_links(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageDto>> {
         Self::list_thread_links_with_conn(&self.conn, &self.cipher, thread_id, limit)
     }
-
 
     pub fn list_recent_stickers(&self, limit: usize) -> Result<Vec<(u64, u64, String)>> {
         Ok(self
@@ -4404,12 +4257,9 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Return recent unique GIFs sent or received across conversations `(msg_id, url, title)`.
     pub fn list_recent_gifs(&self, limit: usize) -> Result<Vec<(String, String, String)>> {
         let scan_limit = limit.saturating_mul(10).max(240) as i64;
         let now_ms = super::current_store_now_ms();
-        // Note: `attachment_url` and `attachment_name` are encrypted at rest in SQLite,
-        // so filter `chat.gif`/`chat.photo` candidates in SQL and inspect decrypted URLs/names in Rust.
         let rows = self.query_messages(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
              FROM messages
@@ -4491,9 +4341,6 @@ impl MessageStore {
         Ok(msgs)
     }
 
-    /// Batch-enrich legacy/incomplete `QuoteRef` entries on a slice of loaded messages by resolving
-    /// their quoted original messages (first in-memory from the same slice, then in 1 batched SQLite
-    /// query per thread respecting `is_recalled = 0` and TTL expiry).
     pub(super) fn enrich_messages_quotes_with_conn(
         conn: &Connection,
         cipher: &DbCipher,
@@ -4512,7 +4359,6 @@ impl MessageStore {
             return Ok(());
         }
 
-        // Phase 1: resolve originals already present in the returned page (zero SQL).
         let mut in_slice_originals: HashMap<(String, String), MessageDto> = HashMap::new();
         for m in msgs.iter() {
             if m.is_recalled {
@@ -4552,7 +4398,6 @@ impl MessageStore {
             return Ok(());
         }
 
-        // Phase 2: batch-fetch remaining originals from SQLite per thread (capped chunks <= 200).
         let now_ms = super::current_store_now_ms();
         let mut fetched_originals: HashMap<(String, String), MessageDto> = HashMap::new();
         for (thread_id, mut ids) in missing_by_thread {
@@ -4761,9 +4606,6 @@ impl MessageStore {
         Ok((msgs, has_newer))
     }
 
-    /// Load messages starting from a historical timestamp (with `context_before` earlier messages
-    /// and up to `max_after` messages from `target_ts` onward), returning `(messages, has_newer)`
-    /// where `has_newer` is `true` iff additional messages exist after the returned slice.
     pub fn load_messages_around_with_meta(
         &self,
         thread_id: &str,
@@ -4781,8 +4623,6 @@ impl MessageStore {
         )
     }
 
-    /// Load messages starting from a historical timestamp (with `context_before` earlier messages
-    /// and up to `max_after` messages from `target_ts` onward) so jumping to a search hit renders it.
     pub fn load_messages_around(
         &self,
         thread_id: &str,
@@ -4796,7 +4636,6 @@ impl MessageStore {
     }
 }
 
-/// Summary counts returned by [`MessageStore::import_sync2_messages_chunk`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sync2ChunkImportStats {
     pub inserted_threads: usize,
@@ -4805,15 +4644,6 @@ pub struct Sync2ChunkImportStats {
 }
 
 impl MessageStore {
-    /// Bulk-import a chunk of threads and messages from Phone-to-PC Sync V2 (`transfer_sync2`)
-    /// inside a single SQLite transaction.
-    ///
-    /// Guarantees:
-    /// - Inserts new rows with `updated_ts = 0` so Google Drive delta sync is never flooded.
-    /// - Deduplicates against existing rows on BOTH `(thread_id, msg_id)` AND `(thread_id, cli_msg_id)`
-    ///   without overwriting richer live Zalo rows.
-    /// - Upserts stub threads non-destructively (preserving existing real titles, aliases, and previews).
-    /// - Updates on-disk FTS5 index directly so imported history is immediately searchable.
     pub fn import_sync2_messages_chunk(
         &mut self,
         threads: &[ThreadDto],
@@ -5003,8 +4833,6 @@ impl MessageStore {
                 }
             }
 
-            // Two separate point-lookups so SQLite uses `PRIMARY KEY (thread_id, msg_id)`
-            // and `idx_messages_thread_cli_msg_id` directly instead of an `OR` scan.
             let exists_by_msg_id: bool = tx
                 .prepare_cached(
                     "SELECT 1 FROM messages WHERE thread_id = ?1 AND msg_id = ?2 LIMIT 1",
@@ -5013,9 +4841,6 @@ impl MessageStore {
                 .optional()?
                 .unwrap_or(false);
             if exists_by_msg_id {
-                // Backfill missing `cli_msg_id`, `group_layout_id`, and `thumb_url` on pre-existing
-                // rows (e.g. older live/HTTP rows saved without `cli_msg_id`) so local Zalo PC
-                // media relinking can deterministically match `<cli_msg_id>_<sender>_*.jxl`.
                 let group_layout_id = m
                     .group_layout_id
                     .as_deref()
@@ -5435,12 +5260,6 @@ impl MessageStore {
         )
     }
 
-    /// Lists all currently live downloadable uncached media candidates in priority order:
-    /// 1. Recent (`ts >= min_ts_ms`, e.g. `<14d`) uncached photos, files, videos, and voices
-    ///    (newest first, urgent before Zalo's 14-day CDN expiry).
-    /// 2. Older (`ts < min_ts_ms`) uncached media hosted on verified permanent/long-lived Zalo
-    ///    Cloud & legacy CDN hosts (`*-zpcloud.zdn.vn`, `*-zfcloud.zdn.vn`, `*-group-zf.zdn.vn`,
-    ///    `*-zpg.zdn.vn`, `zgif-v*.zdn.vn`, `zalo-gif.zadn.vn`), newest first.
     pub(super) fn list_live_uncached_media_candidates_with_conn(
         conn: &Connection,
         cipher: &DbCipher,
@@ -5525,7 +5344,6 @@ impl MessageStore {
                 })
             };
 
-        // Pass 1: Recent (<14d) live media across photos, files, videos, and voices.
         {
             let mut stmt = conn.prepare_cached(
                 "SELECT m.thread_id, m.msg_id, m.msg_type, m.index_mask, m.attachment_url, m.attachment_name, m.thumb_url, m.ts
@@ -5573,7 +5391,6 @@ impl MessageStore {
             }
         }
 
-        // Pass 2: All-age permanent Zalo Cloud & legacy CDN media (remaining budget).
         if out.len() < cap_usize {
             let remaining = (cap_usize - out.len()) as i64;
             let mut stmt = conn.prepare_cached(
@@ -5783,15 +5600,6 @@ impl MessageStore {
     }
 }
 
-/// Returns `true` when `url` points to a verified long-lived / permanent Zalo Cloud or
-/// legacy CDN host whose media survives beyond Zalo's standard 14-day CDN TTL.
-///
-/// Matches:
-/// - `*-zpcloud.zdn.vn` (Zalo Cloud photos)
-/// - `*-zfcloud.zdn.vn` (Zalo Cloud files)
-/// - `*-group-zf.zdn.vn` (Zalo Cloud group files)
-/// - `*-zpg.zdn.vn` (legacy permanent photo shards — explicitly excludes `*-zpg-r.zdn.vn`)
-/// - `zgif-v*.zdn.vn` & `zalo-gif.zadn.vn` (GIF CDN)
 pub fn is_permanent_cloud_media_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -5951,7 +5759,6 @@ mod tests {
         let (dir, mut store) = make_temp_store("card_backfill");
         store.upsert_thread(&make_thread("t-card", "An", 1_796_000_000_000)).unwrap();
 
-        // 1. Seed a broken cached contact card (missing phone & qrCodeUrl)
         let broken = MessageDto {
             msg_type: "chat.card".into(),
             text: "Danh thiếp: Minh Quân".into(),
@@ -5962,7 +5769,6 @@ mod tests {
         };
         store.upsert_message(&broken).unwrap();
 
-        // 2. Sync via `insert_missing_messages_batch` with richer phone + qrCodeUrl -> must backfill!
         let fixed = MessageDto {
             msg_type: "chat.card".into(),
             text: "Danh thiếp: Minh Quân (0912345678)".into(),
@@ -5988,15 +5794,12 @@ mod tests {
         .unwrap();
         assert_eq!(meta["phone"], "0912345678");
         assert_eq!(meta["qrCodeUrl"], "https://qr-talk.zdn.vn/1/qr.jpg");
-        // Preserves previously cached avatar even though incoming had empty avatar
         assert_eq!(meta["avatar"], "https://s120-ava-talk.zadn.vn/a.jpg");
 
-        // FTS search now finds the backfilled phone number
         let hits = store.search_messages("0912345678", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].msg_id, "card-1");
 
-        // 3. Subsequent sparse echo via `upsert_messages_batch` must NOT wipe phone/qr or text
         let sparse_echo = MessageDto {
             msg_type: "chat.card".into(),
             text: "Danh thiếp: Minh Quân".into(),
@@ -6033,7 +5836,6 @@ mod tests {
         let m = make_msg("t-rec", "srv-888001", Some("1796000010001"), "Tin nhắn gốc", 1_796_000_010_000);
         store.upsert_message(&m).unwrap();
 
-        // Recall arrives with unknown/zero server ID and only `cliMsgId`
         let matched = store
             .mark_recalled_by_any_id("t-rec", "1796000010001", Some("1796000010001"))
             .unwrap();
@@ -6043,7 +5845,6 @@ mod tests {
         assert!(saved.is_recalled);
         assert_eq!(saved.text, "[Tin nhắn đã thu hồi]");
 
-        // Non-existent ID returns None
         let missing = store
             .mark_recalled_by_any_id("t-rec", "no-such-id", Some("no-such-cli"))
             .unwrap();
@@ -6064,7 +5865,6 @@ mod tests {
         let m4 = make_msg("t-del", "srv-4", Some("cli-4"), "Tin 4", 1_796_000_040_000);
         store.upsert_messages_batch(&[m1, m2, m3, m4]).unwrap();
 
-        // 1. Delete for everyone matched by `cli_msg_id` -> marks recalled with `[Tin nhắn đã bị xóa]`
         let dfe = store
             .delete_message_by_any_id("t-del", None, Some("cli-4"), true)
             .unwrap();
@@ -6073,14 +5873,12 @@ mod tests {
         assert!(saved_m4.is_recalled);
         assert_eq!(saved_m4.text, "[Tin nhắn đã bị xóa]");
 
-        // 2. Delete for me matched by `cli_msg_id` -> removes row completely
         let dme = store
             .delete_message_by_any_id("t-del", None, Some("cli-3"), false)
             .unwrap();
         assert_eq!(dme.as_deref(), Some("srv-3"));
         assert!(store.get_message("t-del", "srv-3").unwrap().is_none());
 
-        // 3. Delete conversation messages up to `ts <= 1_796_000_020_000` -> removes m1 & m2, keeps m4
         let count = store
             .delete_messages_up_to_ts("t-del", 1_796_000_020_000)
             .unwrap();
@@ -6104,7 +5902,6 @@ mod tests {
         let db_path = dir.join("history.db");
         let store = MessageStore::open(&db_path).unwrap();
 
-        // 1. Persistent `seen_reaction_events` deduplicates replay keys across calls & reopen.
         let keys = vec!["rx:g1:msg100:uid200:heart:9001".to_string()];
         assert!(store.mark_reaction_event_seen(&keys).unwrap());
         assert!(!store.mark_reaction_event_seen(&keys).unwrap());
@@ -6116,7 +5913,6 @@ mod tests {
             "replay key must remain deduplicated after restart"
         );
 
-        // 2. Seed a message whose `reaction_actors` were inflated by historical cmd=611 replays.
         let msg = make_msg("t-rx", "m-rx-1", Some("c-rx-1"), "Hello", 1_796_000_050_000);
         store.upsert_messages_batch(&[msg]).unwrap();
         for _ in 0..36 {
@@ -6152,8 +5948,6 @@ mod tests {
         let before = store.get_message("t-rx", "m-rx-1").unwrap().unwrap();
         assert_eq!(before.reactions[0].count, 108);
 
-        // Clear migration sentinel so we explicitly exercise `heal_replayed_reaction_counts_in_db`
-        // AND confirm reopening an existing v5 DB triggers the repair outside the fast path.
         store
             .set_meta_string("repaired_replayed_reactions_v2", "")
             .unwrap();
@@ -6167,7 +5961,6 @@ mod tests {
         assert_eq!(after.reactions[0].count, 2);
         assert!(after.reactions[0].me);
 
-        // Idempotent second run must do nothing.
         assert_eq!(store.heal_replayed_reaction_counts_in_db().unwrap(), 0);
 
         drop(store);
@@ -6180,7 +5973,6 @@ mod tests {
         store
             .upsert_thread(&make_thread("t-1", "Anh Minh", 1_700_000_050_000))
             .unwrap();
-        // Existing live message with both msg_id and cli_msg_id
         let existing = make_msg(
             "t-1",
             "live-999",
@@ -6223,18 +6015,15 @@ mod tests {
         let stats = store
             .import_sync2_messages_chunk(&stub_threads, &[dup_by_cli, old_text, old_photo])
             .unwrap();
-        assert_eq!(stats.inserted_threads, 1); // t-2 added, t-1 preserved
+        assert_eq!(stats.inserted_threads, 1);
         assert_eq!(stats.inserted_messages, 2);
         assert_eq!(stats.skipped_messages, 1);
 
-        // Existing thread title must NOT be downgraded to placeholder "t-1"
         assert_eq!(store.get_thread_by_id("t-1").unwrap().unwrap().title, "Anh Minh");
-        // Existing live message must NOT be overwritten
         assert_eq!(
             store.get_message("t-1", "live-999").unwrap().unwrap().text,
             "Tin nhắn mới đã có sẵn"
         );
-        // Imported rows MUST have updated_ts == 0 so GDrive delta sync is never flooded
         let upd_ts: i64 = store
             .conn
             .query_row(
@@ -6245,12 +6034,10 @@ mod tests {
             .unwrap();
         assert_eq!(upd_ts, 0);
 
-        // Imported messages must be immediately searchable via FTS5
         let hits = store.search_messages("2021", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].msg_id, "hist-text-1");
 
-        // Media relink candidate query returns old_photo and excludes text messages
         let relink = store.list_media_messages_for_relink(100).unwrap();
         assert_eq!(relink.len(), 1);
         assert_eq!(relink[0].thread_id, "t-2");
@@ -6270,7 +6057,6 @@ mod tests {
         let now_ms = chrono::Utc::now().timestamp_millis();
         store.upsert_thread(&make_thread("t-cov", "Nhóm MTL", now_ms)).unwrap();
 
-        // Pre-existing recent photo saved WITHOUT cli_msg_id or thumb_url
         let mut live_missing_cli = make_msg(
             "t-cov",
             "8506426836502",
@@ -6291,7 +6077,6 @@ mod tests {
             None
         );
 
-        // Sync2 delivers the same msg_id WITH cli_msg_id, group_layout_id, thumb_url + an old photo
         let mut sync_dup = live_missing_cli.clone();
         sync_dup.cli_msg_id = Some("1795074472080".to_string());
         sync_dup.group_layout_id = Some("gl-42".to_string());
@@ -6313,7 +6098,6 @@ mod tests {
         assert_eq!(stats.skipped_messages, 1);
         assert_eq!(stats.inserted_messages, 1);
 
-        // Verify cli_msg_id, group_layout_id, and thumb_url were backfilled on the existing row!
         let repaired = store.get_message("t-cov", "8506426836502").unwrap().unwrap();
         assert_eq!(repaired.cli_msg_id.as_deref(), Some("1795074472080"));
         assert_eq!(repaired.group_layout_id.as_deref(), Some("gl-42"));
@@ -6322,7 +6106,6 @@ mod tests {
             Some("https://f61-zpg-r.zdn.vn/thumb/recent_photo.jxl")
         );
 
-        // Verify recent uncached list & photo coverage summary
         let cutoff = now_ms - 14 * 86_400_000;
         let recent_list = store.list_recent_uncached_photo_candidates(cutoff, 50).unwrap();
         assert_eq!(recent_list.len(), 1);
@@ -6469,7 +6252,6 @@ mod tests {
             .unwrap();
         assert_eq!(stats.inserted_messages, 9);
 
-        // Mark `m8` cached locally in media_objects + message_media.
         let sha_m8 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         store
             .upsert_media_object(&crate::store::MediaObjectRecord {

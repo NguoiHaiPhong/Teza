@@ -128,10 +128,6 @@ export interface DraftTranslateUndoChipProps {
   labels?: Partial<Pick<DraftTranslateLabels, "undoReplacedNotice" | "undoReplaceBtn" | "closeBtn">>;
 }
 
-/**
- * Compact inline chip displayed above the Composer input after replacing a draft
- * with its translation, letting the user restore the original draft in one click.
- */
 export function DraftTranslateUndoChip({
   visible,
   isLocked = false,
@@ -194,10 +190,6 @@ export function DraftTranslateUndoChip({
   );
 }
 
-/**
- * Self-contained inline Pre-Send Draft Translation preview bar designed to sit
- * directly above the Composer textarea.
- */
 export function DraftTranslateBar({
   open,
   sourceText,
@@ -312,7 +304,6 @@ export function DraftTranslateBar({
         color: "var(--text-primary)",
       }}
     >
-      {/* Header row: language selector, engine toggle, AI tone toggle, retranslate & close */}
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span
@@ -358,7 +349,6 @@ export function DraftTranslateBar({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {/* Engine switcher: DeepL / AI */}
           <div
             role="group"
             aria-label={l.engineGroupAriaLabel}
@@ -401,7 +391,6 @@ export function DraftTranslateBar({
             </button>
           </div>
 
-          {/* Tone toggle when AI engine is selected */}
           {engine === "ai" && !relayEnabled && (
             <div
               role="group"
@@ -443,7 +432,6 @@ export function DraftTranslateBar({
             </div>
           )}
 
-          {/* Translate / Retranslate button */}
           <button
             type="button"
             data-testid="draft-translate-retranslate-btn"
@@ -476,7 +464,6 @@ export function DraftTranslateBar({
             <span>{translateActionLabel}</span>
           </button>
 
-          {/* Close button */}
           <button
             type="button"
             data-testid="draft-translate-close-btn"
@@ -492,7 +479,6 @@ export function DraftTranslateBar({
         </div>
       </div>
 
-      {/* Error or unconfigured setup banner */}
       {bannerMessage && (
         <div
           data-testid="draft-translate-banner"
@@ -530,7 +516,6 @@ export function DraftTranslateBar({
         </div>
       )}
 
-      {/* Editable translated text area with inline loading overlay */}
       <div className="relative">
         <textarea
           data-testid="draft-translate-textarea"
@@ -570,7 +555,6 @@ export function DraftTranslateBar({
         )}
       </div>
 
-      {/* Action footer row */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2 text-[11px]" style={{ color: "var(--text-secondary)" }}>
           {undoOriginalDraft && onUndoReplaceDraft ? (

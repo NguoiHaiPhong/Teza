@@ -1,9 +1,3 @@
-//! Detached multi-window chat ("pop-out") management.
-//!
-//! Allows users to open up to `MAX_CHAT_POPOUT_WINDOWS` independent OS chat windows
-//! simultaneously (one deterministic window per `thread_id`), with clean lifecycle sync
-//! across logout, passcode lock, app quit, and DragDrop allowlisting.
-
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 use crate::commands::chat::ensure_not_passcode_locked;
@@ -29,10 +23,6 @@ fn fnv1a_64_hex(input: &str) -> String {
     format!("{hash:016x}")
 }
 
-/// Deterministic, Tauri-v2-safe window label for a conversation `thread_id`.
-///
-/// Re-opening the same `thread_id` maps to the exact same label so existing pop-out
-/// windows are focused instead of duplicated.
 pub(crate) fn chat_popout_window_label(thread_id: &str) -> String {
     let trimmed = thread_id.trim();
     let is_simple_safe = !trimmed.is_empty()
@@ -81,7 +71,6 @@ pub(crate) fn build_chat_popout_url(thread_id: &str, title: Option<&str>) -> Str
         percent_encode_query_value(thread_id.trim())
     );
     if let Some(clean_title) = title.map(str::trim).filter(|s| !s.is_empty()) {
-        // Cap query-param hint length so URL stays compact; full title refreshes from SQLite.
         let truncated: String = clean_title.chars().take(80).collect();
         url.push_str("&title=");
         url.push_str(&percent_encode_query_value(&truncated));
@@ -89,7 +78,6 @@ pub(crate) fn build_chat_popout_url(thread_id: &str, title: Option<&str>) -> Str
     url
 }
 
-/// Immediately closes all open `chat-popout-*` windows (used on logout, passcode lock, and quit).
 pub(crate) fn close_all_chat_popout_windows(app: &AppHandle) {
     for (label, win) in app.webview_windows() {
         if is_chat_popout_label(&label) {
@@ -162,7 +150,6 @@ pub(crate) async fn open_chat_popout_window(
         builder = builder.icon(icon).map_err(|e| e.to_string())?;
     }
 
-    // Cascade slightly relative to main window so multiple pop-out windows are immediately visible.
     let mut positioned = false;
     if let Some(main_win) = app.get_window("main") {
         if let (Ok(pos), Ok(scale)) = (main_win.outer_position(), main_win.scale_factor()) {
@@ -227,7 +214,6 @@ mod tests {
         assert!(!is_chat_popout_label("main"));
         assert!(!is_chat_popout_label("teza-notify"));
 
-        // Special characters and long IDs always produce valid hashed labels
         let weird = chat_popout_window_label("grp:foo/bar?baz=1&x=2");
         assert!(is_chat_popout_label(&weird));
         assert!(weird

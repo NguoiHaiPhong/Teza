@@ -46,17 +46,14 @@ test("findMonitorBoxForPoint handles negative left monitor coordinates and neare
   const vw = 1920 + 2560;
   const vh = 1440;
 
-  // Point on left monitor (virtual x=400 -> screen x=-1520)
   const leftHit = findMonitorBoxForPoint(monitors, vx, vy, vw, vh, 400, 500);
   assert.equal(leftHit.index, 0);
   assert.deepEqual(leftHit.box, { x: 0, y: 0, w: 1920, h: 1080 });
 
-  // Point on primary monitor (virtual x=2200 -> screen x=280)
   const rightHit = findMonitorBoxForPoint(monitors, vx, vy, vw, vh, 2200, 1200);
   assert.equal(rightHit.index, 1);
   assert.deepEqual(rightHit.box, { x: 1920, y: 0, w: 2560, h: 1440 });
 
-  // Point in dead zone beneath shorter left monitor snaps to nearest monitor
   const deadZone = findMonitorBoxForPoint(monitors, vx, vy, vw, vh, 200, 1250);
   assert.equal(deadZone.index, 0);
 });
@@ -64,13 +61,11 @@ test("findMonitorBoxForPoint handles negative left monitor coordinates and neare
 test("computeFloatingToolbarLayout places below, flips above with sub-bar, and docks on full screen", () => {
   const monitor = { x: 0, y: 0, w: 1920, h: 1080 };
 
-  // Plenty of room below
   const normal = computeFloatingToolbarLayout({ x: 300, y: 200, w: 600, h: 300 }, monitor, 520, 44, 40);
   assert.equal(normal.subBarPlacement, "below");
   assert.equal(normal.top, 508);
   assert.equal(normal.left, 380);
 
-  // Near bottom of screen -> flips cleanly above selection without overlapping it
   const nearBottom = computeFloatingToolbarLayout(
     { x: 300, y: 700, w: 600, h: 350 },
     monitor,
@@ -79,10 +74,8 @@ test("computeFloatingToolbarLayout places below, flips above with sub-bar, and d
     40,
   );
   assert.equal(nearBottom.subBarPlacement, "above");
-  // totalH = 44 + 40 + 6 = 90; container ends at sel.y - 8 = 692 -> top = 602
   assert.equal(nearBottom.top, 602);
 
-  // Full-monitor selection -> docks inside bottom-right cleanly inside margins
   const full = computeFloatingToolbarLayout({ x: 0, y: 0, w: 1920, h: 1080 }, monitor, 520, 44, 40);
   assert.equal(full.subBarPlacement, "above");
   assert.ok(full.top >= 10 && full.top + 90 <= 1070);
@@ -123,10 +116,9 @@ test("rgbToHex formats and clamps RGB components cleanly", () => {
   assert.equal(rgbToHex(-5, 16, 300), "#0010FF");
 });
 
-test("computeBottomActionToolbarLayout and computeRightDrawingToolbarLayout match Zalo PC right+bottom edges without collision", () => {
+test("computeBottomActionToolbarLayout and computeRightDrawingToolbarLayout dock right+bottom edges without collision", () => {
   const monitor = { x: 0, y: 0, w: 1920, h: 1080 };
 
-  // Normal mid-screen selection: right edge vertical draw bar + bottom edge horizontal action bar
   const sel = { x: 400, y: 200, w: 600, h: 400 };
   const bottom = computeBottomActionToolbarLayout(sel, monitor, 400, 42);
   assert.equal(bottom.placement, "below");
@@ -136,18 +128,16 @@ test("computeBottomActionToolbarLayout and computeRightDrawingToolbarLayout matc
   const right = computeRightDrawingToolbarLayout(sel, monitor, 42, 326, 38, 246, bottom);
   assert.equal(right.placement, "right");
   assert.equal(right.left, 1008);
-  assert.equal(right.top, 274); // bottom-aligned to sel.y + sel.h = 600 -> 600 - 326
+  assert.equal(right.top, 274);
   assert.equal(right.subBar.side, "right");
   assert.equal(right.subBar.left, 1056);
 
-  // Near right edge: vertical draw bar flips to left edge of selection
   const rightEdgeSel = { x: 1400, y: 200, w: 500, h: 400 };
   const flipped = computeRightDrawingToolbarLayout(rightEdgeSel, monitor, 42, 326, 38, 246, bottom);
   assert.equal(flipped.placement, "left");
   assert.equal(flipped.left, 1350);
   assert.equal(flipped.subBar.side, "left");
 
-  // Full-monitor selection: both bars dock inside without overlapping vertically
   const fullSel = { x: 0, y: 0, w: 1920, h: 1080 };
   const fullBottom = computeBottomActionToolbarLayout(fullSel, monitor, 400, 42);
   const fullRight = computeRightDrawingToolbarLayout(fullSel, monitor, 42, 326, 38, 246, fullBottom);
@@ -158,7 +148,6 @@ test("computeBottomActionToolbarLayout and computeRightDrawingToolbarLayout matc
 });
 
 test("renderAnnotationOp mosaic respects active CanvasRenderingContext2D translation transform", () => {
-  // Simulate a 400x300 backing canvas translated by (100, 80) for a 100x100 selection crop
   const backingW = 400;
   const backingH = 300;
   const calls: { kind: "get" | "put"; x: number; y: number; w: number; h: number }[] = [];
@@ -168,7 +157,6 @@ test("renderAnnotationOp mosaic respects active CanvasRenderingContext2D transla
     getImageData: (x: number, y: number, w: number, h: number) => {
       calls.push({ kind: "get", x, y, w, h });
       const data = new Uint8ClampedArray(w * h * 4);
-      // Fill checkerboard pixels so averaging alters pixel values
       for (let i = 0; i < w * h; i += 1) {
         const v = i % 2 === 0 ? 20 : 220;
         data[i * 4] = v;
@@ -180,7 +168,6 @@ test("renderAnnotationOp mosaic respects active CanvasRenderingContext2D transla
     },
     putImageData: (imgData: { data: Uint8ClampedArray; width: number; height: number }, x: number, y: number) => {
       calls.push({ kind: "put", x, y, w: imgData.width, h: imgData.height });
-      // Verify pixels were actually averaged to ~120 instead of raw 20/220
       assert.equal(imgData.data[0], 120);
       assert.equal(imgData.data[4], 120);
     },
@@ -201,7 +188,7 @@ test("renderAnnotationOp mosaic respects active CanvasRenderingContext2D transla
   ]);
 });
 
-test("captureHotkeys defaults avoid Zalo PC Ctrl+Alt+S and validate/match/record shortcuts cleanly", () => {
+test("captureHotkeys defaults avoid Ctrl+Alt+S conflict and validate/match/record shortcuts cleanly", () => {
   assert.equal(DEFAULT_CAPTURE_HIDE_HOTKEY, "Ctrl+Shift+S");
   assert.equal(DEFAULT_CAPTURE_INCLUDE_HOTKEY, "Ctrl+Alt+D");
   assert.equal(formatHotkeyDisplay("shift+ctrl+s"), "Ctrl + Shift + S");

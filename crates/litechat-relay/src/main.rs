@@ -1,8 +1,3 @@
-//! Lightweight dual-protocol (SOCKS5h + HTTP CONNECT) relay server for `litechat`.
-//!
-//! Designed to run on a Windows 10/11 or Linux bridge machine (`10.7.12.233`) so internal
-//! workstations without Internet access can run `litechat` through a single authenticated port.
-
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -37,7 +32,6 @@ const MAX_DNS_CNAME_HOPS: usize = 4;
 const TUNNEL_COPY_BUFFER_BYTES: usize = 64 * 1024;
 
 const DEFAULT_ALLOWED_SUFFIXES: &[&str] = &[
-    // Official Zalo / VNG domains (kept synchronized with zalo-core::session::ALLOWED_MEDIA_HOST_SUFFIXES)
     "zalo.me",
     "zaloapp.com",
     "zdn.vn",
@@ -58,7 +52,6 @@ const DEFAULT_ALLOWED_SUFFIXES: &[&str] = &[
     "dlmd.me",
     "mdchat.vn",
     "mdchat.me",
-    // Translation (DeepL) & updater / ZeroClaw download endpoints
     "api-free.deepl.com",
     "api.deepl.com",
     "github.com",
@@ -130,8 +123,6 @@ impl RelayServerConfig {
     }
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 used for fixed-length constant-time credential verification
-/// without leaking stored secret length via loop iteration count.
 fn sha256_bytes(chunks: &[&[u8]]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -264,7 +255,6 @@ fn is_valid_target_host(host: &str) -> bool {
     if bare_ip.parse::<IpAddr>().is_ok() {
         return true;
     }
-    // RFC 1123 hostname (allowing optional single trailing root dot)
     let dns = host.strip_suffix('.').unwrap_or(host);
     if dns.is_empty() || dns.len() > 253 {
         return false;
@@ -285,25 +275,23 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
-            octets[0] == 0 // "this network" 0.0.0.0/8 (RFC 1122 / RFC 6890)
+            octets[0] == 0
                 || v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_multicast()
                 || v4.is_broadcast()
                 || v4.is_unspecified()
-                || (octets[0] == 100 && (octets[1] & 0xC0) == 64) // CGNAT 100.64.0.0/10
-                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0) // IETF protocol 192.0.0.0/24
-                || (octets[0] == 198 && (octets[1] & 0xFE) == 18) // Benchmarking 198.18.0.0/15
-                || (octets[0] & 0xF0) == 240 // Reserved 240.0.0.0/4
+                || (octets[0] == 100 && (octets[1] & 0xC0) == 64)
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 198 && (octets[1] & 0xFE) == 18)
+                || (octets[0] & 0xF0) == 240
         }
         IpAddr::V6(v6) => {
-            // Covers both deprecated IPv4-compatible (::/96) and IPv4-mapped (::ffff:0:0/96)
             if let Some(v4) = v6.to_ipv4() {
                 return is_forbidden_ip(IpAddr::V4(v4));
             }
             let segs = v6.segments();
-            // SIIT IPv4-translated prefix ::ffff:0:0:0/96 (RFC 2765 / RFC 6890)
             if segs[0] == 0
                 && segs[1] == 0
                 && segs[2] == 0
@@ -314,12 +302,10 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
                 let v4 = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
                 return is_forbidden_ip(IpAddr::V4(v4));
             }
-            // 6to4 prefix 2002::/16 (RFC 3056) embeds IPv4 in segs[1..=2]
             if segs[0] == 0x2002 {
                 let v4 = Ipv4Addr::from((u32::from(segs[1]) << 16) | u32::from(segs[2]));
                 return is_forbidden_ip(IpAddr::V4(v4));
             }
-            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) and local-use 64:ff9b:1::/48 (RFC 8215)
             if segs[0] == 0x0064
                 && segs[1] == 0xff9b
                 && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
@@ -330,10 +316,10 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
             v6.is_loopback()
                 || v6.is_multicast()
                 || v6.is_unspecified()
-                || ((segs[0] & 0xfe00) == 0xfc00) // ULA fc00::/7
-                || ((segs[0] & 0xffc0) == 0xfe80) // link-local fe80::/10
-                || ((segs[0] & 0xffc0) == 0xfec0) // deprecated site-local fec0::/10
-                || (segs[0] == 0x2001 && segs[1] == 0x0000) // Teredo 2001::/32
+                || ((segs[0] & 0xfe00) == 0xfc00)
+                || ((segs[0] & 0xffc0) == 0xfe80)
+                || ((segs[0] & 0xffc0) == 0xfec0)
+                || (segs[0] == 0x2001 && segs[1] == 0x0000)
         }
     }
 }
@@ -427,11 +413,11 @@ fn build_dns_query(host: &str, qtype: u16, txid: u16) -> Result<Vec<u8>> {
     }
     let mut pkt = Vec::with_capacity(32 + clean.len());
     pkt.extend_from_slice(&txid.to_be_bytes());
-    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // standard recursive query (RD=1)
-    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
 
     for label in clean.split('.') {
         if label.is_empty() || label.len() > 63 {
@@ -442,7 +428,7 @@ fn build_dns_query(host: &str, qtype: u16, txid: u16) -> Result<Vec<u8>> {
     }
     pkt.push(0);
     pkt.extend_from_slice(&qtype.to_be_bytes());
-    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    pkt.extend_from_slice(&1u16.to_be_bytes());
     Ok(pkt)
 }
 
@@ -541,8 +527,6 @@ fn os_random_u16() -> Option<u16> {
     }
 
     let mut buf = [0u8; 2];
-    // SAFETY: `buf` is a valid 2-byte writable buffer; `h_algorithm` is NULL when
-    // `BCRYPT_USE_SYSTEM_PREFERRED_RNG` is set per Windows CNG specification.
     let status = unsafe {
         BCryptGenRandom(
             null_mut(),
@@ -1065,8 +1049,6 @@ async fn reply_and_close(stream: &mut TcpStream, bytes: &[u8]) {
         let _ = stream.shutdown().await;
     })
     .await;
-    // Drain small unread request bytes (e.g. SOCKS5 dst addr or HTTP body) so Windows
-    // Winsock does not emit TCP RST on closesocket() before the client reads the reply.
     let mut drain = [0u8; 512];
     let _ = tokio::time::timeout(Duration::from_millis(25), stream.read(&mut drain)).await;
 }
@@ -1416,7 +1398,6 @@ async fn handle_http_connect(
     )
     .await
     .context("Timeout gửi phản hồi HTTP CONNECT")??;
-    // Keep BufReader around TcpStream so any pipelined bytes read during header parsing are preserved.
     let _ = copy_bidirectional_with_idle_timeout(&mut reader, &mut outbound, TUNNEL_IDLE_TIMEOUT)
         .await;
     Ok(())
@@ -1697,7 +1678,6 @@ mod tests {
         };
         let (_, relay_addr) = spawn_echo_and_relay(cfg).await;
 
-        // Missing auth -> 407
         let mut s407 = TcpStream::connect(relay_addr).await.unwrap();
         s407.write_all(b"CONNECT chat.zalo.me:443 HTTP/1.1\r\nHost: chat.zalo.me:443\r\n\r\n")
             .await
@@ -1706,7 +1686,6 @@ mod tests {
         let n = s407.read(&mut buf).await.unwrap();
         assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("407"));
 
-        // Non-CONNECT verb -> 405
         let mut s405 = TcpStream::connect(relay_addr).await.unwrap();
         s405.write_all(b"GET https://chat.zalo.me/ HTTP/1.1\r\n\r\n")
             .await
@@ -1714,7 +1693,6 @@ mod tests {
         let n = s405.read(&mut buf).await.unwrap();
         assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("405"));
 
-        // Disallowed target with valid auth -> 403
         let auth = B64.encode("lite:secret");
         let mut s403 = TcpStream::connect(relay_addr).await.unwrap();
         let req403 = format!(
@@ -1724,7 +1702,6 @@ mod tests {
         let n = s403.read(&mut buf).await.unwrap();
         assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("403"));
 
-        // Pipelined CONNECT + payload must preserve early payload bytes in BufReader
         let pipe_cfg = RelayServerConfig {
             username: "lite".into(),
             password: "secret".into(),
@@ -1756,7 +1733,6 @@ mod tests {
         };
         let (echo_addr, relay_addr) = spawn_echo_and_relay(cfg).await;
 
-        // Wrong password -> auth failure [0x01, 0x01]
         let mut bad_auth = TcpStream::connect(relay_addr).await.unwrap();
         bad_auth.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
         let mut rep = [0u8; 2];
@@ -1766,7 +1742,6 @@ mod tests {
         bad_auth.read_exact(&mut rep).await.unwrap();
         assert_eq!(rep, [0x01, 0x01]);
 
-        // IPv4-mapped IPv6 loopback (::ffff:127.0.0.1) blocked when allow_private_targets = false
         let mut mapped = TcpStream::connect(relay_addr).await.unwrap();
         mapped.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
         mapped.read_exact(&mut rep).await.unwrap();
@@ -1782,7 +1757,6 @@ mod tests {
         mapped.read_exact(&mut conn_rep).await.unwrap();
         assert_ne!(conn_rep[1], 0x00);
 
-        // Non-CONNECT command (0x02 BIND) rejected with 0x07
         let mut bad_cmd = TcpStream::connect(relay_addr).await.unwrap();
         bad_cmd.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
         bad_cmd.read_exact(&mut rep).await.unwrap();
@@ -1827,7 +1801,6 @@ mod tests {
         };
         let (echo_addr, relay_addr) = spawn_echo_and_relay(cfg).await;
 
-        // 1. SOCKS5 with auth
         let mut s = TcpStream::connect(relay_addr).await.unwrap();
         s.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
         let mut rep = [0u8; 2];
@@ -1849,7 +1822,6 @@ mod tests {
         s.read_exact(&mut echo).await.unwrap();
         assert_eq!(&echo, b"ping-socks5");
 
-        // 2. HTTP CONNECT with auth
         let mut h = TcpStream::connect(relay_addr).await.unwrap();
         let auth = B64.encode("lite:secret");
         let connect_req = format!(
@@ -1894,30 +1866,26 @@ mod tests {
         assert!(build_dns_query("", 1, 1).is_err());
         assert!(build_dns_query("bad..host", 1, 1).is_err());
 
-        // Craft DNS response containing: 1 Question (chat.zalo.me) + CNAME (compressed pointer) + two A records
         let mut resp = q.clone();
-        resp[2] = 0x81; // QR=1, RD=1
-        resp[3] = 0x80; // RA=1, RCODE=0
-        resp[6..8].copy_from_slice(&3u16.to_be_bytes()); // ANCOUNT = 3
-        // Answer 1: CNAME -> alias.zalo.me (TTL 120)
-        resp.extend_from_slice(&[0xC0, 0x0C]); // compressed name -> offset 12
-        resp.extend_from_slice(&5u16.to_be_bytes()); // CNAME
-        resp.extend_from_slice(&1u16.to_be_bytes()); // IN
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[6..8].copy_from_slice(&3u16.to_be_bytes());
+        resp.extend_from_slice(&[0xC0, 0x0C]);
+        resp.extend_from_slice(&5u16.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes());
         resp.extend_from_slice(&120u32.to_be_bytes());
-        let cname_target = b"\x05alias\xC0\x11"; // "alias." + pointer to "zalo.me"
+        let cname_target = b"\x05alias\xC0\x11";
         resp.extend_from_slice(&(cname_target.len() as u16).to_be_bytes());
         resp.extend_from_slice(cname_target);
-        // Answer 2: A 49.213.95.122 (TTL 45)
         resp.extend_from_slice(&[0xC0, 0x0C]);
-        resp.extend_from_slice(&1u16.to_be_bytes()); // A
-        resp.extend_from_slice(&1u16.to_be_bytes()); // IN
+        resp.extend_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes());
         resp.extend_from_slice(&45u32.to_be_bytes());
         resp.extend_from_slice(&4u16.to_be_bytes());
         resp.extend_from_slice(&[49, 213, 95, 122]);
-        // Answer 3: A 49.213.95.137 (TTL 90)
         resp.extend_from_slice(&[0xC0, 0x0C]);
-        resp.extend_from_slice(&1u16.to_be_bytes()); // A
-        resp.extend_from_slice(&1u16.to_be_bytes()); // IN
+        resp.extend_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes());
         resp.extend_from_slice(&90u32.to_be_bytes());
         resp.extend_from_slice(&4u16.to_be_bytes());
         resp.extend_from_slice(&[49, 213, 95, 137]);
@@ -1932,10 +1900,8 @@ mod tests {
                 "49.213.95.137".parse::<IpAddr>().unwrap(),
             ]
         );
-        // Case-insensitive + trailing dot QNAME still matches cleanly
         assert!(parse_dns_response(&resp, 0x1234, "CHAT.ZALO.ME.", 1).is_ok());
 
-        // Mismatched TXID, truncated packet, mismatched QNAME, mismatched QTYPE, and bad QDCOUNT must fail
         assert!(parse_dns_response(&resp, 0x9999, "chat.zalo.me", 1).is_err());
         assert!(parse_dns_response(&resp[..8], 0x1234, "chat.zalo.me", 1).is_err());
         assert!(parse_dns_response(&resp, 0x1234, "other.zalo.me", 1).is_err());
@@ -1946,7 +1912,6 @@ mod tests {
         assert!(parse_dns_response(&bad_qdcount, 0x1234, "chat.zalo.me", 1).is_err());
 
         let mut bad_qclass = resp.clone();
-        // QCLASS sits immediately after QNAME (offset 26) + QTYPE (2 bytes) = offset 28..30
         bad_qclass[28..30].copy_from_slice(&3u16.to_be_bytes());
         assert!(parse_dns_response(&bad_qclass, 0x1234, "chat.zalo.me", 1).is_err());
     }
@@ -1961,7 +1926,6 @@ mod tests {
         assert!(!all_same, "DNS TXID must not be constant: {draws:?}");
         assert!(!all_seq, "DNS TXID must not be sequential: {draws:?}");
 
-        // LITECHAT_RELAY_PASS sets auth without needing --pass CLI flag
         let args_env = vec![
             "litechat-relay".to_string(),
             "--allow-all".to_string(),
@@ -1979,14 +1943,12 @@ mod tests {
         assert!(cfg_env.verify_credentials("relay_user", "env_secret_pw"));
         assert!(startup_security_warnings(&cfg_env, &cfg_env.listen, false).is_empty());
 
-        // --allow-all on non-loopback without auth triggers open-proxy warning
         let cfg_open = parse_config_with(&args_env, |_| None).unwrap();
         let open_warns = startup_security_warnings(&cfg_open, "0.0.0.0:1088", false);
         assert_eq!(open_warns.len(), 1);
         assert!(open_warns[0].contains("--allow-all"));
         assert!(open_warns[0].contains("LITECHAT_RELAY_PASS"));
 
-        // Loopback binds do not trigger non-loopback open-proxy warning
         assert!(is_loopback_bind("127.0.0.1:1088"));
         assert!(is_loopback_bind("[::1]:1088"));
         assert!(is_loopback_bind("localhost:1088"));
@@ -1995,7 +1957,6 @@ mod tests {
         assert!(!is_loopback_bind("10.7.12.233:1088"));
         assert!(startup_security_warnings(&cfg_open, "127.0.0.1:1088", false).is_empty());
 
-        // --pass CLI flag emits warning advising LITECHAT_RELAY_PASS
         let args_cli_pass = vec![
             "litechat-relay".to_string(),
             "--user".to_string(),
@@ -2027,7 +1988,7 @@ mod tests {
                     reply.extend_from_slice(&[0xC0, 0x0C]);
                     reply.extend_from_slice(&1u16.to_be_bytes());
                     reply.extend_from_slice(&1u16.to_be_bytes());
-                    reply.extend_from_slice(&15u32.to_be_bytes()); // TTL 15 -> clamped to min 30
+                    reply.extend_from_slice(&15u32.to_be_bytes());
                     reply.extend_from_slice(&4u16.to_be_bytes());
                     reply.extend_from_slice(&[49, 213, 95, 122]);
                     let _ = dns_sock.send_to(&reply, peer).await;
@@ -2154,7 +2115,6 @@ mod tests {
         };
         let (_, relay_addr) = spawn_echo_and_relay(cfg).await;
 
-        // 1. Oversized request line without '\n' rejected before auth with 431
         let mut s_req = TcpStream::connect(relay_addr).await.unwrap();
         let huge_req_line = vec![b'A'; MAX_HTTP_HEADER_BYTES + 64];
         s_req.write_all(&huge_req_line).await.unwrap();
@@ -2166,7 +2126,6 @@ mod tests {
         let resp = std::str::from_utf8(&buf[..n]).unwrap();
         assert!(resp.contains("431"), "expected 431, got: {resp}");
 
-        // 2. Valid request line followed by oversized header without '\n' rejected with 431
         let mut s_hdr = TcpStream::connect(relay_addr).await.unwrap();
         let mut payload = b"CONNECT chat.zalo.me:443 HTTP/1.1\r\nX-Huge: ".to_vec();
         payload.extend(std::iter::repeat_n(b'B', MAX_HTTP_HEADER_BYTES));
@@ -2178,7 +2137,6 @@ mod tests {
         let resp = std::str::from_utf8(&buf[..n]).unwrap();
         assert!(resp.contains("431"), "expected 431, got: {resp}");
 
-        // 3. Multiple headers <= 64 count but > MAX_HTTP_HEADER_BYTES total rejected with 431
         let mut s_multi = TcpStream::connect(relay_addr).await.unwrap();
         let mut multi = b"CONNECT chat.zalo.me:443 HTTP/1.1\r\n".to_vec();
         let one_hdr = format!("X-Pad: {}\r\n", "C".repeat(500));
@@ -2206,15 +2164,14 @@ mod tests {
 
     #[tokio::test]
     async fn parse_dns_response_extracts_cname_and_udp_dns_follows_cname_only_chain() {
-        // 1. Unit check: CNAME-only response (no glued A record) extracts target CNAME cleanly
         let q = build_dns_query("file-stal-9-te-vnso-pt-25.flchat.vn", 1, 0x4242).unwrap();
         let mut cname_only = q.clone();
         cname_only[2] = 0x81;
         cname_only[3] = 0x80;
         cname_only[6..8].copy_from_slice(&1u16.to_be_bytes());
         cname_only.extend_from_slice(&[0xC0, 0x0C]);
-        cname_only.extend_from_slice(&5u16.to_be_bytes()); // CNAME
-        cname_only.extend_from_slice(&1u16.to_be_bytes()); // IN
+        cname_only.extend_from_slice(&5u16.to_be_bytes());
+        cname_only.extend_from_slice(&1u16.to_be_bytes());
         cname_only.extend_from_slice(&75u32.to_be_bytes());
         let rdata = encode_dns_labels("edge-1.flchat.me");
         cname_only.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
@@ -2231,7 +2188,6 @@ mod tests {
         assert_eq!(parsed.cnames, vec!["edge-1.flchat.me".to_string()]);
         assert_eq!(parsed.min_ttl, 75);
 
-        // 2. End-to-end mock UDP DNS returning 2 CNAME-only hops then final A record
         let dns_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let dns_addr = dns_sock.local_addr().unwrap();
         tokio::spawn(async move {
@@ -2290,12 +2246,10 @@ mod tests {
 
     #[tokio::test]
     async fn outbound_error_distinguishes_policy_denied_403_0x02_from_upstream_failed_502_0x04() {
-        // Reserve and immediately release a loopback TCP port so connections to it fail immediately (ECONNREFUSED).
         let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_port = closed_listener.local_addr().unwrap().port();
         drop(closed_listener);
 
-        // 1. Direct connect_outbound classification
         let allowlist_cfg = RelayServerConfig::default();
         let denied = connect_outbound("blocked.example", 443, &allowlist_cfg)
             .await
@@ -2312,7 +2266,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(upstream, OutboundError::UpstreamFailed(_)));
 
-        // 2. End-to-end SOCKS5 & HTTP CONNECT replies for PolicyDenied (0x02 / 403)
         let (_, policy_relay) = spawn_echo_and_relay(RelayServerConfig {
             allow_all: false,
             allow_private_targets: false,
@@ -2320,7 +2273,6 @@ mod tests {
         })
         .await;
 
-        // SOCKS5 PolicyDenied -> 0x02
         let mut s_denied = TcpStream::connect(policy_relay).await.unwrap();
         s_denied.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         let mut rep = [0u8; 2];
@@ -2335,7 +2287,6 @@ mod tests {
         s_denied.read_exact(&mut conn_rep).await.unwrap();
         assert_eq!(conn_rep[1], 0x02);
 
-        // HTTP CONNECT PolicyDenied -> 403
         let mut h_denied = TcpStream::connect(policy_relay).await.unwrap();
         h_denied
             .write_all(b"CONNECT blocked.example:443 HTTP/1.1\r\nHost: blocked.example:443\r\n\r\n")
@@ -2345,10 +2296,8 @@ mod tests {
         let n = h_denied.read(&mut buf).await.unwrap();
         assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("403 Forbidden"));
 
-        // 3. End-to-end SOCKS5 & HTTP CONNECT replies for UpstreamFailed (0x04 / 502)
         let (_, upstream_relay) = spawn_echo_and_relay(open_cfg).await;
 
-        // SOCKS5 UpstreamFailed -> 0x04
         let mut s_up = TcpStream::connect(upstream_relay).await.unwrap();
         s_up.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         s_up.read_exact(&mut rep).await.unwrap();
@@ -2359,7 +2308,6 @@ mod tests {
         s_up.read_exact(&mut conn_rep).await.unwrap();
         assert_eq!(conn_rep[1], 0x04);
 
-        // HTTP CONNECT UpstreamFailed -> 502
         let mut h_up = TcpStream::connect(upstream_relay).await.unwrap();
         let connect_closed = format!(
             "CONNECT 127.0.0.1:{closed_port} HTTP/1.1\r\nHost: 127.0.0.1:{closed_port}\r\n\r\n"
@@ -2372,27 +2320,21 @@ mod tests {
     #[test]
     fn is_forbidden_ip_blocks_ipv6_transition_and_reserved_ipv4_ranges() {
         for forbidden in [
-            // IPv4-compatible ::/96
             "::127.0.0.1",
             "::10.0.0.1",
             "::169.254.169.254",
             "::192.168.1.1",
-            // SIIT ::ffff:0:0:0/96 with internal embedded IPv4
             "::ffff:0:127.0.0.1",
             "::ffff:0:10.7.12.233",
             "::ffff:0:169.254.169.254",
-            // 6to4 2002::/16 with internal embedded IPv4
             "2002:7f00:0001::1",
             "2002:0a00:0001::1",
             "2002:a9fe:a9fe::1",
             "2002:c0a8:0101::1",
-            // Deprecated site-local fec0::/10
             "fec0::1",
             "feff::1",
-            // Teredo 2001::/32
             "2001::1",
             "2001:0:4136:e378:8000:63bf:3fff:fdd2",
-            // IPv4 benchmarking 198.18.0.0/15, reserved 240.0.0.0/4, IETF protocol 192.0.0.0/24
             "198.18.0.1",
             "198.19.255.254",
             "240.0.0.1",
@@ -2440,7 +2382,6 @@ mod tests {
 
     #[tokio::test]
     async fn copy_bidirectional_with_idle_timeout_closes_idle_and_keeps_active_alive() {
-        // 1. Silent tunnel times out promptly
         let (mut a1, _a2) = tokio::io::duplex(256);
         let (mut b1, _b2) = tokio::io::duplex(256);
         let started = Instant::now();
@@ -2450,7 +2391,6 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(2));
 
-        // 2. Active unidirectional stream stays alive past the idle timeout and completes cleanly
         let (mut left_srv, mut left_cli) = tokio::io::duplex(256);
         let (mut right_srv, mut right_cli) = tokio::io::duplex(256);
         let pump = tokio::spawn(async move {
@@ -2478,7 +2418,6 @@ mod tests {
 
     #[test]
     fn sha256_vectors_auth_timing_hostname_validation_and_log_sanitization() {
-        // NIST FIPS 180-4 SHA-256 test vectors
         let empty_hex: String = sha256_bytes(&[b""])
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -2507,7 +2446,6 @@ mod tests {
         assert!(!cfg.verify_credentials("admin", "short"));
         assert!(!cfg.verify_credentials("wrong", "short"));
 
-        // Control chars / ANSI escapes / invalid labels rejected even with allow_all=true
         for bad_host in [
             "chat.zalo.me\r\nFAKE",
             "chat.zalo.me\n[RELAY] ok",

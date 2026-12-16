@@ -1,8 +1,3 @@
-//! Standalone Teza Mini Apps sandbox runtime, SDK assets, built-ins, AI draft linter,
-//! `.teza-app` packer/unpacker, `teza-app://` protocol resolver, `net_proxy`, and zero-server
-//! Group Storage Drivers (`SharedFolderDriver` & `ZaloNativeDriver`).
-
-// Public APIs are wired into Tauri commands and MCP bridge during the integration wave.
 #![allow(dead_code)]
 
 pub mod builtins;
@@ -134,7 +129,6 @@ mod tests {
         let nas_dir = root.join("nas");
         let drafts = DraftWorkspace::from_data_dir(&data_dir);
 
-        // 1. Author a valid group draft inside isolated `ai_workspace/miniapps/ot-custom`.
         drafts
             .write_draft_file(
                 "ot-custom",
@@ -181,7 +175,6 @@ mod tests {
         assert!(lint.valid, "{:?}", lint.errors);
         assert!(lint.warnings.is_empty(), "{:?}", lint.warnings);
 
-        // 2. Preview draft via `teza-app://_draft/ot-custom/index.html`.
         let resolver = MiniAppProtocolResolver::from_data_dir(&data_dir);
         let preview_resp = resolver.resolve_request(
             "http://teza-app.localhost/_draft/ot-custom/index.html?token=preview_tok_001",
@@ -192,7 +185,6 @@ mod tests {
         assert!(preview_html.contains("window.__TEZA_CHANNEL_TOKEN__=\"preview_tok_001\""));
         assert!(preview_html.contains("http://teza-app.localhost/_sdk/teza-ui.css"));
 
-        // 3. Pack draft to `.teza-app`, submit to SharedFolderDriver, approve as Admin, unpack, and serve.
         let pkg_out = root.join("ot-custom.teza-app");
         let packed_info = pack_draft_to_teza_app(&drafts.draft_dir("ot-custom").unwrap(), &pkg_out).unwrap();
         let pkg_bytes = fs::read(&pkg_out).unwrap();
@@ -220,7 +212,6 @@ mod tests {
             .unwrap();
         assert_eq!(approved.sha256, packed_info.sha256);
 
-        // Unpack verified package into installed directory and serve via protocol resolver.
         let install_dest = resolver.installed_apps_dir().join("vn.teza.ot-custom");
         let unpacked =
             unpack_teza_app_to_dir(&pkg_out, &install_dest, Some(&approved.sha256)).unwrap();

@@ -1,5 +1,3 @@
-//! Native Windows clipboard helper for reliable text and image copying without WebView2 gesture limits.
-
 pub fn copy_text_native(text: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -48,26 +46,26 @@ pub fn rgba_to_dib_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>
     }
 
     let mut out = Vec::with_capacity(40 + expected);
-    out.extend_from_slice(&40u32.to_le_bytes()); // biSize
-    out.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
-    out.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight (positive = bottom-up)
-    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
-    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
-    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
-    out.extend_from_slice(&(expected as u32).to_le_bytes()); // biSizeImage
-    out.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
-    out.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
-    out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
-    out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(expected as u32).to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
 
     let row_bytes = (width as usize) * 4;
     for y in (0..height as usize).rev() {
         let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
         for px in row.as_chunks::<4>().0 {
-            out.push(px[2]); // B
-            out.push(px[1]); // G
-            out.push(px[0]); // R
-            out.push(px[3]); // A
+            out.push(px[2]);
+            out.push(px[1]);
+            out.push(px[0]);
+            out.push(px[3]);
         }
     }
     Ok(out)
@@ -195,12 +193,11 @@ mod tests {
 
     #[test]
     fn rgba_to_dib_builds_bottom_up_bgra_header() {
-        // 2x2 RGBA: top row = red, green; bottom row = blue, white
         let rgba = [
-            255, 0, 0, 255, // (0,0) top-left red
-            0, 255, 0, 255, // (1,0) top-right green
-            0, 0, 255, 255, // (0,1) bottom-left blue
-            255, 255, 255, 128, // (1,1) bottom-right semi-white
+            255, 0, 0, 255,
+            0, 255, 0, 255,
+            0, 0, 255, 255,
+            255, 255, 255, 128,
         ];
         let dib = rgba_to_dib_bytes(2, 2, &rgba).unwrap();
         assert_eq!(dib.len(), 40 + 16);
@@ -208,10 +205,8 @@ mod tests {
         assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
         assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
         assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
-        // Bottom row appears first in bottom-up DIB: blue -> BGRA(255,0,0,255)
         assert_eq!(&dib[40..44], &[255, 0, 0, 255]);
         assert_eq!(&dib[44..48], &[255, 255, 255, 128]);
-        // Top row appears second: red -> BGRA(0,0,255,255)
         assert_eq!(&dib[48..52], &[0, 0, 255, 255]);
         assert_eq!(&dib[52..56], &[0, 255, 0, 255]);
     }

@@ -1,5 +1,3 @@
-//! Native voice and video call Tauri commands delegating to `crate::call::CallManager`.
-
 use tauri::{AppHandle, State};
 
 use crate::call;

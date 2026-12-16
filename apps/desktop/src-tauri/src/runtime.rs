@@ -1,5 +1,3 @@
-//! Account runtime lifecycle (`AccountRuntime` / `AppState`), shared DTOs, and WebSocket worker.
-
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -102,11 +100,6 @@ impl StickerRuntimeCache {
     }
 }
 
-/// Per-account isolated runtime boundary (inspired by `tdesktop`'s `Main::Domain`).
-///
-/// Groups every session, SQLite store/WAL reader, encrypted media vault, GDrive sync,
-/// WebSocket/QR task, call manager, scheduler, AI session guard, and monotonic delta
-/// epoch/sequence owned by the active Zalo account.
 pub struct AccountRuntime {
     pub session: Arc<Mutex<Session>>,
     pub store: Arc<Mutex<MessageStore>>,
@@ -136,8 +129,6 @@ impl AccountRuntime {
         self.account_epoch.load(Ordering::Acquire)
     }
 
-    /// Advance the account epoch on account bind/switch/logout/expiry so stale
-    /// in-flight `core://delta` envelopes from a prior session are discarded.
     pub fn bump_epoch(&self) -> u64 {
         self.account_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
@@ -146,9 +137,6 @@ impl AccountRuntime {
         self.delta_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    /// Returns `true` if a `threads_sync` for the exact `epoch` succeeded within `cooldown`,
-    /// allowing concurrent startup/duplicate callers queued behind `threads_sync_lock` to
-    /// serve the freshly synced SQLite store instead of issuing a redundant second network RPC.
     pub fn threads_sync_recently_completed(
         &self,
         epoch: u64,
@@ -172,8 +160,6 @@ impl AccountRuntime {
         *guard = Some((epoch, std::time::Instant::now()));
     }
 
-    /// Atomically claim the post-sync `preloadconvers` background slot for the active account
-    /// epoch so initial sync triggers once per session (and rate-limits repeated refreshes).
     pub fn try_claim_preload_convers_slot(&self, min_interval: std::time::Duration) -> bool {
         let epoch = self.current_epoch();
         let now = std::time::Instant::now();
@@ -281,12 +267,6 @@ pub(crate) fn forget_own_reaction_cli_id_in_buf(buf: &mut VecDeque<String>, cli_
     buf.retain(|existing| existing != &key);
 }
 
-/// Check whether an incoming WS reaction event `(event_cli_id, target_msg_id)` should be
-/// skipped (either because `event_cli_id` was pre-registered by our own local send before HTTP
-/// dispatch, or because `(event_cli_id, target_msg_id)` was already processed on a prior WS
-/// delivery). Keying replay dedup by `(event_cli_id, target_msg_id)` ensures multi-entry album
-/// reactions sharing a single outer `cliMsgId` apply to EVERY target photo instead of dropping
-/// entries 2..N.
 pub(crate) fn should_skip_ws_reaction_event_in_buf(
     buf: &mut VecDeque<String>,
     event_cli_id: &str,
@@ -312,8 +292,6 @@ pub(crate) fn should_skip_ws_reaction_event_in_buf(
 }
 
 impl AppState {
-    /// Pre-register our own outgoing reaction `cliMsgId` BEFORE sending HTTP so a fast WS echo
-    /// arriving ahead of HTTP 200 is reliably deduplicated (matching Zalo PC `waitForMessageId`).
     pub fn record_own_reaction_cli_id(&self, cli_id: &str) {
         let mut buf = self
             .recent_reaction_cli_ids
@@ -384,9 +362,6 @@ impl AppState {
         }
     }
 
-    /// Consume a matching pending own-reaction slot (within 15s TTL) so a WS echo of our
-    /// own tap is NEVER double-counted (`1 -> 2`) even when Zalo echoes a server `msgId` or
-    /// omits/rewrites `cliMsgId`.
     pub fn consume_pending_own_reaction(
         &self,
         thread_id: &str,
@@ -513,7 +488,7 @@ pub(crate) fn compute_notify_position(
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum AuthStatusDto {
     NeedsQr,
-    #[allow(dead_code)] // Retained for IPC schema parity with frontend `AuthStatus`
+    #[allow(dead_code)]
     Expired { reason: String },
     Authenticated { profile: AccountProfile },
 }
@@ -655,10 +630,6 @@ pub(crate) async fn rebind_store_and_reader(
     }
 }
 
-/// Abort `handle` only when it does not refer to the currently executing Tokio task.
-///
-/// Prevents `clear_expired_session` invoked from inside the WS worker task (`WsSignal::Expired`)
-/// from self-aborting before tearing down the store/vault/session file and emitting `core://auth-expired`.
 pub(crate) fn abort_handle_if_not_current_task(handle: &JoinHandle<()>) -> bool {
     if Some(handle.id()) != tokio::task::try_id() {
         handle.abort();
@@ -730,8 +701,6 @@ pub(crate) async fn clear_expired_session(
             let prev_vault = st.media_vault.read().await.clone();
             prev_vault.flush_access_touches(&st.store).await;
         }
-        // #4: Swap store to anonymous `history.db` (matching `auth_logout`) so
-        // expired sessions never leave the previous account's SQLite DB mounted.
         let fallback_db = st.paths.history_db(None);
         rebind_store_and_reader(&st.store, &st.store_reader, &fallback_db, false).await;
         st.scheduler.notify_changed();
@@ -784,9 +753,6 @@ pub(crate) fn classify_ws_message_unread(
     }
 }
 
-/// Returns `true` when an incoming WS message is an unchanged replay of a row already stored in
-/// SQLite (e.g. from `CMD_PULL_MSG_*` offline queue replay), allowing `ws_worker` to skip
-/// redundant AES-GCM writes, FTS5 rewrites, unread counter inflation, and UI event storms.
 pub(crate) fn is_duplicate_ws_message_replay(
     existing: &MessageDto,
     incoming: &MessageDto,
@@ -806,8 +772,6 @@ pub(crate) fn is_duplicate_ws_message_replay(
             || is_raw_numeric_uid_like(&incoming.sender_name))
 }
 
-/// Extends [`classify_ws_message_unread`] with persistence & read-watermark guards so already-stored
-/// or already-read historical messages never inflate `unread_count` or cause badge flickering.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn classify_ws_message_unread_with_state(
     is_outgoing: bool,
@@ -1459,9 +1423,6 @@ pub(crate) fn apply_ws_thread_sync_action(
                     }
                 }
             } else if sub == "update" || payload.get("items").is_some() {
-                // Per Zalo PC 26.11.12 (`ArchivedChatManager.handleEventupdate`), `act: "update"`
-                // signals a version bump and triggers `GET /api/archivedchat/list` to fetch the
-                // authoritative archived conversation set.
                 out.resync_archived = true;
             }
         }
@@ -1700,7 +1661,6 @@ pub(crate) async fn restart_ws_worker(
                         saw_reconnect = true;
                     } else if status == socket::WsStatus::Connected && saw_reconnect {
                         saw_reconnect = false;
-                        // Rust-side reconnect catch-up works even when WebView is minimized to tray.
                         let app_bg = app.clone();
                         tauri::async_runtime::spawn(async move {
                             if !is_matching_account_epoch(&app_bg, ws_epoch) {
@@ -1802,9 +1762,6 @@ pub(crate) async fn restart_ws_worker(
                         continue;
                     }
 
-                    // Notify async file-upload waiters immediately (before acquiring any store locks)
-                    // AND pre-record read-sync watermarks from this frame BEFORE processing messages
-                    // in the same frame so `clearUnreads` + `msgs` never flicker unread `0 -> 1 -> 0`.
                     for act in &actions {
                         match act {
                             WsParsedAction::FileUploadDone { file_id, file_url } => {
@@ -1971,8 +1928,6 @@ pub(crate) async fn restart_ws_worker(
                             HashMap::new();
                         let mut thread_read_ts_cache: HashMap<String, i64> = HashMap::new();
 
-                        // Collect non-poll, non-duplicate messages so multi-message WS pull frames
-                        // commit in ONE SQLite transaction + ONE FTS5 batch instead of N autocommits.
                         struct StagedWsMessage {
                             msg: MessageDto,
                             already_in_store: bool,
@@ -1985,9 +1940,6 @@ pub(crate) async fn restart_ws_worker(
                         }
                         let mut staged_msgs: Vec<StagedWsMessage> = Vec::new();
                         let mut non_poll_batch: Vec<MessageDto> = Vec::new();
-                        // Map `(thread_id, msg_id) -> (non_poll_batch idx, staged_msgs idx)` so
-                        // later updates/recalls for the same message within one WS frame supersede
-                        // the earlier row while identical replays are skipped.
                         let mut seen_non_poll_in_frame: HashMap<(String, String), (usize, usize)> =
                             HashMap::new();
                         let mut other_actions: Vec<WsParsedAction> = Vec::new();
@@ -2219,10 +2171,6 @@ pub(crate) async fn restart_ws_worker(
                                 continue;
                             }
                             if already_in_store {
-                                // Emit the persisted SQLite row so `keep_recalled_messages` keeps
-                                // original text/media intact in the live UI, and refresh sidebar
-                                // preview when a recall hides content (`keep_recalled == false`) or
-                                // when server WS echo corrects a skewed local outgoing timestamp.
                                 let emitted = if msg.is_recalled && transitioned_to_recalled {
                                     let keep_rec = store.get_keep_recalled_messages();
                                     if !keep_rec {
@@ -2384,9 +2332,6 @@ pub(crate) async fn restart_ws_worker(
                                     let _ = app.emit("core://server-clock-offset", next_offset);
                                 }
                             }
-                            // Suppress frontend unread increments ONLY for historical/already-read/
-                            // replayed rows — NOT merely because Rust thought the thread was
-                            // active/focused (the user may be scrolled up in the active thread).
                             let suppress_unread = !msg.is_outgoing
                                 && (already_in_store || already_cleared || msg_already_read);
                             if let Ok(mut emitted) = serde_json::to_value(&msg) {
@@ -2592,7 +2537,6 @@ pub(crate) async fn restart_ws_worker(
                                     removed,
                                     count,
                                 } => {
-                                    // Layer 1: In-memory own-send `clientId` and replay dedup.
                                     let app_state = app.try_state::<AppState>();
                                     let skip_mem = event_cli_msg_id
                                         .as_deref()
@@ -2600,9 +2544,6 @@ pub(crate) async fn restart_ws_worker(
                                         .is_some_and(|(ecid, st)| {
                                             st.should_skip_ws_reaction_event(ecid, &msg_id)
                                         });
-                                    // Layer 2: Short-TTL pending own-reaction slot (`me == true`)
-                                    // prevents `1 -> 2` double-count even when Zalo echoes a server
-                                    // `msgId` or rewrites `cliMsgId`.
                                     let skip_own_pending = !skip_mem
                                         && me
                                         && app_state.as_ref().is_some_and(|st| {
@@ -2613,8 +2554,6 @@ pub(crate) async fn restart_ws_worker(
                                                 removed,
                                             )
                                         });
-                                    // Layer 3: Persistent SQLite `seen_reaction_events` table so
-                                    // restarts/reconnects NEVER replay & inflate reactions again.
                                     let mut seen_keys = Vec::new();
                                     if let Some(ref rmid) = reaction_msg_id {
                                         seen_keys.push(format!("rmid:{rmid}::{msg_id}"));
@@ -2629,9 +2568,6 @@ pub(crate) async fn restart_ws_worker(
                                     } else {
                                         true
                                     };
-                                    // Enqueue server reaction ACK (`react_delivered`) only for
-                                    // newly-seen events so we never fire redundant HTTP ACK bursts
-                                    // for historical entries already recorded in SQLite.
                                     if is_brand_new {
                                         if let Some(ref rmid) = reaction_msg_id {
                                             if is_group {
@@ -3200,7 +3136,6 @@ pub(crate) async fn restart_ws_worker(
                                 if let Ok(archived_ids) =
                                     threads::fetch_archived_thread_ids(&sess_bg).await
                                 {
-                                    // Guard against logout / account switch before mutating SQLite store.
                                     if !is_matching_account_epoch(&app_bg, expected_epoch) {
                                         return;
                                     }
@@ -3422,8 +3357,6 @@ pub(crate) fn webview_window_hwnd(
     }
 }
 
-/// Shared idempotent graceful shutdown routine invoked consistently on Tray Quit,
-/// `RunEvent::Exit`, and before Windows updater process termination.
 pub(crate) async fn graceful_shutdown_services(state: &AppState) {
     let prev_ws_cmd = state.account.ws_cmd_tx.lock().await.take();
     let _ = state
@@ -3447,9 +3380,6 @@ pub(crate) async fn graceful_shutdown_services(state: &AppState) {
 
 pub(crate) const TTL_PURGE_INTERVAL_SECS: u64 = 60;
 
-/// Periodic sweep that removes expired disappearing messages (`ttl_ms > 0 AND ts + ttl_ms <= now_ms`),
-/// refreshes affected thread previews, unlinks orphaned media files, and notifies the frontend only
-/// when at least one message was purged.
 pub(crate) async fn run_expired_messages_purge_pass(app: &AppHandle, state: &AppState) {
     let now_ms = chrono_now_ms();
     if now_ms <= 0 {
@@ -3800,7 +3730,6 @@ mod tests {
         assert!(should_dispatch_ws_event(&mk(CMD_REACTION_PULL_GROUP)));
         assert!(should_dispatch_ws_event(&mk(CMD_REACTION_PUSH)));
         assert!(should_dispatch_ws_event(&mk(CMD_CTRL_PUSH_CLEAR_REACT)));
-        // CMD_MAX_CONNECTION (3000) is intercepted inside `socket.rs` as `WsRunOutcome::Kicked`.
         assert!(!should_dispatch_ws_event(&mk(CMD_MAX_CONNECTION)));
         assert!(!should_dispatch_ws_event(&mk(CMD_PING)));
     }
@@ -3822,7 +3751,6 @@ mod tests {
             ))
             .unwrap();
 
-        // Recall arrives carrying only cli_msg_id (server msg_id mismatched/unknown)
         let res = apply_ws_recalled_action(
             &store,
             "t-rec",
@@ -3838,7 +3766,6 @@ mod tests {
         assert!(updated.is_recalled);
         assert_eq!(updated.text, "[Tin nhắn đã thu hồi]");
 
-        // Recall for a message not yet in store falls back cleanly to incoming msg_id
         let missing = apply_ws_recalled_action(&store, "t-rec", "srv-unknown", Some("cli-x"));
         assert_eq!(missing.canonical_mid, "srv-unknown");
         assert!(missing.updated_msg.is_none());
@@ -3863,7 +3790,6 @@ mod tests {
             ])
             .unwrap();
 
-        // 1. Delete single message for me by cli_msg_id
         let d_me = apply_ws_deleted_action(
             &store,
             "t-del",
@@ -3881,7 +3807,6 @@ mod tests {
         );
         assert!(store.get_message("t-del", "srv-3").unwrap().is_none());
 
-        // 2. Delete single message for everyone by cli_msg_id
         let d_all = apply_ws_deleted_action(
             &store,
             "t-del",
@@ -3901,7 +3826,6 @@ mod tests {
         assert!(saved_m4.is_recalled);
         assert_eq!(saved_m4.text, "[Tin nhắn đã bị xóa]");
 
-        // 3. Bulk conversation clear up to ts <= 1_796_000_020_000 while active
         let bulk = apply_ws_deleted_action(
             &store,
             "t-del",
@@ -3937,7 +3861,6 @@ mod tests {
             .upsert_thread(&make_thread("2002", "Nhóm cũ", ThreadKind::Group))
             .unwrap();
 
-        // Group update emits `group_updated` social event + patches inline name
         let g_out = apply_ws_thread_sync_action(
             &store,
             "group_update",
@@ -3960,7 +3883,6 @@ mod tests {
         assert_eq!(g2.title, "Nhóm mới");
 
         let now = chrono_now_ms();
-        // Pin + Mute + Hidden + Alias
         let _ = apply_ws_thread_sync_action(
             &store,
             "pinned_convers",
@@ -4014,7 +3936,6 @@ mod tests {
         assert!(!t1_after.is_muted);
         assert_eq!(t1_after.muted_until_ts, 0);
 
-        // `archived_chat` with `act: "update"` signals background full archived-list resync.
         let arch_update = apply_ws_thread_sync_action(
             &store,
             "archived_chat",
@@ -4025,8 +3946,6 @@ mod tests {
         assert!(arch_update.resync_archived);
         assert!(arch_update.threads_touched);
 
-        // `apply_ws_deleted_action` with `for_everyone = true` tombstones row & emits `updated_msgs`
-        // rather than `deleted_events`, keeping live UI consistent with persisted tombstone.
         let msg_fe = MessageDto {
             msg_id: "srv-fe-1".into(),
             cli_msg_id: Some("cli-fe-1".into()),
@@ -4070,14 +3989,12 @@ mod tests {
         store
             .upsert_thread(&make_thread("t-ws", "An", ThreadKind::Direct))
             .unwrap();
-        // Record a clear watermark at 1_796_000_055_000, then re-create the thread.
         let _ = store
             .clear_and_delete_thread("t-ws", 1_796_000_055_000)
             .unwrap();
         store
             .upsert_thread(&make_thread("t-ws", "An", ThreadKind::Direct))
             .unwrap();
-        // Tombstone `tomb-1` by inserting and deleting it.
         store
             .upsert_message(&make_msg(
                 "t-ws",
@@ -4120,7 +4037,6 @@ mod tests {
             .upsert_thread(&make_thread("u-501", "Nguyễn Văn An", ThreadKind::Direct))
             .unwrap();
 
-        // 1. Remote alias update sets `title` & `alias`, preserving `original_name`.
         let out_set = apply_ws_thread_sync_action(
             &store,
             "alias",
@@ -4134,7 +4050,6 @@ mod tests {
         assert_eq!(row1.alias, "Anh An");
         assert_eq!(row1.original_name, "Nguyễn Văn An");
 
-        // 2. Remote profile displayName update updates `original_name` without clobbering active `alias`.
         let out_prof = apply_ws_thread_sync_action(
             &store,
             "profile",
@@ -4148,7 +4063,6 @@ mod tests {
         assert_eq!(row2.alias, "Anh An");
         assert_eq!(row2.original_name, "Nguyễn Quốc An");
 
-        // 3. Remote alias removal restores `title = original_name` immediately.
         let out_rm = apply_ws_thread_sync_action(
             &store,
             "alias",
@@ -4199,7 +4113,6 @@ mod tests {
             other => panic!("expected ThreadPatch, got {other:?}"),
         }
 
-        // Direct thread without alias updates title and original_name together.
         store
             .upsert_thread(&make_thread("u-602", "u-602", ThreadKind::Direct))
             .unwrap();
@@ -4235,9 +4148,6 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            // 1. Self-abort guard: a task holding its own JoinHandle (like `WsSignal::Expired`
-            //    calling `clear_expired_session`) must NOT abort itself and must finish teardown
-            //    past subsequent `.await` points.
             let slot: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
             let ready = Arc::new(tokio::sync::Notify::new());
             let completed = Arc::new(AtomicBool::new(false));
@@ -4252,8 +4162,6 @@ mod tests {
                 let own = slot_bg.lock().await.take().expect("handle stored");
                 let did_abort = abort_handle_if_not_current_task(&own);
                 self_aborted_bg.store(did_abort, Ordering::SeqCst);
-                // Yield across an await point — if `own.abort()` had been called, Tokio would
-                // cancel this task right here before setting `completed_bg`.
                 tokio::task::yield_now().await;
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 completed_bg.store(true, Ordering::SeqCst);
@@ -4261,7 +4169,6 @@ mod tests {
             *slot.lock().await = Some(handle);
             ready.notify_one();
 
-            // Wait for the self-task to finish cleanly.
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
             while !completed.load(Ordering::SeqCst) {
                 assert!(
@@ -4275,7 +4182,6 @@ mod tests {
                 "abort_handle_if_not_current_task must return false for the current task"
             );
 
-            // 2. External abort: aborting a DIFFERENT task's JoinHandle must return true and cancel it.
             let other = tokio::spawn(async {
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             });

@@ -53,7 +53,6 @@ test("virtualTimeline keeps mounted DOM bounded on 1000+ messages and resolves o
   assert.equal(layout.heights[500], 180);
   assert.equal(layout.totalHeight, layout.offsets[999] + layout.heights[999]);
 
-  // Mid-list viewport window mounts only ~40-60 entries instead of all 1000
   const scrollAt500 = computeScrollTopForIndex(layout, 500, 720, "center");
   const win = computeVirtualWindow(layout, scrollAt500, 720, 600);
   assert.equal(win.virtualized, true);
@@ -68,11 +67,9 @@ test("virtualTimeline keeps mounted DOM bounded on 1000+ messages and resolves o
     layout.totalHeight,
   );
 
-  // Binary search finds exact first visible entry for sticky date pill in O(log N)
   const firstVis = findFirstVisibleIndex(layout.offsets, layout.heights, layout.offsets[500] + 10);
   assert.equal(firstVis, 500);
 
-  // Short threads (< 40 entries) skip virtualization overhead
   const shortLayout = buildVirtualOffsets(keys.slice(0, 20), estimates.slice(0, 20), measured);
   const shortWin = computeVirtualWindow(shortLayout, 0, 720);
   assert.equal(shortWin.virtualized, false);
@@ -88,17 +85,15 @@ test("virtualTimeline anchor delta preserves scroll position when prepending old
   const measured = new Map<string, number>();
 
   const before = buildVirtualOffsets(initialKeys, initialEst, measured);
-  const prevAnchorOffset = before.offsets[0]; // m-10 at y=0
+  const prevAnchorOffset = before.offsets[0];
 
-  // Prepend 2 older messages above m-10
   const afterKeys = ["msg:m-8", "msg:m-9", ...initialKeys];
   const afterEst = [200, 150, ...initialEst];
   const after = buildVirtualOffsets(afterKeys, afterEst, measured);
-  const nextAnchorOffset = after.offsets[2]; // m-10 moved to y=350
+  const nextAnchorOffset = after.offsets[2];
 
   assert.equal(computeAnchorScrollDelta(prevAnchorOffset, nextAnchorOffset), 350);
 
-  // Dynamic image decode expands m-8 from 200px to 320px (+120px)
   measured.set("msg:m-8", 320);
   const afterResize = buildVirtualOffsets(afterKeys, afterEst, measured);
   assert.equal(computeAnchorScrollDelta(nextAnchorOffset, afterResize.offsets[2]), 120);
@@ -152,27 +147,22 @@ test("shouldRecomputeVirtualWindow provides ~900px hysteresis and absorbHeightDe
   const win = computeVirtualWindow(layout, initialTop, 720, 1400);
   assert.equal(win.virtualized, true);
 
-  // Scrolling 400px up or down inside the overscan buffer requires ZERO React re-renders
   assert.equal(shouldRecomputeVirtualWindow(win, layout, initialTop - 400, 720, 480), false);
   assert.equal(shouldRecomputeVirtualWindow(win, layout, initialTop + 400, 720, 480), false);
 
-  // Crossing near the overscan edge triggers one clean window shift
   assert.equal(shouldRecomputeVirtualWindow(win, layout, initialTop - 1050, 720, 480), true);
   assert.equal(shouldRecomputeVirtualWindow(win, layout, initialTop + 1050, 720, 480), true);
 
-  // Positive height drift absorbed cleanly into topSpacerPx with 0 scrollTop interruption
   assert.deepEqual(absorbHeightDeltaIntoTopSpacer(2000, 120), {
     nextTopSpacerPx: 1880,
     scrollTopFallbackDelta: 0,
   });
 
-  // Negative height drift absorbed into topSpacerPx when topSpacerPx > 0
   assert.deepEqual(absorbHeightDeltaIntoTopSpacer(2000, -90), {
     nextTopSpacerPx: 2090,
     scrollTopFallbackDelta: 0,
   });
 
-  // Only falls back to scrollTop delta when topSpacerPx hits 0
   assert.deepEqual(absorbHeightDeltaIntoTopSpacer(40, 100), {
     nextTopSpacerPx: 0,
     scrollTopFallbackDelta: 60,
@@ -180,7 +170,6 @@ test("shouldRecomputeVirtualWindow provides ~900px hysteresis and absorbHeightDe
 });
 
 test("prepend anchor delta keeps currently visible rows mounted inside the same virtual render", () => {
-  // Initial 80 messages loaded; user scrolled up near scrollTop = 360 (entry #5 visible at top)
   const initialKeys = Array.from({ length: 80 }, (_, i) => `msg:m_${i}`);
   const initialEst = Array.from({ length: 80 }, () => 72);
   const beforeLayout = buildVirtualOffsets(initialKeys, initialEst, new Map());
@@ -188,7 +177,6 @@ test("prepend anchor delta keeps currently visible rows mounted inside the same 
   const anchorIdxBefore = 5;
   const anchorOffsetBefore = beforeLayout.offsets[anchorIdxBefore];
 
-  // 50 older messages prepended at the front
   const prependedKeys = [
     ...Array.from({ length: 50 }, (_, i) => `msg:old_${i}`),
     ...initialKeys,
@@ -201,8 +189,6 @@ test("prepend anchor delta keeps currently visible rows mounted inside the same 
   const prependDelta = computeAnchorScrollDelta(anchorOffsetBefore, anchorOffsetAfter);
   assert.equal(prependDelta, 50 * 72);
 
-  // Shifting scrollTop by prependDelta synchronously keeps anchorIdxAfter (and its neighbors)
-  // mounted in the very first render after prepend — zero unmount/remount flicker!
   const effectiveWin = computeVirtualWindow(afterLayout, scrollTopBefore + prependDelta, 720, 1400);
   assert.equal(effectiveWin.virtualized, true);
   assert.ok(effectiveWin.startIndex <= anchorIdxAfter && anchorIdxAfter <= effectiveWin.endIndex);

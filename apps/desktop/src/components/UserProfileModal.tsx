@@ -41,11 +41,8 @@ export interface UserProfileModalProps {
   isLocked?: boolean;
   initialProfile?: UserProfileDto | null;
   tezaStatus?: TezaPeerDisplayStatus | null;
-  /** Render inside the Right Info Drawer slide-in stack instead of a backdrop modal. */
   variant?: "modal" | "drawer";
-  /** Optional handler to close the outer drawer when in `variant="drawer"`. */
   onCloseDrawer?: () => void;
-  /** Optional handler to push the full mutual groups view onto the drawer stack. */
   onOpenMutualGroups?: (userId: string, displayName: string, groups: MutualGroupDto[]) => void;
   onClose: () => void;
   onStartChat: (profile: UserProfileDto) => void;
@@ -235,7 +232,6 @@ export function UserProfileModal({
           setPendingRequest(null);
         })
         .catch(() => {
-          // Best-effort pending request status lookup
         });
     }
 

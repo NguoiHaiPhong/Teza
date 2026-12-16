@@ -265,7 +265,6 @@ function inferDownloadExtension(targetUrl: string): string | null {
       return ext === "jpeg" || ext === "jfif" ? "jpg" : ext;
     }
   } catch {
-    // Ignore malformed URLs in browser fallback
   }
   return null;
 }
@@ -446,8 +445,6 @@ let DEMO_API_CLIENTS: ApiClientDto[] = [];
 let DEMO_API_AUDIT_LOGS: ApiAuditLogDto[] = [];
 const DEMO_LOCAL_API_AUDIT_LISTENERS = new Set<(ev: ApiAuditLogDto) => void>();
 
-// ==================== Teza Mini Apps Demo State ====================
-
 const DEMO_MINIAPP_INIT_TS = Date.now();
 
 const DEMO_BUILTIN_MINIAPP_MANIFESTS: MiniAppManifestDto[] = [
@@ -620,8 +617,6 @@ const DEMO_MINIAPP_POST_SUMMARY_LISTENERS = new Set<(ev: MiniAppChatPostSummaryE
 const DEMO_MINIAPP_TOAST_LISTENERS = new Set<(ev: MiniAppToastEvent) => void>();
 const DEMO_MINIAPP_GROUP_UPDATED_LISTENERS = new Set<(ev: MiniAppGroupUpdatedEvent) => void>();
 
-// ==================== Phase 3 Demo State (A2, A5, B9) ====================
-
 let DEMO_QUICK_MESSAGES_VERSION = 1;
 let DEMO_QUICK_MESSAGES_NEXT_ID = 1003;
 let DEMO_QUICK_MESSAGES: QuickMessageItemDto[] = [
@@ -711,7 +706,6 @@ function emitDemoQuickMessagesUpdated() {
     try {
       fn(snapshot);
     } catch {
-      // Ignore demo listener error
     }
   }
 }
@@ -721,7 +715,6 @@ function emitDemoThreadTtlUpdated(threadId: string, ttlMs: number) {
     try {
       fn({ thread_id: threadId, ttl_ms: ttlMs });
     } catch {
-      // Ignore demo listener error
     }
   }
 }
@@ -732,7 +725,6 @@ function emitDemoProfileUpdated(profile: UserProfileDto) {
     try {
       fn(snap);
     } catch {
-      // Ignore demo listener error
     }
   }
 }
@@ -743,12 +735,9 @@ function emitDemoPrivacySettingsUpdated(settings: ZaloPrivacySettingsDto) {
     try {
       fn(snap);
     } catch {
-      // Ignore demo listener error
     }
   }
 }
-
-// ==================== Phase 4 Demo State (B10 Sticker Store, B11 Batch Save) ====================
 
 function makeDemoStickerSvg(glyph: string, bg: string, scale = 1, rotDeg = 0): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120"><rect width="120" height="120" rx="24" fill="${bg}"/><g transform="translate(60 64) rotate(${rotDeg}) scale(${scale})"><text x="0" y="16" text-anchor="middle" font-size="56">${glyph}</text></g></svg>`;
@@ -826,7 +815,6 @@ function emitDemoHistoryImported(payload: {
     try {
       fn(payload);
     } catch {
-      // Ignore demo listener error
     }
   }
 }
@@ -891,7 +879,6 @@ function emitDemoStickersSynced() {
     try {
       fn(payload);
     } catch {
-      // Ignore demo listener error
     }
   }
 }
@@ -1130,7 +1117,6 @@ function emitDemoScheduleUpdated(item: ScheduledMessageDto | null) {
     try {
       fn(item);
     } catch {
-      // Ignore demo listener error
     }
   }
 }
@@ -1583,7 +1569,6 @@ function emitDemoBoardUpdated(ev: BoardUpdatedEvent) {
     try {
       fn(ev);
     } catch {
-      // Ignore demo listener error
     }
   }
 }
@@ -2844,8 +2829,6 @@ export const bridge = {
       touchDemoThread(threadId, msg.text, msg.ts);
       return msg;
     }
-    // Never send videos via single-shot base64 attachment fallback — always stage so
-    // `raw_attachment_stage_send` routes them through native `chat.video` (`msgType = 5`).
     if (!album && !isVideo && totalLength <= RAW_IPC_SINGLE_SHOT_MAX_BYTES) {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       const smallBytes =
@@ -5399,7 +5382,6 @@ export const bridge = {
     });
   },
 
-  // ==================== Phase 2: Full Group Admin (A4) & Group Board (A3) ====================
   async groupChangeOwner(groupId: string, newOwnerId: string): Promise<GroupActionResultDto> {
     if (!isTauri()) {
       const cleanNewOwner = newOwnerId.trim();
@@ -5880,7 +5862,6 @@ export const bridge = {
     });
   },
 
-  // ==================== Item #1: Optional AI Assistant ====================
   async aiGetConfig(): Promise<AiConfigDto> {
     if (!isTauri()) {
       return {
@@ -6272,7 +6253,6 @@ export const bridge = {
         try {
           fn({ session_id: sid, delta: replyText });
         } catch {
-          // Ignore demo listener error
         }
       }
       const modelMsg: AiStoredMessageDto = {
@@ -6366,7 +6346,6 @@ export const bridge = {
         try {
           fn({ thread_id: threadId, delta: summaryText });
         } catch {
-          // Ignore demo listener error
         }
       }
       return {
@@ -6442,7 +6421,6 @@ export const bridge = {
         try {
           fn({ approval_id: approvalId, session_id: removed.session_id, decision });
         } catch {
-          // Ignore demo listener error
         }
       }
       return true;
@@ -6462,7 +6440,6 @@ export const bridge = {
               decision: "cancelled",
             });
           } catch {
-            // Ignore demo listener error
           }
         }
       }
@@ -6582,7 +6559,6 @@ export const bridge = {
     });
   },
 
-  // ==================== Item #2: Scheduled Messages ====================
   async scheduleList(statusFilter?: string, limit?: number): Promise<ScheduledMessageDto[]> {
     if (!isTauri()) {
       let items = DEMO_SCHEDULES;
@@ -6734,7 +6710,6 @@ export const bridge = {
     });
   },
 
-  // ==================== Item #3: Local Automation API ====================
   async localApiGetConfig(): Promise<LocalApiConfigDto> {
     if (!isTauri()) {
       return { ...DEMO_LOCAL_API_CONFIG };
@@ -6876,7 +6851,6 @@ export const bridge = {
         const raw = window.localStorage.getItem("teza.keep_recalled_messages");
         if (raw === "0" || raw === "false") return false;
       } catch {
-        // ignore storage errors
       }
       return true;
     }
@@ -6887,7 +6861,6 @@ export const bridge = {
       try {
         window.localStorage.setItem("teza.keep_recalled_messages", enabled ? "1" : "0");
       } catch {
-        // ignore storage errors
       }
       return enabled;
     }
@@ -7059,7 +7032,6 @@ export const bridge = {
     });
   },
 
-  // ==================== Teza Mini Apps (Phase 1 + Phase 2) ====================
   async miniappListInstalled(): Promise<MiniAppInstallDto[]> {
     if (!isTauri()) {
       return DEMO_MINIAPP_INSTALLS.map((item) => ({
@@ -8263,8 +8235,6 @@ export const bridge = {
     });
   },
 
-  // ==================== Phase 3: Quick Messages (A2), TTL (A5), Profile & Privacy (B9) ====================
-
   async pickImageFile(title?: string): Promise<string | null> {
     if (!isTauri()) {
       return new Promise<string | null>((resolve) => {
@@ -8620,8 +8590,6 @@ export const bridge = {
     });
   },
 
-  // ==================== Phase 4: Sticker Store (B10), Batch Save & Notify Quick Reply (B11) ====================
-
   async stickerStoreList(forceRefresh?: boolean): Promise<StickerCategoryDto[]> {
     if (!isTauri()) {
       return DEMO_STICKER_PACK_SEEDS.map((seed) => buildDemoStickerPackDetail(seed).category);
@@ -8735,7 +8703,6 @@ export const bridge = {
           try {
             fn({ done: i + 1, total: normalizedItems.length, file_name: fileName });
           } catch {
-            // Ignore demo listener error
           }
         }
       }
@@ -8778,8 +8745,6 @@ export const bridge = {
   async notifyDismiss(): Promise<void> {
     return this.dismissNotifyPopup();
   },
-
-  // ==================== Phase 5: History Preload & Local Encrypted Backup (A6-1) ====================
 
   async historyPreloadConvers(): Promise<PreloadConversResultDto> {
     if (!isTauri()) {
@@ -8859,8 +8824,6 @@ export const bridge = {
       },
     );
   },
-
-  // ==================== Phone-to-PC Message Sync V2 & Local Zalo Media Relinker ====================
 
   async phoneSyncGetStatus(): Promise<PhoneSyncStatusDto> {
     if (!isTauri()) {

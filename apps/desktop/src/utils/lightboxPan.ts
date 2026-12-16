@@ -70,10 +70,6 @@ export interface FilmstripWindow {
   end: number;
 }
 
-/**
- * Compute a centered sliding slice `[start, end)` for the Lightbox thumbnail
- * filmstrip so threads with hundreds of photos stay buttery smooth.
- */
 export function computeFilmstripWindow(
   total: number,
   activeIndex: number,

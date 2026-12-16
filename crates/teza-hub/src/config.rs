@@ -1,5 +1,3 @@
-//! Configuration for `teza-hub` (JSON file, environment variables, and CLI overrides).
-
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -10,11 +8,11 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:17880";
 pub const DEFAULT_DATA_DIR: &str = "teza-hub-data";
-pub const DEFAULT_MAX_PACKAGE_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
-pub const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+pub const DEFAULT_MAX_PACKAGE_BYTES: usize = 10 * 1024 * 1024;
+pub const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const MIN_LIMIT_BYTES: usize = 1024;
-pub const MAX_PACKAGE_BYTES_CEIL: usize = 64 * 1024 * 1024; // 64 MiB
-pub const MAX_BODY_BYTES_CEIL: usize = 16 * 1024 * 1024; // 16 MiB
+pub const MAX_PACKAGE_BYTES_CEIL: usize = 64 * 1024 * 1024;
+pub const MAX_BODY_BYTES_CEIL: usize = 16 * 1024 * 1024;
 pub const DEFAULT_CHALLENGE_TTL_SECS: i64 = 600;
 pub const MIN_CHALLENGE_TTL_SECS: i64 = 30;
 pub const MAX_CHALLENGE_TTL_SECS: i64 = 86_400;
@@ -270,16 +268,12 @@ impl HubConfig {
     }
 }
 
-/// Outcome of CLI argument parsing (`Run` or `ShowHelp`).
 #[derive(Debug)]
 pub enum CliAction {
     Run(HubConfig),
     ShowHelp,
 }
 
-/// Parse CLI args + optional JSON config + environment overrides.
-///
-/// Precedence (highest to lowest): CLI flags > env vars > config file > defaults.
 pub fn parse_config_from_args_and_env<F>(args: &[String], mut env_lookup: F) -> Result<CliAction>
 where
     F: FnMut(&str) -> Option<String>,

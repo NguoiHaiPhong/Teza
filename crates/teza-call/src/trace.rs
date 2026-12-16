@@ -1,14 +1,8 @@
-//! Sanitized diagnostic tracing hooks for Phase 1 VoIP live-wire verification.
-//!
-//! Guarantees that authentication secrets (`zpw_sek`, `zpw_enk`, cookies, passwords, sealed
-//! tokens) are scrubbed before any trace line is emitted.
-
 use std::fmt;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-/// Thread-safe cloneable callback receiving sanitized single-line diagnostic trace messages.
 #[derive(Clone)]
 pub struct TraceSink(Arc<dyn Fn(&str) + Send + Sync>);
 
@@ -31,7 +25,6 @@ impl fmt::Debug for TraceSink {
     }
 }
 
-/// Emit a formatted trace line only when `sink` is `Some`.
 pub fn emit_trace(sink: Option<&TraceSink>, msg: impl FnOnce() -> String) {
     if let Some(s) = sink {
         s.emit(&msg());
@@ -51,7 +44,6 @@ fn is_sensitive_key(key: &str) -> bool {
         || lower == "enk"
 }
 
-/// Recursively scrub any sensitive key from a JSON value before logging in `--trace` mode.
 pub fn sanitize_trace_json(v: &Value) -> Value {
     match v {
         Value::Object(map) => {
@@ -70,7 +62,6 @@ pub fn sanitize_trace_json(v: &Value) -> Value {
     }
 }
 
-/// Format a sanitized JSON value as a compact single-line string truncated to `max_chars`.
 pub fn format_trace_json(v: &Value, max_chars: usize) -> String {
     let sanitized = sanitize_trace_json(v);
     let raw = sanitized.to_string();

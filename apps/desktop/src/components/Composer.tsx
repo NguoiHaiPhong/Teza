@@ -187,7 +187,6 @@ function saveRecentEmoji(emoji: string): string[] {
   try {
     window.localStorage.setItem(RECENT_EMOJIS_KEY, JSON.stringify(next));
   } catch {
-    // Ignore storage quota errors in restricted webviews.
   }
   return next;
 }
@@ -206,7 +205,6 @@ function saveRtfMarkdownEnabled(enabled: boolean): void {
   try {
     window.localStorage.setItem(RTF_MARKDOWN_KEY, enabled ? "1" : "0");
   } catch {
-    // Ignore storage quota errors in restricted webviews.
   }
 }
 
@@ -595,7 +593,6 @@ export function Composer({
   const prevReplyIdRef = useRef<string | null>(replyTo?.msg_id ?? null);
   const prevFocusSignalRef = useRef<number>(focusSignal);
 
-  // Gói 3: Dynamic file upload limits & per-thread active uploads (no local file size ceiling)
   const effectiveLimits = useMemo(
     () => normalizeShareFileLimits(shareFileLimits),
     [shareFileLimits],
@@ -612,7 +609,6 @@ export function Composer({
     [activeUploads, baseThreadId],
   );
 
-  // Gói 4: Voice Recorder state & localized labels
   const [voiceRecorderOpen, setVoiceRecorderOpen] = useState(false);
   const voiceRecorderLabels = useMemo<VoiceRecorderLabels>(
     () => ({
@@ -647,7 +643,6 @@ export function Composer({
     [t],
   );
 
-  // Pre-Send Draft Translation state, localized labels & handlers
   const dtHasDeeplKey = Boolean(draftTranslateConfig?.hasDeeplKey);
   const dtAiEnabled = Boolean(draftTranslateConfig?.aiEnabled);
   const dtRelayEnabled = Boolean(draftTranslateConfig?.relayEnabled);
@@ -981,7 +976,6 @@ export function Composer({
     setSending(true);
     const cap = emojiStyle === "retro" ? convertRetroShortcutsToEmoji(rawCaption) : rawCaption;
     const batch = buildAttachmentSendBatch(pendingAttachments, cap);
-    // Phase B2: assign shared `groupLayoutId` when >= 2 non-GIF photos are sent together.
     const isAlbumPhoto = (att: PendingAttachment) =>
       att.isImage && !/\.gif$/i.test(att.fileName.trim());
     const albumPhotoTotal = batch.filter((b) => isAlbumPhoto(b.att)).length;
@@ -1006,7 +1000,6 @@ export function Composer({
             enqueuedIndices.push(i);
           }
         } catch {
-          // Keep un-enqueued attachments intact if optimistic enqueue fails
         }
       }
       if (threadKeyRef.current === submitThreadKey) {
@@ -1090,7 +1083,6 @@ export function Composer({
         resetDraftTranslateState();
       }
     } catch {
-      // Keep DraftTranslateBar open on failure so user can edit or retry
     } finally {
       setSending(false);
     }
@@ -2373,7 +2365,6 @@ export function Composer({
       refocusTextareaPreservingSelection(sel);
       return;
     }
-    // Collapsed cursor (including empty composer): toggle live typing style just like Telegram / Word.
     const nextFmt = getCurrentBaseTypingFormat(sel);
     if (token === "b") nextFmt.bold = !nextFmt.bold;
     if (token === "i") nextFmt.italic = !nextFmt.italic;
@@ -2722,7 +2713,6 @@ export function Composer({
           return;
         }
       }
-      // Explicit deterministic newline / smart-list continuation so WebView2 never inserts bogus nested divs.
       e.preventDefault();
       const sel = getLiveSelectionRange();
       const curText = draftRef.current;
@@ -3175,7 +3165,6 @@ export function Composer({
   const detectedLinkUrlRef = useRef<string | null>(null);
   const lastTypingSentRef = useRef(0);
 
-  // Reset per-message urgency & link preview when switching threads.
   useEffect(() => {
     setUrgency(0);
     setLinkPreview(null);
@@ -3185,12 +3174,6 @@ export function Composer({
     detectedLinkUrlRef.current = null;
   }, [threadKey]);
 
-  // Phase B3: Debounced link preview parser when draft contains an http(s) URL.
-  // Derive `detectedLinkUrl` first and key the effect on `detectedLinkUrl` (NOT raw `draft`
-  // or `linkPreview`) so:
-  //   1. Typing extra words after a URL never cancels an in-flight `parseLink` fetch or
-  //      leaves `linkPreviewLoading` stuck `true`, and
-  //   2. Server-normalized `res.href !== detected` or fetch errors never trigger polling loops.
   const canParseLink = Boolean(!isLocked && !hasPendingAttachments && !replyTo && onSendLink);
   const detectedLinkUrl = useMemo(() => {
     if (!canParseLink) return "";
@@ -4192,7 +4175,6 @@ export function Composer({
                 color: "var(--text-primary)",
               }}
             >
-              {/* Floating Editor Header */}
               <div
                 className="flex items-center justify-between gap-3 px-4 py-3"
                 style={{
@@ -4286,7 +4268,6 @@ export function Composer({
                 </div>
               </div>
 
-              {/* Full Formatting Toolbar */}
               <div
                 role="toolbar"
                 aria-label={t("rtfToolbarAriaLabel")}
@@ -4399,7 +4380,6 @@ export function Composer({
                   style={{ background: "var(--border-subtle)" }}
                 />
 
-                {/* Font size selector (opens downward inside modal) */}
                 <div ref={rtfSizePopoverRef} className="relative">
                   <button
                     type="button"
@@ -4471,7 +4451,6 @@ export function Composer({
                   )}
                 </div>
 
-                {/* Text color picker (opens downward inside modal) */}
                 <div ref={rtfColorPopoverRef} className="relative">
                   <button
                     type="button"
@@ -4656,7 +4635,6 @@ export function Composer({
                 </div>
               </div>
 
-              {/* Single Spacious Telegram/Zalo-style Direct WYSIWYG Canvas */}
               <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden p-4">
                 <div className="relative flex min-h-[300px] flex-1 flex-col">
                   {mentionOpen &&
@@ -4729,7 +4707,6 @@ export function Composer({
                 </div>
               </div>
 
-              {/* Footer Bar */}
               <div
                 className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
                 style={{
@@ -5486,7 +5463,6 @@ export function Composer({
                   </div>
                 )}
 
-                {/* Installed sticker packs horizontal icon rail + Store "+" button */}
                 <div
                   data-testid="composer-sticker-pack-rail"
                   className="mt-2 flex items-center gap-1 border-t pt-2"
@@ -6105,7 +6081,6 @@ export function Composer({
             }
           }}
         />
-        {/* Toolbar Group: sits on Row 1 ABOVE the input when composer < 540px, sits left on Row 1 when >= 540px */}
         <div className="flex flex-wrap items-center gap-1 @[540px]:shrink-0">
           {onSendAttachment && onAddPendingAttachments && (
             <button
@@ -6387,7 +6362,6 @@ export function Composer({
           )}
         </div>
 
-        {/* Input Row: Live Telegram-style WYSIWYG Editor + Hover Sticker/Emoji + Fixed Buzz/Send Slot */}
         <div className="flex min-w-0 flex-1 items-end gap-1.5">
           <RichTextWysiwygEditor
             ref={textareaRef}
@@ -6743,7 +6717,6 @@ export function Composer({
                   </button>
                 </div>
 
-                {/* Color dots row */}
                 <div className="flex items-center justify-between gap-1 px-2 py-1">
                   {RICH_TEXT_COLORS.map((swatch) => {
                     const selected = effColor === swatch.hex;

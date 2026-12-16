@@ -1,5 +1,3 @@
-//! Embedded WebApp child webviews, autofill vault commands, and safe external URL opening.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,19 +9,10 @@ use crate::webapp_accounts;
 
 pub(crate) const WEBAPP_LABEL_PREFIX: &str = "teza-webapp-";
 pub(crate) const WEBAPP_POPUP_COOLDOWN_MS: u64 = 1500;
-/// Maximum number of warm child WebView2 instances kept resident in memory simultaneously.
 pub(crate) const MAX_WARM_WEBAPPS: usize = 3;
-/// Idle hidden child WebView2 instances older than 10 minutes are auto-suspended (closed) to reclaim RAM.
 pub(crate) const WEBAPP_IDLE_TTL_MS: u64 = 10 * 60 * 1000;
 pub(crate) const WEBAPP_IDLE_SWEEP_INTERVAL_SECS: u64 = 60;
 
-/// Pure deterministic LRU + idle-TTL eviction planner for warm child WebView2 instances.
-///
-/// Rules:
-/// - `protected_label` (the currently active/visible WebApp) is NEVER evicted.
-/// - Any non-protected WebApp whose idle age `now_ms - last_used_ms >= idle_ttl_ms` is evicted.
-/// - If the remaining warm count still exceeds `max_warm`, the least-recently-used non-protected
-///   WebApps are evicted oldest-first (ties broken lexicographically by label) until `<= max_warm`.
 pub(crate) fn select_lru_eviction_victims(
     last_used_ms: &HashMap<String, u64>,
     protected_label: Option<&str>,
@@ -96,7 +85,6 @@ async fn evict_lru_webapps_locked(
     }
 }
 
-/// Periodic background sweeper called from `lib.rs` setup to auto-suspend idle hidden WebApps.
 pub(crate) async fn sweep_idle_webapps(app: &AppHandle, state: &AppState) {
     let _op = state.webapp_op_lock.lock().await;
     let active = state.webapp_active_label.lock().await.clone();
@@ -241,9 +229,6 @@ pub(crate) async fn webapp_open(
         return Ok(());
     }
 
-    // Use `get_window("main")` instead of `get_webview_window("main")`:
-    // in Tauri v2, `get_webview_window` returns `None` as soon as a window owns
-    // any child webview (`is_webview_window()` requires all webviews to share the window label).
     let parent_window = app
         .get_window("main")
         .ok_or_else(|| "Không tìm thấy cửa sổ chính".to_string())?;
@@ -265,8 +250,6 @@ pub(crate) async fn webapp_open(
             {
                 return tauri::webview::NewWindowResponse::Deny;
             }
-            // Keep sized popups (e.g., OAuth dialogs that rely on window.opener) working normally,
-            // while rate-limiting native popups so malicious pages cannot popup-bomb.
             if features.size().is_some() {
                 let now = chrono_now_ms().max(1) as u64;
                 if try_acquire_popup_slot(&popup_ts_for_new_win, now, WEBAPP_POPUP_COOLDOWN_MS) {
@@ -274,7 +257,6 @@ pub(crate) async fn webapp_open(
                 }
                 return tauri::webview::NewWindowResponse::Deny;
             }
-            // Navigate standard `target="_blank"` / unsized `window.open` links inside this Web App.
             let nav_app = app_for_new_win.clone();
             let nav_label = label_for_new_win.clone();
             tauri::async_runtime::spawn(async move {
@@ -539,24 +521,20 @@ mod tests {
         lru.insert("w2".to_string(), 2_000);
         lru.insert("w3".to_string(), 3_000);
 
-        // At capacity (3 == MAX_WARM_WEBAPPS) with fresh timestamps -> evict nothing
         assert!(select_lru_eviction_victims(&lru, Some("w3"), MAX_WARM_WEBAPPS, 4_000, WEBAPP_IDLE_TTL_MS).is_empty());
 
-        // Adding 4th webview -> evicts w1 (oldest)
         lru.insert("w4".to_string(), 4_000);
         assert_eq!(
             select_lru_eviction_victims(&lru, Some("w4"), MAX_WARM_WEBAPPS, 4_000, WEBAPP_IDLE_TTL_MS),
             vec!["w1".to_string()]
         );
 
-        // Re-touching w1 makes w2 the LRU victim
         lru.insert("w1".to_string(), 5_000);
         assert_eq!(
             select_lru_eviction_victims(&lru, Some("w4"), MAX_WARM_WEBAPPS, 5_000, WEBAPP_IDLE_TTL_MS),
             vec!["w2".to_string()]
         );
 
-        // Even if active webview has the oldest timestamp, it is NEVER evicted
         lru.insert("w4".to_string(), 100);
         let victims = select_lru_eviction_victims(&lru, Some("w4"), MAX_WARM_WEBAPPS, 5_000, WEBAPP_IDLE_TTL_MS);
         assert!(!victims.contains(&"w4".to_string()));
@@ -572,13 +550,11 @@ mod tests {
         lru.insert("fresh".to_string(), t0 + WEBAPP_IDLE_TTL_MS - 10_000);
 
         let now = t0 + WEBAPP_IDLE_TTL_MS + 1;
-        // `active` is protected even though it exceeded TTL; `stale_1` is suspended; `fresh` stays warm.
         assert_eq!(
             select_lru_eviction_victims(&lru, Some("active"), MAX_WARM_WEBAPPS, now, WEBAPP_IDLE_TTL_MS),
             vec!["stale_1".to_string()]
         );
 
-        // When no webview is active (user returned to Chat), both `active` and `stale_1` expire.
         assert_eq!(
             select_lru_eviction_victims(&lru, None, MAX_WARM_WEBAPPS, now, WEBAPP_IDLE_TTL_MS),
             vec!["active".to_string(), "stale_1".to_string()]

@@ -1,10 +1,3 @@
-//! Pluggable zero-server Group Storage Drivers (`GroupStorageDriver`):
-//! - `SharedFolderDriver`: append-only per-user JSONL logs (`groups/<gid>/<app_id>/events/<uid>.jsonl`)
-//!   + `pending/` and `approved/registry.json` SHA-256 verification.
-//! - `ZaloNativeDriver`: human-readable dual-line event messages (`[TezaApp|v1|...]`)
-//!   and Admin approval codec (`[TezaApp-Approve|app_id|version|sha256]`) verifying `actor_uid`
-//!   against `creator_id` / `admin_ids`.
-
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -81,7 +74,6 @@ impl GroupDbOperation {
     }
 }
 
-/// Immutable append-only mutation event for `Teza.groupDb`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupDbEvent {
@@ -99,7 +91,6 @@ pub struct GroupDbEvent {
     pub payload: Option<serde_json::Value>,
 }
 
-/// Materialized LWW record returned to Mini Apps from `Teza.groupDb`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupDbRecord {
@@ -112,7 +103,6 @@ pub struct GroupDbRecord {
     pub last_event_id: String,
 }
 
-/// Optional query filter for `Teza.groupDb.list`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupDbFilter {
@@ -120,7 +110,6 @@ pub struct GroupDbFilter {
     pub updated_by_uid: Option<String>,
 }
 
-/// Group admin roster used to authorize package approvals and governance events.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupAdminRoleSet {
@@ -159,7 +148,6 @@ impl GroupAdminRoleSet {
     }
 }
 
-/// Tamper-evident group Mini App approval record bound strictly to `(app_id, version, sha256)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupApprovalRecord {
@@ -173,7 +161,6 @@ pub struct GroupApprovalRecord {
     pub package_file: Option<String>,
 }
 
-/// Pending `.teza-app` package submitted by a group member awaiting Admin review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingGroupPackage {
@@ -186,7 +173,6 @@ pub struct PendingGroupPackage {
     pub package_file: String,
 }
 
-/// Unified storage driver contract shared by `ZaloNativeDriver`, `SharedFolderDriver`, and future `HubDriver`.
 pub trait GroupStorageDriver: Send + Sync {
     fn kind(&self) -> GroupDriverKind;
 
@@ -245,7 +231,6 @@ pub trait GroupStorageDriver: Send + Sync {
     }
 }
 
-/// Deterministic deduplicated Last-Write-Wins (LWW) reducer across concurrent multi-user event logs.
 pub fn reduce_group_db_events(events: &[GroupDbEvent]) -> BTreeMap<(String, String), GroupDbRecord> {
     let mut seen_ids = HashSet::with_capacity(events.len());
     let mut unique: Vec<&GroupDbEvent> = Vec::with_capacity(events.len());
@@ -258,7 +243,6 @@ pub fn reduce_group_db_events(events: &[GroupDbEvent]) -> BTreeMap<(String, Stri
         }
     }
 
-    // Deterministic total order: timestamp -> event_id -> actor_uid so concurrent nodes converge identically.
     unique.sort_by(|a, b| {
         a.ts_ms
             .cmp(&b.ts_ms)
@@ -330,10 +314,6 @@ fn validate_safe_segment(label: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-// ============================================================================
-// Driver 1: SharedFolderDriver (LAN / NAS / Synced Drive)
-// ============================================================================
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ApprovedRegistryFile {
@@ -342,13 +322,6 @@ struct ApprovedRegistryFile {
     pub approvals: Vec<GroupApprovalRecord>,
 }
 
-/// Zero-server shared-folder driver (LAN SMB/NAS/Google Drive/OneDrive).
-///
-/// Layout:
-/// - `<base_dir>/groups/<group_id>/<app_id>/events/<uid>.jsonl` (append-only per-user log)
-/// - `<base_dir>/groups/<group_id>/pending/<app_id>_<version>.teza-app` + `.meta.json`
-/// - `<base_dir>/groups/<group_id>/approved/<app_id>_<version>.teza-app`
-/// - `<base_dir>/groups/<group_id>/approved/registry.json`
 #[derive(Debug, Clone)]
 pub struct SharedFolderDriver {
     base_dir: PathBuf,
@@ -392,7 +365,6 @@ impl SharedFolderDriver {
         Ok(format!("{app_id}_{version}.teza-app"))
     }
 
-    /// Submits a `.teza-app` package into `groups/<gid>/pending/` for Admin approval.
     pub fn submit_pending_package(
         &self,
         group_id: &str,
@@ -406,7 +378,6 @@ impl SharedFolderDriver {
         let packed = parse_teza_app_zip_bytes(package_bytes)?;
         let file_name = Self::package_file_name(&packed.manifest.id, &packed.manifest.version)?;
 
-        // Reject colliding pending submission if `(app_id, version)` is already approved with a different SHA-256.
         let adir = self.approved_dir(group_id)?;
         let reg_path = adir.join("registry.json");
         if reg_path.exists() {
@@ -451,7 +422,6 @@ impl SharedFolderDriver {
         Ok(record)
     }
 
-    /// Lists all pending submissions inside `groups/<gid>/pending/`.
     pub fn list_pending_packages(&self, group_id: &str) -> Result<Vec<PendingGroupPackage>> {
         let pdir = self.pending_dir(group_id)?;
         if !pdir.exists() {
@@ -477,8 +447,6 @@ impl SharedFolderDriver {
         Ok(out)
     }
 
-    /// Approves a pending package as a verified Group Admin (`creator_id`/`admin_ids`),
-    /// verifying its `SHA-256`, promoting it to `approved/`, and updating `approved/registry.json`.
     #[allow(clippy::too_many_arguments)]
     pub fn approve_pending_package(
         &self,
@@ -578,15 +546,12 @@ impl SharedFolderDriver {
         let reg_bytes = serde_json::to_vec_pretty(&reg)?;
         atomic_write_bytes(&reg_path, &reg_bytes)?;
 
-        // Clean up pending copy + metadata after approval commits.
         let _ = fs::remove_file(&pending_pkg);
         let _ = fs::remove_file(self.pending_dir(group_id)?.join(format!("{file_name}.meta.json")));
 
         Ok(approval)
     }
 
-    /// Reads `approved/registry.json` and loads the approved `.teza-app` ONLY if its path,
-    /// manifest identity `(app_id, version)`, and `SHA-256` all match!
     pub fn load_verified_approved_package(
         &self,
         group_id: &str,
@@ -732,7 +697,6 @@ impl GroupStorageDriver for SharedFolderDriver {
                     continue;
                 }
                 if let Ok(ev) = serde_json::from_str::<GroupDbEvent>(trimmed) {
-                    // Enforce per-user log ownership: `<uid>.jsonl` may ONLY emit events for `actor_uid == uid`.
                     if ev.group_id == group_id && ev.app_id == app_id && ev.actor_uid == file_stem {
                         events.push(ev);
                     }
@@ -773,16 +737,9 @@ fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-// ============================================================================
-// Driver 2: ZaloNativeDriver (Zero-Server over Zalo Group Messages)
-// ============================================================================
-
 pub const ZALO_EVENT_PREFIX: &str = "[TezaApp|v1|";
 pub const ZALO_APPROVE_PREFIX: &str = "[TezaApp-Approve|";
 
-/// Encodes a `GroupDbEvent` into a dual-line Zalo group message:
-/// - Line 1: Clean human-readable Vietnamese summary so mobile Zalo users read it naturally.
-/// - Line 2: Compact structured `[TezaApp|v1|...]` machine tag.
 pub fn encode_zalo_event_message(
     event: &GroupDbEvent,
     app_display_name: Option<&str>,
@@ -842,10 +799,6 @@ pub fn encode_zalo_event_message(
     Ok(full)
 }
 
-/// Parses a Zalo group message for a `[TezaApp|v1|...]` structured event.
-///
-/// Security invariant: `actor_uid` and `actor_name` are ALWAYS bound from the authenticated
-/// Zalo message sender (`sender_uid`, `sender_name`), never from untrusted message text.
 pub fn parse_zalo_event_message(
     message_text: &str,
     group_id: &str,
@@ -914,8 +867,6 @@ pub fn parse_zalo_event_message(
     None
 }
 
-/// Encodes an Admin approval / pin message for Zalo-Native groups:
-/// `[TezaApp-Approve|<app_id>|<version>|<sha256>]` paired with a readable Vietnamese header.
 pub fn encode_zalo_approval_message(
     app_id: &str,
     version: &str,
@@ -937,13 +888,6 @@ pub fn encode_zalo_approval_message(
     ))
 }
 
-/// Parses a Zalo group message for `[TezaApp-Approve|app_id|version|sha256]` and strictly verifies
-/// that `actor_uid` is in `admins` (`creator_id` / `admin_ids`).
-///
-/// Returns:
-/// - `Ok(None)` if the message does not contain an approval tag.
-/// - `Ok(Some(GroupApprovalRecord))` if valid AND sent by a verified group owner/admin.
-/// - `Err(...)` if an approval tag is malformed OR forged by a non-admin member!
 pub fn parse_and_verify_zalo_approval_message(
     message_text: &str,
     group_id: &str,
@@ -997,10 +941,6 @@ pub fn parse_and_verify_zalo_approval_message(
     Ok(None)
 }
 
-/// Zero-server `GroupStorageDriver` backed by Zalo group messages.
-///
-/// Outbound mutations are queued as human-readable dual-line Zalo messages via `take_outbound_messages()`,
-/// and incoming/historical Zalo messages are ingested via `ingest_zalo_message(...)`.
 #[derive(Debug, Default)]
 pub struct ZaloNativeDriver {
     events: RwLock<Vec<GroupDbEvent>>,
@@ -1012,7 +952,6 @@ impl ZaloNativeDriver {
         Self::default()
     }
 
-    /// Ingests a Zalo group message into the local event log if it carries a valid `[TezaApp|v1|...]` tag.
     pub fn ingest_zalo_message(
         &self,
         group_id: &str,
@@ -1028,7 +967,6 @@ impl ZaloNativeDriver {
         Some(ev)
     }
 
-    /// Appends an event and encodes a custom human-readable Zalo message into the outbound queue.
     pub fn append_event_with_summary(
         &self,
         event: &GroupDbEvent,
@@ -1045,7 +983,6 @@ impl ZaloNativeDriver {
         Ok(msg)
     }
 
-    /// Drains queued `(group_id, formatted_zalo_message)` payloads ready to send via `zalo-core`.
     pub fn drain_outbound_messages(&self) -> Vec<(String, String)> {
         if let Ok(mut out) = self.outbound_messages.write() {
             std::mem::take(&mut *out)
@@ -1122,7 +1059,6 @@ mod tests {
         let dir = unique_temp_dir("shared");
         let drv = SharedFolderDriver::new(&dir);
 
-        // User 1 submits entry, then User 2 (admin) approves the SAME record_id in a separate `<uid>.jsonl` file!
         let ev1 = sample_event(
             "ev_1",
             "u_emp1",
@@ -1147,13 +1083,11 @@ mod tests {
             2000,
             Some(serde_json::json!({"hours": 2, "status": "approved"})),
         );
-        // Duplicate delivery of ev1 must be deduplicated cleanly.
         drv.append_event(&ev1).unwrap();
         drv.append_event(&ev1).unwrap();
         drv.append_event(&ev2).unwrap();
         drv.append_event(&ev3_approve).unwrap();
 
-        // Verify per-user JSONL isolation (`u_emp1.jsonl`, `u_emp2.jsonl`, `u_admin.jsonl`).
         let ev_dir = dir
             .join("groups")
             .join("g_1001")
@@ -1170,7 +1104,6 @@ mod tests {
         assert_eq!(rec1.payload["status"], "approved");
         assert_eq!(rec1.updated_by_uid, "u_admin");
 
-        // Delete removes record cleanly.
         let ev4_del = sample_event(
             "ev_4",
             "u_emp2",
@@ -1186,7 +1119,6 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].record_id, "2026-12-03_u_emp1");
 
-        // Pending submission -> Admin approval -> Tamper detection!
         let (packed, pkg_bytes) = pack_builtin_miniapp(BUILTIN_ID_OVERTIME_REGISTER).unwrap();
         let pending = drv
             .submit_pending_package("g_1001", &pkg_bytes, "u_emp1", 4000)
@@ -1199,7 +1131,6 @@ mod tests {
             admin_ids: vec!["u_admin".into()],
         };
 
-        // Regular member CANNOT approve.
         assert!(drv
             .approve_pending_package(
                 "g_1001",
@@ -1212,7 +1143,6 @@ mod tests {
             )
             .is_err());
 
-        // Admin approves with matching SHA-256.
         let approved = drv
             .approve_pending_package(
                 "g_1001",
@@ -1227,14 +1157,12 @@ mod tests {
         assert_eq!(approved.sha256, packed.sha256);
         assert!(drv.list_pending_packages("g_1001").unwrap().is_empty());
 
-        // Verified load succeeds.
         let (rec, loaded_pkg) = drv
             .load_verified_approved_package("g_1001", &packed.manifest.id, &packed.manifest.version)
             .unwrap();
         assert_eq!(rec.approved_by_uid, "u_admin");
         assert_eq!(loaded_pkg.sha256, packed.sha256);
 
-        // Colliding resubmission of same (app_id, version) with different content/SHA-256 is rejected!
         let mut alt_files = packed.files.clone();
         alt_files.insert("extra.txt".into(), b"different".to_vec());
         let alt_bytes = crate::miniapps::package::build_teza_app_zip_bytes(&alt_files).unwrap();
@@ -1242,7 +1170,6 @@ mod tests {
             .submit_pending_package("g_1001", &alt_bytes, "u_emp1", 5500)
             .is_err());
 
-        // Mutate 1 byte of the approved `.teza-app` file -> MUST fail SHA-256 check!
         let approved_file = dir
             .join("groups")
             .join("g_1001")
@@ -1255,7 +1182,6 @@ mod tests {
             .load_verified_approved_package("g_1001", &packed.manifest.id, &packed.manifest.version)
             .is_err());
 
-        // P0-1: Forged `actor_uid` inside `u_emp1.jsonl` must be ignored by `list_events`.
         let forged_ev = sample_event(
             "ev_forged",
             "u_admin",
@@ -1274,7 +1200,6 @@ mod tests {
             .unwrap()
             .is_none());
 
-        // P0-1: Traversal in `registry.json` `packageFile` must be rejected!
         let reg_path = dir.join("groups").join("g_1001").join("approved").join("registry.json");
         let evil_reg = serde_json::json!({
             "schemaVersion": 1,
@@ -1294,7 +1219,6 @@ mod tests {
             .load_verified_approved_package("g_1001", &packed.manifest.id, &packed.manifest.version)
             .is_err());
 
-        // P1-5: GroupDriverKind serde values match core-store and frontend-ui exactly.
         assert_eq!(serde_json::to_string(&GroupDriverKind::ZaloNative).unwrap(), "\"zalo_native\"");
         assert_eq!(serde_json::to_string(&GroupDriverKind::SharedFolder).unwrap(), "\"shared_folder\"");
         assert_eq!(serde_json::to_string(&GroupDriverKind::Hub).unwrap(), "\"hub\"");
@@ -1326,7 +1250,6 @@ mod tests {
             .unwrap();
         assert!(encoded.starts_with("Nguyễn Văn A đăng ký tăng ca 03/12 (3h - Chốt sổ)\n[TezaApp|v1|"));
 
-        // Another client ingests the Zalo message; actor_uid is bound to authenticated sender_uid.
         let peer = ZaloNativeDriver::new();
         let parsed = peer
             .ingest_zalo_message("g_1001", "u_emp1", "Nguyễn Văn A", &encoded, 1_700_000_000_001)
@@ -1340,7 +1263,6 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].payload["reason"], "Chốt sổ");
 
-        // Admin approval message codec & authorization check.
         let sha = "a".repeat(64);
         let msg = encode_zalo_approval_message(
             BUILTIN_ID_OVERTIME_REGISTER,
@@ -1352,7 +1274,6 @@ mod tests {
         assert!(msg.contains("Đã duyệt Mini App nhóm: Đăng ký tăng ca (v1.0.0)"));
         assert!(msg.contains(&format!("[TezaApp-Approve|{BUILTIN_ID_OVERTIME_REGISTER}|1.0.0|{sha}]")));
 
-        // GroupAdminRoleSet::is_admin normalizes Zalo numeric `_device` suffixes (e.g. `10001_0` == `10001`)
         let suffixed_admins = GroupAdminRoleSet {
             creator_id: "10001_0".into(),
             admin_ids: vec!["20002_1".into()],
@@ -1367,15 +1288,12 @@ mod tests {
             admin_ids: vec!["u_deputy".into()],
         };
 
-        // Regular message -> Ok(None)
         assert!(parse_and_verify_zalo_approval_message("Hello team", "g_1001", "u_member", &admins, 100)
             .unwrap()
             .is_none());
 
-        // Forged approval tag from non-admin -> Err!
         assert!(parse_and_verify_zalo_approval_message(&msg, "g_1001", "u_member", &admins, 100).is_err());
 
-        // Creator & deputy admin both verify cleanly.
         let by_owner = parse_and_verify_zalo_approval_message(&msg, "g_1001", "u_owner", &admins, 100)
             .unwrap()
             .unwrap();

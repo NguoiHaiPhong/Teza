@@ -141,7 +141,6 @@ fn normalize_member_uid(raw: &str) -> String {
         .to_string()
 }
 
-
 impl MessageStore {
     pub fn upsert_thread(&self, t: &ThreadDto) -> Result<()> {
         self.upsert_thread_inner(t, false, false, false, false)
@@ -166,12 +165,6 @@ impl MessageStore {
         )
     }
 
-    /// Upsert a batch of synced threads in a single SQLite transaction with a single
-    /// watermark preload and prepared statement cache (100× faster than per-row autocommit).
-    ///
-    /// Preserves legacy behavior where each item's `overwrite_pinned` also governs alias
-    /// overwrite; prefer [`Self::upsert_threads_synced_batch_with_aliases`] when alias sync
-    /// status is tracked independently of pin sync status.
     pub fn upsert_threads_synced_batch(
         &mut self,
         items: &[(&ThreadDto, bool, bool)],
@@ -179,9 +172,6 @@ impl MessageStore {
         self.upsert_threads_synced_batch_inner(items, None)
     }
 
-    /// Upsert a batch of synced threads in a single SQLite transaction while controlling
-    /// alias overwrite (`overwrite_aliases`) independently from pin overwrite (`overwrite_pinned`)
-    /// so a failed `fetch_alias_map` never wipes existing contact aliases.
     pub fn upsert_threads_synced_batch_with_aliases(
         &mut self,
         items: &[(&ThreadDto, bool, bool)],
@@ -567,7 +557,6 @@ impl MessageStore {
         Self::list_threads_with_conn(&self.conn, &self.cipher, folder)
     }
 
-
     pub(super) fn get_thread_cleared_before_ts_in_tx(tx: &Transaction<'_>, thread_id: &str) -> i64 {
         let tid = thread_id.trim();
         if tid.is_empty() {
@@ -613,10 +602,6 @@ impl MessageStore {
         Self::is_ts_cleared_with_conn(&self.conn, thread_id, ts)
     }
 
-
-    /// Atomically removes a thread and all of its local messages, translations, media links,
-    /// folder memberships, and in-memory FTS entries. Returns `local_rel_path`s of newly
-    /// orphaned media blobs so the caller can unlink them from disk outside the store mutex.
     pub fn delete_thread(&mut self, thread_id: &str) -> Result<Vec<String>> {
         let tid = thread_id.trim();
         if tid.is_empty() {
@@ -641,7 +626,6 @@ impl MessageStore {
             .optional()?
             .unwrap_or(0);
 
-        // Delete cached translations for messages belonging exclusively to this thread.
         tx.execute(
             "DELETE FROM message_translations
              WHERE msg_id IN (SELECT msg_id FROM messages WHERE thread_id = ?1)
@@ -649,7 +633,6 @@ impl MessageStore {
             params![tid],
         )?;
 
-        // Collect media object hashes referenced by this thread before unlinking `message_media`.
         let shas: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT DISTINCT sha256
@@ -667,7 +650,6 @@ impl MessageStore {
         let orphaned_paths =
             Self::cleanup_orphaned_media_for_shas_in_tx(&tx, shas, Some("thread_deleted"))?;
 
-        // Scrub thread membership from any encrypted `chat_folders` entries.
         let folder_rows: Vec<(String, String)> = {
             let mut stmt = tx.prepare("SELECT id, config_json FROM chat_folders")?;
             let out = stmt
@@ -696,8 +678,6 @@ impl MessageStore {
             }
         }
 
-        // Cancel any pending/missed scheduled messages targeting this deleted thread so the
-        // background scheduler cannot later resurrect the conversation.
         let sched_ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM scheduled_messages
@@ -760,9 +740,6 @@ impl MessageStore {
         Ok(orphaned_paths)
     }
 
-    /// Permanently delete a conversation and all of its local history/media, and record
-    /// a `cleared_before_ts` watermark so older messages & stale thread snapshots from remote
-    /// sync will not reappear until genuinely newer activity occurs.
     pub fn clear_and_delete_thread(
         &mut self,
         thread_id: &str,
@@ -803,7 +780,6 @@ impl MessageStore {
         }
         self.delete_thread(tid)
     }
-
 
     pub fn update_thread_preview(
         &self,
@@ -993,9 +969,6 @@ impl MessageStore {
         Ok(map)
     }
 
-    /// Reconcile `main.threads.ttl_ms` against the authoritative server map from
-    /// `/api/conv/autodelete/getConvers` (resetting threads not in `authoritative_map` to `0`).
-    /// Returns `(thread_id, new_ttl_ms)` pairs for rows whose value changed.
     pub fn sync_threads_ttl_map(
         &mut self,
         authoritative_map: &std::collections::HashMap<String, i64>,
@@ -1037,14 +1010,6 @@ impl MessageStore {
         Ok(changed)
     }
 
-    /// Updates thread preview & unread counters, returning `true` when a brand-new thread row
-    /// was inserted locally because `thread_id` did not exist in SQLite yet.
-    ///
-    /// When inserting a new stub thread, uses `fallback_kind` (defaulting to [`ThreadKind::Direct`]),
-    /// prefers `fallback_title` (if non-empty and not raw numeric) over raw `thread_id`, and
-    /// `fallback_avatar` if non-empty. When the thread row already exists with a placeholder title
-    /// (`title == id`, empty, or raw numeric), upgrades `title` (and `avatar` if currently empty)
-    /// without clobbering real names or avatars.
     #[allow(clippy::too_many_arguments)]
     pub fn update_thread_preview_with_fallback_kind_and_meta(
         &self,
@@ -1157,9 +1122,6 @@ impl MessageStore {
         Ok(false)
     }
 
-    /// Updates thread preview & unread counters, returning `true` when a brand-new thread row
-    /// was inserted locally because `thread_id` did not exist in SQLite yet (defaulting to
-    /// [`ThreadKind::Direct`] when creating a new row).
     #[allow(clippy::too_many_arguments)]
     pub fn update_thread_preview_with_fallback_meta(
         &self,
@@ -1183,8 +1145,6 @@ impl MessageStore {
         )
     }
 
-    /// Updates thread preview & unread counters, returning `true` when a brand-new thread row
-    /// was inserted locally because `thread_id` did not exist in SQLite yet.
     pub fn update_thread_preview_returning_created(
         &self,
         thread_id: &str,
@@ -1286,9 +1246,6 @@ impl MessageStore {
         Ok(affected > 0)
     }
 
-    /// Updates `title` and/or `avatar` on an existing thread row without clobbering `last_preview`,
-    /// `last_ts`, `unread_count`, `is_pinned`, `is_muted`, `is_archived`, or `kind`.
-    /// Returns `true` if the existing row was modified.
     pub fn upsert_thread_profile_meta(
         &self,
         thread_id: &str,
@@ -1298,7 +1255,6 @@ impl MessageStore {
         Self::upsert_thread_profile_meta_on_conn(&self.conn, &self.cipher, thread_id, title, avatar)
     }
 
-    /// Batch variant of [`Self::upsert_thread_profile_meta`] inside a single SQLite transaction.
     pub fn upsert_thread_profiles_batch(
         &mut self,
         items: &[(String, String, String)],
@@ -1317,9 +1273,6 @@ impl MessageStore {
         Ok(modified)
     }
 
-    /// Ensures a `ThreadKind::Direct` row exists for `thread_id`: inserts a new row (with
-    /// `last_ts = 0`, `unread_count = 0`) if missing, or updates `title`/`avatar` via
-    /// `upsert_thread_profile_meta` if already present, returning the resulting `ThreadDto`.
     pub fn ensure_direct_thread(
         &self,
         thread_id: &str,
@@ -1371,9 +1324,6 @@ impl MessageStore {
         Ok(dto)
     }
 
-    /// Returns direct thread IDs (`kind = 'direct'`, excluding `cloud_*` / `g*`) whose `title`
-    /// is empty, equals `id`, or consists solely of ASCII digits, OR whose `avatar` is empty,
-    /// ordered by `last_ts DESC` up to `limit`.
     pub fn list_unresolved_direct_thread_ids(&self, limit: usize) -> Result<Vec<String>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -1479,7 +1429,6 @@ impl MessageStore {
         Ok(saved.unwrap_or(ts))
     }
 
-
     pub fn set_thread_pinned(&self, thread_id: &str, pinned: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE threads SET is_pinned = ?2 WHERE id = ?1",
@@ -1559,9 +1508,6 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Update a thread's user-assigned alias and immediately compute the effective display `title`
-    /// (`alias` if non-empty, otherwise restoring `original_name` without needing a network call).
-    /// Preserves `original_name` from the prior real `title` on pre-B7 rows that lacked it.
     pub fn set_thread_alias(&self, thread_id: &str, alias: &str) -> Result<Option<ThreadDto>> {
         let tid = thread_id.trim();
         if tid.is_empty() {
@@ -1614,9 +1560,6 @@ impl MessageStore {
         self.get_thread_row(tid)
     }
 
-    /// Atomically replace the indexed member UIDs for a group thread in `main.group_member_index`.
-    /// Normalizes `group_id` via `clean_group_id` (matching `threads.id` format without `g` prefix)
-    /// and strips `_<ver>` suffixes from member UIDs.
     pub fn replace_group_member_index(
         &self,
         group_id: &str,
@@ -1652,7 +1595,6 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Batch variant of [`Self::replace_group_member_index`] inside a single SQLite transaction.
     pub fn replace_group_member_index_batch(
         &self,
         groups: &std::collections::HashMap<String, Vec<String>>,
@@ -1689,8 +1631,6 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Query `main.group_member_index` to find all group IDs containing each requested member UID.
-    /// Returns a map `member_uid -> Vec<group_id>` ordered by pinned & most recent group activity.
     pub(super) fn find_groups_by_member_uids_with_conn(
         conn: &Connection,
         member_uids: &[String],
@@ -1734,7 +1674,6 @@ impl MessageStore {
         Ok(out)
     }
 
-    /// Find all indexed group thread IDs for each requested member UID (`member_uid -> Vec<group_id>`).
     pub fn find_groups_by_member_uids(
         &self,
         member_uids: &[String],
@@ -1742,9 +1681,6 @@ impl MessageStore {
         Self::find_groups_by_member_uids_with_conn(&self.conn, member_uids)
     }
 
-    /// Authoritatively reconcile remote muted conversation state from `/api/social/profile/getmute`.
-    /// Clears `is_muted` / `muted_until_ts` on threads absent from `muted_map` so unmuting from
-    /// another device syncs cleanly.
     pub fn reconcile_muted_threads(
         &mut self,
         muted_map: &std::collections::HashMap<String, i64>,
@@ -1782,7 +1718,6 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Authoritatively reconcile remote archived conversation IDs from `/api/archivedchat/list`.
     pub fn reconcile_archived_threads(
         &mut self,
         archived_ids: &std::collections::HashSet<String>,
@@ -1811,7 +1746,6 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Authoritatively reconcile remote hidden conversation IDs from `/api/hiddenconvers/get-all`.
     pub fn reconcile_hidden_threads(
         &mut self,
         hidden_ids: &std::collections::HashSet<String>,
@@ -1840,11 +1774,6 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Sync the server-provided MD5 hash of the hidden-chat PIN.
-    /// - When `remote_pin_md5` is a 32-char hex MD5, updates local PIN whenever it differs
-    ///   (matching Zalo PC `HiddenChatManager._setPIN` so PIN changes on phone/Zalo PC sync cleanly).
-    /// - When `remote_pin_cleared` is `true` (server explicitly returned `pin: ""`), clears the
-    ///   local PIN record (matching Zalo PC `HiddenChatManager._clearPinFromServer`).
     pub fn sync_remote_hidden_pin_md5_with_clear(
         &self,
         remote_pin_md5: Option<&str>,
@@ -1997,7 +1926,6 @@ impl MessageStore {
             .collect())
     }
 
-
     pub(super) fn get_thread_kind_with_conn(conn: &Connection, thread_id: &str) -> Result<Option<ThreadKind>> {
         let mut stmt = conn.prepare_cached("SELECT kind FROM threads WHERE id = ?1 LIMIT 1")?;
         let kind_str: Option<String> = stmt
@@ -2048,7 +1976,6 @@ impl MessageStore {
             .optional()?;
         Ok(val.unwrap_or(0))
     }
-
 
     pub(super) fn list_chat_folders_with_conn(
         conn: &Connection,
@@ -2152,9 +2079,6 @@ impl MessageStore {
         Ok((row.0.max(0) as u64, row.1.max(0) as u64, row.2))
     }
 
-    /// Return all threads ordered by recency together with each thread's latest persisted server
-    /// `msg_id` (or `None` when the thread has no local server messages yet).
-    /// Used to build the exact `threadIdLocalMsgId` map for `preloadconvers/get-last-msgs` (`10053`).
     pub fn list_threads_with_latest_server_msg_id(
         &self,
     ) -> Result<Vec<(String, ThreadKind, Option<String>)>> {
@@ -2188,10 +2112,6 @@ impl MessageStore {
         Ok(rows)
     }
 
-    /// Monotonically advance `last_read_in_ts` and/or `peer_read_ts` on matching threads from
-    /// `preloadconvers/get-last-seen` (`12009`) or `get-last-msgs` (`10053`) seen buckets.
-    /// Timestamps NEVER regress. Returns `(thread_id, new_last_read_in_ts, new_peer_read_ts)`
-    /// for each thread whose watermark actually advanced.
     pub fn apply_preload_seen_entries(
         &mut self,
         entries: &[crate::chat::threads::PreloadSeenEntry],
@@ -2316,8 +2236,6 @@ impl MessageStore {
         Ok(updated)
     }
 
-    /// Return up to `limit` most recent active (non-archived, non-hidden) Group and Cloud threads
-    /// so post-login / reconnect background sync can refresh recent group histories automatically.
     pub fn list_recent_group_and_cloud_threads(
         &self,
         limit: usize,
@@ -2347,9 +2265,6 @@ impl MessageStore {
         Ok(rows)
     }
 
-    /// Load persisted WebSocket offline-queue cursors (`"{cmd}_{sub_cmd}" -> WsQueueCursor`)
-    /// from `main.store_meta["ws_queue_cursors_v1"]` so restarts resume cleanly from the last
-    /// acknowledged `lastActionId` like Zalo PC 26.11.12.
     pub fn load_ws_queue_cursors(
         &self,
     ) -> std::collections::HashMap<String, crate::socket::WsQueueCursor> {
@@ -2362,7 +2277,6 @@ impl MessageStore {
         .unwrap_or_default()
     }
 
-    /// Upsert one WebSocket offline-queue cursor (`"{cmd}_{sub_cmd}"`) into `main.store_meta`.
     pub fn save_ws_queue_cursor(
         &self,
         queue_key: &str,
@@ -2384,8 +2298,6 @@ impl MessageStore {
         self.set_meta_string("ws_queue_cursors_v1", &encoded)
     }
 
-    /// Clear all persisted WebSocket offline-queue cursors (called on fresh QR login or
-    /// server `resetLastActionId`).
     pub fn clear_ws_queue_cursors(&self) -> Result<()> {
         self.set_meta_string("ws_queue_cursors_v1", "{}")
     }

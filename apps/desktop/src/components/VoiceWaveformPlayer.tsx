@@ -15,8 +15,6 @@ interface Props {
 
 const SPEED_OPTIONS = [1, 1.5, 2] as const;
 
-// Module-level active audio tracker so starting playback on any voice player
-// automatically pauses any other voice message currently playing.
 let activeVoiceAudioEl: HTMLAudioElement | null = null;
 
 function claimSingleVoicePlayback(el: HTMLAudioElement) {

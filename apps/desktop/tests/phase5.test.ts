@@ -16,12 +16,9 @@ import {
   searchSettingsEntries,
 } from "../src/utils/settingsSearch.ts";
 
-// ==================== A6-1: Direct History Restore Banner ====================
-
 test("shouldShowDirectHistoryRestoreBanner shows only for direct threads with <=5 loaded messages and no older pages", () => {
   const emptyDismissed = new Set<string>();
 
-  // Visible for direct thread at boundary message counts: 0, 1, 5
   assert.equal(DIRECT_HISTORY_BANNER_MAX_MESSAGES, 5);
   for (const messageCount of [0, 1, 5]) {
     assert.equal(
@@ -38,7 +35,6 @@ test("shouldShowDirectHistoryRestoreBanner shows only for direct threads with <=
     );
   }
 
-  // Hidden once messageCount exceeds 5 (e.g. 6, 50) or invalid (<0, NaN)
   for (const messageCount of [6, 50, -1, Number.NaN]) {
     assert.equal(
       shouldShowDirectHistoryRestoreBanner({
@@ -54,7 +50,6 @@ test("shouldShowDirectHistoryRestoreBanner shows only for direct threads with <=
     );
   }
 
-  // Hidden for group, cloud, null, and undefined thread kinds
   for (const threadKind of ["group", "cloud", null, undefined] as const) {
     assert.equal(
       shouldShowDirectHistoryRestoreBanner({
@@ -70,7 +65,6 @@ test("shouldShowDirectHistoryRestoreBanner shows only for direct threads with <=
     );
   }
 
-  // Hidden while loading or when older history pages exist
   assert.equal(
     shouldShowDirectHistoryRestoreBanner({
       threadKind: "direct",
@@ -94,7 +88,6 @@ test("shouldShowDirectHistoryRestoreBanner shows only for direct threads with <=
     false,
   );
 
-  // Hidden when threadId is missing or dismissed for this thread, but visible for other threads
   const dismissed = new Set<string>(["u-1001"]);
   assert.equal(
     shouldShowDirectHistoryRestoreBanner({
@@ -133,34 +126,26 @@ test("shouldShowDirectHistoryRestoreBanner shows only for direct threads with <=
   }
 });
 
-// ==================== A6-1: Passphrase Validation & Formatting ====================
-
 test("validateBackupPassphrase enforces empty, minimum 8-char length, and optional confirmation match", () => {
   assert.equal(MIN_BACKUP_PASSPHRASE_LEN, 8);
 
-  // Empty / whitespace-only
   assert.equal(validateBackupPassphrase(""), "empty");
   assert.equal(validateBackupPassphrase("   "), "empty");
   assert.equal(validateBackupPassphrase("", "", true), "empty");
 
-  // Shorter than 8 characters
   assert.equal(validateBackupPassphrase("1234567"), "too_short");
   assert.equal(validateBackupPassphrase("abc"), "too_short");
   assert.equal(validateBackupPassphrase("mật khẩu".slice(0, 7), "mật khẩu".slice(0, 7), true), "too_short");
-  // Surrogate-pair emoji counts by Unicode code points (7 emojis < 8)
   assert.equal(validateBackupPassphrase("🔐🔐🔐🔐🔐🔐🔐"), "too_short");
 
-  // Mismatch when requireConfirm = true
   assert.equal(validateBackupPassphrase("secret123", "secret124", true), "mismatch");
   assert.equal(validateBackupPassphrase("secret123", "", true), "mismatch");
   assert.equal(validateBackupPassphrase("secret123", undefined, true), "mismatch");
 
-  // Valid without confirm (import mode)
   assert.equal(validateBackupPassphrase("12345678"), null);
   assert.equal(validateBackupPassphrase("my strong backup pass", undefined, false), null);
   assert.equal(validateBackupPassphrase("🔐🔐🔐🔐🔐🔐🔐🔐"), null);
 
-  // Valid with confirm (export mode)
   assert.equal(validateBackupPassphrase("TezaBackup#2026", "TezaBackup#2026", true), null);
 });
 
@@ -172,8 +157,6 @@ test("formatBackupFileSize formats byte counts cleanly", () => {
   assert.equal(formatBackupFileSize(3 * 1024 * 1024), "3.0 MB");
   assert.equal(formatBackupFileSize(1.5 * 1024 * 1024 * 1024), "1.50 GB");
 });
-
-// ==================== A6-1: Settings Search & 3-Language i18n Parity ====================
 
 test("SETTINGS_SEARCH_INDEX includes storage-local-backup and discovers .tezabak across vi, en, and ko", () => {
   const entry = SETTINGS_SEARCH_INDEX.find((item) => item.id === "storage-local-backup");

@@ -5,13 +5,9 @@ import type { MessageDaySummary } from "../utils/chatNavigation";
 import { formatDayLabel } from "../utils/threadState";
 
 export interface FloatingDatePillHandle {
-  /** Called from the rAF scroll handler. Updates pill state locally with ZERO parent re-renders. */
   update(key: string, ts: number, scrolledEnough: boolean): void;
-  /** Hide the pill immediately (e.g. after jumping to a date). */
   hide(): void;
-  /** Clear pill data and hide (e.g. on thread switch). */
   clear(): void;
-  /** Latest visible day timestamp, or `null` if unset. */
   getCurrentTs(): number | null;
 }
 
@@ -27,13 +23,6 @@ interface Props {
   onJumpToRecentDay: (firstMsgId: string) => void;
 }
 
-/**
- * Isolated floating date pill + quick date-jump popover.
- *
- * Keeps `floatingDate` and auto-hide visibility strictly local so scrolling across day
- * boundaries and the 1.6s auto-hide timer NEVER re-render `App.tsx` or invalidate
- * `VirtualizedTimelineRows`'s `renderEntry` callback.
- */
 export const FloatingDatePill = memo(
   forwardRef<FloatingDatePillHandle, Props>(function FloatingDatePill(
     {

@@ -1,22 +1,12 @@
-/**
- * Pure, zero-dependency ISO/IEC 18004 QR Code generator (Byte mode, EC Level M,
- * Versions 1–8) and Zalo group invite link extractor.
- */
-
 interface QrVersionSpec {
   version: number;
   size: number;
-  /** Number of data codewords total across all blocks (EC Level M). */
   dataCodewords: number;
-  /** Error correction codewords per block (EC Level M). */
   ecPerBlock: number;
-  /** Block layout: [blockCount, dataCodewordsInBlock] tuples. */
   blocks: ReadonlyArray<readonly [count: number, dataLen: number]>;
-  /** Alignment pattern center coordinates (empty for Version 1). */
   alignmentCenters: readonly number[];
 }
 
-// ISO/IEC 18004 Table 9 (Error Correction Level M) & Annex E alignment coordinates.
 const QR_VERSION_SPECS: readonly QrVersionSpec[] = [
   { version: 1, size: 21, dataCodewords: 16, ecPerBlock: 10, blocks: [[1, 16]], alignmentCenters: [] },
   { version: 2, size: 25, dataCodewords: 28, ecPerBlock: 16, blocks: [[1, 28]], alignmentCenters: [6, 18] },
@@ -38,7 +28,6 @@ const QR_VERSION_SPECS: readonly QrVersionSpec[] = [
   },
 ];
 
-// GF(256) exp/log lookup tables with primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11d).
 const GF_EXP = new Uint8Array(512);
 const GF_LOG = new Uint8Array(256);
 (() => {
@@ -112,7 +101,6 @@ function encodeUtf8(text: string): Uint8Array {
 }
 
 function selectVersion(byteLen: number): QrVersionSpec {
-  // Byte mode header for Versions 1–9 is 4 mode bits + 8 count bits = 12 bits.
   const requiredDataBits = 12 + byteLen * 8;
   for (const spec of QR_VERSION_SPECS) {
     if (requiredDataBits <= spec.dataCodewords * 8) {
@@ -131,20 +119,16 @@ function buildCodewords(bytes: Uint8Array, spec: QrVersionSpec): Uint8Array {
     }
   };
 
-  // Mode indicator: Byte mode = 0100
   pushBits(0b0100, 4);
-  // Character count indicator: 8 bits for Versions 1–9
   pushBits(bytes.length, 8);
   for (let i = 0; i < bytes.length; i += 1) {
     pushBits(bytes[i], 8);
   }
 
-  // Terminator (up to 4 zero bits)
   const terminatorLen = Math.min(4, capacityBits - bits.length);
   for (let i = 0; i < terminatorLen; i += 1) {
     bits.push(0);
   }
-  // Pad to byte boundary
   while (bits.length % 8 !== 0) {
     bits.push(0);
   }
@@ -159,14 +143,12 @@ function buildCodewords(bytes: Uint8Array, spec: QrVersionSpec): Uint8Array {
     dataBytes[i] = b;
   }
 
-  // Pad codewords alternating 0xEC and 0x11
   let padToggle = false;
   for (let i = encodedByteCount; i < spec.dataCodewords; i += 1) {
     dataBytes[i] = padToggle ? 0x11 : 0xec;
     padToggle = !padToggle;
   }
 
-  // Split into RS blocks and compute EC codewords
   const dataBlocks: Uint8Array[] = [];
   const ecBlocks: Uint8Array[] = [];
   let offset = 0;
@@ -181,7 +163,6 @@ function buildCodewords(bytes: Uint8Array, spec: QrVersionSpec): Uint8Array {
     }
   }
 
-  // Interleave data codewords, then EC codewords
   const totalLen = spec.dataCodewords + dataBlocks.length * spec.ecPerBlock;
   const interleaved = new Uint8Array(totalLen);
   let outIdx = 0;
@@ -201,7 +182,6 @@ function buildCodewords(bytes: Uint8Array, spec: QrVersionSpec): Uint8Array {
 }
 
 function computeFormatBits(maskPattern: number): number {
-  // EC Level M indicator = 0b00
   const data = (0b00 << 3) | (maskPattern & 0b111);
   let rem = data << 10;
   const poly = 0b10100110111;
@@ -250,7 +230,6 @@ function maskBitMatches(mask: number, r: number, c: number): boolean {
 function drawFormatBits(matrix: boolean[][], size: number, formatBits: number): void {
   const bit = (i: number) => ((formatBits >> i) & 1) === 1;
 
-  // Copy 1: around top-left finder
   for (let i = 0; i <= 5; i += 1) {
     matrix[8][i] = bit(14 - i);
   }
@@ -261,7 +240,6 @@ function drawFormatBits(matrix: boolean[][], size: number, formatBits: number): 
     matrix[5 - i][8] = bit(5 - i);
   }
 
-  // Copy 2: bottom-left (col 8) and top-right (row 8)
   for (let i = 0; i < 7; i += 1) {
     matrix[size - 1 - i][8] = bit(14 - i);
   }
@@ -274,7 +252,6 @@ function computePenalty(matrix: boolean[][]): number {
   const size = matrix.length;
   let penalty = 0;
 
-  // Rule 1: 5+ consecutive modules of same color in row/column
   for (let r = 0; r < size; r += 1) {
     let runColor = matrix[r][0];
     let runLen = 1;
@@ -304,7 +281,6 @@ function computePenalty(matrix: boolean[][]): number {
     if (runLen >= 5) penalty += 3 + (runLen - 5);
   }
 
-  // Rule 2: 2x2 blocks of same color
   for (let r = 0; r < size - 1; r += 1) {
     for (let c = 0; c < size - 1; c += 1) {
       const v = matrix[r][c];
@@ -314,7 +290,6 @@ function computePenalty(matrix: boolean[][]): number {
     }
   }
 
-  // Rule 3: 10111010000 or 00001011101 patterns
   const matchFinderLike = (line: boolean[]): number => {
     let hits = 0;
     for (let i = 0; i <= line.length - 11; i += 1) {
@@ -355,7 +330,6 @@ function computePenalty(matrix: boolean[][]): number {
     penalty += matchFinderLike(colBuf);
   }
 
-  // Rule 4: balance of dark modules
   let darkCount = 0;
   for (let r = 0; r < size; r += 1) {
     for (let c = 0; c < size; c += 1) {
@@ -370,10 +344,6 @@ function computePenalty(matrix: boolean[][]): number {
   return penalty;
 }
 
-/**
- * Generates an ISO/IEC 18004 QR Code boolean matrix (`true` = dark module)
- * using Byte mode and Error Correction Level M (Versions 1–8).
- */
 export function generateQrMatrix(text: string): boolean[][] {
   const bytes = encodeUtf8(text);
   const spec = selectVersion(bytes.length);
@@ -390,7 +360,6 @@ export function generateQrMatrix(text: string): boolean[][] {
     isFunc[r][c] = true;
   };
 
-  // 1. Finder patterns (7x7) + 1-module white separators
   const drawFinder = (top: number, left: number) => {
     for (let dr = -1; dr <= 7; dr += 1) {
       for (let dc = -1; dc <= 7; dc += 1) {
@@ -408,14 +377,12 @@ export function generateQrMatrix(text: string): boolean[][] {
   drawFinder(0, size - 7);
   drawFinder(size - 7, 0);
 
-  // 2. Timing patterns (row 6 and col 6)
   for (let i = 8; i < size - 8; i += 1) {
     const dark = i % 2 === 0;
     setFunc(6, i, dark);
     setFunc(i, 6, dark);
   }
 
-  // 3. Alignment patterns (5x5)
   for (const cr of spec.alignmentCenters) {
     for (const cc of spec.alignmentCenters) {
       const overlapsFinder =
@@ -432,7 +399,6 @@ export function generateQrMatrix(text: string): boolean[][] {
     }
   }
 
-  // 4. Reserve Format Information modules + Dark module
   for (let i = 0; i <= 8; i += 1) {
     if (i !== 6) {
       setFunc(8, i, false);
@@ -443,10 +409,8 @@ export function generateQrMatrix(text: string): boolean[][] {
     setFunc(8, size - 1 - i, false);
     setFunc(size - 1 - i, 8, false);
   }
-  // Always-dark module at (4 * version + 9, 8) === (size - 8, 8)
   setFunc(size - 8, 8, true);
 
-  // 5. Version Information (for Version >= 7)
   if (spec.version >= 7) {
     const verBits = computeVersionBits(spec.version);
     for (let i = 0; i < 18; i += 1) {
@@ -458,7 +422,6 @@ export function generateQrMatrix(text: string): boolean[][] {
     }
   }
 
-  // 6. Place interleaved data + EC bits in standard zig-zag order
   const codewords = buildCodewords(bytes, spec);
   const totalBits = codewords.length * 8;
   let bitIdx = 0;
@@ -482,7 +445,6 @@ export function generateQrMatrix(text: string): boolean[][] {
     upward = !upward;
   }
 
-  // 7. Evaluate all 8 mask patterns and select the minimum-penalty matrix
   let bestMatrix: boolean[][] | null = null;
   let bestPenalty = Number.POSITIVE_INFINITY;
 
@@ -501,10 +463,6 @@ export function generateQrMatrix(text: string): boolean[][] {
   return bestMatrix!;
 }
 
-/**
- * Renders a crisp, spec-compliant standalone SVG string for `text`
- * with a standard 4-module white quiet zone.
- */
 export function generateQrSvg(text: string, sizePx = 192): string {
   const matrix = generateQrMatrix(text);
   const n = matrix.length;
@@ -543,11 +501,6 @@ const BARE_ZALO_GROUP_INVITE_RE =
 const AUTHORITY_HAS_USERINFO_RE = /^https?:\/\/[^/?#]*@/i;
 const AUTHORITY_HAS_PORT_RE = /^https?:\/\/[^/?#]*:\d+(?:[/?#]|$)/i;
 
-/**
- * Strictly validates a complete URL as an official Zalo group invite link
- * (matching Rust `validate_group_invite_link`: `http:`/`https:`, no credentials
- * or explicit port, exact host `zalo.me` or `zaloapp.com`, path `/g/<code>`).
- */
 export function validateZaloGroupInviteUrl(raw: string): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -569,13 +522,6 @@ export function validateZaloGroupInviteUrl(raw: string): string | null {
   return trimmed;
 }
 
-/**
- * Normalizes user-pasted group invite input for `JoinGroupByLinkModal`.
- * Accepts a strict `http(s)://(zalo.me|zaloapp.com)/g/<code>` URL, or an
- * anchored bare `zalo.me/g/<code>` / `zaloapp.com/g/<code>` with no scheme.
- * Strictly rejects non-Zalo hosts, embedded/query-param links, credentials,
- * ports, and non-HTTP(S) schemes.
- */
 export function normalizeZaloGroupInviteInput(raw: string): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -588,11 +534,6 @@ export function normalizeZaloGroupInviteInput(raw: string): string | null {
   return null;
 }
 
-/**
- * Extracts a standalone official Zalo group invitation URL
- * (`https://zalo.me/g/...` or `https://zaloapp.com/g/...`) from free text,
- * rejecting embedded query-param URLs, spoofed hosts, credentials, and ports.
- */
 export function extractZaloGroupInviteLink(raw: string): string | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   const tokenRe = /(?:^|[\s(\[<{"'])(https?:\/\/[^\s<>"')\]}]+)/gi;

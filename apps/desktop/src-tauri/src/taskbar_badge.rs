@@ -11,7 +11,6 @@ pub struct TaskbarBadgeState {
     tray_unread: Option<u32>,
 }
 
-/// 5x7 crisp bold bitmap glyphs for digits `0..=9` and `+`.
 fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch {
         '0' => [
@@ -51,7 +50,6 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
-/// 4x6 compact crisp glyphs for `99+` so 3 characters fit cleanly inside a 32x32 taskbar overlay.
 fn glyph_4x6(ch: char) -> [u8; 6] {
     match ch {
         '9' => [0b0110, 0b1001, 0b1001, 0b0111, 0b0001, 0b0110],
@@ -92,8 +90,6 @@ fn blend_pixel(buf: &mut [u8], width: u32, x: u32, y: u32, rgba: [u8; 4]) {
     buf[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
-/// Render a crisp 32x32 RGBA Windows taskbar overlay badge (`1`..`99`, `99+`).
-/// Returns `None` when `count == 0`.
 pub fn render_taskbar_badge_rgba(count: u32) -> Option<(u32, u32, Vec<u8>)> {
     if count == 0 {
         return None;
@@ -101,7 +97,6 @@ pub fn render_taskbar_badge_rgba(count: u32) -> Option<(u32, u32, Vec<u8>)> {
     const SIZE: u32 = 32;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
 
-    // Draw a crisp anti-aliased red circle (1..99) or rounded pill (99+) with a white rim.
     let is_plus = count > 99;
     let cx = 15.5_f32;
     let cy = 15.5_f32;
@@ -119,13 +114,11 @@ pub fn render_taskbar_badge_rgba(count: u32) -> Option<(u32, u32, Vec<u8>)> {
             let dist = (dx * dx + dy * dy).sqrt() - radius;
             if dist <= 1.0 {
                 let outer_alpha = (1.0 - dist.max(0.0)).clamp(0.0, 1.0);
-                // White outer border ring (~1.6px) for high contrast over any taskbar theme.
                 let is_inner = dist <= -1.6;
                 if is_inner {
                     blend_pixel(&mut rgba, SIZE, x, y, [239, 68, 68, (outer_alpha * 255.0) as u8]);
                 } else {
                     let inner_blend = ((-dist) / 1.6).clamp(0.0, 1.0);
-                    // Pure white border fading cleanly into red interior.
                     let r = (255.0 * (1.0 - inner_blend * 0.15) + 239.0 * (inner_blend * 0.15)) as u8;
                     let g = (255.0 * (1.0 - inner_blend * 0.15) + 68.0 * (inner_blend * 0.15)) as u8;
                     let b = (255.0 * (1.0 - inner_blend * 0.15) + 68.0 * (inner_blend * 0.15)) as u8;
@@ -136,7 +129,6 @@ pub fn render_taskbar_badge_rgba(count: u32) -> Option<(u32, u32, Vec<u8>)> {
     }
 
     if is_plus {
-        // Draw crisp `99+` using 4x6 glyphs at 2x scale (with 1px gap: 8+1+8+1+6 = 24px wide, 12px tall).
         let chars = ['9', '9', '+'];
         let scale = 2u32;
         let glyph_w = 4u32 * scale;
@@ -202,7 +194,6 @@ pub fn render_taskbar_badge_rgba(count: u32) -> Option<(u32, u32, Vec<u8>)> {
     Some((SIZE, SIZE, rgba))
 }
 
-/// Composite a crisp top-right unread red dot onto a copy of the base System Tray icon RGBA.
 pub fn render_tray_icon_with_dot(base_rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     let mut out = base_rgba.to_vec();
     if width == 0 || height == 0 || out.len() != (width as usize * height as usize * 4) {
@@ -340,7 +331,6 @@ mod tests {
             let (w, h, rgba) = render_taskbar_badge_rgba(count).expect("badge image");
             assert_eq!((w, h), (32, 32));
             assert_eq!(rgba.len(), 32 * 32 * 4);
-            // Must contain both red fill pixels and bright white text/border pixels.
             let has_red = rgba
                 .as_chunks::<4>()
                 .0
@@ -361,7 +351,6 @@ mod tests {
         let base = vec![0u8; 32 * 32 * 4];
         let dotted = render_tray_icon_with_dot(&base, 32, 32);
         assert_eq!(dotted.len(), base.len());
-        // Top-right quadrant must have red pixels; bottom-left remains untouched transparent.
         let top_right_has_red = (0..16).any(|y| {
             (16..32).any(|x| {
                 let idx = (y * 32 + x) * 4;

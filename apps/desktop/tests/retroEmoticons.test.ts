@@ -38,7 +38,6 @@ test("convertRetroShortcutsToEmoji uses longest-first matching and preserves URL
   assert.equal(convertRetroShortcutsToEmoji("</3 <3"), "💔 ❤️");
   assert.equal(convertRetroShortcutsToEmoji("Cảm ơn :-*, @};-!"), "Cảm ơn 😘, 🌹!");
 
-  // Must NEVER corrupt URLs, clocks, paths, or host:port strings
   assert.equal(
     convertRetroShortcutsToEmoji("Xem https://example.com/a:)/b lúc 10:30 ở C:\\dir\\foo:bar nhé :)"),
     "Xem https://example.com/a:)/b lúc 10:30 ở C:\\dir\\foo:bar nhé 😀",

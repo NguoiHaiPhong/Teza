@@ -1,8 +1,3 @@
-//! Native offline Windows 10/11 OCR powered by WinRT `Windows.Media.Ocr.OcrEngine`.
-//!
-//! Runs completely offline using installed Windows OCR language packs (Vietnamese, English,
-//! Korean, Japanese, Chinese, etc.) with zero network calls and zero external executables.
-
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -30,9 +25,6 @@ pub fn has_vietnamese_windows_ocr(available: &[OcrLanguageDto]) -> bool {
     })
 }
 
-/// Pick the best language tag index from available Windows OCR languages given an optional user
-/// preference (`preferred_tag`). Matches exact tag first, then primary subtag (e.g. `"vi"` ->
-/// `"vi-VN"`), else prefers Vietnamese -> English -> index 0.
 pub fn select_preferred_ocr_language_index(
     available: &[OcrLanguageDto],
     preferred_tag: Option<&str>,
@@ -57,8 +49,6 @@ pub fn select_preferred_ocr_language_index(
         }
     }
 
-    // Default fallback priority if `TryCreateFromUserProfileLanguages` is unavailable:
-    // Vietnamese -> English -> first installed pack.
     for target_base in ["vi", "en"] {
         if let Some(idx) = available.iter().position(|l| {
             let t = l.tag.to_ascii_lowercase();
@@ -70,7 +60,6 @@ pub fn select_preferred_ocr_language_index(
     Some(0)
 }
 
-/// Run offline OCR against an opaque RGBA pixel buffer.
 pub fn ocr_rgba_image(
     width: u32,
     height: u32,
@@ -114,7 +103,6 @@ mod winrt_impl {
         rgba: &[u8],
         preferred_lang: Option<&str>,
     ) -> Result<OcrResultDto, String> {
-        // Upscale small crops 2x so 11-14px Windows/Excel fonts recognize accurately.
         let (eff_w, eff_h, eff_rgba): (u32, u32, Cow<'_, [u8]>) =
             if width < 1200 && height < 600 && width.saturating_mul(2) <= 4096 {
                 let (uw, uh, up) = upscale_rgba_2x(width, height, rgba);
@@ -271,11 +259,8 @@ mod tests {
         assert_eq!(select_preferred_ocr_language_index(&langs, Some("en-US")), Some(1));
         assert_eq!(select_preferred_ocr_language_index(&langs, Some("ko")), Some(0));
         assert_eq!(select_preferred_ocr_language_index(&langs, Some("VI")), Some(2));
-        // No preference -> prefers vi -> en -> first
         assert_eq!(select_preferred_ocr_language_index(&langs, None), Some(2));
-        // Unknown preference -> falls back to vi
         assert_eq!(select_preferred_ocr_language_index(&langs, Some("fr-FR")), Some(2));
-        // Empty list -> None
         assert_eq!(select_preferred_ocr_language_index(&[], Some("vi")), None);
     }
 }

@@ -1,19 +1,3 @@
-//! Phase 3 — Teza Store multi-source registry client.
-//!
-//! Supports official signed Teza Store catalogs + custom enterprise Store URLs
-//! (including self-hosted `teza-hub` registries), persisted privately in
-//! `<data_dir>/miniapp_store_sources.json`.
-//!
-//! Security guarantees:
-//! - Hardened HTTP transport honoring `litechat-relay`, manual redirect re-validation,
-//!   DNS-rebinding IP guard + pinned socket addresses, and strict body caps (2 MiB JSON / 10 MiB `.teza-app`).
-//! - Mandatory constant-time SHA-256 verification on every downloaded package.
-//! - Mandatory `minisign-verify` signature check on official sources and any custom source
-//!   that configures a `public_key`.
-//! - Permission-escalation detection comparing existing installed/approved manifests against
-//!   candidate Store versions (blocks silent upgrades adding sensitive permissions or new
-//!   `networkAllowlist` entries unless explicitly confirmed).
-
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -46,7 +30,6 @@ pub const OFFICIAL_STORE_SOURCE_ID: &str = "official-teza-store";
 pub const OFFICIAL_STORE_SOURCE_NAME: &str = "Teza Official Store";
 pub const OFFICIAL_STORE_URL: &str =
     "https://github.com/NguoiHaiPhong/teza-miniapps/releases/latest/download/registry.json";
-/// Official Teza Store Minisign Ed25519 public key (base64, locked against tampering).
 pub const OFFICIAL_STORE_MINISIGN_PUBLIC_KEY: &str =
     "RWSrK+bDeaXowYDLqm2em4Zg3wzrym/TyiLZzCU2AgUyoDP5QeHN4vLM";
 
@@ -137,8 +120,6 @@ pub struct PermissionEscalationReport {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StoreFetchOptions {
-    /// Only enabled inside unit/integration tests so local ephemeral HTTP servers on `127.0.0.1` can be tested
-    /// without relaxing production SSRF rules.
     pub allow_loopback_for_tests: bool,
 }
 
@@ -220,7 +201,6 @@ fn is_explicit_loopback_literal(host: &str) -> bool {
     }
 }
 
-/// Validates a Store URL (either `registry.json` or `.teza-app` download target) against SSRF & scheme policies.
 pub fn validate_store_url(
     raw_url: &str,
     is_official: bool,
@@ -288,7 +268,6 @@ fn validate_resolved_store_ip(
     Ok(())
 }
 
-/// Verify a Minisign Ed25519 signature over raw package bytes.
 pub fn verify_minisign_signature(
     public_key_b64: &str,
     signature_text: &str,
@@ -303,7 +282,6 @@ pub fn verify_minisign_signature(
     Ok(())
 }
 
-/// Validates and normalizes a list of Store sources, locking official source URL & key.
 pub fn normalize_and_validate_store_sources(
     inputs: Vec<MiniAppStoreSourceInput>,
     opts: StoreFetchOptions,
@@ -358,7 +336,6 @@ pub fn normalize_and_validate_store_sources(
                 .map_err(|e| anyhow!("Khóa công khai Minisign của nguồn '{name}' không hợp lệ: {e:?}"))?;
         }
 
-        // Custom sources can never self-promote to `official = true`.
         let _ = item.official;
         out.push(MiniAppStoreSourceDto {
             id: raw_id,
@@ -418,7 +395,6 @@ pub fn save_store_sources(
     Ok(normalized)
 }
 
-/// SemVer 2.0 comparison (`MAJOR.MINOR.PATCH[-prerelease]`).
 pub fn compare_semver(a: &str, b: &str) -> Ordering {
     fn parse_parts(v: &str) -> ((u64, u64, u64), Option<Vec<&str>>) {
         let without_build = v.split_once('+').map(|(l, _)| l).unwrap_or(v);
@@ -459,8 +435,6 @@ pub fn compare_semver(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Evaluates whether upgrading from `existing` to `candidate` introduces any new sensitive permission
-/// or new `networkAllowlist` entry requiring explicit user re-approval.
 pub fn evaluate_permission_escalation(
     existing: Option<&MiniAppManifest>,
     candidate: &MiniAppManifest,
@@ -550,8 +524,6 @@ fn resolve_download_url(source_url: &str, raw_download: &str) -> Result<String> 
     Ok(joined.to_string())
 }
 
-/// Hardened HTTP GET honoring `RelayConfig`, manual SSRF-checked redirects,
-/// DNS-rebinding IP pinning, and strict streamed response byte limit.
 pub async fn fetch_store_bytes_hardened(
     initial_url: &str,
     is_official: bool,
@@ -597,7 +569,6 @@ pub async fn fetch_store_bytes_hardened(
             .map_err(|e| anyhow!("Không khởi tạo được HTTP client cho Store: {e}"))?;
 
         let mut req_builder = client.get(&current_url);
-        // Never leak Authorization tokens across origins on redirect!
         if let Some(tok) = bearer_token {
             let clean = tok.trim();
             if !clean.is_empty() && origin_key(&current_parsed) == initial_origin {
@@ -845,8 +816,6 @@ fn parse_remote_registry_items(
     Ok(items)
 }
 
-/// Fetches catalog items across enabled Store sources (or one selected `source_id`),
-/// merging official built-in catalog apps and tagging permission escalations.
 pub async fn fetch_store_catalog(
     sources: &[MiniAppStoreSourceDto],
     filter_source_id: Option<&str>,
@@ -899,8 +868,6 @@ pub async fn fetch_store_catalog(
                             .iter()
                             .position(|i| i.is_builtin && i.app_id == remote.app_id)
                         {
-                            // Remote signed official entry with version >= embedded built-in supersedes
-                            // the offline fallback so the Store shows a single canonical GitHub entry.
                             if remote.signed
                                 && compare_semver(&remote.version, &source_items[builtin_idx].version)
                                     != Ordering::Less
@@ -913,7 +880,6 @@ pub async fn fetch_store_catalog(
                             .iter()
                             .position(|i| i.app_id == remote.app_id && i.version == remote.version)
                         {
-                            // Keep built-in metadata unless remote entry is signed or non-official.
                             if !source_items[existing_idx].is_builtin || remote.signed {
                                 source_items[existing_idx] = remote;
                             }
@@ -927,7 +893,6 @@ pub async fn fetch_store_catalog(
                 }
             },
             Err(err) => {
-                // Built-in catalog stays available even when offline; surface error clearly for transparency.
                 errors.push(format!("{}: {err}", source.name));
             }
         }
@@ -943,7 +908,6 @@ pub async fn fetch_store_catalog(
     }
 }
 
-/// Downloads and cryptographically verifies a Store package (SHA-256 + Minisign + manifest + static lint).
 pub async fn download_and_verify_store_package(
     source: &MiniAppStoreSourceDto,
     item: &MiniAppStoreCatalogItemDto,
@@ -977,7 +941,6 @@ pub async fn download_and_verify_store_package(
         }
     }
 
-    // P0-1: NEVER forward a source's Hub Bearer token to a cross-origin download URL.
     let scoped_bearer = match (
         parse_http_url(&source.url).ok(),
         parse_http_url(&item.download_url).ok(),
@@ -1023,8 +986,6 @@ pub async fn download_and_verify_store_package(
         );
     }
 
-    // Prevent registry-vs-archive bait-and-switch: scope, permissions, and networkAllowlist inside
-    // the signed archive MUST match the manifest previewed to the user in the Store catalog.
     let expected_perms: HashSet<_> = item.manifest.permissions.iter().copied().collect();
     let actual_perms: HashSet<_> = packed.manifest.permissions.iter().copied().collect();
     let expected_net: HashSet<String> = item
@@ -1050,7 +1011,6 @@ pub async fn download_and_verify_store_package(
         );
     }
 
-    // Run static security linter on all files inside the package (blocks external CDNs, raw fetch, __TAURI__).
     let report = validate_draft_file_map(&packed.manifest.id, &packed.files);
     if !report.valid || !report.errors.is_empty() {
         let errs = report
@@ -1066,11 +1026,6 @@ pub async fn download_and_verify_store_package(
     Ok((packed, archive_bytes))
 }
 
-/// Searches enabled Store sources for a signed/verified remote package matching `(app_id, expected_sha256)`
-/// (and optional `expected_version`), then downloads and cryptographically verifies it.
-///
-/// Used to auto-sync group-approved Mini Apps published on GitHub (`NguoiHaiPhong/teza-miniapps`)
-/// or custom enterprise Stores to group members when they open a newly approved/upgraded app.
 pub async fn find_and_download_store_package_by_sha(
     sources: &[MiniAppStoreSourceDto],
     app_id: &str,
@@ -1152,8 +1107,6 @@ mod tests {
 
     use crate::miniapps::package::build_teza_app_zip_bytes;
 
-    /// Minimal RFC 7693 BLAKE2b-512 (unkeyed, 64-byte digest) for generating real prehashed
-    /// Minisign `"ED"` test signatures without adding extra dev-dependencies.
     fn blake2b_512_for_test(input: &[u8]) -> [u8; 64] {
         const IV: [u64; 8] = [
             0x6a09_e667_f3bc_c908,
@@ -1239,8 +1192,6 @@ mod tests {
         out
     }
 
-    /// Build a real cryptographic prehashed (`"ED"`) Ed25519 Minisign public key & signature
-    /// accepted by `minisign-verify` with strict `allow_legacy = false`.
     fn create_test_minisign_pair_and_sign(payload: &[u8]) -> (String, String) {
         let seed = [0x42u8; 32];
         let kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
@@ -1248,14 +1199,12 @@ mod tests {
         assert_eq!(pub_bytes.len(), 32);
 
         let key_id: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-        // Minisign public key binary: "Ed" (2 bytes) + key_id (8 bytes) + pk (32 bytes)
         let mut pk_bin = Vec::with_capacity(42);
         pk_bin.extend_from_slice(b"Ed");
         pk_bin.extend_from_slice(&key_id);
         pk_bin.extend_from_slice(pub_bytes);
         let pk_b64 = B64.encode(&pk_bin);
 
-        // Prehashed minisign signature: "ED" (2 bytes) + key_id (8 bytes) + Ed25519(BLAKE2b-512(payload)) (64 bytes)
         let prehash = blake2b_512_for_test(payload);
         let sig_bytes = kp.sign(&prehash);
         let mut sig_bin = Vec::with_capacity(74);
@@ -1318,10 +1267,8 @@ mod tests {
 
     #[test]
     fn official_pubkey_source_locking_ssrf_and_permission_escalation_work() {
-        // Official pubkey parses cleanly
         assert!(minisign_verify::PublicKey::from_base64(OFFICIAL_STORE_MINISIGN_PUBLIC_KEY).is_ok());
 
-        // Official source URL/key cannot be tampered via save_sources
         let normalized = normalize_and_validate_store_sources(
             vec![
                 MiniAppStoreSourceInput {
@@ -1337,7 +1284,7 @@ mod tests {
                     name: "Corp Store".into(),
                     url: "http://10.20.30.40:8088/v1/store/registry.json".into(),
                     public_key: None,
-                    official: Some(true), // must be downgraded to false
+                    official: Some(true),
                     enabled: true,
                 },
             ],
@@ -1351,7 +1298,6 @@ mod tests {
         assert!(!normalized[0].enabled);
         assert!(!normalized[1].official);
 
-        // SSRF blocks metadata, loopback, Tauri hosts, and plain HTTP to public domains
         for bad in [
             "http://169.254.169.254/latest/meta-data",
             "http://127.0.0.1:8788/v1/store/registry.json",
@@ -1365,7 +1311,6 @@ mod tests {
             );
         }
 
-        // Permission escalation guard
         let (v1, _, _) = build_sample_app_zip("vn.teza.esc", "1.0.0", &["theme:read", "storage:local"], &[]);
         let (v1_1_safe, _, _) = build_sample_app_zip(
             "vn.teza.esc",
@@ -1389,7 +1334,6 @@ mod tests {
         assert!(esc_rep.added_permissions.contains(&"net:fetch".to_string()));
         assert_eq!(esc_rep.added_network_allowlist, vec!["https://api.example.com"]);
 
-        // Adding a new host to networkAllowlist even when net:fetch was already granted triggers re-approval
         let (v2_1_new_host, _, _) = build_sample_app_zip(
             "vn.teza.esc",
             "2.1.0",
@@ -1493,7 +1437,6 @@ mod tests {
         assert!(item.signed);
         assert_eq!(item.category, "business");
 
-        // 1. Valid SHA-256 + valid Minisign succeeds
         let (packed, downloaded) =
             download_and_verify_store_package(&source, item, &RelayConfig::default(), None, opts)
                 .await
@@ -1501,7 +1444,6 @@ mod tests {
         assert_eq!(packed.manifest.id, "vn.teza.signed-demo");
         assert_eq!(downloaded, zip_bytes);
 
-        // 2. Wrong SHA-256 fails
         let mut bad_sha_item = item.clone();
         bad_sha_item.sha256 = "0".repeat(64);
         assert!(
@@ -1510,7 +1452,6 @@ mod tests {
                 .is_err()
         );
 
-        // 3. Tampered / missing Minisign signature fails when public_key is configured
         let mut unsigned_item = item.clone();
         unsigned_item.minisign_sig = String::new();
         assert!(
@@ -1527,7 +1468,6 @@ mod tests {
                 .is_err()
         );
 
-        // 4. Bait-and-switch catalog manifest (catalog hides permission present inside archive) fails
         let mut bait_item = item.clone();
         bait_item.manifest.permissions.retain(|p| p.as_str() != "storage:local");
         let bait_err = download_and_verify_store_package(
@@ -1646,7 +1586,6 @@ mod tests {
             manifest: manifest.clone(),
         };
 
-        // Cross-origin download (port B != source port A): MUST NOT send Authorization header!
         let cross_origin_item = make_item(format!(
             "http://127.0.0.1:{}/packages/vn.teza.token-scope/1.0.0.teza-app",
             addr_b.port()
@@ -1663,7 +1602,6 @@ mod tests {
         assert_eq!(packed_b.manifest.id, "vn.teza.token-scope");
         assert_eq!(seen_auth_b.lock().unwrap().as_slice(), &[None]);
 
-        // Same-origin download (port A == source port A): forwards Authorization header safely.
         let same_origin_item = make_item(format!(
             "http://127.0.0.1:{}/v1/store/packages/vn.teza.token-scope/1.0.0.teza-app",
             addr_a.port()
@@ -1764,7 +1702,6 @@ mod tests {
         assert_eq!(packed.manifest.version, "2.3.0");
         assert_eq!(raw, pkg_bytes);
 
-        // Wrong SHA must fail cleanly
         let bad = find_and_download_store_package_by_sha(
             &[source],
             "vn.teza.remote-group-app",
@@ -1780,8 +1717,6 @@ mod tests {
         server.abort();
     }
 
-    /// Live smoke test against the real GitHub Official Store (`NguoiHaiPhong/teza-miniapps`).
-    /// Run manually with: `cargo test -p litechat-desktop --lib live_official_github_store -- --ignored --nocapture`
     #[tokio::test]
     #[ignore]
     async fn live_official_github_store_fetches_and_verifies_all_five_signed_packages() {

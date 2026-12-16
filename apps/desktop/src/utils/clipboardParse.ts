@@ -48,8 +48,6 @@ export function extractAttachmentsFromClipboard<T extends ClipboardFileEntryLike
 
   const plainText = cd.getData("text/plain");
   const uriList = cd.getData("text/uri-list");
-  // Word/Excel/browsers often place both text AND an auto-rendered snapshot image on the clipboard;
-  // prefer pasting text unless the clipboard actually holds non-image files or no text.
   if (
     plainText.trim().length > 0 &&
     !uriList &&
@@ -192,10 +190,6 @@ function collectCleanTextFromNode(
   return { text: out, hasBlock: isBlock || prevWasBlock };
 }
 
-/**
- * Extracts selected text from a DOM Selection while stripping timestamps, sender headers,
- * reaction pills, date dividers, and other `[data-no-copy="true"]` / `.select-none` chrome.
- */
 export function extractCleanSelectionText(selection: SelectionLike | null): string | null {
   if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
     return null;

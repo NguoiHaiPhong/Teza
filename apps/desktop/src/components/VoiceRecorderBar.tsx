@@ -157,7 +157,6 @@ function stopStreamTracks(stream: MediaStream | null): void {
     try {
       track.stop();
     } catch {
-      // Ignore already-stopped track errors.
     }
   }
 }
@@ -259,7 +258,6 @@ export function VoiceRecorderBar({
       try {
         sourceNodeRef.current.disconnect();
       } catch {
-        // Ignore disconnect errors on torn-down nodes.
       }
       sourceNodeRef.current = null;
     }
@@ -267,7 +265,6 @@ export function VoiceRecorderBar({
       try {
         analyserRef.current.disconnect();
       } catch {
-        // Ignore disconnect errors on torn-down nodes.
       }
       analyserRef.current = null;
     }
@@ -277,7 +274,6 @@ export function VoiceRecorderBar({
     audioCtxRef.current = null;
     if (ctx && ctx.state !== "closed") {
       void ctx.close().catch(() => {
-        // Ignore close errors if context is already closing.
       });
     }
   }, []);
@@ -287,7 +283,6 @@ export function VoiceRecorderBar({
       try {
         audioElRef.current.pause();
       } catch {
-        // Ignore pause errors during teardown.
       }
     }
     const existing = previewUrlRef.current;
@@ -314,7 +309,6 @@ export function VoiceRecorderBar({
         try {
           recorder.stop();
         } catch {
-          // Ignore stop errors when tearing down.
         }
       }
     }
@@ -386,7 +380,6 @@ export function VoiceRecorderBar({
         try {
           audioElRef.current.pause();
         } catch {
-          // Ignore pause errors.
         }
       }
 
@@ -418,7 +411,6 @@ export function VoiceRecorderBar({
         sendingRef.current = false;
         onErrorRef.current?.(err);
         if (mountedRef.current && sessionId === sessionIdRef.current) {
-          // Keep the recorded audio intact in preview mode so user can retry sending.
           recordedBlobRef.current = blob;
           recordedMimeRef.current = mimeType;
           ensurePreviewUrlForBlob(blob);
@@ -565,8 +557,6 @@ export function VoiceRecorderBar({
       return;
     }
 
-    // CRITICAL: If user cancelled or component unmounted while getUserMedia was pending,
-    // immediately stop all returned tracks so the microphone indicator never stays live.
     if (!mountedRef.current || sessionId !== sessionIdRef.current) {
       stopStreamTracks(stream);
       return;
@@ -599,7 +589,6 @@ export function VoiceRecorderBar({
     recorderRef.current = recorder;
     setCanPause(typeof recorder.pause === "function" && typeof recorder.resume === "function");
 
-    // Optional live waveform analyser (recording still works even if AudioContext fails).
     const AudioCtx = getAudioContextConstructor();
     if (AudioCtx) {
       try {
@@ -655,7 +644,6 @@ export function VoiceRecorderBar({
     };
 
     recorder.onstop = () => {
-      // Release mic tracks & AudioContext as soon as MediaRecorder finalizes the container.
       const activeStream = streamRef.current;
       streamRef.current = null;
       stopStreamTracks(activeStream);
@@ -720,7 +708,6 @@ export function VoiceRecorderBar({
       setPhase("preview");
     };
 
-    // Handle external microphone disconnect cleanly mid-recording.
     for (const track of stream.getAudioTracks()) {
       track.onended = () => {
         if (!mountedRef.current || sessionId !== sessionIdRef.current) {
@@ -1032,7 +1019,6 @@ export function VoiceRecorderBar({
       }}
     >
       <div className="flex min-h-[36px] items-center gap-2">
-        {/* Delete / Cancel */}
         <button
           type="button"
           disabled={phase === "sending"}
@@ -1045,7 +1031,6 @@ export function VoiceRecorderBar({
           <Trash2 className="h-4 w-4" />
         </button>
 
-        {/* Middle Stage: Initializing | Recording/Paused Waveform | Audio Preview */}
         {phase === "initializing" ? (
           <div className="flex min-w-0 flex-1 items-center gap-2 text-[13px]">
             <Loader2
@@ -1085,7 +1070,6 @@ export function VoiceRecorderBar({
           </div>
         ) : (
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            {/* Live mic indicator + duration counter */}
             <div className="flex shrink-0 items-center gap-1.5">
               <span
                 aria-hidden="true"
@@ -1122,7 +1106,6 @@ export function VoiceRecorderBar({
               </span>
             </div>
 
-            {/* Live waveform bars */}
             <div
               aria-label={statusLabel}
               className="flex h-7 min-w-0 flex-1 items-center justify-end gap-[2px] overflow-hidden rounded-lg px-2"
@@ -1153,7 +1136,6 @@ export function VoiceRecorderBar({
           </div>
         )}
 
-        {/* Recording controls: Pause/Resume & Stop-to-Preview */}
         {(phase === "recording" || phase === "paused") && (
           <div className="flex shrink-0 items-center gap-1">
             {canPause && (
@@ -1191,7 +1173,6 @@ export function VoiceRecorderBar({
           </div>
         )}
 
-        {/* Send Voice button */}
         <button
           type="button"
           disabled={!canSend}
@@ -1208,7 +1189,6 @@ export function VoiceRecorderBar({
         </button>
       </div>
 
-      {/* Subtle status / validation notice row */}
       {(notice || phase === "sending") && (
         <div
           className="flex items-center justify-between gap-2 px-1 text-[11px]"

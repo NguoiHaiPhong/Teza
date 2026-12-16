@@ -27,7 +27,6 @@ test("tokenizeMentions highlights multi-word @mention name and links userId clea
     },
   ]);
 
-  // Without loaded member list, structural fallback still highlights full "@Đào Nụ"
   const fallbackTokens = tokenizeMentions(text, []);
   assert.deepEqual(fallbackTokens, [
     { kind: "mention", text: "@Đào Nụ", userId: null },
@@ -48,7 +47,6 @@ test("tokenizeMentions handles multiple mentions, longest match, accent-insensit
     { id: "u-choi", name: "Korea Choi" },
   ];
 
-  // Longest-first avoids matching "@Nguyễn Thanh" when "@Nguyễn Thanh Tùng" appears
   const longest = tokenizeMentions("@Nguyễn Thanh Tùng xem giúp nhé", candidates);
   assert.equal(longest[0].kind, "mention");
   if (longest[0].kind === "mention") {
@@ -56,7 +54,6 @@ test("tokenizeMentions handles multiple mentions, longest match, accent-insensit
     assert.equal(longest[0].userId, "u-tung");
   }
 
-  // Multiple multi-word mentions in one message
   const multi = tokenizeMentions(
     "@Nguyễn Thanh @Đ A Nguyễn @Hà Minh Thường e gửi todolist nhé",
     candidates,
@@ -70,14 +67,12 @@ test("tokenizeMentions handles multiple mentions, longest match, accent-insensit
     ],
   );
 
-  // Accent-insensitive unaccented mention matches member profile
   const unaccented = tokenizeMentions("@Dao Nu please share", candidates);
   assert.deepEqual(unaccented, [
     { kind: "mention", text: "@Dao Nu", userId: "u-nu", displayName: "Đào Nụ" },
     { kind: "text", text: " please share" },
   ]);
 
-  // Mid-sentence mention before comma keeps comma in plain text
   const comma = tokenizeMentions("Dear Mr. @Sky and Mr. @Korea Choi, please verify", candidates);
   assert.deepEqual(
     comma.filter((t) => t.kind === "mention"),
@@ -98,18 +93,15 @@ test("tokenizeMentions distinguishes @All and ignores email addresses", () => {
     { kind: "text", text: " gửi mail về support@teza.app nhé" },
   ]);
 
-  // Prefix word-boundary guard: "@Anh" must not match member "An"
   const boundary = tokenizeMentions("@Anh kiểm tra nhé", [{ id: "u1", name: "An" }]);
   assert.deepEqual(boundary, [
     { kind: "mention", text: "@Anh", userId: null },
     { kind: "text", text: " kiểm tra nhé" },
   ]);
 
-  // Punctuation after "@" (e.g. rose emoticon "@};-" or "@#$") must remain plain text
   const punct = tokenizeMentions("Tặng hoa @};- và @#$ nhé", [{ id: "u1", name: "An" }]);
   assert.deepEqual(punct, [{ kind: "text", text: "Tặng hoa @};- và @#$ nhé" }]);
 
-  // @Mọi người is also recognized as an all-mention
   const moiNguoi = tokenizeMentions("@Mọi người xem lịch họp nhé", [
     { id: MENTION_ALL_ID, name: "All" },
   ]);
@@ -121,7 +113,7 @@ test("tokenizeMentions distinguishes @All and ignores email addresses", () => {
 
 test("foldVietnameseText normalizes NFC, NFD, case, diacritics, and đ/Đ identically", () => {
   const nfcLoc = "Lộc";
-  const nfdLoc = "Lo\u0302\u0323c"; // Decomposed NFD from macOS/IME
+  const nfdLoc = "Lo\u0302\u0323c";
   assert.equal(foldVietnameseText(nfcLoc), "loc");
   assert.equal(foldVietnameseText(nfdLoc), "loc");
   assert.equal(foldVietnameseText("LỘC"), "loc");
@@ -133,26 +125,22 @@ test("foldVietnameseText normalizes NFC, NFD, case, diacritics, and đ/Đ identi
 });
 
 test("findActiveMentionQuery detects single/multi-word queries and blocks emails & invalid delimiters", () => {
-  // Single-word and empty queries
   assert.deepEqual(findActiveMentionQuery("@", 1), { start: 0, query: "" });
   assert.deepEqual(findActiveMentionQuery("@L", 2), { start: 0, query: "L" });
   assert.deepEqual(findActiveMentionQuery("@loc", 4), { start: 0, query: "loc" });
   assert.deepEqual(findActiveMentionQuery("@Lộc", 4), { start: 0, query: "Lộc" });
 
-  // NFD decomposed Vietnamese input
   const nfdDraft = "@Lo\u0302\u0323c";
   assert.deepEqual(findActiveMentionQuery(nfdDraft, nfdDraft.length), {
     start: 0,
     query: "Lo\u0302\u0323c",
   });
 
-  // After whitespace and opening punctuation
   assert.deepEqual(findActiveMentionQuery("Chào @Lộc", 9), { start: 5, query: "Lộc" });
   assert.deepEqual(findActiveMentionQuery("(@Nguyễn L", 10), { start: 1, query: "Nguyễn L" });
   assert.deepEqual(findActiveMentionQuery('"@Tran Van', 10), { start: 1, query: "Tran Van" });
   assert.deepEqual(findActiveMentionQuery("Line 1\n@Lộc", 11), { start: 7, query: "Lộc" });
 
-  // Multi-word queries up to 4 words + single trailing space between words
   assert.deepEqual(findActiveMentionQuery("@Nguyễn ", 8), { start: 0, query: "Nguyễn " });
   assert.deepEqual(findActiveMentionQuery("@Nguyễn L", 9), { start: 0, query: "Nguyễn L" });
   assert.deepEqual(findActiveMentionQuery("@Trần Văn Lộc", 13), {
@@ -164,17 +152,14 @@ test("findActiveMentionQuery detects single/multi-word queries and blocks emails
     query: "Nguyễn Thị Thanh Thảo",
   });
 
-  // Multiple mentions in same draft target the active one at cursor
   assert.deepEqual(findActiveMentionQuery("@An chào @Lộc", 13), { start: 9, query: "Lộc" });
   assert.deepEqual(findActiveMentionQuery("Chào @Lộc đi ăn nhé", 9), { start: 5, query: "Lộc" });
 
-  // Emails MUST NEVER trigger
   assert.equal(findActiveMentionQuery("foo@bar.com", 11), null);
   assert.equal(findActiveMentionQuery("foo@bar", 7), null);
   assert.equal(findActiveMentionQuery("Gửi mail user.name@domain.com", 29), null);
   assert.equal(findActiveMentionQuery("a_b@test", 8), null);
 
-  // Stop matching on leading space, 2+ spaces, newlines, punctuation, >4 words, >32 chars
   assert.equal(findActiveMentionQuery("@ ", 2), null);
   assert.equal(findActiveMentionQuery("@Lộc  ", 6), null);
   assert.equal(findActiveMentionQuery("@Lộc  đang bận", 14), null);
@@ -194,13 +179,12 @@ test("filterMentionCandidates matches Vietnamese diacritics, NFD/NFC, đ/Đ, mul
     { id: "u-tran-van-loc", name: "Trần Văn Lộc" },
     { id: "u-duc-loc", name: "Đức Lộc" },
     { id: "u-loc", name: "Lộc" },
-    { id: "u-loc-dup", name: "Lộc" }, // different id
-    { id: "u-loc", name: "Lộc Duplicate ID" }, // duplicate id must be ignored
+    { id: "u-loc-dup", name: "Lộc" },
+    { id: "u-loc", name: "Lộc Duplicate ID" },
     { id: "u-an", name: "Nguyễn An" },
-    { id: "u-nfd", name: "Đa\u0300o Nu\u0323" }, // NFD member name
+    { id: "u-nfd", name: "Đa\u0300o Nu\u0323" },
   ];
 
-  // @Lộc, @loc, @lộc, @Loc, @L all match all 4 Lộc variants
   for (const q of ["Lộc", "loc", "lộc", "Loc", "L", "Lo\u0302\u0323c"]) {
     const res = filterMentionCandidates(members, q, 10);
     const ids = res.map((m) => m.id);
@@ -215,7 +199,6 @@ test("filterMentionCandidates matches Vietnamese diacritics, NFD/NFC, đ/Đ, mul
     );
   }
 
-  // đ/Đ folding both directions
   const ducRes = filterMentionCandidates(members, "duc", 10);
   assert.deepEqual(
     ducRes.map((m) => m.id),
@@ -227,7 +210,6 @@ test("filterMentionCandidates matches Vietnamese diacritics, NFD/NFC, đ/Đ, mul
     ["u-nfd"],
   );
 
-  // Multi-word queries: @Nguyễn L and @tran loc (skipping middle name "Văn")
   const nguyenL = filterMentionCandidates(members, "Nguyễn L", 10);
   assert.deepEqual(
     nguyenL.map((m) => m.id),
@@ -240,7 +222,6 @@ test("filterMentionCandidates matches Vietnamese diacritics, NFD/NFC, đ/Đ, mul
     ["u-tran-van-loc"],
   );
 
-  // Trailing space narrows multi-word names and does NOT re-match exact 1-word completed name
   const locTrailing = filterMentionCandidates(
     [
       { id: "u1", name: "Lộc" },
@@ -265,7 +246,6 @@ test("filterMentionCandidates enforces ranking priority: accented prefix > folde
     { id: "loc", name: "Lộc" },
   ];
 
-  // With accented "@Lộc": Lộc > Lộc Phát > Nguyễn Lộc > Phúc Lộc Thọ > Trần Loc > Block
   const accented = filterMentionCandidates(members, "Lộc", 10).map((m) => m.id);
   assert.deepEqual(accented, [
     "loc",
@@ -276,7 +256,6 @@ test("filterMentionCandidates enforces ranking priority: accented prefix > folde
     "block",
   ]);
 
-  // With unaccented "@loc": folded word/full prefixes STILL rank above mid-word substring "Block"
   const unaccented = filterMentionCandidates(members, "loc", 10).map((m) => m.id);
   assert.ok(unaccented.indexOf("loc") < unaccented.indexOf("block"));
   assert.ok(unaccented.indexOf("nguyen-loc") < unaccented.indexOf("block"));
@@ -291,16 +270,13 @@ test("filterMentionCandidates supports @All / @Mọi người matching without p
     { id: "u-minh", name: "Minh" },
   ];
 
-  // Empty query includes @All first
   assert.equal(filterMentionCandidates(members, "", 8)[0]?.id, MENTION_ALL_ID);
 
-  // Queries matching All / Mọi người / everyone
   for (const q of ["all", "All", "al", "moi", "mọi", "mọi người", "everyone"]) {
     const ids = filterMentionCandidates(members, q, 8).map((m) => m.id);
     assert.ok(ids.includes(MENTION_ALL_ID), `query "${q}" should match @All`);
   }
 
-  // Typing @L / @loc / @Lộc must NOT spuriously match @All via substring "l"
   for (const q of ["L", "l", "loc", "Lộc"]) {
     const ids = filterMentionCandidates(members, q, 8).map((m) => m.id);
     assert.ok(!ids.includes(MENTION_ALL_ID), `query "${q}" must not match @All`);
@@ -314,8 +290,6 @@ test("buildComposerMentionMembers merges group details, message senders, direct 
     ["u-an", { name: "Trần An", avatar: "https://cdn.example/an.jpg" }],
   ]);
 
-  // Group chat: includes @All, merges cached/loaded group members + recent message senders,
-  // upgrades raw numeric placeholder names, excludes self and generic "Bạn"
   const groupList = buildComposerMentionMembers({
     thread: { id: "g-1", title: "Team Core", avatar: "", kind: "group" },
     groupMembers: [
@@ -343,12 +317,10 @@ test("buildComposerMentionMembers merges group details, message senders, direct 
   assert.equal(loc?.name, "Nguyễn Lộc");
   assert.equal(loc?.avatar, "https://cdn.example/loc.jpg");
 
-  // Newest message sender (Đức Lộc) appears before older message sender (Trần An)
   const ducIdx = groupList.findIndex((m) => m.id === "u-duc");
   const anIdx = groupList.findIndex((m) => m.id === "u-an");
   assert.ok(ducIdx > 0 && anIdx > ducIdx);
 
-  // Direct chat: includes conversation partner so @Lộc auto-suggests in 1-1 chats
   const directList = buildComposerMentionMembers({
     thread: {
       id: "u-loc",
@@ -370,7 +342,6 @@ test("buildComposerMentionMembers merges group details, message senders, direct 
     },
   ]);
 
-  // Cloud chat returns empty
   const cloudList = buildComposerMentionMembers({
     thread: { id: "cloud", title: "Cloud của tôi", avatar: "", kind: "cloud" },
     groupMembers: [],
@@ -394,7 +365,6 @@ test("tokenizeMentions recognizes @tất cả / @tat ca / @everyone as all-menti
     { kind: "text", text: ", kiểm tra báo cáo" },
   ]);
 
-  // NFD decomposed @tất cả normalizes to NFC and matches
   const tatCaNfd = tokenizeMentions("@ta\u0302\u0301t ca\u0309 xem nhé", []);
   assert.deepEqual(tatCaNfd, [
     { kind: "mention", text: "@tất cả", userId: null, isAll: true },
@@ -407,7 +377,6 @@ test("tokenizeMentions recognizes @tất cả / @tat ca / @everyone as all-menti
     { kind: "text", text: " check PR" },
   ]);
 
-  // Word-boundary and email exclusion
   const email = tokenizeMentions("Gửi mail contact@allianz.com hoặc user@everyone.org", []);
   assert.deepEqual(email, [
     { kind: "text", text: "Gửi mail contact@allianz.com hoặc user@everyone.org" },
@@ -459,13 +428,11 @@ test("reconcileCompletedMentions preserves multi-mention spans across prepends a
     { start: 4, text: "@Lộc " },
   ];
 
-  // Appending text after all mentions keeps both intact
   assert.deepEqual(
     reconcileCompletedMentions(initial, "@An @Lộc ", "@An @Lộc xem PR nhé"),
     initial,
   );
 
-  // Prepending text shifts all completed mention offsets cleanly
   assert.deepEqual(
     reconcileCompletedMentions(initial, "@An @Lộc ", "Chào @An @Lộc "),
     [
@@ -474,13 +441,11 @@ test("reconcileCompletedMentions preserves multi-mention spans across prepends a
     ],
   );
 
-  // Backspacing trailing space of the first mention drops only the edited span
   assert.deepEqual(
     reconcileCompletedMentions(initial, "@An @Lộc ", "@An@Lộc "),
     [{ start: 3, text: "@Lộc " }],
   );
 
-  // Clearing draft drops all spans
   assert.deepEqual(reconcileCompletedMentions(initial, "@An @Lộc ", ""), []);
 });
 
@@ -497,7 +462,6 @@ test("tokenizeMentions suppresses @all/@everyone/@mọi người when allowAll i
     assert.deepEqual(tokens, [{ kind: "text", text: sample }]);
   }
 
-  // Personal mentions in the same 1:1 message still tokenize cleanly
   const mixed = tokenizeMentions("Chào @An và @all nhé", candidates, { allowAll: false });
   assert.deepEqual(mixed, [
     { kind: "text", text: "Chào " },
@@ -505,7 +469,6 @@ test("tokenizeMentions suppresses @all/@everyone/@mọi người when allowAll i
     { kind: "text", text: " và @all nhé" },
   ]);
 
-  // Member name starting with "All" (e.g. "Allen") still matches in direct chat
   const allen = tokenizeMentions("Hi @Allen!", [{ id: "u-allen", name: "Allen" }], {
     allowAll: false,
   });
@@ -525,31 +488,25 @@ test("extractCompletedMentionSpans seeds already-complete @Name spans on restore
     { id: "u-an", name: "An" },
   ];
 
-  // Longest-first multi-word match with trailing space
   assert.deepEqual(extractCompletedMentionSpans("@Nguyễn Thanh Tùng ", members), [
     { start: 0, text: "@Nguyễn Thanh Tùng " },
   ]);
 
-  // Multiple completed mentions + @All in a group draft
   assert.deepEqual(extractCompletedMentionSpans("Chào @An @Đào Nụ @All ", members), [
     { start: 5, text: "@An " },
     { start: 9, text: "@Đào Nụ " },
     { start: 17, text: "@All " },
   ]);
 
-  // Incomplete trailing mention without space is NOT seeded (allows resuming completion)
   assert.deepEqual(extractCompletedMentionSpans("@Đào Nụ", members), []);
 
-  // Emails and unknown handles are ignored
   assert.deepEqual(extractCompletedMentionSpans("mail user@An @Unknown ", members), []);
 
-  // NFD decomposed Vietnamese draft matches NFC member name while preserving exact draft slice
   const nfdDraft = "@Đa\u0300o Nu\u0323 ";
   assert.deepEqual(extractCompletedMentionSpans(nfdDraft, members), [
     { start: 0, text: nfdDraft },
   ]);
 
-  // With allowTrailingPunctuationOrEnd: recognizes @Name at EOL and before punctuation (, . : ; ! ? ))
   assert.deepEqual(
     extractCompletedMentionSpans("@Đào Nụ", members, { allowTrailingPunctuationOrEnd: true }),
     [{ start: 0, text: "@Đào Nụ" }],
@@ -570,7 +527,6 @@ test("extractCompletedMentionSpans seeds already-complete @Name spans on restore
     ],
   );
 
-  // Prefix mismatch (@Anh,) and email (user@An.com) are still ignored
   assert.deepEqual(
     extractCompletedMentionSpans("@Anh, mail user@An.com và @An\nnext", members, {
       allowTrailingPunctuationOrEnd: true,
@@ -578,7 +534,6 @@ test("extractCompletedMentionSpans seeds already-complete @Name spans on restore
     [{ start: 26, text: "@An" }],
   );
 
-  // NFD name followed by comma preserves exact slice without trailing comma
   const nfdComma = "@Đa\u0300o Nu\u0323, xem";
   assert.deepEqual(
     extractCompletedMentionSpans(nfdComma, members, { allowTrailingPunctuationOrEnd: true }),
@@ -594,7 +549,6 @@ test("buildOutgoingMentions resolves exact UTF-16 pos/len/uid/type for Vietnames
     { id: "100002", name: "Minh" },
   ];
 
-  // Surrogate-pair emoji (UTF-16 length 2) + leading spaces trimmed -> exact UTF-16 pos/len
   const res1 = buildOutgoingMentions(
     "   😊 @Luân Đoàn Thành check giúp @All nhé ",
     members,
@@ -609,7 +563,6 @@ test("buildOutgoingMentions resolves exact UTF-16 pos/len/uid/type for Vietnames
   assert.equal(res1.text.slice(3, 3 + 16), "@Luân Đoàn Thành");
   assert.equal(res1.text.slice(31, 31 + 4), "@All");
 
-  // Duplicate display names preserve exact clicked userId order from dropdown spans
   const resDup = buildOutgoingMentions(
     "@Minh và @Minh ơi @Unknown",
     members,
@@ -624,12 +577,10 @@ test("buildOutgoingMentions resolves exact UTF-16 pos/len/uid/type for Vietnames
     { pos: 9, len: 5, uid: "100001", type: 0 },
   ]);
 
-  // Duplicate display names inserted OUT OF ORDER still bind each span by exact position
   const resOutOfOrder = buildOutgoingMentions(
     "@Minh và @Minh ơi",
     members,
     [
-      // User picked the second @Minh (pos 9) first, then moved cursor back and picked @Minh (pos 0)
       { start: 9, text: "@Minh ", userId: "100001" },
       { start: 0, text: "@Minh ", userId: "100002" },
     ],
@@ -640,7 +591,6 @@ test("buildOutgoingMentions resolves exact UTF-16 pos/len/uid/type for Vietnames
     { pos: 9, len: 5, uid: "100001", type: 0 },
   ]);
 
-  // Manually typed @Minh before a dropdown-picked @Minh does NOT steal the picked UID
   const resMixed = buildOutgoingMentions(
     "@Minh và @Minh ơi",
     members,
@@ -652,7 +602,6 @@ test("buildOutgoingMentions resolves exact UTF-16 pos/len/uid/type for Vietnames
     { pos: 9, len: 5, uid: "100002", type: 0 },
   ]);
 
-  // allowAll: false suppresses @All
   const resNoAll = buildOutgoingMentions("@All chào @Luân Đoàn Thành", members, [], {
     allowAll: false,
   });
@@ -662,7 +611,6 @@ test("buildOutgoingMentions resolves exact UTF-16 pos/len/uid/type for Vietnames
 });
 
 test("tokenizeMentions prefers structured server mentions (pos/len/uid) even when member renamed/left or candidates empty", () => {
-  // Member renamed from "Old Nick" to "New Name" or left group (not in candidates)
   const tokens = tokenizeMentions(
     "Xin chào @Old Nick và @All nhé!",
     [{ id: "u-999", name: "Completely Different" }],
@@ -681,7 +629,6 @@ test("tokenizeMentions prefers structured server mentions (pos/len/uid) even whe
     { kind: "text", text: " nhé!" },
   ]);
 
-  // Out-of-bounds / overlapping structured mentions are safely skipped without corrupting text
   const resilient = tokenizeMentions("Hi @An!", [{ id: "u1", name: "An" }], {
     structuredMentions: [
       { pos: 3, len: 3, uid: "u1", type: 0 },

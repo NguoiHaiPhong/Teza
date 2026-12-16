@@ -536,7 +536,6 @@ textarea {
   pointer-events: none;
 }
 
-/* Nút chính có quét sáng dịu (sheen) khi hover */
 .tf-btn {
   position: relative;
   overflow: hidden;
@@ -579,7 +578,6 @@ textarea {
   }
 }
 
-/* Đường kẻ ánh sáng gradient quét từ trái qua phải ở cuối row hội thoại */
 .tf-row {
   position: relative;
 }
@@ -697,7 +695,6 @@ textarea {
   contain-intrinsic-size: auto 64px;
 }
 
-/* ==================== RETRO EMOTICONS (EARLY-2000S ANIMATED STYLE) ==================== */
 .re-emoticon {
   display: inline-flex;
   align-items: center;
@@ -870,7 +867,6 @@ textarea {
   animation: teza-indeterminate 1.25s ease-in-out infinite;
 }
 
-/* ==================== PHASE 1 MICRO-ANIMATIONS ==================== */
 @keyframes teza-pop-in {
   0% {
     opacity: 0;
@@ -936,7 +932,6 @@ textarea {
   animation: teza-setting-pulse 1.8s ease-out both;
 }
 
-/* ==================== TELEGRAM-GRADE WYSIWYG RICH TEXT EDITOR ==================== */
 .teza-rt-editor {
   position: relative;
   outline: none;
@@ -988,7 +983,6 @@ textarea {
   user-select: none;
 }
 
-/* ==================== ZALO PC REACTION SUMMARY PILL & 7-MRU HOVER BAR ==================== */
 .teza-reaction-hover-bar {
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);

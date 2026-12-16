@@ -183,18 +183,14 @@ export function MiniAppFrame({
     const win = iframeRef.current?.contentWindow;
     const currentSession = sessionRef.current;
     if (!win || !currentSession?.channel_token) return;
-    // Sandboxed iframes without allow-same-origin have opaque origin "null";
-    // authenticity is enforced via exact contentWindow identity + 256-bit channelToken.
     win.postMessage(buildMiniAppHostEvent(currentSession.channel_token, event, payload), "*");
   }, []);
 
-  // Reset load status whenever session or lock state changes
   useEffect(() => {
     loadedRef.current = false;
     setIframeLoaded(false);
   }, [session.session_id, isLocked]);
 
-  // Listen to strictly verified postMessage RPCs from the sandboxed iframe
   useEffect(() => {
     if (isLocked || !sandboxSafe) return;
 
@@ -221,7 +217,6 @@ export function MiniAppFrame({
         targetWin.postMessage(buildMiniAppRpcResponse(channelToken, requestId, response), "*");
       };
 
-      // Handle theme.get directly with live CSS theme variables (theme:read is auto-granted basic)
       if (method === "theme.get" || method === "theme:get") {
         reply({ ok: true, result: readThemePalettePayload(themeRef.current) });
         return;
@@ -307,7 +302,6 @@ export function MiniAppFrame({
     };
   }, [isLocked, sandboxSafe, session.session_id]);
 
-  // Push theme updates into the sandboxed iframe
   useEffect(() => {
     if (!iframeLoaded || isLocked) return;
     if (
@@ -345,7 +339,6 @@ export function MiniAppFrame({
     }
   }
 
-  // Immediately revoke cached per-thread authorization whenever permissions or manifest change
   useEffect(() => {
     for (const tid of [...authorizedThreadIdsRef.current]) {
       if (!isMiniAppPermissionGranted(session.manifest, permissions, "thread:context", tid)) {
@@ -361,9 +354,6 @@ export function MiniAppFrame({
   const canReceiveForwardedMessagesRef = useRef(canReceiveForwardedMessages);
   canReceiveForwardedMessagesRef.current = canReceiveForwardedMessages;
 
-  // Push active thread changes into the sandboxed iframe ONLY when thread:context is declared AND granted.
-  // If declared but not granted on the newly selected thread, push `null` so the iframe clears stale data
-  // from the previous thread instead of displaying another conversation's notes.
   useEffect(() => {
     if (!iframeLoaded || isLocked) return;
     if (canPushThreadContext) {
@@ -382,8 +372,6 @@ export function MiniAppFrame({
     postHostEvent,
   ]);
 
-  // Push forwarded message events ONLY when messages:selection is declared in manifest
-  // and the event is targeted at the currently active Mini App session.
   useEffect(() => {
     if (!forwardedEvent || isLocked || !canReceiveForwardedMessages) return;
     if (!matchesForwardedTarget(forwardedEvent, session.app_id, session.group_id)) return;
@@ -409,7 +397,6 @@ export function MiniAppFrame({
     postHostEvent,
   ]);
 
-  // Push realtime groupDb:changed events from HubDriver ONLY for matching (group_id, app_id) when group:db is granted
   useEffect(() => {
     if (!groupDbEvent || !iframeLoaded || isLocked || session.is_sandbox_preview) return;
     if (groupDbEvent.seq <= lastDeliveredGroupDbSeqRef.current) return;

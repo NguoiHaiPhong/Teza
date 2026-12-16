@@ -1,6 +1,3 @@
-// Pure, zero-DOM helpers and shapes for Teza's Antigravity CLI (`agy acp`) integration.
-// Shapes mirror `zalo-core::antigravity_acp` DTOs 1:1.
-
 export const DEFAULT_ANTIGRAVITY_PATH = "agy";
 export const ANTIGRAVITY_INSTALL_PS1_CMD = "irm https://antigravity.google/cli/install.ps1 | iex";
 export const ANTIGRAVITY_AUTH_REQUIRED_MARKER = "[AGY_AUTH_REQUIRED]";
@@ -136,9 +133,6 @@ function extractErrorText(rawError: unknown, depth = 0): string {
   return "";
 }
 
-/**
- * Derives the UI readiness state for Antigravity CLI from the latest probe result.
- */
 export function deriveAntigravityReadiness(
   probe: AntigravityProbeShape | null | undefined,
 ): AntigravityReadinessState {
@@ -149,10 +143,6 @@ export function deriveAntigravityReadiness(
   return "ready";
 }
 
-/**
- * Detects Antigravity authentication-required errors from sentinel markers,
- * ACP JSON-RPC error code `-32000`, or `"authentication required"` text.
- */
 export function isAntigravityAuthRequiredError(rawError: unknown): boolean {
   const text = extractErrorText(rawError);
   if (!text) return false;
@@ -166,9 +156,6 @@ export function isAntigravityAuthRequiredError(rawError: unknown): boolean {
   return AUTH_REQUIRED_CODE_RE.test(text);
 }
 
-/**
- * Removes `[AGY_AUTH_REQUIRED]` sentinel prefixes/markers for clean user-facing error display.
- */
 export function stripAntigravityAuthMarker(rawError: string): string {
   if (typeof rawError !== "string") return "";
   let cleaned = rawError.trim();
@@ -180,9 +167,6 @@ export function stripAntigravityAuthMarker(rawError: string): string {
   return cleaned.trim();
 }
 
-/**
- * Normalizes a configured thinking effort value to a valid `AntigravityEffortLevel`.
- */
 export function normalizeAntigravityEffort(
   raw: string | null | undefined,
 ): AntigravityEffortLevel {
@@ -203,10 +187,6 @@ export function normalizeAntigravityEffort(
   }
 }
 
-/**
- * Deduplicates probe model options by `value` while preserving order, and appends
- * a non-empty `selectedModel` if it is not already present in the probed list.
- */
 export function mergeAntigravityModelOptions(
   probeModels: ReadonlyArray<AntigravityModelOptionShape> | null | undefined,
   selectedModel?: string | null,
@@ -233,10 +213,6 @@ export function mergeAntigravityModelOptions(
   return out;
 }
 
-/**
- * Returns cleaned, deduplicated probe effort options when non-empty; otherwise
- * falls back to the standard `low` / `medium` / `high` / `xhigh` levels.
- */
 export function mergeAntigravityEffortOptions(
   probeEfforts: ReadonlyArray<AntigravityModelOptionShape> | null | undefined,
 ): AntigravityModelOptionShape[] {
@@ -247,10 +223,6 @@ export function mergeAntigravityEffortOptions(
   return STANDARD_FALLBACK_EFFORT_OPTIONS.map((item) => ({ ...item }));
 }
 
-/**
- * Formats an Antigravity CLI 1-click installer progress event into a human-readable
- * status string with MB and percentage progress, matching Teza's installer UX.
- */
 export function describeAntigravityInstallProgress(
   progress: AntigravityInstallProgressShape | null | undefined,
   labels?: Partial<AntigravityInstallProgressLabels>,
@@ -300,11 +272,6 @@ export function describeAntigravityInstallProgress(
   }
 }
 
-/**
- * Chooses the default Antigravity OAuth method ID from advertised ACP auth methods:
- * prefers `"oauth-personal"`, then `"oauth-business"`, else the first valid method
- * or `"oauth-personal"` when none are available.
- */
 export function pickDefaultAntigravityAuthMethod(
   methods: ReadonlyArray<AntigravityAuthMethodShape> | null | undefined,
 ): string {

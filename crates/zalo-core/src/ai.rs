@@ -1,21 +1,3 @@
-//! Optional opt-in AI assistant module for `zalo-core` supporting dual backends:
-//! - **Cloud API** (Groq, OpenRouter, xAI Grok, or any OpenAI-compatible HTTPS endpoint) with
-//!   live SSE streaming and dynamic `/models` listing.
-//! - **ZeroClaw** local execution (`zeroclaw agent --message ...` with `CREATE_NO_WINDOW` and
-//!   `kill_on_drop`, optional local loopback Gateway, and built-in 1-click official Windows
-//!   downloader & verifier `install_zeroclaw_latest`).
-//!
-//! Security & Intranet Relay invariants:
-//! - Strictly opt-in (`enabled: false` by default).
-//! - Cloud API key (`sealed_cloud_api_key`) and optional local gateway token (`sealed_zeroclaw_token`)
-//!   are DPAPI-sealed at rest, redacted in `Debug`, and scrubbed from error messages.
-//! - Cloud API URLs strictly enforce HTTPS only (rejecting `http://`, userinfo, query/fragment).
-//! - When intranet Relay (`relay.enabled == true`) is active, ZeroClaw execution is blocked and
-//!   unread summarization / translation are blocked to keep internal chats private; Cloud API
-//!   chat and model listing route through the corporate Relay (which enforces its own allowlist).
-//! - Untrusted chat data is always wrapped with `<untrusted_chat_messages>` / `<untrusted_text>`
-//!   fencing with tag-breakout escaping.
-
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
@@ -90,11 +72,6 @@ const ACP_TERMINATE_LOCK_TIMEOUT: Duration = Duration::from_secs(8);
 const ACP_STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACP_CANCEL_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Two-tier activity-aware turn deadline for long-running ACP sessions (ZeroClaw & Antigravity).
-///
-/// Resets `idle_deadline` whenever the child process emits new stdout bytes/events (streaming tokens,
-/// thoughts, tool calls, MCP results) while still enforcing a bounded total turn ceiling (`max_deadline`)
-/// and excluding interactive user permission approval wait-time from both budgets.
 #[derive(Debug, Clone)]
 pub(crate) struct AcpTurnDeadline {
     idle_timeout: Duration,
@@ -217,7 +194,6 @@ fn zeroclaw_dir_mutex(dir: &Path) -> Arc<AsyncMutex<()>> {
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Selected execution backend for the optional AI assistant.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AiBackend {
@@ -242,7 +218,6 @@ pub fn backend_name(backend: AiBackend) -> &'static str {
     backend.as_str()
 }
 
-/// Axis 1: Teza application & chat access level granted to ZeroClaw via built-in MCP bridge.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TezaAccessLevel {
@@ -264,7 +239,6 @@ impl TezaAccessLevel {
     }
 }
 
-/// Axis 2: Windows system, file, and native ZeroClaw tool access level.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SystemAccessLevel {
@@ -284,20 +258,12 @@ impl SystemAccessLevel {
     }
 }
 
-/// Configuration for connecting ZeroClaw v0.9+ ACP to Teza's in-process loopback MCP HTTP bridge.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ZeroClawMcpBridgeConfig {
-    /// Loopback MCP HTTP endpoint, e.g. `"http://127.0.0.1:54321/mcp"`.
     pub url: String,
-    /// Per-launch random bearer secret (NEVER logged in `Debug` or persisted un-scrubbed).
     pub bearer_token: String,
-    /// Unprefixed MCP tool names exposed by Teza (e.g. `"get_account_info"`, `"send_message"`).
-    /// ZeroClaw exposes these as `"teza__<name>"`.
     pub exposed_tool_names: Vec<String>,
-    /// Dedicated AI workspace directory (e.g. `"<data_dir>/ai_workspace"`).
     pub workspace_dir: PathBuf,
-    /// Teza's data root (e.g. `"<data_dir>"`) — added to `forbidden_paths` in S2 so ZeroClaw
-    /// cannot directly access DPAPI keys, encrypted SQLite DBs, or session files.
     pub teza_data_root: PathBuf,
 }
 
@@ -318,7 +284,6 @@ impl fmt::Debug for ZeroClawMcpBridgeConfig {
     }
 }
 
-/// Live streaming event emitted during an AI chat turn (text deltas + real-time ACP tool activity).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AiStreamEvent {
@@ -328,13 +293,11 @@ pub enum AiStreamEvent {
     ToolCall {
         tool_call_id: String,
         tool_name: String,
-        /// `"pending"` | `"completed"` | `"failed"`
         status: String,
         summary: String,
     },
 }
 
-/// Logical operation type checked against Relay security policies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiOperation {
     Chat,
@@ -343,17 +306,14 @@ pub enum AiOperation {
     ListModels,
 }
 
-/// Resolve the default persisted AI config path inside a Teza data directory.
 pub fn ai_config_file(data_dir: &Path) -> PathBuf {
     data_dir.join(AI_CONFIG_FILENAME)
 }
 
-/// Resolve Teza's dedicated AI workspace directory (`<data_dir>/ai_workspace`).
 pub fn managed_ai_workspace_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("ai_workspace")
 }
 
-/// Resolve the managed ZeroClaw executable path installed by Teza inside `<data_dir>/tools/zeroclaw/`.
 pub fn managed_zeroclaw_binary_path(data_dir: &Path) -> PathBuf {
     #[cfg(target_os = "windows")]
     let exe_name = "zeroclaw.exe";
@@ -362,12 +322,10 @@ pub fn managed_zeroclaw_binary_path(data_dir: &Path) -> PathBuf {
     data_dir.join("tools").join("zeroclaw").join(exe_name)
 }
 
-/// Resolve Teza's managed ZeroClaw runtime config & SQLite memory directory (`<data_dir>/tools/zeroclaw/runtime`).
 pub fn managed_zeroclaw_runtime_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("tools").join("zeroclaw").join("runtime")
 }
 
-/// Clear ZeroClaw's persistent SQLite chat memory inside `<data_dir>/tools/zeroclaw/runtime/data/memory`.
 pub fn clear_zeroclaw_runtime_memory(data_dir: &Path) {
     let mem_dir = managed_zeroclaw_runtime_dir(data_dir)
         .join("data")
@@ -405,11 +363,6 @@ fn is_windows_reserved_device_name(slug: &str) -> bool {
     )
 }
 
-/// Strictly validate an AI chat session identifier into the canonical `[a-z0-9_-]` form
-/// (1..=48 chars, rejecting `..`, slashes, uppercase/punctuation, and Windows reserved names).
-///
-/// When `allow_empty_default` is `true`, empty/whitespace input maps to `"default"`;
-/// when `false` (e.g. rename/delete), empty input is rejected with an error.
 pub fn validate_strict_ai_session_id(raw: &str, allow_empty_default: bool) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -438,8 +391,6 @@ pub fn validate_strict_ai_session_id(raw: &str, allow_empty_default: bool) -> Re
     Ok(trimmed.to_string())
 }
 
-/// Sanitize an AI chat session identifier into a safe filesystem directory slug:
-/// lowercase `[a-z0-9_-]`, max 48 chars, fallback `"default"`. Rejects `..`, slashes, and empty input.
 pub fn sanitize_ai_session_slug(session_id: &str) -> String {
     let trimmed = session_id.trim();
     if trimmed.is_empty()
@@ -462,8 +413,6 @@ pub fn sanitize_ai_session_slug(session_id: &str) -> String {
     }
 }
 
-/// Resolve an isolated per-session ZeroClaw runtime directory:
-/// `<data_dir>/tools/zeroclaw/sessions/<sanitized_slug>`.
 pub fn managed_zeroclaw_session_dir(data_dir: &Path, session_id: &str) -> PathBuf {
     data_dir
         .join("tools")
@@ -472,7 +421,6 @@ pub fn managed_zeroclaw_session_dir(data_dir: &Path, session_id: &str) -> PathBu
         .join(sanitize_ai_session_slug(session_id))
 }
 
-/// Clear ZeroClaw's SQLite memory for a single AI chat session (and legacy runtime memory if `"default"`).
 pub fn clear_zeroclaw_session_memory(data_dir: &Path, session_id: &str) {
     let slug = sanitize_ai_session_slug(session_id);
     let mem_dir = managed_zeroclaw_session_dir(data_dir, &slug)
@@ -486,7 +434,6 @@ pub fn clear_zeroclaw_session_memory(data_dir: &Path, session_id: &str) {
     }
 }
 
-/// Delete an entire per-session ZeroClaw directory cleanly (and clean legacy runtime memory if `"default"`).
 pub fn delete_zeroclaw_session_dir(data_dir: &Path, session_id: &str) {
     let slug = sanitize_ai_session_slug(session_id);
     let session_dir = managed_zeroclaw_session_dir(data_dir, &slug);
@@ -498,7 +445,6 @@ pub fn delete_zeroclaw_session_dir(data_dir: &Path, session_id: &str) {
     }
 }
 
-/// Opt-in AI assistant configuration persisted in `<data_dir>/ai_config.json`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AiConfig {
     pub enabled: bool,
@@ -590,7 +536,6 @@ impl Default for AiConfig {
     }
 }
 
-/// Sanitized AI config view safe to expose to the frontend UI.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiConfigPublic {
     pub enabled: bool,
@@ -622,7 +567,6 @@ pub struct AiConfigPublic {
     pub max_summary_messages: usize,
 }
 
-/// Partial update payload for [`AiConfig`].
 #[derive(Clone, Default, Deserialize)]
 pub struct AiConfigUpdate {
     pub enabled: Option<bool>,
@@ -703,7 +647,6 @@ impl fmt::Debug for AiConfigUpdate {
     }
 }
 
-/// One model entry returned by an OpenAI-compatible Cloud API `/models` endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiModelInfoDto {
     pub id: String,
@@ -711,15 +654,12 @@ pub struct AiModelInfoDto {
     pub owned_by: Option<String>,
 }
 
-/// One historical turn in a multi-turn AI chat conversation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiChatTurn {
-    /// `"user"` or `"model"` (also accepts `"assistant"` when normalized).
     pub role: String,
     pub content: String,
 }
 
-/// One chat message passed into unread summarization.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiSummaryInputMsg {
     pub sender_name: String,
@@ -740,7 +680,6 @@ impl From<&MessageDto> for AiSummaryInputMsg {
     }
 }
 
-/// Result of an AI chat completion.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiReplyDto {
     pub text: String,
@@ -748,7 +687,6 @@ pub struct AiReplyDto {
     pub model: String,
 }
 
-/// Structured result of an unread conversation summary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiSummaryDto {
     pub summary: String,
@@ -759,7 +697,6 @@ pub struct AiSummaryDto {
     pub model: String,
 }
 
-/// Probe result for local ZeroClaw availability.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiCliProbeDto {
     pub available: bool,
@@ -769,17 +706,14 @@ pub struct AiCliProbeDto {
     pub error: Option<String>,
 }
 
-/// Live progress event emitted while downloading and installing ZeroClaw.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ZeroClawInstallProgressDto {
-    /// `"checking"` | `"downloading"` | `"verifying"` | `"extracting"` | `"ready"`
     pub stage: String,
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub tag: Option<String>,
 }
 
-/// Result returned when 1-click ZeroClaw installation completes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ZeroClawInstallResultDto {
     pub installed_path: String,
@@ -788,7 +722,6 @@ pub struct ZeroClawInstallResultDto {
     pub sha256_verified: bool,
 }
 
-/// Result returned by allowlisted ZeroClaw utility slash commands (`/memory`, `/skills`, `/status`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiCommandResultDto {
     pub command: String,
@@ -797,7 +730,6 @@ pub struct AiCommandResultDto {
     pub ok: bool,
 }
 
-/// Cooperative cancellation token shared across Cloud API SSE, ZeroClaw ACP, Gateway, and CLI streams.
 #[derive(Clone, Default)]
 pub struct AiCancelToken {
     cancelled: Arc<AtomicBool>,
@@ -826,7 +758,6 @@ impl AiCancelToken {
         self.cancelled.load(Ordering::SeqCst)
     }
 
-    /// Resolves immediately if already cancelled, or awaits cancellation race-freely.
     pub async fn notified(&self) {
         loop {
             let fut = self.notify.notified();
@@ -921,10 +852,6 @@ fn default_max_summary_messages() -> usize {
     DEFAULT_MAX_SUMMARY_MESSAGES
 }
 
-// ---------------------------------------------------------------------------
-// Validation & Sanitization helpers
-// ---------------------------------------------------------------------------
-
 fn mask_secret(raw: &str) -> String {
     let t = raw.trim();
     if t.is_empty() {
@@ -957,7 +884,6 @@ pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Validate an optional ZeroClaw model name (`A-Za-z0-9._:/-`, 1..=128 chars).
 pub fn validate_ai_model(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -993,7 +919,6 @@ fn is_loopback_host(host: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Validate an optional local ZeroClaw Gateway URL (strictly loopback-only `http://127.0.0.1:...` / `localhost`).
 pub fn validate_zeroclaw_gateway_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1034,10 +959,6 @@ pub fn sanitize_zeroclaw_gateway_url(raw: &str) -> String {
     validate_zeroclaw_gateway_url(raw).unwrap_or_default()
 }
 
-/// Validate a Cloud API base URL (strictly HTTPS only: Groq, OpenRouter, xAI Grok, or custom HTTPS).
-///
-/// Rejects `http://`, embedded userinfo, query parameters, fragments, and control characters.
-/// Automatically strips trailing `/chat/completions` and trailing `/`.
 pub fn validate_cloud_api_base_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1073,8 +994,6 @@ pub fn validate_cloud_api_base_url(raw: &str) -> Result<String> {
         && cleaned.as_bytes()[cleaned.len() - SUFFIX.len()..]
             .eq_ignore_ascii_case(SUFFIX.as_bytes())
     {
-        // Safe to slice at `cleaned.len() - SUFFIX.len()` because the matched ASCII suffix
-        // guarantees the split offset is on a valid UTF-8 character boundary.
         cleaned = cleaned[..cleaned.len() - SUFFIX.len()].trim_end_matches('/');
     }
     Ok(cleaned.to_string())
@@ -1084,10 +1003,6 @@ pub fn sanitize_cloud_api_base_url(raw: &str) -> String {
     validate_cloud_api_base_url(raw).unwrap_or_else(|_| DEFAULT_CLOUD_API_BASE_URL.to_string())
 }
 
-/// Validate a local ZeroClaw executable path or bare command name.
-///
-/// Rejects shell metacharacters, control characters, path traversal (`..`),
-/// batch/script wrappers, and arbitrary shell binaries (`cmd`, `powershell`, `sh`, etc.).
 pub fn validate_cli_path(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1197,13 +1112,6 @@ fn sanitize_system_prompt(raw: &str) -> String {
     }
 }
 
-/// Sanitize and deduplicate allowed root directory paths for ZeroClaw / Windows MCP tools.
-///
-/// Enforces:
-/// - Trims whitespace and drops empty entries
-/// - Drops entries containing control characters or `..` parent traversal segments
-/// - Drops entries exceeding [`MAX_ZEROCLAW_ALLOWED_ROOT_LEN`] (512 chars)
-/// - Caps at [`MAX_ZEROCLAW_ALLOWED_ROOTS`] (32) unique paths
 pub fn sanitize_zeroclaw_allowed_roots(raw: &[String]) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<String> = Vec::new();
@@ -1235,12 +1143,6 @@ pub fn sanitize_zeroclaw_allowed_roots(raw: &[String]) -> Vec<String> {
     out
 }
 
-/// Sanitize an optional Obsidian Vault directory path configured by the user.
-///
-/// Enforces:
-/// - Trims whitespace and surrounding quotes; returns empty string if cleared
-/// - Rejects control characters, NUL bytes, `..` parent traversal segments, and overlong paths (> 512 chars)
-/// - Requires an absolute path
 pub fn sanitize_obsidian_vault_path(raw: &str) -> String {
     let trimmed = raw.trim().trim_matches('"').trim();
     if trimmed.is_empty()
@@ -1261,7 +1163,6 @@ pub fn sanitize_obsidian_vault_path(raw: &str) -> String {
     trimmed.to_string()
 }
 
-/// Return the current local `(YYYY-MM-DD, HH:MM)` strings using `chrono::Local`.
 pub fn local_iso_date_and_hhmm() -> (String, String) {
     let now = Local::now();
     (
@@ -1270,10 +1171,6 @@ pub fn local_iso_date_and_hhmm() -> (String, String) {
     )
 }
 
-/// Sanitize and deduplicate optional Teza thread IDs allowlisted for `TezaAccessLevel::Autonomous`.
-///
-/// Trims whitespace, rejects empty/control-char entries and overlong IDs (> 128 chars),
-/// and caps at [`MAX_ZEROCLAW_ALLOWED_THREAD_IDS`] (200) unique IDs.
 pub fn sanitize_zeroclaw_allowed_thread_ids(raw: &[String]) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<String> = Vec::new();
@@ -1295,14 +1192,6 @@ pub fn sanitize_zeroclaw_allowed_thread_ids(raw: &[String]) -> Vec<String> {
     out
 }
 
-/// Enforce the intranet Relay policy for AI assistant operations.
-///
-/// When `relay.enabled == true`:
-/// - `Zeroclaw` local execution is blocked.
-/// - `SummarizeUnread` and `Translate` are blocked across all backends to keep internal
-///   conversations strictly private.
-/// - `CloudApi` is allowed for `Chat` and `ListModels`, routing through the corporate Relay
-///   server which enforces its own host allowlist.
 pub fn check_ai_relay_policy(
     cfg: &AiConfig,
     relay: &RelayConfig,
@@ -1356,7 +1245,6 @@ fn sanitize_model_for_backend(raw: &str, backend: AiBackend, api_base_url: &str)
 }
 
 impl AiConfig {
-    /// Load persisted AI config from disk, unsealing DPAPI secrets and migrating legacy files safely.
     pub fn load_from_file(path: &Path) -> Self {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
@@ -1412,7 +1300,6 @@ impl AiConfig {
         };
 
         Self {
-            // Never silently keep a removed legacy backend active after migration.
             enabled: if is_legacy_backend { false } else { file.enabled },
             backend,
             model,
@@ -1469,7 +1356,6 @@ impl AiConfig {
         }
     }
 
-    /// Persist AI config atomically with private file permissions and DPAPI-sealed secrets.
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
         let payload = SealedAiConfigFile {
             enabled: self.enabled,
@@ -1502,7 +1388,6 @@ impl AiConfig {
         data_dir::write_private_atomic(path, json.as_bytes())
     }
 
-    /// Return a validated copy with `update` applied (never mutating `self` on validation error).
     pub fn with_update(&self, upd: AiConfigUpdate) -> Result<Self> {
         let mut next = self.clone();
         if let Some(enabled) = upd.enabled {
@@ -1525,7 +1410,6 @@ impl AiConfig {
         } else if let Some(new_key) = provided_new_key {
             next.api_key = new_key.to_string();
         } else if host_changed {
-            // Never carry over a previous provider's secret API key to a different host.
             next.api_key.clear();
         }
         if let Some(model) = upd.model {
@@ -1552,8 +1436,6 @@ impl AiConfig {
             && (self.backend != AiBackend::Antigravity
                 || next.model.trim().eq_ignore_ascii_case(DEFAULT_ZEROCLAW_MODEL))
         {
-            // Never carry over a Cloud API or ZeroClaw model name (e.g. llama-3.3-70b-versatile)
-            // when switching to Antigravity without an explicit model update.
             next.model.clear();
         }
         if let Some(path) = upd.zeroclaw_path {
@@ -1646,7 +1528,6 @@ impl AiConfig {
         }
     }
 
-    /// Build a sanitized public DTO safe to send over Tauri IPC to the WebView.
     pub fn to_public(&self) -> AiConfigPublic {
         AiConfigPublic {
             enabled: self.enabled,
@@ -1703,10 +1584,6 @@ fn language_display_name(code: &str) -> &str {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Prompt-injection fencing & prompt builders
-// ---------------------------------------------------------------------------
-
 fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
     if needle.is_empty() || input.len() < needle.len() {
         return input.to_string();
@@ -1732,7 +1609,6 @@ fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) 
     out
 }
 
-/// Escape hostile fence tags and control characters inside untrusted text before wrapping in `<tag>...</tag>`.
 pub fn escape_untrusted_fenced_content(raw: &str, tag: &str) -> String {
     let mut normalized = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -1783,9 +1659,6 @@ fn format_summary_timestamp(ts: i64, include_date: bool) -> String {
     }
 }
 
-/// Build the strict system prompt and fenced user prompt for unread message summarization.
-///
-/// Returns `(system_prompt, user_prompt, included_message_count)`.
 pub fn build_unread_summary_prompts(
     thread_title: &str,
     is_group: bool,
@@ -1853,8 +1726,6 @@ pub fn build_unread_summary_prompts(
          {format_guide}"
     );
 
-    // Reserve character budget so the combined CLI prompt (system + wrapper + transcript + closing fence)
-    // stays safely under `MAX_CLI_PROMPT_CHARS` and NEVER chops `</untrusted_chat_messages>`.
     let wrapper_overhead_chars = system_prompt.chars().count()
         + safe_title.chars().count()
         + UNTRUSTED_CHAT_TAG.len() * 2
@@ -1889,7 +1760,6 @@ pub fn build_unread_summary_prompts(
         ));
     }
 
-    // Keep the newest messages that fit within `transcript_budget`, dropping oldest first.
     let mut kept_rev: Vec<String> = Vec::with_capacity(formatted_lines.len());
     let mut used_chars = 0usize;
     for line in formatted_lines.into_iter().rev() {
@@ -1926,8 +1796,6 @@ pub fn build_unread_summary_prompts(
     (system_prompt, user_prompt, included_count)
 }
 
-/// Normalize an optional draft-translation tone strictly onto the allowlisted set
-/// (`"natural"` | `"polite"`), preventing untrusted strings from entering the system prompt.
 pub fn normalize_translate_tone(tone: Option<&str>) -> &'static str {
     match tone.map(str::trim) {
         Some(t) if t.eq_ignore_ascii_case("polite") => "polite",
@@ -1935,12 +1803,6 @@ pub fn normalize_translate_tone(tone: Option<&str>) -> &'static str {
     }
 }
 
-/// Build the strict system prompt and fenced user prompt for AI translation with an optional tone.
-///
-/// Supported tones:
-/// - `"natural"` (default): natural conversational chat phrasing.
-/// - `"polite"`: polite/formal business phrasing (honorifics in Korean/Japanese, respectful phrasing
-///   in English/Vietnamese/other languages).
 pub fn build_translate_prompts_with_tone(
     text: &str,
     target_lang: &str,
@@ -1974,14 +1836,9 @@ pub fn build_translate_prompts_with_tone(
     (system_prompt, user_prompt)
 }
 
-/// Build the strict system prompt and fenced user prompt for AI translation.
 pub fn build_translate_prompts(text: &str, target_lang: &str) -> (String, String) {
     build_translate_prompts_with_tone(text, target_lang, None)
 }
-
-// ---------------------------------------------------------------------------
-// Summary output parser (JSON + Markdown)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSummaryOutput {
@@ -2195,7 +2052,6 @@ fn strip_markdown_bullet(line: &str) -> Option<&str> {
     None
 }
 
-/// Parse AI summary text (JSON or structured Markdown) into `summary`, `bullet_points`, and `action_items`.
 pub fn parse_ai_summary_output(raw: &str) -> ParsedSummaryOutput {
     if let Some(parsed) = try_parse_summary_json(raw) {
         return parsed;
@@ -2277,10 +2133,6 @@ pub fn parse_ai_summary_output(raw: &str) -> ParsedSummaryOutput {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Local Loopback ZeroClaw Gateway SSE Decoder & Client
-// ---------------------------------------------------------------------------
-
 fn extract_gateway_content_text(val: &Value) -> String {
     if let Some(s) = val.as_str() {
         return s.to_string();
@@ -2299,11 +2151,6 @@ fn extract_gateway_content_text(val: &Value) -> String {
     String::new()
 }
 
-/// Stateful incremental decoder for OpenAI-compatible `/chat/completions` SSE streams
-/// (used by both Cloud API and local ZeroClaw Gateway).
-///
-/// Buffers raw bytes until `\n` so multi-byte UTF-8 characters (Vietnamese/Korean/emoji)
-/// split across HTTP chunks are never corrupted.
 pub struct OpenAiSseDecoder {
     raw_buf: Vec<u8>,
     event_data_lines: Vec<String>,
@@ -2799,10 +2646,6 @@ where
     })
 }
 
-// ---------------------------------------------------------------------------
-// Cloud API Client (Groq / OpenRouter / xAI Grok — OpenAI-compatible HTTPS)
-// ---------------------------------------------------------------------------
-
 fn build_cloud_api_client(
     base_url: &str,
     request_timeout: Duration,
@@ -2886,8 +2729,6 @@ fn is_non_chat_model_id(raw_id: &str) -> bool {
         || lower.contains("/image")
 }
 
-/// Returns `true` when `base_url` points to a provider whose `/models` catalog is publicly
-/// readable without an API key (currently OpenRouter).
 pub fn is_public_cloud_models_url(base_url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
         return false;
@@ -2910,8 +2751,6 @@ fn is_groq_cloud_url(base_url: &str) -> bool {
     lower == "api.groq.com" || lower.ends_with(".groq.com")
 }
 
-/// Returns `true` when two URLs refer to the same lowercase host (used to avoid leaking one
-/// provider's saved API key to another provider's host).
 pub fn is_same_cloud_api_host(url_a: &str, url_b: &str) -> bool {
     let Ok(a) = reqwest::Url::parse(url_a.trim()) else {
         return false;
@@ -2925,11 +2764,6 @@ pub fn is_same_cloud_api_host(url_a: &str, url_b: &str) -> bool {
     }
 }
 
-/// Parse an OpenAI-compatible `/models` JSON payload (Groq, OpenRouter, xAI Grok).
-///
-/// Filters out inactive and non-chat models (`whisper`, `tts`, `guard`, `embed`, etc.),
-/// marks `:free` / zero-priced models as `is_free: true`, deduplicates by `id`, and sorts
-/// free models first (alphabetically within each group).
 pub fn parse_models_list_json(raw: &str) -> Result<Vec<AiModelInfoDto>> {
     let val: Value = serde_json::from_str(raw)
         .context("Dữ liệu danh sách mẫu AI trả về không đúng định dạng")?;
@@ -2989,8 +2823,6 @@ pub fn parse_models_list_json(raw: &str) -> Result<Vec<AiModelInfoDto>> {
     Ok(out)
 }
 
-/// Provider-aware wrapper around [`parse_models_list_json`] that also tags Groq's free-tier
-/// chat models cleanly as `is_free: true`.
 pub fn parse_models_list_json_for_url(raw: &str, base_url: &str) -> Result<Vec<AiModelInfoDto>> {
     let mut models = parse_models_list_json(raw)?;
     if is_groq_cloud_url(base_url) {
@@ -3043,10 +2875,6 @@ async fn fetch_cloud_models_from_url(
     parse_models_list_json_for_url(&raw_body, base_url)
 }
 
-/// Fetch available models from an HTTPS OpenAI-compatible Cloud API (`GET {base_url}/models`).
-///
-/// For OpenRouter (`openrouter.ai`), `/api/v1/models` is publicly readable without an API key,
-/// so an empty `api_key` is permitted to auto-discover free models before the user pastes a key.
 pub async fn fetch_cloud_models_with_relay(
     base_url: &str,
     api_key: &str,
@@ -3296,11 +3124,6 @@ where
     })
 }
 
-// ---------------------------------------------------------------------------
-// ZeroClaw 1-Click Official Installer (GitHub Releases + SHA-256 + Pure-Rust ZIP)
-// ---------------------------------------------------------------------------
-
-/// Verify that a ZeroClaw download or redirect URL stays strictly on official HTTPS GitHub hosts.
 pub fn is_allowed_zeroclaw_download_url(raw: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
         return false;
@@ -3318,7 +3141,6 @@ pub fn is_allowed_zeroclaw_download_url(raw: &str) -> bool {
         || lower.ends_with(".githubusercontent.com")
 }
 
-/// Parse a standard GNU `SHA256SUMS` file and find the expected lowercase 64-hex digest for `asset_name`.
 pub fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
     let target_lower = asset_name.trim().to_ascii_lowercase();
     if target_lower.is_empty() {
@@ -3362,14 +3184,6 @@ fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-/// Safely extract `target_file_name` (e.g. `zeroclaw.exe`) from a ZIP archive in memory.
-///
-/// Enforces:
-/// - Central Directory parsing with full bounds checking
-/// - Zip-slip / path traversal rejection (`..`, leading `/` or `\`, drive prefixes)
-/// - Stored (0) and Deflate (8) methods via `flate2`
-/// - Zip-bomb size ceiling (`MAX_ZEROCLAW_BINARY_BYTES`)
-/// - IEEE CRC-32 verification against the ZIP header
 pub fn extract_file_from_zip_bytes(zip_bytes: &[u8], target_file_name: &str) -> Result<Vec<u8>> {
     const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
     const CD_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
@@ -3431,7 +3245,6 @@ pub fn extract_file_from_zip_bytes(zip_bytes: &[u8], target_file_name: &str) -> 
             .context("Mục lục ZIP vượt ranh giới")?;
         cursor = next_cursor;
 
-        // Zip-slip path safety guard on every entry
         if raw_name.starts_with('/')
             || raw_name.starts_with('\\')
             || raw_name.contains(':')
@@ -3621,7 +3434,6 @@ async fn swap_installed_binary_safely(
     Ok(())
 }
 
-/// Download, SHA-256 verify, and install the latest official ZeroClaw binary into `<data_dir>/tools/zeroclaw/`.
 pub async fn install_zeroclaw_latest<F>(
     data_dir: &Path,
     relay: &RelayConfig,
@@ -3685,7 +3497,6 @@ where
         let (tag, asset_name, download_url, sums_url) =
             select_zeroclaw_release_assets(&release_json)?;
 
-        // Fail closed when the release publishes SHA256SUMS: never silently downgrade verification.
         let expected_sha256 = if let Some(ref s_url) = sums_url {
             Some(fetch_expected_sha256_for_asset(&client, s_url, &asset_name).await?)
         } else {
@@ -3830,10 +3641,6 @@ where
     }
 }
 
-// ---------------------------------------------------------------------------
-// Local Pure-Rust ZeroClaw Resolution, Probe & Execution
-// ---------------------------------------------------------------------------
-
 fn resolve_cli_executable(validated_cli_path: &str, data_dir_hint: Option<&Path>) -> Option<PathBuf> {
     let raw_path = Path::new(validated_cli_path);
     let has_sep = validated_cli_path.contains('/') || validated_cli_path.contains('\\');
@@ -3852,7 +3659,6 @@ fn resolve_cli_executable(validated_cli_path: &str, data_dir_hint: Option<&Path>
         return None;
     }
 
-    // Prefer Teza's own 1-click installed ZeroClaw binary when using default bare name.
     if let Some(dir) = data_dir_hint {
         let managed = managed_zeroclaw_binary_path(dir);
         if managed.is_file() {
@@ -3917,7 +3723,6 @@ pub(crate) fn configure_background_command(cmd: &mut Command) {
     }
 }
 
-/// Strip ANSI terminal escape sequences from CLI stdout so responses render cleanly in Teza.
 pub fn strip_ansi_escapes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -3938,7 +3743,6 @@ pub fn strip_ansi_escapes(input: &str) -> String {
     out
 }
 
-/// Safely probe local ZeroClaw availability (checking Teza's managed install dir if provided).
 pub async fn probe_zeroclaw(cli_path: &str, gateway_url: &str) -> AiCliProbeDto {
     probe_zeroclaw_in_dir(cli_path, gateway_url, None).await
 }
@@ -4142,8 +3946,6 @@ pub(crate) fn build_zeroclaw_cli_prompt(
         String::new()
     };
 
-    // Reserve budget for `system_prompt` and `user_prompt` FIRST so history can NEVER truncate
-    // the user's current question or chop closing untrusted-data fences.
     let sys_chars = sys_section.chars().count();
     let max_user_chars = MAX_CLI_PROMPT_CHARS.saturating_sub(sys_chars);
     let user_section = truncate_preserving_closing_fence(user_prompt.trim(), max_user_chars);
@@ -4209,7 +4011,6 @@ pub(crate) fn build_zeroclaw_cli_prompt(
     out
 }
 
-/// Map a Teza Cloud API base URL to a native ZeroClaw v0.9+ provider type and optional custom URI.
 pub fn zeroclaw_provider_spec(base_url: &str) -> (&'static str, Option<String>) {
     let cleaned = sanitize_cloud_api_base_url(base_url);
     let host = reqwest::Url::parse(&cleaned)
@@ -4235,7 +4036,6 @@ fn default_model_for_cloud_url(base_url: &str) -> &'static str {
     }
 }
 
-/// Resolve the concrete model identifier ZeroClaw should request for the configured provider.
 pub fn resolve_zeroclaw_model(cfg: &AiConfig) -> String {
     let cleaned = sanitize_ai_model(&cfg.model);
     if cleaned.is_empty() || cleaned == DEFAULT_ZEROCLAW_MODEL {
@@ -4246,8 +4046,6 @@ pub fn resolve_zeroclaw_model(cfg: &AiConfig) -> String {
 }
 
 fn toml_basic_string(raw: &str) -> String {
-    // JSON double-quoted string escaping handles `"`, `\`, and U+0000..=U+001F identically to TOML 1.0
-    // basic strings, except TOML 1.0 also requires escaping U+007F (DEL).
     let escaped = serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".to_string());
     if escaped.contains('\u{007f}') {
         escaped.replace('\u{007f}', "\\u007F")
@@ -4369,8 +4167,6 @@ fn normalize_mcp_prefixed_tools(mcp_bridge: Option<&ZeroClawMcpBridgeConfig>) ->
     out
 }
 
-/// Build a concise system-context note injected into ZeroClaw prompts when the Teza MCP bridge
-/// is connected, summarizing active 2-axis permissions, workspace path, and prompt-injection rules.
 pub fn build_zeroclaw_mcp_system_context_note(
     cfg: &AiConfig,
     mcp: &ZeroClawMcpBridgeConfig,
@@ -4430,12 +4226,6 @@ pub fn build_zeroclaw_mcp_system_context_note(
     note
 }
 
-/// Build a ZeroClaw v0.9+ `schema_version = 4` `config.toml` that links Teza's chosen API provider
-/// & model to the locked-down `teza` agent alias (`deny_all_tools = true`, `allowed_commands = []`,
-/// `allowed_tools = []`).
-///
-/// When `api_key` is `None`, the generated file omits `api_key` entirely (used by [`ZeroClawConfigGuard`]
-/// to scrub credentials from disk as soon as the process initializes or exits).
 pub fn build_zeroclaw_managed_config_toml(
     provider_kind: &str,
     custom_uri: Option<&str>,
@@ -4453,11 +4243,6 @@ pub fn build_zeroclaw_managed_config_toml(
     )
 }
 
-/// Build a ZeroClaw v0.9+ `schema_version = 4` `config.toml` with optional read-only safe tools
-/// (`web_search_tool`, `web_fetch`, `calculator`, `weather`, and SQLite memory tools) when
-/// `enable_safe_tools` is `true`, or strict tool lockdown (`deny_all_tools = true`) when `false`.
-///
-/// Shell commands remain strictly forbidden (`allowed_commands = []`) in all modes.
 pub fn build_zeroclaw_managed_config_toml_with_tools(
     provider_kind: &str,
     custom_uri: Option<&str>,
@@ -4480,16 +4265,6 @@ pub fn build_zeroclaw_managed_config_toml_with_tools(
     )
 }
 
-/// Build a ZeroClaw v0.9.0 `schema_version = 4` `config.toml` supporting Teza's 2-axis permission
-/// model (`SystemAccessLevel::Safe | Supervised | Full`) and native HTTP MCP bridge (`[[mcp.servers]]`,
-/// `[mcp_bundles.teza_bridge]`, and `acp_enable_mcp = true`).
-///
-/// Security invariants:
-/// - When `include_secrets == false`, omits BOTH `api_key` and `[[mcp.servers]].headers` so zero
-///   plaintext credentials remain on disk after `session/new` completes.
-/// - `unrestricted_filesystem = true` is emitted ONLY for `SystemAccessLevel::Full` (`S2`), while
-///   `forbidden_paths` always protects critical OS directories, `~/.ssh`, `~/.gnupg`, `~/.aws`,
-///   `~/.config`, and `mcp_bridge.teza_data_root`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_zeroclaw_managed_config_toml_v2(
     provider_kind: &str,
@@ -4746,9 +4521,6 @@ pub fn build_zeroclaw_managed_config_toml_v2(
     out
 }
 
-/// Scan a user-managed `~/.zeroclaw/config.toml` for the first configured `[agents.<alias>]`
-/// that binds a non-empty `model_provider` (allows advanced users who ran `zeroclaw quickstart`
-/// manually to use their existing agent even without entering an API key inside Teza).
 pub fn parse_first_configured_zeroclaw_agent(toml_text: &str) -> Option<String> {
     let mut current_agent: Option<String> = None;
     for raw_line in toml_text.lines() {
@@ -4833,12 +4605,6 @@ fn strip_api_key_lines_from_toml(toml_text: &str) -> (String, bool) {
     (out, changed)
 }
 
-/// Clean up stale `.ephemeral-*` ZeroClaw directories left behind by crashed processes and
-/// scrub any leftover plaintext `api_key` lines from `runtime/config.toml` or `sessions/*/config.toml`.
-///
-/// Safe to call at startup, during install, or lazily during runtime preparation: skips
-/// `.ephemeral-<current_pid>-*` directories and any directory currently locked by an active
-/// in-process ZeroClaw operation.
 pub fn scrub_stale_zeroclaw_ephemeral_and_secrets(data_dir: &Path) {
     let tools_dir = data_dir.join("tools").join("zeroclaw");
     if !tools_dir.is_dir() {
@@ -4999,8 +4765,6 @@ where
 
     let api_key_trimmed = cfg.api_key.trim();
     let is_chat = op == AiOperation::Chat;
-    // Lockdown invariant: SummarizeUnread / Translate NEVER receive MCP tools, safe tools,
-    // or elevated system access levels.
     let effective_mcp_bridge = if is_chat { mcp_bridge } else { None };
     let mcp_bearer_trimmed = effective_mcp_bridge
         .map(|m| m.bearer_token.trim())
@@ -5015,8 +4779,6 @@ where
             let (prov_kind, custom_uri) = zeroclaw_provider_spec(&cfg.api_base_url);
             let effective_model = resolve_zeroclaw_model(cfg);
             let use_persistent_memory = is_chat && data_dir_hint.is_some();
-            // Safe tools & 2-axis permissions are strictly restricted to interactive Chat,
-            // NEVER SummarizeUnread / Translate.
             let enable_safe_tools = is_chat && cfg.zeroclaw_safe_tools;
             let effective_system_level = if is_chat {
                 cfg.system_access_level
@@ -5100,8 +4862,6 @@ where
             data_dir::write_private_atomic(&config_path, armed_toml.as_bytes())
                 .context("Không ghi được cấu hình liên kết ZeroClaw")?;
 
-            // Always scrub `config.toml` BEFORE removing ephemeral dir so no plaintext `api_key`
-            // or MCP bearer header survives even if a transient Windows lock blocks `remove_dir_all`.
             _config_guard = Some(ZeroClawConfigGuard {
                 scrub_target: Some((config_path, scrubbed_toml)),
                 ephemeral_dir: if use_persistent_memory {
@@ -5117,8 +4877,6 @@ where
                 format!("ZeroClaw · {effective_model}"),
             )
         } else if matches!(op, AiOperation::SummarizeUnread | AiOperation::Translate) {
-            // Never fall back to an unrestricted `~/.zeroclaw` agent when processing untrusted
-            // third-party chat messages (prompt-injection tool-lockdown invariant).
             bail!(
                 "Để bảo vệ an toàn khi tóm tắt hoặc dịch tin nhắn trong chế độ cách ly không công cụ, vui lòng liên kết khóa API trong Cài đặt → Trợ lý AI."
             );
@@ -5160,8 +4918,6 @@ where
         bail!("Không đọc được thông báo lỗi từ ZeroClaw");
     };
 
-    // Keep draining stderr until EOF into a rolling tail buffer so verbose child processes never
-    // hit BrokenPipe while still keeping the most recent error excerpt bounded in RAM.
     let stderr_task = tokio::spawn(async move {
         let mut buf: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 2048];
@@ -5260,7 +5016,6 @@ where
         }
     };
 
-    // Explicitly drop config guard (scrubbing api_key from disk) before releasing the runtime lock.
     drop(_config_guard);
     drop(_runtime_lock_guard);
 
@@ -5292,10 +5047,6 @@ where
         model: reply_model,
     })
 }
-
-// ---------------------------------------------------------------------------
-// ZeroClaw v0.9+ Persistent ACP (JSON-RPC 2.0 over stdio) Session Manager
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AcpInboundMessage {
@@ -5495,14 +5246,6 @@ fn normalize_acp_tool_status(raw: Option<&str>, has_error: bool, default_status:
     }
 }
 
-/// Extract a structured [`AiStreamEvent`] from a ZeroClaw v0.9.0 ACP `session/update` JSON payload.
-///
-/// Maps:
-/// - `"agent_message_chunk"` -> [`AiStreamEvent::Delta`]
-/// - `"tool_call"` -> [`AiStreamEvent::ToolCall`] (default status `"pending"`)
-/// - `"tool_call_update"` -> [`AiStreamEvent::ToolCall`] (`"completed"` or `"failed"` on error)
-///
-/// Keeps exact tool names (including `"teza__*"` MCP prefixes) so callers and UI layers map them cleanly.
 pub fn extract_acp_stream_event(val: &Value) -> Option<AiStreamEvent> {
     if val.get("method").and_then(Value::as_str) != Some("session/update") {
         return None;
@@ -5633,7 +5376,6 @@ pub fn extract_acp_stream_event(val: &Value) -> Option<AiStreamEvent> {
     }
 }
 
-/// Backward-compatible helper extracting only text deltas from an ACP `session/update` payload.
 pub fn extract_acp_update_delta(val: &Value) -> Option<String> {
     match extract_acp_stream_event(val) {
         Some(AiStreamEvent::Delta { text }) => Some(text),
@@ -5880,11 +5622,6 @@ async fn send_acp_cancel_line(
     write_acp_line_with_timeout(stdin, &line, ACP_CANCEL_WRITE_TIMEOUT, None, None).await
 }
 
-/// Cancel-safe newline-delimited reader backed by a persistent `Vec<u8>` buffer.
-///
-/// Unlike `tokio::io::AsyncBufReadExt::read_line`, cancelling `read_more()` inside `tokio::select!`
-/// never drops partially read line prefixes because `AsyncReadExt::read` is strictly cancel-safe
-/// and buffered bytes remain intact in `self.buf` across `select!` iterations.
 struct AcpLineReader<R> {
     reader: R,
     buf: Vec<u8>,
@@ -5922,7 +5659,6 @@ impl<R: AsyncRead + Unpin> AcpLineReader<R> {
         Ok(None)
     }
 
-    /// Cancel-safe chunk read into the persistent internal buffer.
     async fn read_more(&mut self) -> std::io::Result<usize> {
         let mut chunk = [0u8; 4096];
         let n = self.reader.read(&mut chunk).await?;
@@ -5932,7 +5668,6 @@ impl<R: AsyncRead + Unpin> AcpLineReader<R> {
         Ok(n)
     }
 
-    /// Consume any remaining partial line at EOF (when the peer closed stdout without trailing `\n`).
     fn take_trailing_eof_line(&mut self) -> Option<String> {
         if self.buf.is_empty() {
             return None;
@@ -6207,8 +5942,6 @@ fn win32_terminate_and_wait_pid(pid: u32, wait_ms: u32) {
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
-    // SAFETY: Standard Win32 kernel32 process termination/synchronization call sequence on `pid`;
-    // handle is verified non-null before use and always closed via `CloseHandle`.
     unsafe {
         let handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
         if !handle.is_null() {
@@ -6265,22 +5998,17 @@ pub(crate) async fn kill_and_reap_acp_child(child: &mut Child, child_pid: Option
 }
 
 async fn terminate_acp_slot(slot: &Arc<AcpSessionSlot>) {
-    // Race-free shutdown notification via `AiCancelToken`.
     slot.shutdown.cancel();
 
     if slot.in_flight.load(Ordering::SeqCst) {
         let _ = send_acp_cancel_line(&slot.stdin, &slot.acp_session_id).await;
     }
 
-    // Wait strictly longer than `ACP_CANCEL_GRACE_TIMEOUT` so any active `chat_stream`
-    // wakes via `slot.shutdown.notified()`, tears down the child, and releases `child_and_reader`.
     match tokio::time::timeout(ACP_TERMINATE_LOCK_TIMEOUT, slot.child_and_reader.lock()).await {
         Ok(mut state) => {
             kill_and_reap_acp_child(&mut state.child, slot.child_pid).await;
         }
         Err(_) => {
-            // Lock still held past timeout (e.g. wedged child/pipe): force-kill by PID so OS
-            // pipes close immediately and file locks on zeroclaw.exe / session dir release.
             if let Some(pid) = slot.child_pid {
                 force_kill_process_tree(pid).await;
             }
@@ -6295,15 +6023,6 @@ async fn terminate_acp_slot(slot: &Arc<AcpSessionSlot>) {
     }
 }
 
-/// Manages persistent per-session ZeroClaw v0.9+ ACP (JSON-RPC 2.0) subprocesses.
-///
-/// Security & concurrency invariants:
-/// - Immediately overwrites `config.toml` without `api_key` or MCP `headers` right after BOTH
-///   `initialize` and `session/new` complete (and on any error/cancel via RAII drop) so ZeroClaw
-///   retains credentials strictly in RAM with zero secrets left on disk.
-/// - Isolates each AI chat session under `<data_dir>/tools/zeroclaw/sessions/<slug>`.
-/// - Guards `stdin` behind its own mutex so [`Self::cancel_session`] sends `session/cancel`
-///   instantaneously without waiting for the streaming reader mutex.
 pub struct ZeroClawAcpManager {
     sessions: AsyncMutex<HashMap<String, Arc<AcpSessionSlot>>>,
     shutdown_epoch: AtomicU64,
@@ -6401,9 +6120,6 @@ impl ZeroClawAcpManager {
         );
 
         let (child, child_pid, stdin, stdout_reader, stderr_buf, acp_session_id) = {
-            // Serialize the brief armed config.toml -> spawn -> initialize -> session/new -> scrub window.
-            // `session/new` MUST run before scrubbing because ZeroClaw v0.9.0 connects to
-            // `[[mcp.servers]]` (reading `headers = { Authorization = ... }`) during `session/new`!
             let dir_mutex = zeroclaw_dir_mutex(&session_dir);
             let _runtime_lock = tokio::select! {
                 biased;
@@ -6418,8 +6134,6 @@ impl ZeroClawAcpManager {
             data_dir::write_private_atomic(&config_path, armed_toml.as_bytes())
                 .map_err(|_| AcpSpawnFailure::Unavailable)?;
 
-            // RAII guard guarantees config.toml is scrubbed of api_key AND MCP headers on
-            // success, session/new error, cancel, or drop.
             let scrub_guard = ZeroClawConfigGuard {
                 scrub_target: Some((config_path.clone(), scrubbed_toml)),
                 ephemeral_dir: None,
@@ -6531,8 +6245,6 @@ impl ZeroClawAcpManager {
                 return Err(AcpSpawnFailure::Unavailable);
             };
 
-            // Immediately scrub api_key & MCP bearer headers from config.toml once session/new
-            // has initialized MCP connections and ZeroClaw holds all credentials strictly in RAM.
             drop(scrub_guard);
             (child, child_pid, stdin, stdout_reader, stderr_buf, acp_session_id)
         };
@@ -6791,8 +6503,6 @@ impl ZeroClawAcpManager {
                 .await;
             }
 
-            // On the very first turn of a live ACP session (including cold resume), prepend system
-            // instructions + prior history; subsequent turns send only the clean user prompt.
             let prompt_text = if state.turns_completed == 0 {
                 build_zeroclaw_cli_prompt(system_prompt, history, user_prompt)
             } else {
@@ -6870,7 +6580,6 @@ impl ZeroClawAcpManager {
                     break;
                 }
 
-                // Drain any complete `\n`-terminated lines already buffered before awaiting more I/O.
                 match state.stdout_reader.pop_complete_line() {
                     Ok(Some(line)) => {
                         turn_deadline.record_activity(tokio::time::Instant::now());
@@ -7073,7 +6782,6 @@ impl ZeroClawAcpManager {
         bail!("Không thể hoàn tất phiên trò chuyện ZeroClaw ACP")
     }
 
-    /// Immediately sends `session/cancel` over the active session's stdin without waiting on the reader mutex.
     pub async fn cancel_session(&self, session_id: &str) -> bool {
         let slug = sanitize_ai_session_slug(session_id);
         let slot = {
@@ -7091,7 +6799,6 @@ impl ZeroClawAcpManager {
             .is_ok()
     }
 
-    /// Remove and terminate the live ACP subprocess for a single chat session (releasing file locks).
     pub async fn shutdown_session(&self, session_id: &str) {
         let slug = sanitize_ai_session_slug(session_id);
         let slot = {
@@ -7103,7 +6810,6 @@ impl ZeroClawAcpManager {
         }
     }
 
-    /// Remove and terminate all live ACP subprocesses (called on config change, logout, or app exit).
     pub async fn shutdown_all(&self) {
         let slots: Vec<Arc<AcpSessionSlot>> = {
             let mut guard = self.sessions.lock().await;
@@ -7115,10 +6821,6 @@ impl ZeroClawAcpManager {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Allowlisted ZeroClaw Slash Utility Commands
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ZeroClawAllowedCommand {
@@ -7199,14 +6901,6 @@ async fn exec_zeroclaw_utility_args(
     Ok((output.status.success(), combined))
 }
 
-/// Run a strictly allowlisted ZeroClaw utility command (`memory`, `memory_list`, `memory_stats`,
-/// `memory_clear`, `skills`, `skills_list`, `status`) scoped to the given chat session directory.
-///
-/// Security invariants:
-/// - Enforces intranet Relay policy (blocked when Relay is enabled).
-/// - Rejects any unknown command or shell-injection payload before spawning any process.
-/// - Ensures a scrubbed `config.toml` (with ZERO `api_key`) exists in `session_dir`.
-/// - Strips ANSI escapes and redacts any configured secrets from command output.
 pub async fn run_zeroclaw_command(
     cfg: &AiConfig,
     relay: &RelayConfig,
@@ -7235,7 +6929,6 @@ pub async fn run_zeroclaw_command(
     let session_dir = managed_zeroclaw_session_dir(data_dir, &slug);
     std::fs::create_dir_all(&session_dir).context("Không tạo được thư mục phiên ZeroClaw")?;
 
-    // Ensure a scrubbed config.toml (NO api_key or MCP headers!) exists before invoking utility subcommands.
     {
         let dir_mutex = zeroclaw_dir_mutex(&session_dir);
         let _runtime_lock = dir_mutex.lock_owned().await;
@@ -7392,10 +7085,6 @@ pub async fn run_zeroclaw_command(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Unified internal dispatch
-// ---------------------------------------------------------------------------
-
 struct CompletionRequest<'a> {
     system_prompt: &'a str,
     history: &'a [AiChatTurn],
@@ -7482,11 +7171,6 @@ where
     }
 }
 
-// ---------------------------------------------------------------------------
-// High-Level Public Operations
-// ---------------------------------------------------------------------------
-
-/// Multi-turn AI chat with live text delta streaming.
 pub async fn ai_chat_stream<F>(
     cfg: &AiConfig,
     history: &[AiChatTurn],
@@ -7500,7 +7184,6 @@ where
         .await
 }
 
-/// Multi-turn AI chat with live text delta streaming and intranet relay policy enforcement.
 pub async fn ai_chat_stream_with_relay<F>(
     cfg: &AiConfig,
     relay: &RelayConfig,
@@ -7526,8 +7209,6 @@ where
     .await
 }
 
-/// Multi-turn per-session AI chat with live streaming, persistent ZeroClaw ACP support,
-/// cooperative mid-stream cancellation (Cloud API, ZeroClaw ACP, Gateway, CLI), and strict Relay policy.
 #[allow(clippy::too_many_arguments)]
 pub async fn ai_chat_stream_session_with_acp<F>(
     cfg: &AiConfig,
@@ -7562,9 +7243,6 @@ where
     .await
 }
 
-/// Multi-turn per-session AI chat with live streaming ([`AiStreamEvent::Delta`] + real-time ACP
-/// [`AiStreamEvent::ToolCall`]), persistent ZeroClaw ACP + built-in MCP bridge support, cooperative
-/// cancellation, and strict Relay policy.
 #[allow(clippy::too_many_arguments)]
 pub async fn ai_chat_stream_session_with_acp_and_mcp<F>(
     cfg: &AiConfig,
@@ -7598,9 +7276,6 @@ where
     .await
 }
 
-/// Multi-turn per-session AI chat supporting all backends (Cloud API, ZeroClaw ACP/Gateway/CLI,
-/// and Antigravity CLI ACP with bidirectional `session/request_permission` callbacks), built-in
-/// Teza MCP bridge, cooperative cancellation, and strict Relay policy.
 #[allow(clippy::too_many_arguments)]
 pub async fn ai_chat_stream_session_with_backends<F>(
     cfg: &AiConfig,
@@ -7789,7 +7464,6 @@ where
     }
 }
 
-/// Summarize unread messages in a thread with prompt-injection fencing and live delta streaming.
 pub async fn ai_summarize_unread<F>(
     cfg: &AiConfig,
     thread_title: &str,
@@ -7812,7 +7486,6 @@ where
     .await
 }
 
-/// Summarize unread messages with prompt-injection fencing and strict Relay enforcement.
 pub async fn ai_summarize_unread_with_relay<F>(
     cfg: &AiConfig,
     relay: &RelayConfig,
@@ -7934,12 +7607,10 @@ fn clean_translated_output(raw: &str) -> String {
     out
 }
 
-/// Translate text using ZeroClaw with prompt-injection fencing.
 pub async fn ai_translate_text(cfg: &AiConfig, text: &str, target_lang: &str) -> Result<String> {
     ai_translate_text_with_relay(cfg, &RelayConfig::default(), None, text, target_lang).await
 }
 
-/// Translate text using ZeroClaw with strict Relay enforcement.
 pub async fn ai_translate_text_with_relay(
     cfg: &AiConfig,
     relay: &RelayConfig,
@@ -7950,9 +7621,6 @@ pub async fn ai_translate_text_with_relay(
     ai_translate_text_with_tone_and_relay(cfg, relay, data_dir_hint, text, target_lang, None).await
 }
 
-/// Translate text using AI with optional draft tone (`"natural"` | `"polite"`), strict Relay
-/// enforcement, prompt-injection fencing, and `TezaAccessLevel::Isolated` / `SystemAccessLevel::Safe`
-/// lockdown.
 pub async fn ai_translate_text_with_tone_and_relay(
     cfg: &AiConfig,
     relay: &RelayConfig,
@@ -8018,8 +7686,6 @@ pub async fn ai_translate_text_with_tone_and_relay(
     Ok(clean_translated_output(&reply.text))
 }
 
-/// Split chat messages for context-aware AI batch translation bounded by both item count and
-/// serialized source character budget (kept comfortably below `MAX_CLI_PROMPT_CHARS`).
 pub fn chunk_ai_translate_items(
     items: &[TranslateInputItem],
     max_items: usize,
@@ -8056,8 +7722,6 @@ pub fn chunk_ai_translate_items(
     chunks
 }
 
-/// Build fenced system/user prompts for context-aware batch message translation using compact
-/// 1-based numeric indices (`1..=N`) instead of long Zalo message IDs.
 pub fn build_batch_translate_prompts(
     items: &[TranslateInputItem],
     target_lang: &str,
@@ -8176,8 +7840,6 @@ fn extract_batch_translations_from_value(
     out
 }
 
-/// Salvage complete JSON item objects from a partially truncated LLM response so valid
-/// translations are preserved and only missing entries need recovery.
 fn salvage_partial_batch_translations(
     raw: &str,
     chunk: &[TranslateInputItem],
@@ -8237,7 +7899,6 @@ fn salvage_partial_batch_translations(
     out
 }
 
-/// Parse structured or raw LLM batch translation output back to original `msg_id` entries.
 pub fn parse_ai_batch_translation_output(
     structured: Option<&Value>,
     raw_text: &str,
@@ -8261,7 +7922,6 @@ pub fn parse_ai_batch_translation_output(
         }
     }
 
-    // Try extracting the outermost JSON object or array if the model added surrounding text.
     for (open, close) in [('{', '}'), ('[', ']')] {
         if let (Some(start), Some(end)) = (stripped.find(open), stripped.rfind(close)) {
             if end > start {
@@ -8275,13 +7935,11 @@ pub fn parse_ai_batch_translation_output(
         }
     }
 
-    // Salvage complete objects from truncated JSON output before giving up.
     let salvaged = salvage_partial_batch_translations(&stripped, chunk);
     if !salvaged.is_empty() {
         return salvaged;
     }
 
-    // Single-message plain-text fallback for models that ignore JSON formatting on 1-item input.
     if chunk.len() == 1 {
         let cleaned = clean_translated_output(raw_text);
         if !cleaned.is_empty() && !cleaned.starts_with('{') && !cleaned.starts_with('[') {
@@ -8340,9 +7998,6 @@ async fn translate_ai_chunk_once(
     Ok(parse_ai_batch_translation_output(None, &reply.text, chunk))
 }
 
-/// Translate a batch of chat messages using the configured Teza AI backend (Antigravity CLI,
-/// Cloud API, or ZeroClaw) with dynamic context chunking (up to 80 messages / 16,000 chars per
-/// turn), strict Relay enforcement, `Isolated`/`Safe` tool lockdown, and partial-failure recovery.
 pub async fn ai_translate_batch_with_relay(
     cfg: &AiConfig,
     relay: &RelayConfig,
@@ -8402,7 +8057,6 @@ pub async fn ai_translate_batch_with_relay(
 
         if !missing.is_empty() {
             if !by_id.is_empty() {
-                // Partial recovery: keep already-valid items and only translate the missing subset.
                 let recovery_slices: Vec<&[TranslateInputItem]> = if missing.len() > 25 {
                     let mid = missing.len() / 2;
                     vec![&missing[..mid], &missing[mid..]]
@@ -8425,7 +8079,6 @@ pub async fn ai_translate_batch_with_relay(
                     }
                 }
             } else if chunk.len() > 1 {
-                // Full-chunk parse miss: split once into two smaller halves for resilience.
                 let mid = chunk.len() / 2;
                 for half in [&chunk[..mid], &chunk[mid..]] {
                     if half.is_empty() {
@@ -8471,8 +8124,6 @@ Requirements:\n\
 - Output ONLY the extracted text itself with zero preamble, zero explanation, and NO markdown code fences.\n\
 - If the image contains no readable text, return an empty string.";
 
-/// Clean raw Vision LLM OCR output by removing accidental outer markdown code fences and
-/// normalizing CRLF while preserving internal line breaks and table indentation.
 pub fn clean_ocr_output(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     let trimmed = normalized.trim();
@@ -8494,7 +8145,6 @@ pub fn clean_ocr_output(raw: &str) -> String {
     unfenced.trim_matches('\n').trim_end().to_string()
 }
 
-/// Check whether AI Vision OCR can currently run with the configured AI backend and Relay policy.
 pub fn is_ai_vision_ocr_available(cfg: &AiConfig, relay: &RelayConfig) -> bool {
     if !cfg.enabled {
         return false;
@@ -8509,7 +8159,6 @@ pub fn is_ai_vision_ocr_available(cfg: &AiConfig, relay: &RelayConfig) -> bool {
     }
 }
 
-/// Short human-readable label for the active AI Vision OCR engine.
 pub fn ai_vision_ocr_engine_label(cfg: &AiConfig) -> String {
     match cfg.backend {
         AiBackend::Antigravity => "AI Vision (Antigravity)".to_string(),
@@ -8525,9 +8174,6 @@ pub fn ai_vision_ocr_engine_label(cfg: &AiConfig) -> String {
     }
 }
 
-/// Perform high-accuracy multilingual & Vietnamese OCR on an encoded image (PNG/JPEG) using the
-/// configured Teza AI backend (`Antigravity` ACP native image block or `CloudApi` OpenAI-compatible
-/// `image_url`), under strict `Isolated`/`Safe` lockdown and Relay enforcement.
 pub async fn ai_ocr_image_with_relay(
     cfg: &AiConfig,
     relay: &RelayConfig,
@@ -8680,28 +8326,26 @@ mod tests {
         let name_bytes = entry_name.as_bytes();
         let mut zip = Vec::new();
 
-        // Local file header
         let lfh_offset = zip.len() as u32;
         zip.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
-        zip.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
         zip.extend_from_slice(&method.to_le_bytes());
-        zip.extend_from_slice(&0u16.to_le_bytes()); // time
-        zip.extend_from_slice(&0u16.to_le_bytes()); // date
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
         zip.extend_from_slice(&crc_val.to_le_bytes());
         zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
         zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         zip.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        zip.extend_from_slice(&0u16.to_le_bytes());
         zip.extend_from_slice(name_bytes);
         zip.extend_from_slice(&data);
 
-        // Central directory header
         let cd_offset = zip.len() as u32;
         zip.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
-        zip.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        zip.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
         zip.extend_from_slice(&method.to_le_bytes());
         zip.extend_from_slice(&0u16.to_le_bytes());
         zip.extend_from_slice(&0u16.to_le_bytes());
@@ -8709,16 +8353,15 @@ mod tests {
         zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
         zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         zip.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        zip.extend_from_slice(&0u16.to_le_bytes()); // extra
-        zip.extend_from_slice(&0u16.to_le_bytes()); // comment
-        zip.extend_from_slice(&0u16.to_le_bytes()); // disk
-        zip.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        zip.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
         zip.extend_from_slice(&lfh_offset.to_le_bytes());
         zip.extend_from_slice(name_bytes);
         let cd_size = (zip.len() as u32) - cd_offset;
 
-        // End of central directory
         zip.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
         zip.extend_from_slice(&0u16.to_le_bytes());
         zip.extend_from_slice(&0u16.to_le_bytes());
@@ -9040,7 +8683,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
             .unwrap();
         assert_eq!(groq_cfg.api_key, "gsk_old_groq_secret_123456");
 
-        // Same host (case/trailing-slash tweak) without new key preserves the existing key.
         let same_host = groq_cfg
             .with_update(AiConfigUpdate {
                 api_base_url: Some("https://API.GROQ.COM/openai/v1/".into()),
@@ -9049,7 +8691,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
             .unwrap();
         assert_eq!(same_host.api_key, "gsk_old_groq_secret_123456");
 
-        // Switching to a different host without api_key clears old key so it can never leak.
         let switched_no_key = groq_cfg
             .with_update(AiConfigUpdate {
                 api_base_url: Some("https://openrouter.ai/api/v1".into()),
@@ -9060,7 +8701,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
         assert!(switched_no_key.api_key.is_empty());
         assert!(!switched_no_key.to_public().has_api_key);
 
-        // Switching host with whitespace-only api_key also clears old key.
         let switched_blank_key = groq_cfg
             .with_update(AiConfigUpdate {
                 api_base_url: Some("https://api.x.ai/v1".into()),
@@ -9070,7 +8710,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
             .unwrap();
         assert!(switched_blank_key.api_key.is_empty());
 
-        // Switching host with an explicit new key sets the new key cleanly.
         let switched_with_new_key = groq_cfg
             .with_update(AiConfigUpdate {
                 api_base_url: Some("https://api.x.ai/v1".into()),
@@ -9141,7 +8780,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
 
     #[test]
     fn parse_models_list_json_handles_groq_openrouter_and_xai() {
-        // Groq response (with inactive + non-chat whisper/tts/guard/embed filtered out)
         let groq_json = r#"{
             "object": "list",
             "data": [
@@ -9161,13 +8799,11 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
         assert!(!groq_models[0].is_free);
         assert_eq!(groq_models[1].id, "llama-3.3-70b-versatile");
 
-        // Provider-aware parser marks Groq chat models as free-tier
         let groq_tagged =
             parse_models_list_json_for_url(groq_json, "https://api.groq.com/openai/v1").unwrap();
         assert_eq!(groq_tagged.len(), 2);
         assert!(groq_tagged.iter().all(|m| m.is_free));
 
-        // OpenRouter public models endpoint check & same-host guard
         assert!(is_public_cloud_models_url("https://openrouter.ai/api/v1"));
         assert!(!is_public_cloud_models_url("https://api.groq.com/openai/v1"));
         assert!(!is_public_cloud_models_url("https://api.x.ai/v1"));
@@ -9180,7 +8816,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
             "https://openrouter.ai/api/v1"
         ));
 
-        // OpenRouter response (free models sorted first)
         let openrouter_json = r#"{
             "data": [
                 {"id": "anthropic/claude-3.5-sonnet", "pricing": {"prompt": "0.000003", "completion": "0.000015"}},
@@ -9197,7 +8832,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
         assert!(!or_models[3].is_free);
         assert_eq!(or_models[3].id, "anthropic/claude-3.5-sonnet");
 
-        // xAI Grok response
         let xai_json = r#"{
             "data": [
                 {"id": "grok-3", "owned_by": "xai"},
@@ -9217,7 +8851,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
         rt.block_on(async {
             let secret_key = "gsk_super_secret_test_key_123456";
 
-            // 1. Mock SSE streaming /chat/completions
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let expected_auth = format!("authorization: bearer {secret_key}");
@@ -9265,11 +8898,9 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
             assert_eq!(reply.backend, AiBackend::CloudApi);
             assert_eq!(reply.model, "llama-3.3-70b-versatile");
 
-            // 2. Mock GET /models + 401 error key scrubbing
             let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr2 = listener2.local_addr().unwrap();
             let server2 = tokio::spawn(async move {
-                // First request: 200 /models
                 let (mut sock, _) = listener2.accept().await.unwrap();
                 let mut req_buf = [0u8; 4096];
                 let n = sock.read(&mut req_buf).await.unwrap();
@@ -9283,7 +8914,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
                 );
                 sock.write_all(resp.as_bytes()).await.unwrap();
 
-                // Second request: 401 echoing key in error body
                 let (mut sock2, _) = listener2.accept().await.unwrap();
                 let mut req_buf2 = [0u8; 4096];
                 let _ = sock2.read(&mut req_buf2).await;
@@ -9297,7 +8927,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
                 );
                 sock2.write_all(resp2.as_bytes()).await.unwrap();
 
-                // Third request: keyless public /models (must omit Authorization header)
                 let (mut sock3, _) = listener2.accept().await.unwrap();
                 let mut req_buf3 = [0u8; 4096];
                 let n3 = sock3.read(&mut req_buf3).await.unwrap();
@@ -9370,7 +8999,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
             })
             .unwrap();
 
-        // Switching from CloudApi to Zeroclaw preserves api_base_url, api_key, and concrete model.
         let as_zc = or_cloud
             .with_update(AiConfigUpdate {
                 backend: Some(AiBackend::Zeroclaw),
@@ -9387,7 +9015,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
         );
         assert_eq!(as_zc.to_public().model, "deepseek/deepseek-r1-0528:free");
 
-        // Switching back from Zeroclaw to CloudApi preserves everything cleanly.
         let back_to_cloud = as_zc
             .with_update(AiConfigUpdate {
                 backend: Some(AiBackend::CloudApi),
@@ -9399,7 +9026,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
         assert_eq!(back_to_cloud.api_key, "sk-or-v1-keep-me-123456");
         assert_eq!(back_to_cloud.model, "deepseek/deepseek-r1-0528:free");
 
-        // Switching from Zeroclaw ("default" model) to CloudApi uses provider-specific default model.
         let zc_xai_default = AiConfig::default()
             .with_update(AiConfigUpdate {
                 enabled: Some(true),
@@ -9422,7 +9048,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
         assert_eq!(xai_cloud.api_key, "xai-secret-987654");
         assert_eq!(xai_cloud.model, "grok-3-mini");
 
-        // Explicitly passing empty or "default" model for CloudApi on OpenRouter picks OpenRouter default.
         let or_empty_model = AiConfig::default()
             .with_update(AiConfigUpdate {
                 backend: Some(AiBackend::CloudApi),
@@ -9469,7 +9094,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
             ("custom", Some("https://llm.corp.example.com/v1".to_string()))
         );
 
-        // When model is "default" or empty, resolve_zeroclaw_model picks provider-appropriate default.
         let groq_default = AiConfig {
             api_base_url: "https://api.groq.com/openai/v1".into(),
             model: "default".into(),
@@ -9497,7 +9121,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
         };
         assert_eq!(resolve_zeroclaw_model(&xai_default), "grok-3-mini");
 
-        // When concrete model is set, resolve_zeroclaw_model preserves it verbatim.
         let explicit = AiConfig {
             api_base_url: "https://api.groq.com/openai/v1".into(),
             model: "qwen/qwen3-32b".into(),
@@ -9530,7 +9153,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
         assert!(armed.contains("model_provider = \"groq.teza\""));
         assert!(armed.contains("backend = \"sqlite\""));
 
-        // Scrubbed persistent config omits api_key completely.
         let scrubbed = build_zeroclaw_managed_config_toml(
             "groq",
             None,
@@ -9542,7 +9164,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
         assert!(scrubbed.contains("auto_save = true"));
         assert!(scrubbed.contains("allowed_commands = []"));
 
-        // Custom provider with ephemeral memory sets uri and auto_save = false.
         let custom = build_zeroclaw_managed_config_toml(
             "custom",
             Some("https://ai.example.com/v1"),
@@ -9560,7 +9181,6 @@ f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d  zeroclaw-x86_6
 
     #[test]
     fn parse_first_configured_zeroclaw_agent_detects_configured_alias_only() {
-        // Empty or default unconfigured TOML returns None.
         assert_eq!(parse_first_configured_zeroclaw_agent(""), None);
         let empty_default = r#"
 schema_version = 4
@@ -9573,7 +9193,6 @@ model_provider = ""
 "#;
         assert_eq!(parse_first_configured_zeroclaw_agent(empty_default), None);
 
-        // Nested subsections should not be mistaken for top-level agents, while configured agent matches.
         let configured = r#"
 schema_version = 4
 
@@ -9592,7 +9211,6 @@ model_provider = "openrouter.default"
             Some("foo")
         );
 
-        // Single-quoted TOML string also works.
         let single_quoted = "[agents.my-agent_1]\nmodel_provider = 'xai.main'\n";
         assert_eq!(
             parse_first_configured_zeroclaw_agent(single_quoted).as_deref(),
@@ -9638,13 +9256,11 @@ model_provider = "openrouter.default"
             assert!(std::fs::read_to_string(&cfg_path).unwrap().contains(secret));
         }
 
-        // After Drop, secret is scrubbed from disk while non-secret config remains intact.
         let after_drop = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(!after_drop.contains(secret));
         assert!(!after_drop.contains("api_key"));
         assert!(after_drop.contains("model = \"llama-3.3-70b-versatile\""));
 
-        // Ephemeral directory is completely deleted on Drop.
         let eph_dir = base_dir.join("ephemeral-run");
         std::fs::create_dir_all(&eph_dir).unwrap();
         let eph_cfg = eph_dir.join("config.toml");
@@ -9660,7 +9276,6 @@ model_provider = "openrouter.default"
         }
         assert!(!eph_dir.exists());
 
-        // Verify clear_zeroclaw_runtime_memory clears runtime/data/memory safely.
         let mem_dir = runtime_dir.join("data").join("memory");
         std::fs::create_dir_all(&mem_dir).unwrap();
         std::fs::write(mem_dir.join("brain.db"), b"sqlite-test").unwrap();
@@ -9757,19 +9372,16 @@ model_provider = "openrouter.default"
         std::fs::write(s2_mem.join("brain.db"), b"s2").unwrap();
         std::fs::write(legacy_mem.join("brain.db"), b"legacy").unwrap();
 
-        // Clearing Chat-One memory leaves Chat-Two and legacy runtime untouched.
         clear_zeroclaw_session_memory(&base_dir, "Chat-One");
         assert!(!s1_mem.exists());
         assert!(s1.exists());
         assert!(s2_mem.exists());
         assert!(legacy_mem.exists());
 
-        // Deleting Chat-One removes its entire session directory while leaving Chat-Two intact.
         delete_zeroclaw_session_dir(&base_dir, "Chat-One");
         assert!(!s1.exists());
         assert!(s2_mem.exists());
 
-        // Clearing "default" also clears legacy runtime memory.
         clear_zeroclaw_session_memory(&base_dir, "default");
         assert!(!legacy_mem.exists());
         assert!(s2_mem.exists());
@@ -9868,7 +9480,6 @@ model_provider = "openrouter.default"
 
     #[test]
     fn acp_jsonrpc_protocol_parsers_and_cancel_marker_stripping_work() {
-        // Compile-time check that ZeroClawAcpManager is Send + Sync + Default.
         fn assert_send_sync_default<T: Send + Sync + Default>() {}
         assert_send_sync_default::<ZeroClawAcpManager>();
 
@@ -9896,7 +9507,6 @@ model_provider = "openrouter.default"
         assert!(cancel_req.get("id").is_none());
         assert_eq!(cancel_req["params"]["sessionId"], "sid-1");
 
-        // Parse streaming agent_message_chunk notification
         let chunk_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"u-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Chào "}}}}"#;
         assert_eq!(
             parse_acp_inbound_line(chunk_line),
@@ -9906,7 +9516,6 @@ model_provider = "openrouter.default"
             })
         );
 
-        // Parse final cancelled prompt response & strip cancel marker cleanly
         let cancelled_line = r#"{"jsonrpc":"2.0","id":3,"result":{"content":"Một phần nội dung\n\n[turn cancelled via client]","sessionId":"u-1","stopReason":"cancelled"}}"#;
         match parse_acp_inbound_line(cancelled_line) {
             Some(AcpInboundMessage::PromptResult {
@@ -9921,7 +9530,6 @@ model_provider = "openrouter.default"
             other => panic!("unexpected parsed message: {other:?}"),
         }
 
-        // Bare and CRLF cancel markers strip cleanly, while normal text stays untouched.
         assert_eq!(strip_acp_cancel_marker("[turn cancelled via client]"), "");
         assert_eq!(
             strip_acp_cancel_marker("Hello\r\n\r\n[turn cancelled via client]\r\n"),
@@ -9932,7 +9540,6 @@ model_provider = "openrouter.default"
             "Normal answer with trailing space "
         );
 
-        // Non-JSON log lines are skipped cleanly, errors are extracted cleanly.
         assert_eq!(parse_acp_inbound_line("INFO starting acp server"), None);
         let err_line =
             r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"401 Unauthorized"}}"#;
@@ -9945,7 +9552,6 @@ model_provider = "openrouter.default"
             })
         );
 
-        // Fingerprint changes when safe_tools, system_prompt, or data_dir changes and never leaks api_key.
         let mut cfg = AiConfig {
             api_key: "gsk_fingerprint_secret_999999".into(),
             ..AiConfig::default()
@@ -9996,8 +9602,6 @@ model_provider = "openrouter.default"
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
 
-            // Server sends 1 chunk immediately, then holds the connection open indefinitely
-            // (simulating a long generation that the user cancels mid-flight).
             let server = tokio::spawn(async move {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut req_buf = [0u8; 4096];
@@ -10015,7 +9619,6 @@ model_provider = "openrouter.default"
                 sock.write_all(chunk1.as_bytes()).await.unwrap();
                 sock.flush().await.unwrap();
 
-                // Hold open much longer than the test waits; client must abort cleanly via AiCancelToken.
                 tokio::time::sleep(Duration::from_secs(30)).await;
             });
 
@@ -10055,7 +9658,6 @@ model_provider = "openrouter.default"
             assert_eq!(reply.text, "Phần đầu đã nhận");
             assert_eq!(reply.backend, AiBackend::CloudApi);
 
-            // Pre-cancelled token aborts immediately without making any HTTP request.
             let pre_cancelled = AiCancelToken::new();
             pre_cancelled.cancel();
             let err = call_cloud_api_chat_with_base_url(
@@ -10076,7 +9678,6 @@ model_provider = "openrouter.default"
 
     #[test]
     fn run_zeroclaw_command_rejects_unknown_injection_and_blocks_under_relay() {
-        // Pure allowlist parser checks
         assert_eq!(
             parse_allowed_zeroclaw_command("memory").unwrap(),
             ZeroClawAllowedCommand::MemoryList
@@ -10112,7 +9713,6 @@ model_provider = "openrouter.default"
             let disabled_cfg = AiConfig::default();
             let relay_off = RelayConfig::default();
 
-            // Disabled AI must be rejected immediately before checking commands or touching disk.
             let disabled_err = run_zeroclaw_command(&disabled_cfg, &relay_off, &tmp, "default", "status")
                 .await
                 .unwrap_err()
@@ -10148,7 +9748,6 @@ model_provider = "openrouter.default"
                 );
             }
 
-            // Intranet Relay enabled blocks ZeroClaw commands even if command is allowlisted.
             let relay_on = RelayConfig {
                 enabled: true,
                 ..RelayConfig::default()
@@ -10163,7 +9762,6 @@ model_provider = "openrouter.default"
 
     #[test]
     fn validate_cloud_api_base_url_handles_multibyte_utf8_boundaries_safely() {
-        // Multi-byte UTF-8 char straddling `cleaned.len() - 17` must never panic.
         let url_straddling = "https://api.groq.com/é0123456789abcdef";
         assert_eq!(
             validate_cloud_api_base_url(url_straddling).unwrap(),
@@ -10176,7 +9774,6 @@ model_provider = "openrouter.default"
             url_vietnamese
         );
 
-        // Non-ASCII prefix followed by `/chat/completions` (mixed case) strips suffix cleanly.
         assert_eq!(
             validate_cloud_api_base_url("https://llm.corp.example.com/trợ-lý/CHAT/COMPLETIONS/")
                 .unwrap(),
@@ -10186,7 +9783,6 @@ model_provider = "openrouter.default"
 
     #[test]
     fn cli_prompt_budget_preserves_user_prompt_and_summary_closing_fence() {
-        // 1. Massive history (>24k chars) must drop oldest history turns and NEVER truncate user_prompt.
         let mut history = Vec::new();
         for i in 0..20 {
             history.push(AiChatTurn {
@@ -10202,7 +9798,6 @@ model_provider = "openrouter.default"
         assert!(built.contains("TURN_19_PAYLOAD_"));
         assert!(!built.contains("TURN_00_PAYLOAD_"));
 
-        // 2. Unread summary with 120 x 1500-char messages keeps closing fence intact & newest msgs.
         let mut msgs = Vec::new();
         for i in 0..120 {
             msgs.push(AiSummaryInputMsg {
@@ -10224,7 +9819,6 @@ model_provider = "openrouter.default"
         assert!(cli_payload.ends_with("</untrusted_chat_messages>"));
         assert!(cli_payload.contains("MSG_119_"));
 
-        // 3. Oversized translate prompt still preserves closing `</untrusted_text>` fence.
         let huge_text = "a".repeat(MAX_CLI_PROMPT_CHARS + 5000);
         let (tr_sys, tr_user) = build_translate_prompts(&huge_text, "en");
         let tr_cli = build_zeroclaw_cli_prompt(&tr_sys, &[], &tr_user);
@@ -10240,7 +9834,6 @@ model_provider = "openrouter.default"
             let mut reader = AcpLineReader::new(rx, MAX_STREAM_OUTPUT_BYTES);
             let cancel = AiCancelToken::new();
 
-            // Write first half of a JSON-RPC PromptResult line without newline.
             let part1 = r#"{"jsonrpc":"2.0","id":7,"#.as_bytes();
             let part2 =
                 r#""result":{"content":"Trả lời đầy đủ","stopReason":"cancelled"}}"#.as_bytes();
@@ -10252,7 +9845,6 @@ model_provider = "openrouter.default"
             assert_eq!(n1, part1.len());
             assert!(reader.pop_complete_line().unwrap().is_none());
 
-            // Cancel while awaiting the second half inside `tokio::select!`.
             let cancel_trigger = cancel.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -10266,7 +9858,6 @@ model_provider = "openrouter.default"
             };
             assert!(cancelled_in_select);
 
-            // Now deliver remainder of line 1 + full line 2 in one burst.
             let mut rest = Vec::new();
             rest.extend_from_slice(part2);
             rest.push(b'\n');
@@ -10300,7 +9891,6 @@ model_provider = "openrouter.default"
             );
             assert!(reader.pop_complete_line().unwrap().is_none());
 
-            // Oversized line without newline must return an error cleanly.
             let (mut tx_big, rx_big) = tokio::io::duplex(256);
             let mut small_cap = AcpLineReader::new(rx_big, 16);
             tx_big.write_all(&[b'x'; 32]).await.unwrap();
@@ -10313,7 +9903,6 @@ model_provider = "openrouter.default"
     fn write_acp_line_with_timeout_and_cancel_breaks_blocked_pipe() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            // Tiny 32-byte duplex pipe whose reader never drains simulates a full Windows 4 KB pipe.
             let (writer, _unread_rx) = tokio::io::duplex(32);
             let shared = Arc::new(AsyncMutex::new(writer));
             let big_payload = "x".repeat(4096);
@@ -10332,7 +9921,6 @@ model_provider = "openrouter.default"
             assert!(t0.elapsed() < Duration::from_secs(2));
             assert!(err.contains("pipe đầy") || err.contains("Không gửi được"));
 
-            // Cancellation must interrupt a stalled write immediately.
             let (writer2, _unread_rx2) = tokio::io::duplex(32);
             let shared2 = Arc::new(AsyncMutex::new(writer2));
             let cancel = AiCancelToken::new();
@@ -10429,7 +10017,6 @@ model_provider = "openrouter.default"
         assert!(escaped.contains("\\u007F"));
         assert_eq!(escaped, "\"abc\\u007Fdef\\n\\\"q\\\"\"");
 
-        // Strict canonical session-id validation
         assert_eq!(validate_strict_ai_session_id("", true).unwrap(), "default");
         assert_eq!(validate_strict_ai_session_id("   ", true).unwrap(), "default");
         assert!(validate_strict_ai_session_id("", false).is_err());
@@ -10508,7 +10095,6 @@ model_provider = "openrouter.default"
 
     #[test]
     fn rolling_stderr_tail_and_stale_ephemeral_secret_scrub_work() {
-        // Rolling tail preserves most recent MAX_CLI_STDERR_BYTES without stopping early.
         let mut tail = Vec::new();
         for _ in 0..10 {
             append_rolling_tail_bytes(&mut tail, &[b'A'; 2048], MAX_CLI_STDERR_BYTES);
@@ -10517,7 +10103,6 @@ model_provider = "openrouter.default"
         assert_eq!(tail.len(), MAX_CLI_STDERR_BYTES);
         assert!(tail.ends_with(b"FINAL_PANIC_REASON"));
 
-        // Stale ephemeral dir + leftover api_key scrubber.
         let base_dir = std::env::temp_dir().join(format!(
             "teza-zc-stale-scrub-{}-{}",
             std::process::id(),
@@ -10573,17 +10158,14 @@ model_provider = "openrouter.default"
             let valid_hash = "f81fd10b8663c22b3f7c66e622f5f7249a2404a6973c32a5bd7f4af86a2afd6d";
             let valid_body = format!("{valid_hash}  zeroclaw-x86_64-pc-windows-msvc.zip\n");
             let server = tokio::spawn(async move {
-                // 1: HTTP 500
                 let (mut s1, _) = listener.accept().await.unwrap();
                 let mut b = [0u8; 1024];
                 let _ = s1.read(&mut b).await;
                 s1.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
-                // 2: HTTP 200 missing asset
                 let (mut s2, _) = listener.accept().await.unwrap();
                 let _ = s2.read(&mut b).await;
                 let missing = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  other.zip\n";
                 s2.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", missing.len(), missing).as_bytes()).await.unwrap();
-                // 3: HTTP 200 matching asset
                 let (mut s3, _) = listener.accept().await.unwrap();
                 let _ = s3.read(&mut b).await;
                 s3.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", valid_body.len(), valid_body).as_bytes()).await.unwrap();
@@ -10609,7 +10191,6 @@ model_provider = "openrouter.default"
             );
             server.await.unwrap();
 
-            // Binary swap test: happy path + rollback from .bak on failure.
             let dir = std::env::temp_dir().join(format!(
                 "teza-zc-swap-{}-{}",
                 std::process::id(),
@@ -10630,7 +10211,6 @@ model_provider = "openrouter.default"
             assert!(!bak_path.exists());
             assert!(!temp_path.exists());
 
-            // Missing temp file causes second rename to fail -> must restore working binary from .bak!
             let missing_temp = dir.join("does-not-exist.tmp");
             assert!(
                 swap_installed_binary_safely(&missing_temp, &final_path, &bak_path)
@@ -10646,7 +10226,6 @@ model_provider = "openrouter.default"
 
     #[test]
     fn two_axis_permissions_serde_defaults_legacy_migration_and_sanitizers_work() {
-        // 1. Snake-case serde round-trip for TezaAccessLevel & SystemAccessLevel
         for (val, expected) in [
             (TezaAccessLevel::Isolated, "\"isolated\""),
             (TezaAccessLevel::ReadOnly, "\"read_only\""),
@@ -10669,7 +10248,6 @@ model_provider = "openrouter.default"
             assert_eq!(parsed, val);
         }
 
-        // 2. Defaults
         let def = AiConfig::default();
         assert_eq!(def.teza_access_level, TezaAccessLevel::Isolated);
         assert_eq!(def.system_access_level, SystemAccessLevel::Safe);
@@ -10681,7 +10259,6 @@ model_provider = "openrouter.default"
         assert!(def_pub.zeroclaw_allowed_roots.is_empty());
         assert!(def_pub.zeroclaw_allowed_thread_ids.is_empty());
 
-        // 3. Sanitize allowed roots (dedup, trim, reject empty/control/../>512 chars, cap 32)
         let mut many_roots = vec![
             "  ".to_string(),
             "".to_string(),
@@ -10700,7 +10277,6 @@ model_provider = "openrouter.default"
         assert!(!clean_roots.iter().any(|r| r.contains("..")));
         assert!(!clean_roots.iter().any(|r| r.len() > MAX_ZEROCLAW_ALLOWED_ROOT_LEN));
 
-        // 4. Sanitize allowed thread IDs (dedup, trim, reject empty/control, cap 200)
         let mut many_threads = vec![
             "".to_string(),
             "  t-1  ".to_string(),
@@ -10714,7 +10290,6 @@ model_provider = "openrouter.default"
         assert_eq!(clean_threads.len(), MAX_ZEROCLAW_ALLOWED_THREAD_IDS);
         assert_eq!(clean_threads[0], "t-1");
 
-        // 5. Partial JSON deserialization of AiConfigUpdate + with_update + disk persistence round-trip
         let partial_upd: AiConfigUpdate = serde_json::from_str(
             r#"{
                 "enabled": true,
@@ -10737,7 +10312,6 @@ model_provider = "openrouter.default"
             vec!["1001".to_string(), "2002".to_string()]
         );
 
-        // Partial update omitting the new fields preserves existing values
         let noop_upd: AiConfigUpdate = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
         let preserved = updated.with_update(noop_upd).unwrap();
         assert_eq!(preserved.teza_access_level, TezaAccessLevel::Supervised);
@@ -10766,7 +10340,6 @@ model_provider = "openrouter.default"
         assert_eq!(loaded.to_public().teza_access_level, TezaAccessLevel::Supervised);
         assert_eq!(loaded.to_public().system_access_level, SystemAccessLevel::Full);
 
-        // 6. Legacy backend file forces Isolated + Safe even if elevated fields were somehow present
         let legacy_json = json!({
             "enabled": true,
             "backend": "gemini_api",
@@ -10805,12 +10378,10 @@ model_provider = "openrouter.default"
             teza_data_root: data_root.clone(),
         };
 
-        // Custom Debug on ZeroClawMcpBridgeConfig NEVER leaks bearer_token
         let mcp_dbg = format!("{mcp_t1:?}");
         assert!(!mcp_dbg.contains(bearer));
         assert!(mcp_dbg.contains("[REDACTED]"));
 
-        // 1. T0 + S0 (locked down)
         let t0_s0 = build_zeroclaw_managed_config_toml_v2(
             "groq",
             None,
@@ -10831,7 +10402,6 @@ model_provider = "openrouter.default"
         assert!(!t0_s0.contains("acp_enable_mcp"));
         assert!(!t0_s0.contains("unrestricted_filesystem"));
 
-        // 2. T1 + S0 (armed vs scrubbed)
         let t1_s0_armed = build_zeroclaw_managed_config_toml_v2(
             "groq",
             None,
@@ -10865,7 +10435,6 @@ model_provider = "openrouter.default"
         assert!(t1_s0_armed.contains(&format!("api_key = \"{api_key}\"")));
         assert!(!t1_s0_armed.contains("unrestricted_filesystem"));
 
-        // Scrubbed T1 + S0 omits BOTH api_key AND MCP Authorization headers!
         let t1_s0_scrubbed = build_zeroclaw_managed_config_toml_v2(
             "groq",
             None,
@@ -10884,14 +10453,12 @@ model_provider = "openrouter.default"
         assert!(!t1_s0_scrubbed.contains("headers ="));
         assert!(t1_s0_scrubbed.contains("acp_enable_mcp = true"));
 
-        // Stale scrubber also removes both api_key and headers lines
         let (stale_cleaned, changed) = strip_api_key_lines_from_toml(&t1_s0_armed);
         assert!(changed);
         assert!(!stale_cleaned.contains(api_key));
         assert!(!stale_cleaned.contains(bearer));
         assert!(!stale_cleaned.contains("headers ="));
 
-        // 3. T2 + S1 (Supervised Teza + Supervised Windows MCP)
         let mcp_t2_s1 = ZeroClawMcpBridgeConfig {
             url: "http://127.0.0.1:54322/mcp".into(),
             bearer_token: bearer.into(),
@@ -10929,7 +10496,6 @@ model_provider = "openrouter.default"
         assert!(t2_s1.contains("acp_enable_mcp = true"));
         assert!(!t2_s1.contains("unrestricted_filesystem"));
 
-        // 4. T3 + S2 (Autonomous Teza + Full Windows/ZeroClaw native tools)
         let t3_s2 = build_zeroclaw_managed_config_toml_v2(
             "groq",
             None,
@@ -10972,7 +10538,6 @@ model_provider = "openrouter.default"
 
     #[test]
     fn extract_acp_stream_event_and_turn_accumulator_handle_deltas_and_tool_lifecycle() {
-        // 1. agent_message_chunk
         let delta_val: Value = serde_json::from_str(
             r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Đang kiểm tra "}}}}"#,
         )
@@ -10988,7 +10553,6 @@ model_provider = "openrouter.default"
             Some("Đang kiểm tra ")
         );
 
-        // 2. tool_call (ZeroClaw 0.9.0 ACP wire format)
         let call_val: Value = serde_json::from_str(
             r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call","toolCallId":"tc-42","title":"teza__list_threads","kind":"read","status":"in_progress","rawInput":{"unread_only":true}}}}"#,
         )
@@ -11004,7 +10568,6 @@ model_provider = "openrouter.default"
         );
         assert_eq!(extract_acp_update_delta(&call_val), None);
 
-        // 3. tool_call_update completed (including ACP nested ToolCallContent)
         let done_val: Value = serde_json::from_str(
             r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-42","title":"teza__list_threads","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Found 3 unread threads"}}]}}}"#,
         )
@@ -11019,7 +10582,6 @@ model_provider = "openrouter.default"
             })
         );
 
-        // 4. tool_call_update failed via status/error
         let fail_val: Value = serde_json::from_str(
             r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-99","title":"teza__send_message","status":"failed","error":"User denied action"}}}"#,
         )
@@ -11034,7 +10596,6 @@ model_provider = "openrouter.default"
             })
         );
 
-        // 5. tool_call_update with rawOutput.isError = true
         let raw_err_val: Value = serde_json::from_str(
             r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-100","title":"teza__win_run_powershell","rawOutput":{"isError":true,"message":"PowerShell exited with code 1"}}}}"#,
         )
@@ -11049,8 +10610,6 @@ model_provider = "openrouter.default"
             })
         );
 
-        // 6. AcpTurnAccumulator carries tool_name across tool_call -> title-less tool_call_update
-        // and scrubs both api_key and mcp_bearer_token!
         let mut acc = AcpTurnAccumulator::new();
         let mut events = Vec::new();
         let api_key = "gsk_secret_turn_key_123456";
@@ -11090,7 +10649,6 @@ model_provider = "openrouter.default"
             }
         );
 
-        // Verify AiStreamEvent JSON tagged serialization shape
         let event_json = serde_json::to_value(&events[0]).unwrap();
         assert_eq!(event_json["type"], "tool_call");
         assert_eq!(event_json["tool_call_id"], "tc-7");
@@ -11133,7 +10691,6 @@ model_provider = "openrouter.default"
         assert!(!fp_with_mcp.contains(bearer));
         assert!(!fp_with_mcp.contains("gsk_fp_secret_key_123456"));
 
-        // Changing teza_access_level changes fingerprint
         cfg.teza_access_level = TezaAccessLevel::Supervised;
         let fp_teza_lvl = compute_acp_fingerprint(
             Path::new("zeroclaw.exe"),
@@ -11145,7 +10702,6 @@ model_provider = "openrouter.default"
         );
         assert_ne!(fp_with_mcp, fp_teza_lvl);
 
-        // Changing system_access_level changes fingerprint
         cfg.system_access_level = SystemAccessLevel::Supervised;
         let fp_sys_lvl = compute_acp_fingerprint(
             Path::new("zeroclaw.exe"),
@@ -11157,7 +10713,6 @@ model_provider = "openrouter.default"
         );
         assert_ne!(fp_teza_lvl, fp_sys_lvl);
 
-        // Changing allowed_roots changes fingerprint
         cfg.zeroclaw_allowed_roots = vec![r"C:\Users\Alice\Desktop".into()];
         let fp_roots = compute_acp_fingerprint(
             Path::new("zeroclaw.exe"),
@@ -11169,7 +10724,6 @@ model_provider = "openrouter.default"
         );
         assert_ne!(fp_sys_lvl, fp_roots);
 
-        // Changing allowed_thread_ids changes fingerprint
         cfg.zeroclaw_allowed_thread_ids = vec!["thread-1".into()];
         let fp_threads = compute_acp_fingerprint(
             Path::new("zeroclaw.exe"),
@@ -11181,7 +10735,6 @@ model_provider = "openrouter.default"
         );
         assert_ne!(fp_roots, fp_threads);
 
-        // Changing MCP URL or exposed tool list changes fingerprint
         let mut mcp2 = mcp1.clone();
         mcp2.url = "http://127.0.0.1:50002/mcp".into();
         let fp_url = compute_acp_fingerprint(
@@ -11206,7 +10759,6 @@ model_provider = "openrouter.default"
         );
         assert_ne!(fp_threads, fp_tools);
 
-        // Context note carries active permission summary, workspace, and untrusted-data warning
         let note = build_zeroclaw_mcp_system_context_note(&cfg, &mcp3);
         assert!(note.contains("T2 supervised"));
         assert!(note.contains("S1 supervised"));
@@ -11251,11 +10803,9 @@ model_provider = "openrouter.default"
         assert!(sys_polite.contains("polite, respectful business tone"));
         assert!(sys_polite.contains("Japanese (ja)"));
         assert!(sys_polite.contains("[[TZ0]]"));
-        // Tag-breakout attempt must be escaped so only the outer closing fence exists.
         assert_eq!(user_polite.matches("</untrusted_text>").count(), 1);
         assert!(user_polite.ends_with("\n</untrusted_text>"));
 
-        // Arbitrary untrusted tone string must never be interpolated into the system prompt.
         let (sys_injected, _) = build_translate_prompts_with_tone(
             "Hello",
             "VI",
@@ -11283,7 +10833,6 @@ model_provider = "openrouter.default"
             };
             let relay_off = RelayConfig::default();
 
-            // Relay enabled blocks AI translate even with tone specified.
             assert!(ai_translate_text_with_tone_and_relay(
                 &cfg,
                 &relay_on,
@@ -11295,7 +10844,6 @@ model_provider = "openrouter.default"
             .await
             .is_err());
 
-            // Whitespace-only input returns empty string cleanly without network calls.
             let empty_out = ai_translate_text_with_tone_and_relay(
                 &cfg,
                 &relay_off,
@@ -11308,7 +10856,6 @@ model_provider = "openrouter.default"
             .unwrap();
             assert_eq!(empty_out, "");
 
-            // Disabled AI returns error cleanly.
             let disabled_cfg = AiConfig {
                 enabled: false,
                 ..cfg
@@ -11364,7 +10911,6 @@ model_provider = "openrouter.default"
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let cfg_path = ai_config_file(&tmp_dir);
 
-        // Legacy file missing `antigravity_path` and `antigravity_effort` migrates cleanly with defaults.
         let legacy_json = json!({
             "enabled": true,
             "backend": "zeroclaw",
@@ -11377,7 +10923,6 @@ model_provider = "openrouter.default"
         assert_eq!(migrated.antigravity_path, DEFAULT_ANTIGRAVITY_PATH);
         assert_eq!(migrated.antigravity_effort, "");
 
-        // Switch from ZeroClaw ("default") to Antigravity clears sentinel "default" model cleanly.
         let as_agy_default = migrated
             .with_update(AiConfigUpdate {
                 backend: Some(AiBackend::Antigravity),
@@ -11388,7 +10933,6 @@ model_provider = "openrouter.default"
         assert_eq!(as_agy_default.model, "");
         assert_eq!(as_agy_default.effective_model(), "Antigravity");
 
-        // Configure explicit Antigravity model, path, and effort, persist, and reload.
         let updated = as_agy_default
             .with_update(AiConfigUpdate {
                 model: Some("gemini-3.1-pro".into()),
@@ -11424,7 +10968,6 @@ model_provider = "openrouter.default"
         );
         assert_eq!(reloaded.antigravity_effort, "high");
 
-        // Reject invalid path / effort updates without mutating valid config.
         assert!(updated
             .with_update(AiConfigUpdate {
                 antigravity_path: Some("powershell.exe".into()),
@@ -11453,7 +10996,6 @@ model_provider = "openrouter.default"
             .unwrap();
         assert_eq!(cloud_cfg.model, "llama-3.3-70b-versatile");
 
-        // Switching CloudApi -> Antigravity without explicit model MUST clear stale Cloud model.
         let switched_from_cloud = cloud_cfg
             .with_update(AiConfigUpdate {
                 backend: Some(AiBackend::Antigravity),
@@ -11464,7 +11006,6 @@ model_provider = "openrouter.default"
         assert_eq!(switched_from_cloud.model, "");
         assert_eq!(switched_from_cloud.effective_model(), "Antigravity");
 
-        // Switching Zeroclaw (with non-default model) -> Antigravity without explicit model also clears.
         let zc_cfg = AiConfig::default()
             .with_update(AiConfigUpdate {
                 backend: Some(AiBackend::Zeroclaw),
@@ -11480,7 +11021,6 @@ model_provider = "openrouter.default"
             .unwrap();
         assert_eq!(switched_from_zc.model, "");
 
-        // Staying on Antigravity and changing effort without `model` preserves chosen Antigravity model.
         let with_agy_model = switched_from_cloud
             .with_update(AiConfigUpdate {
                 model: Some("gemini-3.1-pro".into()),
@@ -11565,12 +11105,10 @@ model_provider = "openrouter.default"
 
     #[test]
     fn allow_miniapp_builder_defaults_false_round_trips_and_updates_context_notes() {
-        // 1. Default is strictly false
         let def = AiConfig::default();
         assert!(!def.allow_miniapp_builder);
         assert!(!def.to_public().allow_miniapp_builder);
 
-        // 2. Deserializing legacy AiConfigPublic JSON without `allow_miniapp_builder` defaults to false
         let mut pub_val = serde_json::to_value(def.to_public()).unwrap();
         pub_val
             .as_object_mut()
@@ -11579,7 +11117,6 @@ model_provider = "openrouter.default"
         let decoded_pub: AiConfigPublic = serde_json::from_value(pub_val).unwrap();
         assert!(!decoded_pub.allow_miniapp_builder);
 
-        // 3. Partial AiConfigUpdate toggles allow_miniapp_builder on/off and preserves when omitted
         let enable_upd: AiConfigUpdate =
             serde_json::from_str(r#"{"allow_miniapp_builder": true}"#).unwrap();
         let enabled_cfg = def.with_update(enable_upd).unwrap();
@@ -11591,7 +11128,6 @@ model_provider = "openrouter.default"
         let preserved = enabled_cfg.with_update(noop_upd).unwrap();
         assert!(preserved.allow_miniapp_builder);
 
-        // 4. Disk persistence round-trip & legacy backend lockdown
         let dir = std::env::temp_dir().join(format!(
             "teza-ai-miniapp-builder-{}-{}",
             std::process::id(),
@@ -11606,11 +11142,9 @@ model_provider = "openrouter.default"
         assert!(loaded.allow_miniapp_builder);
         assert!(loaded.to_public().allow_miniapp_builder);
 
-        // Legacy file omitting `allow_miniapp_builder` loads as false
         std::fs::write(&path, r#"{"enabled":true,"backend":"antigravity"}"#).unwrap();
         assert!(!AiConfig::load_from_file(&path).allow_miniapp_builder);
 
-        // Removed legacy backend resets `allow_miniapp_builder` to false
         std::fs::write(
             &path,
             r#"{"enabled":true,"backend":"gemini_api","allow_miniapp_builder":true}"#,
@@ -11620,7 +11154,6 @@ model_provider = "openrouter.default"
 
         let _ = std::fs::remove_dir_all(&dir);
 
-        // 5. ZeroClaw & Antigravity system context notes + ACP fingerprints
         let mcp = ZeroClawMcpBridgeConfig {
             url: "http://127.0.0.1:50001/mcp".into(),
             bearer_token: "tok-miniapp-test".into(),
@@ -11703,7 +11236,6 @@ model_provider = "openrouter.default"
         assert!(!def.allow_auto_file_write);
         assert!(!def.to_public().allow_auto_file_write);
 
-        // Partial update enables allow_auto_file_write and preserves when omitted
         let upd: AiConfigUpdate = serde_json::from_str(
             r#"{"system_access_level": "supervised", "allow_auto_file_write": true}"#,
         )
@@ -11716,7 +11248,6 @@ model_provider = "openrouter.default"
         let preserved = enabled_cfg.with_update(noop_upd).unwrap();
         assert!(preserved.allow_auto_file_write);
 
-        // Disk persistence round-trip
         let dir = std::env::temp_dir().join(format!(
             "teza-ai-auto-file-write-{}-{}",
             std::process::id(),
@@ -11731,7 +11262,6 @@ model_provider = "openrouter.default"
         assert!(loaded.to_public().allow_auto_file_write);
         let _ = std::fs::remove_dir_all(&dir);
 
-        // Context notes & fingerprints reflect allow_auto_file_write
         let mcp = ZeroClawMcpBridgeConfig {
             url: "http://127.0.0.1:50002/mcp".into(),
             bearer_token: "tok-file-write-test".into(),
@@ -11778,7 +11308,6 @@ model_provider = "openrouter.default"
         assert!(!d.is_expired(t0 + Duration::from_secs(299)));
         assert!(d.is_expired(t0 + Duration::from_secs(300)));
 
-        // Streaming / tool activity at t=250s pushes idle deadline past 300s to 550s
         d.record_activity(t0 + Duration::from_secs(250));
         assert_eq!(d.effective_deadline(), t0 + Duration::from_secs(550));
         assert!(!d.is_expired(t0 + Duration::from_secs(350)));
@@ -11789,11 +11318,9 @@ model_provider = "openrouter.default"
         );
         assert!(idle_msg.contains("300 giây liên tiếp"));
 
-        // User approval think-time pauses both idle and max budgets
         d.pause_for_approval(t0 + Duration::from_secs(500), Duration::from_secs(120));
         assert_eq!(d.effective_deadline(), t0 + Duration::from_secs(800));
 
-        // Continuous activity near max ceiling is still bounded by max_deadline (1800 + 120 = 1920s)
         d.record_activity(t0 + Duration::from_secs(1850));
         assert_eq!(d.effective_deadline(), t0 + Duration::from_secs(1920));
         let max_msg = d.timeout_error_message(
@@ -11803,7 +11330,6 @@ model_provider = "openrouter.default"
         );
         assert!(max_msg.contains("30 phút"));
 
-        // Cancel grace clamps effective deadline and is never pushed back by subsequent activity
         d.clamp_for_cancel(t0 + Duration::from_secs(1855));
         d.record_activity(t0 + Duration::from_secs(1852));
         assert_eq!(d.effective_deadline(), t0 + Duration::from_secs(1855));
@@ -11826,11 +11352,10 @@ model_provider = "openrouter.default"
         assert_eq!(chunks[0].len(), 80);
         assert_eq!(chunks[1].len(), 15);
 
-        // Combined CLI prompt for a full 16k-char chunk remains safely under MAX_CLI_PROMPT_CHARS.
         let medium_items: Vec<TranslateInputItem> = (0..10)
             .map(|i| TranslateInputItem {
                 msg_id: format!("long_{i}"),
-                text: "SMT feeder check ".repeat(150), // ~2550 chars each
+                text: "SMT feeder check ".repeat(150),
             })
             .collect();
         let long_chunks = chunk_ai_translate_items(
@@ -11869,7 +11394,6 @@ model_provider = "openrouter.default"
             },
         ];
 
-        // 1. Structured JSON output (Antigravity --json-schema)
         let structured = json!({
             "translations": [
                 { "i": 1, "lang": "en", "text": "Chào buổi sáng" },
@@ -11886,7 +11410,6 @@ model_provider = "openrouter.default"
         assert_eq!(parsed[1].msg_id, "7492837492837492002");
         assert_eq!(parsed[1].detected_source_lang.as_deref(), Some("KO"));
 
-        // 2. Truncated raw JSON still salvages complete entries
         let truncated = r#"```json
 {"translations":[{"i":1,"lang":"EN","text":"Chào buổi sáng"},{"i":2,"lang":"KO","text":"Bắt đầu họp"},{"i":3,"lang":"VI","text":"Chư"#;
         let salvaged = parse_ai_batch_translation_output(None, truncated, &items);
@@ -11894,7 +11417,6 @@ model_provider = "openrouter.default"
         assert_eq!(salvaged[0].msg_id, "7492837492837492001");
         assert_eq!(salvaged[1].msg_id, "7492837492837492002");
 
-        // 3. Single-item plain-text fallback
         let single = &items[..1];
         let fallback = parse_ai_batch_translation_output(None, "Chào buổi sáng", single);
         assert_eq!(fallback.len(), 1);

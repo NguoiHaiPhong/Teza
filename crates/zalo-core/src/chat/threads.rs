@@ -1,5 +1,3 @@
-//! Thread list synchronization (`getfriends`, `getlg/v4`, `getmg-v2`, `get-last-msgs`) and history loading.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -79,9 +77,7 @@ pub(super) fn unwrap_data_str(mut resp: Value) -> Value {
     resp
 }
 
-/// TTL for the coalesced `GET {profile}/api/social/friend/getfriends` response cache.
 pub const FRIENDS_RAW_CACHE_TTL: Duration = Duration::from_secs(45);
-/// Cooldown duration after `/api/social/friend/onlines` returns HTTP 404 before probing it again.
 pub const FRIEND_ONLINES_404_COOLDOWN: Duration = Duration::from_secs(600);
 const FRIENDS_RAW_CACHE_MAX_ENTRIES: usize = 16;
 const FRIEND_ONLINES_COOLDOWN_MAX_ENTRIES: usize = 16;
@@ -208,8 +204,6 @@ fn store_cached_friends_raw_at(
     true
 }
 
-/// Invalidate the cached `GET {profile}/api/social/friend/getfriends` response for `uid`
-/// (or all cached accounts if `uid` is empty) so subsequent fetches hit the server immediately.
 pub fn invalidate_friends_cache(uid: &str) {
     let key = friends_cache_key_for_uid(uid);
     let mut state = friends_raw_cache()
@@ -383,9 +377,6 @@ pub async fn get_friends(session: &Session) -> Result<Vec<ThreadDto>> {
     Ok(threads)
 }
 
-/// Extract all deduplicated member UIDs from a `getmg-v2` group info object (`memVerList`,
-/// stripping `_<ver>` suffixes from `"uid_ver"` entries, plus `creatorId`/`adminIds` and
-/// `currentMems` fallback).
 pub fn extract_group_member_uids_from_info(info: &Value) -> Vec<String> {
     fn push_uid(member_uids: &mut Vec<String>, raw: &str) {
         let uid = clean_uid(raw);
@@ -431,8 +422,6 @@ pub fn extract_group_member_uids_from_info(info: &Value) -> Vec<String> {
     member_uids
 }
 
-/// Extract `clean_group_id -> Vec<member_uid>` from a `POST /api/group/getmg-v2` response,
-/// skipping any groups listed in `removedsGroup`.
 pub fn extract_group_member_uids_from_getmg_v2(resp: &Value) -> HashMap<String, Vec<String>> {
     let data_node = resp
         .pointer("/data/data")
@@ -469,8 +458,6 @@ pub fn extract_group_member_uids_from_getmg_v2(resp: &Value) -> HashMap<String, 
     out
 }
 
-/// Fetch all joined groups AND their `memVerList`-extracted member UID map (`group_id -> Vec<uid>`)
-/// in a single `getlg/v4` + `getmg-v2` round-trip so callers can persist `group_member_index`.
 pub async fn get_groups_with_member_uids(
     session: &Session,
 ) -> Result<(Vec<ThreadDto>, HashMap<String, Vec<String>>)> {
@@ -935,8 +922,6 @@ pub async fn get_mini_profiles(session: &Session, user_ids: &[String]) -> Result
         }
     }
 
-    // Always query `/api/social/friend/getprofiles/v2` for any UIDs still missing after
-    // `/api/social/group/members` (common for non-friend / stranger direct threads).
     let still_missing = compute_missing_profile_uids(&requested_clean, &merged);
     if !still_missing.is_empty() {
         let missing_versioned = to_versioned_profile_ids(&still_missing);
@@ -981,8 +966,6 @@ pub async fn get_mini_profiles(session: &Session, user_ids: &[String]) -> Result
     Ok(merged)
 }
 
-/// Resolve display name & avatar for raw-UID / unresolved direct threads in 50-UID batches.
-/// Returns `uid -> (display_name, avatar_url)`.
 pub async fn hydrate_unresolved_direct_threads(
     session: &Session,
     uids: &[String],
@@ -1177,8 +1160,6 @@ fn normalize_last_msg_item(item: Value) -> Value {
         return item;
     };
     let mut merged = obj_map.clone();
-    // Drop outer zero/empty placeholder message IDs & timestamps so inner values (including
-    // alternate keys like `globalMsgId` / `sendTime`) are never shadowed.
     for key in [
         "msgId",
         "globalMsgId",
@@ -1354,26 +1335,17 @@ pub async fn get_last_msgs(session: &Session) -> Result<Value> {
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Không thể tải danh sách tin nhắn gần nhất")))
 }
 
-/// Safe batch size per `GET {conversation}/api/preloadconvers/get-last-msgs` (`10053`) call,
-/// matching Zalo PC 26.11.12 `max_preload_msg: 40`.
 pub const PRELOAD_LAST_MSGS_BATCH_SIZE: usize = 40;
-/// Exact batch size per `GET {chat}/api/preloadconvers/get-last-seen` (`12009`) call
-/// verified from Zalo PC 26.11.12 `_fetchLastSeenThenProcess` (`v(group, 50)`, `v(oneone, 50)`).
 pub const PRELOAD_LAST_SEEN_BATCH_SIZE: usize = 50;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreloadSeenEntry {
-    /// Canonical bare thread ID (`clean_group_id` for groups, `clean_uid` for direct chats).
     pub thread_id: String,
     pub is_group: bool,
-    /// Server `lastMsgId` for own-read (`clearUnreadInfo` / `clearUnreads`).
     pub last_msg_id: Option<String>,
-    /// Server `msgId` for peer-seen (`seens` / `seen` / `groupSeens`).
     pub peer_seen_msg_id: Option<String>,
     pub last_cli_msg_id: Option<String>,
-    /// Own last-read watermark (`last_read_in_ts`, from `clearUnreadInfo` / `clearUnreads`).
     pub last_read_in_ts: i64,
-    /// Peer-seen watermark (`peer_read_ts`, from `seens` / `seen` / explicit peer-seen fields).
     pub peer_read_ts: i64,
 }
 
@@ -1394,11 +1366,6 @@ fn is_valid_preload_server_msg_id(raw: &str) -> bool {
         && !t.starts_with("opt-")
 }
 
-/// Build the `threadIdLocalMsgId` map matching Zalo PC 26.11.12 `getLocalMsgIdForPreload`:
-/// - Direct chats: `"{bare_uid}_0" => local_msg_id_or_"0"`
-/// - Group chats:  `"{bare_gid}_1" => local_msg_id_or_"0"`
-///
-/// Cloud / invalid thread IDs are skipped.
 pub fn build_preload_last_msgs_map(
     threads: &[(String, ThreadKind, Option<String>)],
 ) -> Map<String, Value> {
@@ -1443,10 +1410,6 @@ pub fn build_preload_last_msgs_map(
     map
 }
 
-/// Build the Zalo PC 26.11.12–exact `threadIdLocalMsgId` map (`getLocalMsgIdForPreload`,
-/// `max_preload_msg = 40`): includes ONLY the most recent threads that already have a valid
-/// server `msg_id`, capped at `max_entries`, returning `{}` when no thread has a local server
-/// message yet. Never floods the server with hundreds of `"0"` placeholder entries.
 pub fn build_preload_last_msgs_local_map(
     threads: &[(String, ThreadKind, Option<String>)],
     max_entries: usize,
@@ -1498,8 +1461,6 @@ pub fn build_preload_last_msgs_local_map(
     map
 }
 
-/// Build the exact encrypted-params JSON body for `GET {conversation}/api/preloadconvers/get-last-msgs` (`10053`):
-/// `{ "threadIdLocalMsgId": JSON.stringify(map), "imei": imei }`.
 pub fn build_preload_last_msgs_body(
     thread_local_msg_map: &Map<String, Value>,
     imei: &str,
@@ -1511,8 +1472,6 @@ pub fn build_preload_last_msgs_body(
     ])
 }
 
-/// Partition threads into `(group_ids, oneone_ids)` chunks (each capped at `batch_size`, default 50)
-/// with bare IDs matching Zalo PC 26.11.12 `_getConvToGet` / `_fetchLastSeenThenProcess`.
 pub fn build_preload_last_seen_chunks(
     threads: &[(String, ThreadKind)],
     batch_size: usize,
@@ -1572,8 +1531,6 @@ pub fn build_preload_last_seen_chunks(
     out
 }
 
-/// Build the exact encrypted-params JSON body for `GET {chat}/api/preloadconvers/get-last-seen` (`12009`):
-/// `{ "param": JSON.stringify({ "group": [...], "oneone": [...] }) }`.
 pub fn build_preload_last_seen_body(group_ids: &[String], oneone_ids: &[String]) -> Value {
     let inner = json!({
         "group": group_ids,
@@ -1818,8 +1775,6 @@ fn collect_seen_entries_from_node(
     }
 }
 
-/// Parse a `GET {conversation}/api/preloadconvers/get-last-msgs` (`10053`) JSON response
-/// into parsed rich `MessageDto` items, preview `ThreadDto` hints, and embedded seen/read entries.
 pub fn parse_preload_last_msgs_response(
     resp: &Value,
     my_uid: &str,
@@ -1847,8 +1802,6 @@ pub fn parse_preload_last_msgs_response(
     })
 }
 
-/// Parse a `GET {chat}/api/preloadconvers/get-last-seen` (`12009`) JSON response into
-/// normalized monotonic seen/read watermark entries.
 pub fn parse_preload_last_seen_response(resp: &Value) -> Result<Vec<PreloadSeenEntry>> {
     ensure_error_code_zero(resp, "preloadconvers/get-last-seen lỗi")?;
     let unwrapped = unwrap_data_str(resp.clone());
@@ -1925,9 +1878,6 @@ async fn get_preload_last_msgs_chunk_raw(
     }))
 }
 
-/// Fetch `GET {conversation}/api/preloadconvers/get-last-msgs` (`10053`) matching Zalo PC 26.11.12
-/// (`getLocalMsgIdForPreload`, `max_preload_msg: 40`): sends a single request with up to 40 most
-/// recent threads that have a persisted server `msg_id` (or `{}` when none exist locally yet).
 pub async fn preload_convers_last_msgs(
     session: &Session,
     thread_local_msgs: &[(String, ThreadKind, Option<String>)],
@@ -2009,8 +1959,6 @@ pub async fn preload_convers_last_msgs(
     })
 }
 
-/// Fetch `GET {chat}/api/preloadconvers/get-last-seen` (`12009`) in chunks of 50 group + 50 direct
-/// thread IDs, matching Zalo PC 26.11.12 `_fetchLastSeenThenProcess`.
 pub async fn preload_convers_last_seen(
     session: &Session,
     threads: &[(String, ThreadKind)],
@@ -2317,9 +2265,6 @@ fn parse_unread_marks_split(resp: &Value) -> Option<(HashSet<String>, HashSet<St
     Some((user_ids, group_ids))
 }
 
-/// Parse `/api/convers/get-unread-mark` response into the set of unread thread IDs.
-/// Returns `None` on non-zero `error_code` or unrecognized response structure so callers
-/// safely fall back without clobbering local unread state.
 pub fn parse_unread_marks_response(resp: &Value) -> Option<HashSet<String>> {
     let (mut users, groups) = parse_unread_marks_split(resp)?;
     users.extend(groups);
@@ -2372,9 +2317,6 @@ async fn fetch_unread_marks_split(
     Ok(None)
 }
 
-/// Best-effort fetch of `/api/conv/getUnreadMark` (with fallback to legacy
-/// `/api/convers/get-unread-mark`) on the `conversation` service host.
-/// Propagates `SessionError::Expired`; falls back to `Ok(None)` on network errors or unknown schema.
 pub async fn fetch_unread_marks(session: &Session) -> Result<Option<HashSet<String>>> {
     Ok(fetch_unread_marks_split(session)
         .await?
@@ -2389,10 +2331,6 @@ fn apply_unread_marks_to_threads(
     unread_ids: &HashSet<String>,
     remote_read_known: &mut HashSet<String>,
 ) {
-    // `/api/convers/get-unread-mark` tracks manual "Mark as Unread" flags (`add-unread-mark`),
-    // NOT normal unread incoming messages. Absence from `unread_ids` therefore does NOT prove
-    // a thread has 0 unread messages; only explicit read-state evidence from `get-last-msgs`
-    // marks a thread authoritative for clearing local unread to 0.
     for t in threads.iter_mut() {
         let is_marked_unread =
             unread_ids.contains(&t.id) || unread_ids.contains(clean_group_id(&t.id));
@@ -2403,7 +2341,6 @@ fn apply_unread_marks_to_threads(
     }
 }
 
-/// Build encrypted params for `GET {alias}/api/alias/list/v2` (`12205`).
 pub fn build_alias_list_v2_body(page: u32, count: u32, imei: &str) -> Value {
     obj(&[
         ("page", json!(page)),
@@ -2413,7 +2350,6 @@ pub fn build_alias_list_v2_body(page: u32, count: u32, imei: &str) -> Value {
     ])
 }
 
-/// Parse one page of `/api/alias/list/v2` or `/api/alias/list` response into `(entries, has_more)`.
 pub fn parse_alias_list_page(
     resp: &Value,
     expected_count: usize,
@@ -2467,7 +2403,6 @@ pub fn parse_alias_list_page(
     Ok((out, has_more && raw_count > 0))
 }
 
-/// Apply user-defined aliases onto direct threads while preserving `original_name`.
 pub fn apply_alias_map_to_threads(threads: &mut [ThreadDto], aliases: &HashMap<String, String>) {
     if aliases.is_empty() {
         return;
@@ -2522,8 +2457,6 @@ async fn fetch_alias_map_v1_fallback(session: &Session) -> Result<HashMap<String
     Ok(aliases)
 }
 
-/// Fetch all contact aliases by paginating `GET {alias}/api/alias/list/v2` (`12205`,
-/// `{ page, count: 200, src: 0, imei }` while `hasMore == true`), falling back to `/api/alias/list`.
 pub async fn fetch_alias_map(session: &Session) -> Result<HashMap<String, String>> {
     if !session.is_authenticated() {
         return Ok(HashMap::new());
@@ -2558,7 +2491,6 @@ pub async fn fetch_alias_map(session: &Session) -> Result<HashMap<String, String
                 return fetch_alias_map_v1_fallback(session).await;
             }
             Err(_) => {
-                // Return aliases gathered from earlier pages rather than losing them on a tail error.
                 return Ok(aliases);
             }
         }
@@ -2814,12 +2746,6 @@ fn conversation_and_chat_hosts(session: &Session) -> Vec<String> {
     hosts
 }
 
-/// Fetch all archived conversation IDs (both direct UIDs and `g{group_id}` group IDs)
-/// from `/api/archivedchat/list` — matching Zalo PC `ArchivedChatManager.forceGetArchivedChatList`
-/// triggered on WS `cmd=601` `archived_chat` `act: "update"`.
-///
-/// Strictly returns `Err(...)` on undecryptable payloads, non-zero `error_code`, or missing
-/// archived-list containers so callers never mistake a transient error for an empty archived list.
 pub async fn fetch_archived_thread_ids(session: &Session) -> Result<Vec<String>> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -2995,9 +2921,6 @@ async fn fetch_archived_chats_full(session: &Session) -> Result<ArchivedChatsSyn
     parse_archived_chats_full(&resp)
 }
 
-/// Update archived status on Zalo server (`POST {label}/api/archivedchat/update`, cmd `12077`).
-/// `archived = true` -> `actionType = 0` (add), `archived = false` -> `actionType = 1` (remove).
-/// Returns the new server version when present.
 pub async fn update_archived_chat(
     session: &Session,
     thread_id: &str,
@@ -3198,7 +3121,6 @@ async fn fetch_hidden_chats_full(session: &Session) -> Result<HiddenChatsSync> {
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("hiddenconvers/get-all thất bại")))
 }
 
-/// Add/remove hidden conversations on Zalo server (`POST /api/hiddenconvers/add-remove`, cmd `10049`).
 pub async fn update_hidden_chats(
     session: &Session,
     add_threads: &[(String, ThreadKind)],
@@ -3261,8 +3183,6 @@ pub async fn update_hidden_chats(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("hiddenconvers/add-remove thất bại")))
 }
 
-/// Update hidden-chat 4-digit PIN on Zalo server (`GET /api/hiddenconvers/update-pin`, cmd `10050`).
-/// Wire format sends `md5(pin)` in `new_pin`.
 pub async fn update_hidden_pin_remote(session: &Session, pin_4_digits: &str) -> Result<()> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -3297,7 +3217,6 @@ pub async fn update_hidden_pin_remote(session: &Session, pin_4_digits: &str) -> 
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("hiddenconvers/update-pin thất bại")))
 }
 
-/// Reset hidden-chat PIN on Zalo server (`GET /api/hiddenconvers/reset`, cmd `10051`).
 pub async fn reset_hidden_pin_remote(session: &Session) -> Result<()> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -3368,12 +3287,6 @@ fn parse_muted_conversations_response(resp: &Value, now_ms: i64) -> Result<HashM
                 .or_else(|| item.get("current_time"))
                 .and_then(value_as_i64)
                 .unwrap_or(0);
-            // duration == -1 => permanently muted (muted_until_ts = 0);
-            // duration > 0 => timed mute:
-            //   - if startTime > 0: expires at startTime + duration
-            //   - else if systemTime > 0: elapsed = currentTime - systemTime (when currentTime > 0),
-            //     remaining = duration - elapsed -> expires at now + remaining (or systemTime + duration)
-            //   - else fallback to currentTime (or now) + duration.
             let muted_until_ms = if duration < 0 {
                 0_i64
             } else if duration == 0 {
@@ -3436,7 +3349,6 @@ fn parse_muted_conversations_response(resp: &Value, now_ms: i64) -> Result<HashM
     Ok(out)
 }
 
-/// Fetch all muted 1-1 and group conversations (`GET {profile}/api/social/profile/getmute`, cmd `11280`).
 pub async fn fetch_muted_conversations(session: &Session) -> Result<HashMap<String, i64>> {
     if !session.is_authenticated() {
         return Ok(HashMap::new());
@@ -3453,7 +3365,6 @@ pub async fn fetch_muted_conversations(session: &Session) -> Result<HashMap<Stri
     parse_muted_conversations_response(&resp, chrono::Utc::now().timestamp_millis())
 }
 
-/// Set/update a contact's alias/nickname on Zalo server (`GET {alias}/api/alias/update`, cmd `12201`).
 pub async fn update_alias(session: &Session, friend_id: &str, alias: &str) -> Result<()> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -3488,7 +3399,6 @@ pub async fn update_alias(session: &Session, friend_id: &str, alias: &str) -> Re
     Ok(())
 }
 
-/// Remove a contact's alias/nickname on Zalo server (`GET {alias}/api/alias/remove`, cmd `12202`).
 pub async fn remove_alias(session: &Session, friend_id: &str) -> Result<()> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -3544,7 +3454,6 @@ fn materialize_discovered_direct_threads(
         }
     };
 
-    // Prioritize unread & pinned non-friend conversations first.
     let mut unread_sorted: Vec<&String> = unread_user_ids.iter().collect();
     unread_sorted.sort();
     for uid in unread_sorted {
@@ -3604,8 +3513,6 @@ fn materialize_discovered_direct_threads(
     created
 }
 
-/// Synchronize friends, groups, Cloud thread, non-friend conversations, pinned state, aliases,
-/// and latest conversation previews.
 pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
     let mut threads = match get_friends(session).await {
         Ok(list) => list,
@@ -3740,8 +3647,6 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
         &hidden_sync.direct_ids,
     );
 
-    // Separate direct non-friend / unresolved thread UIDs from group sender UIDs so direct
-    // stranger profiles are ALWAYS resolved first and never truncated by group-sender caps.
     let mut direct_thread_need_uids: Vec<String> = Vec::new();
     let mut group_sender_need_uids: Vec<String> = Vec::new();
     let known_ids: HashSet<String> = threads.iter().map(|t| t.id.clone()).collect();
@@ -3802,7 +3707,6 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
     let mut extra_profiles: Map<String, Value> = Map::new();
     let mut name_map: HashMap<String, String> = HashMap::new();
 
-    // 1. Resolve ALL direct stranger / unresolved threads first (no `.take(3)` truncation).
     for chunk in direct_thread_need_uids.chunks(50) {
         match get_mini_profiles(session, chunk).await {
             Ok(mp) => {
@@ -3822,7 +3726,6 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
         }
     }
 
-    // 2. Resolve group message sender names (bounded to avoid excessive startup calls).
     let remaining_group_senders: Vec<String> = group_sender_need_uids
         .into_iter()
         .filter(|uid| !extra_profiles.contains_key(uid))
@@ -3941,12 +3844,8 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
         }
     }
 
-    // Apply user-defined aliases AFTER all threads (including strangers) are created & populated,
-    // preserving `original_name` before setting `title = alias`.
     apply_alias_map_to_threads(&mut threads, &aliases);
 
-    // Hydrate up to 12 newly discovered non-friend direct threads that still have `last_ts == 0`
-    // (e.g., from pinned/unread/archived/hidden/label lists) so they show real previews & times.
     let newly_discovered_set: HashSet<&str> =
         newly_discovered_direct_ids.iter().map(String::as_str).collect();
     let mut hydrate_indices: Vec<usize> = threads
@@ -4162,8 +4061,6 @@ fn unwrap_history_data_node(resp: &Value) -> Option<Value> {
 }
 
 fn is_empty_history_error_code(err_code: i64) -> bool {
-    // `-69`: end of cloud message history; `10002` ("Successful."): thread has no group/cloud
-    // message bucket on `group_cloud_message` (common for non-friend / alias direct UIDs).
     matches!(err_code, -69 | 10002)
 }
 
@@ -5086,9 +4983,6 @@ pub fn apply_last_msgs_to_threads_with_ids(
             .map(normalize_ts_ms)
             .unwrap_or(0);
         let ts = parsed.as_ref().map(|m| m.ts).filter(|&t| t > 0).unwrap_or(raw_ts);
-        // Prefer structured `parsed.text` first so reminders (`Nhắc hẹn: ...`), calls,
-        // polls, contact cards, stickers, and recalls never fall back to raw `description`
-        // (e.g., `"Thứ Ba, 1 tháng 12 lúc 10:30"` on Zalo reminder ecards).
         let raw_text = parsed
             .as_ref()
             .map(|m| m.text.clone())
@@ -5138,8 +5032,6 @@ pub fn apply_last_msgs_to_threads_with_ids(
                 sender_name = resolved.clone();
             }
         }
-        // Persistable snapshot of this last message so offline reminders / 1-1 direct messages
-        // (which Zalo's `/api/cm/getrecentv2` does not serve) are never lost from chat history.
         let is_poll_activity =
             extract_poll_activity_update(item, is_grp, my_uid, send2me_id).is_some();
         let msg_type_raw = pick_str(item, &["msgType", "type", "cmd"])
@@ -5567,8 +5459,6 @@ fn parse_remote_history_page(
     }
     msgs.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.msg_id.cmp(&b.msg_id)));
 
-    // Fold any duplicate poll messages sharing `(thread_id, poll_id)` (where `poll_id > 0`) into
-    // a single canonical message keeping the earliest `msg_id`/`ts` and merging `PollDto` state.
     let mut folded: Vec<MessageDto> = Vec::with_capacity(msgs.len());
     let mut poll_idx_by_key: HashMap<(String, i64), usize> = HashMap::new();
     for msg in msgs {
@@ -5586,7 +5476,6 @@ fn parse_remote_history_page(
         folded.push(msg);
     }
 
-    // Apply any vote/update/end activity payloads in chronological order to matching poll cards.
     if !poll_activity_updates.is_empty() && !poll_idx_by_key.is_empty() {
         poll_activity_updates.sort_by_key(|(ts, _)| *ts);
         for (_, dto) in poll_activity_updates {
@@ -5623,9 +5512,6 @@ fn build_cloud_history_url(
     common_params: &str,
     params: &str,
 ) -> String {
-    // Zalo PC 26.11.12 `getCM` passes `idReq` to `_get` (`iNuq`), which appends
-    // `param_nretry(idReq)` (`&nretry=0` on attempt 0). Omitting `&nretry=0` causes
-    // `tt-group-cm.api.zaloapp.com` to reject requests at the gateway with `error_code: 604`.
     format!(
         "{}/api/cm/{endpoint}?{common_params}&params={params}&nretry=0",
         host.trim_end_matches('/'),
@@ -5736,7 +5622,6 @@ pub async fn fetch_thread_history(
         .messages)
 }
 
-/// Fetch older messages strictly before `before_msg_id` via `/api/cm/getoldv2`.
 pub async fn fetch_older_thread_history_page(
     session: &Session,
     thread_id: &str,
@@ -5965,7 +5850,6 @@ pub async fn fetch_group_details(
     ))
 }
 
-/// Returns `true` when `sdob` is an unmasked, valid full calendar date (`DD/MM/YYYY` or `YYYY-MM-DD`).
 pub fn is_valid_full_calendar_sdob(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('*') || trimmed.contains('•') {
@@ -5975,8 +5859,6 @@ pub fn is_valid_full_calendar_sdob(raw: &str) -> bool {
         || chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_ok()
 }
 
-/// Convert a non-zero Zalo Unix `dob` timestamp in seconds (including pre-1970 negative epochs)
-/// into `DD/MM/YYYY` using UTC+7 (`Asia/Ho_Chi_Minh`, matching Zalo VN birthday timestamps).
 pub fn format_dob_unix_secs_to_sdob(dob_sec: i64) -> Option<String> {
     if dob_sec == 0 || !(-2_208_988_800..=4_102_444_800).contains(&dob_sec) {
         return None;
@@ -5986,7 +5868,6 @@ pub fn format_dob_unix_secs_to_sdob(dob_sec: i64) -> Option<String> {
     Some(dt.with_timezone(&tz).format("%d/%m/%Y").to_string())
 }
 
-/// Convert an ISO `YYYY-MM-DD` date string into Zalo's display `DD/MM/YYYY` `sdob` format.
 pub fn format_iso_dob_to_sdob(iso_dob: &str) -> Option<String> {
     chrono::NaiveDate::parse_from_str(iso_dob.trim(), "%Y-%m-%d")
         .ok()
@@ -6305,8 +6186,6 @@ fn merge_unique_pinned_messages(
     }
 }
 
-/// Fetch pinned messages from Zalo along with whether the server returned an authoritative
-/// (`error_code == 0`) response that callers can use to unpin stale local pins.
 pub async fn fetch_pinned_messages_sync(
     session: &Session,
     thread_id: &str,
@@ -6366,8 +6245,6 @@ pub async fn fetch_pinned_messages_sync(
             }
         }
 
-        // If `board_type: 0` returned no pins or hit a full 20-item page (e.g. many notes/reminders
-        // pushing older pinned messages off page 1), also query `board_type: 2` (pinned topics).
         if merged.is_empty() || first_page_raw_count >= 20 {
             let body_pins = build_board_list_body_with_type(clean, 2, &session.imei);
             if let Ok(params) = session.encoded_params(&body_pins) {
@@ -6647,8 +6524,6 @@ pub enum LabelManageAction {
     },
 }
 
-/// Format a conversation ID for Zalo `convlabel` payloads, preserving any existing `"g"` prefix
-/// and adding `"g"` for group conversations when needed.
 pub fn format_label_conversation_id(thread_id: &str, is_group: bool) -> String {
     let trimmed = thread_id.trim();
     if trimmed.is_empty() {
@@ -6683,7 +6558,6 @@ pub fn build_update_labels_body(
             } else {
                 f.color.trim()
             };
-            // Preserve `"g"` prefix on group conversation IDs verbatim.
             let convs: Vec<String> = f
                 .thread_ids
                 .iter()
@@ -6707,8 +6581,6 @@ pub fn build_update_labels_body(
     ])
 }
 
-/// Sync the full conversation-label table to Zalo via `POST /api/convlabel/update`.
-/// Returns the updated server label version when reported, or `Err` on non-zero `error_code` (e.g. `230`).
 pub async fn update_conversation_labels(
     session: &Session,
     folders: &[ChatFolderDto],
@@ -6768,8 +6640,6 @@ pub fn build_manage_label_request(action: &LabelManageAction, imei: &str) -> (&'
             if let Some(em) = emoji.as_deref().filter(|s| !s.trim().is_empty()) {
                 info.insert("emoji".to_string(), json!(em));
             }
-            // Match Zalo PC `_serializeRequestPayload`: JSON-stringify `labelInfo` before encrypting outer `params`,
-            // and preserve `"g"` prefix on group conversation IDs in `add`.
             let label_info_str = Value::Object(info).to_string();
             let add_list: Vec<String> = add_conversations
                 .iter()
@@ -6849,7 +6719,6 @@ pub fn build_manage_label_request(action: &LabelManageAction, imei: &str) -> (&'
                     json!({ "id": id_val, "offset": offset })
                 })
                 .collect();
-            // Match Zalo PC `_serializeRequestPayload`: JSON-stringify `lsLabelInfo`.
             let ls_str = serde_json::to_string(&ls).unwrap_or_else(|_| "[]".to_string());
             (
                 "/api/convlabel/manage/reorder",
@@ -6859,8 +6728,6 @@ pub fn build_manage_label_request(action: &LabelManageAction, imei: &str) -> (&'
     }
 }
 
-/// Incremental Zalo PC 26.11.12 label mutation (`POST /api/convlabel/manage/{add,update,delete,reorder}`).
-/// Returns `Err` when server reports a non-zero `error_code` (e.g. version conflict `230`).
 pub async fn manage_conversation_label(
     session: &Session,
     action: &LabelManageAction,
@@ -6989,7 +6856,6 @@ fn find_matching_board_topic(resp: &Value, msg_id: &str, cli_msg_id: Option<&str
     (version, None)
 }
 
-/// Pin a message in a group via `POST /api/board/topic/createv2` (`pinAct: 1`, `type: 2`).
 pub async fn pin_group_message(
     session: &Session,
     group_id: &str,
@@ -7018,7 +6884,6 @@ pub async fn pin_group_message(
     Ok(())
 }
 
-/// Unpin a message in a group via `/api/board/unpinv2` (falling back to `/api/board/multi_unpin`).
 pub async fn unpin_group_message(
     session: &Session,
     group_id: &str,
@@ -7138,10 +7003,6 @@ pub async fn unpin_group_message(
             }
         }
     }
-    // Live Zalo verification confirmed that `/api/board/unpinv2` only clears top pin-bar
-    // highlights while leaving `boardType == 2` pinned-message topics in `/api/board/list`.
-    // For dedicated pinned-message topics (`topic_type == 2`, never notes/reminders/polls),
-    // also remove the topic via `/api/board/topic/remove` so it disappears from pinned lists.
     if has_matched_topic && topic_type == 2 {
         let remove_body =
             crate::chat::board::build_remove_group_topic_body(clean, &topic_id, &session.imei);
@@ -7210,7 +7071,6 @@ async fn fetch_friendboard_version_and_topic(
     Ok((version, matched_topic))
 }
 
-/// Pin a message in a 1-1 or Cloud chat via `GET /api/friendboard/create`.
 pub async fn pin_friend_message(
     session: &Session,
     thread_id: &str,
@@ -7274,7 +7134,6 @@ pub async fn pin_friend_message(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Ghim tin nhắn thất bại")))
 }
 
-/// Unpin a message in a 1-1 or Cloud chat via `GET /api/friendboard/multi_unpin`.
 pub async fn unpin_friend_message(
     session: &Session,
     thread_id: &str,
@@ -7336,7 +7195,6 @@ pub async fn unpin_friend_message(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Bỏ ghim tin nhắn thất bại")))
 }
 
-/// Unified pin/unpin message sync across Group, Direct, and Cloud conversations.
 pub async fn sync_pin_message(
     session: &Session,
     thread_id: &str,
@@ -7428,8 +7286,6 @@ pub fn build_delete_conversation_body(
     }
 }
 
-/// Delete a conversation remotely on Zalo server (`POST /api/message/deleteconver` or `/api/group/deleteconver`).
-/// Skips remote call cleanly (`Ok(())`) when no valid server-backed last message exists instead of fabricating `globalMsgId: "0"`.
 pub async fn delete_conversation_remote(
     session: &Session,
     thread_id: &str,
@@ -7613,8 +7469,6 @@ pub fn parse_media_store_response(
 static CLOUD_MEDIA_STORE_UNSUPPORTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Returns `true` once Zalo's Cloud (`media_store_send2me`) endpoint has responded with HTTP 404/405/410
-/// across all candidate hosts in the current session so callers skip redundant dead HTTP probes.
 pub fn is_cloud_media_store_unsupported() -> bool {
     CLOUD_MEDIA_STORE_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -7629,8 +7483,6 @@ fn is_http_endpoint_missing_err(err: &anyhow::Error) -> bool {
     )
 }
 
-/// Fetch full server-side Media / File / Link storage for a conversation via
-/// `GET /api/mediastore/list` (cmd 11841) or `GET /api/media/oneone/list` (cmd 12220 for Cloud).
 pub async fn fetch_media_store(
     session: &Session,
     thread_id: &str,
@@ -7649,8 +7501,6 @@ pub async fn fetch_media_store(
     };
     let is_cloud = kind == ThreadKind::Cloud
         || (!session.profile.send2me_id.is_empty() && thread_id == session.profile.send2me_id);
-    // Zalo PC only supports server MediaStore for Group (`/api/mediastore/list`) and My Cloud (`/api/media/oneone/list`).
-    // 1-1 Direct chats do not use server MediaStore and rely on local indexed media.
     if !is_cloud && kind != ThreadKind::Group {
         return Ok(MediaStorePageDto::default());
     }
@@ -7808,7 +7658,6 @@ pub async fn sync_unread_mark(
     let ts_ms = chrono::Utc::now().timestamp_millis();
     let base_host = session.domains.conversation.trim_end_matches('/');
 
-    // Canonical Zalo endpoint (`/api/conv/addUnreadMark` / `/api/conv/removeUnreadMark`).
     let conv_endpoint = if unread {
         "api/conv/addUnreadMark"
     } else {
@@ -7834,7 +7683,6 @@ pub async fn sync_unread_mark(
         Err(e) => Some(e),
     };
 
-    // Legacy fallback (`/api/convers/add-unread-mark` / `/api/convers/remove-unread-mark`).
     let entry = json!({ "id": id_val, "ts": ts_ms.to_string() });
     let legacy_inner = json!({
         "convsGroup": if is_group { json!([entry]) } else { json!([]) },
@@ -8571,7 +8419,6 @@ pub fn parse_received_friend_requests_response(resp: &Value) -> Result<Vec<Frien
             .get("dataInfo")
             .filter(|v| v.is_object())
             .unwrap_or(entry);
-        // Strictly filter to recommType == 2 (ReceivedFriendRequest); skip recommType == 1 (suggestions).
         if info.get("recommType").and_then(value_as_i64) != Some(2) {
             continue;
         }
@@ -8961,7 +8808,6 @@ async fn get_protocol_hosts_custom(
     Err(last_err)
 }
 
-/// Build encrypted params for `GET {profile}/api/social/friend/getfriends` (`11137`).
 pub fn build_all_friends_body(imei: &str) -> Value {
     obj(&[
         ("incInvalid", json!(1)),
@@ -8973,17 +8819,14 @@ pub fn build_all_friends_body(imei: &str) -> Value {
     ])
 }
 
-/// Build encrypted params for `GET {profile}/api/social/friend/onlines` (`11290`).
 pub fn build_friend_onlines_body(imei: &str) -> Value {
     obj(&[("imei", json!(imei))])
 }
 
-/// Build encrypted params for `GET {friend}/api/friend/blocklistv2` (`11429`).
 pub fn build_blocked_users_body(page: u32) -> Value {
     obj(&[("page", json!(page)), ("count", json!(50)), ("avatar", json!(75))])
 }
 
-/// Parse `GET {profile}/api/social/friend/getclosedfriends` (`11141`) response into a UID set.
 pub fn parse_close_friends_response(resp: &Value) -> HashSet<String> {
     let mut out = HashSet::new();
     if resp
@@ -9031,12 +8874,8 @@ pub fn parse_close_friends_response(resp: &Value) -> HashSet<String> {
     out
 }
 
-/// Zalo PC `26.11.12` `online_configs.user_active_time` threshold (3 minutes = 180,000 ms).
 pub const FRIEND_ACTIVE_THRESHOLD_MS: i64 = 180_000;
 
-/// Parse `GET {profile}/api/social/friend/getfriends` (`11137`) response merged with close-friend
-/// UIDs and alias map into rich [`ContactFriendDto`] items preserving both `display_name`/`zalo_name` and `alias`,
-/// evaluating online recency relative to `now_ms`.
 pub fn parse_contact_friends_response_at(
     resp: &Value,
     close_friend_ids: &HashSet<String>,
@@ -9161,8 +9000,6 @@ pub fn parse_contact_friends_response_at(
     Ok(out)
 }
 
-/// Parse `GET {profile}/api/social/friend/getfriends` (`11137`) response merged with close-friend
-/// UIDs and alias map into rich [`ContactFriendDto`] items preserving both `display_name`/`zalo_name` and `alias`.
 pub fn parse_contact_friends_response(
     resp: &Value,
     close_friend_ids: &HashSet<String>,
@@ -9180,8 +9017,6 @@ pub fn parse_contact_friends_response(
     )
 }
 
-/// Derive [`FriendOnlineStatusDto`] entries from parsed [`ContactFriendDto`] items
-/// (used when `/api/social/friend/onlines` is unavailable / returns 404).
 pub fn friend_onlines_from_contact_friends(
     friends: &[ContactFriendDto],
 ) -> Vec<FriendOnlineStatusDto> {
@@ -9201,9 +9036,6 @@ pub fn friend_onlines_from_contact_friends(
         .collect()
 }
 
-/// Fetch full contact friends list (`GET {profile}/api/social/friend/getfriends` + `&init=1`),
-/// merged with close friends (`GET {profile}/api/social/friend/getclosedfriends`) and paginated
-/// aliases (`fetch_alias_map`), preserving both `display_name`/`zalo_name` and `alias`.
 pub async fn fetch_all_friends(session: &Session) -> Result<Vec<ContactFriendDto>> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -9258,7 +9090,6 @@ pub async fn fetch_all_friends(session: &Session) -> Result<Vec<ContactFriendDto
     )
 }
 
-/// Parse `GET {profile}/api/social/friend/onlines` (`11290`) response into [`FriendOnlineStatusDto`].
 pub fn parse_friend_onlines_response(resp: &Value) -> Result<Vec<FriendOnlineStatusDto>> {
     ensure_error_code_zero(resp, "Không thể tải trạng thái trực tuyến bạn bè")?;
     let data_owned = resp.get("data").and_then(unwrap_json_field);
@@ -9287,7 +9118,6 @@ pub fn parse_friend_onlines_response(resp: &Value) -> Result<Vec<FriendOnlineSta
             continue;
         }
         let raw_status = pick_str(entry, &["status"]).unwrap_or_default();
-        // Zalo sometimes embeds a JSON string inside `status`, e.g. `{"status":"online"}`.
         let status = if raw_status.starts_with('{') && raw_status.ends_with('}') {
             serde_json::from_str::<Value>(&raw_status)
                 .ok()
@@ -9325,10 +9155,6 @@ pub fn parse_friend_onlines_response(resp: &Value) -> Result<Vec<FriendOnlineSta
     Ok(out)
 }
 
-/// Fetch friend online / last-seen statuses (`GET {profile}/api/social/friend/onlines`, cmd `11290`).
-/// Caches HTTP 404 cooldown per account (`FRIEND_ONLINES_404_COOLDOWN`) so nginx isn't hammered
-/// on every call, and falls back to the coalesced `getfriends` cache using `lastActionTime` and
-/// `FRIEND_ACTIVE_THRESHOLD_MS`.
 pub async fn fetch_friend_onlines(session: &Session) -> Result<Vec<FriendOnlineStatusDto>> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -9371,7 +9197,6 @@ pub async fn fetch_friend_onlines(session: &Session) -> Result<Vec<FriendOnlineS
     Ok(friend_onlines_from_contact_friends(&friends))
 }
 
-/// Parse one page of `GET {friend}/api/friend/blocklistv2` (`11429`) response into `(users, has_more)`.
 pub fn parse_blocked_users_page(resp: &Value) -> Result<(Vec<BlockedUserDto>, bool)> {
     ensure_error_code_zero(resp, "Không thể tải danh sách người đã chặn")?;
     let data_owned = resp.get("data").and_then(unwrap_json_field);
@@ -9417,8 +9242,6 @@ pub fn parse_blocked_users_page(resp: &Value) -> Result<(Vec<BlockedUserDto>, bo
     Ok((out, has_more && !profiles.is_empty()))
 }
 
-/// Fetch all blocked users by paginating `GET {friend}/api/friend/blocklistv2` (`11429`,
-/// `{ page, count: 50, avatar: 75 }` while `has_more` is truthy, capped at 50 pages).
 pub async fn fetch_blocked_users(session: &Session) -> Result<Vec<BlockedUserDto>> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -9486,11 +9309,8 @@ pub async fn kick_group_members(
     parse_kick_group_members_response(&resp, clean_gid, &clean_members)
 }
 
-/// Minimum recommended lead time (ms) enforced at the Tauri IPC boundary for new reminders.
 pub const REMINDER_MIN_LEAD_MS: i64 = 30_000;
 
-/// Normalizes and validates a reminder start timestamp, ensuring it is positive and strictly
-/// after `now_ms + min_lead_ms`.
 pub fn validate_reminder_start_time(
     start_time_ms: i64,
     now_ms: i64,
@@ -9792,8 +9612,6 @@ pub async fn create_reminder(
     })
 }
 
-/// All 5 poll endpoints prefer `zpwServiceMap.group_poll` first, then `group`
-/// (`tt-group-wpa.chat.zalo.me`), keeping `group_board` / `board` as secondary fallbacks.
 fn poll_service_hosts(session: &Session) -> Vec<String> {
     let mut hosts = Vec::new();
     for h in session.domains.candidates("group_poll") {
@@ -9886,9 +9704,6 @@ fn build_lock_poll_body(poll_id: i64, imei: &str) -> Value {
     obj(&[("poll_id", json!(poll_id)), ("imei", json!(imei))])
 }
 
-/// Merge an incoming (possibly partial, e.g. `/api/poll/vote` options-only or sparse
-/// message payload with empty options) `PollDto` into an existing `PollDto` without
-/// wiping question/flags metadata or re-opening a locked poll.
 pub fn merge_poll_dto(existing: &PollDto, incoming: &PollDto) -> PollDto {
     let incoming_has_real_question = !incoming.question.trim().is_empty()
         && incoming.question.trim() != "Bình chọn"
@@ -9937,8 +9752,6 @@ pub fn merge_poll_dto(existing: &PollDto, incoming: &PollDto) -> PollDto {
     } else {
         existing.expired_time
     };
-    // Closing/locking a poll is irreversible on Zalo; history re-sync of an older creation
-    // payload with `closed: false` must never re-open an already locked poll.
     let closed = existing.closed || incoming.closed;
 
     if is_partial {
@@ -10186,8 +9999,6 @@ pub async fn vote_poll(
         },
     };
     let voted_partial = parse_poll_dto(&resp, poll_id);
-    // `/api/poll/vote` only returns `{ options: [...] }` without question/flags metadata.
-    // Always fetch fresh detail so metadata is never wiped.
     match get_poll_detail(session, poll_id).await {
         Ok(detail) => {
             if detail.options.is_empty() {
@@ -10374,7 +10185,6 @@ mod tests {
 
         apply_last_msgs_to_threads(&mut threads, &last_msgs, "me-999", "cloud-1");
 
-        // Pinned cloud-1 stays above read unpinned threads; unpinned sort newest first
         let ids: Vec<&str> = threads.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["cloud-1", "friend-a", "stranger-b", "888111"]);
         assert_eq!(threads[1].last_ts, 1_700_000_050_000);
@@ -10382,11 +10192,9 @@ mod tests {
         assert_eq!(threads[3].last_preview, "An: Tin nhom cu hon");
         assert!(!threads.iter().any(|t| t.id == "me-999"));
 
-        // Unread thread keeps timestamp position (does not jump above pinned or newer threads)
         threads[3].unread_count = 2;
         sort_threads_by_recent(&mut threads);
         let ids_after_unread: Vec<&str> = threads.iter().map(|t| t.id.as_str()).collect();
-        // Zalo sort order: pinned threads first, then newest timestamp regardless of unread badge
         assert_eq!(ids_after_unread, vec!["cloud-1", "friend-a", "stranger-b", "888111"]);
     }
 
@@ -10491,7 +10299,6 @@ mod tests {
         assert!(extract_history_items(&end_resp).unwrap().is_empty());
         assert!(!extract_history_has_more(&end_resp, 0));
 
-        // Direct / stranger UIDs without cloud-message buckets return code 10002 ("Successful.").
         let no_bucket_resp = json!({
             "error_code": 10002,
             "error_message": "Successful.",
@@ -10504,7 +10311,6 @@ mod tests {
         assert!(!page.has_more);
         assert_eq!(page.error_code, 10002);
 
-        // Real server errors and expired session codes must still surface as Err.
         let server_err = json!({
             "error_code": 500,
             "error_message": "Internal error"
@@ -11037,16 +10843,12 @@ mod tests {
         let mut unread_marks = HashSet::new();
         unread_marks.insert("u-seen-bool".to_string());
         apply_unread_marks_to_threads(&mut threads, &unread_marks, &mut known);
-        // Explicit manual unread mark overrides read state
         assert_eq!(
             threads.iter().find(|t| t.id == "u-seen-bool").unwrap().unread_count,
             1
         );
         assert!(known.contains("u-seen-bool"));
-        // Explicit read state from get-last-msgs stays authoritative
         assert!(known.contains("u-read-explicit"));
-        // Absence from get-unread-mark must NOT mark a thread with no explicit get-last-msgs
-        // read/unread field as authoritative (prevents wiping normal incoming unread badges)
         assert!(!known.contains("u-unknown"));
         assert!(!known.contains("u-no-last-msg"));
     }
@@ -11162,8 +10964,6 @@ mod tests {
         session.domains.profile = "https://tt-profile-wpa.chat.zalo.me".into();
         session.domains.group = "https://tt-group-wpa.chat.zalo.me".into();
 
-        // `domains.candidates("friend")` includes `self.profile`, which would overwrite
-        // real business errors on `/api/friend/*` if retried.
         let raw_candidates = session.domains.candidates("friend");
         assert!(raw_candidates.iter().any(|h| h == "https://tt-profile-wpa.chat.zalo.me"));
 
@@ -11207,7 +11007,6 @@ mod tests {
         });
         let items = parse_sent_friend_requests_response(&resp).unwrap();
         assert_eq!(items.len(), 2);
-        // Sorted newest first
         assert_eq!(items[0].user_id, "222002");
         assert_eq!(items[0].display_name, "Bob Tran");
         assert_eq!(items[0].account_name, "bob_acc");
@@ -11222,11 +11021,9 @@ mod tests {
         assert_eq!(items[1].created_ts, 1_700_000_010_000);
         assert_eq!(items[1].direction, "sent");
 
-        // error_code == 112 MUST be treated as empty list, NOT error
         let empty_112 = json!({ "error_code": 112, "error_message": "Empty", "data": "" });
         assert!(parse_sent_friend_requests_response(&empty_112).unwrap().is_empty());
 
-        // Real non-112 error must fail cleanly
         let err_resp = json!({ "error_code": 500, "error_message": "Server busy" });
         assert!(parse_sent_friend_requests_response(&err_resp).is_err());
     }
@@ -11282,7 +11079,6 @@ mod tests {
         });
         let items = parse_received_friend_requests_response(&resp).unwrap();
         assert_eq!(items.len(), 2);
-        // RecommType == 1 MUST be excluded
         assert!(!items.iter().any(|i| i.user_id == "900001"));
 
         assert_eq!(items[0].user_id, "444004");
@@ -11524,7 +11320,6 @@ mod tests {
         assert_eq!(heart.count, 1);
         assert!(heart.me);
 
-        // Peer switched 😆 -> 😮 in reactGroups
         let m2 = &page.messages[1];
         assert_eq!(m2.msg_id, "75002");
         assert_eq!(m2.cli_msg_id.as_deref(), Some("1782286269002"));
@@ -11613,14 +11408,12 @@ mod tests {
         assert_eq!(create_body["src"], 1);
         assert_eq!(create_body["imei"], "imei-poll");
 
-        // vote_poll MUST send plural "option_ids" (never singular "option_id")
         let vote_body = build_vote_poll_body(98765, &[101, 102], "imei-poll");
         assert_eq!(vote_body["poll_id"], 98765);
         assert_eq!(vote_body["option_ids"], json!([101, 102]));
         assert!(vote_body.get("option_id").is_none());
         assert_eq!(vote_body["imei"], "imei-poll");
 
-        // add_poll_options encodes new_options as JSON string of { content, voted: true }
         let add_body = build_add_poll_options_body(
             98765,
             &["  Cơm tấm  ".into(), "".into(), "Bánh mì".into()],
@@ -11640,7 +11433,6 @@ mod tests {
         );
         assert!(build_add_poll_options_body(98765, &["   ".into()], &[]).is_err());
 
-        // lock_poll sends { poll_id, imei }
         let lock_body = build_lock_poll_body(98765, "imei-poll");
         assert_eq!(lock_body["poll_id"], 98765);
         assert_eq!(lock_body["imei"], "imei-poll");
@@ -11673,7 +11465,6 @@ mod tests {
         assert_eq!(full.options[0].id, 501);
         assert_eq!(full.options[0].votes, 3);
 
-        // Simulate partial `/api/poll/vote` response containing ONLY options (no question/flags)
         let vote_only_resp = json!({
             "error_code": 0,
             "data": {
@@ -11721,7 +11512,6 @@ mod tests {
             closed: false,
         };
 
-        // (a) Sparse incoming payload with real question + empty options must preserve flags & options
         let sparse_incoming = PollDto {
             poll_id: 99001,
             question: "Chọn địa điểm họp".into(),
@@ -11743,8 +11533,6 @@ mod tests {
         assert_eq!(merged_sparse.expired_time, 1_900_000_000_000);
         assert!(!merged_sparse.closed);
 
-        // (b) History re-sync of an old creation payload (`closed: false`, with options)
-        // must NEVER re-open an already locked poll (`closed: true`)
         let mut locked_existing = existing.clone();
         locked_existing.closed = true;
         let stale_history_creation = PollDto {
@@ -11763,7 +11551,6 @@ mod tests {
 
     #[test]
     fn normalize_phone_number_supports_korean_international_and_vn_formats() {
-        // Explicit international prefixes preserve country code and strip redundant trunk 0
         assert_eq!(
             normalize_phone_number("+82 10-1234-5678", "84").unwrap(),
             "821012345678"
@@ -11785,7 +11572,6 @@ mod tests {
             "14155552671"
         );
 
-        // Korean local number with default_country == "82"
         assert_eq!(
             normalize_phone_number("010-1234-5678", "82").unwrap(),
             "821012345678"
@@ -11799,7 +11585,6 @@ mod tests {
             "821012345678"
         );
 
-        // VN default ("84") preserves existing VN behavior and does not mangle 82... numbers
         assert_eq!(
             normalize_phone_number("0912 345 678", "84").unwrap(),
             "84912345678"
@@ -11817,7 +11602,6 @@ mod tests {
             "821012345678"
         );
 
-        // International `00` prefix behaves identically to `+` (strips `00`, never prepends default cc)
         assert_eq!(
             normalize_phone_number("0084912345678", "84").unwrap(),
             "84912345678"
@@ -11839,7 +11623,6 @@ mod tests {
             "14155552671"
         );
 
-        // Invalid inputs rejected
         assert!(normalize_phone_number("abc123", "82").is_err());
         assert!(normalize_phone_number("0123", "82").is_err());
         assert!(normalize_phone_number("00", "84").is_err());
@@ -11859,7 +11642,6 @@ mod tests {
             now_ms + 1
         );
 
-        // With standard 30s lead time
         assert!(validate_reminder_start_time(now_ms + 15_000, now_ms, REMINDER_MIN_LEAD_MS).is_err());
         assert!(
             validate_reminder_start_time(now_ms + REMINDER_MIN_LEAD_MS, now_ms, REMINDER_MIN_LEAD_MS)
@@ -11875,7 +11657,6 @@ mod tests {
             now_ms + REMINDER_MIN_LEAD_MS + 1
         );
 
-        // Normalizes 10-digit Unix seconds
         let future_secs = (now_ms / 1_000) + 60;
         assert_eq!(
             validate_reminder_start_time(future_secs, now_ms, REMINDER_MIN_LEAD_MS).unwrap(),
@@ -11885,8 +11666,6 @@ mod tests {
 
     #[test]
     fn parse_remote_history_page_folds_duplicate_polls_and_vote_notices_preserving_question() {
-        // Remote history often arrives newest-first and mixes poll creation, duplicate poll frames,
-        // vote activity notices, and end-poll notices for the same `poll_id`.
         let resp = json!({
             "error_code": 0,
             "data": {
@@ -11977,7 +11756,6 @@ mod tests {
 
         assert_eq!(page.messages[1].msg_id, "m-text-1");
 
-        // `merge_poll_dto` must never overwrite a real question with a vote-activity string
         let bad_incoming = PollDto {
             poll_id: 555001,
             question: "An đã tham gia bình chọn".into(),
@@ -12175,7 +11953,6 @@ mod tests {
         assert!(!t_archived.is_archived);
         let t_alias = threads.iter().find(|t| t.id == "200006").unwrap();
         assert_eq!(t_alias.title, "Anh Shipper");
-        // No group IDs leaked as direct threads
         assert!(!threads.iter().any(|t| t.id == "888999" || t.id == "888333" || t.id == "888444"));
     }
 
@@ -12186,7 +11963,6 @@ mod tests {
             "1002_0".to_string(),
             "1003".to_string(),
         ];
-        // Primary `/api/social/group/members` returned 1001, an empty stub for 1002, and missed 1003
         let mut merged = Map::new();
         merged.insert(
             "1001".into(),
@@ -12197,7 +11973,6 @@ mod tests {
         let still_missing = compute_missing_profile_uids(&requested, &merged);
         assert_eq!(still_missing, vec!["1002", "1003"]);
 
-        // Fallback `/api/social/friend/getprofiles/v2` resolves 1002 and 1003
         let mut v2_result = Map::new();
         v2_result.insert(
             "1002_0".into(),
@@ -12580,7 +12355,6 @@ mod tests {
     #[test]
     fn parse_all_thread_ids_from_archived_list_strict_errors_on_failure_and_preserves_direct_and_group()
     {
-        // Non-zero error_code must return Err (never empty Vec)
         assert!(parse_all_thread_ids_from_archived_list_strict(&json!({
             "error_code": -1,
             "error_message": "rate_limited",
@@ -12588,14 +12362,12 @@ mod tests {
         }))
         .is_err());
 
-        // Missing expected list container must return Err
         assert!(parse_all_thread_ids_from_archived_list_strict(&json!({
             "error_code": 0,
             "data": { "version": 5 }
         }))
         .is_err());
 
-        // Explicit empty items array is an authoritative empty archived list
         let empty = parse_all_thread_ids_from_archived_list_strict(&json!({
             "error_code": 0,
             "data": { "version": 6, "items": [] }
@@ -12603,7 +12375,6 @@ mod tests {
         .unwrap();
         assert!(empty.is_empty());
 
-        // Parses both direct (type 0) and group (type 1 -> g{id}) items cleanly
         let parsed = parse_all_thread_ids_from_archived_list_strict(&json!({
             "error_code": 0,
             "data": {
@@ -12745,7 +12516,6 @@ mod tests {
         assert_eq!(ls_val[0]["id"], 5);
         assert_eq!(ls_val[0]["offset"], 0);
 
-        // Non-zero error_code (e.g. version conflict 230) must return Err
         assert!(ensure_error_code_zero(
             &json!({ "error_code": 230, "error_message": "version mismatch" }),
             "label sync"
@@ -12753,7 +12523,6 @@ mod tests {
         .is_err());
         assert!(ensure_error_code_zero(&json!({ "error_code": 0, "data": {} }), "label sync").is_ok());
 
-        // format_label_conversation_id preserves existing `g` and adds `g` for groups
         assert_eq!(format_label_conversation_id("g9001", true), "g9001");
         assert_eq!(format_label_conversation_id("9001", true), "g9001");
         assert_eq!(format_label_conversation_id("1001", false), "1001");
@@ -12824,7 +12593,6 @@ mod tests {
             "expected ~3000s remaining (not full 3600s), got delta {}ms",
             until_ms - expected_ms
         );
-        // Expired mute (elapsed 4000s > duration 3600s) must be omitted
         assert!(!map.contains_key("1002"));
     }
 
@@ -12890,8 +12658,6 @@ mod tests {
             &HashMap::new(),
         );
 
-        // 1. Direct wrapper with outer `id`, `ts: 0`, `msgId: "0"` keeps outer unread & id while
-        //    inner `lastMsg` provides real `msgId`, `ts`, and `content`.
         let t1 = threads.iter().find(|t| t.id == "88001122").expect("t1 present");
         assert_eq!(t1.last_ts, 1_765_000_010_000);
         assert_eq!(t1.unread_count, 3);
@@ -12905,8 +12671,6 @@ mod tests {
         assert_eq!(m1.ts, 1_765_000_010_000);
         assert_eq!(m1.text, "Chiều nay họp lúc 3h nhé");
 
-        // 2. Wrapper keyed only by outer `uid` + inner `cliMsgId` + `sendTime` uses `cliMsgId`
-        //    (never mistaking outer `uid` or `id` for `msg_id`).
         let t2 = threads.iter().find(|t| t.id == "88003344").expect("t2 present");
         assert_eq!(t2.last_ts, 1_765_000_020_000);
         assert_eq!(t2.unread_count, 1);
@@ -12918,8 +12682,6 @@ mod tests {
         assert_eq!(m2.ts, 1_765_000_020_000);
         assert_eq!(m2.text, "Đã chuyển khoản rồi bạn");
 
-        // 3. Group wrapper with unfamiliar `chat.miniapp` non-empty content is collected & matched
-        //    by `extract_last_messages_for_thread` (including `g`-prefixed target IDs).
         let t3 = threads.iter().find(|t| t.id == "555001").expect("t3 present");
         assert_eq!(t3.kind, ThreadKind::Group);
         assert_eq!(t3.title, "Dự án Teza");
@@ -13019,7 +12781,6 @@ mod tests {
 
         assert_eq!(threads[1].title, "Anh Bình");
         assert_eq!(threads[1].alias, "Anh Bình");
-        // Numeric fallback ID must NOT pollute `original_name`.
         assert_eq!(threads[1].original_name, "");
     }
 
@@ -13191,39 +12952,33 @@ mod tests {
             "error_code": 0,
             "data": [
                 {
-                    // Recent lastActionTime within FRIEND_ACTIVE_THRESHOLD_MS (180_000 ms), no lastOnlineTime -> online
                     "userId": "2001",
                     "displayName": "Active Friend",
                     "lastActionTime": now_ms - (FRIEND_ACTIVE_THRESHOLD_MS - 1_000),
                     "lastOnlineTime": 0
                 },
                 {
-                    // Exact boundary == FRIEND_ACTIVE_THRESHOLD_MS -> online
                     "userId": "2002",
                     "displayName": "Boundary Friend",
                     "lastActionTime": now_ms - FRIEND_ACTIVE_THRESHOLD_MS
                 },
                 {
-                    // Stale lastActionTime (> 180_000 ms) -> offline, still retains last_online_ts fallback
                     "userId": "2003",
                     "displayName": "Offline Friend",
                     "lastActionTime": now_ms - (FRIEND_ACTIVE_THRESHOLD_MS + 1_000)
                 },
                 {
-                    // Explicit isOnline: false stays authoritative even when lastActionTime is recent
                     "userId": "2004",
                     "displayName": "Explicit Offline",
                     "lastActionTime": now_ms - 5_000,
                     "isOnline": false
                 },
                 {
-                    // Explicit isOnline: true stays authoritative even when timestamps are 0
                     "userId": "2005",
                     "displayName": "Explicit Online",
                     "isOnline": true
                 },
                 {
-                    // No timestamps and no explicit flag -> offline and omitted from derived online statuses
                     "userId": "2006",
                     "displayName": "No Presence"
                 }
@@ -13297,7 +13052,6 @@ mod tests {
         let payload1 = json!({ "error_code": 0, "data": [{ "userId": "101" }] });
         let payload2 = json!({ "error_code": 0, "data": [{ "userId": "202" }] });
 
-        // Store and hit within 45s TTL
         let gen1 = current_friends_cache_gen(uid1);
         assert!(store_cached_friends_raw_at(uid1, gen1, payload1.clone(), t0));
         let gen2 = current_friends_cache_gen(uid2);
@@ -13307,24 +13061,20 @@ mod tests {
             get_cached_friends_raw_at(uid1, t0 + Duration::from_secs(44)),
             Some(payload1.clone())
         );
-        // Expired at exact TTL boundary (45s)
         assert_eq!(
             get_cached_friends_raw_at(uid1, t0 + FRIENDS_RAW_CACHE_TTL),
             None
         );
 
-        // Re-populate uid1, then capture in-flight generation before mutation invalidation
         let gen_inflight = current_friends_cache_gen(uid1);
         assert!(store_cached_friends_raw_at(uid1, gen_inflight, payload1.clone(), t0));
         invalidate_friends_cache(uid1);
 
-        // uid1 is evicted immediately while uid2 remains cached
         assert_eq!(get_cached_friends_raw_at(uid1, t0 + Duration::from_secs(1)), None);
         assert_eq!(
             get_cached_friends_raw_at(uid2, t0 + Duration::from_secs(1)),
             Some(payload2.clone())
         );
-        // Stale in-flight fetch using pre-invalidation generation must NOT poison the cache
         assert!(!store_cached_friends_raw_at(
             uid1,
             gen_inflight,
@@ -13333,7 +13083,6 @@ mod tests {
         ));
         assert_eq!(get_cached_friends_raw_at(uid1, t0 + Duration::from_secs(2)), None);
 
-        // Fresh generation after invalidation stores cleanly
         let gen_fresh = current_friends_cache_gen(uid1);
         assert!(store_cached_friends_raw_at(
             uid1,
@@ -13346,7 +13095,6 @@ mod tests {
             Some(payload1)
         );
 
-        // Global invalidation clears all accounts and rejects stale in-flight writes
         let gen_before_global = current_friends_cache_gen(uid2);
         invalidate_friends_cache("");
         assert_eq!(get_cached_friends_raw_at(uid1, t0 + Duration::from_secs(5)), None);
@@ -13395,7 +13143,6 @@ mod tests {
     fn build_user_profile_dto_falls_back_to_dob_timestamp_when_sdob_missing_or_masked() {
         let known = HashMap::new();
 
-        // 1995-08-15 00:00:00 +07:00 == 1995-08-14 17:00:00 UTC == 808419600
         let masked_self = json!({
             "displayName": "Tester",
             "sdob": "**/**/****",
@@ -13405,7 +13152,6 @@ mod tests {
             build_user_profile_dto("1001", Some(&masked_self), "1001", "", "", &known);
         assert_eq!(dto_masked.sdob, "15/08/1995");
 
-        // Bullet-masked sdob with string dob
         let bullet_masked = json!({
             "displayName": "Tester",
             "sdob": "••/••/••••",
@@ -13415,7 +13161,6 @@ mod tests {
             build_user_profile_dto("1001", Some(&bullet_masked), "1001", "", "", &known);
         assert_eq!(dto_bullet.sdob, "15/08/1995");
 
-        // Pre-1970 negative Unix timestamp: 1960-05-20 00:00:00 +07:00 == -303548400
         let pre_1970 = json!({
             "displayName": "Senior",
             "sdob": "",
@@ -13425,7 +13170,6 @@ mod tests {
             build_user_profile_dto("1002", Some(&pre_1970), "1002", "", "", &known);
         assert_eq!(dto_pre_1970.sdob, "20/05/1960");
 
-        // Zero dob preserves partial/masked sdob without fabricating 1970-01-01
         let hidden_peer = json!({
             "displayName": "Peer",
             "sdob": "15/08",
@@ -13435,7 +13179,6 @@ mod tests {
             build_user_profile_dto("2001", Some(&hidden_peer), "1001", "", "", &known);
         assert_eq!(dto_hidden.sdob, "15/08");
 
-        // Valid full calendar sdob is preserved directly
         let explicit_sdob = json!({
             "displayName": "Explicit",
             "sdob": "12/03/1998",
@@ -13574,7 +13317,6 @@ mod tests {
         assert!(group_seen.is_group);
         assert_eq!(group_seen.peer_read_ts, 1_735_100_005_000);
 
-        // Empty response is valid and returns empty vectors.
         let empty = parse_preload_last_msgs_response(
             &json!({ "error_code": 0, "data": {} }),
             "10000",
@@ -13585,7 +13327,6 @@ mod tests {
         assert!(empty.messages.is_empty());
         assert!(empty.seen_entries.is_empty());
 
-        // Non-zero error code fails cleanly.
         assert!(parse_preload_last_msgs_response(
             &json!({ "error_code": 500, "error_message": "server busy" }),
             "10000",
@@ -13594,7 +13335,6 @@ mod tests {
         )
         .is_err());
 
-        // Session expired code propagates SessionError::Expired.
         let exp_err = parse_preload_last_msgs_response(
             &json!({ "error_code": -102, "error_message": "session expired" }),
             "10000",
@@ -13611,7 +13351,6 @@ mod tests {
         for i in 1..=120 {
             threads_in.push((format!("g{}", 500_000 + i), ThreadKind::Group));
         }
-        // Duplicate bare group id should be deduplicated cleanly.
         threads_in.push(("500001".to_string(), ThreadKind::Group));
         for i in 1..=65 {
             threads_in.push((format!("{}", 100_000 + i), ThreadKind::Direct));
@@ -13622,7 +13361,7 @@ mod tests {
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0].0.len(), 50);
         assert_eq!(chunks[0].1.len(), 50);
-        assert_eq!(chunks[0].0[0], "500001"); // bare group id, no `g` prefix!
+        assert_eq!(chunks[0].0[0], "500001");
         assert_eq!(chunks[1].0.len(), 50);
         assert_eq!(chunks[1].1.len(), 15);
         assert_eq!(chunks[2].0.len(), 20);
@@ -13633,7 +13372,6 @@ mod tests {
         assert_eq!(inner["group"], json!(["500001", "500002"]));
         assert_eq!(inner["oneone"], json!(["100001", "100002"]));
 
-        // Nested stringified JSON response matching Zalo PC `_fetchLastSeenFromServer`
         let nested_resp = json!({
             "error_code": 0,
             "data": "{\"clearUnreadInfo\":[{\"idTo\":\"100001\",\"lastMsgId\":\"7771\",\"lastCliMsgId\":\"1735200001000\",\"isGroup\":0},{\"idTo\":\"500001\",\"lastMsgId\":\"8881\",\"ts\":1735200002000,\"isGroup\":1}],\"seens\":[{\"idTo\":\"100001\",\"msgId\":\"7770\",\"ts\":1735200000500,\"isGroup\":0}]}"
@@ -13651,7 +13389,6 @@ mod tests {
         assert_eq!(g1.last_msg_id.as_deref(), Some("8881"));
         assert_eq!(g1.last_read_in_ts, 1_735_200_002_000);
 
-        // Empty / error / expired handling
         assert!(parse_preload_last_seen_response(&json!({ "error_code": 0, "data": {} }))
             .unwrap()
             .is_empty());
@@ -13688,7 +13425,6 @@ mod tests {
         assert_eq!(map.get("10002_1").and_then(Value::as_str), Some("700002"));
         assert!(!map.contains_key("10041_0"));
 
-        // When no thread has a local server msgId yet, returns empty `{}` (matching Zalo PC).
         let empty = build_preload_last_msgs_local_map(
             &[("10001".into(), ThreadKind::Direct, None)],
             PRELOAD_LAST_MSGS_BATCH_SIZE,

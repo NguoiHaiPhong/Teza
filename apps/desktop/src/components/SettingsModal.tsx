@@ -1455,7 +1455,6 @@ export function SettingsModal({
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Top Modal Header */}
         <div
           className="flex shrink-0 items-center justify-between px-5 py-3"
           style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -1477,7 +1476,6 @@ export function SettingsModal({
           </button>
         </div>
 
-        {/* Settings Search Bar */}
         <div
           className="relative shrink-0 px-4 py-2"
           style={{
@@ -1652,9 +1650,7 @@ export function SettingsModal({
           </div>
         )}
 
-        {/* 2-Column Body */}
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-          {/* Left Category Sidebar */}
           <nav
             className="scrollbar-none flex shrink-0 gap-1 overflow-x-auto p-2.5 md:w-52 md:flex-col md:overflow-y-auto"
             style={{
@@ -1690,7 +1686,6 @@ export function SettingsModal({
             })}
           </nav>
 
-          {/* Right Panel */}
           <div ref={rightPanelRef} className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5">
             {activeTab === "notifications" && (
               <>
@@ -1783,7 +1778,6 @@ export function SettingsModal({
                   </div>
                 </section>
 
-                {/* Position Picker + Duration */}
                 <section data-setting-id="notify-position" className="space-y-2.5">
                   <div className="flex items-center justify-between">
                     <h4
@@ -1805,7 +1799,6 @@ export function SettingsModal({
                     className="space-y-3 rounded-xl p-3.5"
                     style={{ background: "var(--bg-surface)" }}
                   >
-                    {/* 2x2 Monitor Wireframe */}
                     <div
                       className="grid grid-cols-2 gap-2.5 rounded-xl p-3"
                       style={{
@@ -1877,7 +1870,6 @@ export function SettingsModal({
                   </div>
                 </section>
 
-                {/* Privacy Preview Mode */}
                 <section data-setting-id="notify-privacy" className="space-y-2">
                   <h4
                     className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
@@ -1916,7 +1908,6 @@ export function SettingsModal({
                   </div>
                 </section>
 
-                {/* Unread Badge Count */}
                 <section data-setting-id="notify-badge" className="space-y-2">
                   <h4
                     className="text-xs font-semibold uppercase tracking-wider"
@@ -3246,7 +3237,6 @@ export function SettingsModal({
                       try {
                         localStorage.setItem("teza.aiAutoProbeCompleted", "1");
                       } catch {
-                        // Ignore storage quota errors
                       }
                       setAiLocalConfig(saved);
                       onAiConfigChange?.(saved);
@@ -3468,7 +3458,6 @@ export function SettingsModal({
                   </div>
                 ) : (
                   <>
-                    {/* Keep Recalled Messages Archive */}
                     <section data-setting-id="storage-keep-recalled" className="space-y-2">
                       <h5
                         className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
@@ -3597,7 +3586,6 @@ export function SettingsModal({
                       )}
                     </section>
 
-                    {/* Local Vault Usage */}
                     <section className="space-y-2">
                       <h5
                         className="text-xs font-semibold uppercase tracking-wider"
@@ -3840,7 +3828,6 @@ export function SettingsModal({
                       </div>
                     </section>
 
-                    {/* Per-thread Local Storage Ranking + Media Hub shortcut */}
                     <section data-setting-id="storage-by-thread" className="space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <h5
@@ -4011,7 +3998,6 @@ export function SettingsModal({
                       </div>
                     </section>
 
-                    {/* Vault Location */}
                     <section className="space-y-2">
                       <h5
                         className="text-xs font-semibold uppercase tracking-wider"
@@ -4100,7 +4086,6 @@ export function SettingsModal({
                       </div>
                     </section>
 
-                    {/* LRU Quota */}
                     <section className="space-y-2">
                       <h5
                         className="text-xs font-semibold uppercase tracking-wider"
@@ -4143,7 +4128,6 @@ export function SettingsModal({
                       </div>
                     </section>
 
-                    {/* Auto-download incoming files (< 20 MB default ON, Zalo PC style) */}
                     <section data-setting-id="storage-auto-download" className="space-y-2">
                       <h5
                         className="text-xs font-semibold uppercase tracking-wider"
@@ -4311,7 +4295,6 @@ export function SettingsModal({
                       </div>
                     </section>
 
-                    {/* Encryption & Auto-Cache */}
                     <section className="space-y-2">
                       <div
                         className="space-y-1 rounded-xl p-2"
@@ -4379,7 +4362,6 @@ export function SettingsModal({
                       </div>
                     </section>
 
-                    {/* Cloud Storage (Google Drive E2EE) */}
                     <section data-setting-id="storage-gdrive" className="space-y-2">
                       <h5
                         className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
@@ -4415,7 +4397,6 @@ export function SettingsModal({
                       </Suspense>
                     </section>
 
-                    {/* Phone-to-PC Message Sync V2 & Auto-Detected Local Zalo Media Relinker */}
                     <section data-setting-id="storage-phone-sync" className="space-y-2">
                       <h5
                         className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
@@ -4450,7 +4431,6 @@ export function SettingsModal({
                       </Suspense>
                     </section>
 
-                    {/* Local Encrypted History Backup (.tezabak) */}
                     <section data-setting-id="storage-local-backup" className="space-y-2">
                       <h5
                         className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
@@ -4921,7 +4901,6 @@ export function SettingsModal({
                       </div>
                     )}
 
-                    {/* Group 1: Personal & Activity Status */}
                     <div className="space-y-1.5">
                       <h5
                         className="text-[11px] font-semibold uppercase tracking-wider"
@@ -5028,7 +5007,6 @@ export function SettingsModal({
                       </div>
                     </div>
 
-                    {/* Group 2: Messages & Calls */}
                     <div className="space-y-1.5">
                       <h5
                         className="text-[11px] font-semibold uppercase tracking-wider"
@@ -5169,7 +5147,6 @@ export function SettingsModal({
                       </div>
                     </div>
 
-                    {/* Group 3: Friend Request Sources */}
                     <div className="space-y-1.5">
                       <h5
                         className="text-[11px] font-semibold uppercase tracking-wider"
@@ -5791,7 +5768,6 @@ export function SettingsModal({
                     </h4>
                   </div>
 
-                  {/* Customizable global Windows screenshot hotkeys */}
                   <div
                     className="space-y-2.5 rounded-xl p-3 text-xs"
                     style={{

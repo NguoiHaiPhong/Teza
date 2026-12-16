@@ -1,12 +1,5 @@
 import type { MessageDto } from "../types.ts";
 
-/**
- * Display modes for recalled messages in conversations (view-layer only; never deletes SQLite archive):
- * - `"show"`: Show full archived original content with a "Recalled" badge (or tombstone if wiped).
- * - `"mask"`: Mask original content behind a compact "Message was recalled" placeholder (Zalo-style,
- *   safe for screen sharing), with an optional click-to-reveal toggle when an archived copy exists.
- * - `"hide"`: Completely hide recalled messages from timelines and search results.
- */
 export type RecalledMessageDisplayMode = "show" | "mask" | "hide";
 
 export const RECALLED_DISPLAY_MODE_KEY = "teza.recalled_display_mode.v1";
@@ -52,13 +45,9 @@ export function saveRecalledDisplayMode(mode: RecalledMessageDisplayMode): void 
     if (typeof localStorage === "undefined") return;
     localStorage.setItem(RECALLED_DISPLAY_MODE_KEY, normalizeRecalledDisplayMode(mode));
   } catch {
-    // ignore storage quota errors
   }
 }
 
-/**
- * Returns `true` when a recalled message contains only a wiped tombstone without archived original content.
- */
 export function isRecalledTombstonePayload(msg: RecalledContentSlice): boolean {
   if (!msg.is_recalled) return false;
   const trimmed = (msg.text || "").trim().toLowerCase();
@@ -72,16 +61,10 @@ export function isRecalledTombstonePayload(msg: RecalledContentSlice): boolean {
   );
 }
 
-/**
- * Returns `true` when Teza still holds a local archived copy of the recalled message's original content.
- */
 export function hasArchivedRecalledOriginal(msg: RecalledContentSlice): boolean {
   return Boolean(msg.is_recalled) && !isRecalledTombstonePayload(msg);
 }
 
-/**
- * Determines whether a message should appear in a conversation timeline under the active display mode.
- */
 export function shouldIncludeRecalledInTimeline(
   msg: Pick<MessageDto, "is_recalled">,
   mode: RecalledMessageDisplayMode,
@@ -90,10 +73,6 @@ export function shouldIncludeRecalledInTimeline(
   return mode !== "hide";
 }
 
-/**
- * Determines whether a message may appear in in-chat search or quick search results.
- * Under `"mask"` or `"hide"`, recalled messages are excluded so screen sharing never leaks archived text.
- */
 export function shouldIncludeRecalledInSearch(
   msg: RecalledContentSlice,
   mode: RecalledMessageDisplayMode,
@@ -104,13 +83,9 @@ export function shouldIncludeRecalledInSearch(
 }
 
 export interface RecalledBubblePresentation {
-  /** Render compact italic tombstone placeholder instead of original body/media/quote. */
   renderAsTombstone: boolean;
-  /** Show the amber/self "Recalled" archive badge above the preserved original content. */
   showArchivedBadge: boolean;
-  /** Offer a subtle "View original" button on a masked tombstone when local archive exists. */
   canRevealOriginal: boolean;
-  /** Offer a subtle "Hide again" button when the user temporarily peeked at a masked message. */
   canRemaskOriginal: boolean;
 }
 

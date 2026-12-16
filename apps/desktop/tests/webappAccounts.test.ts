@@ -148,7 +148,6 @@ test("demo vault helpers enforce single auto_fill per (app_id, origin), preserve
   assert.equal(store.find((a) => a.id === second.saved.id)?.auto_fill, true);
   assert.equal(store.find((a) => a.id === first.saved.id)?.auto_fill, false);
 
-  // Edit first without password -> keeps has_password === true
   const edited = upsertDemoWebAppAccount(
     store,
     {
@@ -167,7 +166,6 @@ test("demo vault helpers enforce single auto_fill per (app_id, origin), preserve
   assert.equal(edited.saved.has_password, true);
   assert.equal(edited.saved.label, "Personal Updated");
 
-  // Clear password explicitly
   const cleared = upsertDemoWebAppAccount(
     store,
     {
@@ -185,19 +183,16 @@ test("demo vault helpers enforce single auto_fill per (app_id, origin), preserve
   store = cleared.next;
   assert.equal(cleared.saved.has_password, false);
 
-  // Sort puts auto_fill first even if older updated_at_ms
   const sorted = sortWebAppAccountsForDisplay(store);
   assert.equal(sorted[0].id, second.saved.id);
   assert.equal(sorted[1].id, first.saved.id);
 
-  // Filter matches Rust WebAppAccountStore::list semantics (AND when both provided)
   assert.equal(filterDemoWebAppAccounts(store, "wa-1", "https://erp.company.vn").length, 2);
   assert.equal(filterDemoWebAppAccounts(store, undefined, "https://erp.company.vn").length, 2);
   assert.equal(filterDemoWebAppAccounts(store, "wa-other", "https://erp.company.vn").length, 0);
   assert.equal(filterDemoWebAppAccounts(store, "wa-1", "https://other.example").length, 0);
   assert.equal(filterDemoWebAppAccounts(store, "wa-1").length, 2);
 
-  // Origin change on an account with saved password must refuse silent carry-over
   assert.throws(() => {
     upsertDemoWebAppAccount(
       store,
@@ -215,7 +210,6 @@ test("demo vault helpers enforce single auto_fill per (app_id, origin), preserve
     );
   });
 
-  // Origin change succeeds when explicitly clearing or replacing password
   const migrated = upsertDemoWebAppAccount(
     store,
     {
@@ -248,7 +242,6 @@ test("upsertDemoWebAppAccount rejects unknown id and enforces Rust max-length li
     1000,
   ).next;
 
-  // Non-existent id must throw instead of silently creating a new record
   assert.throws(
     () =>
       upsertDemoWebAppAccount(
@@ -267,7 +260,6 @@ test("upsertDemoWebAppAccount rejects unknown id and enforces Rust max-length li
     /Account not found/i,
   );
 
-  // Max length checks matching Rust WebAppAccountStore::save (256 / 256 / 512 / 2048)
   assert.throws(
     () =>
       upsertDemoWebAppAccount(existing, {
@@ -317,7 +309,6 @@ test("upsertDemoWebAppAccount rejects unknown id and enforces Rust max-length li
     /Password exceeds maximum length/i,
   );
 
-  // Exact boundary lengths succeed
   const boundary = upsertDemoWebAppAccount(
     existing,
     {

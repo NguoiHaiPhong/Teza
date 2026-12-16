@@ -21,7 +21,6 @@ test("isPrimaryMouseDown only accepts left mouse button presses", () => {
 test("isExplicitPointerClick accepts real pointer clicks and rejects keyboard-synthesized clicks", () => {
   assert.equal(isExplicitPointerClick({ detail: 1 }), true);
   assert.equal(isExplicitPointerClick({ detail: 2 }), true);
-  // Keyboard Enter/Space activation dispatches click with detail === 0
   assert.equal(isExplicitPointerClick({ detail: 0 }), false);
   assert.equal(isExplicitPointerClick({}), false);
 });

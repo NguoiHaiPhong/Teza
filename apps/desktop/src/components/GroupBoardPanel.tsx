@@ -429,30 +429,25 @@ export function GroupBoardPanel({
   const [error, setError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  // Create Note state
   const [createNoteOpen, setCreateNoteOpen] = useState(false);
   const [newNoteTitle, setNewNoteTitle] = useState("");
   const [newNotePin, setNewNotePin] = useState(false);
   const [savingNewNote, setSavingNewNote] = useState(false);
 
-  // Edit Note state
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [editNoteTitle, setEditNoteTitle] = useState("");
   const [editNotePin, setEditNotePin] = useState(false);
   const [savingEditNote, setSavingEditNote] = useState(false);
 
-  // Edit Reminder state
   const [editingRemId, setEditingRemId] = useState<string | null>(null);
   const [editRemTitle, setEditRemTitle] = useState("");
   const [editRemTimeStr, setEditRemTimeStr] = useState("");
   const [editRemRepeat, setEditRemRepeat] = useState<number>(0);
   const [savingEditRem, setSavingEditRem] = useState(false);
 
-  // Delete confirmation state
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  // RSVP state
   const [rsvpBusyId, setRsvpBusyId] = useState<string | null>(null);
   const [expandedRsvpId, setExpandedRsvpId] = useState<string | null>(null);
   const [rsvpLoadingId, setRsvpLoadingId] = useState<string | null>(null);
@@ -571,7 +566,6 @@ export function GroupBoardPanel({
     }
   }, [threadId, threadKind, loading, loadingMore, hasMore, page, lastId, lastType, copy.loadError]);
 
-  // Reset & reload whenever thread changes
   useEffect(() => {
     loadSeqRef.current += 1;
     setSubTab(threadKind === "group" ? "notes" : "reminders");
@@ -598,14 +592,12 @@ export function GroupBoardPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [threadId, threadKind]);
 
-  // Reload when external refreshSignal bumps (e.g. after CreateReminderModal submits)
   useEffect(() => {
     if (refreshSignal > 0 && sectionOpen && threadKind !== "cloud") {
       void loadBoard();
     }
   }, [refreshSignal, sectionOpen, threadKind, loadBoard]);
 
-  // Subscribe to live core://board-updated events
   useEffect(() => {
     if (!threadId || threadKind === "cloud") return;
     let active = true;
@@ -902,7 +894,6 @@ export function GroupBoardPanel({
         );
       }
     } catch {
-      // Fall back to already-loaded members on item
     } finally {
       if (mountedRef.current) setRsvpLoadingId(null);
     }
@@ -1353,7 +1344,6 @@ export function GroupBoardPanel({
         border: "1px solid var(--border-subtle)",
       }}
     >
-      {/* Header */}
       <div className="flex items-center gap-1 px-2.5 py-2">
         <button
           type="button"
@@ -1430,7 +1420,6 @@ export function GroupBoardPanel({
 
           {isGroup ? (
             <>
-              {/* 3 Group Board Sub-Tabs */}
               <div
                 role="tablist"
                 className="grid grid-cols-3 gap-1 rounded-lg p-0.5"
@@ -1477,7 +1466,6 @@ export function GroupBoardPanel({
                 })}
               </div>
 
-              {/* SUB-TAB 1: NOTES */}
               {subTab === "notes" && (
                 <div className="space-y-2">
                   {canCreateNote && !createNoteOpen && (
@@ -1816,10 +1804,8 @@ export function GroupBoardPanel({
                 </div>
               )}
 
-              {/* SUB-TAB 2: REMINDERS */}
               {subTab === "reminders" && renderReminderList()}
 
-              {/* SUB-TAB 3: POLLS */}
               {subTab === "polls" && (
                 <div className="space-y-2">
                   {canCreatePoll && onOpenCreatePoll && (
@@ -1898,7 +1884,6 @@ export function GroupBoardPanel({
               )}
             </>
           ) : (
-            /* 1-1 Direct Chat Reminders */
             renderReminderList()
           )}
 

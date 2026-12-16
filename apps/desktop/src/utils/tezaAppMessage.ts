@@ -129,11 +129,6 @@ function truncateLine(input: string, maxChars: number): string {
   return `${clean.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
 
-/**
- * Parses a Zalo group message produced by `ZaloNativeDriver`:
- * - `[TezaApp|v1|<app_id>|<op>|<collection>|<record_id>|<event_id>|<ts_ms>|<payload_b64>]`
- * - `[TezaApp-Approve|<app_id>|<version>|<sha256>]`
- */
 export function parseTezaAppMessage(rawText: string | null | undefined): ParsedTezaAppMessage | null {
   if (!rawText) return null;
   if (
@@ -234,9 +229,6 @@ export function parseTezaAppMessage(rawText: string | null | undefined): ParsedT
   return null;
 }
 
-/**
- * Extracts a structured Bulletin Board UI view model when a parsed event belongs to `vn.teza.bulletin-board`.
- */
 export function extractBulletinCardView(parsed: ParsedTezaAppMessage): BulletinCardView | null {
   if (parsed.kind !== "event" || parsed.appId !== BULLETIN_BOARD_APP_ID) {
     return null;
@@ -308,10 +300,6 @@ export function extractBulletinCardView(parsed: ParsedTezaAppMessage): BulletinC
   return null;
 }
 
-/**
- * Formats a clean human-readable 1-line preview for ThreadList, QuickSearch, Quotes, and Copy fallback.
- * Never leaks `[TezaApp|v1|...]` or `[TezaApp-Approve|...]` Base64/hash payloads — even if truncated!
- */
 export function formatTezaAppPreview(rawText: string | null | undefined): string {
   if (!rawText) return "";
   const hasEventTag = rawText.includes(TEZA_APP_EVENT_PREFIX);
@@ -320,7 +308,6 @@ export function formatTezaAppPreview(rawText: string | null | undefined): string
     return rawText;
   }
 
-  // Preserve leading sender prefix used in thread list previews (e.g. "Bạn: " or "An: ")
   let leadingPrefix = "";
   let body = rawText;
   const tagIdx = Math.min(
@@ -373,7 +360,6 @@ export function formatTezaAppPreview(rawText: string | null | undefined): string
     return `${leadingPrefix}[Mini App: ${parsed.appId}] ${parsed.op === "delete" ? "Đã xóa mục" : "Đã cập nhật"}`;
   }
 
-  // Fallback for truncated thread previews where the closing `]` was clipped
   const stripped = body
     .slice(0, Math.max(0, body.indexOf(hasEventTag ? TEZA_APP_EVENT_PREFIX : TEZA_APP_APPROVE_PREFIX)))
     .trim();

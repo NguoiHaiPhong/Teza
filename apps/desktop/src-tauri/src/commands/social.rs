@@ -1,5 +1,3 @@
-//! User profiles, phone lookup, friend requests/blocking, and group membership/administration commands.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -538,7 +536,6 @@ pub(crate) async fn friend_remove(
 ) -> Result<FriendActionResultDto, String> {
     let clean_uid = validate_social_user_id(&user_id)?;
     let sess_snapshot = require_authenticated_session(&state).await?;
-    // Intentionally keep local DM message history intact after unfriending.
     let res = match threads::remove_friend(&sess_snapshot, &clean_uid).await {
         Ok(r) => r,
         Err(e) => return Err(map_social_call_error(&app, &state, e).await),
@@ -1686,17 +1683,14 @@ mod tests {
             png
         );
 
-        // Non-image bytes (SVG) rejected.
         let svg_b64 = B64.encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>");
         assert!(decode_group_avatar_base64(&svg_b64).is_err());
         assert!(decode_group_avatar_base64(&format!("data:image/svg+xml;base64,{svg_b64}")).is_err());
 
-        // Malformed / non-base64 data URLs / empty rejected.
         assert!(decode_group_avatar_base64("").is_err());
         assert!(decode_group_avatar_base64("data:image/png,abc").is_err());
         assert!(decode_group_avatar_base64("not-valid-base64!!!").is_err());
 
-        // Oversized (> 10 MiB) rejected before decoding.
         let huge = "A".repeat(MAX_GROUP_AVATAR_BYTES.div_ceil(3) * 4 + 4);
         assert!(decode_group_avatar_base64(&huge).is_err());
     }

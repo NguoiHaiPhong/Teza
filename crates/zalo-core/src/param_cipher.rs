@@ -1,12 +1,9 @@
-//! ParamCipher v2 — per-request parameter encryption using OS CSPRNG (`getrandom`).
-
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Map, Value};
 
 use crate::crypto;
 
-/// Static 32-byte AES key used to encrypt `zcid`.
 pub const PARAM_CIPHER_KEY: &[u8] = b"3FC4F0D2AB50057BCE0D90D9187A22B1";
 
 fn split_even_odd(s: &str) -> (Vec<char>, Vec<char>) {
@@ -16,7 +13,6 @@ fn split_even_odd(s: &str) -> (Vec<char>, Vec<char>) {
     (even, odd)
 }
 
-/// Generate `len` characters from `alphabet` using the OS CSPRNG (rejection-sampled to avoid modulo bias).
 fn random_from_alphabet(alphabet: &[u8], len: usize) -> Result<String> {
     let mut out = String::with_capacity(len);
     let max_valid = (256 / alphabet.len()) * alphabet.len();
@@ -35,12 +31,10 @@ fn random_from_alphabet(alphabet: &[u8], len: usize) -> Result<String> {
     Ok(out)
 }
 
-/// Generate `len` lowercase hex characters using OS CSPRNG.
 pub fn random_hex(len: usize) -> Result<String> {
     random_from_alphabet(b"0123456789abcdef", len)
 }
 
-/// Generate `len` base62 characters using OS CSPRNG.
 pub fn random_base62(len: usize) -> Result<String> {
     random_from_alphabet(
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",

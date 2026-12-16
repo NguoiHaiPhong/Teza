@@ -1,9 +1,3 @@
-//! Tauri v2 bridge manager for 1-1 direct-network VoIP calling powered by `teza-call`.
-//!
-//! Enforces strict Relay exclusion (calling is only active when `session.relay.enabled == false`),
-//! manages live WS + `lp_control` signaling intake, forwards call lifecycle events and throttled
-//! audio telemetry to the React UI, and persists preferred microphone/speaker selections locally.
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -466,9 +460,6 @@ impl CallManager {
             VideoMediaHook::new(VideoSessionConfig {
                 send_synthetic_when_no_external_frames: false,
                 on_inbound_frame: Some(Arc::new(move |frame: InboundVideoFrame| {
-                    // Non-blocking try_send so UDP recv thread never blocks on UI/IPC backpressure.
-                    // On overflow, immediately request a remote keyframe (RTCP PLI) so the decoder
-                    // recovers cleanly instead of stalling on a broken reference chain.
                     if let Err(mpsc::error::TrySendError::Full(dropped)) =
                         video_frame_tx.try_send(frame)
                     {
@@ -507,7 +498,6 @@ impl CallManager {
             old_vh.stop_active();
         }
 
-        // 0. Forward reassembled inbound H.264 Annex-B frames to UI without blocking UDP recv
         let app_vf = app.clone();
         let vf_handle = tokio::spawn(async move {
             while let Some(frame) = video_frame_rx.recv().await {
@@ -530,7 +520,6 @@ impl CallManager {
             old.abort();
         }
 
-        // 1. Forward `CallEvent` stream to UI with enriched CallState snapshot & partner metadata
         let app_ev = app.clone();
         let eng_ev = eng.clone();
         let store_ev = store_arc.clone();
@@ -609,7 +598,6 @@ impl CallManager {
             old.abort();
         }
 
-        // 2. Throttled live audio + video telemetry emitter while Connected
         let app_tel = app.clone();
         let eng_tel = eng.clone();
         let video_tel = video_hook.clone();
@@ -663,7 +651,6 @@ impl CallManager {
             old.abort();
         }
 
-        // 3. Resilient `lp_control` HTTP long-poll backup (direct network only; catches invites if WS reconnects)
         let sess_poll = session.clone_shallow();
         let eng_poll = eng.clone();
         let poll_handle = tokio::spawn(async move {
@@ -848,7 +835,6 @@ impl CallManager {
             .await
             .map_err(|e| e.to_string())?;
 
-        // Re-verify session auth & relay state before returning in case relay was enabled mid-dial.
         let (authed_after, relay_after) = {
             let sess = session_arc.lock().await;
             (sess.is_authenticated(), sess.relay.enabled)
@@ -1088,7 +1074,6 @@ mod tests {
         let dec_t: CallTelemetryDto = serde_json::from_str(&raw_t).unwrap();
         assert_eq!(dec_t, telem);
 
-        // Older telemetry JSON without video_* fields still deserializes with defaults.
         let legacy_json = serde_json::json!({
             "call_id": 9,
             "duration_secs": 3,
@@ -1142,7 +1127,6 @@ mod tests {
         let dec_snap: CallSnapshotDto = serde_json::from_str(&raw_snap).unwrap();
         assert_eq!(dec_snap, snap);
 
-        // Older snapshot JSON without cam_enabled/peer_cam_enabled defaults both to false.
         let legacy_snap = serde_json::json!({
             "call_id": 10,
             "partner_id": "2000",
@@ -1189,11 +1173,9 @@ mod tests {
         let mgr = CallManager::new(StoragePaths { root: dir.clone() });
 
         tauri::async_runtime::block_on(async {
-            // Invalid base64 must return Err even when idle.
             let invalid = mgr.push_outbound_video_frame(123, "!!!not-base64!!!").await;
             assert!(invalid.is_err(), "expected invalid base64 error");
 
-            // Exact 512 KiB decoded payload passes validation and returns Ok(false) when idle.
             let exact_limit = vec![0xABu8; MAX_OUTBOUND_VIDEO_AU_BYTES];
             let exact_b64 = base64::engine::general_purpose::STANDARD.encode(&exact_limit);
             assert_eq!(
@@ -1201,7 +1183,6 @@ mod tests {
                 Ok(false)
             );
 
-            // 512 KiB + 1 byte must be rejected.
             let over_by_one = vec![0xABu8; MAX_OUTBOUND_VIDEO_AU_BYTES + 1];
             let over_one_b64 = base64::engine::general_purpose::STANDARD.encode(&over_by_one);
             assert!(
@@ -1211,14 +1192,12 @@ mod tests {
                 "expected 512 KiB + 1 byte payload to be rejected"
             );
 
-            // Significantly oversized payload is rejected before decoding.
             let huge_b64 = "A".repeat(MAX_OUTBOUND_VIDEO_AU_B64_LEN + 16);
             assert!(
                 mgr.push_outbound_video_frame(123, &huge_b64).await.is_err(),
                 "expected oversized base64 string to be rejected"
             );
 
-            // Empty payload returns Ok(false).
             assert_eq!(mgr.push_outbound_video_frame(123, "   ").await, Ok(false));
         });
 
@@ -1239,7 +1218,6 @@ mod tests {
         let mgr = Arc::new(CallManager::new(StoragePaths { root: dir.clone() }));
 
         tauri::async_runtime::block_on(async {
-            // 1. Unauthenticated session rejects push_outbound_video_frame_for_session cleanly
             let unauth_sess = Arc::new(Mutex::new(Session::new().unwrap()));
             assert_eq!(
                 mgr.push_outbound_video_frame_for_session(&unauth_sess, 123, "!!!bad!!!")
@@ -1248,7 +1226,6 @@ mod tests {
                 "unauthenticated session must short-circuit to Ok(false)"
             );
 
-            // 2. Authenticated session with relay enabled also rejects video frame pushes
             let mut relay_sess = Session::new().unwrap();
             relay_sess.zpw_sek = Some("test_zpw_sek".to_string());
             relay_sess.secret_key = Some(vec![0x11u8; 32]);
@@ -1263,7 +1240,6 @@ mod tests {
                 "relay-enabled session must short-circuit to Ok(false)"
             );
 
-            // 3. Direct authenticated session proceeds into validation (rejecting invalid base64)
             let mut direct_sess = Session::new().unwrap();
             direct_sess.zpw_sek = Some("test_zpw_sek".to_string());
             direct_sess.secret_key = Some(vec![0x11u8; 32]);
@@ -1278,7 +1254,6 @@ mod tests {
                 "authenticated direct session must validate base64 payload"
             );
 
-            // 4. request_remote_video_keyframe routes through active VideoMediaHook by call_id
             assert!(!mgr.request_remote_video_keyframe(None).await);
             let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
             let addr = sock.local_addr().unwrap();
@@ -1310,7 +1285,6 @@ mod tests {
             assert!(mgr.request_remote_video_keyframe(Some(777)).await);
             assert!(mgr.request_remote_video_keyframe(None).await);
 
-            // 5. teardown_for_session serializes on lifecycle lock and aborts all task handles
             let h1 = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(60)).await });
             let h2 = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(60)).await });
             let h3 = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(60)).await });
@@ -1320,7 +1294,6 @@ mod tests {
             *mgr.video_frame_task.lock().await = Some(h3);
             *mgr.forwarder_task.lock().await = Some(h4);
 
-            // Hold lifecycle lock briefly to verify teardown_for_session waits on it
             let held = mgr.lifecycle.lock().await;
             let mgr_td = mgr.clone();
             let sess_td = relay_sess_arc.clone();

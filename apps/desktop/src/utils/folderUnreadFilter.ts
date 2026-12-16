@@ -4,13 +4,6 @@ export type RailFolderTarget =
   | { kind: "builtin"; folder: FolderFilter }
   | { kind: "custom"; folderId: string };
 
-/**
- * Returns `true` when the given built-in or custom folder supports clicking the
- * already-active left Rail button again to toggle an unread-only filter.
- *
- * Applies to `priority`, `low_priority`, `all`, and custom folders (`custom:*`),
- * explicitly excluding `cloud` and the archived view.
- */
 export function supportsRailUnreadFilter(
   folder: FolderFilter,
   activeCustomFolderId: string | null,
@@ -26,7 +19,6 @@ export interface RailFolderClickInput {
   currentFolder: FolderFilter;
   currentCustomFolderId: string | null;
   showArchived: boolean;
-  /** True when a non-chat view (e.g., WebAppHub or AI Chat) is currently open over chat. */
   overlayOpen: boolean;
   currentUnreadOnly: boolean;
 }
@@ -39,14 +31,6 @@ export interface RailFolderClickResult {
   shouldScrollToTop: boolean;
 }
 
-/**
- * Pure state transition for clicking any left Rail folder tab:
- * - Clicking an inactive folder (or any folder while WebAppHub / AI Chat is open,
- *   or while viewing Archived) switches to that folder with `unreadOnly = false`.
- * - Clicking an already-active supported folder (`priority`, `low_priority`, `all`,
- *   or `custom:*`) toggles `unreadOnly` (`false -> true -> false`).
- * - Clicking `cloud` always keeps `unreadOnly = false`.
- */
 export function resolveRailFolderClick(
   input: RailFolderClickInput,
 ): RailFolderClickResult {
@@ -88,11 +72,6 @@ export function resolveRailFolderClick(
   };
 }
 
-/**
- * Filter a folder's visible thread list when `unreadOnly` is active, preserving
- * the currently selected thread (`selectedId`) in place even after it becomes read
- * so reading a conversation does not abruptly vanish it from the sidebar.
- */
 export function applyFolderUnreadFilter<
   T extends Pick<ThreadDto, "id" | "unread_count">,
 >(
@@ -106,9 +85,6 @@ export function applyFolderUnreadFilter<
   return threads.filter((t) => t.unread_count > 0 || (selectedId !== null && t.id === selectedId));
 }
 
-/**
- * Count truly unread threads in a folder (independent of `selectedId` preservation).
- */
 export function countUnreadThreadsInFolder<
   T extends Pick<ThreadDto, "unread_count">,
 >(threads: readonly T[]): number {
@@ -125,10 +101,6 @@ export interface ParsedAppFolderKey {
   showArchived: boolean;
 }
 
-/**
- * Parse `App.tsx`'s single `folder` string key (`"priority" | "low_priority" |
- * "all" | "cloud" | "archived" | "custom:<id>"`) into normalized state.
- */
 export function parseAppFolderKey(folderKey: string): ParsedAppFolderKey {
   if (folderKey === "archived") {
     return { folder: "priority", customFolderId: null, showArchived: true };

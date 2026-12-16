@@ -1,5 +1,3 @@
-//! QR login flow (`reqqr` -> SVG render -> `waiting` -> `pc-status`).
-
 use anyhow::{bail, Result};
 use qrcode::render::svg;
 use serde::{Deserialize, Serialize};
@@ -238,7 +236,6 @@ mod tests {
             .build()
             .expect("test http client");
 
-        // 1. Long-poll server holds connection open without headers -> `.send()` times out -> 408
         let listener_hdr = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr_hdr = listener_hdr.local_addr().unwrap();
         let srv_hdr = tokio::spawn(async move {
@@ -255,7 +252,6 @@ mod tests {
         assert!(sek.is_none());
         srv_hdr.abort();
 
-        // 2. Server reads request, sends 200 OK headers then stalls body -> `.text()` times out -> 408
         let listener_body = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr_body = listener_body.local_addr().unwrap();
         let srv_body = tokio::spawn(async move {

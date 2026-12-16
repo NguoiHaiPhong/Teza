@@ -5,9 +5,9 @@ export interface ParsedCaptureHotkey {
   ctrl: boolean;
   alt: boolean;
   shift: boolean;
-  key: string; // "A"-"Z", "0"-"9", "F1"-"F12", "PrintScreen"
-  code: string; // e.g. "KeyS", "Digit1", "F9", "PrintScreen"
-  canonical: string; // e.g. "Ctrl+Shift+S"
+  key: string;
+  code: string;
+  canonical: string;
 }
 
 export interface CaptureHotkeyRecordResult {
@@ -89,10 +89,6 @@ export function parseCaptureHotkey(raw: string | null | undefined): ParsedCaptur
   };
 }
 
-/**
- * Check whether a browser KeyboardEvent matches a configured hotkey string.
- * Checks both `e.code` and `e.key` so Vietnamese IME layouts (UniKey/EVKey) remain reliable.
- */
 export function matchesCaptureHotkeyEvent(
   e: Pick<KeyboardEvent, "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "code" | "key">,
   hotkeyRaw: string | null | undefined,
@@ -108,9 +104,6 @@ export function matchesCaptureHotkeyEvent(
   return normKey === parsed.key;
 }
 
-/**
- * Convert a live KeyboardEvent from the Settings hotkey recorder into a canonical shortcut string.
- */
 export function recordCaptureHotkeyFromEvent(
   e: Pick<KeyboardEvent, "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "code" | "key">,
 ): CaptureHotkeyRecordResult {

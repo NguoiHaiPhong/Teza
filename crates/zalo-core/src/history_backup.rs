@@ -1,17 +1,3 @@
-//! Encrypted local chat history export/import (`.tezabak`, `TZHB` v1 container).
-//!
-//! ## Container Format (`TZHB` v1 — zero plaintext on disk, AEAD header binding, zip-bomb safe)
-//! - Header (exact 37 bytes):
-//!   - `[0..4]`   `magic`: `b"TZHB"` (4 bytes)
-//!   - `[4]`      `version`: `1u8` (1 byte)
-//!   - `[5..9]`   `kdf_iters`: `u32` big-endian (`600_000`; import enforces `100_000..=5_000_000`)
-//!   - `[9..25]`  `salt`: `[u8; 16]` OS CSPRNG random bytes
-//!   - `[25..37]` `nonce`: `[u8; 12]` OS CSPRNG random bytes
-//! - KDF: `PBKDF2-HMAC-SHA256(passphrase.as_bytes(), &salt, kdf_iters) -> [u8; 32]`
-//! - Cipher: `AES-256-GCM` with `Payload { msg: &gzip_json_bytes, aad: &header_37_bytes }`
-//! - Decompression on import: `GzDecoder` wrapped in `Read::take(128 * 1024 * 1024 + 1)`,
-//!   strictly rejecting any decompressed payload exceeding 128 MiB.
-
 use std::io::{Cursor, Read, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -61,7 +47,6 @@ pub struct LocalHistoryImportResultDto {
     pub skipped_messages: usize,
 }
 
-/// Inner JSON payload stored strictly inside gzip + AES-256-GCM encryption (never plaintext on disk).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalHistoryArchiveV1 {
     pub format_version: u32,
@@ -74,7 +59,6 @@ pub struct LocalHistoryArchiveV1 {
 
 fn volatile_zeroize(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {
-        // SAFETY: `b` is a valid, aligned mutable reference to a single byte inside `bytes`.
         unsafe {
             std::ptr::write_volatile(b, 0);
         }
@@ -92,8 +76,6 @@ pub fn clean_uid_for_hash(raw_uid: &str) -> String {
         .to_string()
 }
 
-/// Lowercase hex SHA-256 of `clean_uid(self_uid)` (empty string when `self_uid` is empty).
-/// Stored strictly inside the encrypted payload, NEVER in the unencrypted header.
 pub fn compute_account_uid_hash(raw_uid: &str) -> String {
     let clean = clean_uid_for_hash(raw_uid);
     if clean.is_empty() {
@@ -139,7 +121,6 @@ fn build_header(kdf_iters: u32, salt: &[u8; 16], nonce: &[u8; 12]) -> [u8; TEZAB
     header
 }
 
-/// Seal raw gzip bytes into a `TZHB` v1 encrypted container using `kdf_iters` PBKDF2-HMAC-SHA256 rounds.
 pub(crate) fn seal_gzip_bytes_with_iters(
     gzip_bytes: &[u8],
     passphrase: &str,
@@ -187,8 +168,6 @@ fn ensure_archive_json_within_limit(json_len: usize, max_bytes: u64) -> Result<(
     Ok(())
 }
 
-/// Serialize, gzip-compress, and encrypt a `LocalHistoryArchiveV1` into a `TZHB` v1 `.tezabak` blob
-/// using an explicit PBKDF2 iteration count (`100_000..=5_000_000`).
 pub fn seal_archive_bytes_with_iters(
     archive: &LocalHistoryArchiveV1,
     passphrase: &str,
@@ -211,14 +190,10 @@ pub fn seal_archive_bytes_with_iters(
     seal_gzip_bytes_with_iters(&gzip_bytes, passphrase, kdf_iters)
 }
 
-/// Serialize, gzip-compress, and encrypt a `LocalHistoryArchiveV1` into a `TZHB` v1 `.tezabak` blob
-/// with the default 600,000 PBKDF2-HMAC-SHA256 iterations.
 pub fn seal_archive_bytes(archive: &LocalHistoryArchiveV1, passphrase: &str) -> Result<Vec<u8>> {
     seal_archive_bytes_with_iters(archive, passphrase, TEZABAK_DEFAULT_KDF_ITERS)
 }
 
-/// Decrypt, verify AEAD header binding, decompress (strict 128 MiB cap), parse, and verify
-/// account UID hash of a `TZHB` v1 `.tezabak` container.
 pub fn open_archive_bytes(
     blob: &[u8],
     passphrase: &str,
@@ -259,7 +234,6 @@ pub fn open_archive_bytes(
     let gzip_bytes =
         dec_res.map_err(|_| anyhow!("Sai mật khẩu giải mã hoặc tệp sao lưu bị hỏng"))?;
 
-    // Strict 128 MiB zip-bomb cap using `GzDecoder` wrapped in `Read::take(128 MiB + 1)`.
     let decoder = GzDecoder::new(Cursor::new(gzip_bytes));
     let mut limited = decoder.take(TEZABAK_MAX_DECOMPRESSED_BYTES + 1);
     let mut plain_json = Vec::new();
@@ -307,7 +281,6 @@ pub fn open_archive_bytes(
     Ok(archive)
 }
 
-/// Write sealed `.tezabak` bytes atomically to `<target>.tmp`, fsync, and rename onto `<target>`.
 pub fn write_tezabak_atomic(target: &Path, sealed_bytes: &[u8]) -> Result<u64> {
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
@@ -345,7 +318,6 @@ pub fn write_tezabak_atomic(target: &Path, sealed_bytes: &[u8]) -> Result<u64> {
     Ok(sealed_bytes.len() as u64)
 }
 
-/// Build an in-memory `LocalHistoryArchiveV1` from `MessageStore` (paginated, zero message drops).
 pub fn build_archive_from_store(
     store: &MessageStore,
     self_uid: &str,
@@ -372,7 +344,6 @@ pub fn build_archive_from_store(
     })
 }
 
-/// Export local history from `MessageStore` directly to an encrypted `.tezabak` file atomically.
 pub fn export_store_to_tezabak_file_with_iters(
     store: &MessageStore,
     self_uid: &str,
@@ -396,8 +367,6 @@ pub fn export_store_to_tezabak_file_with_iters(
     })
 }
 
-/// Export local history from `MessageStore` directly to an encrypted `.tezabak` file using default
-/// 600,000 PBKDF2-HMAC-SHA256 iterations.
 pub fn export_store_to_tezabak_file(
     store: &MessageStore,
     self_uid: &str,
@@ -415,7 +384,6 @@ pub fn export_store_to_tezabak_file(
     )
 }
 
-/// Read, decrypt, validate, and idempotently import a `.tezabak` file into `MessageStore`.
 pub fn import_tezabak_file_into_store(
     store: &mut MessageStore,
     expected_self_uid: Option<&str>,
@@ -556,7 +524,6 @@ mod tests {
                 src.upsert_message(m).unwrap();
             }
 
-            // Export using full default 600,000 PBKDF2 iterations!
             let export_res = export_store_to_tezabak_file(
                 &src,
                 self_uid,
@@ -571,7 +538,6 @@ mod tests {
             assert!(export_res.bytes_written > TEZABAK_HEADER_LEN as u64);
         }
 
-        // Verify raw container header format and zero plaintext leakage on disk.
         let raw_bytes = std::fs::read(&bak_path).unwrap();
         assert_eq!(&raw_bytes[0..4], TEZABAK_MAGIC);
         assert_eq!(raw_bytes[4], TEZABAK_FORMAT_VERSION);
@@ -585,7 +551,6 @@ mod tests {
         assert!(!raw_lossy.contains("bao_cao_q4.pdf"));
         assert!(!bak_path.with_extension("tezabak.tmp").exists());
 
-        // Import into a brand new empty store.
         let mut dst = MessageStore::open(&dst_db).unwrap();
         let imp1 = import_tezabak_file_into_store(&mut dst, Some("999888777"), passphrase, &bak_path)
             .unwrap();
@@ -615,14 +580,12 @@ mod tests {
         let restored_m2 = dst.get_message("10001", "m102").unwrap().unwrap();
         assert_eq!(restored_m2.ttl_ms, 604_800_000);
 
-        // Idempotent re-import must skip all identical messages and avoid duplicating rows.
         let imp2 = import_tezabak_file_into_store(&mut dst, Some("999888777"), passphrase, &bak_path)
             .unwrap();
         assert_eq!(imp2.imported_threads, 0);
         assert_eq!(imp2.imported_messages, 0);
         assert_eq!(imp2.skipped_messages, 2);
 
-        // Sparser archive must NEVER downgrade richer local message rows.
         let sparse_archive = LocalHistoryArchiveV1 {
             format_version: 1,
             exported_at_ms: 1_735_000_003_000,
@@ -692,7 +655,6 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        // Insert 2,105 messages in thread 10001 (> EXPORT_PAGE_SIZE=2000) including identical timestamps!
         let mut batch = Vec::with_capacity(2106);
         for i in 0..2105 {
             batch.push(MessageDto {
@@ -702,7 +664,7 @@ mod tests {
                 sender_name: "Alpha".into(),
                 text: format!("msg #{i}"),
                 msg_type: "webchat".into(),
-                ts: 1_735_000_000_000 + (i / 10) as i64, // 10 msgs share each timestamp
+                ts: 1_735_000_000_000 + (i / 10) as i64,
                 ..Default::default()
             });
         }
@@ -748,11 +710,9 @@ mod tests {
         let sealed =
             seal_archive_bytes_with_iters(&archive, passphrase, TEZABAK_MIN_KDF_ITERS).unwrap();
 
-        // 1. Short passphrase rejected on both seal & open.
         assert!(seal_archive_bytes(&archive, "short7!").is_err());
         assert!(open_archive_bytes(&sealed, "short7!", Some("111222333")).is_err());
 
-        // 2. Wrong passphrase rejected with clear error.
         let wrong_err = open_archive_bytes(&sealed, "WrongHorsePassword99", Some("111222333"))
             .unwrap_err()
             .to_string();
@@ -761,7 +721,6 @@ mod tests {
             "unexpected wrong passphrase error: {wrong_err}"
         );
 
-        // 3. Tampered header byte (e.g. flipping a nonce or salt byte) fails AAD verification.
         let mut tampered_nonce = sealed.clone();
         tampered_nonce[30] ^= 0x01;
         let aad_err = open_archive_bytes(&tampered_nonce, passphrase, Some("111222333"))
@@ -773,7 +732,6 @@ mod tests {
         tampered_salt[12] ^= 0x80;
         assert!(open_archive_bytes(&tampered_salt, passphrase, Some("111222333")).is_err());
 
-        // 4. Invalid magic rejected.
         let mut bad_magic = sealed.clone();
         bad_magic[0] = b'X';
         let magic_err = open_archive_bytes(&bad_magic, passphrase, Some("111222333"))
@@ -781,12 +739,10 @@ mod tests {
             .to_string();
         assert!(magic_err.contains("không đúng định dạng"));
 
-        // 5. Invalid version rejected.
         let mut bad_ver = sealed.clone();
         bad_ver[4] = 2;
         assert!(open_archive_bytes(&bad_ver, passphrase, Some("111222333")).is_err());
 
-        // 6. Out-of-bounds KDF iterations rejected (< 100_000 and > 5_000_000).
         let mut low_iters = sealed.clone();
         low_iters[5..9].copy_from_slice(&99_999u32.to_be_bytes());
         let low_err = open_archive_bytes(&low_iters, passphrase, Some("111222333"))
@@ -801,7 +757,6 @@ mod tests {
             .to_string();
         assert!(high_err.contains("KDF"));
 
-        // 7. Cross-account UID hash mismatch rejected.
         let uid_err = open_archive_bytes(&sealed, passphrase, Some("999888777"))
             .unwrap_err()
             .to_string();
@@ -810,9 +765,8 @@ mod tests {
             "unexpected cross-account error: {uid_err}"
         );
 
-        // 8. >128 MiB zip-bomb rejected cleanly without OOM.
         let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
-        let zero_block = vec![b' '; 1024 * 1024]; // 1 MiB block of ASCII spaces
+        let zero_block = vec![b' '; 1024 * 1024];
         for _ in 0..129 {
             gz.write_all(&zero_block).unwrap();
         }
@@ -832,8 +786,6 @@ mod tests {
             "expected 128 MiB zip-bomb rejection error, got: {bomb_err}"
         );
 
-        // 9. Export size guard refuses JSON payloads exceeding TEZABAK_MAX_DECOMPRESSED_BYTES
-        // so export never writes an archive that open_archive_bytes would reject on import.
         assert!(ensure_archive_json_within_limit(
             TEZABAK_MAX_DECOMPRESSED_BYTES as usize,
             TEZABAK_MAX_DECOMPRESSED_BYTES

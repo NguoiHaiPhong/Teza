@@ -1,6 +1,3 @@
-//! Lightweight zero-server LAN UDP presence for discovering peers running Teza
-//! on the same local network / office Wi-Fi in real time.
-
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,8 +109,6 @@ pub fn parse_lan_beacon(bytes: &[u8]) -> Option<LanPresenceBeacon> {
     Some(parsed)
 }
 
-/// Apply a validated LAN beacon to the peer map.
-/// Returns `true` only when the visible set of peers or a peer's version changed.
 pub fn apply_lan_beacon(
     peers: &mut HashMap<String, LanTezaPeerDto>,
     own_uid: &str,
@@ -226,7 +221,6 @@ async fn bind_reusable_udp_v4(port: u16) -> std::io::Result<UdpSocket> {
         fn closesocket(s: WinSocket) -> i32;
     }
 
-    // Ensure Rust std has initialized Winsock (`WSAStartup`) before raw `ws2_32` calls.
     let _ = std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
 
     let raw = unsafe { socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) };
@@ -457,7 +451,6 @@ mod tests {
         assert_eq!(parsed.ver, "0.14.12");
         assert_eq!(parsed.status, "online");
 
-        // Reject malformed uid, wrong app, bad version, or oversized payload
         assert!(build_lan_beacon_bytes("abc", "0.14.12", true, 1).is_none());
         assert!(parse_lan_beacon(br#"{"v":1,"app":"other","uid":"12345","ver":"1.0","status":"online","ts":1}"#).is_none());
         assert!(parse_lan_beacon(br#"{"v":1,"app":"teza","uid":"12345","ver":"1.0;rm","status":"online","ts":1}"#).is_none());
@@ -489,22 +482,18 @@ mod tests {
             ts: 1000,
         };
         assert!(apply_lan_beacon(&mut map, own, &peer_b, 1000));
-        // Heartbeat with same version updates timestamp without noisy change event
         assert!(!apply_lan_beacon(&mut map, own, &peer_b, 20_000));
         assert_eq!(map.get("22222222").unwrap().last_seen_ts, 20_000);
 
-        // Version upgrade triggers update
         let mut peer_upgraded = peer_b.clone();
         peer_upgraded.ver = "0.14.12".into();
         assert!(apply_lan_beacon(&mut map, own, &peer_upgraded, 30_000));
         assert_eq!(map.get("22222222").unwrap().app_version, "0.14.12");
 
-        // Expiry past TTL removes peer
         assert!(!prune_expired_peers(&mut map, 30_000 + PEER_TTL_MS));
         assert!(prune_expired_peers(&mut map, 30_000 + PEER_TTL_MS + 1));
         assert!(map.is_empty());
 
-        // Explicit offline packet removes peer immediately
         assert!(apply_lan_beacon(&mut map, own, &peer_upgraded, 50_000));
         let mut peer_off = peer_upgraded;
         peer_off.status = "offline".into();

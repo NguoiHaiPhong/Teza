@@ -1,9 +1,5 @@
-//! Video RTCP builders (`SR`, `SDES`, `RR+PLI`, `REMB`), incoming PLI/FIR inspection,
-//! and ZRTP `IncallNegotiateInfo` (`0x0020/0x14`) builders verified against `libzrtc.so`.
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Return the current 64-bit NTP timestamp `(seconds_since_1900, fraction_2pow_32)`.
 pub fn ntp_now() -> (u32, u32) {
     let d = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -13,7 +9,6 @@ pub fn ntp_now() -> (u32, u32) {
     (secs, frac as u32)
 }
 
-/// Build an RFC 3550 RTCP Sender Report (`PT 200`), optionally carrying one 24-byte report block.
 pub fn build_rtcp_sr(
     ssrc: u32,
     ntp: (u32, u32),
@@ -40,7 +35,6 @@ pub fn build_rtcp_sr(
     p
 }
 
-/// Build an empty 12-byte RFC 3550 RTCP SDES (`PT 202`, `SC = 1`, zero items) matching Zalo peers.
 pub fn build_rtcp_sdes_empty(ssrc: u32) -> Vec<u8> {
     let mut p = Vec::with_capacity(12);
     p.extend_from_slice(&[0x81, 202, 0x00, 0x02]);
@@ -49,7 +43,6 @@ pub fn build_rtcp_sdes_empty(ssrc: u32) -> Vec<u8> {
     p
 }
 
-/// Build an RFC 4585 RTCP Picture Loss Indication (`PSFB`, `fmt = 1`, `PT = 206`, 12 bytes).
 pub fn build_rtcp_pli(sender_ssrc: u32, media_ssrc: u32) -> Vec<u8> {
     let mut p = Vec::with_capacity(12);
     p.extend_from_slice(&[0x81, 206, 0x00, 0x02]);
@@ -58,7 +51,6 @@ pub fn build_rtcp_pli(sender_ssrc: u32, media_ssrc: u32) -> Vec<u8> {
     p
 }
 
-/// Build a compound RTCP `empty RR + PLI` (20 bytes) per RFC 3550 §6.1 / RFC 4585.
 pub fn build_rtcp_rr_pli(sender_ssrc: u32, media_ssrc: u32) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(20);
     pkt.extend_from_slice(&[0x80, 201, 0x00, 0x01]);
@@ -67,7 +59,6 @@ pub fn build_rtcp_rr_pli(sender_ssrc: u32, media_ssrc: u32) -> Vec<u8> {
     pkt
 }
 
-/// Build an RTCP REMB (`PSFB`, `fmt = 15`, `PT = 206`, 24 bytes) advertising receiver max bitrate.
 pub fn build_rtcp_remb(sender_ssrc: u32, media_ssrc: u32, bitrate_bps: u32) -> Vec<u8> {
     let mut exp: u8 = 0;
     let mut mantissa: u32 = bitrate_bps;
@@ -87,7 +78,6 @@ pub fn build_rtcp_remb(sender_ssrc: u32, media_ssrc: u32, bitrate_bps: u32) -> V
     p
 }
 
-/// Build the periodic compound Video RTCP packet (`SR + empty SDES [+ REMB when peer_ssrc != 0]`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_video_sr_compound(
     sender_ssrc: u32,
@@ -107,8 +97,6 @@ pub fn build_video_sr_compound(
     pkt
 }
 
-/// Return `true` when an RFC 3550 (possibly compound) RTCP packet contains a PLI (`PT=206, fmt=1`)
-/// or FIR (`PT=206, fmt=4`) keyframe request.
 pub fn rtcp_requests_keyframe(rtcp: &[u8]) -> bool {
     let mut i = 0usize;
     while i + 4 <= rtcp.len() {
@@ -130,8 +118,6 @@ pub fn rtcp_requests_keyframe(rtcp: &[u8]) -> bool {
     false
 }
 
-/// Build `ZRTPPacket::initZRTPPacketIncallNegotiateInfo` (36 bytes):
-/// `cmd = 0x0020`, `sub_cmd = 0x14`, carrying `H264DecCapacityInfo(720p, 30fps)` and `NegoNetworkInfo(1)`.
 pub fn build_zrtp_incall_negotiate_packet(
     call_or_partner_id: u32,
     relay_token: u32,
@@ -206,14 +192,12 @@ mod tests {
         compound.extend_from_slice(&build_rtcp_sdes_empty(0x01));
         assert!(!rtcp_requests_keyframe(&compound));
 
-        // Generic NACK (PT=205, fmt=1) must NOT trigger keyframe request
         let nack = [0x81u8, 205, 0x00, 0x02, 0, 0, 0, 1, 0, 0, 0, 2];
         assert!(!rtcp_requests_keyframe(&nack));
 
         compound.extend_from_slice(&build_rtcp_pli(0x01, 0x02));
         assert!(rtcp_requests_keyframe(&compound));
 
-        // FIR (PT=206, fmt=4)
         let fir = [0x84u8, 206, 0x00, 0x02, 0, 0, 0, 1, 0, 0, 0, 2];
         assert!(rtcp_requests_keyframe(&fir));
     }

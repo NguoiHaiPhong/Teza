@@ -100,14 +100,12 @@ export function WebAppWorkspace({
   const [openError, setOpenError] = useState<string | null>(null);
   const [retrySeq, setRetrySeq] = useState(0);
 
-  // Saved accounts panel state
   const [accountsOpen, setAccountsOpen] = useState(false);
   const [accounts, setAccounts] = useState<WebAppAccountDto[]>([]);
   const [accountsLoading, setAccountsLoading] = useState(false);
   const [panelError, setPanelError] = useState<string | null>(null);
   const [panelNotice, setPanelNotice] = useState<string | null>(null);
 
-  // Add / Edit account form state
   const [formOpen, setFormOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState<WebAppAccountDto | null>(null);
   const [label, setLabel] = useState("");
@@ -682,7 +680,6 @@ export function WebAppWorkspace({
             style={{ background: "var(--bg-stage)" }}
           >
             <div className="mx-auto flex w-full max-w-2xl flex-col gap-4">
-              {/* Panel Header */}
               <div
                 className="flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4"
                 style={{
@@ -767,7 +764,6 @@ export function WebAppWorkspace({
                 </div>
               )}
 
-              {/* Add / Edit Form */}
               {formOpen && (
                 <form
                   onSubmit={(e) => void handleSaveAccount(e)}
@@ -977,7 +973,6 @@ export function WebAppWorkspace({
                 </form>
               )}
 
-              {/* Account List */}
               {accountsLoading && sortedAccounts.length === 0 ? (
                 <div
                   className="rounded-2xl py-10 text-center text-xs"
@@ -1177,7 +1172,6 @@ export function WebAppWorkspace({
                 </div>
               )}
 
-              {/* DPAPI + Native WebView2 Security Info Note */}
               <div
                 className="flex items-start gap-2.5 rounded-2xl px-4 py-3 text-xs leading-relaxed"
                 style={{

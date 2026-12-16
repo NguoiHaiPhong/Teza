@@ -41,7 +41,6 @@ export async function copyTextReliable(text: string): Promise<void> {
       await invoke("clipboard_copy_text", { text });
       return;
     } catch {
-      // Fallback below on non-Windows platforms
     }
   }
   if (navigator.clipboard?.writeText) {
@@ -49,7 +48,6 @@ export async function copyTextReliable(text: string): Promise<void> {
       await navigator.clipboard.writeText(text);
       return;
     } catch {
-      // Fallback below
     }
   }
   if (!execCommandCopyText(text)) {
@@ -104,7 +102,6 @@ function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
 
 export async function copyImageReliable(url: string): Promise<void> {
   if (!isTauri() && navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {
-    // Pass Promise<Blob> synchronously so browser preserves transient user activation.
     const blobPromise = decodeUrlToCanvas(url).then(canvasToPngBlob);
     await navigator.clipboard.write([new ClipboardItem({ "image/png": blobPromise })]);
     return;

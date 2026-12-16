@@ -36,11 +36,7 @@ pub struct AiSessionDto {
     pub last_preview: String,
 }
 
-
 impl MessageStore {
-    // -------------------------------------------------------------------------
-    // Item 1: Local AI Chat History, Encrypted Sessions & Unread Summary Query
-    // -------------------------------------------------------------------------
 
     fn normalize_ai_single_line(raw: &str) -> String {
         raw.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -507,11 +503,6 @@ impl MessageStore {
         Ok(affected)
     }
 
-    /// Fetches unread incoming (and interleaved context) messages in `thread_id` with
-    /// `ts > threads.last_read_in_ts` (when `last_read_in_ts > 0`), capped to the latest
-    /// `max_count` in chronological order. When `last_read_in_ts == 0`, or when
-    /// `unread_count > 0` yields no incoming messages after `last_read_in_ts`, falls back to
-    /// the latest `min(max(unread_count, 10), max_count)` incoming messages in chronological order.
     pub fn list_unread_messages_for_summary(
         &self,
         thread_id: &str,

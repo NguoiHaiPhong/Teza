@@ -1,17 +1,10 @@
-//! Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`) helper for sealing session secrets at rest.
-//!
-//! On non-Windows targets, falls back to Base64 encoding (with OS `0o600` file permissions handled by `data_dir`).
-
 use anyhow::{bail, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 
-/// Prefix marking DPAPI-sealed payloads on Windows so we never confuse plaintext with sealed blobs.
 const DPAPI_PREFIX: &str = "dpapi:v1:";
 
-/// Volatile-zeroize a byte slice so the compiler cannot optimize away clearing sensitive memory.
 fn zeroize_bytes(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {
-        // SAFETY: `b` is a valid, aligned, mutable reference to a single byte inside `bytes`.
         unsafe {
             std::ptr::write_volatile(b, 0);
         }
@@ -19,7 +12,6 @@ fn zeroize_bytes(bytes: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Protect sensitive UTF-8 secret material for the current Windows user.
 pub fn protect_secret(plain: &str) -> Result<String> {
     if plain.is_empty() {
         return Ok(String::new());
@@ -35,8 +27,6 @@ pub fn protect_secret(plain: &str) -> Result<String> {
     }
 }
 
-/// Unprotect secret material previously sealed by [`protect_secret`].
-/// On Windows, only DPAPI-sealed (`dpapi:v1:`) envelopes are accepted.
 pub fn unprotect_secret(stored: &str) -> Result<String> {
     if stored.is_empty() {
         return Ok(String::new());
@@ -117,8 +107,6 @@ fn win_dpapi_protect(data: &[u8]) -> Result<Vec<u8>> {
         pb_data: null_mut(),
     };
 
-    // SAFETY: `in_blob` points to valid slice memory for the duration of the synchronous call;
-    // Windows allocates `out_blob.pb_data` which we copy and free via `LocalFree`.
     let ok = unsafe {
         CryptProtectData(
             &in_blob,
@@ -183,7 +171,6 @@ fn win_dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>> {
         pb_data: null_mut(),
     };
 
-    // SAFETY: Same contract as `win_dpapi_protect`.
     let ok = unsafe {
         CryptUnprotectData(
             &in_blob,

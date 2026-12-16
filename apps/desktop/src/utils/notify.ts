@@ -7,7 +7,6 @@ import { isTauri } from "../bridge";
 
 let lastSoundAt = 0;
 
-/** Synthesize a soft two-note incoming message chime via Web Audio API. */
 export function playMessageSound(force = false): void {
   const nowMs = Date.now();
   if (!force && nowMs - lastSoundAt < 900) return;
@@ -43,7 +42,6 @@ export function playMessageSound(force = false): void {
       void ctx.close().catch(() => undefined);
     }, 400);
   } catch {
-    // Ignore autoplay restrictions
   }
 }
 
@@ -62,7 +60,6 @@ export async function showDesktopNotification(title: string, body: string): Prom
         sendNotification({ title: safeTitle, body: safeBody });
       }
     } catch {
-      // Ignore notification errors silently
     }
     return;
   }

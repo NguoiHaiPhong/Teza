@@ -58,7 +58,6 @@ import {
   validateScheduleTimestamp,
 } from "../src/utils/automationHelpers.ts";
 
-// Construct forbidden legacy brand pattern dynamically so test source itself stays clean.
 const FORBIDDEN_BRAND_REGEX = new RegExp(
   `${String.fromCharCode(122, 97, 108, 111)}|${String.fromCharCode(116, 101, 108, 101, 103, 114, 97, 109)}`,
   "i",
@@ -199,12 +198,10 @@ test("Local API code snippets bind 127.0.0.1, are Windows/Python-safe, and conta
   assert.equal(curl.includes("\\\n"), false);
   assert.equal(FORBIDDEN_BRAND_REGEX.test(curl), false);
 
-  // Quotes/backslashes in token and thread_id are escaped safely for Windows argv parsing
   const curlEscaped = buildLocalApiCurlExample(17820, 'tok_"a"', 'thr_"99"');
   assert.match(curlEscaped, /Authorization: Bearer tok_\\"a\\"/);
   assert.match(curlEscaped, /\\"thread_id\\":\\"thr_\\\\\\"99\\\\\\"\\"/);
 
-  // Invalid port falls back to default 17820
   const curlFallback = buildLocalApiCurlExample(22, "teza_x", "id_1");
   assert.match(curlFallback, /http:\/\/127\.0\.0\.1:17820\/v1\/messages\/send/);
 
@@ -232,7 +229,6 @@ test("Local API code snippets bind 127.0.0.1, are Windows/Python-safe, and conta
   assert.equal(py.includes('f"Bearer {'), false);
   assert.equal(FORBIDDEN_BRAND_REGEX.test(py), false);
 
-  // Verify default prompt and labels also have zero forbidden brand leaks
   assert.equal(FORBIDDEN_BRAND_REGEX.test(DEFAULT_AI_SYSTEM_PROMPT), false);
 });
 
@@ -307,21 +303,18 @@ test("normalizeEpochMs and toLocalDatetimeInputValue handle seconds, ms, and <60
   const formatted = toLocalDatetimeInputValue(1_700_000_000_000);
   assert.match(formatted, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
 
-  // Same-minute future timestamp (<59s ahead) must round up to next minute so datetime-local stays valid
   const nowSameMin = new Date(2026, 4, 10, 14, 30, 15, 0).getTime();
   const dueIn30s = new Date(2026, 4, 10, 14, 30, 45, 0).getTime();
   const roundedStr = toLocalDatetimeInputValue(dueIn30s, nowSameMin);
   assert.equal(roundedStr, "2026-05-10T14:31");
   assert.equal(validateScheduleTimestamp(new Date(roundedStr).getTime(), nowSameMin).valid, true);
 
-  // Midnight rollover (23:59:10 -> 23:59:50 rounds up to next day 00:00)
   const nowMidnight = new Date(2026, 4, 10, 23, 59, 10, 0).getTime();
   const dueBeforeMidnight = new Date(2026, 4, 10, 23, 59, 50, 0).getTime();
   const rolloverStr = toLocalDatetimeInputValue(dueBeforeMidnight, nowMidnight);
   assert.equal(rolloverStr, "2026-05-11T00:00");
   assert.equal(validateScheduleTimestamp(new Date(rolloverStr).getTime(), nowMidnight).valid, true);
 
-  // Already strictly future after truncation stays on exact minute
   const dueIn5m = new Date(2026, 4, 10, 14, 35, 45, 0).getTime();
   assert.equal(toLocalDatetimeInputValue(dueIn5m, nowSameMin), "2026-05-10T14:35");
 });
@@ -438,7 +431,6 @@ test("AI Cloud API presets cover Groq, OpenRouter, and xAI Grok with curated chi
   );
   assert.equal(getAiBackendBadgeLabel(null), "ZeroClaw");
 
-  // Strict HTTPS validation checks
   assert.equal(isValidHttpsApiBaseUrl("https://api.groq.com/openai/v1"), true);
   assert.equal(isValidHttpsApiBaseUrl("http://api.groq.com/openai/v1"), false);
   assert.equal(isValidHttpsApiBaseUrl("http://127.0.0.1:8080/v1"), false);
@@ -447,7 +439,6 @@ test("AI Cloud API presets cover Groq, OpenRouter, and xAI Grok with curated chi
   assert.equal(isValidHttpsApiBaseUrl("https://api.groq.com/openai/v1#frag"), false);
   assert.equal(isValidHttpsApiBaseUrl(""), false);
 
-  // Public keyless catalog detection & same-host guard
   assert.equal(isPublicCloudModelsProvider("https://openrouter.ai/api/v1"), true);
   assert.equal(isPublicCloudModelsProvider("https://api.groq.com/openai/v1"), false);
   assert.equal(isPublicCloudModelsProvider("https://api.x.ai/v1"), false);
@@ -475,13 +466,11 @@ test("ZeroClaw short model label, quick-switch backend preservation, and API key
     "very-long-model-identifier-…",
   );
 
-  // Picking a model keeps current backend (ZeroClaw stays ZeroClaw unless blocked by corporate relay).
   assert.equal(resolveQuickSwitchModelBackend("zeroclaw", false), "zeroclaw");
   assert.equal(resolveQuickSwitchModelBackend("zeroclaw", true), "cloud_api");
   assert.equal(resolveQuickSwitchModelBackend("cloud_api", false), "cloud_api");
   assert.equal(resolveQuickSwitchModelBackend(undefined, false), "cloud_api");
 
-  // Banner appears only when enabled + ZeroClaw + no API key + no local gateway + no relay block.
   assert.equal(
     needsZeroClawApiKeyLink(
       { enabled: true, backend: "zeroclaw", has_api_key: false, zeroclaw_gateway_url: "" },
@@ -578,7 +567,6 @@ test("parseAiSlashCommand matches exact commands, aliases, and rejects normal/un
   assert.deepEqual(parseAiSlashCommand("/skills"), { kind: "zeroclaw", command: "skills" });
   assert.deepEqual(parseAiSlashCommand("/status"), { kind: "zeroclaw", command: "status" });
 
-  // Non-commands, unknown slash commands, extra arguments, and multiline input return null
   assert.equal(parseAiSlashCommand(""), null);
   assert.equal(parseAiSlashCommand("   "), null);
   assert.equal(parseAiSlashCommand("/"), null);
@@ -628,7 +616,6 @@ test("filterAiSlashCommands filters composer autocomplete suggestions accurately
     ["/help"],
   );
 
-  // Optional isZeroClaw=false filters out ZeroClaw-only commands
   assert.deepEqual(
     filterAiSlashCommands("/", false).map((c) => c.cmd),
     ["/new", "/clear", "/model", "/help"],
@@ -638,7 +625,6 @@ test("filterAiSlashCommands filters composer autocomplete suggestions accurately
     ["/model"],
   );
 
-  // Non-slash, multiline, leading whitespace, or unmatched drafts return []
   assert.deepEqual(filterAiSlashCommands(""), []);
   assert.deepEqual(filterAiSlashCommands("hello"), []);
   assert.deepEqual(filterAiSlashCommands(" /new"), []);

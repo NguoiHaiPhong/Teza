@@ -189,7 +189,6 @@ export function MediaVideoPip({
         border: "1px solid var(--border-subtle)",
       }}
     >
-      {/* Draggable PiP header bar */}
       <div
         onPointerDown={startDrag}
         onDoubleClick={handleCycleSize}
@@ -270,7 +269,6 @@ export function MediaVideoPip({
         </div>
       </div>
 
-      {/* Video surface */}
       <div className="relative flex min-h-0 flex-1 items-center justify-center bg-black">
         <RelayVideo
           key={videoKey}
@@ -293,7 +291,6 @@ export function MediaVideoPip({
               try {
                 e.currentTarget.currentTime = video.initialTime;
               } catch {
-                // Ignore seek failures on streaming sources without duration
               }
             }
           }}
@@ -304,7 +301,6 @@ export function MediaVideoPip({
         />
       </div>
 
-      {/* 8-way resize handles */}
       {RESIZE_HANDLES.map(({ handle, className }) => (
         <div
           key={handle}

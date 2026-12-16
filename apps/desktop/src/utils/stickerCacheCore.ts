@@ -7,10 +7,6 @@ export interface SeedStickerCacheOptions {
   hydrated?: boolean;
 }
 
-/**
- * Returns true ONLY when a `StickerItem` carries real non-empty / positive animation or format
- * metadata — ignoring Rust's zero-initialized stub defaults (`total_frames: 0`, `ext: 0`, `""`).
- */
 export function hasStickerAnimMeta(item: StickerItem | null | undefined): boolean {
   if (!item) return false;
   return Boolean(
@@ -47,8 +43,6 @@ export function createStickerDetailCache(
       if (!item || !Number.isSafeInteger(item.id) || item.id <= 0) continue;
       const itemHasMeta = hasStickerAnimMeta(item);
       if (!explicitlyHydrated && !itemHasMeta) {
-        // Unhydrated stubs (e.g. zeroed `total_frames: 0, ext: 0` from `stickers_list`)
-        // must NOT populate or mark the cache as hydrated.
         continue;
       }
       const prev = stickerDetailCache.get(item.id);
@@ -75,7 +69,6 @@ export function createStickerDetailCache(
     if (!stickerId || !Number.isSafeInteger(stickerId) || stickerId <= 0) return null;
     const hit = stickerDetailCache.get(stickerId) ?? null;
     if (hit) {
-      // Refresh LRU order
       stickerDetailCache.delete(stickerId);
       stickerDetailCache.set(stickerId, hit);
     }

@@ -1,7 +1,3 @@
-//! `zalo-core` — Headless protocol, cryptography, session, and storage engine for `litechat`.
-//!
-//! Strictly decoupled from any GUI toolkit or local unauthenticated HTTP servers.
-
 pub mod ai;
 pub mod antigravity_acp;
 pub mod chat;

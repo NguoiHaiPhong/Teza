@@ -1,11 +1,3 @@
-/**
- * Client-side HD photo preparation matching Zalo PC `DEFAULT_SEND_PHOTO_CONFIG`.
- * Scales oversized images to fit within 2560x2560, converts non-JPEG/PNG formats
- * (WebP/BMP/HEIC/JFIF) to JPEG, and steps down JPEG quality until <= 5 MiB.
- * Gracefully falls back to pass-through in non-DOM environments (Node tests)
- * or if browser decoding fails so sending is never blocked.
- */
-
 export const MAX_PHOTO_DIMENSION = 2560;
 export const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 export const OPAQUE_PNG_JPEG_THRESHOLD_BYTES = 350 * 1024;
@@ -44,9 +36,6 @@ function hasAsciiAt(bytes: Uint8Array, offset: number, ascii: string): boolean {
   return true;
 }
 
-/**
- * Inspect magic bytes to identify common raster image formats.
- */
 export function detectImageFormatFromBytes(bytes: Uint8Array): DetectedImageFormat {
   if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     return "jpeg";
@@ -73,7 +62,6 @@ export function detectImageFormatFromBytes(bytes: Uint8Array): DetectedImageForm
   if (bytes.byteLength >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
     return "bmp";
   }
-  // ISO BMFF (HEIC / HEIF / AVIF): `....ftyp<brand>`
   if (bytes.byteLength >= 12 && hasAsciiAt(bytes, 4, "ftyp")) {
     const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]).toLowerCase();
     if (
@@ -94,9 +82,6 @@ export function detectImageFormatFromBytes(bytes: Uint8Array): DetectedImageForm
   return null;
 }
 
-/**
- * Detect image format from magic bytes first, then MIME type, then file extension.
- */
 export function detectImageFormat(
   bytes: Uint8Array,
   fileName: string,
@@ -126,10 +111,6 @@ export function detectImageFormat(
   return null;
 }
 
-/**
- * Returns `true` for GIF bytes/MIME/filenames so animated GIFs are never flattened
- * into static JPEGs by client-side photo preparation.
- */
 export function isAnimatedGifBytes(
   bytes: Uint8Array,
   fileName?: string,
@@ -148,9 +129,6 @@ export function isAnimatedGifBytes(
   return false;
 }
 
-/**
- * Proportionally scale dimensions so neither axis exceeds `maxDim`.
- */
 export function computeScaledDimensions(
   width: number,
   height: number,
@@ -179,9 +157,6 @@ export function computeScaledDimensions(
   };
 }
 
-/**
- * Replace a filename's extension with `.jpg` (or append `.jpg` if missing).
- */
 export function replaceExtensionWithJpg(fileName: string): string {
   const trimmed = (fileName || "").trim();
   if (!trimmed) return "photo.jpg";
@@ -196,10 +171,6 @@ export function replaceExtensionWithJpg(fileName: string): string {
   return `${trimmed}.jpg`;
 }
 
-/**
- * Returns `true` when an image is already JPEG or PNG, within the byte ceiling,
- * and within `maxDimension x maxDimension` so it can be uploaded untouched.
- */
 export function shouldPassThroughPhoto(params: PassThroughPhotoCheck): boolean {
   if (params.format !== "jpeg" && params.format !== "png") {
     return false;
@@ -273,7 +244,6 @@ async function decodeImageForCanvas(
             try {
               bitmap.close();
             } catch {
-              // Ignore close failures
             }
           },
         };
@@ -281,10 +251,8 @@ async function decodeImageForCanvas(
       try {
         bitmap.close();
       } catch {
-        // Ignore close failures
       }
     } catch {
-      // Fall through to HTMLImageElement fallback
     }
   }
 
@@ -343,17 +311,12 @@ function encodeCanvasAsJpeg(canvas: HTMLCanvasElement, quality: number): Promise
   });
 }
 
-/**
- * Read pixel dimensions directly from PNG IHDR or JPEG SOF header bytes in < 0.05ms,
- * avoiding a full `createImageBitmap` decode whenever an image can pass through untouched.
- */
 export function readImageDimensionsFromBytes(
   bytes: Uint8Array,
   format: DetectedImageFormat,
 ): { width: number; height: number } | null {
   if (!bytes || bytes.byteLength < 16) return null;
   if (format === "png") {
-    // PNG signature (8 bytes) + IHDR length (4) + "IHDR" (4) + width (4 BE) + height (4 BE)
     if (
       bytes.byteLength >= 24 &&
       bytes[0] === 0x89 &&
@@ -391,7 +354,6 @@ export function readImageDimensionsFromBytes(
       if (offset >= len) break;
       const marker = bytes[offset];
       offset += 1;
-      // Standalone markers without payload length (TEM, RST0..7, SOI, EOI)
       if (
         marker === 0x01 ||
         marker === 0xd8 ||
@@ -441,14 +403,12 @@ function canvasHasTransparency(
     const imgData = ctx.getImageData(0, 0, width, height);
     const data = imgData.data;
     const totalPixels = width * height;
-    // Sample up to ~16,384 pixels evenly across the image (< 2ms on Full HD / 2K).
     const stridePixels = Math.max(1, Math.floor(totalPixels / 16_384));
     for (let px = 0; px < totalPixels; px += stridePixels) {
       if (data[px * 4 + 3] < 250) {
         return true;
       }
     }
-    // Always verify the 4 corners as well.
     const corners = [
       0,
       width - 1,
@@ -466,17 +426,6 @@ function canvasHasTransparency(
   }
 }
 
-/**
- * Prepare raw image bytes for upload:
- * - Passes through non-images and GIFs untouched.
- * - Uses instant header parsing to pass through compliant JPEGs and small PNGs (<= 350 KiB)
- *   without decoding pixels.
- * - Compresses large opaque PNGs (> 350 KiB, such as pasted desktop screenshots) to high-quality
- *   JPEG when that saves >= 28% size, while preserving transparent PNGs losslessly.
- * - Scales oversized images proportionally and converts WebP/BMP/HEIC/oversized PNG/JPEG
- *   to JPEG using quality step-down `[0.92, 0.85, 0.78, 0.70]` until <= 5 MiB.
- * - Falls back gracefully to original bytes in Node or on any decode/canvas error.
- */
 export async function normalizePhotoBytesForUpload(
   bytes: Uint8Array,
   fileName: string,
@@ -493,8 +442,6 @@ export async function normalizePhotoBytesForUpload(
     return { bytes, fileName, normalized: false };
   }
 
-  // Fast header-only pass-through: skips expensive full-image `createImageBitmap` decode
-  // for compliant JPEGs and small crisp PNGs (<= 350 KiB).
   const headerDims = readImageDimensionsFromBytes(bytes, format);
   const tryOpaquePngCompress = shouldCompressLargePngCandidate(format, bytes.byteLength);
   if (
@@ -571,14 +518,12 @@ export async function normalizePhotoBytesForUpload(
     }
 
     if (withinStandardLimits && tryOpaquePngCompress) {
-      // Draw without white matte first to detect whether this large PNG truly uses alpha.
       ctx.clearRect(0, 0, target.width, target.height);
       ctx.drawImage(decoded.source, 0, 0, target.width, target.height);
       if (canvasHasTransparency(ctx, target.width, target.height)) {
         return { bytes, fileName, normalized: false, width, height };
       }
     } else {
-      // White matte background so transparent PNG/WebP images don't flatten to black in JPEG.
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, target.width, target.height);
       ctx.imageSmoothingEnabled = true;
@@ -600,7 +545,6 @@ export async function normalizePhotoBytesForUpload(
       return { bytes, fileName, normalized: false, width, height };
     }
 
-    // For compliant opaque PNGs, only convert to JPEG when it meaningfully reduces upload size.
     if (
       withinStandardLimits &&
       tryOpaquePngCompress &&
@@ -627,10 +571,6 @@ export async function normalizePhotoBytesForUpload(
   }
 }
 
-/**
- * Decode a `data:<mime>;base64,<payload>` URL into raw bytes and MIME type.
- * Returns `null` if the input is not a valid base64 data URL.
- */
 export function decodeBase64DataUrl(
   dataUrl: string,
 ): { bytes: Uint8Array; mimeType: string } | null {

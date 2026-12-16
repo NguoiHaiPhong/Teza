@@ -37,11 +37,9 @@ test("mergeSingleThreadDraft preserves concurrent drafts from other windows", ()
   const updated = JSON.parse(mergeSingleThreadDraft(existing, "t2", "Updated in popout"));
   assert.deepEqual(updated, { t1: "Draft from main", t2: "Updated in popout" });
 
-  // Clearing draft in popout removes only that thread's key
   const cleared = JSON.parse(mergeSingleThreadDraft(JSON.stringify(updated), "t2", "   "));
   assert.deepEqual(cleared, { t1: "Draft from main" });
 
-  // Corrupt JSON recovers gracefully
   const recovered = JSON.parse(mergeSingleThreadDraft("{broken", "t3", "Hello"));
   assert.deepEqual(recovered, { t3: "Hello" });
 });

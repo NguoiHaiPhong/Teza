@@ -206,7 +206,6 @@ export function createChatStore(): ChatStore {
       updated.is_pinned !== existing.is_pinned || updated.last_ts !== existing.last_ts;
 
     if (!orderKeyChanged) {
-      // O(1) in-place slot update without re-sorting
       const next = threads.slice();
       next[idx] = updated;
       threads = next;
@@ -339,7 +338,6 @@ export function createChatStore(): ChatStore {
         return report;
       }
 
-      // Discard stale envelopes from previous account epochs or out-of-order replays.
       if (envelope.epoch < deltaEpoch) {
         return report;
       }

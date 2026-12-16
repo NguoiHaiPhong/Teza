@@ -1,6 +1,3 @@
-//! Native Windows screen capture (multi-monitor + virtual desktop) and instant
-//! interactive region-snipping overlay encoded to PNG data URL or native clipboard.
-
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,7 +79,6 @@ impl Default for RegionOverlayLabels {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RegionCaptureDto {
     pub cancelled: bool,
-    /// `"attach"` | `"edit"` | `"copy"` | `"cancel"`
     pub action: String,
     pub data_url: Option<String>,
     pub width: u32,
@@ -176,7 +172,6 @@ pub enum SelectionHit {
     Handle(ResizeHandle),
 }
 
-/// Convert a 32-bit BGRA pixel buffer (Windows DIB) into opaque RGBA (`alpha = 255`).
 pub fn bgra_to_rgba_opaque(bgra: &[u8]) -> Result<Vec<u8>, String> {
     if !bgra.len().is_multiple_of(4) {
         return Err("Bộ đệm pixel BGRA không hợp lệ".into());
@@ -192,7 +187,6 @@ pub fn bgra_to_rgba_opaque(bgra: &[u8]) -> Result<Vec<u8>, String> {
     Ok(rgba)
 }
 
-/// Crop a sub-rectangle from a top-down 32-bit BGRA buffer directly into opaque RGBA.
 pub fn crop_bgra_to_rgba(
     bgra: &[u8],
     src_w: u32,
@@ -242,13 +236,11 @@ pub fn crop_bgra_to_rgba(
     Ok((crop_w, crop_h, rgba))
 }
 
-/// Produce a ~50%-darkened BGRA buffer for the frozen overlay veil in one fast pass.
 pub fn dim_bgra_pixels(src_bgra: &[u8], dst_bgra: &mut [u8]) {
     let len = src_bgra.len().min(dst_bgra.len()) & !3usize;
     let (src_chunks, _) = src_bgra[..len].as_chunks::<4>();
     let (dst_chunks, _) = dst_bgra[..len].as_chunks_mut::<4>();
     for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-        // ~46% brightness gives strong contrast for the crisp bright selection cutout.
         d[0] = ((s[0] as u16 * 118) >> 8) as u8;
         d[1] = ((s[1] as u16 * 118) >> 8) as u8;
         d[2] = ((s[2] as u16 * 118) >> 8) as u8;
@@ -256,8 +248,6 @@ pub fn dim_bgra_pixels(src_bgra: &[u8], dst_bgra: &mut [u8]) {
     }
 }
 
-/// Find the monitor containing virtual-screen coordinate `(screen_x, screen_y)`,
-/// falling back to the nearest monitor by clamped distance, then primary/index 0.
 pub fn find_monitor_at_point(
     monitors: &[MonitorInfoDto],
     screen_x: i32,
@@ -288,7 +278,6 @@ pub fn find_monitor_at_point(
         .or(Some(0))
 }
 
-/// Compute the floating action toolbar rectangle, guaranteed to stay inside `monitor_bounds`.
 pub fn compute_toolbar_rect(
     sel: PixelRect,
     monitor_bounds: PixelRect,
@@ -316,7 +305,6 @@ pub fn compute_toolbar_rect(
     PixelRect::new(left, top, left + toolbar_w, top + toolbar_h)
 }
 
-/// Compute the live `W × H` pixel badge position, guaranteed to stay inside `monitor_bounds`.
 pub fn compute_size_badge_pos(
     sel: PixelRect,
     monitor_bounds: PixelRect,
@@ -339,7 +327,6 @@ pub fn compute_size_badge_pos(
     (x, y)
 }
 
-/// Hit-test the 8 resize handles and interior move region of a finalized selection box.
 pub fn hit_test_selection_handle(sel: PixelRect, x: i32, y: i32, radius: i32) -> SelectionHit {
     let r = radius.max(4);
     let mx = (sel.left + sel.right) / 2;
@@ -366,7 +353,6 @@ pub fn hit_test_selection_handle(sel: PixelRect, x: i32, y: i32, radius: i32) ->
     }
 }
 
-/// Apply a handle drag delta to a starting selection rectangle, keeping it within `bounds`.
 pub fn apply_resize_handle(
     start: PixelRect,
     handle: ResizeHandle,
@@ -420,7 +406,6 @@ pub fn apply_resize_handle(
     out
 }
 
-/// Move a selection rectangle by `(dx, dy)` while keeping its exact size inside `bounds`.
 pub fn apply_move_rect(start: PixelRect, dx: i32, dy: i32, bounds: PixelRect) -> PixelRect {
     let w = start.width().min(bounds.width()).max(1);
     let h = start.height().min(bounds.height()).max(1);
@@ -431,7 +416,6 @@ pub fn apply_move_rect(start: PixelRect, dx: i32, dy: i32, bounds: PixelRect) ->
     PixelRect::new(left, top, left + w, top + h)
 }
 
-/// Encode an RGBA buffer as lossless PNG bytes.
 pub fn encode_rgba_png_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
         return Err("Kích thước ảnh chụp màn hình vượt giới hạn cho phép".into());
@@ -460,14 +444,11 @@ pub fn encode_rgba_png_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec
     Ok(png_bytes)
 }
 
-/// Encode an RGBA buffer as a lossless `data:image/png;base64,...` URI.
 pub fn encode_rgba_png_data_url(width: u32, height: u32, rgba: &[u8]) -> Result<String, String> {
     let png_bytes = encode_rgba_png_bytes(width, height, rgba)?;
     Ok(format!("data:image/png;base64,{}", B64.encode(&png_bytes)))
 }
 
-/// Bilinear 2x upscale for small RGBA screenshots before Windows WinRT OCR so small UI fonts
-/// recognize accurately.
 pub fn upscale_rgba_2x(width: u32, height: u32, rgba: &[u8]) -> (u32, u32, Vec<u8>) {
     if width == 0 || height == 0 {
         return (width, height, rgba.to_vec());
@@ -521,9 +502,6 @@ pub fn upscale_rgba_2x(width: u32, height: u32, rgba: &[u8]) -> (u32, u32, Vec<u
     (dst_w, dst_h, out)
 }
 
-/// Write a top-down 32-bit BGRA desktop buffer into a standard lossless 24-bit bottom-up BMP file.
-/// Uncompressed BMP skips zlib compression (~2-4ms for 1080p) and preserves exact pixel colors
-/// for the overlay magnifier loupe.
 pub fn write_topdown_bgra_as_bmp(
     width: u32,
     height: u32,
@@ -555,21 +533,19 @@ pub fn write_topdown_bgra_as_bmp(
         .map_err(|_| "Kích thước dữ liệu BMP vượt giới hạn".to_string())?;
 
     let mut buf = Vec::with_capacity(file_size);
-    // BITMAPFILEHEADER (14 bytes)
     buf.extend_from_slice(b"BM");
     buf.extend_from_slice(&file_size_u32.to_le_bytes());
     buf.extend_from_slice(&0u32.to_le_bytes());
     buf.extend_from_slice(&54u32.to_le_bytes());
-    // BITMAPINFOHEADER (40 bytes)
     buf.extend_from_slice(&40u32.to_le_bytes());
     buf.extend_from_slice(&(width as i32).to_le_bytes());
-    buf.extend_from_slice(&(height as i32).to_le_bytes()); // positive = standard bottom-up
-    buf.extend_from_slice(&1u16.to_le_bytes()); // planes
-    buf.extend_from_slice(&24u16.to_le_bytes()); // 24-bit BGR
-    buf.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    buf.extend_from_slice(&(height as i32).to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&24u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
     buf.extend_from_slice(&pixel_size_u32.to_le_bytes());
-    buf.extend_from_slice(&2835i32.to_le_bytes()); // 72 DPI X
-    buf.extend_from_slice(&2835i32.to_le_bytes()); // 72 DPI Y
+    buf.extend_from_slice(&2835i32.to_le_bytes());
+    buf.extend_from_slice(&2835i32.to_le_bytes());
     buf.extend_from_slice(&0u32.to_le_bytes());
     buf.extend_from_slice(&0u32.to_le_bytes());
 
@@ -595,8 +571,6 @@ const CAPTURE_JPEG_QUALITY: u8 = 92;
 
 static CAPTURE_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Downscale an RGBA buffer proportionally using bilinear interpolation when either dimension
-/// exceeds `max_dim`, keeping desktop captures sharp and within Zalo's 2560px HD photo limit.
 pub fn downscale_rgba_if_needed(
     width: u32,
     height: u32,
@@ -652,9 +626,6 @@ pub fn downscale_rgba_if_needed(
     (dst_w, dst_h, std::borrow::Cow::Owned(out))
 }
 
-/// Encode an opaque desktop screenshot RGBA buffer into an optimized upload-ready payload:
-/// JPEG (Q92, max 2560px) for full/medium screenshots so Zalo chunked upload takes 1-2 chunks,
-/// or lossless PNG for small crops (`<= 400k` px).
 pub fn encode_rgba_optimized_bytes(
     width: u32,
     height: u32,
@@ -734,7 +705,6 @@ fn prune_stale_capture_files(dir: &std::path::Path) {
     }
 }
 
-/// Write an optimized screenshot directly to `out_dir`, bypassing WebView Base64 IPC round-trips.
 pub fn write_rgba_optimized_capture_file(
     width: u32,
     height: u32,
@@ -774,8 +744,6 @@ pub fn capture_screen(
     }
 }
 
-/// Capture the entire virtual desktop into a fast uncompressed BMP file alongside monitor
-/// metadata and front-to-back visible window bounds for smart window snapping.
 pub fn capture_virtual_desktop_snapshot(
     capture_dir: &std::path::Path,
     exclude_hwnds: &[usize],
@@ -791,8 +759,6 @@ pub fn capture_virtual_desktop_snapshot(
     }
 }
 
-/// Position a window at exact physical virtual-screen coordinates as `HWND_TOPMOST` and give it
-/// immediate keyboard focus (for pixel-accurate multi-monitor capture overlay).
 pub fn position_overlay_window_physical(hwnd: Option<usize>, x: i32, y: i32, w: i32, h: i32) {
     #[cfg(target_os = "windows")]
     {
@@ -810,7 +776,6 @@ pub fn position_overlay_window_physical(hwnd: Option<usize>, x: i32, y: i32, w: 
     }
 }
 
-/// Position a floating pinned screenshot window at exact physical coordinates as `HWND_TOPMOST`.
 pub fn position_pin_window_physical(hwnd: Option<usize>, x: i32, y: i32, w: i32, h: i32) {
     #[cfg(target_os = "windows")]
     {
@@ -828,7 +793,6 @@ pub fn position_pin_window_physical(hwnd: Option<usize>, x: i32, y: i32, w: i32,
     }
 }
 
-/// Resize an existing window cleanly in physical pixels without changing its top-left origin.
 pub fn resize_window_physical(hwnd: Option<usize>, w: i32, h: i32) {
     #[cfg(target_os = "windows")]
     {
@@ -846,7 +810,6 @@ pub fn resize_window_physical(hwnd: Option<usize>, w: i32, h: i32) {
     }
 }
 
-/// Handle for the OS-level Windows global screenshot hotkey listener thread
 pub const DEFAULT_CAPTURE_HIDE_HOTKEY: &str = "Ctrl+Shift+S";
 pub const DEFAULT_CAPTURE_INCLUDE_HOTKEY: &str = "Ctrl+Alt+D";
 
@@ -856,9 +819,6 @@ pub struct ParsedHotkeySpec {
     pub vk: u32,
 }
 
-/// Parse a user-facing hotkey string (e.g. `"Ctrl+Shift+S"`, `"Ctrl+Alt+D"`, `"Ctrl+F1"`) into
-/// Win32 `RegisterHotKey` modifier flags + virtual key code + canonical display label.
-/// Returns `Ok(None)` when empty (disabled).
 pub fn parse_capture_hotkey_spec(raw: &str) -> Result<Option<(ParsedHotkeySpec, String)>, String> {
     const MOD_ALT_FLAG: u32 = 0x0001;
     const MOD_CONTROL_FLAG: u32 = 0x0002;
@@ -949,7 +909,6 @@ pub fn parse_capture_hotkey_spec(raw: &str) -> Result<Option<(ParsedHotkeySpec, 
     )))
 }
 
-/// Handle for the OS-level Windows global screenshot hotkey listener thread.
 pub struct GlobalCaptureHotkeys {
     #[cfg(target_os = "windows")]
     thread_id: std::sync::atomic::AtomicU32,
@@ -1008,9 +967,6 @@ impl Drop for GlobalCaptureHotkeys {
     }
 }
 
-/// Best-effort Win32 foreground + keyboard focus activation for a window HWND.
-/// Uses `AttachThreadInput` when another thread currently owns the foreground so Windows'
-/// foreground lock does not silently drop keyboard focus after hiding/showing windows.
 pub fn force_focus_window(hwnd: Option<usize>) {
     #[cfg(target_os = "windows")]
     {
@@ -1028,8 +984,6 @@ pub fn force_focus_window(hwnd: Option<usize>) {
     }
 }
 
-/// Freeze the entire virtual desktop across all monitors and launch the native
-/// interactive region-selection overlay.
 pub fn capture_screen_region(
     labels: RegionOverlayLabels,
     capture_dir: Option<std::path::PathBuf>,
@@ -1609,7 +1563,6 @@ mod win32 {
                 return 1;
             }
 
-            // Skip cloaked UWP/virtual-desktop background windows.
             if let Some(dwm_fn) = ctx.dwm_get_attr {
                 let mut cloaked: u32 = 0;
                 if dwm_fn(
@@ -1624,7 +1577,6 @@ mod win32 {
                 }
             }
 
-            // Skip desktop shell container windows (Progman / WorkerW) so empty desktop shows full monitor.
             let mut cls_buf = [0u16; 64];
             let cls_len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
             if cls_len > 0 {
@@ -1670,7 +1622,6 @@ mod win32 {
                 String::new()
             };
 
-            // Avoid duplicate identical bounds from helper/wrapper windows.
             if ctx
                 .out
                 .iter()
@@ -1763,7 +1714,7 @@ mod win32 {
             bmi_header: BitmapInfoHeader {
                 bi_size: size_of::<BitmapInfoHeader>() as u32,
                 bi_width: vw,
-                bi_height: -vh, // top-down DIB
+                bi_height: -vh,
                 bi_planes: 1,
                 bi_bit_count: 32,
                 bi_compression: BI_RGB,
@@ -1861,7 +1812,6 @@ mod win32 {
             .name("teza-capture-hotkeys".into())
             .spawn(move || unsafe {
                 let tid = GetCurrentThreadId();
-                // Force creation of this thread's Win32 message queue before registering hotkeys.
                 let mut init_msg = Msg::default();
                 PeekMessageW(&mut init_msg, null_mut(), 0, 0, 0);
 
@@ -2243,7 +2193,7 @@ mod win32 {
             bmi_header: BitmapInfoHeader {
                 bi_size: size_of::<BitmapInfoHeader>() as u32,
                 bi_width: width as i32,
-                bi_height: -(height as i32), // top-down DIB
+                bi_height: -(height as i32),
                 bi_planes: 1,
                 bi_bit_count: 32,
                 bi_compression: BI_RGB,
@@ -2283,10 +2233,6 @@ mod win32 {
             active_monitor_index,
         })
     }
-
-    // =========================================================================
-    // Interactive multi-monitor native Win32 region selector
-    // =========================================================================
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum OverlayAction {
@@ -2488,7 +2434,7 @@ mod win32 {
             0,
             0,
             0,
-            1, // DEFAULT_CHARSET
+            1,
             0,
             0,
             CLEARTYPE_QUALITY,
@@ -2518,14 +2464,12 @@ mod win32 {
 
     unsafe fn paint_overlay(state: &OverlayState, paint_dc: *mut c_void) {
         let dc = state.back_dc;
-        // 1. Copy pre-dimmed virtual desktop to backbuffer.
         BitBlt(dc, 0, 0, state.vw, state.vh, state.dim_dc, 0, 0, SRCCOPY);
 
         if let Some(sel) = state.selection {
             let sw = sel.width();
             let sh = sel.height();
             if sw > 0 && sh > 0 {
-                // 2. Blit crisp full-brightness original pixels inside the selection.
                 BitBlt(
                     dc,
                     sel.left,
@@ -2538,7 +2482,6 @@ mod win32 {
                     SRCCOPY,
                 );
 
-                // 3. Draw crisp 2px blue selection border.
                 let (_, scale, _) = state.monitor_client_rect_and_scale(sel.left, sel.top);
                 let border_w = ((2.0 * scale).round() as i32).max(2);
                 let pen = GdiObjGuard(CreatePen(PS_SOLID, border_w, rgb(0, 104, 255)));
@@ -2557,7 +2500,6 @@ mod win32 {
                 SelectObject(dc, prev_brush);
                 SelectObject(dc, prev_pen);
 
-                // 4. Draw 8 white-filled blue-bordered resize handles when finalized.
                 if state.drag == DragMode::None {
                     let hr = ((4.0 * scale).round() as i32).max(4);
                     let mx = (sel.left + sel.right) / 2;
@@ -2592,7 +2534,6 @@ mod win32 {
                     }
                 }
 
-                // 5. Draw live pixel dimension badge clamped inside the monitor.
                 let (mon_rect, badge_scale, _) =
                     state.monitor_client_rect_and_scale(sel.left, sel.top);
                 let s = |v: i32| ((v as f32) * badge_scale).round() as i32;
@@ -2611,7 +2552,6 @@ mod win32 {
                 draw_centered_text(dc, badge_rect, &badge_text, rgb(241, 245, 249), s(13));
             }
 
-            // 6. Draw floating action toolbar when selection is finalized.
             if let Some(tb) = state.toolbar_rect {
                 let (_, tb_scale, _) = state.monitor_client_rect_and_scale(tb.left, tb.top);
                 let s = |v: i32| ((v as f32) * tb_scale).round() as i32;
@@ -2669,12 +2609,10 @@ mod win32 {
                 }
             }
         } else {
-            // Idle phase: draw crisp crosshair guides & monitor-local instruction pill.
             let (mon_rect, scale, mon_idx) =
                 state.monitor_client_rect_and_scale(state.cursor_x, state.cursor_y);
             let s = |v: i32| ((v as f32) * scale).round() as i32;
 
-            // Crosshair guide lines constrained to the active monitor.
             let guide_pen = GdiObjGuard(CreatePen(PS_DOT, 1, rgb(96, 165, 250)));
             let prev_pen = SelectObject(dc, guide_pen.0);
             SetBkMode(dc, TRANSPARENT);
@@ -2684,7 +2622,6 @@ mod win32 {
             LineTo(dc, mon_rect.right, state.cursor_y);
             SelectObject(dc, prev_pen);
 
-            // Hint pill centered near top of the active monitor under the cursor.
             let hint_text = if state.monitors.len() > 1 {
                 if let Some(idx) = mon_idx {
                     let m = &state.monitors[idx];
@@ -2723,7 +2660,6 @@ mod win32 {
             draw_centered_text(dc, pill_rect, &hint_text, rgb(241, 245, 249), s(14));
         }
 
-        // Blit composed backbuffer to window DC in one zero-flicker transfer.
         BitBlt(paint_dc, 0, 0, state.vw, state.vh, dc, 0, 0, SRCCOPY);
     }
 
@@ -2896,7 +2832,6 @@ mod win32 {
                         }
                     }
 
-                    // Start a fresh drag selection.
                     state.drag = DragMode::Drawing {
                         start_x: x,
                         start_y: y,
@@ -2989,7 +2924,6 @@ mod win32 {
                             return 0;
                         }
                     } else {
-                        // Double-click in Idle captures the entire active monitor directly into the editor.
                         let (mon_rect, _, _) = state.monitor_client_rect_and_scale(x, y);
                         state.drag = DragMode::None;
                         state.selection = Some(mon_rect);
@@ -3112,7 +3046,7 @@ mod win32 {
             bmi_header: BitmapInfoHeader {
                 bi_size: size_of::<BitmapInfoHeader>() as u32,
                 bi_width: vw,
-                bi_height: -vh, // top-down DIB
+                bi_height: -vh,
                 bi_planes: 1,
                 bi_bit_count: 32,
                 bi_compression: BI_RGB,
@@ -3204,7 +3138,6 @@ mod win32 {
         let dim_slice = unsafe { std::slice::from_raw_parts_mut(dim_bits_ptr as *mut u8, byte_len) };
         dim_bgra_pixels(orig_slice, dim_slice);
 
-        // Initial cursor position in overlay client coords.
         let mut cursor_pt = Point::default();
         unsafe {
             GetCursorPos(&mut cursor_pt);
@@ -3276,7 +3209,6 @@ mod win32 {
 
         unsafe {
             set_window_userdata(hwnd, (&mut *state as *mut OverlayState) as isize);
-            // Explicitly span the entire virtual screen across all monitors (including negative X/Y).
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST as *mut c_void,
@@ -3286,17 +3218,10 @@ mod win32 {
                 vh,
                 SWP_SHOWWINDOW,
             );
-            // After hiding Teza's main window, Windows transfers foreground ownership to whatever
-            // window was underneath; attach thread input briefly so the overlay immediately gets
-            // real keyboard focus (Esc / Ctrl+A / Enter work without clicking first).
             force_foreground_focus(hwnd);
-            // Register a temporary overlay-scoped Esc hotkey as an ironclad fallback in case an
-            // elevated (Admin) window was behind Teza and UIPI blocked AttachThreadInput.
             let esc_hotkey_registered = RegisterHotKey(hwnd, HOTKEY_ESC_ID, 0, VK_ESCAPE as u32) != 0;
             UpdateWindow(hwnd);
 
-            // Drain any stale WM_QUIT queued on this reused Tokio blocking worker thread
-            // before entering GetMessageW so the overlay never exits prematurely.
             drain_thread_wm_quit();
 
             let mut msg = Msg::default();
@@ -3314,7 +3239,6 @@ mod win32 {
             ReleaseCapture();
             set_window_userdata(hwnd, 0);
             DestroyWindow(hwnd);
-            // Leave the worker thread's Win32 message queue clean before returning it to the pool.
             drain_thread_wm_quit();
         }
 
@@ -3429,14 +3353,12 @@ mod tests {
 
     #[test]
     fn optimized_screenshot_encoder_uses_png_for_small_crops_and_jpeg_for_large_captures() {
-        // Small crop (100x100 = 10k px <= 400k threshold) -> crisp lossless PNG
         let small_rgba = vec![200u8; 100 * 100 * 4];
         let (small_bytes, small_ext, sw, sh) =
             encode_rgba_optimized_bytes(100, 100, &small_rgba).unwrap();
         assert_eq!((small_ext, sw, sh), ("png", 100, 100));
         assert!(small_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-        // Large screenshot (1000x600 = 600k px > 400k threshold) -> high-quality JPEG Q92
         let mut large_rgba = vec![0u8; 1000 * 600 * 4];
         for (idx, px) in large_rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px[0] = (idx % 251) as u8;
@@ -3449,7 +3371,6 @@ mod tests {
         assert_eq!((large_ext, lw, lh), ("jpg", 1000, 600));
         assert!(large_bytes.starts_with(&[0xff, 0xd8, 0xff]));
 
-        // Downscaling preserves aspect ratio within max_dim
         let oversized = vec![128u8; 3200 * 1600 * 4];
         let (dw, dh, scaled) = downscale_rgba_if_needed(3200, 1600, &oversized, 2560);
         assert_eq!((dw, dh), (2560, 1280));
@@ -3458,7 +3379,6 @@ mod tests {
 
     #[test]
     fn crop_bgra_to_rgba_extracts_exact_subrect_and_dim_darkens() {
-        // 3x2 BGRA image where pixel (x, y) has B=x*10, G=y*50, R=200
         let mut bgra = Vec::new();
         for y in 0..2u8 {
             for x in 0..3u8 {
@@ -3471,8 +3391,8 @@ mod tests {
         assert_eq!(
             rgba,
             vec![
-                200, 0, 10, 255, 200, 0, 20, 255, // row 0: x=1, x=2
-                200, 50, 10, 255, 200, 50, 20, 255, // row 1: x=1, x=2
+                200, 0, 10, 255, 200, 0, 20, 255,
+                200, 50, 10, 255, 200, 50, 20, 255,
             ]
         );
 
@@ -3507,10 +3427,8 @@ mod tests {
 
         assert_eq!(find_monitor_at_point(&monitors, 500, 500), Some(0));
         assert_eq!(find_monitor_at_point(&monitors, -1000, 600), Some(1));
-        // Dead-zone above monitor 2 at (-1000, 50) snaps to nearest monitor (index 1).
         assert_eq!(find_monitor_at_point(&monitors, -1000, 50), Some(1));
 
-        // Toolbar anchored near bottom edge of monitor 2 flips above selection.
         let mon2_bounds = PixelRect::new(0, 200, 1920, 1280);
         let sel_near_bottom = PixelRect::new(100, 1100, 600, 1270);
         let tb = compute_toolbar_rect(sel_near_bottom, mon2_bounds, 340, 42, 10);
@@ -3550,7 +3468,6 @@ mod tests {
             fn PostQuitMessage(n_exit_code: i32);
         }
 
-        // Run on a dedicated worker thread so we never touch the test runner thread's queue.
         let (first_drain, second_drain) = std::thread::spawn(|| unsafe {
             PostQuitMessage(0);
             let first = win32::drain_thread_wm_quit();
@@ -3566,11 +3483,8 @@ mod tests {
 
     #[test]
     fn write_topdown_bgra_as_bmp_emits_valid_padded_24bit_bmp_and_upscale_2x() {
-        // 3x2 BGRA image (row_bytes = 9 -> padded to 12 bytes per row)
         let bgra: Vec<u8> = vec![
-            // top row y=0: (B,G,R,A)
             10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255,
-            // bottom row y=1:
             1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255,
         ];
         let tmp = std::env::temp_dir().join(format!("teza-bmp-test-{}.bmp", std::process::id()));
@@ -3580,9 +3494,7 @@ mod tests {
 
         assert_eq!(&bytes[0..2], b"BM");
         assert_eq!(bytes.len(), 54 + 12 * 2);
-        // Bottom-up BMP writes y=1 first at offset 54, followed by 3 zero pad bytes
         assert_eq!(&bytes[54..66], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0]);
-        // Top row y=0 comes second at offset 66
         assert_eq!(&bytes[66..78], &[10, 20, 30, 40, 50, 60, 70, 80, 90, 0, 0, 0]);
 
         let rgba = bgra_to_rgba_opaque(&bgra).unwrap();

@@ -1,16 +1,8 @@
-//! Static linkage anchor for SQLite3MultipleCiphers (`sqlite3mc`).
-//!
-//! Dependent crates link `rusqlite` with `features = ["in_gecko"]` (skipping `libsqlite3-sys`'s
-//! stock `sqlite3.c`) and depend on `teza-sqlite3mc` so every `sqlite3_*` symbol resolves to the
-//! bundled `sqlite3mc` amalgamation compiled with FTS5 and ChaCha20-Poly1305 page encryption.
-
 extern "C" {
     fn sqlite3_libversion() -> *const std::ffi::c_char;
 }
 
-/// Returns the linked SQLite version string (ensuring the static archive is never dead-stripped).
 pub fn sqlite_version() -> &'static str {
-    // SAFETY: `sqlite3_libversion()` returns a static null-terminated UTF-8 string.
     unsafe {
         std::ffi::CStr::from_ptr(sqlite3_libversion())
             .to_str()
@@ -18,7 +10,6 @@ pub fn sqlite_version() -> &'static str {
     }
 }
 
-/// Format a 32-byte (256-bit) raw key as a `sqlite3mc` `raw:<64-hex>` literal for `PRAGMA key`.
 pub fn format_raw_hex_key(key: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(4 + 64);
@@ -62,7 +53,6 @@ mod tests {
         let wrong_key = [0x99u8; 32];
         let secret_needle = "TEZA_SUPER_SECRET_VN_MESSAGE_991188";
 
-        // 1. Create an unencrypted legacy v4 DB (to verify coexistence & migration readability)
         {
             let legacy = Connection::open(&plain_v4_path).unwrap();
             legacy
@@ -70,7 +60,6 @@ mod tests {
                 .unwrap();
         }
 
-        // 2. Create encrypted meta.db + encrypted history_v5.db with WAL + on-disk FTS5
         {
             let hist = Connection::open(&hist_path).unwrap();
             apply_chacha20_key(&hist, &key);
@@ -105,7 +94,6 @@ mod tests {
             .unwrap();
         }
 
-        // 3. Verify ZERO plaintext bytes exist anywhere in meta.db, history_v5.db, or their -wal files!
         for p in [&meta_path, &hist_path] {
             let bytes = std::fs::read(p).unwrap();
             assert!(!bytes.starts_with(b"SQLite format 3\0"), "header must be encrypted for {}", p.display());
@@ -125,7 +113,6 @@ mod tests {
             }
         }
 
-        // 4. Wrong key MUST fail to read
         {
             let bad = Connection::open(&hist_path).unwrap();
             apply_chacha20_key(&bad, &wrong_key);
@@ -135,8 +122,6 @@ mod tests {
             );
         }
 
-        // 5. Reopen with correct key + ATTACH encrypted history_v5.db onto encrypted meta.db,
-        //    query persistent on-disk FTS5 immediately (0 ms warmup!) AND open a concurrent RO WAL reader!
         {
             let main_conn = Connection::open(&meta_path).unwrap();
             apply_chacha20_key(&main_conn, &key);
@@ -162,7 +147,6 @@ mod tests {
                 .unwrap();
             assert_eq!(hit_id, "m1");
 
-            // Concurrent read-only WAL reader with ATTACH
             let ro_conn = Connection::open_with_flags(
                 &meta_path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -186,7 +170,6 @@ mod tests {
             assert_eq!(ro_hit, "m1");
         }
 
-        // 6. Legacy plaintext v4 DB still opens cleanly without PRAGMA key
         {
             let legacy = Connection::open(&plain_v4_path).unwrap();
             let val: String = legacy

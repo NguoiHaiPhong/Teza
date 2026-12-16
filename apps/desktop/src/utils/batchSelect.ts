@@ -19,7 +19,6 @@ function isDownloadableMediaMessage(msg: MessageDto, normalizedUrl: string): boo
   if (isExternalLinkMessage(msg)) return false;
   if (isExternalWebPageUrl(normalizedUrl)) return false;
 
-  // Rust `save_remote_files_batch` supports `http(s)://`, `teza-media`, and `data:` URLs (not raw `blob:` URLs).
   const hasValidUrl = isRemoteMediaUrl(normalizedUrl) || isDataUrl(normalizedUrl);
   if (!hasValidUrl) return false;
 
@@ -66,10 +65,6 @@ function defaultBatchFileName(msg: MessageDto, index: number): string {
   return `file_${index + 1}`;
 }
 
-/**
- * Collect downloadable media/file items (photos, videos, files, voice, doodles)
- * from selected chat messages for `bridge.saveRemoteFilesBatch`.
- */
 export function collectDownloadableBatchItems(
   selectedMessages: ReadonlyArray<MessageDto>,
 ): BatchSaveFileItemInput[] {

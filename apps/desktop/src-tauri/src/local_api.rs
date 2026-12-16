@@ -1,18 +1,3 @@
-//! Opt-in Local Automation HTTP/1.1 API server (Item #3).
-//!
-//! Security-by-default architecture:
-//! - Disabled by default (`enabled: false`), persisted atomically in `<data_dir>/local_api.json`.
-//! - Binds **STRICTLY** to `127.0.0.1:<port>` (never `0.0.0.0` or wildcard interfaces).
-//! - Pure-Tokio minimal HTTP/1.1 handler with strict DoS caps (8 KiB headers, 64 KiB body,
-//!   5s total read timeout, `Connection: close` per request, bounded concurrency).
-//! - DNS rebinding protection (`Host` allowlist for loopback/localhost only).
-//! - Browser CSRF protection (blocks any `Origin` header and any `Sec-Fetch-Site` != `none`;
-//!   never emits CORS headers).
-//! - Mandatory `Authorization: Bearer <token>` on ALL endpoints (including `/v1/health`).
-//! - Fine-grained scopes (`read_threads`, `send`, `schedule`), `allowed_thread_ids` enforcement,
-//!   per-client sliding-window rate limiting + global anti-spam send spacing (`429 Retry-After`),
-//!   24h `Idempotency-Key` replay cache, and persistent audit logging.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -52,19 +37,13 @@ const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const MAX_MESSAGE_TEXT_CHARS: usize = 4_000;
 const MAX_THREAD_ID_CHARS: usize = 128;
-/// Cap raw client idempotency keys at 118 UTF-8 bytes so prepending `"schedule:"` (+9B)
-/// or `"send:"` (+5B) stays strictly within `store::put_api_idempotency`'s 128-byte limit.
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 118;
 const MAX_BEARER_TOKEN_BYTES: usize = 512;
 const IDEMPOTENCY_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
-/// Maximum schedule horizon (5 years in milliseconds) accepted by `POST /v1/messages/schedule`.
 const MAX_SCHEDULE_FUTURE_MS: i64 = 5 * 365 * 24 * 3_600 * 1_000;
-/// Cap unauthenticated 401/403 audit log writes per minute so floods cannot evict valid history.
 const MAX_UNAUTH_AUDIT_PER_MIN: usize = 20;
-/// Cap logged HTTP request paths in audit entries to 256 UTF-8 characters.
 const MAX_AUDIT_PATH_CHARS: usize = 256;
-/// Security-sensitive HTTP headers that MUST NOT appear more than once in a request.
 const SINGLE_VALUE_SECURITY_HEADERS: [&str; 6] = [
     "host",
     "content-length",
@@ -82,7 +61,6 @@ fn default_min_send_interval_ms() -> u64 {
     DEFAULT_MIN_SEND_INTERVAL_MS
 }
 
-/// Persisted Local Automation API configuration (`<data_dir>/local_api.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalApiConfig {
     #[serde(default)]
@@ -146,7 +124,6 @@ impl LocalApiConfig {
     }
 }
 
-/// Live status snapshot returned to the frontend Settings UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalApiStatusDto {
     pub enabled: bool,
@@ -158,8 +135,6 @@ pub struct LocalApiStatusDto {
     pub last_error: Option<String>,
 }
 
-/// Sanitized schedule payload returned by Local API endpoints (redacts local filesystem
-/// `attachment_path` and exposes boolean `has_attachment` instead).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ApiScheduledMessageDto {
     id: String,
@@ -211,7 +186,6 @@ impl From<ScheduledMessageDto> for ApiScheduledMessageDto {
     }
 }
 
-/// Standard FIPS 180-4 SHA-256 hex digest used for canonical idempotency payload hashing.
 fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -299,8 +273,6 @@ fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-/// RAII guard preventing concurrent requests with the same `(client_id, scoped_key)`
-/// from racing past idempotency replay checks.
 struct InFlightIdempotencyGuard {
     set: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
     key: (String, String),
@@ -438,7 +410,6 @@ impl RateLimiterState {
         }
         queue.push_back(now);
 
-        // Periodic hygiene so revoked client IDs don't accumulate indefinitely.
         if self.per_client.len() > 256 {
             self.per_client.retain(|_, q| {
                 q.back()
@@ -471,8 +442,6 @@ impl RateLimiterState {
     }
 }
 
-/// Manages lifecycle, Kill Switch, configuration persistence, and in-memory rate limiting
-/// for the Local Automation HTTP/1.1 API server.
 pub struct LocalApiManager {
     config_path: PathBuf,
     config: Arc<Mutex<LocalApiConfig>>,
@@ -484,12 +453,10 @@ pub struct LocalApiManager {
 }
 
 impl LocalApiManager {
-    /// Construct a manager backed by `<data_dir>/local_api.json`.
     pub fn new(paths: &StoragePaths) -> Self {
         Self::from_config_path(LocalApiConfig::config_path(paths))
     }
 
-    /// Construct a manager backed by an explicit config file path.
     pub fn from_config_path(config_path: PathBuf) -> Self {
         let loaded = LocalApiConfig::load_from_file(&config_path);
         Self {
@@ -507,7 +474,6 @@ impl LocalApiManager {
         self.config.lock().await.clone()
     }
 
-    /// Return current status including live bound address, last error, and count of enabled API clients.
     pub async fn status(&self, store_arc: &Arc<Mutex<MessageStore>>) -> LocalApiStatusDto {
         let cfg = self.config.lock().await.clone();
         let (running, bound_addr, port) = {
@@ -541,7 +507,6 @@ impl LocalApiManager {
         }
     }
 
-    /// Start the HTTP/1.1 server only if `config.enabled == true` (for app startup).
     pub async fn start_if_enabled(
         &self,
         app: AppHandle,
@@ -580,8 +545,6 @@ impl LocalApiManager {
         }
     }
 
-    /// Bind strictly on `127.0.0.1:<cfg.port>` and start accepting Local API requests.
-    /// Stops any existing listener first.
     #[allow(dead_code)]
     pub async fn start(
         &self,
@@ -618,8 +581,6 @@ impl LocalApiManager {
         }
     }
 
-    /// Immediately stop the running HTTP server via the watch shutdown channel and await
-    /// listener drop so the port is released cleanly. Returns `true` if a server was stopped.
     pub async fn stop(&self) -> bool {
         let _lc = self.lifecycle_lock.lock().await;
         let stopped = self.stop_locked().await;
@@ -643,12 +604,6 @@ impl LocalApiManager {
         true
     }
 
-    /// Update configuration atomically, persisting to `local_api.json`, and apply the
-    /// live start / restart / Kill Switch stop transition.
-    ///
-    /// When changing ports while running, binds the NEW listener and saves config BEFORE
-    /// stopping the old listener so an occupied port or disk write failure never disrupts
-    /// a working listener (#35).
     pub async fn apply_config(
         &self,
         new_cfg: LocalApiConfig,
@@ -695,7 +650,6 @@ impl LocalApiManager {
             }
         };
 
-        // Already running on the exact target port (only e.g. `min_send_interval_ms` changed).
         if running_port == Some(new_cfg.port) {
             new_cfg
                 .save_to_file(&self.config_path)
@@ -705,7 +659,6 @@ impl LocalApiManager {
             return Ok(self.status(&store_arc).await);
         }
 
-        // Bind the NEW loopback listener BEFORE stopping any currently running listener (#35).
         let (new_listener, actual_addr) = match Self::bind_loopback_listener(new_cfg.port).await {
             Ok(pair) => pair,
             Err(bind_err) => {
@@ -716,8 +669,6 @@ impl LocalApiManager {
             }
         };
 
-        // Persist config BEFORE tearing down the old listener: if saving fails, dropping
-        // `new_listener` cleanly restores the previous working listener and config with zero downtime.
         if let Err(save_err) = new_cfg.save_to_file(&self.config_path) {
             drop(new_listener);
             return Err(format!("Không lưu được cấu hình Local API: {save_err}"));
@@ -739,8 +690,6 @@ impl LocalApiManager {
         Ok(self.status(&store_arc).await)
     }
 
-    /// Kill Switch: immediately disables `enabled = false`, clears `last_error`, closes listener,
-    /// and persists config.
     pub async fn kill_switch(
         &self,
         store_arc: &Arc<Mutex<MessageStore>>,
@@ -760,7 +709,6 @@ impl LocalApiManager {
     }
 
     async fn bind_loopback_listener(port: u16) -> Result<(TcpListener, SocketAddr), String> {
-        // STRICT loopback-only bind: 127.0.0.1 ONLY, NEVER 0.0.0.0!
         let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let listener = TcpListener::bind(bind_addr)
             .await
@@ -926,10 +874,6 @@ struct ServerContext {
     sink: EventSink,
 }
 
-// ============================================================================
-// Pure-Rust Minimal HTTP/1.1 Parser, Security Validators & Response Writer
-// ============================================================================
-
 #[derive(Debug)]
 struct HttpRequest {
     method: String,
@@ -1006,7 +950,6 @@ enum ReadRequestResult {
     EmptyClose,
 }
 
-/// DNS rebinding protection: allow ONLY exact loopback / localhost `Host` headers.
 pub fn is_valid_local_host(host: &str, bound_port: u16) -> bool {
     let normalized = host.trim().to_ascii_lowercase();
     normalized == "127.0.0.1"
@@ -1015,7 +958,6 @@ pub fn is_valid_local_host(host: &str, bound_port: u16) -> bool {
         || normalized == format!("localhost:{bound_port}")
 }
 
-/// Browser CSRF protection: reject ANY `Origin` header and any `Sec-Fetch-Site` other than `none`.
 pub fn has_forbidden_browser_headers(
     origin: Option<&str>,
     sec_fetch_site: Option<&str>,
@@ -1031,8 +973,6 @@ pub fn has_forbidden_browser_headers(
     false
 }
 
-/// Extract a Bearer token from an `Authorization` header value.
-/// Safe on arbitrary UTF-8 input (never slices at a non-character byte boundary).
 pub fn extract_bearer_token(auth_header: Option<&str>) -> Option<&str> {
     let raw = auth_header?.trim();
     let (scheme, rest) = raw.split_once(' ')?;
@@ -1261,8 +1201,6 @@ async fn read_http_request(stream: &mut TcpStream) -> ReadRequestResult {
         body.truncate(content_length);
     }
 
-    // #14: Support `Expect: 100-continue` (sent by curl/.NET/Java for bodies > 1 KiB)
-    // after headers & Content-Length <= MAX_BODY_BYTES have passed validation.
     if let Some(expect_val) = headers.get("expect") {
         if expect_val.trim().eq_ignore_ascii_case("100-continue") && body.len() < content_length {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -1417,10 +1355,6 @@ fn parse_query_params(query: &str) -> HashMap<String, String> {
     map
 }
 
-// ============================================================================
-// Request Handling & Endpoint Implementations
-// ============================================================================
-
 async fn handle_connection(mut stream: TcpStream, ctx: Arc<ServerContext>) {
     let req = match read_http_request(&mut stream).await {
         ReadRequestResult::Request(r) => r,
@@ -1438,7 +1372,6 @@ async fn handle_connection(mut stream: TcpStream, ctx: Arc<ServerContext>) {
 async fn route_and_handle_request(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     let now_ms = now_epoch_ms();
 
-    // 1. DNS Rebinding Protection (mandatory Host header validation)
     let Some(host) = req.headers.get("host").map(String::as_str) else {
         record_unauth_audit(
             ctx,
@@ -1476,7 +1409,6 @@ async fn route_and_handle_request(req: &HttpRequest, ctx: &ServerContext) -> Htt
         );
     }
 
-    // 2. Browser CSRF Protection (block Origin, cross-site Sec-Fetch-Site, and OPTIONS preflight)
     if has_forbidden_browser_headers(
         req.headers.get("origin").map(String::as_str),
         req.headers.get("sec-fetch-site").map(String::as_str),
@@ -1502,7 +1434,6 @@ async fn route_and_handle_request(req: &HttpRequest, ctx: &ServerContext) -> Htt
         );
     }
 
-    // 3. Bearer Token Authentication (required on ALL endpoints including /v1/health)
     let Some(raw_token) = extract_bearer_token(req.headers.get("authorization").map(String::as_str))
     else {
         record_unauth_audit(
@@ -1545,7 +1476,6 @@ async fn route_and_handle_request(req: &HttpRequest, ctx: &ServerContext) -> Htt
             .with_header("WWW-Authenticate", "Bearer realm=\"Teza Local API\"");
     };
 
-    // 4. Per-client sliding 60-second rate limiter
     {
         let mut limiter = ctx.rate_limiter.lock().await;
         if let Err(retry_after_secs) =
@@ -1578,7 +1508,6 @@ async fn route_and_handle_request(req: &HttpRequest, ctx: &ServerContext) -> Htt
         }
     }
 
-    // 5. Route dispatch
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/health") => handle_health(req, &client, ctx).await,
         ("GET", "/v1/threads") => handle_list_threads(req, &client, ctx).await,
@@ -1728,8 +1657,6 @@ async fn record_audit(
     }
 }
 
-/// Rate-limited audit logger for unauthenticated 401/403 rejections (#38) so an
-/// unauthenticated flood cannot evict the 500-row authenticated audit history.
 #[allow(clippy::too_many_arguments)]
 async fn record_unauth_audit(
     ctx: &ServerContext,
@@ -1822,7 +1749,6 @@ async fn handle_list_threads(
         return HttpResponse::error(403, "forbidden_scope", "Missing required scope: read_threads");
     }
 
-    // #4: Reject unauthenticated access consistently with /v1/messages/send.
     let is_authed = {
         let sess = ctx.sess_arc.lock().await;
         sess.is_authenticated()
@@ -1985,7 +1911,6 @@ async fn handle_list_schedules(
     ctx: &ServerContext,
 ) -> HttpResponse {
     let now_ms = now_epoch_ms();
-    // #37: Permit EITHER `read_threads` OR `schedule` scope.
     if !client_has_scope(client, "read_threads") && !client_has_scope(client, "schedule") {
         record_audit(
             ctx,
@@ -2007,7 +1932,6 @@ async fn handle_list_schedules(
         );
     }
 
-    // #4: Reject unauthenticated access consistently with /v1/messages/send.
     let is_authed = {
         let sess = ctx.sess_arc.lock().await;
         sess.is_authenticated()
@@ -2096,7 +2020,6 @@ async fn handle_list_schedules(
         },
     };
 
-    // #37: Filter `allowed_thread_ids` BEFORE SQL `LIMIT` and redact local `attachment_path`.
     let allowed_slice = (!client.allowed_thread_ids.is_empty())
         .then_some(client.allowed_thread_ids.as_slice());
     let schedules = {
@@ -2378,8 +2301,6 @@ async fn handle_send_message(
         .as_bytes(),
     );
 
-    // #13: Prevent concurrent duplicate execution for the same (client_id, scoped_key)
-    // and check 24h idempotency cache with canonical payload hash BEFORE send throttling.
     let _in_flight_guard = if let Some(ref scoped_key) = idem_key {
         let Some(guard) =
             InFlightIdempotencyGuard::try_acquire(&ctx.in_flight_idempotency, &client.id, scoped_key)
@@ -2491,7 +2412,6 @@ async fn handle_send_message(
         }
     };
 
-    // Global anti-spam minimum send spacing check & atomic reservation.
     let min_interval_ms = ctx.config.lock().await.min_send_interval_ms;
     {
         let mut limiter = ctx.rate_limiter.lock().await;
@@ -2535,8 +2455,6 @@ async fn handle_send_message(
 
     match send_res {
         Ok(msg) => {
-            // #6: Re-check that the active account UID has not changed mid-send before
-            // mutating `store_arc` or emitting `core://message-new`.
             let same_account = {
                 let sess = ctx.sess_arc.lock().await;
                 sess.is_authenticated() && sess.profile.uid == expected_uid
@@ -2564,7 +2482,6 @@ async fn handle_send_message(
                 let mut store = ctx.store_arc.lock().await;
                 let _ = store.upsert_message(&msg);
                 let preview = format_thread_preview(&msg.text, true, "", false);
-                // #32: Preserve Group/Cloud thread kind when creating uncached thread preview rows.
                 let _ = store.update_thread_preview_with_fallback_kind_and_meta(
                     &msg.thread_id,
                     &preview,
@@ -2592,7 +2509,6 @@ async fn handle_send_message(
             ctx.sink.emit_json("core://message-new", &msg);
             ctx.sink.emit_json("core://threads-updated", &());
 
-            // Non-image Zalo `chat.file` (`asyncfile/msg`) strips `desc`; dispatch companion caption separately.
             if resolved_attachment.is_some()
                 && msg.msg_type == "chat.file"
                 && !trimmed_text.is_empty()
@@ -2673,7 +2589,6 @@ async fn handle_send_message(
                     finish_ms,
                 )
                 .await;
-                // #5: Clear expired session, swap store to anonymous DB, and emit `core://auth-expired`.
                 if expired {
                     ctx.sink
                         .clear_expired_session(
@@ -2737,7 +2652,6 @@ async fn handle_schedule_message(
         return HttpResponse::error(403, "forbidden_scope", "Missing required scope: schedule");
     }
 
-    // #4: Reject unauthenticated access consistently with /v1/messages/send.
     let is_authed = {
         let sess = ctx.sess_arc.lock().await;
         sess.is_authenticated()
@@ -2935,7 +2849,6 @@ async fn handle_schedule_message(
         None
     };
 
-    // #10: Reject past timestamps (<= now_ms) and timestamps > 5 years in the future.
     let normalized_send_at_ts = normalize_ts_ms(body.send_at_ts);
     let max_allowed_ts = now_ms.saturating_add(MAX_SCHEDULE_FUTURE_MS);
     if normalized_send_at_ts <= now_ms || normalized_send_at_ts > max_allowed_ts {
@@ -3100,7 +3013,6 @@ async fn handle_schedule_message(
         .as_bytes(),
     );
 
-    // #13: In-flight concurrency guard + 24h idempotency replay with payload hash check.
     let _in_flight_guard = if let Some(ref scoped_key) = idem_key {
         let Some(guard) =
             InFlightIdempotencyGuard::try_acquire(&ctx.in_flight_idempotency, &client.id, scoped_key)
@@ -3218,8 +3130,6 @@ async fn handle_schedule_message(
 
     let created = {
         let store = ctx.store_arc.lock().await;
-        // #67b: Rely on `create_scheduled_message`'s built-in `lookup_thread_title_and_kind`
-        // instead of scanning and decrypting the entire `threads` table.
         let input = NewScheduledMessageInput {
             thread_id: thread_id.to_string(),
             thread_title: explicit_title.unwrap_or_default(),
@@ -3273,7 +3183,6 @@ async fn handle_schedule_message(
 
     match created {
         Ok((sched, resp_body)) => {
-            // Wake background scheduler immediately!
             ctx.scheduler.notify_changed();
             ctx.sink.emit_json("core://schedule-updated", &sched);
             record_audit(
@@ -3368,7 +3277,6 @@ mod tests {
         let db_path = paths.history_db(Some("test_local_api"));
         let store = MessageStore::open(&db_path).unwrap();
 
-        // Seed sample threads
         for thread in [
             ThreadDto {
                 id: "u_allowed".into(),
@@ -3440,7 +3348,6 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let manager = LocalApiManager::new(&paths);
 
-        // Bind strictly on 127.0.0.1:0 (ephemeral loopback port)
         let bound_addr = manager
             .start_internal(
                 0,
@@ -3551,7 +3458,7 @@ mod tests {
         );
         assert!(format!("schedule:{ok_ascii_118}").len() <= 128);
 
-        let ok_utf8_118 = "ê".repeat(59); // 59 chars * 2 bytes = 118 bytes
+        let ok_utf8_118 = "ê".repeat(59);
         assert_eq!(ok_utf8_118.len(), 118);
         assert_eq!(
             resolve_idempotency_key(None, Some(&ok_utf8_118)).unwrap(),
@@ -3561,7 +3468,7 @@ mod tests {
         let bad_ascii_119 = "a".repeat(119);
         assert!(resolve_idempotency_key(Some(&bad_ascii_119), None).is_err());
 
-        let bad_utf8_120 = "ê".repeat(60); // 60 chars * 2 bytes = 120 bytes
+        let bad_utf8_120 = "ê".repeat(60);
         assert_eq!(bad_utf8_120.len(), 120);
         assert!(resolve_idempotency_key(None, Some(&bad_utf8_120)).is_err());
     }
@@ -3591,7 +3498,6 @@ mod tests {
             let env = setup_test_env().await;
             let port = env.bound_addr.port();
 
-            // Create two clients: full-access client and restricted client
             let (full_token, restricted_token, rate_limited_token) = {
                 let store = env.store_arc.lock().await;
                 let full = store
@@ -3616,7 +3522,6 @@ mod tests {
                 (full.raw_token, restricted.raw_token, tight.raw_token)
             };
 
-            // 1. DNS Rebinding rejection (403)
             let (st, hdrs, _) = send_raw_http(
                 env.bound_addr,
                 &format!("GET /v1/health HTTP/1.1\r\nHost: evil.attacker.test:{port}\r\nAuthorization: Bearer {full_token}\r\n\r\n"),
@@ -3626,7 +3531,6 @@ mod tests {
             assert_eq!(hdrs.get("connection").map(String::as_str), Some("close"));
             assert!(!hdrs.contains_key("access-control-allow-origin"));
 
-            // 2. Origin / Sec-Fetch-Site CSRF rejection (403)
             let (st, _, _) = send_raw_http(
                 env.bound_addr,
                 &format!("GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {full_token}\r\n\r\n"),
@@ -3641,7 +3545,6 @@ mod tests {
             .await;
             assert_eq!(st, 403);
 
-            // 3. Missing & invalid Bearer token rejection (401)
             let (st, _, _) = send_raw_http(
                 env.bound_addr,
                 &format!("GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
@@ -3656,8 +3559,6 @@ mod tests {
             .await;
             assert_eq!(st, 401);
 
-            // 4. GET /v1/health with valid token (200) while unauthenticated,
-            //    and verify #4: threads / schedules / send / schedule all reject with 503 when unauthenticated.
             let (st, _, body) = send_raw_http(
                 env.bound_addr,
                 &format!("GET /v1/health HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {full_token}\r\n\r\n"),
@@ -3700,7 +3601,6 @@ mod tests {
             assert_eq!(st_unauth_create, 503);
             assert!(body_unauth_create.contains("not_authenticated"));
 
-            // Valid text when Teza account is unauthenticated -> 503
             let send_payload = r#"{"thread_id":"u_allowed","text":"Hello"}"#;
             let (st, _, body_unauth) = send_raw_http(
                 env.bound_addr,
@@ -3713,10 +3613,8 @@ mod tests {
             assert_eq!(st, 503);
             assert!(body_unauth.contains("not_authenticated"));
 
-            // Now authenticate session to test authenticated endpoints
             set_test_authenticated(&env.sess_arc, true).await;
 
-            // 5. GET /v1/threads respects allowed_thread_ids & query filters
             let (st, _, body) = send_raw_http(
                 env.bound_addr,
                 &format!("GET /v1/threads HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {restricted_token}\r\n\r\n"),
@@ -3745,7 +3643,6 @@ mod tests {
             assert_eq!(filtered["threads"].as_array().unwrap().len(), 1);
             assert_eq!(filtered["threads"][0]["id"], "g_ops");
 
-            // 6. Scope enforcement (restricted client lacks `send`) & send validation
             let (st, _, _) = send_raw_http(
                 env.bound_addr,
                 &format!(
@@ -3756,7 +3653,6 @@ mod tests {
             .await;
             assert_eq!(st, 403);
 
-            // Empty text -> 400
             let empty_send = r#"{"thread_id":"u_allowed","text":"   "}"#;
             let (st, _, _) = send_raw_http(
                 env.bound_addr,
@@ -3768,7 +3664,6 @@ mod tests {
             .await;
             assert_eq!(st, 400);
 
-            // > 4000 chars text -> 400
             let huge_text = "a".repeat(4_001);
             let huge_send = format!(r#"{{"thread_id":"u_allowed","text":"{huge_text}"}}"#);
             let (st, _, _) = send_raw_http(
@@ -3781,7 +3676,6 @@ mod tests {
             .await;
             assert_eq!(st, 400);
 
-            // 7. allowed_thread_ids enforcement on POST /v1/messages/schedule (403)
             let future_ts = now_epoch_ms() + 300_000;
             let forbidden_sched = format!(
                 r#"{{"thread_id":"u_secret","text":"Blocked","send_at_ts":{future_ts}}}"#
@@ -3796,7 +3690,6 @@ mod tests {
             .await;
             assert_eq!(st, 403);
 
-            // 8. POST /v1/messages/schedule + Idempotency replay + scheduler notify
             let notify_arc = env.scheduler.notify_arc();
             let sched_payload = format!(
                 r#"{{"thread_id":"g_ops","text":"Daily report","send_at_ts":{future_ts},"recurrence":"daily","misfire_policy":"ask"}}"#
@@ -3813,14 +3706,12 @@ mod tests {
             assert_eq!(j1["schedule"]["thread_id"], "g_ops");
             assert_eq!(j1["schedule"]["thread_kind"], "group");
 
-            // Scheduler must have been notified immediately!
             assert!(
                 tokio::time::timeout(Duration::from_millis(200), notify_arc.notified())
                     .await
                     .is_ok()
             );
 
-            // Replay exact same Idempotency-Key -> identical response body & no duplicate DB row!
             let (st2, hdrs2, body2) = send_raw_http(env.bound_addr, &req1).await;
             assert_eq!(st2, 200);
             assert_eq!(
@@ -3829,9 +3720,6 @@ mod tests {
             );
             assert_eq!(body1, body2);
 
-            // 8b. Idempotency byte-length boundary regression:
-            // - 118-byte key ("schedule:" + 118B = 127B <= 128B) persists & replays cleanly!
-            // - 119-byte ASCII key and 120-byte UTF-8 key (60 multi-byte chars) return 400!
             let key_118 = "k".repeat(118);
             let req_118 = format!(
                 "POST /v1/messages/schedule HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {restricted_token}\r\nIdempotency-Key: {key_118}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sched_payload}",
@@ -3857,7 +3745,6 @@ mod tests {
             assert_eq!(st_119, 400);
             assert!(body_119.contains("invalid_idempotency_key"));
 
-            // 60 multi-byte UTF-8 chars ("ê" is 2 bytes each => 120 bytes > 118 bytes) via JSON body -> 400
             let key_utf8_120 = "ê".repeat(60);
             let sched_utf8_payload = format!(
                 r#"{{"thread_id":"g_ops","text":"Daily report","send_at_ts":{future_ts},"idempotency_key":"{key_utf8_120}"}}"#
@@ -3879,7 +3766,6 @@ mod tests {
             let list_json: serde_json::Value = serde_json::from_str(&body_list).unwrap();
             assert_eq!(list_json["schedules"].as_array().unwrap().len(), 2);
 
-            // 9. Per-client rate limit -> 429 with Retry-After
             let rl_req = format!(
                 "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {rate_limited_token}\r\n\r\n"
             );
@@ -3889,7 +3775,6 @@ mod tests {
             assert_eq!(st_rl, 429);
             assert!(hdrs_rl.contains_key("retry-after"));
 
-            // 10. HTTP smuggling, oversized header (>8 KiB), and oversized body (>64 KiB) protection
             let (st_te, _, _) = send_raw_http(
                 env.bound_addr,
                 &format!("POST /v1/messages/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n"),
@@ -3912,7 +3797,6 @@ mod tests {
             .await;
             assert_eq!(st_big, 413);
 
-            // Verify audit events were recorded & emitted
             {
                 let store = env.store_arc.lock().await;
                 let audits = store.list_api_audit_logs(50).unwrap();
@@ -3924,7 +3808,6 @@ mod tests {
                 assert!(emitted.iter().any(|(ev, _)| ev == "core://local-api-audit"));
             }
 
-            // 11. Kill Switch shutdown immediately closes listener and persists enabled=false
             let killed_status = env.manager.kill_switch(&env.store_arc).await.unwrap();
             assert!(!killed_status.enabled);
             assert!(!killed_status.running);
@@ -3956,7 +3839,6 @@ mod tests {
 
     #[test]
     fn non_ascii_bearer_header_never_panics_and_returns_401() {
-        // #11: Byte offset 7 lands inside multi-byte UTF-8 char 'ê' — must never panic!
         assert_eq!(extract_bearer_token(Some("Bearerê1")), None);
         assert_eq!(extract_bearer_token(Some("Bearêr token")), None);
         assert_eq!(extract_bearer_token(Some("Bearer   valid_tok")), Some("valid_tok"));
@@ -4013,7 +3895,6 @@ mod tests {
             stream.write_all(headers.as_bytes()).await.unwrap();
             stream.flush().await.unwrap();
 
-            // Server MUST reply `HTTP/1.1 100 Continue\r\n\r\n` promptly before client sends body.
             let mut cont_buf = [0u8; 64];
             let n = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut cont_buf))
                 .await
@@ -4022,7 +3903,6 @@ mod tests {
             let cont_str = std::str::from_utf8(&cont_buf[..n]).unwrap();
             assert_eq!(cont_str, "HTTP/1.1 100 Continue\r\n\r\n");
 
-            // Now send body and verify final 200 OK response.
             stream.write_all(payload.as_bytes()).await.unwrap();
             stream.flush().await.unwrap();
             let mut resp_buf = Vec::new();
@@ -4132,7 +4012,6 @@ mod tests {
                 r#"{{"thread_id":"u_allowed","text":"Payload B DIFFERENT","send_at_ts":{future_ts}}}"#
             );
 
-            // First request succeeds
             let (st1, _, body1) = send_raw_http(
                 env.bound_addr,
                 &format!(
@@ -4143,7 +4022,6 @@ mod tests {
             .await;
             assert_eq!(st1, 200, "body={body1}");
 
-            // Same key + DIFFERENT payload -> 409 idempotency_payload_mismatch
             let (st2, _, body2) = send_raw_http(
                 env.bound_addr,
                 &format!(
@@ -4155,7 +4033,6 @@ mod tests {
             assert_eq!(st2, 409, "body={body2}");
             assert!(body2.contains("idempotency_payload_mismatch"), "body={body2}");
 
-            // Simulate concurrent in-flight key held -> 409 idempotency_in_flight
             let _held = InFlightIdempotencyGuard::try_acquire(
                 &env.manager.in_flight_idempotency,
                 &client_id,
@@ -4198,8 +4075,6 @@ mod tests {
                     )
                     .unwrap();
 
-                // Seed 3 earlier schedules on `u_secret` and 1 later schedule on `u_allowed`
-                // with a sensitive Windows local attachment path.
                 let base = now_epoch_ms() + 100_000;
                 for i in 0..3 {
                     store
@@ -4235,8 +4110,6 @@ mod tests {
                 client.raw_token
             };
 
-            // Client with ONLY `schedule` scope (no `read_threads`) + `limit=1` MUST get `u_allowed`
-            // (proving allowed_thread_ids is filtered BEFORE SQL LIMIT) with `attachment_path` redacted.
             let (st, _, body) = send_raw_http(
                 env.bound_addr,
                 &format!(
@@ -4267,19 +4140,15 @@ mod tests {
             let env = setup_test_env().await;
             let working_port = env.bound_addr.port();
 
-            // Initially no error
             let st0 = env.manager.status(&env.store_arc).await;
             assert!(st0.running);
             assert_eq!(st0.last_error, None);
 
-            // Occupy another ephemeral port so binding it MUST fail
             let blocker = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
                 .await
                 .unwrap();
             let occupied_port = blocker.local_addr().unwrap().port();
 
-            // #35: Attempting to switch running listener to an occupied port MUST fail
-            // WITHOUT killing the already working listener on `working_port`!
             let bad_cfg = LocalApiConfig {
                 enabled: true,
                 port: occupied_port,
@@ -4305,7 +4174,6 @@ mod tests {
                 "old working listener must still accept connections"
             );
 
-            // #15: Stopping then failing to start on occupied port exposes `last_error` in status DTO!
             assert!(env.manager.stop().await);
             let fail_start = env
                 .manager
@@ -4330,7 +4198,6 @@ mod tests {
                 st_err.last_error
             );
 
-            // Clearing via stop/kill_switch clears `last_error`
             let st_cleared = env.manager.kill_switch(&env.store_arc).await.unwrap();
             assert_eq!(st_cleared.last_error, None);
             drop(blocker);
@@ -4347,7 +4214,6 @@ mod tests {
             let env = setup_test_env().await;
             let port = env.bound_addr.port();
 
-            // 1. 403 forbidden_host and 403 forbidden_origin are audited, and long UTF-8 paths truncated to 256 chars.
             let long_path = format!("/v1/{}", "ê".repeat(300));
             let (st_host, _, _) = send_raw_http(
                 env.bound_addr,
@@ -4363,7 +4229,6 @@ mod tests {
             .await;
             assert_eq!(st_origin, 403);
 
-            // 2. Flood 30 unauthenticated 401 requests -> total unauth audit rows MUST be capped at MAX_UNAUTH_AUDIT_PER_MIN (20).
             for _ in 0..30 {
                 let (st_401, _, _) = send_raw_http(
                     env.bound_addr,
@@ -4412,11 +4277,8 @@ mod tests {
             let env = setup_test_env().await;
             let port = env.bound_addr.port();
 
-            // Authenticate dummy session so /v1/messages/schedule and /v1/messages/send proceed past auth check.
             set_test_authenticated(&env.sess_arc, true).await;
 
-            // Place user report folders OUTSIDE `env.dir` (`teza_data_root`) because `is_path_forbidden`
-            // strictly blocks reading inside Teza's private data directory even if added to allowed roots.
             let external_root = std::env::temp_dir().join(format!(
                 "teza-local-api-ext-{}-{}",
                 std::process::id(),
@@ -4453,7 +4315,6 @@ mod tests {
 
             let future_ts = now_epoch_ms() + 3_600_000;
 
-            // 1. Client without allowed_attachment_roots MUST get 403 forbidden_attachment_path.
             let body_no_root = serde_json::json!({
                 "thread_id": "grp_ops",
                 "text": "Gửi báo cáo",
@@ -4472,7 +4333,6 @@ mod tests {
             assert_eq!(st1, 403, "body={resp1}");
             assert!(resp1.contains("forbidden_attachment_path"), "body={resp1}");
 
-            // 2. Client with allowed_attachment_roots requesting outside file MUST get 403.
             let body_outside = serde_json::json!({
                 "thread_id": "grp_ops",
                 "attachment_path": secret_file.to_string_lossy(),
@@ -4489,7 +4349,6 @@ mod tests {
             assert_eq!(st2, 403, "body={resp2}");
             assert!(resp2.contains("forbidden_attachment_path"), "body={resp2}");
 
-            // 3. Valid schedule with weekdays + attachment inside allowed root + snapshot_attachment = true.
             let body_ok = serde_json::json!({
                 "thread_id": "grp_ops",
                 "text": "Báo cáo sáng T2-T6",
@@ -4514,7 +4373,6 @@ mod tests {
             assert_eq!(j3["schedule"]["snapshot_attachment"], true);
             assert!(!resp3.contains("daily_report.xlsx"), "must redact path: {resp3}");
 
-            // Verify snapshot file physically exists under scheduled_snapshots and survives deleting original.
             let stored = {
                 let store = env.store_arc.lock().await;
                 store
@@ -4530,10 +4388,6 @@ mod tests {
                 report_file
             );
 
-            // 4. P1-4 security: Local HTTP API MUST reject `task_kind: "ai_prompt"` (403 Forbidden)
-            //    so `schedule` scope can never escalate to arbitrary scheduled AI execution, and MUST
-            //    reject empty `thread_id` (400) and unlisted `thread_id` (403) so `allowed_thread_ids`
-            //    is always enforced.
             let body_ai = serde_json::json!({
                 "task_kind": "ai_prompt",
                 "thread_id": "grp_ops",
@@ -4553,7 +4407,6 @@ mod tests {
             assert_eq!(st4, 403, "ai_prompt must be forbidden via Local API: body={resp4}");
             assert!(resp4.contains("forbidden_task_kind"), "body={resp4}");
 
-            // 4b. `ai_prompt` with empty `thread_id` (bypass attempt against allowed_thread_ids) -> 403.
             let body_ai_empty_thread = serde_json::json!({
                 "task_kind": "ai_prompt",
                 "thread_id": "",
@@ -4572,7 +4425,6 @@ mod tests {
             assert_eq!(st4b, 403, "body={resp4b}");
             assert!(resp4b.contains("forbidden_task_kind"), "body={resp4b}");
 
-            // 4c. Empty `thread_id` on message schedule -> 400 invalid_thread_id (never bypasses allowlist).
             let body_empty_thread = serde_json::json!({
                 "thread_id": "   ",
                 "text": "Missing thread",
@@ -4590,7 +4442,6 @@ mod tests {
             assert_eq!(st4c, 400, "body={resp4c}");
             assert!(resp4c.contains("invalid_thread_id"), "body={resp4c}");
 
-            // 4d. Unlisted `thread_id` on message schedule -> 403 forbidden_thread.
             let body_wrong_thread = serde_json::json!({
                 "thread_id": "grp_unauthorized",
                 "text": "Not allowed",
@@ -4608,7 +4459,6 @@ mod tests {
             assert_eq!(st4d, 403, "body={resp4d}");
             assert!(resp4d.contains("forbidden_thread"), "body={resp4d}");
 
-            // Confirm zero `ai_prompt` schedules were persisted in SQLite.
             {
                 let store = env.store_arc.lock().await;
                 let all_scheds = store.list_scheduled_messages(None, 50).unwrap();
@@ -4619,7 +4469,6 @@ mod tests {
                 );
             }
 
-            // 5. Defense-in-depth: even if someone adds teza_data_root, reading inside teza_data_root MUST fail 403.
             let body_private = serde_json::json!({
                 "thread_id": "grp_ops",
                 "attachment_path": private_teza_file.to_string_lossy(),

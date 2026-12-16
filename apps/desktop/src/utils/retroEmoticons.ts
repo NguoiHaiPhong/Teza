@@ -16,7 +16,6 @@ export function saveEmojiStyle(style: EmojiStyle): void {
   try {
     localStorage.setItem(EMOJI_STYLE_KEY, style);
   } catch {
-    // Ignore storage quota restrictions
   }
 }
 

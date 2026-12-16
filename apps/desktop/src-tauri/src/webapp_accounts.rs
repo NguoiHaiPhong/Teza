@@ -1,9 +1,3 @@
-//! Persistent, DPAPI-encrypted saved accounts and safe autofill helpers for embedded Web Apps.
-//!
-//! Passwords are sealed via Windows DPAPI (`zalo_core::dpapi`) before persistence, written
-//! atomically with `zalo_core::data_dir::write_private_atomic`, never exposed in IPC DTOs,
-//! and redacted in all `Debug` implementations.
-
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,7 +27,6 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Public DTO returned to the frontend over IPC. Never contains plaintext or sealed passwords.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WebAppAccountDto {
     pub id: String,
@@ -46,7 +39,6 @@ pub struct WebAppAccountDto {
     pub updated_at_ms: i64,
 }
 
-/// Input payload accepted from the frontend to create or update a saved Web App account.
 #[derive(Clone, Deserialize)]
 pub struct WebAppAccountInput {
     #[serde(default)]
@@ -85,7 +77,6 @@ impl fmt::Debug for WebAppAccountInput {
     }
 }
 
-/// Decrypted account credentials kept strictly in Rust memory for immediate autofill execution.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedWebAppCredentials {
     pub id: String,
@@ -97,8 +88,6 @@ pub struct ResolvedWebAppCredentials {
 
 impl ResolvedWebAppCredentials {
     fn zeroize_password(&mut self) {
-        // SAFETY: Overwriting every byte of a UTF-8 `String` with 0x00 preserves valid UTF-8
-        // before `String`'s own `Drop` deallocates the buffer.
         unsafe {
             for b in self.password.as_bytes_mut() {
                 std::ptr::write_volatile(b, 0);
@@ -195,7 +184,6 @@ impl Default for StoredWebAppAccountsFile {
     }
 }
 
-/// Persistent store of saved Web App accounts backed by an atomically written private JSON file.
 pub struct WebAppAccountStore {
     path: PathBuf,
     accounts: Vec<StoredWebAppAccount>,
@@ -238,8 +226,6 @@ fn is_loopback_host(host_lower_no_dot: &str) -> bool {
     false
 }
 
-/// Reject Tauri internal/IPC/asset hosts, the Vite dev origin (`localhost:1420` / `127.0.0.1:1420`),
-/// and any non-`http`/`https` scheme from ever loading inside embedded child WebViews.
 pub fn is_forbidden_internal_webview_url(url: &tauri::Url) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
         return true;
@@ -311,9 +297,6 @@ fn has_explicit_scheme(raw: &str) -> bool {
     rest_in_head.is_empty() || !rest_in_head.chars().all(|c| c.is_ascii_digit())
 }
 
-/// Validate a user-provided web URL, allowing only `http`/`https`, rejecting control characters,
-/// credentials/userinfo, oversized inputs, and Tauri internal hosts, and defaulting bare LAN/private
-/// hosts to `http://` (and public hosts to `https://`).
 pub fn validate_web_url(raw: &str) -> Result<tauri::Url, String> {
     if raw.chars().any(char::is_control) {
         return Err("URL không hợp lệ: chứa ký tự điều khiển".into());
@@ -357,8 +340,6 @@ pub fn validate_web_url(raw: &str) -> Result<tauri::Url, String> {
     Ok(parsed)
 }
 
-/// Extract canonical `scheme://host[:port]` origin from a parsed `tauri::Url`.
-/// Default ports (`:80` for `http`, `:443` for `https`) are omitted and hostnames are normalized.
 pub fn canonical_origin_from_url(url: &tauri::Url) -> Result<String, String> {
     let scheme = url.scheme();
     if !matches!(scheme, "http" | "https") {
@@ -378,13 +359,11 @@ pub fn canonical_origin_from_url(url: &tauri::Url) -> Result<String, String> {
     Ok(origin)
 }
 
-/// Validate a raw URL or bare host and return its canonical `scheme://host[:port]` origin.
 pub fn extract_canonical_origin(raw: &str) -> Result<String, String> {
     let parsed = validate_web_url(raw)?;
     canonical_origin_from_url(&parsed)
 }
 
-/// Verify that the webview's current URL matches the saved account's canonical origin.
 pub fn verify_origin_matches(expected_origin: &str, current_url: &tauri::Url) -> Result<(), String> {
     let expected = extract_canonical_origin(expected_origin)?;
     let actual = canonical_origin_from_url(current_url).map_err(|_| {
@@ -456,7 +435,6 @@ fn backup_corrupt_store_file(path: &std::path::Path, reason: &str) {
 }
 
 impl WebAppAccountStore {
-    /// Load saved accounts from `path`, backing up corrupt files before falling back to empty.
     pub fn load(path: PathBuf) -> Self {
         let accounts = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<StoredWebAppAccountsFile>(&bytes) {
@@ -499,7 +477,6 @@ impl WebAppAccountStore {
         }
     }
 
-    /// List saved accounts filtered by optional `app_id` and/or `origin`, sorted by `updated_at_ms` desc.
     pub fn list(&self, app_id: Option<&str>, origin: Option<&str>) -> Vec<WebAppAccountDto> {
         let app_filter = app_id.map(str::trim).filter(|s| !s.is_empty());
         let origin_filter = origin.map(str::trim).filter(|s| !s.is_empty()).map(|raw| {
@@ -533,7 +510,6 @@ impl WebAppAccountStore {
         rows
     }
 
-    /// Create or update a saved Web App account and persist atomically to disk.
     pub fn save(&mut self, input: WebAppAccountInput) -> Result<WebAppAccountDto, String> {
         self.save_with_timestamp(input, now_epoch_ms())
     }
@@ -648,7 +624,6 @@ impl WebAppAccountStore {
             id
         };
 
-        // Keep auto_fill deterministic: at most one auto_fill account per (app_id, origin).
         if input.auto_fill {
             for acc in &mut staged {
                 if acc.id != updated_id && acc.app_id == app_id && acc.origin == origin {
@@ -657,7 +632,6 @@ impl WebAppAccountStore {
             }
         }
 
-        // Transactional persist: write atomically to disk FIRST, commit in-memory only on Ok(()).
         self.persist_accounts(&staged)?;
         self.accounts = staged;
 
@@ -668,7 +642,6 @@ impl WebAppAccountStore {
             .ok_or_else(|| "Không tìm thấy tài khoản vừa lưu".to_string())
     }
 
-    /// Delete a saved account by `id`.
     pub fn delete(&mut self, id: &str) -> Result<(), String> {
         let trimmed = id.trim();
         if trimmed.is_empty() {
@@ -683,7 +656,6 @@ impl WebAppAccountStore {
         Ok(())
     }
 
-    /// Look up and unseal credentials for a specific account `id`.
     pub fn resolve_credentials(&self, account_id: &str) -> Result<ResolvedWebAppCredentials, String> {
         let trimmed = account_id.trim();
         let acc = self
@@ -701,7 +673,6 @@ impl WebAppAccountStore {
         })
     }
 
-    /// Find and unseal the `auto_fill == true` account matching `(app_id, origin)`, if any.
     pub fn resolve_autofill_for_page(
         &self,
         app_id: &str,
@@ -1252,7 +1223,6 @@ fn build_autofill_script_inner(
     ))
 }
 
-/// Build a safe, self-contained JS script for explicit user-triggered autofill (`webapp_account_fill`).
 pub fn build_autofill_script(
     username: &str,
     password: &str,
@@ -1274,9 +1244,6 @@ pub fn build_autofill_script(
     )
 }
 
-/// Build a conservative JS autofill script for automatic page-load fill:
-/// never submits automatically, preserves non-empty fields, requires explicit login signals if no
-/// password field is present, checks `window.location.origin`, and retries briefly for SPA mounts.
 pub fn build_page_load_autofill_script(
     username: &str,
     password: &str,
@@ -1297,7 +1264,6 @@ pub fn build_page_load_autofill_script(
     )
 }
 
-/// Enable native WebView2 password autosave and general autofill on a Windows child webview.
 #[cfg(windows)]
 pub fn enable_webview2_password_autosave<R: tauri::Runtime>(wv: &tauri::Webview<R>) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings4;
@@ -1444,7 +1410,6 @@ mod tests {
         assert!(acc1.has_password);
         assert!(acc1.auto_fill);
 
-        // Saving a second auto_fill account on same (app_id, origin) clears the first
         let acc2 = store
             .save_with_timestamp(
                 WebAppAccountInput {
@@ -1462,7 +1427,6 @@ mod tests {
             .unwrap();
         assert!(acc2.auto_fill);
 
-        // Another app on same origin keeps its own independent auto_fill
         let acc_other_app = store
             .save_with_timestamp(
                 WebAppAccountInput {
@@ -1482,13 +1446,11 @@ mod tests {
 
         let erp_list = store.list(Some("erp"), None);
         assert_eq!(erp_list.len(), 2);
-        // Sorted by updated_at_ms desc
         assert_eq!(erp_list[0].id, acc2.id);
         assert!(erp_list[0].auto_fill);
         assert_eq!(erp_list[1].id, acc1.id);
         assert!(!erp_list[1].auto_fill);
 
-        // Updating acc1 with password=None preserves existing password
         let acc1_edited = store
             .save_with_timestamp(
                 WebAppAccountInput {
@@ -1508,7 +1470,6 @@ mod tests {
         assert_eq!(acc1_edited.label, "Primary Renamed");
         assert_eq!(store.resolve_credentials(&acc1.id).unwrap().password, "pass_one");
 
-        // Updating with empty password and clear_password != Some(true) also preserves password
         let acc1_edited2 = store
             .save_with_timestamp(
                 WebAppAccountInput {
@@ -1527,7 +1488,6 @@ mod tests {
         assert!(acc1_edited2.has_password);
         assert_eq!(store.resolve_credentials(&acc1.id).unwrap().password, "pass_one");
 
-        // Clearing password explicitly wipes it
         let acc1_cleared = store
             .save_with_timestamp(
                 WebAppAccountInput {
@@ -1546,7 +1506,6 @@ mod tests {
         assert!(!acc1_cleared.has_password);
         assert_eq!(store.resolve_credentials(&acc1.id).unwrap().password, "");
 
-        // resolve_autofill_for_page finds acc2 for erp and acc_other_app for erp-reports
         assert_eq!(
             store
                 .resolve_autofill_for_page("erp", "http://10.7.12.233:5093")
@@ -1564,11 +1523,9 @@ mod tests {
             acc_other_app.id
         );
 
-        // Origin filter normalizes full URLs
         let by_origin = store.list(None, Some("http://10.7.12.233:5093/some/path"));
         assert_eq!(by_origin.len(), 3);
 
-        // Delete removes account cleanly
         store.delete(&acc1.id).unwrap();
         assert_eq!(store.list(Some("erp"), None).len(), 1);
         assert!(store.resolve_credentials(&acc1.id).is_err());
@@ -1652,7 +1609,6 @@ mod tests {
 
     #[test]
     fn validate_web_url_hardening_and_internal_webview_denylist() {
-        // Forbidden Tauri internal / dev origins
         for forbidden in [
             "http://tauri.localhost/",
             "https://tauri.localhost/index.html",
@@ -1687,7 +1643,6 @@ mod tests {
         assert!(validate_web_url("localhost:1420").is_err());
         assert!(validate_web_url("127.0.0.1:1420").is_err());
 
-        // Control chars, max length, and userinfo
         assert!(validate_web_url("https://example.com\n/login").is_err());
         assert!(validate_web_url("https://ex\tample.com").is_err());
         assert!(validate_web_url("https://example.com\r").is_err());
@@ -1698,7 +1653,6 @@ mod tests {
         assert!(validate_web_url("https://user@example.com/login").is_err());
         assert!(validate_web_url("user@example.com/login").is_err());
 
-        // Bare URL with `://` in query string
         assert_eq!(
             validate_web_url("example.com/login?next=https://other.com")
                 .unwrap()
@@ -1712,7 +1666,6 @@ mod tests {
             "http://10.7.12.233:5093/login?next=https://other.com"
         );
 
-        // Trailing dot and IPv4-mapped IPv6 LAN detection
         assert_eq!(
             validate_web_url("localhost.:3000/app").unwrap().scheme(),
             "http"
@@ -1756,7 +1709,6 @@ mod tests {
             )
             .unwrap();
 
-        // Changing origin without a new password or clear_password must fail and leave account intact
         let err = store
             .save_with_timestamp(
                 WebAppAccountInput {
@@ -1777,7 +1729,6 @@ mod tests {
         assert_eq!(creds_still.origin, "https://erp-a.example.com");
         assert_eq!(creds_still.password, "secret-a");
 
-        // Changing origin WITH clear_password=true succeeds and clears password
         let cleared = store
             .save_with_timestamp(
                 WebAppAccountInput {
@@ -1796,7 +1747,6 @@ mod tests {
         assert_eq!(cleared.origin, "https://erp-b.example.com");
         assert!(!cleared.has_password);
 
-        // Changing origin WITH an explicit new password succeeds
         let rekeyed = store
             .save_with_timestamp(
                 WebAppAccountInput {
@@ -1816,12 +1766,10 @@ mod tests {
         assert!(rekeyed.has_password);
         assert_eq!(store.resolve_credentials(&acc.id).unwrap().password, "secret-c");
 
-        // Transactional persistence: point store.path to an existing directory so write fails
         let unwritable_dir = path.parent().unwrap().join("blocked_dir");
         std::fs::create_dir_all(&unwritable_dir).unwrap();
         store.path = unwritable_dir;
 
-        // Failed save must NOT mutate in-memory state or clear existing auto_fill
         assert!(store
             .save_with_timestamp(
                 WebAppAccountInput {
@@ -1842,7 +1790,6 @@ mod tests {
         assert_eq!(rows[0].id, acc.id);
         assert!(rows[0].auto_fill);
 
-        // Failed delete must NOT drop the account from memory
         assert!(store.delete(&acc.id).is_err());
         assert_eq!(store.list(Some("erp"), None).len(), 1);
 
@@ -1860,7 +1807,6 @@ mod tests {
         let mut store = WebAppAccountStore::load(path.clone());
         assert!(store.list(None, None).is_empty());
 
-        // Reject invalid inputs
         assert!(store
             .save(WebAppAccountInput {
                 id: None,
@@ -1898,7 +1844,6 @@ mod tests {
             })
             .is_err());
 
-        // Password whitespace must be preserved verbatim (not trimmed)
         let spaced_pw = "  s3cr3t pass  ";
         let dto = store
             .save(WebAppAccountInput {
@@ -1947,7 +1892,6 @@ mod tests {
         }
         assert_eq!(store.list(None, None).len(), MAX_WEBAPP_ACCOUNTS);
 
-        // Inserting one more account beyond MAX_WEBAPP_ACCOUNTS must fail cleanly
         let err = store
             .save_with_timestamp(
                 WebAppAccountInput {
@@ -1969,7 +1913,6 @@ mod tests {
         );
         assert_eq!(store.list(None, None).len(), MAX_WEBAPP_ACCOUNTS);
 
-        // Updating an existing account while at capacity must still succeed
         let updated = store
             .save_with_timestamp(
                 WebAppAccountInput {
@@ -1988,7 +1931,6 @@ mod tests {
         assert_eq!(updated.label, "User 0 Renamed");
         assert_eq!(store.list(None, None).len(), MAX_WEBAPP_ACCOUNTS);
 
-        // Deleting one frees a slot for a new insert
         store.delete(&first_id).unwrap();
         assert_eq!(store.list(None, None).len(), MAX_WEBAPP_ACCOUNTS - 1);
         store
@@ -2017,12 +1959,10 @@ mod tests {
         let dir = path.parent().unwrap();
         std::fs::create_dir_all(dir).unwrap();
 
-        // Missing file must not create any .corrupt backup
         let missing_store = WebAppAccountStore::load(path.clone());
         assert!(missing_store.list(None, None).is_empty());
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
 
-        // Corrupt JSON must be backed up to `<path>.corrupt.<epoch_ms>`
         let corrupt_bytes = b"{\"version\":1,\"accounts\":[{\"id\":\"broken";
         std::fs::write(&path, corrupt_bytes).unwrap();
         let mut store = WebAppAccountStore::load(path.clone());
@@ -2041,7 +1981,6 @@ mod tests {
         assert_eq!(backups.len(), 1, "expected 1 corrupt backup, found {backups:?}");
         assert_eq!(std::fs::read(&backups[0]).unwrap(), corrupt_bytes);
 
-        // Subsequent save creates a fresh store without overwriting the corrupt backup
         store
             .save(WebAppAccountInput {
                 id: None,
@@ -2057,7 +1996,6 @@ mod tests {
         assert_eq!(std::fs::read(&backups[0]).unwrap(), corrupt_bytes);
         assert_eq!(WebAppAccountStore::load(path.clone()).list(None, None).len(), 1);
 
-        // Invalid UTF-8 binary corruption must also be backed up
         let invalid_utf8 = [0xFFu8, 0xFE, 0x00, 0x80, 0xC3, 0x28];
         std::fs::write(&path, invalid_utf8).unwrap();
         let reloaded = WebAppAccountStore::load(path.clone());
@@ -2098,7 +2036,6 @@ mod tests {
             creds.password.as_bytes().iter().all(|&b| b == 0),
             "expected all password bytes to be zeroized"
         );
-        // Dropping after zeroize (and dropping an un-zeroized instance) must succeed cleanly
         drop(creds);
 
         let fresh = ResolvedWebAppCredentials {

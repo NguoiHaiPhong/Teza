@@ -201,7 +201,6 @@ export const RichTextWysiwygEditor = forwardRef<RichTextEditorHandle, RichTextWy
       [],
     );
 
-    // Sync DOM from `(value, styles)` cleanly without disrupting active Vietnamese IME composition.
     useLayoutEffect(() => {
       const el = editorRef.current;
       if (!el || isComposingRef.current) return;

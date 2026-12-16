@@ -1,16 +1,10 @@
-//! Error types and network-mode guards for `teza-call`.
-
 use thiserror::Error;
 use zalo_core::session::Session;
 
-/// Result alias for `teza-call` operations.
 pub type CallResult<T> = std::result::Result<T, CallError>;
 
-/// Errors emitted by VoIP signaling, UDP ZRTP transport, audio pipeline, and call engine.
 #[derive(Debug, Error)]
 pub enum CallError {
-    /// Voice/video calling requires direct UDP/network access and is explicitly disabled
-    /// whenever intranet Relay mode (`session.relay.enabled == true`) is active.
     #[error("Gọi thoại/video không hỗ trợ khi đang bật chế độ Relay (mạng nội bộ)")]
     RelayUnsupported,
 
@@ -40,19 +34,15 @@ pub enum CallError {
 }
 
 impl CallError {
-    /// Returns `true` if this error is [`CallError::RelayUnsupported`].
     pub fn is_relay_unsupported(&self) -> bool {
         matches!(self, Self::RelayUnsupported)
     }
 
-    /// Returns `true` if this error represents a transport timeout (used to re-arm idle long-polls
-    /// without error backoff).
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Network(msg) if msg.starts_with("timeout:") || msg.contains("timed out"))
     }
 }
 
-/// Enforce the hard product invariant: calling is never permitted when Relay mode is enabled.
 pub fn ensure_direct_network(session: &Session) -> CallResult<()> {
     if session.relay.enabled {
         return Err(CallError::RelayUnsupported);
@@ -60,7 +50,6 @@ pub fn ensure_direct_network(session: &Session) -> CallResult<()> {
     Ok(())
 }
 
-/// Enforce both direct-network mode and an authenticated `zalo-core::Session`.
 pub fn ensure_callable_session(session: &Session) -> CallResult<()> {
     ensure_direct_network(session)?;
     if !session.is_authenticated() || session.effective_zpw_sek().is_none() {

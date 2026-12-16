@@ -1,24 +1,3 @@
-//! Built-in loopback MCP (Model Context Protocol, JSON-RPC 2.0 over HTTP/1.1) server
-//! connecting ZeroClaw v0.9+ ACP sessions to Teza's encrypted SQLite store, Zalo session,
-//! MediaVault, scheduler, and controlled Windows/Office system tools.
-//!
-//! Security & Architecture invariants:
-//! - Binds **STRICTLY** to `127.0.0.1:0` (OS-assigned ephemeral loopback port).
-//! - Requires per-launch CSPRNG 256-bit hex `Authorization: Bearer <token>` verified in constant time.
-//! - DNS rebinding protection (`Host` must be `127.0.0.1:<port>` or `localhost:<port>`).
-//! - Browser CSRF protection (rejects ANY `Origin` header and any `Sec-Fetch-Site` != `none`).
-//! - Dynamic 2-axis tool exposure (`TezaAccessLevel` T0–T3 × `SystemAccessLevel` S0–S2).
-//! - Interactive 1-click Approval Queue (`McpApprovalManager`) executed directly inside the bridge
-//!   for `Supervised` tiers and high-risk destructive actions (`leave_group` / `kick_group_member`
-//!   ALWAYS require per-action approval even in T3).
-//! - Hard `forbidden_paths` protection blocking OS system folders, `~/.ssh`, `~/.gnupg`, `~/.aws`,
-//!   `~/.config`, and Teza's private data directory (except `<data_dir>/ai_workspace`) even in S2.
-//! - Active PowerShell process-tree tracking (`ActivePsTracker`) killed via `taskkill /F /T` on
-//!   timeout, E-Stop, or graceful app shutdown.
-//! - Zero direct references to `AppState` or `crate::clear_expired_session_for_app` inside code
-//!   reachable from unit tests (uses `McpEventSink`, matching `local_api.rs`), keeping
-//!   `cargo test -p litechat-desktop --lib` 100% native on Windows without loading `wry`.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -74,7 +53,7 @@ use zalo_core::store::{
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MCP_SERVER_NAME: &str = "teza";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-const MAX_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HEADER_COUNT: usize = 64;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -84,7 +63,7 @@ const MAX_BEARER_TOKEN_BYTES: usize = 512;
 const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 180;
 const MAX_AUDIT_ENTRIES: usize = 200;
 const MAX_PS_COMMAND_BYTES: usize = 32 * 1024;
-const MAX_PS_OUTPUT_BYTES: usize = 128 * 1024; // 128 KiB per stream
+const MAX_PS_OUTPUT_BYTES: usize = 128 * 1024;
 const MAX_WIN_READ_BYTES_DEFAULT: usize = 131_072;
 const MAX_WIN_READ_BYTES_CAP: usize = 524_288;
 const MAX_SCHEDULE_FUTURE_MS: i64 = 5 * 365 * 24 * 3_600 * 1_000;
@@ -160,10 +139,6 @@ const MINIAPP_DEV_TOOLS: [&str; 10] = [
     "miniapp_submit_to_group",
 ];
 
-// ============================================================================
-// Public DTOs (Exact Contract with Frontend `aiPermissions.ts` & `bridge.ts`)
-// ============================================================================
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiToolApprovalRequest {
     pub approval_id: String,
@@ -222,10 +197,6 @@ pub enum ExternalApprovalDecision {
     Cancelled,
     Timeout,
 }
-
-// ============================================================================
-// Event Sink & Dependency Bundle (Zero `AppState` / `wry` coupling in tests)
-// ============================================================================
 
 type EventEmitFn = dyn Fn(&str, Value) + Send + Sync;
 type SessionExpiredFn =
@@ -298,10 +269,6 @@ pub struct McpBridgeDeps {
     pub active_thread_id: Arc<Mutex<Option<String>>>,
     pub scheduler: SchedulerHandle,
 }
-
-// ============================================================================
-// Approval Manager (`McpApprovalManager`)
-// ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ApprovalOutcome {
@@ -525,7 +492,6 @@ impl McpApprovalManager {
             return false;
         };
 
-        // Never allow `allow_session` escalation on high-risk or destructive operations.
         let effective = if requested == ApprovalOutcome::AllowSession
             && Self::is_high_risk_or_destructive(&entry.risk, "", &entry.grant_key)
         {
@@ -622,10 +588,6 @@ impl McpApprovalManager {
     }
 }
 
-// ============================================================================
-// Active PowerShell Process Tree Tracker (`ActivePsTracker`)
-// ============================================================================
-
 struct ActivePsTracker {
     pids: std::sync::Mutex<HashSet<u32>>,
     estop_tx: watch::Sender<u64>,
@@ -700,9 +662,6 @@ impl Drop for TrackedPidGuard {
     }
 }
 
-/// RAII guard that kills the entire spawned PowerShell process tree if dropped
-/// before being explicitly disarmed (e.g. when a client HTTP disconnect drops
-/// the tool-call future mid-flight).
 struct ProcessTreeKillGuard {
     pid: u32,
     armed: AtomicBool,
@@ -761,10 +720,6 @@ fn kill_process_tree_sync(pid: u32) {
     }
 }
 
-// ============================================================================
-// TezaMcpBridge Manager
-// ============================================================================
-
 struct RunningMcpServer {
     shutdown_tx: watch::Sender<bool>,
     join_handle: JoinHandle<()>,
@@ -791,7 +746,6 @@ impl TezaMcpBridge {
 
     fn new_with_approval_timeout(paths: StoragePaths, approval_timeout_secs: u64) -> Self {
         let bearer_token = generate_protocol_token().unwrap_or_else(|_| {
-            // Fallback CSPRNG-free emergency token should never be reached on Windows/Unix.
             let t = now_ms();
             let s = MCP_SEQ.fetch_add(1, Ordering::Relaxed);
             format!("{t:032x}{s:032x}")
@@ -948,8 +902,6 @@ impl TezaMcpBridge {
         };
     }
 
-    /// Build a session-scoped MCP endpoint URL (`http://127.0.0.1:{port}/mcp/{encoded_session_id}`)
-    /// so concurrent ACP/scheduled AI sessions never race on mutable global `active_session_id`.
     pub fn mcp_url_for_session(&self, session_id: &str) -> String {
         let port = self.bound_port.load(Ordering::SeqCst);
         build_mcp_session_url(port, session_id)
@@ -1291,10 +1243,6 @@ impl McpServerContext {
     }
 }
 
-// ============================================================================
-// Tool Exposure Matrix & Schemas (26 Tools)
-// ============================================================================
-
 pub fn exposed_tool_names_for(
     teza: TezaAccessLevel,
     system: SystemAccessLevel,
@@ -1363,7 +1311,6 @@ fn is_tool_exposed(tool_name: &str, teza: TezaAccessLevel, system: SystemAccessL
 
 fn build_tool_schema(name: &str) -> Value {
     let (description, schema) = match name {
-        // ---- Group A: Teza Read & Draft (T1+) ----
         "get_account_info" => (
             "Get current Teza account profile, authentication state, active conversation ID, total conversations, and unread counts.",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
@@ -1463,7 +1410,6 @@ fn build_tool_schema(name: &str) -> Value {
             }),
         ),
 
-        // ---- Group B: Teza Control (T2+) ----
         "send_message" => (
             "Send a text message (optionally replying to a previous message) in a Teza conversation.",
             json!({
@@ -1625,7 +1571,6 @@ fn build_tool_schema(name: &str) -> Value {
             }),
         ),
 
-        // ---- Group C: Windows & Office System Tools (S1+) ----
         "win_list_dir" => (
             "List files and subdirectories inside an allowed Windows folder.",
             json!({
@@ -1698,7 +1643,6 @@ fn build_tool_schema(name: &str) -> Value {
                 "required": ["path"]
             }),
         ),
-        // ---- Group D: Obsidian Vault Tools (when obsidian_vault_path is configured) ----
         "obsidian_search_notes" => (
             "Search Markdown (.md) notes in the configured Obsidian Vault by text query, #tag, [[wikilink]], or note title. Pass an empty query to list the most recently modified notes.",
             json!({
@@ -1745,7 +1689,6 @@ fn build_tool_schema(name: &str) -> Value {
                 "required": ["content"]
             }),
         ),
-        // ---- Group E: Teza Mini App Builder Tools (when allow_miniapp_builder == true) ----
         "miniapp_get_sdk_spec" => (
             "Return the authoritative Teza Mini Apps v1 manifest schema, window.Teza.* SDK reference, offline teza-ui.css classes, strict CSP rules, and golden templates (Personal & Group).",
             json!({
@@ -1864,10 +1807,6 @@ fn build_tool_schema(name: &str) -> Value {
     })
 }
 
-// ============================================================================
-// Path Security (`allowed_roots` & Hard `forbidden_paths`)
-// ============================================================================
-
 fn is_verbatim_disk_str(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 7
@@ -1877,11 +1816,6 @@ fn is_verbatim_disk_str(s: &str) -> bool {
         && b[6] == b'\\'
 }
 
-/// Reject Windows UNC (`\\server\share`, `//server/share`, `\\?\UNC\...`),
-/// Win32 device namespace (`\\.\...`), NT object manager (`\??\...`), and non-disk
-/// verbatim paths (`\\?\GLOBALROOT\...`, `\\?\Volume{...}\...`) BEFORE any
-/// filesystem call (`metadata` / `canonicalize`) to prevent both drive-letter
-/// `is_path_forbidden` bypasses and outbound SMB Net-NTLMv2 credential leaks.
 fn reject_unc_or_device_path(path: &Path) -> Result<(), String> {
     let raw = path.to_string_lossy();
     let is_vdisk = is_verbatim_disk_str(&raw);
@@ -1952,13 +1886,6 @@ fn normalize_path_lexical(path: &Path) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-/// Component-by-component path resolution using `symlink_metadata` to defeat:
-/// 1) Windows UNC & Win32 device escapes (rejected before any FS syscall),
-/// 2) Live symlink / NTFS junction escapes (resolved via `canonicalize`),
-/// 3) Dangling symlink / dangling junction write escapes (explicitly rejected so
-///    `fs::write`/`OpenOptions::create` can never create a file outside the jail),
-///
-/// while still supporting not-yet-created normal files/subdirectories (e.g. `win_write_file`).
 fn resolve_path_safely(raw_path: &Path) -> Result<PathBuf, String> {
     reject_unc_or_device_path(raw_path)?;
     let lexical = normalize_path_lexical(raw_path)?;
@@ -1996,7 +1923,6 @@ fn resolve_path_safely(raw_path: &Path) -> Result<PathBuf, String> {
                 match std::fs::symlink_metadata(&next) {
                     Ok(meta) => {
                         if is_symlink_or_reparse_point(&meta) {
-                            // Reject symlinks targeting UNC/device paths before canonicalize touches the OS network stack.
                             if let Ok(link_target) = std::fs::read_link(&next) {
                                 reject_unc_or_device_path(&link_target)?;
                             }
@@ -2156,7 +2082,6 @@ fn is_path_forbidden(resolved: &Path, workspace_dir: &Path, teza_data_root: &Pat
     let data_norm = resolve_path_safely(teza_data_root)
         .unwrap_or_else(|_| file_dialog::normalize_os_display_path(teza_data_root));
 
-    // Teza's own private data root is strictly forbidden EXCEPT `<data_dir>/ai_workspace`.
     if path_starts_with_ci(resolved, &data_norm) && !path_starts_with_ci(resolved, &ws_norm) {
         return true;
     }
@@ -2183,7 +2108,6 @@ fn effective_allowed_roots(cfg: &AiConfig, workspace_dir: &Path) -> Vec<PathBuf>
         }
     };
 
-    // Always include `<data_dir>/ai_workspace` so exported chat attachments stay accessible.
     push_root(workspace_dir.to_path_buf());
 
     let configured = sanitize_zeroclaw_allowed_roots(&cfg.zeroclaw_allowed_roots);
@@ -2204,8 +2128,6 @@ fn effective_allowed_roots(cfg: &AiConfig, workspace_dir: &Path) -> Vec<PathBuf>
     roots
 }
 
-/// Allowed roots under `SystemAccessLevel::Safe` (S0): strictly `<data_dir>/ai_workspace`
-/// plus any explicitly user-configured `zeroclaw_allowed_roots` (never implicit Desktop/Documents/Downloads).
 fn safe_attachment_allowed_roots(cfg: &AiConfig, workspace_dir: &Path) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut push_root = |p: PathBuf| {
@@ -2241,8 +2163,6 @@ fn validate_raw_path_chars(raw: &str) -> Result<&str, String> {
     reject_unc_or_device_path(Path::new(trimmed))?;
     #[cfg(target_os = "windows")]
     {
-        // Reject NTFS Alternate Data Streams (e.g. `foo.txt:hidden`) and drive-relative
-        // `C:foo.txt`, while allowing standard `C:\...` and canonicalized `\\?\C:\...`.
         let after_drive = if is_verbatim_disk_str(trimmed) {
             &trimmed[6..]
         } else if trimmed.len() >= 2
@@ -2372,11 +2292,6 @@ fn validate_attachment_source_path(
     Ok((resolved, size))
 }
 
-/// Shared path validator for Local HTTP API attachment sends & schedules:
-/// - Rejects control chars / UNC & device paths / NTFS ADS / relative paths
-/// - Canonicalizes symlinks/junctions safely and rejects dangling symlinks
-/// - Always blocks OS/SSH/Teza private data paths (`is_path_forbidden`)
-/// - Requires the resolved file to reside inside one of the client's `allowed_attachment_roots`
 pub(crate) fn validate_local_api_attachment_path(
     raw: &str,
     allowed_roots: &[String],
@@ -2482,7 +2397,6 @@ fn is_destructive_powershell_command(command: &str) -> bool {
     if SUBSTR_PATTERNS.iter().any(|pat| lower.contains(pat)) {
         return true;
     }
-    // Token-bounded short aliases (`rm`, `del`, `rd`, `rmdir`, `ri`, `erase`).
     for token in padded.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
         if matches!(token, "rm" | "del" | "rd" | "rmdir" | "erase" | "ri") {
             return true;
@@ -2490,10 +2404,6 @@ fn is_destructive_powershell_command(command: &str) -> bool {
     }
     false
 }
-
-// ============================================================================
-// Pure-Rust Minimal HTTP/1.1 Parser, Security Validators & Response Writer
-// ============================================================================
 
 #[derive(Debug)]
 struct HttpRequest {
@@ -2606,7 +2516,6 @@ async fn read_chunked_body(
     let mut chunk = [0u8; 4096];
 
     loop {
-        // Ensure we have the chunk-size line ending with `\r\n`.
         let line_end = loop {
             if let Some(pos) = find_crlf(&buf) {
                 break pos;
@@ -2655,7 +2564,7 @@ async fn read_chunked_body(
             ));
         }
 
-        let needed = chunk_size + 2; // data + trailing \r\n
+        let needed = chunk_size + 2;
         while buf.len() < needed {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(HttpResponse::json(408, &json!({ "error": "request_timeout" })));
@@ -2986,10 +2895,6 @@ async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std
     }
 }
 
-// ============================================================================
-// HTTP + MCP JSON-RPC 2.0 Connection Router
-// ============================================================================
-
 async fn handle_mcp_connection(mut stream: TcpStream, ctx: Arc<McpServerContext>) {
     let req = match read_http_request(&mut stream).await {
         ReadRequestResult::Request(r) => r,
@@ -3062,10 +2967,6 @@ fn build_mcp_session_url(port: u16, session_id: &str) -> String {
     }
 }
 
-/// Parses an MCP HTTP request path:
-/// - `/mcp` (with optional query) -> `Some(None)` (legacy fallback to header or `active_session_id`)
-/// - `/mcp/<url_encoded_session_id>` (single segment) -> `Some(Some(session_id))`
-/// - Any other path -> `None` (404 Not Found)
 fn parse_mcp_request_path(raw_path: &str) -> Option<Option<String>> {
     let path_only = raw_path.split('?').next().unwrap_or(raw_path);
     if path_only == "/mcp" {
@@ -3080,7 +2981,6 @@ fn parse_mcp_request_path(raw_path: &str) -> Option<Option<String>> {
 }
 
 async fn route_mcp_http_request(req: HttpRequest, ctx: &McpServerContext) -> HttpResponse {
-    // 1. DNS rebinding protection: strict loopback Host with exact bound port.
     let host_ok = req
         .headers
         .get("host")
@@ -3092,7 +2992,6 @@ async fn route_mcp_http_request(req: HttpRequest, ctx: &McpServerContext) -> Htt
         );
     }
 
-    // 2. Browser CSRF protection: reject Origin and non-none Sec-Fetch-Site.
     if has_forbidden_browser_headers(
         req.headers.get("origin").map(String::as_str),
         req.headers.get("sec-fetch-site").map(String::as_str),
@@ -3103,7 +3002,6 @@ async fn route_mcp_http_request(req: HttpRequest, ctx: &McpServerContext) -> Htt
         );
     }
 
-    // 3. Constant-time Bearer token check.
     let provided = extract_bearer_token(req.headers.get("authorization").map(String::as_str));
     let auth_ok = provided
         .is_some_and(|tok| constant_time_eq(tok.as_bytes(), ctx.bearer_token.as_bytes()));
@@ -3114,7 +3012,6 @@ async fn route_mcp_http_request(req: HttpRequest, ctx: &McpServerContext) -> Htt
         );
     }
 
-    // 4. Path & Method checks: POST /mcp or POST /mcp/<session_id>.
     let Some(path_session_id) = parse_mcp_request_path(&req.path) else {
         return HttpResponse::json(
             404,
@@ -3232,7 +3129,6 @@ async fn handle_jsonrpc_message(
         .cloned()
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
 
-    // JSON-RPC notifications (no `id`) -> HTTP 202 Accepted.
     if id_opt.is_none() || method == "notifications/initialized" || method.starts_with("notifications/") {
         return HttpResponse::empty(202);
     }
@@ -3289,10 +3185,6 @@ async fn handle_jsonrpc_message(
     }
 }
 
-// ============================================================================
-// Tool Dispatch, Policy Enforcement & Audit Recording
-// ============================================================================
-
 async fn execute_mcp_tool_call(
     tool_name: &str,
     args: Value,
@@ -3322,7 +3214,6 @@ async fn execute_mcp_tool_call(
 
     let exec_res: Result<(ApprovalOutcome, String, Value), (String, String, String)> = match tool_name
     {
-        // ---- Teza Read & Draft (T1+) ----
         "get_account_info" => wrap_auto(tool_get_account_info(ctx).await, "Xem thông tin tài khoản"),
         "list_threads" => wrap_auto(tool_list_threads(&args, ctx).await, "Liệt kê hội thoại"),
         "get_thread_details" => {
@@ -3342,7 +3233,6 @@ async fn execute_mcp_tool_call(
         }
         "draft_message" => wrap_auto(tool_draft_message(&args, ctx).await, "Soạn bản nháp tin nhắn"),
 
-        // ---- Teza Control (T2+) ----
         "send_message" => tool_send_message(&args, &cfg, session_id, ctx).await,
         "send_attachment" => tool_send_attachment(&args, &cfg, session_id, ctx).await,
         "react_message" => tool_react_message(&args, &cfg, session_id, ctx).await,
@@ -3357,7 +3247,6 @@ async fn execute_mcp_tool_call(
         "create_reminder" => tool_create_reminder(&args, &cfg, session_id, ctx).await,
         "manage_social" => tool_manage_social(&args, &cfg, session_id, ctx).await,
 
-        // ---- Windows & Office System Tools (S1+) ----
         "win_list_dir" => wrap_auto(tool_win_list_dir(&args, &cfg, ctx).await, "Liệt kê thư mục"),
         "win_find_files" => wrap_auto(tool_win_find_files(&args, &cfg, ctx).await, "Tìm tệp Windows"),
         "win_read_file" => wrap_auto(tool_win_read_file(&args, &cfg, ctx).await, "Đọc tệp Windows"),
@@ -3365,7 +3254,6 @@ async fn execute_mcp_tool_call(
         "win_run_powershell" => tool_win_run_powershell(&args, &cfg, session_id, ctx).await,
         "win_open_path" => tool_win_open_path(&args, &cfg, session_id, ctx).await,
 
-        // ---- Obsidian Vault Tools ----
         "obsidian_search_notes" => wrap_auto(
             tool_obsidian_search_notes(&args, &cfg, ctx).await,
             "Tìm ghi chú Obsidian",
@@ -3379,7 +3267,6 @@ async fn execute_mcp_tool_call(
             tool_obsidian_append_daily_note(&args, &cfg, session_id, ctx).await
         }
 
-        // ---- Teza Mini App Builder Tools (`allow_miniapp_builder == true`) ----
         "miniapp_get_sdk_spec" => wrap_auto(
             tool_miniapp_get_sdk_spec(&args, ctx).await,
             "Đọc tài liệu SDK Mini App",
@@ -3630,10 +3517,6 @@ async fn persist_sent_message(
     ctx.sink.notify_gdrive_sync();
     Ok(saved_msg)
 }
-
-// ============================================================================
-// Group A: Teza Read & Draft Tools (1–10)
-// ============================================================================
 
 async fn tool_get_account_info(ctx: &McpServerContext) -> Result<(String, Value), String> {
     let (authenticated, uid, display_name, avatar) = {
@@ -4119,7 +4002,6 @@ async fn tool_export_attachment(
     let ext_hint = file_dialog::extract_extension_from_name(raw_name)
         .or_else(|| file_dialog::extract_extension_from_url(url_str));
 
-    // 1. Try MediaVault cached object linked by `(thread_id, msg_id)` or `attachment_url`.
     let vault = ctx.deps.media_vault.read().await.clone();
     let mut cached_obj = {
         let store = ctx.deps.store.lock().await;
@@ -4168,7 +4050,6 @@ async fn tool_export_attachment(
         ));
     }
 
-    // 2. Try previously saved local path recorded in store.
     let saved_path_opt = {
         let store = ctx.deps.store.lock().await;
         store
@@ -4216,7 +4097,6 @@ async fn tool_export_attachment(
         }
     }
 
-    // 3. Try downloading remote attachment URL into MediaVault if authenticated.
     if url_str.starts_with("http://") || url_str.starts_with("https://") {
         let sess_snapshot = {
             let sess = ctx.deps.session.lock().await;
@@ -4308,10 +4188,6 @@ async fn tool_draft_message(
         }),
     ))
 }
-
-// ============================================================================
-// Group B: Teza Control Tools (11–21)
-// ============================================================================
 
 async fn tool_send_message(
     args: &Value,
@@ -4499,8 +4375,6 @@ async fn tool_send_attachment(
         }
     }
 
-    // Best-effort ingest into MediaVault matching `message_send_attachment_path`
-    // (skip >100 MiB files so huge uploads never duplicate gigabytes into local vault).
     if crate::commands::media::should_auto_ingest_outgoing_attachment(size_bytes) {
         let vault = ctx.deps.media_vault.read().await.clone();
         let media_kind = if messaging::is_image_extension(&file_name) {
@@ -4863,7 +4737,6 @@ async fn tool_manage_thread_state(
             .unwrap_or(ThreadKind::Direct)
     };
 
-    // Best-effort remote sync when authenticated (mirrors `lib.rs` thread commands).
     if thread_id != "cloud-me" {
         let sess_snapshot = {
             let sess = ctx.deps.session.lock().await;
@@ -5689,7 +5562,6 @@ async fn tool_manage_social(
             let (title, _) = lookup_thread_display_and_kind(&ctx.deps.store, &thread_id).await;
             let summary = format!("Mời {} thành viên ra khỏi nhóm {title}", member_ids.len());
 
-            // Destructive: ALWAYS require per-action high-risk approval even in T3!
             let decision = maybe_require_approval(
                 ctx,
                 true,
@@ -5742,7 +5614,6 @@ async fn tool_manage_social(
             let (title, _) = lookup_thread_display_and_kind(&ctx.deps.store, &thread_id).await;
             let summary = format!("Rời nhóm {title}");
 
-            // Destructive: ALWAYS require per-action high-risk approval even in T3!
             let decision = maybe_require_approval(
                 ctx,
                 true,
@@ -5834,10 +5705,6 @@ fn extract_member_ids(args: &Value) -> Result<Vec<String>, (String, String, Stri
     }
     Ok(ids)
 }
-
-// ============================================================================
-// Group C: Windows & Office System Tools (22–26)
-// ============================================================================
 
 async fn tool_win_list_dir(
     args: &Value,
@@ -6445,8 +6312,6 @@ async fn tool_win_run_powershell(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    // Subscribe to E-Stop BEFORE spawning so a concurrent `emergency_stop()` between
-    // `spawn()` and PID registration can never be missed.
     let mut estop_rx = ctx.ps_tracker.subscribe_estop();
     let estop_gen_before = *estop_rx.borrow();
 
@@ -6632,12 +6497,8 @@ async fn tool_win_open_path(
     ))
 }
 
-// ============================================================================
-// Group D: Obsidian Vault Tools (27–30)
-// ============================================================================
-
 const MAX_OBSIDIAN_SCAN_FILES: usize = 4_000;
-const MAX_OBSIDIAN_WRITE_BYTES: usize = 1024 * 1024; // 1 MiB
+const MAX_OBSIDIAN_WRITE_BYTES: usize = 1024 * 1024;
 
 fn validate_obsidian_vault_root(
     cfg: &AiConfig,
@@ -6786,7 +6647,6 @@ fn extract_markdown_tags_and_wikilinks(content: &str) -> (Vec<String>, Vec<Strin
         if in_fence {
             continue;
         }
-        // Extract [[wikilinks]]
         let mut rest = line;
         while let Some(start) = rest.find("[[") {
             let after = &rest[start + 2..];
@@ -6811,7 +6671,6 @@ fn extract_markdown_tags_and_wikilinks(content: &str) -> (Vec<String>, Vec<Strin
             rest = &after[end + 2..];
         }
 
-        // Extract inline #tags (not markdown headings like `# Heading`)
         let bytes = line.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
@@ -6973,7 +6832,6 @@ async fn tool_obsidian_read_note(
         if direct_path.is_file() {
             return Ok((direct_path, direct_rel));
         }
-        // Fallback: look up by note title (file stem) across vault when user gave a bare note name
         if !raw_note_clone.contains('/') && !raw_note_clone.contains('\\') {
             let wanted_stem = raw_note_clone
                 .strip_suffix(".md")
@@ -7209,7 +7067,6 @@ async fn tool_obsidian_append_daily_note(
         None => today_date,
     };
 
-    // Detect existing Daily Notes folder in vault (prefer existing root file, then common daily folders)
     let rel_candidate = {
         let root_file = vault_root.join(format!("{date_str}.md"));
         if root_file.is_file() {
@@ -7305,10 +7162,6 @@ async fn tool_obsidian_append_daily_note(
         }),
     ))
 }
-
-// ============================================================================
-// Teza Mini App Builder MCP Tools (`MINIAPP_DEV_TOOLS`, `allow_miniapp_builder`)
-// ============================================================================
 
 async fn tool_miniapp_get_sdk_spec(
     args: &Value,
@@ -7749,7 +7602,6 @@ async fn tool_miniapp_pack_and_install(
         packed.manifest.name, packed.manifest.id, packed.manifest.version
     );
 
-    // MANDATORY 1-click user approval — NEVER bypassed even in T3 Autonomous & NEVER allow-session!
     let decision = maybe_require_approval(
         ctx,
         true,
@@ -7923,7 +7775,6 @@ async fn tool_miniapp_submit_to_group(
         ));
     }
 
-    // Resolve group name & caller admin status (fail-safe to Member -> Pending when unknown)
     let (sess_snapshot, my_uid) = {
         let sess = ctx.deps.session.lock().await;
         (sess.clone_shallow(), sess.profile.uid.clone())
@@ -7959,7 +7810,6 @@ async fn tool_miniapp_submit_to_group(
         MINIAPP_BINDING_PENDING
     };
 
-    // P0-1: Check SHA-256 immutability on existing approved binding BEFORE approval dialog & BEFORE disk write!
     {
         let store = ctx.deps.store.lock().await;
         ensure_mcp_group_submit_allowed(
@@ -7990,7 +7840,6 @@ async fn tool_miniapp_submit_to_group(
         packed.manifest.name, packed.manifest.id, packed.manifest.version, group_name, target_status
     );
 
-    // MANDATORY 1-click user approval — NEVER bypassed even in T3 Autonomous & NEVER allow-session!
     let decision = maybe_require_approval(
         ctx,
         true,
@@ -8034,7 +7883,6 @@ async fn tool_miniapp_submit_to_group(
         .join(&group_id)
         .join(format!("{}_{}.teza-app", packed.manifest.id, packed.manifest.version));
 
-    // P0-1 (TOCTOU defense): Re-verify approved binding immutability right before writing to disk/NAS.
     {
         let store = ctx.deps.store.lock().await;
         ensure_mcp_group_submit_allowed(
@@ -8117,8 +7965,6 @@ async fn tool_miniapp_submit_to_group(
             {
                 let mut store = ctx.deps.store.lock().await;
                 let _ = store.upsert_message(&sent_msg);
-                // Keep Zalo's 3 native group pin slots free for users' real pinned messages;
-                // Teza hydrates `[TezaApp-Approve|...]` directly from group history.
             }
         }
     }
@@ -8139,10 +7985,6 @@ async fn tool_miniapp_submit_to_group(
         }),
     ))
 }
-
-// ============================================================================
-// Argument & Time Helpers
-// ============================================================================
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -8224,10 +8066,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
     out
 }
-
-// ============================================================================
-// Unit & Loopback HTTP Integration Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -8325,7 +8163,6 @@ mod tests {
         let token = bridge.bearer_token_for_test().to_string();
         let body = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}).to_string();
 
-        // 1. Missing Bearer -> 401
         let req_missing = format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n\r\n{body}",
             addr.port(),
@@ -8334,7 +8171,6 @@ mod tests {
         let (st, _) = send_raw_http(addr, &req_missing).await;
         assert_eq!(st, 401);
 
-        // 2. Wrong Bearer -> 401
         let req_wrong = format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer wrongtoken\r\nContent-Length: {}\r\n\r\n{body}",
             addr.port(),
@@ -8343,7 +8179,6 @@ mod tests {
         let (st, _) = send_raw_http(addr, &req_wrong).await;
         assert_eq!(st, 401);
 
-        // 3. Browser Origin header -> 403
         let req_origin = format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
             addr.port(),
@@ -8352,7 +8187,6 @@ mod tests {
         let (st, _) = send_raw_http(addr, &req_origin).await;
         assert_eq!(st, 403);
 
-        // 4. Non-loopback Host -> 403
         let req_host = format!(
             "POST /mcp HTTP/1.1\r\nHost: evil.example:{}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
             addr.port(),
@@ -8361,7 +8195,6 @@ mod tests {
         let (st, _) = send_raw_http(addr, &req_host).await;
         assert_eq!(st, 403);
 
-        // 5. Valid initialize & notifications/initialized
         let (st, init_val) = post_mcp(
             addr,
             &token,
@@ -8493,7 +8326,6 @@ mod tests {
                 .expect("upsert msg");
         }
 
-        // get_messages
         let (st, resp) = post_mcp(
             addr,
             &token,
@@ -8519,7 +8351,6 @@ mod tests {
             .unwrap()
             .contains("báo cáo doanh số"));
 
-        // search_messages (accent-insensitive Vietnamese!)
         let (st, resp) = post_mcp(
             addr,
             &token,
@@ -8540,7 +8371,6 @@ mod tests {
         assert_eq!(search_val["messages"].as_array().unwrap().len(), 1);
         assert_eq!(search_val["messages"][0]["msg_id"], "m-101");
 
-        // draft_message -> emits core://ai-compose-draft
         let (st, resp) = post_mcp(
             addr,
             &token,
@@ -8588,7 +8418,6 @@ mod tests {
         let ok_file = ws.join("approved_note.txt");
         let deny_file = ws.join("denied_note.txt");
 
-        // Case 1: allow_once -> writes file cleanly
         let token_c = token.clone();
         let ok_path_str = ok_file.to_string_lossy().into_owned();
         let call_task = tokio::spawn(async move {
@@ -8637,7 +8466,6 @@ mod tests {
             "Xin chào từ Teza MCP!"
         );
 
-        // Case 2: deny -> does NOT write file and returns isError=true
         events.lock().unwrap().clear();
         let token_d = token.clone();
         let deny_path_str = deny_file.to_string_lossy().into_owned();
@@ -8698,19 +8526,16 @@ mod tests {
             ..AiConfig::default()
         };
 
-        // 1. Teza private DB inside data root -> BLOCKED even in S2!
         let db_path = root.join("history.db").to_string_lossy().into_owned();
         assert!(
             validate_win_path(&db_path, SystemAccessLevel::Full, &cfg, &ws, &root, false).is_err()
         );
 
-        // 2. Teza ai_workspace -> ALLOWED!
         let ws_file = ws.join("report.csv").to_string_lossy().into_owned();
         assert!(
             validate_win_path(&ws_file, SystemAccessLevel::Full, &cfg, &ws, &root, false).is_ok()
         );
 
-        // 3. C:\Windows\System32 -> BLOCKED even in S2!
         #[cfg(target_os = "windows")]
         assert!(validate_win_path(
             r"C:\Windows\System32\drivers\etc\hosts",
@@ -8722,7 +8547,6 @@ mod tests {
         )
         .is_err());
 
-        // 4. ~/.ssh -> BLOCKED even in S2!
         if let Some(home) = user_home_dir() {
             let ssh_key = home.join(".ssh").join("id_rsa").to_string_lossy().into_owned();
             assert!(
@@ -8793,7 +8617,6 @@ mod tests {
         let p1 = ws.join("grant_test.txt").to_string_lossy().into_owned();
         let p2 = ws.join("estop_pending.txt").to_string_lossy().into_owned();
 
-        // First call: approve with `allow_session` to populate session grant.
         let tok1 = token.clone();
         let p1_c = p1.clone();
         let t1 = tokio::spawn(async move {
@@ -8827,7 +8650,6 @@ mod tests {
         let (st1, _) = t1.await.unwrap();
         assert_eq!(st1, 200);
 
-        // Now switch to another session so a new pending approval blocks, then fire E-Stop.
         bridge.set_active_session_id("sess-estop-2");
         events.lock().unwrap().clear();
         let tok2 = token.clone();
@@ -8870,7 +8692,6 @@ mod tests {
         assert_eq!(resp2["result"]["isError"], true);
         assert!(!PathBuf::from(&p2).exists());
 
-        // Verify previous `sess-estop` session grant was ALSO cleared by E-Stop!
         assert!(bridge
             .approvals
             .session_grants
@@ -8923,7 +8744,6 @@ mod tests {
 
         let future_ts = now_ms() + 3_600_000;
 
-        // Blocked thread -> rejected with isError=true & audit decision == "blocked"
         let (st_blk, resp_blk) = post_mcp(
             addr,
             &token,
@@ -8945,7 +8765,6 @@ mod tests {
         assert_eq!(st_blk, 200);
         assert_eq!(resp_blk["result"]["isError"], true);
 
-        // Allowed thread -> creates schedule cleanly in T3 without approval prompt!
         let (st_ok, resp_ok) = post_mcp(
             addr,
             &token,
@@ -8974,7 +8793,6 @@ mod tests {
             .expect("schedule id")
             .to_string();
 
-        // manage_schedule cancel on allowed thread succeeds
         let (st_can, resp_can) = post_mcp(
             addr,
             &token,
@@ -8995,7 +8813,6 @@ mod tests {
         assert_eq!(st_can, 200);
         assert!(resp_can["result"].get("isError").is_none());
 
-        // manage_thread_state open_thread emits core://ai-open-thread
         let (st_open, _) = post_mcp(
             addr,
             &token,
@@ -9020,7 +8837,6 @@ mod tests {
             .iter()
             .any(|(ev, p)| ev == "core://ai-open-thread" && p["thread_id"] == "t-allowed"));
 
-        // Audit logs recorded both blocked and auto entries
         let logs = bridge.list_audit_logs(Some(20));
         assert!(logs.iter().any(|l| l.decision == "blocked" && l.tool_name == "create_schedule"));
         assert!(logs.iter().any(|l| l.decision == "auto" && l.ok && l.tool_name == "create_schedule"));
@@ -9045,7 +8861,6 @@ mod tests {
         std::fs::write(&txt_path, "Dữ liệu Excel UTF-8").expect("write txt");
         std::fs::write(&exe_path, "@echo hi").expect("write bat");
 
-        // win_list_dir in ai_workspace -> auto-approved & returns both entries
         let (st, resp) = post_mcp(
             addr,
             &token,
@@ -9066,7 +8881,6 @@ mod tests {
             serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(list_val["count"], 2);
 
-        // win_read_file -> auto-approved & reads UTF-8 content
         let (st, resp) = post_mcp(
             addr,
             &token,
@@ -9086,7 +8900,6 @@ mod tests {
             serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(read_val["content"], "Dữ liệu Excel UTF-8");
 
-        // win_open_path on .bat -> blocked immediately before approval!
         let (st, resp) = post_mcp(
             addr,
             &token,
@@ -9104,7 +8917,6 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(resp["result"]["isError"], true);
 
-        // High-risk approval downgrades allow_session -> allow_once (never stored in session_grants)
         assert!(is_destructive_powershell_command("Remove-Item C:\\temp\\a.txt"));
         assert!(!is_destructive_powershell_command("Get-ChildItem -Path ."));
 
@@ -9145,8 +8957,6 @@ mod tests {
         let token = bridge.bearer_token_for_test().to_string();
         let ws = managed_ai_workspace_dir(&root);
 
-        // 1. Permission downgrade (S1 -> S0) triggers emergency_stop: cancels pending approval,
-        //    emits core://ai-tool-approval-resolved ("cancelled"), and prevents revoked execution.
         bridge.set_active_session_id("sess-downgrade");
         let revoked_file = ws.join("revoked_after_downgrade.txt");
         let tok1 = token.clone();
@@ -9179,14 +8989,12 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(15)).await;
         };
 
-        // Simulate `ai_update_config` permission downgrade (`S1 -> S0` while enabled stays true)
         {
             let mut live = ai_cfg_arc.lock().await;
             live.system_access_level = SystemAccessLevel::Safe;
         }
         let estop = bridge.emergency_stop().await;
         assert_eq!(estop.cancelled_approvals, 1);
-        // Late resolve attempt after downgrade must fail cleanly
         assert!(!bridge.resolve_approval(&apr_downgrade, "allow_once").await);
         let (st_dg, resp_dg) = downgrade_task.await.unwrap();
         assert_eq!(st_dg, 200);
@@ -9198,8 +9006,6 @@ mod tests {
                 && p["decision"] == "cancelled"
         }));
 
-        // 2. Per-session cancel_session_approvals(sid, clear_grants):
-        //    Restore S1, seed session grants for `sess-a` and `sess-b`, plus pending approvals for both.
         {
             let mut live = ai_cfg_arc.lock().await;
             live.system_access_level = SystemAccessLevel::Supervised;
@@ -9234,8 +9040,6 @@ mod tests {
         }
         events.lock().unwrap().clear();
 
-        // `ai_chat_cancel("sess-a")` -> cancel_session_approvals("sess-a", false):
-        // cancels `apr-a` only, emits resolved("cancelled"), preserves `sess-a` & `sess-b` grants and `apr-b`.
         assert_eq!(bridge.cancel_session_approvals("sess-a", false).await, 1);
         assert_eq!(rx_a.await.unwrap(), ApprovalOutcome::Cancelled);
         assert!(bridge
@@ -9252,8 +9056,6 @@ mod tests {
                 && p["decision"] == "cancelled"
         }));
 
-        // `ai_delete_session("sess-a")` / `ai_clear_messages("sess-a")` -> clear_grants = true:
-        // removes `sess-a` grants while keeping `sess-b` grants & `apr-b` untouched.
         assert_eq!(bridge.cancel_session_approvals("sess-a", true).await, 0);
         {
             let grants = bridge.approvals.session_grants.lock().unwrap();
@@ -9296,7 +9098,6 @@ mod tests {
             spawn_test_bridge("obsidian-mcp", cfg).await;
         let token = bridge.bearer_token.clone();
 
-        // 1. tools/list exposes all 4 obsidian_* tools
         let (st_list, list_resp) = post_mcp(
             addr,
             &token,
@@ -9314,7 +9115,6 @@ mod tests {
             assert!(names.contains(&tool.to_string()), "missing {tool}");
         }
 
-        // 2. obsidian_search_notes finds Teza.md (accent-insensitive) & skips .obsidian
         let (st_s, resp_s) = post_mcp(
             addr,
             &token,
@@ -9336,7 +9136,6 @@ mod tests {
         assert_eq!(search_json["count"], 1);
         assert_eq!(search_json["notes"][0]["relative_path"], "Projects/Teza.md");
 
-        // 3. obsidian_read_note resolves by bare title & extracts tags + wikilinks
         let (st_r, resp_r) = post_mcp(
             addr,
             &token,
@@ -9358,7 +9157,6 @@ mod tests {
         assert_eq!(read_json["tags"][0], "#teza");
         assert_eq!(read_json["wikilinks"][0], "Roadmap");
 
-        // 4. obsidian_write_note blocks path traversal & .obsidian writes
         for bad in ["../escape.md", ".obsidian/hack.md", "script.ps1"] {
             let (_, resp_bad) = post_mcp(
                 addr,
@@ -9377,7 +9175,6 @@ mod tests {
             assert_eq!(resp_bad["result"]["isError"], true, "expected reject for {bad}");
         }
 
-        // 5. obsidian_write_note MUST require interactive approval under S0 even when T3 Autonomous is set!
         bridge.set_active_session_id("sess-obsidian");
         events.lock().unwrap().clear();
         let tok_w = token.clone();
@@ -9409,7 +9206,6 @@ mod tests {
         assert!(resp_w["result"].get("isError").is_none());
         assert!(vault_dir.join("Projects").join("NewNote.md").is_file());
 
-        // 6. obsidian_append_daily_note MUST ALSO require approval under S0 + T3, then writes Daily Notes/YYYY-MM-DD.md
         events.lock().unwrap().clear();
         let tok_d = token.clone();
         let daily_task = tokio::spawn(async move {
@@ -9444,7 +9240,6 @@ mod tests {
         assert!(daily_text.contains("Tóm tắt nhóm"));
         assert!(daily_text.contains("Hoàn thành kiểm thử Obsidian"));
 
-        // 7. Under SystemAccessLevel::Full (S2), obsidian_write_note auto-approves without prompting
         {
             let mut live_cfg = ai_cfg_arc.lock().await;
             live_cfg.system_access_level = SystemAccessLevel::Full;
@@ -9564,7 +9359,6 @@ mod tests {
         let (root, bridge, _, _, _, events) =
             spawn_test_bridge("ext_allow_session", AiConfig::default()).await;
 
-        // 1. Medium-risk external tool approved with `allow_session`
         let bridge_req1 = bridge.clone();
         let req1 = tokio::spawn(async move {
             bridge_req1
@@ -9589,7 +9383,6 @@ mod tests {
             ExternalApprovalDecision::AllowSession
         );
 
-        // 2. Identical (session_id, grant_key) auto-resolves without prompting UI again
         events.lock().unwrap().clear();
         let second = bridge
             .request_external_approval(
@@ -9613,7 +9406,6 @@ mod tests {
             "session grant must bypass new approval prompt"
         );
 
-        // 3. Different session with same grant_key still requires approval
         let bridge_other = bridge.clone();
         let req_other = tokio::spawn(async move {
             bridge_other
@@ -9637,7 +9429,6 @@ mod tests {
             ExternalApprovalDecision::AllowOnce
         );
 
-        // 4. High-risk external request downgrades `allow_session` -> `AllowOnce` (never persisted)
         events.lock().unwrap().clear();
         let bridge_high = bridge.clone();
         let req_high = tokio::spawn(async move {
@@ -9671,9 +9462,9 @@ mod tests {
 
         let logs = bridge.list_audit_logs(Some(10));
         assert_eq!(logs.len(), 4);
-        assert_eq!(logs[0].decision, "allow_once"); // high-risk downgraded
-        assert_eq!(logs[2].decision, "allow_session"); // reused grant
-        assert_eq!(logs[3].decision, "allow_session"); // initial grant
+        assert_eq!(logs[0].decision, "allow_once");
+        assert_eq!(logs[2].decision, "allow_session");
+        assert_eq!(logs[3].decision, "allow_session");
 
         bridge.stop().await;
         let _ = std::fs::remove_dir_all(&root);
@@ -9767,7 +9558,6 @@ mod tests {
         let apr_b = payload_b["approval_id"].as_str().unwrap().to_string();
         assert_eq!(bridge.approvals.pending_count(), 2);
 
-        // 1. `cancel_session_approvals` cancels only session A
         assert_eq!(bridge.cancel_session_approvals("sess-ext-cancel-a", false).await, 1);
         assert_eq!(
             task_a.await.expect("join task_a"),
@@ -9780,7 +9570,6 @@ mod tests {
                 && p["decision"] == "cancelled"
         }));
 
-        // 2. `emergency_stop` cancels remaining session B
         let estop = bridge.emergency_stop().await;
         assert_eq!(estop.cancelled_approvals, 1);
         assert_eq!(
@@ -9793,7 +9582,6 @@ mod tests {
                 && p["decision"] == "cancelled"
         }));
 
-        // 3. Stopped bridge fails closed immediately without hanging
         bridge.stop().await;
         let stopped_res = bridge
             .request_external_approval(
@@ -9896,7 +9684,6 @@ mod tests {
 
         assert_eq!(bridge.approvals.pending_count(), 1);
 
-        // Drop the in-flight future (simulating `tokio::select!` cancellation in Antigravity ACP).
         drop(pinned);
 
         assert_eq!(bridge.approvals.pending_count(), 0);
@@ -10006,8 +9793,6 @@ mod tests {
                 .unwrap();
         }
 
-        // 1. Single-underscore `mcp_teza_get_messages` + integer thread_id matching `g987654`
-        //    + float `limit: 10.0` + `before_ts: 0` (must NOT filter out all messages!).
         let (st1, resp1) = post_mcp(
             addr,
             &token,
@@ -10037,7 +9822,6 @@ mod tests {
         assert_eq!(parsed1["count"], 1);
         assert_eq!(parsed1["messages"][0]["text"], "Báo cáo tiến độ hôm nay");
 
-        // 2. `"current"` alias resolves to `active_thread_id` (`"t-1"`).
         let (st2, resp2) = post_mcp(
             addr,
             &token,
@@ -10073,7 +9857,6 @@ mod tests {
 
     #[tokio::test]
     async fn miniapp_builder_mcp_exposure_gating_independent_of_t0_s0() {
-        // 1. Default T0/S0 with allow_miniapp_builder = false exposes ZERO tools.
         let cfg_off = AiConfig {
             enabled: true,
             teza_access_level: TezaAccessLevel::Isolated,
@@ -10096,7 +9879,6 @@ mod tests {
         assert_eq!(st0, 200);
         assert_eq!(resp0["result"]["tools"].as_array().unwrap().len(), 0);
 
-        // Calling miniapp_get_sdk_spec while disabled MUST be rejected.
         let (_, denied_call) = post_mcp(
             addr,
             &token,
@@ -10110,7 +9892,6 @@ mod tests {
         .await;
         assert_eq!(denied_call["result"]["isError"], true);
 
-        // 2. Enabling allow_miniapp_builder at T0/S0 exposes ONLY the 8 MINIAPP_DEV_TOOLS (no win_* or teza_*).
         {
             let mut cfg = ai_cfg_arc.lock().await;
             cfg.allow_miniapp_builder = true;
@@ -10135,7 +9916,6 @@ mod tests {
         assert!(!names.contains(&"win_run_powershell".to_string()));
         assert!(!names.contains(&"send_message".to_string()));
 
-        // miniapp_get_sdk_spec succeeds at T0/S0!
         let (_, spec_resp) = post_mcp(
             addr,
             &token,
@@ -10164,8 +9944,6 @@ mod tests {
 
     #[tokio::test]
     async fn miniapp_builder_draft_containment_cdn_linter_preview_and_mandatory_approval_in_t3() {
-        // Even in T3 Autonomous + S2 Full, miniapp_pack_and_install & miniapp_submit_to_group
-        // MUST ALWAYS demand 1-click user approval and NEVER allow session grants!
         let cfg = AiConfig {
             enabled: true,
             teza_access_level: TezaAccessLevel::Autonomous,
@@ -10177,7 +9955,6 @@ mod tests {
             spawn_test_bridge("miniapp-e2e", cfg).await;
         let token = bridge.bearer_token.clone();
 
-        // 1. Draft path containment rejects traversal, absolute paths, and forbidden extensions.
         for (draft, path) in [
             ("../escape", "index.html"),
             ("ok-draft", "../outside.js"),
@@ -10205,7 +9982,6 @@ mod tests {
             );
         }
 
-        // 2. Write a draft containing external CDN <script> + window.__TAURI__ -> linter catches it!
         let manifest_personal = r#"{
             "schemaVersion": 1,
             "id": "vn.teza.ai-test-app",
@@ -10267,7 +10043,6 @@ mod tests {
         assert_eq!(lint_bad["valid"], false);
         assert!(!lint_bad["errors"].as_array().unwrap().is_empty());
 
-        // Preview MUST be blocked while draft has linter errors!
         let (_, bad_preview) = post_mcp(
             addr,
             &token,
@@ -10281,7 +10056,6 @@ mod tests {
         .await;
         assert_eq!(bad_preview["result"]["isError"], true);
 
-        // 3. Fix index.html and app.js to clean offline SDK code -> validate passes & preview emits event!
         for (path, content) in [
             (
                 "index.html",
@@ -10323,7 +10097,6 @@ mod tests {
         .unwrap();
         assert_eq!(lint_ok["valid"], true);
 
-        // List & read draft files work
         let (_, list_resp) = post_mcp(
             addr,
             &token,
@@ -10342,7 +10115,6 @@ mod tests {
         assert_eq!(list_json["count"], 1);
         assert_eq!(list_json["drafts"][0]["draftId"], "ai-demo");
 
-        // Preview emits `miniapp://preview-draft`
         let (_, prev_resp) = post_mcp(
             addr,
             &token,
@@ -10367,8 +10139,6 @@ mod tests {
             );
         }
 
-        // 4. miniapp_pack_and_install MUST wait for approval EVEN in T3 Autonomous + S2 Full!
-        //    Also test that attempting `allow_session` is downgraded to `allow_once` with 0 session grants.
         let tok_clone = token.clone();
         let install_task = tokio::spawn(async move {
             post_mcp(
@@ -10418,9 +10188,7 @@ mod tests {
         .unwrap();
         assert_eq!(inst_json["installed"], true);
         assert_eq!(inst_json["app_id"], "vn.teza.ai-test-app");
-        // Verify zero session grant was cached!
         assert!(bridge.approvals.session_grants.lock().unwrap().is_empty());
-        // Verify persisted in SQLite!
         {
             let store = store_arc.lock().await;
             let rec = store
@@ -10431,7 +10199,6 @@ mod tests {
             assert_eq!(rec.sha256, inst_json["sha256"].as_str().unwrap());
         }
 
-        // 5. miniapp_submit_to_group MUST ALSO require approval in T3 Autonomous and save as `pending` for non-admin!
         let tok_clone2 = token.clone();
         let submit_task = tokio::spawn(async move {
             post_mcp(
@@ -10491,8 +10258,6 @@ mod tests {
             assert!(binding.approved_by.is_empty());
         }
 
-        // 6. P0-1 regression: approve the binding, then mutate draft `app.js` (same version 1.0.0)
-        //    and call `miniapp_submit_to_group` -> MUST reject BEFORE overwriting the approved `.teza-app` on disk!
         let approved_pkg_path = root
             .join("miniapps")
             .join("packages")
@@ -10547,13 +10312,11 @@ mod tests {
         )
         .await;
         assert_eq!(conflict_resp["result"]["isError"], true);
-        // Verify approved `.teza-app` bytes on disk were NOT touched!
         assert_eq!(
             std::fs::read(&approved_pkg_path).unwrap(),
             approved_bytes_before
         );
 
-        // 7. miniapp_list_installed + miniapp_fork_to_draft (built-in overtime & custom group app)
         let (_, inst_list_resp) = post_mcp(
             addr,
             &token,
@@ -10687,7 +10450,6 @@ mod tests {
         std::fs::write(&new_report, b"newest-report-bytes").unwrap();
         std::fs::write(&note_txt, b"plain").unwrap();
 
-        // 1. win_find_files filters recursively by Vietnamese accent-insensitive keyword + extension and sorts newest-first
         let (st, resp) = post_mcp(
             addr,
             &token,
@@ -10717,7 +10479,6 @@ mod tests {
         assert_eq!(files[0]["name"], "Báo_cáo_mới_nhất.xlsx");
         assert_eq!(files[1]["name"], "bao_cao_cu.xlsx");
 
-        // 2. With allow_auto_file_write=true at S1, win_write_file creates a new file without interactive approval
         let created_path = ws.join("auto_created").join("summary.md");
         let (st2, resp2) = post_mcp(
             addr,
@@ -10742,7 +10503,6 @@ mod tests {
             std::fs::read_to_string(&created_path).unwrap(),
             "# Auto Summary\nOK"
         );
-        // Zero interactive approval events emitted
         assert!(!events
             .lock()
             .unwrap()
@@ -10803,7 +10563,6 @@ mod tests {
             );
         }
 
-        // Standard drive path and canonicalized `\\?\C:\...` verbatim disk path MUST keep working.
         let canon = std::fs::canonicalize(&ok_file).expect("canonicalize legit file");
         let canon_str = canon.to_string_lossy().into_owned();
         assert!(resolve_path_safely(&canon).is_ok(), "verbatim disk path failed: {canon_str}");
@@ -10829,7 +10588,6 @@ mod tests {
             ..AiConfig::default()
         };
 
-        // 1. Normal non-existent nested file inside existing allowed directory MUST succeed.
         let new_note = ws.join("subdir").join("new_note.md");
         let resolved_new = validate_win_path(
             &new_note.to_string_lossy(),
@@ -10843,8 +10601,6 @@ mod tests {
         let ws_canon = resolve_path_safely(&ws).expect("canonicalize ws");
         assert!(path_starts_with_ci(&resolved_new, &ws_canon));
 
-        // 2. Dangling NTFS directory junction (Windows, works without admin privileges) pointing
-        //    at a non-existent forbidden path inside Teza's private data root MUST be rejected!
         #[cfg(target_os = "windows")]
         {
             let missing_forbidden_dir = root.join("nonexistent_private_dir");
@@ -10863,7 +10619,6 @@ mod tests {
                 .status()
                 .expect("run mklink /J");
             assert!(status.success(), "mklink /J should succeed on NTFS");
-            // Remove the target directory so `junction_dir` becomes a real dangling NTFS junction.
             std::fs::remove_dir(&missing_forbidden_dir).expect("remove target to make junction dangling");
 
             let escape_leaf = junction_dir.join("pwn.txt");
@@ -10889,7 +10644,6 @@ mod tests {
             );
             let _ = std::fs::remove_dir(&junction_dir);
 
-            // Also test a dangling file symlink when OS privileges allow creating symlinks.
             let missing_forbidden_file = root.join("dangling_target.db");
             let dangling_leaf = ws.join("dangling_leaf.txt");
             if std::os::windows::fs::symlink_file(&missing_forbidden_file, &dangling_leaf).is_ok()
@@ -10938,7 +10692,6 @@ mod tests {
         std::fs::write(&env_secret, b"API_SECRET=supersecret").unwrap();
         std::fs::write(&teza_private, b"sqlite-private").unwrap();
 
-        // S0 Safe (default empty allowed_roots): allows ai_workspace, blocks outside `.env` & extra dir.
         let cfg_s0 = AiConfig {
             system_access_level: SystemAccessLevel::Safe,
             zeroclaw_allowed_roots: vec![],
@@ -10948,7 +10701,6 @@ mod tests {
         assert!(validate_attachment_source_path(&env_secret.to_string_lossy(), &cfg_s0, &ws, &root).is_err());
         assert!(validate_attachment_source_path(&extra_file.to_string_lossy(), &cfg_s0, &ws, &root).is_err());
 
-        // S1 Supervised with explicit allowed_roots: allows ai_workspace + allowed_extra, blocks outside `.env`.
         let cfg_s1 = AiConfig {
             system_access_level: SystemAccessLevel::Supervised,
             zeroclaw_allowed_roots: vec![allowed_extra.to_string_lossy().into_owned()],
@@ -10958,7 +10710,6 @@ mod tests {
         assert!(validate_attachment_source_path(&extra_file.to_string_lossy(), &cfg_s1, &ws, &root).is_ok());
         assert!(validate_attachment_source_path(&env_secret.to_string_lossy(), &cfg_s1, &ws, &root).is_err());
 
-        // S2 Full: allows non-forbidden external file, STILL blocks Teza private DB.
         let cfg_s2 = AiConfig {
             system_access_level: SystemAccessLevel::Full,
             ..AiConfig::default()
@@ -11003,7 +10754,6 @@ mod tests {
         let token = bridge.bearer_token_for_test().to_string();
         let ws = managed_ai_workspace_dir(&root);
 
-        // Verify `mcp_url_for_session` and `endpoint_config_for_session` encode per-session path.
         let url_a = bridge.mcp_url_for_session("sess-A");
         assert_eq!(url_a, format!("http://127.0.0.1:{}/mcp/sess-A", addr.port()));
         let url_space = bridge.mcp_url_for_session("sched ai/1");
@@ -11017,10 +10767,8 @@ mod tests {
             .expect("endpoint config");
         assert_eq!(ep_a.url, url_a);
 
-        // Overwrite mutable global active_session_id to simulate a concurrent session racing!
         bridge.set_active_session_id("sess-GLOBAL-OTHER");
 
-        // Invalid multi-segment path -> 404 Not Found.
         let (st_404, _) = post_mcp_path(
             addr,
             "/mcp/a/b",
@@ -11031,7 +10779,6 @@ mod tests {
         .await;
         assert_eq!(st_404, 404);
 
-        // 1. Call win_write_file via `/mcp/sess-A`: approval dialog MUST bind to `sess-A` (NOT `sess-GLOBAL-OTHER`).
         let file_a1 = ws.join("a1.txt").to_string_lossy().into_owned();
         let tok_a1 = token.clone();
         let path_a1 = file_a1.clone();
@@ -11074,7 +10821,6 @@ mod tests {
         assert_eq!(st_a1, 200);
         assert!(resp_a1["result"].get("isError").is_none());
 
-        // 2. Second call via `/mcp/sess-A` reuses `sess-A`'s grant automatically (even though global is `sess-GLOBAL-OTHER`).
         events.lock().unwrap().clear();
         let file_a2 = ws.join("a2.txt").to_string_lossy().into_owned();
         let (st_a2, resp_a2) = post_mcp_path(
@@ -11104,7 +10850,6 @@ mod tests {
             "sess-A grant should reuse without prompting"
         );
 
-        // 3. Call via `/mcp/sess-B` MUST NOT inherit `sess-A`'s `allow_session` grant and MUST prompt under `sess-B`!
         let file_b = ws.join("b1.txt").to_string_lossy().into_owned();
         let tok_b = token.clone();
         let path_b = file_b.clone();
@@ -11147,7 +10892,6 @@ mod tests {
         assert_eq!(st_b, 200);
         assert_eq!(resp_b["result"]["isError"], true);
 
-        // 4. `X-Teza-Session-Id` header on `/mcp` also overrides mutable global `active_session_id`.
         events.lock().unwrap().clear();
         let (st_hdr, resp_hdr) = post_mcp_path(
             addr,
@@ -11168,7 +10912,6 @@ mod tests {
         assert_eq!(st_hdr, 200);
         assert!(resp_hdr["result"].get("isError").is_none());
 
-        // Verify audit logs recorded exact per-request session IDs (never polluted by `sess-GLOBAL-OTHER`).
         let logs = bridge.list_audit_logs(Some(20));
         assert!(logs.iter().any(|l| l.session_id == "sess-A" && l.ok));
         assert!(logs.iter().any(|l| l.session_id == "sess-B" && !l.ok));
@@ -11181,7 +10924,6 @@ mod tests {
     #[tokio::test]
     async fn ps_tracker_pre_spawn_estop_subscription_and_tree_kill_guard_close_race() {
         let tracker = ActivePsTracker::new();
-        // Subscribing BEFORE spawn captures generation even if E-Stop fires before PID registration.
         let estop_rx = tracker.subscribe_estop();
         let gen_before = *estop_rx.borrow();
 
@@ -11193,7 +10935,6 @@ mod tests {
             "E-Stop fired between subscribe_estop() and register() must be observed immediately"
         );
 
-        // ProcessTreeKillGuard with pid == 0 is never armed; non-zero guard can be disarmed cleanly.
         let zero_guard = ProcessTreeKillGuard::new(0);
         assert!(!zero_guard.armed.load(Ordering::Acquire));
         let armed_guard = ProcessTreeKillGuard::new(u32::MAX);

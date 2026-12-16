@@ -49,16 +49,13 @@ test("isUpdateBannerVisible handles null, matching dismissed version, and newer 
   assert.equal(isUpdateBannerVisible(undefined, null), false);
   assert.equal(isUpdateBannerVisible({ version: "   " }, null), false);
 
-  // Visible when an update exists and nothing was dismissed
   assert.equal(isUpdateBannerVisible({ version: "0.7.1" }, null), true);
   assert.equal(isUpdateBannerVisible({ version: "0.7.1" }, ""), true);
 
-  // Dismissing v0.7.1 hides the banner for v0.7.1 (with or without leading v)
   assert.equal(isUpdateBannerVisible({ version: "0.7.1" }, "0.7.1"), false);
   assert.equal(isUpdateBannerVisible({ version: "v0.7.1" }, "0.7.1"), false);
   assert.equal(isUpdateBannerVisible({ version: "0.7.1" }, "v0.7.1"), false);
 
-  // When v0.7.2 arrives, the banner automatically reappears even though v0.7.1 was dismissed
   assert.equal(isUpdateBannerVisible({ version: "0.7.2" }, "0.7.1"), true);
   assert.equal(isUpdateBannerVisible({ version: "v0.7.2" }, "v0.7.1"), true);
 });
@@ -71,11 +68,9 @@ test("loadDismissedUpdateVersion and saveDismissedUpdateVersion persist normaliz
   assert.equal(storage.dump()[DISMISSED_UPDATE_VERSION_STORAGE_KEY], "0.7.1");
   assert.equal(loadDismissedUpdateVersion(storage), "0.7.1");
 
-  // Overwriting with a newer dismissed version replaces the stored version
   assert.equal(saveDismissedUpdateVersion(" 0.7.2 ", storage), "0.7.2");
   assert.equal(loadDismissedUpdateVersion(storage), "0.7.2");
 
-  // Clearing removes the storage entry
   assert.equal(saveDismissedUpdateVersion(null, storage), null);
   assert.equal(DISMISSED_UPDATE_VERSION_STORAGE_KEY in storage.dump(), false);
   assert.equal(loadDismissedUpdateVersion(storage), null);

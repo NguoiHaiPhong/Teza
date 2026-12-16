@@ -1,15 +1,3 @@
-//! `teza-call` — Isolated pure-Rust VoIP signaling, UDP ZRTP relay, Opus/RTP audio pipeline,
-//! and 1-1 call state machine engine for Teza.
-//!
-//! ## Core Guarantees
-//! - **Zero external binary dependency**: No `ZaloCall.exe` or native C/CMake Opus toolchain required
-//!   (uses pure-Rust RFC 6716 Opus via `opus-pure` and `cpal` for OS audio).
-//! - **Strict Relay mode exclusion**: All calling operations reject `session.relay.enabled == true`
-//!   with [`CallError::RelayUnsupported`].
-//! - **Multi-device passive ringing**: Incoming invites never send `407` or probe UDP until locally
-//!   accepted, and calls handled on another device are recorded in `dismissed_by_peer` so desktop
-//!   never sends a conflicting `402` answer/decline.
-
 pub mod audio;
 pub mod engine;
 pub mod error;

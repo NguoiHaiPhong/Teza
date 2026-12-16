@@ -266,7 +266,6 @@ export function toggleListStyleForEditor(
   const nextListType: ListStyleToken | null = allHave ? null : listToken;
 
   let next = toggleLineListStyle(text, styles, s, e, listToken);
-  // Preserve markers on untouched empty lines + update empty lines inside selection.
   const untouchedEmpty = extractEmptyLineMarkers(text, styles).filter(
     (m) => !lines.some((l) => l.lineStart === l.lineEnd && l.lineStart === m.start),
   );
@@ -368,11 +367,9 @@ export function tryAutoConvertInlineMarkdown(
     const d = rule.delimiter;
     const dLen = d.length;
     if (!linePrefix.endsWith(d)) continue;
-    // Avoid triggering single-* when user is halfway through typing `**`.
     if (d === "*" && linePrefix.endsWith("**")) continue;
 
     const closeIdx = cursorOffset - dLen;
-    // Search backward on the same line for the matching opening delimiter.
     let searchFrom = closeIdx - 1;
     while (searchFrom >= lineStart) {
       const openIdx = text.lastIndexOf(d, searchFrom);
@@ -404,7 +401,6 @@ export function tryAutoConvertInlineMarkdown(
 
       const nextText =
         text.slice(0, openIdx) + inner + text.slice(cursorOffset);
-      // Adjust existing spans by removing close delimiter first, then open delimiter.
       const step1Text = text.slice(0, closeIdx) + text.slice(cursorOffset);
       const step1Styles = adjustStyleSpansForEdit(text, step1Text, styles);
       const step2Styles = adjustStyleSpansForEdit(step1Text, nextText, step1Styles);
@@ -446,7 +442,6 @@ export function applyTextEditWithTypingFormat(
   const prevEmptyMarkers = extractEmptyLineMarkers(prevText, prevStyles);
   let styles = adjustStyleSpansForEdit(prevText, nextText, prevStyles);
 
-  // Preserve or promote empty-line list/indent markers across text edits.
   const deltaLen = diff.insertedText.length - diff.removedLen;
   for (const marker of prevEmptyMarkers) {
     const parsed = parseStyleTokens(marker.st);
@@ -459,7 +454,6 @@ export function applyTextEditWithTypingFormat(
     if (shiftedStart < 0 || shiftedStart > nextText.length) continue;
     const { lineStart, lineEnd } = getLineBoundsAt(nextText, shiftedStart);
     if (lineEnd > lineStart) {
-      // User typed into the previously empty list line -> promote marker into a real wire span!
       if (parsed.listType) {
         const cur = getActiveFormatState(nextText, styles, lineStart, lineStart);
         if (cur.listType !== parsed.listType) {
@@ -496,7 +490,6 @@ export function applyTextEditWithTypingFormat(
       ? Math.max(0, Math.min(nextText.length, options.cursorOffset))
       : diff.editStart + diff.insertedText.length;
 
-  // Smart auto-list when user types a single space right after `- `, `* `, or `1. `.
   if (
     options?.autoList &&
     diff.removedLen === 0 &&
@@ -506,7 +499,6 @@ export function applyTextEditWithTypingFormat(
     if (converted) return converted;
   }
 
-  // Live markdown conversion when user finishes a closing `*`, `~`, or `_` delimiter.
   if (
     options?.liveMarkdown &&
     diff.removedLen === 0 &&
@@ -539,7 +531,6 @@ export function handleSmartListEnter(
     return { handled: false };
   }
 
-  // Pressing Enter on an empty list item exits the list cleanly (like Telegram / Zalo / Word).
   if (s === e && text.slice(lineStart, lineEnd).trim().length === 0) {
     let nextStyles = toggleListStyleForEditor(text, styles, lineStart, lineStart, block.listType);
     if (block.indentLevel > 0) {
@@ -553,7 +544,6 @@ export function handleSmartListEnter(
     };
   }
 
-  // Insert newline and continue the same list type (+ indent) on the new line.
   const nextText = `${text.slice(0, s)}\n${text.slice(e)}`;
   let nextStyles = adjustStyleSpansForEdit(text, nextText, styles);
   const newLineStart = s + 1;
@@ -629,11 +619,6 @@ function escapeHtml(text: string): string {
     .replace(/'/g, "&#39;");
 }
 
-/**
- * Renders `(text, styles)` into deterministic line-per-`<div>` HTML where every text node
- * maps 1:1 (UTF-16 code unit for UTF-16 code unit) to `text`, and bullets/numbers are
- * rendered purely via CSS `::before` pseudo-elements so they never pollute text offsets.
- */
 export function renderRichTextToHtml(
   text: string,
   styles: readonly TextStyleSpanDto[],
@@ -741,8 +726,6 @@ export function renderRichTextToHtml(
 const BLOCK_TAG_NAMES = new Set(["DIV", "P", "LI", "H1", "H2", "H3", "H4", "H5", "H6", "BLOCKQUOTE"]);
 
 function normalizeEditableTextChunk(s: string): string {
-  // Chromium contentEditable inserts `\u00A0` (NBSP) for consecutive spaces; normalize to
-  // standard space (exact same UTF-16 length = 1) and strip stray CR characters.
   return s.replace(/\u00A0/g, " ").replace(/\r/g, "");
 }
 
@@ -751,18 +734,11 @@ function isEmptyPlaceholderBr(node: Node): boolean {
   const el = node as Element;
   if (el.tagName !== "BR") return false;
   if (el.getAttribute("data-teza-empty-br") === "1") return true;
-  // Trailing sentinel <br> inside a block element that is the last child
   const parent = el.parentElement;
   if (!parent || !BLOCK_TAG_NAMES.has(parent.tagName)) return false;
-  // If this <br> is the ONLY child or sits at the very end of a block line, Chromium uses it
-  // purely as a line-height caret holder, not an extra newline.
   return el.nextSibling === null;
 }
 
-/**
- * Extracts clean `\n`-delimited plain text from a `contentEditable` root, matching the exact
- * offset semantics used by `getDomSelectionOffsets` and `setDomSelectionOffsets`.
- */
 export function extractPlainTextFromEditableDom(root: HTMLElement): string {
   const parts: string[] = [];
   let hasOutput = false;
@@ -784,7 +760,6 @@ export function extractPlainTextFromEditableDom(root: HTMLElement): string {
             parts.push("\n");
             hasOutput = true;
           } else if (isRoot && children.length === 1) {
-            // Single empty <br> directly in root represents empty string ""
           }
         } else if (BLOCK_TAG_NAMES.has(el.tagName)) {
           if (hasOutput || (isRoot && i > 0)) {
@@ -908,10 +883,9 @@ function resolveUtf16OffsetToDomPoint(
       if (remaining === 0) {
         return { node: lineEl, offset: 0 };
       }
-      remaining -= 1; // newline between lines
+      remaining -= 1;
     }
 
-    // Walk text nodes inside this line element
     const walker = document.createTreeWalker(lineEl, NodeFilter.SHOW_TEXT);
     let lastText: Text | null = null;
     let current = walker.nextNode() as Text | null;
@@ -933,7 +907,6 @@ function resolveUtf16OffsetToDomPoint(
     }
   }
 
-  // Fallback: end of last line
   const lastLine = lineEls[lineEls.length - 1];
   const walker = document.createTreeWalker(lastLine, NodeFilter.SHOW_TEXT);
   let lastText: Text | null = null;
@@ -980,7 +953,6 @@ function parseCssColorToHex6(raw: string): string | null {
     const r = Math.max(0, Math.min(255, Number.parseInt(rgbMatch[1], 10)));
     const g = Math.max(0, Math.min(255, Number.parseInt(rgbMatch[2], 10)));
     const b = Math.max(0, Math.min(255, Number.parseInt(rgbMatch[3], 10)));
-    // Skip near-black / near-white default theme text colors so pasted docs stay legible in Dark & Light themes.
     const maxC = Math.max(r, g, b);
     const minC = Math.min(r, g, b);
     if (maxC - minC < 24 && (maxC < 65 || minC > 205)) {
@@ -991,10 +963,6 @@ function parseCssColorToHex6(raw: string): string | null {
   return null;
 }
 
-/**
- * Extracts sanitized plain text and Zalo-compatible inline/list styles from pasted HTML
- * (e.g. copied from Telegram, Zalo, Word, Google Docs, or Notion).
- */
 export function parsePastedHtmlToRichText(
   html: string,
 ): { text: string; styles: TextStyleSpanDto[] } | null {
@@ -1106,7 +1074,6 @@ export function parsePastedHtmlToRichText(
     listType: null,
   });
 
-  // Trim trailing synthetic newline produced by wrapping block tags.
   let finalText = outText;
   while (finalText.endsWith("\n") && !html.trimEnd().endsWith("<br>") && !html.trimEnd().endsWith("<br/>")) {
     finalText = finalText.slice(0, -1);
@@ -1154,7 +1121,6 @@ export class RichTextUndoStack {
       return;
     }
     if (!forceBarrier && top && nowMs - this.lastPushAt < 450) {
-      // Coalesce rapid consecutive keystrokes into one undo step while keeping the earliest anchor.
       this.future = [];
       this.lastPushAt = nowMs;
       return;

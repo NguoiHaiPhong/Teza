@@ -1,8 +1,3 @@
-/**
- * Client-side video file detection and HTML5 `<video>` + `<canvas>` metadata /
- * JPEG thumbnail extraction for native Zalo video uploads (`msgType = 5`).
- */
-
 const VIDEO_EXT_RE = /\.(mp4|mov|webm|mkv|m4v|avi)$/i;
 
 export function isVideoFileName(fileName: string): boolean {
@@ -16,11 +11,6 @@ export interface ExtractedVideoMeta {
   thumbBase64: string | null;
 }
 
-/**
- * Probe duration, dimensions, and capture a JPEG poster thumbnail from a `File` or
- * `Blob` URL using an offscreen HTML5 `<video>` element. Resolves safely with
- * fallback zeroes if the codec is not natively decodable by the WebView.
- */
 export async function extractVideoMetaFromFile(
   file: File | Blob,
   timeoutMs = 5_000,

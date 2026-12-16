@@ -65,8 +65,6 @@ pub struct ApiIdempotencyRecord {
     pub request_hash: String,
 }
 
-
-/// Computes the SHA-256 lowercase hex digest of a raw Local Automation API token.
 pub fn hash_api_token(raw_token: &str) -> String {
     let mut hasher = <Sha256 as sha2::Digest>::new();
     sha2::Digest::update(&mut hasher, raw_token.as_bytes());
@@ -79,13 +77,11 @@ pub fn hash_api_token(raw_token: &str) -> String {
     out
 }
 
-/// Generates a cryptographically random Local Automation API token (`teza_` + 32 random bytes base64url).
 pub fn generate_api_token() -> Result<String> {
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw).context("Không tạo được token ngẫu nhiên CSPRNG")?;
     Ok(format!("teza_{}", B64_URL.encode(raw)))
 }
-
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -97,7 +93,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     diff == 0
 }
-
 
 fn sanitize_api_scopes(scopes: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::new();
@@ -169,11 +164,7 @@ fn sanitize_rate_limit_per_min(raw: u32) -> u32 {
     }
 }
 
-
 impl MessageStore {
-    // -------------------------------------------------------------------------
-    // Item 3: Local Automation API Clients, Audit Logs & Idempotency
-    // -------------------------------------------------------------------------
 
     fn decode_api_client_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiClientDto> {
         let id: String = row.get(0)?;
@@ -420,8 +411,6 @@ impl MessageStore {
         }
     }
 
-    /// Verifies a raw Bearer token via SHA-256 hash lookup + constant-time hash comparison,
-    /// ensures `enabled == 1`, and updates `last_used_at`.
     pub fn verify_api_token(&self, raw_token: &str, now_ms: i64) -> Result<Option<ApiClientDto>> {
         if raw_token.is_empty() || raw_token != raw_token.trim() {
             return Ok(None);

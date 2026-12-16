@@ -12,11 +12,6 @@ export interface DirectHistoryRestoreBannerParams {
   threadId: string | null | undefined;
 }
 
-/**
- * Show the transparent new-device 1-1 history restore banner ONLY when viewing
- * a direct conversation that has finished loading, has no older pages available,
- * has at most 5 messages locally, and has not been dismissed for this session.
- */
 export function shouldShowDirectHistoryRestoreBanner(
   params: DirectHistoryRestoreBannerParams,
 ): boolean {
@@ -46,10 +41,6 @@ export function shouldShowDirectHistoryRestoreBanner(
 
 export type BackupPassphraseError = "empty" | "too_short" | "mismatch" | null;
 
-/**
- * Validate passphrase for `.tezabak` local encrypted history export/import.
- * Uses Unicode code-point count to match Rust's `str::chars().count()`.
- */
 export function validateBackupPassphrase(
   passphrase: string,
   confirmPassphrase?: string,
@@ -67,9 +58,6 @@ export function validateBackupPassphrase(
   return null;
 }
 
-/**
- * Human-readable byte size formatting for `.tezabak` export summaries.
- */
 export function formatBackupFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   if (bytes < 1024) return `${Math.round(bytes)} B`;

@@ -150,8 +150,6 @@ export function RelayImage({
     onFallbackFail,
     retryKey,
   );
-  // While awaiting fallback fetch or auto-retry backoff, NEVER leave a broken native <img>
-  // icon + alt filename visible inside the chat bubble; render a subtle loading skeleton instead.
   if (retryWaiting || loading || !resolvedSrc) {
     if (retryWaiting || loading) {
       return (

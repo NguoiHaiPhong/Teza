@@ -116,7 +116,6 @@ export function WebAppHub({
   const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<MiniAppsHubTab>(initialTab);
 
-  // Mini Apps tab state
   const [miniAppQuery, setMiniAppQuery] = useState("");
   const [busyMiniAppId, setBusyMiniAppId] = useState<string | null>(null);
   const [installingLocal, setInstallingLocal] = useState(false);
@@ -124,10 +123,8 @@ export function WebAppHub({
   const [groupPickerAppId, setGroupPickerAppId] = useState<string | null>(null);
   const [groupPickerTargetId, setGroupPickerTargetId] = useState<string>("");
 
-  // Store tab badge count (updated live once Store catalog fetches)
   const [storeCatalogCount, setStoreCatalogCount] = useState<number | null>(null);
 
-  // Legacy Web Apps tab state (100% preserved)
   const [query, setQuery] = useState("");
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -316,7 +313,6 @@ export function WebAppHub({
           </div>
         </div>
 
-        {/* 3 Unified Hub Tabs */}
         <div
           role="tablist"
           aria-label={t("miniAppsHubTitle")}
@@ -403,7 +399,6 @@ export function WebAppHub({
 
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         <div className="mx-auto max-w-5xl space-y-5">
-          {/* ==================== TAB 1: MINI APPS ==================== */}
           {activeTab === "miniapps" && (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -574,7 +569,6 @@ export function WebAppHub({
                               </div>
                             </div>
 
-                            {/* Enable / disable switch */}
                             {onToggleMiniAppEnabled && (
                               <button
                                 type="button"
@@ -832,7 +826,6 @@ export function WebAppHub({
             </>
           )}
 
-          {/* ==================== TAB 2: KHO ỨNG DỤNG (PHASE 3 INTERACTIVE TEZA STORE) ==================== */}
           {activeTab === "store" && (
             <Suspense
               fallback={
@@ -861,7 +854,6 @@ export function WebAppHub({
             </Suspense>
           )}
 
-          {/* ==================== TAB 3: WEB APPS (100% PRESERVED) ==================== */}
           {activeTab === "webapps" && (
             <>
               {formOpen && (

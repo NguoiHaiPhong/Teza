@@ -1,6 +1,3 @@
-//! `.teza-app` archive verification, `manifest.json` validation, SHA-256/Minisign checks,
-//! and safe atomic package storage on disk.
-
 use std::collections::HashSet;
 use std::io::Read;
 use std::net::IpAddr;
@@ -83,7 +80,6 @@ pub struct VerifiedPackage {
     pub total_uncompressed_bytes: usize,
 }
 
-/// Compute lowercase hex SHA-256 of arbitrary bytes.
 pub fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     hex_encode(&digest)
@@ -99,7 +95,6 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Normalize and validate a 64-character hexadecimal SHA-256 string.
 pub fn normalize_sha256_hex(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -108,7 +103,6 @@ pub fn normalize_sha256_hex(raw: &str) -> Result<String> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-/// Constant-time comparison of two SHA-256 hex digests (case-insensitive after validation).
 pub fn constant_time_sha256_eq(a: &str, b: &str) -> bool {
     let Ok(na) = normalize_sha256_hex(a) else {
         return false;
@@ -119,7 +113,6 @@ pub fn constant_time_sha256_eq(a: &str, b: &str) -> bool {
     bool::from(na.as_bytes().ct_eq(nb.as_bytes()))
 }
 
-/// Validate a Mini App reverse-DNS identifier (`^[a-z0-9][a-z0-9.-]{2,63}$`, no `..`, no trailing `.` or `-`).
 pub fn validate_app_id(id: &str) -> Result<()> {
     let bytes = id.as_bytes();
     if bytes.len() < 3 || bytes.len() > 64 {
@@ -144,7 +137,6 @@ pub fn validate_app_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate strict SemVer (`MAJOR.MINOR.PATCH[-prerelease][+build]`).
 pub fn validate_version(version: &str) -> Result<()> {
     if version.is_empty() || version.len() > 64 {
         bail!("version must be 1..=64 characters");
@@ -198,7 +190,6 @@ pub fn validate_version(version: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate safe path-free identifier for `group_id`, `uid`, `collection`, `record_id`, `category`.
 pub fn validate_safe_identifier(value: &str, field_name: &str) -> Result<()> {
     if value.is_empty() || value.len() > MAX_IDENTIFIER_LEN {
         bail!("{field_name} must be 1..={MAX_IDENTIFIER_LEN} characters");
@@ -219,7 +210,6 @@ pub fn validate_safe_identifier(value: &str, field_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate a relative entry path inside a `.teza-app` archive.
 fn validate_archive_entry_path(raw: &str) -> Result<String> {
     if raw.is_empty() || raw.len() > 256 {
         bail!("archive entry path must be 1..=256 bytes");
@@ -250,7 +240,6 @@ fn validate_archive_entry_path(raw: &str) -> Result<String> {
     Ok(clean.to_string())
 }
 
-/// Compute IEEE 802.3 CRC-32 checksum.
 pub fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xffff_ffff;
     for &byte in data {
@@ -294,8 +283,6 @@ fn find_eocd_offset(bytes: &[u8]) -> Result<usize> {
     bail!("missing ZIP end-of-central-directory record")
 }
 
-/// Validate a `.teza-app` ZIP archive completely against zip-slip, zip-bomb, symlink,
-/// executable-extension, CRC-32, and `manifest.json` schema rules.
 pub fn inspect_teza_app_archive(
     bytes: &[u8],
     max_package_bytes: usize,
@@ -363,7 +350,6 @@ pub fn inspect_teza_app_archive(
             bail!("encrypted ZIP entries are not supported");
         }
 
-        // Reject Unix/macOS symlinks (0o120000).
         let made_by_os = version_made_by >> 8;
         let unix_mode = (external_attr >> 16) & 0o170000;
         if (made_by_os == 3 || made_by_os == 19) && unix_mode == 0o120000 {
@@ -404,7 +390,6 @@ pub fn inspect_teza_app_archive(
             bail!("ZIP total uncompressed size exceeds package limit");
         }
 
-        // Parse local file header and extract bounded bytes to catch zip-bombs & verify CRC-32.
         if local_header_off + 30 > cd_offset {
             bail!("ZIP local file header out of bounds for '{clean_name}'");
         }
@@ -549,8 +534,6 @@ pub fn validate_manifest(manifest: &MiniAppManifest, archive_files: &HashSet<Str
     Ok(())
 }
 
-/// Validate a `manifest.networkAllowlist` entry matching Teza Desktop SSRF / origin hardening:
-/// HTTPS-only, no credentials/query/fragment/path-traversal, and no loopback/private/local/IP hosts.
 pub fn validate_network_allowlist_entry(raw: &str) -> Result<()> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -574,7 +557,6 @@ pub fn validate_network_allowlist_entry(raw: &str) -> Result<()> {
         bail!("networkAllowlist entry '{raw}' contains empty host or forbidden userinfo");
     }
 
-    // Reject raw or percent-encoded dot-segments, encoded slashes, and NUL bytes in path prefix.
     if !path_part.is_empty() {
         let lower_path = path_part.to_ascii_lowercase();
         if lower_path.contains("%2e")
@@ -591,7 +573,6 @@ pub fn validate_network_allowlist_entry(raw: &str) -> Result<()> {
         }
     }
 
-    // Parse host[:port] and reject IPv6 brackets, IP literals, inet_aton shorthands, and internal domains.
     if authority.starts_with('[') || authority.contains(']') {
         bail!("networkAllowlist entry '{raw}' must not use raw IPv6 literal");
     }
@@ -653,7 +634,6 @@ pub fn validate_network_allowlist_entry(raw: &str) -> Result<()> {
     Ok(())
 }
 
-/// Detect 1/2/3/4-part `inet_aton` numeric IPv4 shorthands (decimal, octal `0...`, hex `0x...`).
 fn looks_like_numeric_ipv4(host: &str) -> bool {
     let parts: Vec<&str> = host.split('.').collect();
     if parts.is_empty() || parts.len() > 4 {
@@ -673,7 +653,6 @@ fn looks_like_numeric_ipv4(host: &str) -> bool {
     })
 }
 
-/// Verify an optional or required Minisign signature against raw package bytes.
 pub fn verify_minisign_signature(
     public_key_b64: &str,
     signature_text: &str,
@@ -688,7 +667,6 @@ pub fn verify_minisign_signature(
     Ok(())
 }
 
-/// Compute deterministic safe storage path for a Store package.
 pub fn store_package_path(packages_dir: &Path, app_id: &str, version: &str) -> Result<PathBuf> {
     validate_app_id(app_id)?;
     validate_version(version)?;
@@ -698,7 +676,6 @@ pub fn store_package_path(packages_dir: &Path, app_id: &str, version: &str) -> R
         .join(format!("{version}.teza-app")))
 }
 
-/// Compute deterministic safe storage path for a Group package.
 pub fn group_package_path(
     packages_dir: &Path,
     group_id: &str,
@@ -739,7 +716,6 @@ fn ensure_no_symlink_components(base_dir: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Atomically write package bytes under `packages_dir` (refusing symlinks and path escape).
 pub fn write_package_atomic(packages_dir: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::create_dir_all(packages_dir)
         .with_context(|| format!("failed to create packages dir {}", packages_dir.display()))?;
@@ -763,7 +739,6 @@ pub fn write_package_atomic(packages_dir: &Path, target: &Path, bytes: &[u8]) ->
     std::fs::write(&tmp_path, bytes)
         .with_context(|| format!("failed to write temp package {}", tmp_path.display()))?;
 
-    // Windows std::fs::rename fails if target exists; remove existing non-symlink target safely.
     if let Ok(meta) = std::fs::symlink_metadata(target) {
         if meta.file_type().is_symlink() {
             let _ = std::fs::remove_file(&tmp_path);
@@ -787,8 +762,6 @@ pub fn write_package_atomic(packages_dir: &Path, target: &Path, bytes: &[u8]) ->
     Ok(())
 }
 
-/// Read a stored package from disk, verifying path containment, size cap, non-symlink,
-/// and constant-time SHA-256 integrity against the DB-locked hash.
 pub fn read_verified_package(
     packages_dir: &Path,
     stored_path: &Path,
@@ -822,7 +795,6 @@ pub fn read_verified_package(
     Ok(bytes)
 }
 
-/// Safely delete a stored package file only if it lives strictly inside `packages_dir`.
 pub fn remove_stored_package_if_contained(packages_dir: &Path, stored_path: &Path) {
     if ensure_no_symlink_components(packages_dir, stored_path).is_err() {
         return;
@@ -837,8 +809,6 @@ pub fn remove_stored_package_if_contained(packages_dir: &Path, stored_path: &Pat
     }
 }
 
-/// Build a deterministic STORED (uncompressed) ZIP archive from `(path, content)` pairs.
-/// Used by tests and package tooling.
 pub fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central_dir = Vec::new();
@@ -849,24 +819,22 @@ pub fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let crc = crc32_ieee(data);
         let size = data.len() as u32;
 
-        // Local file header
         out.extend_from_slice(&ZIP_LOCAL_FILE_HEADER_SIG.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        out.extend_from_slice(&0u16.to_le_bytes()); // flags
-        out.extend_from_slice(&0u16.to_le_bytes()); // method 0 = STORED
-        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&size.to_le_bytes());
         out.extend_from_slice(&size.to_le_bytes());
         out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(name_bytes);
         out.extend_from_slice(data);
 
-        // Central directory header
         central_dir.extend_from_slice(&ZIP_CENTRAL_DIR_HEADER_SIG.to_le_bytes());
-        central_dir.extend_from_slice(&0x0314u16.to_le_bytes()); // Unix, 2.0
+        central_dir.extend_from_slice(&0x0314u16.to_le_bytes());
         central_dir.extend_from_slice(&20u16.to_le_bytes());
         central_dir.extend_from_slice(&0u16.to_le_bytes());
         central_dir.extend_from_slice(&0u16.to_le_bytes());
@@ -876,11 +844,11 @@ pub fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         central_dir.extend_from_slice(&size.to_le_bytes());
         central_dir.extend_from_slice(&size.to_le_bytes());
         central_dir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk start
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attr
-        central_dir.extend_from_slice(&(0o100644u32 << 16).to_le_bytes()); // regular file 0644
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&(0o100644u32 << 16).to_le_bytes());
         central_dir.extend_from_slice(&local_offset.to_le_bytes());
         central_dir.extend_from_slice(name_bytes);
     }
@@ -889,7 +857,6 @@ pub fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let cd_size = central_dir.len() as u32;
     out.extend_from_slice(&central_dir);
 
-    // End of central directory
     let count = entries.len() as u16;
     out.extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());

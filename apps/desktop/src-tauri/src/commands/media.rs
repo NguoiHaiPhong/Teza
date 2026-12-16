@@ -1,5 +1,3 @@
-//! Attachments, downloads, media vault configuration, and `teza-media://` custom protocol.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,8 +31,6 @@ use crate::runtime::{
 };
 use crate::webapp_accounts;
 
-/// Outgoing attachments larger than 100 MiB skip MediaVault auto-ingest so sending
-/// e.g. an 800 MB archive never duplicates 800 MB into local vault storage.
 pub(crate) const MEDIA_VAULT_AUTO_INGEST_MAX_BYTES: u64 = 100 * 1024 * 1024;
 
 pub(crate) fn should_auto_ingest_outgoing_attachment(size_bytes: u64) -> bool {
@@ -90,11 +86,9 @@ fn extract_jpeg_exif_thumbnail(bytes: &[u8]) -> Option<&[u8]> {
         }
         let marker = bytes[pos];
         pos += 1;
-        // Stop at Start-of-Scan or End-of-Image
         if marker == 0xDA || marker == 0xD9 {
             break;
         }
-        // Standalone markers without payload length
         if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
             continue;
         }
@@ -247,9 +241,6 @@ fn downscale_png_to_thumbnail_bytes(bytes: &[u8], max_dim: usize) -> Option<Vec<
     (!out.is_empty()).then_some(out)
 }
 
-/// Best-effort lightweight thumbnail `data:image/...;base64,...` generator for desktop file picker
-/// and drag-and-drop previews. Never fails file picking — returns `None` on unsupported/oversized
-/// or malformed inputs.
 pub(crate) fn generate_attachment_preview_data_url(
     path: &std::path::Path,
     size_bytes: u64,
@@ -629,18 +620,14 @@ fn split_filename_stem_ext(name: &str) -> (&str, &str) {
     (name, "")
 }
 
-/// Sanitize a batch download filename to eliminate path traversal, drive prefixes,
-/// forbidden OS characters, control chars, and Windows reserved device names.
 pub(crate) fn sanitize_batch_file_name(raw_name: &str, fallback_index: usize) -> String {
     let no_ctrl: String = raw_name.chars().filter(|c| !c.is_control()).collect();
-    // Pick the final non-traversal path component after any `/` or `\`.
     let last_segment = no_ctrl
         .split(['/', '\\'])
         .map(str::trim)
         .rfind(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
         .unwrap_or("");
 
-    // Strip any leading Windows drive prefix like `C:` or `D:`
     let without_drive = {
         let bytes = last_segment.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
@@ -673,7 +660,6 @@ pub(crate) fn sanitize_batch_file_name(raw_name: &str, fallback_index: usize) ->
         cleaned = format!("_{cleaned}");
     }
 
-    // Enforce bounded length while preserving file extension.
     if cleaned.chars().count() > 180 {
         let (stem, ext) = split_filename_stem_ext(&cleaned);
         let max_stem = 180usize.saturating_sub(ext.chars().count()).max(1);
@@ -721,8 +707,6 @@ fn append_mime_ext_if_missing(name: &str, mime: &str) -> String {
     }
 }
 
-/// Allocate a collision-free file path inside `dir`, suffixing ` (1)`, ` (2)`, ...
-/// against both existing files on disk and previously reserved filenames in the same batch.
 pub(crate) fn allocate_unique_batch_path(
     dir: &Path,
     sanitized_name: &str,
@@ -1609,8 +1593,6 @@ pub(crate) async fn reveal_saved_file(state: State<'_, AppState>, path: String) 
         .map_err(|e| format!("Không thể mở thư mục chứa tệp: {e}"))?
 }
 
-/// Safely open a previously downloaded/sent message attachment using its encrypted `saved_user_path`
-/// stored in SQLite (persists across restarts and never trusts arbitrary paths from the WebView).
 #[tauri::command]
 pub(crate) async fn open_message_saved_file(
     state: State<'_, AppState>,
@@ -1686,7 +1668,6 @@ pub(crate) async fn open_message_saved_file(
     })
 }
 
-/// Safely highlight a previously downloaded/sent message attachment in File Explorer.
 #[tauri::command]
 pub(crate) async fn reveal_message_saved_file(
     state: State<'_, AppState>,
@@ -2201,10 +2182,6 @@ impl Drop for UploadCancelGuard {
     }
 }
 
-/// Non-image Zalo `asyncfile/msg` does not accept a `desc` caption field; when the user attached
-/// text alongside a file, send that companion text message separately and persist/emit it so
-/// SQLite, Google Drive sync, and the live UI stay completely consistent (and never silently
-/// swallow session expiration or fake delivery inside the file bubble).
 pub(crate) async fn dispatch_file_companion_caption(
     app: &AppHandle,
     state: &State<'_, AppState>,
@@ -2247,9 +2224,6 @@ pub(crate) async fn dispatch_file_companion_caption(
     }
 }
 
-/// RAII guard captured by upload progress callbacks so every open window (main + pop-outs)
-/// always receives a terminal `"done"` event when an upload completes, fails, or is cancelled,
-/// preventing stale 99% `"finalizing"` progress strips in sibling windows.
 struct UploadProgressFinishGuard {
     app: AppHandle,
     upload_id: Option<String>,
@@ -2334,9 +2308,6 @@ fn make_upload_progress_callback(
     }
 }
 
-/// Best-effort bounded `/api/login/getServerInfo` refresh on outer attachment retry #1 so users
-/// who switched networks (e.g. LAN/Relay -> Wi-Fi or wake-from-sleep) pick up fresh upload hosts
-/// and `sharefile_limits` before retrying with stepped-down chunk sizes.
 async fn maybe_refresh_session_for_attachment_retry(
     state: &State<'_, AppState>,
     auth_epoch: u64,
@@ -2505,8 +2476,6 @@ pub(crate) async fn message_send_attachment_path(
         return Err("Phiên đăng nhập đã thay đổi, hủy lưu tệp đính kèm.".into());
     }
 
-    // Record the user's real local source path (excluding internal temp captures) so clicking
-    // their own sent file opens it directly without re-downloading from Zalo.
     let mut msg = msg;
     let tmp_captures_dir = state.paths.root.join("tmp_captures");
     let is_temp_capture = path.starts_with(&tmp_captures_dir);
@@ -2523,8 +2492,6 @@ pub(crate) async fn message_send_attachment_path(
         }
     }
 
-    // Guard MediaVault auto-ingest with `<= 100 MiB` threshold so sending e.g. an 800 MB file
-    // never duplicates 800 MB into MediaVault local storage.
     if !should_auto_ingest_outgoing_attachment(meta.size_bytes) {
         let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
         dispatch_file_companion_caption(
@@ -2712,7 +2679,7 @@ async fn probe_video_meta_with_ffmpeg(video_path: &Path) -> Option<(u64, u32, u3
     let mut cmd = tokio::process::Command::new(ffmpeg);
     #[cfg(target_os = "windows")]
     {
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.creation_flags(0x0800_0000);
     }
     let child = cmd
         .arg("-hide_banner")
@@ -2751,13 +2718,12 @@ async fn extract_video_thumb_with_ffmpeg(
         chrono_now_ms()
     ));
     let tmp_guard = TempFileGuard::new(tmp_path);
-    // Try 0.5s first to avoid black fade-in frames, then fall back to 0.0s for short (<0.5s) clips.
     for seek_pos in ["00:00:00.500", "00:00:00.000"] {
         let _ = tokio::fs::remove_file(tmp_guard.path()).await;
         let mut cmd = tokio::process::Command::new(&ffmpeg);
         #[cfg(target_os = "windows")]
         {
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            cmd.creation_flags(0x0800_0000);
         }
         let Ok(mut child) = cmd
             .arg("-y")
@@ -3216,8 +3182,6 @@ async fn transcode_voice_to_m4a(
     let m4a_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
         use std::process::{Command, Stdio};
 
-        // Keep temp guards inside `spawn_blocking` so input/output files are ONLY unlinked
-        // AFTER `ffmpeg` has exited or been killed + reaped (avoiding Windows file-lock leaks).
         let in_guard = TempFileGuard::new(in_path);
         let out_guard = TempFileGuard::new(out_path);
 
@@ -3261,8 +3225,6 @@ async fn transcode_voice_to_m4a(
             .spawn()
             .map_err(|e| format!("Không thể khởi chạy FFmpeg để chuyển đổi âm thanh: {e}"))?;
 
-        // Drain `stderr` concurrently on a helper thread (capped to 16 KiB in RAM) so corrupt
-        // WebM/Ogg inputs producing >4 KiB of decoder diagnostics never deadlock on Windows pipes.
         let stderr_handle = child.stderr.take().map(|stderr| {
             std::thread::spawn(move || drain_bounded_reader(stderr, MAX_FFMPEG_STDERR_BYTES))
         });
@@ -3541,7 +3503,6 @@ pub(crate) fn prune_staged_raw_uploads(
     now_ms: i64,
     reserve_slot: bool,
 ) -> Vec<PathBuf> {
-    // Lock order invariant: callers hold `staged_raw_uploads` BEFORE `active_staged_state`.
     let active_snapshot = {
         let state = active_staged_state()
             .lock()
@@ -3571,10 +3532,6 @@ impl ActiveStagedSendGuard {
         })
     }
 
-    /// Atomically release `stage_id` from `active` and return whether `raw_attachment_stage_abort`
-    /// requested a deferred abort while this send was in flight.
-    /// Callers MUST already hold `state.staged_raw_uploads` so lock order stays
-    /// `staged_raw_uploads -> active_staged_state` everywhere.
     fn release_and_take_deferred_abort(&self) -> bool {
         self.released.store(true, Ordering::Release);
         let mut st = active_staged_state()
@@ -3606,11 +3563,6 @@ pub(crate) enum StagedSendOutcome<'a> {
     SendError(&'a anyhow::Error),
 }
 
-/// Decide whether to retain or remove a `StagedRawUpload` entry after a send attempt:
-/// - Keeps entry (refreshing `created_ms = now_ms`) ONLY on retryable errors when `keep_on_error`
-///   is `true`, allowing frontend retries to reuse the staged file and `client_id` without re-chunking.
-/// - Removes entry and returns its temp `PathBuf` on success, session expiry, auth epoch mismatch,
-///   validation errors, `keep_on_error == false`, or non-retryable attachment errors.
 pub(crate) fn finalize_staged_raw_upload_entry(
     map: &mut HashMap<String, StagedRawUpload>,
     stage_id: &str,
@@ -4064,7 +4016,6 @@ pub(crate) async fn raw_attachment_stage_chunk(
         return Err("Thiếu mã phiên tải tệp tạm".into());
     }
     let trimmed = chunk_base64.trim();
-    // Guard per-IPC chunk size (16 MiB) while allowing unlimited total staged file size on disk.
     const RAW_STAGE_CHUNK_MAX_BYTES: usize = 16 * 1024 * 1024;
     let max_b64_len = RAW_STAGE_CHUNK_MAX_BYTES
         .div_ceil(3)
@@ -4162,11 +4113,8 @@ pub(crate) async fn raw_attachment_stage_send(
     }
     let keep_on_error_flag = keep_on_error.unwrap_or(false);
 
-    // Guard against concurrent sends on the exact same staged upload_id.
     let active_guard = ActiveStagedSendGuard::try_acquire(clean_id)?;
 
-    // Inspect & clone staged metadata WITHOUT removing from `state.staged_raw_uploads` yet,
-    // so retryable failures with `keep_on_error == Some(true)` reuse the staged temp file.
     let (staged_path, staged_file_name, staged_bytes_written) = {
         let map = state
             .staged_raw_uploads
@@ -4483,8 +4431,6 @@ pub(crate) async fn raw_attachment_stage_abort(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if active_st.active.contains(clean_id) {
-            // Defer removal/unlink until the active `raw_attachment_stage_send` finalizes,
-            // so the `.part` file is never unlinked underneath an in-flight upload or MediaVault ingest.
             active_st.deferred_aborts.insert(clean_id.to_string());
             None
         } else {
@@ -4591,10 +4537,6 @@ pub(crate) fn auto_download_max_bytes(cfg: &MediaVaultConfig) -> u64 {
         .saturating_mul(1024 * 1024)
 }
 
-/// Pure eligibility gate for Zalo-style auto-download of incoming realtime files.
-/// Blocks disabled config, oversized payloads (`> auto_download_max_mb`), inline Teza
-/// XML table attachments, and every dangerous executable extension (`.exe`, `.msi`,
-/// `.bat`, `.ps1`, `.lnk`, etc.) regardless of file size.
 pub(crate) fn should_auto_download_incoming_file(
     cfg: &MediaVaultConfig,
     file_name: Option<&str>,
@@ -4687,7 +4629,6 @@ pub(crate) async fn auto_download_incoming_file(
     }
     let max_bytes = auto_download_max_bytes(&cfg);
 
-    // Skip if this message already has a live saved file on disk (e.g. user clicked Save As first).
     {
         let store = store_arc.lock().await;
         if let Ok(Some(existing)) = store.get_message_saved_path(&job.thread_id, &job.msg_id) {
@@ -4736,7 +4677,6 @@ pub(crate) async fn auto_download_incoming_file(
     let safe_base = sanitize_batch_file_name(&raw_name, 1);
     let final_name = append_mime_ext_if_missing(&safe_base, &obj.mime);
 
-    // Re-check dangerous extension AFTER MIME sniffing to block disguised executables.
     if file_dialog::is_dangerous_executable_ext(Path::new(&final_name)) {
         return;
     }
@@ -5589,8 +5529,6 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
                     ParsedByteRange::Ignore => {}
                 }
             }
-            // Non-range GET: serve full 200 OK for images/thumbs up to 64 MiB and regular files
-            // up to 8 MiB; only window very large streams/files to bound RAM usage.
             let local_kind = if mime.starts_with("image/") {
                 "image"
             } else {
@@ -5855,8 +5793,6 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
             let img_ctx = store.get_image_download_context(t, m).ok();
             (from_msg, img_ctx)
         } else {
-            // Avatars and unattached thumbnails never need message-level DB lookups —
-            // skipping `store_arc.lock()` here eliminates 200+ concurrent mutex locks at boot!
             (None, None)
         };
         let head_probe = if obj.size_bytes > 0
@@ -5938,8 +5874,6 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
             return;
         }
 
-        // Legacy safeguard: if an older cached blob in MediaVault is still raw `image/jxl`,
-        // transcode it on the fly into WebView2-compatible JPEG/PNG so it renders cleanly.
         if effective_mime.eq_ignore_ascii_case("image/jxl")
             && matches!(kind.as_str(), "image" | "thumb")
             && total <= 64 * 1024 * 1024
@@ -6476,7 +6410,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Build a 320x240 noisy RGBA PNG > 64 KiB so it exercises PNG downscaling to <=160x160.
         let mut pixels = vec![0u8; 320 * 240 * 4];
         for (i, chunk) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let v = ((i as u64).wrapping_mul(2_654_435_761) >> 24) as u8;
@@ -6519,7 +6452,6 @@ mod tests {
         assert_eq!(tw, 160);
         assert_eq!(th, 120);
 
-        // Corrupt image bytes must NEVER fail picking — just yield preview_data_url = None
         let bad = attachment_meta_from_path_with_limits(&corrupt_path, &limits).unwrap();
         assert!(bad.is_image);
         assert!(bad.preview_data_url.is_none());
@@ -6531,11 +6463,9 @@ mod tests {
     async fn upload_cancel_guard_signals_and_cleans_up_on_explicit_and_drop_exits() {
         let flags = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
-        // Unknown / empty IDs return false cleanly.
         assert!(!signal_upload_cancel_flag(&flags, "").await);
         assert!(!signal_upload_cancel_flag(&flags, "missing-id").await);
 
-        // 1. Register -> signal -> explicit cleanup removes map entry.
         let (guard, flag) = UploadCancelGuard::register(flags.clone(), "up-1".into()).await;
         assert!(!flag.load(Ordering::Acquire));
         assert!(signal_upload_cancel_flag(&flags, "up-1").await);
@@ -6543,7 +6473,6 @@ mod tests {
         guard.cleanup().await;
         assert!(flags.lock().await.is_empty());
 
-        // 2. Drop on early return removes map entry automatically.
         {
             let (_drop_guard, flag2) =
                 UploadCancelGuard::register(flags.clone(), "up-drop".into()).await;
@@ -6553,7 +6482,6 @@ mod tests {
         }
         assert!(flags.lock().await.is_empty());
 
-        // 3. Re-registering same ID signals previous flag and old guard drop must NOT remove new flag.
         let (old_guard, old_flag) =
             UploadCancelGuard::register(flags.clone(), "up-reuse".into()).await;
         let (new_guard, new_flag) =
@@ -6570,7 +6498,6 @@ mod tests {
 
     #[test]
     fn voice_container_sniff_and_base64_decode_validate_formats_and_limits() {
-        // M4A / MP4 ISO BMFF containers accepted directly.
         let m4a_hdr = b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00";
         let mp4_isom = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00";
         let mp4_iso5 = b"\x00\x00\x00\x1cftypiso5\x00\x00\x00\x01";
@@ -6587,7 +6514,6 @@ mod tests {
             VoiceAudioContainer::M4aMp4
         );
 
-        // Fallback containers detected accurately for ffmpeg transcode.
         assert_eq!(
             sniff_voice_audio_container(&[0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42]),
             VoiceAudioContainer::Webm
@@ -6601,7 +6527,6 @@ mod tests {
             VoiceAudioContainer::Wav
         );
 
-        // Non-audio ftyp image brands (HEIC / AVIF) & arbitrary blobs must be rejected.
         assert_eq!(
             sniff_voice_audio_container(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00"),
             VoiceAudioContainer::Unsupported
@@ -6615,7 +6540,6 @@ mod tests {
             VoiceAudioContainer::Unsupported
         );
 
-        // Base64 decode accepts plain & data-URL payloads and rejects empty / oversized.
         let b64 = B64_STANDARD.encode(m4a_hdr);
         assert_eq!(decode_voice_base64(&b64).unwrap(), m4a_hdr);
         assert_eq!(
@@ -6638,8 +6562,6 @@ mod tests {
         let mut cursor = std::io::Cursor::new(payload);
         let retained = drain_bounded_reader(&mut cursor, MAX_FFMPEG_STDERR_BYTES);
 
-        // Must drain the entire stream (preventing pipe buffer deadlocks on Windows)
-        // while keeping memory bounded at `MAX_FFMPEG_STDERR_BYTES`.
         assert_eq!(cursor.position() as usize, 64 * 1024);
         assert_eq!(retained.len(), MAX_FFMPEG_STDERR_BYTES);
         assert_eq!(retained[0], b'S');
@@ -6661,7 +6583,6 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("up-retry".to_string(), mk_entry("retry", 1_000));
 
-        // 1. Retryable network error with keep_on_error=true keeps entry & refreshes created_ms.
         let net_err: anyhow::Error = SessionError::Network("connection reset".into()).into();
         let removed = finalize_staged_raw_upload_entry(
             &mut map,
@@ -6673,7 +6594,6 @@ mod tests {
         assert!(removed.is_none());
         assert_eq!(map.get("up-retry").unwrap().created_ms, 5_000);
 
-        // 2. DuplicateNeedsNewClientId is retryable -> keeps entry & refreshes created_ms.
         let dup_err: anyhow::Error = DuplicateNeedsNewClientId {
             client_id: 1_796_000_000_000,
             is_photo: true,
@@ -6689,7 +6609,6 @@ mod tests {
         assert!(removed_dup.is_none());
         assert_eq!(map.get("up-retry").unwrap().created_ms, 6_000);
 
-        // 2b. Zalo protocol 112 (transient upload/server unknown exception) is retryable -> keeps entry.
         let proto_112: anyhow::Error = SessionError::Protocol {
             code: 112,
             message: "Lỗi không xác định".into(),
@@ -6705,7 +6624,6 @@ mod tests {
         assert!(removed_112.is_none());
         assert_eq!(map.get("up-retry").unwrap().created_ms, 6_500);
 
-        // 3. Non-retryable HTTP 403 removes entry even when keep_on_error=true.
         let http_403: anyhow::Error = SessionError::Http {
             status: 403,
             body: "forbidden".into(),
@@ -6721,7 +6639,6 @@ mod tests {
         assert_eq!(removed_403, Some(PathBuf::from("staged-retry.part")));
         assert!(!map.contains_key("up-retry"));
 
-        // 4. Upload cancelled is non-retryable -> removes entry even when keep_on_error=true.
         map.insert("up-cancel".to_string(), mk_entry("cancel", 1_000));
         let cancel_err = anyhow::anyhow!(UPLOAD_CANCELLED_ERR);
         assert_eq!(
@@ -6735,7 +6652,6 @@ mod tests {
             Some(PathBuf::from("staged-cancel.part"))
         );
 
-        // 5. Retryable error with keep_on_error=false removes entry immediately.
         map.insert("up-nokeep".to_string(), mk_entry("nokeep", 1_000));
         assert_eq!(
             finalize_staged_raw_upload_entry(
@@ -6748,7 +6664,6 @@ mod tests {
             Some(PathBuf::from("staged-nokeep.part"))
         );
 
-        // 6. Success, SessionExpired, AuthEpochChanged, ValidationError ALWAYS remove entry.
         for (id, outcome) in [
             ("up-ok", StagedSendOutcome::Success),
             ("up-exp", StagedSendOutcome::SessionExpired),
@@ -6763,12 +6678,9 @@ mod tests {
             assert!(!map.contains_key(id));
         }
 
-        // 7. ActiveStagedSendGuard rejects duplicate concurrent send, protects from prune eviction,
-        //    and atomically consumes deferred aborts when finalized.
         let guard1 = ActiveStagedSendGuard::try_acquire("concurrent-stage-1").unwrap();
         assert!(ActiveStagedSendGuard::try_acquire("concurrent-stage-1").is_err());
 
-        // Active stage_id is protected from TTL & capacity pruning.
         let mut prune_map = HashMap::new();
         prune_map.insert("concurrent-stage-1".to_string(), mk_entry("active", 1));
         prune_map.insert("stale-idle-1".to_string(), mk_entry("idle", 1));
@@ -6780,7 +6692,6 @@ mod tests {
         assert_eq!(evicted, vec![PathBuf::from("staged-idle.part")]);
         assert!(prune_map.contains_key("concurrent-stage-1"));
 
-        // Simulating a concurrent `raw_attachment_stage_abort` sets deferred_aborts instead of deleting.
         {
             let mut st = active_staged_state().lock().unwrap();
             assert!(st.active.contains("concurrent-stage-1"));
@@ -6816,7 +6727,6 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'demo.mp4':
 
     #[test]
     fn media_protocol_hardening_svg_sniffing_csp_thumb_full_and_auto_ingest_cap() {
-        // 1. Thumbnails follow image full-serve cap (up to 64 MiB) without unsolicited 206.
         assert!(should_serve_full_without_range(
             false,
             "thumb",
@@ -6833,7 +6743,6 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'demo.mp4':
             MEDIA_PROTOCOL_IMAGE_FULL_MAX_BYTES + 1
         ));
 
-        // 2. Success responses emit strict sandbox CSP header.
         let resp = build_media_success_response(
             200,
             "image/png",
@@ -6850,7 +6759,6 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'demo.mp4':
             Some("default-src 'none'; sandbox")
         );
 
-        // 3. Local attachment SVG detection works for both extension and sniffed content.
         assert_eq!(
             infer_mime_from_filename_and_bytes("vector.svg", None),
             "image/svg+xml"
@@ -6882,7 +6790,6 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'demo.mp4':
             b"<?xml version=\"1.0\"?><HDon><DLHDon></DLHDon></HDon>"
         ));
 
-        // 4. Outgoing auto-ingest cap strictly enforces 1..=100 MiB.
         assert!(!should_auto_ingest_outgoing_attachment(0));
         assert!(should_auto_ingest_outgoing_attachment(
             MEDIA_VAULT_AUTO_INGEST_MAX_BYTES

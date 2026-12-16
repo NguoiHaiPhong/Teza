@@ -80,14 +80,12 @@ test("tombstone and archived original detection handles text, media, and wiped p
 });
 
 test("timeline and search filtering respect show, mask, and hide modes", () => {
-  // Timeline filtering: only "hide" removes recalled messages
   assert.equal(shouldIncludeRecalledInTimeline(normalMsg, "hide"), true);
   assert.equal(shouldIncludeRecalledInTimeline(archivedTextMsg, "show"), true);
   assert.equal(shouldIncludeRecalledInTimeline(archivedTextMsg, "mask"), true);
   assert.equal(shouldIncludeRecalledInTimeline(archivedTextMsg, "hide"), false);
   assert.equal(shouldIncludeRecalledInTimeline(wipedTombstoneMsg, "hide"), false);
 
-  // Search filtering: "mask" and "hide" both exclude recalled messages to prevent leaks
   assert.equal(shouldIncludeRecalledInSearch(normalMsg, "hide"), true);
   assert.equal(shouldIncludeRecalledInSearch(normalMsg, "mask"), true);
   assert.equal(shouldIncludeRecalledInSearch(archivedTextMsg, "show"), true);
@@ -104,7 +102,6 @@ test("resolveRecalledBubblePresentation drives full, masked peek/remask, and wip
     canRemaskOriginal: false,
   });
 
-  // Wiped tombstone never offers "View original"
   assert.deepEqual(resolveRecalledBubblePresentation(wipedTombstoneMsg, "mask", false), {
     renderAsTombstone: true,
     showArchivedBadge: false,
@@ -112,7 +109,6 @@ test("resolveRecalledBubblePresentation drives full, masked peek/remask, and wip
     canRemaskOriginal: false,
   });
 
-  // Full mode shows archived body + badge without mask controls
   assert.deepEqual(resolveRecalledBubblePresentation(archivedTextMsg, "show", false), {
     renderAsTombstone: false,
     showArchivedBadge: true,
@@ -120,7 +116,6 @@ test("resolveRecalledBubblePresentation drives full, masked peek/remask, and wip
     canRemaskOriginal: false,
   });
 
-  // Mask mode hides archived body behind tombstone with "View original" button
   assert.deepEqual(resolveRecalledBubblePresentation(archivedTextMsg, "mask", false), {
     renderAsTombstone: true,
     showArchivedBadge: false,
@@ -128,7 +123,6 @@ test("resolveRecalledBubblePresentation drives full, masked peek/remask, and wip
     canRemaskOriginal: false,
   });
 
-  // Clicking "View original" temporarily reveals body with "Hide again" button
   assert.deepEqual(resolveRecalledBubblePresentation(archivedTextMsg, "mask", true), {
     renderAsTombstone: false,
     showArchivedBadge: true,

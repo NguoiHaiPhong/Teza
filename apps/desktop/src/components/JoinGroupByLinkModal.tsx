@@ -199,7 +199,6 @@ export function JoinGroupByLinkModal({
     [copy.expiredLinkError, copy.invalidLinkError],
   );
 
-  // Reset modal state and optionally auto-preview initialLink when opened
   useEffect(() => {
     if (!open) {
       previewSeqRef.current += 1;
@@ -348,7 +347,6 @@ export function JoinGroupByLinkModal({
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header */}
         <div
           className="flex items-center justify-between px-5 py-3.5"
           style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -368,7 +366,6 @@ export function JoinGroupByLinkModal({
           </button>
         </div>
 
-        {/* Body */}
         <div className="space-y-4 p-5">
           <form onSubmit={handleSubmitPreview} className="space-y-2">
             <label
@@ -556,7 +553,6 @@ export function JoinGroupByLinkModal({
           )}
         </div>
 
-        {/* Footer */}
         <div
           className="flex items-center justify-end gap-2 px-5 py-3"
           style={{ borderTop: "1px solid var(--border-subtle)" }}

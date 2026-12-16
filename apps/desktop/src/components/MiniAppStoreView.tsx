@@ -91,7 +91,6 @@ export function MiniAppStoreView({
   const [category, setCategory] = useState<StoreCategoryId>("all");
   const [selectedSourceId, setSelectedSourceId] = useState<string>("all");
 
-  // App detail modal state (derived by ID from catalog?.items so installs/updates refresh immediately)
   const [selectedItemId, setSelectedItemId] = useState<{
     sourceId: string;
     appId: string;
@@ -106,7 +105,6 @@ export function MiniAppStoreView({
     text: string;
   } | null>(null);
 
-  // Manage Store Sources modal state
   const [sourcesModalOpen, setSourcesModalOpen] = useState(false);
   const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
   const [confirmDeleteSourceId, setConfirmDeleteSourceId] = useState<string | null>(null);
@@ -158,7 +156,6 @@ export function MiniAppStoreView({
           if (!mountedRef.current || seq !== fetchSeqRef.current) return;
           setSources(fallbackSources);
         } catch {
-          // ignore secondary error
         }
       } finally {
         if (mountedRef.current && seq === fetchSeqRef.current) {
@@ -173,7 +170,6 @@ export function MiniAppStoreView({
     void fetchCatalog(selectedSourceId);
   }, [fetchCatalog, selectedSourceId]);
 
-  // Keep Escape closing top-most modal (capture phase + IME/defaultPrevented guards)
   useEffect(() => {
     if (!selectedItem && !sourcesModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -203,7 +199,6 @@ export function MiniAppStoreView({
     ? `${selectedItem.source_id}::${selectedItem.app_id}@${selectedItem.version}`
     : "";
 
-  // Default target group ONLY when switching to a different selected item
   useEffect(() => {
     if (!selectedItemKey) return;
     setEscalationApproved(false);
@@ -216,7 +211,6 @@ export function MiniAppStoreView({
     setTargetGroupId(defaultGid);
   }, [selectedItemKey, activeGroupId]);
 
-  // Probe admin role lazily when selecting a group whose admin role is not yet known
   useEffect(() => {
     if (!selectedItem || !targetGroupId || !onProbeGroupAdminRole) return;
     const target = groupTargets.find((g) => g.id === targetGroupId);
@@ -299,8 +293,6 @@ export function MiniAppStoreView({
           ? "all"
           : selectedSourceId;
       if (nextSourceId !== selectedSourceId) {
-        // Let the `selectedSourceId` effect perform a single fetch for `"all"`
-        // instead of double-fetching with the stale removed/disabled source ID.
         setSelectedSourceId(nextSourceId);
       } else {
         await fetchCatalog(nextSourceId);
@@ -432,7 +424,6 @@ export function MiniAppStoreView({
           text: t("miniAppInstalledToast", { name: item.name }),
         });
       }
-      // Refresh catalog so derived selectedItem (installed_version & update_available) updates immediately
       await fetchCatalog(selectedSourceId);
     } catch (err) {
       setInstallNotice({
@@ -457,7 +448,6 @@ export function MiniAppStoreView({
 
   return (
     <div data-testid="miniapp-store-view" className="space-y-4">
-      {/* Search, Source Filter & Manage Sources Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div
           className="flex min-w-[220px] flex-1 items-center gap-2.5 rounded-xl px-3.5 py-2"
@@ -542,7 +532,6 @@ export function MiniAppStoreView({
         </div>
       </div>
 
-      {/* Category Filter Pills */}
       <div className="flex flex-wrap items-center gap-1.5">
         {(
           [
@@ -574,7 +563,6 @@ export function MiniAppStoreView({
         })}
       </div>
 
-      {/* Partial fetch errors / Load error */}
       {loadError && (
         <div
           role="alert"
@@ -604,7 +592,6 @@ export function MiniAppStoreView({
         </div>
       )}
 
-      {/* Catalog Grid */}
       {loading && !catalog ? (
         <div
           className="flex flex-col items-center justify-center gap-2 rounded-2xl py-16 text-xs"
@@ -832,7 +819,6 @@ export function MiniAppStoreView({
         </div>
       )}
 
-      {/* ==================== APP DETAIL & INSTALL MODAL ==================== */}
       {selectedItem && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]"
@@ -851,7 +837,6 @@ export function MiniAppStoreView({
               color: "var(--text-primary)",
             }}
           >
-            {/* Header */}
             <div
               className="flex shrink-0 items-start justify-between gap-3 px-5 py-4"
               style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -894,7 +879,6 @@ export function MiniAppStoreView({
               </button>
             </div>
 
-            {/* Body */}
             <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto px-5 py-4 text-xs">
               <p className="leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                 {selectedItem.description}
@@ -950,7 +934,6 @@ export function MiniAppStoreView({
                 )}
               </div>
 
-              {/* Update / Permission Escalation Re-Approval Banner */}
               {(selectedItem.update_available || selectedItem.requires_permission_reapproval) && (
                 <div
                   className="space-y-2 rounded-xl p-3"
@@ -1031,7 +1014,6 @@ export function MiniAppStoreView({
                 </div>
               )}
 
-              {/* Red Network Allowlist Warning */}
               {(hasNetworkAccess(selectedItem.manifest) ||
                 selectedItem.network_allowlist.length > 0) && (
                 <div
@@ -1068,7 +1050,6 @@ export function MiniAppStoreView({
                 </div>
               )}
 
-              {/* Full Permission Breakdown */}
               {(() => {
                 const grouped = groupPermissionsByCategory(selectedItem.permissions);
                 const ordered = [...grouped.network, ...grouped.sensitive, ...grouped.basic];
@@ -1140,7 +1121,6 @@ export function MiniAppStoreView({
                 );
               })()}
 
-              {/* Target Group Selector for Group / Both scope */}
               {(selectedItem.scope === "group" || selectedItem.scope === "both") && (
                 <div
                   className="space-y-2 rounded-xl p-3"
@@ -1218,7 +1198,6 @@ export function MiniAppStoreView({
               )}
             </div>
 
-            {/* Footer: 2 Clear Actions */}
             <div
               className="flex shrink-0 flex-wrap items-center justify-end gap-2 px-5 py-3.5"
               style={{ borderTop: "1px solid var(--border-subtle)" }}
@@ -1295,7 +1274,6 @@ export function MiniAppStoreView({
         </div>
       )}
 
-      {/* ==================== MANAGE STORE SOURCES MODAL ==================== */}
       {sourcesModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]"
@@ -1347,7 +1325,6 @@ export function MiniAppStoreView({
             </div>
 
             <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-xs">
-              {/* Existing Sources */}
               <div className="space-y-2">
                 {sources.map((src) => {
                   const isConfirmingDel = confirmDeleteSourceId === src.id;
@@ -1485,7 +1462,6 @@ export function MiniAppStoreView({
                 })}
               </div>
 
-              {/* Add / Edit Custom Source Form */}
               <form
                 onSubmit={(e) => void handleSaveSourceForm(e)}
                 className="space-y-2.5 rounded-xl p-3.5"

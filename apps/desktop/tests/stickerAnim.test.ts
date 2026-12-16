@@ -12,7 +12,6 @@ test("resolveStickerAnimMode classifies webp, gif, horizontal sprite, and static
   assert.equal(resolveStickerAnimMode(null), "static");
   assert.equal(resolveStickerAnimMode(undefined), "static");
 
-  // Animated WebP (`ext === 2`) always renders in native webp mode, even if total_frames >= 2
   assert.equal(
     resolveStickerAnimMode({
       ext: 2,
@@ -23,7 +22,6 @@ test("resolveStickerAnimMode classifies webp, gif, horizontal sprite, and static
     "webp",
   );
 
-  // GIF stickers render natively in webp/animated-img mode, never stretched as a sprite strip
   assert.equal(
     resolveStickerAnimMode({
       ext: 0,
@@ -36,7 +34,6 @@ test("resolveStickerAnimMode classifies webp, gif, horizontal sprite, and static
   assert.equal(isNonSpriteAnimatedStickerUrl("https://stk.zdn.vn/anim.GIF?checksum=abc"), true);
   assert.equal(isNonSpriteAnimatedStickerUrl("https://zalo-api.zadn.vn/api/emoticon/sprite?eid=12"), false);
 
-  // PNG/JPG multi-frame sprite sheet
   assert.equal(
     resolveStickerAnimMode({
       ext: 0,
@@ -47,7 +44,6 @@ test("resolveStickerAnimMode classifies webp, gif, horizontal sprite, and static
     "sprite",
   );
 
-  // Single-frame or missing sprite URL stays static
   assert.equal(
     resolveStickerAnimMode({
       ext: 0,
@@ -69,25 +65,16 @@ test("resolveStickerAnimMode classifies webp, gif, horizontal sprite, and static
 });
 
 test("classifySpriteSheetDimensions accepts valid 1xN horizontal strips and rejects single-frame images", () => {
-  // Valid 20-frame square-frame strip (2600x130)
   assert.equal(classifySpriteSheetDimensions(2600, 130, 20), "strip");
-  // Valid 4-frame demo strip (480x120)
   assert.equal(classifySpriteSheetDimensions(480, 120, 4), "strip");
-  // Valid 2-frame strip (260x130)
   assert.equal(classifySpriteSheetDimensions(260, 130, 2), "strip");
-  // Valid slightly wide/tall rectangular frames in a 10-frame strip
   assert.equal(classifySpriteSheetDimensions(1600, 100, 10), "strip");
   assert.equal(classifySpriteSheetDimensions(800, 130, 10), "strip");
 
-  // Square 130x130 static thumbnail mistakenly served for a 20-frame sprite -> MUST NOT stretch!
   assert.equal(classifySpriteSheetDimensions(130, 130, 20), "single");
-  // Square 130x130 static thumbnail for a 2-frame sprite -> MUST NOT stretch!
   assert.equal(classifySpriteSheetDimensions(130, 130, 2), "single");
-  // 16:9 single-frame GIF/Tenor image (320x180) with mismatched totalFrames=20 -> MUST NOT stretch!
   assert.equal(classifySpriteSheetDimensions(320, 180, 20), "single");
-  // Single frame count -> always single
   assert.equal(classifySpriteSheetDimensions(260, 130, 1), "single");
-  // Zero / invalid dimensions stay pending
   assert.equal(classifySpriteSheetDimensions(0, 0, 10), "pending");
   assert.equal(classifySpriteSheetDimensions(Number.NaN, 130, 10), "pending");
 });

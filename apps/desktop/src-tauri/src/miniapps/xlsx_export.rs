@@ -1,11 +1,3 @@
-//! Pure-Rust, zero-external-link OpenXML (`.xlsx`) generator for Teza Mini Apps.
-//!
-//! Produces exact-fidelity workbooks matching `Manpower control daily.xlsx` (sheet `summary`)
-//! with Tahoma 10pt typography, exact fills (`#F2F2F2`, `#DCE6F1`), thin/medium borders,
-//! red negative `Bal` number formatting (`0_ ;[Red]\-0\ `), percentage on `E32`, `d-mmm` date,
-//! `aaa` weekday formula, merged cells, auto-computed multiline `Remark` row heights, live Excel
-//! formulas + accurate cached `<v>` values, and strict XML/formula-injection hardening.
-
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -15,7 +7,6 @@ use serde_json::Value;
 
 use crate::miniapps::package::build_stored_zip_bytes;
 
-/// Fixed row specification for the 16 editable Manpower Control Daily rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManpowerRowSpec {
     pub key: &'static str,
@@ -24,9 +15,7 @@ pub struct ManpowerRowSpec {
     pub position: &'static str,
 }
 
-/// Exact 16 editable rows in `Manpower control daily.xlsx` (`summary` sheet).
 pub const MANPOWER_ROW_SPECS: &[ManpowerRowSpec] = &[
-    // Direct (Rows 9..=12; Row 13 = SUB Total)
     ManpowerRowSpec {
         key: "direct_fse",
         excel_row: 9,
@@ -51,7 +40,6 @@ pub const MANPOWER_ROW_SPECS: &[ManpowerRowSpec] = &[
         section: "Direct",
         position: "Staff",
     },
-    // Day (Rows 14..=19; Row 20 = SUB Total)
     ManpowerRowSpec {
         key: "day_sl",
         excel_row: 14,
@@ -88,7 +76,6 @@ pub const MANPOWER_ROW_SPECS: &[ManpowerRowSpec] = &[
         section: "Day",
         position: "OS",
     },
-    // Night (Rows 21..=26; Row 27 = SUB Total)
     ManpowerRowSpec {
         key: "night_sl",
         excel_row: 21,
@@ -139,7 +126,6 @@ fn default_night_shift_code() -> String {
     "A".to_string()
 }
 
-/// Editable values for one row in the Manpower Control Daily sheet.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManpowerDailyRowInput {
@@ -151,25 +137,18 @@ pub struct ManpowerDailyRowInput {
     pub remark: String,
 }
 
-/// Structured input for generating `Manpower control daily.xlsx`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManpowerDailySheetInput {
-    /// Selected date in `YYYY-MM-DD` format.
     pub date: String,
-    /// Editable department code shown in `B4:B5` and `B7:C8` (default `"WH"`).
     #[serde(default = "default_dept")]
     pub dept: String,
-    /// Editable Day shift code shown in `B15` (default `"B"`).
     #[serde(default = "default_day_shift_code")]
     pub day_shift_code: String,
-    /// Editable Night shift code shown in `B22` (default `"A"`).
     #[serde(default = "default_night_shift_code")]
     pub night_shift_code: String,
-    /// Editable VP Night OT cell `E5` (default `0`).
     #[serde(default)]
     pub vp_night_ot: i64,
-    /// Map of `rowKey` -> `{ nWorking, ot, remark }` for the 16 rows.
     #[serde(default)]
     pub rows: BTreeMap<String, ManpowerDailyRowInput>,
 }
@@ -187,7 +166,6 @@ impl Default for ManpowerDailySheetInput {
     }
 }
 
-/// Sanitizes a requested `.xlsx` filename, stripping path separators and unsafe characters.
 pub fn sanitize_xlsx_filename(raw: &str) -> String {
     let base = raw
         .trim()
@@ -215,10 +193,6 @@ pub fn sanitize_xlsx_filename(raw: &str) -> String {
     }
 }
 
-/// Parses `YYYY-MM-DD` into `(excel_1900_date_serial, excel_weekday_1_sun_to_7_sat)`.
-///
-/// Matches Excel's 1900 date system (`1970-01-01` = serial `25569`, `2026-12-03` = serial `46359`,
-/// `WEEKDAY(46359)` = `5` for Thursday).
 pub fn iso_date_to_excel_serial_and_weekday(iso_date: &str) -> Result<(i64, u8)> {
     let trimmed = iso_date.trim();
     let parts: Vec<&str> = trimmed.split('-').collect();
@@ -258,32 +232,24 @@ pub fn iso_date_to_excel_serial_and_weekday(iso_date: &str) -> Result<(i64, u8)>
         bail!("Ngày {day} không hợp lệ cho tháng {month}/{year}");
     }
 
-    // Howard Hinnant civil-from-days inverse: days since 1970-01-01.
     let y = year - i64::from(month <= 2);
     let era = y.div_euclid(400);
-    let yoe = y - era * 400; // [0, 399]
+    let yoe = y - era * 400;
     let m = i64::from(month);
     let d = i64::from(day);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let unix_days = era * 146_097 + doe - 719_468;
 
-    // 1970-01-01 is Excel serial 25569 (includes Excel's 1900-02-29 leap-year offset).
-    // Dates before 1900-03-01 subtract 1 because Excel's phantom leap day is serial 60.
     let mut excel_serial = unix_days + 25_569;
     if year == 1900 && month < 3 {
         excel_serial -= 1;
     }
 
-    // 1970-01-01 was Thursday (index 4 in Sun=0..Sat=6 -> 5 in Excel Sun=1..Sat=7).
     let weekday = ((unix_days + 4).rem_euclid(7) + 1) as u8;
     Ok((excel_serial, weekday))
 }
 
-/// Neutralizes spreadsheet formula injection on string cells (`=`, `+`, `-`, `@`, `\t`, `\r`),
-/// normalizes line breaks (`\r\n`/`\r` -> `\n`), and strips illegal XML 1.0 control characters.
-///
-/// Returns `(safe_text, needs_quote_prefix)`.
 pub fn sanitize_excel_string(raw: &str) -> (String, bool) {
     let starts_dangerous_raw = raw
         .chars()
@@ -353,10 +319,6 @@ fn compute_remark_row_height(remark: &str) -> f64 {
     }
 }
 
-// ============================================================================
-// Style indices in `xl/styles.xml`
-// ============================================================================
-
 const STYLE_COL_TAHOMA: u32 = 1;
 const STYLE_TOP_DATE_L: u32 = 2;
 const STYLE_TOP_DATE_R: u32 = 3;
@@ -418,8 +380,6 @@ fn build_workbook_rels_xml() -> &'static str {
 }
 
 fn build_styles_xml() -> &'static str {
-    // 4 custom numFmts, 3 fonts (Calibri 11, Tahoma 10, Tahoma 10 Bold),
-    // 4 fills (none, gray125, #F2F2F2, #DCE6F1), 20 borders, 37 cellXfs (indices 0..=36).
     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="4"><numFmt numFmtId="164" formatCode="_-* #,##0_-;\-* #,##0_-;_-* &quot;-&quot;_-;_-@_-"/><numFmt numFmtId="165" formatCode="0_ ;[Red]\-0\ "/><numFmt numFmtId="166" formatCode="aaa"/><numFmt numFmtId="168" formatCode="_(* #,##0_);_(* \(#,##0\);_(* &quot;-&quot;??_);_(@_)"/></numFmts><fonts count="3"><font><sz val="11"/><color rgb="FF000000"/><name val="Calibri"/><family val="2"/></font><font><sz val="10"/><color rgb="FF000000"/><name val="Tahoma"/><family val="2"/></font><font><b/><sz val="10"/><color rgb="FF000000"/><name val="Tahoma"/><family val="2"/></font></fonts><fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF2F2F2"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFDCE6F1"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="20"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color rgb="FF000000"/></left><right style="thin"><color rgb="FF000000"/></right><top style="thin"><color rgb="FF000000"/></top><bottom style="thin"><color rgb="FF000000"/></bottom><diagonal/></border><border><left style="thin"><color rgb="FF000000"/></left><right/><top style="thin"><color rgb="FF000000"/></top><bottom style="thin"><color rgb="FF000000"/></bottom><diagonal/></border><border><left/><right style="thin"><color rgb="FF000000"/></right><top style="thin"><color rgb="FF000000"/></top><bottom style="thin"><color rgb="FF000000"/></bottom><diagonal/></border><border><left style="thin"><color rgb="FF000000"/></left><right style="thin"><color rgb="FF000000"/></right><top style="thin"><color rgb="FF000000"/></top><bottom/><diagonal/></border><border><left style="thin"><color rgb="FF000000"/></left><right style="thin"><color rgb="FF000000"/></right><top/><bottom style="thin"><color rgb="FF000000"/></bottom><diagonal/></border><border><left style="medium"><color rgb="FFA6A6A6"/></left><right/><top style="medium"><color rgb="FFA6A6A6"/></top><bottom/><diagonal/></border><border><left/><right/><top style="medium"><color rgb="FFA6A6A6"/></top><bottom/><diagonal/></border><border><left style="medium"><color rgb="FFA6A6A6"/></left><right/><top/><bottom style="thin"><color rgb="FFA6A6A6"/></bottom><diagonal/></border><border><left/><right/><top/><bottom style="thin"><color rgb="FFA6A6A6"/></bottom><diagonal/></border><border><left style="thin"><color rgb="FFA6A6A6"/></left><right style="thin"><color rgb="FFA6A6A6"/></right><top style="medium"><color rgb="FFA6A6A6"/></top><bottom style="thin"><color rgb="FFA6A6A6"/></bottom><diagonal/></border><border><left style="thin"><color rgb="FFA6A6A6"/></left><right style="medium"><color rgb="FFA6A6A6"/></right><top style="medium"><color rgb="FFA6A6A6"/></top><bottom style="thin"><color rgb="FFA6A6A6"/></bottom><diagonal/></border><border><left style="thin"><color rgb="FFA6A6A6"/></left><right style="thin"><color rgb="FFA6A6A6"/></right><top style="thin"><color rgb="FFA6A6A6"/></top><bottom style="thin"><color rgb="FFA6A6A6"/></bottom><diagonal/></border><border><left style="thin"><color rgb="FFA6A6A6"/></left><right style="medium"><color rgb="FFA6A6A6"/></right><top style="thin"><color rgb="FFA6A6A6"/></top><bottom style="thin"><color rgb="FFA6A6A6"/></bottom><diagonal/></border><border><left style="medium"><color rgb="FFA6A6A6"/></left><right style="thin"><color rgb="FFA6A6A6"/></right><top style="thin"><color rgb="FFA6A6A6"/></top><bottom/><diagonal/></border><border><left style="medium"><color rgb="FFA6A6A6"/></left><right style="thin"><color rgb="FFA6A6A6"/></right><top/><bottom/><diagonal/></border><border><left style="medium"><color rgb="FFA6A6A6"/></left><right style="thin"><color rgb="FFA6A6A6"/></right><top/><bottom style="thin"><color rgb="FFA6A6A6"/></bottom><diagonal/></border><border><left style="medium"><color rgb="FFA6A6A6"/></left><right style="thin"><color rgb="FFA6A6A6"/></right><top/><bottom style="medium"><color rgb="FFA6A6A6"/></bottom><diagonal/></border><border><left style="thin"><color rgb="FFA6A6A6"/></left><right style="thin"><color rgb="FFA6A6A6"/></right><top style="thin"><color rgb="FFA6A6A6"/></top><bottom style="medium"><color rgb="FFA6A6A6"/></bottom><diagonal/></border><border><left style="thin"><color rgb="FFA6A6A6"/></left><right style="medium"><color rgb="FFA6A6A6"/></right><top style="thin"><color rgb="FFA6A6A6"/></top><bottom style="medium"><color rgb="FFA6A6A6"/></bottom><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="37"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="center"/></xf><xf numFmtId="16" fontId="1" fillId="0" borderId="2" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="16" fontId="1" fillId="0" borderId="3" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="4" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="4" xfId="0" quotePrefix="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="5" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="168" fontId="1" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf><xf numFmtId="164" fontId="1" fillId="2" borderId="6" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="164" fontId="1" fillId="2" borderId="6" xfId="0" quotePrefix="1" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="164" fontId="1" fillId="2" borderId="7" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="164" fontId="1" fillId="2" borderId="8" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="164" fontId="1" fillId="2" borderId="9" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="166" fontId="1" fillId="2" borderId="10" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="166" fontId="1" fillId="2" borderId="11" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="2" borderId="12" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf><xf numFmtId="0" fontId="1" fillId="2" borderId="13" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="14" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="15" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="15" xfId="0" quotePrefix="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="16" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="12" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf><xf numFmtId="165" fontId="1" fillId="0" borderId="12" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="13" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="13" xfId="0" quotePrefix="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf><xf numFmtId="0" fontId="1" fillId="3" borderId="12" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf><xf numFmtId="165" fontId="1" fillId="3" borderId="12" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="2" borderId="12" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf><xf numFmtId="165" fontId="1" fillId="2" borderId="12" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="17" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="2" borderId="18" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf><xf numFmtId="165" fontId="1" fillId="2" borderId="18" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="19" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf><xf numFmtId="9" fontId="1" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#
 }
@@ -562,7 +522,6 @@ fn build_manpower_sheet_xml(
     );
     xml.push_str(r#"<sheetFormatPr defaultColWidth="8.6640625" defaultRowHeight="13.2"/>"#);
 
-    // Exact column widths from `Manpower control daily.xlsx`
     let _ = write!(
         xml,
         r#"<cols><col min="1" max="1" width="3" style="{STYLE_COL_TAHOMA}" customWidth="1"/><col min="2" max="2" width="10.6640625" style="{STYLE_COL_TAHOMA}" customWidth="1"/><col min="3" max="3" width="13" style="{STYLE_COL_TAHOMA}" customWidth="1"/><col min="4" max="4" width="9.6640625" style="{STYLE_COL_TAHOMA}" customWidth="1"/><col min="5" max="6" width="9.109375" style="{STYLE_COL_TAHOMA}" customWidth="1"/><col min="7" max="7" width="46.5546875" style="{STYLE_COL_TAHOMA}" customWidth="1"/><col min="8" max="16384" width="8.6640625" style="{STYLE_COL_TAHOMA}"/></cols>"#
@@ -570,19 +529,16 @@ fn build_manpower_sheet_xml(
 
     xml.push_str("<sheetData>");
 
-    // Row 2: D2:E2 selected date serial (d-mmm)
     xml.push_str(r#"<row r="2" spans="2:7">"#);
     push_num_cell(&mut xml, "D2", STYLE_TOP_DATE_L, excel_date_serial);
     push_empty_cell(&mut xml, "E2", STYLE_TOP_DATE_R);
     xml.push_str("</row>");
 
-    // Row 3: D3='Day', E3='Night'
     xml.push_str(r#"<row r="3" spans="2:7">"#);
     push_literal_str_cell(&mut xml, "D3", STYLE_TOP_LABEL_L, "Day");
     push_literal_str_cell(&mut xml, "E3", STYLE_TOP_LABEL_L, "Night");
     xml.push_str("</row>");
 
-    // Row 4: B4:B5=dept, C4='Sản xuất', D4='=+E20', E4='=+E27'
     xml.push_str(r#"<row r="4" spans="2:7">"#);
     push_user_str_cell(
         &mut xml,
@@ -596,7 +552,6 @@ fn build_manpower_sheet_xml(
     push_formula_i64_cell(&mut xml, "E4", STYLE_TOP_NUM, "+E27", night_ot);
     xml.push_str("</row>");
 
-    // Row 5: B5 (merged), C5='VP', D5='=+E13', E5=vp_night_ot
     xml.push_str(r#"<row r="5" spans="2:7">"#);
     push_empty_cell(&mut xml, "B5", STYLE_TOP_DEPT_B);
     push_literal_str_cell(&mut xml, "C5", STYLE_TOP_LABEL_C, "VP");
@@ -604,10 +559,8 @@ fn build_manpower_sheet_xml(
     push_num_cell(&mut xml, "E5", STYLE_TOP_NUM, input.vp_night_ot);
     xml.push_str("</row>");
 
-    // Row 6: Spacer
     xml.push_str(r#"<row r="6" spans="2:7" ht="13.8" thickBot="1"/>"#);
 
-    // Row 7: Main table top header — B7:C8=dept, D7:G7='=WEEKDAY(D2)' (aaa)
     xml.push_str(r#"<row r="7" spans="2:7" ht="14.25" customHeight="1">"#);
     push_user_str_cell(
         &mut xml,
@@ -629,7 +582,6 @@ fn build_manpower_sheet_xml(
     push_empty_cell(&mut xml, "G7", STYLE_HDR_WEEK_R);
     xml.push_str("</row>");
 
-    // Row 8: Column headers — N Working, OT, Bal, Remark
     xml.push_str(r#"<row r="8" spans="2:7">"#);
     push_empty_cell(&mut xml, "B8", STYLE_HDR_DEPT_BL);
     push_empty_cell(&mut xml, "C8", STYLE_HDR_DEPT_B);
@@ -639,7 +591,6 @@ fn build_manpower_sheet_xml(
     push_literal_str_cell(&mut xml, "G8", STYLE_HDR_COL_R, "Remark");
     xml.push_str("</row>");
 
-    // Helper closure for emitting each input row (Direct 9..12, Day 14..19, Night 21..26)
     let emit_input_row = |xml: &mut String, spec: &ManpowerRowSpec| {
         let r = spec.excel_row;
         let (nw, ot, remark) = row_values(input, spec.key);
@@ -647,7 +598,6 @@ fn build_manpower_sheet_xml(
         let ht = compute_remark_row_height(remark);
         let _ = write!(xml, r#"<row r="{r}" spans="2:7" ht="{ht:.2}" customHeight="1">"#);
 
-        // Col B: Section label on first row of section, shift code on B15 / B22, else empty
         let b_ref = format!("B{r}");
         match r {
             9 => push_literal_str_cell(xml, &b_ref, STYLE_SEC_FIRST, "Direct"),
@@ -670,13 +620,9 @@ fn build_manpower_sheet_xml(
             _ => push_empty_cell(xml, &b_ref, STYLE_SEC_MID),
         }
 
-        // Col C: Position label
         push_literal_str_cell(xml, &format!("C{r}"), STYLE_POS, spec.position);
-        // Col D: N Working
         push_num_cell(xml, &format!("D{r}"), STYLE_NUM, nw);
-        // Col E: OT
         push_num_cell(xml, &format!("E{r}"), STYLE_NUM, ot);
-        // Col F: Bal (=E{r}-D{r})
         push_formula_i64_cell(
             xml,
             &format!("F{r}"),
@@ -684,7 +630,6 @@ fn build_manpower_sheet_xml(
             &format!("E{r}-D{r}"),
             bal,
         );
-        // Col G: Remark (wrapText, formula-injection neutralized)
         push_user_str_cell(
             xml,
             &format!("G{r}"),
@@ -729,26 +674,21 @@ fn build_manpower_sheet_xml(
             xml.push_str("</row>");
         };
 
-    // Direct rows 9..=12 + Row 13 SUB Total
     for spec in &MANPOWER_ROW_SPECS[0..4] {
         emit_input_row(&mut xml, spec);
     }
     emit_subtotal_row(&mut xml, 13, 9, 12, direct_nw, direct_ot, direct_bal);
 
-    // Day rows 14..=19 + Row 20 SUB Total
     for spec in &MANPOWER_ROW_SPECS[4..10] {
         emit_input_row(&mut xml, spec);
     }
     emit_subtotal_row(&mut xml, 20, 14, 19, day_nw, day_ot, day_bal);
 
-    // Night rows 21..=26 + Row 27 SUB Total
     for spec in &MANPOWER_ROW_SPECS[10..16] {
         emit_input_row(&mut xml, spec);
     }
     emit_subtotal_row(&mut xml, 27, 21, 26, night_nw, night_ot, night_bal);
 
-    // TOTAL block: Rows 28..=31
-    // Row 28: Direct
     xml.push_str(r#"<row r="28" spans="2:7" ht="17.40" customHeight="1">"#);
     push_literal_str_cell(&mut xml, "B28", STYLE_SEC_FIRST, "TOTAL");
     push_literal_str_cell(&mut xml, "C28", STYLE_POS, "Direct");
@@ -758,7 +698,6 @@ fn build_manpower_sheet_xml(
     push_empty_cell(&mut xml, "G28", STYLE_REMARK);
     xml.push_str("</row>");
 
-    // Row 29: Day (light gray fill #F2F2F2)
     xml.push_str(r#"<row r="29" spans="2:7" ht="17.40" customHeight="1">"#);
     push_empty_cell(&mut xml, "B29", STYLE_SEC_MID);
     push_literal_str_cell(&mut xml, "C29", STYLE_GRAY_LABEL, "Day");
@@ -768,7 +707,6 @@ fn build_manpower_sheet_xml(
     push_empty_cell(&mut xml, "G29", STYLE_REMARK);
     xml.push_str("</row>");
 
-    // Row 30: Night
     xml.push_str(r#"<row r="30" spans="2:7" ht="17.40" customHeight="1">"#);
     push_empty_cell(&mut xml, "B30", STYLE_SEC_MID);
     push_literal_str_cell(&mut xml, "C30", STYLE_POS, "Night");
@@ -778,7 +716,6 @@ fn build_manpower_sheet_xml(
     push_empty_cell(&mut xml, "G30", STYLE_REMARK);
     xml.push_str("</row>");
 
-    // Row 31: SUM (light gray fill #F2F2F2 + medium bottom border)
     xml.push_str(r#"<row r="31" spans="2:7" ht="17.40" customHeight="1" thickBot="1">"#);
     push_empty_cell(&mut xml, "B31", STYLE_SUM_BL);
     push_literal_str_cell(&mut xml, "C31", STYLE_SUM_LABEL, "SUM");
@@ -788,7 +725,6 @@ fn build_manpower_sheet_xml(
     push_empty_cell(&mut xml, "G31", STYLE_SUM_REMARK);
     xml.push_str("</row>");
 
-    // Row 32: OT Ratio E32 = IF(D31>0,E31/D31,0) formatted 0%
     xml.push_str(r#"<row r="32" spans="2:7">"#);
     push_formula_f64_cell(
         &mut xml,
@@ -801,7 +737,6 @@ fn build_manpower_sheet_xml(
     push_empty_cell(&mut xml, "G32", STYLE_PERCENT);
     xml.push_str("</row>");
 
-    // Rows 33..=36: Legend footer (Tahoma 10pt Bold)
     const LEGEND_ROWS: &[(u32, &str)] = &[
         (33, "Annual leave : Permission leave"),
         (34, "Bal : Lack of manpower compared to TO"),
@@ -826,8 +761,6 @@ fn build_manpower_sheet_xml(
     xml
 }
 
-/// Builds a complete, standalone, zero-external-link `.xlsx` workbook matching
-/// `Manpower control daily.xlsx` (sheet `summary`).
 pub fn build_manpower_daily_xlsx(input: &ManpowerDailySheetInput) -> Result<Vec<u8>> {
     let (excel_serial, weekday) = iso_date_to_excel_serial_and_weekday(&input.date)?;
     let content_types = build_content_types_xml();
@@ -847,8 +780,6 @@ pub fn build_manpower_daily_xlsx(input: &ManpowerDailySheetInput) -> Result<Vec<
     ])
 }
 
-/// Parses a `ManpowerDailySheetInput` from a JSON object (supports `rows` as either a
-/// `{ rowKey: { nWorking, ot, remark } }` map or an array of `{ key, nWorking, ot, remark }`).
 pub fn parse_manpower_daily_input(payload: &Value) -> Result<ManpowerDailySheetInput> {
     let obj = payload
         .as_object()
@@ -861,7 +792,6 @@ pub fn parse_manpower_daily_input(payload: &Value) -> Result<ManpowerDailySheetI
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("Thiếu trường 'date' (YYYY-MM-DD) để xuất Excel."))?
         .to_string();
-    // Validate date early for clear error message.
     let _ = iso_date_to_excel_serial_and_weekday(&date)?;
 
     let dept = obj
@@ -982,7 +912,6 @@ fn col_index_to_letters(mut col_zero_based: usize) -> String {
     chars.into_iter().rev().collect()
 }
 
-/// Maximum uncompressed worksheet XML size permitted during generic `.xlsx` table generation (10 MiB).
 pub const MAX_XLSX_WORKSHEET_XML_BYTES: usize = 10 * 1024 * 1024;
 
 fn sanitize_sheet_name(raw: &str) -> String {
@@ -1001,7 +930,6 @@ fn sanitize_sheet_name(raw: &str) -> String {
     }
 }
 
-/// Builds a clean generic single-sheet `.xlsx` table for `{ template: "table", sheetName?, headers, rows }`.
 pub fn build_simple_table_xlsx(
     sheet_name: &str,
     headers: &[String],
@@ -1102,7 +1030,6 @@ fn build_simple_table_xlsx_with_limit(
     ])
 }
 
-/// Dispatches `ui.exportXlsx` RPC parameters into validated `.xlsx` bytes.
 pub fn build_xlsx_from_rpc_params(params: &Value) -> Result<Vec<u8>> {
     let payload = params.get("payload").unwrap_or(params);
     let template = payload
@@ -1167,7 +1094,6 @@ mod tests {
     use crate::miniapps::package::crc32_ieee;
     use serde_json::json;
 
-    /// Minimal ZIP reader verifying LFH, Central Directory, EOCD, and IEEE CRC-32 of every part.
     fn extract_stored_zip(zip: &[u8]) -> BTreeMap<String, String> {
         assert!(zip.len() >= 22, "zip too short");
         let eocd = zip
@@ -1244,7 +1170,6 @@ mod tests {
         out
     }
 
-    /// Strict balanced-tag XML well-formedness checker for generated OpenXML parts.
     fn assert_well_formed_xml(part_name: &str, xml: &str) {
         assert!(
             xml.starts_with(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#),
@@ -1300,27 +1225,22 @@ mod tests {
 
     #[test]
     fn excel_date_serial_and_weekday_match_template_and_validate_leap_years() {
-        // Exact match with `J:\litechat\Manpower control daily.xlsx` (`2026-12-03` = Thu)
         assert_eq!(
             iso_date_to_excel_serial_and_weekday("2026-12-03").unwrap(),
             (46359, 5)
         );
-        // 1970-01-01 = Thu = 25569
         assert_eq!(
             iso_date_to_excel_serial_and_weekday("1970-01-01").unwrap(),
             (25569, 5)
         );
-        // Leap day 2024-02-29 = Thu
         assert_eq!(
             iso_date_to_excel_serial_and_weekday("2024-02-29").unwrap().1,
             5
         );
-        // Sunday 2026-12-06 -> weekday 1
         assert_eq!(
             iso_date_to_excel_serial_and_weekday("2026-12-06").unwrap().1,
             1
         );
-        // Invalid leap day rejected
         assert!(iso_date_to_excel_serial_and_weekday("2025-02-29").is_err());
         assert!(iso_date_to_excel_serial_and_weekday("not-a-date").is_err());
     }
@@ -1328,7 +1248,6 @@ mod tests {
     #[test]
     fn manpower_daily_xlsx_matches_template_layout_formulas_styles_and_cached_totals() {
         let mut rows = BTreeMap::new();
-        // Exact figures from `J:\litechat\Manpower control daily.xlsx`
         rows.insert(
             "direct_fse".into(),
             ManpowerDailyRowInput {
@@ -1439,7 +1358,6 @@ mod tests {
         let bytes = build_manpower_daily_xlsx(&input).expect("build xlsx");
         let parts = extract_stored_zip(&bytes);
 
-        // Exact 6 standalone OpenXML parts, ZERO externalLinks
         assert_eq!(parts.len(), 6);
         for required in [
             "[Content_Types].xml",
@@ -1469,13 +1387,11 @@ mod tests {
         assert!(styles.contains(r#"quotePrefix="1""#));
 
         let sheet = &parts["xl/worksheets/sheet1.xml"];
-        // Merged cells
         assert!(sheet.contains(r#"<mergeCell ref="D2:E2"/>"#));
         assert!(sheet.contains(r#"<mergeCell ref="B4:B5"/>"#));
         assert!(sheet.contains(r#"<mergeCell ref="B7:C8"/>"#));
         assert!(sheet.contains(r#"<mergeCell ref="D7:G7"/>"#));
 
-        // Top summary formulas & cached values
         assert!(sheet.contains(r#"<c r="D2" s="2"><v>46359</v></c>"#));
         assert!(sheet.contains(r#"<c r="D4" s="9"><f>+E20</f><v>13</v></c>"#));
         assert!(sheet.contains(r#"<c r="E4" s="9"><f>+E27</f><v>9</v></c>"#));
@@ -1483,12 +1399,10 @@ mod tests {
         assert!(sheet.contains(r#"<c r="E5" s="9"><v>0</v></c>"#));
         assert!(sheet.contains(r#"<c r="D7" s="15"><f>WEEKDAY(D2)</f><v>5</v></c>"#));
 
-        // Bal formula & cached red negative value
         assert!(sheet.contains(r#"<c r="F9" s="24"><f>E9-D9</f><v>-1</v></c>"#));
         assert!(sheet.contains(r#"<c r="F17" s="24"><f>E17-D17</f><v>-20</v></c>"#));
         assert!(sheet.contains(r#"<c r="F24" s="24"><f>E24-D24</f><v>-17</v></c>"#));
 
-        // Subtotals (soft blue style 28)
         assert!(sheet.contains(r#"<c r="D13" s="28"><f>SUM(D9:D12)</f><v>13</v></c>"#));
         assert!(sheet.contains(r#"<c r="E13" s="28"><f>SUM(E9:E12)</f><v>5</v></c>"#));
         assert!(sheet.contains(r#"<c r="F13" s="28"><f>SUM(F9:F12)</f><v>-8</v></c>"#));
@@ -1499,7 +1413,6 @@ mod tests {
         assert!(sheet.contains(r#"<c r="E27" s="28"><f>SUM(E21:E26)</f><v>9</v></c>"#));
         assert!(sheet.contains(r#"<c r="F27" s="28"><f>SUM(F21:F26)</f><v>-20</v></c>"#));
 
-        // TOTAL & SUM & OT%
         assert!(sheet.contains(r#"<c r="D28" s="24"><f>D13</f><v>13</v></c>"#));
         assert!(sheet.contains(r#"<c r="D29" s="30"><f>D20</f><v>34</v></c>"#));
         assert!(sheet.contains(r#"<c r="D30" s="24"><f>D27</f><v>29</v></c>"#));
@@ -1508,13 +1421,11 @@ mod tests {
         assert!(sheet.contains(r#"<c r="F31" s="33"><f>SUM(F28:F30)</f><v>-49</v></c>"#));
         assert!(sheet.contains(r#"<c r="E32" s="35"><f>IF(D31&gt;0,E31/D31,0)</f><v>0.35526315789473684</v></c>"#));
 
-        // Legend rows 33..=36
         assert!(sheet.contains("Annual leave : Permission leave"));
         assert!(sheet.contains("Bal : Lack of manpower compared to TO"));
         assert!(sheet.contains("Results : Actual number of employees absent"));
         assert!(sheet.contains("Unexpected : Not Permission leave"));
 
-        // Multiline remark row 12 has expanded row height (> 16.95)
         assert!(sheet.contains(r#"<row r="12" spans="2:7" ht="55.20" customHeight="1">"#));
     }
 
@@ -1584,7 +1495,6 @@ mod tests {
         let sheet = &parts["xl/worksheets/sheet1.xml"];
         assert_well_formed_xml("xl/worksheets/sheet1.xml", sheet);
 
-        // Quoted styles (`quotePrefix="1"`) applied + leading `'` prefix + XML-escaped `<` `&` `"`
         assert!(sheet.contains(
             r#"<c r="B4" s="7" t="inlineStr"><is><t xml:space="preserve">'=WH</t></is></c>"#
         ));
@@ -1615,7 +1525,6 @@ mod tests {
         assert!(sheet.contains(
             "<c r=\"G23\" s=\"26\" t=\"inlineStr\"><is><t xml:space=\"preserve\">'\n=2+3</t></is></c>"
         ));
-        // Zero total N Working -> safe 0 cached value in E32 (no NaN / #DIV/0!)
         assert!(sheet.contains(r#"<c r="E32" s="35"><f>IF(D31&gt;0,E31/D31,0)</f><v>0</v></c>"#));
     }
 
@@ -1664,7 +1573,6 @@ mod tests {
         );
         assert_eq!(sanitize_xlsx_filename("   "), "teza-export.xlsx");
 
-        // P2-1: Excel rejects leading/trailing apostrophes in sheet names (including at 31-char cap)
         assert_eq!(sanitize_sheet_name("'Báo cáo/OT'"), "Báo cáoOT");
         assert_eq!(sanitize_sheet_name("'''   '''"), "Sheet1");
         assert_eq!(
@@ -1672,7 +1580,6 @@ mod tests {
             "a".repeat(30)
         );
 
-        // P2-1: generic table builder bails early when XML exceeds byte budget
         let oversized_rows: Vec<Vec<Value>> = (0..50)
             .map(|i| vec![json!(format!("Row {i}: {}", "x".repeat(64)))])
             .collect();

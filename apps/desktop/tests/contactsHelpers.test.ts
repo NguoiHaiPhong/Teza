@@ -51,25 +51,21 @@ test("formatDisplayNameWithOriginal shows alias as primary and original as secon
     { primary: "Anh Minh PM", secondary: "Trần Minh" },
   );
 
-  // Case-insensitive & whitespace equivalence suppresses duplicate secondary name
   assert.deepEqual(
     formatDisplayNameWithOriginal("Trần Minh", "trần   minh", "TRẦN MINH"),
     { primary: "trần   minh", secondary: null },
   );
 
-  // When alias is empty and title equals originalName
   assert.deepEqual(
     formatDisplayNameWithOriginal("Đào Nụ", "", "Đào Nụ"),
     { primary: "Đào Nụ", secondary: null },
   );
 
-  // When alias is empty but title differs from originalName
   assert.deepEqual(
     formatDisplayNameWithOriginal("Sếp Hùng", "", "Nguyễn Văn Hùng"),
     { primary: "Sếp Hùng", secondary: "Nguyễn Văn Hùng" },
   );
 
-  // When alias is set and originalName is omitted, title acts as original fallback if distinct
   assert.deepEqual(
     formatDisplayNameWithOriginal("Trần Minh", "Minh Dev"),
     { primary: "Minh Dev", secondary: "Trần Minh" },
@@ -79,7 +75,6 @@ test("formatDisplayNameWithOriginal shows alias as primary and original as secon
     { primary: "Minh Dev", secondary: null },
   );
 
-  // Empty fallbacks
   assert.deepEqual(
     formatDisplayNameWithOriginal("", "", "Nguyễn An"),
     { primary: "Nguyễn An", secondary: null },
@@ -99,13 +94,11 @@ test("buildThreadSearchHaystack combines and deduplicates title, alias, original
   });
   assert.equal(haystack, "Anh Minh PM\nTrần Văn Minh\nu-1001");
 
-  // Search works across alias, original name (accent-insensitive), multi-token, and ID
   assert.equal(matchesSearchQuery(haystack, "minh pm"), true);
   assert.equal(matchesSearchQuery(haystack, "tran van minh"), true);
   assert.equal(matchesSearchQuery(haystack, "anh tran"), true);
   assert.equal(matchesSearchQuery(haystack, "u-1001"), true);
 
-  // Empty/missing optional fields are omitted cleanly
   assert.equal(
     buildThreadSearchHaystack({
       id: "g-42",
@@ -118,7 +111,6 @@ test("buildThreadSearchHaystack combines and deduplicates title, alias, original
 });
 
 test("getContactBucketLetter buckets Vietnamese diacritics, Korean Hangul, and non-letters safely", () => {
-  // Vietnamese vowels & Đ/đ fold cleanly to A-Z
   assert.equal(getContactBucketLetter("Ánh Tuyết"), "A");
   assert.equal(getContactBucketLetter("Ân Phạm"), "A");
   assert.equal(getContactBucketLetter("Đào Nụ"), "D");
@@ -126,12 +118,10 @@ test("getContactBucketLetter buckets Vietnamese diacritics, Korean Hangul, and n
   assert.equal(getContactBucketLetter("Ước Mơ"), "U");
   assert.equal(getContactBucketLetter("  bảo ngọc"), "B");
 
-  // Korean Hangul (NFC and decomposed NFD Jamo) buckets by Choseong
   assert.equal(getContactBucketLetter("김민수"), "ㄱ");
   assert.equal(getContactBucketLetter("박지성"), "ㅂ");
-  assert.equal(getContactBucketLetter("\u1112\u1161\u11AB\u1100\u1173\u11AF"), "ㅎ"); // NFD 한글
+  assert.equal(getContactBucketLetter("\u1112\u1161\u11AB\u1100\u1173\u11AF"), "ㅎ");
 
-  // Numbers, punctuation, emoji, empty strings bucket to #
   assert.equal(getContactBucketLetter("0912345678"), "#");
   assert.equal(getContactBucketLetter("[VIP] Support"), "#");
   assert.equal(getContactBucketLetter("@teza_bot"), "#");
@@ -149,24 +139,20 @@ test("groupFriendsAlphabetically sorts asc/desc, respects alias bucketing, keeps
     makeFriend({ uid: "u6", display_name: "Ánh Hồng", is_close_friend: false }),
   ];
 
-  // Ascending A-Z -> Korean -> #
   const asc = groupFriendsAlphabetically(friends, "asc", "");
   assert.deepEqual(
     asc.map((g) => g.letter),
     ["A", "D", "ㄱ", "#"],
   );
-  // Within A: Anh Minh (alias) then Ánh Hồng
   assert.deepEqual(
     asc[0].items.map((f) => f.uid),
-    ["u6", "u1"], // "anh hong" < "anh minh"
+    ["u6", "u1"],
   );
-  // Within D: Đào Nụ ("dao nu") before Dũng Lê ("dung le")
   assert.deepEqual(
     asc[1].items.map((f) => f.uid),
     ["u2", "u3"],
   );
 
-  // Descending Z-A -> Korean reversed -> # stays at end
   const desc = groupFriendsAlphabetically(friends, "desc", "");
   assert.deepEqual(
     desc.map((g) => g.letter),
@@ -181,7 +167,6 @@ test("groupFriendsAlphabetically sorts asc/desc, respects alias bucketing, keeps
     ["u1", "u6"],
   );
 
-  // Close friends filter
   const closeOnly = groupFriendsAlphabetically(friends, "asc", "", true);
   assert.deepEqual(
     closeOnly.flatMap((g) => g.items.map((f) => f.uid)),
@@ -216,34 +201,29 @@ test("groupFriendsAlphabetically searches alias, original name, phone, Korean Ch
     }),
   ];
 
-  // Searching original name finds user even when alias completely overrides display
   const byOriginal = groupFriendsAlphabetically(friends, "asc", "tran van minh");
   assert.deepEqual(
     byOriginal.flatMap((g) => g.items.map((f) => f.uid)),
     ["u-alias"],
   );
 
-  // Searching phone matches cleanly
   const byPhone = groupFriendsAlphabetically(friends, "asc", "0902222");
   assert.deepEqual(
     byPhone.flatMap((g) => g.items.map((f) => f.uid)),
     ["u-mid"],
   );
 
-  // Korean Choseong search matches Hangul friend
   const byChoseong = groupFriendsAlphabetically(friends, "asc", "ㄱㅁㅅ");
   assert.deepEqual(
     byChoseong.flatMap((g) => g.items.map((f) => f.uid)),
     ["u-kr"],
   );
 
-  // Within bucket M, exact match ("Minh") ranks above mid-word match ("Mỹ Linh" -> "inh")
   const rankedM = groupFriendsAlphabetically(friends, "asc", "minh");
   const bucketM = rankedM.find((g) => g.letter === "M");
   assert.ok(bucketM, "expected bucket M");
   assert.equal(bucketM.items[0].uid, "u-exact");
 
-  // Multi-token spanning alias + original name matches
   const crossField = groupFriendsAlphabetically(friends, "asc", "sep tran");
   assert.deepEqual(
     crossField.flatMap((g) => g.items.map((f) => f.uid)),
@@ -252,24 +232,20 @@ test("groupFriendsAlphabetically searches alias, original name, phone, Korean Ch
 });
 
 test("formatOnlinePresence formats online, seconds/ms timestamps, and vi/en/ko ranges accurately", () => {
-  const now = Date.UTC(2026, 11, 3, 12, 0, 0); // 2026-12-03T12:00:00Z
+  const now = Date.UTC(2026, 11, 3, 12, 0, 0);
 
-  // Online
   assert.equal(formatOnlinePresence(true, 0, "vi", now), "Đang hoạt động");
   assert.equal(formatOnlinePresence(true, 0, "en", now), "Online");
   assert.equal(formatOnlinePresence(true, 0, "ko", now), "온라인");
 
-  // Unknown timestamp while offline
   assert.equal(formatOnlinePresence(false, 0, "vi", now), "");
   assert.equal(formatOnlinePresence(false, -1, "en", now), "");
   assert.equal(formatOnlinePresence(false, Number.NaN, "ko", now), "");
 
-  // Just now (< 1 minute) + slight future clock skew
   assert.equal(formatOnlinePresence(false, now - 25_000, "vi", now), "Vừa truy cập");
   assert.equal(formatOnlinePresence(false, now + 10_000, "en", now), "Active just now");
   assert.equal(formatOnlinePresence(false, now - 5_000, "ko", now), "방금 전 접속");
 
-  // Minutes ago (ms AND Unix seconds)
   assert.equal(formatOnlinePresence(false, now - 15 * 60_000, "vi", now), "Truy cập 15 phút trước");
   assert.equal(
     formatOnlinePresence(false, Math.floor((now - 15 * 60_000) / 1000), "vi", now),
@@ -278,18 +254,15 @@ test("formatOnlinePresence formats online, seconds/ms timestamps, and vi/en/ko r
   assert.equal(formatOnlinePresence(false, now - 7 * 60_000, "en", now), "Active 7m ago");
   assert.equal(formatOnlinePresence(false, now - 42 * 60_000, "ko", now), "42분 전 접속");
 
-  // Hours ago
   assert.equal(formatOnlinePresence(false, now - 3 * 3_600_000, "vi", now), "Truy cập 3 giờ trước");
   assert.equal(formatOnlinePresence(false, now - 5 * 3_600_000, "en", now), "Active 5h ago");
   assert.equal(formatOnlinePresence(false, now - 12 * 3_600_000, "ko", now), "12시간 전 접속");
 
-  // Days ago
   assert.equal(formatOnlinePresence(false, now - 4 * 86_400_000, "vi", now), "Truy cập 4 ngày trước");
   assert.equal(formatOnlinePresence(false, now - 2 * 86_400_000, "en", now), "Active 2d ago");
   assert.equal(formatOnlinePresence(false, now - 10 * 86_400_000, "ko", now), "10일 전 접속");
 
-  // >= 30 days falls back to calendar date
-  const oldTs = Date.UTC(2026, 9, 5, 12, 0, 0); // Oct 5, 2026
+  const oldTs = Date.UTC(2026, 9, 5, 12, 0, 0);
   const viOld = formatOnlinePresence(false, oldTs, "vi", now);
   const enOld = formatOnlinePresence(false, oldTs, "en", now);
   const koOld = formatOnlinePresence(false, oldTs, "ko", now);
@@ -315,25 +288,21 @@ test("filterAndSortGroups filters strictly non-hidden groups, supports %% search
   ];
   const origOrder = threads.map((t) => t.id);
 
-  // Recent sort excludes direct, cloud, and hidden group
   assert.deepEqual(
     filterAndSortGroups(threads, "", "recent").map((t) => t.id),
     ["g-hr", "g-kr", "g-dev"],
   );
 
-  // Name ascending (Vietnamese Đ -> d after B, before Hangul)
   assert.deepEqual(
     filterAndSortGroups(threads, "", "name_asc").map((t) => t.id),
     ["g-hr", "g-dev", "g-kr"],
   );
 
-  // Name descending
   assert.deepEqual(
     filterAndSortGroups(threads, "", "name_desc").map((t) => t.id),
     ["g-kr", "g-dev", "g-hr"],
   );
 
-  // Search matches original_name, Vietnamese accent-insensitive, and Korean Choseong
   assert.deepEqual(
     filterAndSortGroups(threads, "desktop rust", "recent").map((t) => t.id),
     ["g-dev"],
@@ -347,7 +316,6 @@ test("filterAndSortGroups filters strictly non-hidden groups, supports %% search
     ["g-kr"],
   );
 
-  // Input array is never mutated
   assert.deepEqual(
     threads.map((t) => t.id),
     origOrder,

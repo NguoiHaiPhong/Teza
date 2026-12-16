@@ -550,7 +550,6 @@ export function CreateGroupModal({
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header */}
         <div
           className="flex shrink-0 items-center justify-between px-5 py-3.5"
           style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -572,9 +571,7 @@ export function CreateGroupModal({
           </button>
         </div>
 
-        {/* Body */}
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4">
-          {/* Avatar picker + Group name input */}
           <div className="flex shrink-0 items-center gap-3">
             <div className="relative shrink-0">
               <input
@@ -690,7 +687,6 @@ export function CreateGroupModal({
             </div>
           </div>
 
-          {/* Selected members counter & removable chip strip */}
           <div className="shrink-0 space-y-1.5">
             <div className="flex items-center justify-between gap-2 text-xs">
               <span
@@ -754,7 +750,6 @@ export function CreateGroupModal({
             )}
           </div>
 
-          {/* Search box + collapsible phone lookup toggle */}
           <div className="shrink-0 space-y-2">
             <div className="flex items-center gap-2">
               <div
@@ -881,7 +876,6 @@ export function CreateGroupModal({
             )}
           </div>
 
-          {/* Inline error, info, or gentle avatar warning banner */}
           {error && (
             <div
               role="alert"
@@ -922,7 +916,6 @@ export function CreateGroupModal({
             </div>
           )}
 
-          {/* Candidate list */}
           <div
             className="min-h-[160px] flex-1 space-y-1 overflow-y-auto rounded-xl p-2"
             style={{
@@ -995,7 +988,6 @@ export function CreateGroupModal({
           </div>
         </div>
 
-        {/* Footer */}
         <div
           className="flex shrink-0 items-center justify-end gap-2 px-4 py-3"
           style={{ borderTop: "1px solid var(--border-subtle)" }}

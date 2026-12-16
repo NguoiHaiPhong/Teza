@@ -1,5 +1,3 @@
-//! Group creation and basic group administration protocol calls (`RFS-ADRENO/zca-js` wire format).
-
 use anyhow::Result;
 use serde_json::{json, Value};
 
@@ -18,13 +16,10 @@ use crate::chat::{
 };
 use crate::session::Session;
 
-/// Maximum group name length enforced before sending to Zalo.
 pub const MAX_GROUP_NAME_CHARS: usize = 100;
 
-/// Maximum group avatar payload size (10 MiB).
 pub const MAX_GROUP_AVATAR_BYTES: usize = 10 * 1024 * 1024;
 
-/// Parse `setting` from a `getmg-v2` group info object into [`GroupSettingsDto`].
 pub fn parse_group_settings_from_info(info: &Value) -> Option<GroupSettingsDto> {
     let setting_val = info
         .get("setting")
@@ -55,7 +50,6 @@ pub fn parse_group_settings_from_info(info: &Value) -> Option<GroupSettingsDto> 
     })
 }
 
-/// Detect image MIME type strictly from magic bytes (JPEG, PNG, WebP, GIF only).
 pub fn detect_allowed_group_avatar_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
         return Some("image/jpeg");
@@ -72,7 +66,6 @@ pub fn detect_allowed_group_avatar_mime(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Validate avatar image size, magic bytes, and return `(mime, origin_width, origin_height)`.
 pub fn validate_group_avatar_bytes(bytes: &[u8]) -> Result<(&'static str, u32, u32)> {
     if bytes.is_empty() {
         anyhow::bail!("Ảnh đại diện nhóm trống");
@@ -89,7 +82,6 @@ pub fn validate_group_avatar_bytes(bytes: &[u8]) -> Result<(&'static str, u32, u
     Ok((mime, w, h))
 }
 
-/// Trim and validate a group name (non-empty and at most 100 Unicode scalar values).
 pub fn validate_group_name(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -101,8 +93,6 @@ pub fn validate_group_name(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Format `clientId` for `api/group/upavatar` matching `zca-js` `getFullTimeFromMillisecond`:
-/// `g{clean_gid}{HH:MM DD/MM/YYYY}`.
 pub fn format_avatar_client_id<Tz: chrono::TimeZone>(
     clean_gid: &str,
     dt: &chrono::DateTime<Tz>,
@@ -251,7 +241,6 @@ pub fn parse_create_group_response(resp: &Value) -> Result<CreateGroupResultDto>
         .or_else(|| data.get("group_type"))
         .and_then(value_as_i64)
         .unwrap_or(0);
-    // Note: Zalo wire protocol spells this `sucessMembers` (single `c`).
     let raw_success = collect_id_list(
         data.get("sucessMembers")
             .or_else(|| data.get("successMembers"))
@@ -454,7 +443,6 @@ pub fn parse_review_pending_members_response(
             }
         }
 
-        // Preserve requested order first.
         for req_uid in &clean_requested {
             if let Some((_, status)) = by_clean_uid.iter().find(|(k, _)| k == req_uid) {
                 if !items.iter().any(|it| it.uid == *req_uid) {
@@ -469,7 +457,6 @@ pub fn parse_review_pending_members_response(
             }
         }
 
-        // Append any extra UIDs returned by server in deterministic order.
         let mut extras: Vec<(String, i64)> = by_clean_uid
             .into_iter()
             .filter(|(uid, _)| !items.iter().any(|it| it.uid == *uid))
@@ -555,7 +542,6 @@ pub fn parse_group_action_response(
     })
 }
 
-/// Create a new Zalo group (`GET /api/group/create/v2`) and optionally set its avatar.
 pub async fn create_group(
     session: &Session,
     name: Option<&str>,
@@ -601,7 +587,6 @@ pub async fn create_group(
     Ok(result)
 }
 
-/// Rename a Zalo group (`POST /api/group/updateinfo`).
 pub async fn rename_group(
     session: &Session,
     group_id: &str,
@@ -620,7 +605,6 @@ pub async fn rename_group(
     parse_group_action_response(&resp, clean_gid, "Không thể đổi tên nhóm")
 }
 
-/// Upload and update a group's avatar (`POST {file}/api/group/upavatar` multipart `fileContent`).
 pub async fn change_group_avatar_bytes(
     session: &Session,
     group_id: &str,
@@ -651,7 +635,6 @@ pub async fn change_group_avatar_bytes(
     parse_group_action_response(&resp, clean_gid, "Không thể cập nhật ảnh đại diện nhóm")
 }
 
-/// Promote members to group deputy (`GET /api/group/admins/add`).
 pub async fn add_group_deputy(
     session: &Session,
     group_id: &str,
@@ -673,7 +656,6 @@ pub async fn add_group_deputy(
     parse_group_deputy_response(&resp, clean_gid, &clean_members, "Không thể thêm phó nhóm")
 }
 
-/// Remove group deputy role from members (`GET /api/group/admins/remove`).
 pub async fn remove_group_deputy(
     session: &Session,
     group_id: &str,
@@ -695,7 +677,6 @@ pub async fn remove_group_deputy(
     parse_group_deputy_response(&resp, clean_gid, &clean_members, "Không thể gỡ quyền phó nhóm")
 }
 
-/// Update group moderation & permission settings (`GET /api/group/setting/update`).
 pub async fn update_group_settings(
     session: &Session,
     group_id: &str,
@@ -734,7 +715,6 @@ pub async fn update_group_settings(
     parse_group_action_response(&resp, clean_gid, "Không thể cập nhật cài đặt nhóm")
 }
 
-/// Fetch pending join-approval member list (`GET /api/group/pending-mems/list`).
 pub async fn get_pending_group_members(
     session: &Session,
     group_id: &str,
@@ -751,7 +731,6 @@ pub async fn get_pending_group_members(
     parse_pending_group_members_response(&resp, clean_gid)
 }
 
-/// Approve or reject pending group join requests (`GET /api/group/pending-mems/review`).
 pub async fn review_pending_members(
     session: &Session,
     group_id: &str,
@@ -774,7 +753,6 @@ pub async fn review_pending_members(
     parse_review_pending_members_response(&resp, clean_gid, &clean_members, approve)
 }
 
-/// Fetch group invite link status and URL (`GET /api/group/link/detail`).
 pub async fn get_group_link_detail(
     session: &Session,
     group_id: &str,
@@ -791,7 +769,6 @@ pub async fn get_group_link_detail(
     parse_group_link_detail_response(&resp, clean_gid, "Không thể lấy liên kết tham gia nhóm")
 }
 
-/// Enable or regenerate group invite link (`GET /api/group/link/new`).
 pub async fn enable_group_link(session: &Session, group_id: &str) -> Result<GroupLinkDetailDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -805,7 +782,6 @@ pub async fn enable_group_link(session: &Session, group_id: &str) -> Result<Grou
     parse_group_link_detail_response(&resp, clean_gid, "Không thể tạo liên kết tham gia nhóm")
 }
 
-/// Disable group invite link (`GET /api/group/link/disable`).
 pub async fn disable_group_link(
     session: &Session,
     group_id: &str,
@@ -822,7 +798,6 @@ pub async fn disable_group_link(
     parse_group_action_response(&resp, clean_gid, "Không thể tắt liên kết tham gia nhóm")
 }
 
-/// Build encrypted params for `GET {group}/api/group/inv-box/list` (`12170`).
 pub fn build_group_invites_list_body(page: u32, last_group_id: Option<&str>) -> Value {
     let last_gid = last_group_id
         .map(clean_group_id)
@@ -841,12 +816,10 @@ pub fn build_group_invites_list_body(page: u32, last_group_id: Option<&str>) -> 
     ])
 }
 
-/// Build encrypted params for `GET {group}/api/group/inv-box/join` (`12172`).
 pub fn build_accept_group_invite_body(clean_gid: &str) -> Value {
     obj(&[("grid", json!(clean_gid)), ("lang", json!("vi"))])
 }
 
-/// Build encrypted params for `GET {group}/api/group/inv-box/mdel-inv` (`12171`).
 pub fn build_reject_group_invites_body(clean_gids: &[String], block: bool) -> Result<Value> {
     let inv_items: Vec<Value> = clean_gids.iter().map(|gid| json!({ "grid": gid })).collect();
     let invitations_json = serde_json::to_string(&inv_items)?;
@@ -856,8 +829,6 @@ pub fn build_reject_group_invites_body(clean_gids: &[String], block: bool) -> Re
     ]))
 }
 
-/// Parse response from `GET {group}/api/group/inv-box/list` (`12170`) into [`GroupInvitesListDto`].
-/// Zalo PC `26.11.12` marks `type == 1` (`PENDING_REVIEW`) as pending admin review.
 pub fn parse_group_invites_response(resp: &Value) -> Result<GroupInvitesListDto> {
     check_group_error(resp, "Không thể tải danh sách lời mời vào nhóm")?;
     let data_owned = resp.get("data").and_then(unwrap_json_field).map(|d| {
@@ -1026,7 +997,6 @@ pub fn parse_group_invites_response(resp: &Value) -> Result<GroupInvitesListDto>
     })
 }
 
-/// Fetch received group invitations (`GET {group}/api/group/inv-box/list`, cmd `12170`).
 pub async fn fetch_group_invites(
     session: &Session,
     page: u32,
@@ -1040,7 +1010,6 @@ pub async fn fetch_group_invites(
     parse_group_invites_response(&resp)
 }
 
-/// Accept a group invitation from the invitation box (`GET {group}/api/group/inv-box/join`, cmd `12172`).
 pub async fn accept_group_invite(
     session: &Session,
     group_id: &str,
@@ -1057,7 +1026,6 @@ pub async fn accept_group_invite(
     parse_group_action_response(&resp, clean_gid, "Không thể tham gia nhóm từ lời mời")
 }
 
-/// Reject (and optionally block) one or more group invitations (`GET {group}/api/group/inv-box/mdel-inv`, cmd `12171`).
 pub async fn reject_group_invites(
     session: &Session,
     group_ids: &[String],
@@ -1097,7 +1065,6 @@ const GROUP_LINK_GINFO_SPEC: (GroupProtocolMethod, &str) =
 const GROUP_LINK_JOIN_SPEC: (GroupProtocolMethod, &str) =
     (GroupProtocolMethod::Get, "api/group/link/join");
 
-/// Build encrypted params for `POST {group}/api/group/change-owner` (`10063`).
 pub fn build_change_group_owner_body(
     clean_gid: &str,
     clean_new_owner_id: &str,
@@ -1111,12 +1078,10 @@ pub fn build_change_group_owner_body(
     ])
 }
 
-/// Build encrypted params for `POST {group}/api/group/disperse` (`11832`).
 pub fn build_disperse_group_body(clean_gid: &str, imei: &str) -> Value {
     obj(&[("imei", json!(imei)), ("grid", json!(clean_gid))])
 }
 
-/// Build encrypted params for `GET {group}/api/group/blockedmems/list` (`11811`).
 pub fn build_blocked_group_members_list_body(clean_gid: &str, page: u32, imei: &str) -> Value {
     obj(&[
         ("grid", json!(clean_gid)),
@@ -1126,7 +1091,6 @@ pub fn build_blocked_group_members_list_body(clean_gid: &str, page: u32, imei: &
     ])
 }
 
-/// Build encrypted params for `GET {group}/api/group/blockedmems/{add,remove}` (`11812`, `11813`).
 pub fn build_blocked_group_members_mutate_body(
     clean_gid: &str,
     clean_members: &[String],
@@ -1134,7 +1098,6 @@ pub fn build_blocked_group_members_mutate_body(
     obj(&[("grid", json!(clean_gid)), ("members", json!(clean_members))])
 }
 
-/// Validate and trim a Zalo group invite link (`https?://(zaloapp.com|zalo.me)/g/<code>`).
 pub fn validate_group_invite_link(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1172,7 +1135,6 @@ pub fn validate_group_invite_link(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Build encrypted params for `GET {group}/api/group/link/ginfo` (`11824`).
 pub fn build_group_link_info_body(clean_link: &str) -> Value {
     obj(&[
         ("link", json!(clean_link)),
@@ -1182,12 +1144,10 @@ pub fn build_group_link_info_body(clean_link: &str) -> Value {
     ])
 }
 
-/// Build encrypted params for `GET {group}/api/group/link/join` (`11825`).
 pub fn build_join_group_by_link_body(clean_link: &str) -> Value {
     obj(&[("link", json!(clean_link)), ("clientLang", json!("vi"))])
 }
 
-/// Parse response from `GET {group}/api/group/blockedmems/list` (`11811`).
 pub fn parse_blocked_group_members_response(resp: &Value) -> Result<GroupBlockedMembersListDto> {
     check_group_error(resp, "Không thể tải danh sách thành viên bị chặn")?;
     let data_owned = resp.get("data").and_then(unwrap_json_field).map(|d| {
@@ -1260,7 +1220,6 @@ pub fn parse_blocked_group_members_response(resp: &Value) -> Result<GroupBlocked
     Ok(GroupBlockedMembersListDto { members, has_more })
 }
 
-/// Parse response from `GET {group}/api/group/link/ginfo` (`11824`).
 pub fn parse_group_link_info_response(
     resp: &Value,
     clean_link: &str,
@@ -1350,8 +1309,6 @@ pub fn parse_group_link_info_response(
     })
 }
 
-/// Parse response from `GET {group}/api/group/link/join` (`11825`), mapping Zalo error codes
-/// `0`, `240` (pending approval), `178` (already a member), and `227`/`228` (invalid/expired).
 pub fn parse_join_group_by_link_response(resp: &Value) -> Result<GroupActionResultDto> {
     ensure_not_expired(resp)?;
     let data_owned = resp.get("data").and_then(unwrap_json_field);
@@ -1398,7 +1355,6 @@ pub fn parse_join_group_by_link_response(resp: &Value) -> Result<GroupActionResu
     }
 }
 
-/// Transfer group ownership to another member (`POST {group}/api/group/change-owner`, `10063`).
 pub async fn change_group_owner(
     session: &Session,
     group_id: &str,
@@ -1424,7 +1380,6 @@ pub async fn change_group_owner(
     parse_group_action_response(&resp, clean_gid, "Không thể chuyển quyền trưởng nhóm")
 }
 
-/// Disperse (permanently dissolve) a group (`POST {group}/api/group/disperse`, `11832`).
 pub async fn disperse_group(session: &Session, group_id: &str) -> Result<GroupActionResultDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -1438,7 +1393,6 @@ pub async fn disperse_group(session: &Session, group_id: &str) -> Result<GroupAc
     parse_group_action_response(&resp, clean_gid, "Không thể giải tán nhóm")
 }
 
-/// List blocked members of a group (`GET {group}/api/group/blockedmems/list`, `11811`).
 pub async fn list_blocked_group_members(
     session: &Session,
     group_id: &str,
@@ -1456,7 +1410,6 @@ pub async fn list_blocked_group_members(
     parse_blocked_group_members_response(&resp)
 }
 
-/// Add members to a group's blocked list (`GET {group}/api/group/blockedmems/add`, `11812`).
 pub async fn add_blocked_group_members(
     session: &Session,
     group_id: &str,
@@ -1479,7 +1432,6 @@ pub async fn add_blocked_group_members(
     parse_group_action_response(&resp, clean_gid, "Không thể chặn thành viên khỏi nhóm")
 }
 
-/// Remove members from a group's blocked list (`GET {group}/api/group/blockedmems/remove`, `11813`).
 pub async fn remove_blocked_group_members(
     session: &Session,
     group_id: &str,
@@ -1501,7 +1453,6 @@ pub async fn remove_blocked_group_members(
     parse_group_action_response(&resp, clean_gid, "Không thể bỏ chặn thành viên khỏi nhóm")
 }
 
-/// Preview group metadata from an invite link (`GET {group}/api/group/link/ginfo`, `11824`).
 pub async fn get_group_link_info(session: &Session, link: &str) -> Result<GroupLinkPreviewDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -1513,7 +1464,6 @@ pub async fn get_group_link_info(session: &Session, link: &str) -> Result<GroupL
     parse_group_link_info_response(&resp, &clean_link, my_uid)
 }
 
-/// Join a group using an invite link (`GET {group}/api/group/link/join`, `11825`).
 pub async fn join_group_by_link(session: &Session, link: &str) -> Result<GroupActionResultDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -1599,7 +1549,6 @@ mod tests {
             })
         );
 
-        // Also verify `build_group_details_from_info` wires `settings` cleanly.
         let details = build_group_details_from_info(
             &json!({
                 "creatorId": "100",
@@ -1670,7 +1619,6 @@ mod tests {
         assert!(!parsed.avatar_updated);
         assert_eq!(parsed.avatar_warning, None);
 
-        // Fallback to correctly spelled `successMembers`.
         let resp_std = json!({
             "error_code": 0,
             "data": {
@@ -1703,10 +1651,9 @@ mod tests {
 
     #[test]
     fn avatar_magic_validation_dimensions_and_client_id_format() {
-        // Minimal valid 1x2 PNG header (24 bytes with IHDR).
         let mut png = Vec::new();
         png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-        png.extend_from_slice(&[0, 0, 0, 13]); // IHDR length
+        png.extend_from_slice(&[0, 0, 0, 13]);
         png.extend_from_slice(b"IHDR");
         png.extend_from_slice(&320_u32.to_be_bytes());
         png.extend_from_slice(&240_u32.to_be_bytes());
@@ -1714,13 +1661,11 @@ mod tests {
         assert_eq!(mime, "image/png");
         assert_eq!((w, h), (320, 240));
 
-        // JPEG header without SOF marker falls back to (1080, 1080).
         let jpeg_min = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
         let (jmime, jw, jh) = validate_group_avatar_bytes(&jpeg_min).unwrap();
         assert_eq!(jmime, "image/jpeg");
         assert_eq!((jw, jh), (1080, 1080));
 
-        // GIF89a 64x48.
         let mut gif = b"GIF89a".to_vec();
         gif.extend_from_slice(&64_u16.to_le_bytes());
         gif.extend_from_slice(&48_u16.to_le_bytes());
@@ -1728,19 +1673,16 @@ mod tests {
         assert_eq!(gmime, "image/gif");
         assert_eq!((gw, gh), (64, 48));
 
-        // WebP header (12 bytes minimum -> fallback dims).
         let webp_min = b"RIFF\x00\x00\x00\x00WEBP";
         let (wmime, ww, wh) = validate_group_avatar_bytes(webp_min).unwrap();
         assert_eq!(wmime, "image/webp");
         assert_eq!((ww, wh), (1080, 1080));
 
-        // Non-images & empty & oversized rejected.
         assert!(validate_group_avatar_bytes(&[]).is_err());
         assert!(validate_group_avatar_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'/>").is_err());
         assert!(validate_group_avatar_bytes(b"%PDF-1.7").is_err());
         assert!(validate_group_avatar_bytes(b"hello world").is_err());
 
-        // clientId format `g{clean_gid}{HH:MM DD/MM/YYYY}`.
         let dt = chrono::Utc.with_ymd_and_hms(2026, 12, 1, 9, 5, 33).unwrap();
         let client_id = format_avatar_client_id("778899", &dt);
         assert_eq!(client_id, "g77889909:05 01/12/2026");
@@ -1778,7 +1720,6 @@ mod tests {
         assert_eq!(ok_deputy.group_id, "555");
         assert_eq!(ok_deputy.member_ids, vec!["101"]);
 
-        // Error 166 maps to friendly Vietnamese permission message.
         let err_166 = parse_group_action_response(
             &json!({ "error_code": 166, "error_message": "no permission" }),
             "555",
@@ -1788,7 +1729,6 @@ mod tests {
         assert!(err_166.to_string().contains("không có quyền quản trị"));
         assert!(err_166.to_string().contains("166"));
 
-        // Session expired code 600 propagates as `SessionError::Expired`.
         let err_expired = parse_group_action_response(
             &json!({ "error_code": 600 }),
             "555",
@@ -1800,7 +1740,6 @@ mod tests {
             Some(SessionError::Expired { code: 600 })
         ));
 
-        // Update settings payload must contain all 15 wire fields and preserve moderation fields.
         let settings = GroupSettingsDto {
             block_name: true,
             sign_admin_msg: false,
@@ -1916,7 +1855,6 @@ mod tests {
         assert_eq!(reviewed.items[3].status, 166);
         assert!(reviewed.items[3].message.contains("quyền duyệt"));
 
-        // Sibling numeric metadata keys (`time`, `error_code`, `ver`) must never bleed into `items`.
         let review_with_meta = json!({
             "error_code": 0,
             "data": {
@@ -1940,7 +1878,6 @@ mod tests {
         assert_eq!(parsed_with_meta.items[1].uid, "1002");
         assert_eq!(parsed_with_meta.items[1].status, 170);
 
-        // When `data` contains only metadata keys, synthesize OK for requested IDs without leaking metadata.
         let review_meta_only = json!({
             "error_code": 0,
             "data": {
@@ -2159,7 +2096,6 @@ mod tests {
             (GroupProtocolMethod::Get, "api/group/blockedmems/remove")
         );
 
-        // Page 0 clamps to 1.
         let list_body_0 = build_blocked_group_members_list_body("554433", 0, "imei-blk");
         assert_eq!(
             list_body_0,
@@ -2311,7 +2247,6 @@ mod tests {
                 .unwrap_err();
         assert!(ginfo_expired.to_string().contains("không hợp lệ hoặc đã hết hạn"));
 
-        // Join error code mapping: 0, 240, 178, 227, 228, and session expired 600.
         let join_ok = parse_join_group_by_link_response(&json!({
             "error_code": 0,
             "data": { "groupId": "g778899" }

@@ -2,12 +2,6 @@ import type { LanTezaPeerDto, MessageDto } from "../types.ts";
 import { isBuzzMessage } from "./buzz.ts";
 import { TEZA_APP_APPROVE_PREFIX, TEZA_APP_EVENT_PREFIX } from "./tezaAppMessage.ts";
 
-/**
- * Prime modulus and residue matching `crates/zalo-core/src/chat/messaging.rs`.
- * Max upward offset is 996ms (< 1s), keeping `clientId` a standard 13-digit ms
- * timestamp while allowing passive detection across the Internet with near-zero
- * false positives (2 matches within 6 recent messages => ~0.0015% FP rate).
- */
 export const TEZA_CLIENT_ID_MOD = 997;
 export const TEZA_CLIENT_ID_TAG = 577;
 
@@ -61,7 +55,6 @@ export function saveTezaPresenceShareEnabled(enabled: boolean): void {
     if (typeof localStorage === "undefined") return;
     localStorage.setItem(TEZA_SHARE_PRESENCE_KEY, enabled ? "1" : "0");
   } catch {
-    // Ignore storage quota errors
   }
 }
 
@@ -106,12 +99,6 @@ function isValidPeerUid(uid: string, ownUid: string): boolean {
   return Boolean(clean && clean !== "0" && clean !== ownUid.trim());
 }
 
-/**
- * Inspect a batch of messages to passively identify Teza users via:
- * 1. Explicit 1-message Teza-native signatures (BUZZ, Excel XML card, Mini App)
- * 2. Silent `cli_msg_id` residue watermark (confirmed once >= 2 distinct messages
- *    match within the sender's recent 6-message sliding window)
- */
 export function observeMessagesForTezaPeers(
   messages: readonly Pick<
     MessageDto,
@@ -316,7 +303,6 @@ export function saveKnownTezaPeers(
     }
     localStorage.setItem(`${TEZA_KNOWN_PEERS_KEY_PREFIX}${cleanOwn}`, JSON.stringify(trimmed));
   } catch {
-    // Ignore storage quota errors
   }
 }
 

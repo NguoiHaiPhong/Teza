@@ -1,7 +1,3 @@
-//! `call_lab` — Standalone CLI harness for independently testing `teza-call`
-//! (UDP Echo, UDP ZRTP relay probe, local Opus/cpal audio loopback, VoIP WS+lp_control watch,
-//! and interactive 1-1 calls with sanitized `--trace` diagnostics).
-
 use std::io::BufRead;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -189,10 +185,6 @@ fn parse_interactive_command(line: &str) -> Option<InteractiveCommand> {
     }
 }
 
-/// Spawn a non-blocking stdin line reader thread for interactive controls.
-///
-/// When stdin is closed or piped to EOF, the channel closes cleanly (returning `None`) so
-/// automated/non-interactive runs never block or abort prematurely.
 fn spawn_stdin_commands() -> tokio::sync::mpsc::UnboundedReceiver<InteractiveCommand> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let _ = std::thread::Builder::new()
@@ -213,7 +205,7 @@ fn feed_stdin_commands<R: BufRead>(
     loop {
         line.clear();
         match reader.read_line(&mut line) {
-            Ok(0) => break, // EOF (stdin closed or piped empty)
+            Ok(0) => break,
             Ok(_) => {
                 if let Some(cmd) = parse_interactive_command(&line) {
                     if tx.send(cmd).is_err() {
@@ -555,7 +547,6 @@ fn spawn_poll_task(
                     return;
                 }
                 Err(e) if e.is_timeout() => {
-                    // Normal idle long-poll timeout: re-arm cleanly without error backoff.
                     err_backoff_ms = 2_000;
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -733,8 +724,6 @@ async fn cmd_call(args: &[String]) -> Result<()> {
     wait_for_ws_connected(&mut ws_rx, Duration::from_secs(5)).await?;
 
     let (mut poll_rx, poll_task) = if use_poll {
-        // Sync initial `lp_control` cursor backlog (bounded to 3s) before dialing so stale
-        // multi-page history does not flood the call log while live `ring_ring`/`answer` come cleanly.
         let mut init_state = CtrlPollState::new_live_only();
         let prime_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while !init_state.is_backlog_synced() && tokio::time::Instant::now() < prime_deadline {
@@ -1196,7 +1185,6 @@ mod tests {
 
     #[test]
     fn cli_arg_helpers_handle_poll_trace_imei_and_positional_ordering() {
-        // Default: --poll / --trace off
         let a1 = s(&["1000000000000000002", "--secs", "30"]);
         assert!(!has_flag(&a1, "--poll"));
         assert!(!has_flag(&a1, "--trace"));
@@ -1205,7 +1193,6 @@ mod tests {
             Some("1000000000000000002")
         );
 
-        // --poll and --trace after UID
         let a2 = s(&["1000000000000000002", "--poll", "--trace", "--no-audio"]);
         assert!(has_flag(&a2, "--poll"));
         assert!(has_flag(&a2, "--trace"));
@@ -1214,7 +1201,6 @@ mod tests {
             Some("1000000000000000002")
         );
 
-        // --imei and value-taking flags BEFORE UID
         let a3 = s(&[
             "--secs",
             "45",
@@ -1234,7 +1220,6 @@ mod tests {
             Some("1000000000000000009")
         );
 
-        // serve --auto-answer --poll (boolean-style --auto-answer followed by --poll)
         let a4 = s(&["--auto-answer", "--poll", "--raw-imei", "--reject", "--once"]);
         assert!(has_flag(&a4, "--poll"));
         assert!(has_flag(&a4, "--raw-imei"));
@@ -1244,7 +1229,6 @@ mod tests {
         assert_eq!(parse_optional_delay_flag(&a4, "--auto-answer", 1.5), Some(1.5));
         assert_eq!(parse_optional_delay_flag(&a4, "--reject", 0.0), Some(0.0));
 
-        // serve --reject 2 --hangup-after 2 --auto-answer 1
         let a5 = s(&["--reject", "2", "--hangup-after", "2", "--auto-answer", "1"]);
         assert_eq!(parse_optional_delay_flag(&a5, "--reject", 0.0), Some(2.0));
         assert_eq!(parse_optional_delay_flag(&a5, "--auto-answer", 1.5), Some(1.0));
@@ -1255,7 +1239,6 @@ mod tests {
             Some(2.0)
         );
 
-        // parse_signaling_client respects --raw-imei and --imei overrides
         let sess = Session::new().unwrap();
         let c_raw = parse_signaling_client(&s(&["--raw-imei"]), &sess, None);
         assert_eq!(c_raw.effective_imei(&sess), sess.imei);
@@ -1276,14 +1259,12 @@ mod tests {
         assert_eq!(parse_interactive_command(""), None);
         assert_eq!(parse_interactive_command("unknown"), None);
 
-        // Empty EOF reader exits cleanly without sending anything.
         let (tx_empty, mut rx_empty) = tokio::sync::mpsc::unbounded_channel();
         let mut empty_cursor = Cursor::new(b"".as_slice());
         feed_stdin_commands(&mut empty_cursor, &tx_empty);
         drop(tx_empty);
         assert!(rx_empty.try_recv().is_err());
 
-        // Piped commands emit in order and stop cleanly on Hangup.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut cursor = Cursor::new(b"s\nm\nq\na\n".as_slice());
         feed_stdin_commands(&mut cursor, &tx);

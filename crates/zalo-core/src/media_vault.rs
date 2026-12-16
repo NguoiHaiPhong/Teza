@@ -1,7 +1,3 @@
-//! Hybrid Local Managed Media Vault: content-addressed storage with O(1) RAM 64 KiB
-//! chunked AES-256-GCM encryption at rest, DPAPI-sealed vault key, singleflight download
-//! deduplication, and SQLite metadata index integration.
-
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -44,10 +40,7 @@ const MIME_PROBE_WINDOW_BYTES: usize = 64 * 1024;
 const CLEAR_CACHE_TMP_STALE_AGE: Duration = Duration::from_secs(3600);
 const PARTIAL_DOWNLOAD_STALE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Remote files at or above this size (`10 MiB`) activate durable `1 MiB` Range checkpoints
-/// so network drops or restarts resume from the last completed chunk instead of restarting at 0%.
 pub const RESUMABLE_DOWNLOAD_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
-/// Default chunk size (`1 MiB`) for HTTP Range requests and `FileBitmask` checkpoints.
 pub const RESUMABLE_PART_CHUNK_BYTES: u64 = 1024 * 1024;
 const PART_CHECKPOINT_VERSION: u32 = 1;
 
@@ -72,9 +65,6 @@ fn bytes_contain_head_or_tail(bytes: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-/// Returns `true` when `mime` is missing, generic octet-stream, or a generic ZIP container
-/// MIME that should be refined via magic-byte sniffing (e.g., to distinguish images/audio/video
-/// or OOXML/ODF documents from generic blobs).
 pub fn is_generic_mime(mime: &str) -> bool {
     let base = mime
         .split(';')
@@ -160,7 +150,6 @@ fn sniff_isobmff_mime(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// Sniffs a safe, concrete MIME type from file magic bytes (never returns `image/svg+xml`).
 pub fn sniff_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some("image/png");
@@ -325,7 +314,6 @@ pub fn sniff_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Maps a known file extension (without leading dot) to a safe MIME type (never SVG).
 pub fn mime_from_extension_safe(ext: &str) -> Option<&'static str> {
     match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" | "jfif" => Some("image/jpeg"),
@@ -480,7 +468,6 @@ fn default_true() -> bool {
 
 fn volatile_zeroize(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {
-        // SAFETY: `b` is a valid, aligned mutable reference to a byte inside `bytes`.
         unsafe {
             std::ptr::write_volatile(b, 0);
         }
@@ -511,7 +498,6 @@ fn decode_sha256_hex(hex: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-/// Generates a 32-byte CSPRNG token encoded as 64 lowercase hex characters (e.g., for `teza-media://` session auth).
 pub fn generate_protocol_token() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).context("OS CSPRNG failure")?;
@@ -520,7 +506,6 @@ pub fn generate_protocol_token() -> Result<String> {
     Ok(hex)
 }
 
-/// Constant-time byte-slice comparison for session token verification.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -617,7 +602,6 @@ impl MediaVaultConfig {
     }
 }
 
-/// 256-bit vault encryption key with volatile zeroization on `Drop` and redacted `Debug`.
 pub struct VaultKey {
     bytes: [u8; 32],
 }
@@ -640,7 +624,6 @@ impl VaultKey {
             let mut raw = B64
                 .decode(plain.trim())
                 .context("Khóa media vault giải mã không hợp lệ")?;
-            // SAFETY: Clearing UTF-8 string bytes immediately before drop.
             unsafe {
                 volatile_zeroize(plain.as_bytes_mut());
             }
@@ -658,7 +641,6 @@ impl VaultKey {
         getrandom::fill(&mut key).context("Không tạo được khóa ngẫu nhiên CSPRNG")?;
         let mut b64 = B64.encode(key);
         let sealed_res = dpapi::protect_secret(&b64);
-        // SAFETY: Clearing UTF-8 base64 secret immediately before drop.
         unsafe {
             volatile_zeroize(b64.as_bytes_mut());
         }
@@ -689,19 +671,6 @@ impl Drop for VaultKey {
     }
 }
 
-/// 64 KiB chunked AES-256-GCM file format (`TZMB` v1) supporting O(1) RAM streaming
-/// encryption/decryption and O(1) random-access byte-range reads for HTTP `206 Partial Content`.
-///
-/// Binary layout:
-/// - Bytes `0..4`:   magic `b"TZMB"`
-/// - Byte  `4`:      version `1u8`
-/// - Bytes `5..9`:   `chunk_size: u32` LE (default `65536`)
-/// - Bytes `9..21`:  `base_nonce: [u8; 12]`
-/// - Bytes `21..29`: `plain_len: u64` LE
-/// - Chunks `0..N`:  each `plaintext_chunk_len + 16B GCM tag`, encrypted with
-///   `nonce = base_nonce XOR chunk_idx_le` and
-///   `AAD = sha256_bytes || chunk_idx_le || is_final_byte`.
-///   An empty 0-byte file stores 1 empty final chunk (16B tag) so the header & EOF are authenticated.
 pub struct ChunkedAeadFile;
 
 #[derive(Debug, Clone, Copy)]
@@ -839,8 +808,6 @@ impl ChunkedAeadFile {
             .with_context(|| format!("Không tạo được tệp {}", path.display()))
     }
 
-    /// Streams `src_path` into `dst_path` encrypted in 64 KiB AES-256-GCM chunks using O(1) RAM.
-    /// Returns the plaintext byte length.
     pub fn encrypt_file_streaming(
         src_path: &Path,
         dst_path: &Path,
@@ -866,8 +833,6 @@ impl ChunkedAeadFile {
         res
     }
 
-    /// Encrypts an in-memory slice directly into `dst_path` in 64 KiB chunks.
-    /// Returns the plaintext byte length.
     pub fn encrypt_bytes_to_file(
         bytes: &[u8],
         dst_path: &Path,
@@ -950,8 +915,6 @@ impl ChunkedAeadFile {
         Ok(plain_len)
     }
 
-    /// Random-access O(1)-seek range decryption for HTTP `206 Partial Content`.
-    /// Returns `(plaintext_slice, total_plain_len)`.
     pub fn read_range(
         enc_path: &Path,
         key: &[u8; 32],
@@ -1034,9 +997,6 @@ impl ChunkedAeadFile {
         Ok((out, hdr.plain_len))
     }
 
-    /// Streams decryption of `enc_path` into `dst_path` using O(1) RAM.
-    /// Removes `dst_path` on authentication or I/O failure so tampered bytes are never left behind.
-    /// Returns total plaintext bytes written.
     pub fn decrypt_to_file_streaming(
         enc_path: &Path,
         dst_path: &Path,
@@ -1098,9 +1058,6 @@ impl ChunkedAeadFile {
         write_res
     }
 
-    /// Streams direct chunk-by-chunk re-encryption from `src_enc_path` (encrypted under `src_key`)
-    /// into `dst_enc_path` (encrypted under `dst_key`) using O(1) RAM and ZERO plaintext temp files on disk.
-    /// Returns the total byte length of the newly written encrypted file.
     pub fn reencrypt_file_streaming(
         src_enc_path: &Path,
         dst_enc_path: &Path,
@@ -1250,8 +1207,6 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
-/// Compact bitmask tracking completed `chunk_size` parts of a resumable large-file download
-/// (inspired by TDLib's `PartsManager` / `FileBitmask`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileBitmask {
     total_parts: usize,
@@ -1296,7 +1251,6 @@ impl FileBitmask {
             let lo = hex_nibble(raw[i * 2 + 1])?;
             bits.push((hi << 4) | lo);
         }
-        // Mask off any trailing unused bits in the final byte.
         let rem = total_parts % 8;
         if rem != 0 {
             if let Some(last) = bits.last_mut() {
@@ -1370,7 +1324,6 @@ impl FileBitmask {
         total.min(total_size)
     }
 
-    /// Ensures no claimed bit extends past the actual `.part` length on disk (crash recovery).
     pub fn reconcile_with_file_len(&mut self, file_len: u64, total_size: u64, chunk_size: u64) {
         for idx in 0..self.total_parts {
             if self.is_set(idx) {
@@ -1386,8 +1339,6 @@ impl FileBitmask {
     }
 }
 
-/// Durable checkpoint stored alongside `vault/partial/{url_hash}.part` so interrupted
-/// large-file downloads resume seamlessly across transient disconnects and app restarts.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PartDownloadCheckpoint {
     pub version: u32,
@@ -1463,7 +1414,6 @@ impl PartDownloadCheckpoint {
         self.etag
             .as_deref()
             .map(str::trim)
-            // RFC 9110 §13.1.5 forbids weak ETags (`W/"..."`) in `If-Range` headers.
             .filter(|s| !s.is_empty() && !s.starts_with("W/") && !s.starts_with("w/"))
             .or_else(|| {
                 self.last_modified
@@ -1480,8 +1430,6 @@ pub struct ResumableDownloadOptions {
     pub chunk_bytes: u64,
     pub max_chunk_retries: usize,
     pub retry_base_delay_ms: u64,
-    /// Optional hard upper bound on remote object size (used by background catch-up
-    /// so huge files/videos are skipped cleanly without marking the CDN link expired).
     pub max_bytes: Option<u64>,
 }
 
@@ -1497,7 +1445,6 @@ impl Default for ResumableDownloadOptions {
     }
 }
 
-/// Parses an HTTP `Content-Range: bytes <start>-<end>/<total>` header.
 pub fn parse_content_range_header(val: &str) -> Option<(u64, u64, u64)> {
     let trimmed = val.trim();
     let rest = trimmed
@@ -1590,12 +1537,6 @@ async fn cleanup_partial_files(part_path: &Path, meta_path: &Path) {
     let _ = tokio::fs::remove_file(meta_path).await;
 }
 
-/// Streams a `200 OK` full response into `part_path`, writing durable `FileBitmask` checkpoints
-/// whenever `checkpoint_opt` is `Some(...)` (for large Range-capable files).
-///
-/// Returns `Ok(Some(meta))` if the entire response streamed cleanly, or `Ok(None)` if a large
-/// Range-capable stream dropped mid-way AFTER initializing/advancing a durable checkpoint so
-/// the caller can seamlessly resume missing parts via HTTP Range requests.
 #[allow(clippy::too_many_arguments)]
 async fn stream_full_response_with_optional_checkpoints<F>(
     mut resp: reqwest::Response,
@@ -1729,7 +1670,6 @@ where
     let truncated_large = total_bytes.is_some_and(|expected| written < expected);
     if stream_res.is_err() || truncated_large {
         if let Some((cp, bitmask)) = checkpoint_state {
-            // Reconcile on-disk length so any flushed chunks remain resumable.
             let disk_len = tokio::fs::metadata(part_path)
                 .await
                 .map(|m| m.len())
@@ -1765,14 +1705,6 @@ where
     }))
 }
 
-/// Core TDLib-inspired resumable downloader using `FileBitmask` + `1 MiB` HTTP Range checkpoints.
-///
-/// - Files below `opts.threshold_bytes` (default `10 MiB`) or servers without `Accept-Ranges: bytes`
-///   stream in a single request with zero extra overhead.
-/// - Large Range-capable files checkpoint each completed `opts.chunk_bytes` (`1 MiB`) part into
-///   `meta_path` while writing `part_path`; transient mid-stream disconnects or restarts resume
-///   from the exact next unset bitmask chunk via `Range` + `If-Range`, then hash SHA-256 once
-///   all parts are complete.
 #[allow(clippy::too_many_arguments)]
 pub async fn download_resumable_with_fetcher<Fetch, Fut, Prog>(
     url_hash: &str,
@@ -1788,7 +1720,6 @@ where
     Fut: std::future::Future<Output = Result<reqwest::Response>>,
     Prog: FnMut(u64, Option<u64>),
 {
-    // 1. Check whether a valid partial checkpoint already exists on disk (e.g. post-disconnect/restart).
     let mut active_state: Option<(PartDownloadCheckpoint, FileBitmask)> =
         PartDownloadCheckpoint::load(meta_path, url_hash).and_then(|(mut cp, mut bitmask)| {
             let meta = std::fs::metadata(part_path).ok()?;
@@ -1817,7 +1748,6 @@ where
     let mut restarted_from_scratch = false;
 
     loop {
-        // 2. Fresh download (no usable checkpoint yet): send a single normal GET (0 extra RTT!).
         if active_state.is_none() {
             let resp = fetch(None, None).await?;
             if let Err(err) = check_http_download_status(resp.status()) {
@@ -1879,10 +1809,8 @@ where
                 {
                     return Ok(done_meta);
                 }
-                // Stream was interrupted mid-way; continue in Range resume loop below!
                 active_state = Some((cp, bitmask));
             } else {
-                // Small file or non-Range server: single-pass stream.
                 let done_meta = stream_full_response_with_optional_checkpoints(
                     resp,
                     part_path,
@@ -1902,7 +1830,6 @@ where
             }
         }
 
-        // 3. Resumable Range chunk download loop driven by `FileBitmask`.
         let (mut cp, mut bitmask) = active_state.take().expect("active_state checked above");
         on_progress(
             bitmask.completed_bytes(cp.total_size, cp.chunk_size),
@@ -1961,13 +1888,11 @@ where
                     return Err(MediaDownloadError::CdnExpired { status: code }.into());
                 }
                 if code == 416 {
-                    // Stale range against modified server object -> restart fresh once.
                     cleanup_partial_files(part_path, meta_path).await;
                     restart_fresh = true;
                     break;
                 }
                 if code == 200 {
-                    // Server ignored Range or `If-Range` validator changed -> stream full body cleanly.
                     let _ = tokio::fs::remove_file(meta_path).await;
                     full_200_resp = Some(resp);
                     break;
@@ -2049,7 +1974,6 @@ where
                     continue;
                 }
 
-                // Write chunk at exact byte offset and atomically persist updated bitmask checkpoint.
                 if let Some(parent) = part_path.parent() {
                     data_dir::ensure_private_dir(parent)?;
                 }
@@ -2110,8 +2034,6 @@ where
             }
 
             if !part_done {
-                // Keep `.part` + `.part.meta` intact if we made progress so a later retry/restart
-                // resumes from this exact missing part instead of restarting at 0%!
                 if bitmask.completed_parts() == 0 {
                     cleanup_partial_files(part_path, meta_path).await;
                 }
@@ -2125,7 +2047,6 @@ where
             continue;
         }
 
-        // 4. All parts complete: stream-hash the assembled `.part` file and verify exact length.
         let part_owned = part_path.to_path_buf();
         let expected_total = cp.total_size;
         let (sha256_hex, _sha_bytes, hashed_len) =
@@ -2151,8 +2072,6 @@ where
     }
 }
 
-/// Cleans abandoned `.part` / `.part.meta` files older than `max_age` while preserving
-/// recent resumable partial downloads across disconnects and app restarts.
 fn wipe_stale_partial_contents(dir: &Path, max_age: Duration) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -2218,9 +2137,6 @@ fn is_active_transfer_tmp_name(name: &str) -> bool {
         || name.ends_with(".part")
 }
 
-/// Cleans stale scratch files in `vault/tmp` while preserving active or recent transfer files
-/// (`gdrive-up-*`, `gdrive-dl-*`, `cloud-rehydrate-*`, `dl-*.part`, `stage-*`) so clearing cache
-/// never deletes files belonging to concurrent Google Drive or CDN transfers.
 fn wipe_stale_tmp_contents(dir: &Path, min_age: Duration) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -2395,7 +2311,6 @@ impl MediaVault {
         *guard = config;
     }
 
-    /// Validates that `local_rel_path` stays strictly inside `vault_dir/blobs` or `vault_dir/thumbs`.
     pub fn resolve_blob_path(&self, local_rel_path: &str) -> Result<PathBuf> {
         let trimmed = local_rel_path.trim();
         if trimmed.is_empty() || trimmed.contains('\\') {
@@ -2426,12 +2341,10 @@ impl MediaVault {
             .join(format!("{prefix}-{}-{id}.{ext}", std::process::id()))
     }
 
-    /// Allocates a unique scratch file path inside `vault/tmp/` (auto-cleaned on next vault open).
     pub fn next_cloud_tmp_path(&self, prefix: &str, ext: &str) -> PathBuf {
         self.next_tmp_path(prefix, ext)
     }
 
-    /// Deterministic `(part_path, meta_path)` pair inside `vault/partial/` for resumable downloads.
     pub fn partial_paths(&self, url_hash: &str) -> (PathBuf, PathBuf) {
         let safe_hash: String = url_hash
             .chars()
@@ -2475,7 +2388,6 @@ impl MediaVault {
         let _ = guard.batch_touch_media_access(&batch);
     }
 
-    /// Checks whether `url` has a locally present blob on disk without holding `store` across filesystem I/O.
     pub async fn lookup_local_by_url(
         &self,
         store: &Arc<AsyncMutex<MessageStore>>,
@@ -2950,8 +2862,6 @@ impl MediaVault {
         Ok(obj)
     }
 
-    /// Links a message's `thumb` variant URL hash directly to an already-ingested image object
-    /// without duplicating any encrypted bytes on disk.
     pub async fn link_existing_thumb_alias(
         &self,
         store: &Arc<AsyncMutex<MessageStore>>,
@@ -2998,8 +2908,6 @@ impl MediaVault {
         })
     }
 
-    /// Ensures a locally cached historical media link records `MEDIA_CDN_STATUS_EXPIRED` so
-    /// automatic LRU eviction will not discard media that can no longer be fetched from Zalo CDN.
     pub async fn mark_relinked_cdn_expired_if_needed(
         &self,
         store: &Arc<AsyncMutex<MessageStore>>,
@@ -3037,8 +2945,6 @@ impl MediaVault {
         })
     }
 
-    /// Sniffs the concrete MIME type of a cached local blob by inspecting its decrypted head & tail
-    /// windows (at most 128 KiB total). Returns `None` if unknown or unreadable.
     pub async fn sniff_cached_mime(&self, obj: &MediaObjectRecord) -> Option<&'static str> {
         let total = obj.size_bytes;
         if total == 0 || obj.local_state != MEDIA_LOCAL_STATE_LOCAL {
@@ -3176,8 +3082,6 @@ impl MediaVault {
             return Ok(None);
         }
 
-        // Self-heal poisoned 0-byte or non-image cached media records (e.g. transient empty
-        // 200 OK responses from Zalo edge CDN nodes during photo replication).
         let is_non_empty_media =
             kind.eq_ignore_ascii_case("image")
                 || kind.eq_ignore_ascii_case("video")
@@ -3210,8 +3114,6 @@ impl MediaVault {
             return Ok(None);
         }
 
-        // Self-heal legacy blobs cached with generic MIME (e.g. `application/octet-stream`)
-        // so `teza-media://` and Save-As always receive accurate Content-Type & extensions.
         if is_generic_mime(&obj.mime) && obj.size_bytes > 0 {
             if let Some(sniffed) = self.sniff_cached_mime(&obj).await {
                 if !sniffed.eq_ignore_ascii_case(obj.mime.trim()) {
@@ -3261,14 +3163,6 @@ impl MediaVault {
         Ok(Some(obj))
     }
 
-    /// Returns `true` when `url` is a shared Zalo sticker/emoticon pack asset (sprite sheet or
-    /// sticker thumbnail) that must be cached strictly by `url_hash` instead of aliasing to a
-    /// single message's `(thread_id, msg_id, "primary")` slot.
-    ///
-    /// A `chat.sticker` message loads both a 130x130 static thumbnail (`attachment_url`) and a
-    /// wide multi-frame sprite sheet (`sticker_sprite_url`) or animated WebP. Falling back to
-    /// `(thread_id, msg_id, "primary")` on a sprite URL cache miss returns the static thumbnail
-    /// bytes, which CSS then stretches `total_frames`x horizontally into corrupted color bands.
     pub fn is_sticker_asset_url(url: &str) -> bool {
         let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
             return false;
@@ -3334,7 +3228,6 @@ impl MediaVault {
             return Ok(hit);
         }
 
-        // Singleflight coordination: wait if another task is already downloading `url_hash`.
         let mut waited_once = false;
         let leader_guard = loop {
             enum Slot {
@@ -3375,7 +3268,6 @@ impl MediaVault {
                         return Ok(hit);
                     }
                     if waited_once {
-                        // Leader failed; proceed to take leadership once for a clean error/retry.
                         continue;
                     }
                     waited_once = true;
@@ -3389,7 +3281,6 @@ impl MediaVault {
             .await
             .context("Hàng đợi tải media đã đóng")?;
 
-        // Re-check after acquiring semaphore in case another path cached it.
         if let Some(hit) = self.try_hit_cache(store, &url_hash, kind, msg_ref).await? {
             drop(leader_guard);
             return Ok(hit);
@@ -3546,9 +3437,6 @@ impl MediaVault {
             }
         }
 
-        // WebView2 / Chromium on Windows cannot render JPEG XL (`image/jxl`), which Zalo CDN
-        // now serves for ~89% of synced photo URLs (as bare `FF 0A` codestreams). Transcode
-        // downloaded JXL images to native JPEG/PNG before sealing them into MediaVault.
         if requires_raster_image && downloaded_is_jxl {
             let jxl_path = part_path.clone();
             let transcoded = tokio::task::spawn_blocking(move || {
@@ -3636,8 +3524,6 @@ impl MediaVault {
         Ok(obj)
     }
 
-    /// Reads an inclusive byte range `[start..=end_inclusive]` from a cached local blob.
-    /// Supports both encrypted (`TZMB` 64 KiB chunked AES-256-GCM) and plaintext blobs in O(1) seek time.
     pub async fn read_range(
         &self,
         obj: &MediaObjectRecord,
@@ -3696,7 +3582,6 @@ impl MediaVault {
         }
     }
 
-    /// Exports a cached blob to `dst_path` using O(1) RAM streaming decryption (or copy if plaintext).
     pub async fn export_to_path(&self, obj: &MediaObjectRecord, dst_path: &Path) -> Result<u64> {
         if obj.local_state != MEDIA_LOCAL_STATE_LOCAL {
             bail!("Tệp media chưa có sẵn trong kho cục bộ");
@@ -3729,14 +3614,10 @@ impl MediaVault {
         }
     }
 
-    /// Sweeps oldest unpinned non-thumbnail blobs down to 85% of `quota_mb`.
-    /// No-op returning `Ok(0)` when `quota_mb == 0` (unlimited).
     pub async fn run_lru_eviction(&self, store: &Arc<AsyncMutex<MessageStore>>) -> Result<u64> {
         self.run_lru_eviction_excluding(store, None).await
     }
 
-    /// Sweeps oldest unpinned non-thumbnail blobs down to 85% of `quota_mb`, while strictly
-    /// preserving `exclude_sha256` (e.g., an oversized blob just cached by `ensure_cached_url`).
     pub async fn run_lru_eviction_excluding(
         &self,
         store: &Arc<AsyncMutex<MessageStore>>,
@@ -3750,9 +3631,6 @@ impl MediaVault {
         let quota_bytes = quota_mb.saturating_mul(1024 * 1024);
         let target_bytes = (u128::from(quota_bytes) * 85 / 100) as u64;
 
-        // Exclude irreplaceable expired-CDN local history (e.g. relinked Zalo PC blobs with no
-        // Google Drive backup) from the cache quota check so restoring >4 GiB of old history
-        // never triggers immediate eviction of recent `<14d` live media.
         let mut current_total = {
             let guard = store.lock().await;
             let stats = guard.compute_media_stats()?;
@@ -3846,7 +3724,6 @@ impl MediaVault {
         Ok(stats)
     }
 
-    /// Best-effort unlinks validated relative vault blob paths outside any SQLite lock.
     pub async fn unlink_rel_paths(&self, rel_paths: &[String]) {
         for rel in rel_paths {
             if let Ok(path) = self.resolve_blob_path(rel) {
@@ -3855,9 +3732,6 @@ impl MediaVault {
         }
     }
 
-    /// Streams a locally stored blob (encrypted or plaintext) into `tmp_out_path` encrypted under
-    /// `cloud_key` using `TZMB` v1 64 KiB chunked AES-256-GCM with `obj.sha256` bound in AAD.
-    /// Uses O(1) RAM and removes `tmp_out_path` on error. Returns the encrypted file byte length.
     pub async fn prepare_cloud_encrypted_temp(
         &self,
         obj: &MediaObjectRecord,
@@ -3889,9 +3763,6 @@ impl MediaVault {
                 ) {
                     Ok(n) => Ok(n),
                     Err(ReencryptFailure::CorruptSource(err)) => {
-                        // Permanently corrupted local encrypted cache file (invalid header, truncated
-                        // chunk, or AEAD tag mismatch): remove the unreadable cache file after `src`
-                        // is closed so Step 1 can evict it and continue uploading healthy blobs.
                         let _ = std::fs::remove_file(&blob_path);
                         Err(err)
                     }
@@ -3924,10 +3795,6 @@ impl MediaVault {
         .context("Tác vụ chuẩn bị tệp mã hóa đám mây bị hủy")?
     }
 
-    /// Stream-decrypts a `TZMB` v1 cloud-encrypted blob using `cloud_key` + `expected_sha256` AAD
-    /// into a temporary file under `vault/tmp/`, verifies the decrypted plaintext SHA-256 matches
-    /// `expected_sha256`, ingests it into the Local Vault (respecting current `encrypt_at_rest`),
-    /// and always cleans up intermediate temp files.
     #[allow(clippy::too_many_arguments)]
     pub async fn ingest_from_cloud_encrypted_temp(
         &self,
@@ -4032,7 +3899,6 @@ mod tests {
         let enc = dir.join("blob.enc");
         let out = dir.join("decrypted.bin");
 
-        // 200 KiB payload (> 3 chunks of 64 KiB, with a partial final chunk).
         let mut plain = vec![0u8; 200 * 1024 + 137];
         for (i, b) in plain.iter_mut().enumerate() {
             *b = ((i * 31 + 7) & 0xff) as u8;
@@ -4046,25 +3912,21 @@ mod tests {
             ChunkedAeadFile::encrypt_file_streaming(&src, &enc, &key, &sha_bytes).unwrap();
         assert_eq!(enc_plain_len, plain.len() as u64);
 
-        // Verify header magic and that disk bytes do not contain raw plaintext slices.
         let enc_raw = std::fs::read(&enc).unwrap();
         assert_eq!(&enc_raw[0..4], b"TZMB");
         assert_eq!(enc_raw[4], 1);
         assert_ne!(&enc_raw[29..61], &plain[0..32]);
 
-        // Single-chunk range inside chunk 0
         let (r0, total) = ChunkedAeadFile::read_range(&enc, &key, &sha_bytes, 10, 99).unwrap();
         assert_eq!(total, plain.len() as u64);
         assert_eq!(r0, &plain[10..=99]);
 
-        // Cross-chunk range spanning chunks 0, 1, 2
         let start = 65_536 - 50;
         let end = 65_536 * 2 + 123;
         let (r_cross, _) =
             ChunkedAeadFile::read_range(&enc, &key, &sha_bytes, start as u64, end as u64).unwrap();
         assert_eq!(r_cross, &plain[start..=end]);
 
-        // Tail range clamped past EOF
         let tail_start = plain.len() - 40;
         let (r_tail, _) = ChunkedAeadFile::read_range(
             &enc,
@@ -4076,7 +3938,6 @@ mod tests {
         .unwrap();
         assert_eq!(r_tail, &plain[tail_start..]);
 
-        // Out-of-bounds start fails cleanly
         assert!(ChunkedAeadFile::read_range(
             &enc,
             &key,
@@ -4086,18 +3947,15 @@ mod tests {
         )
         .is_err());
 
-        // Full streaming decrypt matches byte-for-byte
         let dec_len =
             ChunkedAeadFile::decrypt_to_file_streaming(&enc, &out, &key, &sha_bytes).unwrap();
         assert_eq!(dec_len, plain.len() as u64);
         assert_eq!(std::fs::read(&out).unwrap(), plain);
 
-        // Wrong AAD (different sha256) must fail authentication
         let mut wrong_sha = sha_bytes;
         wrong_sha[0] ^= 0xff;
         assert!(ChunkedAeadFile::read_range(&enc, &key, &wrong_sha, 0, 16).is_err());
 
-        // Tampering 1 byte in chunk 1 must fail authentication and clean up dst on decrypt
         let mut tampered = enc_raw.clone();
         tampered[29 + 65_536 + 16 + 100] ^= 0x01;
         let enc_tampered = dir.join("tampered.enc");
@@ -4110,7 +3968,6 @@ mod tests {
         );
         assert!(!bad_out.exists());
 
-        // Truncating the encrypted file must fail cleanly
         let enc_trunc = dir.join("trunc.enc");
         std::fs::write(&enc_trunc, &enc_raw[..enc_raw.len() - 1]).unwrap();
         assert!(ChunkedAeadFile::read_range(&enc_trunc, &key, &sha_bytes, 0, 10).is_err());
@@ -4184,7 +4041,6 @@ mod tests {
         assert_eq!(loaded.auto_download_max_mb, 50);
         assert_eq!(loaded.auto_download_dir.as_deref(), Some("D:\\TezaFiles"));
 
-        // Legacy media_config.json without new auto_download_* fields defaults to enabled + 20 MB.
         let legacy_path = dir.join("legacy_media_config.json");
         std::fs::write(
             &legacy_path,
@@ -4215,20 +4071,18 @@ mod tests {
 
         let cfg = MediaVaultConfig {
             custom_vault_dir: Some(custom_root.to_string_lossy().into_owned()),
-            quota_mb: 1, // 1 MiB quota
+            quota_mb: 1,
             encrypt_at_rest: true,
             ..Default::default()
         };
         let vault = MediaVault::open(&paths, Some("acc1"), cfg).unwrap();
         assert_eq!(vault.vault_dir(), custom_root.join("acc1"));
 
-        // Stale temp file in tmp/ should be wiped on next open
         let stale_tmp = vault.vault_dir().join("tmp").join("stale.part");
         std::fs::write(&stale_tmp, b"junk").unwrap();
         let vault = MediaVault::open(&paths, Some("acc1"), vault.config()).unwrap();
         assert!(!stale_tmp.exists());
 
-        // Ingest 400 KiB encrypted video with URL + msg_ref
         let video_bytes: Vec<u8> = (0..(400 * 1024)).map(|i| (i % 251) as u8).collect();
         let url_v = "https://video-stal-20.dlmd.me/demo.mp4";
         let obj1 = vault
@@ -4246,7 +4100,6 @@ mod tests {
         assert!(obj1.is_encrypted);
         assert_eq!(obj1.size_bytes, video_bytes.len() as u64);
 
-        // Deduplication: ingesting identical content under a second message reuses the exact same sha256 & disk file
         let obj1_dup = vault
             .ingest_bytes(
                 &store,
@@ -4262,7 +4115,6 @@ mod tests {
         assert_eq!(obj1_dup.sha256, obj1.sha256);
         assert_eq!(obj1_dup.local_rel_path, obj1.local_rel_path);
 
-        // Range read across chunk boundary + full export
         let slice = vault.read_range(&obj1, 65_500, 65_600).await.unwrap();
         assert_eq!(slice, &video_bytes[65_500..=65_600]);
         let exported = dir.join("exported_demo.mp4");
@@ -4270,12 +4122,10 @@ mod tests {
         assert_eq!(exp_len, video_bytes.len() as u64);
         assert_eq!(std::fs::read(&exported).unwrap(), video_bytes);
 
-        // Path traversal rejection on resolve_blob_path
         assert!(vault.resolve_blob_path("../secrets.key").is_err());
         assert!(vault.resolve_blob_path("blobs/../../escape").is_err());
         assert!(vault.resolve_blob_path("other/file.bin").is_err());
 
-        // Switch to plaintext mode (encrypt_at_rest = false) and ingest a local file
         let mut plain_cfg = vault.config();
         plain_cfg.encrypt_at_rest = false;
         vault.update_config(plain_cfg);
@@ -4304,8 +4154,6 @@ mod tests {
         vault.export_to_path(&obj2, &exported2).await.unwrap();
         assert_eq!(std::fs::read(&exported2).unwrap(), doc_bytes);
 
-        // Ingest a 3rd 400 KiB blob -> total ~1250 KiB > 1024 KiB quota!
-        // Pin obj1 so LRU evicts obj2 (oldest unpinned) rather than obj1!
         {
             let guard = store.lock().await;
             guard.set_media_pin(&obj1.sha256, true).unwrap();
@@ -4313,7 +4161,6 @@ mod tests {
                 .batch_touch_media_access(&[(obj2.sha256.clone(), 1_000)])
                 .unwrap();
         }
-        // Make sure obj2 has older last_accessed_ts than obj3 by setting obj2 directly via re-open/timestamp
         let third_bytes: Vec<u8> = (0..(400 * 1024)).map(|i| ((i * 13 + 3) % 251) as u8).collect();
         let obj3 = vault
             .ingest_bytes(
@@ -4327,7 +4174,6 @@ mod tests {
             )
             .await
             .unwrap();
-        // Force obj3 newer touch so obj2 is strictly older
         {
             let guard = store.lock().await;
             guard
@@ -4353,13 +4199,11 @@ mod tests {
             );
         }
 
-        // Clear cache preserving pinned (include_pinned = false) leaves obj1 intact
         let stats_keep_pinned = vault.clear_cache(&store, false).await.unwrap();
         assert_eq!(stats_keep_pinned.object_count, 1);
         assert_eq!(stats_keep_pinned.pinned_count, 1);
         assert_eq!(stats_keep_pinned.total_bytes, obj1.size_bytes);
 
-        // Clear cache including pinned empties everything
         let stats_all = vault.clear_cache(&store, true).await.unwrap();
         assert_eq!(stats_all.object_count, 0);
         assert_eq!(stats_all.total_bytes, 0);
@@ -4403,13 +4247,12 @@ mod tests {
             MessageStore::open(&paths.history_db(Some("u_big"))).unwrap(),
         ));
         let cfg = MediaVaultConfig {
-            quota_mb: 1, // 1 MiB quota
+            quota_mb: 1,
             encrypt_at_rest: true,
             ..Default::default()
         };
         let vault = MediaVault::open(&paths, Some("u_big"), cfg).unwrap();
 
-        // Older 300 KiB unpinned blob
         let old_bytes: Vec<u8> = (0..(300 * 1024)).map(|i| (i % 211) as u8).collect();
         let old_obj = vault
             .ingest_bytes(
@@ -4428,7 +4271,6 @@ mod tests {
             .unwrap();
         assert!(old_disk_path.exists());
 
-        // Newly cached 1.5 MiB blob (> 1 MiB quota_mb!)
         let big_bytes: Vec<u8> = (0..(1536 * 1024)).map(|i| ((i * 17 + 5) % 251) as u8).collect();
         let big_obj = vault
             .ingest_bytes(
@@ -4443,8 +4285,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Eviction excluding the just-cached oversized blob evicts the older blob, terminates
-        // cleanly, and leaves the oversized blob intact and readable on disk.
         let freed = vault
             .run_lru_eviction_excluding(&store, Some(&big_obj.sha256))
             .await
@@ -4472,7 +4312,6 @@ mod tests {
             );
         }
 
-        // Subsequent range read and streaming export on the oversized blob must succeed cleanly
         let tail_start = big_bytes.len() - 1024;
         let tail = vault
             .read_range(&big_obj, tail_start as u64, (big_bytes.len() - 1) as u64)
@@ -4505,7 +4344,6 @@ mod tests {
         )
         .unwrap();
 
-        // Multi-chunk 210 KiB payload (> 3 chunks of 64 KiB)
         let original: Vec<u8> = (0..(210 * 1024 + 37))
             .map(|i| ((i * 29 + 11) % 251) as u8)
             .collect();
@@ -4523,7 +4361,6 @@ mod tests {
             .unwrap();
         assert!(obj_a.is_encrypted);
 
-        // Prepare cloud-encrypted temp file using a completely independent cloud master key
         let cloud_key = [0x9Au8; 32];
         let cloud_tmp = vault_a.next_cloud_tmp_path("cloud-up", "enc");
         let enc_len = vault_a
@@ -4533,7 +4370,6 @@ mod tests {
         assert_eq!(enc_len, std::fs::metadata(&cloud_tmp).unwrap().len());
         let cloud_enc_bytes = std::fs::read(&cloud_tmp).unwrap();
         assert_eq!(&cloud_enc_bytes[0..4], b"TZMB");
-        // Must differ from local vault encrypted blob (different key & fresh base nonce)
         let local_enc_bytes = std::fs::read(
             vault_a
                 .resolve_blob_path(obj_a.local_rel_path.as_deref().unwrap())
@@ -4542,7 +4378,6 @@ mod tests {
         .unwrap();
         assert_ne!(cloud_enc_bytes, local_enc_bytes);
 
-        // Device B (independent local VaultKey) rehydrates from cloud_tmp
         let paths_b = StoragePaths::from_dir(dir.join("device_b")).unwrap();
         let store_b = Arc::new(AsyncMutex::new(
             MessageStore::open(&paths_b.history_db(Some("u1"))).unwrap(),
@@ -4557,7 +4392,6 @@ mod tests {
         )
         .unwrap();
 
-        // Wrong cloud key must be rejected
         let wrong_key = [0x11u8; 32];
         assert!(vault_b
             .ingest_from_cloud_encrypted_temp(
@@ -4574,7 +4408,6 @@ mod tests {
             .await
             .is_err());
 
-        // Tampered ciphertext must be rejected
         let tampered_tmp = dir.join("tampered_cloud.enc");
         let mut tampered_bytes = cloud_enc_bytes.clone();
         tampered_bytes[ChunkedAeadFile::HEADER_LEN + 42] ^= 0x80;
@@ -4594,7 +4427,6 @@ mod tests {
             .await
             .is_err());
 
-        // Valid cloud key + matching sha256 rehydrates into Device B cleanly
         let obj_b = vault_b
             .ingest_from_cloud_encrypted_temp(
                 &store_b,
@@ -4616,7 +4448,6 @@ mod tests {
         vault_b.export_to_path(&obj_b, &exported_b).await.unwrap();
         assert_eq!(std::fs::read(&exported_b).unwrap(), original);
 
-        // Plaintext local blob -> cloud encrypted -> rehydrate also works
         let mut plain_cfg = vault_a.config();
         plain_cfg.encrypt_at_rest = false;
         vault_a.update_config(plain_cfg);
@@ -4661,7 +4492,6 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(&exported_plain).unwrap(), plain_payload);
 
-        // Verify vault_b/tmp has no leftover cloud-rehydrate temp files
         let leftovers: Vec<_> = std::fs::read_dir(vault_b.vault_dir().join("tmp"))
             .unwrap()
             .filter_map(Result::ok)
@@ -4694,7 +4524,6 @@ mod tests {
             sniff_mime_from_bytes(b"\x00\x00\x00\x1cftypmif1\x00\x00\x00\x00mif1avif"),
             Some("image/avif")
         );
-        // Bare JPEG XL codestream (`FF 0A`) & ISOBMFF container JXL
         assert_eq!(
             sniff_mime_from_bytes(&[0xFF, 0x0A, 0x42, 0x1F, 0xA8, 0xA5]),
             Some("image/jxl")
@@ -4717,7 +4546,6 @@ mod tests {
             sniff_mime_from_bytes(b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00"),
             Some("video/quicktime")
         );
-        // Raw AAC ADTS frame (sync 0xFFF1, sampling_freq_idx=4 -> 44.1kHz, frame_len=20)
         assert_eq!(
             sniff_mime_from_bytes(&[0xFF, 0xF1, 0x50, 0x80, 0x02, 0x80, 0xFC]),
             Some("audio/aac")
@@ -4739,7 +4567,6 @@ mod tests {
             Some("application/vnd.ms-excel.sheet.macroenabled.12")
         );
 
-        // SVG must never be elevated as a safe vault MIME
         assert_eq!(
             sniff_mime_from_bytes(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
             None
@@ -4756,7 +4583,6 @@ mod tests {
         ));
         let vault = MediaVault::open(&paths, Some("u_mime"), MediaVaultConfig::default()).unwrap();
 
-        // 1. Ingest extensionless JPEG bytes with generic application/octet-stream -> upgraded to image/jpeg
         let mut jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0];
         jpeg_bytes.extend_from_slice(&[0xAB; 512]);
         let url_img = "https://photo-stal-6.zdn.vn/a/extensionless_blob";
@@ -4774,7 +4600,6 @@ mod tests {
             .unwrap();
         assert_eq!(obj_img.mime, "image/jpeg");
 
-        // 2. Ingest local AAC ADTS file with empty MIME -> upgraded to audio/aac
         let aac_path = dir.join("voice_raw");
         let mut aac_bytes = vec![0xFF, 0xF1, 0x50, 0x80, 0x02, 0x80, 0xFC];
         aac_bytes.extend_from_slice(&[0x11; 256]);
@@ -4793,8 +4618,6 @@ mod tests {
             .unwrap();
         assert_eq!(obj_aac.mime, "audio/aac");
 
-        // 3. Simulate a legacy v0.6.0 cached WebP image persisted with `application/octet-stream`:
-        //    on cache hit (`try_hit_cache`), MediaVault must sniff and self-heal to `image/webp`.
         let mut webp_bytes = b"RIFF\x24\x00\x00\x00WEBPVP8 ".to_vec();
         webp_bytes.extend_from_slice(&[0x22; 256]);
         let url_webp = "https://f10-zpc.zdn.vn/legacy_blob";
@@ -4812,7 +4635,6 @@ mod tests {
             .unwrap();
         assert_eq!(obj_webp.mime, "image/webp");
 
-        // Manually downgrade mime in SQLite back to application/octet-stream to simulate legacy cache row
         {
             let guard = store.lock().await;
             guard
@@ -4873,7 +4695,6 @@ mod tests {
                 .updated_ts
         };
 
-        // Repeated read-only cache hits for ("t1", "m1") MUST NOT bump updated_ts or clobber EXPIRED!
         for _ in 0..3 {
             let hit = vault
                 .try_hit_cache(&store, &url_hash, "image", Some(("t1", "m1")))
@@ -4892,7 +4713,6 @@ mod tests {
             assert_eq!(rec.cdn_status, MEDIA_CDN_STATUS_EXPIRED);
         }
 
-        // Cache hit for a NEW message ("t1", "m2") referencing the same cached URL creates its link cleanly
         let hit2 = vault
             .try_hit_cache(&store, &url_hash, "image", Some(("t1", "m2")))
             .await
@@ -4922,7 +4742,6 @@ mod tests {
         ));
         let vault = MediaVault::open(&paths, Some("u_reh"), MediaVaultConfig::default()).unwrap();
 
-        // Prepare a cloud-encrypted blob
         let payload = b"gallery image payload for variant and expired cdn test".to_vec();
         let (sha_hex, sha_bytes) = sha256_of(&payload);
         let cloud_key = [0x77u8; 32];
@@ -4966,22 +4785,18 @@ mod tests {
 
         {
             let guard = store.lock().await;
-            // Exact variant kept EXPIRED status and original updated_ts (not clobbered to OK!)
             let rec_gal = guard
                 .get_message_media_record("t1", "m_gal", "gallery_2")
                 .unwrap()
                 .unwrap();
             assert_eq!(rec_gal.cdn_status, MEDIA_CDN_STATUS_EXPIRED);
             assert_eq!(rec_gal.updated_ts, 123_456);
-            // NO bogus default "primary" row created!
             assert!(guard
                 .get_message_media_record("t1", "m_gal", "primary")
                 .unwrap()
                 .is_none());
         }
 
-        // Corrupt the local `.enc` blob on disk -> `prepare_cloud_encrypted_temp` returns Err AND
-        // removes the unreadable local cache file so Step 1 can evict it and upload newer blobs!
         let local_blob_path = vault
             .resolve_blob_path(obj.local_rel_path.as_deref().unwrap())
             .unwrap();
@@ -5049,7 +4864,7 @@ mod tests {
     #[test]
     fn file_bitmask_and_checkpoint_roundtrip_and_crash_reconciliation() {
         let chunk = 64 * 1024u64;
-        let total = 210 * 1024u64; // 4 parts: 64K, 64K, 64K, 18K
+        let total = 210 * 1024u64;
         let mut bm = FileBitmask::new(total, chunk);
         assert_eq!(bm.total_parts(), 4);
         assert_eq!(bm.completed_parts(), 0);
@@ -5073,8 +4888,6 @@ mod tests {
         let mut decoded = FileBitmask::from_hex(4, &hex).unwrap();
         assert_eq!(decoded, bm);
 
-        // Simulate power-loss truncation: disk file only has 140 KiB, so part 2 (128K..192K)
-        // must be automatically cleared while parts 0 and 1 remain trusted.
         decoded.reconcile_with_file_len(140 * 1024, total, chunk);
         assert!(decoded.is_set(0));
         assert!(decoded.is_set(1));
@@ -5082,7 +4895,6 @@ mod tests {
         assert_eq!(decoded.next_missing_part(), Some(2));
         assert_eq!(decoded.completed_bytes(total, chunk), 128 * 1024);
 
-        // Atomic checkpoint save/load roundtrip
         let dir = test_temp_dir("bitmask-cp");
         let meta_path = dir.join("sample.part.meta");
         let cp = PartDownloadCheckpoint {
@@ -5105,7 +4917,6 @@ mod tests {
         assert_eq!(loaded_cp.validator_header(), Some("\"etag-v1\""));
         assert!(PartDownloadCheckpoint::load(&meta_path, "wrong-hash").is_none());
 
-        // Content-Range parser checks
         assert_eq!(
             parse_content_range_header("bytes 131072-196607/215040"),
             Some((131072, 196607, 215040))
@@ -5129,7 +4940,7 @@ mod tests {
         let vault =
             MediaVault::open(&paths, Some("u_resume"), MediaVaultConfig::default()).unwrap();
 
-        let total_len = 210 * 1024usize; // 4 parts of 64 KiB (last 18 KiB)
+        let total_len = 210 * 1024usize;
         let chunk_len = 64 * 1024u64;
         let payload: Arc<Vec<u8>> = Arc::new(
             (0..total_len)
@@ -5148,7 +4959,6 @@ mod tests {
         type RecordedRangeReq = (Option<String>, Option<String>);
         let recorded_ranges: Arc<StdMutex<Vec<RecordedRangeReq>>> =
             Arc::new(StdMutex::new(Vec::new()));
-        // Phase 0: initial GET drops after 140 KiB; Phase 1: Range serves 206; Phase 2: If-Range mismatch -> 200 v2
         let server_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5192,7 +5002,6 @@ mod tests {
                     let cur_mode = mode.load(Ordering::SeqCst);
                     if cur_mode == 0 {
                         if range_hdr.is_none() {
-                            // Advertise full 210 KiB + Accept-Ranges, write only 140 KiB, then sever connection!
                             let hdr = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nETag: \"v1-etag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 p1.len()
@@ -5201,14 +5010,12 @@ mod tests {
                             let _ = sock.write_all(&p1[..140 * 1024]).await;
                             let _ = sock.shutdown().await;
                         } else {
-                            // Simulate network still down for subsequent Range attempt in Run 1
                             let _ = sock.shutdown().await;
                         }
                         return;
                     }
 
                     if cur_mode == 2 {
-                        // Simulate ETag changed on CDN -> respond 200 OK with v2 body despite Range/If-Range
                         let hdr = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nETag: \"v2-etag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             p2.len()
@@ -5219,7 +5026,6 @@ mod tests {
                         return;
                     }
 
-                    // Mode 1: honor Range requests with 206 Partial Content
                     if let Some(rh) = range_hdr {
                         let range_spec = rh.trim().strip_prefix("bytes=").unwrap();
                         let (s_str, e_str) = range_spec.split_once('-').unwrap();
@@ -5252,7 +5058,6 @@ mod tests {
         };
         let relay = RelayConfig::default();
 
-        // Run 1: stream drops at 140 KiB & Range fails -> must fail BUT preserve durable 128 KiB checkpoint!
         let c1 = client.clone();
         let u1 = url.clone();
         let err = download_resumable_with_fetcher(
@@ -5286,7 +5091,6 @@ mod tests {
         assert!(saved_bm.is_set(0) && saved_bm.is_set(1));
         assert!(!saved_bm.is_set(2) && !saved_bm.is_set(3));
 
-        // Simulate app restart: re-open MediaVault and verify `vault/partial/` survived!
         drop(vault);
         let vault_restarted =
             MediaVault::open(&paths, Some("u_resume"), MediaVaultConfig::default()).unwrap();
@@ -5295,7 +5099,6 @@ mod tests {
             "recent partial checkpoint must survive MediaVault::open() across restarts"
         );
 
-        // Run 2: network restored -> resumes ONLY chunks 2 & 3 with If-Range: "v1-etag"!
         recorded_ranges.lock().unwrap().clear();
         server_mode.store(1, Ordering::SeqCst);
         let mut progress_points: Vec<(u64, Option<u64>)> = Vec::new();
@@ -5346,7 +5149,6 @@ mod tests {
             ]
         );
 
-        // Seal into 64 KiB AEAD vault blob and verify full decrypted bytes match original payload
         let sha_bytes = decode_sha256_hex(&meta.sha256_hex).unwrap();
         let obj = vault_restarted
             .ingest_file_with_precomputed_hash(
@@ -5372,7 +5174,6 @@ mod tests {
         assert_eq!(decrypted, *payload);
         let _ = std::fs::remove_file(&part_path);
 
-        // Run 3: Test If-Range validator mismatch -> server returns 200 OK v2, client resets & completes cleanly
         let mut stale_bm = FileBitmask::new(total_len as u64, chunk_len);
         stale_bm.set(0);
         std::fs::write(&part_path, &payload[..chunk_len as usize]).unwrap();
@@ -5435,14 +5236,12 @@ mod tests {
         let vault = MediaVault::open(&paths, Some("u_poison"), MediaVaultConfig::default()).unwrap();
 
         let url = "https://photo-stal-10.zdn.vn/poisoned-image.jpg";
-        // Simulate legacy poisoned 0-byte ingestion (e.g. transient CDN empty response cached)
         let poisoned = vault
             .ingest_bytes(&store, &[], "image", "image/jpeg", Some(url), Some(("t1", "m1")), Some("image.jpg"))
             .await
             .unwrap();
         assert_eq!(poisoned.size_bytes, 0);
 
-        // `try_hit_cache` MUST reject the 0-byte image blob and invalidate the poisoned URL map!
         let url_hash = MediaVault::sha256_url(url);
         let hit = vault
             .try_hit_cache(&store, &url_hash, "image", Some(("t1", "m1")))
@@ -5468,7 +5267,6 @@ mod tests {
         ));
         let vault = MediaVault::open(&paths, Some("u_relink"), MediaVaultConfig::default()).unwrap();
 
-        // Build a valid >=64-byte JPEG payload so raster validation passes cleanly
         let mut fake_jpeg = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1];
         fake_jpeg.extend_from_slice(&[0x42u8; 128]);
         let mut fake_mp4 = b"\x00\x00\x00\x1cftypmp42\x00\x00\x00\x01".to_vec();
@@ -5493,7 +5291,6 @@ mod tests {
             .await
             .unwrap();
 
-        // 1. Thumb URL alias hits the exact same sha256 without duplicating disk blobs
         let thumb_hit = vault
             .try_hit_cache(
                 &store,
@@ -5506,7 +5303,6 @@ mod tests {
             .expect("thumb alias should hit");
         assert_eq!(thumb_hit.sha256, photo_obj.sha256);
 
-        // 2. Different/mutated URL for the same photo message falls back cleanly via msg_ref
         let mutated_url_hash = MediaVault::sha256_url("https://f61-zpg-r.zdn.vn/pic/old_photo.jpg?v=2");
         let msg_fallback_hit = vault
             .try_hit_cache(&store, &mutated_url_hash, "image", Some(("t1", "m_photo")))
@@ -5515,8 +5311,6 @@ mod tests {
             .expect("msg_ref fallback should hit local photo");
         assert_eq!(msg_fallback_hit.sha256, photo_obj.sha256);
 
-        // 3. Video message with a separate thumb: an image request for that video message must hit
-        //    its thumb (NOT poison/delete the primary mp4 video blob!).
         let vid_url = "https://f61-zpg-r.zdn.vn/video/old_clip.mp4";
         let vid_thumb_url = "https://f61-zpg-r.zdn.vn/thumb/old_clip.jpg";
         let vid_obj = vault
@@ -5556,7 +5350,6 @@ mod tests {
             .expect("image lookup on video message should fall back to video thumb");
         assert_eq!(poster_hit.sha256, vid_thumb_obj.sha256);
 
-        // Video primary blob MUST still be intact!
         let vid_still_there = vault
             .try_hit_cache(
                 &store,
@@ -5569,7 +5362,6 @@ mod tests {
             .expect("primary video blob must remain intact");
         assert_eq!(vid_still_there.sha256, vid_obj.sha256);
 
-        // 4. LRU eviction skips unbacked expired-CDN relinked blobs while still evicting fresh CDN blobs
         let fresh_url = "https://f61-zpg-r.zdn.vn/pic/fresh_photo.jpg";
         let mut fresh_jpeg = fake_jpeg.clone();
         fresh_jpeg.push(0x99);
@@ -5601,7 +5393,6 @@ mod tests {
             !lru_shas.contains(&vid_obj.sha256.as_str()),
             "expired-CDN relinked video without cloud backup must be protected from automatic LRU"
         );
-        // Manual cache clear MUST still be able to reclaim unpinned relinked blobs when user asks!
         let manual_blobs = guard.list_unpinned_local_blobs(false).unwrap();
         let manual_shas: Vec<&str> = manual_blobs.iter().map(|(s, _)| s.as_str()).collect();
         assert!(manual_shas.contains(&photo_obj.sha256.as_str()));
@@ -5643,7 +5434,6 @@ mod tests {
         let mut fake_png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
         fake_png.extend_from_slice(&[0x55u8; 128]);
 
-        // Even if a legacy row linked `(t1, m_stk, "primary")` to the 130x130 static thumbnail...
         let _thumb_obj = vault
             .ingest_bytes(
                 &store,
@@ -5657,8 +5447,6 @@ mod tests {
             .await
             .unwrap();
 
-        // ...looking up the uncached sprite URL MUST strip `msg_ref` and miss (so caller downloads
-        // the real sprite strip instead of stretching the 130x130 static thumb).
         let effective = MediaVault::effective_msg_ref_for_url(sprite_url, Some(("t1", "m_stk")));
         assert!(effective.is_none());
         let sprite_hit = vault
@@ -5675,7 +5463,6 @@ mod tests {
             "uncached sticker sprite URL must not fall back to the message's static thumbnail"
         );
 
-        // Ordinary photo URLs still retain `msg_ref` fallback as before.
         let photo_url = "https://f61-zpg-r.zdn.vn/pic/rotated_photo.jpg?v=2";
         assert_eq!(
             MediaVault::effective_msg_ref_for_url(photo_url, Some(("t1", "m_photo"))),
@@ -5699,9 +5486,6 @@ mod tests {
         let mut fake_mp4 = b"\x00\x00\x00\x1cftypmp42\x00\x00\x00\x01".to_vec();
         fake_mp4.extend_from_slice(&[0x22u8; 256]);
 
-        // (a) Live photo with a cached `"thumb"` (cdn_status = OK) and NO `"primary"` downloaded yet:
-        //     pre-CDN `try_hit_cache` for its HD `attachment_url` MUST miss so `ensure_cached_url`
-        //     downloads the full HD photo instead of downgrading to the low-res thumbnail.
         let live_thumb_url = "https://f61-zpg-r.zdn.vn/thumb/live_photo_thumb.jpg";
         let live_hd_url = "https://f61-zpg-r.zdn.vn/pic/live_photo_hd.jpg";
         let live_thumb_obj = vault
@@ -5727,7 +5511,6 @@ mod tests {
             "live photo HD lookup must not prematurely hit cached thumb before trying CDN"
         );
 
-        // Post-CDN failure fallback (`allow_live_thumb_fallback = true`) DOES fall back to the thumb.
         let post_cdn_fallback = vault
             .try_hit_cache_inner(&store, &hd_hash, "image", Some(("t1", "m_live_photo")), true)
             .await
@@ -5735,7 +5518,6 @@ mod tests {
             .expect("post-CDN fallback should return cached thumb when HD CDN fails");
         assert_eq!(post_cdn_fallback.sha256, live_thumb_obj.sha256);
 
-        // Expired thumb-only relinked media (`cdn_status = EXPIRED`) is allowed to hit pre-CDN.
         let expired_thumb_url = "https://f61-zpg-r.zdn.vn/thumb/expired_only_thumb.jpg";
         let expired_hd_url = "https://f61-zpg-r.zdn.vn/pic/expired_only_hd.jpg";
         let expired_thumb_obj = vault
@@ -5764,8 +5546,6 @@ mod tests {
             .expect("expired relinked thumb should satisfy pre-CDN lookup");
         assert_eq!(expired_hit.sha256, expired_thumb_obj.sha256);
 
-        // (b) Live video message with cached `video/mp4` primary + cached `"thumb"`:
-        //     an `"image"` poster lookup MUST still hit `"thumb"` immediately.
         let live_vid_url = "https://f61-zpg-r.zdn.vn/video/live_clip.mp4";
         let live_vid_thumb_url = "https://f61-zpg-r.zdn.vn/thumb/live_clip_poster.jpg";
         let _vid_obj = vault
@@ -5821,8 +5601,6 @@ mod tests {
         )
         .unwrap();
 
-        // Ingest 2 irreplaceable relinked blobs (700 KiB + 700 KiB = 1.4 MiB > 1 MiB quota)
-        // with `cdn_expired = true` and no Google Drive backup.
         let mut hist_a = vec![0xAAu8; 700 * 1024];
         hist_a[0] = 0x11;
         let mut hist_b = vec![0xBBu8; 700 * 1024];
@@ -5856,7 +5634,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Ingest 1 fresh `<14d` live blob (400 KiB <= 1 MiB quota).
         let live_1 = vec![0x33u8; 400 * 1024];
         let obj_live_1 = vault
             .ingest_bytes(
@@ -5879,8 +5656,6 @@ mod tests {
         assert_eq!(stats.protected_history_bytes, 1400 * 1024);
         assert_eq!(stats.evictable_bytes, 400 * 1024);
 
-        // Even though total_bytes (1.8 MiB) > 1 MiB quota, managed cache (400 KiB) <= 1 MiB,
-        // so LRU eviction MUST free 0 bytes and preserve both protected history AND live_1!
         let freed = vault.run_lru_eviction(&store).await.unwrap();
         assert_eq!(freed, 0);
         {
@@ -5895,7 +5670,6 @@ mod tests {
             );
         }
 
-        // Now push managed cache over 1 MiB by adding two more live blobs (450 KiB + 450 KiB = 1300 KiB).
         tokio::time::sleep(Duration::from_millis(15)).await;
         let live_2 = vec![0x44u8; 450 * 1024];
         let _obj_live_2 = vault
@@ -5932,7 +5706,6 @@ mod tests {
         );
         {
             let guard = store.lock().await;
-            // Protected relinked history blobs MUST remain local!
             assert_eq!(
                 guard
                     .get_media_object(&obj_hist_a.sha256)
@@ -5949,7 +5722,6 @@ mod tests {
                     .local_state,
                 MEDIA_LOCAL_STATE_LOCAL
             );
-            // Managed cache must now be <= 85% of 1 MiB.
             let after_stats = guard.compute_media_stats().unwrap();
             assert_eq!(after_stats.protected_history_bytes, 1400 * 1024);
             assert!(
@@ -5979,9 +5751,6 @@ mod tests {
         )
         .unwrap();
 
-        // Spawn a tiny loopback HTTP server serving:
-        // - `/known`: 4096 bytes with explicit Content-Length
-        // - `/chunked`: 4096 bytes with Transfer-Encoding: chunked (no Content-Length)
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
@@ -6020,7 +5789,6 @@ mod tests {
             ..ResumableDownloadOptions::default()
         };
 
-        // Case 1: Rejected immediately by Content-Length check
         let u_known = format!("http://{addr}/known");
         let h_known = MediaVault::sha256_url(&u_known);
         let (part1, meta1) = vault.partial_paths(&h_known);
@@ -6046,7 +5814,6 @@ mod tests {
         assert!(!dl_err1.is_cdn_expired());
         assert!(!part1.exists());
 
-        // Case 2: Rejected mid-stream when Content-Length is absent (chunked)
         let u_chunked = format!("http://{addr}/chunked");
         let h_chunked = MediaVault::sha256_url(&u_chunked);
         let (part2, meta2) = vault.partial_paths(&h_chunked);

@@ -1,6 +1,3 @@
-//! `video_lab` — Standalone CLI harness for independently testing `teza-video`
-//! (`cameras`, `loopback` over mock UDP relay, and live 1-1 `call` / `listen` via `teza-call`).
-
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -63,7 +63,6 @@ test("chatStore applies O(1) core://delta patches, enforces monotonic (epoch, se
     msgNotifies += 1;
   });
 
-  // 1. Apply pin + unread delta on t1 -> repositions t1 to top, does NOT touch t2 listener or messages
   const r1 = store.applyCoreDelta({
     epoch: 1,
     seq: 1,
@@ -83,7 +82,6 @@ test("chatStore applies O(1) core://delta patches, enforces monotonic (epoch, se
   assert.equal(t2Notifies, 0);
   assert.equal(msgNotifies, 0);
 
-  // 2. Duplicate / out-of-order seq within same epoch is rejected
   const dup = store.applyCoreDelta({
     epoch: 1,
     seq: 1,
@@ -92,7 +90,6 @@ test("chatStore applies O(1) core://delta patches, enforces monotonic (epoch, se
   assert.equal(dup.accepted, false);
   assert.equal(store.getThreadById("t1")?.unread_count, 3);
 
-  // 3. Stale older epoch is rejected
   const stale = store.applyCoreDelta({
     epoch: 0,
     seq: 999,
@@ -101,7 +98,6 @@ test("chatStore applies O(1) core://delta patches, enforces monotonic (epoch, se
   assert.equal(stale.accepted, false);
   assert.ok(store.getThreadById("t1"));
 
-  // 4. Message upsert, recall, and delete on active thread update messages cleanly
   const r2 = store.applyCoreDelta({
     epoch: 1,
     seq: 2,
@@ -131,7 +127,6 @@ test("chatStore applies O(1) core://delta patches, enforces monotonic (epoch, se
   assert.equal(store.getThreadById("t2"), null);
   assert.equal(t2Notifies, 1);
 
-  // 5. Higher epoch resets seq cursor (account switch)
   const r4 = store.applyCoreDelta({
     epoch: 2,
     seq: 1,
@@ -158,7 +153,6 @@ test("chatStore thread_patch updates and clears alias while preserving original_
     }),
   ]);
 
-  // 1. Setting an alias updates title, alias, and keeps original_name
   const r1 = store.applyCoreDelta({
     epoch: 1,
     seq: 1,
@@ -179,7 +173,6 @@ test("chatStore thread_patch updates and clears alias while preserving original_
   assert.equal(store.getThreadById("u-minh")?.alias, "Anh Minh PM");
   assert.equal(store.getThreadById("u-minh")?.original_name, "Trần Minh");
 
-  // 2. Unrelated patch preserves existing alias & original_name
   const r2 = store.applyCoreDelta({
     epoch: 1,
     seq: 2,
@@ -196,7 +189,6 @@ test("chatStore thread_patch updates and clears alias while preserving original_
   assert.equal(store.getThreadById("u-minh")?.original_name, "Trần Minh");
   assert.equal(store.getThreadById("u-minh")?.unread_count, 2);
 
-  // 3. Clearing alias with empty string "" restores title and empties alias while preserving original_name
   const r3 = store.applyCoreDelta({
     epoch: 1,
     seq: 3,
@@ -225,7 +217,6 @@ test("chatStore applyCoreDelta handles message_recalled and message_deleted for 
     makeMsg({ msg_id: "m1", thread_id: "t1", ts: 1000, text: "Existing" }),
   ]);
 
-  // Same envelope inserts m2 and recalls m2 (without op.message), and inserts m3 then deletes m3
   const r1 = store.applyCoreDelta({
     epoch: 1,
     seq: 1,
@@ -254,7 +245,6 @@ test("chatStore applyCoreDelta handles message_recalled and message_deleted for 
   assert.equal(store.getMessageById("m2")?.is_recalled, true);
   assert.equal(store.getMessageById("m3"), null);
 
-  // Same envelope deletes existing m1 then receives a stale recall for m1 (must stay deleted)
   const r2 = store.applyCoreDelta({
     epoch: 1,
     seq: 2,

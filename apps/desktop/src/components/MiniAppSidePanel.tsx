@@ -78,7 +78,6 @@ function loadSavedSidePanelWidth(): number {
       return clampMiniAppSidePanelWidth(raw);
     }
   } catch {
-    // ignore storage errors
   }
   return MINIAPP_SIDEPANEL_DEFAULT_WIDTH;
 }
@@ -138,7 +137,6 @@ export function MiniAppSidePanel({
     [personalApps, groupActiveApps],
   );
 
-  // Close permission popover on outside click or session switch
   useEffect(() => {
     setPermPopoverOpen(false);
   }, [session?.session_id]);
@@ -154,7 +152,6 @@ export function MiniAppSidePanel({
     return () => window.removeEventListener("mousedown", onPointerDown);
   }, [permPopoverOpen]);
 
-  // Drag resize handlers
   const handleResizePointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (fullMode) return;
@@ -184,7 +181,6 @@ export function MiniAppSidePanel({
       try {
         localStorage.setItem(MINIAPP_SIDEPANEL_WIDTH_KEY, String(panelWidth));
       } catch {
-        // ignore storage quota errors
       }
     },
     [panelWidth],
@@ -268,7 +264,6 @@ export function MiniAppSidePanel({
         borderLeft: "1px solid var(--border-subtle)",
       }}
     >
-      {/* Left-edge drag resizer (side-panel mode only) */}
       {!fullMode && (
         <div
           role="separator"
@@ -283,7 +278,6 @@ export function MiniAppSidePanel({
         />
       )}
 
-      {/* Header */}
       <header
         className="flex h-14 shrink-0 items-center justify-between gap-2 px-3"
         style={{
@@ -369,7 +363,6 @@ export function MiniAppSidePanel({
           </div>
         </div>
 
-        {/* Actions */}
         <div className="relative flex shrink-0 items-center gap-1" ref={popoverRef}>
           {session && (
             <>
@@ -427,7 +420,6 @@ export function MiniAppSidePanel({
             <X className="h-4 w-4" />
           </button>
 
-          {/* Permission Gear Popover */}
           {permPopoverOpen && activeManifest && (
             <div
               data-teza-floating-popup="true"
@@ -572,7 +564,6 @@ export function MiniAppSidePanel({
         </div>
       </header>
 
-      {/* Main Content */}
       {loading && !session ? (
         <div
           className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-xs"

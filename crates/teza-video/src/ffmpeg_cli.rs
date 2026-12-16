@@ -1,8 +1,3 @@
-//! Optional CLI webcam capture (`ffmpeg -f dshow/v4l2/avfoundation`) and Annex-B file recording.
-//!
-//! Used by `video_lab` for headless hardware testing; desktop GUI uses zero-dependency
-//! WebView2 `WebCodecs` + `getUserMedia` in Phase 2 without invoking external processes.
-
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
@@ -17,8 +12,6 @@ use crate::framing::{find_aud_delimiter, strip_leading_aud, H264_AUD};
 const LIST_CAMERAS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_LIST_CAMERAS_STDERR_BYTES: u64 = 256 * 1024;
 
-/// Drop guard that kills and reaps a spawned child stored in an `Arc<Mutex<Option<Child>>>`
-/// unless explicitly disarmed after full ownership transfer.
 struct ChildSlotKillGuard {
     slot: Arc<Mutex<Option<Child>>>,
     armed: bool,
@@ -47,8 +40,6 @@ impl Drop for ChildSlotKillGuard {
     }
 }
 
-/// Spawn `cmd`, drain stderr concurrently up to `MAX_LIST_CAMERAS_STDERR_BYTES`, and wait up to
-/// `timeout`. If the child does not exit in time, kill & wait it and return `None`.
 fn run_command_stderr_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -122,7 +113,6 @@ fn run_command_success_with_timeout(cmd: &mut Command, timeout: Duration) -> boo
     }
 }
 
-/// Filter out IR / Windows Hello / virtual depth cameras that produce unusable video streams.
 pub fn is_ignored_camera_device(name: &str) -> bool {
     let low = name.trim().to_ascii_lowercase();
     low.contains("ir camera")
@@ -131,7 +121,6 @@ pub fn is_ignored_camera_device(name: &str) -> bool {
         || low.contains("depth camera")
 }
 
-/// Return `true` when `ffmpeg` is installed and reachable in `PATH` (cached after first probe).
 pub fn is_ffmpeg_available() -> bool {
     static FFMPEG_OK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         let mut cmd = Command::new("ffmpeg");
@@ -149,7 +138,6 @@ pub fn is_ffmpeg_available() -> bool {
     *FFMPEG_OK
 }
 
-/// Enumerate usable local camera device names via `ffmpeg` (never fails when `ffmpeg` is absent).
 pub fn list_cameras() -> Vec<String> {
     if !is_ffmpeg_available() {
         return Vec::new();
@@ -256,7 +244,6 @@ pub fn list_cameras() -> Vec<String> {
     }
 }
 
-/// Live webcam H.264 Annex-B capture subprocess (`ffmpeg` Constrained Baseline 320x240 15fps).
 pub struct FfmpegCameraCapture {
     stop: Arc<AtomicBool>,
     child_pid: Arc<Mutex<Option<Child>>>,
@@ -428,7 +415,6 @@ impl Drop for FfmpegCameraCapture {
     }
 }
 
-/// Thread-safe raw H.264 Annex-B file writer (prefixes each AU with `H264_AUD` for `ffprobe`/`ffmpeg`).
 pub struct H264FileRecorder {
     writer: Mutex<BufWriter<File>>,
 }
@@ -456,7 +442,6 @@ impl H264FileRecorder {
     }
 }
 
-/// Smoke-test filter helper for unit tests.
 pub fn filter_camera_list(raw: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for name in raw {
@@ -533,7 +518,6 @@ mod tests {
     fn start_from_child_kills_and_reaps_child_on_missing_stdout_or_spawn_error() {
         let on_au: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(|_| {});
 
-        // 1. Missing stdout error kills & reaps child via ChildSlotKillGuard
         let child_no_stdout = spawn_sleeping_dummy_child(false);
         let res = FfmpegCameraCapture::start_from_child_with_spawner(
             child_no_stdout,
@@ -542,7 +526,6 @@ mod tests {
         );
         assert!(res.is_err());
 
-        // 2. Worker thread spawn failure kills & reaps child via ChildSlotKillGuard
         let child_spawn_fail = spawn_sleeping_dummy_child(true);
         let started = Instant::now();
         let res2 = FfmpegCameraCapture::start_from_child_with_spawner(
@@ -559,7 +542,6 @@ mod tests {
 
     #[test]
     fn run_command_stderr_with_timeout_captures_output_and_kills_hung_child() {
-        // 1. Fast stderr output is captured cleanly
         #[cfg(target_os = "windows")]
         let mut fast = {
             use std::os::windows::process::CommandExt;
@@ -582,7 +564,6 @@ mod tests {
             String::from_utf8_lossy(&out)
         );
 
-        // 2. Hung command is killed promptly once timeout elapses
         #[cfg(target_os = "windows")]
         let mut slow = {
             use std::os::windows::process::CommandExt;

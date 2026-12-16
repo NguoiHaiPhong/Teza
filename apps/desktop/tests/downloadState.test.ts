@@ -89,18 +89,12 @@ test("applyDownloadProgress upserts downloading/saving and removes terminal stag
 });
 
 test("shouldFocusComposerOnReply focuses only when selecting reply or re-triggering signal", () => {
-  // Initial idle state
   assert.equal(shouldFocusComposerOnReply(null, null, 0, 0), false);
-  // New reply selected
   assert.equal(shouldFocusComposerOnReply(null, "m1", 0, 1), true);
   assert.equal(shouldFocusComposerOnReply(null, "m1", 0, 0), true);
-  // Switching to a different reply message
   assert.equal(shouldFocusComposerOnReply("m1", "m2", 1, 1), true);
-  // Re-clicking Reply on the same message bumps focusSignal
   assert.equal(shouldFocusComposerOnReply("m1", "m1", 1, 2), true);
-  // Unchanged re-render must not steal focus
   assert.equal(shouldFocusComposerOnReply("m1", "m1", 2, 2), false);
-  // Clearing reply or switching threads (signal unchanged) must not steal focus
   assert.equal(shouldFocusComposerOnReply("m1", null, 2, 2), false);
 });
 
@@ -109,19 +103,12 @@ test("shouldFocusComposerOnAttachments focuses on added or replaced attachments,
   const a2 = { id: "raw-2" };
   const a1Edited = { id: "raw-1" };
 
-  // Idle empty state
   assert.equal(shouldFocusComposerOnAttachments([], []), false);
-  // First image pasted / staged
   assert.equal(shouldFocusComposerOnAttachments([], [a1]), true);
-  // Unchanged array or copied wrapper with identical references must not re-focus
   assert.equal(shouldFocusComposerOnAttachments([a1], [a1]), false);
   assert.equal(shouldFocusComposerOnAttachments([a1], [...[a1]]), false);
-  // Adding a second image focuses composer
   assert.equal(shouldFocusComposerOnAttachments([a1], [a1, a2]), true);
-  // Removing one attachment must not steal focus
   assert.equal(shouldFocusComposerOnAttachments([a1, a2], [a2]), false);
-  // Clearing all attachments must not steal focus
   assert.equal(shouldFocusComposerOnAttachments([a2], []), false);
-  // Replacing an edited screenshot (same id, new object) focuses composer
   assert.equal(shouldFocusComposerOnAttachments([a1], [a1Edited]), true);
 });

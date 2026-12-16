@@ -1,5 +1,3 @@
-//! Comprehensive unit and end-to-end HTTP + WebSocket tests for `teza-hub`.
-
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -239,10 +237,6 @@ async fn set_group_members_via_api(
     );
 }
 
-// ============================================================================
-// Unit Tests
-// ============================================================================
-
 #[test]
 fn config_validation_redaction_and_cli_parsing() {
     let tmp = TempDirGuard::new("cfg");
@@ -283,22 +277,18 @@ fn config_validation_redaction_and_cli_parsing() {
     let CliAction::Run(cfg) = action else {
         panic!("expected CliAction::Run");
     };
-    // CLI flag wins over env var and JSON config
     assert_eq!(cfg.listen, "127.0.0.1:17889");
     assert_eq!(cfg.auth_mode, AuthMode::Challenge);
     assert!(cfg.e2ee_required);
     assert_eq!(cfg.allowed_origins, vec!["https://teza.internal".to_string()]);
-    // Debug must NEVER leak admin_bootstrap_token
     let dbg = format!("{cfg:?}");
     assert!(!dbg.contains("super_secret_bootstrap_value_1234"));
     assert!(dbg.contains("[REDACTED]"));
 
-    // Wildcard origin rejected
     let mut bad = cfg.clone();
     bad.allowed_origins = vec!["*".to_string()];
     assert!(bad.validate().is_err());
 
-    // Help action
     let help = parse_config_from_args_and_env(&["teza-hub".into(), "--help".into()], |_| None)
         .expect("parse --help");
     assert!(matches!(help, CliAction::ShowHelp));
@@ -314,7 +304,6 @@ fn package_archive_validation_and_security_guards() {
     assert!(validate_version("01.2.3").is_err());
     assert!(validate_version("1.2").is_err());
 
-    // 1. Valid STORED archive
     let pkg = make_test_package("vn.teza.overtime-register", "1.0.0", "group", "hello");
     let verified = inspect_teza_app_archive(&pkg, 10 * 1024 * 1024).expect("valid package");
     assert_eq!(verified.manifest.id, "vn.teza.overtime-register");
@@ -322,7 +311,6 @@ fn package_archive_validation_and_security_guards() {
     assert_eq!(verified.sha256, sha256_hex(&pkg));
     assert_eq!(verified.file_count, 2);
 
-    // 2. Valid DEFLATE-compressed archive
     let manifest_bytes = json!({
         "schemaVersion": 1,
         "id": "vn.teza.deflate-app",
@@ -342,7 +330,6 @@ fn package_archive_validation_and_security_guards() {
         inspect_teza_app_archive(&deflated_zip, 1024 * 1024).expect("valid deflated zip");
     assert_eq!(verified_deflate.manifest.id, "vn.teza.deflate-app");
 
-    // 3. Zip-slip traversal rejected
     let evil_slip = build_stored_zip(&[
         ("manifest.json", &manifest_bytes),
         ("index.html", html_bytes),
@@ -350,7 +337,6 @@ fn package_archive_validation_and_security_guards() {
     ]);
     assert!(inspect_teza_app_archive(&evil_slip, 1024 * 1024).is_err());
 
-    // 4. Forbidden executable extension rejected
     let evil_exe = build_stored_zip(&[
         ("manifest.json", &manifest_bytes),
         ("index.html", html_bytes),
@@ -358,13 +344,10 @@ fn package_archive_validation_and_security_guards() {
     ]);
     assert!(inspect_teza_app_archive(&evil_exe, 1024 * 1024).is_err());
 
-    // 5. Missing entry file rejected
     let missing_entry = build_stored_zip(&[("manifest.json", &manifest_bytes)]);
     assert!(inspect_teza_app_archive(&missing_entry, 1024 * 1024).is_err());
 
-    // 6. Corrupted CRC-32 rejected
     let mut bad_crc = pkg.clone();
-    // Flip a byte inside index.html content
     let html_pos = bad_crc
         .windows(5)
         .position(|w| w == b"hello")
@@ -372,13 +355,11 @@ fn package_archive_validation_and_security_guards() {
     bad_crc[html_pos] = b'H';
     assert!(inspect_teza_app_archive(&bad_crc, 1024 * 1024).is_err());
 
-    // 7. Unix symlink entry rejected
     let mut symlink_zip = build_stored_zip(&[
         ("manifest.json", &manifest_bytes),
         ("index.html", html_bytes),
         ("link.txt", b"/etc/passwd"),
     ]);
-    // Patch external_attr of the 3rd central directory entry from 0o100644<<16 to 0o120777<<16 (symlink)
     let link_cd_sig = 0x0201_4b50u32.to_le_bytes();
     let cd_positions: Vec<usize> = symlink_zip
         .windows(4)
@@ -390,7 +371,6 @@ fn package_archive_validation_and_security_guards() {
     symlink_zip[third_cd + 38..third_cd + 42].copy_from_slice(&(0o120777u32 << 16).to_le_bytes());
     assert!(inspect_teza_app_archive(&symlink_zip, 1024 * 1024).is_err());
 
-    // 8. DEFLATE zip-bomb expanding past max_package_bytes rejected
     let big_zero_payload = vec![b'A'; 128 * 1024];
     let zip_bomb = build_deflated_zip(&[
         ("manifest.json", &manifest_bytes),
@@ -399,7 +379,6 @@ fn package_archive_validation_and_security_guards() {
     assert!(zip_bomb.len() < 4096, "deflated bomb should be tiny on wire");
     assert!(inspect_teza_app_archive(&zip_bomb, 16 * 1024).is_err());
 
-    // 9. P1-2: Case-insensitive path collision rejected (Windows/macOS safety)
     let case_collide = build_stored_zip(&[
         ("manifest.json", &manifest_bytes),
         ("index.html", html_bytes),
@@ -407,7 +386,6 @@ fn package_archive_validation_and_security_guards() {
     ]);
     assert!(inspect_teza_app_archive(&case_collide, 1024 * 1024).is_err());
 
-    // 10. P1-2: Non-HTML manifest.entry rejected
     let bad_entry_manifest = json!({
         "schemaVersion": 1,
         "id": "vn.teza.bad-entry",
@@ -424,7 +402,6 @@ fn package_archive_validation_and_security_guards() {
     ]);
     assert!(inspect_teza_app_archive(&bad_entry_zip, 1024 * 1024).is_err());
 
-    // 11. P1-2: Unknown manifest permission rejected
     let bad_perm_manifest = json!({
         "schemaVersion": 1,
         "id": "vn.teza.bad-perm",
@@ -442,7 +419,6 @@ fn package_archive_validation_and_security_guards() {
     ]);
     assert!(inspect_teza_app_archive(&bad_perm_zip, 1024 * 1024).is_err());
 
-    // 12. P1-2: networkAllowlist HTTPS-only & SSRF/traversal validation parity
     assert!(validate_network_allowlist_entry("https://api.example.com/v1/").is_ok());
     assert!(validate_network_allowlist_entry("https://hooks.company.com:8443/teza").is_ok());
     for bad_url in [
@@ -482,7 +458,7 @@ fn build_deflated_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&8u16.to_le_bytes()); // DEFLATE
+        out.extend_from_slice(&8u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
@@ -600,7 +576,6 @@ fn db_wal_mode_and_approved_sha256_immutability_trigger() {
     })
     .expect("insert approved binding");
 
-    // Attempting to replace approved binding with different SHA-256 must fail
     let conflict = db.submit_group_binding(SubmitGroupBindingInput {
         group_id: "g_lock".into(),
         app_id: "vn.teza.locktest".into(),
@@ -614,7 +589,6 @@ fn db_wal_mode_and_approved_sha256_immutability_trigger() {
     });
     assert!(conflict.is_err());
 
-    // Even direct SQL UPDATE on approved row (mutating sha256 OR downgrading status) is blocked by SQLite trigger!
     let raw_conn = rusqlite::Connection::open(&db_path).expect("open raw conn");
     let sql_err = raw_conn
         .execute(
@@ -640,23 +614,17 @@ fn db_wal_mode_and_approved_sha256_immutability_trigger() {
     );
 }
 
-// ============================================================================
-// End-to-End Live HTTP + WebSocket Integration Tests (127.0.0.1:0)
-// ============================================================================
-
 #[tokio::test]
 async fn e2e_store_publish_registry_and_sha256_package_download() {
     let tmp = TempDirGuard::new("e2e_store");
     let (hub, admin_token) = spawn_test_hub(&tmp, |_| {}).await;
     let addr = hub.local_addr();
 
-    // 1. Health check
     let health = send_http(addr, "GET", "/v1/health", &[], &[]).await;
     assert_eq!(health.status, 200);
     assert_eq!(health.json()["ok"], true);
     assert_eq!(health.json()["service"], "teza-hub");
 
-    // 2. Provision non-admin member; verify non-admin CANNOT publish to Store (403)
     let member_token = create_user_via_api(addr, &admin_token, "u_member", "Member", false).await;
     let pkg_bytes = make_test_package("vn.teza.overtime-register", "1.0.0", "group", "v1-store");
     let pkg_sha = sha256_hex(&pkg_bytes);
@@ -680,7 +648,6 @@ async fn e2e_store_publish_registry_and_sha256_package_download() {
     .await;
     assert_eq!(denied.status, 403);
 
-    // 3. System admin with wrong declared SHA-256 gets 409
     let admin_auth = format!("Bearer {admin_token}");
     let wrong_sha_body = json!({
         "sha256": "0".repeat(64),
@@ -698,7 +665,6 @@ async fn e2e_store_publish_registry_and_sha256_package_download() {
     .await;
     assert_eq!(mismatch.status, 409);
 
-    // 4. System admin publishes valid package -> 201 Created
     let published = send_http(
         addr,
         "POST",
@@ -710,7 +676,6 @@ async fn e2e_store_publish_registry_and_sha256_package_download() {
     assert_eq!(published.status, 201, "publish failed: {:?}", published.json());
     assert_eq!(published.json()["package"]["sha256"], pkg_sha);
 
-    // 5. Re-publishing same (app_id, version) with different bytes rejected (409)
     let tampered_pkg = make_test_package("vn.teza.overtime-register", "1.0.0", "group", "v1-evil");
     let republish_body = json!({
         "category": "hr",
@@ -727,7 +692,6 @@ async fn e2e_store_publish_registry_and_sha256_package_download() {
     .await;
     assert_eq!(republish_conflict.status, 409);
 
-    // 6. Fetch registry.json (public read) & verify entry + category filter
     let reg = send_http(addr, "GET", "/v1/store/registry.json?category=hr", &[], &[]).await;
     assert_eq!(reg.status, 200);
     let reg_json = reg.json();
@@ -738,14 +702,12 @@ async fn e2e_store_publish_registry_and_sha256_package_download() {
     assert_eq!(apps[0]["sha256"], pkg_sha);
     let dl_path = apps[0]["downloadPath"].as_str().unwrap();
 
-    // 7. Download package bytes & verify exact SHA-256
     let dl = send_http(addr, "GET", dl_path, &[], &[]).await;
     assert_eq!(dl.status, 200);
     assert_eq!(dl.headers.get("x-teza-sha256").map(String::as_str), Some(pkg_sha.as_str()));
     assert_eq!(sha256_hex(&dl.body), pkg_sha);
     assert_eq!(dl.body, pkg_bytes);
 
-    // 8. Disk tampering detected on download -> 500 integrity error (never serves tampered bytes)
     let stored_disk = tmp
         .path
         .join("packages")
@@ -756,7 +718,6 @@ async fn e2e_store_publish_registry_and_sha256_package_download() {
     let tampered_dl = send_http(addr, "GET", dl_path, &[], &[]).await;
     assert_eq!(tampered_dl.status, 500);
 
-    // Verify plaintext bootstrap token is NEVER stored in hub_users
     let admin_row = hub.db().get_user(SYSTEM_ADMIN_UID).unwrap().unwrap();
     assert_eq!(admin_row.token_hash, hash_token(&admin_token));
     assert_ne!(admin_row.token_hash, admin_token);
@@ -779,7 +740,6 @@ async fn e2e_group_approval_workflow_sha256_lock_and_audit_log() {
     let other_auth = format!("Bearer {other_token}");
     let admin_auth = format!("Bearer {admin_token}");
 
-    // Assign u_gadmin as admin of g_overtime and enroll u_member & u_other as group members
     let set_admins = send_http(
         addr,
         "PUT",
@@ -793,7 +753,6 @@ async fn e2e_group_approval_workflow_sha256_lock_and_audit_log() {
     assert_eq!(set_admins.status, 200);
     set_group_members_via_api(addr, &admin_token, "g_overtime", &["u_member", "u_other"]).await;
 
-    // 1. Member submits package -> status == "pending"
     let pkg_v1 = make_test_package("vn.teza.overtime-register", "1.0.0", "group", "ot-v1");
     let pkg_v1_sha = sha256_hex(&pkg_v1);
     let submit_body = json!({
@@ -812,7 +771,6 @@ async fn e2e_group_approval_workflow_sha256_lock_and_audit_log() {
     assert_eq!(sub_resp.json()["binding"]["status"], "pending");
     assert_eq!(sub_resp.json()["binding"]["sha256"], pkg_v1_sha);
 
-    // 2. Unrelated member cannot download unapproved package (403); admin CAN download for preview (200)
     let dl_url = "/v1/groups/g_overtime/apps/vn.teza.overtime-register/1.0.0.teza-app";
     let dl_other = send_http(addr, "GET", dl_url, &[("Authorization", &other_auth)], &[]).await;
     assert_eq!(dl_other.status, 403);
@@ -820,7 +778,6 @@ async fn e2e_group_approval_workflow_sha256_lock_and_audit_log() {
     assert_eq!(dl_admin.status, 200);
     assert_eq!(dl_admin.body, pkg_v1);
 
-    // 3. Member CANNOT self-approve -> 403 Forbidden
     let self_approve = send_http(
         addr,
         "POST",
@@ -838,7 +795,6 @@ async fn e2e_group_approval_workflow_sha256_lock_and_audit_log() {
     .await;
     assert_eq!(self_approve.status, 403);
 
-    // 4. Admin tries to approve with WRONG SHA-256 -> 409 Conflict
     let wrong_sha_approve = send_http(
         addr,
         "POST",
@@ -857,7 +813,6 @@ async fn e2e_group_approval_workflow_sha256_lock_and_audit_log() {
     assert_eq!(wrong_sha_approve.status, 409);
     assert_eq!(wrong_sha_approve.json()["error"], "sha256_mismatch");
 
-    // 5. Admin approves with EXACT SHA-256 -> 200 OK
     let approve_ok = send_http(
         addr,
         "POST",
@@ -877,12 +832,10 @@ async fn e2e_group_approval_workflow_sha256_lock_and_audit_log() {
     assert_eq!(approve_ok.json()["binding"]["status"], "approved");
     assert_eq!(approve_ok.json()["binding"]["approved_by"], "u_gadmin");
 
-    // 6. Now any member can download the approved package with verified SHA-256
     let dl_after = send_http(addr, "GET", dl_url, &[("Authorization", &other_auth)], &[]).await;
     assert_eq!(dl_after.status, 200);
     assert_eq!(sha256_hex(&dl_after.body), pkg_v1_sha);
 
-    // 7. Tampering attempt: re-submitting same (app_id, version) with different bytes rejected (409)
     let pkg_tampered = make_test_package("vn.teza.overtime-register", "1.0.0", "group", "TAMPERED");
     let tamper_resp = send_http(
         addr,
@@ -897,7 +850,6 @@ async fn e2e_group_approval_workflow_sha256_lock_and_audit_log() {
     assert_eq!(tamper_resp.status, 409);
     assert_eq!(tamper_resp.json()["error"], "sha256_immutable");
 
-    // 7b. P1-1: Cannot downgrade an already-approved binding to rejected via review(approve: false) -> 409
     let downgrade_resp = send_http(
         addr,
         "POST",
@@ -917,7 +869,6 @@ async fn e2e_group_approval_workflow_sha256_lock_and_audit_log() {
     assert_eq!(downgrade_resp.status, 409);
     assert_eq!(downgrade_resp.json()["error"], "sha256_immutable");
 
-    // 8. Admin direct submit of a new app -> immediately approved!
     let pkg_v2 = make_test_package("vn.teza.lunch-order", "1.0.0", "group", "lunch");
     let admin_sub = send_http(
         addr,
@@ -932,7 +883,6 @@ async fn e2e_group_approval_workflow_sha256_lock_and_audit_log() {
     assert_eq!(admin_sub.status, 200);
     assert_eq!(admin_sub.json()["binding"]["status"], "approved");
 
-    // 9. List apps returns both approved apps
     let list = send_http(
         addr,
         "GET",
@@ -944,7 +894,6 @@ async fn e2e_group_approval_workflow_sha256_lock_and_audit_log() {
     assert_eq!(list.status, 200);
     assert_eq!(list.json()["apps"].as_array().unwrap().len(), 2);
 
-    // 10. Audit Log recorded all privileged actions & denied attempts
     let audit = send_http(
         addr,
         "GET",
@@ -968,7 +917,6 @@ async fn e2e_group_approval_workflow_sha256_lock_and_audit_log() {
     assert!(actions.contains(&"group.app.submit_immutable_conflict"));
     assert!(actions.contains(&"group.app.submit_approved"));
 
-    // 11. Member cannot delete (403); Admin deletes successfully (200)
     let del_denied = send_http(
         addr,
         "DELETE",
@@ -1004,7 +952,6 @@ async fn e2e_group_db_crud_e2ee_passthrough_and_ws_realtime_broadcast() {
     set_group_members_via_api(addr, &sys_token, "g_team", &["u_alice", "u_bob"]).await;
     let alice_auth = format!("Bearer {alice_token}");
 
-    // 1. Bob connects to WebSocket subscribed to g_team
     let ws_url = format!("ws://127.0.0.1:{}/v1/ws?groups=g_team", addr.port());
     let mut ws_req = ws_url.into_client_request().expect("build ws request");
     ws_req.headers_mut().insert(
@@ -1027,7 +974,6 @@ async fn e2e_group_db_crud_e2ee_passthrough_and_ws_realtime_broadcast() {
     assert_eq!(welcome["uid"], "u_bob");
     assert_eq!(welcome["groups"], json!(["g_team"]));
 
-    // 2. Alice upserts plain JSON GroupDB record -> Bob receives real-time WS broadcast
     let put_plain = send_http(
         addr,
         "PUT",
@@ -1058,7 +1004,6 @@ async fn e2e_group_db_crud_e2ee_passthrough_and_ws_realtime_broadcast() {
     assert_eq!(ev1["actor_uid"], "u_alice");
     assert_eq!(ev1["payload"]["hours"], 2.5);
 
-    // 3. Alice upserts E2EE ciphertext envelope -> stored & broadcast verbatim (zero-knowledge)
     let e2ee_envelope = json!({
         "e2ee": true,
         "alg": "AES-256-GCM",
@@ -1090,7 +1035,6 @@ async fn e2e_group_db_crud_e2ee_passthrough_and_ws_realtime_broadcast() {
     assert_eq!(ev2["is_encrypted"], true);
     assert_eq!(ev2["payload"], e2ee_envelope);
 
-    // 4. List GroupDB records returns both req_1 and req_2
     let list_resp = send_http(
         addr,
         "GET",
@@ -1103,7 +1047,6 @@ async fn e2e_group_db_crud_e2ee_passthrough_and_ws_realtime_broadcast() {
     let recs = list_resp.json()["records"].as_array().unwrap().clone();
     assert_eq!(recs.len(), 2);
 
-    // 5. Delete req_1 -> soft deleted, excluded from default list, broadcast over WS
     let del_resp = send_http(
         addr,
         "DELETE",
@@ -1152,7 +1095,6 @@ async fn e2e_group_db_crud_e2ee_passthrough_and_ws_realtime_broadcast() {
         2
     );
 
-    // 6. Submitting a group app broadcasts `groupApps:changed` to Bob
     let pkg = make_test_package("vn.teza.overtime-register", "1.0.0", "group", "ws-app");
     let sub = send_http(
         addr,
@@ -1179,7 +1121,6 @@ async fn e2e_group_db_crud_e2ee_passthrough_and_ws_realtime_broadcast() {
     assert_eq!(ev4["app_id"], "vn.teza.overtime-register");
     assert_eq!(ev4["status"], "pending");
 
-    // 7. Interactive WS ping/pong & dynamic subscribe
     bob_ws
         .send(Message::Text(json!({ "op": "ping" }).to_string()))
         .await
@@ -1210,7 +1151,6 @@ async fn e2e_e2ee_required_enforces_ciphertext_envelopes() {
     set_group_members_via_api(addr, &sys_token, "g_sec", &["u_sec"]).await;
     let auth = format!("Bearer {user_token}");
 
-    // Plaintext rejected
     let plain = send_http(
         addr,
         "PUT",
@@ -1222,7 +1162,6 @@ async fn e2e_e2ee_required_enforces_ciphertext_envelopes() {
     assert_eq!(plain.status, 400);
     assert_eq!(plain.json()["error"], "e2ee_required");
 
-    // Malformed E2EE envelope (missing ciphertext) rejected
     let malformed = send_http(
         addr,
         "PUT",
@@ -1236,7 +1175,6 @@ async fn e2e_e2ee_required_enforces_ciphertext_envelopes() {
     assert_eq!(malformed.status, 400);
     assert_eq!(malformed.json()["error"], "invalid_e2ee_envelope");
 
-    // Valid E2EE envelope accepted
     let ok = send_http(
         addr,
         "PUT",
@@ -1274,7 +1212,6 @@ async fn e2e_challenge_response_one_time_group_verification() {
     let deputy_auth = format!("Bearer {deputy_token}");
     let attacker_auth = format!("Bearer {attacker_token}");
 
-    // 1. Request one-time challenge code
     let ch = send_http(
         addr,
         "POST",
@@ -1290,13 +1227,11 @@ async fn e2e_challenge_response_one_time_group_verification() {
         .to_string();
     assert!(code.starts_with("TEZA-HUB-VERIFY-"));
 
-    // 1b. P0-2: DB stores SHA-256 hash + requester_uid, NEVER plaintext challenge_code
     let grp_row = hub.db().get_group("g_chal").unwrap().unwrap();
     assert_eq!(grp_row.challenge_code_hash.as_deref(), Some(hash_token(&code).as_str()));
     assert_ne!(grp_row.challenge_code_hash.as_deref(), Some(code.as_str()));
     assert_eq!(grp_row.challenge_requester_uid.as_deref(), Some("u_owner"));
 
-    // 1c. P0-2: Unverified race/overwrite blocked (409) & attacker cannot steal posted challenge (403)
     let overwrite_race = send_http(
         addr,
         "POST",
@@ -1317,7 +1252,6 @@ async fn e2e_challenge_response_one_time_group_verification() {
     .await;
     assert_eq!(steal_unverified.status, 403);
 
-    // 2. Wrong challenge code rejected (403)
     let bad_verify = send_http(
         addr,
         "POST",
@@ -1330,7 +1264,6 @@ async fn e2e_challenge_response_one_time_group_verification() {
     .await;
     assert_eq!(bad_verify.status, 403);
 
-    // 3. Exact challenge code verifies group & promotes owner + deputy admin
     let ok_verify = send_http(
         addr,
         "POST",
@@ -1349,7 +1282,6 @@ async fn e2e_challenge_response_one_time_group_verification() {
     assert_eq!(ok_verify.json()["group"]["verified_owner_uid"], "u_owner");
     assert_eq!(ok_verify.json()["group"]["admin_uids"], json!(["u_deputy"]));
 
-    // 4. Replaying the same challenge code MUST fail (strictly 1-time use -> 409)
     let replay = send_http(
         addr,
         "POST",
@@ -1360,7 +1292,6 @@ async fn e2e_challenge_response_one_time_group_verification() {
     .await;
     assert_eq!(replay.status, 409);
 
-    // 5. Attacker cannot hijack already-verified group by requesting a new challenge (403)
     let hijack = send_http(
         addr,
         "POST",
@@ -1371,7 +1302,6 @@ async fn e2e_challenge_response_one_time_group_verification() {
     .await;
     assert_eq!(hijack.status, 403);
 
-    // 5b. P0-2: Even when verified owner initiates a re-challenge and posts code, attacker CANNOT hijack via /verify!
     let re_ch = send_http(
         addr,
         "POST",
@@ -1392,12 +1322,10 @@ async fn e2e_challenge_response_one_time_group_verification() {
     )
     .await;
     assert_eq!(hijack_verified.status, 403);
-    // Group owner & admin list remain completely intact
     let after_hijack = hub.db().get_group("g_chal").unwrap().unwrap();
     assert_eq!(after_hijack.verified_owner_uid, "u_owner");
     assert_eq!(after_hijack.admin_uids, vec!["u_deputy".to_string()]);
 
-    // 5c. P0-2: 5 failed guesses invalidate the active challenge (6th try with real code -> 409)
     for _ in 0..5 {
         let wrong = send_http(
             addr,
@@ -1421,7 +1349,6 @@ async fn e2e_challenge_response_one_time_group_verification() {
     .await;
     assert_eq!(after_lockout.status, 409);
 
-    // 5d. P1-1: Deputy admin CANNOT hijack verified_owner_uid via PUT /admins (403) OR re-challenge!
     let deputy_takeover = send_http(
         addr,
         "PUT",
@@ -1455,7 +1382,6 @@ async fn e2e_challenge_response_one_time_group_verification() {
     )
     .await;
     assert_eq!(dep_verify_owner.status, 403);
-    // Deputy omitting owner_uid preserves original verified_owner_uid
     let dep_verify_preserve = send_http(
         addr,
         "POST",
@@ -1472,7 +1398,6 @@ async fn e2e_challenge_response_one_time_group_verification() {
         "u_owner"
     );
 
-    // 6. Verified deputy admin can submit & auto-approve immediately
     let pkg = make_test_package("vn.teza.verified-app", "1.0.0", "group", "ok");
     let sub = send_http(
         addr,
@@ -1501,11 +1426,9 @@ async fn e2e_security_hardening_unauthorized_oversized_host_and_origin() {
     let user_token = create_user_via_api(addr, &sys_token, "u_sec2", "Sec 2", false).await;
     let auth = format!("Bearer {user_token}");
 
-    // 1. Missing auth -> 401
     let no_auth = send_http(addr, "GET", "/v1/groups/g1/apps", &[], &[]).await;
     assert_eq!(no_auth.status, 401);
 
-    // 2. Invalid Bearer token -> 401
     let bad_auth = send_http(
         addr,
         "GET",
@@ -1516,7 +1439,6 @@ async fn e2e_security_hardening_unauthorized_oversized_host_and_origin() {
     .await;
     assert_eq!(bad_auth.status, 401);
 
-    // 3. Unauthenticated WebSocket upgrade -> 401
     let ws_no_auth = send_http(
         addr,
         "GET",
@@ -1532,7 +1454,6 @@ async fn e2e_security_hardening_unauthorized_oversized_host_and_origin() {
     .await;
     assert_eq!(ws_no_auth.status, 401);
 
-    // 4. Oversized body (> max_body_bytes = 2048) -> 413 Payload Too Large
     let big_body = format!("{{\"pad\":\"{}\"}}", "X".repeat(4096));
     let too_big = send_http(
         addr,
@@ -1544,7 +1465,6 @@ async fn e2e_security_hardening_unauthorized_oversized_host_and_origin() {
     .await;
     assert_eq!(too_big.status, 413);
 
-    // 5. Oversized headers (> 8 KiB) -> 431
     let huge_hdr = "A".repeat(9000);
     let too_big_hdr = send_http(
         addr,
@@ -1556,7 +1476,6 @@ async fn e2e_security_hardening_unauthorized_oversized_host_and_origin() {
     .await;
     assert_eq!(too_big_hdr.status, 431);
 
-    // 6. Transfer-Encoding rejected (501)
     let te_resp = send_http(
         addr,
         "POST",
@@ -1567,7 +1486,6 @@ async fn e2e_security_hardening_unauthorized_oversized_host_and_origin() {
     .await;
     assert_eq!(te_resp.status, 501);
 
-    // 7. Duplicate Authorization header rejected (400)
     let dup_hdr = send_http(
         addr,
         "GET",
@@ -1578,7 +1496,6 @@ async fn e2e_security_hardening_unauthorized_oversized_host_and_origin() {
     .await;
     assert_eq!(dup_hdr.status, 400);
 
-    // 8. DNS rebinding Host rejected (403)
     let evil_host = send_http(
         addr,
         "GET",
@@ -1589,7 +1506,6 @@ async fn e2e_security_hardening_unauthorized_oversized_host_and_origin() {
     .await;
     assert_eq!(evil_host.status, 403);
 
-    // 9. Forbidden browser Origin rejected (403) when allowed_origins is empty
     let evil_origin = send_http(
         addr,
         "GET",
@@ -1600,7 +1516,6 @@ async fn e2e_security_hardening_unauthorized_oversized_host_and_origin() {
     .await;
     assert_eq!(evil_origin.status, 403);
 
-    // 10. Plain GET /v1/ws without WebSocket upgrade headers -> 426 Upgrade Required
     let ws_no_upgrade = send_http(
         addr,
         "GET",
@@ -1616,7 +1531,6 @@ async fn e2e_security_hardening_unauthorized_oversized_host_and_origin() {
 
 #[tokio::test]
 async fn e2e_minisign_policy_cors_allowlist_raw_binary_upload_and_reject_resubmit() {
-    // 1. Official Minisign verification test vector passes & rejects tampered payload
     let pubkey = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
     let valid_sig = "untrusted comment: signature from minisign secret key\n\
 RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n\
@@ -1625,7 +1539,6 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     verify_minisign_signature(pubkey, valid_sig, b"test").expect("valid minisign vector");
     assert!(verify_minisign_signature(pubkey, valid_sig, b"tampered").is_err());
 
-    // 2. Hub enforcing Minisign public key + explicit CORS allowed_origins
     let tmp = TempDirGuard::new("e2e_cors_minisign");
     let (hub, sys_token) = spawn_test_hub(&tmp, |cfg| {
         cfg.allowed_origins = vec!["https://teza.company.local".to_string()];
@@ -1635,7 +1548,6 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     let addr = hub.local_addr();
     let sys_auth = format!("Bearer {sys_token}");
 
-    // CORS preflight for allowlisted origin -> 204 with exact origin (never *)
     let preflight = send_http(
         addr,
         "OPTIONS",
@@ -1653,7 +1565,6 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
         Some("https://teza.company.local")
     );
 
-    // Non-allowlisted origin still blocked (403)
     let bad_origin = send_http(
         addr,
         "GET",
@@ -1664,7 +1575,6 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     .await;
     assert_eq!(bad_origin.status, 403);
 
-    // Store publish without Minisign signature rejected when store_minisign_public_key is set
     let pkg = make_test_package("vn.teza.signed-demo", "1.0.0", "group", "v1");
     let unsigned_pub = send_http(
         addr,
@@ -1679,7 +1589,6 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     assert_eq!(unsigned_pub.status, 400);
     assert_eq!(unsigned_pub.json()["error"], "missing_minisign_signature");
 
-    // Forged Minisign signature rejected
     let forged_pub = send_http(
         addr,
         "POST",
@@ -1696,7 +1605,6 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     assert_eq!(forged_pub.status, 400);
     assert_eq!(forged_pub.json()["error"], "invalid_minisign_signature");
 
-    // 3. Raw binary upload (`application/octet-stream`) + Admin reject + member resubmit
     let member_token = create_user_via_api(addr, &sys_token, "u_dev", "Dev", false).await;
     set_group_members_via_api(addr, &sys_token, "g_bin", &["u_dev"]).await;
     let member_auth = format!("Bearer {member_token}");
@@ -1717,7 +1625,6 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     assert_eq!(bin_sub.status, 200);
     assert_eq!(bin_sub.json()["binding"]["status"], "pending");
 
-    // System admin rejects with reason; approved_by MUST remain null on rejected bindings (P1-1)
     let rej = send_http(
         addr,
         "POST",
@@ -1739,7 +1646,6 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     assert!(rej.json()["binding"]["approved_by"].is_null());
     assert_eq!(rej.json()["binding"]["reject_reason"], "Please include app icon");
 
-    // Member can resubmit fixed build for rejected version (not yet approved!)
     let pkg_fixed = make_test_package("vn.teza.signed-demo", "1.0.0", "group", "v1-fixed");
     let fixed_sha = sha256_hex(&pkg_fixed);
     let resub = send_http(
@@ -1778,7 +1684,6 @@ async fn e2e_group_membership_tenant_isolation_http_and_ws() {
     let alice_auth = format!("Bearer {alice_token}");
     let outsider_auth = format!("Bearer {outsider_token}");
 
-    // Configure g_priv: owner u_admin, members u_alice & u_bob (u_outsider NOT a member!)
     let set_admins = send_http(
         addr,
         "PUT",
@@ -1792,7 +1697,6 @@ async fn e2e_group_membership_tenant_isolation_http_and_ws() {
     assert_eq!(set_admins.status, 200);
     set_group_members_via_api(addr, &admin_token, "g_priv", &["u_alice", "u_bob"]).await;
 
-    // Non-admin / outsider cannot modify group members (403)
     let self_add = send_http(
         addr,
         "PUT",
@@ -1803,7 +1707,6 @@ async fn e2e_group_membership_tenant_isolation_http_and_ws() {
     .await;
     assert_eq!(self_add.status, 403);
 
-    // Admin installs an approved private group app and Alice writes a private GroupDB record
     let pkg = make_test_package("vn.teza.private-app", "1.0.0", "group", "secret-app");
     let sub_ok = send_http(
         addr,
@@ -1828,7 +1731,6 @@ async fn e2e_group_membership_tenant_isolation_http_and_ws() {
     .await;
     assert_eq!(put_ok.status, 200);
 
-    // 1. Cross-group HTTP isolation: outsider gets 403 on EVERY group endpoint
     assert_eq!(
         send_http(
             addr,
@@ -1841,7 +1743,6 @@ async fn e2e_group_membership_tenant_isolation_http_and_ws() {
         .status,
         403
     );
-    // Submit rejects non-member with 403 BEFORE archive/JSON parsing (even invalid body -> 403, not 400!)
     assert_eq!(
         send_http(
             addr,
@@ -1854,7 +1755,6 @@ async fn e2e_group_membership_tenant_isolation_http_and_ws() {
         .status,
         403
     );
-    // Even approved private group packages cannot be downloaded by non-members
     assert_eq!(
         send_http(
             addr,
@@ -1928,7 +1828,6 @@ async fn e2e_group_membership_tenant_isolation_http_and_ws() {
         403
     );
 
-    // 2. WebSocket isolation: outsider denied on both initial ?groups= AND dynamic subscribe, with ZERO event leakage
     let ws_url_out = format!("ws://127.0.0.1:{}/v1/ws?groups=g_priv", addr.port());
     let mut out_req = ws_url_out.into_client_request().unwrap();
     out_req.headers_mut().insert(
@@ -1953,7 +1852,6 @@ async fn e2e_group_membership_tenant_isolation_http_and_ws() {
     assert_eq!(out_welcome["groups"], json!([]));
     assert_eq!(out_welcome["denied_groups"], json!(["g_priv"]));
 
-    // Dynamic subscribe attempt also denied
     outsider_ws
         .send(Message::Text(
             json!({ "op": "subscribe", "group_id": "g_priv" }).to_string(),
@@ -1974,7 +1872,6 @@ async fn e2e_group_membership_tenant_isolation_http_and_ws() {
     assert_eq!(sub_reply["groups"], json!([]));
     assert_eq!(sub_reply["denied_groups"], json!(["g_priv"]));
 
-    // 3. Live WS revocation: Bob subscribes while member, receives event 1, gets removed, receives ZERO further events!
     let ws_url_bob = format!("ws://127.0.0.1:{}/v1/ws?groups=g_priv", addr.port());
     let mut bob_req = ws_url_bob.into_client_request().unwrap();
     bob_req.headers_mut().insert(
@@ -1996,7 +1893,6 @@ async fn e2e_group_membership_tenant_isolation_http_and_ws() {
     .unwrap();
     assert_eq!(bob_welcome["groups"], json!(["g_priv"]));
 
-    // Alice writes record 2 -> Bob receives it; Outsider receives NOTHING
     let put2 = send_http(
         addr,
         "PUT",
@@ -2020,7 +1916,6 @@ async fn e2e_group_membership_tenant_isolation_http_and_ws() {
     assert_eq!(bob_ev1["event"], "groupDb:changed");
     assert_eq!(bob_ev1["record_id"], "s2");
 
-    // Verify Outsider received ZERO events by sending ping and confirming next frame is strictly pong
     outsider_ws
         .send(Message::Text(json!({ "op": "ping" }).to_string()))
         .await
@@ -2037,7 +1932,6 @@ async fn e2e_group_membership_tenant_isolation_http_and_ws() {
     .unwrap();
     assert_eq!(out_next["event"], "pong");
 
-    // Now revoke Bob's membership via PUT /members { remove: ["u_bob"] }
     let revoke_bob = send_http(
         addr,
         "PUT",
@@ -2048,7 +1942,6 @@ async fn e2e_group_membership_tenant_isolation_http_and_ws() {
     .await;
     assert_eq!(revoke_bob.status, 200);
 
-    // Alice writes sensitive record 3 -> Bob receives ONLY revocation notice (NEVER the payload!)
     let put3 = send_http(
         addr,
         "PUT",
@@ -2074,7 +1967,6 @@ async fn e2e_group_membership_tenant_isolation_http_and_ws() {
     assert_eq!(bob_next["reason"], "membership_revoked");
     assert_eq!(bob_next["group_id"], "g_priv");
 
-    // Audit log recorded cross-group denials
     let audit = send_http(
         addr,
         "GET",
@@ -2112,7 +2004,6 @@ async fn e2e_group_db_list_cursor_pagination_with_updated_at_ties() {
     set_group_members_via_api(addr, &sys_token, "g_page", &["u_pager"]).await;
     let user_auth = format!("Bearer {user_token}");
 
-    // Seed 12 records via HTTP PUT.
     for idx in 1..=12usize {
         let rid = format!("rec_{idx:02}");
         let put = send_http(
@@ -2126,9 +2017,6 @@ async fn e2e_group_db_list_cursor_pagination_with_updated_at_ties() {
         assert_eq!(put.status, 200, "put {rid} failed: {:?}", put.json());
     }
 
-    // Force deterministic updated_at timestamps with ties straddling BOTH page boundaries
-    // (limit=5: page 1 ends on rec_05 @ 2000 while rec_06..rec_07 also have 2000;
-    // page 2 ends on rec_10 @ 3000 while rec_11 also has 3000).
     let forced_ts: [(&str, i64); 12] = [
         ("rec_01", 1_000),
         ("rec_02", 1_000),
@@ -2159,7 +2047,6 @@ async fn e2e_group_db_list_cursor_pagination_with_updated_at_ties() {
         }
     }
 
-    // Walk all 3 pages with limit=5 using (after_updated_at, after_record_id).
     let mut collected_ids: Vec<String> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut cursor: Option<(i64, String)> = None;
@@ -2201,7 +2088,6 @@ async fn e2e_group_db_list_cursor_pagination_with_updated_at_ties() {
     let expected_ids: Vec<String> = (1..=12).map(|i| format!("rec_{i:02}")).collect();
     assert_eq!(collected_ids, expected_ids);
 
-    // Backward-compatible request without cursor params still returns all 12 in order.
     let all_resp = send_http(
         addr,
         "GET",
@@ -2219,7 +2105,6 @@ async fn e2e_group_db_list_cursor_pagination_with_updated_at_ties() {
         .collect();
     assert_eq!(all_ids, expected_ids);
 
-    // after_updated_at without after_record_id returns strictly newer records (> 2000).
     let ts_only = send_http(
         addr,
         "GET",
@@ -2237,7 +2122,6 @@ async fn e2e_group_db_list_cursor_pagination_with_updated_at_ties() {
         .collect();
     assert_eq!(ts_only_ids, vec!["rec_08", "rec_09", "rec_10", "rec_11", "rec_12"]);
 
-    // Malformed cursor query params return 400.
     let bad_ts = send_http(
         addr,
         "GET",

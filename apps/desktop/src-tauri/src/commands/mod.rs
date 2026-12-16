@@ -1,5 +1,3 @@
-//! Domain-grouped Tauri IPC command modules.
-
 pub(crate) mod ai;
 pub(crate) mod call;
 pub(crate) mod chat;

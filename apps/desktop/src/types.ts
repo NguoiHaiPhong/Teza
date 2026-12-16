@@ -369,7 +369,7 @@ export interface StickerItem {
   total_frames?: number;
   duration?: number;
   fkey?: number;
-  ext?: number; // 0=PNG, 1=JPG, 2=WEBP
+  ext?: number;
 }
 
 export interface StickerCategoryDto {
@@ -1427,8 +1427,6 @@ export type {
   DraftTranslationResultDto as DraftTranslationResult,
 } from "./utils/draftTranslate";
 
-// ==================== Teza Mini Apps (Phase 1 + Phase 2) ====================
-
 export type MiniAppScope = "personal" | "group" | "both";
 export type MiniAppPlacement = "side-panel" | "full";
 export type MiniAppPermissionDecision = "allow" | "deny" | "prompt" | "ask";
@@ -1583,8 +1581,6 @@ export interface MiniAppForwardedMessagePayload {
   attachment_name?: string | null;
 }
 
-// ==================== Teza Mini Apps (Phases 3, 4 & 5) ====================
-
 export type MiniAppStoreCategory = "personal" | "group" | "hr" | "business" | "utility";
 
 export interface MiniAppStoreSourceDto {
@@ -1724,8 +1720,6 @@ export interface MiniAppGroupUpdatedEvent {
   updated_at: number;
 }
 
-// ==================== Phase 3: Quick Messages (A2), TTL (A5), Self Profile & Privacy (B9) ====================
-
 export interface QuickMessageMediaItemDto {
   type: number;
   photo_id?: number | null;
@@ -1743,7 +1737,7 @@ export interface QuickMessageItemDto {
   id: number;
   keyword: string;
   title: string;
-  msg_type: number; // 0 = text only, 1 = with media
+  msg_type: number;
   created_time: number;
   last_modified: number;
   media_items: QuickMessageMediaItemDto[];
@@ -1755,21 +1749,19 @@ export interface QuickMessageListDto {
 }
 
 export interface ZaloPrivacySettingsDto {
-  view_birthday: number; // 0 = Hide, 1 = Full, 2 = Day/Month
-  show_online_status: number; // 0 | 1
-  display_seen_status: number; // 0 | 1
-  receive_message: number; // 1 = Everyone, 2 = Friends only
-  accept_stranger_call: number; // 2 = Friends, 4 = Friends+contacted, 3 = Everyone
-  add_friend_via_phone: number; // 0 | 1
-  add_friend_via_qr: number; // 0 | 1
-  add_friend_via_group: number; // 0 | 1
-  add_friend_via_contact: number; // 0 | 1
-  display_on_recommend_friend: number; // 0 | 1
-  setting_show_stranger_msg_directly: number; // 0 | 1
+  view_birthday: number;
+  show_online_status: number;
+  display_seen_status: number;
+  receive_message: number;
+  accept_stranger_call: number;
+  add_friend_via_phone: number;
+  add_friend_via_qr: number;
+  add_friend_via_group: number;
+  add_friend_via_contact: number;
+  display_on_recommend_friend: number;
+  setting_show_stranger_msg_directly: number;
   raw: Record<string, number>;
 }
-
-// ==================== Phase 4: Special Cards (B8) & Batch Save (B11) ====================
 
 export interface OaListActionItemPayload {
   item_type: string;
@@ -1845,8 +1837,6 @@ export interface BatchSaveFilesResultDto {
   errors: string[];
 }
 
-// ==================== Phase 5: History Preload & Local Encrypted Backup (A6-1) ====================
-
 export interface PreloadConversResultDto {
   updated_threads: number;
   inserted_messages: number;
@@ -1868,8 +1858,6 @@ export interface LocalHistoryImportResultDto {
   imported_messages: number;
   skipped_messages: number;
 }
-
-// ==================== Phone-to-PC Message Sync V2 & Local Zalo Media Relinker ====================
 
 export type PhoneSyncPhase =
   | "idle"

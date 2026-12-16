@@ -228,7 +228,6 @@ export function NotifyToastWindow() {
     [dismissNow],
   );
 
-  // Initial fetch, live event subscription, theme bootstrap, and keyboard/focus defense.
   useEffect(() => {
     try {
       const savedTheme = localStorage.getItem("litechat.theme");
@@ -236,7 +235,6 @@ export function NotifyToastWindow() {
         document.documentElement.setAttribute("data-theme", savedTheme);
       }
     } catch {
-      // Ignore storage access restrictions
     }
 
     let cancelled = false;
@@ -288,7 +286,6 @@ export function NotifyToastWindow() {
           dismissNow();
         }
       } else if (action === "block") {
-        // Never allow Enter/Space in the floating popup to activate or switch chats.
         e.preventDefault();
         e.stopPropagation();
       }
@@ -332,8 +329,6 @@ export function NotifyToastWindow() {
     resetQuickReplyState,
   ]);
 
-  // If mounted before payload arrives (or if initial event was missed), retry
-  // fetching current payload at 150ms & 450ms and auto-dismiss after 2500ms.
   useEffect(() => {
     if (payload) return;
     let cancelled = false;
@@ -364,8 +359,6 @@ export function NotifyToastWindow() {
     };
   }, [payload, applyIncomingPayload, dismissNow]);
 
-  // Client-side failsafe auto-hide timer keyed by monotonic payload sequence.
-  // Paused whenever the user opens inline quick reply so the toast never vanishes mid-typing.
   useEffect(() => {
     clearFailsafeTimer();
     if (!payload || payloadSeq === 0 || quickReplyOpen) return;
@@ -389,7 +382,6 @@ export function NotifyToastWindow() {
     };
   }, [payload, payloadSeq, quickReplyOpen, clearFailsafeTimer, dismissNow]);
 
-  // Never render an unclickable dead rectangle when payload is missing.
   if (!payload) {
     return (
       <div

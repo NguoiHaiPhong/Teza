@@ -1,7 +1,3 @@
-//! Split page-encrypted SQLite persistence (`<uid>_meta.db` + `<uid>_history_v5.db`)
-//! powered by SQLite3MultipleCiphers (ChaCha20-Poly1305 AEAD, DPAPI-sealed key) with
-//! persistent on-disk encrypted FTS5 search (0 ms startup warmup) and concurrent WAL readers.
-
 mod ai;
 mod crypto;
 mod fts;
@@ -43,7 +39,6 @@ use crate::dpapi;
 #[cfg(test)]
 use crate::translate::TranslationResult;
 
-// Public API re-exports (100% backwards-compatible with monolithic `store.rs`).
 pub use ai::{AiSessionDto, AiStoredMessageDto};
 pub use fts::FtsWarmupStatus;
 pub use messages::is_synthetic_reminder_msg_id;
@@ -81,7 +76,6 @@ pub use schedules::{
     UpdateScheduledMessageInput,
 };
 
-// Internal cross-submodule re-exports so sibling modules & tests can use `super::*`.
 use crypto::{
     ai_msg_aad, ai_session_aad, api_audit_aad, api_idem_aad, folder_aad, message_media_aad,
     msg_aad, sched_aad, thread_aad, translation_aad, DbCipher, KEY_CHECK_VALUE,
@@ -107,10 +101,8 @@ use crypto::ENC_PREFIX;
 #[cfg(test)]
 use schedules::{resolve_local_datetime_in_tz, DAY_MS, WEEK_MS};
 
-/// `(msg_id, cli_msg_id, sender_id, msg_type, ts)` for `seenv2` read receipts.
 pub type IncomingSeenMeta = (String, Option<String>, String, String, i64);
 
-/// Metadata retrieved from local history to build clean contextual image download filenames.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImageDownloadContext {
     pub thread_title: Option<String>,
@@ -119,7 +111,6 @@ pub struct ImageDownloadContext {
     pub msg_attachment_name: Option<String>,
 }
 
-/// Resolved sibling paths for Teza's split v5 page-encrypted SQLite layout.
 #[derive(Debug, Clone)]
 pub(super) struct SplitDbPaths {
     pub meta_path: PathBuf,
@@ -161,8 +152,6 @@ impl SplitDbPaths {
     }
 }
 
-/// Returns `(meta_db_path, history_v5_db_path)` for a logical history DB path
-/// (used by startup corruption quarantine & diagnostics).
 pub fn split_db_paths_for(requested: &Path) -> (PathBuf, PathBuf) {
     let split = SplitDbPaths::from_requested(requested);
     (split.meta_path, split.history_path)
@@ -256,12 +245,6 @@ fn open_encrypted_split_ro(
     Ok(conn)
 }
 
-/// Concurrent WAL read-only connection pool decoupled from the writer `MessageStore` mutex.
-///
-/// Shares the page-encrypted `meta.db` + attached `history_v5.db` (including persistent on-disk
-/// encrypted FTS5) so UI read commands (bootstrap snapshot, thread listing, chat pagination,
-/// media/links/pinned drawer queries, global search) run concurrently with zero warmup and never
-/// block behind background WebSocket ingest or Google Drive delta sync writes.
 pub struct MessageStoreReader {
     pool: Vec<StdMutex<Connection>>,
     next_slot: AtomicUsize,
@@ -611,7 +594,6 @@ impl MessageStore {
         let split = SplitDbPaths::from_requested(path);
         let (cipher, _had_key_file) = DbCipher::load_or_create(path)?;
 
-        // Perform one-time atomic migration from legacy v1-v4 monolithic SQLite DB if present.
         Self::migrate_legacy_v4_to_v5_if_needed(&split, &cipher)?;
 
         let db_existed = split.meta_path.exists() && split.history_path.exists();
@@ -634,13 +616,10 @@ impl MessageStore {
         Ok(store)
     }
 
-    /// Open `MessageStore` (v5 page-encrypted split DB with persistent on-disk FTS5).
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_internal(path)
     }
 
-    /// Open `MessageStore` immediately with 0 ms FTS5 startup (persistent encrypted FTS5 is
-    /// already ready on disk; API retained for callers).
     pub fn open_deferred_fts(path: &Path) -> Result<Self> {
         Self::open_internal(path)
     }
@@ -649,7 +628,6 @@ impl MessageStore {
         FtsWarmupStatus::Ready
     }
 
-    /// Create a concurrent WAL read-only reader pool sharing the page-encrypted split databases.
     pub fn create_reader(&self) -> Result<MessageStoreReader> {
         let Some(ref split) = self.split_paths else {
             bail!("Cannot create separate WAL reader pool for an in-memory MessageStore");

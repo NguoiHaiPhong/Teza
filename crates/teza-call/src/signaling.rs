@@ -1,9 +1,3 @@
-//! Zalo VoIP HTTP signaling client (`voicecall-wpa.chat.zalo.me`) and `lp_control` polling.
-//!
-//! Covers 1-1 signaling endpoints (`401`, `416`, `407`, `402`, `408`, `405`, `409`, `406`, `12006`),
-//! reusing `zalo_core::session::Session` AES encryption and refusing all operations whenever
-//! `session.relay.enabled == true`.
-
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -20,11 +14,9 @@ use crate::error::{ensure_callable_session, CallError, CallResult};
 use crate::trace::{emit_trace, format_trace_json, TraceSink};
 use crate::zrtp::{detect_local_p2p_endpoint, ZrtpProbeResult};
 
-/// Default Opus 16 kHz mono 20 ms codec descriptor negotiated with Zalo 1-1 VoIP peers.
 pub const OPUS_16K_CODEC_JSON: &str =
     "[{\"dynamicFptime\":0,\"frmPtime\":20,\"name\":\"opus/16000/1\",\"payload\":112}]\n";
 
-/// Zalo 1-1 call media type wire values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum CallType {
@@ -50,26 +42,16 @@ impl CallType {
     }
 }
 
-/// Verified Zalo 1-1 voicecall signaling commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalingCommand {
-    /// `401` -> `/api/voicecall/requestcall`
     RequestCall = 401,
-    /// `416` -> `/api/voicecall/request`
     Request = 416,
-    /// `407` -> `/api/voicecall/ringring`
     RingRing = 407,
-    /// `402` -> `/api/voicecall/answer`
     Answer = 402,
-    /// `408` -> `/api/voicecall/answerack`
     AnswerAck = 408,
-    /// `405` -> `/api/voicecall/cancel`
     Cancel = 405,
-    /// `409` -> `/api/voicecall/endcall`
     EndCall = 409,
-    /// `406` -> `/api/voicecall/logendcall`
     LogEndCall = 406,
-    /// `12006` -> `/api/voicecall/conf`
     Conf = 12006,
 }
 
@@ -104,14 +86,12 @@ impl SignalingCommand {
     }
 }
 
-/// Parameters for `401` `/api/voicecall/requestcall`.
 #[derive(Debug, Clone)]
 pub struct RequestCallParams {
     pub callee_id: String,
     pub call_id: i64,
     pub call_type: CallType,
     pub codec: String,
-    /// Optional pre-populated media fields (only sent on media-carrying `401` variant).
     pub extend_data: Option<String>,
     pub rtp_address: Option<String>,
     pub rtcp_address: Option<String>,
@@ -133,7 +113,6 @@ impl RequestCallParams {
     }
 }
 
-/// Parameters for `416` `/api/voicecall/request`.
 #[derive(Debug, Clone)]
 pub struct RequestMediaParams {
     pub callee_id: String,
@@ -145,12 +124,10 @@ pub struct RequestMediaParams {
     pub extend_data: Option<String>,
 }
 
-/// Parameters for `402` `/api/voicecall/answer`.
 #[derive(Debug, Clone)]
 pub struct AnswerParams {
     pub caller_id: String,
     pub call_id: i64,
-    /// `0` = accept, `3` = reject/decline.
     pub status: i64,
     pub codec: Option<String>,
     pub rtp_address: Option<String>,
@@ -175,9 +152,6 @@ impl AnswerParams {
         }
     }
 
-    /// Build a `402` decline payload carrying any known non-empty media fields (`codec`,
-    /// `rtpAddress`, `rtcpAddress`, `session_id`) while letting `build_402_body` omit empty ones
-    /// so Zalo never returns error `114`.
     pub fn decline_with_media(
         caller_id: impl Into<String>,
         call_id: i64,
@@ -199,7 +173,6 @@ impl AnswerParams {
     }
 }
 
-/// Parameters for `406` `/api/voicecall/logendcall`.
 #[derive(Debug, Clone)]
 pub struct LogEndCallParams {
     pub call_id: i64,
@@ -207,11 +180,9 @@ pub struct LogEndCallParams {
     pub status: i64,
     pub log_data: String,
     pub duration_secs: u64,
-    /// `1` = caller, `0` = callee.
     pub role: u8,
 }
 
-/// Parameters for `12006` `/api/voicecall/conf`.
 #[derive(Debug, Clone)]
 pub struct MediaConfParams {
     pub callee_id: String,
@@ -221,7 +192,6 @@ pub struct MediaConfParams {
     pub data: String,
 }
 
-/// Normalized media handshake fields computed from a `401` response and UDP ZRTP probe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InviteFields {
     pub rtp_ip: String,
@@ -231,8 +201,6 @@ pub struct InviteFields {
     pub extend_data: String,
 }
 
-/// Generate a 154-character URL-safe Base64 call session token (115 random bytes),
-/// matching the official desktop client shape.
 pub fn generate_call_session() -> CallResult<String> {
     let mut raw = [0u8; 115];
     getrandom::fill(&mut raw)
@@ -244,13 +212,12 @@ const ZALO_PC_CALL_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) \
      Zalo/26.11.12 Chrome/122.0.6261.95 Electron/29.1.5 Safari/537.36";
 
-/// Generate an official 69-character PC `imei` (`uuid_v4 + "-" + md5(userAgent)`).
 pub fn official_call_imei() -> CallResult<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)
         .map_err(|e| CallError::Protocol(format!("OS CSPRNG failure: {e}")))?;
-    bytes[6] = (bytes[6] & 0x0F) | 0x40; // version 4
-    bytes[8] = (bytes[8] & 0x3F) | 0x80; // RFC 4122 variant
+    bytes[6] = (bytes[6] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
     let hex = bytes.iter().fold(String::with_capacity(32), |mut acc, b| {
         use std::fmt::Write;
         let _ = write!(acc, "{b:02x}");
@@ -267,12 +234,6 @@ pub fn official_call_imei() -> CallResult<String> {
     Ok(format!("{uuid}-{}", zalo_core::crypto::md5_hex(ZALO_PC_CALL_UA)))
 }
 
-/// Normalize a session `imei` into the 69-character PC voicecall `uuid-md5(ua)` shape expected by
-/// Zalo's voicecall backend (`ctdozlite` reports degraded invites when shorter values are sent).
-///
-/// - 69-char values are kept as-is.
-/// - 36-char UUIDs (such as `zalo-core::Session.imei`) deterministically append `-{md5(ua)}`.
-/// - Other formats fall back to a freshly generated 69-char `official_call_imei()`.
 pub fn normalize_call_imei(raw_imei: &str) -> String {
     let trimmed = raw_imei.trim();
     if trimmed.len() == 69 {
@@ -287,7 +248,6 @@ pub fn normalize_call_imei(raw_imei: &str) -> String {
     official_call_imei().unwrap_or_else(|_| trimmed.to_string())
 }
 
-/// Normalize a `/api/voicecall/*` response `data` field into a JSON object.
 pub fn normalize_voicecall_data(raw: Value) -> Value {
     match raw {
         Value::Object(_) => raw,
@@ -309,7 +269,6 @@ pub fn normalize_voicecall_data(raw: Value) -> Value {
     }
 }
 
-/// Resolve the validated `voice_call` HTTPS base URL for `session`.
 pub fn resolve_voice_call_host(session: &Session) -> String {
     let candidate = session.domains.voice_call.trim().trim_end_matches('/');
     if !candidate.is_empty() && is_allowed_zalo_http_url(candidate) {
@@ -321,7 +280,6 @@ pub fn resolve_voice_call_host(session: &Session) -> String {
         .to_string()
 }
 
-/// Resolve the caller's lower 32-bit Zalo UID from `zpw_sek` or `profile.uid`.
 pub fn session_uid_u32(session: &Session) -> u32 {
     session
         .effective_zpw_sek()
@@ -331,8 +289,6 @@ pub fn session_uid_u32(session: &Session) -> u32 {
         .unwrap_or_else(|| crate::zrtp::uid_str_to_u32(&session.profile.uid))
 }
 
-/// Construct caller-side `InviteFields` (`rtp_ip`, `rtcp_ip`, `sess_id`, `codec`, `extend_data`)
-/// from a `401` `/api/voicecall/requestcall` response and optional UDP ZRTP probe result.
 pub fn build_caller_invite_fields(
     resp_401: &Value,
     is_video: bool,
@@ -535,7 +491,6 @@ pub fn build_caller_invite_fields(
     }
 }
 
-/// Build the callee-side `extendData` JSON string for `402` `/api/voicecall/answer`.
 pub fn build_callee_extend_data(
     rtp_ip: &str,
     rtcp_ip: &str,
@@ -602,8 +557,6 @@ pub fn build_callee_extend_data(
     });
     format!("{extend_obj}\n")
 }
-
-// --- Pure payload builders (also exercised directly by unit tests) ---
 
 pub fn build_401_body(params: &RequestCallParams, imei: &str) -> Value {
     if let Some(ref ext) = params.extend_data.as_deref().filter(|s| !s.is_empty()) {
@@ -732,9 +685,6 @@ pub fn build_12006_body(params: &MediaConfParams) -> Value {
     })
 }
 
-/// Stateless VoIP signaling client executing encrypted HTTPS requests against `voicecall-wpa.chat.zalo.me`.
-///
-/// Every method enforces `session.relay.enabled == false` before encrypting or transmitting.
 #[derive(Debug, Default, Clone)]
 pub struct SignalingClient {
     zpw_override: Option<(String, String)>,
@@ -747,25 +697,21 @@ impl SignalingClient {
         Self::default()
     }
 
-    /// Optional override for `zpw_ver` / `zpw_type` on voicecall requests only (e.g. `("693", "24")`).
     pub fn with_zpw_override(mut self, ver: impl Into<String>, ty: impl Into<String>) -> Self {
         self.zpw_override = Some((ver.into(), ty.into()));
         self
     }
 
-    /// Optional override for the `imei` field transmitted on `/api/voicecall/*` requests.
     pub fn with_imei_override(mut self, imei: impl Into<String>) -> Self {
         self.imei_override = Some(imei.into());
         self
     }
 
-    /// Optional sanitized wire trace sink logging voicecall requests/responses without secrets.
     pub fn with_trace(mut self, sink: TraceSink) -> Self {
         self.trace = Some(sink);
         self
     }
 
-    /// Effective 69-character voicecall `imei` sent for `session`.
     pub fn effective_imei(&self, session: &Session) -> String {
         if let Some(ref ov) = self.imei_override {
             return ov.clone();
@@ -781,7 +727,6 @@ impl SignalingClient {
         }
     }
 
-    /// Build the encrypted voicecall GET URL without sending it (useful for verification & tests).
     pub fn build_voicecall_url(
         &self,
         session: &Session,
@@ -850,7 +795,6 @@ impl SignalingClient {
         Ok(norm)
     }
 
-    /// `401` -> `/api/voicecall/requestcall`
     pub async fn request_call_401(
         &self,
         session: &Session,
@@ -862,7 +806,6 @@ impl SignalingClient {
             .await
     }
 
-    /// `416` -> `/api/voicecall/request`
     pub async fn request_416(
         &self,
         session: &Session,
@@ -874,7 +817,6 @@ impl SignalingClient {
             .await
     }
 
-    /// `407` -> `/api/voicecall/ringring`
     pub async fn ring_ring_407(
         &self,
         session: &Session,
@@ -887,14 +829,12 @@ impl SignalingClient {
             .await
     }
 
-    /// `402` -> `/api/voicecall/answer`
     pub async fn answer_402(&self, session: &Session, params: &AnswerParams) -> CallResult<Value> {
         let body = build_402_body(params);
         self.voicecall_get(session, SignalingCommand::Answer.endpoint_path(), &body)
             .await
     }
 
-    /// `408` -> `/api/voicecall/answerack`
     pub async fn answer_ack_408(
         &self,
         session: &Session,
@@ -907,7 +847,6 @@ impl SignalingClient {
             .await
     }
 
-    /// `405` -> `/api/voicecall/cancel`
     pub async fn cancel_405(
         &self,
         session: &Session,
@@ -921,7 +860,6 @@ impl SignalingClient {
             .await
     }
 
-    /// `409` -> `/api/voicecall/endcall`
     pub async fn end_call_409(
         &self,
         session: &Session,
@@ -934,7 +872,6 @@ impl SignalingClient {
             .await
     }
 
-    /// `406` -> `/api/voicecall/logendcall`
     pub async fn log_end_call_406(
         &self,
         session: &Session,
@@ -946,7 +883,6 @@ impl SignalingClient {
             .await
     }
 
-    /// `12006` -> `/api/voicecall/conf`
     pub async fn set_media_conf_12006(
         &self,
         session: &Session,
@@ -957,8 +893,6 @@ impl SignalingClient {
             .await
     }
 
-    /// Raw command dispatcher covering all supported 1-1 commands (`401`, `416`, `407`, `402`,
-    /// `408`, `405`, `409`, `406`, `12006`).
     pub async fn dispatch_command(
         &self,
         session: &Session,
@@ -1112,14 +1046,8 @@ impl SignalingClient {
     }
 }
 
-/// Boxed `Send` future alias used by [`SignalingTransport`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Abstract VoIP signaling transport seam used by [`crate::engine::CallEngine`].
-///
-/// Production code uses [`SessionSignalingTransport`] backed by `zalo-core::Session` +
-/// [`SignalingClient`]; tests can inject deterministic mock transports to verify full
-/// async call orchestration without touching external `*.zalo.me` servers.
 pub trait SignalingTransport: Send + Sync {
     fn check_callable(&self) -> CallResult<()>;
     fn self_uid(&self) -> String;
@@ -1165,7 +1093,6 @@ pub trait SignalingTransport: Send + Sync {
     ) -> BoxFuture<'a, CallResult<Value>>;
 }
 
-/// Live [`SignalingTransport`] backed by a real `zalo-core::Session` and [`SignalingClient`].
 pub struct SessionSignalingTransport {
     session: Session,
     client: SignalingClient,
@@ -1311,11 +1238,6 @@ fn value_as_i64(v: Option<&Value>) -> i64 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Optional HTTP `lp_control` polling fallback for durable VoIP control events
-// ---------------------------------------------------------------------------
-
-/// Default Zalo `lp_control` queue IDs matching official PC client / `ctdozlite`.
 pub const DEFAULT_LP_CONTROL_QUEUES: &[&str] = &["4", "5", "14", "17", "18", "19", "20"];
 
 fn default_cursor_id() -> String {
@@ -1339,7 +1261,6 @@ impl Default for QueueCursor {
     }
 }
 
-/// Cursor state for polling `lp_control` (`p*-ctl-chat.zaloapp.com`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CtrlPollState {
     pub last_action_id: String,
@@ -1347,14 +1268,10 @@ pub struct CtrlPollState {
     pub queues: BTreeMap<String, QueueCursor>,
     #[serde(default)]
     pub initialized: bool,
-    /// True only once multi-page initial backlog draining (`more == 1`) has reached server head.
     #[serde(default)]
     pub initial_drain_done: bool,
-    /// Optional minimum timestamp floor (Unix ms) applied to `request` invites seen during the
-    /// initial backlog drain so back-to-back CLI runs never replay previously declined invites.
     #[serde(skip)]
     pub min_initial_invite_ts_ms: Option<i64>,
-    /// True when the most recent `lp_control` response signaled `more == 1` (more queued pages ready).
     #[serde(skip)]
     pub last_more: bool,
 }
@@ -1396,7 +1313,6 @@ fn is_newer_cursor(candidate: &str, current: &str) -> bool {
 }
 
 impl CtrlPollState {
-    /// Construct a fresh `CtrlPollState` initialized with the specified queue IDs.
     pub fn with_queues(queue_ids: &[&str]) -> Self {
         let mut queues = BTreeMap::new();
         for qid in queue_ids {
@@ -1416,28 +1332,20 @@ impl CtrlPollState {
         }
     }
 
-    /// Reject initial-backlog `request` invites older than `cutoff_ms` (Unix epoch ms) while
-    /// draining `more=1` startup pages so fresh CLI sessions never ghost-ring on prior calls.
     pub fn with_live_cutoff_ms(mut self, cutoff_ms: i64) -> Self {
         self.min_initial_invite_ts_ms = Some(cutoff_ms);
         self
     }
 
-    /// Construct a fresh `CtrlPollState` configured to ignore any initial-backlog `request` invites
-    /// from more than 2 seconds before poller startup (prevents ghost-ringing on recent sessions
-    /// after back-to-back CLI runs or quick restarts).
     pub fn new_live_only() -> Self {
         let cutoff = chrono::Utc::now().timestamp_millis().saturating_sub(2_000);
         Self::default().with_live_cutoff_ms(cutoff)
     }
 
-    /// True once initial multi-page backlog sync (`more=1` -> `more=0`) has completed.
     pub fn is_backlog_synced(&self) -> bool {
         self.initial_drain_done
     }
 
-    /// Encode the `params` query value in Zalo's `lp_control` CSV+Base64 wire format:
-    /// `{lastActionId},{lastActionIdOther},{urlencode("{base64(queues_json)},1")}`.
     pub fn encode_params(&self) -> String {
         let queues_json = serde_json::to_string(&self.queues).unwrap_or_else(|_| "{}".to_string());
         let b64 = STANDARD.encode(queues_json.as_bytes());
@@ -1541,7 +1449,6 @@ fn val_id_str(v: &Value) -> Option<String> {
     }
 }
 
-/// Apply one decrypted `lp_control` JSON payload to `state` and extract live VoIP control events.
 pub fn apply_lp_control_response(
     state: &mut CtrlPollState,
     decrypted: &Value,
@@ -1599,7 +1506,6 @@ pub fn apply_lp_control_response(
     Ok(events)
 }
 
-/// Poll `lp_control` once for VoIP control events (refused when `session.relay.enabled == true`).
 pub async fn poll_voip_controls(
     session: &Session,
     state: &mut CtrlPollState,
@@ -1607,7 +1513,6 @@ pub async fn poll_voip_controls(
     poll_voip_controls_with_trace(session, state, None).await
 }
 
-/// Poll `lp_control` once with optional sanitized trace logging (never logs secrets/cookies).
 pub async fn poll_voip_controls_with_trace(
     session: &Session,
     state: &mut CtrlPollState,
@@ -1822,7 +1727,6 @@ mod tests {
         assert_eq!(b416["subCommand"], 3);
         assert_eq!(b416["extendData"], "{\"callType\":0}\n");
 
-        // Decline 402 omits empty rtpAddress / session_id / extendData so server never returns 114
         let b402_decline = build_402_body(&AnswerParams::decline("888", 464564007));
         assert_eq!(b402_decline["callerId"], "888");
         assert_eq!(b402_decline["status"], 3);
@@ -1830,7 +1734,6 @@ mod tests {
         assert!(b402_decline.get("session_id").is_none());
         assert!(b402_decline.get("subCommand").is_none());
 
-        // Accept 402 includes subCommand=3 alongside extendData
         let b402_accept = build_402_body(&AnswerParams {
             caller_id: "888".into(),
             call_id: 464564007,
@@ -1846,17 +1749,14 @@ mod tests {
         assert_eq!(b402_accept["subCommand"], 3);
         assert_eq!(b402_accept["session_id"], "sess_1");
 
-        // 405 cancel uses callerId key for peer ID
         let b405 = build_405_body("999", 464564007, CallType::DirectVoice, "test-imei");
         assert_eq!(b405["callerId"], "999");
         assert_eq!(b405["callType"], 1);
 
-        // 409 endcall uses status 3 and uidTo
         let b409 = build_409_body("999", 464564007, "test-imei");
         assert_eq!(b409["uidTo"], "999");
         assert_eq!(b409["status"], 3);
 
-        // 12006 conf
         let b12006 = build_12006_body(&MediaConfParams {
             callee_id: "999".into(),
             call_id: 464564007,
@@ -1917,13 +1817,11 @@ mod tests {
         assert_eq!(callee_ext["select2side"], 1);
         assert_eq!(callee_ext["numServers"], 0);
 
-        // Session & IMEI shapes
         assert_eq!(generate_call_session().unwrap().len(), 154);
         let official = official_call_imei().unwrap();
         assert_eq!(official.len(), 69);
         assert_eq!(normalize_call_imei(&official), official);
 
-        // 36-char UUID from `zalo-core::Session` deterministically normalizes to 69-char PC IMEI
         let uuid36 = "2820ea6b-8652-403d-b2dd-7fc95213b59f";
         let norm1 = normalize_call_imei(uuid36);
         let norm2 = normalize_call_imei(uuid36);
@@ -1932,7 +1830,6 @@ mod tests {
         assert!(norm1.starts_with(uuid36));
         assert_eq!(normalize_call_imei("short-hex").len(), 69);
 
-        // zpw override and error_code checker
         let client_ov = SignalingClient::new().with_zpw_override("693", "24");
         let url_ov = client_ov
             .build_voicecall_url(&sess, "/api/voicecall/requestcall", &json!({"callId": 1}))
@@ -1954,7 +1851,6 @@ mod tests {
         let mut state = CtrlPollState::default();
         let now_ms = 1_700_000_100_000_i64;
 
-        // First poll returns queueStatus only (lastActionId="0") plus an old end_call and a fresh request.
         let first_resp = json!({
             "error_code": 0,
             "data": {
@@ -1974,8 +1870,6 @@ mod tests {
         assert_eq!(evs1[0].act, "request");
         assert_eq!(evs1[0].call_id(), 2);
 
-        // Second poll STILL has last_action_id == "1" because server returned "0",
-        // yet `ring_ring` / `answer` MUST NOT be filtered out anymore!
         let second_resp = json!({
             "error_code": 0,
             "data": {
@@ -2006,7 +1900,6 @@ mod tests {
             "expected CSV prefix `1,1,`, got: {encoded}"
         );
         let tail = encoded.strip_prefix("1,1,").unwrap();
-        // Tail is urlencode("{b64},1") -> ends with `%2C1`
         assert!(
             tail.ends_with("%2C1"),
             "expected urlencoded `,1` suffix, got: {tail}"
@@ -2028,14 +1921,12 @@ mod tests {
     fn lp_control_update_handles_empty_keepalive_reset_monotonic_u128_and_ids_cap() {
         let mut state = CtrlPollState::with_queues(&["4", "5"]);
 
-        // 1. Empty 200 keepalive (`data: null`) MUST NOT flip `initialized = true`.
         let empty = json!({ "error_code": 0, "data": null });
         let evs0 = apply_lp_control_response(&mut state, &empty, 1_700_000_000_000).unwrap();
         assert!(evs0.is_empty());
         assert!(!state.initialized);
         assert_eq!(state.last_action_id, "1");
 
-        // 2. Normal monotonic cursor advancement + ids <= max_lid filter, dedup, top-10 ascending.
         state.update_from_response(&json!({
             "lastActionId": "1000",
             "lastActionIdOther": "200",
@@ -2060,7 +1951,6 @@ mod tests {
             ]
         );
 
-        // 3. Stale/zero cursor values MUST NOT regress monotonic u128 cursors; absent `ids` preserves existing.
         state.update_from_response(&json!({
             "lastActionId": "999",
             "lastActionIdOther": "0",
@@ -2073,12 +1963,9 @@ mod tests {
         assert_eq!(state.last_action_id_other, "200");
         assert_eq!(state.queues["4"].last_id, "5012");
         assert_eq!(state.queues["4"].ids.len(), 10);
-        // Queue 5 had `ids: ["200"]` > `max_lid=100` -> filtered out -> cleared.
         assert_eq!(state.queues["5"].last_id, "100");
         assert!(state.queues["5"].ids.is_empty());
 
-        // 4. `resetLastActionId` resets lastActionId, resets lastActionIdOther to "1",
-        // sets all queue lastIds to reset_id, and clears all queue ids.
         state.update_from_response(&json!({
             "resetLastActionId": "750"
         }));
@@ -2140,11 +2027,9 @@ mod tests {
     #[test]
     fn lp_control_multipage_backlog_filters_historical_events_and_cutoff_blocks_recent_replays() {
         let now_ms = 1_795_483_000_000_i64;
-        // Cutoff set to `now_ms - 2_000` (simulating fresh `call_lab serve` started right after Lần 1 declined).
         let mut state = CtrlPollState::with_queues(&["4", "5", "14"])
             .with_live_cutoff_ms(now_ms - 2_000);
 
-        // Poll #1: `more = 1`, `controls = []`, cursor advances from `"1"` -> `"1808246132792"`.
         let p1 = json!({
             "error_code": 0,
             "data": {
@@ -2159,8 +2044,6 @@ mod tests {
         assert!(state.last_more);
         assert!(!state.is_backlog_synced());
 
-        // Poll #2 (STILL `more = 1`): replays a locally-declined invite from 17s prior (`callId = 191051239`)
-        // AND an already-terminated call pair from the same batch. Both MUST be filtered!
         let p2 = json!({
             "error_code": 0,
             "data": {
@@ -2176,7 +2059,6 @@ mod tests {
         assert!(apply_lp_control_response(&mut state, &p2, now_ms).unwrap().is_empty());
         assert!(!state.is_backlog_synced());
 
-        // Poll #3: final page (`more = 0`), delivering a genuine new live invite started after startup.
         let p3 = json!({
             "error_code": 0,
             "data": {
@@ -2192,7 +2074,6 @@ mod tests {
         assert_eq!(evs3[0].call_id(), 191051999);
         assert!(state.is_backlog_synced());
 
-        // Poll #4 (after backlog sync): ALL live VoIP events (`ring_ring`, `answer`, etc.) pass unfiltered.
         let p4 = json!({
             "error_code": 0,
             "data": {

@@ -35,7 +35,6 @@ export function PhoneSyncSidebarPill({
   const isSyncActive = Boolean(syncStatus?.active);
   const isRelinkActive = Boolean(relinkProgress && !relinkProgress.done);
 
-  // 1. Active Phone Sync V2
   if (isSyncActive && syncStatus) {
     const phase = syncStatus.phase;
     const pct =
@@ -141,7 +140,6 @@ export function PhoneSyncSidebarPill({
     );
   }
 
-  // 2. Active Local Zalo PC Media Relink
   if (isRelinkActive && relinkProgress) {
     const pct =
       relinkProgress.total_messages > 0
@@ -204,7 +202,6 @@ export function PhoneSyncSidebarPill({
     );
   }
 
-  // 3. Completed in this session
   if (sawActiveSync && syncStatus?.phase === "done") {
     const key = `done:${syncStatus.last_sync_ts ?? 0}`;
     if (dismissedKey !== key) {
@@ -256,7 +253,6 @@ export function PhoneSyncSidebarPill({
     }
   }
 
-  // 4. Error in this session
   if (sawActiveSync && syncStatus?.phase === "error" && syncStatus.error_message) {
     const key = `error:${syncStatus.error_message}`;
     if (dismissedKey !== key) {
@@ -302,7 +298,6 @@ export function PhoneSyncSidebarPill({
     }
   }
 
-  // 5. Fresh QR-login temp_key available (subtle invite pill if user closed the initial modal)
   if (syncStatus?.has_temp_key && syncStatus.phase === "idle") {
     const key = "fast_ready";
     if (dismissedKey !== key) {

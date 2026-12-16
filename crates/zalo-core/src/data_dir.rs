@@ -1,8 +1,3 @@
-//! Cross-platform user data directory resolution and atomic private file persistence.
-//!
-//! Unlike `ctdozlite` (which defaulted to `cwd` on Windows and failed inside `Program Files`),
-//! `litechat` always resolves Windows data to `%LOCALAPPDATA%\litechat` unless overridden.
-
 use anyhow::{bail, Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,8 +11,6 @@ pub struct StoragePaths {
 }
 
 impl StoragePaths {
-    /// Resolve the default OS-appropriate writable directory for `Teza`,
-    /// automatically migrating data from the legacy `litechat` directory on first run.
     pub fn resolve_default(profile: Option<&str>) -> Result<Self> {
         let base = default_app_data_dir()?;
         let legacy_base = legacy_app_data_dir().ok();
@@ -38,7 +31,6 @@ impl StoragePaths {
         Ok(Self { root })
     }
 
-    /// Resolve an explicit directory path (used by `--data-dir` and tests).
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self> {
         let root = dir.as_ref().to_path_buf();
         ensure_private_dir(&root)?;
@@ -49,8 +41,6 @@ impl StoragePaths {
         self.root.join("session.json")
     }
 
-    /// Persistent machine-scoped Zalo client IMEI file (mirrors Zalo PC's `getZaloClientID()`
-    /// so session expiration or re-login keeps a stable PC device identity).
     pub fn device_imei_file(&self) -> PathBuf {
         self.root.join("device_imei.txt")
     }
@@ -75,8 +65,6 @@ impl StoragePaths {
         self.root.join("autostart_config.json")
     }
 
-    /// Default folder where incoming files under the auto-download size threshold are saved.
-    /// Windows: `%USERPROFILE%\Downloads\Teza Received Files`.
     pub fn default_auto_download_dir(&self) -> PathBuf {
         #[cfg(target_os = "windows")]
         {
@@ -267,7 +255,6 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write bytes atomically via a sibling temp file and rename.
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
@@ -335,7 +322,6 @@ mod tests {
         );
         assert!(!target.join(".tmp-stale").exists());
 
-        // Subsequent runs must not overwrite newer target data
         std::fs::write(target.join("session.json"), b"new-sess").unwrap();
         assert!(!migrate_legacy_dir_if_needed(&target, &legacy).unwrap());
         assert_eq!(std::fs::read(target.join("session.json")).unwrap(), b"new-sess");

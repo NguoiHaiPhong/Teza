@@ -43,39 +43,19 @@ export interface TimelineEntryMeta {
 }
 
 export interface VirtualizedTimelineHandle {
-  /** Called from scroll container's rAF-throttled scroll handler. Only re-renders when hysteresis margin is crossed. */
   handleScroll(relScrollTop: number, viewportHeight: number): void;
-  /** Called when scroll viewport height changes. */
   handleViewportResize(viewportHeight: number): void;
-  /** Synchronously shift virtual window to cover `msgId` and return target `scrollTop`, or `null` if not loaded. */
   scrollToMsgId(
     msgId: string,
     viewportHeight: number,
     align?: "start" | "center" | "end",
   ): number | null;
-  /** Synchronously shift virtual window to cover the bottom of the timeline. */
   snapToBottom(viewportHeight: number): number;
-  /** O(log N) lookup of the top visible entry for the sticky floating date pill. */
   getFirstVisibleMeta(relScrollTop: number): { dayKeyStr: string; firstMsgTs: number } | null;
-  /** Exact offset of the entry containing `msgId` (handles album tiles cleanly). */
   getEntryOffsetByMsgId(msgId: string): number | null;
-  /**
-   * Map a viewport `clientY` coordinate to the matching `timelineMeta` entry index.
-   * Uses mounted row rects first for pixel accuracy, then falls back to O(log N)
-   * virtual layout offsets when dragging above/below the mounted window or during auto-scroll.
-   */
   getEntryIndexAtClientY(clientY: number, opts?: { strictRowBounds?: boolean }): number | null;
-  /** Current total virtual height of the timeline. */
   getTotalHeight(): number;
-  /**
-   * Record the visible anchor message right before prepending older history so the very next
-   * render keeps the visible rows mounted (zero unmount/remount flicker during pagination).
-   */
   preparePrependAnchor(msgId: string, prevEntryOffset: number): void;
-  /**
-   * Commit the final post-prepend scrollTop after the parent's `useLayoutEffect` has adjusted
-   * `scrollContainer.scrollTop`, clearing any pending prepend state cleanly.
-   */
   commitScrollAnchor(relScrollTop: number, viewportHeight: number): void;
 }
 
@@ -93,15 +73,6 @@ interface Props {
   renderEntry: (meta: TimelineEntryMeta, index: number) => ReactNode;
 }
 
-/**
- * Isolated virtualized message timeline rows (inspired by `tdesktop`'s `HistoryView::ListWidget`).
- *
- * - Keeps all scroll-window state, `ResizeObserver` height cache, and hysteresis re-windowing
- *   strictly local so scrolling NEVER triggers `App.tsx` / Sidebar / Header / Composer re-renders.
- * - Absorbs height drift of rows above the viewport into `topSpacerBiasRef` while scrolling so
- *   `scrollContainer.scrollTop` is never mutated mid-wheel-scroll (preserving Chromium's native
- *   60/120Hz smooth-scroll momentum), then reconciles any bias atomically once scrolling settles.
- */
 export const VirtualizedTimelineRows = memo(
   forwardRef<VirtualizedTimelineHandle, Props>(function VirtualizedTimelineRows(
     {
@@ -142,7 +113,6 @@ export const VirtualizedTimelineRows = memo(
       layoutRev: 0,
     });
 
-    // Clear per-thread height cache on thread switch.
     const prevThreadIdRef = useRef<string | null>(threadId);
     if (prevThreadIdRef.current !== threadId) {
       prevThreadIdRef.current = threadId;
@@ -170,8 +140,6 @@ export const VirtualizedTimelineRows = memo(
     const msgIdToEntryIndexRef = useRef(msgIdToEntryIndex);
     msgIdToEntryIndexRef.current = msgIdToEntryIndex;
 
-    // If older history was just prepended, shift the virtual window scrollTop synchronously
-    // inside this exact render so currently visible rows stay mounted (zero flicker/double-mount).
     let effectiveWindowScrollTop = windowAnchor.scrollTop;
     const pendingPrepend = pendingPrependRef.current;
     if (pendingPrepend) {
@@ -201,8 +169,6 @@ export const VirtualizedTimelineRows = memo(
     const winRef = useRef(win);
     winRef.current = win;
 
-    // Atomically fold temporary `topSpacerBiasRef` back into `scrollTop` ONLY after scrolling
-    // has completely settled (0.0px net visual shift, 0 interruption to wheel momentum).
     const scheduleIdleReconcile = useCallback((needsLayoutRev: boolean) => {
       if (needsLayoutRev) {
         pendingLayoutRevRef.current = true;
@@ -260,8 +226,6 @@ export const VirtualizedTimelineRows = memo(
       [scrollContainerRef, stickToBottomRef, lastProgrammaticScrollAtRef, scheduleIdleReconcile],
     );
 
-    // Measure newly mounted rows synchronously BEFORE browser paint so above-viewport
-    // height differences are absorbed into topSpacerPx with 0px visual jump.
     useLayoutEffect(() => {
       const skipCompensation = suppressAboveDeltaRef.current;
       suppressAboveDeltaRef.current = false;
@@ -314,7 +278,6 @@ export const VirtualizedTimelineRows = memo(
       scheduleIdleReconcile,
     ]);
 
-    // Shared ResizeObserver for late async height changes (images/albums/translations decoding).
     useEffect(() => {
       if (typeof ResizeObserver === "undefined") return;
       const ro = new ResizeObserver((entries) => {
@@ -404,7 +367,6 @@ export const VirtualizedTimelineRows = memo(
           lastScrollTopRef.current = safeTop;
           lastViewportHeightRef.current = safeVh;
 
-          // Keep deferring bias reconciliation while the user is actively scrolling.
           if (Math.abs(topSpacerBiasRef.current) >= 1) {
             scheduleIdleReconcile(false);
           }
@@ -548,7 +510,6 @@ export const VirtualizedTimelineRows = memo(
             }
           }
 
-          // If pointer is inside the vertical span of mounted rows (i.e. inside a small margin gap)
           if (
             firstMountedIdx !== null &&
             lastMountedIdx !== null &&
@@ -558,7 +519,6 @@ export const VirtualizedTimelineRows = memo(
             return strict ? null : nearestIdx;
           }
 
-          // Fall back to virtual layout offsets for coordinates above/below mounted rows
           const scroller = scrollContainerRef.current;
           const curLayout = layoutRef.current;
           if (scroller && curLayout.offsets.length === total) {

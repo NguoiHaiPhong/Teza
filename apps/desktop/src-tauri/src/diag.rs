@@ -1,9 +1,3 @@
-//! Sanitized dev-only diagnostic logger (`TEZA_DIAG_LOG`).
-//!
-//! Active ONLY in debug builds when `TEZA_DIAG_LOG` points to a local file path.
-//! Deliberately strips private message text, cookies, tokens, and URL query strings so
-//! live Zalo wire debugging never records sensitive user content.
-
 #[cfg(debug_assertions)]
 mod inner {
     use std::fs::OpenOptions;
@@ -129,8 +123,6 @@ mod inner {
                 }
             }
             Value::String(s) => {
-                // If a JSON-encoded object/array string sits inside `data` or `content` or `params`,
-                // parse and structurally redact it so we see the exact wire keys!
                 let t = s.trim();
                 if (t.starts_with('{') && t.ends_with('}'))
                     || (t.starts_with('[') && t.ends_with(']'))
@@ -208,7 +200,6 @@ mod tests {
 
     #[test]
     fn redact_json_structure_truncates_multibyte_utf8_safely() {
-        // Construct strings whose 48th byte falls inside a 3-byte Vietnamese UTF-8 codepoint (`ệ`).
         let boundary_str = format!("{}ệ_hậu_tố_tiếng_việt_rất_dài", "a".repeat(47));
         let long_vi = "Đồng bộ hội thoại tiếng Việt siêu dài vượt quá bốn mươi tám ký tự và byte";
         let payload = json!({

@@ -1,6 +1,3 @@
-//! Pre-warmed fullscreen Zalo-PC-grade screen capture overlay controller,
-//! floating Pin-to-Screen window manager, and native offline OCR command endpoints.
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -60,7 +57,6 @@ pub struct DesktopCaptureSessionDto {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CaptureOverlayCompletePayload {
     pub session_id: String,
-    /// `"cancel"` | `"attach"` | `"send"` | `"copy"` | `"save"` | `"pin"` | `"ocr_insert"`
     pub action: String,
     pub file_path: Option<String>,
     pub file_name: Option<String>,
@@ -335,8 +331,6 @@ impl CaptureOverlayController {
         include_spec: Option<screenshot::ParsedHotkeySpec>,
         include_label: String,
     ) -> CaptureHotkeysStatusDto {
-        // Drop & join previous hotkey thread first so Windows releases old RegisterHotKey entries
-        // cleanly before we register the updated pair.
         if let Ok(mut guard) = self.hotkeys.lock() {
             if let Some(old) = guard.take() {
                 old.stop();
@@ -378,8 +372,6 @@ impl CaptureOverlayController {
         }
     }
 
-    /// Quietly create the hidden pre-warmed overlay webview once after startup so subsequent
-    /// captures open in ~20-40ms with zero WebView2 cold-boot lag.
     pub fn prewarm_overlay_window(&self, app: &AppHandle) {
         if app.get_webview_window(CAPTURE_OVERLAY_LABEL).is_some() {
             return;
@@ -444,8 +436,6 @@ fn build_overlay_webview_window(app: &AppHandle) -> Result<WebviewWindow, String
     .build()
     .map_err(|e| format!("Không khởi tạo được lớp chụp màn hình: {e}"))?;
 
-    // Intercept OS close (e.g. Alt+F4) on the reusable overlay so it hides cleanly instead of
-    // stranding hidden Teza windows.
     let app_handle = app.clone();
     built.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -554,7 +544,6 @@ pub(crate) async fn start_capture_session_internal(
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        // If overlay is already open, simply bring it to front and return its active DTO.
         if let Ok(guard) = state.capture_overlay.active_session.lock() {
             if let Some(ref active) = *guard {
                 if let Some(ov) = app.get_webview_window(CAPTURE_OVERLAY_LABEL) {
@@ -641,7 +630,6 @@ async fn start_capture_session_inner(
         })
         .unwrap_or_else(|| "zalo-light".to_string());
 
-    // Ensure overlay exists (still hidden) so we can exclude its HWND from window snapping.
     let overlay_win = build_overlay_webview_window(app)?;
     let _ = overlay_win.hide();
 
@@ -671,7 +659,6 @@ async fn start_capture_session_inner(
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     } else {
-        // Give any open menu one paint frame to close before freezing the screen.
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
     }
 
@@ -734,16 +721,11 @@ async fn start_capture_session_inner(
         });
     }
 
-    // Pre-size the hidden overlay to exact virtual desktop bounds before emitting the session so
-    // WebView2 viewport dimensions match immediately on first paint.
     let _ = overlay_win.set_position(PhysicalPosition::new(dto.vx, dto.vy));
     let _ = overlay_win.set_size(PhysicalSize::new(dto.vw, dto.vh));
 
-    // Emit session payload while still hidden; frontend calls `capture_overlay_ready` right after
-    // painting the frozen BMP onto canvas for a zero-flash reveal.
     let _ = app.emit_to(CAPTURE_OVERLAY_LABEL, "teza://capture-session", &dto);
 
-    // Fallback reveal timer in case the overlay is cold-booting or WebView2 throttles hidden paint.
     let app_fallback = app.clone();
     let sid_fallback = dto.session_id.clone();
     let vx_fb = dto.vx;
@@ -778,9 +760,6 @@ fn reveal_overlay_window(app: &AppHandle, vx: i32, vy: i32, vw: u32, vh: u32) {
     let _ = ov.run_on_main_thread(move || {
         let _ = ov_ui.set_position(PhysicalPosition::new(vx, vy));
         let _ = ov_ui.set_size(PhysicalSize::new(vw, vh));
-        // Calling Tauri's `show()` ensures WebView2 `ICoreWebView2Controller::put_IsVisible(TRUE)`
-        // and updates inner Chromium surface bounds (raw Win32 SetWindowPos alone can leave WebView2
-        // blank white after `hide()`).
         let _ = ov_ui.show();
         screenshot::position_overlay_window_physical(
             collect_window_hwnd_usize(&ov_ui),
@@ -1120,7 +1099,6 @@ pub(crate) async fn capture_ocr_rgba(
                 if mode == "ai" {
                     return Err(ai_err.to_string());
                 }
-                // Auto mode: gracefully fall back to offline Windows OCR while surfacing why AI failed.
                 let mut fallback = tokio::task::spawn_blocking(move || {
                     ocr::ocr_rgba_image(width, height, &bytes, preferred_lang.as_deref())
                 })

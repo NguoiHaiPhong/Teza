@@ -51,11 +51,6 @@ export interface StickerSuggestContext {
   emojiOpen?: boolean;
 }
 
-/**
- * Extract a clean sticker suggestion query from the composer draft text,
- * or return `null` when suggestions should stay hidden (long messages,
- * mentions, slash commands, URLs, pure numbers, captions, or disabled).
- */
 export function extractStickerSuggestQuery(
   draft: string,
   ctx: StickerSuggestContext = {},
@@ -158,7 +153,6 @@ export class StickerSuggestCache {
       this.store.delete(key);
       return undefined;
     }
-    // Refresh LRU order.
     this.store.delete(key);
     this.store.set(key, entry);
     return { items: entry.items, gifs: entry.gifs };
@@ -179,7 +173,6 @@ export class StickerSuggestCache {
     const degraded = Boolean(opts?.degraded);
     const gifs = Array.isArray(opts?.gifs) ? opts.gifs : [];
     const hasAny = items.length > 0 || gifs.length > 0;
-    // NEVER poison the negative cache when the network / Relay failed.
     if (degraded && !hasAny) {
       const existing = this.store.get(key);
       if (existing && existing.expiresAt <= now) {
@@ -360,12 +353,6 @@ const CANONICAL_EMOTION_MAP: Record<string, { bucket: string; aliases: string[] 
   "굿": { bucket: "good", aliases: ["good", "tot", "hay"] },
 };
 
-/**
- * Pure client-side local sticker fallback used ONLY when remote sticker suggestions
- * fail (network/Relay timeout or IPC error) and backend local fallback returned empty.
- * Matches installed sticker pack names/descriptions first, then recent stickers strictly
- * for recognized canonical emotion triggers so ordinary non-emotion messages never spam.
- */
 export function matchLocalFallbackStickers(
   query: string,
   installedPacks: StickerPackDetailDto[],

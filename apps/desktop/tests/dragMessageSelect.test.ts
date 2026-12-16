@@ -45,7 +45,6 @@ test("getEntrySelectableMsgIds filters unsent messages, supports albums, and ski
     msg: makeMsg({ msg_id: "m3", is_recalled: true }),
     index: 2,
   };
-  // Recalled messages remain selectable for local bulk deletion (matching single-click selectMode).
   assert.deepEqual(getEntrySelectableMsgIds(recalled), ["m3"]);
 
   const album: TimelineEntry = {
@@ -98,7 +97,6 @@ test("getEntrySelectableMsgIds filters unsent messages, supports albums, and ski
 test("computeDragSelectionSet selects forward/backward, shrinks cleanly on reverse, and supports paint-deselect", () => {
   const entries = [["m0"], ["m1"], ["a1", "a2"], [], ["m4"], ["m5"]];
 
-  // Drag downward from 1 -> 4
   const down = computeDragSelectionSet({
     baseSelection: new Set(),
     mode: "add",
@@ -108,7 +106,6 @@ test("computeDragSelectionSet selects forward/backward, shrinks cleanly on rever
   });
   assert.deepEqual([...down].sort(), ["a1", "a2", "m1", "m4"]);
 
-  // Reverse drag back upward to 2 (m4 must drop off cleanly)
   const shrunk = computeDragSelectionSet({
     baseSelection: new Set(),
     mode: "add",
@@ -118,7 +115,6 @@ test("computeDragSelectionSet selects forward/backward, shrinks cleanly on rever
   });
   assert.deepEqual([...shrunk].sort(), ["a1", "a2", "m1"]);
 
-  // Drag upward from 4 -> 0 preserving pre-existing selection m5
   const up = computeDragSelectionSet({
     baseSelection: new Set(["m5"]),
     mode: "add",
@@ -128,7 +124,6 @@ test("computeDragSelectionSet selects forward/backward, shrinks cleanly on rever
   });
   assert.deepEqual([...up].sort(), ["a1", "a2", "m0", "m1", "m4", "m5"]);
 
-  // Paint-deselect in selectMode from 2 -> 4 removes album + m4 while keeping m0, m1, m5
   const deselected = computeDragSelectionSet({
     baseSelection: up,
     mode: "remove",
@@ -165,7 +160,6 @@ test("computeShiftClickSelection selects and deselects contiguous ranges cleanly
 });
 
 test("shouldEscalateTextDrag protects intra-message text highlighting and escalates cleanly across entries", () => {
-  // Horizontal text selection inside the same 1-line message never escalates
   assert.equal(
     shouldEscalateTextDrag({
       startX: 100,
@@ -178,7 +172,6 @@ test("shouldEscalateTextDrag protects intra-message text highlighting and escala
     false,
   );
 
-  // Tiny vertical wobble (<12px) even if near boundary never escalates
   assert.equal(
     shouldEscalateTextDrag({
       startX: 100,
@@ -191,7 +184,6 @@ test("shouldEscalateTextDrag protects intra-message text highlighting and escala
     false,
   );
 
-  // Deliberate cross-entry vertical drag (>=12px vertical & different entry) escalates!
   assert.equal(
     shouldEscalateTextDrag({
       startX: 100,

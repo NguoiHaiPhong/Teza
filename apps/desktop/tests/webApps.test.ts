@@ -31,14 +31,12 @@ test("normalizeWebUrl enforces http/https and defaults LAN hosts to http", () =>
 });
 
 test("normalizeWebUrl enforces hardened security rules and URL edge cases", () => {
-  // Control chars rejected
   assert.equal(normalizeWebUrl("https://example.com/\n"), "");
   assert.equal(normalizeWebUrl("https://ex\tample.com"), "");
   assert.equal(normalizeWebUrl("https://example.com/\r\nSet-Cookie:x"), "");
   assert.equal(normalizeWebUrl("https://example.com/\u0000"), "");
   assert.equal(normalizeWebUrl(`https://example.com/${"a".repeat(4100)}`), "");
 
-  // Userinfo rejected, while @ in path or query remains allowed
   assert.equal(normalizeWebUrl("https://user:pass@example.com/login"), "");
   assert.equal(normalizeWebUrl("https://user@example.com"), "");
   assert.equal(normalizeWebUrl("http://:pass@10.7.12.233/admin"), "");
@@ -50,7 +48,6 @@ test("normalizeWebUrl enforces hardened security rules and URL edge cases", () =
     "https://example.com/login?email=alice@example.com",
   );
 
-  // Tauri internal hosts rejected (including trailing dots and subdomains)
   assert.equal(normalizeWebUrl("tauri.localhost"), "");
   assert.equal(normalizeWebUrl("http://tauri.localhost/"), "");
   assert.equal(normalizeWebUrl("https://tauri.localhost."), "");
@@ -60,7 +57,6 @@ test("normalizeWebUrl enforces hardened security rules and URL edge cases", () =
   assert.equal(normalizeWebUrl("asset.localhost"), "");
   assert.equal(normalizeWebUrl("https://asset.localhost/file.png"), "");
 
-  // :// inside query/path/fragment does not break scheme insertion
   assert.equal(
     normalizeWebUrl("example.com/login?next=https://other.com"),
     "https://example.com/login?next=https://other.com",
@@ -74,12 +70,10 @@ test("normalizeWebUrl enforces hardened security rules and URL edge cases", () =
     "http://10.7.12.233:5093/app#https://other.com",
   );
 
-  // Trailing dots normalize local/private host detection
   assert.equal(normalizeWebUrl("localhost.:3000/dashboard"), "http://localhost.:3000/dashboard");
   assert.equal(normalizeWebUrl("nas.local./files"), "http://nas.local./files");
   assert.equal(normalizeWebUrl("router.lan./"), "http://router.lan./");
 
-  // IPv4-mapped IPv6 detects private/local addresses vs public addresses
   assert.equal(
     normalizeWebUrl("[::ffff:10.7.12.233]:5093/ui"),
     "http://[::ffff:a07:ce9]:5093/ui",

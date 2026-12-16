@@ -11,12 +11,6 @@ import type {
   ThreadKind,
 } from "../types.ts";
 
-// ==================== Sandbox & PostMessage Protocol Constants ====================
-
-/**
- * Strict iframe sandbox policy for Teza Mini Apps.
- * NEVER add `allow-same-origin`, `allow-top-navigation`, or `allow-popups`.
- */
 export const MINIAPP_IFRAME_SANDBOX = "allow-scripts allow-forms";
 
 export const MINIAPP_RPC_REQ_TYPE = "teza:rpc:req" as const;
@@ -202,15 +196,12 @@ export function buildMiniAppHostEvent(
   };
 }
 
-// ==================== CSV UTF-8 BOM Generator & Escaper ====================
-
 export const UTF8_BOM = "\uFEFF";
 
 const DANGEROUS_FORMULA_PREFIX_RE = /^[=+@\t\r]/;
 const NEGATIVE_FORMULA_RE = /^-(?!\d+(?:\.\d+)?$)/;
 
 export interface CsvExportOptions {
-  /** Neutralizes leading spreadsheet formula triggers (`=`, `+`, `@`, non-numeric `-`). Default: true. */
   neutralizeFormulas?: boolean;
   lineEnding?: "\r\n" | "\n";
 }
@@ -297,8 +288,6 @@ export function isValidPngDataUrl(raw: string | null | undefined): boolean {
   return /^data:image\/png;base64,[A-Za-z0-9+/=\s]+$/i.test(raw.trim());
 }
 
-// ==================== Permission Display Categorization ====================
-
 export type MiniAppPermissionCategory = "basic" | "sensitive" | "network";
 
 export const BASIC_MINIAPP_PERMISSIONS: ReadonlySet<string> = new Set([
@@ -325,7 +314,6 @@ export function categorizeMiniAppPermission(permission: string): MiniAppPermissi
   const normalized = (permission || "").trim().toLowerCase();
   if (BASIC_MINIAPP_PERMISSIONS.has(normalized)) return "basic";
   if (NETWORK_MINIAPP_PERMISSIONS.has(normalized)) return "network";
-  // Fail-closed: unknown permissions are treated as sensitive so users must review them.
   return "sensitive";
 }
 
@@ -518,7 +506,6 @@ export function getMissingSensitivePermissions(
     if (!perm || seen.has(perm)) continue;
     seen.add(perm);
     if (!isSensitiveMiniAppPermission(perm)) continue;
-    // chat:post_summary always prompts per call via MiniAppPostSummaryModal; messages:selection is explicit user action.
     if (perm === "chat:post_summary" || perm === "messages:selection") continue;
 
     const exact = tid
@@ -532,8 +519,6 @@ export function getMissingSensitivePermissions(
   }
   return missing;
 }
-
-// ==================== Group Approval State & Admin Helpers ====================
 
 export function normalizeGroupBindingStatus(raw: unknown): MiniAppGroupBindingStatus {
   switch (raw) {
@@ -605,8 +590,6 @@ export function isUserGroupAdmin(
   return adminIds.some((id) => typeof id === "string" && id.trim() === uid);
 }
 
-// ==================== Composer, Layout & Store Helpers ====================
-
 export function mergeComposerInsertText(
   currentDraft: string,
   insertText: string,
@@ -652,7 +635,6 @@ export function saveCustomMiniAppStoreUrl(url: string): void {
       localStorage.setItem(MINIAPP_STORE_URL_STORAGE_KEY, clean);
     }
   } catch {
-    // ignore storage quota errors
   }
 }
 
@@ -661,8 +643,6 @@ export function shortSha256(hash: string | null | undefined, length = 12): strin
   if (!clean) return "";
   return clean.length > length ? `${clean.slice(0, length)}…` : clean;
 }
-
-// ==================== Store Version & Permission Escalation Helpers (Phase 3) ====================
 
 interface ParsedSemver {
   major: number;
@@ -691,10 +671,6 @@ function parseSemver(raw: string | null | undefined): ParsedSemver | null {
   };
 }
 
-/**
- * Compares two SemVer strings. Returns >0 if `a > b`, <0 if `a < b`, 0 if equal.
- * Falls back to lexicographic comparison if either version is non-SemVer.
- */
 export function compareSemver(a: string, b: string): number {
   const pa = parseSemver(a);
   const pb = parseSemver(b);
@@ -749,11 +725,6 @@ function normalizeAllowlistEntry(raw: string): string {
   return raw.trim().toLowerCase().replace(/\/+$/, "");
 }
 
-/**
- * Compares a previously installed Mini App manifest against a candidate Store update.
- * Flags `requiresReapproval = true` whenever ANY new sensitive/network permission or
- * ANY new `networkAllowlist` domain/origin is introduced.
- */
 export function detectPermissionEscalation(
   previous: Pick<MiniAppManifestDto, "permissions" | "networkAllowlist"> | null | undefined,
   next: Pick<MiniAppManifestDto, "permissions" | "networkAllowlist"> | null | undefined,
@@ -850,10 +821,6 @@ export function formatHubChallengeMessage(challengeCode: string): string {
   return clean ? clean : "";
 }
 
-/**
- * Generates a minimal offline interactive HTML preview when running outside Tauri
- * (browser dev mode) using the exact same `teza:rpc:req` + `channelToken` protocol.
- */
 export function buildMiniAppDemoSrcDoc(session: MiniAppSessionDto): string {
   const safeName = session.manifest.name.replace(/[<>&"]/g, (ch) =>
     ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : ch === "&" ? "&amp;" : "&quot;",
@@ -957,11 +924,6 @@ export function buildMiniAppDemoSrcDoc(session: MiniAppSessionDto): string {
 </html>`;
 }
 
-/**
- * Returns `true` when an active Mini App session is bound to a specific group (`session.group_id`)
- * and the user switches to a different group, a 1-on-1 conversation, or no active thread.
- * Ensures group-scoped Mini Apps are strictly isolated to the group they belong to.
- */
 export function shouldCloseMiniAppSessionOnThreadChange(
   session: Pick<MiniAppSessionDto, "group_id"> | null | undefined,
   nextThread: { id: string; kind: ThreadKind } | null | undefined,
@@ -972,12 +934,6 @@ export function shouldCloseMiniAppSessionOnThreadChange(
   return boundGroupId !== activeGroupId;
 }
 
-/**
- * Filters installed personal Mini Apps for the side-panel switcher/picker:
- * - Only enabled apps
- * - Excludes `scope === "group"` apps (those are shown strictly inside groups that approved them)
- * - Excludes any app already active in `groupActiveApps` to prevent duplicate entries
- */
 export function filterPersonalMiniAppsForPanel(
   personalApps: readonly MiniAppInstallDto[],
   groupActiveApps: readonly MiniAppGroupBindingDto[],
@@ -1003,15 +959,6 @@ export type MiniAppRpcThreadIdResolution =
   | { ok: true; threadId: string }
   | { ok: false; code: "THREAD_MISMATCH"; message: string };
 
-/**
- * Resolves the authoritative `threadId` to attach to a Mini App RPC call.
- *
- * When a personal Mini App calls `local.get`/`set`/`delete`/`list` with `{ perThread: true, threadId }`,
- * allows targeting a thread that is either currently active OR was already legitimately active and
- * granted `thread:context` in this same session. This prevents cross-thread corruption when a late
- * autosave/blur flush for Thread A arrives right after the user switches to Thread B, while still
- * blocking arbitrary unvisited thread IDs and keeping group-scoped apps strictly pinned to their group.
- */
 export function resolveMiniAppRpcThreadId(
   method: string,
   params: Record<string, unknown> | null | undefined,

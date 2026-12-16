@@ -35,7 +35,7 @@ Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi ti�
 
 ### Khắc phục lỗi gửi tệp `Lỗi giao thức (112)` trên mạng Wi-Fi
 - **Snapshot tệp nguyên tử (`≤ 16 MB`):** Đọc cố định dữ liệu tệp vào bộ nhớ trước khi tải lên giúp đảm bảo `totalSize` luôn khớp 100% dung lượng thực, loại bỏ lỗi `112` khi tệp Excel `.xlsx` đang mở bị tự lưu hoặc đọc từ OneDrive/SMB.
-- **Hồi phục chuẩn Zalo PC 26.12.10 cho mạng Wi-Fi:**
+- **Cơ chế thử lại tải tệp tối ưu cho mạng Wi-Fi:**
   - Khóa trần chunk `3 MiB` (tránh bị Zalo từ chối mã `201`) và tự động hạ kích thước chunk xuống `512 KiB` → `256 KB` ở các lần thử lại kèm xoay `clientId` mới ở bước upload (và khi bấm **Thử lại** sau lỗi `112`).
   - Gửi kèm header `nretry` + `Connection: close` khi retry để loại bỏ socket keep-alive bị đứt trên Wi-Fi/NAT, mở rộng nhịp backoff cho `112 / 220 / 272`, tự động làm mới `getServerInfo` khi retry và khi bật/tắt Relay, khử trùng lặp cookie `zpw_sek` trên `*.zalo.me`, và gắn nhãn chẩn đoán `[upload/finalize · host]` nếu vẫn gặp lỗi mạng.
 

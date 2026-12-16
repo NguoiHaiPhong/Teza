@@ -74,7 +74,7 @@ import { isImeComposingEvent, matchesSearchQuery } from "../utils/searchNormaliz
 import { ThreadAvatar } from "./ThreadAvatar";
 
 const MAX_GROUP_NAME_LEN = 100;
-const MAX_AVATAR_BYTES = 10 * 1024 * 1024; // 10 MiB
+const MAX_AVATAR_BYTES = 10 * 1024 * 1024;
 const COPIED_FEEDBACK_MS = 2000;
 
 const ALLOWED_AVATAR_MIME_TYPES = new Set([
@@ -262,7 +262,6 @@ export interface GroupAdminPanelProps {
   onDisableLink: (groupId: string) => Promise<void>;
   onCopyLink?: (link: string) => Promise<void> | void;
   labels?: Partial<GroupAdminLabels>;
-  // Group Mini Apps (Phase 2)
   miniAppOverview?: MiniAppGroupOverviewDto | null;
   miniAppsLoading?: boolean;
   onRefreshMiniApps?: (groupId: string) => Promise<void> | void;
@@ -295,7 +294,6 @@ export interface GroupAdminPanelProps {
   ) => Promise<void> | void;
   onQuickBuildMiniAppFromTemplate?: (groupId: string, groupTitle: string) => void;
   onPostHubChallengeToGroup?: (groupId: string, challengeMessage: string) => Promise<void>;
-  // Phase 2 (A4): Full Group Admin
   isCreator?: boolean;
   currentUserId?: string;
   members?: ThreadMemberDto[];
@@ -671,7 +669,6 @@ export function GroupAdminPanel({
     [labels],
   );
 
-  // Lifecycle & concurrency refs
   const mountedRef = useRef(true);
   const activeGroupIdRef = useRef(groupId);
   const requestSeqRef = useRef(0);
@@ -688,7 +685,6 @@ export function GroupAdminPanel({
 
   activeGroupIdRef.current = groupId;
 
-  // Section 1: Quick group info state
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameDraft, setRenameDraft] = useState(groupTitle);
   const [renaming, setRenaming] = useState(false);
@@ -696,7 +692,6 @@ export function GroupAdminPanel({
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [infoNotice, setInfoNotice] = useState<NoticeState | null>(null);
 
-  // Section 2: Group settings state
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [localSettings, setLocalSettings] = useState<GroupAdminSettings>(() =>
     normalizeGroupSettings(settings),
@@ -708,7 +703,6 @@ export function GroupAdminPanel({
   savingSettingKeyRef.current = savingSettingKey;
   const [settingsError, setSettingsError] = useState<string | null>(null);
 
-  // Section 3: Pending members state
   const [pendingOpen, setPendingOpen] = useState(false);
   const [pendingLoaded, setPendingLoaded] = useState(false);
   const [pendingLoading, setPendingLoading] = useState(false);
@@ -719,7 +713,6 @@ export function GroupAdminPanel({
   } | null>(null);
   const [pendingNotice, setPendingNotice] = useState<NoticeState | null>(null);
 
-  // Section 4: Invite link state
   const [linkOpen, setLinkOpen] = useState(false);
   const [linkLoaded, setLinkLoaded] = useState(false);
   const [linkLoading, setLinkLoading] = useState(false);
@@ -729,7 +722,6 @@ export function GroupAdminPanel({
   const [linkNotice, setLinkNotice] = useState<NoticeState | null>(null);
   const [downloadingQr, setDownloadingQr] = useState(false);
 
-  // Section 4b: Blocked members state
   const [blockedOpen, setBlockedOpen] = useState(false);
   const [blockedLoaded, setBlockedLoaded] = useState(false);
   const [blockedLoading, setBlockedLoading] = useState(false);
@@ -740,7 +732,6 @@ export function GroupAdminPanel({
   const [unblockingUid, setUnblockingUid] = useState<string | null>(null);
   const [blockedNotice, setBlockedNotice] = useState<NoticeState | null>(null);
 
-  // Section 4c: Creator-only Transfer Owner & Disperse Group state
   const [transferOpen, setTransferOpen] = useState(false);
   const [transferQuery, setTransferQuery] = useState("");
   const [transferTarget, setTransferTarget] = useState<ThreadMemberDto | null>(null);
@@ -752,7 +743,6 @@ export function GroupAdminPanel({
   const [dispersing, setDispersing] = useState(false);
   const [disperseError, setDisperseError] = useState<string | null>(null);
 
-  // Section 5: Group Mini Apps tab state
   const hasMiniAppSupport = Boolean(
     miniAppOverview ||
       onRefreshMiniApps ||
@@ -778,7 +768,6 @@ export function GroupAdminPanel({
   const [rejectReasonDraft, setRejectReasonDraft] = useState("");
   const [miniAppNotice, setMiniAppNotice] = useState<NoticeState | null>(null);
 
-  // Phase 4: Teza Hub setup & Challenge-Response state
   const [hubTokenDraft, setHubTokenDraft] = useState("");
   const [savingHubToken, setSavingHubToken] = useState(false);
   const [hubHasToken, setHubHasToken] = useState<boolean | null>(null);
@@ -836,7 +825,6 @@ export function GroupAdminPanel({
     [],
   );
 
-  // Mount/unmount cleanup
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -845,7 +833,6 @@ export function GroupAdminPanel({
     };
   }, [clearCopyTimer]);
 
-  // Reset all state cleanly whenever groupId changes
   useEffect(() => {
     requestSeqRef.current += 1;
     renameSeqRef.current += 1;
@@ -920,11 +907,9 @@ export function GroupAdminPanel({
     setHubVerifyResult(null);
     setChallengeCopied(false);
     setHubNotice(null);
-    // Intentionally reset on groupId switch; latest groupTitle/settings are captured at switch time.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [groupId, clearCopyTimer]);
 
-  // Sync incoming settings prop changes when not actively saving a switch
   useEffect(() => {
     if (savingSettingKeyRef.current !== null) return;
     const next = normalizeGroupSettings(settings);
@@ -933,7 +918,6 @@ export function GroupAdminPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [groupId, settingsSignature]);
 
-  // Close rename editor if permission is revoked
   useEffect(() => {
     if (!canEditInfo) {
       setRenameOpen(false);
@@ -941,7 +925,6 @@ export function GroupAdminPanel({
     }
   }, [canEditInfo]);
 
-  // Auto-focus rename input when opened
   useEffect(() => {
     if (!renameOpen) return;
     const el = renameInputRef.current;
@@ -950,7 +933,6 @@ export function GroupAdminPanel({
     el.select();
   }, [renameOpen]);
 
-  // Section 1: Rename handlers
   const openRenameEditor = () => {
     if (isLocked || renaming) return;
     if (renameOpen) {
@@ -1031,7 +1013,6 @@ export function GroupAdminPanel({
     }
   };
 
-  // Section 1: Avatar handlers
   const handleAvatarFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const inputEl = e.currentTarget;
     let startedUpload = false;
@@ -1080,7 +1061,6 @@ export function GroupAdminPanel({
     }
   };
 
-  // Section 2: Settings toggle handler
   const handleToggleSetting = async (key: ToggleableSettingKey) => {
     if (isLocked || savingSettingKeyRef.current !== null) return;
 
@@ -1115,7 +1095,6 @@ export function GroupAdminPanel({
     }
   };
 
-  // Section 3: Pending members handlers
   const loadPendingMembers = useCallback(async () => {
     if (isLocked) return;
     const targetGroupId = groupId;
@@ -1258,7 +1237,6 @@ export function GroupAdminPanel({
     }
   };
 
-  // Section 4: Invite link handlers
   const loadLinkDetail = useCallback(async () => {
     if (isLocked) return;
     const targetGroupId = groupId;
@@ -1421,7 +1399,6 @@ export function GroupAdminPanel({
     }
   };
 
-  // QR SVG data URL for active invite link
   const inviteQrDataUrl = useMemo(() => {
     const url = linkDetail?.enabled ? linkDetail.link?.trim() : "";
     if (!url) return null;
@@ -1466,7 +1443,6 @@ export function GroupAdminPanel({
     }
   };
 
-  // Section 4b: Blocked members handlers
   const loadBlockedMembers = useCallback(
     async (page = 1, append = false) => {
       if (isLocked) return;
@@ -1569,7 +1545,6 @@ export function GroupAdminPanel({
     }
   };
 
-  // Section 4c: Creator-only Transfer Owner & Disperse Group handlers
   const transferCandidates = useMemo(() => {
     const cleanSelf = currentUserId.trim().replace(/_\d+$/, "");
     const base = members.filter((m) => {
@@ -2084,7 +2059,6 @@ export function GroupAdminPanel({
 
       {showingMiniAppsTab ? (
         <div data-testid="group-miniapps-panel" className="space-y-2.5">
-          {/* Header row when Member only (no tab bar above) */}
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[12px] font-semibold">
               <Blocks className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
@@ -2119,7 +2093,6 @@ export function GroupAdminPanel({
             </div>
           )}
 
-          {/* Action Buttons (Admin vs Member) */}
           {isLeaderOrDeputy ? (
             <div className="space-y-1.5">
               <div className="grid grid-cols-1 gap-1.5">
@@ -2235,7 +2208,6 @@ export function GroupAdminPanel({
             )
           )}
 
-          {/* Active Group Mini Apps */}
           <div
             className="space-y-1.5 rounded-xl p-2.5"
             style={{
@@ -2344,7 +2316,6 @@ export function GroupAdminPanel({
             )}
           </div>
 
-          {/* Pending Member Submissions */}
           {partitionedBindings.pending.length > 0 && (
             <div
               data-testid="group-miniapps-pending-section"
@@ -2508,7 +2479,6 @@ export function GroupAdminPanel({
             </div>
           )}
 
-          {/* Rejected Submissions */}
           {partitionedBindings.rejected.length > 0 && (
             <div
               className="space-y-1.5 rounded-xl p-2.5"
@@ -2554,7 +2524,6 @@ export function GroupAdminPanel({
             </div>
           )}
 
-          {/* Group Storage Driver Selector */}
           <div
             data-testid="group-miniapps-driver-section"
             className="space-y-2 rounded-xl p-2.5"
@@ -2666,7 +2635,6 @@ export function GroupAdminPanel({
                       border: "1px solid var(--border-subtle)",
                     }}
                   >
-                    {/* Hub URL input + live connection check */}
                     <div className="space-y-1">
                       <label
                         className="text-[10.5px] font-semibold"
@@ -2694,7 +2662,6 @@ export function GroupAdminPanel({
                       />
                     </div>
 
-                    {/* Write-only masked Bearer token save form */}
                     <div className="space-y-1">
                       <div className="flex items-center justify-between gap-1.5">
                         <label
@@ -2769,7 +2736,6 @@ export function GroupAdminPanel({
                       </div>
                     </div>
 
-                    {/* Live Connection Check + Status Pill */}
                     <div className="space-y-1.5">
                       <button
                         type="button"
@@ -2834,7 +2800,6 @@ export function GroupAdminPanel({
                       )}
                     </div>
 
-                    {/* 1-Click Group Owner Challenge-Response Verification */}
                     <div
                       className="space-y-1.5 border-t pt-2"
                       style={{ borderColor: "var(--border-subtle)" }}
@@ -3007,7 +2972,6 @@ export function GroupAdminPanel({
         </div>
       ) : (
         <>
-          {/* Section 1: Quick Group Info Actions Bar */}
       {canEditInfo && (
         <div className="space-y-2">
           <div className="grid grid-cols-2 gap-1.5">
@@ -3171,10 +3135,8 @@ export function GroupAdminPanel({
         </div>
       )}
 
-      {/* Leader / Deputy Administration Sections */}
       {isLeaderOrDeputy && (
         <div className="space-y-2">
-          {/* Section 2: Group Settings */}
           <div
             data-testid="group-admin-settings-section"
             className="overflow-hidden rounded-xl"
@@ -3303,7 +3265,6 @@ export function GroupAdminPanel({
             )}
           </div>
 
-          {/* Section 3: Pending Members */}
           <div
             data-testid="group-admin-pending-section"
             className="overflow-hidden rounded-xl"
@@ -3560,7 +3521,6 @@ export function GroupAdminPanel({
             )}
           </div>
 
-          {/* Section 4: Invite Link */}
           <div
             data-testid="group-admin-link-section"
             className="overflow-hidden rounded-xl"
@@ -3808,7 +3768,6 @@ export function GroupAdminPanel({
             )}
           </div>
 
-          {/* Section 4b: Blocked Members */}
           <div
             data-testid="group-admin-blocked-section"
             className="overflow-hidden rounded-xl"
@@ -3987,7 +3946,6 @@ export function GroupAdminPanel({
             )}
           </div>
 
-          {/* Section 4c: Creator-only Transfer Owner & Disperse Group */}
           {isCreator && (onTransferOwner || onDisperseGroup) && (
             <div className="space-y-2">
               {onTransferOwner && (

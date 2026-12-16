@@ -1,5 +1,3 @@
-//! SQLite WAL persistence layer (`teza_hub.db`) for `teza-hub`.
-
 use std::fmt;
 use std::path::Path;
 use std::sync::Mutex;
@@ -307,7 +305,6 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_time
 
 impl HubDb {
     pub fn open(path: &Path) -> Result<Self> {
-        // Ensure static sqlite3mc linkage is retained.
         let _sqlite_ver = teza_sqlite3mc::sqlite_version();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -344,10 +341,6 @@ impl HubDb {
         let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         Ok(mode)
     }
-
-    // ------------------------------------------------------------------------
-    // Users
-    // ------------------------------------------------------------------------
 
     pub fn upsert_user(
         &self,
@@ -406,10 +399,6 @@ impl HubDb {
         Ok(user)
     }
 
-    // ------------------------------------------------------------------------
-    // Groups & Challenge-Response Verification
-    // ------------------------------------------------------------------------
-
     pub fn get_group(&self, group_id: &str) -> DbResult<Option<HubGroup>> {
         let conn = self.lock_conn()?;
         let grp = conn
@@ -425,8 +414,6 @@ impl HubDb {
         Ok(grp)
     }
 
-    /// Atomically issue a one-time hashed challenge bound to `requester_uid`.
-    /// Rejects overwriting an active unexpired challenge initiated by a different non-admin user.
     #[allow(clippy::too_many_arguments)]
     pub fn set_group_challenge(
         &self,
@@ -499,8 +486,6 @@ impl HubDb {
         Ok(grp)
     }
 
-    /// Atomically verify and consume a one-time hashed group challenge code.
-    /// Enforces requester binding, verified-group admin & owner transfer protection, TTL, and attempt lockout.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_and_consume_group_challenge(
         &self,
@@ -531,7 +516,6 @@ impl HubDb {
             )));
         };
 
-        // Already-verified groups can NEVER be verified/taken over by a non-admin.
         if group.is_verified() && !actor_is_system_admin && !group.is_admin_uid(actor_uid) {
             return Err(DbError::Forbidden(
                 "group is already verified; only verified group admins or system admin may verify"
@@ -545,7 +529,6 @@ impl HubDb {
             ));
         };
 
-        // Only the challenge initiator (or system admin) may complete verification.
         if !actor_is_system_admin && group.challenge_requester_uid.as_deref() != Some(actor_uid) {
             return Err(DbError::Forbidden(
                 "only the user who initiated this challenge (or system admin) may verify it"
@@ -555,7 +538,6 @@ impl HubDb {
 
         let expires_at = group.challenge_expires_at.unwrap_or(0);
         if now_ts_ms > expires_at {
-            // Expire & clear stale challenge so it cannot be replayed.
             tx.execute(
                 "UPDATE hub_groups
                  SET challenge_code_hash = NULL,
@@ -571,7 +553,6 @@ impl HubDb {
             ));
         }
 
-        // Resolve target owner_uid safely (preventing deputy takeover on already-verified groups).
         let final_owner_uid = if group.is_verified() {
             match requested_owner_uid {
                 Some(req_owner) if req_owner != group.verified_owner_uid => {
@@ -589,7 +570,6 @@ impl HubDb {
             requested_owner_uid.unwrap_or(actor_uid).to_string()
         };
 
-        // Constant-time comparison of SHA-256 hashes (plaintext challenge is never persisted).
         let submitted_hash = sha256_hex(submitted_code.trim().as_bytes());
         if !constant_time_sha256_eq(expected_hash, &submitted_hash) {
             let next_attempts = group.challenge_failed_attempts.saturating_add(1);
@@ -692,10 +672,6 @@ impl HubDb {
         Ok(grp)
     }
 
-    // ------------------------------------------------------------------------
-    // Group Memberships (tenant isolation)
-    // ------------------------------------------------------------------------
-
     pub fn is_explicit_group_member(&self, group_id: &str, uid: &str) -> DbResult<bool> {
         let conn = self.lock_conn()?;
         let found: Option<i64> = conn
@@ -719,7 +695,6 @@ impl HubDb {
         Ok(rows)
     }
 
-    /// Atomically replace the explicit member list for `group_id`.
     pub fn set_group_members(
         &self,
         group_id: &str,
@@ -748,7 +723,6 @@ impl HubDb {
         Ok(dedup)
     }
 
-    /// Incrementally add and/or remove explicit members for `group_id`.
     pub fn update_group_members(
         &self,
         group_id: &str,
@@ -782,10 +756,6 @@ impl HubDb {
         tx.commit()?;
         Ok(current)
     }
-
-    // ------------------------------------------------------------------------
-    // Store Packages
-    // ------------------------------------------------------------------------
 
     pub fn publish_store_package(&self, input: NewStorePackage) -> DbResult<StorePackage> {
         let sha = normalize_sha256_hex(&input.sha256)
@@ -875,10 +845,6 @@ impl HubDb {
         Ok(rows)
     }
 
-    // ------------------------------------------------------------------------
-    // Group Bindings (with SHA-256 immutability enforcement)
-    // ------------------------------------------------------------------------
-
     pub fn submit_group_binding(&self, input: SubmitGroupBindingInput) -> DbResult<GroupBinding> {
         let sha = normalize_sha256_hex(&input.sha256)
             .map_err(|e| DbError::InvalidInput(e.to_string()))?;
@@ -911,7 +877,6 @@ impl HubDb {
                         input.app_id, input.version, input.status
                     )));
                 }
-                // Idempotent admin re-submit of identical approved package.
                 tx.commit()?;
                 return Ok(prev);
             }
@@ -1022,7 +987,6 @@ impl HubDb {
                     app_id, version
                 )));
             }
-            // Idempotent re-approval of identical SHA-256 without mutating locked row.
             tx.commit()?;
             return Ok(binding);
         }
@@ -1148,10 +1112,6 @@ impl HubDb {
         tx.commit()?;
         Ok(removed)
     }
-
-    // ------------------------------------------------------------------------
-    // GroupDB Records
-    // ------------------------------------------------------------------------
 
     pub fn upsert_group_db_record(&self, input: UpsertGroupDbInput) -> DbResult<GroupDbRecord> {
         let ts = now_ms();
@@ -1307,10 +1267,6 @@ impl HubDb {
         tx.commit()?;
         Ok(Some(rec))
     }
-
-    // ------------------------------------------------------------------------
-    // Audit Logs
-    // ------------------------------------------------------------------------
 
     pub fn record_audit_log(
         &self,

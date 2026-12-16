@@ -1,5 +1,3 @@
-//! Sending text, quote replies, reactions, recalls, local deletes, and image/file attachments.
-
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::Path;
@@ -312,9 +310,6 @@ fn record_healthy_sticker_host(host: &str) {
     *guard = Some(clean.to_string());
 }
 
-/// Seed the process-wide in-memory sticker metadata cache so subsequent sticker
-/// suggestions hydrate `cate_id` and animated sprite URLs in 0ms without hitting
-/// `/api/message/sticker/sticker_detail`.
 pub fn seed_sticker_detail_mem_cache(items: &[StickerItem]) {
     let mut guard = sticker_detail_mem_cache()
         .lock()
@@ -363,9 +358,6 @@ fn cached_sticker_detail(sticker_id: u64) -> Option<StickerItem> {
     }
 }
 
-/// Adaptive `(primary_timeout, legacy_timeout, detail_timeout, max_concurrent)` tuple
-/// tuned for direct connections vs Relay/proxy tunnels where `pool_max_idle_per_host(0)`
-/// performs a fresh SOCKS5/CONNECT + DNS + TLS handshake per HTTP request.
 pub(crate) fn sticker_suggest_timeouts(relay_enabled: bool) -> (Duration, Duration, Duration, usize) {
     if relay_enabled {
         (
@@ -631,7 +623,6 @@ fn strip_vietnamese_diacritics(input: &str) -> String {
         .collect()
 }
 
-/// Normalize a sticker suggestion query key (trim, collapse inner whitespace, lowercase).
 pub fn normalize_sticker_suggest_key(keyword: &str) -> String {
     keyword
         .split_whitespace()
@@ -640,15 +631,11 @@ pub fn normalize_sticker_suggest_key(keyword: &str) -> String {
         .to_lowercase()
 }
 
-/// Lowercase, normalize whitespace, and strip Vietnamese diacritics for fuzzy local matching.
 pub fn fold_vietnamese_for_search(input: &str) -> String {
     let norm = normalize_sticker_suggest_key(input);
     strip_vietnamese_diacritics(&norm)
 }
 
-/// Map common Vietnamese / Korean / English shorthand phrases into a canonical emotion bucket
-/// (`thanks`, `haha`, `ok`, `hi`, `love`, `cry`, `angry`, `sleep`, `bye`, `happy`, `sorry`,
-/// `cute`, `eat`, `tired`, `good`).
 pub fn canonical_emotion_bucket(keyword: &str) -> Option<&'static str> {
     let folded = fold_vietnamese_for_search(keyword);
     if folded.is_empty() {
@@ -691,8 +678,6 @@ pub fn canonical_emotion_bucket(keyword: &str) -> Option<&'static str> {
     }
 }
 
-/// Produce ordered fallback suggestion keywords for Vietnamese/Korean/English shorthand
-/// when the literal typed phrase returns no sticker suggestions.
 pub fn canonical_sticker_fallback_keywords(keyword: &str) -> Vec<String> {
     let trimmed = keyword.trim();
     if trimmed.is_empty() {
@@ -926,8 +911,6 @@ fn collect_keyword_strings_from_value(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// Parse Zalo PC `/api/message/sticker/suggest/keywords` (`11740`) response payload
-/// (`data.keywords` and `data.word_search`) into a normalized, deduplicated keyword list.
 pub fn parse_sticker_suggest_keywords(dec: &Value) -> Vec<String> {
     let data_node: Value = match dec.get("data") {
         Some(Value::String(s)) => {
@@ -962,8 +945,6 @@ pub fn parse_sticker_suggest_keywords(dec: &Value) -> Vec<String> {
     out
 }
 
-/// Fetch Zalo PC's official suggestion keyword dictionary via
-/// `GET /api/message/sticker/suggest/keywords` (`11740`).
 pub async fn fetch_sticker_suggest_keywords(session: &Session) -> Result<Vec<String>> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -1014,10 +995,6 @@ pub async fn fetch_sticker_suggest_keywords(session: &Session) -> Result<Vec<Str
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Không tải được danh sách từ khóa sticker")))
 }
 
-/// Match a natural typed phrase (e.g. `"ok cảm ơn anh nhé"`, `"chúc ngủ ngon nha"`) against
-/// Zalo's keyword dictionary (and built-in Vietnamese/Korean/English triggers) using a
-/// Zalo PC-style sliding window over the trailing words (longest match wins, checking both
-/// Vietnamese accented and diacritic-stripped forms).
 pub fn extract_matched_suggest_keyword(
     input: &str,
     known_keywords: Option<&std::collections::HashSet<String>>,
@@ -1039,7 +1016,6 @@ pub fn extract_matched_suggest_keyword(
     if words_raw.is_empty() {
         return None;
     }
-    // Keep up to the last 6 words (Zalo PC checks trailing window on sentences).
     let tail_raw: Vec<String> = words_raw
         .iter()
         .rev()
@@ -1065,7 +1041,6 @@ pub fn extract_matched_suggest_keyword(
         .collect();
 
     let n = tail_raw.len();
-    // 1. Prefer trailing suffix matches (longest first, matching Zalo PC's `getSuggestionFromSentences`).
     for start in 0..n {
         let accented = tail_raw[start..n].join(" ");
         if is_known(&accented) {
@@ -1076,8 +1051,6 @@ pub fn extract_matched_suggest_keyword(
             return Some(folded);
         }
     }
-    // 2. If trailing words are politeness particles ("nhé", "nha", "ạ", "anh", "em", "ơi"),
-    // scan longest interior sub-phrases from right to left (e.g., "cảm ơn anh nhé" -> "cảm ơn").
     if n >= 2 {
         for win in (1..n).rev() {
             for start in (0..=(n - win)).rev() {
@@ -1125,8 +1098,6 @@ async fn call_sticker_suggest_endpoint(
                     ensure_not_expired(&dec)?;
                     let err_code = dec.get("error_code").and_then(Value::as_i64).unwrap_or(0);
                     if err_code != 0 {
-                        // Zalo returns error_code=212 ("Không tìm thấy") on `/sticker/search`
-                        // when no stickers match the typed keyword — treat it as an empty hit.
                         if req.endpoint_label == "search" && err_code == 212 {
                             record_healthy_sticker_host(base);
                             return Ok((Vec::new(), Vec::new()));
@@ -1189,8 +1160,6 @@ async fn call_sticker_suggest_endpoint(
     }))
 }
 
-/// Full-catalog sticker search (`GET /api/message/sticker/search`, `11747`) matching Zalo PC 26.11.12
-/// `searchSticker(keyword, limit = 40, srcType = 0)` — returns up to 40 diverse stickers across packs.
 async fn fetch_sticker_search_result(
     session: &Session,
     keyword: &str,
@@ -1242,7 +1211,6 @@ async fn fetch_sticker_suggest_bundle(
     let kw_len = keyword.chars().count();
     let (primary_timeout, legacy_timeout, _, _) = sticker_suggest_timeouts(session.relay.enabled);
 
-    // Primary endpoint: modern Zalo Web/PC sticker suggest endpoint (`/suggest/stickers`, `11741`)
     let primary_body = obj(&[
         ("keyword", json!(keyword)),
         ("gif", json!(1)),
@@ -1270,9 +1238,6 @@ async fn fetch_sticker_suggest_bundle(
             Ok((hydrated, gifs))
         }
         Ok((_empty, gifs)) => {
-            // Primary `/suggest/stickers` answered cleanly (`error_code == 0`) with 0 stickers.
-            // Do not hammer the retired legacy `/api/message/sticker/suggest` (HTTP 404) endpoint
-            // on every unmatched keyword.
             Ok((Vec::new(), gifs))
         }
         Err(err) => {
@@ -1416,12 +1381,10 @@ pub async fn search_stickers(session: &Session, keyword: &str) -> Result<Vec<Sti
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    // 1. Primary full-catalog search (`/api/message/sticker/search`, `11747`, limit 40)
     match fetch_sticker_search_result(session, trimmed, 40, "Tìm kiếm", 24).await {
         Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, 40),
         Err(err) if is_expired_err(&err) => return Err(err),
         Err(search_err) => {
-            // Fall back to `/suggest/stickers` if `/sticker/search` is rejected/fails
             match fetch_sticker_suggest_result(session, trimmed, "Tìm kiếm", 20).await {
                 Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, 40),
                 Err(err) if is_expired_err(&err) => return Err(err),
@@ -1430,7 +1393,6 @@ pub async fn search_stickers(session: &Session, keyword: &str) -> Result<Vec<Sti
         }
     }
 
-    // 2. Supplement with `/suggest/stickers` when search returned fewer than 16 stickers
     if out.len() < 16 {
         match fetch_sticker_suggest_result(session, trimmed, "Tìm kiếm", 16).await {
             Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, 40),
@@ -1439,7 +1401,6 @@ pub async fn search_stickers(session: &Session, keyword: &str) -> Result<Vec<Sti
         }
     }
 
-    // 3. Merge canonical synonym results when still thin (< 12)
     if out.len() < 12 {
         for fallback in canonical_sticker_fallback_keywords(trimmed).into_iter().take(2) {
             match fetch_sticker_search_result(session, &fallback, 32, "Tìm kiếm", 16).await {
@@ -1462,16 +1423,6 @@ pub async fn search_stickers(session: &Session, keyword: &str) -> Result<Vec<Sti
     Ok(out)
 }
 
-/// Rich real-time sticker + GIF suggestion query while typing in the composer.
-///
-/// Combines:
-/// 1. Zalo PC sliding-window keyword extraction (`suggest/keywords` dictionary + built-in triggers)
-/// 2. `/api/message/sticker/suggest/stickers` (`11741`) returning both `sugg_sticker` and `sugg_gif`
-/// 3. `/api/message/sticker/search` (`11747`, limit 40) supplementation when `/suggest/stickers` is sparse
-/// 4. Canonical synonym merging when results remain thin (< 10)
-///
-/// Still distinguishes genuine empty server responses (`Ok(empty)`) from network/timeout/Relay
-/// failures (`Err(...)`) so callers never poison negative caches.
 pub async fn suggest_stickers_rich(
     session: &Session,
     keyword: &str,
@@ -1501,13 +1452,11 @@ pub async fn suggest_stickers_rich(
     let mut gifs: Vec<GifItem> = Vec::new();
     let mut seen_gifs: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    // 1. Primary `/suggest/stickers` (propagates network/timeout/expired errors immediately)
     let (primary_stks, primary_gifs) =
         fetch_sticker_suggest_bundle(session, &effective_kw, "Gợi ý", hydrate_limit).await?;
     merge_unique_stickers(&mut stickers, &mut seen_stickers, primary_stks, max_items);
     merge_unique_gifs(&mut gifs, &mut seen_gifs, primary_gifs, max_gifs);
 
-    // 2. If literal phrase had <= 2 words and returned sparse results, also try matched dictionary trigger
     if stickers.len() < max_items.min(12) {
         if let Some(ref m) = matched_kw {
             if !m.eq_ignore_ascii_case(&effective_kw) {
@@ -1523,7 +1472,6 @@ pub async fn suggest_stickers_rich(
         }
     }
 
-    // 3. Supplement with full-catalog `/api/message/sticker/search` (`11747`) whenever sparse
     let search_target = max_items.min(18);
     if stickers.len() < search_target {
         let search_kw = matched_kw.as_deref().unwrap_or(&effective_kw);
@@ -1543,7 +1491,6 @@ pub async fn suggest_stickers_rich(
         }
     }
 
-    // 4. Merge canonical synonyms when results are still thin (< 10) instead of only when == 0
     if stickers.len() < max_items.min(10) {
         let fallback_source = matched_kw.as_deref().unwrap_or(&effective_kw);
         for fallback in canonical_sticker_fallback_keywords(fallback_source)
@@ -1596,7 +1543,6 @@ pub async fn suggest_stickers_rich(
     })
 }
 
-/// Fast real-time sticker suggestion query while typing in the composer.
 pub async fn suggest_stickers(
     session: &Session,
     keyword: &str,
@@ -1808,7 +1754,6 @@ fn build_contact_card_body(
     Value::Object(body_map)
 }
 
-/// Send a native Zalo Contact Card ("Danh thiếp", `msgType = 6`) via `mget-qr` + `/api/{message,group}/forward`.
 pub async fn send_contact_card(
     session: &Session,
     thread_id: &str,
@@ -1831,7 +1776,6 @@ pub async fn send_contact_card(
     .await
 }
 
-/// Send a native Zalo Contact Card ("Danh thiếp", `msgType = 6`) with disappearing-message TTL (ms).
 #[allow(clippy::too_many_arguments)]
 pub async fn send_contact_card_with_ttl(
     session: &Session,
@@ -2097,7 +2041,6 @@ fn parse_single_gif_value(it: &Value, category: &str, fallback_idx: usize) -> Op
     })
 }
 
-/// Extract GIF items from Zalo's `/api/message/sticker/suggest/stickers` (`gif=1`) payloads.
 pub fn parse_gif_response_items(dec: &Value, category: &str) -> Vec<GifItem> {
     let data_owned: Option<Value> = match dec.get("data") {
         Some(Value::String(s)) => serde_json::from_str::<Value>(s.trim()).ok(),
@@ -2134,7 +2077,6 @@ pub fn parse_gif_response_items(dec: &Value, category: &str) -> Vec<GifItem> {
         }
     }
 
-    // Some Zalo builds include `.gif` entries inside sticker arrays with type=49 or `.gif` URLs.
     for key in ["sugg_sticker", "suggSticker", "stickers", "items", "list"] {
         if let Some(arr) = data_node.get(key).and_then(Value::as_array) {
             for it in arr {
@@ -2249,7 +2191,6 @@ pub async fn search_gifs(
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    // First include matching recent GIFs (instant local recall).
     let folded_q = strip_vietnamese_diacritics(&trimmed.to_lowercase());
     for g in recent {
         let haystack = strip_vietnamese_diacritics(&g.title.to_lowercase());
@@ -2290,7 +2231,6 @@ pub async fn search_gifs(
     Ok(out)
 }
 
-/// Maximum size accepted when downloading a remote GIF to upload & send (15 MiB).
 pub const MAX_REMOTE_GIF_BYTES: usize = 15 * 1024 * 1024;
 
 #[allow(clippy::too_many_arguments)]
@@ -2409,7 +2349,6 @@ pub async fn send_gif_from_url_with_ttl(
                             .get("data")
                             .and_then(|d| pick_str(d, &["msgId", "globalMsgId"]))
                             .unwrap_or_else(|| client_id.to_string());
-                        // Best-effort download for local preview/cache without blocking or failing send.
                         let (bytes, file_name) = match tokio::time::timeout(
                             Duration::from_secs(4),
                             session.download_gif_bytes(&normalized_gif_url, MAX_REMOTE_GIF_BYTES),
@@ -2532,18 +2471,14 @@ pub async fn send_gif_from_url_with_ttl(
     })
 }
 
-/// Safe default / in-memory clipboard & raw attachment ceiling (100 MiB).
 pub const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
-/// Maximum voice message payload size (25 MiB).
 pub const MAX_VOICE_BYTES: u64 = 25 * 1024 * 1024;
-/// Distinct error message returned when a user cancels an active file upload.
 pub const UPLOAD_CANCELLED_ERR: &str = "Đã hủy tải tệp lên";
 
 pub fn is_upload_cancelled_error(err: &anyhow::Error) -> bool {
     err.to_string().contains(UPLOAD_CANCELLED_ERR)
 }
 
-/// Dynamic WS `file_done` wait timeout scaled to file size: `(20 + MB / 25).clamp(20, 600)` secs.
 pub fn compute_async_file_done_timeout(total_size_bytes: u64) -> Duration {
     let total_size_mb = total_size_bytes / (1024 * 1024);
     let secs = 20u64.saturating_add(total_size_mb / 25).clamp(20, 600);
@@ -2612,10 +2547,6 @@ fn is_file_placeholder_prefix_line(line: &str) -> bool {
     lower == "[tập tin]" || lower.starts_with("[tập tin] ")
 }
 
-/// Strips synthetic Teza media/file placeholder text (`"[Hình ảnh]"`, `"[Ảnh GIF]"`,
-/// `"[Video]"`, `"[Tin nhắn thoại]"`, `"[Nhãn dán]"`, `"[Hình ảnh / Tệp đính kèm]"`,
-/// `"[Tập tin]"`, and `"[Tập tin] <filename>"` prefix lines), returning only the real
-/// user-authored caption (empty string when there is no caption).
 pub fn extract_forward_caption(
     msg_type: &str,
     text: &str,
@@ -2663,10 +2594,6 @@ pub fn extract_forward_caption(
     raw.to_string()
 }
 
-/// Parses `(cate_id, sticker_id, sticker_type)` from `attachment_name` matching
-/// `sticker_{cid}_{sid}.*`, `sticker_{cid}_{sid}_t{stype}.*`, or Sync V2 `sticker:{sid}:{cid}`
-/// (with `sid > 0`), or extracts `eid={sid}` / `/thumb/{sid}.png` from `attachment_url`
-/// (defaulting `cate_id = 0`, `sticker_type = 1`).
 pub fn parse_sticker_ids_and_type_from_message(
     attachment_name: Option<&str>,
     attachment_url: Option<&str>,
@@ -2739,9 +2666,6 @@ pub fn parse_sticker_ids_and_type_from_message(
     None
 }
 
-/// Parses `(cate_id, sticker_id)` from `attachment_name` matching `sticker_{cid}_{sid}.*`
-/// (with `sid > 0`), or extracts `eid={sid}` / `/thumb/{sid}.png` from `attachment_url`
-/// (with `cate_id = 0` when unknown).
 pub fn parse_sticker_ids_from_message(
     attachment_name: Option<&str>,
     attachment_url: Option<&str>,
@@ -2750,11 +2674,6 @@ pub fn parse_sticker_ids_from_message(
         .map(|(cid, sid, _)| (cid, sid))
 }
 
-/// Returns `true` when the message represents a real forwardable media/file attachment
-/// (`chat.photo`, `chat.gif`, `chat.file`, `share.file`, `file`, `chat.video`,
-/// `chat.video.msg`, `chat.voice`, `"2"`, `"3"`, `"4"`, `"19"`, etc.), and `false` for
-/// link/card/poll/reminder/call/sticker/text messages whose `attachment_url` or
-/// `attachment_name` is only a thumbnail or structured metadata.
 pub fn is_forwardable_media_message(
     msg_type: &str,
     attachment_url: Option<&str>,
@@ -2872,8 +2791,6 @@ pub fn validate_attachment_size_with_limits(
     Ok(())
 }
 
-/// Validate image size when sending as a photo (no artificial client-side upper cap;
-/// oversized images automatically fall back to original file upload unless `force_image = Some(true)`).
 pub fn validate_photo_size_with_limits(
     total_size: u64,
     _limits: &ShareFileLimits,
@@ -2930,9 +2847,6 @@ fn obj(pairs: &[(&str, Value)]) -> Value {
     Value::Object(m)
 }
 
-/// Prime modulus and residue used as a subtle, zero-text-pollution `clientId`
-/// watermark so Teza clients can passively recognize peers across the Internet
-/// without altering message text or sending extra protocol traffic.
 pub const TEZA_CLIENT_ID_MOD: u64 = 997;
 pub const TEZA_CLIENT_ID_TAG: u64 = 577;
 
@@ -2946,12 +2860,6 @@ pub fn is_teza_client_id_watermark_enabled() -> bool {
     TEZA_CLIENT_ID_WATERMARK_ENABLED.load(Ordering::Relaxed)
 }
 
-/// Align a 13-digit ms `clientId` **backward** (`<= base`) to Teza's passive residue when
-/// presence sharing is enabled, or nudge it away from the residue when disabled.
-///
-/// Aligning backward guarantees outgoing `cliMsgId` never jumps ahead of Zalo's server clock
-/// (rounding forward caused `/api/message/undo` & `/api/group/undomsg` to reject immediate
-/// recalls with `error_code: 112`).
 pub fn apply_teza_client_id_watermark(base: u64, enabled: bool) -> u64 {
     if enabled {
         let rem = base % TEZA_CLIENT_ID_MOD;
@@ -2995,9 +2903,6 @@ pub fn next_client_id() -> u64 {
     chosen
 }
 
-/// Strictly monotonic (`+1ms`) internal `clientId` for non-message protocol actions
-/// (reactions, recalls, deletes, thumbnail uploads) that never carry the Teza presence
-/// watermark and must not advance the outgoing message watermark counter.
 fn next_internal_client_id() -> u64 {
     static LAST_INTERNAL_ID: AtomicU64 = AtomicU64::new(0);
     let now = server_now_ms().max(0) as u64;
@@ -3010,11 +2915,6 @@ fn next_internal_client_id() -> u64 {
     chosen
 }
 
-/// Resolve the best chronological timestamp for a freshly sent outgoing message:
-/// 1. Explicit server timestamp (`ts` / `sendTime` / `timestamp`) from Zalo's response payload;
-/// 2. Server-calibrated current clock (`server_now_ms()`) once calibrated from HTTP `Date` / WS
-///    (prevents out-of-order messages on relay workstations with skewed clocks or slow uploads);
-/// 3. Fallback to `fallback_client_id`.
 pub(crate) fn resolve_sent_message_ts(resp_data: Option<&Value>, fallback_client_id: u64) -> i64 {
     if let Some(node) = resp_data {
         for key in ["ts", "sendTime", "timestamp"] {
@@ -3050,9 +2950,6 @@ fn resolve_chat_host(session: &Session) -> &str {
     }
 }
 
-/// Returned when Zalo responds `error_code == 1` (duplicate upload) with a `photoId`/`fileId`
-/// but without reusable CDN URLs, instructing the caller to regenerate `clientId` on retry
-/// (matching Zalo PC's `setNeedRegenerateClientId`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DuplicateNeedsNewClientId {
     pub client_id: u64,
@@ -3079,8 +2976,6 @@ impl std::fmt::Display for DuplicateNeedsNewClientId {
 
 impl std::error::Error for DuplicateNeedsNewClientId {}
 
-/// Decrypt a Zalo JSON response strictly via [`Session::maybe_decrypt_strict`] so undecryptable
-/// AES ciphertext is never silently masked as `error_code: 0`.
 fn decrypt_response_strict(session: &Session, raw: Value) -> Result<Value> {
     session.maybe_decrypt_strict(raw, None)
 }
@@ -3102,8 +2997,6 @@ fn check_error_code(resp: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Upload-chunk error code check matching Zalo PC `sendChunk`:
-/// accepts BOTH `error_code == 0` (success) AND `error_code == 1` (`DUPLICATE` on Zalo CDN).
 fn check_upload_error_code(resp: &Value) -> Result<i64> {
     if let Some(code) = resp.get("error_code").and_then(Value::as_i64) {
         if crate::session::is_session_expired_code(code) {
@@ -3133,11 +3026,6 @@ pub struct OutgoingMention {
 
 const MAX_OUTGOING_MENTIONS: usize = 50;
 
-/// Sanitize and validate UTF-16 mention spans against `text` for Zalo's `mentionInfo` wire format.
-///
-/// - `pos` and `len` are UTF-16 code-unit offsets into `text`.
-/// - `uid == "-1"` denotes `@All` (`type = 1`); individual members must be numeric UIDs (`type = 0`).
-/// - Drops empty, out-of-bounds, malformed, or overlapping spans and caps at 50 entries.
 pub fn sanitize_outgoing_mentions(text: &str, mentions: &[OutgoingMention]) -> Vec<OutgoingMention> {
     if mentions.is_empty() || text.is_empty() {
         return Vec::new();
@@ -3190,10 +3078,6 @@ pub async fn send_text(
 }
 
 fn should_fallback_group_mention_endpoint(err: &anyhow::Error) -> bool {
-    // Only fall back from `/api/group/mention` to `/api/group/sendmsg` on an explicit
-    // server protocol/HTTP rejection — never mask session expiry (`SessionError::Expired`)
-    // and never double-send after an ambiguous network/timeout error (`SessionError::Network`
-    // or `reqwest::Error`) where the first request may have already landed.
     matches!(
         err.downcast_ref::<SessionError>(),
         Some(SessionError::Protocol { .. } | SessionError::Http { .. })
@@ -3225,8 +3109,6 @@ struct WireTextProperties<'a> {
     ver: u8,
 }
 
-/// Serialize sanitized rich-text style spans into Zalo PC 26.11.12's `textProperties` JSON string
-/// (`{"styles":[...],"ver":0}`). Returns `None` when no valid spans remain.
 pub fn serialize_text_properties(styles: &[TextStyleSpanDto], text: &str) -> Option<String> {
     let sanitized = sanitize_text_styles(styles, text.encode_utf16().count());
     if sanitized.is_empty() {
@@ -3435,7 +3317,6 @@ pub async fn send_text_with_styles_and_ttl(
                     if !should_fallback_group_mention_endpoint(&first_err) {
                         return Err(first_err);
                     }
-                    // Reuse `client_id` so Zalo server-side deduplication prevents duplicate pings.
                     let mut fallback_body = build_group_sendmsg_body(
                         grid,
                         text,
@@ -3510,7 +3391,6 @@ pub async fn send_text_with_styles_and_ttl(
     })
 }
 
-/// Map message `msg_type` to Zalo's `CLI_MSG_TYPE_*` numeric enum used for quote replies (`qmsgType`).
 pub fn quote_cli_msg_type(msg_type: &str) -> i32 {
     match msg_type.trim().to_ascii_lowercase().as_str() {
         "webchat" | "chat.text" | "text" | "1" => 1,
@@ -3897,7 +3777,6 @@ pub async fn send_quote_with_styles_and_ttl(
     })
 }
 
-/// Map message `msg_type` to Zalo PC's internal `MSG_*` enum used by `/api/{message,group}/reaction`.
 pub fn reaction_wire_msg_type(msg_type: &str) -> i32 {
     match msg_type.trim().to_ascii_lowercase().as_str() {
         "webchat" | "chat.text" | "text" | "1" => 1,
@@ -3917,7 +3796,6 @@ pub fn reaction_wire_msg_type(msg_type: &str) -> i32 {
     }
 }
 
-/// Backward-compatible alias for [`reaction_wire_msg_type`].
 pub fn reaction_client_msg_type(msg_type: &str) -> i32 {
     reaction_wire_msg_type(msg_type)
 }
@@ -3986,10 +3864,6 @@ pub fn reaction_code_and_type(emoji: &str) -> (&'static str, i32) {
     known_reaction_code_and_type(emoji.trim()).unwrap_or(("/-heart", 5))
 }
 
-/// Resolve `(rIcon, rType)` for the Zalo `/api/{message,group}/reaction` wire payload.
-/// Removal (`remove == true`) always sends `("", -1)` (`Reactions.NONE` in `zca-js`).
-/// Known emojis map to exact `Reactions` shortcodes + `rType`; custom Unicode emojis
-/// pass through verbatim with `rType = 75`.
 pub fn resolve_reaction_wire(emoji: &str, remove: bool) -> (String, i32) {
     if remove {
         return (String::new(), -1);
@@ -4012,8 +3886,6 @@ pub fn resolve_reaction_wire(emoji: &str, remove: bool) -> (String, i32) {
     ("/-heart".to_string(), 5)
 }
 
-/// Build the `(endpoint_path, body_json)` for `/api/message/reaction` (DM/Cloud) or
-/// `/api/group/reaction` (Group) matching Zalo Web / `zca-js` `addReaction.ts`.
 pub fn build_reaction_request_payload(
     thread_id: &str,
     kind: ThreadKind,
@@ -4174,9 +4046,6 @@ pub async fn send_reaction_using_client_id(
     Err(last_err)
 }
 
-/// Acknowledge delivered 1-1 reactions (`POST {reaction}/api/message/react_delivered`, cmd `12423`)
-/// matching Zalo PC `26.11.12` `sendReactDelivered({ msg_ids, imei })` so Zalo stops replaying
-/// stale `cmd=611` reaction queues on every reconnect/restart.
 pub async fn send_react_delivered(session: &Session, msg_ids: &[String]) -> Result<()> {
     if !session.is_authenticated() {
         return Ok(());
@@ -4220,8 +4089,6 @@ pub async fn send_react_delivered(session: &Session, msg_ids: &[String]) -> Resu
     Ok(())
 }
 
-/// Acknowledge delivered group reactions (`POST {reaction}/api/group/react_delivered`, cmd `12424`)
-/// matching Zalo PC `26.11.12` `sendReactGroupDelivered({ grid, msg_ids, imei })`.
 pub async fn send_react_group_delivered(
     session: &Session,
     group_id: &str,
@@ -4339,7 +4206,6 @@ pub async fn recall_message(
             .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse::<i64>().ok()))
             .unwrap_or(0);
         if attempt == 0 && err_code == 112 && cli_u64.saturating_add(5_000) >= raw_now {
-            // Fresh message may still be a few hundred ms ahead of Zalo's server clock under slight skew.
             tokio::time::sleep(Duration::from_millis(650)).await;
             continue;
         }
@@ -4385,9 +4251,6 @@ fn build_delete_message_payload(
     } else {
         clean_owner
     };
-    // Match Zalo PC `syncDeleteMessage`:
-    // - Group: `destId` is stripped groupId.
-    // - DM: if message owner is NOT me (incoming), `destId` is my UID; otherwise peer `toid`.
     let dest_id = if is_group {
         clean_tid
     } else if !clean_my_uid.is_empty() && eff_owner != clean_my_uid {
@@ -4427,8 +4290,6 @@ fn build_delete_message_payload(
     }
 }
 
-/// Delete a message on Zalo servers (DM `/api/message/delete`, Group `/api/group/deletemsg`),
-/// matching Zalo PC 26.11.12 `deleteOneOneMessageV2` / `deleteGroupMessageV2`.
 pub async fn delete_message(
     session: &Session,
     thread_id: &str,
@@ -4483,19 +4344,12 @@ async fn read_chunk_exact<R: AsyncRead + Unpin>(reader: &mut R, max_len: usize) 
     Ok(buf)
 }
 
-/// Configuration for end-to-end attachment upload/send retries and file-host rotation.
 #[derive(Debug, Clone)]
 pub struct AttachmentSendOptions {
-    /// Automatic retries after the initial attempt (e.g. `2` => up to 3 total attempts).
     pub max_retries: usize,
-    /// Starting host offset into candidate hosts for caller-managed retry rotation.
     pub host_offset: usize,
-    /// Allow legacy single-shot photo endpoint fallback on the final attempt for <= 1 MB images.
     pub allow_single_shot_fallback: bool,
-    /// Optional caller-provided `clientId` to reuse across outbox retries (only regenerated if
-    /// Zalo responds with `DuplicateNeedsNewClientId`).
     pub client_id: Option<u64>,
-    /// Optional grouped photo album metadata (`groupLayoutId`, `totalItemInGroup`, `idInGroup`, `isGroupLayout`).
     pub album: Option<PhotoAlbumBundle>,
 }
 
@@ -4530,9 +4384,6 @@ fn file_candidate_hosts(session: &Session) -> Vec<String> {
     hosts
 }
 
-/// Resolve photo upload candidate hosts and whether to use Zalo's new `/api/{message,group}/upload/photo`
-/// endpoint (`up_file` domain) vs legacy `/api/{message,group}/photo_original/upload` (`file` domain).
-/// Note: `photo_original/send` ALWAYS uses `file_candidate_hosts(session)` per Zalo PC 26.11.12.
 fn photo_candidate_hosts(session: &Session) -> (Vec<String>, bool) {
     if session.sharefile_limits.enable_new_endpoint_upload_photo {
         let mut up_hosts = Vec::new();
@@ -4551,8 +4402,6 @@ fn photo_candidate_hosts(session: &Session) -> (Vec<String>, bool) {
     (file_candidate_hosts(session), false)
 }
 
-/// Transparent error wrapper that preserves the inner `SessionError` chain while appending
-/// concise diagnostic stage & host context (`[upload 1/2 · tt-files-wpa.zaloapp.com]`).
 #[derive(Debug)]
 struct UploadStageError {
     stage: String,
@@ -4619,15 +4468,9 @@ fn wrap_upload_stage_error(err: anyhow::Error, stage: String) -> anyhow::Error {
     anyhow::Error::new(UploadStageError { stage, source: err })
 }
 
-/// Live-verified hard maximum chunk size accepted by Zalo `asyncfile/upload` (`3 MiB`;
-/// larger chunks such as `4 MiB` are rejected by Zalo with `error_code: 201`).
 const ZALO_UPLOAD_MAX_CHUNK_BYTES: usize = 3 * 1024 * 1024;
-/// Step-down chunk cap on outer retry #1 for flaky/MTU-constrained Wi-Fi links (`512 KiB`).
 const WIFI_RETRY_STEP1_CHUNK_BYTES: usize = 512 * 1024;
-/// Step-down chunk cap on outer retry >= #2 matching Zalo PC's `getDefaultChunkSize()` fallback (`256 KB`).
 const WIFI_RETRY_STEP2_CHUNK_BYTES: usize = crate::session::DEFAULT_SHAREFILE_CHUNK_SIZE_BYTES;
-/// Files up to 16 MiB are snapshotted into memory before upload so live edits (e.g. Excel
-/// auto-save on an open `.xlsx` workbook) can never shift `totalSize` mid-upload and trigger Zalo `112`.
 const ATOMIC_UPLOAD_SNAPSHOT_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 fn resolve_effective_upload_chunk_size(base_chunk_size: usize, attempt_idx: usize) -> usize {
@@ -4642,9 +4485,6 @@ fn resolve_effective_upload_chunk_size(base_chunk_size: usize, attempt_idx: usiz
     }
 }
 
-/// Returns `true` for permanent errors that will not succeed on automatic retry
-/// (expired session, missing/invalid local file, size/auth/relay-policy blocks,
-/// permanent HTTP 4xx, or permanent Zalo business protocol errors).
 pub fn is_non_retryable_attachment_error(err: &anyhow::Error) -> bool {
     if find_duplicate_client_id_error(err).is_some() {
         return false;
@@ -4669,8 +4509,6 @@ pub fn is_non_retryable_attachment_error(err: &anyhow::Error) -> bool {
                 || msg_lower.contains("rate limit")
                 || msg_lower.contains("too many request")
                 || msg_lower.contains("invalid json");
-            // Match Zalo PC 26.12.10 `UploadFileManager` (`["in2_112"]`, `[112, 220]`),
-            // `RETRY_LATER_ERROR_CODE: [112]`, `201` (oversized chunk step-down), and `272` (busy).
             let is_transient_code = matches!(
                 *code,
                 -7..=1 | 112 | 201 | 220 | 272 | 408 | 429 | 500 | 502 | 503 | 504
@@ -4772,7 +4610,6 @@ const ASYNC_FILE_DONE_CACHE_TTL: Duration = Duration::from_secs(90);
 const ASYNC_FILE_DONE_CACHE_MAX: usize = 128;
 const ASYNC_REPLAY_MID_WAIT: Duration = Duration::from_secs(22);
 
-/// Dynamic WS `photo_success` wait timeout scaled to photo size: `(45 + MB / 15).clamp(45, 120)` secs.
 fn compute_async_photo_done_timeout(total_size_bytes: u64) -> Duration {
     let total_size_mb = total_size_bytes / (1024 * 1024);
     let secs = 45u64.saturating_add(total_size_mb / 15).clamp(45, 120);
@@ -5091,8 +4928,6 @@ impl Drop for PendingFileWaiterGuard {
     }
 }
 
-/// Record a `cmd=601 act_type="file_done"` WebSocket upload completion so an active
-/// `asyncfile/upload` -> `asyncfile/msg` flow receives its assembled CDN `fileUrl`.
 pub fn notify_async_file_done(file_id: &str, file_url: &str) {
     if let Ok(mut reg) = async_file_done_registry().lock() {
         reg.notify(file_id, file_url);
@@ -5190,7 +5025,6 @@ async fn wait_for_async_file_done_cancellable(
                 OneshotWait::TimedOut => {}
             }
 
-            // Final resendChunk replay right before final timeout (matching Zalo PC `__waitAsyncFileInfo`).
             match race_replay_with_oneshot(&mut rx, sess, rep, cancel).await {
                 ReplayOrOneshot::Received(url) if !url.trim().is_empty() => {
                     guard.disarm();
@@ -5382,8 +5216,6 @@ impl Drop for PendingPhotoWaiterGuard {
     }
 }
 
-/// Record a `cmd=601 act_type="photo_success"` WebSocket upload completion so an active
-/// photo chunk upload -> `photo_original/send` flow receives its assembled CDN URLs.
 pub fn notify_async_photo_done(ev: PhotoUploadDoneEvent) {
     if let Ok(mut reg) = async_photo_done_registry().lock() {
         reg.notify(ev);
@@ -5481,7 +5313,6 @@ async fn wait_for_async_photo_done_cancellable(
                 OneshotWait::TimedOut => {}
             }
 
-            // Final resendChunk replay right before final timeout.
             match race_replay_with_oneshot(&mut rx, sess, rep, cancel).await {
                 ReplayOrOneshot::Received(ev) if !ev.org_url.trim().is_empty() => {
                     guard.disarm();
@@ -5667,8 +5498,6 @@ fn async_voice_done_registry() -> &'static Mutex<AsyncVoiceDoneRegistry> {
     REGISTRY.get_or_init(|| Mutex::new(AsyncVoiceDoneRegistry::default()))
 }
 
-/// Record a `cmd=601 act_type="voice_aac_success"` / voice async completion event so voice
-/// upload flows can consume the assembled `amr` / `aac` CDN URLs.
 pub fn notify_async_voice_done(ev: VoiceUploadDoneEvent) {
     if let Ok(mut reg) = async_voice_done_registry().lock() {
         reg.notify(ev);
@@ -5711,8 +5540,6 @@ fn is_upload_chunk_finished(data_node: &Value, is_photo: bool) -> bool {
     }
 }
 
-/// Build Zalo PC `RawFile::buildSendChunksInfo` chunk query params (`{ totalChunk, fileName,
-/// clientId, totalSize, imei, chunkId, grid|toid [, fileType] }` — omitting bogus `isE2EE` and `jxl`).
 fn build_upload_chunk_params_for_endpoint(
     ctx: &UploadTarget<'_>,
     imei: &str,
@@ -5753,12 +5580,8 @@ fn build_upload_chunk_params(
     build_upload_chunk_params_for_endpoint(ctx, imei, total_chunks, chunk_id, "")
 }
 
-/// Maximum photo payload eligible for single-shot `/api/message/photo` / `/api/group/sendpt`
-/// fallback (5 MiB, matching Zalo PC's `_sendPhoto` HD photo cap).
 const SINGLE_SHOT_PHOTO_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
-/// Returns `true` for transient Zalo chunk-upload protocol errors that should be retried at the
-/// individual chunk level (matching Zalo PC 26.12.10 `UploadFileManager` `in2_112` / `[112, 220]`).
 fn is_transient_upload_chunk_error(err: &anyhow::Error) -> bool {
     matches!(
         find_session_error(err),
@@ -5952,9 +5775,6 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
                 }
                 break;
             }
-            // Server signaled DUPLICATE (`error_code == 1`) without a recoverable `photoId`/`fileId`
-            // (e.g., `data: ""` or `{}`). Abort immediately and request a fresh `clientId` instead of
-            // uploading remaining chunks under the collided `clientId`.
             return Err(DuplicateNeedsNewClientId {
                 client_id: ctx.client_id,
                 is_photo,
@@ -5969,8 +5789,6 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
         }
     }
 
-    // If a multi-chunk file resolved early via `error_code == 1` duplicate, still drain the
-    // remaining reader bytes into the MD5 hasher so `asyncfile/msg` carries the full checksum.
     if is_duplicate {
         if let Some(ref mut h) = hasher {
             let mut drain_buf = vec![0u8; 64 * 1024];
@@ -6002,8 +5820,6 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
     })
 }
 
-/// Execute one finalize POST + strict AES decryption + Zalo error code check so transient
-/// HTTP/network/decrypt/protocol errors can all be retried cleanly without re-uploading bytes.
 async fn post_finalize_once_with_close(
     session: &Session,
     url: &str,
@@ -6018,7 +5834,6 @@ async fn post_finalize_once_with_close(
     Ok(dec)
 }
 
-/// Build the exact Zalo PC 26.11.12 `/api/{message,group}/photo_original/send` payload.
 #[allow(clippy::too_many_arguments)]
 fn build_photo_original_send_payload(
     ctx: &UploadTarget<'_>,
@@ -6108,7 +5923,6 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     if is_upload_cancelled(cancel) {
         anyhow::bail!(UPLOAD_CANCELLED_ERR);
     }
-    // Scan up to 512 KiB so JPEG files with large EXIF/ICC/XMP APP segments still find SOF.
     let header_len = ctx.total_size.min(512 * 1024) as usize;
     let header = read_chunk_exact(reader, header_len).await?;
     let (width, height) = detect_image_dimensions(&header).unwrap_or((800, 600));
@@ -6126,9 +5940,6 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         on_progress,
     )
     .await;
-    // If the newer `/api/{message,group}/upload/photo` endpoint fails transiently (e.g. Zalo
-    // error_code 112), fall back to legacy `/api/{message,group}/photo_original/upload` on the
-    // `file` domain before giving up or dropping to single-shot upload.
     if let Err(ref first_err) = upload_attempt {
         if upload_ep.ends_with("/upload/photo")
             && !is_non_retryable_attachment_error(first_err)
@@ -6287,7 +6098,6 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         const FINALIZE_RETRY_DELAYS_MS: [u64; 3] = [1_200, 3_500, 7_000];
         let mut finalize_attempt = 0usize;
         let dec = loop {
-            // Keep retry #1 on the same upload edge host; rotate host on retries >= #2 if available.
             let host_step = if finalize_attempt >= 2 && file_hosts.len() > 1 {
                 finalize_attempt - 1
             } else {
@@ -6682,7 +6492,6 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
         Some(v) => v,
         None => is_image_extension(file_name) && total_size <= max_photo_bytes,
     };
-    // Pre-check restricted extensions BEFORE reading/uploading any chunks.
     validate_attachment_extension(file_name, limits)?;
     let _ = max_size_cap;
     if send_as_image {
@@ -7211,8 +7020,6 @@ pub async fn send_attachment_bytes(
     .await
 }
 
-/// Build `(endpoint_path, body_json)` for Zalo's native voice message forward API
-/// (`msgType = 3`), following Zalo PC 26.11.12 / `zca-js`.
 pub fn build_voice_forward_payload(
     thread_id: &str,
     kind: ThreadKind,
@@ -7263,9 +7070,6 @@ pub fn build_voice_forward_payload_with_duration(
     }
 }
 
-/// Upload `.m4a` AAC-LC voice bytes via Zalo PC 26.11.12 `/api/{message,group}/voice/upload` +
-/// WS `voice_aac_success` (falling back to `asyncfile/upload` + `file_done`),
-/// then dispatch a native Zalo voice message (`msgType = 3`) via `/api/{message,group}/forward`.
 pub async fn send_voice_bytes(
     session: &Session,
     thread_id: &str,
@@ -7327,7 +7131,6 @@ pub async fn send_voice_bytes_with_duration_and_ttl(
     let mut last_upload_err: Option<anyhow::Error> = None;
     let mut active_client_id = next_client_id();
 
-    // First attempt native Zalo PC `/voice/upload` + WS `voice_aac_success`, then fallback to `/asyncfile/upload`.
     for &(upload_ep, is_native_voice_ep) in &[(voice_upload_ep, true), (asyncfile_upload_ep, false)] {
         if uploaded.is_some() {
             break;
@@ -7395,7 +7198,6 @@ pub async fn send_voice_bytes_with_duration_and_ttl(
                                     Ok((amr, primary))
                                 }
                                 Err(_) => {
-                                    // Also check if server replied via `file_done` instead of `voice_aac_success`.
                                     let cached = async_file_done_registry()
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -7601,7 +7403,6 @@ pub async fn send_voice_bytes_with_duration_and_ttl(
     })
 }
 
-/// Video metadata passed when uploading a native Zalo video message (`msgType = 5`).
 #[derive(Debug, Clone, Default)]
 pub struct VideoSendMeta {
     pub duration_ms: u64,
@@ -7622,7 +7423,6 @@ pub fn is_video_extension(file_name: &str) -> bool {
     matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv" | "m4v" | "avi")
 }
 
-/// Build `(endpoint_path, body_json)` for Zalo's native video forward API (`msgType = 5`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_video_forward_payload(
     thread_id: &str,
@@ -7679,9 +7479,6 @@ pub fn build_video_forward_payload(
     }
 }
 
-/// Upload a video file via Zalo PC 26.11.12 `/api/{message,group}/video/file/upload` (+ optional
-/// thumbnail via `/api/{message,group}/video/thumb/upload`) and dispatch as native `chat.video.msg`
-/// (`msgType = 5`) via `/api/{message,group}/forward`.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_video_file_with_progress<F>(
     session: &Session,
@@ -7904,7 +7701,6 @@ where
         }
     };
 
-    // Optional thumbnail upload via `/api/{message,group}/video/thumb/upload`.
     let mut thumb_url = String::new();
     if let Some(ref thumb_bytes) = meta.thumb_bytes {
         if !thumb_bytes.is_empty() && thumb_bytes.len() <= 5 * 1024 * 1024 {
@@ -8085,8 +7881,6 @@ where
     })
 }
 
-/// Percent-encode non-ASCII and unsafe URI characters while preserving RFC 3986 structural
-/// delimiters and already-valid `%XX` escape triplets (matching Zalo PC `encodeURI`).
 pub fn encode_link_uri(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
@@ -8137,8 +7931,6 @@ pub fn encode_link_uri(raw: &str) -> String {
     out
 }
 
-/// Parse decrypted `/api/message/parselink` payload into a `LinkPreviewDto`,
-/// unwrapping Zalo's nested `{ data: { data: { title, desc, href, src, thumb, media } } }` envelope.
 pub fn parse_link_preview_response(dec: &Value, fallback_link: &str) -> LinkPreviewDto {
     let outer_data = match dec.get("data").unwrap_or(dec) {
         Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
@@ -8179,7 +7971,6 @@ pub fn parse_link_preview_response(dec: &Value, fallback_link: &str) -> LinkPrev
     }
 }
 
-/// Parse a URL via Zalo PC 26.11.12 `GET /api/message/parselink` (cmd 11285) to obtain rich OpenGraph metadata.
 pub async fn parse_link(session: &Session, raw_url: &str) -> Result<LinkPreviewDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -8220,7 +8011,6 @@ pub async fn parse_link(session: &Session, raw_url: &str) -> Result<LinkPreviewD
     anyhow::bail!("Không thể phân tích liên kết")
 }
 
-/// Send a rich link message via Zalo PC 26.11.12 `POST /api/message/link` (1-1) or `/api/group/sendlink` (group).
 #[allow(clippy::too_many_arguments)]
 pub async fn send_link_message(
     session: &Session,
@@ -8235,8 +8025,6 @@ pub async fn send_link_message(
         .await
 }
 
-/// Build the encrypted request body for `POST /api/message/link` or `/api/group/sendlink`,
-/// attaching `metaData.urgency` and `textProperties` (matching Zalo PC 26.11.12 `sendLinkMessage`).
 #[allow(clippy::too_many_arguments)]
 fn build_link_message_body(
     thread_id: &str,
@@ -8283,7 +8071,6 @@ fn build_link_message_body(
     body
 }
 
-/// Send a rich link message with optional Zalo PC 26.11.12 `textProperties` (`styles`).
 #[allow(clippy::too_many_arguments)]
 pub async fn send_link_message_with_styles(
     session: &Session,
@@ -8309,7 +8096,6 @@ pub async fn send_link_message_with_styles(
     .await
 }
 
-/// Send a rich link message with optional `textProperties` (`styles`) and disappearing-message `ttl_ms`.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_link_message_with_styles_and_ttl(
     session: &Session,
@@ -8395,8 +8181,6 @@ pub async fn send_link_message_with_styles_and_ttl(
             (format!("{msg_text}\n{}", preview.href), clean_styles)
         }
     } else if msg_text == preview.href {
-        // `display_text` prepends `title` + `desc` ahead of `href`, so offsets relative to `msg_text`
-        // no longer align with offset 0 of `display_text`.
         (format!("{title}\n{}\n{}", preview.desc.trim(), preview.href), None)
     } else {
         (format!("{msg_text}\n{title}\n{}", preview.href), clean_styles)
@@ -8446,10 +8230,6 @@ fn default_media_forward_properties_json() -> String {
     .to_string()
 }
 
-/// Build Zalo PC 26.11.12 single-recipient native media forward `(msgType, msgInfo)` for
-/// `POST /api/{message,group}/forward` (media types `1..=5` ONLY: FILE, PHOTO, VOICE, GIF, VIDEO).
-/// Text, sticker, and link messages are NOT supported by `/forward` and must use `/mforward`
-/// (`build_multi_forward_msg_type_and_info`) or direct `send_text` / `send_sticker` / `send_link_message`.
 pub fn build_native_forward_msg_type_and_info(msg: &MessageDto) -> Option<(i32, Value)> {
     let mt = msg.msg_type.trim().to_ascii_lowercase();
     let url = msg
@@ -8564,8 +8344,6 @@ pub fn build_native_forward_msg_type_and_info(msg: &MessageDto) -> Option<(i32, 
     None
 }
 
-/// Build Zalo PC 26.11.12 multi-recipient forward `(MSG_TYPE_MULTI_FW, msgInfo)` for
-/// `POST /api/{message,group}/mforward`, using string codes `"1"` (TEXT), `"2"` (STICKER), `"3"` (LINK).
 pub fn build_multi_forward_msg_type_and_info(msg: &MessageDto) -> Option<(&'static str, Value)> {
     let mt = msg.msg_type.trim().to_ascii_lowercase();
     let url = msg
@@ -8631,8 +8409,6 @@ pub fn build_multi_forward_msg_type_and_info(msg: &MessageDto) -> Option<(&'stat
     None
 }
 
-/// Extract server-assigned `msgId`s from a Zalo `mforward` response (`data.success[]`), indexed
-/// both by `clientId` and by normalized recipient ID (`toUid` / `grid`).
 pub fn parse_mforward_success_ids(
     dec: &Value,
 ) -> (
@@ -8759,7 +8535,6 @@ async fn forward_text_sticker_or_link_single(
     anyhow::bail!("Tin nhắn không hỗ trợ chuyển tiếp trực tiếp qua máy chủ")
 }
 
-/// Forward a single message natively via Zalo PC 26.11.12 `POST /api/{message,group}/forward` (zero re-upload).
 pub async fn forward_message_native(
     session: &Session,
     target_thread_id: &str,
@@ -8867,9 +8642,6 @@ pub async fn forward_message_native_with_ttl(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Chuyển tiếp trực tiếp thất bại")))
 }
 
-/// Multi-recipient native server forward (`POST /api/message/mforward` & `/api/group/mforward`
-/// for TEXT `"1"`, STICKER `"2"`, LINK `"3"`), dispatching single-target text/sticker/link via
-/// `send_text`/`send_sticker`/`send_link_message` and media messages via `/api/{message,group}/forward`.
 pub async fn mforward_message_native(
     session: &Session,
     targets: &[(String, ThreadKind)],
@@ -8893,8 +8665,6 @@ pub async fn mforward_message_native_with_ttls(
 
     let mut results: Vec<(String, Result<MessageDto>)> = Vec::with_capacity(targets.len());
 
-    // 1. TEXT ("1"), STICKER ("2"), LINK ("3"): use `/mforward` when batching multiple targets,
-    //    or direct `send_text`/`send_sticker`/`send_link_message` for single target / per-target fallback.
     if let Some((multi_msg_type, msg_info)) = build_multi_forward_msg_type_and_info(msg) {
         if targets.len() <= 1 {
             for (tid, kind, ttl_ms) in targets {
@@ -9072,7 +8842,6 @@ pub async fn mforward_message_native_with_ttls(
         return Ok(results);
     }
 
-    // 2. Media types (FILE=1, PHOTO=2, VOICE=3, GIF=4, VIDEO=5): dispatch via `/api/{message,group}/forward`.
     if build_native_forward_msg_type_and_info(msg).is_some() {
         for (tid, kind, ttl_ms) in targets {
             let res = forward_message_native_with_ttl(session, tid, *kind, msg, *ttl_ms).await;
@@ -9084,7 +8853,6 @@ pub async fn mforward_message_native_with_ttls(
     anyhow::bail!("Tin nhắn không hỗ trợ chuyển tiếp trực tiếp qua máy chủ")
 }
 
-/// Send a typing indicator to a conversation (`POST /api/message/typing` or `/api/group/typing`).
 pub async fn send_typing(
     session: &Session,
     thread_id: &str,
@@ -9129,7 +8897,6 @@ pub async fn send_typing(
 }
 
 pub(crate) fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    // PNG
     if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
@@ -9137,7 +8904,6 @@ pub(crate) fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             return Some((w, h));
         }
     }
-    // GIF
     if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
         let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
         let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
@@ -9145,7 +8911,6 @@ pub(crate) fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             return Some((w, h));
         }
     }
-    // WebP (RIFF....WEBP with VP8 / VP8L / VP8X chunks)
     if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         match &bytes[12..16] {
             b"VP8X" => {
@@ -9179,7 +8944,6 @@ pub(crate) fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             _ => {}
         }
     }
-    // JPEG: scan past arbitrarily large EXIF/ICC/XMP APP segments until SOF0..SOF15
     if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
         let mut i = 2usize;
         while i < bytes.len() {
@@ -9187,7 +8951,6 @@ pub(crate) fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 i += 1;
                 continue;
             }
-            // Skip 0xFF fill bytes before marker code.
             while i < bytes.len() && bytes[i] == 0xFF {
                 i += 1;
             }
@@ -9196,11 +8959,9 @@ pub(crate) fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             }
             let marker = bytes[i];
             i += 1;
-            // Standalone markers without length payload: stuffed 0x00, TEM (0x01), RST0..7, SOI.
             if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
                 continue;
             }
-            // EOI (0xD9) or SOS (0xDA): stop scanning frame headers.
             if marker == 0xD9 || marker == 0xDA {
                 break;
             }
@@ -9211,7 +8972,6 @@ pub(crate) fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             if seg_len < 2 {
                 break;
             }
-            // SOF0..SOF15 excluding DHT (0xC4), JPG (0xC8), DAC (0xCC).
             let is_sof = matches!(
                 marker,
                 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
@@ -9362,7 +9122,6 @@ mod tests {
 
     #[test]
     fn parse_sticker_detail_item_applies_fallback_id_and_rejects_untrusted_direct_urls() {
-        // 1. Response omitting id/sid must hydrate using fallback_id before id==0 guard & URL fallback
         let omitted_id = json!({
             "error_code": 0,
             "data": {
@@ -9378,7 +9137,6 @@ mod tests {
         assert!(crate::session::is_allowed_media_url(&hydrated.url));
         assert!(hydrated.url.contains("eid=23341"));
 
-        // 2. Response with id == 0 also uses fallback_id
         let zero_id = json!({
             "error_code": 0,
             "data": {
@@ -9393,11 +9151,9 @@ mod tests {
         assert_eq!(hydrated_zero.cate_id, 10999);
         assert_eq!(hydrated_zero.sticker_type, 3);
 
-        // 3. Non-object null payload must NOT fabricate an item from fallback_id
         let null_payload = json!({ "error_code": 0, "data": null });
         assert!(parse_sticker_detail_item(&null_payload, 23341, "Gợi ý").is_none());
 
-        // 4. Third-party direct_url hosts must be rejected and fall back to trusted Zalo CDN URL
         let untrusted = json!({
             "error_code": 0,
             "data": {
@@ -9511,7 +9267,6 @@ mod tests {
         assert_eq!(hosts.len(), 2);
         assert_eq!(hosts[0], "https://sticker-wpa.chat.zalo.me");
         assert_eq!(hosts[1], "https://tt-sticker-wpa.chat.zalo.me");
-        // Restore default host order so other tests see canonical primary first.
         record_healthy_sticker_host("https://tt-sticker-wpa.chat.zalo.me");
     }
 
@@ -9563,33 +9318,27 @@ mod tests {
         assert!(parsed.contains(&"tăng ca".to_string()));
 
         let dict: std::collections::HashSet<String> = parsed.into_iter().collect();
-        // Trailing sentence match with Vietnamese particles
         assert_eq!(
             extract_matched_suggest_keyword("ok anh nhé cảm ơn nhiều ạ", Some(&dict)).as_deref(),
             Some("cảm ơn")
         );
-        // Multi-word dictionary phrase beats shorter word
         assert_eq!(
             extract_matched_suggest_keyword("tối nay chúc ngủ ngon", Some(&dict)).as_deref(),
             Some("chúc ngủ ngon")
         );
-        // Custom dictionary word
         assert_eq!(
             extract_matched_suggest_keyword("chiều nay uống trà sữa nha", Some(&dict)).as_deref(),
             Some("trà sữa")
         );
-        // Built-in Korean trigger without dictionary
         assert_eq!(
             extract_matched_suggest_keyword("오늘 정말 감사합니다!", None).as_deref(),
             Some("감사합니다")
         );
-        // Ordinary business text returns None
         assert_eq!(
             extract_matched_suggest_keyword("gửi anh file báo cáo quý 3", Some(&dict)),
             None
         );
 
-        // searchData wrapper from /api/message/sticker/search (11747)
         let search_resp = json!({
             "error_code": 0,
             "data": {
@@ -9626,7 +9375,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Verify all 6 primary palette emojis + aliases + custom emoji
         let expected = [
             ("❤️", "/-heart", 5),
             ("❤", "/-heart", 5),
@@ -9666,7 +9414,6 @@ mod tests {
             assert_eq!(body["react_list"][0]["clientId"], 1_782_286_300_000_u64);
         }
 
-        // 2. Group endpoint strips `group_`/`g` prefix, includes `grid` + `imei`, maps photo MSG_PHOTO=2
         let mut photo_msg = msg.clone();
         photo_msg.msg_type = "chat.photo".into();
         let (path, body) = build_reaction_request_payload(
@@ -9691,7 +9438,6 @@ mod tests {
         assert_eq!(inner["rIcon"], "/-strong");
         assert_eq!(inner["rType"], 3);
 
-        // 3. Unreact MUST send `rIcon: ""` and `rType: -1` (zca-js Reactions.NONE)
         let (path, body) = build_reaction_request_payload(
             "999888777",
             ThreadKind::Direct,
@@ -9709,7 +9455,6 @@ mod tests {
         assert_eq!(inner["rType"], -1);
         assert_eq!(inner["source"], 6);
 
-        // 4. Legacy message without `cli_msg_id` falls back cleanly to `msg.ts`
         let mut legacy = msg.clone();
         legacy.cli_msg_id = None;
         let (_, body) = build_reaction_request_payload(
@@ -9726,7 +9471,6 @@ mod tests {
             serde_json::from_str(body["react_list"][0]["message"].as_str().unwrap()).unwrap();
         assert_eq!(inner["rMsg"][0]["cMsgID"], json!(1_782_286_279_518_i64));
 
-        // 5. Rejects unsynced local placeholder IDs
         let mut local = msg.clone();
         local.msg_id = "local-1782286279518".into();
         assert!(build_reaction_request_payload(
@@ -9740,7 +9484,6 @@ mod tests {
         )
         .is_err());
 
-        // 6. Reaction wire MSG_* enum mapping (Zalo PC 26.11.12 internal MSG_* constants)
         assert_eq!(reaction_wire_msg_type("chat.text"), 1);
         assert_eq!(reaction_wire_msg_type("chat.photo"), 2);
         assert_eq!(reaction_wire_msg_type("chat.voice"), 3);
@@ -9888,13 +9631,10 @@ mod tests {
                 "expected {mt} to be forwardable media"
             );
         }
-        // Vault-only file with attachment_name but no remote URL is still forwardable.
         assert!(is_forwardable_media_message("chat.file", None, Some("report.pdf")));
 
-        // Recalled / empty media without URL or filename is NOT forwardable.
         assert!(!is_forwardable_media_message("chat.photo", None, None));
 
-        // Link/card/poll/reminder/call/sticker/text messages are NOT forwardable media.
         for mt in [
             "chat.link",
             "link",
@@ -9931,7 +9671,6 @@ mod tests {
 
     #[test]
     fn detect_image_dimensions_supports_webp_vp8x_and_vp8l() {
-        // VP8X: 1280 x 720 (stored as w-1, h-1 in 24-bit LE at bytes 24..30)
         let mut vp8x = vec![0u8; 30];
         vp8x[0..4].copy_from_slice(b"RIFF");
         vp8x[8..12].copy_from_slice(b"WEBP");
@@ -9946,7 +9685,6 @@ mod tests {
         vp8x[29] = ((h_m1 >> 16) & 0xFF) as u8;
         assert_eq!(detect_image_dimensions(&vp8x), Some((1280, 720)));
 
-        // VP8L: 640 x 480
         let mut vp8l = vec![0u8; 30];
         vp8l[0..4].copy_from_slice(b"RIFF");
         vp8l[8..12].copy_from_slice(b"WEBP");
@@ -9959,7 +9697,6 @@ mod tests {
 
     #[test]
     fn is_non_retryable_attachment_error_classifies_permanent_vs_transient_failures() {
-        // Permanent failures must stop immediately without wasting retries.
         assert!(is_non_retryable_attachment_error(&anyhow::Error::new(
             SessionError::Expired { code: -102 }
         )));
@@ -9979,7 +9716,6 @@ mod tests {
             "Proxy authentication required (407)"
         )));
 
-        // Permanent HTTP 4xx and permanent Zalo business protocol errors stop immediately.
         for status in [400, 403, 404, 413, 415, 422] {
             assert!(
                 is_non_retryable_attachment_error(&anyhow::Error::new(SessionError::Http {
@@ -10002,7 +9738,6 @@ mod tests {
             }
         )));
 
-        // Transient upload/protocol/network failures must be retried automatically.
         assert!(!is_non_retryable_attachment_error(&anyhow::Error::new(
             SessionError::Protocol {
                 code: 112,
@@ -10194,7 +9929,6 @@ mod tests {
 
     #[test]
     fn sanitize_outgoing_mentions_validates_utf16_bounds_all_and_overlap() {
-        // Leading emoji "😊" is 2 UTF-16 code units, space is 1 -> "@Luân Đoàn Thành" starts at 3, len 16
         let text = "😊 @Luân Đoàn Thành xem nhé @All";
         let utf16_len = text.encode_utf16().count();
         assert_eq!(utf16_len, 32);
@@ -10206,28 +9940,24 @@ mod tests {
                 uid: "842918273645123456".into(),
                 mention_type: 0,
             },
-            // Overlapping duplicate must be dropped
             OutgoingMention {
                 pos: 5,
                 len: 4,
                 uid: "999999".into(),
                 mention_type: 0,
             },
-            // Out-of-bounds must be dropped
             OutgoingMention {
                 pos: 28,
                 len: 10,
                 uid: "111111".into(),
                 mention_type: 0,
             },
-            // Non-numeric UID must be dropped
             OutgoingMention {
                 pos: 0,
                 len: 2,
                 uid: "not-a-uid".into(),
                 mention_type: 0,
             },
-            // @All normalized to uid "-1" and type 1
             OutgoingMention {
                 pos: 28,
                 len: 4,
@@ -10334,12 +10064,10 @@ mod tests {
 
     #[tokio::test]
     async fn async_file_done_registry_resolves_both_arrival_orders_and_cleans_up_on_timeout() {
-        // 1. Multiple concurrent waiters registered BEFORE WS file_done arrives (fan-out + isolated cancel)
         let mut reg = AsyncFileDoneRegistry::default();
         let (tok_a, rx_a) = reg.take_or_register("fid-wait-first").unwrap_err();
         let (tok_b, rx_b) = reg.take_or_register("fid-wait-first").unwrap_err();
         let (tok_c, _rx_c) = reg.take_or_register("fid-wait-first").unwrap_err();
-        // Cancelling waiter C must NOT cancel waiters A or B
         reg.cancel("fid-wait-first", tok_c);
         assert_ne!(tok_a, tok_b);
         reg.notify("fid-wait-first", "https://f64-zpg-r.zdn.vn/1/a.ppt");
@@ -10347,16 +10075,13 @@ mod tests {
         assert_eq!(rx_b.await.unwrap(), "https://f64-zpg-r.zdn.vn/1/a.ppt");
         assert!(reg.pending.is_empty());
 
-        // 2. WS file_done arrives BEFORE HTTP chunk response returns (race condition)
         reg.notify("fid-notify-first", "https://f64-zpg-r.zdn.vn/2/b.ppt");
         let immediate = reg.take_or_register("fid-notify-first").unwrap();
         assert_eq!(immediate, "https://f64-zpg-r.zdn.vn/2/b.ppt");
 
-        // 3. Invalid "-1" / "0" fileIds are ignored
         reg.notify("-1", "https://f64-zpg-r.zdn.vn/bad");
         assert!(reg.recent.is_empty());
 
-        // 4. Global wait_for_async_file_done times out cleanly and removes stale waiter via Drop guard
         let err = wait_for_async_file_done("fid-timeout-test-only", Duration::from_millis(25))
             .await
             .unwrap_err();
@@ -10369,7 +10094,6 @@ mod tests {
                 .contains_key("fid-timeout-test-only")
         );
 
-        // 5. Group mention fallback only triggers on Protocol/Http errors, NEVER on Expired or Network
         assert!(should_fallback_group_mention_endpoint(&anyhow::Error::new(
             SessionError::Protocol {
                 code: 114,
@@ -10415,11 +10139,9 @@ mod tests {
         assert!(validate_attachment_size_with_limits(0, &limits).is_err());
         assert!(validate_attachment_size_with_limits(500 * 1024 * 1024, &limits).is_ok());
         assert!(validate_attachment_size_with_limits(1024 * 1024 * 1024, &limits).is_ok());
-        // No artificial client-side upper cap: multi-GB attachments are allowed locally.
         assert!(validate_attachment_size_with_limits(1024 * 1024 * 1024 + 1, &limits).is_ok());
         assert!(validate_attachment_size_with_limits(10 * 1024 * 1024 * 1024, &limits).is_ok());
 
-        // Restricted extension check is case-insensitive and suggests `.zip`.
         assert!(validate_attachment_extension("report.pdf", &limits).is_ok());
         assert!(validate_attachment_extension("archive.zip", &limits).is_ok());
         assert!(validate_attachment_extension("README", &limits).is_ok());
@@ -10437,7 +10159,6 @@ mod tests {
         assert!(blocked_ps1.contains(".ps1"));
         assert!(blocked_ps1.contains(".zip"));
 
-        // Dynamic file_done timeout: (20 + total_size_mb / 25).clamp(20, 600)
         assert_eq!(compute_async_file_done_timeout(0), Duration::from_secs(20));
         assert_eq!(
             compute_async_file_done_timeout(24 * 1024 * 1024),
@@ -10494,7 +10215,6 @@ mod tests {
                 .contains_key("fid-cancel-test-only")
         );
 
-        // Pre-cancelled flag aborts send_attachment_file_with_progress immediately.
         let mut sess = Session::new().unwrap();
         sess.set_zpw_sek("sek_cancel".into());
         sess.set_zpw_enk("0123456789abcdef0123456789abcdef");
@@ -10518,7 +10238,6 @@ mod tests {
     fn build_voice_forward_payload_matches_zalo_wire_schema_for_direct_and_group() {
         let url = "https://f64-zpg-r.zdn.vn/voice/abc123/voice.m4a";
 
-        // 1. Direct message forward payload
         let (ep_direct, body_direct) = build_voice_forward_payload(
             "842918273645",
             ThreadKind::Direct,
@@ -10542,7 +10261,6 @@ mod tests {
         assert_eq!(direct_info["m4aUrl"], url);
         assert_eq!(direct_info["fileSize"], 18_432);
 
-        // 2. Group message forward payload
         let (ep_group, body_group) = build_voice_forward_payload(
             "group_918273645546",
             ThreadKind::Group,
@@ -10566,7 +10284,6 @@ mod tests {
         assert_eq!(group_info["m4aUrl"], url);
         assert_eq!(group_info["fileSize"], 24_576);
 
-        // 3. Voice size validation
         assert!(validate_voice_bytes(&[]).is_err());
         assert!(validate_voice_bytes(&[0u8; 64]).is_ok());
         assert_eq!(mime_from_extension("voice.m4a"), "audio/mp4");
@@ -10574,7 +10291,6 @@ mod tests {
 
     #[tokio::test]
     async fn async_photo_and_voice_done_registries_resolve_both_orders_cancel_and_timeout() {
-        // 1. AsyncPhotoDoneRegistry: wait-before-notify fan-out + isolated cancel
         let mut reg = AsyncPhotoDoneRegistry::default();
         let (tok_a, rx_a) = reg.take_or_register("pid-wait-first").unwrap_err();
         let (tok_b, rx_b) = reg.take_or_register("pid-wait-first").unwrap_err();
@@ -10597,7 +10313,6 @@ mod tests {
         assert_eq!(got_a.hd_size, 456_789);
         assert!(reg.pending.is_empty());
 
-        // 2. Notify-before-wait race + URL fallback normalization when only hd_url is populated
         reg.notify(PhotoUploadDoneEvent {
             photo_id: "pid-notify-first".into(),
             thumb_url: String::new(),
@@ -10612,7 +10327,6 @@ mod tests {
         assert_eq!(immediate.thumb_url, "https://b-f1.zdn.vn/only-hd.jpg");
         assert_eq!(immediate.hd_url, "https://b-f1.zdn.vn/only-hd.jpg");
 
-        // 3. Invalid "-1" / "0" photoIds or empty URLs are ignored
         reg.notify(PhotoUploadDoneEvent {
             photo_id: "-1".into(),
             thumb_url: "https://b-f1.zdn.vn/x.jpg".into(),
@@ -10624,7 +10338,6 @@ mod tests {
         });
         assert!(reg.recent.is_empty());
 
-        // 4. Global notify_async_photo_done + wait_for_async_photo_done (both hit and timeout cleanup)
         notify_async_photo_done(PhotoUploadDoneEvent {
             photo_id: "pid-global-hit".into(),
             thumb_url: "https://b-f1.zdn.vn/t.jpg".into(),
@@ -10652,7 +10365,6 @@ mod tests {
                 .contains_key("pid-timeout-test-only")
         );
 
-        // 5. AsyncVoiceDoneRegistry: wait-before-notify, notify-before-wait, invalid IDs ignored
         let mut vreg = AsyncVoiceDoneRegistry::default();
         let (vtok, vrx) = vreg.take_or_register("vid-1").unwrap_err();
         assert!(vtok > 0);
@@ -10809,19 +10521,16 @@ mod tests {
         assert!(chunk_params.get("isE2EE").is_none());
         assert!(chunk_params.get("jxl").is_none());
 
-        // error_code == 0 and error_code == 1 (DUPLICATE) are both accepted by check_upload_error_code.
         assert_eq!(check_upload_error_code(&json!({ "error_code": 0 })).unwrap(), 0);
         assert_eq!(check_upload_error_code(&json!({ "error_code": 1 })).unwrap(), 1);
         assert!(check_upload_error_code(&json!({ "error_code": 114, "error_message": "bad" })).is_err());
 
-        // finished / isFinish gating
         assert!(!is_upload_chunk_finished(&json!({ "photoId": 999, "finished": 0 }), true));
         assert!(is_upload_chunk_finished(&json!({ "photoId": 999, "finished": 1 }), true));
         assert!(is_upload_chunk_finished(&json!({ "photoId": "999", "isFinish": true }), true));
         assert!(!is_upload_chunk_finished(&json!({ "fileId": "555", "finished": 0 }), false));
         assert!(is_upload_chunk_finished(&json!({ "fileId": "555", "finished": 1 }), false));
 
-        // Duplicate / resendChunk inline URL extraction
         let dup_photo = json!({
             "error_code": 1,
             "data": {
@@ -10846,7 +10555,6 @@ mod tests {
             Some("https://f64.zdn.vn/doc.pdf")
         );
 
-        // photo_candidate_hosts honors enable_new_endpoint_upload_photo + up_file domain
         let mut session = Session::new().unwrap();
         session.domains.apply_service_map(&json!({
             "up_file": ["https://f64-up.chat.zalo.me"],
@@ -10862,8 +10570,6 @@ mod tests {
         assert!(use_new_on);
         assert_eq!(new_hosts[0], "https://f64-up.chat.zalo.me");
 
-        // Strict decryption rejects undeciphered AES ciphertext when outer error_code == 0,
-        // and decrypts valid AES ciphertext cleanly.
         session.set_zpw_enk("0123456789abcdef0123456789abcdef");
         let wrong_key_cipher =
             crate::crypto::encode_aes(b"fedcba9876543210", r#"{"error_code":0,"data":{}}"#)
@@ -10883,7 +10589,6 @@ mod tests {
         let plain_ok = json!({ "error_code": 0, "data": { "photoId": 123 } });
         assert!(decrypt_response_strict(&session, plain_ok).is_ok());
 
-        // AttachmentSendOptions defaults client_id to None
         assert_eq!(AttachmentSendOptions::default().client_id, None);
     }
 
@@ -10920,7 +10625,6 @@ mod tests {
             ..Default::default()
         };
 
-        // Text quote: qmsgType == 1, no qmsgAttach
         let (ep_text, body_text) = build_quote_request_body(
             "111222",
             "imei-q",
@@ -10937,7 +10641,6 @@ mod tests {
         assert_eq!(body_text["qmsgType"], 1);
         assert!(body_text.get("qmsgAttach").is_none());
 
-        // Photo quote without explicit attach: qmsgType == 32, auto-generated valid JSON qmsgAttach
         let mut photo_msg = base_msg.clone();
         photo_msg.msg_type = "chat.photo".into();
         photo_msg.text = "[Hình ảnh]".into();
@@ -10963,7 +10666,6 @@ mod tests {
         assert_eq!(attach_val["thumb"], "https://b-f1.zdn.vn/p/1.jpg");
         assert_eq!(attach_val["title"], "1.jpg");
 
-        // File quote with explicit quoted_msg_type & quoted_attach_json
         let custom_attach = r#"{"href":"https://f64.zdn.vn/spec.pdf","title":"spec.pdf"}"#;
         let (_, body_file) = build_quote_request_body(
             "111222",
@@ -10980,7 +10682,6 @@ mod tests {
         assert_eq!(body_file["qmsgType"], 46);
         assert_eq!(body_file["qmsgAttach"], custom_attach);
 
-        // Non-text quote without URL/name falls back to "{}"
         let mut voice_msg = base_msg;
         voice_msg.msg_type = "chat.voice".into();
         let (_, body_voice) = build_quote_request_body(
@@ -11001,7 +10702,6 @@ mod tests {
 
     #[test]
     fn delete_message_payload_matches_zalo_pc_26_11_12_for_dm_and_group() {
-        // 1. DM outgoing delete for me only
         let (ep_dm_out, body_dm_out) = build_delete_message_payload(
             "100001",
             "imei-del-1",
@@ -11024,7 +10724,6 @@ mod tests {
         assert_eq!(body_dm_out["msgs"][0]["ownerId"], "100001");
         assert_eq!(body_dm_out["msgs"][0]["destId"], "200002");
 
-        // 2. DM incoming message: destId resolves to my_uid (matching Zalo PC syncDeleteMessage)
         let (_, body_dm_in) = build_delete_message_payload(
             "100001",
             "imei-del-1",
@@ -11041,7 +10740,6 @@ mod tests {
         assert_eq!(body_dm_in["msgs"][0]["ownerId"], "200002");
         assert_eq!(body_dm_in["msgs"][0]["destId"], "100001");
 
-        // 3. Group delete: /api/group/deletemsg, stripped grid, no toid/imei
         let (ep_grp, body_grp) = build_delete_message_payload(
             "100001",
             "imei-del-1",
@@ -11062,7 +10760,6 @@ mod tests {
         assert_eq!(body_grp["msgs"][0]["ownerId"], "100001");
         assert_eq!(body_grp["msgs"][0]["destId"], "7560225984834507848");
 
-        // 4. Rejects local unsynced IDs
         assert!(build_delete_message_payload(
             "100001",
             "imei-del-1",
@@ -11120,7 +10817,6 @@ mod tests {
         assert_eq!(grp_gif["height"], 240);
         assert!(grp_gif.get("toid").is_none());
 
-        // Group mention payload includes language="vi"
         let mention_body = build_group_mention_body(
             "7560225984834507848",
             "@All xem nhé",
@@ -11131,7 +10827,6 @@ mod tests {
         assert_eq!(mention_body["language"], "vi");
         assert_eq!(mention_body["grid"], "7560225984834507848");
 
-        // Fallback chat host points to tt-chat3-wpa.chat.zalo.me
         let mut session = Session::new().unwrap();
         session.domains.chat = String::new();
         assert_eq!(resolve_chat_host(&session), "https://tt-chat3-wpa.chat.zalo.me");
@@ -11141,21 +10836,15 @@ mod tests {
 
     #[test]
     fn detect_image_dimensions_scans_jpeg_past_large_exif_and_handles_png_gif() {
-        // Build a synthetic JPEG with >70 KiB of APP1 EXIF + APP2 ICC + 0xFF fill bytes + RST0
-        // before SOF2 (0xC2) carrying 3840 x 2160.
         let mut jpeg = Vec::with_capacity(80_000);
-        jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
-        // APP1 EXIF segment: 65,000 bytes payload (seg_len = 65,002)
+        jpeg.extend_from_slice(&[0xFF, 0xD8]);
         jpeg.extend_from_slice(&[0xFF, 0xE1]);
         jpeg.extend_from_slice(&65_002u16.to_be_bytes());
         jpeg.resize(jpeg.len() + 65_000, 0xAB);
-        // APP2 ICC profile segment: 10,000 bytes payload (total offset > 75 KiB > old 64 KiB cap!)
-        jpeg.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xE2]); // Extra 0xFF fill bytes before APP2
+        jpeg.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xE2]);
         jpeg.extend_from_slice(&10_002u16.to_be_bytes());
         jpeg.resize(jpeg.len() + 10_000, 0xCD);
-        // Standalone RST0 marker (no length field)
         jpeg.extend_from_slice(&[0xFF, 0xD0]);
-        // SOF2 progressive frame: precision=8, height=2160, width=3840
         jpeg.extend_from_slice(&[0xFF, 0xC2]);
         jpeg.extend_from_slice(&17u16.to_be_bytes());
         jpeg.push(8);
@@ -11165,14 +10854,12 @@ mod tests {
         assert!(jpeg.len() > 75_000);
         assert_eq!(detect_image_dimensions(&jpeg), Some((3840, 2160)));
 
-        // PNG 1024 x 768
         let mut png = vec![0u8; 24];
         png[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         png[16..20].copy_from_slice(&1024u32.to_be_bytes());
         png[20..24].copy_from_slice(&768u32.to_be_bytes());
         assert_eq!(detect_image_dimensions(&png), Some((1024, 768)));
 
-        // GIF89a 400 x 300
         let mut gif = vec![0u8; 10];
         gif[0..6].copy_from_slice(b"GIF89a");
         gif[6..8].copy_from_slice(&400u16.to_le_bytes());
@@ -11182,14 +10869,12 @@ mod tests {
 
     #[test]
     fn phase_b_video_payload_native_forward_and_sticker_type_parsing() {
-        // Video extension detector
         assert!(is_video_extension("demo.MP4"));
         assert!(is_video_extension("clip.mov"));
         assert!(is_video_extension("rec.webm"));
         assert!(!is_video_extension("photo.jpg"));
         assert!(!is_video_extension("voice.m4a"));
 
-        // Native video forward payload for direct & group threads
         let (ep_dm, body_dm) = build_video_forward_payload(
             "10001",
             ThreadKind::Direct,
@@ -11230,7 +10915,6 @@ mod tests {
         assert_eq!(ep_grp, "/api/group/forward");
         assert_eq!(body_grp["grid"], "90001");
 
-        // Sticker cate/id/type parsing preserves animated type `_t7`
         assert_eq!(
             parse_sticker_ids_and_type_from_message(Some("sticker_1002_2005_t7.png"), None),
             Some((1002, 2005, 7))
@@ -11240,7 +10924,6 @@ mod tests {
             Some((1002, 2005, 1))
         );
 
-        // Native server-side single `/forward` mapping across media msg types (P1-1)
         let video_msg = MessageDto {
             msg_type: "chat.video".into(),
             attachment_url: Some("https://v.zdn.vn/a.mp4".into()),
@@ -11258,7 +10941,6 @@ mod tests {
         assert!(v_info.get("fileSize").is_some());
         assert!(v_info["properties"].is_string());
 
-        // Zero-duration video clamps to >= 1 matching Zalo PC `duration || 1`
         let zero_vid = MessageDto {
             msg_type: "chat.video".into(),
             attachment_url: Some("https://v.zdn.vn/z.mp4".into()),
@@ -11293,7 +10975,6 @@ mod tests {
         assert_eq!(vo_type, 3);
         assert_eq!(vo_info["voiceUrl"], "https://v.zdn.vn/a.m4a");
 
-        // FILE (1), PHOTO (2), GIF (4) schemas aligned with Zalo PC 26.11.12
         let file_msg = MessageDto {
             msg_type: "chat.file".into(),
             attachment_url: Some("https://f.zdn.vn/report.pdf".into()),
@@ -11336,8 +11017,6 @@ mod tests {
         assert_eq!(g_info["hdUrl"], "https://g.zdn.vn/fun.gif");
         assert_eq!(g_info["msg"], "haha");
 
-        // P0-3: TEXT, STICKER, LINK are NOT sent to single `/forward` (returns None),
-        // and instead use string codes "1", "2", "3" on `/mforward`.
         let text_msg = MessageDto {
             msg_type: "chat.text".into(),
             text: "Xin chao".into(),
@@ -11375,7 +11054,6 @@ mod tests {
         assert!(l_info.get("linkType").is_some());
         assert!(l_info.get("extData").is_some());
 
-        // P0-3: `parse_mforward_success_ids` extracts real server msgId from `data.success[]`
         let mf_resp = json!({
             "error_code": 0,
             "data": {
@@ -11394,7 +11072,6 @@ mod tests {
         assert_eq!(by_tid.get("900").map(String::as_str), Some("88001123"));
         assert!(!by_cid.contains_key("1770003"));
 
-        // P1-2: voice upload chunk params include `fileType: "aac"` / `"amr"`
         let aac_ctx = UploadTarget::new_with_host_and_client_id(
             "https://files-wpa.chat.zalo.me",
             "1001",
@@ -11441,7 +11118,6 @@ mod tests {
         );
         assert!(regular_params.get("fileType").is_none());
 
-        // P1-6: `encode_link_uri` percent-encodes non-ASCII & spaces without double-encoding `%XX`
         assert_eq!(
             encode_link_uri("https://vi.wikipedia.org/wiki/Hà Nội?q=café 100%25"),
             "https://vi.wikipedia.org/wiki/H%C3%A0%20N%E1%BB%99i?q=caf%C3%A9%20100%25"
@@ -11463,7 +11139,7 @@ mod tests {
             },
             TextStyleSpanDto {
                 start: 6,
-                len: 99, // clamped to 5
+                len: 99,
                 st: "u,f_18".into(),
             },
         ];
@@ -11474,7 +11150,6 @@ mod tests {
             r#"{"styles":[{"start":0,"len":5,"st":"b,i,c_db342e"},{"start":6,"len":5,"st":"u,f_18"}],"ver":0}"#
         );
 
-        // Empty or invalid-only styles produce None and omit `textProperties` from payloads
         assert!(serialize_text_properties(&[], text).is_none());
         assert!(serialize_text_properties(
             &[TextStyleSpanDto {
@@ -11486,7 +11161,6 @@ mod tests {
         )
         .is_none());
 
-        // 1. DM text (`/api/message/sms`)
         let dm_body = build_dm_text_body(
             "u-200",
             text,
@@ -11503,7 +11177,6 @@ mod tests {
         let dm_plain = build_dm_text_body("u-200", text, None, 1_796_000_000_002, "imei-1", 0, None);
         assert!(dm_plain.get("textProperties").is_none());
 
-        // 2. Group text (`/api/group/sendmsg`)
         let grp_body = build_group_sendmsg_body(
             "9001",
             text,
@@ -11516,7 +11189,6 @@ mod tests {
         assert_eq!(grp_body["grid"], "9001");
         assert_eq!(grp_body["textProperties"].as_str(), Some(serialized.as_str()));
 
-        // 3. Group mention (`/api/group/mention`)
         let mention_json = r#"[{"pos":0,"len":5,"uid":"u-200","type":0}]"#;
         let mention_body = build_group_mention_body_with_options(
             "9001",
@@ -11535,7 +11207,6 @@ mod tests {
         );
         assert_eq!(mention_body["metaData"]["urgency"], 2);
 
-        // 4. DM quote (`/api/message/quote`) & Group quote (`/api/group/quote`)
         let quoted = MessageDto {
             msg_id: "555001".into(),
             cli_msg_id: Some("1795999999000".into()),
@@ -11589,7 +11260,6 @@ mod tests {
         assert_eq!(grp_q_body["mentionInfo"], mention_json);
         assert_eq!(grp_q_body["metaData"]["urgency"], 1);
 
-        // 5. DM link (`/api/message/link`) & Group link (`/api/group/sendlink`)
         let link_preview = LinkPreviewDto {
             href: "https://example.com".into(),
             src: "example.com".into(),
@@ -11710,7 +11380,6 @@ mod tests {
         assert_eq!(grp_q["qmsgTTL"], 86_400_000);
         assert_eq!(grp_q["ttl"], 3_600_000);
 
-        // Contact card payload injects TTL for both DM and Group and clamps negative values to 0.
         let dm_card = build_contact_card_body(
             "u-200",
             ThreadKind::Direct,
@@ -11779,7 +11448,6 @@ mod tests {
     #[test]
     fn teza_client_id_watermark_aligns_monotonically_and_honors_opt_out() {
         let base = 1_796_870_000_000_u64;
-        // Backward alignment guarantees tagged <= base (never in the future) for every residue
         for offset in 0..TEZA_CLIENT_ID_MOD {
             let sample = base + offset;
             let tagged = apply_teza_client_id_watermark(sample, true);
@@ -11791,13 +11459,11 @@ mod tests {
             assert!(has_teza_client_id_watermark(tagged));
         }
 
-        // Opt-out nudges away from the residue
         let tagged = apply_teza_client_id_watermark(base, true);
         let untagged = apply_teza_client_id_watermark(tagged, false);
         assert_eq!(untagged, tagged + 1);
         assert!(!has_teza_client_id_watermark(untagged));
 
-        // Consecutive next_client_id() calls stay strictly monotonic without leaping +997ms ahead
         set_teza_client_id_watermark_enabled(true);
         let a = next_client_id();
         let b = next_client_id();
@@ -11830,14 +11496,12 @@ mod tests {
         .into();
         let decrypt_err: anyhow::Error = anyhow::anyhow!("Không thể giải mã phản hồi AES từ Zalo");
 
-        // Only SessionError::Expired is fatal for contact-card/mget-qr host fallback
         assert!(is_expired_err(&expired));
         assert!(!is_expired_err(&network));
         assert!(!is_expired_err(&http_503));
         assert!(!is_expired_err(&http_403));
         assert!(!is_expired_err(&proto_112));
 
-        // Finalize retry loops & video duplicate rotation retry transient errors but abort on Expired/403
         assert!(is_non_retryable_attachment_error(&expired));
         assert!(is_non_retryable_attachment_error(&http_403));
         assert!(!is_non_retryable_attachment_error(&network));
@@ -11849,7 +11513,6 @@ mod tests {
 
     #[test]
     fn parse_sticker_ids_supports_sync2_colon_format_and_legacy_underscore_format() {
-        // Sync V2 `sticker:{sid}:{cid}` format returns `(cate_id, sticker_id, sticker_type)`
         assert_eq!(
             parse_sticker_ids_and_type_from_message(Some("sticker:12345:67"), None),
             Some((67, 12345, 1))
@@ -11862,7 +11525,6 @@ mod tests {
             parse_sticker_ids_and_type_from_message(Some("sticker:98765:42:7"), None),
             Some((42, 98765, 7))
         );
-        // Invalid sid <= 0 falls back to URL if available, else None
         assert_eq!(
             parse_sticker_ids_and_type_from_message(Some("sticker:0:42"), None),
             None
@@ -11874,7 +11536,6 @@ mod tests {
             ),
             Some((0, 5555, 1))
         );
-        // Legacy `sticker_{cid}_{sid}_t{stype}.webp` format stays intact
         assert_eq!(
             parse_sticker_ids_and_type_from_message(Some("sticker_67_12345_t3.webp"), None),
             Some((67, 12345, 3))
@@ -11896,16 +11557,13 @@ mod tests {
             last = next;
             ids.push(next);
         }
-        // First ID carries the passive watermark AND is strictly <= now (never in the future)
         assert!(has_teza_client_id_watermark(ids[0]));
         assert!(ids[0] <= now);
-        // 30-call burst within 1ms must NOT ratchet +997ms/+5000ms ahead of wall clock!
         let max_drift = ids.last().copied().unwrap_or(0).saturating_sub(now);
         assert!(
             max_drift <= 30,
             "expected minimal +1ms burst drift (<=30ms), got {max_drift}ms"
         );
-        // Internal reaction/recall/delete/thumb client IDs advance strictly by +1ms
         let r1 = next_internal_client_id();
         let r2 = next_internal_client_id();
         assert!(r2 > r1);
@@ -11916,7 +11574,6 @@ mod tests {
     fn compute_next_client_id_backward_watermark_prevents_recall_112_and_recovers_after_1s() {
         let now = 1_796_870_000_000_u64;
 
-        // (a) Single watermarked send always satisfies has_teza_client_id_watermark(cid) && cid <= now
         for offset in 0..TEZA_CLIENT_ID_MOD {
             let t = now + offset;
             let cid = compute_next_client_id(t, 0, true);
@@ -11927,8 +11584,6 @@ mod tests {
             );
         }
 
-        // (b) 10 rapid burst sends at the same `now` stay <= now + 10 (never jump +997ms),
-        //     and after a 1s gap the next send regains the watermark while staying <= now + 1000
         let mut last = 0_u64;
         for i in 0..10 {
             let cid = compute_next_client_id(now, last, true);
@@ -11964,10 +11619,8 @@ mod tests {
             let _guard = PendingVoiceWaiterGuard::new(fid.clone(), tok1);
             assert!(async_voice_done_registry().lock().unwrap().pending.contains_key(&fid));
         }
-        // Dropping an armed guard removes the waiter from `pending`
         assert!(!async_voice_done_registry().lock().unwrap().pending.contains_key(&fid));
 
-        // Disarming prevents Drop from touching the registry
         let (tok2, _rx2) = {
             let mut reg = async_voice_done_registry().lock().unwrap();
             reg.take_or_register(&fid).unwrap_err()
@@ -12025,7 +11678,6 @@ mod tests {
         assert!(!is_upload_stage_retryable_protocol_error(&finalize_112));
         assert!(!is_non_retryable_attachment_error(&finalize_112));
 
-        // SessionError::Expired is never wrapped and remains detected via chain.
         let exp = wrap_upload_stage_error(
             anyhow::Error::new(SessionError::Expired { code: 600 }),
             "upload 1/1 · tt-files-wpa.zaloapp.com".into(),

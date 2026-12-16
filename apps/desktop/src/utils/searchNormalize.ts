@@ -2,7 +2,7 @@ const HANGUL_SYLLABLE_START = 0xac00;
 const HANGUL_SYLLABLE_END = 0xd7a3;
 const HANGUL_L_JAMO_START = 0x1100;
 const HANGUL_L_JAMO_END = 0x1112;
-const HANGUL_CHOSEONG_STRIDE = 21 * 28; // 588
+const HANGUL_CHOSEONG_STRIDE = 21 * 28;
 
 const KOREAN_CHOSEONG = [
   "ㄱ",
@@ -28,8 +28,6 @@ const KOREAN_CHOSEONG = [
 
 const KOREAN_CHOSEONG_SET = new Set<string>(KOREAN_CHOSEONG);
 
-// Matches only precomposed Latin-1 / Latin Extended letters and Latin combining diacritics,
-// deliberately excluding Hangul, CJK, and Kana so `.normalize("NFD")` NEVER decomposes them.
 const LATIN_ACCENT_OR_COMBINING_RE = /[\u00C0-\u024F\u1E00-\u1EFF\u0300-\u036F]+/g;
 
 export interface ImeKeyEventLike {
@@ -41,13 +39,6 @@ export interface ImeKeyEventLike {
   };
 }
 
-/**
- * Normalizes text for accent-insensitive search while keeping Hangul syllables in NFC.
- *
- * 1. Composes decomposed Hangul Jamo (NFD -> NFC) first via `.normalize("NFC")`.
- * 2. Strips diacritics ONLY on Latin/Vietnamese characters and Latin combining marks.
- * 3. Maps `đ`/`Đ` (and visually identical `ð`/`Ð`) to `d`, lowercases, and collapses whitespace.
- */
 export function normalizeForSearch(input: string): string {
   if (!input) return "";
   const nfc = input.normalize("NFC");
@@ -61,10 +52,6 @@ export function normalizeForSearch(input: string): string {
     .trim();
 }
 
-/**
- * Extracts Korean compatibility initial consonants (Choseong) from Hangul syllables
- * (after composing NFD Jamo to NFC), preserving non-Hangul characters in place.
- */
 export function extractKoreanChoseong(input: string): string {
   if (!input) return "";
   const nfc = input.normalize("NFC");
@@ -84,10 +71,6 @@ export function extractKoreanChoseong(input: string): string {
   return out;
 }
 
-/**
- * Returns `true` when `input` contains at least one non-whitespace character and
- * every non-whitespace character is a Korean compatibility Choseong consonant.
- */
 export function isKoreanChoseongQuery(input: string): boolean {
   if (!input) return false;
   let hasChoseong = false;
@@ -113,14 +96,6 @@ function extractInitials(normText: string): string {
   return out;
 }
 
-/**
- * Multi-token Unicode `%%` (contains / substring) search matcher supporting:
- * - Accent-insensitive Vietnamese/Latin multi-token substring matching (`"Nguyễn Văn Minh"` matches `"van minh"`, `"minh"`, `"yen"`)
- * - Compact space/punctuation-stripped substring matching (`"Nguyễn Văn Minh"` matches `"vanminh"`, `"nguyenvan"`, `"0987 654"` matches `"0987654"`)
- * - Initials matching (`"Nguyễn Văn An"` matches `"nva"`)
- * - NFC-safe Korean Hangul substring matching (`"김민수 부장님"` matches `"부장"`, NFD matches NFC)
- * - Korean Choseong initial-consonant search (`"김민수"` matches `"ㄱㅁㅅ"`, `"회의실"` matches `"ㅎㅇ"`)
- */
 export function matchesSearchQuery(haystack: string, rawQuery: string): boolean {
   const normQuery = normalizeForSearch(rawQuery).trim();
   if (!normQuery) return true;
@@ -167,15 +142,6 @@ export function matchesSearchQuery(haystack: string, rawQuery: string): boolean 
   return true;
 }
 
-/**
- * Ranks how strongly `title` matches `rawQuery` (higher is better; `0` = no match on title):
- * - 100: exact match
- * - 80: starts with full query
- * - 65: word-boundary prefix match (`"An"` in `"Nguyễn An"`)
- * - 50: direct substring (`%%`) match
- * - 35: compact space-stripped substring (`"minhanh"` in `"Minh Anh"`)
- * - 20: initials (`"nva"` in `"Nguyễn Văn An"`) or Choseong match
- */
 export function scoreSearchMatch(title: string, rawQuery: string): number {
   const normQuery = normalizeForSearch(rawQuery).trim();
   if (!normQuery) return 0;
@@ -215,11 +181,6 @@ export function normalizeSearchEpochMs(ts?: number | null): number {
   return ts > 1e12 ? ts : ts * 1000;
 }
 
-/**
- * Ranks thread search results by most recent interaction first (`lastTs` descending) while
- * keeping title/alias/id matches above preview-only matches and visible threads above locked
- * hidden threads. Match relevance score and pin status serve as tiebreakers when timestamps match.
- */
 export function compareThreadSearchRank(
   a: ThreadSearchRankEntry,
   b: ThreadSearchRankEntry,
@@ -248,12 +209,6 @@ export function compareThreadSearchRank(
   return a.id.localeCompare(b.id);
 }
 
-/**
- * Filters thread/recipient picker items using diacritic-insensitive Vietnamese/Latin `%%`
- * and Korean Hangul/Choseong search against `title` and `id`, ranked by most recent
- * interaction (`last_ts` descending) first and title match strength as tiebreaker, applying
- * any optional result cap *after* filtering & ranking so deep matches are never hidden.
- */
 export function filterThreadsBySearchQuery<
   T extends { id: string; title: string; last_ts?: number; is_hidden?: boolean; is_pinned?: boolean },
 >(
@@ -287,11 +242,6 @@ export function filterThreadsBySearchQuery<
   return limit !== undefined ? ordered.slice(0, limit) : ordered;
 }
 
-/**
- * Detects an active IME composition key event (Korean/Japanese/Chinese/Vietnamese IME),
- * covering both React `SyntheticEvent` (`nativeEvent.isComposing`) and WebKit/Chromium
- * `keyCode === 229` during composition commit.
- */
 export function isImeComposingEvent(e: ImeKeyEventLike | null | undefined): boolean {
   if (!e) return false;
   return Boolean(
@@ -302,11 +252,6 @@ export function isImeComposingEvent(e: ImeKeyEventLike | null | undefined): bool
   );
 }
 
-/**
- * Returns `true` when `query` looks like a Vietnamese (`+84...`, `0...`, 9-digit local),
- * Korean (`+82...`, `82...`, `010-...`, `02-...`), or general E.164 (`+<7..15 digits>`)
- * phone number query.
- */
 export function looksLikeInternationalPhoneQuery(query: string): boolean {
   const trimmed = query.trim();
   if (!trimmed) return false;

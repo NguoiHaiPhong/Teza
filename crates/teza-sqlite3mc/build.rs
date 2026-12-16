@@ -15,7 +15,6 @@ fn main() {
     build
         .file(&c_file)
         .include(src_dir)
-        // Match libsqlite3-sys bundled capabilities + memory-only temp store + ChaCha20 default cipher.
         .define("SQLITE_CORE", None)
         .define("SQLITE_DEFAULT_FOREIGN_KEYS", Some("1"))
         .define("SQLITE_ENABLE_API_ARMOR", None)
@@ -41,7 +40,6 @@ fn main() {
         if target_env == "msvc" && env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default().contains("crt-static") {
             build.static_crt(true);
         }
-        // Windows CNG / Advapi32 CSPRNG support used by sqlite3mc
         println!("cargo:rustc-link-lib=advapi32");
     } else {
         build.define("HAVE_LOCALTIME_R", None);

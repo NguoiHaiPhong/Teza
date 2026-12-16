@@ -1,6 +1,3 @@
-//! Zalo self-profile editing (`12075`, `11291`, `11819`, `11139`) and
-//! Zalo privacy settings (`12113`, `12033` on `endpoints::AUTH`).
-
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -29,7 +26,6 @@ const SETTING_UPDATE_ENDPOINT: &str = "api/setting/update";
 const MAX_DISPLAY_NAME_CHARS: usize = 60;
 const MAX_STATUS_CHARS: usize = 200;
 
-/// Strict allowlist of Zalo privacy setting keys supported by `GET /api/setting/update` (`12033`).
 pub const PRIVACY_SETTING_KEYS: &[&str] = &[
     "view_birthday",
     "show_online_status",
@@ -44,8 +40,6 @@ pub const PRIVACY_SETTING_KEYS: &[&str] = &[
     "setting_show_stranger_msg_directly",
 ];
 
-/// Validate self-profile update inputs: trimmed non-empty display name, gender in `{0, 1}`
-/// (`0` = Male, `1` = Female), and valid ISO date `YYYY-MM-DD`.
 pub fn validate_profile_update(name: &str, gender: i32, dob: &str) -> Result<(String, i32, String)> {
     let trimmed_name = name.trim();
     if trimmed_name.is_empty() {
@@ -66,7 +60,6 @@ pub fn validate_profile_update(name: &str, gender: i32, dob: &str) -> Result<(St
     Ok((trimmed_name.to_string(), gender, trimmed_dob.to_string()))
 }
 
-/// Build the plaintext JSON payload for `POST {profile}/api/social/profile/update` (`12075`).
 pub fn build_profile_update_payload(name: &str, gender: i32, dob: &str) -> Result<Value> {
     let (clean_name, valid_gender, clean_dob) = validate_profile_update(name, gender, dob)?;
     Ok(json!({
@@ -77,7 +70,6 @@ pub fn build_profile_update_payload(name: &str, gender: i32, dob: &str) -> Resul
     }))
 }
 
-/// Build the plaintext JSON payload for `POST {profile}/api/social/profile/status` (`11291`).
 pub fn build_profile_status_payload(status: &str) -> Result<Value> {
     let trimmed = status.trim();
     if trimmed.chars().count() > MAX_STATUS_CHARS {
@@ -86,8 +78,6 @@ pub fn build_profile_status_payload(status: &str) -> Result<Value> {
     Ok(json!({ "status": trimmed }))
 }
 
-/// Build the plaintext JSON payload encrypted into `params` for
-/// `POST {file}/api/profile/upavatar` (`11819`).
 pub fn build_profile_upavatar_params(
     width: u32,
     height: u32,
@@ -113,7 +103,6 @@ pub fn build_profile_upavatar_params(
     })
 }
 
-/// Validate a privacy setting key against the strict 11-key allowlist.
 pub fn validate_privacy_setting_key(key: &str) -> Result<&'static str> {
     let trimmed = key.trim();
     PRIVACY_SETTING_KEYS
@@ -123,8 +112,6 @@ pub fn validate_privacy_setting_key(key: &str) -> Result<&'static str> {
         .ok_or_else(|| anyhow!("Khóa cài đặt quyền riêng tư không được hỗ trợ: {trimmed}"))
 }
 
-/// Build the URL for `GET https://wpa.zaloapp.com/api/setting/me?{common_params}` (`12113`).
-/// Note: Zalo PC does NOT pass `params` on `setting/me`.
 pub fn build_privacy_settings_get_url(auth_host: &str, common_params: &str) -> String {
     format!(
         "{}/{}?{}",
@@ -134,7 +121,6 @@ pub fn build_privacy_settings_get_url(auth_host: &str, common_params: &str) -> S
     )
 }
 
-/// Build the URL for `GET https://wpa.zaloapp.com/api/setting/update?{common_params}&params=...` (`12033`).
 pub fn build_privacy_settings_update_url(
     auth_host: &str,
     common_params: &str,
@@ -149,7 +135,6 @@ pub fn build_privacy_settings_update_url(
     )
 }
 
-/// Build the plaintext JSON object for `GET /api/setting/update` (`12033`).
 pub fn build_privacy_setting_update_payload(key: &str, value: i32) -> Result<Value> {
     let allowed_key = validate_privacy_setting_key(key)?;
     let mut obj = Map::new();
@@ -177,7 +162,6 @@ fn apply_privacy_map_to_dto(dto: &mut ZaloPrivacySettingsDto, map: &HashMap<Stri
     }
 }
 
-/// Parse an integer privacy-settings map from `/api/setting/me` (`12113`) or WS `my_settings`.
 pub fn parse_privacy_settings_map(resp: &Value) -> Result<ZaloPrivacySettingsDto> {
     ensure_not_expired(resp)?;
     let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
@@ -205,13 +189,10 @@ pub fn parse_privacy_settings_map(resp: &Value) -> Result<ZaloPrivacySettingsDto
     Ok(dto)
 }
 
-/// Merge partial privacy setting updates (e.g. from WS `cmd=601` `my_settings`) into an existing DTO.
 pub fn merge_privacy_settings(dto: &mut ZaloPrivacySettingsDto, updates: &HashMap<String, i32>) {
     apply_privacy_map_to_dto(dto, updates);
 }
 
-/// Parse a decrypted response from `GET {profile}/api/social/profile/me-v2` (`11139`).
-/// Zalo PC 26.11.12 nests the user object under `data.profile` (with flat `data` fallback).
 pub fn parse_self_profile_me_v2_response(
     dec: &Value,
     fallback_uid: &str,
@@ -251,7 +232,6 @@ pub fn parse_self_profile_me_v2_response(
     Ok(dto)
 }
 
-/// Fetch the authenticated user's own profile via `GET {profile}/api/social/profile/me-v2` (`11139`).
 pub async fn fetch_self_profile_me_v2(session: &Session) -> Result<UserProfileDto> {
     if !session.is_authenticated() {
         bail!("Chưa đăng nhập");
@@ -302,8 +282,6 @@ pub async fn fetch_self_profile_me_v2(session: &Session) -> Result<UserProfileDt
     Err(last_err)
 }
 
-/// Update self profile name, gender (`0` = Male, `1` = Female), and date of birth (`YYYY-MM-DD`)
-/// via `POST {profile}/api/social/profile/update` (`12075`).
 pub async fn update_self_profile(
     session: &Session,
     name: &str,
@@ -326,7 +304,6 @@ pub async fn update_self_profile(
     Ok(())
 }
 
-/// Update self profile bio/status via `POST {profile}/api/social/profile/status` (`11291`).
 pub async fn update_self_status(session: &Session, status: &str) -> Result<()> {
     if !session.is_authenticated() {
         bail!("Chưa đăng nhập");
@@ -344,8 +321,6 @@ pub async fn update_self_status(session: &Session, status: &str) -> Result<()> {
     Ok(())
 }
 
-/// Upload a new self avatar via `POST {file}/api/profile/upavatar` (`11819`, domain `file`),
-/// wait ~500ms for Zalo's CDN propagation, then refresh `me-v2` to obtain the updated profile.
 pub async fn upload_self_avatar(
     session: &Session,
     file_name: &str,
@@ -417,7 +392,6 @@ pub async fn upload_self_avatar(
         return Err(last_err);
     }
 
-    // Wait briefly so Zalo's profile CDN reflects the newly uploaded avatar before refreshing me-v2.
     tokio::time::sleep(Duration::from_millis(500)).await;
     fetch_self_profile_me_v2(session).await
 }
@@ -433,7 +407,6 @@ fn privacy_auth_hosts(session: &Session) -> Vec<String> {
     hosts
 }
 
-/// Fetch Zalo privacy settings (`GET https://wpa.zaloapp.com/api/setting/me`, cmd `12113`, NO `params`).
 pub async fn get_privacy_settings(session: &Session) -> Result<ZaloPrivacySettingsDto> {
     if !session.is_authenticated() {
         bail!("Chưa đăng nhập");
@@ -455,8 +428,6 @@ pub async fn get_privacy_settings(session: &Session) -> Result<ZaloPrivacySettin
     Err(last_err)
 }
 
-/// Update one allowlisted Zalo privacy setting
-/// (`GET https://wpa.zaloapp.com/api/setting/update?common&params=AES({key: value})`, cmd `12033`).
 pub async fn update_privacy_setting(session: &Session, key: &str, value: i32) -> Result<()> {
     if !session.is_authenticated() {
         bail!("Chưa đăng nhập");
@@ -587,7 +558,6 @@ mod tests {
 
     #[test]
     fn parse_self_profile_me_v2_response_unwraps_nested_data_profile_and_flat_fallback() {
-        // Real Zalo PC 26.11.12 shape: `{ error_code: 0, data: { profile: { ... } } }`
         let nested_resp = json!({
             "error_code": 0,
             "data": {
@@ -621,7 +591,6 @@ mod tests {
         assert_eq!(dto.cover, "https://cover-talk.zadn.vn/cover.jpg");
         assert_eq!(dto.status, "Đang làm việc");
 
-        // Flat `data` fallback still works
         let flat_resp = json!({
             "error_code": 0,
             "data": {
@@ -641,7 +610,6 @@ mod tests {
         assert_eq!(flat_dto.sdob, "20/05/1990");
         assert_eq!(flat_dto.status, "Hello");
 
-        // Non-zero error_code returns Err
         let err_resp = json!({ "error_code": 500, "error_message": "Server busy" });
         assert!(parse_self_profile_me_v2_response(&err_resp, "888777", "", "").is_err());
     }

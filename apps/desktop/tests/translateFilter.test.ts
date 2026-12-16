@@ -13,9 +13,7 @@ test("classifySkipTranslation detects already-Vietnamese messages targeting VI",
   assert.equal(classifySkipTranslation("@Minh ơi chiều nay rảnh không?", "VI"), "same_language");
   assert.equal(classifySkipTranslation("khong duoc dau nha hom nay ban roi", "VI"), "same_language");
   assert.equal(classifySkipTranslation("minh gui file roi nha", "VI"), "same_language");
-  // Short ambiguous unaccented Vietnamese without unambiguous markers goes through API
   assert.equal(classifySkipTranslation("ban cho toi xem", "VI"), null);
-  // NFD input is normalized cleanly
   assert.equal(
     classifySkipTranslation("Hôm nay họp vui quá".normalize("NFD"), "VI"),
     "same_language",
@@ -35,7 +33,6 @@ test("classifySkipTranslation distinguishes mixed VI+tech terms vs mixed VI+Engl
     classifySkipTranslation("The meeting is scheduled for tomorrow morning", "VI"),
     null,
   );
-  // French / other Latin languages must not be misclassified as Vietnamese
   assert.equal(classifySkipTranslation("Très bien à bientôt mon ami", "VI"), null);
 });
 
@@ -83,7 +80,6 @@ test("classifySkipTranslation marks placeholders, URLs, mentions, and emojis as 
   assert.equal(classifySkipTranslation("EBR28193301\t6L1T03X6-0003\t351", "VI"), "non_linguistic");
   assert.equal(classifySkipTranslation("EAE65236402\tFOC1-BOX-10", "VI"), "non_linguistic");
 
-  // ALL-CAPS natural English sentences containing alphanumeric times/codes must still translate
   assert.equal(classifySkipTranslation("MEETING AT 10AM TOMORROW", "VI"), null);
   assert.equal(classifySkipTranslation("PLEASE CHECK ICON25 STATUS BEFORE 5PM", "VI"), null);
   assert.equal(classifySkipTranslation("CALL ME AT 5PM", "VI"), null);

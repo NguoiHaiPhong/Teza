@@ -233,7 +233,6 @@ function paintPipPlaceholderFrame(
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, w, h);
 
-    // Subtle center badge with partner initial
     const radius = Math.max(26, Math.min(w, h) * 0.14);
     const cx = w / 2;
     const cy = h * 0.42;
@@ -265,7 +264,6 @@ function paintPipPlaceholderFrame(
     const clippedSub = subtitle.length > 42 ? `${subtitle.slice(0, 41)}…` : subtitle;
     ctx.fillText(clippedSub, cx, cy + radius + nameSize * 1.15 + subSize * 1.45);
   } catch {
-    // Ignore 2D context drawing errors
   }
 }
 
@@ -370,7 +368,6 @@ export function VideoCallOverlay({
         try {
           track.stop();
         } catch {
-          // Ignore track stop failures
         }
       }
       pipStreamRef.current = null;
@@ -402,7 +399,6 @@ export function VideoCallOverlay({
   const cameraStarting = localCameraStatus === "starting";
   const effectiveHangupBusy = hangupBusy ?? busy;
 
-  // Attach remote canvas once for the lifetime of this overlay (never remounts across viewMode!)
   useEffect(() => {
     const canvas = remoteCanvasRef.current;
     if (canvas && canvas.width === 300 && canvas.height === 150) {
@@ -415,7 +411,6 @@ export function VideoCallOverlay({
     };
   }, [onRemoteCanvasChange]);
 
-  // Bind local camera MediaStream without remounting the <video> element
   useEffect(() => {
     const el = localVideoRef.current;
     if (!el) return;
@@ -430,7 +425,6 @@ export function VideoCallOverlay({
     };
   }, [localStream]);
 
-  // Call duration ticker
   useEffect(() => {
     if (!isConnected) {
       setLocalElapsed(0);
@@ -446,14 +440,12 @@ export function VideoCallOverlay({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isConnected, active.call_id]);
 
-  // Close devices popover when minimized to call bar
   useEffect(() => {
     if (minimized) {
       setDevicesOpen(false);
     }
   }, [minimized]);
 
-  // Auto-reclamp floating PiP rectangle when browser/window resizes
   useEffect(() => {
     const onWindowResize = () => {
       const vp = readViewportSize();
@@ -463,7 +455,6 @@ export function VideoCallOverlay({
     return () => window.removeEventListener("resize", onWindowResize);
   }, []);
 
-  // Re-clamp when switching into floating mode or restoring from minimized so frame is guaranteed visible
   useEffect(() => {
     if (!isExpanded && !minimized) {
       const vp = readViewportSize();
@@ -471,8 +462,6 @@ export function VideoCallOverlay({
     }
   }, [isExpanded, minimized]);
 
-  // Escape key: close devices popover; or exit expanded -> floating.
-  // Never steal Escape from the underlying chat UI while in floating or minimized mode!
   useEffect(() => {
     if (minimized) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -493,7 +482,6 @@ export function VideoCallOverlay({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [minimized, devicesOpen, isExpanded, changeViewMode]);
 
-  // Listen to System Picture-in-Picture lifecycle events on the hidden bridge video
   useEffect(() => {
     const bridge = pipBridgeVideoRef.current;
     if (!bridge) return;
@@ -513,7 +501,6 @@ export function VideoCallOverlay({
     };
   }, [stopPipStream]);
 
-  // Clean up System PiP when the call ends or returns to idle
   useEffect(() => {
     const phase = active.phase as string;
     if (phase !== "idle" && phase !== "ended") return;
@@ -528,7 +515,6 @@ export function VideoCallOverlay({
     }
   }, [active.phase, stopPipStream]);
 
-  // Clean up System PiP and timers on unmount
   useEffect(() => {
     return () => {
       if (pipNoticeTimerRef.current !== null) {
@@ -600,7 +586,6 @@ export function VideoCallOverlay({
       ? t("callVideoPeerCameraOff")
       : t("callVideoWaitingRemote");
 
-  // Keep System PiP canvas updated with a clean placeholder whenever remote video is absent
   useEffect(() => {
     if (!systemPipActive || showRemoteVideo) return;
     const canvas = remoteCanvasRef.current;
@@ -648,8 +633,6 @@ export function VideoCallOverlay({
       pipStreamRef.current = stream;
       bridge.srcObject = stream;
 
-      // Ensure at least one freshly committed frame is emitted on the captured stream
-      // so WebView2 / Chromium resolves loadedmetadata + play() immediately.
       if (!showRemoteVideo) {
         paintPipPlaceholderFrame(canvas, partnerDisplayName, placeholderSubtitle);
       } else {
@@ -659,7 +642,6 @@ export function VideoCallOverlay({
             ctx.drawImage(canvas, 0, 0);
           }
         } catch {
-          // Ignore self-blit errors; live decoded frames continue streaming
         }
       }
 
@@ -699,14 +681,12 @@ export function VideoCallOverlay({
     stopPipStream,
   ]);
 
-  // Header drag handlers (active in floating mode)
   const handleHeaderPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (isExpanded || e.button !== 0 || isInteractiveTarget(e.target)) return;
     e.preventDefault();
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
-      // Ignore pointer capture errors
     }
     interactionRef.current = {
       kind: "drag",
@@ -747,7 +727,6 @@ export function VideoCallOverlay({
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
     } catch {
-      // Ignore release errors
     }
     interactionRef.current = null;
     setIsDragging(false);
@@ -758,7 +737,6 @@ export function VideoCallOverlay({
     changeViewMode(isExpanded ? "floating" : "expanded");
   };
 
-  // Edge/corner resize handlers (active in floating mode)
   const handleResizePointerDown =
     (handle: ResizeHandle) => (e: ReactPointerEvent<HTMLDivElement>) => {
       if (isExpanded || e.button !== 0) return;
@@ -767,7 +745,6 @@ export function VideoCallOverlay({
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
       } catch {
-        // Ignore pointer capture errors
       }
       interactionRef.current = {
         kind: "resize",
@@ -818,7 +795,6 @@ export function VideoCallOverlay({
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
     } catch {
-      // Ignore release errors
     }
     interactionRef.current = null;
     setActiveResizeHandle(null);
@@ -834,18 +810,15 @@ export function VideoCallOverlay({
     setPipRect((prev) => applyPipPreset(prev, getNextPipPreset(prev), vp.width, vp.height));
   };
 
-  // Layout responsiveness inside floating mode
   const isCompactFloating = !isExpanded && pipRect.width < 340;
   const showSegmentedPresets = !isExpanded && pipRect.width >= 370;
   const activePreset = detectActivePipPreset(pipRect);
   const canFitLocalPip = isExpanded || (pipRect.width >= 300 && pipRect.height >= 200);
   const showLocalSelfViewCard = isExpanded || (canFitLocalPip && localPipUserVisible);
 
-  // Proportional local self-view dimensions when floating
   const floatingLocalWidth = Math.round(Math.max(84, Math.min(148, pipRect.width * 0.27)));
   const floatingLocalHeight = Math.round(floatingLocalWidth * 0.68);
 
-  // Smart positioning for devices popover in floating mode so it never clips offscreen
   const viewportSnapshot = readViewportSize();
   const floatingPopoverAbove = pipRect.y >= 320;
   const floatingPopoverAlignRight = pipRect.x + pipRect.width >= viewportSnapshot.width / 2;
@@ -1018,7 +991,6 @@ export function VideoCallOverlay({
 
   return (
     <>
-      {/* Hidden bridge video for Always-on-Top OS System Picture-in-Picture */}
       <video
         ref={pipBridgeVideoRef}
         muted
@@ -1027,7 +999,6 @@ export function VideoCallOverlay({
         className="pointer-events-none fixed -left-[9999px] h-1 w-1 opacity-0"
       />
 
-      {/* Unified container — never remounts <canvas> or <video> across expanded <-> floating <-> minimized */}
       <div
         role={minimized ? undefined : isExpanded ? "dialog" : "region"}
         aria-modal={minimized ? undefined : isExpanded ? "true" : undefined}
@@ -1068,7 +1039,6 @@ export function VideoCallOverlay({
             color: "#f8fafc",
           }}
         >
-          {/* Top info & actions bar (draggable header in floating mode; double-click toggles expanded <-> floating) */}
           <div
             onPointerDown={handleHeaderPointerDown}
             onPointerMove={handleHeaderPointerMove}
@@ -1270,7 +1240,6 @@ export function VideoCallOverlay({
             </div>
           </div>
 
-          {/* Main video stage — NEVER unmounts <canvas ref={remoteCanvasRef}> or <video ref={localVideoRef}> */}
           <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#05080f]">
             <canvas
               ref={remoteCanvasRef}
@@ -1355,7 +1324,6 @@ export function VideoCallOverlay({
               </div>
             )}
 
-            {/* System Picture-in-Picture active indicator */}
             {systemPipActive && (
               <div
                 className={`pointer-events-none absolute left-1/2 z-20 -translate-x-1/2 rounded-full border border-emerald-400/35 bg-emerald-950/85 px-3 py-1 text-emerald-200 shadow-lg backdrop-blur-md ${
@@ -1369,7 +1337,6 @@ export function VideoCallOverlay({
               </div>
             )}
 
-            {/* Non-blocking System PiP fallback notice */}
             {systemPipNotice && (
               <div
                 role="status"
@@ -1381,14 +1348,12 @@ export function VideoCallOverlay({
               </div>
             )}
 
-            {/* Live dimensions badge while resizing floating PiP */}
             {!isExpanded && activeResizeHandle && (
               <div className="pointer-events-none absolute left-1/2 top-1/2 z-20 -translate-x-1/2 -translate-y-1/2 rounded-lg border border-white/15 bg-black/75 px-2.5 py-1 text-[11px] font-semibold text-white tabular-nums backdrop-blur-xs">
                 {pipRect.width} × {pipRect.height}
               </div>
             )}
 
-            {/* Local self-view PiP card — ALWAYS mounted so <video ref={localVideoRef}> never unmounts */}
             <div
               title={localCameraError ?? undefined}
               className={`group absolute z-20 overflow-hidden rounded-xl border border-white/15 bg-[#0f172a]/95 shadow-2xl transition-opacity duration-150 ${
@@ -1460,7 +1425,6 @@ export function VideoCallOverlay({
               )}
             </div>
 
-            {/* Restore self-view pill when user hid it in floating mode */}
             {!isExpanded && canFitLocalPip && !localPipUserVisible && (
               <button
                 type="button"
@@ -1474,7 +1438,6 @@ export function VideoCallOverlay({
               </button>
             )}
 
-            {/* Subtle visual resize corner grip inside bottom-right of floating card */}
             {!isExpanded && (
               <svg
                 aria-hidden="true"
@@ -1491,7 +1454,6 @@ export function VideoCallOverlay({
             )}
           </div>
 
-          {/* Bottom floating control bar */}
           <div
             className={`pointer-events-none absolute inset-x-0 z-20 flex justify-center ${
               isExpanded ? "bottom-4 px-4" : "bottom-2 px-2"
@@ -1507,7 +1469,6 @@ export function VideoCallOverlay({
                     : "gap-2 px-2.5 py-1.5"
               }`}
             >
-              {/* Mute / Unmute */}
               <button
                 type="button"
                 disabled={busy || missingMic}
@@ -1537,7 +1498,6 @@ export function VideoCallOverlay({
                 )}
               </button>
 
-              {/* Camera On / Off */}
               <button
                 type="button"
                 disabled={busy || cameraStarting}
@@ -1591,7 +1551,6 @@ export function VideoCallOverlay({
                 )}
               </button>
 
-              {/* Always-on-Top System Picture-in-Picture (works across all Windows apps) */}
               <button
                 type="button"
                 onClick={() => void handleToggleSystemPip()}
@@ -1619,7 +1578,6 @@ export function VideoCallOverlay({
                 )}
               </button>
 
-              {/* Devices popover toggle */}
               <button
                 type="button"
                 onClick={() => {
@@ -1646,7 +1604,6 @@ export function VideoCallOverlay({
                 <SlidersHorizontal className={isExpanded ? "h-4 w-4" : "h-3.5 w-3.5"} />
               </button>
 
-              {/* Hangup / Cancel */}
               <button
                 type="button"
                 disabled={effectiveHangupBusy}
@@ -1666,7 +1623,6 @@ export function VideoCallOverlay({
                 )}
               </button>
 
-              {/* Devices popover inside bottom bar in expanded mode */}
               {isExpanded &&
                 devicesOpen &&
                 renderDevicesPopover("absolute bottom-full right-0 mb-3")}
@@ -1674,7 +1630,6 @@ export function VideoCallOverlay({
           </div>
         </div>
 
-        {/* Devices popover outside inner card's overflow-hidden in floating mode so it never clips */}
         {!isExpanded &&
           devicesOpen &&
           renderDevicesPopover(
@@ -1683,7 +1638,6 @@ export function VideoCallOverlay({
             }`,
           )}
 
-        {/* 8 interactive edge & corner resize handles (floating mode only) */}
         {!isExpanded &&
           RESIZE_HANDLES.map(({ handle, className }) => (
             <div

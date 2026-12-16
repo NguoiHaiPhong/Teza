@@ -1,6 +1,3 @@
-//! Zalo Quick Messages (`/shortcut`) CRUD protocol (`12025`, `12029`, `12026`, `12032`)
-//! and persistent photo upload (`12036` -> `POST {file}/api/product/upload/photo`).
-
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 
@@ -31,8 +28,6 @@ pub enum QuickMessagesFetchOutcome {
     UpToDate,
 }
 
-/// Normalize and validate a quick-message shortcut keyword:
-/// strips any leading `/`, trims whitespace, and enforces 1..=20 Unicode scalar values.
 pub fn normalize_and_validate_keyword(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_start_matches('/').trim();
     if trimmed.is_empty() {
@@ -47,7 +42,6 @@ pub fn normalize_and_validate_keyword(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Validate a quick-message body text (`<= 2800` chars, non-empty unless media is attached).
 pub fn validate_quick_message_body(raw: &str, has_media: bool) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() && !has_media {
@@ -266,7 +260,6 @@ fn serialize_quick_message_media_payload(media_items: &[QuickMessageMediaItemDto
     json!({ "items": items })
 }
 
-/// Build the plaintext JSON payload for `GET /api/quickmessage/list` (`12025`).
 pub fn build_quick_message_list_payload(version: i64, imei: &str) -> Value {
     json!({
         "version": version.max(0),
@@ -275,7 +268,6 @@ pub fn build_quick_message_list_payload(version: i64, imei: &str) -> Value {
     })
 }
 
-/// Build the plaintext JSON payload for `GET /api/quickmessage/create` (`12029`).
 pub fn build_quick_message_create_payload(
     keyword: &str,
     title: &str,
@@ -298,7 +290,6 @@ pub fn build_quick_message_create_payload(
     }))
 }
 
-/// Build the plaintext JSON payload for `GET /api/quickmessage/update` (`12026`, no `imei`).
 pub fn build_quick_message_update_payload(
     item_id: i64,
     keyword: &str,
@@ -324,7 +315,6 @@ pub fn build_quick_message_update_payload(
     }))
 }
 
-/// Build the plaintext JSON payload for `GET /api/quickmessage/delete` (`12032`).
 pub fn build_quick_message_delete_payload(item_ids: &[i64]) -> Result<Value> {
     let clean_ids: Vec<i64> = item_ids.iter().copied().filter(|&id| id > 0).collect();
     if clean_ids.is_empty() {
@@ -333,9 +323,6 @@ pub fn build_quick_message_delete_payload(item_ids: &[i64]) -> Result<Value> {
     Ok(json!({ "itemIds": clean_ids }))
 }
 
-/// Parse the response from `GET /api/quickmessage/list` (`12025`):
-/// - `error_code == 212` => empty list (`items: []`, `version: 0`)
-/// - `error_code == 265 | 266` => `UpToDate` (keep local cache)
 pub fn parse_quick_message_list_response(resp: &Value) -> Result<QuickMessagesFetchOutcome> {
     ensure_not_expired(resp)?;
     let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
@@ -373,7 +360,6 @@ pub fn parse_quick_message_list_response(resp: &Value) -> Result<QuickMessagesFe
     }))
 }
 
-/// Parse create/update response `{ data: { item, version } }`.
 pub fn parse_quick_message_mutation_response(
     resp: &Value,
     fallback_keyword: &str,
@@ -417,8 +403,6 @@ pub fn parse_quick_message_mutation_response(
     Ok((item, version))
 }
 
-/// Upload a persistent quick-message photo (`<= 10 MB`) via chunked
-/// `POST {file}/api/product/upload/photo` (`12036`, `featureId: 1`).
 pub async fn upload_quick_message_photo(
     session: &Session,
     file_name: &str,
@@ -549,7 +533,6 @@ pub async fn upload_quick_message_photo(
     Err(last_err)
 }
 
-/// Fetch quick-message templates from Zalo (`GET /api/quickmessage/list`, cmd `12025`).
 pub async fn fetch_quick_messages(
     session: &Session,
     version: i64,
@@ -562,7 +545,6 @@ pub async fn fetch_quick_messages(
     parse_quick_message_list_response(&resp)
 }
 
-/// Create a quick-message template (`GET /api/quickmessage/create`, cmd `12029`).
 pub async fn create_quick_message(
     session: &Session,
     keyword: &str,
@@ -579,7 +561,6 @@ pub async fn create_quick_message(
     parse_quick_message_mutation_response(&resp, &clean_kw, &clean_title, media_items)
 }
 
-/// Update an existing quick-message template (`GET /api/quickmessage/update`, cmd `12026`).
 pub async fn update_quick_message(
     session: &Session,
     item_id: i64,
@@ -597,8 +578,6 @@ pub async fn update_quick_message(
     parse_quick_message_mutation_response(&resp, &clean_kw, &clean_title, media_items)
 }
 
-/// Delete one or more quick-message templates (`GET /api/quickmessage/delete`, cmd `12032`).
-/// Returns `(deleted_ids, server_version)`.
 pub async fn delete_quick_messages(
     session: &Session,
     item_ids: &[i64],

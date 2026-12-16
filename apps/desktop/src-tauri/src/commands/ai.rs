@@ -1,5 +1,3 @@
-//! AI assistant configuration, ZeroClaw ACP/CLI lifecycle, streaming chat, summaries, and tool approvals.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -80,12 +78,6 @@ pub(crate) async fn bump_all_ai_session_epochs(epochs: &Arc<Mutex<HashMap<String
     }
 }
 
-/// Atomically verify that `session_id`'s mutation epoch did not advance during
-/// streaming (e.g. from `ai_delete_session`, `ai_clear_messages`, or logout)
-/// and persist BOTH `user_msg` and `model_msg` under the same `store` lock.
-///
-/// Lock ordering is strictly `store` -> `epochs` (matching delete/clear) so
-/// deadlocks and TOCTOU resurrection races are impossible.
 pub(crate) async fn persist_ai_turn_if_epoch_unchanged(
     store: &Arc<Mutex<MessageStore>>,
     epochs: &Arc<Mutex<HashMap<String, u64>>>,
@@ -338,9 +330,6 @@ pub(crate) async fn ai_install_zeroclaw(
     state.zeroclaw_installing.store(true, Ordering::SeqCst);
     let _installing_reset = AtomicBoolResetGuard(state.zeroclaw_installing.clone());
 
-    // Cancel all active AI turns and terminate resident `zeroclaw.exe` ACP
-    // processes BEFORE replacing the executable on Windows (avoids `os error 5`
-    // sharing/access violations on `zeroclaw.exe`).
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
     state.zeroclaw_acp.shutdown_all().await;
 
@@ -351,8 +340,6 @@ pub(crate) async fn ai_install_zeroclaw(
     .await
     .map_err(|e| e.to_string())?;
 
-    // Belt-and-suspenders shutdown before updating live config in case anything
-    // started concurrently right before `zeroclaw_installing` became visible.
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
     state.zeroclaw_acp.shutdown_all().await;
     state.antigravity_acp.shutdown_all().await;
@@ -442,8 +429,6 @@ pub(crate) async fn ai_install_antigravity(
     state.antigravity_installing.store(true, Ordering::SeqCst);
     let _installing_reset = AtomicBoolResetGuard(state.antigravity_installing.clone());
 
-    // Cancel all active AI turns and terminate resident `agy.exe` ACP processes
-    // BEFORE replacing the executable on Windows (avoids `os error 5` access violations).
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
     state.antigravity_acp.shutdown_all().await;
 
@@ -454,8 +439,6 @@ pub(crate) async fn ai_install_antigravity(
     .await
     .map_err(|e| e.to_string())?;
 
-    // Belt-and-suspenders shutdown before updating live config in case anything
-    // started concurrently right before `antigravity_installing` became visible.
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
     state.antigravity_acp.shutdown_all().await;
     state.zeroclaw_acp.shutdown_all().await;
@@ -682,9 +665,6 @@ pub(crate) async fn ai_chat_send(
         ts: user_ts,
     };
 
-    // Register cancel token and snapshot mutation epoch + prior history BEFORE
-    // streaming, WITHOUT inserting `user_msg` yet so failed turns, pre-token
-    // cancels, or concurrent session deletes/clears leave zero orphaned rows.
     let cancel_token = register_ai_cancel_token(&state.ai_cancel_tokens, &sid).await;
     let (start_epoch, history): (u64, Vec<AiChatTurn>) = {
         let store = state.store.lock().await;

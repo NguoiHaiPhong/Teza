@@ -27,7 +27,6 @@ test("aiStreamStore isolates streamingText, per-session tool activities, and per
     sumT2Notifies += 1;
   });
 
-  // High-frequency streaming tokens only notify streaming subscribers
   store.appendStreamDelta("Xin ");
   store.appendStreamDelta("chào");
   assert.equal(store.getStreamingText(), "Xin chào");
@@ -37,7 +36,6 @@ test("aiStreamStore isolates streamingText, per-session tool activities, and per
   assert.equal(sumT1Notifies, 0);
   assert.equal(sumT2Notifies, 0);
 
-  // Per-session tool activities merge by tool_call_id and only notify that session
   store.pushToolActivity("s1", {
     session_id: "s1",
     tool_call_id: "tc1",
@@ -56,7 +54,6 @@ test("aiStreamStore isolates streamingText, per-session tool activities, and per
   assert.equal(toolS1Notifies, 2);
   assert.equal(toolS2Notifies, 0);
 
-  // Per-thread summary streaming only notifies that thread
   store.appendSummaryDelta("t1", "Tóm tắt: ");
   store.appendSummaryDelta("t1", "họp 14h.");
   assert.equal(store.getSummary("t1")?.streamingText, "Tóm tắt: họp 14h.");
@@ -64,7 +61,6 @@ test("aiStreamStore isolates streamingText, per-session tool activities, and per
   assert.equal(sumT1Notifies, 2);
   assert.equal(sumT2Notifies, 0);
 
-  // Reset clears every slice and notifies active listeners
   store.reset();
   assert.equal(store.getStreamingText(), "");
   assert.equal(store.getToolActivities("s1").length, 0);

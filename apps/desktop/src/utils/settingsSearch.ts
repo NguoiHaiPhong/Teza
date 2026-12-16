@@ -18,13 +18,11 @@ export type SettingsSearchTabId =
   | "system";
 
 export interface SettingsSearchEntry {
-  /** Matches `data-setting-id` on the section/control element in SettingsModal. */
   id: string;
   tab: SettingsSearchTabId;
   tabLabelKey: TranslationKey;
   titleKey: TranslationKey;
   descKey?: TranslationKey;
-  /** Multilingual synonyms & technical terms (vi/en/ko) for fast discovery. */
   keywords: string[];
 }
 
@@ -37,7 +35,6 @@ export interface SettingsSearchMatch {
 }
 
 export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
-  // Notifications
   {
     id: "notify-general",
     tab: "notifications",
@@ -116,7 +113,6 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     keywords: ["badge", "bo dem", "unread", "chua doc", "title", "tieu de", "배지"],
   },
 
-  // Appearance & Chat
   {
     id: "appearance-language",
     tab: "appearance",
@@ -218,7 +214,6 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
 
-  // Folders
   {
     id: "folders-manage",
     tab: "folders",
@@ -244,7 +239,6 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
 
-  // WebApps
   {
     id: "webapps-hub",
     tab: "webapps",
@@ -270,7 +264,6 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
 
-  // Calls & Audio
   {
     id: "calls-audio",
     tab: "calls",
@@ -294,7 +287,6 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
 
-  // Translate
   {
     id: "translate-config",
     tab: "translate",
@@ -312,7 +304,6 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
 
-  // AI Assistant
   {
     id: "ai-assistant",
     tab: "ai",
@@ -344,7 +335,6 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
 
-  // Local API
   {
     id: "local-api-server",
     tab: "local-api",
@@ -368,7 +358,6 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
 
-  // Storage & Media
   {
     id: "storage-vault",
     tab: "storage",
@@ -490,7 +479,6 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
 
-  // Network & Relay
   {
     id: "network-relay",
     tab: "network",
@@ -513,7 +501,6 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
 
-  // Account
   {
     id: "account-current",
     tab: "account",
@@ -550,7 +537,6 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
 
-  // Teza Presence & Zalo Privacy
   {
     id: "teza-presence-share",
     tab: "zalo-privacy",
@@ -599,7 +585,6 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
 
-  // System & Shortcuts
   {
     id: "system-passcode",
     tab: "system",

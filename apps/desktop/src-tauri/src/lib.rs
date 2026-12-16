@@ -1,5 +1,3 @@
-//! Tauri v2 CoreBridge connecting `zalo-core` to the Telegram-inspired React UI.
-
 mod autostart;
 mod call;
 mod capture_overlay;
@@ -41,7 +39,6 @@ use zalo_core::media_vault::{generate_protocol_token, MediaVaultConfig};
 use zalo_core::relay::RelayConfig;
 use zalo_core::translate::TranslateConfig;
 
-// Crate-root re-exports consumed by sibling modules (`notify_popup`, `scheduler`, `local_api`, `mcp_bridge`).
 pub(crate) use commands::media::{
     handle_teza_media_protocol, infer_media_kind_for_attachment,
     infer_mime_from_filename_and_bytes, open_media_vault_with_fallback,
@@ -584,7 +581,6 @@ pub fn run() {
                     lan_presence_for_setup.start(app_lan, session_for_lan).await;
                 });
             }
-            // Immediate startup + periodic 60s disappearing-messages TTL purge task.
             {
                 let app_ttl = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -600,7 +596,6 @@ pub fn run() {
                     }
                 });
             }
-            // Periodic WebView2 LRU idle sweeper (suspends hidden WebApps idle >= 10 minutes).
             {
                 let app_sweeper = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -616,7 +611,6 @@ pub fn run() {
                     }
                 });
             }
-            // Defer non-critical startup disk scrub & secondary servers off the first-paint critical path.
             {
                 let app_capture = app.handle().clone();
                 if let Some(st) = app_capture.try_state::<AppState>() {

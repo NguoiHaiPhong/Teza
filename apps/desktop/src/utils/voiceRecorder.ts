@@ -1,11 +1,3 @@
-/**
- * Pure audio-recording helpers for Teza Voice Messages (Gói 4):
- * - Duration / size constants and MIME preference negotiation
- * - Live AnalyserNode waveform level sampling & sliding window
- * - Microphone error classification
- * - Chunk-safe Uint8Array / Blob -> Base64 encoding (multi-MB safe)
- */
-
 export const MAX_VOICE_DURATION_MS = 5 * 60 * 1000;
 export const MIN_VOICE_DURATION_MS = 400;
 export const MAX_VOICE_BYTES = 25 * 1024 * 1024;
@@ -26,15 +18,8 @@ export type MicErrorKind =
   | "unsupported"
   | "error";
 
-// 6144 = 3 * 2048: exact multiple of 3 bytes so intermediate btoa() chunks
-// emit zero '=' padding, and safely below JS engine argument-stack limits.
 const BASE64_CHUNK_BYTES = 6144;
 
-/**
- * Pick the first preferred voice recording MIME type supported by the runtime.
- * Falls back to `MediaRecorder.isTypeSupported` when no predicate is supplied,
- * returning `""` if unsupported or unavailable.
- */
 export function pickSupportedVoiceMime(
   isTypeSupported?: (mime: string) => boolean,
 ): string {
@@ -55,15 +40,11 @@ export function pickSupportedVoiceMime(
         return candidate;
       }
     } catch {
-      // Ignore WebView engines that throw on unrecognized codec parameters.
     }
   }
   return "";
 }
 
-/**
- * Format elapsed voice duration in milliseconds as `"MM:SS"` (e.g. `"00:00"` up to `"05:00"`).
- */
 export function formatVoiceDuration(ms: number): string {
   const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
   const totalSeconds = Math.floor(safeMs / 1000);
@@ -72,10 +53,6 @@ export function formatVoiceDuration(ms: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
-/**
- * Compute a normalized `0..1` bar height from `AnalyserNode.getByteTimeDomainData`.
- * Silence (centered at 128) maps to `0`; full-scale audio approaches `1`.
- */
 export function sampleWaveformLevel(timeDomainData: Uint8Array): number {
   if (timeDomainData.length === 0) {
     return 0;
@@ -92,9 +69,6 @@ export function sampleWaveformLevel(timeDomainData: Uint8Array): number {
   return Math.min(1, Math.sqrt(rms));
 }
 
-/**
- * Immutably append a clamped `0..1` waveform level to a sliding window of bars.
- */
 export function appendWaveformBar(
   bars: readonly number[],
   level: number,
@@ -128,9 +102,6 @@ function readErrorField(err: unknown, key: "name" | "message"): string {
   return "";
 }
 
-/**
- * Classify `getUserMedia` / `MediaRecorder` errors into actionable UI categories.
- */
 export function classifyMicError(err: unknown): MicErrorKind {
   const name = readErrorField(err, "name").trim();
   const message = readErrorField(err, "message").trim().toLowerCase();
@@ -194,9 +165,6 @@ export function classifyMicError(err: unknown): MicErrorKind {
   return "error";
 }
 
-/**
- * Encode arbitrary binary bytes to RFC 4648 base64 in stack-safe 3-byte-aligned chunks.
- */
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
   if (bytes.byteLength === 0) {
     return "";
@@ -212,9 +180,6 @@ export function uint8ArrayToBase64(bytes: Uint8Array): string {
   return parts.join("");
 }
 
-/**
- * Convert an audio `Blob` to a raw base64 string (without `data:...;base64,` prefix).
- */
 export async function blobToBase64(blob: Blob): Promise<string> {
   if (typeof blob.arrayBuffer === "function") {
     const buffer = await blob.arrayBuffer();

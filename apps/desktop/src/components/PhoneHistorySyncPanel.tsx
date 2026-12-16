@@ -65,7 +65,6 @@ export default function PhoneHistorySyncPanel({
   onStorageStatsChangedRef.current = onStorageStatsChanged;
   const relinkCardRef = useRef<HTMLDivElement | null>(null);
 
-  // Card 1: Phone-to-PC Message Sync V2 state
   const [syncStatus, setSyncStatus] = useState<PhoneSyncStatusDto | null>(initialSyncStatus);
   const [syncScope, setSyncScope] = useState<"all" | "recent100" | "recent10">("all");
   const [syncStartingMode, setSyncStartingMode] = useState<null | "resume" | "restart">(null);
@@ -73,7 +72,6 @@ export default function PhoneHistorySyncPanel({
   const [syncLocalErr, setSyncLocalErr] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Card 2: Auto-detected Local Zalo PC Media Relinker state
   const [detectedDirs, setDetectedDirs] = useState<DetectedZaloMediaDirDto[]>([]);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
   const [scanningDirs, setScanningDirs] = useState(false);
@@ -86,7 +84,6 @@ export default function PhoneHistorySyncPanel({
   );
   const [relinkErr, setRelinkErr] = useState<string | null>(null);
 
-  // Card 1.5: Photo Sync Coverage & Background Recent (<14d) Photo Rescue state
   const [photoCoverage, setPhotoCoverage] = useState<PhotoSyncCoverageDto | null>(null);
   const [loadingCoverage, setLoadingCoverage] = useState(false);
   const [recentCache, setRecentCache] = useState<RecentMediaCacheStatusDto | null>(null);
@@ -101,7 +98,6 @@ export default function PhoneHistorySyncPanel({
         setPhotoCoverage(cov);
       }
     } catch {
-      // ignore transient store read error
     } finally {
       if (mountedRef.current) {
         setLoadingCoverage(false);
@@ -444,7 +440,6 @@ export default function PhoneHistorySyncPanel({
         setRecentCache(st);
       }
     } catch {
-      // ignore
     } finally {
       if (mountedRef.current) {
         setRecentCacheActionBusy(false);
@@ -555,7 +550,6 @@ export default function PhoneHistorySyncPanel({
 
   return (
     <div className="space-y-3">
-      {/* Card 1: Phone-to-PC Message Sync V2 */}
       <div
         className="space-y-3 rounded-xl p-3.5"
         style={{
@@ -592,7 +586,6 @@ export default function PhoneHistorySyncPanel({
           </p>
         </div>
 
-        {/* Scope & Controls */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <label
@@ -748,7 +741,6 @@ export default function PhoneHistorySyncPanel({
           </div>
         )}
 
-        {/* Waiting for mobile confirmation */}
         {isSyncActive && phase === "waiting_confirm" && (
           <div
             className="flex items-start gap-2.5 rounded-xl px-3 py-2.5 text-xs"
@@ -771,7 +763,6 @@ export default function PhoneHistorySyncPanel({
           </div>
         )}
 
-        {/* Mobile idle wake-up notice */}
         {isSyncActive && phase === "paused_mobile_idle" && (
           <div
             className="flex items-start gap-2.5 rounded-xl px-3 py-2.5 text-xs"
@@ -788,7 +779,6 @@ export default function PhoneHistorySyncPanel({
           </div>
         )}
 
-        {/* Active sync progress */}
         {isSyncActive &&
           (phase === "requesting" ||
             phase === "syncing_conversations" ||
@@ -849,7 +839,6 @@ export default function PhoneHistorySyncPanel({
             </div>
           )}
 
-        {/* Completed / Cancelled / Error feedback */}
         {!isSyncActive && phase === "done" && syncStatus && (
           <div
             className="flex items-start gap-2 rounded-xl px-3 py-2.5 text-xs"
@@ -912,7 +901,6 @@ export default function PhoneHistorySyncPanel({
         )}
       </div>
 
-      {/* Card 1.5: Transparent Media Coverage & Background Live Media Rescue */}
       {photoCoverage && totalMedia > 0 && (
         <div
           className="space-y-3 rounded-xl p-3.5"
@@ -1066,7 +1054,6 @@ export default function PhoneHistorySyncPanel({
             </div>
           )}
 
-          {/* Background Live Media Rescue Controls & Live Progress */}
           {recentCache?.active ? (
             <div
               className="space-y-2 rounded-xl px-3 py-2 text-xs"
@@ -1167,7 +1154,6 @@ export default function PhoneHistorySyncPanel({
             </>
           )}
 
-          {/* MediaVault Quota Near-Limit / Paused Warning + Quick 1-click Bump */}
           {(photoCoverage.quota_near_limit || recentCache?.paused_quota) &&
             photoCoverage.vault_quota_mb > 0 && (
               <div
@@ -1251,7 +1237,6 @@ export default function PhoneHistorySyncPanel({
         </div>
       )}
 
-      {/* Card 2: Auto-Detected Local Zalo PC Media Relinker */}
       <div
         ref={relinkCardRef}
         className="space-y-3 rounded-xl p-3.5"
@@ -1286,7 +1271,6 @@ export default function PhoneHistorySyncPanel({
           </button>
         </div>
 
-        {/* Detected folders checklist */}
         {detectedDirs.length === 0 ? (
           <div
             className="rounded-lg px-3 py-2.5 text-xs"

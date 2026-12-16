@@ -1,5 +1,3 @@
-//! Intranet relay (SOCKS5h / HTTP CONNECT) configuration, DPAPI persistence, and tunnel transport.
-
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -582,7 +580,6 @@ async fn http_connect(
         req.push_str("\r\n");
         stream.write_all(req.as_bytes()).await?;
 
-        // Read byte-by-byte until CRLFCRLF so TLS handshake bytes stay intact in kernel stream.
         let mut raw_head = Vec::with_capacity(256);
         let mut byte = [0u8; 1];
         loop {
@@ -677,7 +674,6 @@ mod tests {
 
     #[tokio::test]
     async fn socks5_and_http_connect_clients_tunnel_bytes() {
-        // Mock SOCKS5 server
         let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socks_addr = socks_listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -714,7 +710,6 @@ mod tests {
         st.read_exact(&mut back).await.unwrap();
         assert_eq!(&back, b"hello");
 
-        // Mock HTTP CONNECT server
         let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = http_listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -815,7 +810,6 @@ mod tests {
             );
         }
 
-        // Verify `http_connect` rejects malicious target_host before writing any bytes on the wire
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
@@ -835,7 +829,6 @@ mod tests {
 
     #[tokio::test]
     async fn apply_to_client_builder_builds_and_routes_socks5_and_http_modes() {
-        // Disabled mode builds cleanly without modifying proxy settings.
         let disabled = RelayConfig::default();
         assert!(disabled
             .apply_to_client_builder(Client::builder())
@@ -843,14 +836,12 @@ mod tests {
             .build()
             .is_ok());
 
-        // SOCKS5 mode (with auth): client builds cleanly and initiates a SOCKS5 handshake to the configured relay.
         let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socks_addr = socks_listener.local_addr().unwrap();
         let socks_srv = tokio::spawn(async move {
             let (mut s, _) = socks_listener.accept().await.unwrap();
             let mut hello = [0u8; 4];
             let n = s.read(&mut hello).await.unwrap();
-            // Reply with auth-not-acceptable so reqwest fails fast after proving it hit our SOCKS5 relay.
             let _ = s.write_all(&[0x05, 0xFF]).await;
             (n, hello[0])
         });
@@ -874,7 +865,6 @@ mod tests {
         assert!(socks_n >= 3);
         assert_eq!(socks_ver, 0x05);
 
-        // HTTP mode (with auth): client builds cleanly and sends CONNECT to the configured relay.
         let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = http_listener.local_addr().unwrap();
         let http_srv = tokio::spawn(async move {

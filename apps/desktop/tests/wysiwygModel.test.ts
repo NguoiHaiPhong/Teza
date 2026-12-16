@@ -39,7 +39,6 @@ test("applyTextEditWithTypingFormat applies bold while typing and stops when tog
   assert.equal(fmt1.bold, true);
   assert.equal(fmt1.color, "db342e");
 
-  // Turn bold & color OFF at end of bold text -> next typed word must be plain.
   const boldOff: TypingFormat = {
     bold: false,
     italic: false,
@@ -63,7 +62,6 @@ test("applyTextEditWithTypingFormat applies bold while typing and stops when tog
 });
 
 test("smart auto-list converts '- ' and '1. ', continues on Enter, and exits on empty Enter/Backspace", () => {
-  // Typing `- ` at start of line converts to live bullet list (`lst_1`) even on an empty line
   const bullet = applyTextEditWithTypingFormat("-", [], "- ", null, {
     cursorOffset: 2,
     autoList: true,
@@ -74,7 +72,6 @@ test("smart auto-list converts '- ' and '1. ', continues on Enter, and exits on 
   assert.equal(getEditorActiveFormatState(bullet.text, bullet.styles, 0, 0).listType, "lst_1");
   assert.ok(renderRichTextToHtml(bullet.text, bullet.styles).includes("teza-rt-bullet"));
 
-  // Type first item text -> promotes empty-line marker to real wire span, then Enter continues bullet on line 2
   const item1 = applyTextEditWithTypingFormat(bullet.text, bullet.styles, "Mục 1", null);
   assert.equal(getActiveFormatState(item1.text, item1.styles, 0, 5).listType, "lst_1");
   const afterEnter = handleSmartListEnter(item1.text, item1.styles, 5, 5);
@@ -84,14 +81,12 @@ test("smart auto-list converts '- ' and '1. ', continues on Enter, and exits on 
   assert.equal(afterEnter.cursor, 6);
   assert.equal(getEditorActiveFormatState(afterEnter.text, afterEnter.styles, 6, 6).listType, "lst_1");
 
-  // Press Enter on empty second bullet -> exits list cleanly
   const exitEnter = handleSmartListEnter(afterEnter.text, afterEnter.styles, 6, 6);
   assert.equal(exitEnter.handled, true);
   if (!exitEnter.handled) return;
   assert.equal(exitEnter.text, "Mục 1\n");
   assert.equal(getEditorActiveFormatState(exitEnter.text, exitEnter.styles, 6, 6).listType, null);
 
-  // Backspace at start of an ordered list line removes list marker without merging lines
   const ordered = applyTextEditWithTypingFormat("1.", [], "1. ", null, {
     cursorOffset: 3,
     autoList: true,

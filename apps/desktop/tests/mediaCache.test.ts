@@ -110,7 +110,6 @@ test("classifyNonMediaAttachment routes links/ecards/non-file URLs to open_exter
   assert.equal(isExternalLinkMessageType("chat.ecard"), true);
   assert.equal(isExternalLinkMessageType("chat.file"), false);
 
-  // External link message types must NEVER invoke save_file
   for (const msg_type of [
     "chat.link",
     "link",
@@ -131,7 +130,6 @@ test("classifyNonMediaAttachment routes links/ecards/non-file URLs to open_exter
     );
   }
 
-  // Legacy non-file message with external href must also open externally, not download
   assert.equal(
     classifyNonMediaAttachment({
       msg_type: "chat.text",
@@ -140,7 +138,6 @@ test("classifyNonMediaAttachment routes links/ecards/non-file URLs to open_exter
     "open_external",
   );
 
-  // Explicit file messages save locally (including http:// and // normalized for Rust upgrade)
   assert.equal(
     classifyNonMediaAttachment({
       msg_type: "chat.file",
@@ -265,7 +262,6 @@ test("buildTezaMediaUrl formats Windows vs macOS/Linux hosts and encodes url/kin
     assert.equal(parsed.searchParams.get("mid"), "m-9");
   }
 
-  // Normalizes escaped slashes, protocol-relative //, and uppercase HTTP://
   const fromRelative = buildTezaMediaUrl("//f10-zpc.zdn.vn/photo.jpg", "image", "t1", {
     platform: "win32",
   });
@@ -303,7 +299,6 @@ test("buildTezaMediaUrl passes data:/blob:/existing teza-media unchanged and blo
   const existingUnix = "teza-media://localhost/resolve?url=https%3A%2F%2Fcdn.example.com%2Fa.jpg&kind=image&t=tok";
   assert.equal(buildTezaMediaUrl(existingUnix, "image", "tok", { platform: "linux" }), existingUnix);
 
-  // Non-http / unsafe / local path inputs MUST NOT be wrapped in teza-media
   for (const unsafe of [
     "",
     "   ",
@@ -321,7 +316,6 @@ test("buildTezaMediaUrl passes data:/blob:/existing teza-media unchanged and blo
     assert.equal(out.includes("teza-media"), false);
   }
 
-  // Empty token falls back to normalized http(s) URL rather than emitting unauthenticated teza-media URL
   assert.equal(
     buildTezaMediaUrl("https://cdn.example.com/a.jpg", "image", "  ", { platform: "win32" }),
     "https://cdn.example.com/a.jpg",
@@ -343,7 +337,6 @@ test("isExternalWebPageUrl and isExternalLinkMessage prevent Zalo links from ren
   assert.equal(isExternalWebPageUrl("https://example.com/photo.jpg"), false);
   assert.equal(isExternalWebPageUrl("image.jpg"), false);
 
-  // Mislabeled webchat / chat.photo carrying external link in attachment_name
   assert.equal(
     isExternalLinkMessage({
       msg_type: "webchat",
@@ -368,7 +361,6 @@ test("isExternalWebPageUrl and isExternalLinkMessage prevent Zalo links from ren
     }),
     true,
   );
-  // Real Zalo photo stays a photo
   assert.equal(
     isExternalLinkMessage({
       msg_type: "chat.photo",
@@ -377,7 +369,6 @@ test("isExternalWebPageUrl and isExternalLinkMessage prevent Zalo links from ren
     }),
     false,
   );
-  // Cached chat.recommended link without thumbnail still yields open_external action
   assert.equal(
     classifyNonMediaAttachment({
       msg_type: "chat.recommended",
@@ -386,7 +377,6 @@ test("isExternalWebPageUrl and isExternalLinkMessage prevent Zalo links from ren
     }),
     "open_external",
   );
-  // Zalo CDN birthday ecard graphic URL is NOT an external web page URL
   assert.equal(
     isExternalWebPageUrl(
       "https://res-zalo.zadn.vn/upload/media/2020/2/7/2x_ecardsn_1581058405234_716426.png",
@@ -428,7 +418,6 @@ test("resolveMediaAttemptState clears failed and fallbackTried synchronously whe
   const attempt0 = buildMediaAttemptKey(cleanUrl, 0);
   assert.equal(attempt0, `${cleanUrl}|0`);
 
-  // Attempt 0: protocol failed -> Rust fallback tried -> Rust fallback failed
   const failedAttempt0 = resolveMediaAttemptState({
     cleanUrl,
     kind: "image",
@@ -451,9 +440,6 @@ test("resolveMediaAttemptState clears failed and fallbackTried synchronously whe
   assert.equal(failedAttempt0.loading, false);
   assert.equal(failedAttempt0.canRequestFallback, false);
 
-  // Attempt 1 (auto-retry fires while fallbackKey & failedKey still hold attempt 0):
-  // MUST flip failed -> false and fallbackTried -> false synchronously on this render
-  // so teza-media:// is retried cleanly with r=1 and useRelayElement does not double-invalidate!
   const retryAttempt1 = resolveMediaAttemptState({
     cleanUrl,
     kind: "image",
@@ -477,7 +463,6 @@ test("resolveMediaAttemptState clears failed and fallbackTried synchronously whe
   assert.equal(retryAttempt1.canRequestFallback, true);
   assert.equal(new URL(retryAttempt1.src).searchParams.get("r"), "1");
 
-  // Force-fetch / no-token Rust path: incrementing retryKey also synchronously clears stale failed=true -> loading=true
   const rustOnlyRetry1 = resolveMediaAttemptState({
     cleanUrl,
     kind: "image",

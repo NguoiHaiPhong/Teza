@@ -33,7 +33,6 @@ test("canStartVoiceCall enforces direct-only, auth, idle phase, and strict relay
     { allowed: true, disabledReason: null },
   );
 
-  // Relay enabled strictly disables calling
   assert.deepEqual(
     canStartVoiceCall({
       threadKind: "direct",
@@ -46,7 +45,6 @@ test("canStartVoiceCall enforces direct-only, auth, idle phase, and strict relay
     { allowed: false, disabledReason: "relay_enabled" },
   );
 
-  // Busy call disables initiating another call
   assert.deepEqual(
     canStartVoiceCall({
       threadKind: "direct",
@@ -59,7 +57,6 @@ test("canStartVoiceCall enforces direct-only, auth, idle phase, and strict relay
     { allowed: false, disabledReason: "busy" },
   );
 
-  // Group, cloud, or self threads are rejected
   assert.deepEqual(
     canStartVoiceCall({
       threadKind: "group",

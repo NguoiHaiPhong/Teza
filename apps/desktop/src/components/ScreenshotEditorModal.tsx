@@ -218,7 +218,6 @@ export function ScreenshotEditorModal({
     }));
   }, []);
 
-  // Reset state whenever modal opens or source capture image changes
   useEffect(() => {
     if (!open || !sourceUrl) return;
     setImgEl(null);
@@ -258,8 +257,6 @@ export function ScreenshotEditorModal({
     }
   }, [open]);
 
-  // Auto-focus the "Send now" button as soon as the captured image is ready so the user
-  // can press Enter immediately without touching the mouse if no edits are needed.
   useEffect(() => {
     if (!open || !imgEl || isLocked) return;
     let cancelled = false;
@@ -297,7 +294,6 @@ export function ScreenshotEditorModal({
     return Math.max(1, Math.min(2.6, longest / 1150));
   }, [natSize]);
 
-  // Redraw working canvas cleanly whenever image, view crop, or ops change
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !imgEl || activeView.w <= 0 || activeView.h <= 0) return;
@@ -475,9 +471,6 @@ export function ScreenshotEditorModal({
         : rect;
     renderAnnotatedCanvas(ctx, imgEl, off.width, off.height, pendingOps, cropArg);
 
-    // Encode once via async `toBlob` (eliminating the redundant synchronous `toDataURL` re-encode).
-    // Use high-quality JPEG (0.92) for medium/large opaque desktop captures so Zalo uploads finish
-    // in 1-2 chunks instead of 10-20 chunks; keep lossless PNG for small crops or clipboard/save.
     const exportCanvasBlob = async (preferJpeg: boolean) => {
       const useJpeg = preferJpeg && off.width * off.height > 400_000;
       const mime = useJpeg ? "image/jpeg" : "image/png";
@@ -869,7 +862,6 @@ export function ScreenshotEditorModal({
       aria-modal="true"
       aria-label={t("screenshotEditorTitle")}
     >
-      {/* Top Header */}
       <div
         className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5"
         style={{ background: "var(--bg-sidebar)", borderColor: "var(--border-subtle)" }}
@@ -981,7 +973,6 @@ export function ScreenshotEditorModal({
         </div>
       </div>
 
-      {/* Tool Strip */}
       <div
         className="flex flex-wrap items-center justify-center gap-2 border-b px-4 py-2"
         style={{ background: "rgba(20, 20, 24, 0.92)", borderColor: "var(--border-subtle)" }}
@@ -1009,7 +1000,6 @@ export function ScreenshotEditorModal({
           })}
         </div>
 
-        {/* Color Swatches */}
         <div className="flex items-center gap-1.5 rounded-xl px-2 py-1.5" style={{ background: "var(--bg-surface)" }}>
           {COLORS.map((swatch) => (
             <button
@@ -1032,7 +1022,6 @@ export function ScreenshotEditorModal({
           ))}
         </div>
 
-        {/* Stroke Sizes */}
         <div className="flex items-center gap-1 rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
           {SIZE_PRESETS.map((sz, idx) => (
             <button
@@ -1051,7 +1040,6 @@ export function ScreenshotEditorModal({
           ))}
         </div>
 
-        {/* Undo / Redo / Clear / Reset Crop */}
         <div className="flex items-center gap-1 rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
           <button
             type="button"
@@ -1098,7 +1086,6 @@ export function ScreenshotEditorModal({
         </div>
       </div>
 
-      {/* Main Canvas Stage */}
       <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-4 select-none">
         {!imgEl ? (
           <div className="flex items-center gap-2 text-sm text-slate-300">
@@ -1128,10 +1115,8 @@ export function ScreenshotEditorModal({
               }}
             />
 
-            {/* Interactive Crop Selection Overlay */}
             {tool === "crop" && natSize.w > 0 && natSize.h > 0 && (
               <>
-                {/* Layer 1: Clipped outer dark mask */}
                 <div className="pointer-events-none absolute inset-0 overflow-hidden rounded">
                   {!cropDraft ? (
                     <div className="flex h-full w-full items-start justify-center pt-4">
@@ -1153,7 +1138,6 @@ export function ScreenshotEditorModal({
                   )}
                 </div>
 
-                {/* Layer 2: Unclipped crop frame, resize handles, and floating toolbar */}
                 {cropDraft && (
                   <div className="pointer-events-none absolute inset-0">
                     <div
@@ -1171,14 +1155,12 @@ export function ScreenshotEditorModal({
                         cursor: "move",
                       }}
                     >
-                      {/* Rule-of-thirds grid */}
                       <div className="pointer-events-none absolute inset-0 grid grid-cols-3 grid-rows-3 opacity-35">
                         {Array.from({ length: 9 }).map((_, idx) => (
                           <div key={idx} className="border border-white/40" />
                         ))}
                       </div>
 
-                      {/* 8 Resize Handles (outside overflow-hidden so edges never clip) */}
                       {cropDraft.w >= 8 &&
                         cropDraft.h >= 8 &&
                         HANDLES.map((h) => (
@@ -1193,7 +1175,6 @@ export function ScreenshotEditorModal({
                           />
                         ))}
 
-                      {/* Floating Dimensions + Quick Crop Actions clamped inside stage */}
                       {cropDraft.w >= 8 && cropDraft.h >= 8 && (() => {
                         const nearTop = cropDraft.y / natSize.h <= 0.14;
                         const roomBelow = (cropDraft.y + cropDraft.h) / natSize.h < 0.86;
@@ -1246,7 +1227,6 @@ export function ScreenshotEditorModal({
               </>
             )}
 
-            {/* Inline Text Placement Input */}
             {textDraft && (
               <div
                 className="absolute z-20"
@@ -1302,7 +1282,6 @@ export function ScreenshotEditorModal({
         )}
       </div>
 
-      {/* Bottom Action Bar */}
       <div
         className="flex flex-wrap items-center justify-between gap-2.5 border-t px-4 py-3"
         style={{ background: "var(--bg-sidebar)", borderColor: "var(--border-subtle)" }}

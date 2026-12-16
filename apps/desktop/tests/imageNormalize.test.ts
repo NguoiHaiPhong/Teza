@@ -31,21 +31,18 @@ test("computeScaledDimensions preserves small images and scales oversized images
     scaled: false,
   });
 
-  // Landscape 4000x3000 -> 2560x1920
   assert.deepEqual(computeScaledDimensions(4000, 3000), {
     width: 2560,
     height: 1920,
     scaled: true,
   });
 
-  // Portrait 3000x6000 -> 1280x2560
   assert.deepEqual(computeScaledDimensions(3000, 6000), {
     width: 1280,
     height: 2560,
     scaled: true,
   });
 
-  // Invalid dimensions fail safely
   assert.deepEqual(computeScaledDimensions(0, 100), { width: 0, height: 0, scaled: false });
   assert.deepEqual(computeScaledDimensions(-50, Number.NaN), { width: 0, height: 0, scaled: false });
 });
@@ -190,26 +187,24 @@ test("decodeBase64DataUrl decodes valid image data URLs and rejects invalid inpu
 });
 
 test("readImageDimensionsFromBytes parses PNG IHDR and JPEG SOF0 headers instantly", () => {
-  // Minimal 24-byte PNG signature + IHDR for 1920x1080
   const pngHeader = new Uint8Array([
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
     0x00, 0x00, 0x00, 0x0d,
     0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x07, 0x80, // 1920
-    0x00, 0x00, 0x04, 0x38, // 1080
+    0x00, 0x00, 0x07, 0x80,
+    0x00, 0x00, 0x04, 0x38,
   ]);
   assert.deepEqual(readImageDimensionsFromBytes(pngHeader, "png"), {
     width: 1920,
     height: 1080,
   });
 
-  // Minimal JPEG SOI + APP0 (length 4) + SOF0 for 1280x720
   const jpegHeader = new Uint8Array([
     0xff, 0xd8,
     0xff, 0xe0, 0x00, 0x04, 0x00, 0x00,
     0xff, 0xc0, 0x00, 0x0b, 0x08,
-    0x02, 0xd0, // height = 720
-    0x05, 0x00, // width = 1280
+    0x02, 0xd0,
+    0x05, 0x00,
     0x03, 0x01, 0x11, 0x00,
   ]);
   assert.deepEqual(readImageDimensionsFromBytes(jpegHeader, "jpeg"), {
@@ -219,7 +214,6 @@ test("readImageDimensionsFromBytes parses PNG IHDR and JPEG SOF0 headers instant
 
   assert.equal(readImageDimensionsFromBytes(new Uint8Array([1, 2, 3]), "png"), null);
 
-  // Large opaque PNG compression gate (> 350 KiB)
   assert.equal(shouldCompressLargePngCandidate("png", OPAQUE_PNG_JPEG_THRESHOLD_BYTES), false);
   assert.equal(shouldCompressLargePngCandidate("png", OPAQUE_PNG_JPEG_THRESHOLD_BYTES + 1), true);
   assert.equal(shouldCompressLargePngCandidate("jpeg", 2_000_000), false);

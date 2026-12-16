@@ -67,11 +67,6 @@ function parsePositiveIntString(raw: string | null | undefined): string | null {
   return String(num);
 }
 
-/**
- * Normalizes a sticker image URL for deterministic fallback matching and persistence:
- * - Accepts `http://` and `https://` URLs (ignoring ephemeral `blob:` and huge `data:` URIs).
- * - Lowercases scheme + host via `URL`, strips `#fragment`, and trims whitespace.
- */
 export function normalizeStickerFallbackUrl(raw: string | null | undefined): string | null {
   const trimmed = (raw ?? "").trim();
   if (!trimmed || trimmed.length > 1024) return null;
@@ -88,14 +83,6 @@ export function normalizeStickerFallbackUrl(raw: string | null | undefined): str
   return null;
 }
 
-/**
- * Extracts stable sticker identity (`stickerId`, `cateId`, normalized `fallbackUrl`)
- * from a chat message's `msg_type`, `attachment_name`, and `attachment_url`.
- *
- * Mirrors the desktop parser conventions:
- * - `attachment_name`: `sticker_{cateId}_{stickerId}.{ext}` (`cateId = 0` means unknown/default pack -> `null`)
- * - `attachment_url`: `?eid={stickerId}` (plus optional `cateId`/`catId`), or `/thumb/{stickerId}.{ext}`
- */
 export function extractStickerIdentity(
   msg: Pick<MessageDto, "msg_type" | "attachment_name" | "attachment_url">,
 ): StickerIdentity {
@@ -195,11 +182,6 @@ export function getBlockedStickerRuleDedupeKey(
   return `${rule.scopeThreadId ?? "*"}::${rule.kind}::${rule.value}`;
 }
 
-/**
- * Matches a **received**, non-recalled sticker message against the user's local
- * blocked sticker rules (checking both global `scopeThreadId === null` and
- * thread-scoped `scopeThreadId === msg.thread_id` rules).
- */
 export function matchBlockedStickerRule(
   msg: Pick<
     MessageDto,
@@ -242,11 +224,6 @@ export function matchBlockedStickerRule(
   return null;
 }
 
-/**
- * Builds an `AddBlockedStickerRuleInput` from a received sticker message for one-click
- * context menu blocking. Returns `null` if the message is not a blockable sticker
- * (or has no `cateId` when `opts.kind === "category"`).
- */
 export function buildBlockedStickerRuleFromMessage(
   msg: Pick<MessageDto, "thread_id" | "msg_type" | "attachment_name" | "attachment_url">,
   opts: {
@@ -478,6 +455,5 @@ export function saveBlockedStickersConfig(
     const clean = normalizeBlockedStickersConfig(config);
     store.setItem(BLOCKED_STICKERS_STORAGE_KEY, JSON.stringify(clean));
   } catch {
-    // Ignore storage quota or private-mode errors
   }
 }

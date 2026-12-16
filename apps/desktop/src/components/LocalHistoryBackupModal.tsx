@@ -66,7 +66,6 @@ export function LocalHistoryBackupModal({
     };
   }, []);
 
-  // Reset form and clear any sensitive passphrase state whenever modal opens/closes.
   useEffect(() => {
     if (open) {
       setActiveTab(initialTab);
@@ -82,14 +81,12 @@ export function LocalHistoryBackupModal({
     setImportResult(null);
   }, [open, initialTab]);
 
-  // If the active thread disappears while open, fall back to full account scope.
   useEffect(() => {
     if (!activeThread && scope === "thread") {
       setScope("all");
     }
   }, [activeThread, scope]);
 
-  // Capture-phase Escape so closing this modal over SettingsModal does not dismiss SettingsModal.
   useEffect(() => {
     if (!open || isLocked) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -228,7 +225,6 @@ export function LocalHistoryBackupModal({
           border: "1px solid var(--border-subtle)",
         }}
       >
-        {/* Header */}
         <div
           className="flex items-start justify-between gap-3 px-5 py-4"
           style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -268,7 +264,6 @@ export function LocalHistoryBackupModal({
           </button>
         </div>
 
-        {/* Mode Tabs */}
         <div
           className="grid grid-cols-2 gap-1.5 px-5 pt-3.5"
           role="tablist"
@@ -314,9 +309,7 @@ export function LocalHistoryBackupModal({
           </button>
         </div>
 
-        {/* Body */}
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
-          {/* Cryptographic Security Badge */}
           <div
             className="rounded-xl px-3.5 py-2.5"
             style={{
@@ -346,7 +339,6 @@ export function LocalHistoryBackupModal({
 
           {activeTab === "export" ? (
             <form onSubmit={(e) => void handleSubmitExport(e)} className="space-y-3.5">
-              {/* Optional Scope Selector when an active conversation is available */}
               {activeThread && (
                 <div className="space-y-1.5">
                   <div
@@ -407,7 +399,6 @@ export function LocalHistoryBackupModal({
                 </div>
               )}
 
-              {/* Passphrase */}
               <div className="space-y-1.5">
                 <label
                   htmlFor="local-backup-export-passphrase"
@@ -463,7 +454,6 @@ export function LocalHistoryBackupModal({
                 </div>
               </div>
 
-              {/* Confirm Passphrase */}
               <div className="space-y-1.5">
                 <label
                   htmlFor="local-backup-export-confirm"
@@ -494,7 +484,6 @@ export function LocalHistoryBackupModal({
                 />
               </div>
 
-              {/* Feedback */}
               {error && (
                 <div
                   role="alert"
@@ -559,7 +548,6 @@ export function LocalHistoryBackupModal({
                 </div>
               )}
 
-              {/* Submit */}
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
@@ -594,7 +582,6 @@ export function LocalHistoryBackupModal({
             </form>
           ) : (
             <form onSubmit={(e) => void handleSubmitImport(e)} className="space-y-3.5">
-              {/* Idempotent merge & account check info */}
               <div
                 className="flex items-start gap-2.5 rounded-xl px-3.5 py-2.5 text-xs"
                 style={{
@@ -617,7 +604,6 @@ export function LocalHistoryBackupModal({
                 </div>
               </div>
 
-              {/* Passphrase */}
               <div className="space-y-1.5">
                 <label
                   htmlFor="local-backup-import-passphrase"
@@ -673,7 +659,6 @@ export function LocalHistoryBackupModal({
                 </div>
               </div>
 
-              {/* Feedback */}
               {error && (
                 <div
                   role="alert"
@@ -738,7 +723,6 @@ export function LocalHistoryBackupModal({
                 </div>
               )}
 
-              {/* Submit */}
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"

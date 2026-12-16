@@ -1,15 +1,3 @@
-//! Phase 4 — Desktop `HubDriver` HTTP + WebSocket realtime client for `crates/teza-hub`.
-//!
-//! Features & security guarantees:
-//! - DPAPI-sealed Bearer tokens persisted atomically in `<data_dir>/miniapp_hub_tokens.json`
-//!   (tokens are zeroized on drop and redacted in all `Debug` / IPC DTOs).
-//! - Hardened HTTP & WebSocket transport honoring `litechat-relay` proxy (SOCKS5h / HTTP CONNECT),
-//!   SSRF + DNS-rebinding guards, `redirect::Policy::none()` (no cross-origin token leakage),
-//!   and bounded response sizes.
-//! - Complete Group Approval, GroupDB CRUD (preserving zero-knowledge E2EE envelopes verbatim),
-//!   Challenge-Response verification, and realtime WebSocket event forwarding into
-//!   `miniapp://group-updated`.
-
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -47,10 +35,6 @@ const HUB_HTTP_TIMEOUT_SECS: u64 = 15;
 const HUB_PACKAGE_TIMEOUT_SECS: u64 = 35;
 const HUB_WS_HANDSHAKE_TIMEOUT_SECS: u64 = 15;
 const HUB_WS_MAX_BACKOFF_SECS: u64 = 30;
-
-// ============================================================================
-// Public DTOs (Exact Contract with Frontend)
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MiniAppHubTokenStatusDto {
@@ -115,10 +99,6 @@ pub struct HubGroupBinding {
     pub updated_at: i64,
 }
 
-// ============================================================================
-// URL Validation & SSRF / DNS-Rebinding Guard
-// ============================================================================
-
 fn is_forbidden_tauri_virtual_host(host: &str) -> bool {
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
     matches!(
@@ -179,15 +159,6 @@ fn is_lan_enterprise_hub_host(host: &str) -> bool {
     lower.ends_with(".local") || lower.ends_with(".internal") || lower.ends_with(".lan")
 }
 
-/// Validates and canonicalizes a `teza-hub` base URL (`scheme://host[:port]`).
-///
-/// Security rules:
-/// - Only `https://` or `http://` (no userinfo, fragments, traversal, or control chars).
-/// - Always blocks Tauri virtual hosts (`tauri.localhost`, `teza-app.localhost`, `*.localhost`)
-///   and metadata/link-local/unspecified/multicast IPs (`169.254.0.0/16`, `0.0.0.0/8`, `fe80::/10`).
-/// - Public internet hosts MUST use `https://`.
-/// - Explicit LAN hosts (`10.x`, `192.168.x`, `.local`/`.internal`/`.lan`) and explicit local
-///   self-hosted loopback (`127.0.0.1`, `[::1]`, `localhost`) may use `http://` or `https://`.
 pub fn validate_and_canonicalize_hub_url(raw: &str) -> Result<(String, ParsedHttpUrl)> {
     let parsed = parse_http_url(raw)?;
     let host = parsed.host.as_str();
@@ -275,11 +246,6 @@ fn percent_encode_query_value(raw: &str) -> String {
     out
 }
 
-// ============================================================================
-// DPAPI-Sealed Hub Token Vault
-// ============================================================================
-
-/// Zeroized-on-drop wrapper for a decrypted `teza-hub` Bearer token.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HubBearerToken(String);
 
@@ -295,7 +261,6 @@ impl HubBearerToken {
 
 impl Drop for HubBearerToken {
     fn drop(&mut self) {
-        // SAFETY: overwriting UTF-8 String bytes with 0x00 keeps valid UTF-8 before deallocation.
         unsafe {
             for b in self.0.as_bytes_mut() {
                 std::ptr::write_volatile(b, 0);
@@ -336,7 +301,6 @@ fn load_stored_hub_tokens(data_dir_path: &Path) -> StoredHubTokens {
     })
 }
 
-/// Saves or clears a DPAPI-sealed Bearer token for `hub_url` in `<data_dir>/miniapp_hub_tokens.json`.
 pub fn save_hub_token(
     data_dir_path: &Path,
     hub_url: &str,
@@ -398,7 +362,6 @@ pub fn load_hub_token(data_dir_path: &Path, hub_url: &str) -> Result<Option<HubB
     Ok(Some(HubBearerToken::new(plain)))
 }
 
-/// Returns decrypted tokens keyed by `scheme://host:port` (for Store sources hosted on a private `teza-hub`).
 pub fn load_all_hub_tokens_by_origin(data_dir_path: &Path) -> HashMap<String, String> {
     let stored = load_stored_hub_tokens(data_dir_path);
     let mut map = HashMap::new();
@@ -419,10 +382,6 @@ pub fn load_all_hub_tokens_by_origin(data_dir_path: &Path) -> HashMap<String, St
     }
     map
 }
-
-// ============================================================================
-// Hardened HTTP Client (`HubClient`)
-// ============================================================================
 
 #[derive(Clone)]
 pub struct HubClient {
@@ -565,7 +524,6 @@ impl HubClient {
         format!("Teza Hub trả về HTTP {status}")
     }
 
-    /// Probes `GET /v1/health` and returns status details without throwing on network errors.
     pub async fn health_status(&self) -> MiniAppHubStatusDto {
         match self
             .send_bytes(
@@ -842,7 +800,6 @@ impl HubClient {
         Ok(val.get("removed").and_then(Value::as_u64).unwrap_or(1) as usize)
     }
 
-    /// Downloads a group `.teza-app` package from the Hub and strictly verifies SHA-256 + archive integrity.
     pub async fn download_group_app(
         &self,
         group_id: &str,
@@ -896,7 +853,6 @@ impl HubClient {
         validate_app_id(app_id)?;
         let col = validate_hub_path_segment(collection, "collection")?;
         let rid = validate_hub_path_segment(record_id, "record_id")?;
-        // Send payload JSON verbatim so E2EE envelopes `{ e2ee: true, alg, nonce, ciphertext }` are preserved!
         let body_bytes = serde_json::to_vec(payload)?;
         let (status, body) = self
             .send_bytes(
@@ -1237,10 +1193,6 @@ fn parse_hub_group_db_record(val: &Value) -> Result<GroupDbRecord> {
     })
 }
 
-// ============================================================================
-// WebSocket Realtime Subscription Manager (`groupDb:changed` / `groupApps:changed`)
-// ============================================================================
-
 pub type HubEventCallback = Arc<dyn Fn(MiniAppGroupUpdatedEvent) + Send + Sync>;
 
 struct ActiveHubSubscription {
@@ -1261,8 +1213,6 @@ impl HubRealtimeManager {
         }
     }
 
-    /// Ensures a live WebSocket subscription is active for `(group_id, hub_url)`.
-    /// Replaces any stale subscription if `hub_url` changed.
     pub fn ensure_subscribed(
         &self,
         group_id: &str,
@@ -1320,7 +1270,6 @@ impl HubRealtimeManager {
         }
     }
 
-    /// Closes all active WebSocket subscriptions targeting `canonical_hub_url` (used on token rotation/clear).
     pub fn disconnect_hub_url(&self, canonical_hub_url: &str) {
         let target = canonical_hub_url.trim();
         if target.is_empty() {
@@ -1496,7 +1445,6 @@ async fn run_hub_ws_once(
             }
         }
     } else {
-        // Validate resolved DNS IPs and pin TCP directly to those validated SocketAddrs (zero DNS-rebinding TOCTOU).
         let port = parsed.effective_port();
         let Ok(addrs_iter) = tokio::net::lookup_host((parsed.host.as_str(), port)).await else {
             return WsStopReason::Retryable;
@@ -1617,7 +1565,6 @@ mod tests {
 
     #[test]
     fn hub_url_validation_and_dpapi_token_vault_enforce_security() {
-        // Reject Tauri internal virtual hosts, metadata IPs, and public HTTP
         for bad in [
             "http://tauri.localhost",
             "https://teza-app.localhost",
@@ -1633,7 +1580,6 @@ mod tests {
             );
         }
 
-        // Accept HTTPS public, LAN HTTP, and explicit local loopback
         assert_eq!(
             validate_and_canonicalize_hub_url("https://hub.example.com/v1/extra")
                 .unwrap()
@@ -1653,14 +1599,12 @@ mod tests {
             "http://127.0.0.1:8788"
         );
 
-        // DNS rebinding guard: enterprise .local host resolving to IPv4 or IPv4-mapped IPv6 loopback is rejected
         let (_, lan_parsed) = validate_and_canonicalize_hub_url("http://hub.corp.local:8788").unwrap();
         assert!(validate_resolved_hub_ip("127.0.0.1".parse().unwrap(), &lan_parsed).is_err());
         assert!(validate_resolved_hub_ip("::ffff:127.0.0.1".parse().unwrap(), &lan_parsed).is_err());
         assert!(validate_resolved_hub_ip("169.254.169.254".parse().unwrap(), &lan_parsed).is_err());
         assert!(validate_resolved_hub_ip("10.0.1.25".parse().unwrap(), &lan_parsed).is_ok());
 
-        // DPAPI seals token at rest (never plaintext on disk) and redacts Debug
         let dir = unique_temp_dir("dpapi");
         let saved = save_hub_token(&dir, "http://127.0.0.1:8788", "super_secret_hub_tok_999")
             .unwrap();
@@ -1674,7 +1618,6 @@ mod tests {
         assert_eq!(loaded.as_str(), "super_secret_hub_tok_999");
         assert_eq!(format!("{loaded:?}"), "HubBearerToken([REDACTED])");
 
-        // Clearing token removes entry
         let cleared = save_hub_token(&dir, "http://127.0.0.1:8788", "").unwrap();
         assert!(!cleared.has_token);
         assert!(!has_hub_token(&dir, "http://127.0.0.1:8788"));
@@ -1700,7 +1643,6 @@ mod tests {
         let hub = start_hub_server(cfg).await.unwrap();
         let hub_url = format!("http://127.0.0.1:{}", hub.local_addr().port());
 
-        // Provision a group owner & a member via admin API
         let raw_http = reqwest::Client::new();
         let owner_res: Value = raw_http
             .post(format!("{hub_url}/v1/admin/users"))
@@ -1726,7 +1668,6 @@ mod tests {
             .unwrap();
         let member_token = member_res["token"].as_str().unwrap().to_string();
 
-        // Save owner token via DPAPI vault & create HubClient
         save_hub_token(&client_dir, &hub_url, &owner_token).unwrap();
         let owner_client =
             HubClient::from_data_dir(&client_dir, &hub_url, RelayConfig::default()).unwrap();
@@ -1737,14 +1678,12 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Health status probe
         let status = owner_client.health_status().await;
         assert!(status.reachable, "err={:?}", status.error);
         assert!(status.has_token);
         assert_eq!(status.auth_mode.as_deref(), Some("challenge"));
         assert_eq!(status.e2ee_required, Some(false));
 
-        // 2. Challenge-Response ownership verification (owner & deputy flows using owner_uid = None)
         let deputy_res: Value = raw_http
             .post(format!("{hub_url}/v1/admin/users"))
             .header("Authorization", format!("Bearer {bootstrap_token}"))
@@ -1782,7 +1721,6 @@ mod tests {
         assert!(ver.verified);
         assert_eq!(ver.verified_owner_uid, "u_owner");
 
-        // Deputy admin re-challenge & verify with `owner_uid = None` MUST succeed and preserve `verified_owner_uid = "u_owner"`.
         let ch_dep = deputy_client.start_challenge("g_hub_e2e").await.unwrap();
         let ver_dep = deputy_client
             .verify_challenge(
@@ -1797,7 +1735,6 @@ mod tests {
         assert!(ver_dep.verified);
         assert_eq!(ver_dep.verified_owner_uid, "u_owner");
 
-        // Add u_member to g_hub_e2e membership
         let mem_put = raw_http
             .put(format!("{hub_url}/v1/groups/g_hub_e2e/members"))
             .header("Authorization", format!("Bearer {owner_token}"))
@@ -1807,7 +1744,6 @@ mod tests {
             .unwrap();
         assert_eq!(mem_put.status().as_u16(), 200);
 
-        // 3. Subscribe WebSocket realtime listener for member
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<MiniAppGroupUpdatedEvent>();
         let ws_mgr = HubRealtimeManager::new();
         ws_mgr
@@ -1823,7 +1759,6 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        // 4. Member submits Overtime Mini App -> pending; Owner approves -> approved; Download + SHA-256 verified
         let (packed, archive_bytes) = pack_builtin_miniapp(BUILTIN_ID_OVERTIME_REGISTER).unwrap();
         let submitted = member_client
             .submit_group_app("g_hub_e2e", &archive_bytes, &packed.sha256)
@@ -1873,7 +1808,6 @@ mod tests {
             .unwrap();
         assert_eq!(dl_packed.manifest.id, BUILTIN_ID_OVERTIME_REGISTER);
 
-        // Wrong expected SHA-256 on download fails
         assert!(
             member_client
                 .download_group_app(
@@ -1886,7 +1820,6 @@ mod tests {
                 .is_err()
         );
 
-        // 5. GroupDB CRUD (plaintext + E2EE envelope preserved verbatim) + WS realtime event
         let put_plain = member_client
             .group_db_put(
                 "g_hub_e2e",
@@ -1969,7 +1902,6 @@ mod tests {
             .unwrap()
             .is_none());
 
-        // Delete app binding as owner
         let removed = owner_client
             .delete_group_app(
                 "g_hub_e2e",
@@ -2015,17 +1947,14 @@ mod tests {
         assert_eq!(parsed.version, "1.2.3");
         assert_eq!(parsed.status, "approved");
 
-        // Mismatched app_id vs manifest.id -> Err
         let mut bad_app = valid_json.clone();
         bad_app["app_id"] = json!("vn.teza.other-app");
         assert!(parse_hub_binding(&bad_app).is_err());
 
-        // Mismatched version vs manifest.version -> Err
         let mut bad_ver = valid_json.clone();
         bad_ver["version"] = json!("9.9.9");
         assert!(parse_hub_binding(&bad_ver).is_err());
 
-        // Missing or invalid SHA-256 -> Err
         let mut empty_sha = valid_json.clone();
         empty_sha["sha256"] = json!("");
         assert!(parse_hub_binding(&empty_sha).is_err());
@@ -2038,17 +1967,14 @@ mod tests {
         non_hex_sha["sha256"] = json!("z".repeat(64));
         assert!(parse_hub_binding(&non_hex_sha).is_err());
 
-        // Unknown / tampered status -> Err
         let mut bad_status = valid_json.clone();
         bad_status["status"] = json!("force_approved");
         assert!(parse_hub_binding(&bad_status).is_err());
 
-        // Approved status with empty approved_by -> Err
         let mut no_approver = valid_json.clone();
         no_approver["approved_by"] = json!("");
         assert!(parse_hub_binding(&no_approver).is_err());
 
-        // Pending status with empty approved_by -> Ok
         let mut pending = valid_json.clone();
         pending["status"] = json!("pending");
         pending["approved_by"] = json!("");

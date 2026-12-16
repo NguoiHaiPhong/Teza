@@ -1,6 +1,3 @@
-//! Audio capture/playback (`cpal`), 16 kHz mono resampling, pure-Rust Opus (`opus-pure`),
-//! and UDP RTP/RTCP media pipeline with jitter buffering and PLC/FEC concealment.
-
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -24,13 +21,10 @@ use crate::zrtp::{
     RELAY_WRAP_VIDEO_RTP,
 };
 
-/// Default VoIP Opus target bitrate (24 kbps mono wideband speech).
 pub const DEFAULT_OPUS_BITRATE_BPS: i32 = 24_000;
 
-/// Maximum buffered capture/playback samples at 16 kHz (~500 ms cap to keep call latency tight).
 const MAX_RING_SAMPLES: usize = AUDIO_FRAME_SAMPLES * 25;
 
-/// Audio hardware device descriptor returned by device enumeration APIs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioDeviceInfo {
     pub name: String,
@@ -39,8 +33,6 @@ pub struct AudioDeviceInfo {
     pub is_virtual: bool,
 }
 
-/// Returns `true` when `name` looks like a virtual audio cable, loopback mix, or monitor sink
-/// that produces two-way silence if auto-selected instead of a real physical headset/mic.
 pub fn is_virtual_or_loopback_audio_device(name: &str) -> bool {
     let low = name.trim().to_ascii_lowercase();
     if low.is_empty() {
@@ -65,8 +57,6 @@ pub fn is_virtual_or_loopback_audio_device(name: &str) -> bool {
     PATTERNS.iter().any(|pat| low.contains(pat))
 }
 
-/// Returns `true` when an output name looks like a raw S/PDIF optical/coax port rather than
-/// analog speakers or headphones, so automatic fallback avoids picking it over real speakers.
 pub fn is_spdif_digital_output(name: &str) -> bool {
     let low = name.trim().to_ascii_lowercase();
     if low.is_empty() {
@@ -77,12 +67,6 @@ pub fn is_spdif_digital_output(name: &str) -> bool {
         .any(|pat| low.contains(pat))
 }
 
-/// Resolve the best device name given an explicit user preference, the OS default, and the
-/// enumerated host device list.
-///
-/// Always honors an explicit non-empty `preferred` selection (even if virtual). When using OS
-/// default (`preferred == None`), avoids virtual/loopback OS defaults whenever a physical device
-/// is available (and prefers analog speakers/headphones over S/PDIF digital outputs).
 pub(crate) fn pick_preferred_device_name(
     preferred: Option<&str>,
     default_name: Option<&str>,
@@ -124,7 +108,6 @@ pub(crate) fn pick_preferred_device_name(
     clean_default.or_else(|| candidates.first().cloned())
 }
 
-/// Phase-preserving linear resampler for streaming PCM callbacks.
 #[derive(Debug, Clone)]
 pub struct LinearResampler {
     ratio: f64,
@@ -143,7 +126,6 @@ impl LinearResampler {
         }
     }
 
-    /// Push mono input frames at `in_rate` and return all complete resampled frames at `out_rate`.
     pub fn push(&mut self, frames: &[f32]) -> Vec<f32> {
         if frames.is_empty() {
             return Vec::new();
@@ -169,7 +151,6 @@ impl LinearResampler {
         out
     }
 
-    /// Drain remaining tail samples on stream teardown.
     pub fn flush(&mut self) -> Vec<f32> {
         let mut out = Vec::new();
         let len = self.buf.len();
@@ -183,7 +164,6 @@ impl LinearResampler {
     }
 }
 
-/// Pure-Rust 16 kHz mono Opus VoIP encoder + decoder with in-band FEC, PLC, and soft clipping.
 pub struct OpusVoiceCodec {
     encoder: OpusEncoder,
     decoder: OpusDecoder,
@@ -210,7 +190,6 @@ impl OpusVoiceCodec {
         })
     }
 
-    /// Encode one 20 ms frame (320 samples at 16 kHz mono) into a raw Opus packet.
     pub fn encode_frame(&mut self, pcm_320: &[f32]) -> CallResult<Vec<u8>> {
         if pcm_320.len() != AUDIO_FRAME_SAMPLES {
             return Err(CallError::InvalidArgument(format!(
@@ -225,12 +204,11 @@ impl OpusVoiceCodec {
         Ok(self.packet_scratch[..n].to_vec())
     }
 
-    /// Decode a received Opus packet into 16 kHz mono PCM (soft-clipped to `[-1.0, 1.0]`).
     pub fn decode_frame(&mut self, packet: &[u8]) -> CallResult<Vec<f32>> {
         if packet.is_empty() {
             return self.decode_plc();
         }
-        let mut out = vec![0.0_f32; AUDIO_FRAME_SAMPLES * 6]; // up to 120 ms packet safety
+        let mut out = vec![0.0_f32; AUDIO_FRAME_SAMPLES * 6];
         let decoded_samples = self
             .decoder
             .decode(packet, out.len(), &mut out)
@@ -240,7 +218,6 @@ impl OpusVoiceCodec {
         Ok(out)
     }
 
-    /// Run Opus Packet Loss Concealment (PLC) for one missing 20 ms frame.
     pub fn decode_plc(&mut self) -> CallResult<Vec<f32>> {
         let mut out = vec![0.0_f32; AUDIO_FRAME_SAMPLES];
         let decoded_samples = self
@@ -252,7 +229,6 @@ impl OpusVoiceCodec {
         Ok(out)
     }
 
-    /// Attempt in-band FEC recovery using the subsequent packet; fall back to PLC if unavailable.
     pub fn decode_fec_or_plc(&mut self, next_packet: &[u8]) -> CallResult<Vec<f32>> {
         let mut out = vec![0.0_f32; AUDIO_FRAME_SAMPLES];
         match self
@@ -269,12 +245,6 @@ impl OpusVoiceCodec {
     }
 }
 
-/// Execute a `cpal` host/device enumeration or selection closure on a dedicated persistent
-/// Windows STA thread so `cpal 0.15`'s global `static ENUMERATOR` (`IMMDeviceEnumerator`) is
-/// always created and accessed from the same COM apartment and `CoUninitialize()` never tears
-/// down COM / unloads `MMDevApi.dll` out from under the cached enumerator when ephemeral worker
-/// or test threads exit (which otherwise triggers `0xc0000005 STATUS_ACCESS_VIOLATION` on headless
-/// Windows CI runners and after blocking-pool thread expiry).
 #[cfg(target_os = "windows")]
 fn run_on_audio_host_thread<T, F>(f: F) -> CallResult<T>
 where
@@ -326,7 +296,6 @@ where
     f()
 }
 
-/// Enumerate available microphone (input) devices on the default OS audio host.
 pub fn list_input_devices() -> CallResult<Vec<AudioDeviceInfo>> {
     run_on_audio_host_thread(|| {
         let host = cpal::default_host();
@@ -356,7 +325,6 @@ pub fn list_input_devices() -> CallResult<Vec<AudioDeviceInfo>> {
     })
 }
 
-/// Enumerate available speaker (output) devices on the default OS audio host.
 pub fn list_output_devices() -> CallResult<Vec<AudioDeviceInfo>> {
     run_on_audio_host_thread(|| {
         let host = cpal::default_host();
@@ -386,7 +354,6 @@ pub fn list_output_devices() -> CallResult<Vec<AudioDeviceInfo>> {
     })
 }
 
-/// Thread-safe live audio controls, meters, and transport statistics.
 #[derive(Debug)]
 pub struct AudioControls {
     mic_muted: AtomicBool,
@@ -537,37 +504,26 @@ impl AudioControls {
     }
 }
 
-/// Device selection configuration for starting an audio session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioDeviceSelection {
     pub input_device_name: Option<String>,
     pub output_device_name: Option<String>,
 }
 
-/// Configuration for [`AudioMediaSession`].
 pub struct AudioMediaConfig {
     pub rtp_target: SocketAddr,
     pub rtcp_target: Option<SocketAddr>,
     pub ssrc: u32,
     pub relay_token: u32,
-    /// Optional live relay token atomic shared with `ZrtpRelaySession` so late `InitZRTP` acks
-    /// dynamically activate 5-byte relay media wrapping mid-call.
     pub live_relay_token: Option<Arc<AtomicU32>>,
-    /// Optional per-server live RTCP relay token atomic when `rtcp_target` differs from
-    /// `rtp_target` so distinct RTCP ports never clobber the RTP token or wrap RRs with the wrong token.
     pub live_rtcp_relay_token: Option<Arc<AtomicU32>>,
-    /// Optional flag shared with `ZrtpRelaySession` indicating the audio thread owns RTP socket reads.
     pub media_attached: Option<Arc<AtomicBool>>,
-    /// Optional notifier shared with `ZrtpRelaySession` woken whenever `media_attached` changes
-    /// so `keepalive_task` immediately disarms/rearms its RTP socket receiver without contention.
     pub media_attached_notify: Option<Arc<tokio::sync::Notify>>,
-    /// Initial microphone mute state applied before the very first frame is transmitted.
     pub initial_mic_muted: bool,
     pub udp_rtp_sock: Arc<UdpSocket>,
     pub udp_rtcp_sock: Option<Arc<UdpSocket>>,
     pub rtcp_inbox: Option<Arc<Mutex<VecDeque<Vec<u8>>>>>,
     pub devices: AudioDeviceSelection,
-    /// Optional video/auxiliary media receiver notified for non-Opus RTP & RTCP datagrams.
     pub aux_session: Option<Arc<dyn AuxiliaryMediaSession>>,
 }
 
@@ -580,11 +536,6 @@ impl AudioMediaConfig {
             .unwrap_or(self.relay_token)
     }
 
-    /// Resolve `(relay_token, target_addr, use_rtcp_sock)` for outbound RTCP Receiver Reports.
-    ///
-    /// Uses the dedicated `udp_rtcp_sock` ONLY when `rtcp_target` is distinct from `rtp_target`
-    /// and the RTCP relay port has acknowledged `InitZRTP` (`live_rtcp_relay_token != 0`).
-    /// Otherwise sends via `udp_rtp_sock` using the RTP relay token so the source NAT port matches.
     pub(crate) fn resolve_rtcp_send_route(&self) -> (u32, SocketAddr, bool) {
         let target = self.rtcp_target.unwrap_or(self.rtp_target);
         let distinct_rtcp = target != self.rtp_target;
@@ -643,9 +594,6 @@ pub(crate) enum TestAudioFault {
     OutputStartFailure,
 }
 
-/// Live full-duplex 16 kHz Opus/RTP audio pipeline running on a dedicated OS thread.
-///
-/// Dropping the handle cleanly stops capture/playback and joins the worker thread.
 pub struct AudioMediaSession {
     stop: Arc<AtomicBool>,
     controls: Arc<AudioControls>,
@@ -669,10 +617,6 @@ impl AudioMediaSession {
         Self::start_inner(cfg, fault)
     }
 
-    /// Start a lightweight UDP RTP/RTCP RX pump without opening any OS audio hardware or Opus codec.
-    ///
-    /// Used when audio capture/playback is disabled (`--no-audio`) or unavailable so auxiliary
-    /// media sessions (e.g. `teza-video`) and late `InitZRTP` acks still receive datagrams cleanly.
     pub fn start_aux_pump_only(cfg: AudioMediaConfig) -> CallResult<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let controls = Arc::new(AudioControls::default());
@@ -784,8 +728,6 @@ impl Drop for AudioMediaSession {
     }
 }
 
-/// Local mic -> Opus encode -> JitterBuffer (+ optional synthetic packet loss) -> Opus decode -> speaker
-/// loopback handle for independent audio testing in `call_lab`.
 pub struct AudioLoopbackSession {
     stop: Arc<AtomicBool>,
     controls: Arc<AudioControls>,
@@ -797,9 +739,6 @@ impl AudioLoopbackSession {
         Self::start_with_tone(devices, simulated_loss_pct, None)
     }
 
-    /// Start local loopback with an optional synthetic sine-wave tone (Hz, e.g. `Some(440.0)`)
-    /// injected instead of microphone capture — useful for verifying Opus encode/FEC/PLC/decode
-    /// and speaker output on silent virtual audio cables.
     pub fn start_with_tone(
         devices: AudioDeviceSelection,
         simulated_loss_pct: u8,
@@ -1319,11 +1258,8 @@ where
     })
 }
 
-/// Fixed 20 ms VoIP audio frame interval.
 const FRAME_STEP: Duration = Duration::from_millis(20);
 
-/// Stall threshold before synthesizing comfort-noise silence frames when the capture device
-/// delivers no callbacks (prevents racing with normal 20–30 ms WASAPI/CoreAudio buffers).
 const CAPTURE_STALL_FALLBACK: Duration = Duration::from_millis(60);
 
 fn advance_synthetic_tx_clock(last_tx: &mut Instant, now: Instant) -> bool {
@@ -1346,8 +1282,6 @@ fn prepare_capture_frame(
     controls: &AudioControls,
 ) -> Option<Vec<f32>> {
     let now = Instant::now();
-    // In receive-only mode (no microphone attached), emit drift-free 20 ms silence frames so
-    // outbound RTP / NAT pinholes stay alive at 50 fps while speaker playback continues normally.
     if !controls.has_input_device() {
         if advance_synthetic_tx_clock(last_tx, now) {
             controls.mic_level_permille.store(0, Ordering::Relaxed);
@@ -1414,8 +1348,6 @@ fn push_playback_pcm(
     }
 }
 
-/// Extract `(sender_ssrc, middle_32bit_ntp)` from the first RTCP Sender Report (`PT = 200`)
-/// in a single or compound RFC 3550 RTCP packet.
 fn rtcp_sr_sender_and_middle_ntp(rtcp: &[u8]) -> Option<(u32, u32)> {
     let mut off = 0usize;
     while off + 4 <= rtcp.len() {
@@ -1448,12 +1380,6 @@ fn rtcp_sr_sender_and_middle_ntp(rtcp: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// Process a single raw UDP datagram from either the RTP socket or RTCP inbox:
-/// rejects datagrams whose UDP source `peer` does not match `rtp_target` or `rtcp_target`
-/// (`None` is reserved for already peer-filtered `rtcp_inbox` entries), captures late `InitZRTP`
-/// tokens (routing distinct RTCP tokens into `live_rtcp_relay_token` without clobbering
-/// `live_relay_token`), tracks RTCP SR LSR timestamps, handles mid-call SSRC resets, and pushes
-/// Opus audio payloads into the jitter buffer.
 #[allow(clippy::too_many_arguments)]
 fn ingest_udp_datagram(
     raw: &[u8],
@@ -1671,7 +1597,6 @@ fn run_udp_audio_loop(
     let mut rx_buf = [0u8; 4096];
 
     while !stop.load(Ordering::Relaxed) {
-        // 1. Capture -> Opus encode -> RTP -> UDP TX (drain up to 3 frames if OS sleep overshot)
         for _ in 0..3 {
             let Some(frame) = prepare_capture_frame(
                 &streams.capture_16k,
@@ -1702,7 +1627,6 @@ fn run_udp_audio_loop(
             }
         }
 
-        // 2. UDP RX -> relay unwrap -> RTP / RTCP / late InitZRTP dispatch
         let incoming = drain_udp_datagrams(&cfg, &mut rx_buf);
 
         for (peer, raw) in incoming {
@@ -1722,7 +1646,6 @@ fn run_udp_audio_loop(
             );
         }
 
-        // 3. Drift-free playout cadence (20 ms) -> JitterBuffer -> Opus decode / FEC / PLC -> speaker
         let now = Instant::now();
         if now.saturating_duration_since(next_playout) > Duration::from_millis(120) {
             next_playout = now;
@@ -1756,7 +1679,6 @@ fn run_udp_audio_loop(
             }
         }
 
-        // 4. Periodic RTCP Receiver Report (every 2 seconds)
         if last_rtcp.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
             last_rtcp = Some(Instant::now());
             let (lsr, dlsr) = match last_peer_sr {
@@ -1914,7 +1836,6 @@ mod tests {
 
     #[test]
     fn resampler_preserves_duration_across_rates_and_callback_chunks() {
-        // 48 kHz -> 16 kHz (1 second)
         let input_48k = sine_wave(48_000, 440.0, 48_000);
         let mut r = LinearResampler::new(48_000, 16_000);
         let mut out = Vec::new();
@@ -1924,7 +1845,6 @@ mod tests {
         out.extend(r.flush());
         assert!((out.len() as i64 - 16_000).abs() <= 2, "got {}", out.len());
 
-        // 44.1 kHz -> 16 kHz (1 second)
         let input_44k = sine_wave(44_100, 440.0, 44_100);
         let mut r2 = LinearResampler::new(44_100, 16_000);
         let mut out2 = Vec::new();
@@ -1934,7 +1854,6 @@ mod tests {
         out2.extend(r2.flush());
         assert!((out2.len() as i64 - 16_000).abs() <= 2, "got {}", out2.len());
 
-        // 16 kHz -> 48 kHz upsample (20 ms -> ~960 samples)
         let input_16k = sine_wave(16_000, 440.0, 16_000);
         let mut up = LinearResampler::new(16_000, 48_000);
         let mut out_up = up.push(&input_16k);
@@ -1959,7 +1878,6 @@ mod tests {
             packets.push(pkt);
         }
 
-        // Decode first 5 frames normally
         let mut last_rms = 0.0_f32;
         for pkt in &packets[..5] {
             let decoded = codec.decode_frame(pkt).unwrap();
@@ -1969,18 +1887,15 @@ mod tests {
         }
         assert!(last_rms > 0.2, "decoded sine RMS too low: {last_rms}");
 
-        // Simulate missing packet #5 -> recover via FEC/PLC using packet #6
         let recovered = codec.decode_fec_or_plc(&packets[6]).unwrap();
         assert_eq!(recovered.len(), AUDIO_FRAME_SAMPLES);
         assert!(recovered.iter().all(|s| s.is_finite() && s.abs() <= 1.001));
 
-        // Pure PLC with no lookahead packet
         let plc = codec.decode_plc().unwrap();
         assert_eq!(plc.len(), AUDIO_FRAME_SAMPLES);
         let plc_rms = (plc.iter().map(|s| s * s).sum::<f32>() / plc.len() as f32).sqrt();
         assert!(plc_rms > 0.01, "PLC after voiced frames should continue signal, rms={plc_rms}");
 
-        // Reject wrong frame length cleanly
         assert!(codec.encode_frame(&[0.0_f32; 160]).is_err());
     }
 
@@ -2001,8 +1916,6 @@ mod tests {
 
     #[test]
     fn udp_opus_rtp_relay_roundtrip_from_os_thread_with_packet_loss() {
-        // Exercises the exact non-blocking std::net::UdpSocket::send_to / recv_from
-        // pattern used inside `run_udp_audio_loop` on a dedicated OS thread.
         let tx_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
         let rx_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
         tx_sock.set_nonblocking(true).unwrap();
@@ -2018,7 +1931,6 @@ mod tests {
             let tone = sine_wave(AUDIO_SAMPLE_RATE, 440.0, AUDIO_FRAME_SAMPLES * 8);
             let token = 0x1357_2468_u32;
 
-            // Send 8 frames over localhost UDP wrapped with Zalo 5-byte relay header, dropping seq #3
             for (idx, frame) in tone.as_chunks::<AUDIO_FRAME_SAMPLES>().0.iter().enumerate() {
                 if idx == 3 {
                     continue;
@@ -2092,7 +2004,6 @@ mod tests {
         let rtcp_target: SocketAddr = "127.0.0.1:4201".parse().unwrap();
         let other_relay: SocketAddr = "127.0.0.1:9999".parse().unwrap();
 
-        // 0. Late InitZRTP from a DIFFERENT relay server (or unknown peer) MUST NOT contaminate tokens
         let foreign_init = crate::zrtp::encode_zrtp_init_response(
             crate::zrtp::ZRTP_CMD_INIT_CALLER,
             0,
@@ -2135,7 +2046,6 @@ mod tests {
         );
         assert_eq!(live_rtcp_token.load(Ordering::Relaxed), 0);
 
-        // 1. Late InitZRTP response arriving from `rtp_target` updates `live_token` only
         let late_init = crate::zrtp::encode_zrtp_init_response(
             crate::zrtp::ZRTP_CMD_INIT_CALLER,
             0,
@@ -2160,8 +2070,6 @@ mod tests {
         assert_eq!(live_token.load(Ordering::Relaxed), 0xBEEF_CAFE);
         assert_eq!(live_rtcp_token.load(Ordering::Relaxed), 0);
 
-        // 1b. Late InitZRTP from distinct `rtcp_target` updates `live_rtcp_token` WITHOUT
-        // clobbering `live_token`!
         let rtcp_init = crate::zrtp::encode_zrtp_init_response(
             crate::zrtp::ZRTP_CMD_INIT_CALLER,
             0,
@@ -2190,8 +2098,6 @@ mod tests {
         );
         assert_eq!(live_rtcp_token.load(Ordering::Relaxed), 0xCAFE_1234);
 
-        // 1c. When no separate RTCP handle is provided, RTCP InitZRTP seeds a zero RTP token
-        // but never clobbers a non-zero RTP token.
         let single_tok = Arc::new(AtomicU32::new(0));
         ingest_udp_datagram(
             &rtcp_init,
@@ -2243,7 +2149,6 @@ mod tests {
             "distinct RTCP reply must not overwrite an already-known RTP token"
         );
 
-        // 2. Peer streams with SSRC 0x1111_1111 at seq 5000..=5001
         for seq in 5000u16..=5001 {
             let rtp = build_rtp_packet(OPUS_AUDIO_PT, false, seq, 0, 0x1111_1111, &[seq as u8]);
             ingest_udp_datagram(
@@ -2264,7 +2169,6 @@ mod tests {
         assert_eq!(peer_ssrc, 0x1111_1111);
         assert_eq!(jitter.pop(), JitterPop::Packet(vec![5000u16 as u8]));
 
-        // 3. Peer switches SSRC mid-call to 0x2222_2222 starting back at seq 1..=2
         for seq in 1u16..=2 {
             let rtp = build_rtp_packet(OPUS_AUDIO_PT, false, seq, 0, 0x2222_2222, &[seq as u8]);
             ingest_udp_datagram(
@@ -2297,15 +2201,12 @@ mod tests {
         assert!(!controls.has_input_device());
         assert!(!controls.snapshot().has_input_device);
 
-        // Receive-only mode: does NOT emit before 20 ms cadence
         let mut last_real = Instant::now();
         let mut just_now = Instant::now();
         assert!(
             prepare_capture_frame(&capture_16k, &mut last_real, &mut just_now, &controls).is_none()
         );
 
-        // Receive-only mode: a 45 ms elapsed window yields TWO drift-free 20 ms frames and then
-        // pauses (remaining 5 ms < 20 ms), preserving exact 50 fps cadence even under 15.6 ms OS sleeps.
         let mut old_tx = Instant::now() - Duration::from_millis(45);
         let f1 = prepare_capture_frame(&capture_16k, &mut last_real, &mut old_tx, &controls)
             .expect("first 20 ms silence frame");
@@ -2321,7 +2222,6 @@ mod tests {
         );
         assert_eq!(controls.mic_level_permille(), 0);
 
-        // When input device IS present, normal capture drains real samples and updates meter
         controls.set_has_input_device(true);
         assert!(controls.snapshot().has_input_device);
         {
@@ -2344,13 +2244,11 @@ mod tests {
         }
         let devices = AudioDeviceSelection::default();
 
-        // 1. `allow_missing_input = false` (loopback mode) MUST fail when mic cannot open
         let err = open_audio_streams_with(&devices, false, |_, _| {
             Err(CallError::Audio("no mic".to_string()))
         });
         assert!(err.is_err(), "allow_missing_input=false must fail without a mic");
 
-        // 2. `allow_missing_input = true` (call media mode) MUST succeed with `_input: None`
         let streams = open_audio_streams_with(&devices, true, |_, _| {
             Err(CallError::Audio("no mic".to_string()))
         })
@@ -2358,9 +2256,6 @@ mod tests {
         assert!(!streams.has_input_device());
         drop(streams);
 
-        // 3. Full live `AudioMediaSession` in receive-only mode with distinct RTP & RTCP tokens:
-        // verifies silence RTP frames wrap with TOKEN_RTP, periodic RTCP RR wraps with TOKEN_RTCP,
-        // and echoed RTP packets are received cleanly.
         const TOKEN_RTP: u32 = 0x1122_3344;
         const TOKEN_RTCP: u32 = 0x5566_7788;
 
@@ -2410,7 +2305,6 @@ mod tests {
                     let tok = u32::from_le_bytes(buf[1..5].try_into().unwrap());
                     assert_eq!(tok, TOKEN_RTP, "RTP must wrap with RTP token");
                     rtp_ok += 1;
-                    // Echo back to exercise receive/playout path in receive-only mode
                     let mut down = Vec::with_capacity(1 + n - 5);
                     down.push(0x04);
                     down.extend_from_slice(&buf[5..n]);
@@ -2463,10 +2357,8 @@ mod tests {
             aux_session: None,
         };
 
-        // Before distinct RTCP port acks InitZRTP (token == 0), send from udp_rtp_sock with RTP token.
         assert_eq!(cfg.resolve_rtcp_send_route(), (0x1111_2222, rtcp_target, false));
 
-        // Once distinct RTCP port acks InitZRTP, switch to udp_rtcp_sock with RTCP token.
         live_rtcp.store(0x3333_4444, Ordering::Relaxed);
         assert_eq!(cfg.resolve_rtcp_send_route(), (0x3333_4444, rtcp_target, true));
     }
@@ -2489,7 +2381,6 @@ mod tests {
 
     #[test]
     fn smart_device_picker_avoids_virtual_default_when_physical_exists_and_honors_explicit() {
-        // 1. OS default is VB-Audio, USB headset also present -> auto-select USB headset!
         let outputs = vec![
             "CABLE Input (VB-Audio Virtual Cable)".to_string(),
             "Realtek Digital Output (Realtek(R) Audio)".to_string(),
@@ -2522,8 +2413,6 @@ mod tests {
             Some("Microphone (USB Audio Device)"),
         );
 
-        // 2. When OS default is virtual and ONLY an S/PDIF physical output exists,
-        //    auto-picker falls back to S/PDIF instead of staying on the virtual cable.
         let virtual_and_spdif_only = vec![
             "CABLE Input (VB-Audio Virtual Cable)".to_string(),
             "Realtek Digital Output (Realtek(R) Audio)".to_string(),
@@ -2539,7 +2428,6 @@ mod tests {
             Some("Realtek Digital Output (Realtek(R) Audio)"),
         );
 
-        // 2b. When NO physical output exists at all, fall back cleanly to OS default.
         let virtual_only = vec![
             "CABLE Input (VB-Audio Virtual Cable)".to_string(),
             "Stereo Mix (Realtek(R) Audio)".to_string(),
@@ -2555,7 +2443,6 @@ mod tests {
             Some("CABLE Input (VB-Audio Virtual Cable)"),
         );
 
-        // 3. Explicit user selection (even a virtual cable) is always honored verbatim
         assert_eq!(
             pick_preferred_device_name(
                 Some("cable output (vb-audio virtual cable)"),
@@ -2588,7 +2475,6 @@ mod tests {
         let mut last_sr: Option<(u32, Instant)> = None;
         let controls = AudioControls::default();
 
-        // 1. Audio RTCP SR (0x05) with matching SSRC updates audio last_peer_sr
         let audio_sr = make_sr(0x1111_2222, 0x1234_AAAA, 0xBBBB_5678);
         let audio_wire = wrap_relay_audio_rtcp(0xCAFE_0001, &audio_sr);
         ingest_udp_datagram(
@@ -2607,7 +2493,6 @@ mod tests {
         );
         assert_eq!(last_sr.map(|(m, _)| m), Some(0xAAAA_BBBB));
 
-        // 2. Video RTCP SR (0x0F) — even with the SAME SSRC — must NOT overwrite audio last_peer_sr
         let video_sr = make_sr(0x1111_2222, 0x1234_CCCC, 0xDDDD_5678);
         let video_wire = crate::zrtp::wrap_relay_video_rtcp(0xCAFE_0001, &video_sr);
         ingest_udp_datagram(
@@ -2630,7 +2515,6 @@ mod tests {
             "0x0F video RTCP SR must never clobber audio last_peer_sr"
         );
 
-        // 3. Raw (P2P) RTCP SR with mismatched video SSRC must NOT overwrite audio last_peer_sr
         let raw_video_sr = make_sr(0x9999_8888, 0x1234_EEEE, 0xFFFF_5678);
         ingest_udp_datagram(
             &raw_video_sr,
@@ -2648,7 +2532,6 @@ mod tests {
         );
         assert_eq!(last_sr.map(|(m, _)| m), Some(0xAAAA_BBBB));
 
-        // 4. Raw (P2P) RTCP SR with matching audio SSRC updates audio last_peer_sr
         let raw_audio_sr = make_sr(0x1111_2222, 0x1234_1357, 0x2468_5678);
         ingest_udp_datagram(
             &raw_audio_sr,
@@ -2748,7 +2631,6 @@ mod tests {
         });
         let aux: Arc<dyn AuxiliaryMediaSession> = aux_concrete.clone();
 
-        // Build Opus RTP (PT=112), Video RTP (PT=96), and Audio RTCP SR packets
         let opus_rtp = build_rtp_packet(OPUS_AUDIO_PT, false, 1, 320, 0xDEAD_BEEF, &[0xF8, 0x01, 0x02]);
         let mut opus_wire = vec![0x04];
         opus_wire.extend_from_slice(&opus_rtp);
@@ -2765,7 +2647,6 @@ mod tests {
         sr.extend_from_slice(&[0u8; 12]);
         let rtcp_wire = wrap_relay_audio_rtcp(0xCAFE_0001, &sr);
 
-        // 1. Rogue peer MUST be rejected across Opus RTP, Video RTP, and RTCP SR
         for pkt in [&opus_wire, &video_wire, &rtcp_wire] {
             ingest_udp_datagram(
                 pkt,
@@ -2788,7 +2669,6 @@ mod tests {
         assert_eq!(aux_concrete.rtp_hits.load(Ordering::Relaxed), 0);
         assert_eq!(aux_concrete.rtcp_hits.load(Ordering::Relaxed), 0);
 
-        // 2. Validated rtp_target / rtcp_target peers MUST be accepted
         ingest_udp_datagram(
             &opus_wire,
             Some(rtp_target),

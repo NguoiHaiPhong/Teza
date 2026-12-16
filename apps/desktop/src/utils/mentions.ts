@@ -89,11 +89,6 @@ const MENTION_FALLBACK_STOPWORDS = new Set([
   "making",
 ]);
 
-/**
- * Normalizes Vietnamese text for accent-insensitive search & mention matching:
- * NFC normalize -> lowercase -> map `đ` -> `d` -> strip combining diacritics.
- * Handles both NFC precomposed and NFD decomposed (IME/macOS) input identically.
- */
 export function foldVietnameseText(input: string): string {
   if (!input) return "";
   return input
@@ -116,11 +111,6 @@ export interface CompletedMentionSpan {
   isAll?: boolean;
 }
 
-/**
- * Updates tracked completed `@Name ` spans after an edit from `prevDraft` to `nextDraft`.
- * Preserves spans unaffected by edits before/after them (shifting `start` on prepend/insert),
- * and drops spans whose characters were directly edited or backspaced into.
- */
 export function reconcileCompletedMentions(
   prevList: CompletedMentionSpan[],
   prevDraft: string,
@@ -193,12 +183,6 @@ function isAllowedBeforeAt(ch: string | undefined): boolean {
   return /[\s([{"',;:]/u.test(ch);
 }
 
-/**
- * Finds an active `@query` mention immediately before `cursorPos`.
- * Supports single-word and multi-word Vietnamese names (up to 4 words / 32 NFC chars),
- * ignores emails (`foo@bar.com`), newlines, punctuation, leading spaces after `@`,
- * and stops after 2+ consecutive spaces.
- */
 export function findActiveMentionQuery(
   draft: string,
   cursorPos: number,
@@ -235,15 +219,6 @@ function isMatchBoundary(haystack: string, index: number): boolean {
   return prev === " " || prev === "-" || prev === "_" || prev === ".";
 }
 
-/**
- * Classifies how `needle` matches `haystack`:
- * - 0: exact full-string match
- * - 1: full-string prefix match
- * - 2: word-boundary prefix match on the final word segment (given name in Vietnamese names)
- * - 3: word-boundary prefix match on an earlier/middle word
- * - 4: mid-word substring match
- * - -1: no match
- */
 function classifyMatch(haystack: string, needle: string): number {
   if (!needle) return 0;
   if (haystack === needle) return 0;
@@ -302,26 +277,26 @@ function scoreStandardCandidate(
 ): number {
   const rawKind = classifyMatch(nameLower, queryLower);
   if (rawKind >= 0 && rawKind <= 3) {
-    return rawKind; // 0..3: accented exact / full-prefix / given-name prefix / word prefix
+    return rawKind;
   }
 
   const foldedKind = classifyMatch(nameFolded, queryFolded);
   if (foldedKind >= 0 && foldedKind <= 3) {
-    return 10 + foldedKind; // 10..13: accent-insensitive exact / full-prefix / word prefix
+    return 10 + foldedKind;
   }
 
   if (matchOrderedWordPrefixes(nameLower, queryLower)) {
-    return 14; // multi-word ordered word-prefix (accented), e.g. "@Trần Lộc" -> "Trần Văn Lộc"
+    return 14;
   }
   if (matchOrderedWordPrefixes(nameFolded, queryFolded)) {
-    return 15; // multi-word ordered word-prefix (folded), e.g. "@tran loc" -> "Trần Văn Lộc"
+    return 15;
   }
 
   if (rawKind === 4) {
-    return 20; // accented substring
+    return 20;
   }
   if (foldedKind === 4) {
-    return 30; // accent-insensitive substring
+    return 30;
   }
   return -1;
 }
@@ -350,13 +325,6 @@ function scoreMentionAllCandidate(
   return best;
 }
 
-/**
- * Filters, deduplicates (by `id`), and ranks mention candidates against `query`.
- * Ranking order:
- * 1. Exact/accented prefix on full name or word boundary (given name prioritized over middle word)
- * 2. Accent-insensitive prefix on full name or word boundary (+ ordered multi-word word-prefixes)
- * 3. Substring match (accented before accent-insensitive)
- */
 export function filterMentionCandidates<T extends { id: string; name: string }>(
   members: T[],
   query: string,
@@ -448,13 +416,6 @@ export interface BuildComposerMentionMembersInput {
   mentionAllRole?: string;
 }
 
-/**
- * Builds the deduplicated composer autocomplete member list for the active thread:
- * - Group chats: `@All` entry + loaded/cached group members + known message senders
- * - Direct chats: conversation partner + non-self message senders
- * - Cloud chat: empty
- * Excludes self (`selfUid`) and replaces generic/numeric placeholder names when real names exist.
- */
 export function buildComposerMentionMembers({
   thread,
   groupMembers,
@@ -503,7 +464,6 @@ export function buildComposerMentionMembers({
     if (existingPlaceholder && !isPlaceholder) {
       existing.name = name;
     } else if (!existingPlaceholder && !isPlaceholder && name.length > existing.name.length && !existing.role) {
-      // Only upgrade non-authoritative sender names when a fuller name appears
       existing.name = name;
     }
     if (!existing.avatar && avatar) {
@@ -522,7 +482,6 @@ export function buildComposerMentionMembers({
     }
   }
 
-  // Walk messages newest-first so recently active speakers appear first when group details are still loading
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
     if (msg.is_outgoing) continue;
@@ -584,23 +543,11 @@ export interface TokenizeMentionsOptions {
 }
 
 export interface ExtractCompletedMentionSpansOptions {
-  /**
-   * When true, also recognizes `@Name` at end-of-message or immediately followed
-   * by punctuation (`,`, `.`, `:`, `;`, `!`, `?`, `)`) or newline/tab, instead of
-   * requiring a trailing ASCII space.
-   */
   allowTrailingPunctuationOrEnd?: boolean;
 }
 
 const MENTION_BOUNDARY_PUNCT_RE = /[,.:;!?)]/;
 
-/**
- * Scans a restored draft for already-complete known `@Name ` tokens (followed by a space)
- * so focusing the end of a restored draft does not spuriously re-open the mention popup.
- * When `allowTrailingPunctuationOrEnd` is enabled, also recognizes `@Name` at
- * end-of-message or followed by punctuation (`,`, `.`, `:`, `;`, `!`, `?`, `)`)
- * for pre-send draft translation protection.
- */
 export function extractCompletedMentionSpans(
   draft: string,
   members: ReadonlyArray<Pick<MentionCandidate, "id" | "name">>,
@@ -710,11 +657,6 @@ export function extractCompletedMentionSpans(
   return spans;
 }
 
-/**
- * Splits a message into plain text and `@mention` tokens, matching multi-word
- * member names (longest-first, accent-insensitive fallback) before falling back
- * to structural Title-Case multi-word name scanning.
- */
 export function tokenizeMentions(
   input: string,
   candidates: MentionCandidate[] = [],
@@ -724,8 +666,6 @@ export function tokenizeMentions(
   const allowAll = options?.allowAll ?? true;
   const structured = options?.structuredMentions;
 
-  // Authoritative path (Bug #5): Render Zalo's exact positional `mentions` metadata first so
-  // mentions remain highlighted & clickable even if a member renamed themselves or left the group.
   if (structured && structured.length > 0) {
     const candidateById = new Map<string, string>();
     for (const c of candidates) {
@@ -929,14 +869,6 @@ export function tokenizeMentions(
   return out;
 }
 
-/**
- * Resolve structured Zalo `mentionInfo` spans (`pos`, `len`, `uid`, `type`) in UTF-16 code units
- * against the exact trimmed NFC message string that will be transmitted to Zalo.
- *
- * Uses explicitly selected dropdown spans first (preserving exact `userId` even when two group
- * members share identical display names) and falls back to `tokenizeMentions` for manually typed
- * `@Name` or `@All` mentions.
- */
 export function buildOutgoingMentions(
   rawText: string,
   members: ReadonlyArray<MentionCandidate> = [],
@@ -999,8 +931,6 @@ export function buildOutgoingMentions(
     const tokLen = tok.text.length;
     if (tok.kind === "mention" && tokLen > 0) {
       const key = tok.text.normalize("NFC").toLowerCase();
-      // Prefer exact UTF-16 position match so duplicate display names inserted out of order
-      // or mixed with manually-typed `@Name` never swap or misassign UIDs.
       const exactMatch = explicitEntries.find(
         (e) => !e.used && e.adjustedPos === utf16Cursor && e.tokenKey === key,
       );

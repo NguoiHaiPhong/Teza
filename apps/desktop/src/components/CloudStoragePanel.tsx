@@ -289,7 +289,6 @@ export function CloudStoragePanel({
     }
   }, []);
 
-  // Initial load & strict Relay-exclusion guard: NEVER fire Drive IPC calls while relayEnabled is true
   useEffect(() => {
     if (relayEnabled) {
       initSeqRef.current += 1;
@@ -344,7 +343,6 @@ export function CloudStoragePanel({
     };
   }, [relayEnabled]);
 
-  // Subscribe to real-time sync progress events (only when Relay is disabled)
   useEffect(() => {
     if (relayEnabled) return;
     let active = true;
@@ -385,7 +383,6 @@ export function CloudStoragePanel({
         }
       })
       .catch(() => {
-        // Ignore event subscription errors in non-Tauri preview
       });
 
     return () => {
@@ -396,7 +393,6 @@ export function CloudStoragePanel({
     };
   }, [relayEnabled, loadOverview]);
 
-  // Auto-load Cloud Storage overview once connected & unlocked (and never when Relay is blocked)
   const canManageCloud =
     !isRelayBlocked && Boolean(status?.connected) && Boolean(status?.vault_unlocked);
 
@@ -556,7 +552,6 @@ export function CloudStoragePanel({
       setStatus(nextStatus);
       setConnecting(false);
     } catch {
-      // ignore cancel errors
     } finally {
       if (mountedRef.current) setCancellingConnect(false);
     }
@@ -759,7 +754,6 @@ export function CloudStoragePanel({
         setStatus(nextStatus);
       }
     } catch {
-      // loadOverview handles its own error feedback
     }
   };
 
@@ -820,7 +814,6 @@ export function CloudStoragePanel({
     return sum;
   }, [largestItems, selectedShas]);
 
-  // 1. Strict Relay Exclusion State
   if (isRelayBlocked) {
     return (
       <div
@@ -953,7 +946,6 @@ export function CloudStoragePanel({
 
   return (
     <div className="space-y-3">
-      {/* Feedback banner */}
       {feedback && (
         <div
           className="flex items-start justify-between gap-2 rounded-xl px-3 py-2 text-xs"
@@ -991,7 +983,6 @@ export function CloudStoragePanel({
         </div>
       )}
 
-      {/* 2. Connection & BYO OAuth Card */}
       <div
         className="space-y-3 rounded-xl p-3.5"
         style={{
@@ -1172,7 +1163,6 @@ export function CloudStoragePanel({
           </div>
         </div>
 
-        {/* Inline confirmation dialog before disconnecting Google Drive */}
         {status?.connected && confirmDisconnect && (
           <div
             ref={confirmDisconnectRef}
@@ -1223,7 +1213,6 @@ export function CloudStoragePanel({
           </div>
         )}
 
-        {/* Active waiting-for-browser sign-in guidance */}
         {!status?.connected && isWaitingBrowser && (
           <div
             className="flex items-start gap-2.5 rounded-lg px-3 py-2.5 text-xs"
@@ -1245,7 +1234,6 @@ export function CloudStoragePanel({
           </div>
         )}
 
-        {/* Scope, backup location & E2EE privacy note */}
         <div
           className="space-y-1.5 rounded-lg px-2.5 py-2 text-[11.5px] leading-relaxed"
           style={{
@@ -1260,7 +1248,6 @@ export function CloudStoragePanel({
           <div className="pl-[22px] text-[11px] opacity-90">{t("gdriveBackupLocationNote")}</div>
         </div>
 
-        {/* Collapsible Developer / Advanced BYO OAuth drawer */}
         <div className="border-t pt-2.5" style={{ borderColor: "var(--border-subtle)" }}>
           <button
             type="button"
@@ -1401,7 +1388,6 @@ export function CloudStoragePanel({
         </div>
       </div>
 
-      {/* 3. E2EE Sync Passphrase Setup / Unlock Card */}
       {status?.connected && !status.vault_unlocked && (
         <form
           onSubmit={(e) => void handleUnlockVault(e)}
@@ -1511,7 +1497,6 @@ export function CloudStoragePanel({
         </form>
       )}
 
-      {/* 4. Sync Controls & Live Progress */}
       {canManageCloud && status && (
         <div
           className="space-y-3 rounded-xl p-3.5"
@@ -1630,7 +1615,6 @@ export function CloudStoragePanel({
         </div>
       )}
 
-      {/* 5. Cloud Storage Manager (No Artificial Cloud Cap + Full Management) */}
       {canManageCloud && (
         <div
           className="space-y-3 rounded-xl p-3.5"
@@ -1639,7 +1623,6 @@ export function CloudStoragePanel({
             border: "1px solid var(--border-subtle)",
           }}
         >
-          {/* Header + Refresh */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-[13px] font-semibold">
               <Database className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
@@ -1672,7 +1655,6 @@ export function CloudStoragePanel({
             </div>
           ) : (
             <>
-              {/* Real Google Drive Quota Bar */}
               {overview?.quota && (
                 <div
                   className="space-y-1.5 rounded-lg p-2.5"
@@ -1719,7 +1701,6 @@ export function CloudStoragePanel({
                 </div>
               )}
 
-              {/* No artificial cloud cap note */}
               <div
                 className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[11.5px] leading-relaxed"
                 style={{
@@ -1734,7 +1715,6 @@ export function CloudStoragePanel({
                 <span>{t("gdriveNoCloudCapNote")}</span>
               </div>
 
-              {/* Teza Cloud Usage Breakdown */}
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-semibold">
@@ -1814,7 +1794,6 @@ export function CloudStoragePanel({
                 </div>
               </div>
 
-              {/* 3 Management Sub-Tabs */}
               <div
                 className="grid grid-cols-3 gap-1 rounded-xl p-1"
                 style={{ background: "var(--bg-sidebar)" }}
@@ -1847,10 +1826,8 @@ export function CloudStoragePanel({
                 })}
               </div>
 
-              {/* Inline Confirmation Box (when active) */}
               {renderConfirmBox()}
 
-              {/* Sub-Tab 1: By Conversation */}
               {managerTab === "by_thread" && (
                 <div className="space-y-1.5">
                   {sortedThreads.length === 0 ? (
@@ -1924,7 +1901,6 @@ export function CloudStoragePanel({
                 </div>
               )}
 
-              {/* Sub-Tab 2: Largest Files */}
               {managerTab === "largest_items" && (
                 <div className="space-y-2">
                   {largestItems.length === 0 ? (
@@ -2075,7 +2051,6 @@ export function CloudStoragePanel({
                 </div>
               )}
 
-              {/* Sub-Tab 3: Prune by Age */}
               {managerTab === "prune_age" && (
                 <div
                   className="space-y-3 rounded-lg p-3"

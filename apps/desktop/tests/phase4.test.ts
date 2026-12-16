@@ -48,8 +48,6 @@ function makeMsg(overrides: Partial<MessageDto> = {}): MessageDto {
   };
 }
 
-// ==================== B8: Special Message Cards ====================
-
 test("parseOaListActionPayload parses valid OA cards, strips unsafe hrefs, and rejects malformed inputs", () => {
   const validPayload = {
     items: [
@@ -86,14 +84,11 @@ test("parseOaListActionPayload parses valid OA cards, strips unsafe hrefs, and r
   assert.equal(parsed.items[0].item_type, "l.a.header.full");
   assert.equal(parsed.items[0].href, "https://news.example.com/top");
   assert.equal(parsed.items[0].thumb, "https://cdn.example.com/banner.jpg");
-  // javascript: URLs MUST be stripped to empty string
   assert.equal(parsed.items[1].href, "");
   assert.equal(parsed.items[1].thumb, "");
-  // protocol-relative thumb expands to https://
   assert.equal(parsed.items[2].thumb, "https://cdn.example.com/thumb.png");
   assert.equal(parsed.items[2].href, "http://example.com/article?id=42");
 
-  // Malformed / wrong prefix / empty items
   assert.equal(parseOaListActionPayload(null), null);
   assert.equal(parseOaListActionPayload("not-teza-oa:{}"), null);
   assert.equal(parseOaListActionPayload("teza-oa:{broken json"), null);
@@ -130,7 +125,6 @@ test("parseZInstantPayload parses valid ZInstant cards, strips unsafe hrefs, and
   assert.equal(parsed.buttons[1].href, "");
   assert.equal(parsed.buttons[2].href, "");
 
-  // Unsafe top-level href is also stripped
   const xssCard = parseZInstantPayload(
     `teza-zinstant:${JSON.stringify({
       title: "Alert",
@@ -145,7 +139,6 @@ test("parseZInstantPayload parses valid ZInstant cards, strips unsafe hrefs, and
   assert.ok(xssCard);
   assert.equal(xssCard.href, "");
 
-  // Malformed / empty
   assert.equal(parseZInstantPayload(null), null);
   assert.equal(parseZInstantPayload("teza-oa:{}"), null);
   assert.equal(parseZInstantPayload("teza-zinstant:not-json"), null);
@@ -172,7 +165,6 @@ test("parseLocationCardPayload validates coordinates, strips unsafe maps_url, an
   assert.equal(valid.maps_url, "https://maps.google.com/?q=10.776889,106.700806");
   assert.equal(formatLocationCoords(valid.latitude, valid.longitude), "10.776889, 106.700806");
 
-  // Unsafe javascript: maps_url is stripped and replaced with safe Google Maps URL
   const unsafeUrlLoc = parseLocationCardPayload(
     `teza-location:${JSON.stringify({
       latitude: 21.028511,
@@ -188,7 +180,6 @@ test("parseLocationCardPayload validates coordinates, strips unsafe maps_url, an
   assert.equal(unsafeUrlLoc.thumb, "");
   assert.ok(unsafeUrlLoc.maps_url.startsWith("https://www.google.com/maps/search/?api=1&query="));
 
-  // Out-of-bounds / NaN / malformed
   assert.equal(
     parseLocationCardPayload(
       `teza-location:${JSON.stringify({ latitude: 95, longitude: 106 })}`,
@@ -210,7 +201,6 @@ test("parseLocationCardPayload validates coordinates, strips unsafe maps_url, an
   assert.equal(parseLocationCardPayload("teza-location:{bad"), null);
   assert.equal(parseLocationCardPayload(null), null);
 
-  // Helper checks
   assert.equal(sanitizeSafeExternalHttpUrl("javascript:alert(1)"), "");
   assert.equal(sanitizeSafeExternalHttpUrl("https://zalo.me"), "https://zalo.me/");
   assert.equal(isSpecialCardAttachmentName("teza-oa:{}"), true);
@@ -223,8 +213,6 @@ test("parseLocationCardPayload validates coordinates, strips unsafe maps_url, an
   assert.equal(isDoodleMessageType("chat.photo"), false);
 });
 
-// ==================== B10: Animated Stickers ====================
-
 test("computeSpriteFrameStyle and clampStickerKeyframe calculate exact horizontal strip offsets", () => {
   assert.deepEqual(computeSpriteFrameStyle(8, 0, 128), {
     backgroundSize: "1024px 128px",
@@ -234,7 +222,6 @@ test("computeSpriteFrameStyle and clampStickerKeyframe calculate exact horizonta
     backgroundSize: "1024px 128px",
     backgroundPosition: "-384px 0px",
   });
-  // Clamps out-of-range frame indices safely
   assert.deepEqual(computeSpriteFrameStyle(4, -5, 64), {
     backgroundSize: "256px 64px",
     backgroundPosition: "0px 0px",
@@ -243,13 +230,11 @@ test("computeSpriteFrameStyle and clampStickerKeyframe calculate exact horizonta
     backgroundSize: "256px 64px",
     backgroundPosition: "-192px 0px",
   });
-  // Handles degenerate totalFrames <= 0
   assert.deepEqual(computeSpriteFrameStyle(0, 2, 100), {
     backgroundSize: "100px 100px",
     backgroundPosition: "0px 0px",
   });
 
-  // Keyframe clamping
   assert.equal(clampStickerKeyframe(6, 0), 0);
   assert.equal(clampStickerKeyframe(6, 4), 4);
   assert.equal(clampStickerKeyframe(6, 20), 5);
@@ -258,7 +243,6 @@ test("computeSpriteFrameStyle and clampStickerKeyframe calculate exact horizonta
 });
 
 test("resolveStickerAnimMode distinguishes webp, sprite, and static stickers", () => {
-  // Animated WebP (ext === 2 with sprite or webp URL)
   assert.equal(
     resolveStickerAnimMode({
       ext: 2,
@@ -276,7 +260,6 @@ test("resolveStickerAnimMode distinguishes webp, sprite, and static stickers", (
     "webp",
   );
 
-  // Horizontal sprite sheet (total_frames >= 2 + sticker_sprite_url)
   assert.equal(
     resolveStickerAnimMode({
       ext: 0,
@@ -286,7 +269,6 @@ test("resolveStickerAnimMode distinguishes webp, sprite, and static stickers", (
     "sprite",
   );
 
-  // Static fallbacks
   assert.equal(
     resolveStickerAnimMode({
       ext: 0,
@@ -406,33 +388,26 @@ test("stickerCacheCore does not treat zeroed stubs as hydrated and avoids re-fet
     return null;
   });
 
-  // Seeding zeroed stubs from listStickers() (hydrated=false) must NOT mark hydrated or block fetch
   cache.seedStickerDetailCache([zeroStub, enrichedFromList]);
   assert.equal(cache.isStickerDetailHydrated(5001), false);
   assert.equal(cache.getCachedStickerDetail(5001), null);
-  // Item from listStickers() WITH real anim metadata IS cached & marked hydrated
   assert.equal(cache.isStickerDetailHydrated(5003), true);
   assert.equal(cache.getCachedStickerDetail(5003)?.ext, 2);
 
-  // fetchStickerDetailCached MUST hit fetcher for zeroed stub #5001
   const fetched5001 = await cache.fetchStickerDetailCached(5001);
   assert.equal(fetched5001?.total_frames, 8);
   assert.equal(fetched5001?.sticker_sprite_url, "https://cdn.zdn.vn/5001_sprite.png");
   assert.deepEqual(fetchedIds, [5001]);
   assert.equal(cache.isStickerDetailHydrated(5001), true);
 
-  // Subsequent seed of zeroed stub MUST NOT overwrite already-hydrated animated entry
   cache.seedStickerDetailCache([zeroStub]);
   assert.equal(cache.getCachedStickerDetail(5001)?.total_frames, 8);
   assert.equal(cache.isStickerDetailHydrated(5001), true);
 
-  // Second fetch of #5001 hits cache without IPC
   const cachedAgain = await cache.fetchStickerDetailCached(5001);
   assert.equal(cachedAgain?.total_frames, 8);
   assert.deepEqual(fetchedIds, [5001]);
 
-  // Explicitly hydrated static sticker (e.g. from stickerCategoryDetail / stickerPersonalizedList)
-  // IS cached and does NOT trigger extra IPC even though total_frames === 0 & ext === 0
   cache.seedStickerDetailCache([hydratedStatic], { hydrated: true });
   assert.equal(cache.isStickerDetailHydrated(5002), true);
   const fetched5002 = await cache.fetchStickerDetailCached(5002);
@@ -440,10 +415,7 @@ test("stickerCacheCore does not treat zeroed stubs as hydrated and avoids re-fet
   assert.deepEqual(fetchedIds, [5001]);
 });
 
-// ==================== B11: Notify Popup Quick Reply & Batch Select ====================
-
 test("notifyPopupInteraction preserves non-focus-stealing defaults outside quick reply and allows typing inside [data-notify-reply]", () => {
-  // Default toast mode (outside [data-notify-reply])
   assert.equal(shouldBlurOnNotifyWindowFocus(false), true);
   assert.equal(shouldBlurOnNotifyWindowFocus(), true);
   assert.equal(classifyNotifyPopupKey({ key: "Enter" }, false), "block");
@@ -452,17 +424,14 @@ test("notifyPopupInteraction preserves non-focus-stealing defaults outside quick
   assert.equal(classifyNotifyPopupKey({ key: "Escape" }, false), "dismiss");
   assert.equal(classifyNotifyPopupKey({ key: "a" }, false), "ignore");
 
-  // Quick reply mode (inside [data-notify-reply])
   assert.equal(shouldBlurOnNotifyWindowFocus(true), false);
   assert.equal(classifyNotifyPopupKey({ key: "Enter" }, true), "ignore");
   assert.equal(classifyNotifyPopupKey({ key: " " }, true), "ignore");
   assert.equal(classifyNotifyPopupKey({ key: "Spacebar" }, true), "ignore");
   assert.equal(classifyNotifyPopupKey({ key: "a" }, true), "ignore");
   assert.equal(classifyNotifyPopupKey({ key: "Escape" }, true), "dismiss");
-  // IME composition active on Escape inside quick reply should NOT close quick reply prematurely
   assert.equal(classifyNotifyPopupKey({ key: "Escape", isComposing: true }, true), "ignore");
 
-  // DOM target detection helper
   const replyNode = {
     closest: (selector: string) => (selector === "[data-notify-reply]" ? {} : null),
   };
@@ -507,7 +476,6 @@ test("collectDownloadableBatchItems selects photos, videos, files, voice, and do
       attachment_url: "https://cdn.zdn.vn/sketch.png",
       attachment_name: null,
     }),
-    // Excluded items:
     makeMsg({
       msg_id: "m-text",
       msg_type: "webchat",

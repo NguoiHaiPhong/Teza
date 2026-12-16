@@ -100,27 +100,23 @@ test("thread switch during in-flight send restores sending bubble and preserves 
   let outbox: OutboxByThread = {};
   outbox = upsertOutboxEntry(outbox, { msg: optText, quoteTarget });
 
-  // User switches to thread B, then switches back to thread A while still sending.
   const sqliteMessagesA = [quoteTarget];
   const mergedWhileSending = mergeOutboxIntoMessages("thread-A", sqliteMessagesA, outbox);
   assert.equal(mergedWhileSending.length, 2);
   assert.equal(mergedWhileSending[1].msg_id, "opt-text-1");
   assert.equal(mergedWhileSending[1].send_status, "sending");
 
-  // User switches to thread B and the send in thread A fails over the network.
   const failedRes = markOutboxFailed(outbox, "thread-A", "opt-text-1", "Network timeout");
   outbox = failedRes.next;
   assert.equal(failedRes.updated?.msg.send_status, "failed");
   assert.equal(failedRes.updated?.msg.send_error, "Network timeout");
   assert.equal(failedRes.updated?.quoteTarget?.msg_id, "srv-1");
 
-  // Thread summary surfaces the failed state for sidebar indicators.
   const summary = summarizeThreadOutbox(outbox, "thread-A");
   assert.equal(summary.failedCount, 1);
   assert.equal(summary.sendingCount, 0);
   assert.equal(summary.latestFailed?.msg_id, "opt-text-1");
 
-  // Returning to thread A reloads SQLite messages and merges the failed entry back in.
   const mergedAfterFailure = mergeOutboxIntoMessages("thread-A", sqliteMessagesA, outbox);
   assert.equal(mergedAfterFailure.length, 2);
   assert.equal(mergedAfterFailure[1].msg_id, "opt-text-1");
@@ -128,14 +124,12 @@ test("thread switch during in-flight send restores sending bubble and preserves 
   assert.equal(mergedAfterFailure[1].send_error, "Network timeout");
   assert.equal(mergedAfterFailure[1].quote?.msg_id, "srv-1");
 
-  // Discard removes the entry cleanly and clears empty thread keys.
   const discardRes = removeOutboxEntry(outbox, "opt-text-1");
   outbox = discardRes.next;
   assert.equal(discardRes.removed?.msg.msg_id, "opt-text-1");
   assert.equal(outbox["thread-A"], undefined);
   assert.deepEqual(mergeOutboxIntoMessages("thread-A", sqliteMessagesA, outbox), sqliteMessagesA);
 
-  // Late failure after discard/logout must be a safe no-op and never resurrect the message.
   const lateFail = markOutboxFailed(outbox, "thread-A", "opt-text-1", "Late timeout");
   assert.equal(lateFail.updated, null);
   assert.equal(lateFail.next, outbox);
@@ -165,7 +159,6 @@ test("attachment outbox preserves payload across thread switch and clears cleanl
     },
   });
 
-  // Fail while user is in thread B
   outbox = markOutboxFailed(outbox, "thread-A", "opt-att-1", "Upload 503").next;
   const restored = findOutboxEntry(outbox, "opt-att-1", "thread-A");
   assert.ok(restored);
@@ -173,7 +166,6 @@ test("attachment outbox preserves payload across thread switch and clears cleanl
   assert.equal(restored.attachment?.ownedPreviewUrl, "blob:outbox-owned-1");
   assert.equal(restored.attachment?.rootMsgId, "root-42");
 
-  // Succeed in background -> remove from outbox; returning to thread A shows only real server msg
   const removedRes = removeOutboxEntry(outbox, "opt-att-1", "thread-A");
   outbox = removedRes.next;
   assert.equal(removedRes.removed?.attachment?.ownedPreviewUrl, "blob:outbox-owned-1");
@@ -235,9 +227,6 @@ test("mergeOutboxIntoMessages avoids duplicating reconciled sending messages but
   outbox = upsertOutboxEntry(outbox, { msg: secondSendingSameText });
   outbox = upsertOutboxEntry(outbox, { msg: failedSameText });
 
-  // Only srv-fresh matches sendingSameText (srv-old is too old -> must not match).
-  // secondSendingSameText remains visible because srv-fresh was already paired once.
-  // failedSameText MUST NEVER be dropped.
   const merged = mergeOutboxIntoMessages("t1", [oldSent, freshReal], outbox);
   const ids = merged.map((m) => m.msg_id);
   assert.deepEqual(ids, ["srv-old", "opt-sending-2", "opt-failed-1", "srv-fresh"]);
@@ -295,7 +284,6 @@ test("appendStagedAttachments appends multi-file drops, deduplicates disk paths,
   assert.equal(r1.duplicateCount, 0);
   assert.equal(r1.overflowCount, 0);
 
-  // Re-dropping same Windows path with different case/slashes deduplicates while keeping new files
   const secondDrop = [
     makePathAtt("c:/work/report.pdf"),
     makeRawAtt("pasted.png", "blob:paste-1"),
@@ -307,7 +295,6 @@ test("appendStagedAttachments appends multi-file drops, deduplicates disk paths,
   assert.equal(r2.duplicateCount, 1);
   assert.equal(r2.next.length, 5);
 
-  // Cap enforcement (default 20, test with custom cap 3 too)
   const capRes = appendStagedAttachments(
     [makeRawAtt("1.png", "blob:1"), makeRawAtt("2.png", "blob:2")],
     [
@@ -396,14 +383,12 @@ test("mergeOutboxIntoMessages splices out sending bubble when WS server echo arr
   outbox = upsertOutboxEntry(outbox, { msg: optText2 });
   outbox = upsertOutboxEntry(outbox, { msg: optFailed });
 
-  // baseMessages already contains BOTH the optimistic bubbles and the incoming WS echo
   const merged = mergeOutboxIntoMessages("t-ws", [optText1, optText2, optFailed, wsEchoText], outbox);
   assert.deepEqual(
     merged.map((m) => m.msg_id),
     ["opt-text-ws-2", "opt-text-failed", "srv-ws-100"],
   );
 
-  // Attachment sending bubble already present in baseMessages is also spliced out on WS echo
   const optAtt = makeMsg({
     msg_id: "opt-att-ws-1",
     thread_id: "t-ws-att",
@@ -465,7 +450,6 @@ test("discarding a queued sending attachment removes only that outbox entry so q
     attachment: { att: att2, caption: "", ownedPreviewUrl: null },
   });
 
-  // Discard queued file #2 before its upload task starts
   const discarded = removeOutboxEntry(outbox, "opt-q-2", "t-q");
   outbox = discarded.next;
   assert.equal(discarded.removed?.msg.msg_id, "opt-q-2");
@@ -659,7 +643,6 @@ test("isRetryableAttachmentError syncs permanent HTTP 4xx, cancellation, restric
 test("reconcileOutboxWithIncomingMessage matches by exact cli_msg_id and media+clock-skew fallback without false matches", () => {
   const baseTs = 1_760_000_100_000;
 
-  // 1. Exact cli_msg_id match reconciles even a failed photo entry
   const failedPhotoEntry: OutboxItem = {
     msg: makeMsg({
       msg_id: "opt-photo-cli-1",
@@ -685,14 +668,13 @@ test("reconcileOutboxWithIncomingMessage matches by exact cli_msg_id and media+c
     msg_type: "chat.photo",
     text: "[Hình ảnh]",
     attachment_url: "https://cdn.zdn.vn/hero.jpg",
-    ts: baseTs + 120_000, // even beyond fallback window, exact cli_msg_id wins
+    ts: baseTs + 120_000,
   });
   const exactRes = reconcileOutboxWithIncomingMessage([failedPhotoEntry], wsExactEcho, 0);
   assert.equal(exactRes.matchedEntry?.msg.msg_id, "opt-photo-cli-1");
   assert.equal(exactRes.entries.length, 0);
 
-  // 2. Fallback match with clock offset for sending media without cli_msg_id
-  const clockOffsetMs = 300_000; // server clock is 5 minutes ahead of local clock
+  const clockOffsetMs = 300_000;
   const sendingGifEntry: OutboxItem = {
     msg: makeMsg({
       msg_id: "opt-gif-1",
@@ -719,7 +701,6 @@ test("reconcileOutboxWithIncomingMessage matches by exact cli_msg_id and media+c
   assert.equal(gifRes.matchedEntry?.msg.msg_id, "opt-gif-1");
   assert.equal(gifRes.entries.length, 0);
 
-  // 3. Local video uploaded as chat.file reconciles with incoming chat.video echo
   const sendingVideoAsFile: OutboxItem = {
     msg: makeMsg({
       msg_id: "opt-vid-1",
@@ -748,7 +729,6 @@ test("reconcileOutboxWithIncomingMessage matches by exact cli_msg_id and media+c
   assert.equal(vidRes.matchedEntry?.msg.msg_id, "opt-vid-1");
   assert.equal(vidRes.entries.length, 0);
 
-  // 4. Incoming peer message (is_outgoing: false) NEVER matches outgoing outbox entry
   const peerPhoto = makeMsg({
     msg_id: "srv-peer-1",
     thread_id: "t-rec",
@@ -761,7 +741,6 @@ test("reconcileOutboxWithIncomingMessage matches by exact cli_msg_id and media+c
   assert.equal(peerRes.matchedEntry, null);
   assert.equal(peerRes.entries.length, 1);
 
-  // 5. Failed media entry older than 60s without cli_msg_id does NOT heuristically match
   const lateEchoNoCli = makeMsg({
     msg_id: "srv-photo-late",
     thread_id: "t-rec",
@@ -773,7 +752,6 @@ test("reconcileOutboxWithIncomingMessage matches by exact cli_msg_id and media+c
   assert.equal(lateRes.matchedEntry, null);
   assert.equal(lateRes.entries.length, 1);
 
-  // 6. Back-to-back Photo B echo with a DIFFERENT cli_msg_id MUST NOT reconcile still-sending Photo A
   const sendingPhotoA: OutboxItem = {
     msg: makeMsg({
       msg_id: "opt-photo-A",
@@ -805,7 +783,6 @@ test("reconcileOutboxWithIncomingMessage matches by exact cli_msg_id and media+c
   assert.equal(conflictRes.matchedEntry, null);
   assert.equal(conflictRes.entries.length, 1);
 
-  // mergeOutboxIntoMessages must also NOT hide Photo A when Photo B (different cli_msg_id) is present
   const mergedBackToBack = mergeOutboxIntoMessages(
     "t-rec",
     [wsEchoPhotoB],
@@ -815,7 +792,6 @@ test("reconcileOutboxWithIncomingMessage matches by exact cli_msg_id and media+c
   assert.ok(mergedBackToBack.some((m) => m.msg_id === "opt-photo-A"));
   assert.ok(mergedBackToBack.some((m) => m.msg_id === "srv-photo-B"));
 
-  // 7. Numeric msg_type "4" (Zalo PC MSG_STICKER) must NOT be misclassified as video
   const stickerEcho = makeMsg({
     msg_id: "srv-sticker-4",
     thread_id: "t-rec",

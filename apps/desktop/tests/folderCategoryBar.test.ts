@@ -55,7 +55,6 @@ test("resolveClearCategoryTarget restores the last visible built-in rail view an
   assert.equal(resolveClearCategoryTarget("all", []), "all");
   assert.equal(resolveClearCategoryTarget("cloud", []), "cloud");
 
-  // Hidden built-in views fall back cleanly to priority
   assert.equal(resolveClearCategoryTarget("low_priority", ["low_priority"]), "priority");
   assert.equal(resolveClearCategoryTarget("all", ["all"]), "priority");
   assert.equal(resolveClearCategoryTarget("cloud", ["cloud"]), "priority");
@@ -86,8 +85,7 @@ test("summarizeCustomFoldersUnread deduplicates shared unread threads and exclud
 
   const summary = summarizeCustomFoldersUnread(threads, folders, now);
   assert.equal(summary.perFolder["f-a"], 3);
-  assert.equal(summary.perFolder["f-b"], 9); // 3 + 2 + 4 (expired mute counts!)
-  // Unique total: t-shared (3) + t-only-b (2) + t-expired-mute (4) = 9 (t-shared counted ONCE!)
+  assert.equal(summary.perFolder["f-b"], 9);
   assert.equal(summary.uniqueUnreadMessages, 9);
   assert.equal(summary.foldersWithUnread, 2);
 });

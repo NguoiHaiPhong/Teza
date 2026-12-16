@@ -1,5 +1,3 @@
-//! Encrypted Google Drive backup/sync runtime, background sync loop, and Tier-2 media rehydration.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -614,9 +612,6 @@ pub(crate) async fn run_gdrive_sync_cycle(
         .map(|st| st.account.current_epoch());
     let prep = {
         let mut inner = gdrive.inner.lock().await;
-        // Subscribe to cancellation watch WHILE holding `gdrive.inner` BEFORE reading
-        // `master_key` / `uid_opt` so logout / account switch / relay toggle can never
-        // race past subscription and leave this cycle mutating a newly bound store.
         let mut cancel_rx = gdrive.cancel_tx.subscribe();
         let _ = cancel_rx.borrow_and_update();
         if !is_matching_account_epoch(app, expected_epoch) {
@@ -723,9 +718,6 @@ pub(crate) async fn run_gdrive_sync_cycle(
             }
         }
 
-        // 1. Upload pending local media blobs first so history delta immediately carries new cloud_file_ids.
-        //    Non-relay media errors are captured so history/recall/tombstone sync and cloud orphan pruning
-        //    still complete in this cycle instead of being blocked by a single failing blob.
         let mut media_err: Option<String> = None;
         if sync_media {
             let media_res: Result<(), GDriveError> = async {
@@ -934,8 +926,6 @@ pub(crate) async fn run_gdrive_sync_cycle(
             }
         }
 
-        // 2. Sync encrypted delta message history (pull unseen remote deltas + push local changes,
-        //    recalls/mutations via updated_ts, and message/thread deletion tombstones)
         if sync_history {
             if !is_matching_account_epoch(app, expected_epoch) {
                 return Ok(SyncCycleOutcome::Cancelled);
@@ -1053,8 +1043,6 @@ pub(crate) async fn run_gdrive_sync_cycle(
             }
         }
 
-        // 3. Prune unreferenced cloud media blobs queued by recall / local delete / thread delete.
-        //    Runs AFTER sync_history so remote deltas are merged before verifying zero references.
         {
             if !is_matching_account_epoch(app, expected_epoch) {
                 return Ok(SyncCycleOutcome::Cancelled);
@@ -1095,7 +1083,6 @@ pub(crate) async fn run_gdrive_sync_cycle(
                         return Err(GDriveError::RelayBlocked.to_string());
                     }
                     Err(_) => {
-                        // Best-effort cleanup; failed entries remain queued in SQLite for retry.
                     }
                 }
             }
@@ -1346,7 +1333,6 @@ pub(crate) async fn rehydrate_cloud_object<R: tauri::Runtime>(
         .filter(|s| !s.trim().is_empty())
         .ok_or(GDriveError::NotFound)?;
 
-    // Singleflight coordination per SHA-256 using watch::Receiver<bool> so Followers never miss Leader completion
     loop {
         if !is_matching_account_epoch_opt(app, expected_epoch) {
             return Err(GDriveError::NotConnected);
@@ -1413,8 +1399,6 @@ pub(crate) async fn rehydrate_cloud_object<R: tauri::Runtime>(
                     ensure_relay_disabled(relay_now)?;
                     let (master_key, initial_uid, mut cancel_rx) = {
                         let inner = gdrive.inner.lock().await;
-                        // Subscribe to cancellation watch WHILE holding `gdrive.inner` BEFORE reading
-                        // `master_key` / `uid` so logout or account switch cannot race past subscription.
                         let mut cancel_rx = gdrive.cancel_tx.subscribe();
                         let _ = cancel_rx.borrow_and_update();
                         if !is_matching_account_epoch_opt(app, expected_epoch) {
@@ -1604,7 +1588,6 @@ where
         return Err(anyhow::anyhow!("Phiên tài khoản đã thay đổi"));
     }
 
-    // Fast Tier 1 local hit check when a cloud record already knows CDN is expired
     if let Some(candidate) = lookup_cloud_candidate(store, url, kind, msg_ref).await {
         if !is_matching_account_epoch_opt(app, expected_epoch) {
             return Err(anyhow::anyhow!("Phiên tài khoản đã thay đổi"));
@@ -1785,8 +1768,6 @@ pub(crate) async fn gdrive_connect_start(
     };
     let (oauth_cfg, uid_opt, mut cancel_rx) = {
         let mut inner = state.gdrive.inner.lock().await;
-        // Subscribe to cancellation watch WHILE holding `gdrive.inner` BEFORE reading `uid`
-        // so disconnect / cancel / logout / account switch can never miss cancellation.
         let mut cancel_rx = state.gdrive.cancel_tx.subscribe();
         let _ = cancel_rx.borrow_and_update();
         if state.account.current_epoch() != auth_epoch {
@@ -1913,7 +1894,6 @@ pub(crate) async fn gdrive_connect_start(
         return Err(err_msg);
     }
 
-    // Bring Teza back to the foreground right after the browser OAuth callback completes.
     if let Some(main_win) = app.get_window("main") {
         let _ = main_win.unminimize();
         let _ = main_win.set_focus();
@@ -2026,9 +2006,6 @@ pub(crate) async fn gdrive_connect_start(
     let relay_final = state.relay_cfg.lock().await.enabled;
     check_gdrive_relay_gate(relay_final)?;
 
-    // Verify account identity, epoch, and no cancel/disconnect BEFORE persisting DPAPI-sealed
-    // tokens or storing `inner.tokens` so an account switch or disconnect mid-OAuth cannot bind
-    // the wrong account's Drive tokens.
     {
         let mut inner = state.gdrive.inner.lock().await;
         if state.account.current_epoch() != auth_epoch
@@ -2102,7 +2079,6 @@ pub(crate) async fn gdrive_disconnect(
         inner.last_error = None;
         prev_uid
     };
-    // Remove local DPAPI tokens & cached master key for active UID while leaving remote Drive backup intact
     GDriveTokens::delete_file(&state.paths.gdrive_tokens_file(stored_uid.as_deref()));
     CloudMasterKey::delete_file(&state.paths.gdrive_master_key_file(stored_uid.as_deref()));
     if session_uid != stored_uid {
@@ -2179,8 +2155,6 @@ pub(crate) async fn gdrive_unlock_vault(
 
 #[tauri::command]
 pub(crate) async fn gdrive_lock_vault(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    // #52b: Cancel active operations, clear `master_key` in RAM and delete cached master key
-    // file on disk WITHOUT disconnecting Google Drive OAuth tokens.
     state.gdrive.cancel_active_operations();
     let session_uid = {
         let sess = state.session.lock().await;
@@ -2411,7 +2385,6 @@ where
     let mut cancelled_interrupted = false;
 
     for (idx, (sha, cloud_file_id, size_bytes)) in targets.into_iter().enumerate() {
-        // #24a: Immediately abort prune on cancel signal, account epoch change, Relay toggle, or disconnect.
         if state.account.current_epoch() != expected_epoch {
             disconnected_interrupted = true;
             break;
@@ -2604,12 +2577,9 @@ pub(crate) async fn gdrive_prune_cloud_older_than(
     .await
 }
 
-/// Cooldown window for the non-fatal background `preloadconvers` call triggered after `threads_sync`
-/// so reconnects & manual syncs catch up missed messages within seconds without spamming Zalo.
 pub(crate) const PRELOAD_CONVERS_POST_SYNC_COOLDOWN: Duration = Duration::from_secs(45);
 
 fn zeroize_passphrase_string(s: &mut String) {
-    // SAFETY: Overwriting UTF-8 string bytes with NUL bytes keeps valid UTF-8 and clears RAM before drop.
     unsafe {
         for b in s.as_bytes_mut() {
             std::ptr::write_volatile(b, 0);
@@ -2781,7 +2751,6 @@ pub(crate) async fn execute_preload_convers(
         threads::preload_convers_last_seen(&sess_snapshot, &seen_targets),
     );
 
-    // Propagate session expiration cleanly from either endpoint (only if still on same account epoch).
     for err in [last_msgs_res.as_ref().err(), last_seen_res.as_ref().err()]
         .into_iter()
         .flatten()
@@ -2877,8 +2846,6 @@ pub(crate) async fn execute_preload_convers(
         dto.updated_threads, dto.inserted_messages, dto.updated_seen_threads
     );
 
-    // Best-effort bounded background refresh of recent active Group + Cloud threads so missed
-    // group messages from while offline appear automatically without clicking each group one by one.
     let recent_cloud_targets = {
         let store = state.store.lock().await;
         if state.account.current_epoch() != auth_epoch {

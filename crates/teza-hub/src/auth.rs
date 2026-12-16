@@ -1,6 +1,3 @@
-//! Constant-time Bearer token authentication, Challenge-Response group ownership verification,
-//! role-based authorization, and audit helpers for `teza-hub`.
-
 use std::fmt;
 
 use anyhow::{anyhow, Result};
@@ -57,26 +54,21 @@ impl From<DbError> for AuthError {
     }
 }
 
-/// Hash a plaintext Bearer token using SHA-256 (lowercase 64-hex).
-/// Plaintext tokens are never persisted in SQLite.
 pub fn hash_token(plaintext_token: &str) -> String {
     sha256_hex(plaintext_token.as_bytes())
 }
 
-/// Constant-time check verifying a plaintext Bearer token against a stored SHA-256 hex hash.
 pub fn verify_token_hash_constant_time(plaintext_token: &str, stored_hash_hex: &str) -> bool {
     let presented_hash = hash_token(plaintext_token);
     constant_time_sha256_eq(&presented_hash, stored_hash_hex)
 }
 
-/// Generate a cryptographically random 256-bit Bearer token with the given prefix.
 pub fn generate_secure_token(prefix: &str) -> Result<String> {
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw).map_err(|e| anyhow!("OS CSPRNG failure: {e}"))?;
     Ok(format!("{prefix}{}", URL_SAFE_NO_PAD.encode(raw)))
 }
 
-/// Generate a cryptographically random 128-bit one-time group ownership verification challenge code.
 pub fn generate_challenge_code() -> Result<String> {
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|e| anyhow!("OS CSPRNG failure: {e}"))?;
@@ -86,7 +78,6 @@ pub fn generate_challenge_code() -> Result<String> {
     ))
 }
 
-/// Safely extract a Bearer token from an HTTP `Authorization` header.
 pub fn extract_bearer_token(auth_header: Option<&str>) -> Option<&str> {
     let raw = auth_header?.trim();
     let (scheme, rest) = raw.split_once(' ')?;
@@ -103,7 +94,6 @@ pub fn extract_bearer_token(auth_header: Option<&str>) -> Option<&str> {
     Some(token)
 }
 
-/// Authenticate a request using `Authorization: Bearer <token>` against hashed tokens in `hub_users`.
 pub fn authenticate_bearer(
     db: &HubDb,
     auth_header: Option<&str>,
@@ -121,7 +111,6 @@ pub fn authenticate_bearer(
     }
 }
 
-/// Bootstrap the system admin account when `admin_bootstrap_token` is configured.
 pub fn bootstrap_admin_if_configured(db: &HubDb, cfg: &HubConfig) -> Result<Option<HubUser>> {
     let Some(ref token) = cfg.admin_bootstrap_token else {
         return Ok(None);
@@ -139,7 +128,6 @@ pub fn bootstrap_admin_if_configured(db: &HubDb, cfg: &HubConfig) -> Result<Opti
     Ok(Some(user))
 }
 
-/// Check whether `user` holds Group Admin privileges for `group`.
 pub fn is_group_admin(user: &HubUser, group: Option<&HubGroup>, auth_mode: AuthMode) -> bool {
     if user.is_system_admin {
         return true;
@@ -153,9 +141,6 @@ pub fn is_group_admin(user: &HubUser, group: Option<&HubGroup>, auth_mode: AuthM
     }
 }
 
-/// Check whether `user` is an authorized member of `group_id`.
-/// System admins, verified group owner, and group admins are implicitly members;
-/// regular users MUST be explicitly listed in `group_members`.
 pub fn is_group_member(
     db: &HubDb,
     user: &HubUser,
@@ -169,8 +154,6 @@ pub fn is_group_member(
     Ok(db.is_explicit_group_member(group_id, &user.uid)?)
 }
 
-/// Check whether `user` is permitted to initiate a group verification challenge.
-/// Already-verified groups can only be re-challenged by existing group admins or a system admin.
 pub fn can_initiate_group_challenge(
     user: &HubUser,
     group: Option<&HubGroup>,
@@ -190,8 +173,6 @@ pub struct IssuedChallenge {
     pub expires_at: i64,
 }
 
-/// Create a 1-time group ownership verification challenge (storing only SHA-256 hash + requester UID)
-/// and record an Audit Log entry.
 pub fn issue_group_challenge(
     db: &HubDb,
     actor: &HubUser,
@@ -249,7 +230,6 @@ pub fn issue_group_challenge(
     })
 }
 
-/// Verify and consume a 1-time group challenge, promoting owner/admins and writing an Audit Log entry.
 #[allow(clippy::too_many_arguments)]
 pub fn complete_group_challenge_verification(
     db: &HubDb,
@@ -340,7 +320,6 @@ pub fn complete_group_challenge_verification(
     }
 }
 
-/// Create a user in `hub_users` storing only the SHA-256 hash of its token; returns `(HubUser, plaintext_token)`.
 pub fn provision_user(
     db: &HubDb,
     actor: &HubUser,

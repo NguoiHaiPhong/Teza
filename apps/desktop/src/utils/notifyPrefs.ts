@@ -114,7 +114,6 @@ export function saveNotifyPrefs(prefs: NotificationPrefs): void {
     const clean = normalizeNotifyPrefs(prefs);
     localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(clean));
   } catch {
-    // Ignore storage quota errors
   }
 }
 
@@ -164,14 +163,6 @@ export function isMessageMentioningMe(
   return false;
 }
 
-/**
- * Decide whether an incoming message should trigger a notification/sound/buzz.
- *
- * - `is_live === true` (real-time server push) always qualifies regardless of local PC clock drift
- *   (critical on offline intranet Relay workstations without NTP).
- * - `is_live === false` (duplicate or already-read message) is always suppressed.
- * - Otherwise falls back to a recency window compensated by the observed server clock offset.
- */
 export function isMessageRecentForNotification(
   msg: Pick<MessageDto, "ts" | "is_live">,
   nowMs = Date.now(),

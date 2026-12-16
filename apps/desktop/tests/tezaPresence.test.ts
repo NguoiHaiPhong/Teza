@@ -37,17 +37,14 @@ test("applyTezaClientIdWatermark and generateStableClientId align cleanly and re
   assert.equal(tagged % TEZA_CLIENT_ID_MOD, TEZA_CLIENT_ID_TAG);
   assert.equal(hasTezaClientIdWatermark(String(tagged)), true);
 
-  // Disabled opt-out never emits the watermark residue
   const untagged = applyTezaClientIdWatermark(tagged, false);
   assert.equal(untagged, tagged + 1);
   assert.equal(hasTezaClientIdWatermark(String(untagged)), false);
 
-  // Reject malformed / short IDs
   assert.equal(hasTezaClientIdWatermark(""), false);
   assert.equal(hasTezaClientIdWatermark("577"), false);
   assert.equal(hasTezaClientIdWatermark("123456789012a"), false);
 
-  // generateStableClientId keeps monotonicity and obeys watermark option
   const idA = generateStableClientId(1_850_000_000_000, { watermark: true });
   const idB = generateStableClientId(1_850_000_000_000, { watermark: true });
   const idC = generateStableClientId(1_850_000_000_000, { watermark: false });
@@ -67,7 +64,6 @@ test("observeMessagesForTezaPeers confirms explicit Teza signals immediately and
   const tag2 = String(applyTezaClientIdWatermark(1_796_870_010_000, true));
   const plain1 = String(applyTezaClientIdWatermark(1_796_870_002_000, false));
 
-  // 1) Explicit signatures confirm immediately on first message (BUZZ, XML table, MiniApp)
   const res1 = observeMessagesForTezaPeers(
     [
       {
@@ -110,7 +106,6 @@ test("observeMessagesForTezaPeers confirms explicit Teza signals immediately and
         is_outgoing: false,
         is_recalled: false,
       },
-      // Single watermarked message from 20004 must NOT falsely confirm yet
       {
         msg_id: "m-wm-1",
         cli_msg_id: tag1,
@@ -134,7 +129,6 @@ test("observeMessagesForTezaPeers confirms explicit Teza signals immediately and
   assert.equal(peers["20003"]?.source, "miniapp");
   assert.equal(peers["20004"], undefined);
 
-  // Duplicate delivery of m-wm-1 still does not falsely confirm
   const resDup = observeMessagesForTezaPeers(
     [
       {
@@ -155,7 +149,6 @@ test("observeMessagesForTezaPeers confirms explicit Teza signals immediately and
   assert.equal(resDup.changed, false);
   assert.equal(peers["20004"], undefined);
 
-  // 2nd distinct watermarked message from 20004 confirms Teza via client_id
   const res2 = observeMessagesForTezaPeers(
     [
       {
@@ -195,7 +188,6 @@ test("LAN peers take priority as lan_online and remain remembered as passive_see
   assert.equal(onlineStatus?.mode, "lan_online");
   assert.equal(onlineStatus?.appVersion, "0.14.12");
 
-  // Peer leaves LAN -> still remembered passively
   const offlineStatus = resolveTezaPeerStatus("30001", {}, merged.peers);
   assert.equal(offlineStatus?.mode, "passive_seen");
   assert.equal(offlineStatus?.source, "lan");

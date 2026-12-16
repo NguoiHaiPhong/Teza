@@ -26,11 +26,6 @@ export type QuickMessageValidationResult =
         | "body_too_long";
     };
 
-/**
- * Detects an active `/shortcut` quick-message trigger at the start of the draft
- * or start of the current line (immediately after `\n`), when the caret is inside
- * the `/keyword` token with no whitespace or secondary `/` between `/` and caret.
- */
 export function detectSlashQuery(text: string, caretPos: number): SlashQueryMatch | null {
   if (!text || caretPos <= 0) return null;
   const boundedCaret = Math.max(0, Math.min(caretPos, text.length));
@@ -56,9 +51,6 @@ export function detectSlashQuery(text: string, caretPos: number): SlashQueryMatc
   };
 }
 
-/**
- * Normalizes a quick message keyword by trimming whitespace and stripping leading `/`.
- */
 export function normalizeQuickMessageKeyword(raw: string): string {
   return (raw || "").trim().replace(/^\/+/, "").trim();
 }
@@ -89,10 +81,6 @@ export function validateQuickMessageInput(
   return { ok: true, keyword, title };
 }
 
-/**
- * Accent-insensitive `%%` substring search across quick messages (`keyword` and `title`),
- * ranking exact `keyword` > prefix `keyword` > substring `keyword` > `title` matches.
- */
 export function filterQuickMessages(
   items: readonly QuickMessageItemDto[],
   rawQuery: string,
@@ -138,9 +126,6 @@ export function filterQuickMessages(
   return scored.map((entry) => entry.item);
 }
 
-/**
- * Returns the best preview/send image URL for a quick message item, if any.
- */
 export function getQuickMessageImageUrl(item: QuickMessageItemDto): string | null {
   if (!item?.media_items || item.media_items.length === 0) return null;
   for (const m of item.media_items) {
@@ -157,9 +142,6 @@ export function getQuickMessageImageUrl(item: QuickMessageItemDto): string | nul
   return null;
 }
 
-/**
- * Returns the best compact thumbnail URL for quick message lists/popovers.
- */
 export function getQuickMessageThumbUrl(item: QuickMessageItemDto): string | null {
   if (!item?.media_items || item.media_items.length === 0) return null;
   for (const m of item.media_items) {
@@ -176,10 +158,6 @@ export function getQuickMessageThumbUrl(item: QuickMessageItemDto): string | nul
   return null;
 }
 
-/**
- * Replaces the matched `/query` token in `draft` with the selected template text
- * and returns the updated draft + caret position.
- */
 export function applyQuickMessageSelection(
   draft: string,
   match: SlashQueryMatch,

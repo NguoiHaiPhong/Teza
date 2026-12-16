@@ -300,7 +300,6 @@ export function StickerStoreModal({
           border: "1px solid var(--border-subtle)",
         }}
       >
-        {/* Header */}
         <div
           className="flex items-center justify-between gap-3 px-4 py-3"
           style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -373,9 +372,7 @@ export function StickerStoreModal({
           </div>
         )}
 
-        {/* Body: 2-pane split */}
         <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
-          {/* Left: Pack search + list */}
           <div
             className="flex h-48 shrink-0 flex-col border-b sm:h-auto sm:w-[270px] sm:border-b-0 sm:border-r"
             style={{ borderColor: "var(--border-subtle)" }}
@@ -506,7 +503,6 @@ export function StickerStoreModal({
             </div>
           </div>
 
-          {/* Right: Pack details & animated stickers preview */}
           <div className="flex min-h-0 flex-1 flex-col">
             {selectedCateId === null ? (
               <div

@@ -516,7 +516,6 @@ export function ReplyThreadPanel({
         </div>
       </header>
 
-      {/* Pinned Root Message Banner */}
       <div
         className="shrink-0 px-6 py-3"
         style={{
@@ -570,7 +569,6 @@ export function ReplyThreadPanel({
         </div>
       </div>
 
-      {/* Thread Replies Stream */}
       <div
         ref={listContainerRef}
         onCopy={(e) => {
@@ -701,7 +699,6 @@ export function ReplyThreadPanel({
         <div ref={listBottomRef} />
       </div>
 
-      {/* Full Composer inside Thread (text + emoji/stickers + images/files + @mention + buzz) */}
       <Composer
         threadKey={`${rootMessage.thread_id}:thread:${rootMessage.msg_id}`}
         replyTo={

@@ -1,6 +1,3 @@
-//! `teza-app://` custom URI protocol parser, MIME resolver, HTML SDK bootstrap injector,
-//! strict sandbox CSP builder, and asset resolver (`_sdk/*`, `builtin/*`, `app/*`, `_draft/*`).
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,16 +13,8 @@ pub const TEZA_APP_SCHEME: &str = "teza-app";
 pub const TEZA_APP_DEFAULT_SDK_ORIGIN: &str = "http://teza-app.localhost";
 pub const TEZA_APP_DEFAULT_SDK_SCRIPT_URL: &str = "http://teza-app.localhost/_sdk/teza-sdk.js";
 
-/// Strict Content-Security-Policy for HTML / JS / CSS Mini App documents.
-///
-/// Key invariants:
-/// - `connect-src 'none'` (blocks direct fetch/XHR/WebSocket/EventSource/sendBeacon)
-/// - `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`
-/// - Zero external `http://` or `https://` origins (only `teza-app.localhost` / `teza-app:`)
-/// - Zero `'unsafe-eval'`
 pub const MINIAPP_HTML_CSP: &str = "default-src 'self' http://teza-app.localhost https://teza-app.localhost teza-app: data: blob:; script-src 'self' http://teza-app.localhost https://teza-app.localhost teza-app: 'unsafe-inline'; style-src 'self' http://teza-app.localhost https://teza-app.localhost teza-app: 'unsafe-inline'; img-src 'self' http://teza-app.localhost https://teza-app.localhost teza-app: data: blob:; font-src 'self' http://teza-app.localhost https://teza-app.localhost teza-app: data:; connect-src 'none'; frame-src 'none'; worker-src 'none'; child-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
 
-/// Ultra-strict CSP for non-HTML static assets (especially SVG files).
 pub const MINIAPP_ASSET_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +43,6 @@ pub struct ParsedMiniAppRequest {
     pub sdk_origin: String,
 }
 
-/// Complete HTTP-style response emitted by `MiniAppProtocolResolver`.
 #[derive(Debug, Clone)]
 pub struct MiniAppProtocolResponse {
     pub status: u16,
@@ -113,7 +101,6 @@ impl MiniAppProtocolResponse {
             .map(|(_, v)| v.as_str())
     }
 
-    /// Converts directly into a `tauri::http::Response<Vec<u8>>` for `register_asynchronous_uri_scheme_protocol`.
     pub fn into_tauri_response(self) -> tauri::http::Response<Vec<u8>> {
         let mut builder = tauri::http::Response::builder().status(self.status);
         for (k, v) in &self.headers {
@@ -130,7 +117,6 @@ impl MiniAppProtocolResponse {
     }
 }
 
-/// Builds the strict CSP header value for a given content type.
 pub fn build_strict_csp_header(is_html: bool) -> &'static str {
     if is_html {
         MINIAPP_HTML_CSP
@@ -139,7 +125,6 @@ pub fn build_strict_csp_header(is_html: bool) -> &'static str {
     }
 }
 
-/// Resolves an HTTP `Content-Type` header from a Mini App asset path extension.
 pub fn resolve_mime_type(path: &str) -> &'static str {
     let lower = path.trim().to_ascii_lowercase();
     if lower.ends_with(".html") || lower.ends_with(".htm") {
@@ -173,8 +158,6 @@ pub fn resolve_mime_type(path: &str) -> &'static str {
     }
 }
 
-/// Parses a `teza-app://` (or Windows WebView2 `http(s)://teza-app.localhost/...`) URI
-/// into a validated `ParsedMiniAppRequest`.
 pub fn parse_teza_app_uri(raw_uri: &str) -> Result<ParsedMiniAppRequest> {
     let trimmed = raw_uri.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
@@ -203,7 +186,6 @@ pub fn parse_teza_app_uri(raw_uri: &str) -> Result<ParsedMiniAppRequest> {
         }
         ("https://teza-app.localhost".to_string(), rest.to_string())
     } else if let Some(rest) = before_query.strip_prefix("teza-app://") {
-        // Handle both `teza-app://localhost/_sdk/...` and `teza-app://_sdk/...`
         let trimmed_rest = rest.trim_start_matches('/');
         if let Some(after_local) = trimmed_rest.strip_prefix("localhost/") {
             (
@@ -279,7 +261,6 @@ fn parse_route_segments(clean_path: &str) -> Result<MiniAppProtocolRoute> {
             })
         }
         other => {
-            // Shorthand `teza-app://<app_id>/<asset_path>` maps to Installed.
             validate_app_id(other)?;
             let asset_raw = if rest.is_empty() { "index.html" } else { rest };
             let asset_path = validate_relative_asset_path(asset_raw)?;
@@ -360,15 +341,11 @@ fn percent_decode_strict(input: &str) -> Result<String> {
     String::from_utf8(out).map_err(|_| anyhow!("URI không phải UTF-8 hợp lệ"))
 }
 
-/// Injects the Teza channel token and frozen SDK `<script>` bootstrap into an HTML document,
-/// and rewrites `teza-app://_sdk/` links to the active protocol origin (e.g. `http://teza-app.localhost/_sdk/`).
 pub fn inject_html_bootstrap(html: &str, channel_token: &str, sdk_script_url: &str) -> String {
     let sdk_origin = sdk_script_url
         .strip_suffix("/_sdk/teza-sdk.js")
         .unwrap_or(TEZA_APP_DEFAULT_SDK_ORIGIN);
 
-    // Rewrite `teza-app://_sdk/` references so `<link href="teza-app://_sdk/teza-ui.css">`
-    // works identically on Windows WebView2 (`http://teza-app.localhost`) and macOS/Linux.
     let rewritten = html.replace("teza-app://_sdk/", &format!("{sdk_origin}/_sdk/"));
 
     let escaped_token = serde_json::to_string(channel_token)
@@ -406,7 +383,6 @@ fn find_head_open_tag_end(html: &str) -> Option<usize> {
             break;
         };
         let pos = i + lt_rel;
-        // Skip HTML comments (`<!-- ... -->`) so a commented `<head>` cannot trap injected SDK bootstrap.
         if lower[pos..].starts_with("<!--") {
             let end_rel = lower[pos + 4..].find("-->")?;
             i = pos + 4 + end_rel + 3;
@@ -429,8 +405,6 @@ fn find_head_open_tag_end(html: &str) -> Option<usize> {
     None
 }
 
-/// Resolves and serves `teza-app://` protocol requests from embedded SDK, built-ins,
-/// installed app directories, and isolated AI draft workspaces.
 #[derive(Debug, Clone)]
 pub struct MiniAppProtocolResolver {
     installed_apps_dir: PathBuf,
@@ -460,7 +434,6 @@ impl MiniAppProtocolResolver {
         &self.drafts
     }
 
-    /// Resolves a `teza-app://` URI and produces a security-hardened `MiniAppProtocolResponse`.
     pub fn resolve_request(
         &self,
         uri: &str,
@@ -645,7 +618,6 @@ mod tests {
             }
         );
 
-        // Traversal, host-prefix spoof & malformed URI rejections
         for bad in [
             "http://teza-app.localhostevil.com/index.html",
             "https://teza-app.localhost.attacker.example/index.html",
@@ -672,7 +644,6 @@ mod tests {
         ));
         assert!(injected.contains(r#"href="http://teza-app.localhost/_sdk/teza-ui.css""#));
 
-        // Commented `<head>` must be skipped so injected bootstrap never lands inside an HTML comment (P0-2).
         let commented_head = r#"<!doctype html><!-- <head>fake</head> --><html><head><title>Real</title></head><body>Hi</body></html>"#;
         let injected_comment = inject_html_bootstrap(
             commented_head,
@@ -683,12 +654,10 @@ mod tests {
         let token_pos = injected_comment.find("window.__TEZA_CHANNEL_TOKEN__").unwrap();
         assert!(token_pos > comment_end, "bootstrap must be injected after HTML comment");
 
-        // CSP locks down frames and workers in addition to connect-src (P0-2).
         assert!(MINIAPP_HTML_CSP.contains("connect-src 'none'"));
         assert!(MINIAPP_HTML_CSP.contains("frame-src 'none'"));
         assert!(MINIAPP_HTML_CSP.contains("worker-src 'none'"));
 
-        // Script breakout attempt in token is safely escaped.
         let safe = inject_html_bootstrap(raw_html, "</script><script>alert(1)", TEZA_APP_DEFAULT_SDK_SCRIPT_URL);
         assert!(!safe.contains("</script><script>alert(1)"));
         assert!(safe.contains("<\\/script>"));
@@ -699,7 +668,6 @@ mod tests {
         let data_dir = unique_temp_dir("resolver");
         let resolver = MiniAppProtocolResolver::from_data_dir(&data_dir);
 
-        // 1. SDK asset
         let sdk_resp = resolver.resolve_request("http://teza-app.localhost/_sdk/teza-sdk.js", None);
         assert_eq!(sdk_resp.status, 200);
         assert_eq!(sdk_resp.header("x-content-type-options"), Some("nosniff"));
@@ -707,7 +675,6 @@ mod tests {
         assert!(csp.contains("connect-src 'none'"));
         assert!(csp.contains("object-src 'none'"));
 
-        // 2. Builtin HTML with injected token
         let builtin_resp = resolver.resolve_request(
             &format!("http://teza-app.localhost/builtin/{BUILTIN_ID_THREAD_NOTES}/index.html?token=session_tok_99"),
             None,
@@ -718,7 +685,6 @@ mod tests {
         assert!(body.contains("window.__TEZA_CHANNEL_TOKEN__=\"session_tok_99\""));
         assert!(body.contains("http://teza-app.localhost/_sdk/teza-sdk.js"));
 
-        // 3. Installed app asset
         let inst_dir = resolver.installed_apps_dir().join("vn.teza.custom");
         fs::create_dir_all(&inst_dir).unwrap();
         fs::write(inst_dir.join("index.html"), "<html><head></head><body>Custom</body></html>").unwrap();
@@ -729,7 +695,6 @@ mod tests {
         assert_eq!(inst_resp.status, 200);
         assert!(String::from_utf8(inst_resp.body).unwrap().contains("inst_tok_42"));
 
-        // 4. Draft preview asset
         resolver
             .drafts()
             .write_draft_file("demo-draft", "index.html", "<html><head></head><body>Draft</body></html>")
@@ -741,7 +706,6 @@ mod tests {
         assert_eq!(draft_resp.status, 200);
         assert!(String::from_utf8(draft_resp.body).unwrap().contains("draft_tok_77"));
 
-        // 5. SVG gets non-HTML ultra-strict CSP
         let svg_resp = resolver.resolve_request(
             &format!("http://teza-app.localhost/builtin/{BUILTIN_ID_THREAD_NOTES}/icon.svg"),
             None,

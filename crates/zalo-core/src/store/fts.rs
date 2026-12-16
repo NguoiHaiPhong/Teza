@@ -8,11 +8,6 @@ use crate::chat::{
     MessageDto,
 };
 
-/// Lifecycle state for the FTS5 search index.
-///
-/// With SQLite3MultipleCiphers page-level encryption, `hist.messages_fts` lives
-/// persistently encrypted on disk inside `<uid>_history_v5.db`, so FTS5 is
-/// immediately `Ready` at startup with zero warmup scan and zero duplicate RAM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FtsWarmupStatus {
     Pending = 0,
@@ -20,8 +15,6 @@ pub enum FtsWarmupStatus {
     Ready = 2,
 }
 
-/// Atomically upsert a message's normalized searchable text into persistent
-/// on-disk `hist.messages_fts`, keyed by `hist.messages.rowid` for O(log N) updates.
 pub(super) fn fts_upsert_row_in_tx(
     tx: &Transaction<'_>,
     thread_id: &str,
@@ -47,9 +40,6 @@ pub(super) fn fts_upsert_row_in_tx(
     Ok(())
 }
 
-/// Remove a single message's entry from persistent on-disk `hist.messages_fts`.
-/// MUST be invoked BEFORE deleting the corresponding row from `hist.messages` so
-/// the O(log N) primary-key `rowid` lookup succeeds.
 pub(super) fn fts_delete_row_in_tx(
     tx: &Transaction<'_>,
     thread_id: &str,
@@ -66,8 +56,6 @@ pub(super) fn fts_delete_row_in_tx(
     Ok(())
 }
 
-/// Remove every FTS5 entry belonging to `thread_id`.
-/// MUST be invoked BEFORE deleting rows from `hist.messages` for `thread_id`.
 pub(super) fn fts_delete_thread_in_tx(tx: &Transaction<'_>, thread_id: &str) -> Result<()> {
     let rowids: Vec<i64> = {
         let mut stmt =
@@ -87,7 +75,6 @@ pub(super) fn fts_delete_thread_in_tx(tx: &Transaction<'_>, thread_id: &str) -> 
     Ok(())
 }
 
-/// Rebuild persistent on-disk `hist.messages_fts` from `hist.messages` inside a transaction.
 pub(super) fn fts_rebuild_on_disk_in_tx(
     tx: &Transaction<'_>,
     cipher: &DbCipher,
@@ -142,14 +129,10 @@ pub(super) fn fts_rebuild_on_disk_in_tx(
 }
 
 impl MessageStore {
-    /// Persistent on-disk encrypted FTS5 is immediately ready on open (0 ms warmup).
-    /// Retained for API compatibility; always returns `false` since no background scan is needed.
     pub fn spawn_background_fts_warmup(&self) -> bool {
         false
     }
 
-    /// Persistent on-disk encrypted FTS5 is immediately ready on open (0 ms warmup).
-    /// Retained for API compatibility; always returns `false`.
     pub fn spawn_background_fts_warmup_delayed(&self, _initial_delay: std::time::Duration) -> bool {
         false
     }
@@ -205,9 +188,6 @@ impl MessageStore {
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut ranked: Vec<(i64, String, String)> = Vec::new();
 
-        // 1. Fast on-disk encrypted FTS5 prefix query for Latin/Vietnamese and word-initial hits.
-        //    Join `hist.messages` to exclude expired TTL messages BEFORE `LIMIT` so expired rows
-        //    neither leak nor consume result slots.
         let fts_tokens: Vec<String> = raw_tokens.iter().map(|t| format!("\"{t}\"*")).collect();
         let fts_query = fts_tokens.join(" ");
         {
@@ -240,11 +220,6 @@ impl MessageStore {
             }
         }
 
-        // 2. Run `INSTR` substring / Korean Choseong fallback scan only when needed:
-        //    - Korean Choseong or CJK/Hangul tokens (agglutinative compounds without spaces), or
-        //    - FTS5 prefix hits did not yet fill `safe_limit` (sparse queries / mid-word Latin substrings).
-        //    Skipping redundant full-table `INSTR` scans when FTS5 already saturated `safe_limit`
-        //    cuts search latency on large encrypted vaults from ~2.2s down to <20ms.
         let needs_substring_scan =
             has_choseong_token || has_cjk_or_hangul_token || ranked.len() < safe_limit;
         if !raw_tokens.is_empty() && needs_substring_scan {
@@ -368,14 +343,10 @@ impl MessageStore {
         Ok(results)
     }
 
-    /// Accent-insensitive full-text search across persistent on-disk encrypted FTS5 (`Ctrl+K`),
-    /// combining FTS5 prefix search with Hangul/CJK substring and Korean Choseong matching.
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
         Self::search_messages_with_conn(&self.conn, &self.cipher, query, limit)
     }
 
-    /// Deep FTS5 + metadata search scoped to a single thread, supporting optional keyword query,
-    /// sender ID filter, date range (`from_ts`..=`to_ts` ms), and minimum urgency level (`1`/`2`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn search_thread_messages_with_conn(
         conn: &Connection,
@@ -476,8 +447,6 @@ impl MessageStore {
             true
         };
 
-        // Case 1: No keyword tokens — scan thread rows directly with ts/urgency/TTL/sender SQL filters
-        // BEFORE `LIMIT` so busy groups never lose matching messages from less-active senders.
         if raw_tokens.is_empty() {
             if sql_can_filter_sender {
                 let mut sql = String::from(
@@ -528,8 +497,6 @@ impl MessageStore {
                 return Ok(results);
             }
 
-            // Legacy v4 row-encrypted DB with non-"me" sender filter: paginate through the thread
-            // by `(ts, msg_id)` keyset until `safe_limit` matches are found or the thread ends.
             let batch_size = (safe_limit * 4).clamp(250, 1000);
             let mut results = Vec::new();
             let mut cursor: Option<(i64, String)> = None;
@@ -593,9 +560,6 @@ impl MessageStore {
             return Ok(results);
         }
 
-        // Case 2: Keyword search scoped to `thread_id` via persistent encrypted FTS5 (+ substring/Choseong fallback).
-        // Join `hist.messages m` in SQL so `is_recalled`, TTL expiry, `from_ts`/`to_ts`, `urgency`,
-        // and `sender_filter` are evaluated BEFORE `LIMIT`.
         let mut seen: HashSet<String> = HashSet::new();
         let mut ranked: Vec<(i64, String)> = Vec::new();
 

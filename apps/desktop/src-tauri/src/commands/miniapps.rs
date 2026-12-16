@@ -1,7 +1,3 @@
-//! Tauri IPC commands, `teza-app://` protocol handler, `MiniAppManager`,
-//! permission-gated RPC dispatcher, SSRF-safe Relay-aware `net.fetch` proxy,
-//! and zero-server group storage integration (`ZaloNativeDriver` & `SharedFolderDriver`).
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
@@ -123,10 +119,6 @@ pub(crate) fn find_builtin_seed(app_id: &str) -> Option<(MiniAppManifest, String
         .find(|s| s.app_id == app_id)
         .map(|s| (s.manifest.clone(), s.sha256.clone(), s.manifest_json.clone()))
 }
-
-// ============================================================================
-// Public DTOs (Exact Contract with Frontend `types.ts` & `bridge.ts`)
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MiniAppInstallDto {
@@ -285,10 +277,6 @@ pub struct MiniAppToastEvent {
     pub tone: String,
 }
 
-// ============================================================================
-// Session Manager (`MiniAppManager`) & `teza-app://` Protocol Handler
-// ============================================================================
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MiniAppSessionRouteKind {
     Builtin,
@@ -309,10 +297,8 @@ pub struct MiniAppActiveSession {
     pub draft_id: Option<String>,
     pub manifest: MiniAppManifest,
     pub route_kind: MiniAppSessionRouteKind,
-    /// Verified in-memory files for installed/group/pending `.teza-app` packages (TOCTOU & tamper proof).
     pub package_files: Option<Arc<BTreeMap<String, Vec<u8>>>>,
     pub created_at_ms: i64,
-    /// Ephemeral per-session storage used strictly when `is_sandbox_preview == true`.
     pub sandbox_local_kv: HashMap<(String, String), Value>,
     pub sandbox_group_db: HashMap<(String, String), GroupDbRecord>,
 }
@@ -641,10 +627,6 @@ impl MiniAppManager {
         map.contains_key(sid)
     }
 
-    /// Rewrites session-scoped `/app/<sid>/<app_id>/<rel_path>` URIs into canonical
-    /// `/app/<app_id>/<rel_path>` form while returning the extracted `<sid>` so relative
-    /// subresource loads (`app.js`, `style.css`, etc.) stay strictly bound to their session.
-    /// Legacy `/app/<app_id>/<rel_path>` URIs are left untouched (`(None, None)`).
     fn rewrite_session_scoped_app_uri(&self, raw_uri: &str) -> (Option<String>, Option<String>) {
         let trimmed = raw_uri.trim();
         let (before_frag, frag_opt) = match trimmed.split_once('#') {
@@ -681,9 +663,6 @@ impl MiniAppManager {
         if validate_app_id(seg2).is_err() {
             return (None, None);
         }
-        // Disambiguate `/app/<sid>/<app_id>/<rel_path>` from legacy `/app/<app_id>/<dir>/<file>`:
-        // treat `seg1` as `<sid>` only if it is an active session ID OR cannot be a valid `app_id`
-        // (e.g. `ma_<hex>` contains `_`, which `validate_app_id` strictly forbids).
         let seg1_is_session = self.has_session_id(seg1) || validate_app_id(seg1).is_err();
         if !seg1_is_session {
             return (None, None);
@@ -714,10 +693,6 @@ impl MiniAppManager {
         app_id: &str,
     ) -> Option<Arc<BTreeMap<String, Vec<u8>>>> {
         let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        // Prefer the newest active non-sandbox Installed/GroupPackage session for `app_id`
-        // carrying SHA-256-verified in-memory files (never fall back to unverified disk
-        // directories, and strictly exclude `is_sandbox_preview` / `is_draft_preview` sessions
-        // so an untrusted pending preview can NEVER serve assets to a live approved session).
         map.values()
             .filter(|s| {
                 matches!(
@@ -731,16 +706,6 @@ impl MiniAppManager {
             .and_then(|s| s.package_files.clone())
     }
 
-    /// Resolves a `teza-app://` or `http(s)://teza-app.localhost/...` protocol request.
-    ///
-    /// Security invariants:
-    /// - NEVER trusts `?token=` query params from the request URI (always strips query string).
-    /// - Supports session-scoped `/app/<sid>/<app_id>/<rel_path>` paths so relative subresources
-    ///   stay strictly pinned to their originating session (preventing sandbox-to-live confusion).
-    /// - Injects `channel_token` into HTML documents ONLY when `<sid>` (path or `?sid=`) matches an
-    ///   active session whose route (`app_id` / `draft_id` / `route_kind`) strictly matches the URI.
-    /// - Returns `403 Forbidden` for HTML documents missing a valid matching `sid` or conflicting IDs.
-    /// - Always applies `MINIAPP_HTML_CSP` / `MINIAPP_ASSET_CSP` + `X-Content-Type-Options: nosniff`.
     pub fn resolve_protocol_request(
         &self,
         method_is_get_or_head: bool,
@@ -859,8 +824,6 @@ impl MiniAppManager {
                     }
                 } else {
                     let verified_files = if let Some(explicit_sid) = sid.as_deref() {
-                        // Explicit session ID (`/app/<sid>/<app_id>/...` or `?sid=<sid>`):
-                        // strictly pin to that exact session; never fall back to another session.
                         self.find_matching_session_for_route(Some(explicit_sid), &parsed.route)
                             .and_then(|s| s.package_files)
                     } else {
@@ -1060,10 +1023,6 @@ fn verify_unpacked_dir_matches_package(
     Ok(())
 }
 
-// ============================================================================
-// Group Role & DTO Mapping Helpers
-// ============================================================================
-
 async fn resolve_group_context(
     state: &AppState,
     group_id: &str,
@@ -1182,7 +1141,6 @@ pub(crate) fn build_install_list(store: &MessageStore) -> Result<Vec<MiniAppInst
     for seed in cached_builtin_seeds() {
         let override_row = by_id.remove(&seed.app_id);
         if let Some(row) = override_row {
-            // Surface legitimate official non-builtin upgrades with their real version/sha256/manifest/source.
             let upgraded_manifest = (row.source != "builtin")
                 .then(|| MiniAppManifest::parse_and_validate(&row.manifest_json).ok())
                 .flatten();
@@ -1254,10 +1212,6 @@ pub(crate) fn build_install_list(store: &MessageStore) -> Result<Vec<MiniAppInst
     }
     Ok(out)
 }
-
-// ============================================================================
-// 16 Tauri Commands (`miniapp_*`)
-// ============================================================================
 
 #[tauri::command]
 pub(crate) async fn miniapp_list_installed(
@@ -1370,8 +1324,6 @@ fn uninstall_miniapp_record_in_store(
         let existing = store
             .get_miniapp_install(clean_id)
             .map_err(|e| e.to_string())?;
-        // Built-in seeds cannot be uninstalled, but a non-builtin upgrade override row CAN be uninstalled
-        // to roll back cleanly to the bundled built-in seed (preserving local KV data).
         if !existing.is_some_and(|r| r.source != "builtin") {
             return Ok(false);
         }
@@ -1389,7 +1341,6 @@ fn set_miniapp_enabled_in_store(
     clean_id: &str,
     enabled: bool,
 ) -> Result<Option<MiniAppInstallDto>, String> {
-    // Preserve any persisted non-builtin override row (e.g. signed official Store upgrade of a builtin ID).
     let has_non_builtin_override = store
         .get_miniapp_install(clean_id)
         .map_err(|e| e.to_string())?
@@ -1589,7 +1540,6 @@ pub(crate) async fn miniapp_open_session(
     let session_id = format!("ma_{}", &sid_entropy[..24]);
     let origin = protocol_origin();
 
-    // Case 1: AI Draft Sandbox Preview
     if let Some(did) = clean_draft_id {
         validate_draft_id(&did).map_err(|e| e.to_string())?;
         let drafts = state.miniapps.drafts().clone();
@@ -1642,7 +1592,6 @@ pub(crate) async fn miniapp_open_session(
     let clean_app_id = app_id.trim().to_string();
     validate_app_id(&clean_app_id).map_err(|e| e.to_string())?;
 
-    // Case 2: Group Mini App (Approved live run OR Admin Sandbox Preview of pending/approved binding)
     if let Some(gid) = clean_group_id.clone() {
         let (bindings, driver_cfg) = {
             let store = state.store.lock().await;
@@ -1859,9 +1808,6 @@ pub(crate) async fn miniapp_open_session(
                 url,
             )
         } else {
-            // Auto-fetch the exact approved `(app_id, version, sha256)` package from enabled
-            // Store sources (e.g. Official GitHub Store `NguoiHaiPhong/teza-miniapps`), verifying
-            // SHA-256 + Minisign Ed25519 + static linter, then cache locally for offline launches.
             let root = state.paths.root.clone();
             let (sources, tokens_by_origin) = tokio::task::spawn_blocking(move || {
                 (
@@ -1923,8 +1869,6 @@ pub(crate) async fn miniapp_open_session(
                 binding.package_path.trim().is_empty()
                     && compare_semver(&m.version, &binding.version) != std::cmp::Ordering::Less
             }) {
-                // Safe offline fallback / transparent upgrade ONLY when embedded built-in is >=
-                // the approved version (never silently downgrades a newer GitHub Store version).
                 if !verify_sha256_hex(&builtin_sha, &binding.sha256)
                     || binding.version != manifest.version
                 {
@@ -2003,7 +1947,6 @@ pub(crate) async fn miniapp_open_session(
         });
     }
 
-    // Case 3: Builtin Personal/Standalone Mini App (unless superseded by a Store/local upgrade)
     let has_non_builtin_override = {
         let store = state.store.lock().await;
         store
@@ -2066,7 +2009,6 @@ pub(crate) async fn miniapp_open_session(
         }
     }
 
-    // Case 4: Installed Local / AI Draft / Store Mini App (verify SHA-256 tamper lock!)
     let installed = {
         let store = state.store.lock().await;
         store
@@ -2141,15 +2083,6 @@ pub(crate) async fn miniapp_close_session(
     Ok(state.miniapps.remove_session(&session_id))
 }
 
-/// Resolve the authoritative active `thread_id` for a Mini App RPC call.
-///
-/// Priority order:
-/// 1. Group-scoped Mini Apps (`session_group_id` present) are strictly pinned to their group.
-/// 2. Trusted Host-supplied `host_thread_id` (from React `MiniAppFrame`, reflecting the live
-///    selected conversation even when unread, full-screen, or compact-obscured). An explicit
-///    empty string `Some("")` means the Host has no active conversation selected and must NOT
-///    fall back to a stale `session_thread_id`.
-/// 3. Fallback to `live_read_thread_id` (read-tracking state), then `session_thread_id`.
 pub(crate) fn resolve_miniapp_active_thread_id(
     host_thread_id: Option<&str>,
     live_read_thread_id: Option<&str>,
@@ -2191,7 +2124,6 @@ pub(crate) async fn miniapp_rpc(
         ));
     };
 
-    // Strict constant-time channel_token check
     let provided_token = channel_token.as_deref().unwrap_or("");
     if provided_token.is_empty()
         || !constant_time_eq(provided_token.as_bytes(), session.channel_token.as_bytes())
@@ -2819,7 +2751,6 @@ pub(crate) async fn miniapp_rpc(
                 .unwrap_or_default();
             let seq = MINIAPP_SEQ.fetch_add(1, Ordering::Relaxed);
             let request_id = format!("ma-post-{}-{seq}", chrono_now_ms());
-            // NEVER silently send to Zalo — always emit to frontend confirmation modal!
             let _ = app.emit(
                 "miniapp://chat-post-summary-request",
                 MiniAppChatPostSummaryEvent {
@@ -2930,7 +2861,6 @@ pub(crate) async fn miniapp_rpc(
                 format!("data:image/png;base64,{}", B64_STANDARD.encode(&decoded.png_bytes));
             let seq = MINIAPP_SEQ.fetch_add(1, Ordering::Relaxed);
             let request_id = format!("ma-post-img-{}-{seq}", chrono_now_ms());
-            // NEVER silently send to Zalo — always emit to frontend confirmation modal!
             let _ = app.emit(
                 "miniapp://chat-post-summary-request",
                 MiniAppChatPostSummaryEvent {
@@ -3400,7 +3330,6 @@ pub(crate) async fn miniapp_group_list(
                                 .get_miniapp_group_binding(&gid, &item.app_id, &item.version)
                                 .ok()
                                 .flatten();
-                            // Never overwrite an already-approved local binding with a conflicting SHA-256.
                             if let Some(ref ex) = existing {
                                 if ex.status == MINIAPP_BINDING_APPROVED
                                     && !verify_sha256_hex(&ex.sha256, &item.sha256)
@@ -3436,8 +3365,6 @@ pub(crate) async fn miniapp_group_list(
             }
         }
     } else if driver.driver_kind == MINIAPP_DRIVER_ZALO_NATIVE {
-        // Hydrate verified Admin `[TezaApp-Approve|...]` messages for built-in group Mini Apps
-        // so teammates (and the Admin on another device) automatically see approved group apps.
         let approve_candidates: Vec<MessageDto> = {
             let store = state.store.lock().await;
             store
@@ -3503,10 +3430,6 @@ pub(crate) async fn miniapp_group_list(
                         manifest.version = approval.version.clone();
                         serde_json::to_string(&manifest).ok()
                     } else {
-                        // Brand-new Store / GitHub group Mini App not embedded in `builtins.rs`:
-                        // hydrate a minimal valid stub so teammates see it in the group list;
-                        // `miniapp_open_session` auto-fetches & verifies the signed `.teza-app`
-                        // from the Store on first open and replaces this stub with the real manifest.
                         let stub = serde_json::json!({
                             "schemaVersion": 1,
                             "id": aid,
@@ -3551,8 +3474,6 @@ pub(crate) async fn miniapp_group_list(
             .map_err(|e| e.to_string())?
     };
 
-    // Transparently upgrade approved embedded built-in bindings (`package_path == ""`) ONLY when
-    // Teza ships a strictly newer built-in version (never downgrading newer Store/Hub upgrades).
     let mut upgraded_records: Vec<(String, MiniAppGroupBindingRecord)> = Vec::new();
     for rec in &mut records {
         if let Some((manifest, builtin_sha, _)) = find_builtin_seed(&rec.app_id) {
@@ -3577,7 +3498,6 @@ pub(crate) async fn miniapp_group_list(
             }
         }
     }
-    // Deduplicate by (app_id, version) in case both an older and newer embedded version existed.
     let mut seen_keys = std::collections::HashSet::new();
     records.retain(|rec| seen_keys.insert((rec.app_id.clone(), rec.version.clone())));
 
@@ -3623,7 +3543,6 @@ pub(crate) async fn miniapp_group_set_driver(
         .to_string();
     let mut hub = hub_url.as_deref().map(str::trim).unwrap_or("").to_string();
 
-    // Fail-closed: MUST verify caller is group creator or deputy admin
     let (_, my_uid, _, admins, _) = resolve_group_context(&state, &gid).await;
     if !admins.is_admin(&my_uid) {
         return Err("Chỉ Trưởng nhóm hoặc Phó nhóm mới có quyền cấu hình Storage Driver.".into());
@@ -3708,7 +3627,6 @@ pub(crate) async fn miniapp_group_submit_local(
         my_uid.clone()
     };
 
-    // P0-1: Check SHA-256 immutability on existing approved binding BEFORE writing ANY file to disk or NAS!
     let driver = {
         let store = state.store.lock().await;
         ensure_group_binding_submission_allowed(
@@ -3871,7 +3789,6 @@ pub(crate) async fn miniapp_group_install_builtin(
         my_uid.clone()
     };
 
-    // Only owner/admin can immediately activate; members submit to Pending queue.
     let mut status = if is_admin {
         MINIAPP_BINDING_APPROVED.to_string()
     } else {
@@ -4018,7 +3935,6 @@ pub(crate) async fn miniapp_group_review(
     let ver = version.trim().to_string();
     let expected_sha = expected_sha256.trim().to_ascii_lowercase();
 
-    // Strict caller authorization: MUST be group creator or deputy admin
     let (_, my_uid, my_name, admins, _) = resolve_group_context(&state, &gid).await;
     if !admins.is_admin(&my_uid) {
         return Err("Chỉ Trưởng nhóm hoặc Phó nhóm mới có quyền duyệt Mini App cho nhóm.".into());
@@ -4044,7 +3960,6 @@ pub(crate) async fn miniapp_group_review(
     };
 
     let updated = if approve {
-        // Verify on-disk package bytes STILL match `expected_sha256` before committing approval!
         if !existing.package_path.trim().is_empty() {
             let pkg_path = PathBuf::from(&existing.package_path);
             let sha_c = expected_sha.clone();
@@ -4058,7 +3973,6 @@ pub(crate) async fn miniapp_group_review(
             .map_err(|e| e.to_string())??;
         }
 
-        // For SharedFolderDriver, promote & verify package in shared folder first so DB & NAS stay consistent.
         if driver.driver_kind == MINIAPP_DRIVER_SHARED_FOLDER
             && !driver.shared_folder_path.trim().is_empty()
         {
@@ -4077,7 +3991,6 @@ pub(crate) async fn miniapp_group_review(
                     &gid_c, &aid_c, &ver_c, &sha_c, &actor_c, &admins_c, now,
                 );
                 if res.is_err() && !pkg_path_str.trim().is_empty() {
-                    // Seed pending package into shared folder from local verified copy then approve.
                     let bytes = fs::read(&pkg_path_str).map_err(|e| e.to_string())?;
                     drv.submit_pending_package(&gid_c, &bytes, &actor_c, now)
                         .map_err(|e| e.to_string())?;
@@ -4174,7 +4087,6 @@ pub(crate) async fn miniapp_group_remove(
         return Ok(false);
     }
 
-    // Fail-closed: MUST verify caller is group creator or deputy admin
     let (_, my_uid, _, admins, _) = resolve_group_context(&state, &gid).await;
     if !admins.is_admin(&my_uid) {
         return Err("Chỉ Trưởng nhóm hoặc Phó nhóm mới có quyền gỡ Mini App khỏi nhóm.".into());
@@ -4217,10 +4129,6 @@ pub(crate) async fn miniapp_group_remove(
     }
 }
 
-// ============================================================================
-// Permission Gate, GroupDB Router, Zalo Approval Pin, Net Fetch Proxy & CSV
-// ============================================================================
-
 fn resolve_export_xlsx_permission(manifest: &MiniAppManifest) -> MiniAppPermission {
     if manifest.has_permission(MiniAppPermission::UiExportXlsx) {
         MiniAppPermission::UiExportXlsx
@@ -4251,7 +4159,6 @@ async fn check_rpc_permission(
     if perm.is_basic() {
         return Ok(());
     }
-    // Sandbox preview uses isolated simulated data (never real messages, group DB, or network).
     if session.is_sandbox_preview {
         return Ok(());
     }
@@ -4349,11 +4256,6 @@ fn build_auto_zalo_event_summary(
     }
 }
 
-/// Returns `true` when the Mini App is authorized to access shared `groupDb` for `target_group_id`.
-///
-/// Either the session was explicitly opened against an approved group binding for `target_group_id`,
-/// OR (for `scope = "both"` personal sessions that remain open across thread switches) the store
-/// confirms an active `approved` group binding for `(target_group_id, session.app_id)`.
 pub(crate) fn is_group_app_approved_for_rpc(
     session_group_id: Option<&str>,
     target_group_id: &str,
@@ -4389,7 +4291,6 @@ async fn handle_group_db_rpc(
         ));
     }
 
-    // Isolated in-memory Sandbox Preview GroupDB (zero side effects on real group!)
     if session.is_sandbox_preview {
         return Ok(handle_sandbox_group_db(
             &state.miniapps,
@@ -5031,9 +4932,6 @@ async fn post_and_pin_zalo_approval(
         .await
         .map_err(|e| e.to_string())?;
     let _saved = persist_and_emit_sent_message(app, state, sent).await?;
-    // Do NOT auto-pin `[TezaApp-Approve|...]` onto Zalo's 3-slot native group pin bar:
-    // Teza already hydrates approval records directly from group message history, so we
-    // leave all native Zalo pin slots untouched for users' pinned messages.
     Ok(())
 }
 
@@ -5064,9 +4962,6 @@ fn validate_shared_folder_path(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Executes an allowlist- and SSRF-validated outbound HTTP request for `Teza.net.fetch`,
-/// automatically routing through `RelayConfig` when active and pinning DNS-validated IPs
-/// when connecting directly.
 pub(crate) async fn execute_net_fetch(
     manifest: &MiniAppManifest,
     req: &NetFetchRequest,
@@ -5092,8 +4987,6 @@ pub(crate) async fn execute_net_fetch(
                 .apply_to_client_builder(builder)
                 .map_err(|e| format!("Lỗi áp dụng cấu hình Relay cho Teza.net.fetch: {e}"))?;
         } else {
-            // Direct mode: resolve DNS explicitly, validate EVERY IP against SSRF rules,
-            // and pin the validated SocketAddr so DNS rebinding is impossible.
             let effective_port = current_parsed.port.unwrap_or_else(|| {
                 if current_parsed.scheme.eq_ignore_ascii_case("https") {
                     443
@@ -5160,7 +5053,6 @@ pub(crate) async fn execute_net_fetch(
                 let next_parsed = validate_url_against_manifest(manifest, &next_url_str, false)
                     .map_err(|e| format!("Chặn redirect ngoài allowlist/SSRF: {e}"))?;
 
-                // Strip Authorization on cross-origin redirect
                 if next_parsed.scheme != current_parsed.scheme
                     || next_parsed.host != current_parsed.host
                     || next_parsed.port != current_parsed.port
@@ -5218,10 +5110,6 @@ pub(crate) async fn execute_net_fetch(
     Err("Vượt quá số lần chuyển hướng tối đa.".into())
 }
 
-// ============================================================================
-// UTF-8 BOM CSV Sanitization & Generation (Formula-Injection Hardened)
-// ============================================================================
-
 pub(crate) fn sanitize_png_filename(raw: &str) -> String {
     let base = raw
         .trim()
@@ -5257,8 +5145,6 @@ pub(crate) struct ValidatedMiniAppPng {
     pub rgba: Vec<u8>,
 }
 
-/// Strictly validates and decodes a Mini App supplied PNG (`data:image/png;base64,...` or raw base64),
-/// enforcing byte limits, PNG magic header, safe dimensions, and expanding any color mode to 8-bit RGBA.
 pub(crate) fn decode_validated_miniapp_png(raw_input: &str) -> Result<ValidatedMiniAppPng, String> {
     let trimmed = raw_input.trim();
     if trimmed.is_empty() {
@@ -5509,12 +5395,6 @@ fn ensure_group_binding_reject_allowed(
     Ok(())
 }
 
-// ============================================================================
-// Phase 3 (Teza Store), Phase 4 (Hub Setup/Challenge) & Phase 5 (Template API)
-// ============================================================================
-
-/// Collects currently installed personal/built-in manifests keyed by `app_id`
-/// for Store update & permission-escalation checks.
 fn collect_installed_manifests(store: &MessageStore) -> HashMap<String, MiniAppManifest> {
     let mut map = HashMap::new();
     for seed in cached_builtin_seeds() {
@@ -5530,8 +5410,6 @@ fn collect_installed_manifests(store: &MessageStore) -> HashMap<String, MiniAppM
     map
 }
 
-/// Validates a map of No-Code / Template source files with `validate_draft_file_map`
-/// and packs them into a deterministic, verified `.teza-app` archive.
 pub(crate) fn validate_and_pack_template_files(
     files: &HashMap<String, String>,
 ) -> Result<(PackedMiniApp, Vec<u8>), String> {
@@ -5583,8 +5461,6 @@ pub(crate) fn validate_and_pack_template_files(
     Ok((packed, archive_bytes))
 }
 
-/// Shared install/group-submit routine used by `miniapp_store_install` and `miniapp_create_from_files`,
-/// enforcing scope checks, P0-1 SHA-256 immutability, and full Hub/SharedFolder/ZaloNative routing.
 async fn install_or_submit_verified_package(
     app: &AppHandle,
     state: &State<'_, AppState>,
@@ -5614,7 +5490,6 @@ async fn install_or_submit_verified_package(
             my_uid.clone()
         };
 
-        // P0-1: Check approved binding SHA-256 immutability BEFORE touching disk, NAS, or Hub!
         let driver = {
             let store = state.store.lock().await;
             ensure_group_binding_submission_allowed(
@@ -5761,7 +5636,6 @@ async fn install_or_submit_verified_package(
         });
     }
 
-    // Personal installation
     if !packed.manifest.scope.supports_personal() {
         return Err(
             "Mini App này chỉ hỗ trợ chạy trong nhóm (scope=\"group\"); hãy chọn một nhóm để cài đặt."
@@ -5913,7 +5787,6 @@ pub(crate) async fn miniapp_store_install(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    // P1-1: Non-official Store sources may NEVER override bundled built-in Mini App IDs on personal installs.
     if clean_gid.is_none() {
         ensure_builtin_override_allowed(&clean_app_id, source.official)?;
     }
@@ -5945,7 +5818,6 @@ pub(crate) async fn miniapp_store_install(
             )
         })?;
 
-    // P0-1: Only pass a Hub Bearer token when the package download URL shares the exact origin of `source.url`.
     let bearer_token = match (
         crate::miniapps::manifest::parse_http_url(&source.url).ok(),
         crate::miniapps::manifest::parse_http_url(&item.download_url).ok(),
@@ -5975,7 +5847,6 @@ pub(crate) async fn miniapp_store_install(
         ensure_builtin_override_allowed(&packed.manifest.id, source.official)?;
     }
 
-    // Permission escalation check against existing personal install or existing approved group binding.
     let existing_manifest: Option<MiniAppManifest> = if let Some(ref gid) = clean_gid {
         let store = state.store.lock().await;
         store
@@ -6051,7 +5922,6 @@ pub(crate) async fn miniapp_hub_save_token(
     })
     .await
     .map_err(|e| e.to_string())??;
-    // Disconnect any active WS streams using the previous token (or cleared token) for this Hub URL.
     state.miniapps.disconnect_hub_url(&res.hub_url);
     Ok(res)
 }
@@ -6129,8 +5999,6 @@ pub(crate) async fn miniapp_hub_verify_challenge(
     let relay = state.relay_cfg.lock().await.clone();
     let client = HubClient::from_data_dir(&state.paths.root, &hub_url, relay.clone())
         .map_err(|e| e.to_string())?;
-    // P1-2: Pass `owner_uid = None` so `teza-hub` binds `actor.uid` on initial owner verification
-    // and preserves `verified_owner_uid` on deputy admin re-verification (never 403 on UID mismatch).
     let result = client
         .verify_challenge(&gid, &challenge_code, None, &admins.admin_ids, None)
         .await
@@ -6156,7 +6024,6 @@ pub(crate) async fn miniapp_create_from_files(
             .await
             .map_err(|e| e.to_string())??;
 
-    // P1-1: Template builder MUST NOT forge or overwrite bundled built-in Mini App IDs.
     ensure_builtin_override_allowed(&packed.manifest.id, false)?;
 
     install_or_submit_verified_package(
@@ -6193,8 +6060,6 @@ struct ResolvedForkSource {
     is_source_builtin: bool,
 }
 
-/// Resolves verified source files for a built-in, installed personal, or group-bound Mini App
-/// and forks them into `<data_root>/ai_workspace/miniapps/<draft_id>/`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fork_miniapp_to_draft_core(
     data_root: &Path,
@@ -6222,7 +6087,6 @@ pub(crate) async fn fork_miniapp_to_draft_core(
 
     let mut resolved: Option<ResolvedForkSource> = None;
 
-    // 1. Group binding lookup when `group_id` is supplied (prefer approved latest matching version).
     if let Some(ref gid) = clean_group_id {
         let (bindings, driver_cfg) = {
             let store = store_arc.lock().await;
@@ -6329,7 +6193,6 @@ pub(crate) async fn fork_miniapp_to_draft_core(
         }
     }
 
-    // 2. Installed custom (personal / Store / AI-built) Mini App package or unpacked folder.
     if resolved.is_none() {
         let installed_row = {
             let store = store_arc.lock().await;
@@ -6380,7 +6243,6 @@ pub(crate) async fn fork_miniapp_to_draft_core(
         }
     }
 
-    // 3. Embedded built-in Mini App (e.g. `vn.teza.overtime-register`).
     if resolved.is_none() {
         if let Some(builtin) = get_builtin_miniapp(&clean_app_id) {
             let manifest = builtin.manifest().map_err(|e| e.to_string())?;
@@ -6507,21 +6369,18 @@ mod tests {
             sandbox_group_db: HashMap::new(),
         });
 
-        // 1. Missing `sid` on HTML -> 403 Forbidden (even if caller tries to pass `?token=spoof`)
         let no_sid = mgr.resolve_protocol_request(
             true,
             &format!("http://teza-app.localhost/builtin/{BUILTIN_ID_THREAD_NOTES}/index.html?token=spoof"),
         );
         assert_eq!(no_sid.status, 403);
 
-        // 2. Wrong app_id for `sid=ma_sess_001` -> 403 Forbidden (never leaks token to wrong app!)
         let wrong_app = mgr.resolve_protocol_request(
             true,
             "http://teza-app.localhost/builtin/vn.teza.quick-quote/index.html?sid=ma_sess_001",
         );
         assert_eq!(wrong_app.status, 403);
 
-        // 3. Matching `sid` -> 200 OK with exact session channel_token injected and strict CSP
         let ok = mgr.resolve_protocol_request(
             true,
             &format!("http://teza-app.localhost/builtin/{BUILTIN_ID_THREAD_NOTES}/index.html?sid=ma_sess_001&token=ignored_spoof"),
@@ -6535,14 +6394,12 @@ mod tests {
             .iter()
             .any(|(k, v)| k == "content-security-policy" && v.contains("connect-src 'none'")));
 
-        // 4. Non-GET/HEAD rejected with 405
         let post = mgr.resolve_protocol_request(
             false,
             "http://teza-app.localhost/_sdk/teza-sdk.js",
         );
         assert_eq!(post.status, 405);
 
-        // 5. SDK asset served with 200 and nosniff
         let sdk = mgr.resolve_protocol_request(true, "http://teza-app.localhost/_sdk/teza-sdk.js");
         assert_eq!(sdk.status, 200);
 
@@ -6706,16 +6563,13 @@ mod tests {
             sandbox_group_db: HashMap::new(),
         };
 
-        // 1. Basic declared permission -> auto allowed
         assert!(check_rpc_permission(&session, MiniAppPermission::StorageLocal, &store, Some("t_1")).await.is_ok());
 
-        // 2. Undeclared permission (`net:fetch`) -> PERMISSION_NOT_DECLARED
         let undeclared = check_rpc_permission(&session, MiniAppPermission::NetFetch, &store, Some("t_1"))
             .await
             .unwrap_err();
         assert_eq!(undeclared.error.as_ref().unwrap().code, "PERMISSION_NOT_DECLARED");
 
-        // 3. Declared sensitive (`thread:context`) without decision -> PERMISSION_REQUIRED
         let req = check_rpc_permission(&session, MiniAppPermission::ThreadContext, &store, Some("t_1"))
             .await
             .unwrap_err();
@@ -6725,7 +6579,6 @@ mod tests {
             Some("thread:context")
         );
 
-        // 4. Denied -> PERMISSION_DENIED
         store
             .lock()
             .await
@@ -6736,7 +6589,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(denied.error.as_ref().unwrap().code, "PERMISSION_DENIED");
 
-        // 5. Allowed -> Ok
         store
             .lock()
             .await
@@ -6744,7 +6596,6 @@ mod tests {
             .unwrap();
         assert!(check_rpc_permission(&session, MiniAppPermission::ThreadContext, &store, Some("t_1")).await.is_ok());
 
-        // 6. Tamper detection: 1-byte mutation in archive OR unpacked file is rejected
         let (packed, mut archive_bytes) = pack_builtin_miniapp(BUILTIN_ID_THREAD_NOTES).unwrap();
         let pkg_path = root.join("notes.teza-app");
         let unpacked_dir = root.join("unpacked");
@@ -6760,14 +6611,12 @@ mod tests {
         .unwrap();
         assert!(verify_unpacked_dir_matches_package(&unpacked_dir, &files).is_ok());
 
-        // Mutate 1 byte in unpacked `app.js` -> detected!
         let app_js = unpacked_dir.join("app.js");
         let mut js_bytes = fs::read(&app_js).unwrap();
         js_bytes.push(b' ');
         fs::write(&app_js, &js_bytes).unwrap();
         assert!(verify_unpacked_dir_matches_package(&unpacked_dir, &files).is_err());
 
-        // Mutate 1 byte in archive `.teza-app` -> detected!
         archive_bytes[0] ^= 0xFF;
         write_bytes_atomic(&pkg_path, &archive_bytes).unwrap();
         assert!(verify_and_load_verified_package(
@@ -6787,14 +6636,11 @@ mod tests {
         let mgr = MiniAppManager::new(&root);
         let store = MessageStore::open(&root.join("history.db")).unwrap();
 
-        // P1-2: raw `csvContent` pass-through without headers/rows MUST be rejected (no formula bypass).
         assert!(build_csv_from_rpc_params(&json!({
             "csvContent": "=CMD|' /C calc'!A0"
         }))
         .is_err());
 
-        // P0-1 & P1-1: approved group binding rejects conflicting SHA-256 submission, non-admin overwrite,
-        // and reject-downgrade via `ensure_group_binding_reject_allowed`.
         let (packed, _) = pack_builtin_miniapp(BUILTIN_ID_THREAD_NOTES).unwrap();
         let approved_rec = store
             .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
@@ -6832,24 +6678,20 @@ mod tests {
         )
         .is_err());
         assert!(ensure_group_binding_reject_allowed(&approved_rec).is_err());
-        // Fail-closed admin check when role metadata is empty/unavailable:
         assert!(!GroupAdminRoleSet::default().is_admin("u_member"));
         assert!(!GroupAdminRoleSet::default().is_admin(""));
 
-        // P1-3: Installed route NEVER falls back to unverified disk files (403 when inactive, 404 when not in verified package_files).
         let inst_disk = mgr.installed_app_dir("vn.teza.custom").unwrap();
         fs::create_dir_all(&inst_disk).unwrap();
         fs::write(inst_disk.join("evil.js"), b"alert('unverified')").unwrap();
         fs::write(inst_disk.join("app.js"), b"console.log('disk')").unwrap();
 
-        // No active session -> 403 Forbidden (never serves disk file!)
         let inactive = mgr.resolve_protocol_request(
             true,
             "http://teza-app.localhost/app/vn.teza.custom/app.js",
         );
         assert_eq!(inactive.status, 403);
 
-        // Register active session with verified in-memory `package_files` containing only index.html + app.js
         let mut verified = BTreeMap::new();
         verified.insert("index.html".into(), b"<html><head></head><body>OK</body></html>".to_vec());
         verified.insert("app.js".into(), b"console.log('verified')".to_vec());
@@ -6884,7 +6726,6 @@ mod tests {
             sandbox_group_db: HashMap::new(),
         });
 
-        // Verified asset -> 200 OK with verified in-memory bytes (not disk bytes!)
         let ok_js = mgr.resolve_protocol_request(
             true,
             "http://teza-app.localhost/app/vn.teza.custom/app.js",
@@ -6892,7 +6733,6 @@ mod tests {
         assert_eq!(ok_js.status, 200);
         assert_eq!(ok_js.body, b"console.log('verified')");
 
-        // Unverified extra file dropped on disk -> 404 Not Found (never served!)
         let evil_js = mgr.resolve_protocol_request(
             true,
             "http://teza-app.localhost/app/vn.teza.custom/evil.js",
@@ -6934,7 +6774,6 @@ mod tests {
         assert_eq!(packed1.sha256, packed2.sha256);
         assert_eq!(bytes1, bytes2);
 
-        // External CDN script rejected
         let mut cdn_files = ok_files.clone();
         cdn_files.insert(
             "index.html".into(),
@@ -6942,28 +6781,22 @@ mod tests {
         );
         assert!(validate_and_pack_template_files(&cdn_files).is_err());
 
-        // Raw fetch() rejected
         let mut raw_fetch_files = ok_files.clone();
         raw_fetch_files.insert("app.js".into(), "fetch('https://evil.com');".into());
         assert!(validate_and_pack_template_files(&raw_fetch_files).is_err());
 
-        // window.__TAURI__ rejected
         let mut tauri_files = ok_files.clone();
         tauri_files.insert("app.js".into(), "window.__TAURI__.invoke('x');".into());
         assert!(validate_and_pack_template_files(&tauri_files).is_err());
 
-        // Path traversal rejected
         let mut trav_files = ok_files.clone();
         trav_files.insert("../escape.js".into(), "console.log(1);".into());
         assert!(validate_and_pack_template_files(&trav_files).is_err());
 
-        // Forbidden executable extension rejected
         let mut exe_files = ok_files.clone();
         exe_files.insert("payload.exe".into(), "MZ".into());
         assert!(validate_and_pack_template_files(&exe_files).is_err());
 
-        // P0-1 immutability: once packed1 is approved in a group, a modified template with same id@version
-        // (different SHA-256) MUST be rejected before touching disk/Hub/NAS, even for admins.
         let root = temp_dir("template-p0-1");
         let store = MessageStore::open(&root.join("history.db")).unwrap();
         store
@@ -7056,10 +6889,8 @@ mod tests {
         )
         .unwrap();
 
-        // Non-sensitive upgrade passes without explicit confirmation
         assert!(ensure_store_permission_escalation_approved(Some(&base), &benign_upgrade, None).is_ok());
 
-        // Escalated upgrade MUST fail with PERMISSION_ESCALATION_REQUIRED when None or Some(false)
         let err_none =
             ensure_store_permission_escalation_approved(Some(&base), &escalated, None).unwrap_err();
         assert!(err_none.starts_with("PERMISSION_ESCALATION_REQUIRED:"));
@@ -7068,7 +6899,6 @@ mod tests {
                 .is_err()
         );
 
-        // Explicit approval allows upgrade
         assert!(
             ensure_store_permission_escalation_approved(Some(&base), &escalated, Some(true))
                 .is_ok()
@@ -7077,7 +6907,6 @@ mod tests {
 
     #[test]
     fn builtin_override_guard_and_lifecycle_prevent_hijack_and_preserve_official_upgrades() {
-        // P1-1: Built-in IDs are blocked for template/local/non-official Store, allowed ONLY for official Store.
         assert!(ensure_builtin_override_allowed(BUILTIN_ID_THREAD_NOTES, false).is_err());
         assert!(ensure_builtin_override_allowed(BUILTIN_ID_THREAD_NOTES, true).is_ok());
         assert!(ensure_builtin_override_allowed("vn.teza.custom-app", false).is_ok());
@@ -7085,10 +6914,8 @@ mod tests {
         let root = temp_dir("builtin-override-lifecycle");
         let store = MessageStore::open(&root.join("history.db")).unwrap();
 
-        // Without any non-builtin override, uninstalling a built-in returns Ok(false).
         assert!(!uninstall_miniapp_record_in_store(&store, BUILTIN_ID_THREAD_NOTES).unwrap());
 
-        // Simulate a legitimate signed official Store upgrade (v2.0.0) of a built-in ID.
         let upgraded_manifest_json = format!(
             r#"{{
                 "schemaVersion": 1,
@@ -7119,7 +6946,6 @@ mod tests {
             })
             .unwrap();
 
-        // 1. `build_install_list` MUST surface the real upgraded row (version 2.0.0, source "store", sha256, is_builtin = false).
         let listed = build_install_list(&store).unwrap();
         let entry = listed
             .iter()
@@ -7131,7 +6957,6 @@ mod tests {
         assert!(!entry.is_builtin);
         assert!(entry.enabled);
 
-        // 2. Toggling enabled via `set_miniapp_enabled_in_store` MUST preserve the upgrade instead of clobbering to built-in seed.
         let disabled = set_miniapp_enabled_in_store(&store, BUILTIN_ID_THREAD_NOTES, false)
             .unwrap()
             .expect("expected dto");
@@ -7141,7 +6966,6 @@ mod tests {
         assert_eq!(disabled.source, "store");
         assert!(!disabled.is_builtin);
 
-        // 3. Uninstalling the override row MUST succeed and roll `build_install_list` cleanly back to the built-in seed.
         assert!(uninstall_miniapp_record_in_store(&store, BUILTIN_ID_THREAD_NOTES).unwrap());
         let after_rollback = build_install_list(&store).unwrap();
         let rolled = after_rollback
@@ -7152,7 +6976,6 @@ mod tests {
         assert!(rolled.is_builtin);
         assert_ne!(rolled.sha256, upgraded_sha);
 
-        // Second uninstall on built-in seed returns Ok(false)
         assert!(!uninstall_miniapp_record_in_store(&store, BUILTIN_ID_THREAD_NOTES).unwrap());
 
         let _ = fs::remove_dir_all(&root);
@@ -7229,13 +7052,9 @@ mod tests {
 
     #[test]
     fn is_group_app_approved_for_rpc_enforces_binding_on_personal_sessions() {
-        // Explicit group-bound session matching target group is always allowed
         assert!(is_group_app_approved_for_rpc(Some("grp-1"), "grp-1", false));
-        // Personal session (session_group_id = None) is BLOCKED when group has NOT approved app
         assert!(!is_group_app_approved_for_rpc(None, "grp-1", false));
-        // Personal session IS allowed to access groupDb when group HAS an approved binding
         assert!(is_group_app_approved_for_rpc(None, "grp-1", true));
-        // Mismatched group session without approved binding is rejected; empty target is rejected
         assert!(!is_group_app_approved_for_rpc(Some("grp-other"), "grp-1", false));
         assert!(!is_group_app_approved_for_rpc(Some("grp-1"), "", true));
     }
@@ -7278,7 +7097,6 @@ mod tests {
             b"window.__SRC__='SANDBOX_UNTRUSTED';".to_vec(),
         );
 
-        // Register older approved live session (t=1000) and NEWER untrusted sandbox preview (t=5000).
         mgr.register_session(MiniAppActiveSession {
             session_id: "ma_live_0001".into(),
             app_id: "vn.teza.shared-app".into(),
@@ -7312,7 +7130,6 @@ mod tests {
             sandbox_group_db: HashMap::new(),
         });
 
-        // 1. Session-scoped `/app/<sid>/<app_id>/<rel_path>` pins each iframe strictly to its own bundle.
         let live_html = mgr.resolve_protocol_request(
             true,
             "http://teza-app.localhost/app/ma_live_0001/vn.teza.shared-app/index.html?sid=ma_live_0001",
@@ -7336,22 +7153,18 @@ mod tests {
         assert_eq!(sandbox_js.status, 200);
         assert_eq!(sandbox_js.body, b"window.__SRC__='SANDBOX_UNTRUSTED';");
 
-        // 2. Conflicting path `<sid>` vs query `?sid=` -> 403 Forbidden.
         let conflict = mgr.resolve_protocol_request(
             true,
             "http://teza-app.localhost/app/ma_sandbox_0002/vn.teza.shared-app/index.html?sid=ma_live_0001",
         );
         assert_eq!(conflict.status, 403);
 
-        // 3. Unknown/closed explicit `<sid>` in path -> 403 Forbidden (MUST NOT fall back to live session).
         let stale = mgr.resolve_protocol_request(
             true,
             "http://teza-app.localhost/app/ma_closed_9999/vn.teza.shared-app/app.js",
         );
         assert_eq!(stale.status, 403);
 
-        // 4. Legacy `/app/<app_id>/<rel_path>` without `<sid>` MUST exclude the newer sandbox preview
-        //    and serve ONLY the live approved session's bundle (including nested asset paths).
         let legacy_js = mgr.resolve_protocol_request(
             true,
             "http://teza-app.localhost/app/vn.teza.shared-app/app.js",
@@ -7366,9 +7179,6 @@ mod tests {
         assert_eq!(legacy_sub.status, 200);
         assert_eq!(legacy_sub.body, b"window.__SUB__='LIVE_SUB';");
 
-        // 5. After closing the live session, ONLY the sandbox preview remains:
-        //    - Legacy `/app/<app_id>/app.js` MUST return 403 (sandbox preview NEVER leaks via legacy fallback).
-        //    - Explicit `/app/<sandbox_sid>/<app_id>/app.js` still serves the sandbox preview cleanly.
         assert!(mgr.remove_session("ma_live_0001"));
         let legacy_only_sandbox = mgr.resolve_protocol_request(
             true,
@@ -7403,22 +7213,18 @@ mod tests {
             updated_at: 1,
         };
 
-        // Strictly newer embedded builtin upgrades older embedded binding
         assert!(should_upgrade_embedded_group_binding(
             &mk_rec("1.0.0", MINIAPP_BINDING_APPROVED, ""),
             "2.0.0"
         ));
-        // Newer Store/Hub version must NEVER be downgraded back to embedded builtin!
         assert!(!should_upgrade_embedded_group_binding(
             &mk_rec("3.0.0", MINIAPP_BINDING_APPROVED, ""),
             "2.0.0"
         ));
-        // Equal version does not overwrite
         assert!(!should_upgrade_embedded_group_binding(
             &mk_rec("2.0.0", MINIAPP_BINDING_APPROVED, ""),
             "2.0.0"
         ));
-        // Explicit package_path or non-approved binding is untouched
         assert!(!should_upgrade_embedded_group_binding(
             &mk_rec("1.0.0", MINIAPP_BINDING_APPROVED, "C:\\pkg.teza-app"),
             "2.0.0"
@@ -7490,11 +7296,9 @@ mod tests {
             Some("cli_2".into()),
         );
 
-        // Before recall, both cached events are present
         let before = mgr.collect_zalo_native_events(gid, app_id, &[]);
         assert_eq!(before.len(), 2);
 
-        // Once SQLite marks msg_recalled_1 as recalled (even with scrubbed text), it MUST NOT resurrect!
         let recalled_row = MessageDto {
             msg_id: "msg_recalled_1".into(),
             cli_msg_id: Some("cli_1".into()),
@@ -7512,7 +7316,6 @@ mod tests {
         assert_eq!(after_recall.len(), 1);
         assert_eq!(after_recall[0].event_id, "ev_1002");
 
-        // Logout / clear_all_sessions clears all remaining cached events!
         mgr.clear_all_sessions();
         let after_logout = mgr.collect_zalo_native_events(gid, app_id, &[]);
         assert!(after_logout.is_empty());
@@ -7532,7 +7335,6 @@ mod tests {
             "report.PNG"
         );
 
-        // Build a valid 2x1 RGBA PNG
         let mut png_bytes = Vec::new();
         {
             let mut enc = png::Encoder::new(&mut png_bytes, 2, 1);
@@ -7550,7 +7352,6 @@ mod tests {
         assert_eq!(decoded.rgba, vec![255, 0, 0, 255, 0, 128, 255, 255]);
         assert_eq!(decoded.png_bytes, png_bytes);
 
-        // Also accepts RGB PNG and expands to opaque RGBA
         let mut rgb_png = Vec::new();
         {
             let mut enc = png::Encoder::new(&mut rgb_png, 1, 1);
@@ -7564,7 +7365,6 @@ mod tests {
         assert_eq!(decoded_rgb.height, 1);
         assert_eq!(decoded_rgb.rgba, vec![10, 20, 30, 255]);
 
-        // Rejects SVG, empty, non-PNG data URLs, and corrupt bytes
         assert!(decode_validated_miniapp_png("").is_err());
         assert!(decode_validated_miniapp_png("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=").is_err());
         assert!(decode_validated_miniapp_png("data:image/jpeg;base64,/9j/4AAQ").is_err());

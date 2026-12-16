@@ -1,8 +1,3 @@
-//! Standardized Event Delta Bus (`core://delta`, inspired by TDLib / `tdesktop` `Data::Changes`).
-//!
-//! Emits compact, epoch-stamped, strictly ordered state-change envelopes so the frontend
-//! external store can patch threads and messages in `O(1)` without refetching entire lists.
-
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use zalo_core::chat::{MessageDto, ThreadDto};
@@ -128,7 +123,6 @@ impl CoreDeltaEnvelope {
     }
 }
 
-/// Emit a typed `core://delta` batch stamped with the active `AccountRuntime`'s `(epoch, seq)`.
 pub(crate) fn emit_core_delta(app: &AppHandle, runtime: &AccountRuntime, ops: Vec<CoreDeltaOp>) {
     if ops.is_empty() {
         return;
@@ -137,7 +131,6 @@ pub(crate) fn emit_core_delta(app: &AppHandle, runtime: &AccountRuntime, ops: Ve
     let _ = app.emit(CORE_DELTA_EVENT, env);
 }
 
-/// Emit a typed `core://delta` batch from background workers that only hold an `AppHandle`.
 pub(crate) fn emit_core_delta_for_app(app: &AppHandle, ops: Vec<CoreDeltaOp>) {
     if ops.is_empty() {
         return;

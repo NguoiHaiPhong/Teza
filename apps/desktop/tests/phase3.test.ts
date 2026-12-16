@@ -48,7 +48,6 @@ function makeQuickMsg(
 }
 
 test("detectSlashQuery triggers at start of draft or start of line and ignores mid-text/spaces/paths", () => {
-  // Start of draft
   assert.deepEqual(detectSlashQuery("/", 1), {
     active: true,
     query: "",
@@ -62,7 +61,6 @@ test("detectSlashQuery triggers at start of draft or start of line and ignores m
     endIndex: 5,
   });
 
-  // Caret in the middle of the /token extends endIndex over token
   assert.deepEqual(detectSlashQuery("/chao ban", 3), {
     active: true,
     query: "ch",
@@ -76,7 +74,6 @@ test("detectSlashQuery triggers at start of draft or start of line and ignores m
     endIndex: 5,
   });
 
-  // Start of a second line
   const multiLine = "Xin chào\n/diachi";
   assert.deepEqual(detectSlashQuery(multiLine, multiLine.length), {
     active: true,
@@ -85,7 +82,6 @@ test("detectSlashQuery triggers at start of draft or start of line and ignores m
     endIndex: multiLine.length,
   });
 
-  // Vietnamese Unicode characters (NFC and NFD)
   assert.deepEqual(detectSlashQuery("/địa", 4), {
     active: true,
     query: "địa",
@@ -100,7 +96,6 @@ test("detectSlashQuery triggers at start of draft or start of line and ignores m
     endIndex: nfdSlash.length,
   });
 
-  // Non-trigger cases: empty, caret at 0, spaces after slash, mid-text, URLs, double slash / paths
   assert.equal(detectSlashQuery("", 0), null);
   assert.equal(detectSlashQuery("/chao", 0), null);
   assert.equal(detectSlashQuery("/chao ban", 6), null);
@@ -128,7 +123,6 @@ test("filterQuickMessages performs accent-insensitive %% search and ranks exact 
     makeQuickMsg(5, "địa_chỉ", "123 Nguyễn Huệ, Quận 1, TP.HCM"),
   ];
 
-  // Empty or slash-only returns original list
   assert.deepEqual(
     filterQuickMessages(items, "").map((x) => x.id),
     [1, 2, 3, 4, 5],
@@ -138,18 +132,15 @@ test("filterQuickMessages performs accent-insensitive %% search and ranks exact 
     [1, 2, 3, 4, 5],
   );
 
-  // Ranking for "chao": exact ("chào") > prefix ("chaoban") > substring ("xinchao") > title ("other")
   assert.deepEqual(
     filterQuickMessages(items, "chao").map((x) => x.id),
     [4, 3, 2, 1],
   );
-  // Leading slash in query is stripped
   assert.deepEqual(
     filterQuickMessages(items, "/chao").map((x) => x.id),
     [4, 3, 2, 1],
   );
 
-  // Accent-insensitive Vietnamese %% search on keyword (`đ`/`Đ` + diacritics) & body
   assert.deepEqual(
     filterQuickMessages(items, "diachi").map((x) => x.id),
     [5],
@@ -185,7 +176,6 @@ test("quick message input validation and media URL selection enforce limits", ()
     ok: false,
     reason: "empty_body",
   });
-  // Empty body IS allowed when a photo is attached
   assert.deepEqual(validateQuickMessageInput("anh", "   ", true), {
     ok: true,
     keyword: "anh",
@@ -226,20 +216,15 @@ test("TTL_PRESETS, formatTtlLabel, and formatTtlRemaining format durations clean
   assert.equal(formatTtlLabel(2_592_000_000, "ko"), "30일");
 
   const baseTs = 1_700_000_000_000;
-  // Expired
   assert.equal(formatTtlRemaining(baseTs, 3_600_000, baseTs + 3_600_000, "vi"), "Đã hết hạn");
   assert.equal(formatTtlRemaining(baseTs, 3_600_000, baseTs + 4_000_000, "en"), "Expired");
-  // Under 1 minute
   assert.equal(formatTtlRemaining(baseTs, 3_600_000, baseTs + 3_570_000, "en"), "< 1m");
   assert.equal(formatTtlRemaining(baseTs, 3_600_000, baseTs + 3_570_000, "vi"), "Dưới 1 phút");
-  // Minutes remaining
   assert.equal(formatTtlRemaining(baseTs, 3_600_000, baseTs + 3_000_000, "en"), "10m");
-  // Hours + minutes remaining
   assert.equal(
     formatTtlRemaining(baseTs, 86_400_000, baseTs + 86_400_000 - (2 * 3_600_000 + 30 * 60_000), "en"),
     "2h 30m",
   );
-  // Days + hours remaining (also test seconds timestamp normalization)
   const baseTsSec = Math.floor(baseTs / 1000);
   assert.equal(
     formatTtlRemaining(baseTsSec, 604_800_000, baseTs + 86_400_000, "vi"),
@@ -252,26 +237,22 @@ test("TTL_PRESETS, formatTtlLabel, and formatTtlRemaining format durations clean
 });
 
 test("parseSdobToIsoDate and formatIsoDateToSdob convert DD/MM/YYYY <-> YYYY-MM-DD and reject invalid dates", () => {
-  // DD/MM/YYYY -> YYYY-MM-DD
   assert.equal(parseSdobToIsoDate("15/08/1995"), "1995-08-15");
   assert.equal(parseSdobToIsoDate("5/8/1995"), "1995-08-05");
   assert.equal(parseSdobToIsoDate("01-01-2000"), "2000-01-01");
-  assert.equal(parseSdobToIsoDate("29/02/2000"), "2000-02-29"); // leap year
+  assert.equal(parseSdobToIsoDate("29/02/2000"), "2000-02-29");
 
-  // YYYY-MM-DD passthrough & normalization
   assert.equal(parseSdobToIsoDate("1995-08-15"), "1995-08-15");
   assert.equal(parseSdobToIsoDate("1995/8/5"), "1995-08-05");
 
-  // Invalid / masked / empty
   assert.equal(parseSdobToIsoDate(""), "");
   assert.equal(parseSdobToIsoDate(null), "");
   assert.equal(parseSdobToIsoDate("Không hiển thị"), "");
   assert.equal(parseSdobToIsoDate("--/--/----"), "");
-  assert.equal(parseSdobToIsoDate("29/02/1999"), ""); // non-leap year
-  assert.equal(parseSdobToIsoDate("31/04/1995"), ""); // April has 30 days
-  assert.equal(parseSdobToIsoDate("15/13/1995"), ""); // month 13
+  assert.equal(parseSdobToIsoDate("29/02/1999"), "");
+  assert.equal(parseSdobToIsoDate("31/04/1995"), "");
+  assert.equal(parseSdobToIsoDate("15/13/1995"), "");
 
-  // Round-trip YYYY-MM-DD -> DD/MM/YYYY
   assert.equal(formatIsoDateToSdob("1995-08-15"), "15/08/1995");
   assert.equal(formatIsoDateToSdob("2000-02-29"), "29/02/2000");
   assert.equal(formatIsoDateToSdob("1999-02-29"), "");

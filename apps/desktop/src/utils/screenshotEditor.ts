@@ -240,9 +240,6 @@ function applyMosaicBlock(
   const localRect = normalizeRect(x1, y1, x2, y2, canvasW, canvasH);
   if (localRect.w < 2 || localRect.h < 2) return;
 
-  // `getImageData` / `putImageData` operate strictly in backing-store device pixels and ignore
-  // the 2D canvas transform (such as `ctx.translate(crop.x, crop.y)` used by CaptureOverlayWindow).
-  // Map `localRect` through the current transform and clamp to the actual backing canvas bounds.
   const transform =
     typeof ctx.getTransform === "function"
       ? ctx.getTransform()

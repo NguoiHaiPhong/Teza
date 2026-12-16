@@ -64,7 +64,6 @@ test("extractStickerIdentity parses attachment_name, query eid, /thumb/ path, an
   assert.equal(isStickerMsgType("chat.photo"), false);
   assert.equal(isStickerMsgType("chat.text"), false);
 
-  // Standard parser output: sticker_{cateId}_{stickerId}.png + URL
   assert.deepEqual(extractStickerIdentity(makeStickerMsg()), {
     isSticker: true,
     stickerId: "2005",
@@ -72,7 +71,6 @@ test("extractStickerIdentity parses attachment_name, query eid, /thumb/ path, an
     fallbackUrl: "https://stickers.example.invalid/api/emoticon/sticker/webpc?eid=2005&size=130",
   });
 
-  // cateId === 0 (default/unknown pack) yields cateId: null so blocking pack 0 never blocks unrelated stickers
   assert.deepEqual(
     extractStickerIdentity(
       makeStickerMsg({
@@ -88,7 +86,6 @@ test("extractStickerIdentity parses attachment_name, query eid, /thumb/ path, an
     },
   );
 
-  // URL-only ?eid=... extraction (including case-insensitive EID and cateId param, stripping #fragment)
   assert.deepEqual(
     extractStickerIdentity(
       makeStickerMsg({
@@ -106,7 +103,6 @@ test("extractStickerIdentity parses attachment_name, query eid, /thumb/ path, an
     },
   );
 
-  // URL-only /thumb/{sid}.png extraction when attachment_name has invalid sid=0
   assert.deepEqual(
     extractStickerIdentity(
       makeStickerMsg({
@@ -122,7 +118,6 @@ test("extractStickerIdentity parses attachment_name, query eid, /thumb/ path, an
     },
   );
 
-  // Custom sticker URL with no numeric IDs falls back cleanly to normalized URL
   assert.deepEqual(
     extractStickerIdentity(
       makeStickerMsg({
@@ -138,11 +133,9 @@ test("extractStickerIdentity parses attachment_name, query eid, /thumb/ path, an
     },
   );
 
-  // Ephemeral blob:/data: URLs are ignored for fallbackUrl
   assert.equal(normalizeStickerFallbackUrl("blob:https://app.local/1234"), null);
   assert.equal(normalizeStickerFallbackUrl("data:image/png;base64,AAAA"), null);
 
-  // Non-sticker messages MUST never be treated as stickers even with a sticker-like filename
   assert.deepEqual(
     extractStickerIdentity(
       makeStickerMsg({
@@ -190,7 +183,6 @@ test("matchBlockedStickerRule enforces received-only, thread vs global scope, st
     createdAt: 400,
   });
 
-  // Thread-scoped sticker matches in thread-a (even if CDN size query differs), NOT in thread-b
   const matchedThread = matchBlockedStickerRule(
     makeStickerMsg({
       thread_id: "thread-a",
@@ -205,7 +197,6 @@ test("matchBlockedStickerRule enforces received-only, thread vs global scope, st
     null,
   );
 
-  // Global sticker matches across any thread
   assert.equal(
     matchBlockedStickerRule(
       makeStickerMsg({
@@ -218,7 +209,6 @@ test("matchBlockedStickerRule enforces received-only, thread vs global scope, st
     "r-global-stk",
   );
 
-  // Category rule matches any sticker in pack 555 inside thread-b only
   assert.equal(
     matchBlockedStickerRule(
       makeStickerMsg({
@@ -242,7 +232,6 @@ test("matchBlockedStickerRule enforces received-only, thread vs global scope, st
     null,
   );
 
-  // Normalized fallbackUrl matching when sticker has no numeric ID
   assert.equal(
     matchBlockedStickerRule(
       makeStickerMsg({
@@ -255,7 +244,6 @@ test("matchBlockedStickerRule enforces received-only, thread vs global scope, st
     "r-global-url",
   );
 
-  // Outgoing stickers MUST NEVER be blocked
   assert.equal(
     matchBlockedStickerRule(
       makeStickerMsg({
@@ -279,7 +267,6 @@ test("matchBlockedStickerRule enforces received-only, thread vs global scope, st
     null,
   );
 
-  // Recalled messages and non-sticker messages MUST NEVER be blocked
   assert.equal(
     matchBlockedStickerRule(
       makeStickerMsg({ thread_id: "thread-a", is_recalled: true }),
@@ -343,7 +330,6 @@ test("buildBlockedStickerRuleFromMessage constructs thread/global sticker and ca
     },
   );
 
-  // Sticker without positive cateId cannot produce a category rule
   assert.equal(
     buildBlockedStickerRuleFromMessage(
       makeStickerMsg({ attachment_name: "sticker_0_15.png" }),
@@ -352,7 +338,6 @@ test("buildBlockedStickerRuleFromMessage constructs thread/global sticker and ca
     null,
   );
 
-  // Non-sticker returns null
   assert.equal(
     buildBlockedStickerRuleFromMessage(
       makeStickerMsg({ msg_type: "chat.photo" }),
@@ -371,7 +356,6 @@ test("addBlockedStickerRule deduplicates by (scope, kind, value), caps at 500, a
     scopeThreadId: "t1",
     createdAt: 1000,
   });
-  // Exact duplicate enriches missing metadata without adding a second row
   cfg = addBlockedStickerRule(cfg, {
     id: "r1-dup",
     kind: "sticker",
@@ -384,7 +368,6 @@ test("addBlockedStickerRule deduplicates by (scope, kind, value), caps at 500, a
   assert.equal(cfg.rules[0]?.id, "r1");
   assert.equal(cfg.rules[0]?.scopeThreadTitle, "Đào Nụ");
 
-  // Same sticker in global scope is distinct from thread scope
   cfg = addBlockedStickerRule(cfg, {
     id: "r2",
     kind: "sticker",
@@ -394,7 +377,6 @@ test("addBlockedStickerRule deduplicates by (scope, kind, value), caps at 500, a
   });
   assert.equal(cfg.rules.length, 2);
 
-  // Invalid inputs are ignored cleanly
   const beforeInvalid = cfg;
   assert.equal(
     addBlockedStickerRule(cfg, { kind: "category", value: "0", scopeThreadId: null }),
@@ -409,7 +391,6 @@ test("addBlockedStickerRule deduplicates by (scope, kind, value), caps at 500, a
     beforeInvalid,
   );
 
-  // Mode toggle & removal
   cfg = setBlockedStickerDisplayMode(cfg, "hide");
   assert.equal(cfg.mode, "hide");
   cfg = removeBlockedStickerRule(cfg, "r1");
@@ -419,7 +400,6 @@ test("addBlockedStickerRule deduplicates by (scope, kind, value), caps at 500, a
   );
   assert.equal(removeBlockedStickerRule(cfg, "missing-id"), cfg);
 
-  // Cap at MAX_BLOCKED_STICKER_RULES (500)
   let capped = DEFAULT_BLOCKED_STICKERS_CONFIG;
   for (let i = 1; i <= MAX_BLOCKED_STICKER_RULES + 25; i += 1) {
     capped = addBlockedStickerRule(capped, {
@@ -437,7 +417,6 @@ test("addBlockedStickerRule deduplicates by (scope, kind, value), caps at 500, a
 test("loadBlockedStickersConfig and saveBlockedStickersConfig round-trip cleanly and sanitize corrupt data", () => {
   const storage = makeMemoryStorage();
 
-  // Empty storage yields defaults
   assert.deepEqual(loadBlockedStickersConfig(storage), { mode: "collapse", rules: [] });
 
   let cfg = setBlockedStickerDisplayMode(DEFAULT_BLOCKED_STICKERS_CONFIG, "hide");
@@ -472,11 +451,9 @@ test("loadBlockedStickersConfig and saveBlockedStickersConfig round-trip cleanly
     "https://stickers.example.invalid/webpc?eid=2005&size=130",
   );
 
-  // Corrupt JSON falls back safely
   storage.setItem(BLOCKED_STICKERS_STORAGE_KEY, "{not valid json");
   assert.deepEqual(loadBlockedStickersConfig(storage), { mode: "collapse", rules: [] });
 
-  // Malformed payload is normalized & deduplicated safely
   const sanitized = normalizeBlockedStickersConfig({
     mode: "invalid-mode",
     rules: [
@@ -491,7 +468,6 @@ test("loadBlockedStickersConfig and saveBlockedStickersConfig round-trip cleanly
   assert.equal(sanitized.rules.length, 1);
   assert.equal(sanitized.rules[0]?.id, "ok");
 
-  // Throwing storage does not crash save
   assert.doesNotThrow(() =>
     saveBlockedStickersConfig(cfg, {
       setItem() {
@@ -555,6 +531,5 @@ test("isStickerMsgType matches sticker types 4, 13, 35, 36 (not doodle 5) case-i
     visible.map((m) => m.msg_id),
     ["m-1", "m-3"],
   );
-  // First unread after watermark 1_700_000_005_000 anchors to visible m-3 (never hidden m-2-stk)
   assert.equal(findFirstUnreadMsgId(visible, 1_700_000_005_000, 1), "m-3");
 });

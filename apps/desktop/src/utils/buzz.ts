@@ -5,11 +5,6 @@ export const BUZZ_COOLDOWN_MS = 5_000;
 export const BUZZ_STREAK_WINDOW_MS = 120_000;
 export const BUZZ_FULL_SCREEN_THRESHOLD = 3;
 
-/**
- * Compute remaining BUZZ cooldown seconds using the freshest timestamp between React state
- * (`stateNowMs`) and current wall-clock time (`wallNowMs`), preventing a stale `buzzNow` state
- * from freezing the badge at `1s` after thread switches or throttled ticks.
- */
 export function computeBuzzCooldownSec(
   untilMs: number,
   stateNowMs: number,
@@ -23,10 +18,6 @@ export function computeBuzzCooldownSec(
   return untilMs > effectiveNow ? Math.ceil((untilMs - effectiveNow) / 1000) : 0;
 }
 
-/**
- * Remove expired per-thread cooldown timestamps so expired entries never linger or re-activate
- * stale UI state when revisiting a conversation. Returns the original object if nothing expired.
- */
 export function pruneExpiredBuzzCooldowns(
   map: Record<string, number>,
   nowMs = Date.now(),
@@ -116,18 +107,6 @@ const NO_BUZZ_EFFECT: BuzzEffectDecision = {
   anonymizePopup: false,
 };
 
-/**
- * Decide how an incoming BUZZ alert should be presented.
- *
- * BUZZ is an urgent override: it intentionally bypasses per-thread/group mute,
- * global notification toggles (`enabled`, `sound`, `notifyDirect`, `notifyGroup`,
- * `useCustomPopup`), and the Teza lock screen. Only the dedicated `buzzEnabled`
- * toggle and PIN-hidden chats suppress it.
- *
- * When Teza is locked or not the active foreground window (unfocused, minimized,
- * or hidden to tray), BUZZ immediately escalates to a full-screen shake on the
- * very first alert instead of waiting for a 3-buzz streak.
- */
 export function evaluateIncomingBuzzEffect(params: {
   msg: Pick<MessageDto, "is_outgoing" | "is_recalled" | "text">;
   isRecent: boolean;
@@ -164,7 +143,6 @@ export function evaluateIncomingBuzzEffect(params: {
   };
 }
 
-/** Synthesize a punchy Yahoo-classic style BUZZ alert using Web Audio API (no external audio assets). */
 export function playBuzzSound(intense = false): void {
   try {
     const AudioCtx =
@@ -213,6 +191,5 @@ export function playBuzzSound(intense = false): void {
       void ctx.close().catch(() => undefined);
     }, 1100);
   } catch {
-    // Ignore autoplay or WebAudio restrictions gracefully
   }
 }

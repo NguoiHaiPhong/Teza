@@ -1,5 +1,3 @@
-//! Paginated local history export and idempotent, non-downgrading import for `.tezabak` archives.
-
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{bail, Result};
@@ -198,8 +196,6 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Export all threads (or a single `scope_thread_id`) and ALL of their local messages
-    /// using keyset pagination so zero messages are ever dropped.
     pub fn export_local_history_data(
         &self,
         scope_thread_id: Option<&str>,
@@ -241,7 +237,6 @@ impl MessageStore {
             }
         }
 
-        // For full-account export, also capture any messages whose thread_id has no row in `threads`.
         if scope_thread_id.map(str::trim).is_none_or(str::is_empty) {
             let extra_tids: Vec<String> = {
                 let mut stmt = self
@@ -262,9 +257,6 @@ impl MessageStore {
         Ok((threads, messages))
     }
 
-    /// Idempotently import threads and messages from a decrypted `.tezabak` archive without
-    /// overwriting richer local rows, preserving `ttl_ms`, `alias`, `original_name`,
-    /// `reactions`, `reaction_actors`, `attachment_name`, `text_styles`, `mentions`, and FTS5.
     pub fn import_local_history_data(
         &mut self,
         threads: &[ThreadDto],
@@ -274,7 +266,6 @@ impl MessageStore {
         let mut stats = LocalHistoryStoreImportStats::default();
         let mut seen_threads: HashSet<String> = HashSet::new();
 
-        // 1. Upsert threads non-destructively.
         for incoming in threads {
             let tid = incoming.id.trim();
             if tid.is_empty() || !seen_threads.insert(tid.to_string()) {
@@ -468,7 +459,6 @@ impl MessageStore {
             }
         }
 
-        // 2. Upsert messages idempotently without ever downgrading richer local rows.
         let now_ms = super::current_store_now_ms();
         let mut newest_imported_by_thread: HashMap<String, (i64, String, bool, String)> =
             HashMap::new();
@@ -892,8 +882,6 @@ impl MessageStore {
             }
         }
 
-        // 3. Backfill thread preview / last_ts for any thread whose newly imported messages
-        //    are newer than its existing stored preview (or that had no preview yet).
         for (tid, (msg_ts, msg_text, is_out, sender_name)) in newest_imported_by_thread {
             if let Some(cur) = decrypt_thread_row_on_conn(&tx, &self.cipher, &tid)? {
                 if msg_ts > cur.last_ts

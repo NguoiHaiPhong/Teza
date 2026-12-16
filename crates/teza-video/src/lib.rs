@@ -1,6 +1,3 @@
-//! `teza-video` — Isolated pure-Rust 1-1 H.264/RTP/ZFrag/RTCP video pipeline and
-//! [`VideoMediaHook`] for `teza-call`.
-
 pub mod ffmpeg_cli;
 pub mod framing;
 pub mod rtcp;

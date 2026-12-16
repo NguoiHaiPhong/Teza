@@ -1,6 +1,3 @@
-//! Zalo PC 26.11.12 Sticker Store, Pack Detail, Animated Sticker Metadata & Personalized Sync
-//! (`12020`, `11155`, `11156`, `11284`, `11279`, `11745`, `11746` — ALL HTTP `GET` on `sticker` host).
-
 use std::collections::HashSet;
 use std::io::Read;
 
@@ -18,8 +15,6 @@ use crate::chat::threads::{
 };
 use crate::session::Session;
 
-/// Zalo PC 26.11.12 salt appended to the raw `dataUrl` JSON body before computing MD5
-/// for `GET /api/message/sticker/category/list/v2` (`12020`).
 pub const STICKER_CATS_V2_SALT: &str = "qebjuzwihygr";
 
 const MAX_STICKER_CATS_V2_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -65,7 +60,6 @@ pub struct StickerCategoryListV2Envelope {
     pub ex_cate_ids: Vec<i64>,
 }
 
-/// Compute lowercase hex `md5(body_bytes + "qebjuzwihygr")` matching Zalo PC 26.11.12 `_handleGetCatesData`.
 pub fn compute_sticker_cats_v2_checksum(body: &[u8]) -> String {
     let mut hasher = Md5::new();
     hasher.update(body);
@@ -78,7 +72,6 @@ pub fn compute_sticker_cats_v2_checksum(body: &[u8]) -> String {
     })
 }
 
-/// Verify `md5(body_bytes + "qebjuzwihygr") == expected_cs.to_lowercase()`.
 pub fn verify_sticker_cats_v2_checksum(body: &[u8], expected_cs: &str) -> bool {
     let expected = expected_cs.trim().to_ascii_lowercase();
     !expected.is_empty() && compute_sticker_cats_v2_checksum(body) == expected
@@ -213,8 +206,6 @@ pub fn parse_sticker_category_item(v: &Value) -> Option<StickerCategoryDto> {
     })
 }
 
-/// Parse an array of raw category JSON items, excluding `ex_cate_ids` and deduplicating by `id`,
-/// preserving Zalo PC sort order (`type` desc, then `status == 4 ? 0 : status` desc).
 pub fn parse_sticker_category_list_values(
     arr: &[Value],
     ex_cate_ids: &[i64],
@@ -256,8 +247,6 @@ fn maybe_gunzip_category_list_body(body: &[u8]) -> Result<std::borrow::Cow<'_, [
     }
 }
 
-/// Verify MD5 checksum (`body + "qebjuzwihygr"`) and parse JSON array (or wrapped object) from `dataUrl`.
-/// Transparently handles gzipped CDN payloads and optional UTF-8 BOM.
 pub fn parse_sticker_category_list_v2_body(
     body: &[u8],
     expected_cs: &str,
@@ -314,9 +303,6 @@ pub fn parse_sticker_category_list_v2_envelope(
 ) -> Result<StickerCategoryListV2Envelope> {
     check_sticker_error_code(resp, "Không thể tải danh sách bộ sticker")?;
 
-    // Check top-level object FIRST: when `maybe_decrypt` unwraps `{ error_code: 0, data: "<AES>" }`
-    // directly into `{ dataUrl, cs, data: [], exCateIds }`, unwrapping `resp.get("data")` would
-    // mistakenly pick the empty `"data": []` array and discard `dataUrl` & `cs`!
     let envelope_node = if has_v2_envelope_keys(resp) {
         resp.clone()
     } else if let Some(d) = resp.get("data").and_then(unwrap_json_field) {
@@ -443,12 +429,6 @@ pub fn parse_personalized_sticker_list_response(resp: &Value) -> Result<(i64, Ve
     Ok((version, sticker_cates))
 }
 
-/// `GET /api/message/sticker/category/list/v2` (`12020`, `params=AES("")`) with
-/// `dataUrl` HTTPS Zalo CDN validation + MD5 (`body + "qebjuzwihygr"`) verification +
-/// `exCateIds` filtering + inline `data` / legacy `v1` (`11155`) fallback.
-///
-/// Records exact sanitized `v2` failure reasons (zero PII/tokens) so a failed `v1` fallback
-/// (e.g. HTTP 404) never masks the underlying `v2` failure stage.
 pub async fn fetch_sticker_category_list_v2(session: &Session) -> Result<Vec<StickerCategoryDto>> {
     if !session.is_authenticated() {
         bail!("Chưa đăng nhập");
@@ -461,7 +441,6 @@ pub async fn fetch_sticker_category_list_v2(session: &Session) -> Result<Vec<Sti
         Ok(resp) => Ok(resp),
         Err(e) if is_expired_err(&e) => return Err(e),
         Err(first_err) => {
-            // Defensive retry with `AES("{}")` if empty plaintext was rejected by an upstream edge.
             match get_sticker_api_raw(session, STICKER_CAT_LIST_V2_ENDPOINT, "{}", 10).await {
                 Ok(resp) => Ok(resp),
                 Err(e) if is_expired_err(&e) => return Err(e),
@@ -534,7 +513,6 @@ pub async fn fetch_sticker_category_list_v2(session: &Session) -> Result<Vec<Sti
         }
     }
 
-    // Fallback to `GET /api/message/sticker/category/list` (`11155`, `params=AES("")`)
     match get_sticker_api_raw(session, STICKER_CAT_LIST_V1_ENDPOINT, "", 10).await {
         Ok(v1_resp) => {
             if let Ok(v1_env) = parse_sticker_category_list_v2_envelope(&v1_resp) {
@@ -559,7 +537,6 @@ pub async fn fetch_sticker_category_list_v2(session: &Session) -> Result<Vec<Sti
     }
 }
 
-/// `GET /api/message/sticker/category/detail` (`11156`, `{ cid }`).
 pub async fn fetch_sticker_category_detail(
     session: &Session,
     cate_id: i64,
@@ -582,7 +559,6 @@ pub async fn fetch_sticker_category_detail(
         .ok_or_else(|| anyhow!("Không tìm thấy thông tin bộ sticker #{cate_id}"))
 }
 
-/// `GET /api/message/sticker/category/sticker_detail` (`11284`, `{ cid: String(cid) }`).
 pub async fn fetch_category_stickers(session: &Session, cate_id: i64) -> Result<Vec<StickerItem>> {
     if cate_id <= 0 {
         bail!("Mã bộ sticker không hợp lệ");
@@ -592,7 +568,6 @@ pub async fn fetch_category_stickers(session: &Session, cate_id: i64) -> Result<
     parse_category_stickers_response(&resp, cate_id)
 }
 
-/// `GET /api/message/sticker/sticker_detail` (`11279`, `{ sid }`).
 pub async fn fetch_sticker_detail_full(session: &Session, sticker_id: i64) -> Result<StickerItem> {
     if sticker_id <= 0 {
         bail!("Mã sticker không hợp lệ");
@@ -605,14 +580,12 @@ pub async fn fetch_sticker_detail_full(session: &Session, sticker_id: i64) -> Re
         .ok_or_else(|| anyhow!("Không tìm thấy chi tiết sticker #{sticker_id}"))
 }
 
-/// `GET /api/message/sticker/personalized/list` (`11745`, `{ imei }`).
 pub async fn fetch_personalized_sticker_list(session: &Session) -> Result<(i64, Vec<i64>)> {
     let body = json!({ "imei": session.imei });
     let resp = get_sticker_api(session, STICKER_PERSONALIZED_LIST_ENDPOINT, &body, 8).await?;
     parse_personalized_sticker_list_response(&resp)
 }
 
-/// `GET /api/message/sticker/personalized/update` (`11746`, `{ version, sticker_cates, imei }`).
 pub async fn update_personalized_sticker_list(
     session: &Session,
     version: i64,
@@ -686,12 +659,10 @@ mod tests {
         ));
         assert!(!verify_sticker_cats_v2_checksum(&raw_json, "deadbeef"));
 
-        // Tampered body must fail checksum
         let mut tampered = raw_json.clone();
         tampered.push(b' ');
         assert!(parse_sticker_category_list_v2_body(&tampered, &valid_cs, &[1002]).is_err());
 
-        // Valid body filters exCateIds (1002) and sorts type desc (1003 before 1001)
         let parsed = parse_sticker_category_list_v2_body(&raw_json, &valid_cs, &[1002]).unwrap();
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].id, 1003);
@@ -757,7 +728,6 @@ mod tests {
 
     #[test]
     fn sticker_category_list_v2_envelope_preserves_top_level_data_url_when_inline_data_is_empty_array() {
-        // Direct decrypted response shape: `{ dataUrl, cs, data: [], exCateIds }`
         let top_level_resp = json!({
             "dataUrl": "https://res-zalo.zadn.vn/sticker/cates.json",
             "cs": "abcdef1234567890abcdef1234567890",
@@ -770,7 +740,6 @@ mod tests {
         assert!(env.inline_data.is_empty());
         assert_eq!(env.ex_cate_ids, vec![999, 1002]);
 
-        // Wrapped `{ error_code: 0, data: { dataUrl, cs, data: null, exCateIds } }`
         let nested_resp = json!({
             "error_code": 0,
             "data": {
@@ -788,7 +757,6 @@ mod tests {
         assert_eq!(env2.checksum, "11112222333344445555666677778888");
         assert_eq!(env2.ex_cate_ids, vec![777]);
 
-        // Direct v1 JSON array still maps to `inline_data`
         let v1_arr_resp = json!({
             "error_code": 0,
             "data": [{ "id": 1001, "name": "Pack 1" }]
@@ -826,7 +794,6 @@ mod tests {
 
         let expected_cs = compute_sticker_cats_v2_checksum(&plain_json);
 
-        // Prepend UTF-8 BOM and gzip-compress to simulate CDN Content-Encoding: gzip + BOM
         let mut with_bom = vec![0xEF, 0xBB, 0xBF];
         with_bom.extend_from_slice(&plain_json);
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());

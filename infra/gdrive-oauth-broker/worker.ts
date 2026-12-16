@@ -1,14 +1,3 @@
-/**
- * Teza Zero-Secret Google Drive OAuth Token Broker (Cloudflare Worker)
- *
- * Security invariants:
- * - Holds GOOGLE_CLIENT_SECRET strictly server-side so desktop binaries embed ZERO secrets.
- * - Accepts ONLY POST /token (PKCE code exchange) and POST /refresh (token refresh), plus GET /health.
- * - Enforces exact client_id match, RFC 7636 PKCE verifier format, and strictly loopback
- *   redirect_uri (`http://127.0.0.1:<port>/callback`) to prevent open-redirect token theft.
- * - Stateless: NEVER stores or logs tokens, NEVER accesses Google Drive files or E2EE keys.
- */
-
 export interface Env {
   GOOGLE_CLIENT_ID: string;
   GOOGLE_CLIENT_SECRET: string;

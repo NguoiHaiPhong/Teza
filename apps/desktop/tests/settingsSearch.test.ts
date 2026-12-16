@@ -51,21 +51,17 @@ test("SETTINGS_SEARCH_INDEX covers all 12 SettingsModal tabs with unique IDs and
 test("searchSettingsEntries finds settings across vi accent-free, en, ko, and technical keywords", () => {
   assert.deepEqual(searchSettingsEntries("   ", tVi), []);
 
-  // Accent-free Vietnamese search
   const recallHits = searchSettingsEntries("thu hoi", tVi);
   assert.equal(recallHits[0]?.entry.id, "storage-keep-recalled");
   assert.equal(recallHits[0]?.entry.tab, "storage");
 
-  // Technical keyword (Obsidian -> AI tab)
   const obsidianHits = searchSettingsEntries("obsidian", tVi);
   assert.equal(obsidianHits[0]?.entry.tab, "ai");
 
-  // English search
   const proxyHits = searchSettingsEntries("socks5", tEn);
   assert.equal(proxyHits[0]?.entry.id, "network-relay");
   assert.equal(proxyHits[0]?.entry.tab, "network");
 
-  // Korean search
   const pinHits = searchSettingsEntries("잠금", tKo);
   assert.equal(pinHits[0]?.entry.id, "system-passcode");
   assert.equal(pinHits[0]?.entry.tab, "system");

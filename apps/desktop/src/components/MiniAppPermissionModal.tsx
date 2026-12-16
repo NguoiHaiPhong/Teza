@@ -166,7 +166,6 @@ export function MiniAppPermissionModal({
           color: "var(--text-primary)",
         }}
       >
-        {/* Header */}
         <div
           className="flex items-start justify-between gap-3 px-5 py-4"
           style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -204,7 +203,6 @@ export function MiniAppPermissionModal({
           </button>
         </div>
 
-        {/* Body */}
         <div className="max-h-[65vh] space-y-3 overflow-y-auto px-5 py-4 text-xs">
           <div
             className="flex flex-wrap items-center gap-2 rounded-xl px-3 py-2 text-[11.5px]"
@@ -325,7 +323,6 @@ export function MiniAppPermissionModal({
           </p>
         </div>
 
-        {/* Footer */}
         <div
           className="flex flex-wrap items-center justify-end gap-2 px-5 py-3.5"
           style={{ borderTop: "1px solid var(--border-subtle)" }}

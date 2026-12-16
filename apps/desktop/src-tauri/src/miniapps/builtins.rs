@@ -1,11 +1,3 @@
-//! Embedded built-in Teza Mini Apps (100% offline, using `teza-app://_sdk/teza-ui.css` and `window.Teza`).
-//!
-//! 1. `vn.teza.thread-notes` (Personal): Ghi chú & Việc cần làm theo hội thoại
-//! 2. `vn.teza.quick-quote` (Personal): Mẫu trả lời nhanh & Tính báo giá
-//! 3. `vn.teza.bill-split` (Personal): Chia tiền nhóm & Tính nhanh
-//! 4. `vn.teza.overtime-register` (Group): Đăng ký tăng ca
-//! 5. `vn.teza.bulletin-board` (Both): Bảng tin Ghim không giới hạn (Ghim cá nhân riêng tư + Bảng tin nhóm)
-
 use std::collections::BTreeMap;
 
 use anyhow::{anyhow, Result};
@@ -19,7 +11,6 @@ pub const BUILTIN_ID_BILL_SPLIT: &str = "vn.teza.bill-split";
 pub const BUILTIN_ID_OVERTIME_REGISTER: &str = "vn.teza.overtime-register";
 pub const BUILTIN_ID_BULLETIN_BOARD: &str = "vn.teza.bulletin-board";
 
-/// Static descriptor for an embedded built-in Mini App.
 #[derive(Debug, Clone, Copy)]
 pub struct BuiltinMiniApp {
     pub id: &'static str,
@@ -118,7 +109,6 @@ pub fn get_builtin_asset(app_id: &str, rel_path: &str) -> Option<&'static [u8]> 
     get_builtin_miniapp(app_id)?.asset_bytes(rel_path)
 }
 
-/// Packs a built-in Mini App into a deterministic `.teza-app` archive + verified `PackedMiniApp`.
 pub fn pack_builtin_miniapp(app_id: &str) -> Result<(PackedMiniApp, Vec<u8>)> {
     let builtin =
         get_builtin_miniapp(app_id).ok_or_else(|| anyhow!("Không tìm thấy built-in Mini App '{app_id}'"))?;
@@ -127,10 +117,6 @@ pub fn pack_builtin_miniapp(app_id: &str) -> Result<(PackedMiniApp, Vec<u8>)> {
     let packed = parse_teza_app_zip_bytes(&archive_bytes)?;
     Ok((packed, archive_bytes))
 }
-
-// ============================================================================
-// 1. vn.teza.thread-notes — Ghi chú & Việc cần làm theo hội thoại
-// ============================================================================
 
 const THREAD_NOTES_MANIFEST: &str = r#"{
   "schemaVersion": 1,
@@ -853,10 +839,6 @@ const THREAD_NOTES_JS: &str = r#"(function () {
 })();
 "#;
 
-// ============================================================================
-// 2. vn.teza.quick-quote — Mẫu trả lời nhanh & Tính báo giá
-// ============================================================================
-
 const QUICK_QUOTE_MANIFEST: &str = r#"{
   "schemaVersion": 1,
   "id": "vn.teza.quick-quote",
@@ -1280,10 +1262,6 @@ const QUICK_QUOTE_JS: &str = r#"(function () {
 })();
 "#;
 
-// ============================================================================
-// 3. vn.teza.bill-split — Chia tiền nhóm & Tính nhanh
-// ============================================================================
-
 const BILL_SPLIT_MANIFEST: &str = r#"{
   "schemaVersion": 1,
   "id": "vn.teza.bill-split",
@@ -1612,10 +1590,6 @@ const BILL_SPLIT_JS: &str = r#"(function () {
   init();
 })();
 "#;
-
-// ============================================================================
-// 4. vn.teza.overtime-register — Manpower Control Daily & Tăng ca (Group Mini App)
-// ============================================================================
 
 const OVERTIME_MANIFEST: &str = r#"{
   "schemaVersion": 1,
@@ -5429,10 +5403,6 @@ const OVERTIME_JS: &str = r#"(function () {
 })();
 "#;
 
-// ============================================================================
-// 5. vn.teza.bulletin-board — Bảng tin Ghim không giới hạn (Độc lập với Zalo)
-// ============================================================================
-
 const BULLETIN_BOARD_MANIFEST: &str = r#"{
   "schemaVersion": 1,
   "id": "vn.teza.bulletin-board",
@@ -8589,21 +8559,17 @@ mod tests {
             assert_eq!(manifest.scope, scope);
             assert!(manifest.network_allowlist.is_empty());
 
-            // Must embed teza-ui.css reference and zero external URLs.
             let html = std::str::from_utf8(get_builtin_asset(id, "index.html").unwrap()).unwrap();
             assert!(html.contains("teza-app://_sdk/teza-ui.css"));
             assert!(!html.contains("https://"));
             assert!(!html.contains("http://"));
 
-            // Must pack & verify deterministically.
             let (packed, bytes) = pack_builtin_miniapp(id).unwrap();
             assert_eq!(packed.manifest.id, id);
             assert_eq!(packed.sha256.len(), 64);
             assert!(!bytes.is_empty());
         }
 
-        // Overtime / Manpower Daily app declares storage:local, group:info, group:db, chat:post_summary, ui:export_csv
-        // (ui:export_csv grants native .xlsx, copy image, and export image while staying 100% compatible with Teza Hub v1)
         let ot = get_builtin_miniapp(BUILTIN_ID_OVERTIME_REGISTER)
             .unwrap()
             .manifest()
@@ -8615,8 +8581,6 @@ mod tests {
         assert!(ot.has_permission(MiniAppPermission::ChatPostSummary));
         assert!(ot.has_permission(MiniAppPermission::UiExportCsv));
 
-        // Verify zero innerHTML usage, CSV export removed, native xlsx + PNG copy/export/send image,
-        // saved Manpower baseline, OT reason presets, and manual commit button + local draft persistence.
         let ot_html = std::str::from_utf8(
             get_builtin_asset(BUILTIN_ID_OVERTIME_REGISTER, "index.html").unwrap(),
         )
@@ -8660,8 +8624,6 @@ mod tests {
         assert!(ot_js.contains("Teza.local.set("));
         assert!(ot_js.contains("Teza.local.delete("));
 
-        // Standalone Bulletin Board app supports both private per-thread personal pinning (zero group spam,
-        // no admin approval needed) and admin-approved shared group bulletin board.
         let bb = get_builtin_miniapp(BUILTIN_ID_BULLETIN_BOARD)
             .unwrap()
             .manifest()
@@ -8726,9 +8688,6 @@ mod tests {
         assert!(!bb_css.contains("color: #b45309;"));
         assert!(!bb_css.contains("color: #d97706;"));
 
-        // Thread Notes must queue cold-start forwards until existing tasks finish loading,
-        // isolate async scope loads via scopeSeq, serialize prev-thread flush before reading,
-        // guard Enter against IME composition, and synthesize attachment-only forwards.
         let tn_js = std::str::from_utf8(
             get_builtin_asset(BUILTIN_ID_THREAD_NOTES, "app.js").unwrap(),
         )

@@ -128,13 +128,11 @@ export function LocalApiPanel({
   const { locale, t } = useI18n();
   const isClientsLocked = Boolean(disabled || unauthenticated);
 
-  // Server config form state
   const [enabled, setEnabled] = useState(false);
   const [portInput, setPortInput] = useState(String(DEFAULT_LOCAL_API_PORT));
   const [minIntervalInput, setMinIntervalInput] = useState(String(DEFAULT_LOCAL_API_MIN_INTERVAL_MS));
   const [savingConfig, setSavingConfig] = useState(false);
 
-  // Create API client form state
   const [appName, setAppName] = useState("");
   const [selectedScopes, setSelectedScopes] = useState<Set<ApiClientScope>>(
     () => new Set<ApiClientScope>(["send", "read_threads"]),
@@ -145,7 +143,6 @@ export function LocalApiPanel({
   const [rateLimitInput, setRateLimitInput] = useState("20");
   const [creatingClient, setCreatingClient] = useState(false);
 
-  // Inline client edit state (#36)
   const [editingClientId, setEditingClientId] = useState<string | null>(null);
   const [editScopes, setEditScopes] = useState<Set<ApiClientScope>>(() => new Set());
   const [editAllowedIdsRaw, setEditAllowedIdsRaw] = useState("");
@@ -153,26 +150,21 @@ export function LocalApiPanel({
   const [editPickerThreadId, setEditPickerThreadId] = useState("");
   const [editRateLimitInput, setEditRateLimitInput] = useState("20");
 
-  // One-time raw token reveal banner
   const [justCreated, setJustCreated] = useState<CreatedApiClientDto | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
 
-  // Client list actions
   const [busyClientId, setBusyClientId] = useState<string | null>(null);
   const [confirmDeleteClientId, setConfirmDeleteClientId] = useState<string | null>(null);
 
-  // Quick snippets
   const [snippetTab, setSnippetTab] = useState<SnippetTab>("curl");
   const [snippetThreadId, setSnippetThreadId] = useState("");
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
-  // Audit logs
   const [refreshingAudit, setRefreshingAudit] = useState(false);
   const [changingAuditLimit, setChangingAuditLimit] = useState(false);
   const [clearingAudit, setClearingAudit] = useState(false);
   const [confirmClearAudit, setConfirmClearAudit] = useState(false);
 
-  // General feedback
   const [feedback, setFeedback] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
   const tokenTimerRef = useRef<number | null>(null);
@@ -588,7 +580,6 @@ export function LocalApiPanel({
         tokenTimerRef.current = window.setTimeout(() => setCopiedToken(false), 2000);
       })
       .catch(() => {
-        // Ignore clipboard failure
       });
   };
 
@@ -600,7 +591,6 @@ export function LocalApiPanel({
         snippetTimerRef.current = window.setTimeout(() => setCopiedSnippet(false), 1800);
       })
       .catch(() => {
-        // Ignore clipboard failure
       });
   };
 
@@ -711,7 +701,6 @@ export function LocalApiPanel({
 
   return (
     <div className="space-y-5">
-      {/* Section 1: Security Banner & Server Kill Switch */}
       <section className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] font-semibold"
@@ -854,7 +843,6 @@ export function LocalApiPanel({
             </div>
           )}
 
-          {/* #34 Passcode Lock background-running disclosure */}
           <div
             className="flex items-start gap-2 rounded-xl px-3 py-2.5 text-xs"
             style={{
@@ -904,7 +892,6 @@ export function LocalApiPanel({
         </form>
       </section>
 
-      {/* Global Feedback Banner */}
       {feedback && (
         <div
           className="flex items-start gap-2 rounded-xl px-3.5 py-2.5 text-xs font-medium"
@@ -923,7 +910,6 @@ export function LocalApiPanel({
         </div>
       )}
 
-      {/* Section 2: Apps & Tokens */}
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-2">
           <h4
@@ -948,7 +934,6 @@ export function LocalApiPanel({
           </div>
         ) : (
           <>
-            {/* One-time Created Token Highlight Box */}
             {justCreated && (
               <div
                 className="space-y-2.5 rounded-xl p-4"
@@ -1011,7 +996,6 @@ export function LocalApiPanel({
               </div>
             )}
 
-            {/* Create Client Form */}
             <form
               onSubmit={(e) => void handleCreateClient(e)}
               onKeyDown={(e) => {
@@ -1078,7 +1062,6 @@ export function LocalApiPanel({
                 </div>
               </div>
 
-              {/* Scopes */}
               <div>
                 <div
                   className="mb-1.5 text-xs font-medium"
@@ -1117,7 +1100,6 @@ export function LocalApiPanel({
                 </div>
               </div>
 
-              {/* Whitelist allowed_thread_ids */}
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label
@@ -1187,7 +1169,6 @@ export function LocalApiPanel({
                 />
               </div>
 
-              {/* Whitelist allowed_attachment_roots */}
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label
@@ -1254,7 +1235,6 @@ export function LocalApiPanel({
               </div>
             </form>
 
-            {/* Existing Clients List */}
             {clients.length === 0 ? (
               <div
                 className="rounded-xl p-4 text-center text-xs"
@@ -1387,7 +1367,6 @@ export function LocalApiPanel({
                         </div>
                       </div>
 
-                      {/* Badges row */}
                       <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                         {client.scopes.map((sc) => (
                           <span
@@ -1460,7 +1439,6 @@ export function LocalApiPanel({
                         </span>
                       </div>
 
-                      {/* Inline Edit Panel (#36) */}
                       {isEditingThis && (
                         <div
                           className="space-y-3 rounded-xl p-3"
@@ -1695,7 +1673,6 @@ export function LocalApiPanel({
         )}
       </section>
 
-      {/* Section 3: Quick Integration Examples */}
       <section className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h4
@@ -1804,7 +1781,6 @@ export function LocalApiPanel({
         </p>
       </section>
 
-      {/* Section 4: API Audit Log */}
       <section className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h4

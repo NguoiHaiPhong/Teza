@@ -357,7 +357,6 @@ export function QuickMessagesModal({
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header */}
         <div
           className="flex items-center justify-between gap-3 px-5 py-3.5"
           style={{
@@ -419,7 +418,6 @@ export function QuickMessagesModal({
           </div>
         </div>
 
-        {/* Body */}
         <div className="min-h-0 flex-1 overflow-y-auto p-5">
           {errorBanner && (
             <div
@@ -476,7 +474,6 @@ export function QuickMessagesModal({
             </div>
           )}
 
-          {/* Create / Edit Form */}
           {formMode !== "closed" && (
             <form
               data-testid="qm-editor-form"
@@ -725,7 +722,6 @@ export function QuickMessagesModal({
             </form>
           )}
 
-          {/* Toolbar: Search + Add Button */}
           <div className="mb-3 flex flex-wrap items-center gap-2">
             <div
               className="flex min-w-[180px] flex-1 items-center gap-2 rounded-xl px-3 py-2"
@@ -768,7 +764,6 @@ export function QuickMessagesModal({
             )}
           </div>
 
-          {/* List */}
           {loading && items.length === 0 ? (
             <div
               className="flex items-center justify-center gap-2 py-12 text-xs"

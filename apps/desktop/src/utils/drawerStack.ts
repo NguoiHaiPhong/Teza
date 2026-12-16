@@ -20,10 +20,6 @@ export const DRAWER_MAX_WIDTH = 560;
 export const DRAWER_DEFAULT_WIDTH = 340;
 export const DRAWER_WIDTH_STORAGE_KEY = "litechat.drawerWidth";
 
-/**
- * Clamp the right Conversation Info Drawer width so it respects explicit bounds
- * [DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH] without crowding out the center chat stage.
- */
 export function clampDrawerWidth(
   rawWidth: number,
   viewportWidth: number,
@@ -43,10 +39,6 @@ function isSameTopFrame(a: DrawerStackFrame, b: DrawerStackFrame): boolean {
   return a.userId === b.userId;
 }
 
-/**
- * Push a slide-in screen onto the Right Info Drawer navigation stack.
- * Deduplicates consecutive identical top frames and caps depth cleanly.
- */
 export function pushDrawerFrame(
   stack: readonly DrawerStackFrame[],
   frame: DrawerStackFrame,
@@ -63,13 +55,11 @@ export function pushDrawerFrame(
   return next;
 }
 
-/** Pop one layer from the Right Info Drawer stack (used by Back button and Esc). */
 export function popDrawerFrame(stack: readonly DrawerStackFrame[]): DrawerStackFrame[] {
   if (stack.length === 0) return [];
   return stack.slice(0, -1);
 }
 
-/** Peek the currently active top frame of the Right Info Drawer stack, or `null` at root. */
 export function topDrawerFrame(stack: readonly DrawerStackFrame[]): DrawerStackFrame | null {
   return stack.length > 0 ? stack[stack.length - 1] : null;
 }

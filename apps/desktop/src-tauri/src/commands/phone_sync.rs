@@ -1,6 +1,3 @@
-//! Phone-to-PC Message Sync V2 (`transfer_sync2`) orchestrator and auto-detected
-//! local Zalo PC media relinker Tauri commands.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,42 +35,24 @@ use crate::delta::{emit_core_delta, CoreDeltaOp};
 use crate::file_dialog;
 use crate::runtime::{chrono_now_ms, main_window_hwnd, AppState};
 
-/// Validity window for `transfer_after_login` `temp_key` (10 minutes, matching Zalo PC 26.11.12).
 const TEMP_KEY_TTL_MS: i64 = 10 * 60 * 1000;
-/// Maximum partitions grouped into a single Sync V2 `cmd 590` message session.
 const SYNC2_MESSAGE_PARTITIONS_PER_SESSION: usize = 30;
-/// First high-priority batch size so recent chats appear rapidly.
 const SYNC2_FIRST_PRIORITY_PARTITIONS: usize = 10;
-/// Maximum messages persisted per SQLite transaction chunk (matches 1 full Sync V2 batch of 2,000 msgs).
 const SYNC2_SQLITE_CHUNK_SIZE: usize = 2000;
-/// Maximum concurrent HTTPS batch downloads per Sync V2 session (Zalo PC uses 2; 4 keeps pipe saturated).
 const SYNC2_MAX_CONCURRENT_DOWNLOADS: usize = 4;
-/// Bounded channel capacity between download/decrypt stage and background SQLite/UID import worker.
 const SYNC2_IMPORT_CHANNEL_CAPACITY: usize = 8;
-/// Maximum wait for phone user confirmation in seconds (10 minutes, matching Zalo PC `confirmTimeout = 600_000` ms).
 const SYNC2_CONFIRM_TIMEOUT_SECS: u64 = 600;
-/// Schedule (seconds from session start) to send `cmd 592` wake-up nudges if mobile hasn't answered yet.
 const SYNC2_CONFIRM_WAKEUP_SCHEDULE_SECS: &[u64] = &[20, 60, 120];
-/// Idle threshold before sending `cmd 592` mobile wake-up ping during transfer.
 const SYNC2_IDLE_WAKEUP_SECS: u64 = 30;
-/// Hard inactivity timeout during active batch transfer.
 const SYNC2_TRANSFER_IDLE_TIMEOUT_SECS: u64 = 120;
-/// Short pacing pause between `cmd 591` dispose and next `cmd 590` session start.
 const SYNC2_INTER_SESSION_PACE_MS: u64 = 250;
-/// Retry backoff schedule when sending `cmd 590` hits a transient WebSocket disconnect/timeout.
 const SYNC2_CMD590_RETRY_DELAYS_MS: &[u64] = &[2_500, 5_000, 9_000];
-/// Retry backoff schedule when a Phase 2 slice fails mid-transfer due to transient WS/CDN errors.
 const SYNC2_SESSION_RETRY_DELAYS_MS: &[u64] = &[3_000, 6_000, 10_000];
-/// Maximum time to wait for automatic WebSocket reconnect before attempting retry.
 const SYNC2_WS_RECONNECT_WAIT_SECS: u64 = 25;
-/// `store_meta` key storing the encrypted per-account Sync V2 resume checkpoint JSON.
 const SYNC2_CHECKPOINT_META_KEY: &str = "sync2_resume_checkpoint_v1";
-/// Resume checkpoint validity window (24 hours).
 const SYNC2_CHECKPOINT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const SYNC2_CHECKPOINT_VERSION: u8 = 1;
 
-/// Monotonic `reqId` sequence matching Zalo PC `XS0q.genNextReqId()` (`"req_<n>"`),
-/// offset well above offline-queue pull IDs (`req_0..req_100`).
 static SYNC2_REQ_SEQ: AtomicU64 = AtomicU64::new(100_000);
 
 fn next_sync2_req_id() -> String {
@@ -276,8 +255,6 @@ fn apply_checkpoint_fields(st: &mut PhoneSyncStatusDto, cp: Option<&Sync2ResumeC
     st.resume_saved_ts = None;
 }
 
-/// Returns `true` only for transient WebSocket / CDN transport errors during Sync V2 that
-/// should be automatically retried after waiting for WebSocket reconnect.
 fn is_retryable_sync2_error(err: &str) -> bool {
     let trimmed = err.trim();
     if trimmed.is_empty() || trimmed == "CANCELLED" || trimmed == "IMPORT_WORKER_STOPPED" {
@@ -380,7 +357,6 @@ async fn wait_for_ws_reconnect_with_backoff(
     Ok(())
 }
 
-/// RAII guard that resets an `AtomicBool` back to `false` on drop (including early returns/panics).
 struct StartingGuard(Arc<AtomicBool>);
 
 impl Drop for StartingGuard {
@@ -389,8 +365,6 @@ impl Drop for StartingGuard {
     }
 }
 
-/// RAII wrapper around a Tokio `JoinHandle` that aborts the spawned task immediately if dropped
-/// (e.g. when its parent `execute_phone_sync_v2` task is aborted or returns early).
 struct AbortOnDropHandle<T>(JoinHandle<T>);
 
 impl<T> AbortOnDropHandle<T> {
@@ -409,18 +383,10 @@ impl<T> Drop for AbortOnDropHandle<T> {
     }
 }
 
-/// Window (30 days / 1 month) scanned for potentially alive Zalo CDN media links (regular CDN
-/// cleans around 14–15 days, while some `*-zpg-r` / `*-zpc` shards stay alive up to ~21 days;
-/// expired 404 items are marked `MEDIA_CDN_STATUS_EXPIRED` once so subsequent passes skip them).
 const RECENT_PHOTO_CATCHUP_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1000;
-/// Maximum live uncached media items queued per background catch-up pass (`<30d` + permanent Cloud).
 const RECENT_PHOTO_CATCHUP_MAX_ITEMS: usize = 10_000;
-/// Bounded concurrency for background live-media rescue (leaves 4/8 MediaVault permits free for live UI).
 const RECENT_PHOTO_CATCHUP_CONCURRENCY: usize = 4;
-/// Startup delay (seconds) after first WebSocket connection before running gentle live-media catch-up.
 const RECENT_PHOTO_STARTUP_DELAY_SECS: u64 = 12;
-/// Per-item size caps during background catch-up so huge files/videos remain on-demand without
-/// marking their CDN links expired.
 const CATCHUP_FILE_MAX_BYTES: u64 = 25 * 1024 * 1024;
 const CATCHUP_VIDEO_MAX_BYTES: u64 = 50 * 1024 * 1024;
 const CATCHUP_VIDEO_THUMB_MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -820,8 +786,6 @@ fn send_dispose_best_effort(ws_cmd: &WsCommandSender, sync_id: &str, reason: i64
 }
 
 fn extract_ack_error_code(ack: &serde_json::Value) -> i64 {
-    // Check ALL candidate locations and return the FIRST non-zero code so an outer
-    // `"error_code": 0` envelope NEVER masks an inner non-zero error (e.g. `211`).
     for ptr in [
         "/error_code",
         "/data/error_code",
@@ -935,7 +899,7 @@ where
         let frame = build_sync2_request_frame(
             &req_id,
             &sync_id_try,
-            0, // Full history sync
+            0,
             &ik.public_key_b64(),
             &ek_try.public_key_b64(),
             temp_key,
@@ -1021,9 +985,6 @@ where
         return Err(format_sync2_ack_error(ack_code, ack_msg.as_deref()));
     }
 
-    // Match Zalo PC `AS+M` state machine: on manual sync (`temp_key` empty and not yet confirmed),
-    // immediately surface the "open Zalo on phone & tap Sync now" banner right after cmd 590 ACK,
-    // without waiting for mobile to wake up and emit `WaitingConfirm (3)` first.
     if !already_confirmed && temp_key.is_empty() {
         update_and_emit_status(app, rt, |st| {
             st.phase = "waiting_confirm".to_string();
@@ -1320,8 +1281,6 @@ where
                             continue;
                         }
 
-                        // Spawn parallel prefetch download (bounded by `SYNC2_MAX_CONCURRENT_DOWNLOADS`)
-                        // so WS loop never stalls waiting for HTTP CDN downloads or SQLite commits.
                         in_flight_downloads = in_flight_downloads.saturating_add(1);
                         let sem_dl = dl_sem.clone();
                         let tx_dl = dl_tx.clone();
@@ -1401,7 +1360,6 @@ where
                             newly_processed += 1;
                         }
 
-                        // Drain any out-of-order message batches that downloaded ahead of idx=0.
                         if crypto_session.is_some() && !pending_msg_batches.is_empty() {
                             let queued = std::mem::take(&mut pending_msg_batches);
                             for (q_idx, q_bytes) in queued {
@@ -1493,7 +1451,6 @@ async fn resolve_missing_global_uids(
     if to_fetch.is_empty() {
         return;
     }
-    // `fetch_noise_uids_from_global` chunks at 100 UIDs and executes up to 4 chunks concurrently.
     if let Ok(resolved) = fetch_noise_uids_from_global(sess, &to_fetch).await {
         for (g, u) in resolved {
             global_to_uid.insert(g, u);
@@ -1549,8 +1506,6 @@ async fn execute_phone_sync_v2(
         let temp_key = rt.valid_temp_key(chrono_now_ms()).await.unwrap_or_default();
         let t_sync_start = tokio::time::Instant::now();
 
-        // Phase 1: Request conversation list from mobile IMMEDIATELY (before group/UID HTTP calls)
-        // with `ussidx = 0` matching Zalo PC `26.11.12` / `27.12.31` `class xo.nextIndex`.
         let collected_convs = Arc::new(Mutex::new(Vec::<Sync2Conversation>::new()));
         let convs_sink = collected_convs.clone();
         let conv_queries = vec![Sync2PartitionQuery {
@@ -1596,7 +1551,6 @@ async fn execute_phone_sync_v2(
         let phase1_ms = t_sync_start.elapsed().as_millis();
         let t_meta_start = tokio::time::Instant::now();
 
-        // Deduplicate & sort conversations newest-first.
         let mut dedup_convs: HashMap<(i32, String), Sync2Conversation> = HashMap::new();
         for c in collected_convs.lock().await.drain(..) {
             let cid = c.conv_id.trim().to_string();
@@ -1629,9 +1583,6 @@ async fn execute_phone_sync_v2(
             return Ok(());
         }
 
-        // Resolve self globalId, group globalId -> (clean_gid, name, avatar), known names,
-        // and direct-chat globalIds concurrently after Phase 1 returns so initial phone
-        // confirmation is never delayed and Phase 2 starts as fast as possible.
         let direct_gids: Vec<String> = {
             let mut seen = HashSet::<String>::new();
             convs
@@ -1663,8 +1614,6 @@ async fn execute_phone_sync_v2(
         let group_global_map = group_global_res.unwrap_or_default();
         let known_names = known_names_res.unwrap_or_default();
 
-        // Populate globalId -> local NoiseID cache; pre-seed self_global_id -> my_uid
-        // so Phase 2 never queries `/api/gid/decrypt` for the current user's own globalId.
         let mut global_to_uid: HashMap<String, String> = direct_uids_res.unwrap_or_default();
         let mut attempted_gids: HashSet<String> = direct_gids.into_iter().collect();
         if let Some(ref sgid) = self_global_id {
@@ -1674,7 +1623,6 @@ async fn execute_phone_sync_v2(
             }
         }
 
-        // Map each Sync2Conversation to `(partition, local_thread_id)` and upsert stub threads.
         let mut conv_id_to_thread_id: HashMap<String, String> = HashMap::new();
         let mut stub_threads: Vec<ThreadDto> = Vec::new();
         let mut partition_items: Vec<(String, String)> = Vec::new();
@@ -1778,9 +1726,6 @@ async fn execute_phone_sync_v2(
             return Ok(());
         }
 
-        // Phase 2: Request historical messages in partition groups while a dedicated background
-        // import worker overlaps protobuf decoding, `/api/gid/decrypt`, and SQLite batch writes
-        // with the next session's WebSocket requests and HTTPS CDN downloads.
         enum Sync2ImportJob {
             Batch(Vec<Vec<u8>>),
             SessionDone {
@@ -1941,8 +1886,6 @@ async fn execute_phone_sync_v2(
                                 cp_completed_vec.push(p);
                             }
                         }
-                        // Persist encrypted resume checkpoint AFTER every SQLite batch for this
-                        // slice has committed so interrupted runs can resume without re-fetching.
                         if !cp_completed_vec.is_empty()
                             && cp_completed_vec.len() < total_convs_for_run
                         {
@@ -1992,7 +1935,6 @@ async fn execute_phone_sync_v2(
             .unwrap_or(2_147_483_647);
 
         let phase2_res: Result<(), String> = async {
-            // Brief pacing pause after Phase 1 `cmd 591` dispose before opening Phase 2.
             cancellable_sleep_sync2(
                 &app,
                 &cancel_token,
@@ -2022,16 +1964,12 @@ async fn execute_phone_sync_v2(
                     .collect();
                 let priority = if is_first_group { 0 } else { 2 };
 
-                // Retry each Phase 2 slice on transient WebSocket/CDN interruptions while keeping
-                // the same `ik` so the phone stays confirmed without re-prompting the user.
                 let mut slice_attempt = 0usize;
                 loop {
                     ussidx = ussidx.saturating_add(1);
                     let tx_cb = import_tx.clone();
                     let cancel_cb = cancel_token.clone();
 
-                    // Zalo PC only passes one-time `tempKey` on the very first session (`ussidx == 0`);
-                    // subsequent sessions pass `""` and inherit confirmation via the same `ik`.
                     let session_res = run_sync2_session(
                         &app,
                         &rt,
@@ -2121,7 +2059,6 @@ async fn execute_phone_sync_v2(
                     });
                 }
 
-                // Short pacing delay between `cmd 591` dispose and next `cmd 590` request.
                 if offset < pending_partitions.len() {
                     cancellable_sleep_sync2(
                         &app,
@@ -2175,9 +2112,6 @@ async fn execute_phone_sync_v2(
     }
     .await;
 
-    // Only mutate final runtime status if THIS run is still the active run; if `cancel_active`
-    // already superseded or cancelled this run (or run #2 has started), exit silently so run #1
-    // can never clobber run #2's state.
     if !rt.clear_current_run_if_matching(&cancel_token).await {
         return;
     }
@@ -2203,8 +2137,6 @@ async fn execute_phone_sync_v2(
                 .await;
                 emit_core_delta(&app, &st_app.account, vec![CoreDeltaOp::ThreadsInvalidate]);
                 let _ = app.emit("core://threads-updated", ());
-                // Automatically start gentle background rescue of recent (<14d) alive photos
-                // before Zalo CDN expires their links.
                 let app_for_catchup = app.clone();
                 tokio::spawn(async move {
                     let _ = start_recent_photo_catchup_inner(app_for_catchup, false).await;
@@ -2226,7 +2158,6 @@ async fn execute_phone_sync_v2(
                     st.error_message = Some(err);
                 })
                 .await;
-                // Still refresh threads if some batches imported before failure
                 let imported = rt.status.lock().await.messages_imported;
                 if imported > 0 {
                     emit_core_delta(&app, &st_app.account, vec![CoreDeltaOp::ThreadsInvalidate]);
@@ -2269,8 +2200,6 @@ pub(crate) async fn phone_sync_start(
     }
 
     let rt = state.account.phone_sync.clone();
-    // Serialize concurrent `phone_sync_start` calls across async setup so two callers can never
-    // both pass the `task.is_finished()` check and spawn overlapping `execute_phone_sync_v2` tasks.
     let Some(_start_guard) = rt.try_begin_start() else {
         return Ok(rt.status_snapshot().await);
     };
@@ -2281,8 +2210,6 @@ pub(crate) async fn phone_sync_start(
         }
     }
 
-    // Issue an isolated per-run cancel token so a previously cancelled run's token stays `true`
-    // forever even if a new run starts immediately after cancellation.
     let cancel_token = rt.install_new_cancel_token().await;
     *rt.active_sync_id.lock().await = None;
 
@@ -2562,8 +2489,6 @@ where
     let _ = app.emit("core://recent-media-cache-status", &snap);
 }
 
-/// Schedules a single gentle background recent-photo rescue pass per authenticated epoch
-/// (delayed by `RECENT_PHOTO_STARTUP_DELAY_SECS` after first WebSocket connection).
 pub(crate) fn maybe_schedule_startup_recent_photo_catchup(app: AppHandle, epoch: u64) {
     if epoch == 0 {
         return;
@@ -2689,8 +2614,6 @@ async fn start_recent_photo_catchup_inner(
         let paused_quota = Arc::new(AtomicBool::new(false));
         let last_emit = Arc::new(std::sync::Mutex::new(Instant::now()));
 
-        // Pre-check managed cache quota (excluding irreplaceable expired-CDN local history)
-        // to avoid churning LRU eviction while ensuring relinked Zalo PC history never blocks catch-up.
         let check_quota_hit = |vault_ref: &zalo_core::media_vault::MediaVault,
                                managed_bytes: u64|
          -> bool {
@@ -2865,7 +2788,6 @@ async fn start_recent_photo_catchup_inner(
                 .await;
         }
 
-        // Only mutate final state if this run is still current.
         let is_current = {
             let mut cguard = rt_bg.recent_cache_cancel.lock().await;
             if cguard
@@ -2995,7 +2917,6 @@ mod tests {
 
     #[test]
     fn is_retryable_sync2_error_distinguishes_ws_transport_from_terminal_failures() {
-        // Retryable WebSocket & CDN download failures
         assert!(is_retryable_sync2_error(
             "Không gửi được yêu cầu đồng bộ tới Zalo: Kết nối WebSocket bị ngắt trong lúc chờ phản hồi"
         ));
@@ -3010,7 +2931,6 @@ mod tests {
         ));
         assert!(is_retryable_sync2_error("Kênh sự kiện WebSocket đã đóng"));
 
-        // Non-retryable user/mobile/protocol/integrity failures
         assert!(!is_retryable_sync2_error("CANCELLED"));
         assert!(!is_retryable_sync2_error("IMPORT_WORKER_STOPPED"));
         assert!(!is_retryable_sync2_error(
@@ -3049,28 +2969,24 @@ mod tests {
         };
         let json_str = serde_json::to_string(&cp).unwrap();
 
-        // Valid within 24h TTL
         let parsed = parse_valid_checkpoint(Some(&json_str), now_ms).unwrap();
         assert_eq!(parsed, cp);
 
-        // Expired after 24h TTL
         assert!(
             parse_valid_checkpoint(Some(&json_str), now_ms + SYNC2_CHECKPOINT_TTL_MS + 1).is_none()
         );
 
-        // Already-complete checkpoint is ignored
         let mut done_cp = cp.clone();
         done_cp.total_conversations = 2;
         let done_json = serde_json::to_string(&done_cp).unwrap();
         assert!(parse_valid_checkpoint(Some(&done_json), now_ms).is_none());
 
-        // Partition filtering preserves newest-first order and handles newly arrived chats
         let all = vec![
-            ("oneone/999".to_string(), "u999".to_string()), // new chat arrived since checkpoint
-            ("oneone/100".to_string(), "u100".to_string()), // already done
-            ("group/300".to_string(), "g300".to_string()),  // remaining
-            ("group/200".to_string(), "g200".to_string()),  // already done
-            ("oneone/400".to_string(), "u400".to_string()), // remaining
+            ("oneone/999".to_string(), "u999".to_string()),
+            ("oneone/100".to_string(), "u100".to_string()),
+            ("group/300".to_string(), "g300".to_string()),
+            ("group/200".to_string(), "g200".to_string()),
+            ("oneone/400".to_string(), "u400".to_string()),
         ];
         let done_set: HashSet<String> = parsed.completed_partitions.into_iter().collect();
         let (remaining, already_done) = filter_remaining_partitions(&all, &done_set);
@@ -3094,7 +3010,6 @@ mod tests {
         tokio_rt.block_on(async {
             let rt = PhoneSyncRuntime::new();
 
-            // 1. StartingGuard blocks a concurrent second start and releases automatically on drop.
             {
                 let _g1 = rt
                     .try_begin_start()
@@ -3109,7 +3024,6 @@ mod tests {
                 .expect("try_begin_start must succeed again after guard drops");
             drop(_g2);
 
-            // 2. Per-run cancel token stays `true` forever even after a subsequent run starts.
             let run1_token = rt.install_new_cancel_token().await;
             assert!(!run1_token.load(Ordering::Acquire));
 
@@ -3189,7 +3103,6 @@ mod tests {
         assert_eq!(short_sync_id(""), "");
         assert_eq!(short_sync_id("abc"), "abc");
         assert_eq!(short_sync_id("1234567890"), "12345678");
-        // Byte 8 falls in the middle of multi-byte Vietnamese character `ệ` (3 bytes).
         assert_eq!(short_sync_id("1234567ệ_extra"), "1234567");
         let vi = short_sync_id("tiếng_việt_sync");
         assert!(vi.len() <= 8);
@@ -3198,8 +3111,6 @@ mod tests {
 
     #[test]
     fn reconcile_resume_partitions_drops_obsolete_deleted_checkpoint_keys() {
-        // Current Phase 1 returned 4 partitions, while previous checkpoint had 4 completed
-        // partitions of which 3 were deleted on phone before resuming.
         let current = vec![
             ("oneone/100".to_string(), "u100".to_string()),
             ("oneone/200".to_string(), "u200".to_string()),
@@ -3211,7 +3122,7 @@ mod tests {
             "oneone/deleted_2".to_string(),
             "group/deleted_3".to_string(),
             "oneone/100".to_string(),
-            "oneone/100".to_string(), // duplicate must be deduplicated
+            "oneone/100".to_string(),
         ];
         let reconciled = reconcile_resume_partitions(&current, &checkpoint_completed);
         assert_eq!(reconciled.already_done, 1);

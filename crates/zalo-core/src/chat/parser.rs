@@ -1,5 +1,3 @@
-//! Parsing Zalo thread/message JSON payloads and WebSocket events into clean DTOs.
-
 use std::collections::HashMap;
 use std::io::Read;
 
@@ -49,7 +47,6 @@ impl VoipControlEvent {
         })
     }
 
-    /// Parse the nested JSON string (or object) carried inside `data.params`.
     pub fn media_params(&self) -> Value {
         match self.data.get("params") {
             Some(Value::Object(_)) => self.data.get("params").cloned().unwrap_or(Value::Null),
@@ -66,11 +63,9 @@ impl VoipControlEvent {
     }
 }
 
-/// Zalo WebSocket command IDs that carry real-time (`612`/`613`) or pulled (`610`/`611`) message reactions.
 pub const CMD_REACTION_PULL_1_1: u16 = CMD_CTRL_PULL_610;
 pub use crate::socket::{CMD_CTRL_PUSH_CLEAR_REACT, CMD_REACTION_PULL_GROUP, CMD_REACTION_PUSH};
 
-/// Returns `true` for Zalo WebSocket command IDs carrying live or queued reaction frames.
 pub fn is_reaction_ws_cmd(cmd: u16) -> bool {
     matches!(
         cmd,
@@ -281,7 +276,6 @@ pub fn is_group_flag(v: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// Chuẩn hóa Unix timestamp (giây 10 chữ số -> mili-giây) để so sánh và sắp xếp nhất quán.
 pub fn normalize_ts_ms(ts: i64) -> i64 {
     if (1_000_000_000..10_000_000_000).contains(&ts) {
         ts.saturating_mul(1000)
@@ -295,7 +289,6 @@ pub fn is_raw_numeric_id(s: &str) -> bool {
     t.len() >= 6 && t.chars().all(|c| c.is_ascii_digit())
 }
 
-/// Định dạng preview hội thoại giống Zalo PC (`Bạn: ...` hoặc `Tên: ...` trong nhóm).
 pub fn format_thread_preview(
     text: &str,
     is_outgoing: bool,
@@ -357,7 +350,6 @@ pub fn parse_friend_thread(v: &Value) -> Option<ThreadDto> {
         avatar,
         kind: ThreadKind::Direct,
         last_preview: String::new(),
-        // Không dùng `lastActionTime` của danh bạ vì đây là hoạt động profile, không phải tin nhắn cuối.
         last_ts: 0,
         unread_count: 0,
         is_pinned: false,
@@ -387,7 +379,6 @@ fn unwrap_json_object(v: &Value) -> Option<Value> {
     }
 }
 
-/// Return `true` when a quote snippet is empty or an uninformative generic attachment placeholder.
 pub fn is_generic_quote_placeholder(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
     matches!(
@@ -405,7 +396,6 @@ pub fn is_generic_quote_placeholder(raw: &str) -> bool {
     )
 }
 
-/// Return `true` when text is only a synthesized media-type label (not a real user caption).
 pub fn is_media_type_placeholder(raw: &str) -> bool {
     if is_generic_quote_placeholder(raw) {
         return true;
@@ -439,7 +429,6 @@ pub fn is_media_type_placeholder(raw: &str) -> bool {
     )
 }
 
-/// Normalize Zalo `cliMsgType` / `msg_type` strings into a canonical message type for quotes.
 pub fn normalize_quote_msg_type(
     cli_msg_type: Option<i32>,
     raw_msg_type: Option<&str>,
@@ -526,7 +515,6 @@ fn looks_like_video_url_or_name(s: &str) -> bool {
         .any(|ext| clean.ends_with(ext))
 }
 
-/// Sanitize a candidate filename for quote display, rejecting internal sentinels and sticker IDs.
 pub fn sanitize_quote_attachment_name(
     raw: Option<&str>,
     msg_type: Option<&str>,
@@ -623,7 +611,6 @@ fn format_file_quote_snippet(filename: Option<&str>, caption: Option<&str>) -> S
     }
 }
 
-/// Build an enriched `QuoteRef` from raw Zalo quote payload fields (WebSocket / HTTP / Sync2).
 pub fn build_quote_ref_from_raw(
     msg_id: String,
     sender_name: String,
@@ -784,7 +771,6 @@ pub fn build_quote_ref_from_raw(
     }
 }
 
-/// Build an enriched `QuoteRef` directly from a local/stored `MessageDto`.
 pub fn build_quote_ref_from_message(quoted: &MessageDto) -> QuoteRef {
     let mut norm_mt = normalize_quote_msg_type(None, Some(&quoted.msg_type));
     let raw_att_name = quoted.attachment_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -869,7 +855,6 @@ pub fn build_quote_ref_from_message(quoted: &MessageDto) -> QuoteRef {
     }
 }
 
-/// Return `true` if a stored `QuoteRef` can benefit from looking up the original message in SQLite.
 pub fn quote_needs_enrichment(q: &QuoteRef) -> bool {
     if q.msg_id.trim().is_empty() {
         return false;
@@ -887,7 +872,6 @@ pub fn quote_needs_enrichment(q: &QuoteRef) -> bool {
     }
 }
 
-/// Enrich a legacy/incomplete `QuoteRef` in-place using the resolved original `MessageDto`.
 pub fn enrich_quote_from_original(quote: &mut QuoteRef, original: &MessageDto) {
     if original.is_recalled {
         return;
@@ -959,7 +943,6 @@ fn unwrap_json_array(v: &Value) -> Option<Vec<Value>> {
     }
 }
 
-/// Hard cap (256 KiB) on decompressed ZInstant v2 payloads to prevent zip-bombs.
 pub const MAX_ZINSTANT_DECOMPRESSED_BYTES: usize = 262_144;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1014,7 +997,6 @@ pub struct ZInstantPayload {
     pub bundle_data: Option<Value>,
 }
 
-/// Safe, script-free hydrated content parsed from a ZInstant remote `data_url` bundle (HTML or JSON).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ZInstantHydratedContent {
     pub title: String,
@@ -1092,7 +1074,6 @@ fn strip_html_blocks_case_insensitive(input: &str, tag: &str) -> String {
         if let Some(rel_end) = lower[after_open..].find(&close_pat) {
             cursor = after_open + rel_end + close_pat.len();
         } else {
-            // Unclosed <script>/<style> block: drop the remainder to avoid leaking raw code.
             break;
         }
     }
@@ -1245,14 +1226,11 @@ fn try_read_bounded_decompress<R: Read>(reader: R) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Decode a base64 / base64url zlib- or raw-deflate-compressed `chat.webcontent.v2`
-/// `zinstant_data.data` blob with a strict 256 KiB (`262_144` bytes) hard cap.
 pub fn decode_zinstant_compressed_data(encoded: &str) -> Result<String, String> {
     let compact: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
     if compact.is_empty() {
         return Err("empty ZInstant compressed payload".to_string());
     }
-    // Reject absurdly large base64 inputs upfront before base64 decoding (4 MiB base64 cap).
     if compact.len() > 4 * 1024 * 1024 {
         return Err("ZInstant base64 payload exceeds maximum size".to_string());
     }
@@ -1267,21 +1245,18 @@ pub fn decode_zinstant_compressed_data(encoded: &str) -> Result<String, String> 
         return Err("empty decoded ZInstant bytes".to_string());
     }
 
-    // 1. Standard zlib stream (`ZlibDecoder`)
     match try_read_bounded_decompress(ZlibDecoder::new(compressed.as_slice())) {
         Ok(bytes) => return Ok(String::from_utf8_lossy(&bytes).into_owned()),
         Err(err) if err.contains("exceeds") => return Err(err),
         Err(_) => {}
     }
 
-    // 2. Raw deflate fallback (`DeflateDecoder`)
     match try_read_bounded_decompress(DeflateDecoder::new(compressed.as_slice())) {
         Ok(bytes) => return Ok(String::from_utf8_lossy(&bytes).into_owned()),
         Err(err) if err.contains("exceeds") => return Err(err),
         Err(_) => {}
     }
 
-    // 3. Optional gzip stream fallback when gzip magic header (`1f 8b`) is present
     if compressed.len() >= 2 && compressed[0] == 0x1f && compressed[1] == 0x8b {
         match try_read_bounded_decompress(GzDecoder::new(compressed.as_slice())) {
             Ok(bytes) => return Ok(String::from_utf8_lossy(&bytes).into_owned()),
@@ -1580,7 +1555,6 @@ fn push_json_obj_if_present(dest: &mut Vec<Value>, v: Option<&Value>) {
     }
 }
 
-/// Validates and canonicalizes a ZInstant `data_url` strictly against official Zalo CDN hosts.
 pub fn sanitize_zinstant_data_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1661,7 +1635,6 @@ fn collect_zinstant_structured_from_value(
             }
         }
         Value::Object(map) => {
-            // Table / key-value entry (`{ key/label, value/val }` or `{ title, value }`)
             let kv_label = ["key", "label", "field", "fieldName", "name", "leftText"]
                 .iter()
                 .find_map(|k| map.get(*k).and_then(pick_localized_plain_text))
@@ -1790,7 +1763,6 @@ fn extract_zinstant_meta(
     };
 
     if let Some(ref c) = content_obj {
-        // v2: `zinstant_data.data` (base64 + zlib/deflate, strict 256 KiB cap)
         if let Some(zd_obj) = c.get("zinstant_data").and_then(unwrap_json_object) {
             if let Some(data_val) = zd_obj.get("data") {
                 if let Some(obj) = unwrap_json_object(data_val) {
@@ -1840,7 +1812,6 @@ fn extract_zinstant_meta(
             }
         }
 
-        // v2: `zinstant_msg` (object or plain string)
         if let Some(zm_val) = c.get("zinstant_msg") {
             if let Some(zm_obj) = unwrap_json_object(zm_val) {
                 nodes.push(zm_obj);
@@ -1852,7 +1823,6 @@ fn extract_zinstant_meta(
             }
         }
 
-        // v1: `content.params` (`bundle_data`, `pcItem`, `item`, `customMsg`)
         if let Some(params_obj) = c.get("params").and_then(unwrap_json_object) {
             if let Some(pc_item) = params_obj.get("pcItem").and_then(unwrap_json_object) {
                 maybe_capture_bundle(pc_item.get("bundle_data"));
@@ -1921,7 +1891,6 @@ fn extract_zinstant_meta(
     if message.is_empty() && !fallback_plain_text.is_empty() {
         message = truncate_chars(&fallback_plain_text, 8000);
     }
-    // Avoid duplicating single-block message in both `message` and `blocks`
     if blocks.len() == 1 && blocks[0] == message {
         blocks.clear();
     }
@@ -1965,7 +1934,6 @@ fn extract_zinstant_meta(
         &pick_first_plain_str(&nodes, &["zinstantdata_id", "template_id", "templateId"]),
         128,
     );
-    // Keep compact `bundle_data` only when `data_url` exists so remote HTML hydration can substitute placeholders
     let bundle_data = if !data_url.is_empty() {
         captured_bundle_data
     } else {
@@ -2099,8 +2067,6 @@ fn extract_html_tag_inner_ranges<'a>(html: &'a str, tag: &str) -> Vec<(&'a str, 
     out
 }
 
-/// Safely decodes and extracts structured readable content from a remote ZInstant `data_url`
-/// template (HTML, JSON, or zlib/gzip/deflate-compressed). Never executes scripts or active content.
 pub fn parse_zinstant_remote_document(
     raw_bytes: &[u8],
     bundle_data: Option<&Value>,
@@ -2123,7 +2089,6 @@ pub fn parse_zinstant_remote_document(
         return Err("Nội dung ZInstant sau giải mã rỗng".to_string());
     }
 
-    // Branch A: Structured JSON document
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
             let mut nodes = Vec::new();
@@ -2165,7 +2130,6 @@ pub fn parse_zinstant_remote_document(
         }
     }
 
-    // Branch B: HTML ZInstant template (`<z-instant>` bundle) — strictly script-free extraction
     let no_comments = strip_html_comments(trimmed);
     let no_script = strip_html_blocks_case_insensitive(&no_comments, "script");
     let no_style = strip_html_blocks_case_insensitive(&no_script, "style");
@@ -2176,7 +2140,6 @@ pub fn parse_zinstant_remote_document(
     let no_tpl = strip_html_blocks_case_insensitive(&no_svg, "template");
     let html_clean = interpolate_bundle_placeholders(&no_tpl, bundle_data);
 
-    // 1. Title from <h1> / <h2> (fallback to bundle_data.title)
     let mut title = extract_html_tag_inner_ranges(&html_clean, "h1")
         .into_iter()
         .chain(extract_html_tag_inner_ranges(&html_clean, "h2"))
@@ -2193,7 +2156,6 @@ pub fn parse_zinstant_remote_document(
         }
     }
 
-    // 2. Images (<img src/data-src="https://...">)
     let mut images: Vec<String> = Vec::new();
     {
         let lower = html_clean.to_ascii_lowercase();
@@ -2222,7 +2184,6 @@ pub fn parse_zinstant_remote_document(
         }
     }
 
-    // 3. CTA links (<a href="...">Label</a>)
     let mut buttons: Vec<ZInstantButtonPayload> = Vec::new();
     for (attrs, inner) in extract_html_tag_inner_ranges(&html_clean, "a") {
         if buttons.len() >= 10 {
@@ -2252,7 +2213,6 @@ pub fn parse_zinstant_remote_document(
         }
     }
 
-    // 4. Structured <tr><td>Label</td><td>Value</td></tr> rows
     let mut rows: Vec<ZInstantRowPayload> = Vec::new();
     let mut row_strings: Vec<String> = Vec::new();
     for (_, tr_inner) in extract_html_tag_inner_ranges(&html_clean, "tr") {
@@ -2274,7 +2234,6 @@ pub fn parse_zinstant_remote_document(
         }
     }
 
-    // 5. Ordered readable text lines / paragraphs
     let plain_full = strip_html_to_plain_text(&html_clean);
     let mut blocks: Vec<String> = Vec::new();
     for line in plain_full.lines() {
@@ -2282,7 +2241,6 @@ pub fn parse_zinstant_remote_document(
         if trimmed_line.is_empty() {
             continue;
         }
-        // Skip exact CTA button duplicates or table lines already shown in structured rows
         if buttons.iter().any(|b| b.title == trimmed_line) {
             continue;
         }
@@ -2292,7 +2250,6 @@ pub fn parse_zinstant_remote_document(
         push_unique_block(&mut blocks, trimmed_line, &title);
     }
 
-    // Merge any extra inline bundle_data text if HTML had placeholders that didn't match
     if let Some(bd) = bundle_data {
         collect_zinstant_structured_from_value(bd, 3, &title, &mut blocks, &mut rows);
     }
@@ -2653,8 +2610,6 @@ fn extract_contact_card_meta(
     let content_act_low = content_action.trim().to_ascii_lowercase();
     let combined_action = format!("{outer_act_low} {content_act_low}");
 
-    // Exclude call / stickerset / reminder / poll recommended actions (e.g. Zalo's
-    // `recommened.misscall`, `recommened.calltime`, `recommened.calling`, `recommened.receivecall`, `recommened.stickerset`)
     if combined_action.contains("misscall")
         || combined_action.contains("calltime")
         || combined_action.contains("gcall")
@@ -2724,9 +2679,6 @@ fn extract_contact_card_meta(
             Value::Number(n) => clean_contact_uid(&n.to_string()),
             _ => None,
         });
-    // Per Zalo PC 26.11.12 (`_denoiseContact`): `content.params` carries the real local `userId`,
-    // whereas `description.gUid` is the global noise ID requiring `getUserId([gUid])` denoising.
-    // Prefer `bare_params_uid` and local UID fields over `gUid`/`g_uid`/`globalId` (last-resort fallback).
     let local_explicit_uid = find_inner_str(&[
         "contactUid",
         "contact_uid",
@@ -2791,8 +2743,6 @@ fn extract_contact_card_meta(
         .is_some_and(is_strict_zalo_profile_qr_url);
     let thumb_looks_like_zalo_avatar = is_zalo_avatar_url(&raw_avatar);
 
-    // Forwarded web links (`recommened.link` / `recommender.link` / `recommended.link`) with
-    // external non-Zalo URLs must NEVER be misclassified as contact cards.
     let is_web_link_act = |a: &str| {
         matches!(
             a,
@@ -3177,8 +3127,6 @@ fn collect_poll_nodes(v: &Value) -> Vec<Value> {
     out
 }
 
-/// Returns `true` when `raw` looks like a Zalo poll vote / update / lock / add-option activity
-/// status notification (NOT a poll creation notice and NOT a real poll question).
 pub fn is_poll_update_activity_text(raw: &str) -> bool {
     let lower = raw.trim().to_lowercase();
     if lower.is_empty() {
@@ -3245,8 +3193,6 @@ fn is_poll_creation_banner_text(raw: &str) -> bool {
     CREATION_PATTERNS.iter().any(|pat| lower.contains(pat))
 }
 
-/// Returns `true` when `raw` is a poll system/activity notification string rather than a real
-/// poll question (used by `parse_poll_value` and `merge_poll_dto` to prevent question clobbering).
 pub fn is_poll_activity_text(raw: &str) -> bool {
     is_poll_update_activity_text(raw) || is_poll_creation_banner_text(raw)
 }
@@ -3538,8 +3484,6 @@ fn extract_poll_meta(
         }
     }
 
-    // Never fabricate `poll_id = msg_id`; leave `poll_id = 0` or return `None` when neither a
-    // real poll ID nor options/question are present so vote notices never invent fake IDs.
     obj.as_ref().and_then(|o| parse_poll_value(o, 0))
 }
 
@@ -3617,12 +3561,6 @@ fn is_poll_closing_action_token(tok: &str) -> bool {
     CLOSE_TOKENS.iter().any(|p| tok.contains(p)) || matches!(tok, "end" | "close" | "lock")
 }
 
-/// Detect whether a raw group/chat message item represents a poll **vote / update / add-option /
-/// end / lock** activity notice rather than an original poll creation card.
-///
-/// Returns `Some((thread_id, poll_id))` for activity notices so WebSocket ingestion emits
-/// `WsParsedAction::PollUpdated` instead of spawning duplicate poll messages, and remote history
-/// parsing folds or skips them cleanly.
 pub(crate) fn extract_poll_activity_update(
     item: &Value,
     in_group_bucket: bool,
@@ -3784,8 +3722,6 @@ pub(crate) fn extract_poll_activity_update(
     Some((thread_id, poll_id))
 }
 
-/// Extract any partial `PollDto` update (updated options, `closed` flag, etc.) carried inside a
-/// poll activity notification item so remote history folding can apply it to the canonical card.
 pub(crate) fn extract_poll_activity_dto(item: &Value, known_poll_id: Option<i64>) -> Option<PollDto> {
     let raw_content = item
         .get("content")
@@ -4086,7 +4022,6 @@ fn normalize_external_link_url(candidate: &str) -> Option<String> {
         cleaned.clone()
     } else {
         let lower = cleaned.to_ascii_lowercase();
-        // Reject explicit non-http schemes like javascript:, data:, file:, mailto:, tel:
         if let Some(colon_idx) = lower.find(':') {
             let prefix = &lower[..colon_idx];
             if !prefix.contains('/') && !prefix.contains('.') {
@@ -4211,8 +4146,6 @@ fn extract_link_href(raw: Option<&Value>, outer_item: Option<&Value>) -> Option<
             }
         }
     }
-    // Fallback: Zalo PC link cards sometimes store the target URL in `content.title`
-    // (e.g. `title: "https://caffeine.ai/"`, `title: "https://openrouter.ai/..."`).
     if let Some(obj) = raw.and_then(unwrap_json_object) {
         if let Some(title_raw) = obj.get("title").and_then(|v| v.as_str()).map(str::trim) {
             let lower = title_raw.to_ascii_lowercase();
@@ -4281,14 +4214,12 @@ fn extract_attachment(
     let is_link_or_card = is_link_or_card_msg_type(msg_type);
     let is_explicit_file = is_explicit_file_msg_type(msg_type);
     let href = if is_link_or_card {
-        // Never store external non-CDN hrefs in `attachment_url`; keep only verified CDN thumbnails.
         ["thumb", "thumbUrl"].iter().find_map(|key| {
             pick_any(key)
                 .and_then(|u| crate::session::normalize_allowed_media_url(&u).ok())
                 .map(|u| u.to_string())
         })
     } else if is_explicit_file {
-        // Explicit file attachments must NEVER fall back to `thumb` (which would download a JPEG thumbnail).
         const FILE_URL_PRIORITY: &[&str] = &[
             "fileUrl",
             "file_url",
@@ -4471,9 +4402,6 @@ pub fn reaction_type_to_emoji(r_type: i64) -> Option<&'static str> {
     }
 }
 
-/// Normalize a Zalo wire reaction (`rIcon` + optional `rType`) into a canonical display emoji.
-/// Returns `None` for removal/unreact events (`rType == -1` or removal sentinel `rIcon`).
-/// Preserves custom Unicode emojis sent by Zalo Mobile verbatim.
 pub fn reaction_to_emoji(code: &str, r_type: Option<i64>) -> Option<String> {
     if r_type == Some(-1) {
         return None;
@@ -4494,7 +4422,6 @@ pub fn reaction_to_emoji(code: &str, r_type: Option<i64>) -> Option<String> {
     r_type.and_then(reaction_type_to_emoji).map(str::to_string)
 }
 
-/// Normalize a user-supplied or wire reaction emoji/code into the canonical display emoji.
 pub fn canonicalize_reaction_emoji(input: &str) -> Option<String> {
     reaction_to_emoji(input, None)
 }
@@ -4839,8 +4766,6 @@ fn extract_duration_ms(it: &Value, raw_content: Option<&Value>, msg_type: &str) 
     for src in sources.into_iter().flatten() {
         for key in ["duration", "durationMs", "duration_ms", "videoDuration"] {
             if let Some(val) = src.get(key).and_then(parse_json_u64_positive) {
-                // Zalo PC encodes duration in ms for video/voice; treat tiny values <= 300 with explicit seconds key carefully,
-                // otherwise keep milliseconds directly (minimum 100ms).
                 let ms = if key == "duration" && val < 300 && (mt.contains("voice") || mt == "3" || mt == "31") {
                     val.saturating_mul(1000)
                 } else {
@@ -6090,8 +6015,6 @@ fn is_self_uid(uid: &str, my_uid: &str) -> bool {
     trimmed == my_uid || clean == my_uid
 }
 
-/// Returns `true` when a receipt actor UID refers to the logged-in account (either explicit `"0"`,
-/// which Zalo uses for self actions synced from mobile/desktop, or matching `my_uid`).
 fn is_self_receipt_uid(uid: &str, my_uid: &str) -> bool {
     let clean = clean_bare_uid(uid);
     if clean.is_empty() {
@@ -6138,8 +6061,6 @@ fn parse_clear_unread_item(
     send2me_id: &str,
     out: &mut Vec<WsParsedAction>,
 ) {
-    // Zalo `clearUnreads` entries use `type == 0` (or omitted) for message unread clears;
-    // `type == 1` is `CLEAR_UNREAD_TYPE.REACTION`, and `type == 2` arrives with sentinel `idTo: "-1"`.
     if let Some(raw_type) = item.get("type") {
         let parsed_type = raw_type
             .as_i64()
@@ -6383,7 +6304,6 @@ fn parse_receipt_item(
             .find(|u| is_peer_receipt_uid(u, my_uid))
     });
 
-    // Direct 1-1 receipt
     if let Some(ref uids) = seen_uids {
         let Some(thread_id) = [
             "idTo",
@@ -7041,7 +6961,6 @@ pub(crate) fn parse_reaction_item(
         return;
     }
 
-    // Flat legacy control reaction item without `rMsg` array
     let g_id = pick_str(src, &["globalMsgId", "gMsgID", "gMsgId", "msgId"])
         .or_else(|| {
             content_obj
@@ -7132,8 +7051,6 @@ fn value_wraps_controls(v: &Value) -> bool {
             .is_some_and(|inner| has_controls_array(inner) || inner.is_array())
 }
 
-/// Unwrap outer `{ "data": ... }` transport envelopes around control lists without stripping
-/// the `data` field of an actual control item (`act_type` / string `type` / `content` / `controls`).
 fn unwrap_control_container(mut node: &Value) -> &Value {
     for _ in 0..3 {
         if has_controls_array(node)
@@ -7159,10 +7076,6 @@ fn unwrap_control_container(mut node: &Value) -> &Value {
     node
 }
 
-/// Parse a single control entry into a [`VoipControlEvent`] when `act_type == "voip"`.
-///
-/// Accepts top-level `{ act_type: "voip", act, data }`, outer `{ act_type: "voip", content: { act, data } }`,
-/// and Zalo's wrapped `{ content: { act_type: "voip", act, data } }` (including JSON-stringified `content` or `data`).
 pub fn parse_voip_control_item(item: &Value) -> Option<VoipControlEvent> {
     let content_obj = item.get("content").and_then(unwrap_json_object);
     let (src, fallback) = if let Some(ref c) = content_obj {
@@ -7200,7 +7113,6 @@ pub fn parse_voip_control_item(item: &Value) -> Option<VoipControlEvent> {
     Some(VoipControlEvent { act, data })
 }
 
-/// Extract all `act_type == "voip"` control events from a WebSocket or `lp_control` payload node.
 pub fn extract_voip_controls(node: &Value) -> Vec<VoipControlEvent> {
     let mut items: Vec<&Value> = Vec::new();
     let inner = unwrap_control_container(node);
@@ -7262,13 +7174,6 @@ fn collect_control_items(node: &Value) -> Vec<&Value> {
     items
 }
 
-/// Parse a single control entry carrying Zalo's async upload completion event
-/// (`act_type == "file_done"` or `act_type == "video_done"`).
-///
-/// Zalo pushes this on WebSocket `cmd=601, sub_cmd=0` after assembling chunks uploaded via
-/// `/api/*/asyncfile/upload` or `/api/*/video/file/upload`:
-/// `{ "content": { "act_type": "file_done"|"video_done", "fileId": "123...", "data": { "url": "https://..." } } }`
-/// (where `content` and/or `data` may be JSON-stringified strings and `fileId` may be string or numeric).
 pub fn parse_file_done_control_item(item: &Value) -> Option<(String, String)> {
     let content_obj = item.get("content").and_then(unwrap_json_object);
     let act_type = content_obj
@@ -7308,7 +7213,6 @@ pub fn parse_file_done_control_item(item: &Value) -> Option<(String, String)> {
     Some((file_id, clean_url))
 }
 
-/// Extract all `act_type == "file_done"` / `"video_done"` upload completion events from a WebSocket control payload.
 pub fn extract_file_done_controls(node: &Value) -> Vec<(String, String)> {
     collect_control_items(node)
         .into_iter()
@@ -7316,11 +7220,6 @@ pub fn extract_file_done_controls(node: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Parse a single control entry carrying Zalo's async photo upload completion event
-/// (`act_type == "photo_success"`, `act == "photo"`).
-///
-/// Mirrors Zalo PC 26.11.12 `_processPhotoAsyncSuccessEvent`:
-/// `thumb = thumb || hd || org`, `org = org || hd || thumb`, `hd = hd || org || thumb`.
 pub fn parse_photo_success_control_item(item: &Value) -> Option<PhotoUploadDoneEvent> {
     let content_obj = item.get("content").and_then(unwrap_json_object);
     let act_type = content_obj
@@ -7378,8 +7277,6 @@ pub fn parse_photo_success_control_item(item: &Value) -> Option<PhotoUploadDoneE
     let mut org_url = clean_ctrl_url(raw_org);
     let mut hd_url = clean_ctrl_url(raw_hd);
 
-    // Apply Zalo PC `_processPhotoAsyncSuccessEvent` fallback chain:
-    // thumb = thumb || hd || org; org = org || hd || thumb; hd = hd || org || thumb
     if thumb_url.is_empty() {
         thumb_url = if !hd_url.is_empty() {
             hd_url.clone()
@@ -7421,7 +7318,6 @@ pub fn parse_photo_success_control_item(item: &Value) -> Option<PhotoUploadDoneE
     })
 }
 
-/// Extract all `act_type == "photo_success"` upload completion events from a WebSocket control payload.
 pub fn extract_photo_success_controls(node: &Value) -> Vec<PhotoUploadDoneEvent> {
     collect_control_items(node)
         .into_iter()
@@ -7492,18 +7388,12 @@ fn collect_ws_file_sizes_recursive(
     }
 }
 
-/// Extract declared attachment file sizes (`msg_id -> bytes`) from a raw WebSocket payload
-/// so auto-download can skip oversized files (`> max_mb`) before issuing any network request.
 pub fn extract_ws_file_sizes(payload: &Value) -> std::collections::HashMap<String, u64> {
     let mut out = std::collections::HashMap::new();
     collect_ws_file_sizes_recursive(payload, &mut out, 0);
     out
 }
 
-/// Parse a single control entry carrying Zalo's async voice upload completion event
-/// (`act_type == "voice_aac_success"`).
-///
-/// Mirrors Zalo PC 26.11.12 `_processVoiceAsyncDoneEvent` (`VOICE_TYPE = { AMR: 5, AAC: 6 }`).
 pub fn parse_voice_done_control_item(item: &Value) -> Option<VoiceUploadDoneEvent> {
     let content_obj = item.get("content").and_then(unwrap_json_object);
     let act_type = content_obj
@@ -7554,7 +7444,6 @@ pub fn parse_voice_done_control_item(item: &Value) -> Option<VoiceUploadDoneEven
     })
 }
 
-/// Extract all `act_type == "voice_aac_success"` upload completion events from a WebSocket control payload.
 pub fn extract_voice_done_controls(node: &Value) -> Vec<VoiceUploadDoneEvent> {
     collect_control_items(node)
         .into_iter()
@@ -7929,7 +7818,6 @@ fn parse_social_control_event(
     };
 
     if act_type == "fr" {
-        // Note: intentionally skip duplicate `"req"` (only emit for `"req_v2"`).
         let kind = match resolved_sub.as_str() {
             "add" => "friend_added",
             "remove" => "friend_removed",
@@ -8288,7 +8176,6 @@ fn parse_profile_presence_control_event(
                 .or_else(|| node.get("userMode"))
                 .or_else(|| node.get("user_mode"))
                 .or_else(|| data_node.get("mode"));
-            // Zalo PC `USER_MODE`: 0=AVAILABLE, 1=AWAY, 2=BUSY, 3=INVISIBLE.
             let is_online = if let Some(mode_num) = mode_val.and_then(parse_json_i64) {
                 mode_num != 3
             } else if let Some(mode_str) = mode_val.and_then(Value::as_str) {
@@ -9575,7 +9462,6 @@ mod tests {
 
     #[test]
     fn parses_attachment_quotes_with_filename_media_label_and_thumbnail() {
-        // 1. File quote with empty `msg` and stringified `attach` JSON (`cliMsgType = 46`)
         let file_quote = json!({
             "msgId": "q-reply-1",
             "uidFrom": "123",
@@ -9599,7 +9485,6 @@ mod tests {
         assert_eq!(qf.snippet, "[Tập tin] BaoCao_Thang12.xlsx");
         assert_eq!(qf.thumb_url, None);
 
-        // 2. File quote with caption preserves both filename and caption without duplicating prefix
         let file_cap_quote = json!({
             "msgId": "q-reply-2",
             "uidFrom": "123",
@@ -9619,7 +9504,6 @@ mod tests {
         assert_eq!(qfc.attachment_name.as_deref(), Some("BaoCao_Thang12.xlsx"));
         assert_eq!(qfc.snippet, "[Tập tin] BaoCao_Thang12.xlsx · Bản chốt sáng nay");
 
-        // 3. Photo quote extracts thumbnail and `[Hình ảnh]` label
         let photo_quote = json!({
             "msgId": "q-reply-3",
             "uidFrom": "123",
@@ -9641,7 +9525,6 @@ mod tests {
         assert_eq!(qp.thumb_url.as_deref(), Some("https://f5-zpg-r.zdn.vn/p_thumb.jpg"));
         assert_eq!(qp.attachment_name, None);
 
-        // 4. Video quote uses `thumb` and never `.mp4` `href`
         let video_quote = json!({
             "msgId": "q-reply-4",
             "uidFrom": "123",
@@ -9662,7 +9545,6 @@ mod tests {
         assert_eq!(qv.snippet, "[Video]");
         assert_eq!(qv.thumb_url.as_deref(), Some("https://f5-zpg-r.zdn.vn/v_thumb.jpg"));
 
-        // 5. `build_quote_ref_from_message` strips internal `teza-*` / sticker cache names
         let poll_msg = MessageDto {
             msg_id: "p-1".into(),
             sender_name: "An".into(),
@@ -9943,7 +9825,6 @@ mod tests {
         assert!(parsed.text.contains("Tóm tắt bài viết"));
         assert!(parsed.text.contains("https://vnexpress.net/bai-viet-123.html"));
 
-        // If Zalo cached a thumbnail on an official CDN, keep ONLY the CDN thumb (not external href)
         let link_with_cdn_thumb = json!({
             "msgId": "link-2",
             "uidFrom": "100",
@@ -9963,7 +9844,6 @@ mod tests {
         );
         assert!(parsed2.text.contains("https://youtube.com/watch?v=abc"));
 
-        // External location / ecard / recommended hrefs are also excluded from attachment_url
         let loc = json!({
             "msgId": "loc-1",
             "uidFrom": "100",
@@ -9983,7 +9863,6 @@ mod tests {
 
     #[test]
     fn forwarded_link_variants_extract_url_and_never_drop() {
-        // 1. Zalo forwarded link as `chat.recommended` with `action: "recommender.link"` and no title/desc
         let fwd_rec_bare = json!({
             "msgId": "fwd-link-1",
             "uidFrom": "100",
@@ -10000,7 +9879,6 @@ mod tests {
         assert_eq!(p1.text, "https://vnexpress.net/tin-tuc-moi-456.html");
         assert!(p1.attachment_url.is_none());
 
-        // 2. Zalo forwarded link as `chat.recommended` with JSON-stringified `params.link` + `mediaTitle`
         let fwd_rec_params = json!({
             "msgId": "fwd-link-2",
             "uidFrom": "100",
@@ -10016,7 +9894,6 @@ mod tests {
         assert!(p2.text.contains("Teza Desktop"));
         assert!(p2.text.contains("https://github.com/NguoiHaiPhong/Teza"));
 
-        // 3. Numeric msgType "38" or "share.link" with protocol-less URL must NOT be dropped
         let fwd_num = json!({
             "msgId": "fwd-link-3",
             "uidFrom": "100",
@@ -10030,7 +9907,6 @@ mod tests {
         let p3 = parse_chat_message(&fwd_num, None, "999", "", false).unwrap();
         assert_eq!(p3.text, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
 
-        // 4. Contact card `chat.recommended` with phone preserves phone in `msg.text`
         let card = json!({
             "msgId": "fwd-card-1",
             "uidFrom": "100",
@@ -10045,7 +9921,6 @@ mod tests {
         let p4 = parse_chat_message(&card, None, "999", "", false).unwrap();
         assert_eq!(p4.text, "Danh thiếp: 0901234567");
 
-        // 5. `chat.ecard` with bare https://chat.zalo.me does NOT append placeholder URL
         let ecard = json!({
             "msgId": "ecard-1",
             "uidFrom": "100",
@@ -10091,7 +9966,6 @@ mod tests {
         assert_eq!(meta["avatar"], "https://s120-ava-talk.zadn.vn/a/b/c.jpg");
         assert_eq!(meta["qrCodeUrl"], "https://qr-talk.zdn.vn/1/2/qr.png");
 
-        // Description-only UID fallback when `params` omits `contactUid`
         let card_desc_uid = json!({
             "msgId": "card-rich-2",
             "uidFrom": "100",
@@ -10121,7 +9995,6 @@ mod tests {
         assert_eq!(meta2["userId"], "7788990011");
         assert_eq!(meta2["phone"], "0912345678");
 
-        // 3. Real Zalo QR profile link `zaloapp.com/qr/p/...` + avatar thumb on `zadn.vn` even when `action` is omitted
         let card_zaloapp_qr = json!({
             "msgId": "card-rich-3",
             "uidFrom": "100",
@@ -10150,10 +10023,8 @@ mod tests {
         .unwrap();
         assert_eq!(meta3["displayName"], "Lê Thị B");
         assert_eq!(meta3["avatar"], "https://s120-ava-talk.zadn.vn/1/2/ava.jpg");
-        // HTML QR redirect page must NOT be placed into image `qrCodeUrl`
         assert_eq!(meta3["qrCodeUrl"], "");
 
-        // 4. Real `mget-qr` CDN image URL on `f*-zpg-r.zdn.vn`
         let card_zpg_qr = json!({
             "msgId": "card-rich-4",
             "uidFrom": "100",
@@ -10182,7 +10053,6 @@ mod tests {
             "https://f48-zpg-r.zdn.vn/123456789/qr_code.jpg"
         );
 
-        // 5. Shared QR profile link sent as `chat.link` with `zaloapp.com/qr/p/...`
         let link_qr = json!({
             "msgId": "card-rich-5",
             "uidFrom": "100",
@@ -10199,7 +10069,6 @@ mod tests {
         assert_eq!(parsed5.msg_type, "chat.card");
         assert_eq!(parsed5.text, "Danh thiếp: Hoàng D");
 
-        // 6. Forwarded external link with Zalo-proxied OG thumbnail must NOT be hijacked as a contact card
         let ext_link = json!({
             "msgId": "link-ext-6",
             "uidFrom": "100",
@@ -10217,8 +10086,6 @@ mod tests {
         assert_eq!(parsed6.msg_type, "chat.recommended");
         assert!(parsed6.text.contains("https://vnexpress.net/bai-viet-123.html"));
 
-        // 7. Real Zalo wire typo `action: "recommened.user"` with `href: "https://zaloapp.com"`
-        //    and `thumb: "https://s160-26-ava-talk.zadn.vn/..."`
         let real_typo_card = json!({
             "msgId": "card-rich-7",
             "uidFrom": "100",
@@ -10251,7 +10118,6 @@ mod tests {
         assert_eq!(meta7["displayName"], "Tinh Thần Thép");
         assert_eq!(meta7["avatar"], "https://s160-26-ava-talk.zadn.vn/1/2/ava.jpg");
 
-        // 8. Real Zalo wire typo `action: "recommened.link"` stays external web link
         let real_typo_link = json!({
             "msgId": "link-ext-8",
             "uidFrom": "100",
@@ -10379,7 +10245,6 @@ mod tests {
             WsParsedAction::Voip(v) if v.act == "end_call" && v.call_id() == 464564007
         ));
 
-        // Mixed batch with non-VoIP reaction + VoIP control in the same frame
         let ev_mixed = WsEvent {
             cmd: CMD_CTRL_PUSH_CTRL,
             sub_cmd: 0,
@@ -10403,7 +10268,6 @@ mod tests {
         assert!(matches!(&a3[0], WsParsedAction::Reaction { msg_id, .. } if msg_id == "m99"));
         assert!(matches!(&a3[1], WsParsedAction::Voip(v) if v.act == "cancel" && v.call_id() == 12345));
 
-        // Direct top-level `{ act_type: "voip", act, data: { ... } }` (no outer `data`/`controls` wrapper)
         let direct_payload = json!({
             "act_type": "voip",
             "act": "request",
@@ -10424,7 +10288,6 @@ mod tests {
         assert_eq!(a4.len(), 1);
         assert!(matches!(&a4[0], WsParsedAction::Voip(v) if v.act == "request" && v.call_id() == 888999));
 
-        // Array inside `data`, double-wrapped `data.data`, and outer `act_type` with inner `content`
         let arr_in_data = json!({
             "data": [
                 { "act_type": "voip", "content": { "act": "ring_ring", "data": { "callId": 77 } } }
@@ -10452,7 +10315,6 @@ mod tests {
 
     #[test]
     fn parses_ws_controls_inside_numeric_type_envelope_without_breaking_direct_typed_controls() {
-        // 1. Outer WS control envelope with numeric `"type": 1` + `"data": { "controls": [...] }`
         let ev_num_type = WsEvent {
             cmd: CMD_CTRL_PUSH_CTRL,
             sub_cmd: 0,
@@ -10491,7 +10353,6 @@ mod tests {
         assert_eq!(extracted_num.len(), 1);
         assert_eq!(extracted_num[0].call_id(), 555_123);
 
-        // 2. Outer envelope with string `"type"` whose `data` wraps `"controls"` must still unwrap
         let ev_str_envelope = WsEvent {
             cmd: CMD_CTRL_ACTION,
             sub_cmd: 0,
@@ -10516,8 +10377,6 @@ mod tests {
             WsParsedAction::Voip(v) if v.act == "ring_ring" && v.call_id() == 555_124
         ));
 
-        // 3. Direct control item using string `"type": "voip"` (whose `data` is the event payload,
-        // NOT wrapping `"controls"`) must NOT be unwrapped.
         let ev_direct_type = WsEvent {
             cmd: CMD_CTRL_PUSH_CTRL,
             sub_cmd: 0,
@@ -10535,8 +10394,6 @@ mod tests {
             WsParsedAction::Voip(v) if v.act == "answer" && v.call_id() == 555_125 && v.status() == Some(0)
         ));
 
-        // 4. Outer numeric `"type"` with `"controls": null` and inner `"data": { "controls": [...] }`
-        // and numeric `"type"` wrapping direct `"act_type": "voip"` inside `"data"`.
         let ev_null_controls = WsEvent {
             cmd: CMD_CTRL_PUSH_CTRL,
             sub_cmd: 0,
@@ -10578,7 +10435,6 @@ mod tests {
             WsParsedAction::Voip(v) if v.act == "end_call" && v.call_id() == 555_127
         ));
 
-        // 5. Control cmd 610 and fallback non-standard cmd carrying VoIP events are both parsed.
         let ev_610 = WsEvent {
             cmd: CMD_CTRL_PULL_610,
             sub_cmd: 0,
@@ -10801,7 +10657,6 @@ mod tests {
                 if thread_id == "888666" && *seen_ts == 1_700_000_015_000 && !*is_delivered_only
         ));
 
-        // Delivered group frame for self must NOT emit Read
         let ev_grp_deliv = WsEvent {
             cmd: CMD_DELIVERED_GROUP,
             sub_cmd: 0,
@@ -10960,7 +10815,6 @@ mod tests {
             WsParsedAction::SocialEvent { kind, user_id, .. }
                 if kind == "user_unblocked" && user_id.as_deref() == Some("1003")
         ));
-        // Duplicate "req" was skipped, only "req_v2" emitted
         assert!(matches!(
             &actions[4],
             WsParsedAction::SocialEvent { kind, user_id, .. }
@@ -11064,7 +10918,6 @@ mod tests {
             WsParsedAction::SocialEvent { kind, thread_id, user_id, self_removed }
                 if kind == "group_member_removed" && thread_id.as_deref() == Some("888222") && user_id.as_deref() == Some("999") && *self_removed
         ));
-        // When self (`999`) kicks member `300`, `sourceId == "999"` must NOT trigger `self_removed`!
         assert!(matches!(
             &actions[3],
             WsParsedAction::SocialEvent { kind, thread_id, user_id, self_removed }
@@ -11075,7 +10928,6 @@ mod tests {
             WsParsedAction::SocialEvent { kind, thread_id, self_removed, .. }
                 if kind == "group_member_removed" && thread_id.as_deref() == Some("888333") && *self_removed
         ));
-        // Joining a group with self in updateMembers is NOT self_removed
         assert!(matches!(
             &actions[5],
             WsParsedAction::SocialEvent { kind, thread_id, self_removed, .. }
@@ -11183,7 +11035,6 @@ mod tests {
         let actions = parse_ws_event(&ev, "456", "send2me_77");
         assert_eq!(actions.len(), 8);
 
-        // 0: Self reacted ❤️ on phone in DM
         assert!(matches!(
             &actions[0],
             WsParsedAction::Reaction { thread_id, msg_id, cli_msg_id, actor_id, emoji, me, removed, .. }
@@ -11195,7 +11046,6 @@ mod tests {
                     && *me
                     && !*removed
         ));
-        // 1: Peer reacted 😆 on phone in DM
         assert!(matches!(
             &actions[1],
             WsParsedAction::Reaction { thread_id, msg_id, cli_msg_id, actor_id, emoji, me, removed, .. }
@@ -11207,13 +11057,11 @@ mod tests {
                     && !*me
                     && !*removed
         ));
-        // 2: Self unreact on phone in DM (rIcon="" + rType=-1)
         assert!(matches!(
             &actions[2],
             WsParsedAction::Reaction { thread_id, msg_id, emoji, me, removed, .. }
                 if thread_id == "999" && msg_id == "75001" && emoji.is_none() && *me && *removed
         ));
-        // 3: Peer unreact on phone in DM (rIcon="" + rType=-1)
         assert!(matches!(
             &actions[3],
             WsParsedAction::Reaction { thread_id, msg_id, actor_id, emoji, me, removed, .. }
@@ -11224,7 +11072,6 @@ mod tests {
                     && !*me
                     && *removed
         ));
-        // 4: Self reacted 👍 in Cloud (send2me)
         assert!(matches!(
             &actions[4],
             WsParsedAction::Reaction { thread_id, msg_id, emoji, me, removed, .. }
@@ -11234,7 +11081,6 @@ mod tests {
                     && *me
                     && !*removed
         ));
-        // 5: Group reaction from mobile with gMsgID=0 -> falls back to cMsgID, strips group_ prefix
         assert!(matches!(
             &actions[5],
             WsParsedAction::Reaction { thread_id, msg_id, cli_msg_id, actor_id, emoji, me, removed, .. }
@@ -11246,7 +11092,6 @@ mod tests {
                     && !*me
                     && !*removed
         ));
-        // 6: Group self custom Unicode emoji 🔥 preserved verbatim
         assert!(matches!(
             &actions[6],
             WsParsedAction::Reaction { thread_id, msg_id, cli_msg_id, emoji, me, removed, .. }
@@ -11257,7 +11102,6 @@ mod tests {
                     && *me
                     && !*removed
         ));
-        // 7: Missing rIcon falls back to rType=32 -> 😮
         assert!(matches!(
             &actions[7],
             WsParsedAction::Reaction { thread_id, msg_id, emoji, me, removed, .. }
@@ -11271,7 +11115,6 @@ mod tests {
 
     #[test]
     fn parses_ws_610_611_pulled_reactions_and_preserves_cli_msg_id_on_messages() {
-        // Pulled old DM reactions (cmd=610) with object content
         let ev_610 = WsEvent {
             cmd: CMD_REACTION_PULL_1_1,
             sub_cmd: 1,
@@ -11306,7 +11149,6 @@ mod tests {
                     && !*removed
         ));
 
-        // Pulled old group reactions (cmd=611)
         let ev_611 = WsEvent {
             cmd: CMD_REACTION_PULL_GROUP,
             sub_cmd: 1,
@@ -11340,7 +11182,6 @@ mod tests {
                     && !*removed
         ));
 
-        // A chat.reaction item inside cmd=501 is parsed as Reaction (never a fake chat bubble)
         let ev_501 = WsEvent {
             cmd: CMD_PUSH_MSG_1_1,
             sub_cmd: 0,
@@ -11465,7 +11306,6 @@ mod tests {
 
     #[test]
     fn parses_ws_502_seens_522_group_seens_uid_zero_and_602_actions() {
-        // Real Zalo cmd 502: `seens` for peer read vs explicit `uidFrom: "0"` self read
         let ev_502 = WsEvent {
             cmd: CMD_DELIVERED_1_1,
             sub_cmd: 0,
@@ -11493,7 +11333,6 @@ mod tests {
                 if thread_id == "888" && !*is_unread && last_msg_id.as_deref() == Some("5002")
         ));
 
-        // Real Zalo cmd 522: `groupSeens` containing own uid and `"0"`
         let ev_522 = WsEvent {
             cmd: CMD_DELIVERED_GROUP,
             sub_cmd: 0,
@@ -11526,7 +11365,6 @@ mod tests {
                 if thread_id == "777002" && !*is_delivered_only
         ));
 
-        // Real Zalo cmd 602: `actions` wrapper carrying unread-mark updates
         let ev_602 = WsEvent {
             cmd: CMD_CTRL_ACTION,
             sub_cmd: 0,
@@ -11563,7 +11401,6 @@ mod tests {
             WsParsedAction::Read { thread_id, is_unread, .. } if thread_id == "333" && *is_unread
         ));
 
-        // Offline pull cmd 510 containing both `msgs` and `clearUnreads`: msgs emitted before clear
         let ev_510 = WsEvent {
             cmd: CMD_PULL_MSG_1_1,
             sub_cmd: 1,
@@ -11599,7 +11436,6 @@ mod tests {
 
     #[test]
     fn extract_poll_meta_parses_nested_params_actionlist_expiry_and_status() {
-        // 1. Group message with `msginfo.actionlist` and poll details inside stringified `content.params`
         let nested_msg = json!({
             "msgId": "88001",
             "uidFrom": "100",
@@ -11636,7 +11472,6 @@ mod tests {
         assert!(dto.options[0].voted);
         assert_eq!(dto.options[1].votes, 1);
 
-        // 2. Non-poll `msginfo.actionlist` (e.g. group note) must NOT be misclassified as a poll
         let non_poll = json!({
             "msgId": "88002",
             "uidFrom": "100",
@@ -11652,7 +11487,6 @@ mod tests {
         let parsed_note = parse_chat_message(&non_poll, None, "999", "", true).unwrap();
         assert_ne!(parsed_note.msg_type, "chat.poll");
 
-        // 3. `status == 2` and past `expired_time` mark poll as closed; nested `data` unwrapped
         let closed_by_status = json!({
             "data": {
                 "poll_id": 1001,
@@ -11872,7 +11706,6 @@ mod tests {
 
     #[test]
     fn poll_parser_unwraps_topic_pollinfo_extra_avoids_fake_poll_id_and_guards_vote_question() {
-        // 1. Nested `topic`, `pollInfo`, and `extra` are unwrapped
         let nested_topic = json!({
             "topic": {
                 "id": 445566_i64,
@@ -11889,7 +11722,6 @@ mod tests {
         assert_eq!(p.options.len(), 1);
         assert_eq!(p.options[0].votes, 2);
 
-        // 2. Vote-only notice with NO real `poll_id` and NO options must NOT fabricate `poll_id = msgId`
         let no_id_vote_notice = json!({
             "msgId": "9988776655",
             "uidFrom": "200",
@@ -11910,7 +11742,6 @@ mod tests {
                 .is_some_and(|s| s.starts_with("teza-poll:"))
         );
 
-        // 3. Real `poll_id` with vote-activity `title` falls back to generic "Bình chọn"
         let vote_title_with_id = json!({
             "poll_id": 888999_i64,
             "title": "Bình chọn đã kết thúc",
@@ -11920,7 +11751,6 @@ mod tests {
         assert_eq!(partial.poll_id, 888999);
         assert_eq!(partial.question, "Bình chọn");
 
-        // 4. Poll with real question + options but no `poll_id` leaves `poll_id == 0` (never msgId)
         let missing_poll_id_creation = json!({
             "msgId": "1234567890123",
             "uidFrom": "100",
@@ -11949,7 +11779,6 @@ mod tests {
 
     #[test]
     fn ws_e2ee_551_552_unknown_qcmd_fallback_stranger_buckets_and_uid_suffix_normalization() {
-        // 1. `_0` suffix normalization in `extract_thread_id` (incoming & outgoing + send2me intact)
         let incoming_suffix = json!({ "uidFrom": "777888999_0", "idTo": "456_0" });
         assert_eq!(
             extract_thread_id(&incoming_suffix, false, "456", "send2me_77"),
@@ -11966,7 +11795,6 @@ mod tests {
             Some(("send2me_77".to_string(), false))
         );
 
-        // 2. CMD_PUSH_MSG_E2EE_1_1 (551) & CMD_PUSH_MSG_E2EE_GROUP (552)
         let ev_551 = WsEvent {
             cmd: CMD_PUSH_MSG_E2EE_1_1,
             sub_cmd: 0,
@@ -12018,7 +11846,6 @@ mod tests {
                 if m.thread_id == "999888" && m.text == "Tin nhóm E2EE"
         ));
 
-        // 3. Unknown qCmd (e.g., 599) with nested `data.data.strangerMsgs` + stringified `otherMsgs`
         let ev_unknown = WsEvent {
             cmd: 599,
             sub_cmd: 0,
@@ -12105,7 +11932,6 @@ mod tests {
 
     #[test]
     fn zalo_link_payloads_never_misparse_as_photo_or_contact_card() {
-        // 1. Link sent as `webchat` with JSON object content + Zalo CDN OG thumb
         let webchat_link = json!({
             "msgId": "openrouter-1",
             "uidFrom": "100",
@@ -12128,7 +11954,6 @@ mod tests {
         );
         assert_eq!(p1.attachment_name.as_deref(), Some("OpenRouter"));
 
-        // 2. Link payload with numeric `type: 2` (same code as photo) & no `msgType`
         let type2_link = json!({
             "msgId": "openrouter-2",
             "uidFrom": "100",
@@ -12146,7 +11971,6 @@ mod tests {
         assert!(p2.text.contains("https://openrouter.ai/workspaces/default/activity"));
         assert_ne!(p2.attachment_name.as_deref(), Some("image.jpg"));
 
-        // 3. `chat.recommended` link with URL only in `title` + stray numeric `params.id`
         let rec_title_url = json!({
             "msgId": "caffeine-1",
             "uidFrom": "100",
@@ -12169,7 +11993,6 @@ mod tests {
             Some("https://photo-stal-30.zdn.vn/no/1f83f34b/2HGb6FObx.jpg")
         );
 
-        // 4. Control: Real Zalo photo whose caption contains an external URL stays `chat.photo`
         let real_photo_with_url_caption = json!({
             "msgId": "real-photo-1",
             "uidFrom": "100",
@@ -12223,7 +12046,6 @@ mod tests {
 
     #[test]
     fn contact_card_parses_zalo_pc_description_json_and_plain_phone_safely() {
-        // 1. Zalo PC 26.11.12 format: JSON-stringified `content.description` carrying phone + qrCodeUrl + oaShortLink + gUid
         let zalo_pc_card = json!({
             "msgId": "zp-card-1",
             "uidFrom": "100",
@@ -12253,11 +12075,9 @@ mod tests {
         assert_eq!(meta1["phone"], "0912345678");
         assert_eq!(meta1["qrCodeUrl"], "https://qr-talk.zdn.vn/1/2/qr.jpg");
         assert_eq!(meta1["oaShortLink"], "zalo.me/quan");
-        // `content.params` carries the real local userId; `description.gUid` is a global noise ID.
         assert_eq!(meta1["userId"], "842918273645123456");
         assert_eq!(meta1["displayName"], "Nguyễn Minh Quân");
 
-        // 1b. When `params` is empty, `description.gUid` still acts as last-resort fallback
         let guid_fallback_card = json!({
             "msgId": "zp-card-1b",
             "uidFrom": "100",
@@ -12283,7 +12103,6 @@ mod tests {
         assert_eq!(meta1b["userId"], "998877665544332211");
         assert_eq!(meta1b["phone"], "0911223344");
 
-        // 2. Plain phone string in `description` must populate `phone`, NEVER `userId`
         let plain_desc_phone = json!({
             "msgId": "zp-card-2",
             "uidFrom": "100",
@@ -12311,7 +12130,6 @@ mod tests {
         assert_eq!(meta2["phone"], "0987 654 321");
         assert_eq!(meta2["userId"], "");
 
-        // 3. Phone number in `title` (`raw_name`) when no separate name exists -> preserved cleanly via `phone`
         let title_phone = json!({
             "msgId": "zp-card-3",
             "uidFrom": "100",
@@ -12340,7 +12158,6 @@ mod tests {
         assert_eq!(meta3["displayName"], "");
         assert_eq!(meta3["userId"], "4291827364512345678");
 
-        // 4. Phone recognizer helper sanity checks
         assert!(looks_like_phone_number("0912345678"));
         assert!(looks_like_phone_number("+84 912-345.678"));
         assert!(looks_like_phone_number("84912345678"));
@@ -12349,7 +12166,6 @@ mod tests {
         assert!(!looks_like_phone_number("842918273645123456"));
         assert!(!looks_like_phone_number("7788990011"));
 
-        // 5. Non-card `chat.recommended` actions & bare non-signal payloads are NOT misclassified as contact cards
         for excluded_action in ["recommened.calling", "recommened.receivecall", "recommened.stickerset"] {
             let msg = json!({
                 "msgId": format!("non-card-{excluded_action}"),
@@ -12457,7 +12273,6 @@ mod tests {
 
     #[test]
     fn numeric_msg_types_and_undo_target_ids_match_zalo_pc_spec() {
-        // "31" is CLI_MSG_TYPE_VOICE, NEVER chat.undo!
         let voice_31 = json!({
             "msgId": "v31",
             "uidFrom": "100",
@@ -12470,7 +12285,6 @@ mod tests {
         assert!(!pv.is_recalled);
         assert_eq!(pv.text, "[Tin nhắn thoại]");
 
-        // Check numeric fallback mappings
         for (mt, expected_text, expected_recalled) in [
             ("32", "[Hình ảnh]", false),
             ("36", "[Nhãn dán]", false),
@@ -12504,7 +12318,6 @@ mod tests {
             assert_eq!(parsed.is_recalled, expected_recalled, "msgType={mt}");
         }
 
-        // Live `chat.undo` extracts target globalMsgId & cliMsgId from `content`, NOT outer undo event ID
         let ws_undo = WsEvent {
             cmd: CMD_PUSH_MSG_1_1,
             sub_cmd: 0,
@@ -12554,7 +12367,6 @@ mod tests {
 
     #[test]
     fn parses_mark_unread_remove_chat_delete_delivereds_seen_page_msgs_613_and_thread_sync() {
-        // 1. `mark_unread` with `act: "remove"` vs `act: "add"`
         let ev_mark = WsEvent {
             cmd: CMD_CTRL_PUSH_CTRL,
             sub_cmd: 0,
@@ -12589,7 +12401,6 @@ mod tests {
             WsParsedAction::Read { thread_id, is_unread, .. } if thread_id == "222" && *is_unread
         ));
 
-        // 2. Incoming `chat.delete` (type 1 DM, type 3 group for_everyone, type 2 conv delete)
         let ev_del = WsEvent {
             cmd: CMD_PUSH_MSG_1_1,
             sub_cmd: 0,
@@ -12663,7 +12474,6 @@ mod tests {
                     && *delete_before_ts == Some(1_796_250_000_000)
         ));
 
-        // 3. `delivereds` with `seen == 1` and `deliveredUids` 1-on-1 peer fallback
         let ev_receipt = WsEvent {
             cmd: CMD_DELIVERED_1_1,
             sub_cmd: 0,
@@ -12700,7 +12510,6 @@ mod tests {
                 if thread_id == "444" && *is_delivered_only
         ));
 
-        // 4. `pageMsgs` bucket + `CMD_CTRL_PUSH_CLEAR_REACT` (613) + legacy `content.params` reaction
         let ev_page = WsEvent {
             cmd: CMD_PULL_MSG_1_1,
             sub_cmd: 0,
@@ -12753,7 +12562,6 @@ mod tests {
                     && !*removed
         ));
 
-        // 5. Real-time `cmd=601` `ThreadSync` controls (`pinned_convers` `"u"`/`"g"` strip, `mute`, `archived_chat`, `hidden_chat`, `alias`/`profile`, `group` updates)
         let ev_sync = WsEvent {
             cmd: CMD_CTRL_PUSH_CTRL,
             sub_cmd: 0,
@@ -12869,7 +12677,6 @@ mod tests {
 
     #[test]
     fn phase_a_b_typing_label_convers_e2ee_ciphertext_and_poll_voters() {
-        // Typing + label_convers controls
         let ev_ctrl = WsEvent {
             cmd: CMD_CTRL_PUSH_CTRL,
             sub_cmd: 0,
@@ -12897,8 +12704,6 @@ mod tests {
             WsParsedAction::ThreadSync { kind, .. } if kind == "label_convers"
         )));
 
-        // E2EE ciphertext on CMD_PUSH_MSG_E2EE_1_1 becomes chat.e2ee placeholder,
-        // while readable plaintext on CMD_PUSH_MSG_E2EE_1_1 stays intact!
         let ev_e2ee_cipher = WsEvent {
             cmd: CMD_PUSH_MSG_E2EE_1_1,
             sub_cmd: 0,
@@ -12920,7 +12725,6 @@ mod tests {
             Some(WsParsedAction::Message(m)) if m.msg_type == "chat.e2ee"
         ));
 
-        // Message metadata extraction: urgency, mentions, groupLayoutId, poll voters
         let ev_rich = WsEvent {
             cmd: CMD_PUSH_MSG_GROUP,
             sub_cmd: 0,
@@ -12979,7 +12783,6 @@ mod tests {
             }),
         };
         let actions = parse_ws_event(&ev, "456", "");
-        // Self typing ("456") must be ignored; the other 3 must all parse!
         assert_eq!(actions.len(), 3);
         match &actions[0] {
             WsParsedAction::Typing(t) => {
@@ -13012,7 +12815,6 @@ mod tests {
 
     #[test]
     fn parses_rtf_content_and_top_level_text_properties_styles() {
-        // 1. Incoming `content: { action: "rtf", title, params: "{\"styles\":[...],\"ver\":1}" }`
         let rtf_item = json!({
             "msgId": "rtf-1",
             "uidFrom": "222",
@@ -13030,7 +12832,6 @@ mod tests {
         assert_eq!(parsed_rtf.text, "Xin chào 😀 Teza");
         assert_eq!(parsed_rtf.attachment_url, None);
         assert_eq!(parsed_rtf.attachment_name, None);
-        // UTF-16 len of "Xin chào 😀 Teza": 9 ("Xin chào ") + 2 ("😀") + 5 (" Teza") = 16
         assert_eq!(
             parsed_rtf.text_styles,
             Some(vec![
@@ -13047,7 +12848,6 @@ mod tests {
             ])
         );
 
-        // 2. Incoming stringified `content` with object `params` and URL title stays `chat.text`
         let rtf_url_item = json!({
             "msgId": "rtf-2",
             "uidFrom": "222",
@@ -13070,7 +12870,6 @@ mod tests {
             }])
         );
 
-        // 3. Top-level `textProperties` (JSON string) on plain text message
         let top_tp_item = json!({
             "msgId": "rtf-3",
             "uidFrom": "222",
@@ -13092,7 +12891,6 @@ mod tests {
             }])
         );
 
-        // 4. `propertyExt.textProperties` (JSON object)
         let ext_tp_item = json!({
             "msgId": "rtf-4",
             "uidFrom": "222",
@@ -13117,7 +12915,6 @@ mod tests {
             }])
         );
 
-        // 5. `params.styles` (stringified params)
         let params_styles_item = json!({
             "msgId": "rtf-5",
             "uidFrom": "222",
@@ -13140,7 +12937,6 @@ mod tests {
 
     #[test]
     fn parse_chat_message_preserves_unknown_msg_type_with_non_empty_content_and_ignores_controls() {
-        // 1. Unfamiliar msgType with opaque non-empty JSON content falls back to `[Tin nhắn]`.
         let unknown_opaque = json!({
             "msgId": "0",
             "globalMsgId": "777001",
@@ -13157,7 +12953,6 @@ mod tests {
         assert_eq!(parsed.ts, 1_765_100_000_000);
         assert_eq!(parsed.text, "[Tin nhắn]");
 
-        // 2. Unfamiliar msgType with top-level `title` / `description` extracts readable fallback text.
         let unknown_with_title = json!({
             "msgId": "777002",
             "uidFrom": "333",
@@ -13171,8 +12966,6 @@ mod tests {
             .expect("top-level title fallback must be extracted");
         assert_eq!(parsed_title.text, "Đơn hàng #2026 đã xác nhận");
 
-        // 3. `chat.reaction`, `chat.delete`, `rMsg+rIcon` reaction, and empty/sentinel payloads
-        //    must still return `None`.
         let reaction_payload = json!({
             "msgId": "777003",
             "uidFrom": "333",
@@ -13216,8 +13009,6 @@ mod tests {
 
     #[test]
     fn parses_ws_hidden_chat_sync_with_snake_case_thread_id_and_reaction_ack_fields() {
-        // Real live-captured Zalo WebSocket cmd=601 payload shape:
-        // `{"act":"add_remove","add_items":[{"is_group":0,"thread_id":"123456789012345678"}]}`
         let ev = WsEvent {
             cmd: 601,
             sub_cmd: 0,
@@ -13255,7 +13046,6 @@ mod tests {
             other => panic!("expected ThreadSync(hidden_chat), got {other:?}"),
         }
 
-        // Group reaction cmd=611 must carry `is_group = true` and `reaction_msg_id` for ACK.
         let rx_ev = WsEvent {
             cmd: CMD_REACTION_PULL_GROUP,
             sub_cmd: 0,
@@ -13478,7 +13268,6 @@ mod tests {
         assert_eq!(meta["startTime"], 1_800_001_000_000_i64);
         assert_eq!(meta["repeat"], 1);
 
-        // Nested `groupTopic` / `topic` object inside `params` also extracts `topicId` over generic `id`.
         let rem_nested = json!({
             "msgId": "7011",
             "uidFrom": "100",
@@ -13652,7 +13441,6 @@ mod tests {
             WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
                 if thread_id == "554433" && kind == "reminder" && action == "reject_remind" && topic_id.as_deref() == Some("rem-2")
         ));
-        // `add_admin` owner transfer picks new `creatorId` ("700") instead of old `sourceId` ("999").
         assert!(matches!(
             &actions[8],
             WsParsedAction::SocialEvent { kind, thread_id, user_id, self_removed: false }
@@ -13663,7 +13451,6 @@ mod tests {
             WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
                 if thread_id == "10088" && kind == "reminder" && action == "create_reminder11" && topic_id.as_deref() == Some("oo-10")
         ));
-        // Incoming 1-1 reminder resolves peer thread_id from `creatorUid` ("10088") when `toUid == my_uid`.
         assert!(matches!(
             &actions[10],
             WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
@@ -13683,7 +13470,6 @@ mod tests {
 
     #[test]
     fn parse_incoming_message_ttl_and_cmd601_phase3_events() {
-        // 1. Incoming chat message carries `ttl` in milliseconds into `MessageDto.ttl_ms`
         let msg_ev = WsEvent {
             cmd: 501,
             sub_cmd: 0,
@@ -13710,7 +13496,6 @@ mod tests {
             WsParsedAction::Message(m) if m.msg_id == "8001001" && m.ttl_ms == 86_400_000
         )));
 
-        // 2. WS cmd=601 `quick_message`, `conv_settings` (`update_ttl`), `profile`, and `my_settings`
         let ctrl_ev = WsEvent {
             cmd: 601,
             sub_cmd: 0,
@@ -13889,7 +13674,6 @@ mod tests {
             "allowed Zalo CDN http thumb upgrades to https"
         );
 
-        // Stringified JSON array content + empty titles fallback to "[Tin nhắn OA]"
         let raw_str_arr = json!({
             "msgId": "oa-list-2",
             "uidFrom": "oa-100",
@@ -13918,7 +13702,6 @@ mod tests {
         use flate2::Compression;
         use std::io::Write;
 
-        // 1. chat.webcontent (v1) with stringified params + bundle_data + localized vi/en + unsafe HTML/href
         let bundle_data = json!({
             "title": { "vi": "<b>Thông báo</b><script>alert(1)</script> hóa đơn" },
             "message": { "vi": "Thanh toán trước <i>30/12</i> &amp; nhận ưu đãi" },
@@ -13964,7 +13747,6 @@ mod tests {
         assert_eq!(p_v1.buttons[0].href, "https://pay.zalo.me/view/123");
         assert_eq!(p_v1.buttons[1].href, "");
 
-        // 2. chat.webcontent.v2 with base64url zlib-compressed JSON payload
         let inner_v2 = serde_json::to_vec(&json!({
             "title": "Xác nhận giao hàng",
             "message": "Đơn hàng #9988 đang trên đường giao",
@@ -14008,7 +13790,6 @@ mod tests {
         assert_eq!(p_v2.message, "Đơn hàng #9988 đang trên đường giao");
         assert_eq!(p_v2.href, "https://track.example.com/9988");
 
-        // 3. Raw deflate fallback also decodes cleanly
         let mut raw_enc = DeflateEncoder::new(Vec::new(), Compression::default());
         raw_enc.write_all(br#"{"title":"Deflate OK"}"#).unwrap();
         let raw_b64 =
@@ -14018,7 +13799,6 @@ mod tests {
             r#"{"title":"Deflate OK"}"#
         );
 
-        // 4. Zip-bomb protection: >256 KiB (e.g. 512 KiB of zeroes compressing to <1 KiB) MUST be rejected!
         let bomb_plain = vec![b'A'; MAX_ZINSTANT_DECOMPRESSED_BYTES + 65_536];
         let mut bomb_enc = ZlibEncoder::new(Vec::new(), Compression::best());
         bomb_enc.write_all(&bomb_plain).unwrap();
@@ -14032,7 +13812,6 @@ mod tests {
             .expect_err("payload >256 KiB must be rejected");
         assert!(bomb_err.contains("262144") || bomb_err.contains("exceeds"));
 
-        // Outer parse_chat_message handles the zip-bomb gracefully using zinstant_msg fallback
         let bomb_msg = json!({
             "msgId": "zi-v2-bomb",
             "uidFrom": "oa-200",
@@ -14100,7 +13879,6 @@ mod tests {
             "https://maps.google.com/maps?q=10.7725,106.698&z=14"
         );
 
-        // Invalid coordinates (>90 / >180) MUST NOT produce a teza-location card
         let bad_loc = json!({
             "msgId": "loc-bad-1",
             "uidFrom": "100",
@@ -14121,7 +13899,6 @@ mod tests {
             "out-of-range coordinates must be rejected"
         );
 
-        // chat.doodle keeps image extraction AND populates thumb_url fallback from href
         let doodle = json!({
             "msgId": "doodle-1",
             "uidFrom": "100",
@@ -14181,7 +13958,6 @@ mod tests {
 
     #[test]
     fn zinstant_extracts_data_url_structured_blocks_rows_and_hydrates_remote_html_safely() {
-        // 1. ZInstant v2 message carrying remote `data_url`, `checksum`, `bundle_data`, and structured rows
         let raw_msg = json!({
             "msgId": "zi-full-1",
             "uidFrom": "4689157360974152792",
@@ -14225,12 +14001,9 @@ mod tests {
         assert!(zi.message.contains("Cảm ơn Quý khách"));
         assert!(zi.bundle_data.is_some());
 
-        // Non-Zalo host in `data_url` MUST be stripped for SSRF protection
         assert_eq!(sanitize_zinstant_data_url("https://evil.example.com/x.html"), "");
         assert_eq!(sanitize_zinstant_data_url("http://127.0.0.1/internal"), "");
 
-        // 2. Remote HTML template hydration strips <script>/<style>/<zinstant-attr-theme>, interpolates bundle_data,
-        //    and extracts title, paragraphs, table rows, banner image, and CTA links cleanly
         let sample_html = r##"<!doctype html>
 <html>
 <head>
@@ -14361,7 +14134,6 @@ mod tests {
             other => panic!("expected Sync2Error, got {other:?}"),
         }
 
-        // Also verify cmd 601 (CTRL_PUSH_CTRL) with stringified outer `data` and stringified `content`
         let ev_push_nested = WsEvent {
             cmd: CMD_CTRL_PUSH_CTRL,
             sub_cmd: 0,
@@ -14392,7 +14164,6 @@ mod tests {
 
     #[test]
     fn extract_file_attachment_preserves_file_url_appends_file_ext_and_never_falls_back_to_thumb() {
-        // Explicit share.file with downloadUrl + fileExt in params (no href) + link-ish outer action
         let raw = json!({
             "msgId": "50001",
             "msgType": "share.file",
@@ -14415,7 +14186,6 @@ mod tests {
         );
         assert_eq!(msg.attachment_name.as_deref(), Some("Bang_Luong_T12.xlsx"));
 
-        // Explicit share.file with ONLY a thumb (missing real file URL) must NOT download the thumb!
         let thumb_only = json!({
             "msgId": "50002",
             "msgType": "share.file",

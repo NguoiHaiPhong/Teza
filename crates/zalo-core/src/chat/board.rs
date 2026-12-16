@@ -1,6 +1,3 @@
-//! Group Board (Notes, Full Reminders & RSVP) and 1-1 Reminder protocol calls
-//! matching Zalo PC `26.11.12` on the `group_board` service domain.
-
 use anyhow::Result;
 use serde_json::{json, Value};
 
@@ -15,13 +12,10 @@ use crate::chat::{
 };
 use crate::session::Session;
 
-/// Default topic/note/reminder background color in Zalo PC `26.11.12` (`0xFF000000` signed).
 pub const BOARD_DEFAULT_COLOR: i64 = -16_777_216;
 
-/// Default reminder emoji used when none is provided.
 pub const BOARD_DEFAULT_REMINDER_EMOJI: &str = "⏰";
 
-/// Standard page size for Zalo board list endpoints.
 pub const BOARD_PAGE_COUNT: u32 = 20;
 
 const GROUP_BOARD_LIST_ENDPOINT: &str = "api/board/list";
@@ -158,7 +152,6 @@ async fn post_board_across_hosts(
         .unwrap_or_else(|| anyhow::anyhow!("Không có máy chủ khả dụng cho {clean_path}")))
 }
 
-/// Build encrypted params for `GET {group_board}/api/board/list` (`12140`).
 pub fn build_group_board_list_body(
     clean_gid: &str,
     board_type: i32,
@@ -178,8 +171,6 @@ pub fn build_group_board_list_body(
     ])
 }
 
-/// Build encrypted params for `GET {group_board}/api/board/listReminder` (`12425`).
-/// Note: Zalo PC wraps inner fields inside `objectData` JSON string + top-level `imei`.
 pub fn build_group_reminder_list_body(
     clean_gid: &str,
     page: u32,
@@ -198,8 +189,6 @@ pub fn build_group_reminder_list_body(
     obj(&[("objectData", json!(inner)), ("imei", json!(imei))])
 }
 
-/// Build encrypted params for `GET {group_board}/api/board/oneone/list` (`12432`).
-/// Note: Uses `group_board` domain (NOT `friend_board`) and wraps inner fields in `objectData`.
 pub fn build_oneone_board_list_body(
     peer_uid: &str,
     page: u32,
@@ -217,8 +206,6 @@ pub fn build_oneone_board_list_body(
     obj(&[("objectData", json!(inner))])
 }
 
-/// Build encrypted params for creating a group note via `POST {group_board}/api/board/topic/createv2` (`12007`).
-/// Both notes (`startTime: -1`, `emoji: ""`) and reminders (`startTime > 0`) use `type: 0` (`TEXT_TOPIC`).
 pub fn build_create_group_note_body(
     clean_gid: &str,
     clean_title: &str,
@@ -241,7 +228,6 @@ pub fn build_create_group_note_body(
     ])
 }
 
-/// Build encrypted params for updating a group note via `POST {group_board}/api/board/topic/updatev2` (`12008`).
 pub fn build_update_group_note_body(
     clean_gid: &str,
     topic_id: &str,
@@ -265,7 +251,6 @@ pub fn build_update_group_note_body(
     ])
 }
 
-/// Build encrypted params for updating a group reminder via `POST {group_board}/api/board/topic/updatev2` (`12008`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_update_group_reminder_body(
     clean_gid: &str,
@@ -300,8 +285,6 @@ pub fn build_update_group_reminder_body(
     ])
 }
 
-/// Build encrypted params for updating a 1-1 reminder via `POST {group_board}/api/board/oneone/update` (`12430`).
-/// Wrapped inside `objectData` with `params` as a JSON object `{ "title": ... }`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_update_oneone_reminder_body(
     creator_uid: &str,
@@ -336,7 +319,6 @@ pub fn build_update_oneone_reminder_body(
     obj(&[("objectData", json!(inner))])
 }
 
-/// Build encrypted params for removing a group topic via `POST {group_board}/api/board/topic/remove` (`12143`).
 pub fn build_remove_group_topic_body(clean_gid: &str, topic_id: &str, imei: &str) -> Value {
     obj(&[
         ("grid", json!(clean_gid)),
@@ -345,18 +327,14 @@ pub fn build_remove_group_topic_body(clean_gid: &str, topic_id: &str, imei: &str
     ])
 }
 
-/// Build encrypted params for removing a 1-1 reminder via `POST {group_board}/api/board/oneone/remove` (`12431`).
-/// CRITICAL: Flat payload `{ uid, reminderId }` — NOT wrapped in `objectData`!
 pub fn build_remove_oneone_reminder_body(peer_uid: &str, reminder_id: &str) -> Value {
     obj(&[("uid", json!(peer_uid)), ("reminderId", json!(reminder_id))])
 }
 
-/// Build encrypted params for `GET {group_board}/api/board/topic/getReminder` (`12088`).
 pub fn build_get_reminder_detail_body(event_id: &str, imei: &str) -> Value {
     obj(&[("eventId", json!(event_id)), ("imei", json!(imei))])
 }
 
-/// Build encrypted params for `POST {group_board}/api/board/topic/updateEventResponse` (`12087`).
 pub fn build_update_event_response_body(
     clean_gid: &str,
     event_id: &str,
@@ -371,7 +349,6 @@ pub fn build_update_event_response_body(
     ])
 }
 
-/// Build encrypted params for `GET {group_board}/api/board/topic/listResponseEvent` (`12086`).
 pub fn build_list_response_event_body(event_id: &str) -> Value {
     obj(&[("eventId", json!(event_id))])
 }
@@ -489,7 +466,6 @@ fn extract_rsvp_from_node(node: &Value) -> (Vec<String>, Vec<String>, i32, bool)
     (accept_members, reject_members, my_response, has_nonzero_count_only)
 }
 
-/// Parse a single Zalo board/reminder entry into [`BoardTopicItemDto`].
 pub fn parse_board_topic_item(
     raw: &Value,
     default_group_id: &str,
@@ -758,7 +734,6 @@ fn parse_board_items_collection(
     })
 }
 
-/// Parse response from `GET {group_board}/api/board/list` (`12140`).
 pub fn parse_group_board_list_response(
     resp: &Value,
     clean_gid: &str,
@@ -774,7 +749,6 @@ pub fn parse_group_board_list_response(
     )
 }
 
-/// Parse response from `GET {group_board}/api/board/listReminder` (`12425`).
 pub fn parse_group_reminder_list_response(resp: &Value, clean_gid: &str) -> Result<BoardListDto> {
     parse_board_items_collection(
         resp,
@@ -785,10 +759,6 @@ pub fn parse_group_reminder_list_response(resp: &Value, clean_gid: &str) -> Resu
     )
 }
 
-/// Parse response from `GET {group_board}/api/board/oneone/list` (`12432`).
-/// Zalo returns `{ "error_code": -1, "error_message": "" }` for 1-1 chats that
-/// do not yet have any reminders — treat that sentinel as an empty list while
-/// still propagating session-expiry (`600`, etc.) and real non-zero errors.
 pub fn parse_oneone_board_list_response(resp: &Value, peer_uid: &str) -> Result<BoardListDto> {
     ensure_not_expired(resp)?;
     if resp.get("error_code").and_then(value_as_i64) == Some(-1)
@@ -805,7 +775,6 @@ pub fn parse_oneone_board_list_response(resp: &Value, peer_uid: &str) -> Result<
     )
 }
 
-/// Merge two [`BoardListDto`] results, deduplicating by `id` while preserving richer fields.
 pub fn merge_board_lists(mut primary: BoardListDto, extra: BoardListDto) -> BoardListDto {
     for item in extra.items {
         if let Some(existing) = primary.items.iter_mut().find(|x| x.id == item.id) {
@@ -832,7 +801,6 @@ pub fn merge_board_lists(mut primary: BoardListDto, extra: BoardListDto) -> Boar
     primary
 }
 
-/// Parse create/update response from `topic/createv2`, `topic/updatev2`, `oneone/update`, or `getReminder`.
 pub fn parse_board_topic_mutation_response(
     resp: &Value,
     fallback: BoardTopicItemDto,
@@ -874,9 +842,6 @@ pub fn parse_board_topic_mutation_response(
     Ok(fallback)
 }
 
-/// Parse response from `GET {group_board}/api/board/topic/getReminder` (`12088`).
-/// Returns `(item, needs_rsvp_list_fetch)` where `needs_rsvp_list_fetch` is `true` when
-/// `responseMem` reported numeric RSVP counts without member UID arrays.
 pub fn parse_get_reminder_detail_response(
     resp: &Value,
     event_id: &str,
@@ -897,7 +862,6 @@ pub fn parse_get_reminder_detail_response(
     Ok((item, needs_rsvp_fetch))
 }
 
-/// Parse response from `GET {group_board}/api/board/topic/listResponseEvent` (`12086`).
 pub fn parse_reminder_rsvp_list_response(
     resp: &Value,
     event_id: &str,
@@ -924,7 +888,6 @@ pub fn parse_reminder_rsvp_list_response(
     })
 }
 
-/// Fetch group board items (`GET {group_board}/api/board/list`, `12140`).
 pub async fn list_group_board(
     session: &Session,
     group_id: &str,
@@ -952,7 +915,6 @@ pub async fn list_group_board(
     parse_group_board_list_response(&resp, clean_gid, board_type)
 }
 
-/// Fetch group reminders via dedicated Zalo PC endpoint (`GET {group_board}/api/board/listReminder`, `12425`).
 pub async fn list_group_reminders(
     session: &Session,
     group_id: &str,
@@ -971,7 +933,6 @@ pub async fn list_group_reminders(
     parse_group_reminder_list_response(&resp, clean_gid)
 }
 
-/// Fetch 1-1 reminders (`GET {group_board}/api/board/oneone/list`, `12432`).
 pub async fn list_oneone_reminders(
     session: &Session,
     thread_id: &str,
@@ -987,9 +948,6 @@ pub async fn list_oneone_reminders(
     parse_oneone_board_list_response(&resp, &peer_uid)
 }
 
-/// Unified board list entry point for both Group chats and 1-1 chats.
-/// For Group `board_type == 0 | 1` on page 1, merges `/api/board/list` with `/api/board/listReminder`
-/// so both group notes and reminders (including `NEW_REMINDER_API` items) are returned seamlessly.
 pub async fn list_board(
     session: &Session,
     thread_id: &str,
@@ -1019,7 +977,6 @@ pub async fn list_board(
     }
 }
 
-/// Create a group note (`POST {group_board}/api/board/topic/createv2`, `12007`, `type: 0, startTime: -1`).
 pub async fn create_group_note(
     session: &Session,
     group_id: &str,
@@ -1059,7 +1016,6 @@ pub async fn create_group_note(
     parse_board_topic_mutation_response(&resp, fallback, "Không thể tạo ghi chú nhóm")
 }
 
-/// Update a group note (`POST {group_board}/api/board/topic/updatev2`, `12008`, `type: 0, startTime: -1`).
 pub async fn update_group_note(
     session: &Session,
     group_id: &str,
@@ -1103,8 +1059,6 @@ pub async fn update_group_note(
     parse_board_topic_mutation_response(&resp, fallback, "Không thể cập nhật ghi chú nhóm")
 }
 
-/// Remove a group topic (note/reminder) via `POST /api/board/topic/remove` (`12143`)
-/// or a 1-1 reminder via `POST /api/board/oneone/remove` (`12431`).
 pub async fn remove_board_topic(
     session: &Session,
     thread_id: &str,
@@ -1144,8 +1098,6 @@ pub async fn remove_board_topic(
     }
 }
 
-/// Update an existing Group reminder (`POST /api/board/topic/updatev2`, `12008`)
-/// or 1-1 reminder (`POST /api/board/oneone/update`, `12430`).
 #[allow(clippy::too_many_arguments)]
 pub async fn update_reminder(
     session: &Session,
@@ -1258,8 +1210,6 @@ pub async fn update_reminder(
     }
 }
 
-/// Fetch reminder details (`GET {group_board}/api/board/topic/getReminder`, `12088`).
-/// Populates `accept_members` / `reject_members` via `listResponseEvent` when server returns numeric counts only.
 pub async fn get_reminder_detail(session: &Session, event_id: &str) -> Result<BoardTopicItemDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -1280,7 +1230,6 @@ pub async fn get_reminder_detail(session: &Session, event_id: &str) -> Result<Bo
     Ok(item)
 }
 
-/// Fetch reminder RSVP accept/reject member lists (`GET {group_board}/api/board/topic/listResponseEvent`, `12086`).
 pub async fn list_reminder_rsvp(session: &Session, event_id: &str) -> Result<ReminderRsvpListDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -1294,8 +1243,6 @@ pub async fn list_reminder_rsvp(session: &Session, event_id: &str) -> Result<Rem
     parse_reminder_rsvp_list_response(&resp, clean_event_id)
 }
 
-/// Submit RSVP response (`accept = true` => `type: 1`, `accept = false` => `type: 2`)
-/// via `POST {group_board}/api/board/topic/updateEventResponse` (`12087`), then refresh RSVP lists.
 pub async fn update_reminder_rsvp(
     session: &Session,
     group_id: &str,
@@ -1352,7 +1299,6 @@ mod tests {
 
     #[test]
     fn group_board_and_list_reminder_and_oneone_payload_shapes() {
-        // Group board/list (12140): flat fields.
         let group_list = build_group_board_list_body("554433", 1, 0, None, 0, "imei-1");
         assert_eq!(
             group_list,
@@ -1367,7 +1313,6 @@ mod tests {
             })
         );
 
-        // Group listReminder (12425): inner fields wrapped in `objectData` JSON string + top-level `imei`.
         let rem_list = build_group_reminder_list_body("554433", 2, Some("topic-9"), "imei-2");
         assert_eq!(rem_list["imei"], "imei-2");
         let rem_inner: Value =
@@ -1384,7 +1329,6 @@ mod tests {
             })
         );
 
-        // 1-1 oneone/list (12432): wrapped in `objectData`, no top-level `imei`.
         let oneone_list = build_oneone_board_list_body("10088", 1, None);
         assert!(oneone_list.get("imei").is_none());
         let oneone_inner: Value =
@@ -1401,7 +1345,6 @@ mod tests {
             })
         );
 
-        // 1-1 oneone/update (12430): wrapped in `objectData` with `params` as object `{ title }`.
         let oneone_upd = build_update_oneone_reminder_body(
             "999",
             "10088",
@@ -1425,7 +1368,6 @@ mod tests {
         assert_eq!(upd_inner["reminderId"], "rem-77");
         assert_eq!(upd_inner["repeat"], 2);
 
-        // 1-1 oneone/remove (12431): FLAT `{ uid, reminderId }`, NOT wrapped in `objectData`!
         let oneone_rm = build_remove_oneone_reminder_body("10088", "rem-77");
         assert!(oneone_rm.get("objectData").is_none());
         assert_eq!(
@@ -1436,7 +1378,6 @@ mod tests {
 
     #[test]
     fn group_note_and_reminder_crud_and_rsvp_payloads() {
-        // Group Note createv2 (12007): type=0, startTime=-1, emoji="", pinAct=1|0.
         let note_pin = build_create_group_note_body("554433", "Nội quy nhóm", true, "imei-n1");
         assert_eq!(note_pin["grid"], "554433");
         assert_eq!(note_pin["type"], 0);
@@ -1456,7 +1397,6 @@ mod tests {
         let note_unpinned = build_create_group_note_body("554433", "Ghi chú", false, "imei-n1");
         assert_eq!(note_unpinned["pinAct"], 0);
 
-        // Group Note updatev2 (12008): pinAct = 1 (pin) or 2 (unpin).
         let note_upd_pin =
             build_update_group_note_body("554433", "t-1", "Nội quy v2", true, "imei-n2");
         assert_eq!(note_upd_pin["topicId"], "t-1");
@@ -1468,7 +1408,6 @@ mod tests {
             build_update_group_note_body("554433", "t-1", "Nội quy v2", false, "imei-n2");
         assert_eq!(note_upd_unpin["pinAct"], 2);
 
-        // Group Reminder updatev2 (12008): type=0, startTime > 0, emoji, repeat.
         let rem_upd = build_update_group_reminder_body(
             "554433",
             "ev-5",
@@ -1488,7 +1427,6 @@ mod tests {
         assert_eq!(rem_upd["repeat"], 1);
         assert_eq!(rem_upd["repeatRule"], r#"["RRULE:FREQ=DAILY;INTERVAL=1;"]"#);
 
-        // Group topic remove (12143), getReminder (12088), updateEventResponse (12087), listResponseEvent (12086).
         assert_eq!(
             build_remove_group_topic_body("554433", "t-1", "imei-rm"),
             json!({ "grid": "554433", "topicId": "t-1", "imei": "imei-rm" })
@@ -1595,7 +1533,6 @@ mod tests {
         assert_eq!(list.items[2].kind, "poll");
         assert_eq!(list.items[2].title, "Trưa nay ăn gì?");
 
-        // 1-1 oneone/list often returns JSON-stringified array in `data`.
         let oneone_resp = json!({
             "error_code": 0,
             "data": "[{\"reminderId\":\"oo-1\",\"toUid\":\"10088\",\"creatorUid\":\"999\",\"type\":0,\"emoji\":\"⏰\",\"startTime\":1800001000000,\"duration\":-1,\"params\":{\"title\":\"Gửi báo cáo\"},\"repeat\":1}]"
@@ -1612,7 +1549,6 @@ mod tests {
 
     #[test]
     fn parses_reminder_detail_rsvp_counts_vs_arrays_and_list_response_event() {
-        // When `getReminder` returns numeric counts in `responseMem`, flag `needs_rsvp_fetch = true`.
         let detail_counts = json!({
             "error_code": 0,
             "data": {
@@ -1650,7 +1586,6 @@ mod tests {
         assert_eq!(rsvp.accept_members, vec!["100", "200"]);
         assert_eq!(rsvp.reject_members, vec!["300"]);
 
-        // Expired session propagates cleanly.
         let expired = parse_reminder_rsvp_list_response(&json!({ "error_code": 600 }), "ev-99")
             .unwrap_err();
         assert!(matches!(
@@ -1661,7 +1596,6 @@ mod tests {
 
     #[test]
     fn oneone_board_list_maps_empty_minus_one_sentinel_and_preserves_expiry_and_errors() {
-        // Zalo returns `{ "error_code": -1, "error_message": "" }` on 1-1 chats with no reminders yet.
         let empty_sentinel = parse_oneone_board_list_response(
             &json!({ "error_code": -1, "error_message": "" }),
             "10088",
@@ -1673,7 +1607,6 @@ mod tests {
             parse_oneone_board_list_response(&json!({ "error_code": -1 }), "10088").unwrap();
         assert_eq!(empty_sentinel_no_msg, BoardListDto::default());
 
-        // Non-empty error_message on `-1` still surfaces as an error.
         let real_minus_one = parse_oneone_board_list_response(
             &json!({ "error_code": -1, "error_message": "Service unavailable" }),
             "10088",
@@ -1681,7 +1614,6 @@ mod tests {
         .unwrap_err();
         assert!(real_minus_one.to_string().contains("Service unavailable"));
 
-        // Session expired (`600`) propagates as `SessionError::Expired`.
         let expired =
             parse_oneone_board_list_response(&json!({ "error_code": 600 }), "10088").unwrap_err();
         assert!(matches!(
@@ -1689,7 +1621,6 @@ mod tests {
             Some(SessionError::Expired { code: 600 })
         ));
 
-        // Other non-zero Zalo errors still propagate.
         let blocked = parse_oneone_board_list_response(
             &json!({ "error_code": -20018, "error_message": "" }),
             "10088",

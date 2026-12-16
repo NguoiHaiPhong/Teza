@@ -18,9 +18,7 @@ export interface AnimatedStickerProps {
   maxLoops?: number;
   className?: string;
   alt?: string;
-  /** Kept optional for caller compatibility; sticker CDN assets resolve strictly by URL. */
   threadId?: string;
-  /** Kept optional for caller compatibility; sticker CDN assets resolve strictly by URL. */
   msgId?: string;
   onClick?: () => void;
   onFallbackFail?: () => void;
@@ -72,7 +70,6 @@ export function AnimatedSticker({
 
   const effectiveMode = mode === "sprite" && spriteBroken ? "static" : mode;
 
-  // Reset animation state whenever sticker identity or mode changes.
   useEffect(() => {
     setSpriteBroken(false);
     setSpriteLayout("pending");
@@ -81,9 +78,6 @@ export function AnimatedSticker({
     setFrameIndex(shouldStart ? 0 : keyframe);
   }, [sticker?.id, sticker?.sticker_sprite_url, mode, autoPlay, keyframe]);
 
-  // Resolve sprite URL strictly by URL (never pass per-message threadId/msgId: stickers are
-  // shared pack assets and sharing `(tid, mid, "primary")` with the static thumbnail causes
-  // MediaVault fallback to serve the 130x130 static thumb as a multi-frame sprite sheet).
   const {
     src: resolvedSpriteSrc,
     loading: spriteLoading,
@@ -99,7 +93,6 @@ export function AnimatedSticker({
     }
   }, [effectiveMode, spriteFetchFailed]);
 
-  // Sync sprite geometry classification for already-decoded cached images or reset on URL change.
   useEffect(() => {
     if (effectiveMode !== "sprite" || !resolvedSpriteSrc || spriteLoading) {
       setSpriteLayout("pending");
@@ -121,7 +114,6 @@ export function AnimatedSticker({
     }
   }, [effectiveMode, resolvedSpriteSrc, spriteLoading, totalFrames, sticker?.id]);
 
-  // Sprite-sheet frame stepper (runs only after the probe confirms a valid horizontal strip).
   const stepCountRef = useRef(0);
   useEffect(() => {
     if (effectiveMode !== "sprite" || spriteLayout !== "strip" || !playing || totalFrames < 2) {
@@ -146,7 +138,6 @@ export function AnimatedSticker({
     };
   }, [effectiveMode, spriteLayout, playing, totalFrames, stepMs, safeMaxLoops, keyframe, playNonce]);
 
-  // Animated WebP stop timer (~maxLoops * duration, capped safely around 10s).
   useEffect(() => {
     if (effectiveMode !== "webp" || !playing) {
       return;
@@ -247,7 +238,6 @@ export function AnimatedSticker({
             className="inline-block h-full w-full animate-pulse rounded-xl bg-black/10"
           />
         )}
-        {/* Hidden probe image verifies sprite natural dimensions and catches decode/HTTP errors */}
         {hasSprite && spriteLayout !== "single" && (
           <img
             ref={spriteProbeRef}

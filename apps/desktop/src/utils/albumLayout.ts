@@ -9,10 +9,8 @@ import {
 import { getDisplayBodyText } from "./threadState.ts";
 import { isSpecialCardAttachmentName } from "./specialCards.ts";
 
-/** Maximum consecutive photos merged into one Telegram-style mosaic block. */
 export const MAX_ALBUM_SIZE = 10;
 
-/** Max time gap (ms) between consecutive photos from the same sender to join one album. */
 export const ALBUM_GROUP_WINDOW_MS = 90_000;
 
 export interface AlbumTileCorners {
@@ -28,7 +26,6 @@ export interface AlbumTileSpec {
   colSpan: number;
   rowStart: number;
   rowSpan: number;
-  /** CSS aspect ratio hint for single-row tiles; multi-row tiles stretch cleanly via grid rows. */
   heightPx: number;
   corners: AlbumTileCorners;
 }
@@ -72,10 +69,6 @@ function isStickerOrAnimatedGif(msg: MessageDto, normalizedUrl: string): boolean
   return false;
 }
 
-/**
- * Returns `true` when `msg` is a standalone, finalized photo eligible
- * to be grouped into a multi-photo mosaic album.
- */
 export function isAlbumPhotoCandidate(
   msg: MessageDto,
   replyCount = 0,
@@ -124,7 +117,6 @@ export function isAlbumPhotoCandidate(
     return false;
   }
 
-  // Only merge captionless photos under the 90s heuristic, unless explicitly linked via Zalo `group_layout_id`.
   if (!allowCaptionForGroupedLayout && getDisplayBodyText(msg).trim().length > 0) {
     return false;
   }
@@ -137,11 +129,6 @@ function normalizedGroupLayoutId(msg: MessageDto): string | null {
   return raw && raw !== "0" ? raw : null;
 }
 
-/**
- * Walk a chronological timeline and fold runs of 2..10 consecutive eligible photos
- * from the same sender — prioritizing Zalo's real `group_layout_id` metadata first
- * and falling back to the 90s same-day heuristic — into balanced album mosaic entries.
- */
 export function groupTimelineEntries(
   messages: readonly MessageDto[],
   options: AlbumGroupingOptions = {},
@@ -180,10 +167,8 @@ export function groupTimelineEntries(
       const candLayoutId = normalizedGroupLayoutId(cand);
       const sameExplicitLayout = Boolean(startLayoutId && candLayoutId === startLayoutId);
       if (isExplicitLayoutGroup) {
-        // Explicit Zalo `groupLayoutId` group only merges members sharing the exact layout ID.
         if (!sameExplicitLayout) break;
       } else {
-        // Never absorb an explicitly-grouped album member into an unrelated heuristic run.
         if (candLayoutId) break;
         if (dayKeyFn(prev.ts) !== dayKeyFn(cand.ts)) break;
         if (cand.ts - prev.ts > ALBUM_GROUP_WINDOW_MS || cand.ts < prev.ts) break;
@@ -260,10 +245,6 @@ function buildRowBandSpecs(rowSizes: number[], rowHeightPx: number): AlbumMosaic
   return finalizeLayout(columns, rows, raw);
 }
 
-/**
- * Compute Telegram-inspired balanced mosaic tile placement and outer-edge corner
- * rounding flags for any album containing 2..10 photos.
- */
 export function computeAlbumMosaicLayout(photoCount: number): AlbumMosaicLayout {
   const n = Math.max(1, Math.min(MAX_ALBUM_SIZE, Math.floor(photoCount)));
 
@@ -278,7 +259,6 @@ export function computeAlbumMosaicLayout(photoCount: number): AlbumMosaicLayout 
         { colStart: 2, colSpan: 1, rowStart: 1, rowSpan: 1, heightPx: 196 },
       ]);
     case 3:
-      // Iconic Telegram 1 big left + 2 stacked right
       return finalizeLayout(3, 2, [
         { colStart: 1, colSpan: 2, rowStart: 1, rowSpan: 2, heightPx: 256 },
         { colStart: 3, colSpan: 1, rowStart: 1, rowSpan: 1, heightPx: 126 },
@@ -292,29 +272,21 @@ export function computeAlbumMosaicLayout(photoCount: number): AlbumMosaicLayout 
         { colStart: 2, colSpan: 1, rowStart: 2, rowSpan: 1, heightPx: 152 },
       ]);
     case 5:
-      // 2 on top + 3 on bottom
       return buildRowBandSpecs([2, 3], 136);
     case 6:
       return buildRowBandSpecs([3, 3], 124);
     case 7:
-      // 2 + 2 + 3
       return buildRowBandSpecs([2, 2, 3], 116);
     case 8:
-      // 2 + 3 + 3
       return buildRowBandSpecs([2, 3, 3], 114);
     case 9:
       return buildRowBandSpecs([3, 3, 3], 112);
     case 10:
     default:
-      // 2 + 2 + 3 + 3
       return buildRowBandSpecs([2, 2, 3, 3], 104);
   }
 }
 
-/**
- * Convert outer-edge corner booleans to an exact CSS `borderRadius` string so inner
- * mosaic seams stay tight (3px) while outer corners match the bubble silhouette.
- */
 export function buildAlbumTileBorderRadius(
   corners: AlbumTileCorners,
   outerPx = 12,

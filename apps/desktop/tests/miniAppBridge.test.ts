@@ -96,7 +96,6 @@ test("validateMiniAppRpcRequest strictly checks channelToken, requestId, method,
     });
   }
 
-  // Wrong channel token
   assert.deepEqual(
     validateMiniAppRpcRequest(
       {
@@ -110,7 +109,6 @@ test("validateMiniAppRpcRequest strictly checks channelToken, requestId, method,
     { ok: false, reason: "invalid_channel_token" },
   );
 
-  // Wrong type
   assert.deepEqual(
     validateMiniAppRpcRequest(
       { type: "other", channelToken: token, requestId: "req-1", method: "theme.get" },
@@ -119,7 +117,6 @@ test("validateMiniAppRpcRequest strictly checks channelToken, requestId, method,
     { ok: false, reason: "invalid_type" },
   );
 
-  // Control chars or empty requestId
   assert.deepEqual(
     validateMiniAppRpcRequest(
       { type: MINIAPP_RPC_REQ_TYPE, channelToken: token, requestId: "req\n1", method: "theme.get" },
@@ -135,7 +132,6 @@ test("validateMiniAppRpcRequest strictly checks channelToken, requestId, method,
     { ok: false, reason: "invalid_request_id" },
   );
 
-  // Invalid method characters
   assert.deepEqual(
     validateMiniAppRpcRequest(
       { type: MINIAPP_RPC_REQ_TYPE, channelToken: token, requestId: "req-1", method: "../hack" },
@@ -144,7 +140,6 @@ test("validateMiniAppRpcRequest strictly checks channelToken, requestId, method,
     { ok: false, reason: "invalid_method" },
   );
 
-  // Array params rejected
   assert.deepEqual(
     validateMiniAppRpcRequest(
       {
@@ -159,7 +154,6 @@ test("validateMiniAppRpcRequest strictly checks channelToken, requestId, method,
     { ok: false, reason: "invalid_params" },
   );
 
-  // Non-object envelope rejected
   assert.deepEqual(validateMiniAppRpcRequest(null, token), { ok: false, reason: "invalid_envelope" });
   assert.deepEqual(validateMiniAppRpcRequest([], token), { ok: false, reason: "invalid_envelope" });
 });
@@ -235,7 +229,6 @@ test("permission categorization cleanly splits basic, sensitive, and network per
   assert.equal(categorizeMiniAppPermission("messages:read_recent"), "sensitive");
   assert.equal(categorizeMiniAppPermission("chat:post_summary"), "sensitive");
   assert.equal(categorizeMiniAppPermission("net:fetch"), "network");
-  // Fail-closed for unknown permission
   assert.equal(categorizeMiniAppPermission("future:unknown"), "sensitive");
   assert.equal(isSensitiveMiniAppPermission("theme:read"), false);
   assert.equal(isSensitiveMiniAppPermission("net:fetch"), true);
@@ -462,11 +455,9 @@ test("permission gating blocks unconsented thread:context and undeclared message
   assert.equal(isMiniAppPermissionDeclared(manifestWithBoth, "messages:selection"), true);
   assert.equal(isMiniAppPermissionDeclared(manifestMinimal, "messages:selection"), false);
 
-  // Basic declared permission is granted; undeclared is never granted
   assert.equal(isMiniAppPermissionGranted(manifestMinimal, [], "theme:read"), true);
   assert.equal(isMiniAppPermissionGranted(manifestMinimal, [], "thread:context"), false);
 
-  // Sensitive thread:context denied/prompted until explicitly allowed
   assert.equal(isMiniAppPermissionGranted(manifestWithBoth, [], "thread:context", "t1"), false);
   assert.equal(
     isMiniAppPermissionGranted(
@@ -485,7 +476,6 @@ test("permission gating blocks unconsented thread:context and undeclared message
     ),
     false,
   );
-  // Global allow works unless thread-specific deny overrides it
   assert.equal(
     isMiniAppPermissionGranted(
       manifestWithBoth,
@@ -588,7 +578,6 @@ test("detectPermissionEscalation flags newly added sensitive permissions and net
     networkAllowlist: ["https://api.company.com/"],
   };
 
-  // Fresh install (no previous manifest) -> no escalation prompt
   assert.deepEqual(detectPermissionEscalation(null, base), {
     requiresReapproval: false,
     addedPermissions: [],
@@ -596,7 +585,6 @@ test("detectPermissionEscalation flags newly added sensitive permissions and net
     addedNetworkAllowlist: [],
   });
 
-  // Adding only basic permissions + same allowlist (case/slash normalized) -> safe silent upgrade
   const basicUpgrade = detectPermissionEscalation(base, {
     permissions: [
       "theme:read",
@@ -613,7 +601,6 @@ test("detectPermissionEscalation flags newly added sensitive permissions and net
   assert.deepEqual(basicUpgrade.addedSensitivePermissions, []);
   assert.deepEqual(basicUpgrade.addedNetworkAllowlist, []);
 
-  // Adding sensitive permission -> requires re-approval
   const sensUpgrade = detectPermissionEscalation(base, {
     permissions: ["theme:read", "storage:local", "group:info", "messages:read_recent"],
     networkAllowlist: ["https://api.company.com"],
@@ -622,7 +609,6 @@ test("detectPermissionEscalation flags newly added sensitive permissions and net
   assert.deepEqual(sensUpgrade.addedSensitivePermissions, ["messages:read_recent"]);
   assert.deepEqual(sensUpgrade.addedNetworkAllowlist, []);
 
-  // Adding a new external network domain -> requires re-approval
   const netUpgrade = detectPermissionEscalation(base, {
     permissions: ["theme:read", "storage:local", "group:info", "net:fetch"],
     networkAllowlist: ["https://api.company.com", "https://analytics.external.example"],
@@ -661,7 +647,6 @@ test("Store source URL, Minisign public key, and Hub challenge validators enforc
 });
 
 test("Plan A group isolation: shouldCloseMiniAppSessionOnThreadChange and filterPersonalMiniAppsForPanel", () => {
-  // Group-bound session stays open only in the same group and closes on switching group, DM, or null
   const groupSession = { group_id: "g-alpha" };
   assert.equal(
     shouldCloseMiniAppSessionOnThreadChange(groupSession, { id: "g-alpha", kind: "group" }),
@@ -677,14 +662,12 @@ test("Plan A group isolation: shouldCloseMiniAppSessionOnThreadChange and filter
   );
   assert.equal(shouldCloseMiniAppSessionOnThreadChange(groupSession, null), true);
 
-  // Personal session (no group_id) stays open across thread switches
   assert.equal(
     shouldCloseMiniAppSessionOnThreadChange({ group_id: null }, { id: "u-1", kind: "direct" }),
     false,
   );
   assert.equal(shouldCloseMiniAppSessionOnThreadChange(null, { id: "g-beta", kind: "group" }), false);
 
-  // filterPersonalMiniAppsForPanel excludes disabled, scope="group", and apps already in groupActiveApps
   const personalApps = [
     { app_id: "vn.teza.thread-notes", scope: "personal", enabled: true },
     { app_id: "vn.teza.quick-quote", scope: "personal", enabled: false },
@@ -707,7 +690,6 @@ test("Plan A group isolation: shouldCloseMiniAppSessionOnThreadChange and filter
 test("resolveMiniAppRpcThreadId isolates per-thread storage and prevents switch-race overwrites", () => {
   const authorized = new Set<string>(["thread-A", "thread-B"]);
 
-  // Late blur/autosave flush for Thread A arriving after Host switched to Thread B
   assert.deepEqual(
     resolveMiniAppRpcThreadId(
       "local.set",
@@ -719,7 +701,6 @@ test("resolveMiniAppRpcThreadId isolates per-thread storage and prevents switch-
     { ok: true, threadId: "thread-A" },
   );
 
-  // Rejects unvisited/unauthorized threadId so a personal Mini App cannot probe arbitrary threads
   const rejected = resolveMiniAppRpcThreadId(
     "local.get",
     { key: "memo", perThread: true, threadId: "thread-SECRET" },
@@ -732,7 +713,6 @@ test("resolveMiniAppRpcThreadId isolates per-thread storage and prevents switch-
     assert.equal(rejected.code, "THREAD_MISMATCH");
   }
 
-  // Group-scoped Mini App stays strictly pinned to its bound group even if params.threadId differs
   const groupRejected = resolveMiniAppRpcThreadId(
     "local.set",
     { key: "memo", value: "x", perThread: true, threadId: "thread-A" },
@@ -753,7 +733,6 @@ test("resolveMiniAppRpcThreadId isolates per-thread storage and prevents switch-
     { ok: true, threadId: "group-9" },
   );
 
-  // Without explicit threadId (or when perThread is false), defaults to current live activeThreadId
   assert.deepEqual(
     resolveMiniAppRpcThreadId(
       "local.get",
