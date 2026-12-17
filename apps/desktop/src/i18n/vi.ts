@@ -16,6 +16,9 @@ export const vi = {
   settingsUpdateHint: "Cài đặt Teza (có bản cập nhật v{version})",
   lockApp: "Khóa ứng dụng",
   lockAppShortcut: "Khóa ứng dụng (Ctrl+L)",
+  lockAppSetupTitle: "Thiết lập khóa ứng dụng bằng mã PIN",
+  lockAppSetupShort: "Đặt PIN",
+  passcodeManageBtn: "Quản lý khóa PIN",
 
   folderAll: "Tất cả",
   folderUnread: "Chưa đọc",

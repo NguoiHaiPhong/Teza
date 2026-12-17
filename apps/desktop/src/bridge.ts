@@ -137,6 +137,7 @@ import type {
   MiniAppToastEvent,
   NotifyToastPayload,
   OutgoingMention,
+  PasscodeConfig,
   PendingGroupMemberDto,
   PendingGroupMembersResultDto,
   PendingReviewItemResultDto,
@@ -3478,6 +3479,14 @@ export const bridge = {
   async appGetPasscodeLocked(): Promise<boolean> {
     if (!isTauri()) return false;
     return invoke<boolean>("app_get_passcode_locked");
+  },
+  async appGetPasscodeConfig(): Promise<PasscodeConfig | null> {
+    if (!isTauri()) return null;
+    return invoke<PasscodeConfig | null>("app_get_passcode_config");
+  },
+  async appSavePasscodeConfig(config: PasscodeConfig): Promise<void> {
+    if (!isTauri()) return;
+    return invoke("app_save_passcode_config", { config });
   },
   async openChatPopoutWindow(threadId: string, title?: string): Promise<string> {
     if (!isTauri()) {

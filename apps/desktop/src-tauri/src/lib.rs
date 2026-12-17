@@ -411,6 +411,8 @@ pub fn run() {
             taskbar_badge::app_set_unread_badge,
             commands::settings::app_set_passcode_locked,
             commands::settings::app_get_passcode_locked,
+            commands::settings::app_get_passcode_config,
+            commands::settings::app_save_passcode_config,
             commands::popout::open_chat_popout_window,
             commands::popout::focus_main_window_thread,
             commands::popout::list_open_chat_popout_windows,

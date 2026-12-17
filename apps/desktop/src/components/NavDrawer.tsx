@@ -532,22 +532,30 @@ export function NavDrawer({
             </button>
           )}
 
-          {hasPasscode && (
-            <button
-              type="button"
-              onClick={() => {
-                onLockApp();
-                onClose();
-              }}
-              className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
-            >
-              <span className="flex items-center gap-3">
-                <Lock className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                <span>{t("lockApp")}</span>
-              </span>
+          <button
+            type="button"
+            data-testid="drawer-lock-app-btn"
+            onClick={() => {
+              onLockApp();
+              onClose();
+            }}
+            className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
+          >
+            <span className="flex items-center gap-3">
+              <Lock className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              <span>{t("lockApp")}</span>
+            </span>
+            {hasPasscode ? (
               <span className="text-[11px] opacity-65">Ctrl+L</span>
-            </button>
-          )}
+            ) : (
+              <span
+                className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+              >
+                {t("lockAppSetupShort")}
+              </span>
+            )}
+          </button>
 
           <button
             type="button"

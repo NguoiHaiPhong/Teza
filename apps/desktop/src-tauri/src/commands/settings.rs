@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
 use zalo_core::ai::{
@@ -732,6 +732,80 @@ pub(crate) async fn app_install_update(app: AppHandle, state: State<'_, AppState
 #[tauri::command]
 pub(crate) async fn app_set_close_to_tray(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
     state.close_to_tray.store(enabled, Ordering::SeqCst);
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PasscodeConfigDto {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub salt: String,
+    #[serde(default)]
+    pub hash: String,
+    #[serde(default = "default_passcode_auto_lock_minutes")]
+    pub auto_lock_minutes: u32,
+    #[serde(default)]
+    pub failed_attempts: u32,
+    #[serde(default)]
+    pub lockout_until_ms: u64,
+}
+
+fn default_passcode_auto_lock_minutes() -> u32 {
+    5
+}
+
+fn sanitize_passcode_dto(mut cfg: PasscodeConfigDto) -> PasscodeConfigDto {
+    let salt = cfg.salt.trim().to_string();
+    let hash = cfg.hash.trim().to_string();
+    let enabled = cfg.enabled && !salt.is_empty() && !hash.is_empty();
+    cfg.enabled = enabled;
+    cfg.salt = if enabled { salt } else { String::new() };
+    cfg.hash = if enabled { hash } else { String::new() };
+    if !enabled {
+        cfg.failed_attempts = 0;
+        cfg.lockout_until_ms = 0;
+    }
+    cfg
+}
+
+#[tauri::command]
+pub(crate) fn app_get_passcode_config(
+    state: State<'_, AppState>,
+) -> Result<Option<PasscodeConfigDto>, String> {
+    let path = state.paths.root.join("passcode.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Không đọc được cấu hình mã khóa: {e}"))?;
+    let parsed: PasscodeConfigDto = serde_json::from_str(&raw)
+        .map_err(|e| format!("Cấu hình mã khóa không hợp lệ: {e}"))?;
+    Ok(Some(sanitize_passcode_dto(parsed)))
+}
+
+#[tauri::command]
+pub(crate) fn app_save_passcode_config(
+    state: State<'_, AppState>,
+    config: PasscodeConfigDto,
+) -> Result<(), String> {
+    let clean = sanitize_passcode_dto(config);
+    if let Some(parent) = state.paths.root.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::create_dir_all(&state.paths.root);
+    let path = state.paths.root.join("passcode.json");
+    let tmp = state.paths.root.join("passcode.json.tmp");
+    let payload = serde_json::to_string_pretty(&clean)
+        .map_err(|e| format!("Không mã hóa được cấu hình mã khóa: {e}"))?;
+    std::fs::write(&tmp, payload)
+        .map_err(|e| format!("Không ghi được cấu hình mã khóa: {e}"))?;
+    std::fs::rename(&tmp, &path).or_else(|_| {
+        let _ = std::fs::remove_file(&path);
+        std::fs::rename(&tmp, &path)
+    })
+    .map_err(|e| format!("Không lưu được cấu hình mã khóa: {e}"))?;
     Ok(())
 }
 

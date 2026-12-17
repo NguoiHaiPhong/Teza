@@ -18,6 +18,9 @@ export const ko: Record<TranslationKey, string> = {
   settingsUpdateHint: "Teza 설정 (업데이트 v{version} 사용 가능)",
   lockApp: "앱 잠금",
   lockAppShortcut: "앱 잠금 (Ctrl+L)",
+  lockAppSetupTitle: "앱 PIN 잠금 설정",
+  lockAppSetupShort: "PIN 설정",
+  passcodeManageBtn: "PIN 잠금 관리",
 
   folderAll: "전체",
   folderUnread: "읽지 않음",

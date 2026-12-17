@@ -436,17 +436,19 @@ export function AppRail({
         className="flex w-full shrink-0 flex-col items-center gap-1.5 px-1.5 py-2.5"
         style={{ borderTop: "1px solid var(--border-subtle)" }}
       >
-        {passcodeEnabled && (
-          <button
-            type="button"
-            onClick={onLockApp}
-            title={t("lockAppShortcut")}
-            className="tf-rail-btn flex w-full items-center justify-center rounded-lg py-2"
-            style={{ color: "var(--rail-text)" }}
-          >
-            <Lock className="h-5 w-5" />
-          </button>
-        )}
+        <button
+          type="button"
+          data-testid="rail-lock-app-btn"
+          onClick={onLockApp}
+          title={passcodeEnabled ? t("lockAppShortcut") : t("lockAppSetupTitle")}
+          aria-label={passcodeEnabled ? t("lockAppShortcut") : t("lockAppSetupTitle")}
+          className={`tf-rail-btn flex w-full items-center justify-center rounded-lg py-2 transition ${
+            passcodeEnabled ? "" : "opacity-65 hover:opacity-100"
+          }`}
+          style={{ color: passcodeEnabled ? "var(--accent)" : "var(--rail-text)" }}
+        >
+          <Lock className="h-5 w-5" />
+        </button>
         {availableUpdate && availableUpdateVersion && (
           <button
             type="button"

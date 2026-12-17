@@ -18,6 +18,9 @@ export const en: Record<TranslationKey, string> = {
   settingsUpdateHint: "Teza Settings (update v{version} available)",
   lockApp: "Lock app",
   lockAppShortcut: "Lock app (Ctrl+L)",
+  lockAppSetupTitle: "Set up app PIN lock",
+  lockAppSetupShort: "Set PIN",
+  passcodeManageBtn: "Manage PIN lock",
 
   folderAll: "All",
   folderUnread: "Unread",

@@ -221,6 +221,7 @@ export interface SettingsModalProps {
   relayCfg: RelayConfigSummary | null;
   onRelaySaved: (cfg: RelayConfigSummary) => void;
   focusRelay?: boolean;
+  focusPasscode?: boolean;
   callDevices: CallDevicesDto | null;
   callDevicesLoading: boolean;
   onRefreshCallDevices: () => void;
@@ -404,6 +405,7 @@ export function SettingsModal({
   relayCfg,
   onRelaySaved,
   focusRelay = false,
+  focusPasscode = false,
   callDevices,
   callDevicesLoading,
   onRefreshCallDevices,
@@ -604,7 +606,7 @@ export function SettingsModal({
       return;
     }
     setConfirmAction(null);
-    setActiveTab(focusRelay ? "network" : initialTab);
+    setActiveTab(focusRelay ? "network" : focusPasscode ? "system" : initialTab);
     setCallDevicesSaved(false);
     setCallAudioTesting(false);
     setCallAudioTestResult(null);
@@ -628,7 +630,10 @@ export function SettingsModal({
       }, 40);
       return () => window.clearTimeout(timer);
     }
-  }, [open, focusRelay, initialTab]);
+    if (focusPasscode) {
+      setHighlightedSettingId("system-passcode");
+    }
+  }, [open, focusRelay, focusPasscode, initialTab]);
 
   useEffect(() => {
     if (!open) return;
@@ -4791,6 +4796,58 @@ export function SettingsModal({
 
             {activeTab === "zalo-privacy" && (
               <>
+                <section data-setting-id="privacy-passcode-shortcut" className="space-y-2">
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl p-3.5"
+                    style={{ background: "var(--bg-surface)" }}
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <Lock className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                        <span className="text-[13px] font-semibold">{t("passcodeHeading")}</span>
+                        <span
+                          className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                          style={{
+                            background: passcodeCfg.enabled
+                              ? "rgba(16,185,129,0.16)"
+                              : "var(--bg-sidebar)",
+                            color: passcodeCfg.enabled
+                              ? "var(--status-success-text)"
+                              : "var(--text-secondary)",
+                          }}
+                        >
+                          {passcodeCfg.enabled ? t("passcodeOn") : t("passcodeOff")}
+                        </span>
+                      </div>
+                      <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                        {t("passcodeDesc")}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {passcodeCfg.enabled && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            requestClose();
+                            onLockNow();
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        >
+                          <Lock className="h-3.5 w-3.5" />
+                          <span>{t("passcodeLockNowBtn")}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => requestTabChange("system", "system-passcode")}
+                        className="tf-btn rounded-lg px-3 py-1.5 text-xs font-semibold"
+                      >
+                        {passcodeCfg.enabled ? t("passcodeManageBtn") : t("passcodeEnableBtn")}
+                      </button>
+                    </div>
+                  </div>
+                </section>
                 {onToggleShareTezaPresence && (
                   <section data-setting-id="teza-presence-share" className="space-y-2">
                     <div className="rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>

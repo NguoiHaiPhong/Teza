@@ -1198,6 +1198,8 @@ export default function App({
   const [relayCfg, setRelayCfg] = useState<RelayConfigSummary | null>(null);
   const [relayCfgLoaded, setRelayCfgLoaded] = useState(false);
   const [focusRelaySettings, setFocusRelaySettings] = useState(false);
+  const [focusPasscodeSettings, setFocusPasscodeSettings] = useState(false);
+  const passcodeUnlockedSessionRef = useRef(false);
   const [callState, setCallState] = useState<CallStateDto>(DEFAULT_CALL_STATE);
   const [callTelemetry, setCallTelemetry] = useState<CallTelemetryDto | null>(null);
   const [callDevices, setCallDevices] = useState<CallDevicesDto | null>(null);
@@ -2337,9 +2339,14 @@ export default function App({
       }
       if (isLockedRef.current) return;
       if ((e.ctrlKey || e.metaKey) && isCodeOrKey("KeyL", "l")) {
+        e.preventDefault();
         if (passcodeEnabledRef.current) {
-          e.preventDefault();
           setIsLocked(true);
+        } else if (!hasBlockingOverlayRef.current) {
+          setFocusRelaySettings(false);
+          setSettingsInitialTab("system");
+          setFocusPasscodeSettings(true);
+          setSettingsOpen(true);
         }
         return;
       }
@@ -8676,10 +8683,46 @@ export default function App({
   const handleUpdatePasscode = useCallback((next: PasscodeConfig) => {
     savePasscodeConfig(next);
     setPasscodeCfg(next);
+    void bridge.appSavePasscodeConfig(next).catch(() => undefined);
     if (!next.enabled) {
       setIsLocked(false);
     }
   }, []);
+
+  const handleLockAppOrSetup = useCallback(() => {
+    if (passcodeEnabledRef.current) {
+      setIsLocked(true);
+    } else {
+      setFocusRelaySettings(false);
+      setSettingsInitialTab("system");
+      setFocusPasscodeSettings(true);
+      setSettingsOpen(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isPopoutMode) return;
+    let cancelled = false;
+    void bridge
+      .appGetPasscodeConfig()
+      .then((nativeCfg) => {
+        if (cancelled) return;
+        const localCfg = loadPasscodeConfig();
+        if (nativeCfg && nativeCfg.enabled && nativeCfg.salt && nativeCfg.hash) {
+          savePasscodeConfig(nativeCfg);
+          setPasscodeCfg(nativeCfg);
+          if (!localCfg.enabled && !passcodeUnlockedSessionRef.current) {
+            setIsLocked(true);
+          }
+        } else if (!nativeCfg && localCfg.enabled && localCfg.salt && localCfg.hash) {
+          void bridge.appSavePasscodeConfig(localCfg).catch(() => undefined);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [isPopoutMode]);
 
   const embeddedWebApps = useMemo(
     () => webAppsCfg.items.filter((x) => x.openMode === "embedded"),
@@ -15518,6 +15561,7 @@ export default function App({
               }
             }}
             focusRelay={focusRelaySettings}
+            focusPasscode={focusPasscodeSettings}
             callDevices={callDevices}
             callDevicesLoading={callDevicesLoading}
             onRefreshCallDevices={refreshCallDevices}
@@ -15535,6 +15579,7 @@ export default function App({
             onClose={() => {
               setSettingsOpen(false);
               setFocusRelaySettings(false);
+              setFocusPasscodeSettings(false);
             }}
           />
         </Suspense>
@@ -15783,9 +15828,7 @@ export default function App({
             phoneSyncStatus?.active || (phoneRelinkProgress && !phoneRelinkProgress.done),
           )}
           phoneSyncHasFastKey={Boolean(phoneSyncStatus?.has_temp_key && !phoneSyncStatus?.active)}
-          onLockApp={() => {
-            if (passcodeCfg.enabled) setIsLocked(true);
-          }}
+          onLockApp={handleLockAppOrSetup}
           onOpenSettings={(tab) => {
             setSettingsInitialTab(tab || "notifications");
             setSettingsOpen(true);
@@ -15853,7 +15896,7 @@ export default function App({
             setWebAppHubOpen(true);
             if (layout.mode === "single") setMobilePane("chat");
           }}
-          onLockApp={() => setIsLocked(true)}
+          onLockApp={handleLockAppOrSetup}
           onOpenUpdateModal={() => setUpdateModalOpen(true)}
           onOpenSettings={() => {
             setSettingsInitialTab("notifications");
@@ -19153,10 +19196,11 @@ export default function App({
         open={effectiveLocked}
         myName={myProfile?.display_name}
         activeCallBanner={passcodeActiveCallBanner}
-        onLockoutChange={setPasscodeCfg}
+        onLockoutChange={handleUpdatePasscode}
         onUnlock={async (pin) => {
           const ok = await verifyPasscode(pin, passcodeCfg);
           if (ok) {
+            passcodeUnlockedSessionRef.current = true;
             lastActivityAtRef.current = Date.now();
             setIsLocked(false);
           }
@@ -19166,8 +19210,7 @@ export default function App({
           void bridge
             .logout()
             .then(() => {
-              savePasscodeConfig(DEFAULT_PASSCODE_CONFIG);
-              setPasscodeCfg(DEFAULT_PASSCODE_CONFIG);
+              handleUpdatePasscode(DEFAULT_PASSCODE_CONFIG);
               setAuthed(false);
               resetSessionUi();
               void refreshQr();
