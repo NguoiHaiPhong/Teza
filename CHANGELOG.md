@@ -2,6 +2,13 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.29] - 2026-12-17
+
+### Khóa ứng dụng Teza bằng mã PIN: luôn dễ tìm & lưu bền vững
+- **Luôn hiển thị nút Khóa ứng dụng ở thanh dọc bên trái & Menu chính (`☰`):** Không còn ẩn nút ổ khóa khi chưa đặt mã PIN — nếu đã bật mã PIN sẽ **khóa ngay lập tức** (kèm phím tắt **`Ctrl+L`**), còn nếu chưa bật sẽ tự mở thẳng tới mục **Đặt mã khóa PIN** để thiết lập trong 1 chạm.
+- **Lối tắt Khóa PIN ngay trong tab Quyền riêng tư:** Bổ sung thẻ trạng thái **Khóa ứng dụng bằng mã PIN** ngay đầu mục **Cài đặt → Quyền riêng tư Zalo** giúp bật/quản lý hoặc khóa ngay mà không cần tìm xuống tab cuối.
+- **Lưu cấu hình mã PIN bền vững ở tầng hệ thống (`passcode.json`):** Bổ sung lệnh lưu/đọc nguyên tử (`app_get_passcode_config`, `app_save_passcode_config`) trong thư mục dữ liệu gốc của Teza và tự động di chuyển cấu hình cũ từ `localStorage` sang — không còn bị mất mã PIN hoặc biến mất nút khóa khi chuyển giữa bản thử nghiệm/bản cài đặt hay khi làm mới bộ đệm WebView2.
+
 ## [0.14.28] - 2026-12-17
 
 ### Bôi đen & sao chép chữ trực tiếp trên ảnh (Live Text như Zalo PC)
