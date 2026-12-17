@@ -2,6 +2,22 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.28] - 2026-12-17
+
+### Bôi đen & sao chép chữ trực tiếp trên ảnh (Live Text như Zalo PC)
+- **Tự động nhận diện chữ ngay khi mở ảnh trong Lightbox:** Khi mở ảnh bằng trình xem ảnh (`MediaLightbox`) và đã cài gói **VN Offline (PP-OCRv5 + Microsoft ONNX Runtime)**, Teza tự quét nền sau `220 ms` kèm bộ nhớ đệm LRU (`24` ảnh) và trả về tọa độ chuẩn hóa cho từng dòng chữ (hỗ trợ cả Windows OCR).
+- **Lớp chữ SVG trong suốt khóa theo phóng to / kéo / xoay:** Rê chuột trực tiếp lên chữ trong ảnh để bôi đen với con trỏ `I-beam` mượt mà; nhấn **`Ctrl+C`** thông minh tự chép đoạn chữ đang bôi đen (hoặc chép ảnh nếu chưa bôi đen), kèm nút bật/tắt **`T`**, nút **Chép toàn bộ chữ** và tùy chọn trong menu chuột phải.
+
+### Tìm kiếm cụm từ chính xác & tìm trực tiếp trong thanh bên
+- **Tìm kiếm cụm từ liền kề `%có không%` ưu tiên đúng dấu tiếng Việt:** Nâng cấp truy vấn FTS5 toàn cục và trong hội thoại sang khớp cụm từ liền kề (`"t1" + "t2"*`), loại bỏ kết quả rời rạc/đảo vị trí; khi gõ có dấu tiếng Việt vẫn giữ kết quả liền kề không dấu để không sót tin nhắn nhưng xếp toàn bộ tin khớp đúng dấu lên đầu tiên.
+- **Tìm hội thoại + tin nhắn hợp nhất ngay dưới ô *"Tìm hội thoại, tin nhắn, SĐT..."*:** Tách rõ 2 mục **Hội thoại** (khớp tên/tên gợi nhớ/SĐT, gọn 8 dòng đầu kèm *Xem thêm*) và **Tin nhắn** (debounce `180 ms`, tô sáng đoạn ngữ cảnh khớp cụm từ có dấu/không dấu & Choseong tiếng Hàn, tôn trọng hội thoại ẩn và chế độ ẩn tin đã thu hồi).
+- **Duyệt kết quả mượt mà & định tuyến `Ctrl+K`:** Bấm vào kết quả tin nhắn nhảy thẳng tới đúng tin nhắn trong khung chat mà **giữ nguyên từ khóa và danh sách kết quả bên trái** để xem tiếp các tin khác; **`Ctrl+K`** focus thẳng vào ô tìm kiếm thanh bên (tự chuyển về hộp thoại `QuickSearchModal` ở cửa sổ chat rời, thanh bên thu gọn hoặc màn hình Danh bạ/Mini App).
+
+### Cảm xúc chuẩn Zalo PC: thả nhiều loại, bấm cộng dồn & xem rõ ai đã thả
+- **Thả nhiều loại icon & bấm liên tiếp cộng dồn (`×2`, `×3`, `×5`...):** Bấm bất kỳ icon nào trên thanh 7 icon dùng gần nhất hoặc bảng mở rộng `+` đều cộng dồn tức thì (0ms optimistic UI, xếp hàng tuần tự tránh lệch khi bấm nhanh hoặc trùng WebSocket echo) mà không xóa mất các loại icon khác đã thả và không tự đóng sập thanh chọn khi vừa bấm.
+- **Giữ vùng kích hoạt gọn gàng & nút gỡ cảm xúc rõ ràng:** Thanh 7 icon dùng gần nhất chỉ hiện khi rê chuột vào đúng vùng bong bóng tin nhắn nhận được (không hiện trên tin nhắn của chính mình và không bật khi rê khoảng trống ngoài dòng); bổ sung nút **`✕` (Bỏ tất cả cảm xúc của bạn)** ngay cạnh thanh hover và trong bảng chi tiết để đồng bộ đúng lệnh gỡ `rType=-1` của máy chủ Zalo.
+- **Xem chi tiết ai đã thả đầy đủ (cả tin lịch sử & album ảnh):** Trích xuất và lưu trữ `reaction_actors` ngay từ lịch sử tin nhắn trong `zalo-core`; rê chuột vào pill cảm xúc hiện tooltip tên người thả tức thì (`Bạn, Minh Anh, Hùng và 2 người khác`); bấm vào pill mở bảng **Biểu cảm** gộp **1 dòng / 1 người** ở tab *Tất cả*, hiện đầy đủ tên gợi nhớ + avatar trong chat 1-1 lẫn nhóm, hỗ trợ bấm mở nhanh hồ sơ và đồng bộ trọn vẹn lên **`PhotoAlbumBubble`**.
+
 ## [0.14.27] - 2026-12-17
 
 ### OCR Tiếng Việt Offline siêu tốc (PP-OCRv5 + Microsoft ONNX Runtime)
