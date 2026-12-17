@@ -7,7 +7,9 @@ import {
   isCameraFailureStatus,
   normalizeLevelPercent,
   resolveEffectiveCallDevices,
+  resolveIncomingCallPresentation,
   shouldCaptureLocalVideo,
+  shouldPlayIncomingRingtone,
   shouldShowVideoOverlay,
 } from "../src/utils/callState.ts";
 import type { CallSnapshotDto } from "../src/types.ts";
@@ -271,4 +273,42 @@ test("video call overlay and local capture guards behave cleanly across phases",
   assert.equal(isCameraFailureStatus("error"), true);
   assert.equal(isCameraFailureStatus("active"), false);
   assert.equal(isCameraFailureStatus("off"), false);
+});
+
+test("incoming call minimize, hide, and silence controls do not decline and reset for new call_id", () => {
+  const call1: CallSnapshotDto = {
+    call_id: 101,
+    partner_id: "3000",
+    partner_name: "Bob",
+    partner_avatar: "",
+    call_type: "DirectVoice",
+    is_caller: false,
+    phase: "incoming_ringing",
+    mic_muted: false,
+    peer_mic_muted: false,
+    cam_enabled: false,
+    peer_cam_enabled: false,
+    duration_secs: 0,
+  };
+
+  assert.equal(resolveIncomingCallPresentation(null, null), "none");
+  assert.equal(resolveIncomingCallPresentation({ ...call1, phase: "connected" }, null), "none");
+  assert.equal(resolveIncomingCallPresentation(call1, null), "modal");
+  assert.equal(shouldPlayIncomingRingtone(call1, null, null), true);
+
+  assert.equal(resolveIncomingCallPresentation(call1, null), "modal");
+  assert.equal(shouldPlayIncomingRingtone(call1, null, 101), false);
+
+  const minimized = { callId: 101, mode: "minimized" as const };
+  assert.equal(resolveIncomingCallPresentation(call1, minimized), "minimized");
+  assert.equal(shouldPlayIncomingRingtone(call1, minimized, null), false);
+
+  const hidden = { callId: 101, mode: "hidden" as const };
+  assert.equal(resolveIncomingCallPresentation(call1, hidden), "hidden");
+  assert.equal(shouldPlayIncomingRingtone(call1, hidden, 101), false);
+
+  const call2: CallSnapshotDto = { ...call1, call_id: 102 };
+  assert.equal(resolveIncomingCallPresentation(call2, minimized), "modal");
+  assert.equal(resolveIncomingCallPresentation(call2, hidden), "modal");
+  assert.equal(shouldPlayIncomingRingtone(call2, minimized, 101), true);
 });

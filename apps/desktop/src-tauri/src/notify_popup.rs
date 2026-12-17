@@ -9,6 +9,7 @@ use tauri::{
 };
 use tokio::sync::Mutex;
 
+use crate::webview_memory;
 use crate::{
     compute_notify_position_for_size, compute_notify_shake_offsets, compute_toast_logical_size,
     NotifyToastPayload,
@@ -19,6 +20,7 @@ pub const NOTIFY_PAYLOAD_EVENT: &str = "core://notify-payload";
 pub const MIN_TOAST_DURATION_MS: u64 = 2_500;
 pub const MAX_TOAST_DURATION_MS: u64 = 15_000;
 pub const WATCHDOG_GRACE_MS: u64 = 3_000;
+const NOTIFY_IDLE_DESTROY_DELAY_MS: u64 = 45_000;
 pub const QUICK_REPLY_EXTRA_LOGICAL_HEIGHT: f64 = 44.0;
 #[cfg(target_os = "windows")]
 const MAIN_THREAD_OP_TIMEOUT_MS: u64 = 1_500;
@@ -393,6 +395,7 @@ impl NotifyPopupController {
                 }
 
                 let _ = win.set_shadow(false);
+                webview_memory::set_window_low_memory(&win, false);
                 let _ = win.set_focusable(false);
                 let _ = win.set_position(PhysicalPosition::new(est_x, est_y));
                 let _ = win.set_size(PhysicalSize::new(pw, ph));
@@ -522,11 +525,14 @@ impl NotifyPopupController {
         let app_hide = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(hide_ms)).await;
-            let _ = ctrl_hide
+            let did_hide = ctrl_hide
                 .serialized_hide_if_generation_async(timer_gen, || async {
                     hide_or_destroy_window(&app_hide).await;
                 })
                 .await;
+            if did_hide {
+                ctrl_hide.schedule_idle_destroy(&app_hide, timer_gen);
+            }
         });
 
         let ctrl_watchdog = self.clone();
@@ -543,26 +549,46 @@ impl NotifyPopupController {
         Ok(())
     }
 
+    fn schedule_idle_destroy(&self, app: &AppHandle, expected_gen: u64) {
+        let ctrl = self.clone();
+        let app_idle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(NOTIFY_IDLE_DESTROY_DELAY_MS)).await;
+            let _ = ctrl
+                .serialized_hide_if_generation_async(expected_gen, || async {
+                    if let Some(w) = app_idle.get_webview_window(NOTIFY_WINDOW_LABEL) {
+                        if !w.is_visible().unwrap_or(false) {
+                            destroy_and_await_removed(&app_idle, &w).await;
+                        }
+                    }
+                })
+                .await;
+        });
+    }
+
     pub async fn dismiss_popup(&self, app: &AppHandle) -> Result<(), String> {
-        let _ = self
+        let dismiss_gen = self
             .serialized_dismiss_async(|| async {
                 hide_or_destroy_window(app).await;
             })
             .await;
+        self.schedule_idle_destroy(app, dismiss_gen);
         Ok(())
     }
 
     pub async fn click_popup(&self, app: &AppHandle, thread_id: String) -> Result<(), String> {
-        let _ = self
+        let click_gen = self
             .serialized_dismiss_async(|| async {
                 hide_or_destroy_window(app).await;
             })
             .await;
+        self.schedule_idle_destroy(app, click_gen);
         if let Some(main_win) = app.get_window("main") {
             let _ = main_win.show();
             let _ = main_win.unminimize();
             let _ = main_win.set_focus();
         }
+        webview_memory::apply_main_window_active_memory_profile(app);
         let _ = app.emit_to("main", "core://open-thread", thread_id);
         Ok(())
     }
@@ -1045,6 +1071,8 @@ async fn hide_or_destroy_window(app: &AppHandle) {
                 win32::force_hide_sync(&w);
             }
             destroy_and_await_removed(app, &w).await;
+        } else {
+            webview_memory::set_window_low_memory(&w, true);
         }
     }
 }

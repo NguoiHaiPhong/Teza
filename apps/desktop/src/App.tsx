@@ -15,63 +15,39 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { relaunch } from "@tauri-apps/plugin-process";
 import {
   AlertCircle,
-  Archive,
-  ArchiveRestore,
   ArrowDownCircle,
-  ArrowDownToLine,
   ArrowLeft,
-  ArrowUpCircle,
   AtSign,
-  Bell,
-  BellOff,
   Blocks,
-  BookUser,
   Bookmark,
   Briefcase,
   Check,
-  CheckCheck,
   ChevronDown,
-  ChevronRight,
   ChevronUp,
   Clock,
   Cloud,
   Copy,
-  CornerUpLeft,
   Download,
   ExternalLink,
-  Eye,
   EyeOff,
-  FileText,
-  Filter,
   Flame,
   Folder,
-  FolderPlus,
   Forward,
-  HardDrive,
   Heart,
-  Image as ImageIcon,
   Info,
   Languages,
-  Link2,
   Loader2,
-  Lock,
-  LogOut,
-  Menu,
   MessageSquare,
   MessagesSquare,
   Pencil,
   Phone,
   Pin,
   PinOff,
-  Play,
   RefreshCw,
   RotateCcw,
   Search,
   Settings,
   Shield,
-  ShieldMinus,
-  ShieldPlus,
-  SlidersHorizontal,
   Sparkles,
   Star,
   Tag,
@@ -80,10 +56,7 @@ import {
   UploadCloud,
   User,
   UserCheck,
-  UserMinus,
-  UserPlus,
   Users,
-  UsersRound,
   Video,
   X,
   Zap,
@@ -114,18 +87,30 @@ import {
 } from "./utils/tezaPresence";
 import {
   buildTezaLocalAttachmentUrl,
-  classifyDrawerFileAction,
   fetchCachedMediaDataUrl,
   invalidateCachedMediaUrl,
   isDataImageUrl,
   isDataUrl,
   normalizeMediaRequestUrl,
   setRelayMediaRouting,
+  TRAY_TRIM_MEDIA_CACHE_BYTES,
+  trimResolvedMediaCache,
 } from "./utils/mediaCache";
+import {
+  enforceRecordCap,
+  MAX_GROUP_MEMBERS_CACHE_THREADS,
+  MAX_SERVER_MEDIA_STORE_THREADS,
+  MAX_TRANSLATION_CACHE_ENTRIES,
+  setBoundedMapEntry,
+  setBoundedRecordEntry,
+  TRAY_TRIM_GROUP_MEMBERS_MAX,
+  TRAY_TRIM_TRANSLATION_MAX,
+  trimBoundedMap,
+} from "./utils/memoryCaps";
 import { extFromMime } from "./utils/clipboardParse";
 import { buildOptimisticQuoteRef } from "./utils/quoteDisplay";
 import { getQuickMessageImageUrl } from "./utils/quickMessages";
-import { formatTtlLabel, TTL_PRESETS } from "./utils/ttl";
+import { formatTtlLabel } from "./utils/ttl";
 import { playMessageSound, showDesktopNotification } from "./utils/notify";
 import {
   isExplicitPointerClick,
@@ -145,7 +130,6 @@ import {
   type BlockedStickersConfig,
 } from "./utils/blockedStickers";
 import {
-  RECALLED_DISPLAY_MODES,
   RECALLED_DISPLAY_MODE_KEY,
   countHiddenRecalledMessages,
   countRecalledMessages,
@@ -156,11 +140,7 @@ import {
   shouldIncludeRecalledInTimeline,
   type RecalledMessageDisplayMode,
 } from "./utils/recalledDisplay";
-import {
-  getAiBackendBadgeLabel,
-  type AiCommandResultDto,
-  type AiSessionDto,
-} from "./utils/automationHelpers";
+import type { AiCommandResultDto, AiSessionDto } from "./utils/automationHelpers";
 import { stripAntigravityAuthMarker } from "./utils/antigravity";
 import {
   formatTranslateProviderLabel,
@@ -183,8 +163,8 @@ import {
   bumpThreadList,
   compareThreads,
   computeLayoutMode,
+  resolveSingleModeTransition,
   computeThreadRenderLimitForTarget,
-  countFolderUnread,
   compareMessages,
   dayKey,
   dedupeOptimisticPollMessages,
@@ -195,7 +175,6 @@ import {
   formatThreadTime,
   getDisplayBodyText,
   isValidHiddenPin,
-  looksLikePhoneQuery,
   normalizeReactionEmoji,
   normalizeReactions,
   reconcileUpdatedMessage,
@@ -209,8 +188,6 @@ import {
   normalizeSearchEpochMs,
   scoreSearchMatch,
 } from "./utils/searchNormalize";
-import { resolveClearCategoryTarget } from "./utils/folderCategoryBar";
-import ConversationCategoryBar from "./components/ConversationCategoryBar";
 import {
   buildThreadSearchHaystack,
   formatDisplayNameWithOriginal,
@@ -218,9 +195,6 @@ import {
 } from "./utils/contactsHelpers";
 import { copyTextReliable, extractCleanSelectionText } from "./utils/clipboard";
 import {
-  canDemoteMember,
-  canKickMember,
-  canPromoteMember,
   computeGroupPermissions,
   fileToBase64Payload,
   normalizeGroupMemberUid,
@@ -231,7 +205,7 @@ import type {
   CreateGroupSubmitResult,
 } from "./components/CreateGroupModal";
 import type { GroupAdminLabels, GroupAdminSettings } from "./components/GroupAdminPanel";
-import { extractZaloGroupInviteLink, validateZaloGroupInviteUrl } from "./utils/qrSvg";
+import { validateZaloGroupInviteUrl } from "./utils/qrSvg";
 import {
   playCallCueTone,
   startIncomingRingtone,
@@ -241,8 +215,11 @@ import {
   classifyCallEndReason,
   formatCallDuration,
   isCameraFailureStatus,
+  resolveIncomingCallPresentation,
   shouldCaptureLocalVideo,
+  shouldPlayIncomingRingtone,
   shouldShowVideoOverlay,
+  type IncomingCallDismissState,
 } from "./utils/callState";
 import {
   LocalCameraEncoder,
@@ -262,7 +239,13 @@ import {
   AiSummaryHeaderButton,
   AiUnreadSummaryButton,
 } from "./components/AiSummarySlot";
+import { AppContextMenus } from "./components/AppContextMenus";
+import { AppRail } from "./components/AppRail";
+import { AppToastBanners } from "./components/AppToastBanners";
+import { ChatInfoDrawer } from "./components/ChatInfoDrawer";
 import { Composer } from "./components/Composer";
+import { EditAliasModal, type EditAliasTarget } from "./components/EditAliasModal";
+import { ThreadSidebar } from "./components/ThreadSidebar";
 import type { LightboxItem } from "./components/MediaLightbox";
 import type { FloatingMediaVideoState } from "./components/MediaVideoPip";
 import type { ContactCardCandidate } from "./components/SendContactCardModal";
@@ -273,7 +256,6 @@ import {
   type PasscodeActiveCallBanner,
 } from "./components/PasscodeLockScreen";
 import { QrLoginModal } from "./components/QrLoginModal";
-import { RelayImage } from "./components/RelayImage";
 import type { DensityMode, FontSizeScale, SettingsTab } from "./components/SettingsModal";
 import { ThreadAvatar } from "./components/ThreadAvatar";
 import { UpdateBanner } from "./components/UpdateBanner";
@@ -363,7 +345,6 @@ import {
   removeStagedAttachmentAt,
   runAttachmentSendWithAutoRetry,
   shouldRegenerateAttachmentClientIdOnRetry,
-  summarizeThreadOutbox,
   updateOutboxRetryState,
   upsertOutboxEntry,
   type OutboxByThread,
@@ -394,7 +375,6 @@ import {
 import {
   extractVideoMetaFromFile,
   extractVideoMetaFromUrl,
-  formatMediaDuration,
   isVideoFileName,
   type ExtractedVideoMeta,
 } from "./utils/videoMeta";
@@ -536,12 +516,6 @@ const CreateGroupModal = lazy(() =>
 const CreatePollModal = lazy(() =>
   import("./components/CreatePollModal").then((m) => ({ default: m.CreatePollModal })),
 );
-const GroupAdminPanel = lazy(() =>
-  import("./components/GroupAdminPanel").then((m) => ({ default: m.GroupAdminPanel })),
-);
-const GroupBoardPanel = lazy(() =>
-  import("./components/GroupBoardPanel").then((m) => ({ default: m.GroupBoardPanel })),
-);
 const JoinGroupByLinkModal = lazy(() =>
   import("./components/JoinGroupByLinkModal").then((m) => ({ default: m.JoinGroupByLinkModal })),
 );
@@ -551,6 +525,11 @@ const CreateReminderModal = lazy(() =>
 const SendContactCardModal = lazy(() =>
   import("./components/SendContactCardModal").then((m) => ({
     default: m.SendContactCardModal,
+  })),
+);
+const SendBankAccountModal = lazy(() =>
+  import("./components/SendBankAccountModal").then((m) => ({
+    default: m.SendBankAccountModal,
   })),
 );
 const DownloadOverlay = lazy(() =>
@@ -576,7 +555,6 @@ const MediaLightbox = lazy(() =>
 );
 const MediaHubModal = lazy(() => import("./components/MediaHubModal"));
 const PhoneSyncModal = lazy(() => import("./components/PhoneSyncModal"));
-import { PhoneSyncSidebarPill } from "./components/PhoneSyncSidebarPill";
 import { TezaPresenceProvider } from "./contexts/TezaPresenceContext";
 const MediaVideoPip = lazy(() =>
   import("./components/MediaVideoPip").then((m) => ({ default: m.MediaVideoPip })),
@@ -851,6 +829,7 @@ export default function App({
   const [aliasEditing, setAliasEditing] = useState(false);
   const [aliasDraft, setAliasDraft] = useState("");
   const [aliasSaving, setAliasSaving] = useState(false);
+  const [aliasModalTarget, setAliasModalTarget] = useState<EditAliasTarget | null>(null);
   const [serverMediaStoreCache, setServerMediaStoreCache] = useState<
     Record<
       string,
@@ -921,6 +900,7 @@ export default function App({
   const [addMembersOpen, setAddMembersOpen] = useState(false);
   const [createReminderOpen, setCreateReminderOpen] = useState(false);
   const [sendContactCardOpen, setSendContactCardOpen] = useState(false);
+  const [sendBankAccountOpen, setSendBankAccountOpen] = useState(false);
   const [createPollOpen, setCreatePollOpen] = useState(false);
   const [capturingScreen, setCapturingScreen] = useState(false);
   const [captureHotkeys, setCaptureHotkeys] = useState<{
@@ -965,7 +945,7 @@ export default function App({
     typeof window !== "undefined" ? window.innerWidth : 1280,
   );
   const [mobilePane, setMobilePane] = useState<"list" | "chat">(() =>
-    isPopoutMode ? "chat" : "list",
+    isPopoutMode || Boolean(selectedId) ? "chat" : "list",
   );
   const [threadRenderLimit, setThreadRenderLimit] = useState(100);
   const [translateCfg, setTranslateCfg] = useState<TranslateConfigSummary | null>(null);
@@ -1222,6 +1202,9 @@ export default function App({
   const [callActionBusy, setCallActionBusy] = useState(false);
   const [callHangupBusy, setCallHangupBusy] = useState(false);
   const [activeCallDevicesOpen, setActiveCallDevicesOpen] = useState(false);
+  const [incomingCallDismiss, setIncomingCallDismiss] =
+    useState<IncomingCallDismissState | null>(null);
+  const [mutedIncomingRingCallId, setMutedIncomingRingCallId] = useState<number | null>(null);
   const [callNotice, setCallNotice] = useState<{
     text: string;
     tone: "info" | "warn" | "error";
@@ -1497,6 +1480,31 @@ export default function App({
       !isLocked &&
       shouldShowVideoOverlay(callState.active, videoOverlayMode === "minimized"),
   );
+  const incomingCallPresentation = resolveIncomingCallPresentation(
+    callState.active,
+    incomingCallDismiss,
+  );
+  const incomingCallModalOpen = Boolean(
+    authed && !isPopoutMode && !isLocked && incomingCallPresentation === "modal",
+  );
+  const incomingCallBarVisible = Boolean(
+    authed && !isPopoutMode && !isLocked && incomingCallPresentation === "minimized",
+  );
+  const handleMinimizeIncomingCall = useCallback((callId: number) => {
+    setIncomingCallDismiss({ callId, mode: "minimized" });
+    setMutedIncomingRingCallId(callId);
+  }, []);
+  const handleHideIncomingCallBar = useCallback((callId: number) => {
+    setIncomingCallDismiss({ callId, mode: "hidden" });
+    setMutedIncomingRingCallId(callId);
+  }, []);
+  const handleExpandIncomingCall = useCallback(() => {
+    setIncomingCallDismiss(null);
+  }, []);
+  const handleMuteIncomingRingtone = useCallback((callId: number) => {
+    setMutedIncomingRingCallId(callId);
+  }, []);
+
   const [mainRtfModalOpen, setMainRtfModalOpen] = useState(false);
   const [threadRtfModalOpen, setThreadRtfModalOpen] = useState(false);
   const rtfComposerModalOpen = mainRtfModalOpen || threadRtfModalOpen;
@@ -1527,6 +1535,8 @@ export default function App({
       addMembersOpen ||
       createReminderOpen ||
       sendContactCardOpen ||
+      sendBankAccountOpen ||
+      Boolean(aliasModalTarget) ||
       createPollOpen ||
       scheduledModalOpen ||
       screenshotEditor ||
@@ -1539,7 +1549,7 @@ export default function App({
       Boolean(completedDownload) ||
       (showVideoOverlay && videoOverlayMode === "expanded") ||
       activeCallDevicesOpen ||
-      callState.phase === "incoming_ringing",
+      incomingCallModalOpen,
   );
   hasBlockingOverlayRef.current = hasBlockingOverlay;
   progressiveEscStateRef.current = {
@@ -1710,6 +1720,7 @@ export default function App({
   const chatPaneVisible = isPopoutMode || !(layout.mode === "single" && mobilePane === "list");
   chatPaneVisibleRef.current = chatPaneVisible;
   const prevAutoCompactDrawerRef = useRef(layout.autoCompactDrawer);
+  const prevLayoutModeRef = useRef(layout.mode);
 
   useEffect(() => {
     const onResize = () => setWindowWidth(window.innerWidth);
@@ -1723,6 +1734,24 @@ export default function App({
     }
     prevAutoCompactDrawerRef.current = layout.autoCompactDrawer;
   }, [layout.autoCompactDrawer]);
+
+  useEffect(() => {
+    const transition = resolveSingleModeTransition(
+      prevLayoutModeRef.current,
+      layout.mode,
+      Boolean(selectedIdRef.current),
+    );
+    prevLayoutModeRef.current = layout.mode;
+    if (transition.nextMobilePane) {
+      setMobilePane(transition.nextMobilePane);
+    }
+    if (transition.enteredSingleWithActiveChat) {
+      setDrawerOpen(false);
+      setContactsOpen(false);
+      setMiniAppSidePanelOpen(false);
+      setMiniAppFullMode(false);
+    }
+  }, [layout.mode]);
 
   const refreshPinnedMessages = useCallback(async (tid: string) => {
     try {
@@ -4259,9 +4288,22 @@ export default function App({
   }, [authed, refreshSchedules, setDraftForThread, showScheduleAlert, showSocialNotice]);
 
   useEffect(() => {
-    if (isPopoutMode || !authed || isLocked || callState.phase !== "incoming_ringing") return;
+    if (callState.phase !== "incoming_ringing") {
+      setIncomingCallDismiss(null);
+      setMutedIncomingRingCallId(null);
+    }
+  }, [callState.phase]);
+
+  const incomingRingtoneActive =
+    !isPopoutMode &&
+    authed &&
+    !isLocked &&
+    shouldPlayIncomingRingtone(callState.active, incomingCallDismiss, mutedIncomingRingCallId);
+
+  useEffect(() => {
+    if (!incomingRingtoneActive) return;
     return startIncomingRingtone(notifyPrefs.sound);
-  }, [authed, isLocked, callState.phase, notifyPrefs.sound]);
+  }, [incomingRingtoneActive, notifyPrefs.sound]);
 
   const activeVideoCallId =
     callState.active?.call_type === "DirectVideo" && callState.phase !== "idle"
@@ -4376,7 +4418,12 @@ export default function App({
             loading: false,
             skipped: true,
           };
-          translationCacheRef.current.set(cacheKey, baseEntry);
+          setBoundedMapEntry(
+            translationCacheRef.current,
+            cacheKey,
+            baseEntry,
+            MAX_TRANSLATION_CACHE_ENTRIES,
+          );
           immediateUpdates[m.msg_id] = baseEntry;
           continue;
         }
@@ -4391,7 +4438,12 @@ export default function App({
             skipped: true,
             src: normalizeLangBase(targetLang),
           };
-          translationCacheRef.current.set(cacheKey, baseEntry);
+          setBoundedMapEntry(
+            translationCacheRef.current,
+            cacheKey,
+            baseEntry,
+            MAX_TRANSLATION_CACHE_ENTRIES,
+          );
           immediateUpdates[m.msg_id] = singleMode
             ? { ...baseEntry, note: t("alreadyInTargetLang", { lang: targetLang }) }
             : baseEntry;
@@ -4464,7 +4516,12 @@ export default function App({
                 skipped: true,
                 src: hit.detected_source_lang,
               };
-              translationCacheRef.current.set(cacheKey, baseEntry);
+              setBoundedMapEntry(
+                translationCacheRef.current,
+                cacheKey,
+                baseEntry,
+                MAX_TRANSLATION_CACHE_ENTRIES,
+              );
               fetchedEntries[m.msg_id] = singleMode
                 ? { ...baseEntry, note: t("alreadyInTargetLang", { lang: targetLang }) }
                 : baseEntry;
@@ -4475,7 +4532,12 @@ export default function App({
                 targetLang,
                 loading: false,
               };
-              translationCacheRef.current.set(cacheKey, entry);
+              setBoundedMapEntry(
+                translationCacheRef.current,
+                cacheKey,
+                entry,
+                MAX_TRANSLATION_CACHE_ENTRIES,
+              );
               fetchedEntries[m.msg_id] = entry;
             }
           }
@@ -5305,6 +5367,7 @@ export default function App({
       setAiChatOpen(false);
       setContactsOpen(false);
       setSelectedId(tid);
+      setMobilePane("chat");
       setReplyFocusSeq((n) => n + 1);
     },
     [],
@@ -6250,6 +6313,16 @@ export default function App({
           }
           openThreadById(ev.payload);
         }),
+        listen("teza://memory-trim", () => {
+          trimResolvedMediaCache(TRAY_TRIM_MEDIA_CACHE_BYTES);
+          trimBoundedMap(translationCacheRef.current, TRAY_TRIM_TRANSLATION_MAX);
+          setServerMediaStoreCache((prev) =>
+            enforceRecordCap(prev, 1, selectedIdRef.current),
+          );
+          setGroupMembersCache((prev) =>
+            enforceRecordCap(prev, TRAY_TRIM_GROUP_MEMBERS_MAX, selectedIdRef.current),
+          );
+        }),
         listen<DownloadProgressDto>("core://download-progress", (ev) => {
           const p = ev.payload;
           setActiveDownloads((prev) => applyDownloadProgress(prev, p));
@@ -7023,7 +7096,14 @@ export default function App({
         }
         if (cancelled) return;
         if (res.members.length > 0) {
-          setGroupMembersCache((prev) => ({ ...prev, [res.thread_id]: res.members }));
+          setGroupMembersCache((prev) =>
+            setBoundedRecordEntry(
+              prev,
+              res.thread_id,
+              res.members,
+              MAX_GROUP_MEMBERS_CACHE_THREADS,
+            ),
+          );
         }
         if (activeThreadKind !== null && (activeThreadKind !== "group" || res.members.length > 0)) {
           detailsFetchKeyRef.current = fetchKey;
@@ -8784,6 +8864,8 @@ export default function App({
       addMembersOpen ||
       createReminderOpen ||
       sendContactCardOpen ||
+      sendBankAccountOpen ||
+      Boolean(aliasModalTarget) ||
       createPollOpen ||
       scheduledModalOpen ||
       screenshotEditor ||
@@ -8791,7 +8873,7 @@ export default function App({
       activeDownloads.length > 0 ||
       showVideoOverlay ||
       activeCallDevicesOpen ||
-      callState.phase === "incoming_ringing",
+      incomingCallModalOpen,
   );
 
   useEffect(() => {
@@ -11716,9 +11798,10 @@ export default function App({
     setServerMediaStoreCache((prev) => {
       const prevThread = prev[tid] ?? {};
       const prevTab = prevThread[tab];
-      return {
-        ...prev,
-        [tid]: {
+      return setBoundedRecordEntry(
+        prev,
+        tid,
+        {
           ...prevThread,
           [tab]: {
             items: prevTab?.items ?? [],
@@ -11728,30 +11811,30 @@ export default function App({
             fetched: prevTab?.fetched ?? false,
           },
         },
-      };
+        MAX_SERVER_MEDIA_STORE_THREADS,
+      );
     });
     void bridge
       .fetchMediaStore(tid, apiType, 50, null)
       .then((page) => {
         if (cancelled) return;
-        setServerMediaStoreCache((prev) => {
-          const next = { ...prev };
-          const keys = Object.keys(next);
-          if (!next[tid] && keys.length >= 24) {
-            delete next[keys[0]];
-          }
-          next[tid] = {
-            ...(next[tid] ?? {}),
-            [tab]: {
-              items: page.items ?? [],
-              hasMore: Boolean(page.has_more && page.last_id),
-              lastId: page.last_id ?? null,
-              loading: false,
-              fetched: true,
+        setServerMediaStoreCache((prev) =>
+          setBoundedRecordEntry(
+            prev,
+            tid,
+            {
+              ...(prev[tid] ?? {}),
+              [tab]: {
+                items: page.items ?? [],
+                hasMore: Boolean(page.has_more && page.last_id),
+                lastId: page.last_id ?? null,
+                loading: false,
+                fetched: true,
+              },
             },
-          };
-          return next;
-        });
+            MAX_SERVER_MEDIA_STORE_THREADS,
+          ),
+        );
       })
       .catch(() => {
         if (!cancelled) {
@@ -12375,24 +12458,44 @@ export default function App({
     [typingByThread, groupMembersCache, activeThreadDetails, threads, t],
   );
 
+  const handleSaveAliasForUid = useCallback(
+    async (uid: string, rawAlias: string) => {
+      if (!uid || aliasSaving) return;
+      const nextAlias = rawAlias.trim();
+      setAliasSaving(true);
+      try {
+        await bridge.setContactAlias(uid, nextAlias);
+        setAliasEditing(false);
+        setAliasModalTarget(null);
+        scheduleRefreshLocalThreads();
+        showSocialNotice(
+          nextAlias ? tRef.current("contactAliasSaved") : tRef.current("contactAliasCleared"),
+          "success",
+        );
+      } catch (err) {
+        showError(err);
+      } finally {
+        setAliasSaving(false);
+      }
+    },
+    [aliasSaving, scheduleRefreshLocalThreads, showSocialNotice, showError],
+  );
+
   const handleSaveAlias = useCallback(async () => {
-    if (!activeThread || activeThread.kind !== "direct" || aliasSaving) return;
-    const nextAlias = aliasDraft.trim();
-    setAliasSaving(true);
-    try {
-      await bridge.setContactAlias(activeThread.id, nextAlias);
-      setAliasEditing(false);
+    if (!activeThread || activeThread.kind !== "direct") return;
+    await handleSaveAliasForUid(activeThread.id, aliasDraft);
+  }, [activeThread, aliasDraft, handleSaveAliasForUid]);
+
+  const handleAliasUpdatedExternal = useCallback(
+    (_uid: string, nextAlias: string) => {
       scheduleRefreshLocalThreads();
       showSocialNotice(
         nextAlias ? tRef.current("contactAliasSaved") : tRef.current("contactAliasCleared"),
         "success",
       );
-    } catch (err) {
-      showError(err);
-    } finally {
-      setAliasSaving(false);
-    }
-  }, [activeThread, aliasDraft, aliasSaving, scheduleRefreshLocalThreads, showSocialNotice, showError]);
+    },
+    [scheduleRefreshLocalThreads, showSocialNotice],
+  );
 
   const inChatSenderOptions = useMemo(() => {
     if (!activeThread) return [];
@@ -14538,6 +14641,7 @@ export default function App({
         callState.phase !== "incoming_ringing" &&
         !(showVideoOverlay && videoOverlayMode !== "minimized"),
     );
+    const showInlineIncomingBar = Boolean(incomingCallBarVisible && callState.active);
     const hasInlineToast = Boolean(
       aiBackgroundBanner ||
         toastError ||
@@ -14545,7 +14649,7 @@ export default function App({
         (socialNotice && !isLocked) ||
         (scheduleAlertNotice && !isLocked),
     );
-    if (!showInlineCallBar && !hasInlineToast) return null;
+    if (!showInlineCallBar && !showInlineIncomingBar && !hasInlineToast) return null;
     return (
       <div
         className="flex shrink-0 flex-col gap-1.5 px-3 py-1.5"
@@ -14555,6 +14659,28 @@ export default function App({
         }}
       >
         {aiBackgroundBanner && <div className="-mx-3 -mt-1.5">{aiBackgroundBanner}</div>}
+        {showInlineIncomingBar && callState.active && (
+          <Suspense fallback={null}>
+            <IncomingCallModal
+              inline
+              mode="minimized"
+              active={callState.active}
+              devices={callDevices}
+              devicesLoading={callDevicesLoading}
+              busy={callActionBusy}
+              ringMuted
+              onAnswer={(cid) => void handleAnswerCall(cid)}
+              onDecline={(cid) => void handleDeclineCall(cid)}
+              onMinimize={handleMinimizeIncomingCall}
+              onExpand={handleExpandIncomingCall}
+              onHideBar={handleHideIncomingCallBar}
+              onMuteRingtone={handleMuteIncomingRingtone}
+              onSelectThread={(partnerId) => openThreadById(partnerId)}
+              onRefreshDevices={refreshCallDevices}
+              onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
+            />
+          </Suspense>
+        )}
         {showInlineCallBar && callState.active && (
           <Suspense fallback={null}>
             <ActiveCallBar
@@ -14702,6 +14828,7 @@ export default function App({
     isLocked,
     callState.active,
     callState.phase,
+    incomingCallBarVisible,
     showVideoOverlay,
     videoOverlayMode,
     callTelemetry,
@@ -14710,6 +14837,12 @@ export default function App({
     callActionBusy,
     callHangupBusy,
     localCameraStatus,
+    handleAnswerCall,
+    handleDeclineCall,
+    handleMinimizeIncomingCall,
+    handleExpandIncomingCall,
+    handleHideIncomingCallBar,
+    handleMuteIncomingRingtone,
     handleToggleCallMute,
     handleToggleCallCamera,
     handleHangupCall,
@@ -15509,450 +15642,61 @@ export default function App({
         />
       </Suspense>
       {!isPopoutMode && (
-      <aside
-        className={`tf-rail relative z-10 shrink-0 flex-col overflow-hidden ${
-          layout.mode === "single"
-            ? mobilePane === "chat" && !contactsOpen
-              ? "hidden"
-              : railDisplayMode === "icon-only"
-                ? "flex w-[52px]"
-                : railDisplayMode === "text-only"
-                  ? "flex w-[96px]"
-                  : "flex w-[64px]"
-            : railDisplayMode === "icon-only"
-              ? "flex w-[56px]"
-              : railDisplayMode === "text-only"
-                ? "flex w-[104px]"
-                : "flex w-[78px]"
-        }`}
-        style={{ borderRight: "1px solid var(--border-subtle)" }}
-      >
-        <div className="flex w-full shrink-0 flex-col items-center px-1.5 pb-1 pt-2.5">
-          <button
-            type="button"
-            onClick={() => setNavDrawerOpen(true)}
-            title={
-              attentionScheduleCount > 0
-                ? `${t("menuMainSettings")} · ${t("navSchedulesAttentionTitle", { count: attentionScheduleCount })}`
-                : t("menuMainSettings")
+        <AppRail
+          layoutMode={layout.mode}
+          mobilePane={mobilePane}
+          contactsOpen={contactsOpen}
+          railDisplayMode={railDisplayMode}
+          attentionScheduleCount={attentionScheduleCount}
+          availableUpdate={Boolean(availableUpdate)}
+          availableUpdateVersion={availableUpdateVersion}
+          availableUpdateTag={availableUpdateTag}
+          visibleBuiltInFolders={visibleBuiltInFolders}
+          activeWebApp={Boolean(activeWebApp)}
+          webAppHubVisible={webAppHubVisible}
+          webAppHubOpen={webAppHubOpen}
+          miniAppFullVisible={miniAppFullVisible}
+          aiChatOpen={aiChatOpen}
+          folder={folder}
+          folderUnreadOnly={folderUnreadOnly}
+          threads={threads}
+          customFolders={customFolders}
+          muteTickNow={muteTickNow}
+          pendingFriendRequestsCount={pendingFriendRequestsCount}
+          pendingGroupInvitesCount={pendingGroupInvitesCount}
+          showTezaAiCard={showTezaAiCard}
+          pendingAiApprovalsCount={pendingAiApprovals.length}
+          aiIsStreaming={aiIsStreaming}
+          aiUnreadCompletedCount={aiUnreadCompletedCount}
+          miniApps={miniApps}
+          webAppsEnabled={webAppsCfg.enabled}
+          webAppsCount={webAppsCfg.items.length}
+          passcodeEnabled={passcodeCfg.enabled}
+          onOpenNavDrawer={() => setNavDrawerOpen(true)}
+          onSelectFolder={(folderId) => {
+            setCategoryDropdownOpen(false);
+            handleRailFolderClick(folderId as FolderFilter);
+          }}
+          onOpenContacts={handleOpenContacts}
+          onOpenAiChat={handleOpenAiChat}
+          onOpenAppsHub={() => {
+            if (activeWebApp) {
+              void bridge.webappHideAll();
             }
-            className="tf-rail-btn relative flex w-full items-center justify-center rounded-xl py-2"
-            style={{ color: "var(--rail-text)" }}
-          >
-            <Menu className="h-5 w-5" />
-            {attentionScheduleCount > 0 ? (
-              <span className="absolute right-3 top-1.5 h-2 w-2 rounded-full bg-amber-400" />
-            ) : (
-              availableUpdate && (
-                <span className="absolute right-3 top-1.5 h-2 w-2 rounded-full bg-emerald-400" />
-              )
-            )}
-          </button>
-          <div className="mt-1.5 h-px w-8" style={{ background: "var(--border-subtle)" }} />
-        </div>
-
-        <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto px-1.5 py-1.5">
-          {visibleBuiltInFolders.map((item) => {
-            const Icon = item.icon;
-            const active =
-              !activeWebApp &&
-              !webAppHubVisible &&
-              !miniAppFullVisible &&
-              !contactsOpen &&
-              !aiChatOpen &&
-              folder === item.id;
-            const folderDisplayedInSidebar =
-              !activeWebApp &&
-              !webAppHubVisible &&
-              !miniAppFullVisible &&
-              !contactsOpen &&
-              !aiChatOpen &&
-              folder === item.id;
-            const supportsUnread = supportsFolderKeyUnreadFilter(item.id);
-            const unreadFilterActive = folderDisplayedInSidebar && folderUnreadOnly && supportsUnread;
-            const badge =
-              item.id === "all"
-                ? 0
-                : countFolderUnread(threads, item.id, customFolders, muteTickNow);
-            const itemLabel = t(item.labelKey);
-            const itemTitle =
-              active && supportsUnread
-                ? unreadFilterActive
-                  ? t("railUnreadHintActive", { label: itemLabel })
-                  : t("railUnreadHintClickToFilter", { label: itemLabel })
-                : itemLabel;
-            const isTextOnly = railDisplayMode === "text-only";
-            return (
-              <button
-                key={item.id}
-                type="button"
-                data-testid={`rail-folder-${item.id}`}
-                onClick={() => {
-                  setCategoryDropdownOpen(false);
-                  handleRailFolderClick(item.id);
-                }}
-                title={itemTitle}
-                className={`tf-rail-btn ${active ? "tf-rail-btn-active" : ""} relative flex w-full shrink-0 rounded-xl ${
-                  railDisplayMode === "icon-only"
-                    ? "flex-col items-center justify-center py-2.5"
-                    : isTextOnly
-                      ? "flex-row items-center justify-between gap-1 py-2 pl-3 pr-2 text-left text-[12px] font-medium"
-                      : "flex-col items-center justify-center gap-1 py-2 text-xs font-medium"
-                }`}
-                style={{
-                  background: active ? "var(--rail-active-bg)" : undefined,
-                  color: active ? "var(--rail-text-active)" : "var(--rail-text)",
-                  boxShadow: unreadFilterActive ? "inset 0 0 0 1.5px var(--accent)" : undefined,
-                }}
-              >
-                {!isTextOnly && <Icon className="h-5 w-5 shrink-0" />}
-                {railDisplayMode !== "icon-only" && (
-                  <span
-                    className={
-                      isTextOnly
-                        ? "min-w-0 flex-1 truncate text-left leading-tight"
-                        : "line-clamp-2 max-w-full px-0.5 text-center text-[11px] leading-[1.15]"
-                    }
-                  >
-                    {itemLabel}
-                  </span>
-                )}
-                {unreadFilterActive && (
-                  <span
-                    aria-hidden="true"
-                    className={
-                      isTextOnly
-                        ? "inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full"
-                        : "absolute bottom-1 right-1 inline-flex h-3.5 w-3.5 items-center justify-center rounded-full"
-                    }
-                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                  >
-                    <Filter className="h-2 w-2" />
-                  </span>
-                )}
-                {badge > 0 && (
-                  <span
-                    className={
-                      isTextOnly
-                        ? "shrink-0 min-w-[18px] rounded-full px-1.5 py-0.5 text-center text-[10px] font-bold leading-none"
-                        : "absolute right-1 top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
-                    }
-                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                  >
-                    {badge > 99 ? "99+" : badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-
-          <div className="my-1 h-px w-8 shrink-0" style={{ background: "var(--border-subtle)" }} />
-          {(() => {
-            const active = contactsOpen && !activeWebApp && !webAppHubOpen && !miniAppFullVisible;
-            const contactsBadge = pendingFriendRequestsCount + pendingGroupInvitesCount;
-            const contactsLabel =
-              lang === "en" ? "Contacts" : lang === "ko" ? "연락처" : "Danh bạ";
-            const isTextOnly = railDisplayMode === "text-only";
-            return (
-              <button
-                type="button"
-                data-testid="rail-contacts-btn"
-                title={contactsLabel}
-                onClick={handleOpenContacts}
-                className={`tf-rail-btn ${active ? "tf-rail-btn-active" : ""} relative flex w-full shrink-0 rounded-xl ${
-                  railDisplayMode === "icon-only"
-                    ? "flex-col items-center justify-center py-2.5"
-                    : isTextOnly
-                      ? "flex-row items-center justify-between gap-1 py-2 pl-3 pr-2 text-left text-[12px] font-medium"
-                      : "flex-col items-center justify-center gap-1 py-2 text-xs font-medium"
-                }`}
-                style={{
-                  background: active ? "var(--rail-active-bg)" : undefined,
-                  color: active ? "var(--rail-text-active)" : "var(--rail-text)",
-                }}
-              >
-                {!isTextOnly && <BookUser className="h-5 w-5 shrink-0" />}
-                {railDisplayMode !== "icon-only" && (
-                  <span
-                    className={
-                      isTextOnly
-                        ? "min-w-0 flex-1 truncate text-left leading-tight"
-                        : "max-w-full truncate px-0.5"
-                    }
-                  >
-                    {contactsLabel}
-                  </span>
-                )}
-                {contactsBadge > 0 && (
-                  <span
-                    className={
-                      isTextOnly
-                        ? "shrink-0 min-w-[18px] rounded-full px-1.5 py-0.5 text-center text-[10px] font-bold leading-none"
-                        : "absolute right-1 top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
-                    }
-                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                  >
-                    {contactsBadge > 99 ? "99+" : contactsBadge}
-                  </span>
-                )}
-              </button>
-            );
-          })()}
-
-          {(showTezaAiCard ||
-            pendingAiApprovals.length > 0 ||
-            aiIsStreaming ||
-            aiUnreadCompletedCount > 0) && (
-            <>
-              <div className="my-1 h-px w-8 shrink-0" style={{ background: "var(--border-subtle)" }} />
-              {(() => {
-                const active = aiChatOpen && !activeWebApp && !webAppHubOpen && !contactsOpen;
-                const isTextOnly = railDisplayMode === "text-only";
-                const pendingCount = pendingAiApprovals.length;
-                const bgStreaming = aiIsStreaming && !active;
-                const bgUnread = !active ? aiUnreadCompletedCount : 0;
-                return (
-                  <button
-                    type="button"
-                    title={
-                      pendingCount > 0
-                        ? t("aiRailPendingApprovalTooltip", { count: pendingCount })
-                        : bgStreaming
-                          ? t("aiRailBackgroundRunningTooltip")
-                          : bgUnread > 0
-                            ? t("aiRailBackgroundDoneTooltip", { count: bgUnread })
-                            : "Teza AI"
-                    }
-                    onClick={handleOpenAiChat}
-                    className={`tf-rail-btn ${active ? "tf-rail-btn-active" : ""} relative flex w-full shrink-0 rounded-xl ${
-                      railDisplayMode === "icon-only"
-                        ? "flex-col items-center justify-center py-2.5"
-                        : isTextOnly
-                          ? "flex-row items-center justify-between gap-1 py-2 pl-3 pr-2 text-left text-[12px] font-medium"
-                          : "flex-col items-center justify-center gap-1 py-2 text-xs font-medium"
-                    }`}
-                    style={{
-                      background: active ? "var(--rail-active-bg)" : undefined,
-                      color: active ? "var(--rail-text-active)" : "var(--rail-text)",
-                    }}
-                  >
-                    {!isTextOnly &&
-                      (bgStreaming && pendingCount === 0 ? (
-                        <Loader2
-                          className="h-5 w-5 shrink-0 animate-spin"
-                          style={{ color: "var(--accent)" }}
-                        />
-                      ) : (
-                        <Sparkles
-                          className="h-5 w-5 shrink-0"
-                          style={{ color: active ? "var(--rail-text-active)" : "var(--accent)" }}
-                        />
-                      ))}
-                    {railDisplayMode !== "icon-only" && (
-                      <span
-                        className={
-                          isTextOnly
-                            ? "min-w-0 flex-1 truncate text-left leading-tight"
-                            : "max-w-full truncate px-0.5"
-                        }
-                      >
-                        Teza AI
-                      </span>
-                    )}
-                    {pendingCount > 0 ? (
-                      <span
-                        aria-label={t("aiRailPendingApprovalTooltip", { count: pendingCount })}
-                        className={
-                          isTextOnly
-                            ? "animate-pulse shrink-0 min-w-[18px] rounded-full px-1.5 py-0.5 text-center text-[10px] font-bold leading-none"
-                            : "animate-pulse absolute right-1 top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none shadow-sm"
-                        }
-                        style={{
-                          background: "#f59e0b",
-                          color: "#1c1917",
-                          boxShadow: "0 0 0 2px var(--bg-rail, rgba(245,158,11,0.35))",
-                        }}
-                      >
-                        {pendingCount > 9 ? "9+" : pendingCount}
-                      </span>
-                    ) : bgStreaming ? (
-                      <span
-                        aria-label={t("aiRailBackgroundRunningTooltip")}
-                        className={
-                          isTextOnly
-                            ? "inline-flex shrink-0 items-center justify-center rounded-full p-0.5"
-                            : "absolute right-1.5 top-1.5 h-2.5 w-2.5 animate-pulse rounded-full shadow-sm"
-                        }
-                        style={{
-                          background: "var(--accent)",
-                          color: "var(--text-on-accent)",
-                          boxShadow: "0 0 0 2px var(--bg-rail, rgba(56,189,248,0.35))",
-                        }}
-                      >
-                        {isTextOnly && <Loader2 className="h-3 w-3 animate-spin" />}
-                      </span>
-                    ) : bgUnread > 0 ? (
-                      <span
-                        aria-label={t("aiRailBackgroundDoneTooltip", { count: bgUnread })}
-                        className={
-                          isTextOnly
-                            ? "shrink-0 min-w-[18px] rounded-full bg-emerald-500 px-1.5 py-0.5 text-center text-[10px] font-bold leading-none text-white"
-                            : "absolute right-1 top-1 min-w-[16px] rounded-full bg-emerald-500 px-1 py-0.5 text-center text-[10px] font-bold leading-none text-white shadow-sm"
-                        }
-                      >
-                        {bgUnread > 9 ? "9+" : bgUnread}
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })()}
-            </>
-          )}
-
-          <div className="my-1 h-px w-8 shrink-0" style={{ background: "var(--border-subtle)" }} />
-          {(() => {
-            const active = webAppHubOpen || Boolean(activeWebApp) || miniAppFullVisible;
-            const enabledMiniAppsCount = miniApps.filter((m) => m.enabled).length;
-            const totalApps = enabledMiniAppsCount + (webAppsCfg.enabled ? webAppsCfg.items.length : 0);
-            const isTextOnly = railDisplayMode === "text-only";
-            return (
-              <button
-                type="button"
-                data-testid="rail-miniapps-btn"
-                title={t("miniAppsHubTitle")}
-                onClick={() => {
-                  if (activeWebApp) {
-                    void bridge.webappHideAll();
-                  }
-                  setAiChatOpen(false);
-                  setContactsOpen(false);
-                  setActiveWebAppId(null);
-                  setMiniAppFullMode(false);
-                  setWebAppHubOpen(true);
-                  if (layout.mode === "single") setMobilePane("chat");
-                }}
-                className={`tf-rail-btn ${active ? "tf-rail-btn-active" : ""} relative flex w-full shrink-0 rounded-xl ${
-                  railDisplayMode === "icon-only"
-                    ? "flex-col items-center justify-center py-2.5"
-                    : isTextOnly
-                      ? "flex-row items-center justify-between gap-1 py-2 pl-3 pr-2 text-left text-[12px] font-medium"
-                      : "flex-col items-center justify-center gap-1 py-2 text-xs font-medium"
-                }`}
-                style={{
-                  background: active ? "var(--rail-active-bg)" : undefined,
-                  color: active ? "var(--rail-text-active)" : "var(--rail-text)",
-                }}
-              >
-                {!isTextOnly && <Blocks className="h-5 w-5 shrink-0" />}
-                {railDisplayMode !== "icon-only" && (
-                  <span
-                    className={
-                      isTextOnly
-                        ? "min-w-0 flex-1 truncate text-left leading-tight"
-                        : "max-w-full truncate px-0.5"
-                    }
-                  >
-                    {t("webappMenuLabel")}
-                  </span>
-                )}
-                {totalApps > 0 && (
-                  <span
-                    className={
-                      isTextOnly
-                        ? "shrink-0 min-w-[18px] rounded-full px-1.5 py-0.5 text-center text-[10px] font-bold leading-none"
-                        : "absolute right-1 top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
-                    }
-                    style={{
-                      background: active ? "var(--accent)" : "var(--rail-badge-bg)",
-                      color: active ? "var(--text-on-accent)" : "var(--rail-badge-text)",
-                    }}
-                  >
-                    {totalApps}
-                  </span>
-                )}
-              </button>
-            );
-          })()}
-        </div>
-
-        <div
-          className="flex w-full shrink-0 flex-col items-center gap-1.5 px-1.5 py-2.5"
-          style={{ borderTop: "1px solid var(--border-subtle)" }}
-        >
-          {passcodeCfg.enabled && (
-            <button
-              type="button"
-              onClick={() => setIsLocked(true)}
-              title={t("lockAppShortcut")}
-              className="tf-rail-btn flex w-full items-center justify-center rounded-lg py-2"
-              style={{ color: "var(--rail-text)" }}
-            >
-              <Lock className="h-5 w-5" />
-            </button>
-          )}
-          {availableUpdate && availableUpdateVersion && (
-            <button
-              type="button"
-              onClick={() => setUpdateModalOpen(true)}
-              title={t("railUpdateTooltip", { version: availableUpdateVersion })}
-              aria-label={t("railUpdateTooltip", { version: availableUpdateVersion })}
-              className={`tf-rail-btn relative flex w-full shrink-0 rounded-xl ${
-                railDisplayMode === "icon-only"
-                  ? "flex-col items-center justify-center py-2"
-                  : railDisplayMode === "text-only"
-                    ? "flex-col items-start justify-center gap-0.5 px-2 py-1.5 text-left"
-                    : "flex-col items-center justify-center gap-0.5 px-1 py-1.5 text-center"
-              }`}
-              style={{
-                background: "var(--accent-soft)",
-                color: "var(--accent)",
-                border: "1px solid var(--accent)",
-              }}
-            >
-              {railDisplayMode !== "text-only" && (
-                <>
-                  <ArrowDownToLine className="h-4 w-4 shrink-0" />
-                  <span
-                    className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-emerald-500"
-                    aria-hidden="true"
-                  />
-                </>
-              )}
-              {railDisplayMode === "text-only" && (
-                <span className="flex w-full items-center justify-between gap-1 text-[11.5px] font-semibold leading-tight">
-                  <span className="min-w-0 truncate">{t("railUpdateLabel")}</span>
-                  <span
-                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
-                    aria-hidden="true"
-                  />
-                </span>
-              )}
-              {railDisplayMode === "icon-text" && (
-                <span className="max-w-full truncate text-[10.5px] font-semibold leading-tight">
-                  {t("railUpdateLabel")}
-                </span>
-              )}
-              {railDisplayMode !== "icon-only" && availableUpdateTag && (
-                <span className="max-w-full truncate font-mono text-[9.5px] font-semibold leading-none opacity-85">
-                  {availableUpdateTag}
-                </span>
-              )}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              setSettingsInitialTab("notifications");
-              setSettingsOpen(true);
-            }}
-            title={t("settingsTeza")}
-            className="tf-rail-btn relative flex w-full items-center justify-center rounded-lg py-2"
-            style={{ color: "var(--rail-text)" }}
-          >
-            <Settings className="h-5 w-5" />
-          </button>
-        </div>
-      </aside>
+            setAiChatOpen(false);
+            setContactsOpen(false);
+            setActiveWebAppId(null);
+            setMiniAppFullMode(false);
+            setWebAppHubOpen(true);
+            if (layout.mode === "single") setMobilePane("chat");
+          }}
+          onLockApp={() => setIsLocked(true)}
+          onOpenUpdateModal={() => setUpdateModalOpen(true)}
+          onOpenSettings={() => {
+            setSettingsInitialTab("notifications");
+            setSettingsOpen(true);
+          }}
+        />
       )}
 
       {!isPopoutMode && activeWebApp ? (
@@ -16128,1349 +15872,88 @@ export default function App({
         </Suspense>
       ) : (
         <>
-      {!isPopoutMode && (
-      <section
-        className={`relative z-10 shrink-0 flex-col ${
-          layout.mode === "single"
-            ? mobilePane === "chat"
-              ? "hidden"
-              : "flex min-w-0 flex-1"
-            : "flex"
-        }`}
-        style={{
-          width:
-            layout.mode === "single"
-              ? undefined
-              : layout.mode === "compact"
-                ? "72px"
-                : `${sidebarWidth}px`,
-          background: "var(--bg-sidebar)",
-          borderRight: layout.mode === "single" ? undefined : "1px solid var(--border-subtle)",
-        }}
-      >
-        {layout.mode === "single" && mobilePane === "list" && aiBackgroundBanner}
-        {layout.mode === "compact" ? (
-          <div className="flex flex-col items-center gap-1.5 px-2 py-2.5">
-            <button
-              type="button"
-              onClick={() => setQuickSearchOpen(true)}
-              title={t("globalSearchTitle")}
-              className="hover-menu flex h-9 w-9 items-center justify-center rounded-xl transition"
-              style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-            >
-              <Search className="h-4 w-4" />
-            </button>
-            {!isHiddenListVisible && folder !== "archived" && (
-              <ConversationCategoryBar
-                compact
-                folder={folder}
-                folderUnreadOnly={folderUnreadOnly}
-                canFilterCurrentFolderUnread={canFilterCurrentFolderUnread}
-                activeFolderUnreadCount={activeFolderUnreadCount}
-                customFolders={customFolders}
-                threads={threads}
-                muteTickNow={muteTickNow}
-                dropdownOpen={categoryDropdownOpen}
-                onDropdownOpenChange={setCategoryDropdownOpen}
-                renderFolderIcon={renderFolderIcon}
-                onSelectFolder={handleRailFolderClick}
-                onClearCategory={() => {
-                  const target = resolveClearCategoryTarget(
-                    lastBuiltInFolderRef.current,
-                    hiddenBuiltInFolders,
-                  );
-                  prevFolderKeyRef.current = target;
-                  setFolder(target);
-                  setFolderUnreadOnly(false);
-                  setUnreadFilterPreservedId(null);
-                  sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
-                }}
-                onToggleUnreadOnly={() => {
-                  setFolderUnreadOnly((prev) => !prev);
-                  setUnreadFilterPreservedId(null);
-                  sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
-                }}
-                onOpenFolderManager={(cf) => {
-                  setEditingFolder(cf ?? null);
-                  setFolderModalOpen(true);
-                }}
-                onOpenFolderContextMenu={(cf, x, y) => {
-                  setThreadMenu(null);
-                  setFolderMenu({ folder: cf, x, y });
-                }}
-              />
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                setFindUserInitialPhone("");
-                setFindUserOpen(true);
-              }}
-              title={t("findFriendByPhoneTitle")}
-              className="hover-menu flex h-9 w-9 items-center justify-center rounded-xl transition"
-              style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-            >
-              <UserPlus className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setCreateGroupOpen(true)}
-              title={t("createGroupBtnTitle")}
-              aria-label={t("createGroupBtnTitle")}
-              className="hover-menu flex h-9 w-9 items-center justify-center rounded-xl transition"
-              style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-            >
-              <UsersRound className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setFriendRequestsOpen(true)}
-              title={t("friendRequestsMenu")}
-              className="hover-menu relative flex h-9 w-9 items-center justify-center rounded-xl transition"
-              style={{
-                background: "var(--bg-surface)",
-                color: pendingFriendRequestsCount > 0 ? "var(--accent)" : "var(--text-secondary)",
-              }}
-            >
-              <UserCheck className="h-4 w-4" />
-              {pendingFriendRequestsCount > 0 && (
-                <span
-                  className="absolute -right-1 -top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
-                  style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                >
-                  {pendingFriendRequestsCount > 99 ? "99+" : pendingFriendRequestsCount}
-                </span>
-              )}
-            </button>
-          </div>
-        ) : (
-          <div className="p-3 pb-2">
-            <div className="mb-2 flex items-center justify-between gap-1">
-              <span
-                className="min-w-0 truncate pl-1 text-[12px] font-semibold tracking-wide"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                {isHiddenListVisible
-                  ? t("hiddenBadge")
-                  : folder === "cloud"
-                    ? t("folderCloud")
-                    : t("railMessagesLabel")}
-              </span>
-              <div className="flex shrink-0 items-center gap-1">
-                {hiddenThreads.length > 0 && (
-                  <button
-                    type="button"
-                    data-testid="hidden-chats-open-btn"
-                    onClick={() => {
-                      if (isHiddenListVisible) {
-                        handleLockHiddenChatsAgain();
-                      } else if (hasHiddenPin) {
-                        setHiddenPinModal({ mode: "unlock", targetThread: null });
-                      } else {
-                        setHiddenListUnlocked(true);
-                      }
-                    }}
-                    title={
-                      isHiddenListVisible
-                        ? t("hideHiddenChatsAgain")
-                        : lang === "en"
-                          ? `Hidden conversations (${hiddenThreads.length})`
-                          : lang === "ko"
-                            ? `숨긴 대화 (${hiddenThreads.length})`
-                            : `Trò chuyện ẩn (${hiddenThreads.length})`
-                    }
-                    aria-label={
-                      isHiddenListVisible
-                        ? t("hideHiddenChatsAgain")
-                        : lang === "en"
-                          ? `Hidden conversations (${hiddenThreads.length})`
-                          : lang === "ko"
-                            ? `숨긴 대화 (${hiddenThreads.length})`
-                            : `Trò chuyện ẩn (${hiddenThreads.length})`
-                    }
-                    className="hover-menu relative shrink-0 rounded-lg p-1.5 transition"
-                    style={{
-                      background: isHiddenListVisible ? "var(--accent-soft)" : "var(--bg-surface)",
-                      color: isHiddenListVisible ? "var(--accent)" : "var(--text-secondary)",
-                    }}
-                  >
-                    <Lock className="h-3.5 w-3.5" />
-                    {!isHiddenListVisible && hiddenThreads.some((ht) => ht.unread_count > 0) && (
-                      <span
-                        className="absolute right-0.5 top-0.5 h-2 w-2 rounded-full"
-                        style={{ background: "var(--accent)" }}
-                      />
-                    )}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFindUserInitialPhone(looksLikePhoneQuery(filterText) ? filterText.trim() : "");
-                    setFindUserOpen(true);
-                  }}
-                  title={t("findFriendByPhoneTitle")}
-                  aria-label={t("findFriendByPhoneTitle")}
-                  className="hover-menu shrink-0 rounded-lg p-1.5 transition"
-                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-                >
-                  <UserPlus className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCreateGroupOpen(true)}
-                  title={t("createGroupBtnTitle")}
-                  aria-label={t("createGroupBtnTitle")}
-                  className="hover-menu shrink-0 rounded-lg p-1.5 transition"
-                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-                >
-                  <UsersRound className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  data-testid="sidebar-join-group-link-btn"
-                  onClick={() => {
-                    const found = extractZaloGroupInviteLink(filterText);
-                    setJoinGroupInitialLink(found ?? "");
-                    setJoinGroupLinkOpen(true);
-                  }}
-                  title={
-                    lang === "en"
-                      ? "Join group via invite link"
-                      : lang === "ko"
-                        ? "초대 링크로 그룹 참여"
-                        : "Tham gia nhóm bằng link mời"
-                  }
-                  aria-label={
-                    lang === "en"
-                      ? "Join group via invite link"
-                      : lang === "ko"
-                        ? "초대 링크로 그룹 참여"
-                        : "Tham gia nhóm bằng link mời"
-                  }
-                  className="hover-menu shrink-0 rounded-lg p-1.5 transition"
-                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-                >
-                  <Link2 className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setFriendRequestsOpen(true)}
-                  title={t("friendRequestsMenu")}
-                  aria-label={t("friendRequestsMenu")}
-                  className="hover-menu relative shrink-0 rounded-lg p-1.5 transition"
-                  style={{
-                    background: "var(--bg-surface)",
-                    color: pendingFriendRequestsCount > 0 ? "var(--accent)" : "var(--text-secondary)",
-                  }}
-                >
-                  <UserCheck className="h-3.5 w-3.5" />
-                  {pendingFriendRequestsCount > 0 && (
-                    <span
-                      className="absolute -right-1 -top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
-                      style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                    >
-                      {pendingFriendRequestsCount > 99 ? "99+" : pendingFriendRequestsCount}
-                    </span>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  disabled={syncing}
-                  onClick={() => void syncRemoteThreads(true)}
-                  title={t("syncThreadsTitle")}
-                  aria-label={t("syncThreadsTitle")}
-                  className="hover-menu shrink-0 rounded-lg p-1.5 transition disabled:opacity-55"
-                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
-                </button>
-              </div>
-            </div>
-            <div
-              className="flex w-full min-w-0 items-center gap-2 rounded-full px-3 py-1.5"
-              style={{ background: "var(--bg-surface)" }}
-            >
-              <Search className="h-4 w-4 shrink-0" style={{ color: "var(--text-secondary)" }} />
-              <input
-                value={filterText}
-                onChange={(e) => setFilterText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (isImeComposingEvent(e)) return;
-                  if (e.key === "Escape" && filterText.length > 0) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setFilterText("");
-                  } else if (e.key === "Enter" && filterText.trim()) {
-                    if (visibleThreads.length > 0) {
-                      e.preventDefault();
-                      const firstThread = visibleThreads[0];
-                      if (firstThread.is_hidden && !isHiddenListVisible) {
-                        handleRequestOpenHiddenThread(firstThread);
-                      } else {
-                        selectAndRevealThread(firstThread.id);
-                        if (layout.mode === "single") setMobilePane("chat");
-                      }
-                    } else if (sidebarMutualGroups.length > 0) {
-                      e.preventDefault();
-                      selectAndRevealThread(sidebarMutualGroups[0].thread.id);
-                      if (layout.mode === "single") setMobilePane("chat");
-                    } else if (looksLikePhoneQuery(filterText)) {
-                      e.preventDefault();
-                      setFindUserInitialPhone(filterText.trim());
-                      setFindUserOpen(true);
-                    }
-                  }
-                }}
-                placeholder={t("searchThreadPlaceholder")}
-                className="w-full min-w-0 bg-transparent text-[15px] outline-none"
-              />
-              {filterText.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setFilterText("")}
-                  title={t("clearSearchTitle")}
-                  aria-label={t("clearSearchTitle")}
-                  className="hover-menu shrink-0 rounded-full p-0.5 transition"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
-            {looksLikePhoneQuery(filterText) && (
-              <button
-                type="button"
-                onClick={() => {
-                  setFindUserInitialPhone(filterText.trim());
-                  setFindUserOpen(true);
-                }}
-                className="hover-menu mt-2 flex w-full items-center gap-2 rounded-xl px-3 py-1.5 text-left text-xs font-medium transition"
-                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-              >
-                <UserPlus className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">
-                  {t("findFriendByPhonePrompt", { query: filterText.trim() })}
-                </span>
-              </button>
-            )}
-            {!isHiddenListVisible && folder !== "archived" && (
-              <ConversationCategoryBar
-                folder={folder}
-                folderUnreadOnly={folderUnreadOnly}
-                canFilterCurrentFolderUnread={canFilterCurrentFolderUnread}
-                activeFolderUnreadCount={activeFolderUnreadCount}
-                customFolders={customFolders}
-                threads={threads}
-                muteTickNow={muteTickNow}
-                dropdownOpen={categoryDropdownOpen}
-                onDropdownOpenChange={setCategoryDropdownOpen}
-                renderFolderIcon={renderFolderIcon}
-                onSelectFolder={handleRailFolderClick}
-                onClearCategory={() => {
-                  const target = resolveClearCategoryTarget(
-                    lastBuiltInFolderRef.current,
-                    hiddenBuiltInFolders,
-                  );
-                  prevFolderKeyRef.current = target;
-                  setFolder(target);
-                  setFolderUnreadOnly(false);
-                  setUnreadFilterPreservedId(null);
-                  sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
-                }}
-                onToggleUnreadOnly={() => {
-                  setFolderUnreadOnly((prev) => !prev);
-                  setUnreadFilterPreservedId(null);
-                  sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
-                }}
-                onOpenFolderManager={(cf) => {
-                  setEditingFolder(cf ?? null);
-                  setFolderModalOpen(true);
-                }}
-                onOpenFolderContextMenu={(cf, x, y) => {
-                  setThreadMenu(null);
-                  setFolderMenu({ folder: cf, x, y });
-                }}
-              />
-            )}
-          </div>
-        )}
-
-        <div
-          ref={sidebarListRef}
-          className={`flex-1 overflow-y-auto pb-2 ${layout.mode === "compact" ? "px-1.5" : "px-2"}`}
-          onScroll={(e) => {
-            const el = e.currentTarget;
-            if (
-              visibleThreads.length > threadRenderLimit &&
-              el.scrollHeight - el.scrollTop - el.clientHeight < 240
-            ) {
-              setThreadRenderLimit((prev) => prev + 100);
-            }
-          }}
-        >
-          {isHiddenListVisible && (
-            <div
-              data-testid="hidden-chats-banner"
-              className="mb-2 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
-              style={{
-                background: "var(--accent-soft)",
-                border: "1px solid var(--border-subtle)",
-              }}
-            >
-              {layout.mode === "compact" ? (
-                <button
-                  type="button"
-                  onClick={handleLockHiddenChatsAgain}
-                  title={t("hideHiddenChatsAgain")}
-                  className="flex w-full items-center justify-center py-0.5"
-                  style={{ color: "var(--accent)" }}
-                >
-                  <Lock className="h-4 w-4" />
-                </button>
-              ) : (
-                <>
-                  <div className="flex min-w-0 items-center gap-2 font-semibold" style={{ color: "var(--accent)" }}>
-                    <Lock className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">
-                      {t("hiddenChatsBannerTitle", { count: hiddenThreads.length })}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleLockHiddenChatsAgain}
-                    className="shrink-0 rounded-lg px-2 py-1 font-medium transition hover:opacity-85"
-                    style={{ background: "var(--bg-panel-solid)", color: "var(--text-primary)" }}
-                  >
-                    {t("hideHiddenChatsAgain")}
-                  </button>
-                </>
-              )}
-            </div>
-          )}
-
-          {folder === "archived" && !isHiddenListVisible && (
-            <div
-              className="mb-2 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
-              style={{
-                background: "var(--bg-surface)",
-                border: "1px solid var(--border-subtle)",
-              }}
-            >
-              {layout.mode === "compact" ? (
-                <button
-                  type="button"
-                  onClick={() => setFolder("priority")}
-                  title={t("backToPriorityThreads")}
-                  className="flex w-full items-center justify-center py-0.5"
-                  style={{ color: "var(--accent)" }}
-                >
-                  <ArrowLeft className="h-4 w-4" />
-                </button>
-              ) : (
-                <>
-                  <div className="flex min-w-0 items-center gap-2 font-medium">
-                    <Archive className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                    <span className="truncate">
-                      {t("archiveBannerTitle", { count: archivedThreads.length })}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setFolder("priority")}
-                    className="shrink-0 rounded-lg px-2 py-1 font-medium transition hover:opacity-85"
-                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                  >
-                    {t("back")}
-                  </button>
-                </>
-              )}
-            </div>
-          )}
-
-          {folderUnreadOnly &&
-            canFilterCurrentFolderUnread &&
-            !filterText.trim() &&
-            !hiddenPinSearchMatched && (
-              <div
-                data-testid="unread-filter-banner"
-                className="mb-2 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
-                style={{
-                  background: "var(--accent-soft)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-              >
-                {layout.mode === "compact" ? (
-                  <button
-                    type="button"
-                    onClick={() => setFolderUnreadOnly(false)}
-                    title={t("unreadFilterShowAll")}
-                    className="flex w-full items-center justify-center py-0.5"
-                    style={{ color: "var(--accent)" }}
-                  >
-                    <Filter className="h-4 w-4" />
-                  </button>
-                ) : (
-                  <>
-                    <div
-                      className="flex min-w-0 items-center gap-1.5 font-semibold"
-                      style={{ color: "var(--accent)" }}
-                    >
-                      <Filter className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate">
-                        {t("unreadFilterBanner", { count: activeFolderUnreadCount })}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setFolderUnreadOnly(false)}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 font-medium transition hover:opacity-85"
-                      style={{ background: "var(--bg-panel-solid)", color: "var(--text-primary)" }}
-                    >
-                      <span>{t("unreadFilterShowAll")}</span>
-                      <X className="h-3 w-3" />
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
-
-          {(showTezaAiCard ||
-            pendingAiApprovals.length > 0 ||
-            aiIsStreaming ||
-            aiUnreadCompletedCount > 0) &&
-            (folder === "priority" || folder === "all") &&
-            !filterText.trim() &&
-            (!folderUnreadOnly ||
-              pendingAiApprovals.length > 0 ||
-              aiUnreadCompletedCount > 0) && (
-            layout.mode === "compact" ? (
-              <button
-                type="button"
-                onClick={handleOpenAiChat}
-                title={
-                  pendingAiApprovals.length > 0
-                    ? t("aiRailPendingApprovalTooltip", { count: pendingAiApprovals.length })
-                    : aiIsStreaming && !aiChatOpen
-                      ? t("aiRailBackgroundRunningTooltip")
-                      : aiUnreadCompletedCount > 0 && !aiChatOpen
-                        ? t("aiRailBackgroundDoneTooltip", { count: aiUnreadCompletedCount })
-                        : `Teza AI${
-                            aiConfig?.enabled
-                              ? ` · ${
-                                  aiConfig.backend === "antigravity"
-                                    ? t("aiAgyBackendShortLabel")
-                                    : getAiBackendBadgeLabel({
-                                        backend: aiConfig.backend,
-                                        api_base_url: aiConfig.api_base_url,
-                                      })
-                                }`
-                              : ""
-                          }`
-                }
-                className={`relative mb-1.5 flex w-full items-center justify-center rounded-xl py-2 transition ${
-                  aiChatOpen ? "" : "hover-surface"
-                }`}
-                style={{
-                  background: aiChatOpen ? "var(--bg-active)" : undefined,
-                  color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
-                }}
-              >
-                <div
-                  className="relative flex h-10 w-10 items-center justify-center rounded-full"
-                  style={{
-                    background: aiChatOpen ? "rgba(255,255,255,0.18)" : "var(--accent-soft)",
-                    color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
-                  }}
-                >
-                  {aiIsStreaming && !aiChatOpen && pendingAiApprovals.length === 0 ? (
-                    <Loader2 className="h-5 w-5 animate-spin" />
-                  ) : (
-                    <Sparkles className="h-5 w-5" />
-                  )}
-                  {pendingAiApprovals.length > 0 ? (
-                    <span
-                      className="animate-pulse absolute -right-1 -top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
-                      style={{ background: "#f59e0b", color: "#1c1917" }}
-                    >
-                      {pendingAiApprovals.length > 9 ? "9+" : pendingAiApprovals.length}
-                    </span>
-                  ) : aiUnreadCompletedCount > 0 && !aiChatOpen ? (
-                    <span className="absolute -right-1 -top-1 min-w-[16px] rounded-full bg-emerald-500 px-1 py-0.5 text-center text-[10px] font-bold leading-none text-white">
-                      {aiUnreadCompletedCount > 9 ? "9+" : aiUnreadCompletedCount}
-                    </span>
-                  ) : null}
-                </div>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleOpenAiChat}
-                className={`tf-row mb-1 flex w-full items-center gap-3 rounded-xl px-2.5 text-left transition ${
-                  aiChatOpen ? "" : "hover-surface"
-                }`}
-                style={{
-                  paddingBlock: "var(--row-py)",
-                  background: aiChatOpen ? "var(--bg-active)" : undefined,
-                  color: aiChatOpen ? "var(--text-on-active)" : "var(--text-primary)",
-                }}
-              >
-                <div
-                  className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full"
-                  style={{
-                    background: aiChatOpen ? "rgba(255,255,255,0.18)" : "var(--accent-soft)",
-                    color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
-                  }}
-                >
-                  {aiIsStreaming && !aiChatOpen && pendingAiApprovals.length === 0 ? (
-                    <Loader2 className="h-5 w-5 animate-spin" />
-                  ) : (
-                    <Sparkles className="h-5 w-5" />
-                  )}
-                  {pendingAiApprovals.length > 0 ? (
-                    <span
-                      className="animate-pulse absolute -right-1 -top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
-                      style={{ background: "#f59e0b", color: "#1c1917" }}
-                    >
-                      {pendingAiApprovals.length > 9 ? "9+" : pendingAiApprovals.length}
-                    </span>
-                  ) : aiUnreadCompletedCount > 0 && !aiChatOpen ? (
-                    <span className="absolute -right-1 -top-1 min-w-[16px] rounded-full bg-emerald-500 px-1 py-0.5 text-center text-[10px] font-bold leading-none text-white">
-                      {aiUnreadCompletedCount > 9 ? "9+" : aiUnreadCompletedCount}
-                    </span>
-                  ) : null}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className="list-title-text truncate font-semibold"
-                      style={{
-                        color: aiChatOpen ? "var(--text-on-active)" : "var(--list-title)",
-                      }}
-                    >
-                      Teza AI
-                    </span>
-                    <span
-                      className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
-                        pendingAiApprovals.length > 0 || (aiIsStreaming && !aiChatOpen)
-                          ? "animate-pulse"
-                          : ""
-                      }`}
-                      style={
-                        pendingAiApprovals.length > 0
-                          ? { background: "#f59e0b", color: "#1c1917" }
-                          : aiIsStreaming && !aiChatOpen
-                            ? { background: "var(--accent)", color: "var(--text-on-accent)" }
-                            : aiUnreadCompletedCount > 0 && !aiChatOpen
-                              ? { background: "#10b981", color: "#ffffff" }
-                              : {
-                                  background: aiChatOpen ? "rgba(255,255,255,0.2)" : "var(--accent-soft)",
-                                  color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
-                                }
-                      }
-                    >
-                      {pendingAiApprovals.length > 0
-                        ? t("aiMcpPendingApprovalsBadge", { count: pendingAiApprovals.length })
-                        : aiIsStreaming && !aiChatOpen
-                          ? t("aiBackgroundRunningShort")
-                          : aiUnreadCompletedCount > 0 && !aiChatOpen
-                            ? t("aiBackgroundDoneShort")
-                            : aiConfig?.enabled
-                              ? aiConfig.backend === "antigravity"
-                                ? t("aiAgyBackendShortLabel")
-                                : getAiBackendBadgeLabel({
-                                    backend: aiConfig.backend,
-                                    api_base_url: aiConfig.api_base_url,
-                                  })
-                              : "AI"}
-                    </span>
-                  </div>
-                  <div
-                    className="mt-0.5 truncate text-[12.5px]"
-                    style={{
-                      color: aiChatOpen
-                        ? "var(--text-secondary-on-active)"
-                        : "var(--text-secondary)",
-                    }}
-                  >
-                    {aiIsStreaming && !aiChatOpen
-                      ? t("aiRailBackgroundRunningTooltip")
-                      : aiUnreadCompletedCount > 0 && !aiChatOpen
-                        ? t("aiRailBackgroundDoneTooltip", { count: aiUnreadCompletedCount })
-                        : aiConfig?.enabled
-                          ? aiConfig.model && aiConfig.model !== "default"
-                            ? aiConfig.model.includes("/")
-                              ? aiConfig.model.slice(aiConfig.model.lastIndexOf("/") + 1)
-                              : aiConfig.model
-                            : t("navAiAssistantMenu")
-                          : "Antigravity · ZeroClaw · Groq · Grok"}
-                  </div>
-                </div>
-              </button>
-            )
-          )}
-
-          {(folder === "priority" || folder === "all") &&
-            !filterText.trim() &&
-            !folderUnreadOnly &&
-            archivedThreads.length > 0 && (
-            layout.mode === "compact" ? (
-              <button
-                type="button"
-                onClick={() => setFolder("archived")}
-                title={`${t("archiveRowTitle")} (${archivedThreads.length})`}
-                className="hover-surface relative mb-1.5 flex w-full items-center justify-center rounded-xl py-2.5 transition"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                <Archive className="h-5 w-5" />
-                {archivedUnread > 0 && (
-                  <span
-                    className="absolute right-2 top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
-                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                  >
-                    {archivedUnread > 99 ? "99+" : archivedUnread}
-                  </span>
-                )}
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setFolder("archived")}
-                className="hover-surface mb-1 flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition"
-              >
-                <div
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full"
-                  style={{
-                    background: "var(--bg-surface)",
-                    color: "var(--accent)",
-                    border: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <Archive className="h-5 w-5" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[14.5px] font-semibold">
-                      {t("archiveRowTitle")}
-                    </span>
-                    <span className="shrink-0 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                      {archivedThreads.length}
-                    </span>
-                  </div>
-                  <div className="mt-0.5 flex items-center justify-between gap-2">
-                    <span
-                      className="truncate text-[12.5px]"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      {archivedThreads
-                        .slice(0, 3)
-                        .map((t) => t.title)
-                        .join(", ")}
-                    </span>
-                    {archivedUnread > 0 && (
-                      <span
-                        className="shrink-0 rounded-full px-1.5 py-0.5 text-[10.5px] font-bold leading-none"
-                        style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                      >
-                        {archivedUnread > 99 ? "99+" : archivedUnread}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </button>
-            )
-          )}
-
-          {visibleThreads.length === 0 && sidebarMutualGroups.length === 0 ? (
-            folderUnreadOnly &&
-            canFilterCurrentFolderUnread &&
-            !filterText.trim() &&
-            !hiddenPinSearchMatched &&
-            layout.mode !== "compact" ? (
-              <div
-                data-testid="unread-filter-empty"
-                className="flex flex-col items-center gap-2 px-4 py-12 text-center"
-              >
-                <div
-                  className="flex h-10 w-10 items-center justify-center rounded-full"
-                  style={{ background: "var(--bg-surface)", color: "var(--accent)" }}
-                >
-                  <CheckCheck className="h-5 w-5" />
-                </div>
-                <div className="text-[13.5px] font-semibold" style={{ color: "var(--text-primary)" }}>
-                  {t("unreadFilterEmptyTitle")}
-                </div>
-                <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                  {t("unreadFilterEmptyDesc")}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setFolderUnreadOnly(false)}
-                  className="mt-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-85"
-                  style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                >
-                  {t("unreadFilterShowAll")}
-                </button>
-              </div>
-            ) : (
-              <div className="px-4 py-12 text-center text-[13px]" style={{ color: "var(--text-secondary)" }}>
-                {layout.mode === "compact"
-                  ? t("emptyCompact")
-                  : isHiddenListVisible
-                    ? t("emptyHiddenThreads")
-                    : filterText.trim()
-                      ? t("emptySearch")
-                      : folder === "archived"
-                        ? t("emptyArchived")
-                        : folder === "low_priority"
-                          ? t("emptyLowPriority")
-                          : t("emptyThreads")}
-              </div>
-            )
-          ) : (
-            visibleThreads.slice(0, threadRenderLimit).map((thread) => {
-              const isLockedHiddenRow = Boolean(thread.is_hidden && !isHiddenListVisible);
-              const active = !aiChatOpen && !isLockedHiddenRow && thread.id === selectedId;
-              const unread = !isLockedHiddenRow && thread.unread_count > 0;
-              const threadMuted = isThreadCurrentlyMuted(thread, muteTickNow);
-              const draftText = isLockedHiddenRow ? "" : draftsByThread[thread.id]?.trim() || "";
-              const outboxSummary = summarizeThreadOutbox(outboxByThread, thread.id);
-              const hasFailedOutbox = !isLockedHiddenRow && outboxSummary.failedCount > 0;
-              const hasSendingOutbox = !isLockedHiddenRow && outboxSummary.sendingCount > 0;
-              const failedPreviewText =
-                outboxSummary.latestFailed?.text ||
-                outboxSummary.latestFailed?.attachment_name ||
-                "";
-              const lockedHiddenPreview =
-                lang === "en"
-                  ? "Hidden chat — enter PIN to unlock"
-                  : lang === "ko"
-                    ? "숨긴 대화 — PIN 입력 후 열기"
-                    : "Trò chuyện ẩn — Nhập mã PIN để mở";
-              const fallbackPreview =
-                thread.kind === "group"
-                  ? t("fallbackGroupPreview")
-                  : thread.kind === "cloud"
-                    ? t("fallbackCloudPreview")
-                    : t("fallbackDirectPreview");
-              const openRowThread = () => {
-                if (isLockedHiddenRow) {
-                  handleRequestOpenHiddenThread(thread);
-                  return;
-                }
-                selectAndRevealThread(thread.id);
-                if (layout.mode === "single") setMobilePane("chat");
-              };
-              if (layout.mode === "compact") {
-                return (
-                  <button
-                    key={thread.id}
-                    data-thread-row={thread.id}
-                    type="button"
-                    title={`${thread.title}${
-                      isLockedHiddenRow
-                        ? ` — ${lockedHiddenPreview}`
-                        : hasFailedOutbox
-                          ? ` — ${t("sendFailedPrefix")} ${failedPreviewText}`
-                          : thread.last_preview
-                            ? ` — ${formatTezaAppPreview(thread.last_preview)}`
-                            : ""
-                    }`}
-                    onClick={openRowThread}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      if (isLockedHiddenRow) return;
-                      setFolderMenu(null);
-                      setThreadMenu({ thread, x: e.clientX, y: e.clientY });
-                    }}
-                    className={`mb-1 flex w-full items-center justify-center rounded-xl py-2 transition ${
-                      active ? "" : "hover-surface"
-                    }`}
-                    style={{
-                      background: active ? "var(--bg-active)" : undefined,
-                      color: active ? "var(--text-on-active)" : "var(--text-primary)",
-                    }}
-                  >
-                    <div className="relative shrink-0">
-                      <ThreadAvatar
-                        avatar={thread.avatar}
-                        title={thread.title}
-                        kind={thread.kind}
-                        size="md"
-                        userId={!isLockedHiddenRow ? thread.id : undefined}
-                      />
-                      {hasFailedOutbox && (
-                        <span
-                          title={t("threadFailedMessagesTooltip", { count: outboxSummary.failedCount })}
-                          className="absolute -left-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-600 px-1 text-[10px] font-bold leading-none text-white shadow"
-                        >
-                          !
-                        </span>
-                      )}
-                      {unread && (
-                        <span
-                          className="absolute -right-1 -top-1 min-w-[18px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none shadow"
-                          style={{
-                            background: threadMuted ? "var(--chip-bg)" : "var(--accent)",
-                            color: threadMuted ? "var(--text-secondary)" : "var(--text-on-accent)",
-                          }}
-                        >
-                          {thread.unread_count > 99 ? "99+" : thread.unread_count}
-                        </span>
-                      )}
-                      {thread.is_pinned && !isLockedHiddenRow && (
-                        <span
-                          className="absolute -bottom-0.5 -right-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full shadow"
-                          style={{
-                            background: "var(--bg-sidebar)",
-                            color: "var(--accent)",
-                          }}
-                        >
-                          <Pin className="h-2.5 w-2.5" />
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                );
-              }
-              return (
-                <div
-                  key={thread.id}
-                  data-thread-row={thread.id}
-                  onClick={openRowThread}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (isLockedHiddenRow) return;
-                    setFolderMenu(null);
-                    setThreadMenu({ thread, x: e.clientX, y: e.clientY });
-                  }}
-                  className={`tf-row thread-row-perf mb-0.5 flex w-full cursor-pointer items-center gap-3 rounded-xl px-2.5 text-left ${
-                    active ? "" : "hover-surface"
-                  }`}
-                  style={{
-                    paddingBlock: "var(--row-py)",
-                    background: active ? "var(--bg-active)" : undefined,
-                    color: active ? "var(--text-on-active)" : "var(--text-primary)",
-                  }}
-                >
-                  {thread.kind === "direct" && !isLockedHiddenRow ? (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setProfileUid(thread.id);
-                      }}
-                      title={t("lookupProfile")}
-                      className="shrink-0 rounded-full transition hover:opacity-85"
-                    >
-                      <ThreadAvatar
-                        avatar={thread.avatar}
-                        title={thread.title}
-                        kind={thread.kind}
-                        size="md"
-                        userId={thread.id}
-                      />
-                    </button>
-                  ) : (
-                    <ThreadAvatar avatar={thread.avatar} title={thread.title} kind={thread.kind} size="md" />
-                  )}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      openRowThread();
-                    }}
-                    className="min-w-0 flex-1 text-left focus:outline-none"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      {(() => {
-                        const { primary: rowPrimaryTitle, secondary: rowOriginalTitle } =
-                          formatDisplayNameWithOriginal(
-                            thread.title,
-                            thread.alias,
-                            thread.original_name,
-                          );
-                        return (
-                          <span className="flex min-w-0 items-center gap-1.5">
-                            <span
-                              className={`list-title-text truncate ${unread ? "font-bold" : "font-semibold"}`}
-                              style={{
-                                color: active
-                                  ? "var(--text-on-active)"
-                                  : unread
-                                    ? "var(--text-primary)"
-                                    : "var(--list-title)",
-                              }}
-                            >
-                              {rowPrimaryTitle || thread.title}
-                            </span>
-                            {rowOriginalTitle && (
-                              <span
-                                className="truncate text-[11.5px] font-normal"
-                                style={{
-                                  color: active
-                                    ? "var(--text-secondary-on-active)"
-                                    : "var(--text-secondary)",
-                                }}
-                              >
-                                ({rowOriginalTitle})
-                              </span>
-                            )}
-                            {thread.is_hidden && (
-                          <span
-                            className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
-                            style={{
-                              background: active ? "rgba(255,255,255,0.2)" : "var(--accent-soft)",
-                              color: active ? "var(--text-on-active)" : "var(--accent)",
-                            }}
-                          >
-                            {isLockedHiddenRow ? (
-                              <Lock className="h-2.5 w-2.5" />
-                            ) : (
-                              <EyeOff className="h-2.5 w-2.5" />
-                            )}
-                            {t("hiddenBadge")}
-                          </span>
-                        )}
-                        {thread.is_low_priority && !thread.is_hidden && folder === "all" && (
-                          <span
-                            className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
-                            style={{
-                              background: active ? "rgba(255,255,255,0.2)" : "var(--bg-surface)",
-                              color: active ? "var(--text-on-active)" : "var(--text-secondary)",
-                            }}
-                          >
-                            {t("lowPriorityBadge")}
-                          </span>
-                        )}
-                        {thread.is_archived && folder !== "archived" && (
-                          <span
-                            className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
-                            style={{
-                              background: active ? "rgba(255,255,255,0.2)" : "var(--bg-surface)",
-                              color: active ? "var(--text-on-active)" : "var(--text-secondary)",
-                            }}
-                          >
-                            {t("archivedBadge")}
-                          </span>
-                        )}
-                        {(labelsByThreadId.get(thread.id) ?? []).slice(0, 2).map((lbl) => (
-                          <span
-                            key={lbl.id}
-                            title={lbl.name}
-                            className="inline-flex max-w-[78px] shrink-0 items-center gap-0.5 truncate rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
-                            style={{
-                              background: active
-                                ? "rgba(255,255,255,0.2)"
-                                : lbl.color
-                                  ? `${lbl.color}22`
-                                  : "var(--accent-soft)",
-                              color: active
-                                ? "var(--text-on-active)"
-                                : lbl.color || "var(--accent)",
-                            }}
-                          >
-                            <Tag className="h-2.5 w-2.5 shrink-0" />
-                            <span className="truncate">{lbl.name}</span>
-                          </span>
-                        ))}
-                          </span>
-                        );
-                      })()}
-                      <div
-                        className="flex shrink-0 items-center gap-1 text-xs"
-                        style={{
-                          color: active ? "var(--text-secondary-on-active)" : "var(--text-secondary)",
-                        }}
-                      >
-                        {threadMuted && <BellOff className="h-3 w-3 opacity-75" />}
-                        {thread.is_pinned && <Pin className="h-3 w-3 opacity-80" />}
-                        {hasSendingOutbox && !hasFailedOutbox && (
-                          <span title={t("sendingStatus")} className="inline-flex items-center">
-                            <Loader2 className="h-3 w-3 animate-spin opacity-80" />
-                          </span>
-                        )}
-                        {thread.last_ts > 0 &&
-                          thread.last_preview.startsWith("Bạn:") &&
-                          !unread &&
-                          !hasFailedOutbox &&
-                          !hasSendingOutbox && (
-                            thread.kind === "cloud" || (thread.peer_read_ts ?? 0) >= thread.last_ts ? (
-                              <span title={t("youSeenStatus")} className="inline-flex items-center">
-                                <CheckCheck
-                                  className="h-3.5 w-3.5"
-                                  style={{ color: active ? "var(--text-on-active)" : "var(--accent)" }}
-                                />
-                              </span>
-                            ) : (
-                              <span title={t("youSentStatus")} className="inline-flex items-center">
-                                <Check className="h-3 w-3 opacity-80" />
-                              </span>
-                            )
-                          )}
-                        {!isLockedHiddenRow && thread.last_ts > 0 && (
-                          <span>{formatThreadTime(thread.last_ts, lang)}</span>
-                        )}
-                      </div>
-                    </div>
-                    <div className="mt-0.5 flex items-center justify-between gap-2">
-                      {(() => {
-                        const typingLabel = isLockedHiddenRow ? "" : formatTypingForThread(thread);
-                        return (
-                          <span
-                            className={`truncate text-[13.5px] ${
-                              isLockedHiddenRow
-                                ? "italic"
-                                : typingLabel
-                                  ? "font-medium italic"
-                                  : unread
-                                    ? "font-medium"
-                                    : ""
-                            }`}
-                            style={{
-                              color: typingLabel
-                                ? active
-                                  ? "var(--text-on-active)"
-                                  : "var(--accent)"
-                                : active
-                                  ? "var(--text-secondary-on-active)"
-                                  : unread
-                                    ? "var(--text-primary)"
-                                    : "var(--text-secondary)",
-                            }}
-                          >
-                            {isLockedHiddenRow ? (
-                              lockedHiddenPreview
-                            ) : typingLabel ? (
-                              typingLabel
-                            ) : hasFailedOutbox ? (
-                              <>
-                                <span
-                                  style={{
-                                    color: active ? "var(--text-on-active)" : "var(--danger-text)",
-                                    fontWeight: 600,
-                                  }}
-                                >
-                                  {t("sendFailedPrefix")}{" "}
-                                </span>
-                                {failedPreviewText || formatTezaAppPreview(thread.last_preview) || fallbackPreview}
-                              </>
-                            ) : draftText && !active ? (
-                              <>
-                                <span style={{ color: "var(--danger-text)", fontWeight: 600 }}>
-                                  {t("draftPrefix")}{" "}
-                                </span>
-                                {draftText}
-                              </>
-                            ) : (
-                              formatTezaAppPreview(thread.last_preview) || fallbackPreview
-                            )}
-                          </span>
-                        );
-                      })()}
-                      <div className="flex shrink-0 items-center gap-1">
-                        {hasFailedOutbox && (
-                          <span
-                            title={t("threadFailedMessagesTooltip", { count: outboxSummary.failedCount })}
-                            className="inline-flex items-center gap-0.5 rounded-full bg-rose-600 px-1.5 py-0.5 text-[11px] font-bold text-white"
-                          >
-                            <AlertCircle className="h-3 w-3" />
-                            {outboxSummary.failedCount > 1 && <span>{outboxSummary.failedCount}</span>}
-                          </span>
-                        )}
-                        {unread && (
-                          <span
-                            className="shrink-0 rounded-full px-1.5 py-0.5 text-xs font-bold"
-                            style={{
-                              background: active
-                                ? "rgba(255,255,255,0.2)"
-                                : threadMuted
-                                  ? "var(--chip-bg)"
-                                  : "var(--accent)",
-                              color: active
-                                ? "var(--text-on-active)"
-                                : threadMuted
-                                  ? "var(--text-secondary)"
-                                  : "var(--text-on-accent)",
-                            }}
-                          >
-                            {thread.unread_count > 99 ? "99+" : thread.unread_count}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </button>
-                </div>
-              );
-            })
-          )}
-          {visibleThreads.length > threadRenderLimit && layout.mode !== "compact" && (
-            <button
-              type="button"
-              onClick={() => setThreadRenderLimit((prev) => prev + 100)}
-              className="hover-surface mt-1 w-full rounded-xl py-2 text-center text-xs font-medium transition"
-              style={{ color: "var(--accent)" }}
-            >
-              {t("loadMoreThreads", { count: visibleThreads.length - threadRenderLimit })}
-            </button>
-          )}
-          {sidebarMutualGroups.length > 0 && layout.mode !== "compact" && (
-            <div className="mt-2 pt-2" style={{ borderTop: "1px solid var(--border-subtle)" }}>
-              <div
-                className="mb-1 flex items-center gap-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                <Users className="h-3 w-3 shrink-0" />
-                <span>
-                  {lang === "en" ? "Mutual groups" : lang === "ko" ? "공통 그룹" : "Nhóm chung"}
-                </span>
-              </div>
-              {sidebarMutualGroups.map((entry) => {
-                const group = entry.thread;
-                const active = !aiChatOpen && !contactsOpen && group.id === selectedId;
-                const { primary: groupPrimary, secondary: groupSecondary } =
-                  formatDisplayNameWithOriginal(group.title, group.alias, group.original_name);
-                const memberText = entry.memberNames.slice(0, 3).join(", ");
-                return (
-                  <button
-                    key={`sidebar-mutual-${group.id}`}
-                    type="button"
-                    onClick={() => {
-                      selectAndRevealThread(group.id);
-                      if (layout.mode === "single") setMobilePane("chat");
-                    }}
-                    className={`tf-row mb-0.5 flex w-full items-center gap-3 rounded-xl px-2.5 text-left transition ${
-                      active ? "" : "hover-surface"
-                    }`}
-                    style={{
-                      paddingBlock: "var(--row-py)",
-                      background: active ? "var(--bg-active)" : undefined,
-                      color: active ? "var(--text-on-active)" : "var(--text-primary)",
-                    }}
-                  >
-                    <ThreadAvatar
-                      avatar={group.avatar}
-                      title={groupPrimary || group.title}
-                      kind="group"
-                      size="md"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className="list-title-text truncate font-semibold"
-                          style={{
-                            color: active ? "var(--text-on-active)" : "var(--list-title)",
-                          }}
-                        >
-                          {groupPrimary || group.title}
-                        </span>
-                        {groupSecondary && (
-                          <span
-                            className="truncate text-[11.5px] font-normal"
-                            style={{
-                              color: active
-                                ? "var(--text-secondary-on-active)"
-                                : "var(--text-secondary)",
-                            }}
-                          >
-                            ({groupSecondary})
-                          </span>
-                        )}
-                        <span
-                          className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
-                          style={{
-                            background: active ? "rgba(255,255,255,0.2)" : "var(--accent-soft)",
-                            color: active ? "var(--text-on-active)" : "var(--accent)",
-                          }}
-                        >
-                          {lang === "en" ? "Mutual" : lang === "ko" ? "공통" : "Nhóm chung"}
-                        </span>
-                      </div>
-                      <div
-                        className="mt-0.5 truncate text-[12.5px]"
-                        style={{
-                          color: active
-                            ? "var(--text-secondary-on-active)"
-                            : "var(--text-secondary)",
-                        }}
-                      >
-                        {lang === "en"
-                          ? `With ${memberText}`
-                          : lang === "ko"
-                            ? `${memberText} 참여`
-                            : `Có ${memberText}`}
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-        <PhoneSyncSidebarPill
-          syncStatus={phoneSyncStatus}
-          relinkProgress={phoneRelinkProgress}
-          sawActiveSync={phoneSyncSawActive}
-          dismissedKey={phoneSyncPillDismissedKey}
-          onDismiss={(key) => setPhoneSyncPillDismissedKey(key)}
-          onOpenModal={() => {
-            setPhoneSyncPostLoginBanner(false);
-            setPhoneSyncModalOpen(true);
-          }}
-          onCancelSync={() => {
-            void bridge
-              .phoneSyncCancel()
-              .then((st) => setPhoneSyncStatus(st))
-              .catch(showError);
-          }}
-        />
-      </section>
-      )}
-
-      {!isPopoutMode && layout.mode === "full" && (
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          title={t("resizeThreadsTitle")}
-          onPointerDown={(e) => {
-            e.preventDefault();
-            sidebarDragCleanupRef.current?.();
-            const startX = e.clientX;
-            const startW = sidebarWidth;
-            const onMove = (ev: PointerEvent) => {
-              const rawW = startW + (ev.clientX - startX);
-              const next = Math.min(440, Math.max(240, rawW));
-              setSidebarWidth(next);
-            };
-            const cleanup = () => {
-              window.removeEventListener("pointermove", onMove);
-              window.removeEventListener("pointerup", onUp);
-              window.removeEventListener("pointercancel", onCancel);
-              if (sidebarDragCleanupRef.current === cleanup) {
-                sidebarDragCleanupRef.current = null;
-              }
-            };
-            const onUp = (ev: PointerEvent) => {
-              const rawW = startW + (ev.clientX - startX);
-              const finalW = Math.min(440, Math.max(240, rawW));
-              setSidebarWidth(finalW);
-              localStorage.setItem("litechat.sidebarWidth", String(finalW));
-              cleanup();
-            };
-            const onCancel = () => {
-              cleanup();
-            };
-            sidebarDragCleanupRef.current = cleanup;
-            window.addEventListener("pointermove", onMove);
-            window.addEventListener("pointerup", onUp);
-            window.addEventListener("pointercancel", onCancel);
-          }}
-          className="relative z-20 w-1.5 shrink-0 cursor-col-resize transition-colors hover:bg-sky-500/35"
-          style={{ background: "var(--bg-sidebar)", borderRight: "1px solid var(--border-subtle)" }}
-        />
-      )}
+      <ThreadSidebar
+        isPopoutMode={isPopoutMode}
+        layout={layout}
+        mobilePane={mobilePane}
+        sidebarWidth={sidebarWidth}
+        setSidebarWidth={setSidebarWidth}
+        sidebarDragCleanupRef={sidebarDragCleanupRef}
+        sidebarListRef={sidebarListRef}
+        aiBackgroundBanner={aiBackgroundBanner}
+        isHiddenListVisible={isHiddenListVisible}
+        folder={folder}
+        setFolder={setFolder}
+        folderUnreadOnly={folderUnreadOnly}
+        setFolderUnreadOnly={setFolderUnreadOnly}
+        canFilterCurrentFolderUnread={canFilterCurrentFolderUnread}
+        activeFolderUnreadCount={activeFolderUnreadCount}
+        customFolders={customFolders}
+        threads={threads}
+        visibleThreads={visibleThreads}
+        archivedThreads={archivedThreads}
+        archivedUnread={archivedUnread}
+        hiddenThreads={hiddenThreads}
+        hasHiddenPin={hasHiddenPin}
+        hiddenPinSearchMatched={hiddenPinSearchMatched}
+        hiddenBuiltInFolders={hiddenBuiltInFolders}
+        lastBuiltInFolderRef={lastBuiltInFolderRef}
+        prevFolderKeyRef={prevFolderKeyRef}
+        categoryDropdownOpen={categoryDropdownOpen}
+        setCategoryDropdownOpen={setCategoryDropdownOpen}
+        renderFolderIcon={renderFolderIcon}
+        handleRailFolderClick={handleRailFolderClick}
+        setUnreadFilterPreservedId={setUnreadFilterPreservedId}
+        setEditingFolder={setEditingFolder}
+        setFolderModalOpen={setFolderModalOpen}
+        setThreadMenu={setThreadMenu}
+        setFolderMenu={setFolderMenu}
+        filterText={filterText}
+        setFilterText={setFilterText}
+        setQuickSearchOpen={setQuickSearchOpen}
+        setFindUserInitialPhone={setFindUserInitialPhone}
+        setFindUserOpen={setFindUserOpen}
+        setJoinGroupInitialLink={setJoinGroupInitialLink}
+        setJoinGroupLinkOpen={setJoinGroupLinkOpen}
+        setCreateGroupOpen={setCreateGroupOpen}
+        setFriendRequestsOpen={setFriendRequestsOpen}
+        pendingFriendRequestsCount={pendingFriendRequestsCount}
+        syncing={syncing}
+        syncRemoteThreads={syncRemoteThreads}
+        handleLockHiddenChatsAgain={handleLockHiddenChatsAgain}
+        setHiddenListUnlocked={setHiddenListUnlocked}
+        setHiddenPinModal={setHiddenPinModal}
+        showTezaAiCard={showTezaAiCard}
+        aiChatOpen={aiChatOpen}
+        contactsOpen={contactsOpen}
+        aiConfig={aiConfig}
+        aiIsStreaming={aiIsStreaming}
+        pendingAiApprovals={pendingAiApprovals}
+        aiUnreadCompletedCount={aiUnreadCompletedCount}
+        handleOpenAiChat={handleOpenAiChat}
+        selectedId={selectedId}
+        outboxByThread={outboxByThread}
+        draftsByThread={draftsByThread}
+        labelsByThreadId={labelsByThreadId}
+        muteTickNow={muteTickNow}
+        threadRenderLimit={threadRenderLimit}
+        setThreadRenderLimit={setThreadRenderLimit}
+        sidebarMutualGroups={sidebarMutualGroups}
+        formatTypingForThread={formatTypingForThread}
+        handleRequestOpenHiddenThread={handleRequestOpenHiddenThread}
+        selectAndRevealThread={selectAndRevealThread}
+        setMobilePane={setMobilePane}
+        setProfileUid={setProfileUid}
+        phoneSyncStatus={phoneSyncStatus}
+        phoneRelinkProgress={phoneRelinkProgress}
+        phoneSyncSawActive={phoneSyncSawActive}
+        phoneSyncPillDismissedKey={phoneSyncPillDismissedKey}
+        setPhoneSyncPillDismissedKey={setPhoneSyncPillDismissedKey}
+        setPhoneSyncPostLoginBanner={setPhoneSyncPostLoginBanner}
+        setPhoneSyncModalOpen={setPhoneSyncModalOpen}
+        setPhoneSyncStatus={setPhoneSyncStatus}
+        showError={showError}
+      />
 
       <main
         className={`@container relative z-10 min-w-0 flex-1 flex-col ${
@@ -17815,6 +16298,27 @@ export default function App({
                             >
                               ({headerOriginalTitle})
                             </span>
+                          )}
+                          {activeThread.kind === "direct" && (
+                            <button
+                              type="button"
+                              data-testid="chat-header-alias-btn"
+                              onClick={() =>
+                                setAliasModalTarget({
+                                  uid: activeThread.id,
+                                  title: activeThread.title,
+                                  alias: activeThread.alias,
+                                  originalName: activeThread.original_name,
+                                  avatar: activeThread.avatar,
+                                })
+                              }
+                              title={t("contactAliasEditBtn")}
+                              aria-label={t("contactAliasEditBtn")}
+                              className="hover-menu shrink-0 rounded-md p-1 opacity-60 transition hover:opacity-100"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
                           )}
                           {activeThread.is_hidden && (
                             <button
@@ -19251,6 +17755,7 @@ export default function App({
                 onOpenContactCard={
                   activeThread.kind !== "cloud" ? () => setSendContactCardOpen(true) : undefined
                 }
+                onOpenBankAccount={!effectiveLocked ? () => setSendBankAccountOpen(true) : undefined}
                 onOpenPoll={
                   activeThread.kind === "group" || /^g\d+/i.test(activeThread.id)
                     ? () => setCreatePollOpen(true)
@@ -19367,2396 +17872,239 @@ export default function App({
         return panelNode;
       })()}
 
-      {drawerOpen && activeThread && !aiChatOpen && (() => {
-        const effectiveDrawerWidth = clampDrawerWidth(
-          drawerWidth,
-          windowWidth,
-          layout.autoCompactDrawer,
-        );
-        const startDrawerResize = (e: React.PointerEvent) => {
-          e.preventDefault();
-          drawerDragCleanupRef.current?.();
-          const startX = e.clientX;
-          const startW = effectiveDrawerWidth;
-          const isCompact = layout.autoCompactDrawer;
-          const prevUserSelect = document.body.style.userSelect;
-          const prevCursor = document.body.style.cursor;
-          document.body.style.userSelect = "none";
-          document.body.style.cursor = "col-resize";
-          const onMove = (ev: PointerEvent) => {
-            const rawW = startW + (startX - ev.clientX);
-            const next = clampDrawerWidth(rawW, window.innerWidth, isCompact);
-            setDrawerWidth(next);
-          };
-          const cleanup = () => {
-            window.removeEventListener("pointermove", onMove);
-            window.removeEventListener("pointerup", onUp);
-            window.removeEventListener("pointercancel", onCancel);
-            document.body.style.userSelect = prevUserSelect;
-            document.body.style.cursor = prevCursor;
-            if (drawerDragCleanupRef.current === cleanup) {
-              drawerDragCleanupRef.current = null;
-            }
-          };
-          const onUp = (ev: PointerEvent) => {
-            const rawW = startW + (startX - ev.clientX);
-            const finalW = clampDrawerWidth(rawW, window.innerWidth, isCompact);
-            setDrawerWidth(finalW);
-            localStorage.setItem(DRAWER_WIDTH_STORAGE_KEY, String(finalW));
-            cleanup();
-          };
-          const onCancel = () => {
-            cleanup();
-          };
-          drawerDragCleanupRef.current = cleanup;
-          window.addEventListener("pointermove", onMove);
-          window.addEventListener("pointerup", onUp);
-          window.addEventListener("pointercancel", onCancel);
-        };
-        const resetDrawerWidth = () => {
-          setDrawerWidth(DRAWER_DEFAULT_WIDTH);
-          localStorage.setItem(DRAWER_WIDTH_STORAGE_KEY, String(DRAWER_DEFAULT_WIDTH));
-        };
-        const handleCopyDrawerId = () => {
-          void copyTextReliable(activeThread.id)
-            .then(() => {
-              setDrawerIdCopied(true);
-              if (drawerIdCopiedTimerRef.current !== null) {
-                window.clearTimeout(drawerIdCopiedTimerRef.current);
-              }
-              drawerIdCopiedTimerRef.current = window.setTimeout(() => {
-                drawerIdCopiedTimerRef.current = null;
-                setDrawerIdCopied(false);
-              }, 1600);
-            })
-            .catch(showError);
-        };
-        const membersSectionExpanded =
-          drawerMembersOpen || Boolean(kickTarget && kickTarget.groupId === activeThread.id);
-        const pendingMiniAppsCount =
-          groupMiniAppOverview?.group_id === activeThread.id
-            ? (groupMiniAppOverview.bindings ?? []).filter(
-                (b) => b.status !== "approved" && b.status !== "rejected" && b.status !== "revoked",
-              ).length
-            : 0;
-        return (
-        <>
-          {layout.autoCompactDrawer && (
-            <div
-              className="fixed inset-0 z-20 bg-black/40"
-              onClick={() => setDrawerOpen(false)}
-            />
-          )}
-          {!layout.autoCompactDrawer && (
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              data-testid="right-drawer-resize-handle"
-              title={t("resizeDrawerTitle")}
-              onPointerDown={startDrawerResize}
-              onDoubleClick={resetDrawerWidth}
-              className="relative z-20 w-1.5 shrink-0 cursor-col-resize transition-colors hover:bg-sky-500/35"
-              style={{
-                background: "var(--bg-panel-solid)",
-                borderLeft: "1px solid var(--border-subtle)",
-              }}
-            />
-          )}
-          <aside
-            data-testid="right-info-drawer"
-            className={
-              layout.autoCompactDrawer
-                ? `teza-anim-slide-right fixed inset-y-0 right-0 z-30 flex max-w-[90vw] shrink-0 flex-col overflow-hidden shadow-2xl ${activeDrawerFrame ? "p-4" : ""}`
-                : `static z-10 flex shrink-0 flex-col overflow-hidden ${activeDrawerFrame ? "p-4" : ""}`
-            }
-            style={{
-              width: `${effectiveDrawerWidth}px`,
-              background: "var(--bg-panel-solid)",
-              ...(layout.autoCompactDrawer
-                ? { borderLeft: "1px solid var(--border-subtle)" }
-                : undefined),
-            }}
-          >
-            {layout.autoCompactDrawer && (
-              <div
-                role="separator"
-                aria-orientation="vertical"
-                data-testid="right-drawer-resize-handle"
-                title={t("resizeDrawerTitle")}
-                onPointerDown={startDrawerResize}
-                onDoubleClick={resetDrawerWidth}
-                className="absolute inset-y-0 left-0 z-40 w-1.5 cursor-col-resize transition-colors hover:bg-sky-500/35"
-              />
-            )}
-          {activeDrawerFrame?.kind === "profile" ? (
-            <Suspense
-              fallback={
-                <div
-                  className="flex flex-1 items-center justify-center text-xs"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                </div>
-              }
-            >
-              <UserProfileModal
-                variant="drawer"
-                userId={activeDrawerFrame.userId}
-                isLocked={effectiveLocked}
-                initialProfile={activeDrawerFrame.initialProfile ?? null}
-                tezaStatus={getTezaPeerStatus(activeDrawerFrame.userId)}
-                onClose={() => setDrawerStack((prev) => popDrawerFrame(prev))}
-                onCloseDrawer={() => setDrawerOpen(false)}
-                onOpenMutualGroups={(uid, displayName, groups) =>
-                  setDrawerStack((prev) =>
-                    pushDrawerFrame(prev, {
-                      kind: "mutual_groups",
-                      userId: uid,
-                      displayName,
-                      groups,
-                    }),
-                  )
-                }
-                onOpenImage={openLightboxForUrl}
-                onOpenGroup={handleOpenMutualGroup}
-                onStartChat={handleStartChatFromProfile}
-                onRelationshipChanged={handleRelationshipChanged}
-                onProfileUpdated={handleSelfProfileUpdated}
-              />
-            </Suspense>
-          ) : activeDrawerFrame?.kind === "mutual_groups" ? (
-            <div
-              data-testid="drawer-mutual-groups-view"
-              className="teza-anim-slide-right flex min-h-0 flex-1 flex-col overflow-hidden"
-            >
-              <div
-                className="mb-3 flex shrink-0 items-center justify-between gap-2 pb-2.5"
-                style={{ borderBottom: "1px solid var(--border-subtle)" }}
-              >
-                <button
-                  type="button"
-                  data-testid="drawer-stack-back-btn"
-                  onClick={() => setDrawerStack((prev) => popDrawerFrame(prev))}
-                  className="hover-menu inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-semibold transition"
-                  style={{ color: "var(--text-primary)" }}
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                  <span>{t("drawerBackBtn")}</span>
-                </button>
-                <span
-                  className="truncate text-[12px] font-semibold uppercase tracking-wider"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  {t("drawerMutualGroupsHeader", {
-                    count: activeDrawerFrame.groups.length,
-                  })}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setDrawerOpen(false)}
-                  className="hover-menu rounded-lg p-1"
-                  style={{ color: "var(--text-secondary)" }}
-                  title={t("close")}
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              <div className="mb-2 flex items-center gap-1.5 px-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-                <Users className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate font-medium">{activeDrawerFrame.displayName}</span>
-              </div>
-              <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
-                {activeDrawerFrame.groups.length === 0 ? (
-                  <div className="py-6 text-center text-xs opacity-65">{t("noMutualGroups")}</div>
-                ) : (
-                  activeDrawerFrame.groups.map((g) => (
-                    <button
-                      key={g.id}
-                      type="button"
-                      onClick={() => {
-                        handleOpenMutualGroup({ id: g.id, title: g.title, avatar: g.avatar });
-                        setDrawerStack([]);
-                      }}
-                      className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition"
-                      style={{ background: "var(--bg-surface)" }}
-                    >
-                      <ThreadAvatar avatar={g.avatar} title={g.title} kind="group" size="sm" />
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-[13px] font-medium">{g.title}</div>
-                        {g.total_members !== null && (
-                          <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                            {t("groupMembersCount", { count: g.total_members })}
-                          </div>
-                        )}
-                      </div>
-                    </button>
-                  ))
-                )}
-              </div>
-            </div>
-          ) : (
-            <>
-          <div
-            className="flex shrink-0 items-center justify-between px-4 py-2.5"
-            style={{ borderBottom: "1px solid var(--border-subtle)" }}
-          >
-            <h3
-              className="text-[12.5px] font-semibold uppercase tracking-wider"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              {t("drawerTitle")}
-            </h3>
-            <button
-              type="button"
-              onClick={() => setDrawerOpen(false)}
-              className="hover-menu rounded-lg p-1"
-              style={{ color: "var(--text-secondary)" }}
-              title={t("close")}
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-
-          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3.5">
-            <div className="flex flex-col items-center text-center">
-              {activeThread.kind === "direct" ? (
-                <button
-                  type="button"
-                  onClick={() => pushDrawerProfile(activeThread.id)}
-                  title={t("lookupProfile")}
-                  className="rounded-full transition hover:opacity-85"
-                >
-                  <ThreadAvatar
-                    avatar={activeThread.avatar}
-                    title={activeThread.title}
-                    kind={activeThread.kind}
-                    size="lg"
-                    userId={activeThread.id}
-                  />
-                </button>
-              ) : (
-                <ThreadAvatar
-                  avatar={activeThread.avatar}
-                  title={activeThread.title}
-                  kind={activeThread.kind}
-                  size="lg"
-                />
-              )}
-              {aliasEditing && activeThread.kind === "direct" ? (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void handleSaveAlias();
-                  }}
-                  className="mt-2 flex w-full items-center gap-1.5"
-                >
-                  <input
-                    value={aliasDraft}
-                    onChange={(e) => setAliasDraft(e.target.value)}
-                    placeholder={t("contactAliasPlaceholder")}
-                    disabled={aliasSaving}
-                    autoFocus
-                    className="min-w-0 flex-1 rounded-lg px-2.5 py-1 text-xs outline-none"
-                    style={{
-                      background: "var(--bg-surface)",
-                      border: "1px solid var(--border-subtle)",
-                      color: "var(--text-primary)",
-                    }}
-                  />
-                  <button
-                    type="submit"
-                    disabled={aliasSaving}
-                    className="rounded-lg px-2 py-1 text-xs font-semibold transition hover:opacity-85 disabled:opacity-50"
-                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                  >
-                    {aliasSaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={aliasSaving}
-                    onClick={() => setAliasEditing(false)}
-                    className="rounded-lg p-1 text-xs transition hover:opacity-85"
-                    style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </form>
-              ) : (
-                (() => {
-                  const { primary: drawerPrimaryTitle, secondary: drawerOriginalTitle } =
-                    formatDisplayNameWithOriginal(
-                      activeThread.title,
-                      activeThread.alias,
-                      activeThread.original_name,
-                    );
-                  return (
-                    <div className="mt-2 flex flex-col items-center">
-                      <div className="flex items-center justify-center gap-1.5">
-                        <div className="text-[15.5px] font-semibold leading-snug">
-                          {drawerPrimaryTitle || activeThread.title}
-                        </div>
-                        {activeThread.kind === "direct" && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setAliasDraft(activeThread.alias || activeThread.title);
-                              setAliasEditing(true);
-                            }}
-                            title={t("contactAliasEditBtn")}
-                            aria-label={t("contactAliasEditBtn")}
-                            className="hover-menu rounded-md p-1 transition"
-                            style={{ color: "var(--text-secondary)" }}
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </div>
-                      {drawerOriginalTitle && (
-                        <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                          ({drawerOriginalTitle})
-                        </div>
-                      )}
-                    </div>
-                  );
-                })()
-              )}
-              {(() => {
-                const drawerPresence =
-                  activeThread.kind === "direct" ? onlineByUid[activeThread.id] : undefined;
-                const drawerPresenceLabel = drawerPresence
-                  ? formatOnlinePresence(
-                      drawerPresence.is_online,
-                      drawerPresence.last_online_ts,
-                      lang,
-                    )
-                  : "";
-                return (
-                  <div
-                    className="mt-0.5 flex items-center justify-center gap-1.5 text-[12.5px]"
-                    style={{
-                      color:
-                        activeThread.kind === "direct" && drawerPresence?.is_online
-                          ? "var(--status-success-text)"
-                          : "var(--text-secondary)",
-                    }}
-                  >
-                    {activeThread.kind === "group" ? (
-                      activeThreadDetails?.total_members ? (
-                        t("groupMembersLine", { count: activeThreadDetails.total_members })
-                      ) : (
-                        t("groupChatLabel")
-                      )
-                    ) : activeThread.kind === "cloud" ? (
-                      t("myCloudShort")
-                    ) : drawerPresenceLabel ? (
-                      <>
-                        {drawerPresence?.is_online && (
-                          <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
-                        )}
-                        <span>{drawerPresenceLabel}</span>
-                      </>
-                    ) : (
-                      t("directChatLabel")
-                    )}
-                  </div>
-                );
-              })()}
-              <div className="mt-1.5 flex flex-wrap items-center justify-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleCopyDrawerId}
-                  title={t("drawerCopyIdTitle")}
-                  className="hover-menu inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-[11px] transition"
-                  style={{
-                    background: "var(--bg-surface)",
-                    color: drawerIdCopied ? "var(--status-success-text)" : "var(--text-secondary)",
-                    border: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <span className="truncate font-mono">
-                    {drawerIdCopied ? t("drawerIdCopied") : `ID: ${activeThread.id}`}
-                  </span>
-                  {drawerIdCopied ? (
-                    <Check className="h-3 w-3 shrink-0" />
-                  ) : (
-                    <Copy className="h-3 w-3 shrink-0 opacity-70" />
-                  )}
-                </button>
-                {activeThread.kind === "direct" && (
-                  <button
-                    type="button"
-                    onClick={() => pushDrawerProfile(activeThread.id)}
-                    className="hover-menu inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition"
-                    style={{
-                      background: "var(--accent-soft)",
-                      color: "var(--accent)",
-                    }}
-                  >
-                    <User className="h-3 w-3 shrink-0" />
-                    <span>{t("lookupProfile")}</span>
-                  </button>
-                )}
-              </div>
-
-              <div
-                className={`mt-3 grid w-full ${activeThread.kind === "cloud" ? "grid-cols-2" : "grid-cols-4"} gap-1.5 text-xs`}
-              >
-                <button
-                  type="button"
-                  onClick={() => void handleTogglePin(activeThread)}
-                  className="hover-surface flex flex-col items-center gap-1 rounded-xl py-2 transition"
-                  style={{
-                    background: "var(--bg-surface)",
-                    border: "1px solid var(--border-subtle)",
-                    color: activeThread.is_pinned ? "var(--accent)" : "var(--text-secondary)",
-                  }}
-                >
-                  {activeThread.is_pinned ? <PinOff className="h-4 w-4" /> : <Pin className="h-4 w-4" />}
-                  <span className="truncate text-[11px]">
-                    {activeThread.is_pinned ? t("unpinShort") : t("pinShort")}
-                  </span>
-                </button>
-                {activeThread.kind !== "cloud" && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (isThreadCurrentlyMuted(activeThread)) {
-                        void handleToggleMute(activeThread);
-                      } else {
-                        setDrawerMuteOpen((v) => !v);
-                      }
-                    }}
-                    className="hover-surface flex flex-col items-center gap-1 rounded-xl py-2 transition"
-                    style={{
-                      background: "var(--bg-surface)",
-                      border: "1px solid var(--border-subtle)",
-                      color: isThreadCurrentlyMuted(activeThread)
-                        ? "var(--status-warn-text)"
-                        : "var(--text-secondary)",
-                    }}
-                  >
-                    {isThreadCurrentlyMuted(activeThread) ? (
-                      <Bell className="h-4 w-4" />
-                    ) : (
-                      <BellOff className="h-4 w-4" />
-                    )}
-                    <span className="truncate text-[11px]">
-                      {isThreadCurrentlyMuted(activeThread)
-                        ? formatMuteUntil(activeThread.muted_until_ts)
-                          ? t("unmuteUntilShort", {
-                              time: formatMuteUntil(activeThread.muted_until_ts) ?? "",
-                            })
-                          : t("unmuteShort")
-                        : t("muteShort")}
-                    </span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() =>
-                    void (activeThread.unread_count > 0
-                      ? handleMarkRead(activeThread)
-                      : handleMarkUnread(activeThread))
-                  }
-                  className="hover-surface flex flex-col items-center gap-1 rounded-xl py-2 transition"
-                  style={{
-                    background: "var(--bg-surface)",
-                    border: "1px solid var(--border-subtle)",
-                    color: activeThread.unread_count > 0 ? "var(--accent)" : "var(--text-secondary)",
-                  }}
-                >
-                  {activeThread.unread_count > 0 ? (
-                    <>
-                      <CheckCheck className="h-4 w-4" />
-                      <span className="truncate text-[11px]">{t("readShort")}</span>
-                    </>
-                  ) : (
-                    <>
-                      <MessageSquare className="h-4 w-4" />
-                      <span className="truncate text-[11px]">{t("unreadShort")}</span>
-                    </>
-                  )}
-                </button>
-                {activeThread.kind !== "cloud" && (
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleArchive(activeThread, !activeThread.is_archived)}
-                    className="hover-surface flex flex-col items-center gap-1 rounded-xl py-2 transition"
-                    style={{
-                      background: "var(--bg-surface)",
-                      border: "1px solid var(--border-subtle)",
-                      color: activeThread.is_archived ? "var(--accent)" : "var(--text-secondary)",
-                    }}
-                  >
-                    {activeThread.is_archived ? (
-                      <>
-                        <ArchiveRestore className="h-4 w-4" />
-                        <span className="truncate text-[11px]">{t("unarchiveShort")}</span>
-                      </>
-                    ) : (
-                      <>
-                        <Archive className="h-4 w-4" />
-                        <span className="truncate text-[11px]">{t("archiveShort")}</span>
-                      </>
-                    )}
-                  </button>
-                )}
-              </div>
-
-              {activeThread.kind !== "cloud" && drawerMuteOpen && !isThreadCurrentlyMuted(activeThread) && (
-                <div
-                  className="mt-2 w-full rounded-xl p-2 text-left"
-                  style={{ background: "var(--bg-surface)", border: "1px solid var(--border-subtle)" }}
-                >
-                  <div className="mb-1.5 text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
-                    {t("muteDurationTitle")}
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {[
-                      { label: t("mute1h"), secs: 3600 },
-                      { label: t("mute4h"), secs: 14400 },
-                      { label: t("mute8h"), secs: 28800 },
-                      { label: t("mute24h"), secs: 86400 },
-                      { label: t("muteForever"), secs: undefined },
-                    ].map((opt) => (
-                      <button
-                        key={opt.label}
-                        type="button"
-                        onClick={() => void handleToggleMute(activeThread, opt.secs)}
-                        className="hover-menu rounded-lg px-2 py-1 text-[11.5px] font-medium transition"
-                        style={{
-                          background: "var(--bg-sidebar)",
-                          color: "var(--text-primary)",
-                        }}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <section
-              data-testid="drawer-media-section"
-              className="rounded-xl p-3"
-              style={{
-                background: "var(--bg-surface)",
-                border: "1px solid var(--border-subtle)",
-              }}
-            >
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <ImageIcon className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
-                  <span className="truncate text-[12.5px] font-semibold">
-                    {t("drawerMediaSectionTitle")}
-                  </span>
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMediaHubInitialThreadId(activeThread.id);
-                      setMediaHubOpen(true);
-                    }}
-                    title={t("mediaHubTitle")}
-                    className="hover-menu rounded-md px-1.5 py-0.5 text-[11px] font-medium transition"
-                    style={{ color: "var(--accent)" }}
-                  >
-                    {t("drawerOpenMediaHubBtn")}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setThreadCleanupOpen((v) => !v)}
-                    title={t("drawerThreadCleanupBtn")}
-                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold transition hover:opacity-90"
-                    style={{
-                      background: threadCleanupOpen ? "var(--danger-bg)" : "transparent",
-                      color: "var(--danger-text)",
-                    }}
-                  >
-                    <Trash2 className="h-3 w-3" />
-                    <span>{t("drawerThreadCleanupBtn")}</span>
-                  </button>
-                </div>
-              </div>
-
-              {(threadCleanupOpen ||
-                (activeThreadStorageUsage && activeThreadStorageUsage.total_bytes > 0)) && (
-                <div
-                  className="mb-2 rounded-lg px-2.5 py-1.5 text-[11px]"
-                  style={{
-                    background: "var(--bg-panel-solid)",
-                    border: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <div className="flex items-center gap-1.5" style={{ color: "var(--text-secondary)" }}>
-                    <HardDrive className="h-3 w-3 shrink-0" style={{ color: "var(--accent)" }} />
-                    <span className="truncate">
-                      {activeThreadStorageUsage && activeThreadStorageUsage.total_bytes > 0
-                        ? t("drawerThreadStorageSummary", {
-                            size: formatLocalBytes(activeThreadStorageUsage.total_bytes),
-                            count: activeThreadStorageUsage.object_count,
-                          })
-                        : t("drawerThreadStorageEmpty")}
-                    </span>
-                  </div>
-
-                  {threadCleanupOpen && (
-                    <div
-                      className="mt-2 space-y-2 border-t pt-2 text-xs"
-                      style={{ borderColor: "var(--border-subtle)" }}
-                    >
-                      <div className="space-y-1.5">
-                        <label className="flex cursor-pointer items-start gap-2">
-                          <input
-                            type="radio"
-                            name="teza-thread-cleanup-mode"
-                            checked={!threadCleanupDeleteMsgs}
-                            onChange={() => setThreadCleanupDeleteMsgs(false)}
-                            className="mt-0.5 accent-[var(--accent)]"
-                          />
-                          <div>
-                            <div className="text-[11.5px] font-semibold">
-                              {t("threadCleanupModeCacheOnly")}
-                            </div>
-                            <div className="text-[10.5px] opacity-75">
-                              {t("threadCleanupModeCacheOnlyDesc")}
-                            </div>
-                          </div>
-                        </label>
-                        <label className="flex cursor-pointer items-start gap-2">
-                          <input
-                            type="radio"
-                            name="teza-thread-cleanup-mode"
-                            checked={threadCleanupDeleteMsgs}
-                            onChange={() => setThreadCleanupDeleteMsgs(true)}
-                            className="mt-0.5 accent-[var(--accent)]"
-                          />
-                          <div>
-                            <div className="text-[11.5px] font-semibold" style={{ color: "var(--danger-text)" }}>
-                              {t("threadCleanupModeDeleteMsgs")}
-                            </div>
-                            <div className="text-[10.5px] opacity-75">
-                              {t("threadCleanupModeDeleteMsgsDesc")}
-                            </div>
-                          </div>
-                        </label>
-                      </div>
-
-                      <div className="space-y-1">
-                        <div className="text-[10.5px] font-semibold opacity-75">
-                          {t("threadCleanupKindsLabel")}
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {(
-                            [
-                              ["photo", "threadCleanupKindPhoto"],
-                              ["video", "threadCleanupKindVideo"],
-                              ["file", "threadCleanupKindFile"],
-                              ["voice", "threadCleanupKindVoice"],
-                            ] as const
-                          ).map(([k, labelKey]) => (
-                            <label
-                              key={k}
-                              className="flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11px]"
-                              style={{ background: "var(--bg-surface)" }}
-                            >
-                              <input
-                                type="checkbox"
-                                checked={threadCleanupKinds[k]}
-                                onChange={(e) =>
-                                  setThreadCleanupKinds((prev) => ({ ...prev, [k]: e.target.checked }))
-                                }
-                                className="h-3 w-3 accent-[var(--accent)]"
-                              />
-                              <span>{t(labelKey)}</span>
-                            </label>
-                          ))}
-                        </div>
-                      </div>
-
-                      <label className="flex cursor-pointer items-center gap-1.5 text-[11px]">
-                        <input
-                          type="checkbox"
-                          checked={threadCleanupIncludePinned}
-                          onChange={(e) => setThreadCleanupIncludePinned(e.target.checked)}
-                          className="h-3.5 w-3.5 accent-[var(--accent)]"
-                        />
-                        <span>{t("threadCleanupIncludePinned")}</span>
-                      </label>
-
-                      <div className="flex items-center justify-end gap-1.5 pt-1">
-                        <button
-                          type="button"
-                          disabled={threadCleanupBusy}
-                          onClick={() => setThreadCleanupOpen(false)}
-                          className="hover-menu rounded-lg px-2.5 py-1 text-[11px] font-medium"
-                        >
-                          {t("cancel")}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={
-                            threadCleanupBusy ||
-                            (!threadCleanupKinds.photo &&
-                              !threadCleanupKinds.video &&
-                              !threadCleanupKinds.file &&
-                              !threadCleanupKinds.voice)
-                          }
-                          onClick={() => void handleRunThreadCleanup()}
-                          className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-90 disabled:opacity-45"
-                          style={{
-                            background: "var(--danger-bg)",
-                            color: "var(--danger-text)",
-                          }}
-                        >
-                          {threadCleanupBusy ? (
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                          ) : (
-                            <Trash2 className="h-3 w-3" />
-                          )}
-                          <span>
-                            {threadCleanupBusy
-                              ? t("threadCleanupRunningBtn")
-                              : t("threadCleanupConfirmBtn")}
-                          </span>
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {(() => {
-                const supportsServerStore =
-                  activeThread.kind === "group" || activeThread.kind === "cloud";
-                const showMediaCount =
-                  (!supportsServerStore && (!detailsLoading || Boolean(activeThreadDetails))) ||
-                  Boolean(activeMediaStoreMediaEntry?.fetched) ||
-                  drawerMediaItems.length > 0;
-                const showFilesCount =
-                  (!supportsServerStore && (!detailsLoading || Boolean(activeThreadDetails))) ||
-                  Boolean(activeMediaStoreFilesEntry?.fetched) ||
-                  drawerFileItems.length > 0;
-                const showLinksCount =
-                  (!supportsServerStore && (!detailsLoading || Boolean(activeThreadDetails))) ||
-                  Boolean(activeMediaStoreLinksEntry?.fetched) ||
-                  drawerLinkItems.length > 0;
-                const mediaTabLabel = showMediaCount
-                  ? t("tabMedia", { count: drawerMediaItems.length })
-                  : lang === "en"
-                    ? "Media"
-                    : lang === "ko"
-                      ? "사진"
-                      : "Ảnh";
-                const filesTabLabel = showFilesCount
-                  ? t("tabFiles", { count: drawerFileItems.length })
-                  : lang === "en"
-                    ? "Files"
-                    : lang === "ko"
-                      ? "파일"
-                      : "Tệp";
-                const linksTabLabel = showLinksCount
-                  ? t("tabLinks", { count: drawerLinkItems.length })
-                  : lang === "en"
-                    ? "Links"
-                    : lang === "ko"
-                      ? "링크"
-                      : "Link";
-                return (
-                  <div
-                    className="mb-2 flex gap-1 rounded-lg p-0.5"
-                    style={{ background: "var(--bg-sidebar)" }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setDetailsTab("media")}
-                      className="flex flex-1 items-center justify-center gap-1 rounded-md py-1 text-[11.5px] font-medium transition"
-                      style={{
-                        background: detailsTab === "media" ? "var(--bg-panel-solid)" : "transparent",
-                        color: detailsTab === "media" ? "var(--accent)" : "var(--text-secondary)",
-                        boxShadow: detailsTab === "media" ? "0 1px 2px rgba(0,0,0,0.08)" : undefined,
-                      }}
-                    >
-                      <ImageIcon className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate">{mediaTabLabel}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDetailsTab("files")}
-                      className="flex flex-1 items-center justify-center gap-1 rounded-md py-1 text-[11.5px] font-medium transition"
-                      style={{
-                        background: detailsTab === "files" ? "var(--bg-panel-solid)" : "transparent",
-                        color: detailsTab === "files" ? "var(--accent)" : "var(--text-secondary)",
-                        boxShadow: detailsTab === "files" ? "0 1px 2px rgba(0,0,0,0.08)" : undefined,
-                      }}
-                    >
-                      <FileText className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate">{filesTabLabel}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDetailsTab("links")}
-                      className="flex flex-1 items-center justify-center gap-1 rounded-md py-1 text-[11.5px] font-medium transition"
-                      style={{
-                        background: detailsTab === "links" ? "var(--bg-panel-solid)" : "transparent",
-                        color: detailsTab === "links" ? "var(--accent)" : "var(--text-secondary)",
-                        boxShadow: detailsTab === "links" ? "0 1px 2px rgba(0,0,0,0.08)" : undefined,
-                      }}
-                    >
-                      <Link2 className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate">{linksTabLabel}</span>
-                    </button>
-                  </div>
-                );
-              })()}
-
-              <div className="mb-2 space-y-1.5">
-                <div
-                  className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs"
-                  style={{
-                    background: "var(--bg-panel-solid)",
-                    border: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <Search className="h-3.5 w-3.5 shrink-0 opacity-60" />
-                  <input
-                    value={drawerMediaQuery}
-                    onChange={(e) => setDrawerMediaQuery(e.target.value)}
-                    placeholder={t("mediaStoreSearchPlaceholder")}
-                    className="min-w-0 flex-1 bg-transparent text-xs outline-none"
-                  />
-                  {drawerMediaQuery && (
-                    <button
-                      type="button"
-                      onClick={() => setDrawerMediaQuery("")}
-                      className="rounded p-0.5 opacity-60 hover:opacity-100"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  )}
-                </div>
-
-                {drawerSenderOptions.length > 1 && (
-                  <select
-                    value={drawerSenderFilter}
-                    onChange={(e) => setDrawerSenderFilter(e.target.value)}
-                    className="w-full rounded-lg px-2 py-1 text-[11.5px] outline-none"
-                    style={{
-                      background: "var(--bg-panel-solid)",
-                      color: "var(--text-primary)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    <option value="">{t("drawerSenderFilterAll")}</option>
-                    {drawerSenderOptions.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.name} ({opt.count})
-                      </option>
-                    ))}
-                  </select>
-                )}
-
-                {detailsTab === "files" && (
-                  <div className="flex items-center gap-1">
-                    {(
-                      [
-                        ["all", "drawerFileFilterAll"],
-                        ["doc", "drawerFileFilterDoc"],
-                        ["archive", "drawerFileFilterArchive"],
-                      ] as const
-                    ).map(([id, labelKey]) => {
-                      const active = drawerFileSubFilter === id;
-                      return (
-                        <button
-                          key={id}
-                          type="button"
-                          onClick={() => setDrawerFileSubFilter(id)}
-                          className="rounded-md px-2 py-0.5 text-[11px] font-medium transition"
-                          style={{
-                            background: active ? "var(--accent-soft)" : "var(--bg-panel-solid)",
-                            color: active ? "var(--accent)" : "var(--text-secondary)",
-                          }}
-                        >
-                          {t(labelKey)}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {detailsTab === "media" ? (
-                drawerMediaItems.length > 0 ? (
-                  <div>
-                  <div
-                    className="grid gap-1.5"
-                    style={{ gridTemplateColumns: "repeat(auto-fill, minmax(82px, 1fr))" }}
-                  >
-                    {drawerMediaItems.slice(0, drawerLimits.media).map((item) => {
-                      const tLower = item.msg_type.toLowerCase();
-                      const isVid =
-                        tLower.includes("video") ||
-                        tLower === "18" ||
-                        tLower === "44" ||
-                        /\.(mp4|mov|webm)(\?|$)/i.test(item.attachment_url || "");
-                      const durLabel = isVid ? formatMediaDuration(item.duration_ms) : "";
-                      return (
-                        <button
-                          key={item.msg_id}
-                          type="button"
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setDrawerContextMenu({
-                              x: Math.max(8, Math.min(e.clientX, window.innerWidth - 232)),
-                              y: Math.max(8, Math.min(e.clientY, window.innerHeight - 230)),
-                              item,
-                              tab: "media",
-                            });
-                          }}
-                          onClick={() => {
-                            if (isVid && item.attachment_url) {
-                              openLightboxForVideo(
-                                item.attachment_url,
-                                item.attachment_name || t("videoBadgeLabel"),
-                                { threadId: item.thread_id, msgId: item.msg_id },
-                              );
-                            } else if (isVid) {
-                              jumpToActiveThreadMsg(item.msg_id);
-                            } else if (item.attachment_url) {
-                              openLightboxForUrl(
-                                item.attachment_url,
-                                item.attachment_name || "Hình ảnh",
-                                { threadId: item.thread_id, msgId: item.msg_id },
-                              );
-                            }
-                          }}
-                          title={isVid ? `Video: ${item.attachment_name || "Xem video"}` : item.attachment_name || "Hình ảnh"}
-                          className="relative aspect-square overflow-hidden rounded-lg bg-black/25"
-                        >
-                          {isVid ? (
-                            <div className="relative flex h-full w-full flex-col items-center justify-center gap-1 bg-slate-900/80 p-1 text-white">
-                              {item.thumb_url && (
-                                <RelayImage
-                                  src={item.thumb_url}
-                                  threadId={item.thread_id}
-                                  msgId={item.msg_id}
-                                  alt={item.attachment_name || "Video"}
-                                  referrerPolicy="no-referrer"
-                                  className="absolute inset-0 h-full w-full object-cover opacity-80"
-                                  loading="lazy"
-                                />
-                              )}
-                              <span className="relative z-10 flex h-8 w-8 items-center justify-center rounded-full bg-black/50">
-                                <Play className="h-4 w-4 fill-white" />
-                              </span>
-                              {durLabel ? (
-                                <span className="absolute bottom-1 right-1 z-10 rounded bg-black/70 px-1 py-0.5 text-[9.5px] font-semibold">
-                                  {durLabel}
-                                </span>
-                              ) : (
-                                <span className="relative z-10 max-w-full truncate text-[10px] opacity-85">
-                                  {item.attachment_name || "Video"}
-                                </span>
-                              )}
-                            </div>
-                          ) : (
-                            item.attachment_url && (
-                              <RelayImage
-                                src={item.attachment_url}
-                                threadId={item.thread_id}
-                                msgId={item.msg_id}
-                                alt={item.attachment_name || "Media"}
-                                referrerPolicy="no-referrer"
-                                className="h-full w-full object-cover"
-                                loading="lazy"
-                              />
-                            )
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {drawerMediaItems.length > drawerLimits.media && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDrawerLimits((p) => ({ ...p, media: p.media + 24 }))
-                      }
-                      className="hover-surface mt-2 w-full rounded-lg py-1.5 text-center text-xs font-medium transition"
-                      style={{ color: "var(--accent)", background: "var(--bg-panel-solid)" }}
-                    >
-                      {t("drawerShowMoreBtn", {
-                        count: drawerMediaItems.length - drawerLimits.media,
-                      })}
-                    </button>
-                  )}
-                  </div>
-                ) : !currentMediaStoreEntry?.loading ? (
-                  <div className="py-4 text-center text-xs opacity-60">
-                    {drawerMediaQuery.trim() ? t("mediaStoreEmpty") : t("noMediaYet")}
-                  </div>
-                ) : null
-              ) : detailsTab === "files" ? (
-                drawerFileItems.length > 0 ? (
-                <div className="space-y-1.5">
-                  {drawerFileItems.slice(0, drawerLimits.files).map((item) => {
-                    const drawerAction = classifyDrawerFileAction(item);
-                    const normalizedUrl = normalizeMediaRequestUrl(item.attachment_url);
-                    return (
-                      <button
-                        key={item.msg_id}
-                        type="button"
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          setDrawerContextMenu({
-                            x: Math.max(8, Math.min(e.clientX, window.innerWidth - 232)),
-                            y: Math.max(8, Math.min(e.clientY, window.innerHeight - 230)),
-                            item,
-                            tab: "files",
-                          });
-                        }}
-                        onClick={() => {
-                          if (drawerAction === "open_external" && normalizedUrl) {
-                            handleOpenExternalUrl(normalizedUrl);
-                          } else if (drawerAction === "save_file" && normalizedUrl) {
-                            handleSaveRemoteFile(
-                              normalizedUrl,
-                              item.attachment_name || "attachment",
-                              { threadId: item.thread_id, msgId: item.msg_id },
-                            );
-                          } else {
-                            jumpToActiveThreadMsg(item.msg_id);
-                          }
-                        }}
-                        title={
-                          drawerAction === "open_external"
-                            ? t("openExternalBrowser")
-                            : t("clickToDownloadFile")
-                        }
-                        className="hover-menu flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition"
-                        style={{ background: "var(--bg-panel-solid)" }}
-                      >
-                        <div className="flex min-w-0 flex-1 items-center gap-2">
-                          {drawerAction === "open_external" ? (
-                            <ExternalLink className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                          ) : (
-                            <FileText className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                          )}
-                          <span className="truncate">{item.attachment_name || item.text}</span>
-                        </div>
-                        {drawerAction === "open_external" ? (
-                          <ExternalLink className="h-3.5 w-3.5 shrink-0 opacity-75" style={{ color: "var(--accent)" }} />
-                        ) : (
-                          <Download className="h-3.5 w-3.5 shrink-0 opacity-75" style={{ color: "var(--accent)" }} />
-                        )}
-                      </button>
-                    );
-                  })}
-                  {drawerFileItems.length > drawerLimits.files && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDrawerLimits((p) => ({ ...p, files: p.files + 20 }))
-                      }
-                      className="hover-surface mt-1 w-full rounded-lg py-1.5 text-center text-xs font-medium transition"
-                      style={{ color: "var(--accent)", background: "var(--bg-panel-solid)" }}
-                    >
-                      {t("drawerShowMoreBtn", {
-                        count: drawerFileItems.length - drawerLimits.files,
-                      })}
-                    </button>
-                  )}
-                </div>
-                ) : !currentMediaStoreEntry?.loading ? (
-                  <div className="py-4 text-center text-xs opacity-60">
-                    {drawerMediaQuery.trim() ? t("mediaStoreEmpty") : t("noFilesYet")}
-                  </div>
-                ) : null
-              ) : drawerLinkItems.length > 0 ? (
-                <div className="space-y-1.5">
-                  {drawerLinkItems.slice(0, drawerLimits.links).map((item) => {
-                    const url =
-                      extractFirstUrl(item.text) ||
-                      extractFirstUrl(item.attachment_url || "") ||
-                      extractFirstUrl(item.attachment_name || "");
-                    return (
-                      <div
-                        key={item.msg_id}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          setDrawerContextMenu({
-                            x: Math.max(8, Math.min(e.clientX, window.innerWidth - 232)),
-                            y: Math.max(8, Math.min(e.clientY, window.innerHeight - 230)),
-                            item,
-                            tab: "links",
-                          });
-                        }}
-                        className="flex items-start justify-between gap-1.5 rounded-lg px-2 py-1.5 text-xs"
-                        style={{ background: "var(--bg-panel-solid)" }}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => jumpToActiveThreadMsg(item.msg_id)}
-                          title={t("jumpToMsgTitle")}
-                          className="min-w-0 flex-1 text-left transition hover:opacity-85"
-                        >
-                          <div className="truncate font-medium" style={{ color: "var(--accent)" }}>
-                            {item.attachment_name || url || item.text}
-                          </div>
-                          <div className="truncate text-[11px] opacity-75">
-                            {item.sender_name || t("msgFallbackLabel")} · {formatThreadTime(item.ts, lang)}
-                          </div>
-                        </button>
-                        {url && (
-                          <a
-                            href={url}
-                            target="_blank"
-                            rel="noreferrer"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              handleOpenExternalUrl(url);
-                            }}
-                            title={url}
-                            className="hover-menu shrink-0 rounded p-1"
-                            style={{ color: "var(--accent)" }}
-                          >
-                            <ExternalLink className="h-3.5 w-3.5" />
-                          </a>
-                        )}
-                      </div>
-                    );
-                  })}
-                  {drawerLinkItems.length > drawerLimits.links && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDrawerLimits((p) => ({ ...p, links: p.links + 25 }))
-                      }
-                      className="hover-surface mt-1 w-full rounded-lg py-1.5 text-center text-xs font-medium transition"
-                      style={{ color: "var(--accent)", background: "var(--bg-panel-solid)" }}
-                    >
-                      {t("drawerShowMoreBtn", {
-                        count: drawerLinkItems.length - drawerLimits.links,
-                      })}
-                    </button>
-                  )}
-                </div>
-              ) : !currentMediaStoreEntry?.loading ? (
-                <div className="py-4 text-center text-xs opacity-60">
-                  {drawerMediaQuery.trim() ? t("mediaStoreEmpty") : t("noLinksYet")}
-                </div>
-              ) : null}
-
-              {(activeThread.kind === "group" || activeThread.kind === "cloud") &&
-                currentMediaStoreEntry &&
-                (currentMediaStoreEntry.loading || currentMediaStoreEntry.hasMore) && (
-                  <button
-                    type="button"
-                    disabled={currentMediaStoreEntry.loading}
-                    onClick={handleLoadMoreMediaStore}
-                    className="hover-surface mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-center text-xs font-medium transition disabled:opacity-60"
-                    style={{ color: "var(--accent)", background: "var(--bg-panel-solid)" }}
-                  >
-                    {currentMediaStoreEntry.loading ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        <span>{t("mediaStoreLoading")}</span>
-                      </>
-                    ) : (
-                      <span>{t("mediaStoreLoadMore")}</span>
-                    )}
-                  </button>
-                )}
-
-              {(activeThread.kind === "direct" ||
-                (activeThread.kind === "cloud" &&
-                  Boolean(currentMediaStoreEntry?.fetched) &&
-                  !currentMediaStoreEntry?.loading &&
-                  (currentMediaStoreEntry?.items.length ?? 0) === 0)) && (
-                <div
-                  className="mt-2.5 flex items-start gap-2 rounded-lg px-2.5 py-2 text-[11px] leading-relaxed"
-                  style={{
-                    background: "var(--bg-panel-solid)",
-                    color: "var(--text-secondary)",
-                    border: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-80" />
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <p>
-                      {lang === "en"
-                        ? "Media, files, and links reflect locally synced history. Scroll up in chat or use Phone Sync to load older messages."
-                        : lang === "ko"
-                          ? "사진, 파일 및 링크는 로컬에 동기화된 대화 기록을 기준으로 표시됩니다. 이전 메시지를 불러오려면 채팅에서 위로 스크롤하거나 휴대폰 동기화를 사용하세요."
-                          : "Ảnh, tệp và liên kết hiển thị theo lịch sử đã đồng bộ trên máy này. Kéo lên trong cuộc trò chuyện hoặc dùng Đồng bộ điện thoại để tải thêm tin cũ."}
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => setPhoneSyncModalOpen(true)}
-                      className="font-medium hover:underline"
-                      style={{ color: "var(--accent)" }}
-                    >
-                      {lang === "en"
-                        ? "Open Phone Sync"
-                        : lang === "ko"
-                          ? "휴대폰 동기화 열기"
-                          : "Mở Đồng bộ từ điện thoại"}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </section>
-
-            {(activeThread.kind === "group" || activeThread.kind === "direct") && (
-              <Suspense fallback={null}>
-                <GroupBoardPanel
-                  threadId={activeThread.id}
-                  threadKind={activeThread.kind}
-                  isLocked={effectiveLocked}
-                  currentUserId={myProfile?.uid ?? ""}
-                  canCreateNote={
-                    activeThread.kind === "group"
-                      ? !activeThreadDetails?.settings?.lock_create_post || canManageActivePolls
-                      : false
-                  }
-                  canCreatePoll={
-                    activeThread.kind === "group"
-                      ? !activeThreadDetails?.settings?.lock_create_poll || canManageActivePolls
-                      : false
-                  }
-                  members={activeThreadDetails?.members ?? []}
-                  threadMessages={messages}
-                  refreshSignal={boardRefreshTick}
-                  defaultOpen={false}
-                  onOpenCreateReminder={() => setCreateReminderOpen(true)}
-                  onOpenCreatePoll={
-                    activeThread.kind === "group" ? () => setCreatePollOpen(true) : undefined
-                  }
-                  onJumpToMsg={(msgId) => {
-                    const tid = activeThread.id;
-                    setDismissedPinBannerByThread((prev) => {
-                      if (!prev[tid]) return prev;
-                      const next = { ...prev };
-                      delete next[tid];
-                      return next;
-                    });
-                    jumpToActiveThreadMsg(msgId);
-                  }}
-                  onOpenProfile={(uid) => pushDrawerProfile(uid)}
-                />
-              </Suspense>
-            )}
-
-            {activeThread.kind === "group" && (
-              <section
-                data-testid="drawer-members-section"
-                className="overflow-hidden rounded-xl"
-                style={{
-                  background: "var(--bg-surface)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-              >
-                <div className="flex items-center gap-1 px-2.5 py-2">
-                  <button
-                    type="button"
-                    data-testid="drawer-members-toggle"
-                    aria-expanded={membersSectionExpanded}
-                    onClick={() => setDrawerMembersOpen((v) => !v)}
-                    className="hover-menu -my-1 -ml-1 flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg px-1 py-1 text-left transition"
-                  >
-                    <span className="flex min-w-0 items-center gap-2">
-                      <Users className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
-                      <span className="truncate text-[12.5px] font-semibold">
-                        {t("membersTitle", {
-                          count:
-                            activeThreadDetails?.total_members ??
-                            activeThreadDetails?.members.length ??
-                            "...",
-                        })}
-                      </span>
-                      {(() => {
-                        let tezaCnt = 0;
-                        let tezaLanCnt = 0;
-                        for (const m of activeThreadDetails?.members ?? []) {
-                          const st = getTezaPeerStatus(m.id);
-                          if (st) {
-                            tezaCnt += 1;
-                            if (st.mode === "lan_online") tezaLanCnt += 1;
-                          }
-                        }
-                        if (tezaCnt <= 0) return null;
-                        return (
-                          <span
-                            className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-semibold"
-                            style={
-                              tezaLanCnt > 0
-                                ? {
-                                    background: "rgba(16, 185, 129, 0.14)",
-                                    color: "var(--status-success-text)",
-                                  }
-                                : {
-                                    background: "rgba(14, 165, 233, 0.14)",
-                                    color: "var(--status-info-text)",
-                                  }
-                            }
-                          >
-                            {t("tezaMembersSummary", { count: tezaCnt })}
-                          </span>
-                        );
-                      })()}
-                    </span>
-                    {membersSectionExpanded ? (
-                      <ChevronDown className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-secondary)" }} />
-                    ) : (
-                      <ChevronRight className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-secondary)" }} />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAddMembersOpen(true)}
-                    title={t("addGroupMembersTitle")}
-                    className="hover-menu inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition"
-                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                  >
-                    <UserPlus className="h-3 w-3" />
-                    <span>{t("add")}</span>
-                  </button>
-                </div>
-
-                {membersSectionExpanded && (
-                  <div
-                    className="border-t px-2.5 py-2.5"
-                    style={{ borderColor: "var(--border-subtle)" }}
-                  >
-                    {kickTarget && kickTarget.groupId === activeThread.id && (
-                      <div
-                        className="mb-2 rounded-xl p-2.5 text-xs"
-                        style={{
-                          background: "var(--danger-bg)",
-                          border: "1px solid rgba(244, 63, 94, 0.35)",
-                        }}
-                      >
-                        <div className="font-medium leading-snug" style={{ color: "var(--danger-text)" }}>
-                          {t("groupKickConfirmDesc", { name: kickTarget.member.name })}
-                        </div>
-                        <label
-                          className="mt-2 flex cursor-pointer items-center gap-2 text-[11.5px] select-none"
-                          style={{ color: "var(--text-primary)" }}
-                        >
-                          <input
-                            type="checkbox"
-                            data-testid="kick-block-rejoin-checkbox"
-                            checked={kickBlockRejoin}
-                            disabled={kickBusy}
-                            onChange={(e) => setKickBlockRejoin(e.target.checked)}
-                            className="h-3.5 w-3.5 rounded accent-rose-600"
-                          />
-                          <span>
-                            {lang === "en"
-                              ? "Block from rejoining group"
-                              : lang === "ko"
-                                ? "그룹 재참여 차단"
-                                : "Chặn tham gia lại nhóm"}
-                          </span>
-                        </label>
-                        {kickError && (
-                          <div
-                            className="mt-1.5 text-[11px] leading-snug"
-                            style={{ color: "var(--danger-text)" }}
-                          >
-                            {kickError}
-                          </div>
-                        )}
-                        <div className="mt-2 flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            disabled={kickBusy}
-                            onClick={() => {
-                              setKickTarget(null);
-                              setKickBlockRejoin(false);
-                              setKickError(null);
-                            }}
-                            className="hover-menu rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-50"
-                            style={{ background: "var(--bg-panel-solid)", color: "var(--text-primary)" }}
-                          >
-                            {t("socialCancelBtn")}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={kickBusy}
-                            onClick={() => void handleConfirmKickMember()}
-                            className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11.5px] font-semibold text-white transition hover:bg-rose-500 disabled:opacity-50"
-                          >
-                            {t("socialConfirmActionBtn")}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                    {detailsLoading && !activeThreadDetails ? (
-                      <div className="text-[12.5px] opacity-60">{t("loadingMembers")}</div>
-                    ) : activeThreadDetails && activeThreadDetails.members.length > 0 ? (
-                      (() => {
-                        const myUid = myProfile?.uid?.trim() || "";
-                        const groupCreatorId = activeThreadDetails.creator_id?.trim() || "";
-                        const groupAdminIds = activeThreadDetails.admin_ids ?? [];
-                        const groupPerms = computeGroupPermissions(
-                          myUid,
-                          groupCreatorId,
-                          groupAdminIds,
-                          activeThreadDetails.settings ?? null,
-                        );
-                        const mq = drawerMemberQuery.trim();
-                        const shownMembers = mq
-                          ? activeThreadDetails.members
-                              .map((mem) => ({
-                                mem,
-                                score: scoreSearchMatch(`${mem.name}\n${mem.id}`, mq),
-                              }))
-                              .filter((x) => x.score > 0)
-                              .sort((a, b) => b.score - a.score)
-                              .map((x) => x.mem)
-                          : activeThreadDetails.members;
-                        return (
-                          <div>
-                            {activeThreadDetails.members.length > 4 && (
-                              <div
-                                className="mb-2 flex items-center gap-1.5 rounded-lg px-2 py-1"
-                                style={{
-                                  background: "var(--bg-panel-solid)",
-                                  border: "1px solid var(--border-subtle)",
-                                }}
-                              >
-                                <Search className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-secondary)" }} />
-                                <input
-                                  value={drawerMemberQuery}
-                                  onChange={(e) => setDrawerMemberQuery(e.target.value)}
-                                  placeholder={t("drawerSearchMembersPlaceholder")}
-                                  className="min-w-0 flex-1 bg-transparent text-xs outline-none"
-                                />
-                                {drawerMemberQuery && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setDrawerMemberQuery("")}
-                                    title={t("clearSearchTitle")}
-                                    className="rounded p-0.5 opacity-70 hover:opacity-100"
-                                  >
-                                    <X className="h-3 w-3" />
-                                  </button>
-                                )}
-                              </div>
-                            )}
-                            <div className="max-h-64 space-y-1 overflow-y-auto">
-                              {shownMembers.map((mem) => {
-                                const canPromote = canPromoteMember(
-                                  groupPerms,
-                                  mem.id,
-                                  myUid,
-                                  groupCreatorId,
-                                  groupAdminIds,
-                                );
-                                const canDemote = canDemoteMember(
-                                  groupPerms,
-                                  mem.id,
-                                  myUid,
-                                  groupCreatorId,
-                                  groupAdminIds,
-                                );
-                                const canKick = canKickMember(
-                                  groupPerms,
-                                  mem.id,
-                                  myUid,
-                                  groupCreatorId,
-                                  groupAdminIds,
-                                );
-                                const isRowDeputyBusy = deputyBusyUid === mem.id;
-                                return (
-                                  <div
-                                    key={mem.id}
-                                    className="hover-menu flex w-full items-center gap-1 rounded-lg px-1.5 py-1 transition"
-                                  >
-                                    <button
-                                      type="button"
-                                      data-testid={`drawer-member-${mem.id}`}
-                                      onClick={() => pushDrawerProfile(mem.id)}
-                                      title={t("lookupProfile")}
-                                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                                    >
-                                      <ThreadAvatar
-                                        avatar={mem.avatar}
-                                        title={mem.name}
-                                        kind="direct"
-                                        size="sm"
-                                        userId={mem.id}
-                                      />
-                                      <div className="min-w-0 flex-1">
-                                        <div className="truncate text-[13px] font-medium">
-                                          {mem.name}
-                                        </div>
-                                        {mem.role && mem.role !== "Thành viên" && (
-                                          <div className="text-[11.5px]" style={{ color: "var(--accent)" }}>
-                                            {mem.role}
-                                          </div>
-                                        )}
-                                      </div>
-                                    </button>
-                                    {canPromote && (
-                                      <button
-                                        type="button"
-                                        disabled={Boolean(deputyBusyUid) || kickBusy || effectiveLocked}
-                                        onClick={() => void handleToggleGroupDeputy(activeThread.id, mem, true)}
-                                        title={t("groupPromoteDeputyTitle")}
-                                        aria-label={t("groupPromoteDeputyTitle")}
-                                        className="hover-menu shrink-0 rounded-md p-1.5 transition disabled:opacity-50"
-                                        style={{ color: "var(--accent)" }}
-                                      >
-                                        {isRowDeputyBusy ? (
-                                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                        ) : (
-                                          <ShieldPlus className="h-3.5 w-3.5" />
-                                        )}
-                                      </button>
-                                    )}
-                                    {canDemote && (
-                                      <button
-                                        type="button"
-                                        disabled={Boolean(deputyBusyUid) || kickBusy || effectiveLocked}
-                                        onClick={() => void handleToggleGroupDeputy(activeThread.id, mem, false)}
-                                        title={t("groupDemoteDeputyTitle")}
-                                        aria-label={t("groupDemoteDeputyTitle")}
-                                        className="hover-menu shrink-0 rounded-md p-1.5 transition disabled:opacity-50"
-                                        style={{ color: "var(--text-secondary)" }}
-                                      >
-                                        {isRowDeputyBusy ? (
-                                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                        ) : (
-                                          <ShieldMinus className="h-3.5 w-3.5" />
-                                        )}
-                                      </button>
-                                    )}
-                                    {canKick && (
-                                      <button
-                                        type="button"
-                                        disabled={kickBusy || isRowDeputyBusy || effectiveLocked}
-                                        onClick={() => {
-                                          setKickError(null);
-                                          setKickBlockRejoin(false);
-                                          setKickTarget({ groupId: activeThread.id, member: mem });
-                                        }}
-                                        title={t("groupKickMemberTitle")}
-                                        aria-label={t("groupKickMemberTitle")}
-                                        className="shrink-0 rounded-md p-1.5 text-rose-500 transition hover:bg-rose-500/15 disabled:opacity-50"
-                                      >
-                                        <UserMinus className="h-3.5 w-3.5" />
-                                      </button>
-                                    )}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        );
-                      })()
-                    ) : (
-                      <div className="text-[12.5px] opacity-60">{t("noMembersList")}</div>
-                    )}
-                  </div>
-                )}
-              </section>
-            )}
-
-            {activeThread.kind !== "cloud" && (
-              <section
-                data-testid="drawer-settings-section"
-                className="overflow-hidden rounded-xl"
-                style={{
-                  background: "var(--bg-surface)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-              >
-                <button
-                  type="button"
-                  data-testid="drawer-settings-toggle"
-                  aria-expanded={drawerSettingsOpen}
-                  onClick={() => setDrawerSettingsOpen((v) => !v)}
-                  className="hover-menu flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left transition"
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <SlidersHorizontal
-                      className="h-3.5 w-3.5 shrink-0"
-                      style={{ color: "var(--accent)" }}
-                    />
-                    <span className="truncate text-[12.5px] font-semibold">
-                      {activeThread.kind === "group"
-                        ? t("drawerSettingsAdminTitle")
-                        : t("drawerSettingsDirectTitle")}
-                    </span>
-                    {(activeThread.ttl_ms ?? 0) > 0 && (
-                      <span
-                        className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none"
-                        style={{
-                          background: "var(--accent-soft)",
-                          color: "var(--accent)",
-                        }}
-                      >
-                        <Timer className="h-2.5 w-2.5" />
-                        <span>{formatTtlLabel(activeThread.ttl_ms ?? 0, lang)}</span>
-                      </span>
-                    )}
-                    {pendingMiniAppsCount > 0 && (
-                      <span
-                        className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none"
-                        style={{
-                          background: "rgba(245, 158, 11, 0.22)",
-                          color: "var(--status-warn-text)",
-                        }}
-                      >
-                        {pendingMiniAppsCount}
-                      </span>
-                    )}
-                  </span>
-                  {drawerSettingsOpen ? (
-                    <ChevronDown className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-secondary)" }} />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-secondary)" }} />
-                  )}
-                </button>
-
-                {drawerSettingsOpen && (
-                  <div
-                    className="space-y-3 border-t p-2.5"
-                    style={{ borderColor: "var(--border-subtle)" }}
-                  >
-                    <div
-                      ref={drawerTtlSectionRef}
-                      data-testid="drawer-ttl-section"
-                      className="rounded-xl p-2.5 transition"
-                      style={{
-                        background: "var(--bg-panel-solid)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-1.5 text-[12px] font-semibold">
-                          <Timer
-                            className="h-3.5 w-3.5 shrink-0"
-                            style={{
-                              color:
-                                (activeThread.ttl_ms ?? 0) > 0
-                                  ? "var(--accent)"
-                                  : "var(--text-secondary)",
-                            }}
-                          />
-                          <span className="truncate">{t("ttlSectionTitle")}</span>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          {threadTtlSavingId === activeThread.id && (
-                            <Loader2
-                              className="h-3.5 w-3.5 animate-spin"
-                              style={{ color: "var(--accent)" }}
-                            />
-                          )}
-                          <select
-                            data-testid="drawer-ttl-select"
-                            aria-label={t("ttlSectionTitle")}
-                            value={activeThread.ttl_ms ?? 0}
-                            disabled={threadTtlSavingId === activeThread.id || effectiveLocked}
-                            onChange={(e) => {
-                              const nextMs = Number(e.target.value) || 0;
-                              void handleSetThreadTtl(activeThread.id, nextMs);
-                            }}
-                            className="rounded-lg px-2 py-1 text-xs font-medium outline-none disabled:opacity-50"
-                            style={{
-                              background: "var(--bg-surface)",
-                              border: "1px solid var(--border-subtle)",
-                              color:
-                                (activeThread.ttl_ms ?? 0) > 0
-                                  ? "var(--accent)"
-                                  : "var(--text-primary)",
-                            }}
-                          >
-                            {TTL_PRESETS.map((preset) => (
-                              <option key={preset} value={preset}>
-                                {preset === 0 ? t("ttlOff") : formatTtlLabel(preset, lang)}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      </div>
-                      <p
-                        className="mt-1.5 text-[11px] leading-relaxed"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        {t("ttlSectionDesc")}
-                      </p>
-                    </div>
-
-                    <div
-                      data-testid="drawer-recalled-display-section"
-                      className="rounded-xl p-2.5 transition"
-                      style={{
-                        background: "var(--bg-panel-solid)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-1.5 text-[12px] font-semibold">
-                          <RotateCcw
-                            className="h-3.5 w-3.5 shrink-0"
-                            style={{
-                              color:
-                                recalledDisplayMode !== "show"
-                                  ? "var(--accent)"
-                                  : "var(--text-secondary)",
-                            }}
-                          />
-                          <span className="truncate">{t("recalledDisplayModeTitle")}</span>
-                        </div>
-                        {recalledCountInActiveChat > 0 && (
-                          <span
-                            className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
-                            style={{
-                              background: "var(--bg-surface)",
-                              color: "var(--text-secondary)",
-                            }}
-                          >
-                            {t("recalledCountInChatBadge", {
-                              count: recalledCountInActiveChat,
-                            })}
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-2 grid grid-cols-3 gap-1">
-                        {RECALLED_DISPLAY_MODES.map((modeOpt) => {
-                          const active = recalledDisplayMode === modeOpt;
-                          const label =
-                            modeOpt === "show"
-                              ? t("recalledDisplayModeShow")
-                              : modeOpt === "mask"
-                                ? t("recalledDisplayModeMask")
-                                : t("recalledDisplayModeHide");
-                          return (
-                            <button
-                              key={modeOpt}
-                              type="button"
-                              disabled={effectiveLocked}
-                              onClick={() => handleRecalledDisplayModeChange(modeOpt)}
-                              className="rounded-lg px-1.5 py-1 text-[11px] font-semibold transition disabled:opacity-50"
-                              style={{
-                                background: active ? "var(--accent)" : "var(--bg-surface)",
-                                color: active
-                                  ? "var(--text-on-accent)"
-                                  : "var(--text-primary)",
-                                border: `1px solid ${active ? "var(--accent)" : "var(--border-subtle)"}`,
-                              }}
-                            >
-                              {label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                      <p
-                        className="mt-1.5 text-[11px] leading-relaxed"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        {recalledDisplayMode === "show"
-                          ? t("recalledDisplayModeShowDesc")
-                          : recalledDisplayMode === "mask"
-                            ? t("recalledDisplayModeMaskDesc")
-                            : t("recalledDisplayModeHideDesc")}
-                      </p>
-                    </div>
-
-                    {activeThread.kind === "group" && activeThreadDetails && (() => {
-                      const drawerPerms = computeGroupPermissions(
-                        myProfile?.uid?.trim() || "",
-                        activeThreadDetails.creator_id?.trim() || "",
-                        activeThreadDetails.admin_ids ?? [],
-                        activeThreadDetails.settings ?? null,
-                      );
-                      return (
-                        <Suspense fallback={null}>
-                          <GroupAdminPanel
-                            groupId={activeThread.id}
-                            groupTitle={activeThread.title}
-                            isLocked={effectiveLocked}
-                            canEditInfo={drawerPerms.canEditInfo}
-                            isLeaderOrDeputy={drawerPerms.isLeaderOrDeputy}
-                            settings={activeThreadDetails.settings ?? null}
-                            onRenameGroup={handleRenameGroup}
-                            onChangeAvatar={handleChangeGroupAvatar}
-                            onUpdateSettings={handleUpdateGroupSettings}
-                            onLoadPendingMembers={handleLoadPendingMembers}
-                            onReviewPendingMembers={handleReviewPendingMembers}
-                            onGetLinkDetail={handleGetGroupLinkDetail}
-                            onEnableLink={handleEnableGroupLink}
-                            onDisableLink={handleDisableGroupLink}
-                            onCopyLink={copyTextReliable}
-                            labels={groupAdminLabels}
-                            miniAppOverview={
-                              groupMiniAppOverview?.group_id === activeThread.id
-                                ? groupMiniAppOverview
-                                : null
-                            }
-                            miniAppsLoading={groupMiniAppsLoading}
-                            onRefreshMiniApps={refreshGroupMiniApps}
-                            onOpenGroupMiniApp={(gid, binding) =>
-                              void openMiniAppWithPermissionCheck({
-                                appId: binding.app_id,
-                                mode: "side-panel",
-                                groupId: gid,
-                                manifestHint: binding.manifest,
-                                sha256Hint: binding.sha256,
-                              })
-                            }
-                            onPreviewGroupMiniApp={(gid, binding) =>
-                              void launchMiniAppSessionNow({
-                                appId: binding.app_id,
-                                mode: "side-panel",
-                                groupId: gid,
-                                sandboxPreview: true,
-                              })
-                            }
-                            onSetMiniAppDriver={handleSetGroupMiniAppDriver}
-                            onPickSharedFolder={() =>
-                              bridge.aiPickAllowedRootDir(t("groupMiniAppPickSharedFolderTitle"))
-                            }
-                            onSubmitGroupMiniAppLocal={handleSubmitGroupMiniAppLocal}
-                            onInstallBuiltinOvertime={(gid) =>
-                              handleInstallGroupBuiltinMiniApp(gid, "vn.teza.overtime-register")
-                            }
-                            onInstallBuiltinBulletin={(gid) =>
-                              handleInstallGroupBuiltinMiniApp(gid, "vn.teza.bulletin-board")
-                            }
-                            onReviewGroupMiniApp={handleReviewGroupMiniApp}
-                            onRemoveGroupMiniApp={handleRemoveGroupMiniApp}
-                            onQuickBuildMiniAppWithAi={(gid, title) =>
-                              handleQuickBuildMiniAppWithAi(gid, title)
-                            }
-                            onForkGroupMiniAppWithAi={(gid, title, binding) =>
-                              handleForkMiniAppWithAi({
-                                appId: binding.app_id,
-                                name: binding.manifest.name,
-                                groupId: gid,
-                                groupTitle: title,
-                                version: binding.version,
-                              })
-                            }
-                            onQuickBuildMiniAppFromTemplate={(gid, title) =>
-                              setMiniAppQuickBuilderCtx({
-                                open: true,
-                                groupId: gid,
-                                groupTitle: title,
-                              })
-                            }
-                            onPostHubChallengeToGroup={handlePostHubChallengeToGroup}
-                            isCreator={drawerPerms.isCreator}
-                            currentUserId={myProfile?.uid ?? ""}
-                            members={activeThreadDetails.members}
-                            onTransferOwner={handleTransferGroupOwner}
-                            onDisperseGroup={handleDisperseGroup}
-                            onLoadBlockedMembers={handleLoadGroupBlockedMembers}
-                            onUnblockGroupMember={handleUnblockGroupMember}
-                          />
-                        </Suspense>
-                      );
-                    })()}
-                  </div>
-                )}
-              </section>
-            )}
-
-            {activeThread.kind !== "cloud" && (
-              <div
-                className="space-y-2 pt-3"
-                style={{ borderTop: "1px solid var(--border-subtle)" }}
-              >
-                {activeThread.kind === "direct" && (
-                  <button
-                    type="button"
-                    onClick={() => pushDrawerProfile(activeThread.id)}
-                    className="hover-menu flex w-full items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition"
-                    style={{
-                      background: "var(--bg-surface)",
-                      color: "var(--text-primary)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    <Shield className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
-                    <span className="truncate">{t("dmManageRelationshipBtn")}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => handleOpenDeleteThreadDialog(activeThread)}
-                  className="flex w-full items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition hover:opacity-90"
-                  style={{
-                    background: "var(--danger-bg)",
-                    color: "var(--danger-text)",
-                    border: "1px solid rgba(244, 63, 94, 0.3)",
-                  }}
-                >
-                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
-                  <span>{t("deleteThreadHistoryMenu")}</span>
-                </button>
-                {activeThread.kind === "group" && (
-                  <button
-                    type="button"
-                    onClick={() => handleOpenLeaveGroupDialog(activeThread)}
-                    className="flex w-full items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition hover:opacity-90"
-                    style={{
-                      background: "var(--danger-bg)",
-                      color: "var(--danger-text)",
-                      border: "1px solid rgba(244, 63, 94, 0.3)",
-                    }}
-                  >
-                    <LogOut className="h-3.5 w-3.5 shrink-0" />
-                    <span>{t("groupLeaveBtn")}</span>
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-            </>
-          )}
-        </aside>
-        </>
-        );
-      })()}
+      <ChatInfoDrawer
+        drawerOpen={drawerOpen}
+        activeThread={activeThread}
+        aiChatOpen={aiChatOpen}
+        drawerWidth={drawerWidth}
+        setDrawerWidth={setDrawerWidth}
+        windowWidth={windowWidth}
+        layout={layout}
+        drawerDragCleanupRef={drawerDragCleanupRef}
+        setDrawerOpen={setDrawerOpen}
+        activeDrawerFrame={activeDrawerFrame}
+        setDrawerStack={setDrawerStack}
+        effectiveLocked={effectiveLocked}
+        getTezaPeerStatus={getTezaPeerStatus}
+        handleStartChatFromProfile={handleStartChatFromProfile}
+        handleOpenMutualGroup={handleOpenMutualGroup}
+        openLightboxForUrl={openLightboxForUrl}
+        openLightboxForVideo={openLightboxForVideo}
+        handleRelationshipChanged={handleRelationshipChanged}
+        handleSelfProfileUpdated={handleSelfProfileUpdated}
+        handleAliasUpdatedExternal={handleAliasUpdatedExternal}
+        onlineByUid={onlineByUid}
+        myProfile={myProfile}
+        aliasEditing={aliasEditing}
+        setAliasEditing={setAliasEditing}
+        aliasDraft={aliasDraft}
+        setAliasDraft={setAliasDraft}
+        aliasSaving={aliasSaving}
+        handleSaveAlias={handleSaveAlias}
+        drawerIdCopied={drawerIdCopied}
+        setDrawerIdCopied={setDrawerIdCopied}
+        drawerIdCopiedTimerRef={drawerIdCopiedTimerRef}
+        activeThreadDetails={activeThreadDetails}
+        detailsLoading={detailsLoading}
+        drawerMuteOpen={drawerMuteOpen}
+        setDrawerMuteOpen={setDrawerMuteOpen}
+        handleToggleMute={handleToggleMute}
+        formatMuteUntil={formatMuteUntil}
+        handleTogglePin={handleTogglePin}
+        handleMarkRead={handleMarkRead}
+        handleMarkUnread={handleMarkUnread}
+        handleToggleArchive={handleToggleArchive}
+        drawerTtlSectionRef={drawerTtlSectionRef}
+        threadTtlSavingId={threadTtlSavingId}
+        handleSetThreadTtl={handleSetThreadTtl}
+        recalledDisplayMode={recalledDisplayMode}
+        recalledCountInActiveChat={recalledCountInActiveChat}
+        handleRecalledDisplayModeChange={handleRecalledDisplayModeChange}
+        activeThreadStorageUsage={activeThreadStorageUsage}
+        formatLocalBytes={formatLocalBytes}
+        threadCleanupOpen={threadCleanupOpen}
+        setThreadCleanupOpen={setThreadCleanupOpen}
+        threadCleanupKinds={threadCleanupKinds}
+        setThreadCleanupKinds={setThreadCleanupKinds}
+        threadCleanupDeleteMsgs={threadCleanupDeleteMsgs}
+        setThreadCleanupDeleteMsgs={setThreadCleanupDeleteMsgs}
+        threadCleanupIncludePinned={threadCleanupIncludePinned}
+        setThreadCleanupIncludePinned={setThreadCleanupIncludePinned}
+        threadCleanupBusy={threadCleanupBusy}
+        handleRunThreadCleanup={handleRunThreadCleanup}
+        setMediaHubInitialThreadId={setMediaHubInitialThreadId}
+        setMediaHubOpen={setMediaHubOpen}
+        setPhoneSyncModalOpen={setPhoneSyncModalOpen}
+        detailsTab={detailsTab}
+        setDetailsTab={setDetailsTab}
+        drawerMediaQuery={drawerMediaQuery}
+        setDrawerMediaQuery={setDrawerMediaQuery}
+        drawerSenderFilter={drawerSenderFilter}
+        setDrawerSenderFilter={setDrawerSenderFilter}
+        drawerSenderOptions={drawerSenderOptions}
+        drawerFileSubFilter={drawerFileSubFilter}
+        setDrawerFileSubFilter={setDrawerFileSubFilter}
+        drawerMediaItems={drawerMediaItems}
+        drawerFileItems={drawerFileItems}
+        drawerLinkItems={drawerLinkItems}
+        drawerLimits={drawerLimits}
+        setDrawerLimits={setDrawerLimits}
+        activeMediaStoreMediaEntry={activeMediaStoreMediaEntry}
+        activeMediaStoreFilesEntry={activeMediaStoreFilesEntry}
+        activeMediaStoreLinksEntry={activeMediaStoreLinksEntry}
+        currentMediaStoreEntry={currentMediaStoreEntry}
+        handleLoadMoreMediaStore={handleLoadMoreMediaStore}
+        setDrawerContextMenu={setDrawerContextMenu}
+        jumpToActiveThreadMsg={jumpToActiveThreadMsg}
+        handleOpenExternalUrl={handleOpenExternalUrl}
+        handleSaveRemoteFile={handleSaveRemoteFile}
+        messages={messages}
+        boardRefreshTick={boardRefreshTick}
+        canManageActivePolls={canManageActivePolls}
+        setCreateReminderOpen={setCreateReminderOpen}
+        setCreatePollOpen={setCreatePollOpen}
+        pushDrawerProfile={pushDrawerProfile}
+        drawerMembersOpen={drawerMembersOpen}
+        setDrawerMembersOpen={setDrawerMembersOpen}
+        drawerMemberQuery={drawerMemberQuery}
+        setDrawerMemberQuery={setDrawerMemberQuery}
+        setAddMembersOpen={setAddMembersOpen}
+        deputyBusyUid={deputyBusyUid}
+        handleToggleGroupDeputy={handleToggleGroupDeputy}
+        kickTarget={kickTarget}
+        setKickTarget={setKickTarget}
+        kickBusy={kickBusy}
+        kickError={kickError}
+        setKickError={setKickError}
+        kickBlockRejoin={kickBlockRejoin}
+        setKickBlockRejoin={setKickBlockRejoin}
+        handleConfirmKickMember={handleConfirmKickMember}
+        drawerSettingsOpen={drawerSettingsOpen}
+        setDrawerSettingsOpen={setDrawerSettingsOpen}
+        handleRenameGroup={handleRenameGroup}
+        handleChangeGroupAvatar={handleChangeGroupAvatar}
+        handleUpdateGroupSettings={handleUpdateGroupSettings}
+        handleLoadPendingMembers={handleLoadPendingMembers}
+        handleReviewPendingMembers={handleReviewPendingMembers}
+        handleGetGroupLinkDetail={handleGetGroupLinkDetail}
+        handleEnableGroupLink={handleEnableGroupLink}
+        handleDisableGroupLink={handleDisableGroupLink}
+        groupAdminLabels={groupAdminLabels}
+        groupMiniAppOverview={groupMiniAppOverview}
+        groupMiniAppsLoading={groupMiniAppsLoading}
+        refreshGroupMiniApps={refreshGroupMiniApps}
+        openMiniAppWithPermissionCheck={openMiniAppWithPermissionCheck}
+        launchMiniAppSessionNow={launchMiniAppSessionNow}
+        handleSetGroupMiniAppDriver={handleSetGroupMiniAppDriver}
+        handleSubmitGroupMiniAppLocal={handleSubmitGroupMiniAppLocal}
+        handleInstallGroupBuiltinMiniApp={handleInstallGroupBuiltinMiniApp}
+        handleReviewGroupMiniApp={handleReviewGroupMiniApp}
+        handleRemoveGroupMiniApp={handleRemoveGroupMiniApp}
+        handleQuickBuildMiniAppWithAi={handleQuickBuildMiniAppWithAi}
+        handleForkMiniAppWithAi={handleForkMiniAppWithAi}
+        setMiniAppQuickBuilderCtx={setMiniAppQuickBuilderCtx}
+        handlePostHubChallengeToGroup={handlePostHubChallengeToGroup}
+        handleTransferGroupOwner={handleTransferGroupOwner}
+        handleDisperseGroup={handleDisperseGroup}
+        handleLoadGroupBlockedMembers={handleLoadGroupBlockedMembers}
+        handleUnblockGroupMember={handleUnblockGroupMember}
+        setDismissedPinBannerByThread={setDismissedPinBannerByThread}
+        handleOpenDeleteThreadDialog={handleOpenDeleteThreadDialog}
+        handleOpenLeaveGroupDialog={handleOpenLeaveGroupDialog}
+        showError={showError}
+      />
         </>
       )}
 
-      {threadMenu && (() => {
-        const clampedTop =
-          threadMenuTop !== null
-            ? threadMenuTop
-            : Math.max(8, Math.min(threadMenu.y, window.innerHeight - 260));
-        const clampedMaxHeight = Math.max(160, window.innerHeight - clampedTop - 8);
-        return (
-        <div
-          ref={threadMenuRef}
-          className="teza-anim-pop fixed z-50 w-56 overflow-y-auto rounded-xl py-1 shadow-2xl"
-          style={{
-            left: Math.max(8, Math.min(threadMenu.x, window.innerWidth - 232)),
-            top: clampedTop,
-            maxHeight: clampedMaxHeight,
-            background: "var(--bg-panel-solid)",
-            border: "1px solid var(--border-subtle)",
-          }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          {isTauri() && (
-            <>
-              <button
-                type="button"
-                data-testid="thread-menu-open-popout-btn"
-                onClick={() => {
-                  const target = threadMenu.thread;
-                  setThreadMenu(null);
-                  handleOpenChatPopout(target);
-                }}
-                className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-              >
-                <ExternalLink className="h-3.5 w-3.5" /> {t("openInNewWindow")}
-              </button>
-              <div className="my-1 h-px" style={{ background: "var(--border-subtle)" }} />
-            </>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              void handleTogglePin(threadMenu.thread);
-              setThreadMenu(null);
-            }}
-            className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-          >
-            {threadMenu.thread.is_pinned ? (
-              <>
-                <PinOff className="h-3.5 w-3.5" /> {t("unpinThread")}
-              </>
-            ) : (
-              <>
-                <Pin className="h-3.5 w-3.5" /> {t("pinThread")}
-              </>
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              void (threadMenu.thread.unread_count > 0
-                ? handleMarkRead(threadMenu.thread)
-                : handleMarkUnread(threadMenu.thread));
-              setThreadMenu(null);
-            }}
-            className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-          >
-            {threadMenu.thread.unread_count > 0 ? (
-              <>
-                <CheckCheck className="h-3.5 w-3.5" /> {t("markAsRead")}
-              </>
-            ) : (
-              <>
-                <MessageSquare className="h-3.5 w-3.5" /> {t("markAsUnread")}
-              </>
-            )}
-          </button>
-          {threadMenu.thread.kind !== "cloud" && (
-            <>
-              {isThreadCurrentlyMuted(threadMenu.thread, muteTickNow) ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    void handleToggleMute(threadMenu.thread);
-                    setThreadMenu(null);
-                  }}
-                  className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-                >
-                  <Bell className="h-3.5 w-3.5" />
-                  <span>
-                    {formatMuteUntil(threadMenu.thread.muted_until_ts)
-                      ? t("unmuteUntil", { time: formatMuteUntil(threadMenu.thread.muted_until_ts) ?? "" })
-                      : t("unmuteThread")}
-                  </span>
-                </button>
-              ) : (
-                <div className="px-3 py-1.5">
-                  <div
-                    className="mb-1.5 flex items-center gap-1.5 text-[12px] font-medium"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    <BellOff className="h-3.5 w-3.5" />
-                    <span>{t("muteTitle")}</span>
-                  </div>
-                  <div className="flex flex-wrap gap-1">
-                    {[
-                      { label: "1h", secs: 3600 },
-                      { label: "4h", secs: 14400 },
-                      { label: "8h", secs: 28800 },
-                      { label: "24h", secs: 86400 },
-                      { label: t("muteForever"), secs: undefined },
-                    ].map((opt) => (
-                      <button
-                        key={opt.label}
-                        type="button"
-                        onClick={() => {
-                          void handleToggleMute(threadMenu.thread, opt.secs);
-                          setThreadMenu(null);
-                        }}
-                        className="hover-menu rounded-md px-2 py-1 text-[11px] font-medium transition"
-                        style={{
-                          background: "var(--bg-surface)",
-                          color: "var(--text-primary)",
-                        }}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-              <div className="my-1 h-px" style={{ background: "var(--border-subtle)" }} />
-              {!threadMenu.thread.is_archived && !threadMenu.thread.is_hidden && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    void handleToggleLowPriority(
-                      threadMenu.thread,
-                      !threadMenu.thread.is_low_priority,
-                    );
-                    setThreadMenu(null);
-                  }}
-                  className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-                >
-                  {threadMenu.thread.is_low_priority ? (
-                    <>
-                      <ArrowUpCircle className="h-3.5 w-3.5" /> {t("moveToPriorityThread")}
-                    </>
-                  ) : (
-                    <>
-                      <ArrowDownCircle className="h-3.5 w-3.5" /> {t("moveToLowPriorityThread")}
-                    </>
-                  )}
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  const target = threadMenu.thread;
-                  setThreadMenu(null);
-                  handleRequestHideThread(target);
-                }}
-                className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-              >
-                {threadMenu.thread.is_hidden ? (
-                  <>
-                    <Eye className="h-3.5 w-3.5" /> {t("unhideThread")}
-                  </>
-                ) : (
-                  <>
-                    <EyeOff className="h-3.5 w-3.5" /> {t("hideThread")}
-                  </>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  void handleToggleArchive(threadMenu.thread, !threadMenu.thread.is_archived);
-                  setThreadMenu(null);
-                }}
-                className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-              >
-                {threadMenu.thread.is_archived ? (
-                  <>
-                    <ArchiveRestore className="h-3.5 w-3.5" /> {t("unarchiveThread")}
-                  </>
-                ) : (
-                  <>
-                    <Archive className="h-3.5 w-3.5" /> {t("archiveThread")}
-                  </>
-                )}
-              </button>
-            </>
-          )}
-          {threadMenu.thread.kind !== "cloud" && (
-            <div>
-              <button
-                type="button"
-                data-testid="thread-menu-ttl-toggle"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setThreadMenuTtlExpanded((v) => !v);
-                }}
-                className="hover-menu flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[13.5px]"
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  <Timer
-                    className="h-3.5 w-3.5 shrink-0"
-                    style={{
-                      color:
-                        (threadMenu.thread.ttl_ms ?? 0) > 0
-                          ? "var(--accent)"
-                          : undefined,
-                    }}
-                  />
-                  <span className="truncate">{t("ttlContextMenuLabel")}</span>
-                </span>
-                <span className="flex shrink-0 items-center gap-1">
-                  <span
-                    className="rounded px-1.5 py-0.5 text-[10.5px] font-semibold"
-                    style={{
-                      background:
-                        (threadMenu.thread.ttl_ms ?? 0) > 0
-                          ? "var(--accent-soft)"
-                          : "var(--bg-surface)",
-                      color:
-                        (threadMenu.thread.ttl_ms ?? 0) > 0
-                          ? "var(--accent)"
-                          : "var(--text-secondary)",
-                    }}
-                  >
-                    {formatTtlLabel(threadMenu.thread.ttl_ms ?? 0, lang, true)}
-                  </span>
-                  {threadMenuTtlExpanded ? (
-                    <ChevronUp className="h-3.5 w-3.5 opacity-70" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5 opacity-70" />
-                  )}
-                </span>
-              </button>
-              {threadMenuTtlExpanded && (
-                <div className="flex flex-wrap gap-1 px-3 pb-2 pt-0.5">
-                  {TTL_PRESETS.map((preset) => {
-                    const currentTtl = threadMenu.thread.ttl_ms ?? 0;
-                    const isSelected = currentTtl === preset;
-                    return (
-                      <button
-                        key={preset}
-                        type="button"
-                        data-testid={`thread-menu-ttl-${preset}`}
-                        disabled={threadTtlSavingId === threadMenu.thread.id}
-                        onClick={() => {
-                          const targetId = threadMenu.thread.id;
-                          setThreadMenu(null);
-                          void handleSetThreadTtl(targetId, preset);
-                        }}
-                        className="hover-menu inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition disabled:opacity-50"
-                        style={{
-                          background: isSelected ? "var(--accent)" : "var(--bg-surface)",
-                          color: isSelected ? "var(--text-on-accent)" : "var(--text-primary)",
-                        }}
-                      >
-                        {isSelected && <Check className="h-3 w-3 shrink-0" />}
-                        <span>{formatTtlLabel(preset, lang, true)}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-          <div className="my-1 h-px" style={{ background: "var(--border-subtle)" }} />
-          {customFolders.length > 3 && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setThreadMenuFoldersExpanded((v) => !v);
-              }}
-              className="hover-menu flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-[13px]"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              <span>{t("addToFolderCount", { count: customFolders.length })}</span>
-              {threadMenuFoldersExpanded ? (
-                <ChevronUp className="h-3.5 w-3.5 shrink-0" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-              )}
-            </button>
-          )}
-          {(customFolders.length <= 3 || threadMenuFoldersExpanded) &&
-            customFolders.map((cf) => {
-              const added = cf.thread_ids.includes(threadMenu.thread.id);
-              return (
-                <button
-                  key={cf.id}
-                  type="button"
-                  onClick={() => {
-                    void handleToggleThreadInFolder(cf, threadMenu.thread.id);
-                    setThreadMenu(null);
-                  }}
-                  className="hover-menu flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-[13px]"
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    {renderFolderIcon(cf.icon, "h-3.5 w-3.5 shrink-0")}
-                    <span className="truncate">{cf.name}</span>
-                  </span>
-                  {added && <Check className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />}
-                </button>
-              );
-            })}
-          <button
-            type="button"
-            onClick={() => {
-              setEditingFolder(null);
-              setFolderModalOpen(true);
-              setThreadMenu(null);
-            }}
-            className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13px]"
-            style={{ color: "var(--accent)" }}
-          >
-            <FolderPlus className="h-3.5 w-3.5" /> {t("manageFoldersEllipsis")}
-          </button>
-          {threadMenu.thread.kind !== "cloud" && (
-            <>
-              <div className="my-1 h-px" style={{ background: "var(--border-subtle)" }} />
-              <button
-                type="button"
-                onClick={() => {
-                  const target = threadMenu.thread;
-                  setThreadMenu(null);
-                  handleOpenDeleteThreadDialog(target);
-                }}
-                className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-                style={{ color: "var(--danger-text)" }}
-              >
-                <Trash2 className="h-3.5 w-3.5 shrink-0" /> {t("deleteThreadHistoryMenu")}
-              </button>
-              {threadMenu.thread.kind === "group" && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = threadMenu.thread;
-                    setThreadMenu(null);
-                    handleOpenLeaveGroupDialog(target);
-                  }}
-                  className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-                  style={{ color: "var(--danger-text)" }}
-                >
-                  <LogOut className="h-3.5 w-3.5 shrink-0" /> {t("groupLeaveBtn")}
-                </button>
-              )}
-            </>
-          )}
-        </div>
-        );
-      })()}
-
-      {folderMenu && (
-        <div
-          ref={folderMenuRef}
-          className="teza-anim-pop fixed z-50 w-52 overflow-y-auto rounded-xl py-1 shadow-2xl"
-          style={{
-            left: Math.max(8, Math.min(folderMenu.x, window.innerWidth - 220)),
-            top: Math.max(8, Math.min(folderMenu.y, window.innerHeight - 150)),
-            maxHeight: Math.max(120, window.innerHeight - 16),
-            background: "var(--bg-panel-solid)",
-            border: "1px solid var(--border-subtle)",
-          }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            onClick={() => {
-              void handleMarkFolderRead(`custom:${folderMenu.folder.id}`);
-              setFolderMenu(null);
-            }}
-            className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-          >
-            <CheckCheck className="h-3.5 w-3.5" /> {t("markFolderAllRead")}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setEditingFolder(folderMenu.folder);
-              setFolderModalOpen(true);
-              setFolderMenu(null);
-            }}
-            className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-          >
-            <FolderPlus className="h-3.5 w-3.5" /> {t("editFolder")}
-          </button>
-          {folderMenuConfirmDelete ? (
-            <div className="flex items-center justify-between gap-1.5 px-3 py-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  const fid = folderMenu.folder.id;
-                  setFolderMenu(null);
-                  setFolderMenuConfirmDelete(false);
-                  void bridge.deleteChatFolder(fid).then((list) => {
-                    setCustomFolders(list);
-                    if (folder === `custom:${fid}`) setFolder("priority");
-                  });
-                }}
-                className="flex-1 rounded-lg bg-rose-600 px-2.5 py-1 text-center text-xs font-semibold text-white transition hover:bg-rose-500"
-              >
-                {t("deleteFolder")}?
-              </button>
-              <button
-                type="button"
-                onClick={() => setFolderMenuConfirmDelete(false)}
-                className="hover-menu rounded-lg px-2 py-1 text-xs"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                {t("cancel")}
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setFolderMenuConfirmDelete(true)}
-              className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-              style={{ color: "var(--danger-text)" }}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> {t("deleteFolder")}
-            </button>
-          )}
-        </div>
-      )}
+      <AppContextMenus
+        threadMenu={threadMenu}
+        threadMenuTop={threadMenuTop}
+        threadMenuRef={threadMenuRef}
+        threadMenuTtlExpanded={threadMenuTtlExpanded}
+        threadMenuFoldersExpanded={threadMenuFoldersExpanded}
+        threadTtlSavingId={threadTtlSavingId}
+        muteTickNow={muteTickNow}
+        customFolders={customFolders}
+        renderFolderIcon={renderFolderIcon}
+        formatMuteUntil={formatMuteUntil}
+        onCloseThreadMenu={() => setThreadMenu(null)}
+        onToggleThreadMenuTtlExpanded={() => setThreadMenuTtlExpanded((v) => !v)}
+        onToggleThreadMenuFoldersExpanded={() => setThreadMenuFoldersExpanded((v) => !v)}
+        onOpenChatPopout={handleOpenChatPopout}
+        onOpenEditAlias={(th) =>
+          setAliasModalTarget({
+            uid: th.id,
+            title: th.title,
+            alias: th.alias,
+            originalName: th.original_name,
+            avatar: th.avatar,
+          })
+        }
+        onTogglePin={handleTogglePin}
+        onMarkRead={handleMarkRead}
+        onMarkUnread={handleMarkUnread}
+        onToggleMute={handleToggleMute}
+        onToggleLowPriority={handleToggleLowPriority}
+        onRequestHideThread={handleRequestHideThread}
+        onToggleArchive={handleToggleArchive}
+        onSetThreadTtl={handleSetThreadTtl}
+        onToggleThreadInFolder={handleToggleThreadInFolder}
+        onOpenManageFolders={() => {
+          setEditingFolder(null);
+          setFolderModalOpen(true);
+        }}
+        onOpenDeleteThreadDialog={handleOpenDeleteThreadDialog}
+        onOpenLeaveGroupDialog={handleOpenLeaveGroupDialog}
+        folderMenu={folderMenu}
+        folderMenuRef={folderMenuRef}
+        folderMenuConfirmDelete={folderMenuConfirmDelete}
+        onCloseFolderMenu={() => setFolderMenu(null)}
+        onMarkFolderRead={handleMarkFolderRead}
+        onEditFolder={(cf) => {
+          setEditingFolder(cf);
+          setFolderModalOpen(true);
+        }}
+        onSetFolderMenuConfirmDelete={setFolderMenuConfirmDelete}
+        onConfirmDeleteFolder={(fid) => {
+          void bridge.deleteChatFolder(fid).then((list) => {
+            setCustomFolders(list);
+            if (folder === `custom:${fid}`) setFolder("priority");
+          });
+        }}
+        drawerContextMenu={drawerContextMenu}
+        onCloseDrawerContextMenu={() => setDrawerContextMenu(null)}
+        onJumpToActiveThreadMsg={jumpToActiveThreadMsg}
+        onOpenExternalUrl={handleOpenExternalUrl}
+        onSaveRemoteFile={handleSaveRemoteFile}
+        onForwardSingleMessage={(msg) => setForwardMessages([msg])}
+        onEvictDrawerItemLocal={handleEvictDrawerItemLocal}
+        onDeleteDrawerItemForMe={async (msg) => {
+          await handleDeleteLocalMessage(msg);
+          await refreshActiveThreadStorageUsage(msg.thread_id);
+        }}
+        leaveGroupTarget={leaveGroupTarget}
+        leaveGroupSilent={leaveGroupSilent}
+        leaveGroupBusy={leaveGroupBusy}
+        leaveGroupError={leaveGroupError}
+        onSetLeaveGroupSilent={setLeaveGroupSilent}
+        onCloseLeaveGroupDialog={() => {
+          setLeaveGroupTarget(null);
+          setLeaveGroupError(null);
+        }}
+        onConfirmLeaveGroup={handleConfirmLeaveGroup}
+        deleteForEveryoneOpen={Boolean(deleteForEveryoneTarget)}
+        deleteForEveryoneBusy={deleteForEveryoneBusy}
+        onCloseDeleteForEveryone={() => setDeleteForEveryoneTarget(null)}
+        onConfirmDeleteForEveryone={handleConfirmDeleteForEveryone}
+        deleteThreadTarget={deleteThreadTarget}
+        deleteThreadBusy={deleteThreadBusy}
+        deleteThreadError={deleteThreadError}
+        onCloseDeleteThreadDialog={() => {
+          setDeleteThreadTarget(null);
+          setDeleteThreadError(null);
+        }}
+        onConfirmDeleteThreadHistory={handleConfirmDeleteThreadHistory}
+      />
 
       {utilityModals}
 
@@ -21857,6 +18205,37 @@ export default function App({
               setMessages((prev) => upsertMsg(prev, msg));
               setThreads((prev) => bumpThreadList(prev, msg, false));
               setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {activeThread && sendBankAccountOpen && (
+        <Suspense fallback={null}>
+          <SendBankAccountModal
+            open={sendBankAccountOpen}
+            threadTitle={activeThread.title}
+            onClose={() => setSendBankAccountOpen(false)}
+            onSendQrCard={async (file, caption) => {
+              const att: PendingAttachment = {
+                kind: "raw",
+                file,
+                fileName: file.name,
+                sizeBytes: file.size,
+                isImage: true,
+                previewUrl: null,
+                skipNormalize: true,
+              };
+              const sent = await handleSendAttachment(att, caption);
+              if (sent === false) {
+                throw new Error(t("bankSendFailed"));
+              }
+            }}
+            onSendText={async (text) => {
+              const sent = await handleSendText(text);
+              if (sent === false) {
+                throw new Error(t("bankSendFailed"));
+              }
             }}
           />
         </Suspense>
@@ -22089,144 +18468,17 @@ export default function App({
             onStartChat={handleStartChatFromProfile}
             onRelationshipChanged={handleRelationshipChanged}
             onProfileUpdated={handleSelfProfileUpdated}
+            onAliasUpdated={handleAliasUpdatedExternal}
           />
         </Suspense>
       )}
 
-      {drawerContextMenu && (
-        <div
-          data-teza-floating-popup="true"
-          onClick={(e) => e.stopPropagation()}
-          onContextMenu={(e) => e.preventDefault()}
-          className="fixed z-[70] w-56 rounded-xl py-1 shadow-2xl"
-          style={{
-            left: `${drawerContextMenu.x}px`,
-            top: `${drawerContextMenu.y}px`,
-            background: "var(--bg-panel-solid)",
-            border: "1px solid var(--border-subtle)",
-            color: "var(--text-primary)",
-          }}
-        >
-          <button
-            type="button"
-            onClick={() => {
-              const target = drawerContextMenu.item;
-              setDrawerContextMenu(null);
-              jumpToActiveThreadMsg(target.msg_id);
-            }}
-            className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
-          >
-            <CornerUpLeft className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
-            <span>{t("drawerCtxJumpToMsg")}</span>
-          </button>
-
-          {drawerContextMenu.tab === "links" ? (
-            (() => {
-              const it = drawerContextMenu.item;
-              const url =
-                extractFirstUrl(it.text) ||
-                extractFirstUrl(it.attachment_url || "") ||
-                extractFirstUrl(it.attachment_name || "");
-              return url ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDrawerContextMenu(null);
-                    handleOpenExternalUrl(url);
-                  }}
-                  className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  <span>{t("drawerCtxOpenLink")}</span>
-                </button>
-              ) : null;
-            })()
-          ) : (
-            (() => {
-              const it = drawerContextMenu.item;
-              const normalizedUrl = normalizeMediaRequestUrl(it.attachment_url);
-              const isExt =
-                drawerContextMenu.tab === "files" &&
-                classifyDrawerFileAction(it) === "open_external";
-              if (!normalizedUrl) return null;
-              return (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDrawerContextMenu(null);
-                    if (isExt) {
-                      handleOpenExternalUrl(normalizedUrl);
-                    } else {
-                      handleSaveRemoteFile(
-                        normalizedUrl,
-                        it.attachment_name || "attachment",
-                        { threadId: it.thread_id, msgId: it.msg_id },
-                      );
-                    }
-                  }}
-                  className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
-                >
-                  {isExt ? (
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  ) : (
-                    <Download className="h-3.5 w-3.5" />
-                  )}
-                  <span>{isExt ? t("drawerCtxOpenLink") : t("drawerCtxSaveFile")}</span>
-                </button>
-              );
-            })()
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              const target = drawerContextMenu.item;
-              setDrawerContextMenu(null);
-              setForwardMessages([target]);
-            }}
-            className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
-          >
-            <Forward className="h-3.5 w-3.5" />
-            <span>{t("drawerCtxForward")}</span>
-          </button>
-
-          {drawerContextMenu.tab !== "links" && (
-            <button
-              type="button"
-              onClick={() => {
-                const target = drawerContextMenu.item;
-                setDrawerContextMenu(null);
-                void handleEvictDrawerItemLocal(target);
-              }}
-              className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
-            >
-              <HardDrive className="h-3.5 w-3.5 text-amber-400" />
-              <span>{t("drawerCtxEvictLocal")}</span>
-            </button>
-          )}
-
-          <div
-            className="my-1 border-t"
-            style={{ borderColor: "var(--border-subtle)" }}
-          />
-          <button
-            type="button"
-            onClick={() => {
-              const target = drawerContextMenu.item;
-              setDrawerContextMenu(null);
-              void (async () => {
-                await handleDeleteLocalMessage(target);
-                await refreshActiveThreadStorageUsage(target.thread_id);
-              })();
-            }}
-            className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
-            style={{ color: "var(--danger-text)" }}
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            <span>{t("drawerCtxDeleteForMe")}</span>
-          </button>
-        </div>
-      )}
+      <EditAliasModal
+        target={aliasModalTarget}
+        busy={aliasSaving}
+        onClose={() => setAliasModalTarget(null)}
+        onSave={handleSaveAliasForUid}
+      />
 
       {mediaHubOpen && (
         <Suspense fallback={null}>
@@ -22374,281 +18626,6 @@ export default function App({
         </Suspense>
       )}
 
-      {leaveGroupTarget && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
-          onClick={() => {
-            if (!leaveGroupBusy) {
-              setLeaveGroupTarget(null);
-              setLeaveGroupError(null);
-            }
-          }}
-        >
-          <div
-            className="w-full max-w-md overflow-hidden rounded-2xl p-5 shadow-2xl"
-            style={{
-              background: "var(--bg-panel-solid)",
-              border: "1px solid var(--border-subtle)",
-              color: "var(--text-primary)",
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2 font-semibold">
-                <LogOut className="h-4 w-4 shrink-0 text-rose-500" />
-                <span className="truncate text-[15px]">{t("groupLeaveConfirmTitle")}</span>
-              </div>
-              <button
-                type="button"
-                disabled={leaveGroupBusy}
-                onClick={() => {
-                  setLeaveGroupTarget(null);
-                  setLeaveGroupError(null);
-                }}
-                className="hover-menu rounded-lg p-1 transition disabled:opacity-50"
-                style={{ color: "var(--text-secondary)" }}
-                title={t("close")}
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <p className="mt-3 text-[13px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              {t("groupLeaveConfirmDesc", { name: leaveGroupTarget.title })}
-            </p>
-
-            <label
-              className="mt-3.5 flex cursor-pointer items-start gap-2.5 rounded-xl p-3 text-left transition"
-              style={{ background: "var(--bg-surface)", border: "1px solid var(--border-subtle)" }}
-            >
-              <input
-                type="checkbox"
-                checked={leaveGroupSilent}
-                disabled={leaveGroupBusy}
-                onChange={(e) => setLeaveGroupSilent(e.target.checked)}
-                className="mt-0.5 h-4 w-4 shrink-0 accent-rose-500"
-              />
-              <span className="min-w-0 flex-1">
-                <span className="block text-[13px] font-medium">{t("groupLeaveSilentLabel")}</span>
-                <span
-                  className="mt-0.5 block text-[11.5px] leading-snug"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  {t("groupLeaveSilentHint")}
-                </span>
-              </span>
-            </label>
-
-            {leaveGroupError && (
-              <div
-                role="alert"
-                className="mt-3 rounded-xl px-3 py-2 text-xs leading-snug"
-                style={{
-                  background: "var(--danger-bg)",
-                  color: "var(--danger-text)",
-                  border: "1px solid rgba(244, 63, 94, 0.35)",
-                }}
-              >
-                {leaveGroupError}
-              </div>
-            )}
-
-            <div className="mt-5 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                disabled={leaveGroupBusy}
-                onClick={() => {
-                  setLeaveGroupTarget(null);
-                  setLeaveGroupError(null);
-                }}
-                className="hover-menu rounded-xl px-4 py-2 text-xs font-medium transition disabled:opacity-50"
-                style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}
-              >
-                {t("socialCancelBtn")}
-              </button>
-              <button
-                type="button"
-                disabled={leaveGroupBusy}
-                onClick={() => void handleConfirmLeaveGroup()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-rose-500 disabled:opacity-50"
-              >
-                {leaveGroupBusy ? (
-                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <LogOut className="h-3.5 w-3.5" />
-                )}
-                <span>{t("groupLeaveBtn")}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {deleteForEveryoneTarget && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
-          onClick={() => {
-            if (!deleteForEveryoneBusy) {
-              setDeleteForEveryoneTarget(null);
-            }
-          }}
-        >
-          <div
-            className="w-full max-w-md overflow-hidden rounded-2xl p-5 shadow-2xl"
-            style={{
-              background: "var(--bg-panel-solid)",
-              border: "1px solid var(--border-subtle)",
-              color: "var(--text-primary)",
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2 font-semibold">
-                <Trash2 className="h-4 w-4 shrink-0 text-rose-500" />
-                <span className="truncate text-[15px]">{t("deleteForEveryone")}</span>
-              </div>
-              <button
-                type="button"
-                disabled={deleteForEveryoneBusy}
-                onClick={() => setDeleteForEveryoneTarget(null)}
-                className="hover-menu rounded-lg p-1 transition disabled:opacity-50"
-                style={{ color: "var(--text-secondary)" }}
-                title={t("close")}
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <p className="mt-3 text-[13px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              {t("deleteForEveryoneConfirm")}
-            </p>
-
-            <div className="mt-5 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                disabled={deleteForEveryoneBusy}
-                onClick={() => setDeleteForEveryoneTarget(null)}
-                className="hover-menu rounded-xl px-4 py-2 text-xs font-medium transition disabled:opacity-50"
-                style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}
-              >
-                {t("socialCancelBtn")}
-              </button>
-              <button
-                type="button"
-                disabled={deleteForEveryoneBusy}
-                onClick={() => void handleConfirmDeleteForEveryone()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-rose-500 disabled:opacity-50"
-              >
-                {deleteForEveryoneBusy ? (
-                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Trash2 className="h-3.5 w-3.5" />
-                )}
-                <span>
-                  {deleteForEveryoneBusy ? t("deleteThreadDeletingBtn") : t("deleteForEveryone")}
-                </span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {deleteThreadTarget && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
-          onClick={() => {
-            if (!deleteThreadBusy) {
-              setDeleteThreadTarget(null);
-              setDeleteThreadError(null);
-            }
-          }}
-        >
-          <div
-            className="w-full max-w-md overflow-hidden rounded-2xl p-5 shadow-2xl"
-            style={{
-              background: "var(--bg-panel-solid)",
-              border: "1px solid var(--border-subtle)",
-              color: "var(--text-primary)",
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2 font-semibold">
-                <Trash2 className="h-4 w-4 shrink-0 text-rose-500" />
-                <span className="truncate text-[15px]">{t("deleteThreadConfirmTitle")}</span>
-              </div>
-              <button
-                type="button"
-                disabled={deleteThreadBusy}
-                onClick={() => {
-                  setDeleteThreadTarget(null);
-                  setDeleteThreadError(null);
-                }}
-                className="hover-menu rounded-lg p-1 transition disabled:opacity-50"
-                style={{ color: "var(--text-secondary)" }}
-                title={t("close")}
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <p className="mt-3 text-[13px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              {t("deleteThreadConfirmDesc", { title: deleteThreadTarget.title })}
-            </p>
-
-            {deleteThreadError && (
-              <div
-                role="alert"
-                className="mt-3 rounded-xl px-3 py-2 text-xs leading-snug"
-                style={{
-                  background: "var(--danger-bg)",
-                  color: "var(--danger-text)",
-                  border: "1px solid rgba(244, 63, 94, 0.35)",
-                }}
-              >
-                {deleteThreadError}
-              </div>
-            )}
-
-            <div className="mt-5 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                disabled={deleteThreadBusy}
-                onClick={() => {
-                  setDeleteThreadTarget(null);
-                  setDeleteThreadError(null);
-                }}
-                className="hover-menu rounded-xl px-4 py-2 text-xs font-medium transition disabled:opacity-50"
-                style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}
-              >
-                {t("socialCancelBtn")}
-              </button>
-              <button
-                type="button"
-                disabled={deleteThreadBusy}
-                onClick={() => void handleConfirmDeleteThreadHistory()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-rose-500 disabled:opacity-50"
-              >
-                {deleteThreadBusy ? (
-                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Trash2 className="h-3.5 w-3.5" />
-                )}
-                <span>
-                  {deleteThreadBusy ? t("deleteThreadDeletingBtn") : t("deleteThreadConfirmBtn")}
-                </span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {screenshotEditor && (
         <Suspense fallback={null}>
           <ScreenshotEditorModal
@@ -22753,99 +18730,6 @@ export default function App({
         </Suspense>
       )}
 
-      {webNotifyToast && !isLocked && (
-        <div
-          role="button"
-          tabIndex={-1}
-          onMouseEnter={() => setWebToastHovered(true)}
-          onMouseLeave={() => setWebToastHovered(false)}
-          onMouseDown={(e) => {
-            if (isPrimaryMouseDown(e)) e.preventDefault();
-          }}
-          onClick={(e) => {
-            if (!isExplicitPointerClick(e)) return;
-            const targetId = webNotifyToast.thread_id;
-            dismissWebNotifyToast();
-            openThreadById(targetId);
-          }}
-          className={`fixed z-[75] flex w-[320px] max-w-[calc(100vw-2rem)] cursor-pointer select-none items-center gap-2.5 overflow-hidden rounded-xl px-3 py-2 shadow-2xl transition hover:brightness-105 ${
-            webNotifyToast.is_buzz && !webToastHovered ? "notify-buzz-shaking" : ""
-          } ${
-            webNotifyToast.position === "top-left"
-              ? "left-4 top-4"
-              : webNotifyToast.position === "top-right"
-                ? "right-4 top-4"
-                : webNotifyToast.position === "bottom-left"
-                  ? "bottom-4 left-4"
-                  : "bottom-4 right-4"
-          }`}
-          style={{
-            background: "var(--bg-panel-solid)",
-            border: webNotifyToast.is_buzz
-              ? "1px solid rgba(245, 158, 11, 0.55)"
-              : "1px solid var(--border-subtle)",
-            color: "var(--text-primary)",
-          }}
-        >
-          <span
-            aria-hidden="true"
-            className="absolute inset-y-0 left-0 w-[3px]"
-            style={{
-              background: webNotifyToast.is_buzz ? "var(--status-warn-text)" : "var(--accent)",
-            }}
-          />
-          <div className="shrink-0 pl-0.5">
-            <ThreadAvatar
-              avatar={webNotifyToast.avatar}
-              title={webNotifyToast.title}
-              kind="direct"
-              size="sm"
-            />
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center justify-between gap-1.5">
-              <div className="min-w-0 truncate text-[13px] font-semibold leading-tight">
-                {webNotifyToast.title}
-              </div>
-              <button
-                type="button"
-                tabIndex={-1}
-                onMouseDown={(e) => {
-                  if (!isPrimaryMouseDown(e)) return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  dismissWebNotifyToast();
-                }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (!isExplicitPointerClick(e)) return;
-                  dismissWebNotifyToast();
-                }}
-                onKeyDown={(e) => e.stopPropagation()}
-                className="hover-menu -mr-1 shrink-0 rounded-md p-0.5 transition"
-                style={{ color: "var(--text-secondary)" }}
-                title={t("notifyCloseTitle")}
-                aria-label={t("notifyCloseTitle")}
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <div
-              className="mt-0.5 line-clamp-2 break-words text-[12px] leading-[1.35]"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              {webNotifyToast.body}
-            </div>
-            <div
-              className="mt-0.5 truncate text-[10.5px] font-medium leading-tight"
-              style={{ color: "var(--accent)" }}
-            >
-              {t("notifyClickHint")}
-            </div>
-          </div>
-        </div>
-      )}
-
       {hasActiveVideoCall && callState.active && (
         <Suspense fallback={null}>
           <VideoCallOverlay
@@ -22912,208 +18796,51 @@ export default function App({
           </Suspense>
         )}
 
-      {authed &&
-        !isPopoutMode &&
-        !isLocked &&
-        callState.phase === "incoming_ringing" &&
+      {(incomingCallModalOpen || (incomingCallBarVisible && !webAppInlineTopActive)) &&
         callState.active && (
           <Suspense fallback={null}>
             <IncomingCallModal
+              mode={incomingCallModalOpen ? "modal" : "minimized"}
               active={callState.active}
               devices={callDevices}
               devicesLoading={callDevicesLoading}
               busy={callActionBusy}
+              ringMuted={!incomingRingtoneActive}
               onAnswer={(cid) => void handleAnswerCall(cid)}
               onDecline={(cid) => void handleDeclineCall(cid)}
+              onMinimize={handleMinimizeIncomingCall}
+              onExpand={handleExpandIncomingCall}
+              onHideBar={handleHideIncomingCallBar}
+              onMuteRingtone={handleMuteIncomingRingtone}
+              onSelectThread={(partnerId) => openThreadById(partnerId)}
               onRefreshDevices={refreshCallDevices}
               onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
             />
           </Suspense>
         )}
 
-      {callNotice && !isLocked && !webAppInlineTopActive && (
-        <div className="fixed right-4 top-20 z-[80] max-w-sm">
-          <button
-            type="button"
-            onClick={dismissCallNotice}
-            title={t("notifyCloseTitle")}
-            className="flex items-center gap-2 rounded-xl px-3.5 py-2 text-left text-xs font-medium shadow-2xl transition hover:opacity-90"
-            style={{
-              background:
-                callNotice.tone === "error"
-                  ? "var(--danger-bg)"
-                  : callNotice.tone === "warn"
-                    ? "rgba(245, 158, 11, 0.16)"
-                    : "var(--bg-panel-solid)",
-              border:
-                callNotice.tone === "warn"
-                  ? "1px solid rgba(245, 158, 11, 0.45)"
-                  : "1px solid var(--border-subtle)",
-              color:
-                callNotice.tone === "error"
-                  ? "var(--danger-text)"
-                  : callNotice.tone === "warn"
-                    ? "var(--status-warn-text)"
-                    : "var(--text-primary)",
-            }}
-          >
-            {callState.active?.call_type === "DirectVideo" ? (
-              <Video className="h-3.5 w-3.5 shrink-0" />
-            ) : (
-              <Phone className="h-3.5 w-3.5 shrink-0" />
-            )}
-            <span className="min-w-0 flex-1">{callNotice.text}</span>
-            <X className="h-3.5 w-3.5 shrink-0 opacity-70" />
-          </button>
-        </div>
-      )}
-
-      {socialNotice && !isLocked && !webAppInlineTopActive && (
-        <div
-          className={`fixed right-4 z-[85] max-w-sm ${callNotice ? "top-32" : "top-20"}`}
-        >
-          <div
-            className="flex items-center gap-2 rounded-xl px-3.5 py-2 text-left text-xs font-medium shadow-2xl"
-            style={{
-              background:
-                socialNotice.tone === "error"
-                  ? "var(--danger-bg)"
-                  : "var(--bg-panel-solid)",
-              border:
-                socialNotice.tone === "error"
-                  ? "1px solid rgba(244, 63, 94, 0.45)"
-                  : socialNotice.tone === "warn"
-                    ? "1px solid rgba(245, 158, 11, 0.5)"
-                    : socialNotice.tone === "success"
-                      ? "1px solid rgba(16, 185, 129, 0.5)"
-                      : "1px solid var(--border-subtle)",
-              color:
-                socialNotice.tone === "error"
-                  ? "var(--danger-text)"
-                  : "var(--text-primary)",
-            }}
-          >
-            <UserCheck
-              className="h-3.5 w-3.5 shrink-0"
-              style={{
-                color:
-                  socialNotice.tone === "error"
-                    ? "var(--danger-text)"
-                    : socialNotice.tone === "warn"
-                      ? "var(--status-warn-text)"
-                      : socialNotice.tone === "success"
-                        ? "var(--status-success-text)"
-                        : "var(--accent)",
-              }}
-            />
-            <span className="min-w-0 flex-1">{socialNotice.text}</span>
-            {socialNotice.action && (
-              <button
-                type="button"
-                onClick={() => {
-                  const act = socialNotice.action;
-                  dismissSocialNotice();
-                  act?.onClick();
-                }}
-                className="shrink-0 rounded-lg px-2 py-0.5 text-[11px] font-semibold transition hover:opacity-85"
-                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-              >
-                {socialNotice.action.label}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={dismissSocialNotice}
-              title={t("notifyCloseTitle")}
-              aria-label={t("notifyCloseTitle")}
-              className="hover-menu shrink-0 rounded p-0.5 opacity-70 hover:opacity-100"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
-      )}
-
-      {scheduleAlertNotice && !isLocked && !webAppInlineTopActive && (
-        <div
-          role="alert"
-          className="fixed bottom-4 right-4 z-[86] flex max-w-md items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-xs font-medium shadow-2xl"
-          style={{
-            background:
-              scheduleAlertNotice.tone === "error"
-                ? "var(--danger-bg)"
-                : "var(--bg-panel-solid)",
-            border:
-              scheduleAlertNotice.tone === "error"
-                ? "1px solid rgba(244, 63, 94, 0.5)"
-                : "1px solid rgba(245, 158, 11, 0.55)",
-            color:
-              scheduleAlertNotice.tone === "error"
-                ? "var(--danger-text)"
-                : "var(--text-primary)",
-          }}
-        >
-          <Clock
-            className="h-4 w-4 shrink-0"
-            style={{
-              color:
-                scheduleAlertNotice.tone === "error"
-                  ? "var(--danger-text)"
-                  : "var(--status-warn-text)",
-            }}
-          />
-          <span className="min-w-0 flex-1 break-words">{scheduleAlertNotice.text}</span>
-          <button
-            type="button"
-            onClick={() => {
-              dismissScheduleAlert();
-              setScheduledInitialThreadId(null);
-              setScheduledModalOpen(true);
-            }}
-            className="tf-btn shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-semibold"
-          >
-            {t("schedReviewAttentionBtn")}
-          </button>
-          <button
-            type="button"
-            onClick={dismissScheduleAlert}
-            title={t("notifyCloseTitle")}
-            aria-label={t("notifyCloseTitle")}
-            className="hover-menu shrink-0 rounded-md p-0.5 opacity-75 hover:opacity-100"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
-      {toastError && !webAppInlineTopActive && (
-        <div
-          role="alert"
-          onClick={dismissToastError}
-          title={t("notifyCloseTitle")}
-          className="fixed right-4 top-16 z-[90] flex max-w-md cursor-pointer items-center gap-2 rounded-xl bg-rose-600/95 px-3.5 py-2 text-xs text-white shadow-2xl transition hover:bg-rose-600"
-        >
-          <span className="min-w-0 flex-1 break-words">{toastError}</span>
-          <button
-            type="button"
-            onMouseDown={(e) => {
-              if (e.button !== 0) return;
-              e.preventDefault();
-              e.stopPropagation();
-              dismissToastError();
-            }}
-            onClick={(e) => {
-              e.stopPropagation();
-              dismissToastError();
-            }}
-            title={t("notifyCloseTitle")}
-            aria-label={t("notifyCloseTitle")}
-            className="shrink-0 rounded-md p-0.5 text-white/85 transition hover:bg-white/15 hover:text-white"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
+      <AppToastBanners
+        isLocked={isLocked}
+        webAppInlineTopActive={webAppInlineTopActive}
+        webNotifyToast={webNotifyToast}
+        webToastHovered={webToastHovered}
+        onWebToastHoverChange={setWebToastHovered}
+        onDismissWebNotifyToast={dismissWebNotifyToast}
+        onOpenThreadById={openThreadById}
+        callNotice={callNotice}
+        isActiveVideoCall={callState.active?.call_type === "DirectVideo"}
+        onDismissCallNotice={dismissCallNotice}
+        socialNotice={socialNotice}
+        onDismissSocialNotice={dismissSocialNotice}
+        scheduleAlertNotice={scheduleAlertNotice}
+        onDismissScheduleAlert={dismissScheduleAlert}
+        onOpenScheduledModal={() => {
+          setScheduledInitialThreadId(null);
+          setScheduledModalOpen(true);
+        }}
+        toastError={toastError}
+        onDismissToastError={dismissToastError}
+      />
       </div>
 
       <Suspense fallback={null}>

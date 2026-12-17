@@ -15,6 +15,7 @@ pub struct OcrResultDto {
     pub engine: String,
     pub engine_label: String,
     pub ai_available: bool,
+    pub local_vi_installed: bool,
     pub warning: Option<String>,
 }
 
@@ -230,6 +231,7 @@ mod winrt_impl {
             engine: "windows_ocr".to_string(),
             engine_label,
             ai_available: false,
+            local_vi_installed: false,
             warning,
         })
     }

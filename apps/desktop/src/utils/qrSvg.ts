@@ -26,6 +26,28 @@ const QR_VERSION_SPECS: readonly QrVersionSpec[] = [
     ],
     alignmentCenters: [6, 24, 42],
   },
+  {
+    version: 9,
+    size: 53,
+    dataCodewords: 182,
+    ecPerBlock: 22,
+    blocks: [
+      [3, 36],
+      [2, 37],
+    ],
+    alignmentCenters: [6, 26, 46],
+  },
+  {
+    version: 10,
+    size: 57,
+    dataCodewords: 216,
+    ecPerBlock: 26,
+    blocks: [
+      [4, 43],
+      [1, 44],
+    ],
+    alignmentCenters: [6, 28, 50],
+  },
 ];
 
 const GF_EXP = new Uint8Array(512);
@@ -100,14 +122,22 @@ function encodeUtf8(text: string): Uint8Array {
   return new Uint8Array(bytes);
 }
 
+function byteCountBits(version: number): number {
+  return version >= 10 ? 16 : 8;
+}
+
 function selectVersion(byteLen: number): QrVersionSpec {
-  const requiredDataBits = 12 + byteLen * 8;
   for (const spec of QR_VERSION_SPECS) {
+    const requiredDataBits = 4 + byteCountBits(spec.version) + byteLen * 8;
     if (requiredDataBits <= spec.dataCodewords * 8) {
       return spec;
     }
   }
-  throw new Error(`QR payload too large (${byteLen} bytes; max 152 bytes)`);
+  const maxSpec = QR_VERSION_SPECS[QR_VERSION_SPECS.length - 1];
+  const maxBytes = Math.floor(
+    (maxSpec.dataCodewords * 8 - 4 - byteCountBits(maxSpec.version)) / 8,
+  );
+  throw new Error(`QR payload too large (${byteLen} bytes; max ${maxBytes} bytes)`);
 }
 
 function buildCodewords(bytes: Uint8Array, spec: QrVersionSpec): Uint8Array {
@@ -120,7 +150,7 @@ function buildCodewords(bytes: Uint8Array, spec: QrVersionSpec): Uint8Array {
   };
 
   pushBits(0b0100, 4);
-  pushBits(bytes.length, 8);
+  pushBits(bytes.length, byteCountBits(spec.version));
   for (let i = 0; i < bytes.length; i += 1) {
     pushBits(bytes[i], 8);
   }

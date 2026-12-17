@@ -12,6 +12,7 @@ import {
   compareMessages,
   compareThreads,
   computeLayoutMode,
+  resolveSingleModeTransition,
   computeThreadRenderLimitForTarget,
   countFolderUnread,
   dedupeOptimisticPollMessages,
@@ -273,6 +274,27 @@ test("computeLayoutMode and looksLikePhoneQuery enforce responsive breakpoints a
   assert.deepEqual(computeLayoutMode(1000, true), { mode: "compact", autoCompactDrawer: true });
   assert.deepEqual(computeLayoutMode(1280, true), { mode: "compact", autoCompactDrawer: false });
   assert.deepEqual(computeLayoutMode(1280, false), { mode: "full", autoCompactDrawer: false });
+
+  assert.deepEqual(resolveSingleModeTransition("full", "single", true), {
+    enteredSingleWithActiveChat: true,
+    nextMobilePane: "chat",
+  });
+  assert.deepEqual(resolveSingleModeTransition("compact", "single", true), {
+    enteredSingleWithActiveChat: true,
+    nextMobilePane: "chat",
+  });
+  assert.deepEqual(resolveSingleModeTransition("full", "single", false), {
+    enteredSingleWithActiveChat: false,
+    nextMobilePane: "list",
+  });
+  assert.deepEqual(resolveSingleModeTransition("single", "single", true), {
+    enteredSingleWithActiveChat: false,
+    nextMobilePane: null,
+  });
+  assert.deepEqual(resolveSingleModeTransition("single", "compact", true), {
+    enteredSingleWithActiveChat: false,
+    nextMobilePane: null,
+  });
 
   assert.equal(looksLikePhoneQuery("0912 345 678"), true);
   assert.equal(looksLikePhoneQuery("+84912345678"), true);

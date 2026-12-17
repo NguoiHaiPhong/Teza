@@ -137,32 +137,24 @@ impl MessageStore {
         false
     }
 
-    fn load_hidden_thread_ids_with_conn(conn: &Connection) -> HashSet<String> {
-        let mut hidden = HashSet::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT id FROM threads WHERE is_hidden != 0") {
-            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                for id in rows.flatten() {
-                    hidden.insert(id);
-                }
-            }
-        }
-        hidden
-    }
-
     pub(super) fn search_messages_with_conn(
         conn: &Connection,
         cipher: &DbCipher,
         query: &str,
         limit: usize,
     ) -> Result<Vec<MessageDto>> {
+        Self::search_messages_with_conn_opts(conn, cipher, query, limit, false)
+    }
+
+    pub(super) fn search_messages_with_conn_opts(
+        conn: &Connection,
+        cipher: &DbCipher,
+        query: &str,
+        limit: usize,
+        exclude_recalled: bool,
+    ) -> Result<Vec<MessageDto>> {
         let safe_limit = limit.clamp(1, 200);
         let safe_limit_i64 = safe_limit as i64;
-        let hidden_threads = Self::load_hidden_thread_ids_with_conn(conn);
-        let fts_fetch_limit_i64 = if hidden_threads.is_empty() {
-            safe_limit_i64
-        } else {
-            (safe_limit_i64 * 4).min(800)
-        };
         let clean = strip_vi_accents(query);
         let mut raw_tokens: Vec<String> = Vec::new();
         for w in clean.split(|c: char| c.is_whitespace() || c == '"' || c.is_control()) {
@@ -184,6 +176,16 @@ impl MessageStore {
         let now_ms = super::current_store_now_ms();
         let has_choseong_token = raw_tokens.iter().any(|t| is_korean_choseong_query(t));
         let has_cjk_or_hangul_token = raw_tokens.iter().any(|t| contains_cjk_or_hangul(t));
+        let has_digit_token = raw_tokens
+            .iter()
+            .any(|t| t.chars().any(|c| c.is_ascii_digit()));
+        let hidden_filter_sql =
+            "NOT EXISTS (SELECT 1 FROM main.threads t WHERE t.id = messages_fts.thread_id AND t.is_hidden != 0)";
+        let recalled_filter_sql = if exclude_recalled {
+            " AND m.is_recalled = 0"
+        } else {
+            ""
+        };
 
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut ranked: Vec<(i64, String, String)> = Vec::new();
@@ -191,18 +193,20 @@ impl MessageStore {
         let fts_tokens: Vec<String> = raw_tokens.iter().map(|t| format!("\"{t}\"*")).collect();
         let fts_query = fts_tokens.join(" ");
         {
-            let mut stmt = conn.prepare(
-                "SELECT messages_fts.thread_id, messages_fts.msg_id, CAST(messages_fts.ts AS INTEGER)
+            let sql = format!(
+                "SELECT messages_fts.thread_id, messages_fts.msg_id, m.ts
                  FROM hist.messages_fts
                  INNER JOIN hist.messages m
                    ON m.thread_id = messages_fts.thread_id AND m.msg_id = messages_fts.msg_id
                  WHERE messages_fts MATCH ?1
                    AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?2)
-                 ORDER BY CAST(messages_fts.ts AS INTEGER) DESC
-                 LIMIT ?3",
-            )?;
+                   AND {hidden_filter_sql}{recalled_filter_sql}
+                 ORDER BY m.ts DESC
+                 LIMIT ?3"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
-                .query_map(params![fts_query, now_ms, fts_fetch_limit_i64], |r| {
+                .query_map(params![fts_query, now_ms, safe_limit_i64], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -211,20 +215,18 @@ impl MessageStore {
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             for (tid, mid, ts) in rows {
-                if hidden_threads.contains(&tid) {
-                    continue;
-                }
                 if seen.insert((tid.clone(), mid.clone())) {
                     ranked.push((ts, tid, mid));
                 }
             }
         }
 
-        let needs_substring_scan =
-            has_choseong_token || has_cjk_or_hangul_token || ranked.len() < safe_limit;
+        let needs_substring_scan = has_choseong_token
+            || has_cjk_or_hangul_token
+            || (ranked.len() < safe_limit && (ranked.is_empty() || has_digit_token));
         if !raw_tokens.is_empty() && needs_substring_scan {
             if !has_choseong_token {
-                let mut clauses = Vec::with_capacity(raw_tokens.len() + 1);
+                let mut clauses = Vec::with_capacity(raw_tokens.len() + 3);
                 for idx in 1..=raw_tokens.len() {
                     clauses.push(format!(
                         "(INSTR(messages_fts.text_norm, ?{idx}) > 0 OR INSTR(messages_fts.sender_name, ?{idx}) > 0)"
@@ -235,13 +237,17 @@ impl MessageStore {
                 clauses.push(format!(
                     "(m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?{now_param})"
                 ));
+                clauses.push(hidden_filter_sql.to_string());
+                if exclude_recalled {
+                    clauses.push("m.is_recalled = 0".to_string());
+                }
                 let sql = format!(
-                    "SELECT messages_fts.thread_id, messages_fts.msg_id, CAST(messages_fts.ts AS INTEGER)
+                    "SELECT messages_fts.thread_id, messages_fts.msg_id, m.ts
                      FROM hist.messages_fts
                      INNER JOIN hist.messages m
                        ON m.thread_id = messages_fts.thread_id AND m.msg_id = messages_fts.msg_id
                      WHERE {}
-                     ORDER BY CAST(messages_fts.ts AS INTEGER) DESC
+                     ORDER BY m.ts DESC
                      LIMIT ?{limit_param}",
                     clauses.join(" AND ")
                 );
@@ -251,7 +257,7 @@ impl MessageStore {
                     .map(|t| rusqlite::types::Value::Text(t.clone()))
                     .collect();
                 sql_params.push(rusqlite::types::Value::Integer(now_ms));
-                sql_params.push(rusqlite::types::Value::Integer(fts_fetch_limit_i64));
+                sql_params.push(rusqlite::types::Value::Integer(safe_limit_i64));
                 let rows = stmt
                     .query_map(rusqlite::params_from_iter(sql_params), |r| {
                         Ok((
@@ -262,9 +268,6 @@ impl MessageStore {
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 for (tid, mid, ts) in rows {
-                    if hidden_threads.contains(&tid) {
-                        continue;
-                    }
                     if seen.insert((tid.clone(), mid.clone())) {
                         ranked.push((ts, tid, mid));
                     }
@@ -275,7 +278,7 @@ impl MessageStore {
                     .partition(|t| is_korean_choseong_query(t));
                 let mut sql_params: Vec<rusqlite::types::Value> =
                     Vec::with_capacity(plain_tokens.len() + 1);
-                let mut clauses = Vec::with_capacity(plain_tokens.len() + 1);
+                let mut clauses = Vec::with_capacity(plain_tokens.len() + 3);
                 for (i, tok) in plain_tokens.iter().enumerate() {
                     let idx = i + 1;
                     clauses.push(format!(
@@ -288,14 +291,18 @@ impl MessageStore {
                 clauses.push(format!(
                     "(m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?{now_idx})"
                 ));
+                clauses.push(hidden_filter_sql.to_string());
+                if exclude_recalled {
+                    clauses.push("m.is_recalled = 0".to_string());
+                }
                 let sql = format!(
-                    "SELECT messages_fts.thread_id, messages_fts.msg_id, CAST(messages_fts.ts AS INTEGER),
+                    "SELECT messages_fts.thread_id, messages_fts.msg_id, m.ts,
                             messages_fts.sender_name, messages_fts.text_norm
                      FROM hist.messages_fts
                      INNER JOIN hist.messages m
                        ON m.thread_id = messages_fts.thread_id AND m.msg_id = messages_fts.msg_id
                      WHERE {}
-                     ORDER BY CAST(messages_fts.ts AS INTEGER) DESC",
+                     ORDER BY m.ts DESC",
                     clauses.join(" AND ")
                 );
                 let mut stmt = conn.prepare(&sql)?;
@@ -303,9 +310,6 @@ impl MessageStore {
                 let mut matched_scan = 0usize;
                 while let Some(r) = rows.next()? {
                     let tid: String = r.get(0)?;
-                    if hidden_threads.contains(&tid) {
-                        continue;
-                    }
                     let mid: String = r.get(1)?;
                     let ts: i64 = r.get(2)?;
                     let sender_norm: String = r.get(3)?;
@@ -344,7 +348,22 @@ impl MessageStore {
     }
 
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
-        Self::search_messages_with_conn(&self.conn, &self.cipher, query, limit)
+        Self::search_messages_with_conn_opts(&self.conn, &self.cipher, query, limit, false)
+    }
+
+    pub fn search_messages_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        exclude_recalled: bool,
+    ) -> Result<Vec<MessageDto>> {
+        Self::search_messages_with_conn_opts(
+            &self.conn,
+            &self.cipher,
+            query,
+            limit,
+            exclude_recalled,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

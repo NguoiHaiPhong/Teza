@@ -34,6 +34,7 @@ import type {
   AppUpdateInfo,
   AttachmentMeta,
   AutoStartStatusDto,
+  BankAccountItemDto,
   BatchSaveFileItemInput,
   BatchSaveFilesResultDto,
   BlockedUserDto,
@@ -120,6 +121,7 @@ import type {
   DesktopCaptureSessionDto,
   MiniAppPermissionDecision,
   LanTezaPeerDto,
+  LocalOcrStatusDto,
   OcrResultDto,
   PinnedCaptureDto,
   MiniAppPermissionDto,
@@ -2905,7 +2907,12 @@ export const bridge = {
       throw err;
     }
   },
-  async searchGlobal(query: string): Promise<MessageDto[]> {
+  async searchGlobal(
+    query: string,
+    opts?: { limit?: number; excludeRecalled?: boolean },
+  ): Promise<MessageDto[]> {
+    const excludeRecalled = Boolean(opts?.excludeRecalled);
+    const limit = opts?.limit ?? 30;
     if (!isTauri()) {
       const q = query.trim();
       if (!q) return [];
@@ -2915,10 +2922,16 @@ export const bridge = {
         .filter(
           (m) =>
             !hiddenIds.has(m.thread_id) &&
+            (!excludeRecalled || !m.is_recalled) &&
             matchesSearchQuery(`${m.text}\n${m.sender_name}`, q),
-        );
+        )
+        .slice(0, limit);
     }
-    return invoke<MessageDto[]>("search_global", { query, limit: 30 });
+    return invoke<MessageDto[]>("search_global", {
+      query,
+      limit,
+      excludeRecalled,
+    });
   },
   async getTranslateConfig(): Promise<TranslateConfigSummary> {
     if (!isTauri()) {
@@ -3956,6 +3969,38 @@ export const bridge = {
         ...(mode ? { "x-teza-ocr-mode": mode } : {}),
       },
     });
+  },
+  async captureLocalOcrStatus(): Promise<LocalOcrStatusDto> {
+    if (!isTauri()) {
+      return {
+        installed: false,
+        downloading: false,
+        total_bytes: 0,
+        installed_bytes: 0,
+        model_dir: "",
+        version: "",
+      };
+    }
+    return invoke<LocalOcrStatusDto>("capture_local_ocr_status");
+  },
+  async captureLocalOcrInstall(): Promise<LocalOcrStatusDto> {
+    if (!isTauri()) {
+      throw new Error("Tải model OCR cục bộ chỉ khả dụng trên ứng dụng desktop");
+    }
+    return invoke<LocalOcrStatusDto>("capture_local_ocr_install");
+  },
+  async captureLocalOcrDelete(): Promise<LocalOcrStatusDto> {
+    if (!isTauri()) {
+      return {
+        installed: false,
+        downloading: false,
+        total_bytes: 0,
+        installed_bytes: 0,
+        model_dir: "",
+        version: "",
+      };
+    }
+    return invoke<LocalOcrStatusDto>("capture_local_ocr_delete");
   },
   async capturePinRgba(
     width: number,
@@ -9037,5 +9082,30 @@ export const bridge = {
     return listen<RecentMediaCacheStatusDto>("core://recent-media-cache-status", (event) => {
       cb(event.payload);
     });
+  },
+
+  async listBankAccounts(): Promise<BankAccountItemDto[]> {
+    if (!isTauri()) {
+      try {
+        const raw = localStorage.getItem("teza.demo.bankAccounts.v1");
+        if (!raw) return [];
+        const parsed = JSON.parse(raw) as unknown;
+        return Array.isArray(parsed) ? (parsed as BankAccountItemDto[]) : [];
+      } catch {
+        return [];
+      }
+    }
+    return invoke<BankAccountItemDto[]>("bank_accounts_list");
+  },
+
+  async saveBankAccounts(items: BankAccountItemDto[]): Promise<BankAccountItemDto[]> {
+    if (!isTauri()) {
+      try {
+        localStorage.setItem("teza.demo.bankAccounts.v1", JSON.stringify(items));
+      } catch {
+      }
+      return items;
+    }
+    return invoke<BankAccountItemDto[]>("bank_accounts_save", { items });
   },
 };

@@ -6,6 +6,7 @@ use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, State, WebviewBuil
 use crate::file_dialog;
 use crate::runtime::{chrono_now_ms, AppState};
 use crate::webapp_accounts;
+use crate::webview_memory;
 
 pub(crate) const WEBAPP_LABEL_PREFIX: &str = "teza-webapp-";
 pub(crate) const WEBAPP_POPUP_COOLDOWN_MS: u64 = 1500;
@@ -156,6 +157,7 @@ pub(crate) fn hide_all_webapp_children(app: &AppHandle) {
     for (label, wv) in app.webviews() {
         if label.starts_with(WEBAPP_LABEL_PREFIX) {
             let _ = wv.hide();
+            webview_memory::set_webview_low_memory(&wv, true);
         }
     }
 }
@@ -216,8 +218,10 @@ pub(crate) async fn webapp_open(
             .map_err(|e| e.to_string())?;
         if state.webapp_epoch.load(Ordering::SeqCst) != my_epoch {
             let _ = wv.hide();
+            webview_memory::set_webview_low_memory(&wv, true);
             return Ok(());
         }
+        webview_memory::set_webview_low_memory(&wv, false);
         wv.show().map_err(|e| e.to_string())?;
         state
             .webapp_last_used_ms
@@ -433,6 +437,7 @@ pub(crate) async fn webapp_hide_all(app: AppHandle, state: State<'_, AppState>) 
     for (label, wv) in app.webviews() {
         if label.starts_with(WEBAPP_LABEL_PREFIX) {
             let _ = wv.hide();
+            webview_memory::set_webview_low_memory(&wv, true);
         }
     }
     Ok(())

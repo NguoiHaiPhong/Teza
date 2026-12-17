@@ -10,17 +10,20 @@ use tauri::{
 };
 
 use crate::commands::webapp::hide_all_webapp_children;
+use crate::local_ocr::{self, LocalOcrStatusDto};
 use crate::ocr::{self, OcrResultDto};
 use crate::runtime::{extract_invoke_body_bytes, webview_window_hwnd, AppState};
 use crate::screenshot::{
     self, parse_capture_hotkey_spec, GlobalCaptureHotkeys, MonitorInfoDto, WindowSnapRectDto,
     DEFAULT_CAPTURE_HIDE_HOTKEY, DEFAULT_CAPTURE_INCLUDE_HOTKEY,
 };
+use crate::webview_memory;
 use crate::{file_dialog, record_approved_attachment_path};
 
 pub(crate) const CAPTURE_OVERLAY_LABEL: &str = "teza-capture-overlay";
 pub(crate) const CAPTURE_PIN_LABEL_PREFIX: &str = "teza-pin-";
 const MAX_PINNED_CAPTURES: usize = 12;
+const CAPTURE_OVERLAY_IDLE_TTL_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveChatContextDto {
@@ -183,6 +186,7 @@ struct PinnedCaptureEntry {
 
 pub struct CaptureOverlayController {
     seq: AtomicU64,
+    idle_generation: AtomicU64,
     capturing: AtomicBool,
     active_chat: StdMutex<Option<ActiveChatContextDto>>,
     active_session: StdMutex<Option<ActiveCaptureSession>>,
@@ -195,6 +199,7 @@ impl CaptureOverlayController {
     pub fn new() -> Self {
         Self {
             seq: AtomicU64::new(1),
+            idle_generation: AtomicU64::new(0),
             capturing: AtomicBool::new(false),
             active_chat: StdMutex::new(None),
             active_session: StdMutex::new(None),
@@ -372,11 +377,53 @@ impl CaptureOverlayController {
         }
     }
 
-    pub fn prewarm_overlay_window(&self, app: &AppHandle) {
-        if app.get_webview_window(CAPTURE_OVERLAY_LABEL).is_some() {
+    pub fn destroy_idle_overlay_if_unused(&self, app: &AppHandle) {
+        if self.capturing.load(Ordering::SeqCst) {
             return;
         }
-        let _ = build_overlay_webview_window(app);
+        let has_active = self
+            .active_session
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some());
+        if has_active {
+            return;
+        }
+        self.idle_generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(win) = app.get_webview_window(CAPTURE_OVERLAY_LABEL) {
+            let _ = win.hide();
+            let _ = win.destroy();
+        }
+    }
+
+    pub fn schedule_idle_overlay_cleanup(&self, app: &AppHandle) {
+        let gen = self.idle_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let app_bg = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(CAPTURE_OVERLAY_IDLE_TTL_SECS)).await;
+            let Some(st) = app_bg.try_state::<AppState>() else {
+                return;
+            };
+            if st.capture_overlay.idle_generation.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            if st.capture_overlay.capturing.load(Ordering::SeqCst) {
+                return;
+            }
+            let has_active = st
+                .capture_overlay
+                .active_session
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_some());
+            if has_active {
+                return;
+            }
+            if let Some(win) = app_bg.get_webview_window(CAPTURE_OVERLAY_LABEL) {
+                let _ = win.hide();
+                let _ = win.destroy();
+            }
+        });
     }
 
     pub fn force_close_all_sync(&self, app: &AppHandle) {
@@ -477,8 +524,11 @@ fn cancel_active_capture_if_any(app: &AppHandle, state: &AppState) -> Result<(),
         .store(false, Ordering::SeqCst);
 
     if let Some(overlay) = app.get_webview_window(CAPTURE_OVERLAY_LABEL) {
+        let _ = app.emit_to(CAPTURE_OVERLAY_LABEL, "teza://capture-clear", ());
         let _ = overlay.hide();
+        webview_memory::set_window_low_memory(&overlay, true);
     }
+    state.capture_overlay.schedule_idle_overlay_cleanup(app);
 
     if let Some(sess) = taken {
         let _ = std::fs::remove_file(&sess.snapshot_path);
@@ -630,7 +680,13 @@ async fn start_capture_session_inner(
         })
         .unwrap_or_else(|| "zalo-light".to_string());
 
+    state
+        .capture_overlay
+        .idle_generation
+        .fetch_add(1, Ordering::SeqCst);
+    let was_cold = app.get_webview_window(CAPTURE_OVERLAY_LABEL).is_none();
     let overlay_win = build_overlay_webview_window(app)?;
+    webview_memory::set_window_low_memory(&overlay_win, false);
     let _ = overlay_win.hide();
 
     let origin_was_visible = app
@@ -732,8 +788,9 @@ async fn start_capture_session_inner(
     let vy_fb = dto.vy;
     let vw_fb = dto.vw;
     let vh_fb = dto.vh;
+    let fallback_delay_ms = if was_cold { 700 } else { 320 };
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(fallback_delay_ms)).await;
         let still_active = app_fallback
             .try_state::<AppState>()
             .and_then(|st| {
@@ -883,8 +940,11 @@ pub(crate) async fn capture_overlay_complete(
         .store(false, Ordering::SeqCst);
 
     if let Some(ov) = app.get_webview_window(CAPTURE_OVERLAY_LABEL) {
+        let _ = app.emit_to(CAPTURE_OVERLAY_LABEL, "teza://capture-clear", ());
         let _ = ov.hide();
+        webview_memory::set_window_low_memory(&ov, true);
     }
+    state.capture_overlay.schedule_idle_overlay_cleanup(&app);
 
     let Some(sess) = taken else {
         return Ok(());
@@ -1029,7 +1089,37 @@ pub(crate) async fn capture_save_rgba_dialog(
 }
 
 #[tauri::command]
+pub(crate) async fn capture_local_ocr_status(
+    state: State<'_, AppState>,
+) -> Result<LocalOcrStatusDto, String> {
+    Ok(state.local_ocr.status(&state.paths.root))
+}
+
+#[tauri::command]
+pub(crate) async fn capture_local_ocr_install(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<LocalOcrStatusDto, String> {
+    let relay_cfg = state.relay_cfg.lock().await.clone();
+    let app_emit = app.clone();
+    state
+        .local_ocr
+        .ensure_downloaded(&state.paths.root, &relay_cfg, move |progress| {
+            let _ = app_emit.emit("teza://local-ocr-progress", &progress);
+        })
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn capture_local_ocr_delete(
+    state: State<'_, AppState>,
+) -> Result<LocalOcrStatusDto, String> {
+    state.local_ocr.delete_models(&state.paths.root)
+}
+
+#[tauri::command]
 pub(crate) async fn capture_ocr_rgba(
+    app: AppHandle,
     state: State<'_, AppState>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<OcrResultDto, String> {
@@ -1052,6 +1142,64 @@ pub(crate) async fn capture_ocr_rgba(
     let relay_cfg = state.relay_cfg.lock().await.clone();
     let ai_available = zalo_core::ai::is_ai_vision_ocr_available(&ai_cfg, &relay_cfg);
     let data_root = state.paths.root.clone();
+    let local_vi_models_present = local_ocr::are_ppocr_models_present(&data_root);
+    let mut local_vi_installed = local_ocr::are_local_ocr_models_installed(&data_root);
+
+    if mode == "local_vi" {
+        if !local_vi_installed {
+            let app_emit = app.clone();
+            state
+                .local_ocr
+                .ensure_downloaded(&data_root, &relay_cfg, move |progress| {
+                    let _ = app_emit.emit("teza://local-ocr-progress", &progress);
+                })
+                .await?;
+        }
+        return state
+            .local_ocr
+            .recognize_rgba(&data_root, width, height, bytes, ai_available)
+            .await;
+    }
+
+    if mode == "auto" && (local_vi_installed || local_vi_models_present) {
+        if !local_vi_installed {
+            let app_emit = app.clone();
+            if state
+                .local_ocr
+                .ensure_downloaded(&data_root, &relay_cfg, move |progress| {
+                    let _ = app_emit.emit("teza://local-ocr-progress", &progress);
+                })
+                .await
+                .is_ok()
+            {
+                local_vi_installed = true;
+            }
+        }
+        if local_vi_installed {
+            match state
+                .local_ocr
+                .recognize_rgba(&data_root, width, height, bytes.clone(), ai_available)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(local_err) => {
+                    if !ai_available {
+                        let mut fallback = tokio::task::spawn_blocking(move || {
+                            ocr::ocr_rgba_image(width, height, &bytes, preferred_lang.as_deref())
+                        })
+                        .await
+                        .map_err(|e| format!("Lỗi tác vụ OCR: {e}"))??;
+                        fallback.ai_available = false;
+                        fallback.local_vi_installed = local_vi_installed;
+                        fallback.warning = Some(format!(
+                            "OCR Tiếng Việt cục bộ tạm lỗi ({local_err}), đang dùng Windows OCR dự phòng."
+                        ));
+                        return Ok(fallback);
+                    }
+                }
+            }
+        }
+    }
 
     let use_ai = match mode.as_str() {
         "ai" => true,
@@ -1092,6 +1240,7 @@ pub(crate) async fn capture_ocr_rgba(
                     engine: "ai_vision".to_string(),
                     engine_label: zalo_core::ai::ai_vision_ocr_engine_label(&ai_cfg),
                     ai_available: true,
+                    local_vi_installed,
                     warning: None,
                 });
             }
@@ -1105,6 +1254,7 @@ pub(crate) async fn capture_ocr_rgba(
                 .await
                 .map_err(|e| format!("Lỗi tác vụ OCR: {e}"))??;
                 fallback.ai_available = ai_available;
+                fallback.local_vi_installed = local_vi_installed;
                 fallback.warning = Some(format!(
                     "AI Vision OCR tạm lỗi ({ai_err}), đang hiển thị kết quả Windows OCR (có thể sai dấu tiếng Việt)."
                 ));
@@ -1119,6 +1269,13 @@ pub(crate) async fn capture_ocr_rgba(
     .await
     .map_err(|e| format!("Lỗi tác vụ OCR: {e}"))??;
     res.ai_available = ai_available;
+    res.local_vi_installed = local_vi_installed;
+    if !local_vi_installed && res.warning.is_some() {
+        res.warning = Some(
+            "Windows OCR không có gói Tiếng Việt nên dễ sai dấu. Hãy bấm nút \"VN Offline\" để tải bộ PP-OCRv5 + ONNX Runtime (~25 MB, quét cục bộ siêu nhanh)."
+                .to_string(),
+        );
+    }
     Ok(res)
 }
 

@@ -243,3 +243,34 @@ export function isCameraFailureStatus(status: string): boolean {
     status === "error"
   );
 }
+
+export type IncomingCallDismissMode = "minimized" | "hidden";
+
+export interface IncomingCallDismissState {
+  callId: number;
+  mode: IncomingCallDismissMode;
+}
+
+export type IncomingCallPresentation = "none" | "modal" | "minimized" | "hidden";
+
+export function resolveIncomingCallPresentation(
+  active: CallSnapshotDto | null,
+  dismissed: IncomingCallDismissState | null,
+): IncomingCallPresentation {
+  if (!active || active.phase !== "incoming_ringing") return "none";
+  if (dismissed && dismissed.callId === active.call_id) {
+    return dismissed.mode;
+  }
+  return "modal";
+}
+
+export function shouldPlayIncomingRingtone(
+  active: CallSnapshotDto | null,
+  dismissed: IncomingCallDismissState | null,
+  mutedCallId: number | null,
+): boolean {
+  if (!active || active.phase !== "incoming_ringing") return false;
+  if (mutedCallId === active.call_id) return false;
+  if (dismissed && dismissed.callId === active.call_id) return false;
+  return true;
+}

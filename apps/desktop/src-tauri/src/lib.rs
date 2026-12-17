@@ -8,6 +8,7 @@ pub(crate) mod diag;
 mod file_dialog;
 mod lan_presence;
 mod local_api;
+mod local_ocr;
 mod mcp_bridge;
 pub(crate) mod miniapps;
 mod notify_popup;
@@ -18,6 +19,7 @@ mod screen_shake;
 mod screenshot;
 mod taskbar_badge;
 mod webapp_accounts;
+mod webview_memory;
 #[cfg(test)]
 mod tests;
 
@@ -192,6 +194,7 @@ pub fn run() {
         passcode_locked,
         notify_popup: notify_popup::NotifyPopupController::new(),
         capture_overlay: capture_overlay::CaptureOverlayController::new(),
+        local_ocr: Arc::new(local_ocr::LocalOcrManager::new()),
         webapp_op_lock: Arc::new(Mutex::new(())),
         webapp_epoch: Arc::new(AtomicU64::new(0)),
         webapp_base_urls: Arc::new(Mutex::new(HashMap::new())),
@@ -227,6 +230,7 @@ pub fn run() {
             let _ = w.unminimize();
             let _ = w.set_focus();
         }
+        webview_memory::apply_main_window_active_memory_profile(app);
     }));
 
     builder
@@ -424,6 +428,9 @@ pub fn run() {
             capture_overlay::capture_save_rgba_temp,
             capture_overlay::capture_save_rgba_dialog,
             capture_overlay::capture_ocr_rgba,
+            capture_overlay::capture_local_ocr_status,
+            capture_overlay::capture_local_ocr_install,
+            capture_overlay::capture_local_ocr_delete,
             capture_overlay::capture_pin_rgba,
             capture_overlay::capture_pin_get_meta,
             capture_overlay::capture_pin_close,
@@ -556,6 +563,8 @@ pub fn run() {
             commands::chat::quick_message_create,
             commands::chat::quick_message_update,
             commands::chat::quick_message_delete,
+            commands::chat::bank_accounts_list,
+            commands::chat::bank_accounts_save,
             commands::chat::autodelete_get_convers,
             commands::chat::thread_set_ttl,
             commands::social::profile_update,
@@ -572,6 +581,7 @@ pub fn run() {
             if let Some(main_win) = app.get_window("main") {
                 if start_hidden_in_tray {
                     let _ = main_win.hide();
+                    webview_memory::apply_tray_hidden_memory_profile(app.handle());
                 }
             }
             {
@@ -617,12 +627,6 @@ pub fn run() {
                     st.capture_overlay
                         .install_global_hotkeys(app_capture.clone(), &st.paths.root);
                 }
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
-                    if let Some(st) = app_capture.try_state::<AppState>() {
-                        st.capture_overlay.prewarm_overlay_window(&app_capture);
-                    }
-                });
             }
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -710,6 +714,7 @@ pub fn run() {
                             let _ = w.unminimize();
                             let _ = w.set_focus();
                         }
+                        webview_memory::apply_main_window_active_memory_profile(app_handle);
                     } else if event.id() == "quit" {
                         exit_flag.store(true, Ordering::SeqCst);
                         let quit_app = app_handle.clone();
@@ -737,6 +742,7 @@ pub fn run() {
                             let _ = w.unminimize();
                             let _ = w.set_focus();
                         }
+                        webview_memory::apply_main_window_active_memory_profile(tray_icon.app_handle());
                     }
                 });
             if let Some(icon) = app.default_window_icon().cloned() {
@@ -759,6 +765,7 @@ pub fn run() {
                             api.prevent_close();
                             hide_all_webapp_children(window.app_handle());
                             let _ = window.hide();
+                            webview_memory::apply_tray_hidden_memory_profile(window.app_handle());
                         } else {
                             commands::popout::close_all_chat_popout_windows(window.app_handle());
                             st.capture_overlay.force_close_all_sync(window.app_handle());

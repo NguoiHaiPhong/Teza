@@ -831,6 +831,19 @@ export function computeLayoutMode(
   return { mode: "full", autoCompactDrawer: width < 1160 };
 }
 
+export function resolveSingleModeTransition(
+  prevMode: LayoutMode,
+  nextMode: LayoutMode,
+  hasSelectedThread: boolean,
+): { enteredSingleWithActiveChat: boolean; nextMobilePane: "list" | "chat" | null } {
+  if (prevMode !== "single" && nextMode === "single") {
+    return hasSelectedThread
+      ? { enteredSingleWithActiveChat: true, nextMobilePane: "chat" }
+      : { enteredSingleWithActiveChat: false, nextMobilePane: "list" };
+  }
+  return { enteredSingleWithActiveChat: false, nextMobilePane: null };
+}
+
 export function looksLikePhoneQuery(query: string): boolean {
   return looksLikeInternationalPhoneQuery(query);
 }

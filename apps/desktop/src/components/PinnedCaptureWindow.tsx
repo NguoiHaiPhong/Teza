@@ -13,8 +13,9 @@ import {
   X,
 } from "lucide-react";
 import { bridge } from "../bridge";
+import { useCaptureOcr } from "../hooks/useCaptureOcr";
 import { useI18n } from "../i18n";
-import type { CaptureOcrMode, OcrResultDto, PinnedCaptureDto } from "../types";
+import type { PinnedCaptureDto } from "../types";
 import { copyTextReliable } from "../utils/clipboard";
 import { buildTezaLocalAttachmentUrl } from "../utils/mediaCache";
 import { buildScreenshotFileName } from "../utils/screenshotEditor";
@@ -39,16 +40,30 @@ export function PinnedCaptureWindow() {
   const [toast, setToast] = useState<string | null>(null);
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
 
-  const [ocrOpen, setOcrOpen] = useState(false);
-  const [ocrLoading, setOcrLoading] = useState(false);
-  const [ocrResult, setOcrResult] = useState<OcrResultDto | null>(null);
-  const [ocrText, setOcrText] = useState("");
-  const [ocrLang, setOcrLang] = useState("");
-  const [ocrMode, setOcrMode] = useState<CaptureOcrMode>("auto");
-  const [ocrError, setOcrError] = useState<string | null>(null);
   const [ocrCopied, setOcrCopied] = useState(false);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const ocrExtractRef = useRef<() => { width: number; height: number; rgba: Uint8Array } | null>(
+    () => null,
+  );
+  const {
+    ocrOpen,
+    ocrLoading,
+    ocrResult,
+    ocrText,
+    setOcrText,
+    ocrMode,
+    ocrError,
+    localOcrProgress,
+    runOcr,
+    closeOcr,
+  } = useCaptureOcr(() => ocrExtractRef.current(), {
+    onBeforeStart: () => {
+      setMenuPos(null);
+      setOcrCopied(false);
+    },
+    updateLangOnlyWhenUnset: true,
+  });
   const toastTimerRef = useRef<number | null>(null);
   const zoomRef = useRef(1);
   zoomRef.current = zoom;
@@ -217,38 +232,7 @@ export function PinnedCaptureWindow() {
       showToast(String(err));
     }
   }, [extractRgba, showToast]);
-
-  const runOcr = useCallback(
-    async (opts?: { preferredLang?: string | null; mode?: CaptureOcrMode }) => {
-      setMenuPos(null);
-      const extracted = extractRgba();
-      if (!extracted) return;
-      const effectiveMode = opts?.mode ?? ocrMode;
-      setOcrOpen(true);
-      setOcrLoading(true);
-      setOcrError(null);
-      setOcrCopied(false);
-      try {
-        const res = await bridge.captureOcrRgba(
-          extracted.width,
-          extracted.height,
-          extracted.rgba,
-          opts?.preferredLang ?? (ocrLang || null),
-          effectiveMode,
-        );
-        setOcrResult(res);
-        setOcrText(res.text);
-        if (!opts?.preferredLang && res.language_tag && res.engine === "windows_ocr") {
-          setOcrLang(res.language_tag);
-        }
-      } catch (err) {
-        setOcrError(String(err));
-      } finally {
-        setOcrLoading(false);
-      }
-    },
-    [extractRgba, ocrLang, ocrMode],
-  );
+  ocrExtractRef.current = extractRgba;
 
   const handleCopyOcrText = useCallback(async () => {
     const clean = ocrText.trim();
@@ -275,7 +259,7 @@ export function PinnedCaptureWindow() {
         if (menuPos) {
           setMenuPos(null);
         } else if (ocrOpen) {
-          setOcrOpen(false);
+          closeOcr();
         } else {
           handleClose();
         }
@@ -311,7 +295,7 @@ export function PinnedCaptureWindow() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [applyZoom, handleClose, handleCopyImage, handleSaveImage, menuPos, ocrOpen]);
+  }, [applyZoom, closeOcr, handleClose, handleCopyImage, handleSaveImage, menuPos, ocrOpen]);
 
   const handleWheel = useCallback(
     (e: React.WheelEvent<HTMLDivElement>) => {
@@ -458,9 +442,21 @@ export function PinnedCaptureWindow() {
               <div className="flex items-center rounded border border-white/12 bg-slate-950/70 p-0.5 text-[10px]">
                 <button
                   type="button"
-                  disabled={ocrLoading}
                   onClick={() => {
-                    setOcrMode("ai");
+                    void runOcr({ mode: "local_vi" });
+                  }}
+                  className={`rounded px-1.5 py-0.5 font-medium transition ${
+                    ocrMode === "local_vi" ||
+                    (ocrMode === "auto" && ocrResult?.engine === "local_vi_onnx")
+                      ? "bg-emerald-600 text-white"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  {t("captureOcrModeLocalVi")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     void runOcr({ mode: "ai" });
                   }}
                   className={`rounded px-1.5 py-0.5 font-medium transition ${
@@ -473,9 +469,7 @@ export function PinnedCaptureWindow() {
                 </button>
                 <button
                   type="button"
-                  disabled={ocrLoading}
                   onClick={() => {
-                    setOcrMode("windows");
                     void runOcr({ mode: "windows" });
                   }}
                   className={`rounded px-1.5 py-0.5 font-medium transition ${
@@ -489,7 +483,7 @@ export function PinnedCaptureWindow() {
               </div>
               <button
                 type="button"
-                onClick={() => setOcrOpen(false)}
+                onClick={closeOcr}
                 className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
               >
                 <X className="h-3.5 w-3.5" />
@@ -503,12 +497,40 @@ export function PinnedCaptureWindow() {
                 {ocrResult.warning}
               </div>
             )}
+            {ocrResult && !ocrResult.local_vi_installed && !ocrLoading && !ocrError && (
+              <button
+                type="button"
+                onClick={() => void runOcr({ mode: "local_vi" })}
+                className="flex w-full items-center justify-center gap-1 rounded border border-emerald-400/35 bg-emerald-500/12 px-2 py-1 text-[10px] font-medium text-emerald-200 transition hover:bg-emerald-500/20"
+              >
+                <Download className="h-3 w-3 shrink-0" />
+                <span>{t("captureOcrInstallLocalViBtn")}</span>
+              </button>
+            )}
             {ocrLoading ? (
-              <div className="flex h-full items-center justify-center gap-1.5 text-xs text-slate-300">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
-                <span>
-                  {ocrMode === "windows" ? t("captureOcrScanning") : t("captureOcrScanningAi")}
-                </span>
+              <div className="flex h-full flex-col items-center justify-center gap-1.5 text-xs text-slate-300">
+                <div className="flex items-center gap-1.5">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                  <span>
+                    {localOcrProgress
+                      ? t("captureOcrDownloadingLocalVi", { percent: localOcrProgress.percent })
+                      : ocrMode === "local_vi"
+                        ? t("captureOcrScanningLocalVi")
+                        : ocrMode === "windows"
+                          ? t("captureOcrScanning")
+                          : ocrMode === "ai"
+                            ? t("captureOcrScanningAi")
+                            : t("captureOcrScanning")}
+                  </span>
+                </div>
+                {localOcrProgress && (
+                  <div className="w-40 overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className="h-1 rounded-full bg-emerald-400 transition-all"
+                      style={{ width: `${Math.max(4, localOcrProgress.percent)}%` }}
+                    />
+                  </div>
+                )}
               </div>
             ) : ocrError ? (
               <div className="rounded-lg bg-rose-500/15 p-2 text-[11px] leading-relaxed text-rose-200">

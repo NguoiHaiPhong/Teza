@@ -179,7 +179,7 @@ pub(super) fn generate_prefixed_id(prefix: &str) -> Result<String> {
     Ok(hex)
 }
 
-const WAL_READER_POOL_SIZE: usize = 4;
+const WAL_READER_POOL_SIZE: usize = 2;
 
 fn is_in_memory_db_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
@@ -205,7 +205,7 @@ fn open_encrypted_split_rw(
     conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
-    let _ = conn.pragma_update(None, "cache_size", -8192i64);
+    let _ = conn.pragma_update(None, "cache_size", -4096i64);
     let _ = conn.pragma_update(None, "wal_autocheckpoint", 1000i64);
     conn.pragma_update(None, "temp_store", "MEMORY")?;
 
@@ -217,7 +217,7 @@ fn open_encrypted_split_rw(
     conn.pragma_update(hist_db, "secure_delete", "ON")?;
     conn.pragma_update(hist_db, "journal_mode", "WAL")?;
     conn.pragma_update(hist_db, "synchronous", "NORMAL")?;
-    let _ = conn.pragma_update(hist_db, "cache_size", -16384i64);
+    let _ = conn.pragma_update(hist_db, "cache_size", -8192i64);
     let _ = conn.pragma_update(hist_db, "wal_autocheckpoint", 2000i64);
     Ok(conn)
 }
@@ -235,13 +235,13 @@ fn open_encrypted_split_ro(
     conn.pragma_update(None, "query_only", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
-    let _ = conn.pragma_update(None, "cache_size", -8192i64);
+    let _ = conn.pragma_update(None, "cache_size", -2048i64);
 
     conn.execute(
         "ATTACH DATABASE ?1 AS hist KEY ?2",
         params![history_path.to_string_lossy().as_ref(), cipher.hist_pragma_key()],
     )?;
-    let _ = conn.pragma_update(Some(rusqlite::DatabaseName::Attached("hist")), "cache_size", -16384i64);
+    let _ = conn.pragma_update(Some(rusqlite::DatabaseName::Attached("hist")), "cache_size", -4096i64);
     Ok(conn)
 }
 
@@ -289,6 +289,14 @@ impl MessageStoreReader {
 
     pub fn fts_warmup_status(&self) -> FtsWarmupStatus {
         FtsWarmupStatus::Ready
+    }
+
+    pub fn shrink_memory(&self) {
+        for slot in &self.pool {
+            if let Ok(conn) = slot.try_lock() {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+        }
     }
 
     pub fn list_threads(&self, folder: FolderFilter) -> Result<Vec<ThreadDto>> {
@@ -453,6 +461,23 @@ impl MessageStoreReader {
 
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
         self.with_conn(|conn| MessageStore::search_messages_with_conn(conn, &self.cipher, query, limit))
+    }
+
+    pub fn search_messages_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        exclude_recalled: bool,
+    ) -> Result<Vec<MessageDto>> {
+        self.with_conn(|conn| {
+            MessageStore::search_messages_with_conn_opts(
+                conn,
+                &self.cipher,
+                query,
+                limit,
+                exclude_recalled,
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -699,5 +724,9 @@ impl MessageStore {
 
     pub(crate) fn next_local_mutation_ts(&self) -> Result<i64> {
         Self::next_local_mutation_ts_on_conn(&self.conn)
+    }
+
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
     }
 }

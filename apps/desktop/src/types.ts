@@ -595,17 +595,35 @@ export interface OcrLanguageDto {
   display_name: string;
 }
 
-export type CaptureOcrMode = "auto" | "ai" | "windows";
+export type CaptureOcrMode = "auto" | "local_vi" | "ai" | "windows";
 
 export interface OcrResultDto {
   text: string;
   lines: string[];
   language_tag: string;
   available_languages: OcrLanguageDto[];
-  engine: "ai_vision" | "windows_ocr" | string;
+  engine: "local_vi_onnx" | "ai_vision" | "windows_ocr" | string;
   engine_label: string;
   ai_available: boolean;
+  local_vi_installed?: boolean;
   warning: string | null;
+}
+
+export interface LocalOcrStatusDto {
+  installed: boolean;
+  downloading: boolean;
+  total_bytes: number;
+  installed_bytes: number;
+  model_dir: string;
+  version: string;
+}
+
+export interface LocalOcrDownloadProgressDto {
+  stage: string;
+  file_name: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
 }
 
 export interface PinnedCaptureDto {
@@ -1952,4 +1970,17 @@ export interface RecentMediaCacheStatusDto {
   skipped_too_large?: number;
   paused_quota: boolean;
   error_message: string | null;
+}
+
+export interface BankAccountItemDto {
+  id: string;
+  bank_bin: string;
+  bank_code: string;
+  bank_name: string;
+  account_number: string;
+  account_holder: string;
+  label: string;
+  default_memo: string;
+  is_default: boolean;
+  updated_at: number;
 }

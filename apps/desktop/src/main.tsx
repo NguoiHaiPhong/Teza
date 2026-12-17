@@ -1,13 +1,44 @@
-import React from "react";
+import React, { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
-import App from "./App";
-import { CaptureOverlayWindow } from "./components/CaptureOverlayWindow";
-import { NotifyToastWindow } from "./components/NotifyToastWindow";
-import { PinnedCaptureWindow } from "./components/PinnedCaptureWindow";
 import { I18nProvider } from "./i18n";
-import { EmojiStyleProvider } from "./utils/emojiStyleContext";
 import { parsePopoutWindowParams } from "./utils/popoutWindow";
 import "./styles.css";
+
+const MainAppShell = lazy(async () => {
+  const [{ default: App }, { EmojiStyleProvider }] = await Promise.all([
+    import("./App"),
+    import("./utils/emojiStyleContext"),
+  ]);
+  return {
+    default: function LazyMainAppShell(props: {
+      popoutThreadId: string | null;
+      popoutTitleHint: string;
+    }) {
+      return (
+        <EmojiStyleProvider>
+          <App
+            popoutThreadId={props.popoutThreadId}
+            popoutTitleHint={props.popoutTitleHint}
+          />
+        </EmojiStyleProvider>
+      );
+    },
+  };
+});
+
+const NotifyToastWindow = lazy(() =>
+  import("./components/NotifyToastWindow").then((m) => ({ default: m.NotifyToastWindow })),
+);
+const CaptureOverlayWindow = lazy(() =>
+  import("./components/CaptureOverlayWindow").then((m) => ({
+    default: m.CaptureOverlayWindow,
+  })),
+);
+const PinnedCaptureWindow = lazy(() =>
+  import("./components/PinnedCaptureWindow").then((m) => ({
+    default: m.PinnedCaptureWindow,
+  })),
+);
 
 const search = typeof window !== "undefined" ? window.location.search : "";
 const view = new URLSearchParams(search).get("view");
@@ -17,7 +48,7 @@ const popoutParams = isAuxiliaryView ? null : parsePopoutWindowParams(search);
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <I18nProvider>
-      <EmojiStyleProvider>
+      <Suspense fallback={null}>
         {view === "notify" ? (
           <NotifyToastWindow />
         ) : view === "capture" ? (
@@ -25,12 +56,12 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
         ) : view === "pin" ? (
           <PinnedCaptureWindow />
         ) : (
-          <App
+          <MainAppShell
             popoutThreadId={popoutParams?.threadId ?? null}
             popoutTitleHint={popoutParams?.titleHint ?? ""}
           />
         )}
-      </EmojiStyleProvider>
+      </Suspense>
     </I18nProvider>
   </React.StrictMode>,
 );

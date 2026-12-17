@@ -59,6 +59,10 @@ pub struct StagedRawUpload {
     pub created_ms: i64,
 }
 
+pub(crate) const MAX_STICKER_PACK_CACHE_ENTRIES: usize = 24;
+pub(crate) const MAX_STICKER_DETAIL_CACHE_ENTRIES: usize = 500;
+pub(crate) const MAX_STICKER_CATEGORY_CACHE_ENTRIES: usize = 200;
+
 #[derive(Debug, Default)]
 pub struct StickerRuntimeCache {
     pub epoch: u64,
@@ -85,6 +89,56 @@ impl StickerRuntimeCache {
             self.suggest_keywords = None;
             self.suggest_keywords_refreshing = false;
         }
+    }
+
+    pub fn enforce_limits(&mut self) {
+        if self.pack_stickers.len() > MAX_STICKER_PACK_CACHE_ENTRIES {
+            let mut entries: Vec<(i64, std::time::Instant)> = self
+                .pack_stickers
+                .iter()
+                .map(|(&id, (ts, _))| (id, *ts))
+                .collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let remove_count = self.pack_stickers.len() - MAX_STICKER_PACK_CACHE_ENTRIES;
+            for (id, _) in entries.into_iter().take(remove_count) {
+                self.pack_stickers.remove(&id);
+            }
+        }
+        if self.sticker_details.len() > MAX_STICKER_DETAIL_CACHE_ENTRIES {
+            let remove_count = self.sticker_details.len() - MAX_STICKER_DETAIL_CACHE_ENTRIES;
+            let keys: Vec<i64> = self
+                .sticker_details
+                .keys()
+                .copied()
+                .take(remove_count)
+                .collect();
+            for key in keys {
+                self.sticker_details.remove(&key);
+            }
+        }
+        if self.category_by_id.len() > MAX_STICKER_CATEGORY_CACHE_ENTRIES {
+            let remove_count = self.category_by_id.len() - MAX_STICKER_CATEGORY_CACHE_ENTRIES;
+            let keys: Vec<i64> = self
+                .category_by_id
+                .keys()
+                .copied()
+                .take(remove_count)
+                .collect();
+            for key in keys {
+                self.category_by_id.remove(&key);
+            }
+        }
+    }
+
+    pub fn trim_for_low_memory(&mut self) {
+        self.categories = None;
+        self.category_by_id.clear();
+        self.category_by_id.shrink_to_fit();
+        self.pack_stickers.clear();
+        self.pack_stickers.shrink_to_fit();
+        self.sticker_details.clear();
+        self.sticker_details.shrink_to_fit();
+        self.suggest_index = None;
     }
 
     pub fn update_installed_flags(&mut self, sticker_cates: &[i64]) {
@@ -208,6 +262,7 @@ pub struct AppState {
     pub passcode_locked: Arc<AtomicBool>,
     pub notify_popup: notify_popup::NotifyPopupController,
     pub capture_overlay: capture_overlay::CaptureOverlayController,
+    pub local_ocr: Arc<crate::local_ocr::LocalOcrManager>,
     pub webapp_op_lock: Arc<Mutex<()>>,
     pub webapp_epoch: Arc<AtomicU64>,
     pub webapp_base_urls: Arc<Mutex<HashMap<String, String>>>,
@@ -3368,6 +3423,7 @@ pub(crate) async fn graceful_shutdown_services(state: &AppState) {
     cancel_all_upload_flags(&state.upload_cancel_flags).await;
     state.mcp_bridge.stop().await;
     state.miniapps.stop_all_hub_realtime();
+    state.local_ocr.unload_engine();
     state.zeroclaw_acp.shutdown_all().await;
     state.antigravity_acp.shutdown_all().await;
     let _ = state.local_api.stop().await;
@@ -4291,5 +4347,35 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sticker_runtime_cache_enforces_limits_and_trims_for_low_memory() {
+        let mut cache = StickerRuntimeCache::default();
+        let now = std::time::Instant::now();
+        for i in 0..(MAX_STICKER_PACK_CACHE_ENTRIES + 10) {
+            cache
+                .pack_stickers
+                .insert(i as i64, (now, Vec::new()));
+        }
+        for i in 0..(MAX_STICKER_DETAIL_CACHE_ENTRIES + 40) {
+            cache.sticker_details.insert(
+                i as i64,
+                StickerItem {
+                    id: i as u64,
+                    cate_id: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        cache.enforce_limits();
+        assert_eq!(cache.pack_stickers.len(), MAX_STICKER_PACK_CACHE_ENTRIES);
+        assert_eq!(cache.sticker_details.len(), MAX_STICKER_DETAIL_CACHE_ENTRIES);
+
+        cache.trim_for_low_memory();
+        assert!(cache.pack_stickers.is_empty());
+        assert!(cache.sticker_details.is_empty());
+        assert!(cache.category_by_id.is_empty());
+        assert!(cache.categories.is_none());
     }
 }

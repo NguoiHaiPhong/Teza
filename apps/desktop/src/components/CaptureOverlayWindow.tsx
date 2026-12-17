@@ -23,8 +23,9 @@ import {
   X,
 } from "lucide-react";
 import { bridge } from "../bridge";
+import { useCaptureOcr } from "../hooks/useCaptureOcr";
 import { useI18n } from "../i18n";
-import type { CaptureOcrMode, DesktopCaptureSessionDto, OcrResultDto } from "../types";
+import type { DesktopCaptureSessionDto } from "../types";
 import {
   computeBottomActionToolbarLayout,
   computeMagnifierPosition,
@@ -118,13 +119,23 @@ export function CaptureOverlayWindow() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  const [ocrOpen, setOcrOpen] = useState(false);
-  const [ocrLoading, setOcrLoading] = useState(false);
-  const [ocrResult, setOcrResult] = useState<OcrResultDto | null>(null);
-  const [ocrText, setOcrText] = useState("");
-  const [ocrLang, setOcrLang] = useState("");
-  const [ocrMode, setOcrMode] = useState<CaptureOcrMode>("auto");
-  const [ocrError, setOcrError] = useState<string | null>(null);
+  const ocrExtractRef = useRef<() => { width: number; height: number; rgba: Uint8Array } | null>(
+    () => null,
+  );
+  const {
+    ocrOpen,
+    ocrLoading,
+    ocrResult,
+    ocrText,
+    setOcrText,
+    ocrLang,
+    ocrMode,
+    ocrError,
+    localOcrProgress,
+    runOcr,
+    closeOcr,
+    resetOcr,
+  } = useCaptureOcr(() => ocrExtractRef.current());
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const stageCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -170,6 +181,25 @@ export function CaptureOverlayWindow() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  const releaseCanvasBacking = useCallback(() => {
+    const src = sourceCanvasRef.current;
+    if (src) {
+      src.width = 0;
+      src.height = 0;
+      sourceCanvasRef.current = null;
+    }
+    const stage = stageCanvasRef.current;
+    if (stage) {
+      stage.width = 0;
+      stage.height = 0;
+    }
+    const loupe = loupeCanvasRef.current;
+    if (loupe) {
+      loupe.width = 0;
+      loupe.height = 0;
+    }
+  }, []);
+
   const applyNewSession = useCallback((next: DesktopCaptureSessionDto | null) => {
     dragRef.current = null;
     activeOpRef.current = null;
@@ -182,13 +212,18 @@ export function CaptureOverlayWindow() {
     setTextDraft(null);
     setBusyAction(null);
     setToastMsg(null);
-    setOcrOpen(false);
-    setOcrLoading(false);
-    setOcrResult(null);
-    setOcrText("");
-    setOcrMode("auto");
-    setOcrError(null);
-    setImgEl(null);
+    resetOcr();
+    setImgEl((prev) => {
+      if (prev) {
+        prev.onload = null;
+        prev.onerror = null;
+        prev.src = "";
+      }
+      return null;
+    });
+    if (!next) {
+      releaseCanvasBacking();
+    }
     setSession(next);
     if (next) {
       document.documentElement.setAttribute("data-theme", next.theme || "zalo-light");
@@ -197,7 +232,7 @@ export function CaptureOverlayWindow() {
       window.focus();
       window.setTimeout(() => rootRef.current?.focus({ preventScroll: true }), 10);
     }
-  }, []);
+  }, [resetOcr, releaseCanvasBacking]);
 
   useEffect(() => {
     let disposed = false;
@@ -211,7 +246,8 @@ export function CaptureOverlayWindow() {
       })
       .catch(() => undefined);
 
-    let unlistenFn: (() => void) | null = null;
+    let unlistenSession: (() => void) | null = null;
+    let unlistenClear: (() => void) | null = null;
     void listen<DesktopCaptureSessionDto>("teza://capture-session", (ev) => {
       if (!disposed && ev.payload) {
         applyNewSession(ev.payload);
@@ -220,15 +256,28 @@ export function CaptureOverlayWindow() {
       if (disposed) {
         fn();
       } else {
-        unlistenFn = fn;
+        unlistenSession = fn;
+      }
+    });
+    void listen("teza://capture-clear", () => {
+      if (!disposed) {
+        applyNewSession(null);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlistenClear = fn;
       }
     });
 
     return () => {
       disposed = true;
-      unlistenFn?.();
+      unlistenSession?.();
+      unlistenClear?.();
+      releaseCanvasBacking();
     };
-  }, [applyNewSession]);
+  }, [applyNewSession, releaseCanvasBacking]);
 
   useEffect(() => {
     if (!session?.image_path) return;
@@ -555,6 +604,11 @@ export function CaptureOverlayWindow() {
     },
     [imgEl, selection, vw, vh, textDraft, ops, color, sizeIdx, resScale],
   );
+  ocrExtractRef.current = () => {
+    if (!selection) return null;
+    const { width, height, rgba } = renderExportRgba();
+    return { width, height, rgba };
+  };
 
   const resolveActionRect = useCallback((): CropRect | null => {
     if (selection && selection.w >= 2 && selection.h >= 2) return selection;
@@ -703,36 +757,6 @@ export function CaptureOverlayWindow() {
     }
   }, [session, resolveActionRect, busyAction, renderExportRgba, showToast]);
 
-  const runOcr = useCallback(
-    async (opts?: { preferredLang?: string | null; mode?: CaptureOcrMode }) => {
-      if (!selection) return;
-      const effectiveMode = opts?.mode ?? ocrMode;
-      setOcrOpen(true);
-      setOcrLoading(true);
-      setOcrError(null);
-      try {
-        const { width, height, rgba } = renderExportRgba();
-        const res = await bridge.captureOcrRgba(
-          width,
-          height,
-          rgba,
-          opts?.preferredLang ?? (ocrLang || null),
-          effectiveMode,
-        );
-        setOcrResult(res);
-        setOcrText(res.text);
-        if (res.language_tag && res.engine === "windows_ocr") {
-          setOcrLang(res.language_tag);
-        }
-      } catch (err) {
-        setOcrError(String(err));
-      } finally {
-        setOcrLoading(false);
-      }
-    },
-    [selection, renderExportRgba, ocrLang, ocrMode],
-  );
-
   const handleCopyOcrText = useCallback(async () => {
     if (!ocrText.trim()) return;
     try {
@@ -773,7 +797,7 @@ export function CaptureOverlayWindow() {
           return;
         }
         if (ocrOpen) {
-          setOcrOpen(false);
+          closeOcr();
           return;
         }
         if (activeTool) {
@@ -794,7 +818,7 @@ export function CaptureOverlayWindow() {
         e.preventDefault();
         const mon = activeMonitorInfo.box;
         setSelection({ x: mon.x, y: mon.y, w: mon.w, h: mon.h });
-        setOcrOpen(false);
+        closeOcr();
         return;
       }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && isCodeOrKey("KeyZ", "z")) {
@@ -857,6 +881,7 @@ export function CaptureOverlayWindow() {
     selection,
     textDraft,
     ocrOpen,
+    closeOcr,
     activeTool,
     activeMonitorInfo.box,
     resolveActionRect,
@@ -946,6 +971,7 @@ export function CaptureOverlayWindow() {
         py <= selection.y + selection.h;
       if (inside) {
         e.currentTarget.setPointerCapture(e.pointerId);
+        closeOcr();
         dragRef.current = {
           kind: "handle",
           handle: "move",
@@ -959,7 +985,7 @@ export function CaptureOverlayWindow() {
       }
       e.currentTarget.setPointerCapture(e.pointerId);
       setHistory(EMPTY_HISTORY);
-      setOcrOpen(false);
+      closeOcr();
       dragRef.current = { kind: "select-draw", startPx: px, startPy: py };
       setSelection({ x: Math.round(px), y: Math.round(py), w: 0, h: 0 });
       setIsDragging(true);
@@ -1135,10 +1161,11 @@ export function CaptureOverlayWindow() {
       return;
     }
     if (ocrOpen) {
-      setOcrOpen(false);
+      closeOcr();
       return;
     }
     if (selection) {
+      closeOcr();
       setSelection(null);
       setActiveTool(null);
       setHistory(EMPTY_HISTORY);
@@ -1694,9 +1721,21 @@ export function CaptureOverlayWindow() {
               <div className="flex items-center rounded-lg border border-white/12 bg-slate-950/70 p-0.5 text-[10.5px]">
                 <button
                   type="button"
-                  disabled={ocrLoading}
                   onClick={() => {
-                    setOcrMode("ai");
+                    void runOcr({ mode: "local_vi" });
+                  }}
+                  className={`rounded-md px-1.5 py-0.5 font-medium transition ${
+                    ocrMode === "local_vi" ||
+                    (ocrMode === "auto" && ocrResult?.engine === "local_vi_onnx")
+                      ? "bg-emerald-600 text-white"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  {t("captureOcrModeLocalVi")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     void runOcr({ mode: "ai" });
                   }}
                   className={`flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium transition ${
@@ -1710,9 +1749,7 @@ export function CaptureOverlayWindow() {
                 </button>
                 <button
                   type="button"
-                  disabled={ocrLoading}
                   onClick={() => {
-                    setOcrMode("windows");
                     void runOcr({ mode: "windows" });
                   }}
                   className={`rounded-md px-1.5 py-0.5 font-medium transition ${
@@ -1726,7 +1763,7 @@ export function CaptureOverlayWindow() {
               </div>
               <button
                 type="button"
-                onClick={() => setOcrOpen(false)}
+                onClick={closeOcr}
                 className="rounded-md p-1 text-slate-400 transition hover:bg-white/10 hover:text-white"
               >
                 <X className="h-3.5 w-3.5" />
@@ -1742,7 +1779,6 @@ export function CaptureOverlayWindow() {
                   value={ocrLang || ocrResult.language_tag}
                   onChange={(e) => {
                     const next = e.target.value;
-                    setOcrLang(next);
                     void runOcr({ preferredLang: next, mode: "windows" });
                   }}
                   className="max-w-[130px] rounded-md border border-white/15 bg-slate-800 px-1.5 py-0.5 text-[11px] text-slate-100 outline-none"
@@ -1763,12 +1799,40 @@ export function CaptureOverlayWindow() {
                 {ocrResult.warning}
               </div>
             )}
+            {ocrResult && !ocrResult.local_vi_installed && !ocrLoading && !ocrError && (
+              <button
+                type="button"
+                onClick={() => void runOcr({ mode: "local_vi" })}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-400/35 bg-emerald-500/12 px-2.5 py-1.5 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/20"
+              >
+                <Download className="h-3.5 w-3.5 shrink-0" />
+                <span>{t("captureOcrInstallLocalViBtn")}</span>
+              </button>
+            )}
             {ocrLoading ? (
-              <div className="flex h-32 items-center justify-center gap-2 text-xs text-slate-300">
-                <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
-                <span>
-                  {ocrMode === "windows" ? t("captureOcrScanning") : t("captureOcrScanningAi")}
-                </span>
+              <div className="flex h-32 flex-col items-center justify-center gap-2 text-xs text-slate-300">
+                <div className="flex items-center gap-2">
+                  <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                  <span>
+                    {localOcrProgress
+                      ? t("captureOcrDownloadingLocalVi", { percent: localOcrProgress.percent })
+                      : ocrMode === "local_vi"
+                        ? t("captureOcrScanningLocalVi")
+                        : ocrMode === "windows"
+                          ? t("captureOcrScanning")
+                          : ocrMode === "ai"
+                            ? t("captureOcrScanningAi")
+                            : t("captureOcrScanning")}
+                  </span>
+                </div>
+                {localOcrProgress && (
+                  <div className="w-56 overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className="h-1.5 rounded-full bg-emerald-400 transition-all"
+                      style={{ width: `${Math.max(4, localOcrProgress.percent)}%` }}
+                    />
+                  </div>
+                )}
               </div>
             ) : ocrError ? (
               <div className="rounded-xl bg-rose-500/15 p-3 text-xs leading-relaxed text-rose-200">

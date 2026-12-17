@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RefreshCw, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Table2, Underline, Undo2, Upload, Users, Video, X, Zap } from "lucide-react";
+import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Landmark, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RefreshCw, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Table2, Underline, Undo2, Upload, Users, Video, X, Zap } from "lucide-react";
 import { bridge, isTauri } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
 import type {
@@ -21,6 +21,12 @@ import type {
   UploadProgressEntry,
 } from "../types";
 import { extFromMime, extractAttachmentsFromClipboard } from "../utils/clipboardParse";
+import {
+  computeComposerBaseButtonsWidth,
+  computeComposerInlineMenuWidth,
+  computeComposerToolbarWrapped,
+  partitionComposerUtilityItems,
+} from "../utils/composerLayout";
 import {
   buildExcelXmlFile,
   inspectClipboardForExcelTable,
@@ -256,6 +262,7 @@ interface Props {
   onBuzz?: () => Promise<void>;
   onOpenReminder?: () => void;
   onOpenContactCard?: () => void;
+  onOpenBankAccount?: () => void;
   onOpenPoll?: () => void;
   onOpenSchedule?: () => void;
   quickMessages?: QuickMessageItemDto[];
@@ -323,6 +330,7 @@ export function Composer({
   onBuzz,
   onOpenReminder,
   onOpenContactCard,
+  onOpenBankAccount,
   onOpenPoll,
   onOpenSchedule,
   quickMessages,
@@ -483,6 +491,8 @@ export function Composer({
   const [excelPasteBanner, setExcelPasteBanner] = useState<ExcelPasteMode | null>(null);
   const excelPasteBannerTimerRef = useRef<number | null>(null);
   const [screenshotMenuOpen, setScreenshotMenuOpen] = useState(false);
+  const [composerWidth, setComposerWidth] = useState<number>(0);
+  const [toolbarWrapped, setToolbarWrapped] = useState<boolean>(false);
   const buzzGuardUntilRef = useRef<number>(0);
   const actionsMenuRef = useRef<HTMLDivElement | null>(null);
   const actionsButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -581,6 +591,27 @@ export function Composer({
   completedMentionsRef.current = completedMentions;
   const isComposingRef = useRef(false);
   const footerRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const el = footerRef.current;
+    if (!el) return;
+    const syncWidth = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) setComposerWidth(Math.round(w));
+    };
+    syncWidth();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", syncWidth);
+      return () => window.removeEventListener("resize", syncWidth);
+    }
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      const w = entry ? entry.contentRect.width : el.getBoundingClientRect().width;
+      if (w > 0) setComposerWidth(Math.round(w));
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
   const mentionListboxRef = useRef<HTMLDivElement | null>(null);
   const quickMsgListboxRef = useRef<HTMLDivElement | null>(null);
   const quickMsgButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -1820,10 +1851,11 @@ export function Composer({
     safeMentionIndex >= 0 ? `${mentionListboxId}-opt-${safeMentionIndex}` : undefined;
 
   const quickMessagesEnabled = quickMessages !== undefined;
+  const slashCommandsEnabled = quickMessagesEnabled || Boolean(onOpenBankAccount);
   const rawSlashMatch = useMemo(() => {
-    if (!quickMessagesEnabled || isLocked) return null;
+    if (!slashCommandsEnabled || isLocked) return null;
     return detectSlashQuery(draft, cursorPos);
-  }, [quickMessagesEnabled, isLocked, draft, cursorPos]);
+  }, [slashCommandsEnabled, isLocked, draft, cursorPos]);
 
   const slashMatch = useMemo(() => {
     if (!rawSlashMatch) return null;
@@ -1836,9 +1868,22 @@ export function Composer({
     return filterQuickMessages(quickMessages ?? [], slashMatch ? slashMatch.query : "");
   }, [quickMessagesEnabled, quickMessages, slashMatch]);
 
+  const showBankSlashOption = useMemo(() => {
+    if (!onOpenBankAccount || isLocked) return false;
+    if (!slashMatch) return quickMsgManualOpen;
+    const q = slashMatch.query.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      "stk".startsWith(q) ||
+      "bank".startsWith(q) ||
+      "qr".startsWith(q) ||
+      "vietqr".startsWith(q)
+    );
+  }, [onOpenBankAccount, isLocked, slashMatch, quickMsgManualOpen]);
+
   const quickMsgListboxId = useId();
   const quickMsgOpen = Boolean(
-    quickMessagesEnabled &&
+    slashCommandsEnabled &&
       !isLocked &&
       !voiceRecorderOpen &&
       !mentionOpen &&
@@ -2626,6 +2671,15 @@ export function Composer({
         insertQuickMessage(quickMsgMatches[safeQuickMsgIndex] ?? quickMsgMatches[0]);
         return;
       }
+      if (
+        quickMsgMatches.length === 0 &&
+        showBankSlashOption &&
+        (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey))
+      ) {
+        e.preventDefault();
+        triggerBankSlashCommand();
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -2797,6 +2851,19 @@ export function Composer({
       window.removeEventListener("keydown", onWindowKeyDown);
     };
   }, [rtfModalVisible, pendingExcelPaste, mentionOpen, quickMsgOpen, rtfColorOpen, rtfSizeOpen]);
+
+  const triggerBankSlashCommand = () => {
+    if (!onOpenBankAccount) return;
+    if (slashMatch) {
+      const applied = applyQuickMessageSelection(draftRef.current, slashMatch, "");
+      setDraft(applied.text);
+      setCursorPos(applied.caretPos);
+      setSelectionRange({ start: applied.caretPos, end: applied.caretPos });
+    }
+    setQuickMsgManualOpen(false);
+    setQuickMsgDismissedAt(null);
+    onOpenBankAccount();
+  };
 
   const insertQuickMessage = (item: QuickMessageItemDto) => {
     const currentDraft = draftRef.current;
@@ -3325,12 +3392,15 @@ export function Composer({
   };
 
   type UtilityItemKey =
+    | "quickMessages"
+    | "voice"
     | "rtf"
     | "urgency"
     | "reminder"
-    | "contactCard"
     | "poll"
-    | "schedule";
+    | "schedule"
+    | "contactCard"
+    | "bankAccount";
   const utilityItems: Array<{
     key: UtilityItemKey;
     label: string;
@@ -3342,7 +3412,53 @@ export function Composer({
     tone?: "danger" | "warn";
     keepMenuOpen?: boolean;
     preserveSelection?: boolean;
+    dataTestId?: string;
+    ariaHasPopup?: "listbox" | "menu";
+    ariaExpanded?: boolean;
   }> = [];
+  if (quickMessagesEnabled && !isLocked) {
+    utilityItems.push({
+      key: "quickMessages",
+      label: t("qmComposerButtonTitle"),
+      title: t("qmComposerButtonTitle"),
+      onClick: () => {
+        closeEmojiPicker();
+        setActionsMenuOpen(false);
+        setScreenshotMenuOpen(false);
+        if (quickMsgOpen) {
+          setQuickMsgManualOpen(false);
+          if (slashMatch) setQuickMsgDismissedAt(slashMatch.startIndex);
+        } else {
+          setQuickMsgDismissedAt(null);
+          setQuickMsgManualOpen(true);
+        }
+      },
+      icon: "quickMessages",
+      disabled: voiceRecorderOpen,
+      active: quickMsgOpen,
+      preserveSelection: true,
+      dataTestId: "composer-quick-msg-btn",
+      ariaHasPopup: "listbox",
+      ariaExpanded: quickMsgOpen,
+    });
+  }
+  if (onSendVoice && !isLocked) {
+    utilityItems.push({
+      key: "voice",
+      label: t("composerVoiceRecordTitle"),
+      title: t("composerVoiceRecordTitle"),
+      onClick: () => {
+        setActionsMenuOpen(false);
+        setScreenshotMenuOpen(false);
+        closeEmojiPicker();
+        resetDraftTranslateState();
+        setVoiceRecorderOpen(true);
+      },
+      icon: "voice",
+      disabled: isLocked || sending || voiceRecorderOpen,
+      dataTestId: "composer-voice-btn",
+    });
+  }
   if (!isLocked) {
     utilityItems.push({
       key: "rtf",
@@ -3388,14 +3504,6 @@ export function Composer({
       icon: "reminder",
     });
   }
-  if (onOpenContactCard) {
-    utilityItems.push({
-      key: "contactCard",
-      label: t("composerContactCardTitle"),
-      onClick: onOpenContactCard,
-      icon: "contactCard",
-    });
-  }
   if (onOpenPoll) {
     utilityItems.push({
       key: "poll",
@@ -3412,10 +3520,32 @@ export function Composer({
       icon: "schedule",
     });
   }
+  if (onOpenContactCard) {
+    utilityItems.push({
+      key: "contactCard",
+      label: t("composerContactCardTitle"),
+      onClick: onOpenContactCard,
+      icon: "contactCard",
+    });
+  }
+  if (onOpenBankAccount && !isLocked) {
+    utilityItems.push({
+      key: "bankAccount",
+      label: t("composerBankAccountTitle"),
+      title: t("composerBankAccountTitle"),
+      onClick: onOpenBankAccount,
+      icon: "bankAccount",
+      dataTestId: "composer-bank-account-btn",
+    });
+  }
   const renderUtilityIcon = (icon: UtilityItemKey, size: "menu" | "toolbar") => {
     const cls = size === "menu" ? "h-4 w-4 shrink-0" : "h-5 w-5";
     const iconStyle = size === "menu" ? { color: "var(--accent)" } : undefined;
     switch (icon) {
+      case "quickMessages":
+        return <MessageSquareText className={cls} style={iconStyle} />;
+      case "voice":
+        return <Mic className={cls} style={iconStyle} />;
       case "urgency":
         return (
           <AlertTriangle
@@ -3451,17 +3581,54 @@ export function Composer({
         return <CalendarClock className={cls} style={iconStyle} />;
       case "contactCard":
         return <Contact className={cls} style={iconStyle} />;
+      case "bankAccount":
+        return <Landmark className={cls} style={iconStyle} />;
       case "poll":
         return <BarChart3 className={cls} style={iconStyle} />;
       case "schedule":
         return <Clock className={cls} style={iconStyle} />;
     }
   };
-  const hasActiveRtfIndicator = Boolean(!isLocked && (rtfBarOpen || textStyles.length > 0));
-  const hasActiveUtilityIndicator = hasActiveRtfIndicator || Boolean(!isLocked && urgency > 0);
+  const hasAttachButton = Boolean(onSendAttachment && onAddPendingAttachments);
+  const hasScreenshotButton = Boolean(onCaptureScreen);
+  const hasDraftTranslateButton = Boolean(draftTranslateConfig);
+  const hasExcelPasteMenu = Boolean(onAddPendingAttachments && onSendAttachment);
+  const inlineMenuWidth = computeComposerInlineMenuWidth({
+    hasAttach: hasAttachButton,
+    hasScreenshot: hasScreenshotButton,
+    hasDraftTranslate: hasDraftTranslateButton,
+    hasUtilitiesButton: utilityItems.length > 0 || hasExcelPasteMenu,
+  });
+  const baseButtonsMetrics = computeComposerBaseButtonsWidth({
+    hasAttach: hasAttachButton,
+    hasScreenshot: hasScreenshotButton,
+    hasDraftTranslate: hasDraftTranslateButton,
+  });
+
+  useEffect(() => {
+    setToolbarWrapped((prev) =>
+      computeComposerToolbarWrapped(composerWidth, inlineMenuWidth, prev),
+    );
+  }, [composerWidth, inlineMenuWidth]);
+
+  const { promoted: promotedUtilityItems, overflow: overflowUtilityItems } =
+    partitionComposerUtilityItems(
+      toolbarWrapped,
+      composerWidth,
+      baseButtonsMetrics.width,
+      baseButtonsMetrics.count,
+      utilityItems,
+      hasExcelPasteMenu,
+    );
+  const showSingleOverflowButton =
+    overflowUtilityItems.length === 1 && !hasExcelPasteMenu;
+  const showPlusMenuButton =
+    !showSingleOverflowButton && (overflowUtilityItems.length > 0 || hasExcelPasteMenu);
+  const overflowHasUrgency = overflowUtilityItems.some((item) => item.key === "urgency");
+  const hasActiveOverflowIndicator = overflowUtilityItems.some((item) => item.active);
   const utilitiesTooltip =
-    utilityItems.length > 0
-      ? utilityItems.map((item) => item.label).join(" · ")
+    overflowUtilityItems.length > 0
+      ? overflowUtilityItems.map((item) => item.label).join(" · ")
       : t("composerUtilitiesMenuTitle");
   const showSendAction = Boolean(draft.trim()) || hasPendingAttachments || sending;
 
@@ -3574,7 +3741,7 @@ export function Composer({
       </div>
 
       <div className="max-h-56 overflow-y-auto p-1">
-        {quickMsgMatches.length === 0 ? (
+        {quickMsgMatches.length === 0 && !showBankSlashOption ? (
           <div
             className="px-3 py-4 text-center text-xs"
             style={{ color: "var(--text-secondary)" }}
@@ -3584,21 +3751,82 @@ export function Composer({
               : t("qmPopoverNoItems")}
           </div>
         ) : (
-          quickMsgMatches.map((item, idx) => {
-            const thumbUrl = getQuickMessageThumbUrl(item);
-            const hasMedia = item.media_items.length > 0;
-            const isActive = idx === safeQuickMsgIndex;
-            return (
+          <>
+            {quickMsgMatches.map((item, idx) => {
+              const thumbUrl = getQuickMessageThumbUrl(item);
+              const hasMedia = item.media_items.length > 0;
+              const isActive = idx === safeQuickMsgIndex;
+              return (
+                <button
+                  key={item.id}
+                  id={`${quickMsgListboxId}-opt-${idx}`}
+                  ref={(el) => {
+                    quickMsgItemRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  role="option"
+                  aria-selected={isActive}
+                  onMouseEnter={() => setQuickMsgIndex(idx)}
+                  onMouseDown={(e) => {
+                    if (e.button !== 0) return;
+                    e.preventDefault();
+                    if (isComposingRef.current) {
+                      isComposingRef.current = false;
+                      getActiveTextareaEl()?.blur();
+                    }
+                    insertQuickMessage(item);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition"
+                  style={{
+                    background: isActive ? "var(--bg-hover)" : "transparent",
+                  }}
+                >
+                  <span
+                    className="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[11.5px] font-bold"
+                    style={{
+                      background: "var(--accent-soft)",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    /{item.keyword}
+                  </span>
+                  <span
+                    className="min-w-0 flex-1 truncate text-[12.5px]"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {item.title || t("qmPopoverHasImageBadge")}
+                  </span>
+                  {hasMedia && (
+                    <span className="flex shrink-0 items-center gap-1">
+                      {thumbUrl ? (
+                        <RelayImage
+                          src={thumbUrl}
+                          alt={item.keyword}
+                          referrerPolicy="no-referrer"
+                          className="h-6 w-6 rounded object-cover"
+                        />
+                      ) : (
+                        <span
+                          className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-medium"
+                          style={{
+                            background: "var(--bg-surface)",
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          <ImageIcon className="h-3 w-3" />
+                        </span>
+                      )}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+            {showBankSlashOption && (
               <button
-                key={item.id}
-                id={`${quickMsgListboxId}-opt-${idx}`}
-                ref={(el) => {
-                  quickMsgItemRefs.current[idx] = el;
-                }}
                 type="button"
                 role="option"
-                aria-selected={isActive}
-                onMouseEnter={() => setQuickMsgIndex(idx)}
+                aria-selected={quickMsgMatches.length === 0}
+                data-testid="composer-slash-stk-btn"
                 onMouseDown={(e) => {
                   if (e.button !== 0) return;
                   e.preventDefault();
@@ -3606,53 +3834,34 @@ export function Composer({
                     isComposingRef.current = false;
                     getActiveTextareaEl()?.blur();
                   }
-                  insertQuickMessage(item);
+                  triggerBankSlashCommand();
                 }}
-                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition"
+                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition hover-menu"
                 style={{
-                  background: isActive ? "var(--bg-hover)" : "transparent",
+                  background: quickMsgMatches.length === 0 ? "var(--bg-hover)" : "transparent",
+                  marginTop: quickMsgMatches.length > 0 ? 2 : 0,
+                  borderTop: quickMsgMatches.length > 0 ? "1px solid var(--border-subtle)" : undefined,
                 }}
               >
                 <span
-                  className="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[11.5px] font-bold"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11.5px] font-bold"
                   style={{
                     background: "var(--accent-soft)",
                     color: "var(--accent)",
                   }}
                 >
-                  /{item.keyword}
+                  <Landmark className="h-3 w-3" />
+                  /stk
                 </span>
                 <span
                   className="min-w-0 flex-1 truncate text-[12.5px]"
                   style={{ color: "var(--text-primary)" }}
                 >
-                  {item.title || t("qmPopoverHasImageBadge")}
+                  {t("composerBankSlashHint")}
                 </span>
-                {hasMedia && (
-                  <span className="flex shrink-0 items-center gap-1">
-                    {thumbUrl ? (
-                      <RelayImage
-                        src={thumbUrl}
-                        alt={item.keyword}
-                        referrerPolicy="no-referrer"
-                        className="h-6 w-6 rounded object-cover"
-                      />
-                    ) : (
-                      <span
-                        className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-medium"
-                        style={{
-                          background: "var(--bg-surface)",
-                          color: "var(--text-secondary)",
-                        }}
-                      >
-                        <ImageIcon className="h-3 w-3" />
-                      </span>
-                    )}
-                  </span>
-                )}
               </button>
-            );
-          })
+            )}
+          </>
         )}
       </div>
 
@@ -4783,7 +4992,14 @@ export function Composer({
           </Suspense>
         </div>
       ) : (
-      <div className="relative flex flex-col gap-1.5 px-3 py-2.5 @[540px]:flex-row @[540px]:items-end @[540px]:gap-2 @[540px]:px-4 @[540px]:py-3">
+      <div
+        data-toolbar-wrapped={toolbarWrapped ? "true" : "false"}
+        className={
+          toolbarWrapped
+            ? "relative flex flex-col gap-1.5 px-3 py-2.5"
+            : "relative flex flex-row items-end gap-2 px-4 py-3"
+        }
+      >
         {showFloatingSelectionBar && (
           <div
             ref={rtfMiniBarRef}
@@ -5825,7 +6041,7 @@ export function Composer({
           </div>
         )}
 
-        {((actionsMenuOpen && utilityItems.length > 1) || (pendingExcelPaste && !isLocked)) &&
+        {((actionsMenuOpen && showPlusMenuButton) || (pendingExcelPaste && !isLocked)) &&
           (() => {
             const renderExcelPasteSection = (highlighted: boolean) => (
               <div
@@ -5949,19 +6165,21 @@ export function Composer({
 
             return (
               <>
-                {actionsMenuOpen && utilityItems.length > 1 && (
+                {actionsMenuOpen && showPlusMenuButton && (
                   <div
                     ref={actionsMenuRef}
                     role="menu"
                     data-teza-floating-popup="true"
-                    className="teza-anim-pop absolute bottom-full left-3 z-30 mb-2 max-h-[min(420px,calc(100vh-140px))] w-72 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-2xl p-1.5 shadow-2xl @[540px]:left-4"
+                    className={`teza-anim-pop absolute bottom-full z-30 mb-2 max-h-[min(420px,calc(100vh-140px))] w-72 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-2xl p-1.5 shadow-2xl ${
+                      toolbarWrapped ? "left-3" : "left-4"
+                    }`}
                     style={{
                       background: "var(--bg-panel-solid)",
                       border: "1px solid var(--border-subtle)",
                       color: "var(--text-primary)",
                     }}
                   >
-                    {utilityItems.map((item) => {
+                    {overflowUtilityItems.map((item) => {
                       const activeStyle = item.active
                         ? item.tone === "danger"
                           ? { background: "var(--danger-bg)", color: "var(--danger-text)" }
@@ -6081,8 +6299,14 @@ export function Composer({
             }
           }}
         />
-        <div className="flex flex-wrap items-center gap-1 @[540px]:shrink-0">
-          {onSendAttachment && onAddPendingAttachments && (
+        <div
+          className={
+            toolbarWrapped
+              ? "flex flex-nowrap items-center gap-1"
+              : "flex shrink-0 flex-nowrap items-center gap-1"
+          }
+        >
+          {hasAttachButton && (
             <button
               type="button"
               data-testid="composer-attach-btn"
@@ -6101,27 +6325,6 @@ export function Composer({
               style={{ color: "var(--text-secondary)" }}
             >
               <Paperclip className="h-5 w-5" />
-            </button>
-          )}
-
-          {onSendVoice && !isLocked && (
-            <button
-              type="button"
-              data-testid="composer-voice-btn"
-              disabled={isLocked || sending || voiceRecorderOpen}
-              onClick={() => {
-                setActionsMenuOpen(false);
-                setScreenshotMenuOpen(false);
-                closeEmojiPicker();
-                resetDraftTranslateState();
-                setVoiceRecorderOpen(true);
-              }}
-              title={t("composerVoiceRecordTitle")}
-              aria-label={t("composerVoiceRecordTitle")}
-              className="hover-surface rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              <Mic className="h-5 w-5" />
             </button>
           )}
 
@@ -6233,7 +6436,7 @@ export function Composer({
             </div>
           )}
 
-          {draftTranslateConfig && (
+          {hasDraftTranslateButton && (
             <button
               type="button"
               data-testid="composer-draft-translate-btn"
@@ -6252,65 +6455,81 @@ export function Composer({
             </button>
           )}
 
-          {quickMessagesEnabled && !isLocked && (
-            <button
-              ref={quickMsgButtonRef}
-              type="button"
-              data-testid="composer-quick-msg-btn"
-              aria-haspopup="listbox"
-              aria-expanded={quickMsgOpen}
-              disabled={voiceRecorderOpen}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                closeEmojiPicker();
-                setActionsMenuOpen(false);
-                setScreenshotMenuOpen(false);
-                if (quickMsgOpen) {
-                  setQuickMsgManualOpen(false);
-                  if (slashMatch) setQuickMsgDismissedAt(slashMatch.startIndex);
-                } else {
-                  setQuickMsgDismissedAt(null);
-                  setQuickMsgManualOpen(true);
-                }
-              }}
-              title={t("qmComposerButtonTitle")}
-              aria-label={t("qmComposerButtonTitle")}
-              className="hover-surface rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
-              style={{
-                color: quickMsgOpen ? "var(--accent)" : "var(--text-secondary)",
-                background: quickMsgOpen ? "var(--accent-soft)" : undefined,
-              }}
-            >
-              <MessageSquareText className="h-5 w-5" />
-            </button>
-          )}
+          {promotedUtilityItems.map((item) => {
+            const activeColor =
+              item.tone === "danger"
+                ? "var(--danger-text)"
+                : item.tone === "warn"
+                  ? "var(--status-warn-text)"
+                  : "var(--accent)";
+            const activeBg =
+              item.tone === "danger"
+                ? "var(--danger-bg)"
+                : item.tone === "warn"
+                  ? "rgba(245, 158, 11, 0.16)"
+                  : "var(--accent-soft)";
+            return (
+              <button
+                key={item.key}
+                ref={item.key === "quickMessages" ? quickMsgButtonRef : undefined}
+                type="button"
+                disabled={item.disabled}
+                data-testid={item.dataTestId ?? `composer-utility-${item.key}`}
+                aria-haspopup={item.ariaHasPopup}
+                aria-expanded={item.ariaExpanded}
+                onMouseDown={item.preserveSelection ? (e) => e.preventDefault() : undefined}
+                onClick={() => {
+                  setActionsMenuOpen(false);
+                  setScreenshotMenuOpen(false);
+                  closeEmojiPicker();
+                  item.onClick();
+                }}
+                title={item.title ?? item.label}
+                aria-label={item.label}
+                className="hover-surface relative shrink-0 rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
+                style={{
+                  color: item.active ? activeColor : "var(--text-secondary)",
+                  background: item.active ? activeBg : undefined,
+                }}
+              >
+                {renderUtilityIcon(item.icon, "toolbar")}
+              </button>
+            );
+          })}
 
-          {utilityItems.length === 1 && (
+          {showSingleOverflowButton && (
             <button
+              ref={overflowUtilityItems[0].key === "quickMessages" ? quickMsgButtonRef : undefined}
               type="button"
-              disabled={utilityItems[0].disabled}
-              data-testid={`composer-utility-${utilityItems[0].key}`}
+              disabled={overflowUtilityItems[0].disabled}
+              data-testid={
+                overflowUtilityItems[0].dataTestId ??
+                `composer-utility-${overflowUtilityItems[0].key}`
+              }
+              aria-haspopup={overflowUtilityItems[0].ariaHasPopup}
+              aria-expanded={overflowUtilityItems[0].ariaExpanded}
               onMouseDown={
-                utilityItems[0].preserveSelection ? (e) => e.preventDefault() : undefined
+                overflowUtilityItems[0].preserveSelection ? (e) => e.preventDefault() : undefined
               }
               onClick={() => {
                 setActionsMenuOpen(false);
+                setScreenshotMenuOpen(false);
                 closeEmojiPicker();
-                utilityItems[0].onClick();
+                overflowUtilityItems[0].onClick();
               }}
-              title={utilityItems[0].title ?? utilityItems[0].label}
-              aria-label={utilityItems[0].label}
-              className="hover-surface relative rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
+              title={overflowUtilityItems[0].title ?? overflowUtilityItems[0].label}
+              aria-label={overflowUtilityItems[0].label}
+              className="hover-surface relative shrink-0 rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
               style={{
-                color: utilityItems[0].active ? "var(--accent)" : "var(--text-secondary)",
-                background: utilityItems[0].active ? "var(--accent-soft)" : undefined,
+                color: overflowUtilityItems[0].active ? "var(--accent)" : "var(--text-secondary)",
+                background: overflowUtilityItems[0].active ? "var(--accent-soft)" : undefined,
               }}
             >
-              {renderUtilityIcon(utilityItems[0].icon, "toolbar")}
+              {renderUtilityIcon(overflowUtilityItems[0].icon, "toolbar")}
             </button>
           )}
 
-          {utilityItems.length > 1 && (
+          {showPlusMenuButton && (
             <button
               ref={actionsButtonRef}
               type="button"
@@ -6326,13 +6545,13 @@ export function Composer({
               }}
               title={utilitiesTooltip}
               aria-label={t("composerUtilitiesMenuTitle")}
-              className="hover-surface relative rounded-lg p-2 transition"
+              className="hover-surface relative shrink-0 rounded-lg p-2 transition"
               style={{
                 color:
-                  actionsMenuOpen || hasActiveUtilityIndicator
-                    ? urgency === 2 && !actionsMenuOpen
+                  actionsMenuOpen || hasActiveOverflowIndicator
+                    ? overflowHasUrgency && urgency === 2 && !actionsMenuOpen
                       ? "var(--danger-text)"
-                      : urgency === 1 && !actionsMenuOpen
+                      : overflowHasUrgency && urgency === 1 && !actionsMenuOpen
                         ? "var(--status-warn-text)"
                         : "var(--accent)"
                     : "var(--text-secondary)",
@@ -6344,15 +6563,15 @@ export function Composer({
                   actionsMenuOpen ? "rotate-45" : ""
                 }`}
               />
-              {hasActiveUtilityIndicator && !actionsMenuOpen && (
+              {hasActiveOverflowIndicator && !actionsMenuOpen && (
                 <span
                   aria-hidden="true"
                   className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full"
                   style={{
                     background:
-                      urgency === 2
+                      overflowHasUrgency && urgency === 2
                         ? "var(--danger-text)"
-                        : urgency === 1
+                        : overflowHasUrgency && urgency === 1
                           ? "var(--status-warn-text)"
                           : "var(--accent)",
                   }}

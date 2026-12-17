@@ -765,7 +765,7 @@ mod tests {
             "unexpected cross-account error: {uid_err}"
         );
 
-        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         let zero_block = vec![b' '; 1024 * 1024];
         for _ in 0..129 {
             gz.write_all(&zero_block).unwrap();

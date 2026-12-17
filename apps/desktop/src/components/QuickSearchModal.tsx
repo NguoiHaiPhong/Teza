@@ -314,9 +314,10 @@ export function QuickSearchModal({
       return;
     }
     setSearching(true);
+    const excludeRecalled = recalledDisplayMode === "hide";
     const timer = window.setTimeout(() => {
       void bridge
-        .searchGlobal(trimmedQuery)
+        .searchGlobal(trimmedQuery, { excludeRecalled })
         .then((hits) => {
           if (cancelled) return;
           setResults(hits);
@@ -334,7 +335,7 @@ export function QuickSearchModal({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, trimmedQuery, resetState]);
+  }, [open, trimmedQuery, recalledDisplayMode, resetState]);
 
   useEffect(() => {
     if (!open || totalItems === 0) return;

@@ -14990,3 +14990,125 @@ fn load_messages_populates_existing_saved_path_and_skips_missing_files() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn search_messages_excludes_hidden_threads_and_recalled_in_sql_without_dropping_visible_hits() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza_fts_hidden_sql_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("msg.db")).unwrap();
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t_hidden_heavy".into(),
+            title: "Hidden Heavy".into(),
+            is_hidden: true,
+            last_ts: 9_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t_visible_normal".into(),
+            title: "Visible Normal".into(),
+            is_hidden: false,
+            last_ts: 1_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    for i in 0..160 {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: format!("h_{i}"),
+                thread_id: "t_hidden_heavy".into(),
+                sender_id: "u_hidden".into(),
+                sender_name: "Hidden User".into(),
+                text: format!("bao cao tien do phien ban {i}"),
+                ts: 5_000_000 + i,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    for i in 0..5 {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: format!("v_{i}"),
+                thread_id: "t_visible_normal".into(),
+                sender_id: "u_vis".into(),
+                sender_name: "Visible User".into(),
+                text: format!("bao cao tien do hop le {i}"),
+                ts: 1_000_000 + i,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    for i in 0..35 {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: format!("r_{i}"),
+                thread_id: "t_visible_normal".into(),
+                sender_id: "u_vis".into(),
+                sender_name: "Visible User".into(),
+                text: format!("bao cao tien do da thu hoi {i}"),
+                ts: 2_000_000 + i,
+                is_recalled: true,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    let visible_all = store
+        .search_messages_with_options("bao cao tien do", 30, false)
+        .unwrap();
+    assert_eq!(visible_all.len(), 30);
+    assert!(visible_all.iter().all(|m| m.thread_id == "t_visible_normal"));
+
+    let visible_no_recalled = store
+        .search_messages_with_options("bao cao tien do", 30, true)
+        .unwrap();
+    assert_eq!(visible_no_recalled.len(), 5);
+    assert!(visible_no_recalled
+        .iter()
+        .all(|m| m.thread_id == "t_visible_normal" && !m.is_recalled));
+
+    let substring_hits = store
+        .search_messages_with_options("hop le", 10, true)
+        .unwrap();
+    assert_eq!(substring_hits.len(), 5);
+    assert!(substring_hits
+        .iter()
+        .all(|m| m.thread_id == "t_visible_normal"));
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn message_store_and_reader_pool_shrink_memory_safely() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-shrink-mem-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = MessageStore::open(&dir.join("msg.db")).unwrap();
+    let reader = store.create_reader().unwrap();
+    assert_eq!(reader.pool.len(), WAL_READER_POOL_SIZE);
+
+    store.shrink_memory();
+    reader.shrink_memory();
+
+    let threads = reader.list_threads(FolderFilter::All).unwrap();
+    assert!(threads.is_empty());
+
+    drop(reader);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

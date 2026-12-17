@@ -1,0 +1,1574 @@
+import type { Dispatch, MutableRefObject, ReactNode, RefObject, SetStateAction } from "react";
+import {
+  AlertCircle,
+  Archive,
+  ArrowLeft,
+  BellOff,
+  Check,
+  CheckCheck,
+  EyeOff,
+  Filter,
+  Link2,
+  Loader2,
+  Lock,
+  Pin,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Tag,
+  UserCheck,
+  UserPlus,
+  Users,
+  UsersRound,
+  X,
+} from "lucide-react";
+import { bridge } from "../bridge";
+import { useI18n } from "../i18n";
+import type {
+  AiConfigDto,
+  AiToolApprovalRequest,
+  BuiltInRailFolderId,
+  ChatFolderDto,
+  FolderFilter,
+  LocalMediaRelinkProgressDto,
+  PhoneSyncStatusDto,
+  ThreadDto,
+} from "../types";
+import { getAiBackendBadgeLabel } from "../utils/automationHelpers";
+import { formatDisplayNameWithOriginal } from "../utils/contactsHelpers";
+import { resolveClearCategoryTarget } from "../utils/folderCategoryBar";
+import { isThreadCurrentlyMuted } from "../utils/notifyPrefs";
+import { summarizeThreadOutbox, type OutboxByThread } from "../utils/outboxState";
+import { extractZaloGroupInviteLink } from "../utils/qrSvg";
+import { isImeComposingEvent } from "../utils/searchNormalize";
+import { formatTezaAppPreview } from "../utils/tezaAppMessage";
+import {
+  formatThreadTime,
+  looksLikePhoneQuery,
+  type LayoutMode,
+} from "../utils/threadState";
+import ConversationCategoryBar from "./ConversationCategoryBar";
+import type { HiddenChatPinModalMode } from "./HiddenChatPinModal";
+import { PhoneSyncSidebarPill } from "./PhoneSyncSidebarPill";
+import { ThreadAvatar } from "./ThreadAvatar";
+
+export interface ThreadSidebarProps {
+  isPopoutMode: boolean;
+  layout: { mode: LayoutMode; autoCompactDrawer: boolean };
+  mobilePane: "list" | "chat";
+  sidebarWidth: number;
+  setSidebarWidth: Dispatch<SetStateAction<number>>;
+  sidebarDragCleanupRef: MutableRefObject<(() => void) | null>;
+  sidebarListRef: RefObject<HTMLDivElement | null>;
+  aiBackgroundBanner: ReactNode;
+  isHiddenListVisible: boolean;
+  folder: string;
+  setFolder: Dispatch<SetStateAction<string>>;
+  folderUnreadOnly: boolean;
+  setFolderUnreadOnly: Dispatch<SetStateAction<boolean>>;
+  canFilterCurrentFolderUnread: boolean;
+  activeFolderUnreadCount: number;
+  customFolders: ChatFolderDto[];
+  threads: ThreadDto[];
+  visibleThreads: ThreadDto[];
+  archivedThreads: ThreadDto[];
+  archivedUnread: number;
+  hiddenThreads: ThreadDto[];
+  hasHiddenPin: boolean;
+  hiddenPinSearchMatched: boolean;
+  hiddenBuiltInFolders: BuiltInRailFolderId[];
+  lastBuiltInFolderRef: MutableRefObject<FolderFilter>;
+  prevFolderKeyRef: MutableRefObject<string>;
+  categoryDropdownOpen: boolean;
+  setCategoryDropdownOpen: Dispatch<SetStateAction<boolean>>;
+  renderFolderIcon: (iconId: string, className?: string) => ReactNode;
+  handleRailFolderClick: (folderId: string) => void;
+  setUnreadFilterPreservedId: Dispatch<SetStateAction<string | null>>;
+  setEditingFolder: Dispatch<SetStateAction<ChatFolderDto | null>>;
+  setFolderModalOpen: Dispatch<SetStateAction<boolean>>;
+  setThreadMenu: Dispatch<SetStateAction<{ thread: ThreadDto; x: number; y: number } | null>>;
+  setFolderMenu: Dispatch<SetStateAction<{ folder: ChatFolderDto; x: number; y: number } | null>>;
+  filterText: string;
+  setFilterText: Dispatch<SetStateAction<string>>;
+  setQuickSearchOpen: Dispatch<SetStateAction<boolean>>;
+  setFindUserInitialPhone: Dispatch<SetStateAction<string>>;
+  setFindUserOpen: Dispatch<SetStateAction<boolean>>;
+  setJoinGroupInitialLink: Dispatch<SetStateAction<string>>;
+  setJoinGroupLinkOpen: Dispatch<SetStateAction<boolean>>;
+  setCreateGroupOpen: Dispatch<SetStateAction<boolean>>;
+  setFriendRequestsOpen: Dispatch<SetStateAction<boolean>>;
+  pendingFriendRequestsCount: number;
+  syncing: boolean;
+  syncRemoteThreads: (force?: boolean) => Promise<void>;
+  handleLockHiddenChatsAgain: () => void;
+  setHiddenListUnlocked: Dispatch<SetStateAction<boolean>>;
+  setHiddenPinModal: Dispatch<
+    SetStateAction<{ mode: HiddenChatPinModalMode; targetThread?: ThreadDto | null } | null>
+  >;
+  showTezaAiCard: boolean;
+  aiChatOpen: boolean;
+  contactsOpen: boolean;
+  aiConfig: AiConfigDto | null;
+  aiIsStreaming: boolean;
+  pendingAiApprovals: AiToolApprovalRequest[];
+  aiUnreadCompletedCount: number;
+  handleOpenAiChat: () => void;
+  selectedId: string | null;
+  outboxByThread: OutboxByThread;
+  draftsByThread: Record<string, string>;
+  labelsByThreadId: Map<string, ChatFolderDto[]>;
+  muteTickNow: number;
+  threadRenderLimit: number;
+  setThreadRenderLimit: Dispatch<SetStateAction<number>>;
+  sidebarMutualGroups: Array<{ thread: ThreadDto; memberNames: string[] }>;
+  formatTypingForThread: (thread: ThreadDto) => string | null;
+  handleRequestOpenHiddenThread: (thread: ThreadDto) => void;
+  selectAndRevealThread: (
+    tid: string,
+    opts?: { forceScroll?: boolean; listOverride?: ThreadDto[] },
+  ) => void;
+  setMobilePane: Dispatch<SetStateAction<"list" | "chat">>;
+  setProfileUid: Dispatch<SetStateAction<string | null>>;
+  phoneSyncStatus: PhoneSyncStatusDto | null;
+  phoneRelinkProgress: LocalMediaRelinkProgressDto | null;
+  phoneSyncSawActive: boolean;
+  phoneSyncPillDismissedKey: string | null;
+  setPhoneSyncPillDismissedKey: Dispatch<SetStateAction<string | null>>;
+  setPhoneSyncPostLoginBanner: Dispatch<SetStateAction<boolean>>;
+  setPhoneSyncModalOpen: Dispatch<SetStateAction<boolean>>;
+  setPhoneSyncStatus: Dispatch<SetStateAction<PhoneSyncStatusDto | null>>;
+  showError: (err: unknown) => void;
+}
+
+export function ThreadSidebar({
+  isPopoutMode,
+  layout,
+  mobilePane,
+  sidebarWidth,
+  setSidebarWidth,
+  sidebarDragCleanupRef,
+  sidebarListRef,
+  aiBackgroundBanner,
+  isHiddenListVisible,
+  folder,
+  setFolder,
+  folderUnreadOnly,
+  setFolderUnreadOnly,
+  canFilterCurrentFolderUnread,
+  activeFolderUnreadCount,
+  customFolders,
+  threads,
+  visibleThreads,
+  archivedThreads,
+  archivedUnread,
+  hiddenThreads,
+  hasHiddenPin,
+  hiddenPinSearchMatched,
+  hiddenBuiltInFolders,
+  lastBuiltInFolderRef,
+  prevFolderKeyRef,
+  categoryDropdownOpen,
+  setCategoryDropdownOpen,
+  renderFolderIcon,
+  handleRailFolderClick,
+  setUnreadFilterPreservedId,
+  setEditingFolder,
+  setFolderModalOpen,
+  setThreadMenu,
+  setFolderMenu,
+  filterText,
+  setFilterText,
+  setQuickSearchOpen,
+  setFindUserInitialPhone,
+  setFindUserOpen,
+  setJoinGroupInitialLink,
+  setJoinGroupLinkOpen,
+  setCreateGroupOpen,
+  setFriendRequestsOpen,
+  pendingFriendRequestsCount,
+  syncing,
+  syncRemoteThreads,
+  handleLockHiddenChatsAgain,
+  setHiddenListUnlocked,
+  setHiddenPinModal,
+  showTezaAiCard,
+  aiChatOpen,
+  contactsOpen,
+  aiConfig,
+  aiIsStreaming,
+  pendingAiApprovals,
+  aiUnreadCompletedCount,
+  handleOpenAiChat,
+  selectedId,
+  outboxByThread,
+  draftsByThread,
+  labelsByThreadId,
+  muteTickNow,
+  threadRenderLimit,
+  setThreadRenderLimit,
+  sidebarMutualGroups,
+  formatTypingForThread,
+  handleRequestOpenHiddenThread,
+  selectAndRevealThread,
+  setMobilePane,
+  setProfileUid,
+  phoneSyncStatus,
+  phoneRelinkProgress,
+  phoneSyncSawActive,
+  phoneSyncPillDismissedKey,
+  setPhoneSyncPillDismissedKey,
+  setPhoneSyncPostLoginBanner,
+  setPhoneSyncModalOpen,
+  setPhoneSyncStatus,
+  showError,
+}: ThreadSidebarProps) {
+  const { lang, t } = useI18n();
+
+  return (
+    <>
+      {!isPopoutMode && (
+      <section
+        className={`relative z-10 shrink-0 flex-col ${
+          layout.mode === "single"
+            ? mobilePane === "chat"
+              ? "hidden"
+              : "flex min-w-0 flex-1"
+            : "flex"
+        }`}
+        style={{
+          width:
+            layout.mode === "single"
+              ? undefined
+              : layout.mode === "compact"
+                ? "72px"
+                : `${sidebarWidth}px`,
+          background: "var(--bg-sidebar)",
+          borderRight: layout.mode === "single" ? undefined : "1px solid var(--border-subtle)",
+        }}
+      >
+        {layout.mode === "single" && mobilePane === "list" && aiBackgroundBanner}
+        {layout.mode === "compact" ? (
+          <div className="flex flex-col items-center gap-1.5 px-2 py-2.5">
+            <button
+              type="button"
+              onClick={() => setQuickSearchOpen(true)}
+              title={t("globalSearchTitle")}
+              className="hover-menu flex h-9 w-9 items-center justify-center rounded-xl transition"
+              style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+            >
+              <Search className="h-4 w-4" />
+            </button>
+            {!isHiddenListVisible && folder !== "archived" && (
+              <ConversationCategoryBar
+                compact
+                folder={folder}
+                folderUnreadOnly={folderUnreadOnly}
+                canFilterCurrentFolderUnread={canFilterCurrentFolderUnread}
+                activeFolderUnreadCount={activeFolderUnreadCount}
+                customFolders={customFolders}
+                threads={threads}
+                muteTickNow={muteTickNow}
+                dropdownOpen={categoryDropdownOpen}
+                onDropdownOpenChange={setCategoryDropdownOpen}
+                renderFolderIcon={renderFolderIcon}
+                onSelectFolder={handleRailFolderClick}
+                onClearCategory={() => {
+                  const target = resolveClearCategoryTarget(
+                    lastBuiltInFolderRef.current,
+                    hiddenBuiltInFolders,
+                  );
+                  prevFolderKeyRef.current = target;
+                  setFolder(target);
+                  setFolderUnreadOnly(false);
+                  setUnreadFilterPreservedId(null);
+                  sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                onToggleUnreadOnly={() => {
+                  setFolderUnreadOnly((prev) => !prev);
+                  setUnreadFilterPreservedId(null);
+                  sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                onOpenFolderManager={(cf) => {
+                  setEditingFolder(cf ?? null);
+                  setFolderModalOpen(true);
+                }}
+                onOpenFolderContextMenu={(cf, x, y) => {
+                  setThreadMenu(null);
+                  setFolderMenu({ folder: cf, x, y });
+                }}
+              />
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setFindUserInitialPhone("");
+                setFindUserOpen(true);
+              }}
+              title={t("findFriendByPhoneTitle")}
+              className="hover-menu flex h-9 w-9 items-center justify-center rounded-xl transition"
+              style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+            >
+              <UserPlus className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setCreateGroupOpen(true)}
+              title={t("createGroupBtnTitle")}
+              aria-label={t("createGroupBtnTitle")}
+              className="hover-menu flex h-9 w-9 items-center justify-center rounded-xl transition"
+              style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+            >
+              <UsersRound className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setFriendRequestsOpen(true)}
+              title={t("friendRequestsMenu")}
+              className="hover-menu relative flex h-9 w-9 items-center justify-center rounded-xl transition"
+              style={{
+                background: "var(--bg-surface)",
+                color: pendingFriendRequestsCount > 0 ? "var(--accent)" : "var(--text-secondary)",
+              }}
+            >
+              <UserCheck className="h-4 w-4" />
+              {pendingFriendRequestsCount > 0 && (
+                <span
+                  className="absolute -right-1 -top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
+                  style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                >
+                  {pendingFriendRequestsCount > 99 ? "99+" : pendingFriendRequestsCount}
+                </span>
+              )}
+            </button>
+          </div>
+        ) : (
+          <div className="p-3 pb-2">
+            <div className="mb-2 flex items-center justify-between gap-1">
+              <span
+                className="min-w-0 truncate pl-1 text-[12px] font-semibold tracking-wide"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {isHiddenListVisible
+                  ? t("hiddenBadge")
+                  : folder === "cloud"
+                    ? t("folderCloud")
+                    : t("railMessagesLabel")}
+              </span>
+              <div className="flex shrink-0 items-center gap-1">
+                {hiddenThreads.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="hidden-chats-open-btn"
+                    onClick={() => {
+                      if (isHiddenListVisible) {
+                        handleLockHiddenChatsAgain();
+                      } else if (hasHiddenPin) {
+                        setHiddenPinModal({ mode: "unlock", targetThread: null });
+                      } else {
+                        setHiddenListUnlocked(true);
+                      }
+                    }}
+                    title={
+                      isHiddenListVisible
+                        ? t("hideHiddenChatsAgain")
+                        : lang === "en"
+                          ? `Hidden conversations (${hiddenThreads.length})`
+                          : lang === "ko"
+                            ? `숨긴 대화 (${hiddenThreads.length})`
+                            : `Trò chuyện ẩn (${hiddenThreads.length})`
+                    }
+                    aria-label={
+                      isHiddenListVisible
+                        ? t("hideHiddenChatsAgain")
+                        : lang === "en"
+                          ? `Hidden conversations (${hiddenThreads.length})`
+                          : lang === "ko"
+                            ? `숨긴 대화 (${hiddenThreads.length})`
+                            : `Trò chuyện ẩn (${hiddenThreads.length})`
+                    }
+                    className="hover-menu relative shrink-0 rounded-lg p-1.5 transition"
+                    style={{
+                      background: isHiddenListVisible ? "var(--accent-soft)" : "var(--bg-surface)",
+                      color: isHiddenListVisible ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                  >
+                    <Lock className="h-3.5 w-3.5" />
+                    {!isHiddenListVisible && hiddenThreads.some((ht) => ht.unread_count > 0) && (
+                      <span
+                        className="absolute right-0.5 top-0.5 h-2 w-2 rounded-full"
+                        style={{ background: "var(--accent)" }}
+                      />
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFindUserInitialPhone(looksLikePhoneQuery(filterText) ? filterText.trim() : "");
+                    setFindUserOpen(true);
+                  }}
+                  title={t("findFriendByPhoneTitle")}
+                  aria-label={t("findFriendByPhoneTitle")}
+                  className="hover-menu shrink-0 rounded-lg p-1.5 transition"
+                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCreateGroupOpen(true)}
+                  title={t("createGroupBtnTitle")}
+                  aria-label={t("createGroupBtnTitle")}
+                  className="hover-menu shrink-0 rounded-lg p-1.5 transition"
+                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                >
+                  <UsersRound className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  data-testid="sidebar-join-group-link-btn"
+                  onClick={() => {
+                    const found = extractZaloGroupInviteLink(filterText);
+                    setJoinGroupInitialLink(found ?? "");
+                    setJoinGroupLinkOpen(true);
+                  }}
+                  title={
+                    lang === "en"
+                      ? "Join group via invite link"
+                      : lang === "ko"
+                        ? "초대 링크로 그룹 참여"
+                        : "Tham gia nhóm bằng link mời"
+                  }
+                  aria-label={
+                    lang === "en"
+                      ? "Join group via invite link"
+                      : lang === "ko"
+                        ? "초대 링크로 그룹 참여"
+                        : "Tham gia nhóm bằng link mời"
+                  }
+                  className="hover-menu shrink-0 rounded-lg p-1.5 transition"
+                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                >
+                  <Link2 className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFriendRequestsOpen(true)}
+                  title={t("friendRequestsMenu")}
+                  aria-label={t("friendRequestsMenu")}
+                  className="hover-menu relative shrink-0 rounded-lg p-1.5 transition"
+                  style={{
+                    background: "var(--bg-surface)",
+                    color: pendingFriendRequestsCount > 0 ? "var(--accent)" : "var(--text-secondary)",
+                  }}
+                >
+                  <UserCheck className="h-3.5 w-3.5" />
+                  {pendingFriendRequestsCount > 0 && (
+                    <span
+                      className="absolute -right-1 -top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
+                      style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                    >
+                      {pendingFriendRequestsCount > 99 ? "99+" : pendingFriendRequestsCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={() => void syncRemoteThreads(true)}
+                  title={t("syncThreadsTitle")}
+                  aria-label={t("syncThreadsTitle")}
+                  className="hover-menu shrink-0 rounded-lg p-1.5 transition disabled:opacity-55"
+                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
+                </button>
+              </div>
+            </div>
+            <div
+              className="flex w-full min-w-0 items-center gap-2 rounded-full px-3 py-1.5"
+              style={{ background: "var(--bg-surface)" }}
+            >
+              <Search className="h-4 w-4 shrink-0" style={{ color: "var(--text-secondary)" }} />
+              <input
+                value={filterText}
+                onChange={(e) => setFilterText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isImeComposingEvent(e)) return;
+                  if (e.key === "Escape" && filterText.length > 0) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setFilterText("");
+                  } else if (e.key === "Enter" && filterText.trim()) {
+                    if (visibleThreads.length > 0) {
+                      e.preventDefault();
+                      const firstThread = visibleThreads[0];
+                      if (firstThread.is_hidden && !isHiddenListVisible) {
+                        handleRequestOpenHiddenThread(firstThread);
+                      } else {
+                        selectAndRevealThread(firstThread.id);
+                        if (layout.mode === "single") setMobilePane("chat");
+                      }
+                    } else if (sidebarMutualGroups.length > 0) {
+                      e.preventDefault();
+                      selectAndRevealThread(sidebarMutualGroups[0].thread.id);
+                      if (layout.mode === "single") setMobilePane("chat");
+                    } else if (looksLikePhoneQuery(filterText)) {
+                      e.preventDefault();
+                      setFindUserInitialPhone(filterText.trim());
+                      setFindUserOpen(true);
+                    }
+                  }
+                }}
+                placeholder={t("searchThreadPlaceholder")}
+                className="w-full min-w-0 bg-transparent text-[15px] outline-none"
+              />
+              {filterText.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setFilterText("")}
+                  title={t("clearSearchTitle")}
+                  aria-label={t("clearSearchTitle")}
+                  className="hover-menu shrink-0 rounded-full p-0.5 transition"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            {looksLikePhoneQuery(filterText) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFindUserInitialPhone(filterText.trim());
+                  setFindUserOpen(true);
+                }}
+                className="hover-menu mt-2 flex w-full items-center gap-2 rounded-xl px-3 py-1.5 text-left text-xs font-medium transition"
+                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+              >
+                <UserPlus className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">
+                  {t("findFriendByPhonePrompt", { query: filterText.trim() })}
+                </span>
+              </button>
+            )}
+            {!isHiddenListVisible && folder !== "archived" && (
+              <ConversationCategoryBar
+                folder={folder}
+                folderUnreadOnly={folderUnreadOnly}
+                canFilterCurrentFolderUnread={canFilterCurrentFolderUnread}
+                activeFolderUnreadCount={activeFolderUnreadCount}
+                customFolders={customFolders}
+                threads={threads}
+                muteTickNow={muteTickNow}
+                dropdownOpen={categoryDropdownOpen}
+                onDropdownOpenChange={setCategoryDropdownOpen}
+                renderFolderIcon={renderFolderIcon}
+                onSelectFolder={handleRailFolderClick}
+                onClearCategory={() => {
+                  const target = resolveClearCategoryTarget(
+                    lastBuiltInFolderRef.current,
+                    hiddenBuiltInFolders,
+                  );
+                  prevFolderKeyRef.current = target;
+                  setFolder(target);
+                  setFolderUnreadOnly(false);
+                  setUnreadFilterPreservedId(null);
+                  sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                onToggleUnreadOnly={() => {
+                  setFolderUnreadOnly((prev) => !prev);
+                  setUnreadFilterPreservedId(null);
+                  sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                onOpenFolderManager={(cf) => {
+                  setEditingFolder(cf ?? null);
+                  setFolderModalOpen(true);
+                }}
+                onOpenFolderContextMenu={(cf, x, y) => {
+                  setThreadMenu(null);
+                  setFolderMenu({ folder: cf, x, y });
+                }}
+              />
+            )}
+          </div>
+        )}
+
+        <div
+          ref={sidebarListRef}
+          className={`flex-1 overflow-y-auto pb-2 ${layout.mode === "compact" ? "px-1.5" : "px-2"}`}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            if (
+              visibleThreads.length > threadRenderLimit &&
+              el.scrollHeight - el.scrollTop - el.clientHeight < 240
+            ) {
+              setThreadRenderLimit((prev) => prev + 100);
+            }
+          }}
+        >
+          {isHiddenListVisible && (
+            <div
+              data-testid="hidden-chats-banner"
+              className="mb-2 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
+              style={{
+                background: "var(--accent-soft)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              {layout.mode === "compact" ? (
+                <button
+                  type="button"
+                  onClick={handleLockHiddenChatsAgain}
+                  title={t("hideHiddenChatsAgain")}
+                  className="flex w-full items-center justify-center py-0.5"
+                  style={{ color: "var(--accent)" }}
+                >
+                  <Lock className="h-4 w-4" />
+                </button>
+              ) : (
+                <>
+                  <div className="flex min-w-0 items-center gap-2 font-semibold" style={{ color: "var(--accent)" }}>
+                    <Lock className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">
+                      {t("hiddenChatsBannerTitle", { count: hiddenThreads.length })}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleLockHiddenChatsAgain}
+                    className="shrink-0 rounded-lg px-2 py-1 font-medium transition hover:opacity-85"
+                    style={{ background: "var(--bg-panel-solid)", color: "var(--text-primary)" }}
+                  >
+                    {t("hideHiddenChatsAgain")}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
+          {folder === "archived" && !isHiddenListVisible && (
+            <div
+              className="mb-2 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
+              style={{
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              {layout.mode === "compact" ? (
+                <button
+                  type="button"
+                  onClick={() => setFolder("priority")}
+                  title={t("backToPriorityThreads")}
+                  className="flex w-full items-center justify-center py-0.5"
+                  style={{ color: "var(--accent)" }}
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                </button>
+              ) : (
+                <>
+                  <div className="flex min-w-0 items-center gap-2 font-medium">
+                    <Archive className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                    <span className="truncate">
+                      {t("archiveBannerTitle", { count: archivedThreads.length })}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setFolder("priority")}
+                    className="shrink-0 rounded-lg px-2 py-1 font-medium transition hover:opacity-85"
+                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                  >
+                    {t("back")}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
+          {folderUnreadOnly &&
+            canFilterCurrentFolderUnread &&
+            !filterText.trim() &&
+            !hiddenPinSearchMatched && (
+              <div
+                data-testid="unread-filter-banner"
+                className="mb-2 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
+                style={{
+                  background: "var(--accent-soft)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                {layout.mode === "compact" ? (
+                  <button
+                    type="button"
+                    onClick={() => setFolderUnreadOnly(false)}
+                    title={t("unreadFilterShowAll")}
+                    className="flex w-full items-center justify-center py-0.5"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    <Filter className="h-4 w-4" />
+                  </button>
+                ) : (
+                  <>
+                    <div
+                      className="flex min-w-0 items-center gap-1.5 font-semibold"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      <Filter className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">
+                        {t("unreadFilterBanner", { count: activeFolderUnreadCount })}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setFolderUnreadOnly(false)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 font-medium transition hover:opacity-85"
+                      style={{ background: "var(--bg-panel-solid)", color: "var(--text-primary)" }}
+                    >
+                      <span>{t("unreadFilterShowAll")}</span>
+                      <X className="h-3 w-3" />
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+
+          {(showTezaAiCard ||
+            pendingAiApprovals.length > 0 ||
+            aiIsStreaming ||
+            aiUnreadCompletedCount > 0) &&
+            (folder === "priority" || folder === "all") &&
+            !filterText.trim() &&
+            (!folderUnreadOnly ||
+              pendingAiApprovals.length > 0 ||
+              aiUnreadCompletedCount > 0) && (
+            layout.mode === "compact" ? (
+              <button
+                type="button"
+                onClick={handleOpenAiChat}
+                title={
+                  pendingAiApprovals.length > 0
+                    ? t("aiRailPendingApprovalTooltip", { count: pendingAiApprovals.length })
+                    : aiIsStreaming && !aiChatOpen
+                      ? t("aiRailBackgroundRunningTooltip")
+                      : aiUnreadCompletedCount > 0 && !aiChatOpen
+                        ? t("aiRailBackgroundDoneTooltip", { count: aiUnreadCompletedCount })
+                        : `Teza AI${
+                            aiConfig?.enabled
+                              ? ` · ${
+                                  aiConfig.backend === "antigravity"
+                                    ? t("aiAgyBackendShortLabel")
+                                    : getAiBackendBadgeLabel({
+                                        backend: aiConfig.backend,
+                                        api_base_url: aiConfig.api_base_url,
+                                      })
+                                }`
+                              : ""
+                          }`
+                }
+                className={`relative mb-1.5 flex w-full items-center justify-center rounded-xl py-2 transition ${
+                  aiChatOpen ? "" : "hover-surface"
+                }`}
+                style={{
+                  background: aiChatOpen ? "var(--bg-active)" : undefined,
+                  color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
+                }}
+              >
+                <div
+                  className="relative flex h-10 w-10 items-center justify-center rounded-full"
+                  style={{
+                    background: aiChatOpen ? "rgba(255,255,255,0.18)" : "var(--accent-soft)",
+                    color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
+                  }}
+                >
+                  {aiIsStreaming && !aiChatOpen && pendingAiApprovals.length === 0 ? (
+                    <Loader2 className="h-5 w-5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-5 w-5" />
+                  )}
+                  {pendingAiApprovals.length > 0 ? (
+                    <span
+                      className="animate-pulse absolute -right-1 -top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
+                      style={{ background: "#f59e0b", color: "#1c1917" }}
+                    >
+                      {pendingAiApprovals.length > 9 ? "9+" : pendingAiApprovals.length}
+                    </span>
+                  ) : aiUnreadCompletedCount > 0 && !aiChatOpen ? (
+                    <span className="absolute -right-1 -top-1 min-w-[16px] rounded-full bg-emerald-500 px-1 py-0.5 text-center text-[10px] font-bold leading-none text-white">
+                      {aiUnreadCompletedCount > 9 ? "9+" : aiUnreadCompletedCount}
+                    </span>
+                  ) : null}
+                </div>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleOpenAiChat}
+                className={`tf-row mb-1 flex w-full items-center gap-3 rounded-xl px-2.5 text-left transition ${
+                  aiChatOpen ? "" : "hover-surface"
+                }`}
+                style={{
+                  paddingBlock: "var(--row-py)",
+                  background: aiChatOpen ? "var(--bg-active)" : undefined,
+                  color: aiChatOpen ? "var(--text-on-active)" : "var(--text-primary)",
+                }}
+              >
+                <div
+                  className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full"
+                  style={{
+                    background: aiChatOpen ? "rgba(255,255,255,0.18)" : "var(--accent-soft)",
+                    color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
+                  }}
+                >
+                  {aiIsStreaming && !aiChatOpen && pendingAiApprovals.length === 0 ? (
+                    <Loader2 className="h-5 w-5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-5 w-5" />
+                  )}
+                  {pendingAiApprovals.length > 0 ? (
+                    <span
+                      className="animate-pulse absolute -right-1 -top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
+                      style={{ background: "#f59e0b", color: "#1c1917" }}
+                    >
+                      {pendingAiApprovals.length > 9 ? "9+" : pendingAiApprovals.length}
+                    </span>
+                  ) : aiUnreadCompletedCount > 0 && !aiChatOpen ? (
+                    <span className="absolute -right-1 -top-1 min-w-[16px] rounded-full bg-emerald-500 px-1 py-0.5 text-center text-[10px] font-bold leading-none text-white">
+                      {aiUnreadCompletedCount > 9 ? "9+" : aiUnreadCompletedCount}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className="list-title-text truncate font-semibold"
+                      style={{
+                        color: aiChatOpen ? "var(--text-on-active)" : "var(--list-title)",
+                      }}
+                    >
+                      Teza AI
+                    </span>
+                    <span
+                      className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                        pendingAiApprovals.length > 0 || (aiIsStreaming && !aiChatOpen)
+                          ? "animate-pulse"
+                          : ""
+                      }`}
+                      style={
+                        pendingAiApprovals.length > 0
+                          ? { background: "#f59e0b", color: "#1c1917" }
+                          : aiIsStreaming && !aiChatOpen
+                            ? { background: "var(--accent)", color: "var(--text-on-accent)" }
+                            : aiUnreadCompletedCount > 0 && !aiChatOpen
+                              ? { background: "#10b981", color: "#ffffff" }
+                              : {
+                                  background: aiChatOpen ? "rgba(255,255,255,0.2)" : "var(--accent-soft)",
+                                  color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
+                                }
+                      }
+                    >
+                      {pendingAiApprovals.length > 0
+                        ? t("aiMcpPendingApprovalsBadge", { count: pendingAiApprovals.length })
+                        : aiIsStreaming && !aiChatOpen
+                          ? t("aiBackgroundRunningShort")
+                          : aiUnreadCompletedCount > 0 && !aiChatOpen
+                            ? t("aiBackgroundDoneShort")
+                            : aiConfig?.enabled
+                              ? aiConfig.backend === "antigravity"
+                                ? t("aiAgyBackendShortLabel")
+                                : getAiBackendBadgeLabel({
+                                    backend: aiConfig.backend,
+                                    api_base_url: aiConfig.api_base_url,
+                                  })
+                              : "AI"}
+                    </span>
+                  </div>
+                  <div
+                    className="mt-0.5 truncate text-[12.5px]"
+                    style={{
+                      color: aiChatOpen
+                        ? "var(--text-secondary-on-active)"
+                        : "var(--text-secondary)",
+                    }}
+                  >
+                    {aiIsStreaming && !aiChatOpen
+                      ? t("aiRailBackgroundRunningTooltip")
+                      : aiUnreadCompletedCount > 0 && !aiChatOpen
+                        ? t("aiRailBackgroundDoneTooltip", { count: aiUnreadCompletedCount })
+                        : aiConfig?.enabled
+                          ? aiConfig.model && aiConfig.model !== "default"
+                            ? aiConfig.model.includes("/")
+                              ? aiConfig.model.slice(aiConfig.model.lastIndexOf("/") + 1)
+                              : aiConfig.model
+                            : t("navAiAssistantMenu")
+                          : "Antigravity · ZeroClaw · Groq · Grok"}
+                  </div>
+                </div>
+              </button>
+            )
+          )}
+
+          {(folder === "priority" || folder === "all") &&
+            !filterText.trim() &&
+            !folderUnreadOnly &&
+            archivedThreads.length > 0 && (
+            layout.mode === "compact" ? (
+              <button
+                type="button"
+                onClick={() => setFolder("archived")}
+                title={`${t("archiveRowTitle")} (${archivedThreads.length})`}
+                className="hover-surface relative mb-1.5 flex w-full items-center justify-center rounded-xl py-2.5 transition"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <Archive className="h-5 w-5" />
+                {archivedUnread > 0 && (
+                  <span
+                    className="absolute right-2 top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
+                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                  >
+                    {archivedUnread > 99 ? "99+" : archivedUnread}
+                  </span>
+                )}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setFolder("archived")}
+                className="hover-surface mb-1 flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition"
+              >
+                <div
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full"
+                  style={{
+                    background: "var(--bg-surface)",
+                    color: "var(--accent)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <Archive className="h-5 w-5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-[14.5px] font-semibold">
+                      {t("archiveRowTitle")}
+                    </span>
+                    <span className="shrink-0 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      {archivedThreads.length}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 flex items-center justify-between gap-2">
+                    <span
+                      className="truncate text-[12.5px]"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {archivedThreads
+                        .slice(0, 3)
+                        .map((t) => t.title)
+                        .join(", ")}
+                    </span>
+                    {archivedUnread > 0 && (
+                      <span
+                        className="shrink-0 rounded-full px-1.5 py-0.5 text-[10.5px] font-bold leading-none"
+                        style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                      >
+                        {archivedUnread > 99 ? "99+" : archivedUnread}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </button>
+            )
+          )}
+
+          {visibleThreads.length === 0 && sidebarMutualGroups.length === 0 ? (
+            folderUnreadOnly &&
+            canFilterCurrentFolderUnread &&
+            !filterText.trim() &&
+            !hiddenPinSearchMatched &&
+            layout.mode !== "compact" ? (
+              <div
+                data-testid="unread-filter-empty"
+                className="flex flex-col items-center gap-2 px-4 py-12 text-center"
+              >
+                <div
+                  className="flex h-10 w-10 items-center justify-center rounded-full"
+                  style={{ background: "var(--bg-surface)", color: "var(--accent)" }}
+                >
+                  <CheckCheck className="h-5 w-5" />
+                </div>
+                <div className="text-[13.5px] font-semibold" style={{ color: "var(--text-primary)" }}>
+                  {t("unreadFilterEmptyTitle")}
+                </div>
+                <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                  {t("unreadFilterEmptyDesc")}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setFolderUnreadOnly(false)}
+                  className="mt-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-85"
+                  style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                >
+                  {t("unreadFilterShowAll")}
+                </button>
+              </div>
+            ) : (
+              <div className="px-4 py-12 text-center text-[13px]" style={{ color: "var(--text-secondary)" }}>
+                {layout.mode === "compact"
+                  ? t("emptyCompact")
+                  : isHiddenListVisible
+                    ? t("emptyHiddenThreads")
+                    : filterText.trim()
+                      ? t("emptySearch")
+                      : folder === "archived"
+                        ? t("emptyArchived")
+                        : folder === "low_priority"
+                          ? t("emptyLowPriority")
+                          : t("emptyThreads")}
+              </div>
+            )
+          ) : (
+            visibleThreads.slice(0, threadRenderLimit).map((thread) => {
+              const isLockedHiddenRow = Boolean(thread.is_hidden && !isHiddenListVisible);
+              const active = !aiChatOpen && !isLockedHiddenRow && thread.id === selectedId;
+              const unread = !isLockedHiddenRow && thread.unread_count > 0;
+              const threadMuted = isThreadCurrentlyMuted(thread, muteTickNow);
+              const draftText = isLockedHiddenRow ? "" : draftsByThread[thread.id]?.trim() || "";
+              const outboxSummary = summarizeThreadOutbox(outboxByThread, thread.id);
+              const hasFailedOutbox = !isLockedHiddenRow && outboxSummary.failedCount > 0;
+              const hasSendingOutbox = !isLockedHiddenRow && outboxSummary.sendingCount > 0;
+              const failedPreviewText =
+                outboxSummary.latestFailed?.text ||
+                outboxSummary.latestFailed?.attachment_name ||
+                "";
+              const lockedHiddenPreview =
+                lang === "en"
+                  ? "Hidden chat — enter PIN to unlock"
+                  : lang === "ko"
+                    ? "숨긴 대화 — PIN 입력 후 열기"
+                    : "Trò chuyện ẩn — Nhập mã PIN để mở";
+              const fallbackPreview =
+                thread.kind === "group"
+                  ? t("fallbackGroupPreview")
+                  : thread.kind === "cloud"
+                    ? t("fallbackCloudPreview")
+                    : t("fallbackDirectPreview");
+              const openRowThread = () => {
+                if (isLockedHiddenRow) {
+                  handleRequestOpenHiddenThread(thread);
+                  return;
+                }
+                selectAndRevealThread(thread.id);
+                if (layout.mode === "single") setMobilePane("chat");
+              };
+              if (layout.mode === "compact") {
+                return (
+                  <button
+                    key={thread.id}
+                    data-thread-row={thread.id}
+                    type="button"
+                    title={`${thread.title}${
+                      isLockedHiddenRow
+                        ? ` — ${lockedHiddenPreview}`
+                        : hasFailedOutbox
+                          ? ` — ${t("sendFailedPrefix")} ${failedPreviewText}`
+                          : thread.last_preview
+                            ? ` — ${formatTezaAppPreview(thread.last_preview)}`
+                            : ""
+                    }`}
+                    onClick={openRowThread}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (isLockedHiddenRow) return;
+                      setFolderMenu(null);
+                      setThreadMenu({ thread, x: e.clientX, y: e.clientY });
+                    }}
+                    className={`mb-1 flex w-full items-center justify-center rounded-xl py-2 transition ${
+                      active ? "" : "hover-surface"
+                    }`}
+                    style={{
+                      background: active ? "var(--bg-active)" : undefined,
+                      color: active ? "var(--text-on-active)" : "var(--text-primary)",
+                    }}
+                  >
+                    <div className="relative shrink-0">
+                      <ThreadAvatar
+                        avatar={thread.avatar}
+                        title={thread.title}
+                        kind={thread.kind}
+                        size="md"
+                        userId={!isLockedHiddenRow ? thread.id : undefined}
+                      />
+                      {hasFailedOutbox && (
+                        <span
+                          title={t("threadFailedMessagesTooltip", { count: outboxSummary.failedCount })}
+                          className="absolute -left-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-600 px-1 text-[10px] font-bold leading-none text-white shadow"
+                        >
+                          !
+                        </span>
+                      )}
+                      {unread && (
+                        <span
+                          className="absolute -right-1 -top-1 min-w-[18px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none shadow"
+                          style={{
+                            background: threadMuted ? "var(--chip-bg)" : "var(--accent)",
+                            color: threadMuted ? "var(--text-secondary)" : "var(--text-on-accent)",
+                          }}
+                        >
+                          {thread.unread_count > 99 ? "99+" : thread.unread_count}
+                        </span>
+                      )}
+                      {thread.is_pinned && !isLockedHiddenRow && (
+                        <span
+                          className="absolute -bottom-0.5 -right-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full shadow"
+                          style={{
+                            background: "var(--bg-sidebar)",
+                            color: "var(--accent)",
+                          }}
+                        >
+                          <Pin className="h-2.5 w-2.5" />
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              }
+              return (
+                <div
+                  key={thread.id}
+                  data-thread-row={thread.id}
+                  onClick={openRowThread}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (isLockedHiddenRow) return;
+                    setFolderMenu(null);
+                    setThreadMenu({ thread, x: e.clientX, y: e.clientY });
+                  }}
+                  className={`tf-row thread-row-perf mb-0.5 flex w-full cursor-pointer items-center gap-3 rounded-xl px-2.5 text-left ${
+                    active ? "" : "hover-surface"
+                  }`}
+                  style={{
+                    paddingBlock: "var(--row-py)",
+                    background: active ? "var(--bg-active)" : undefined,
+                    color: active ? "var(--text-on-active)" : "var(--text-primary)",
+                  }}
+                >
+                  {thread.kind === "direct" && !isLockedHiddenRow ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setProfileUid(thread.id);
+                      }}
+                      title={t("lookupProfile")}
+                      className="shrink-0 rounded-full transition hover:opacity-85"
+                    >
+                      <ThreadAvatar
+                        avatar={thread.avatar}
+                        title={thread.title}
+                        kind={thread.kind}
+                        size="md"
+                        userId={thread.id}
+                      />
+                    </button>
+                  ) : (
+                    <ThreadAvatar avatar={thread.avatar} title={thread.title} kind={thread.kind} size="md" />
+                  )}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openRowThread();
+                    }}
+                    className="min-w-0 flex-1 text-left focus:outline-none"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      {(() => {
+                        const { primary: rowPrimaryTitle, secondary: rowOriginalTitle } =
+                          formatDisplayNameWithOriginal(
+                            thread.title,
+                            thread.alias,
+                            thread.original_name,
+                          );
+                        return (
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              className={`list-title-text truncate ${unread ? "font-bold" : "font-semibold"}`}
+                              style={{
+                                color: active
+                                  ? "var(--text-on-active)"
+                                  : unread
+                                    ? "var(--text-primary)"
+                                    : "var(--list-title)",
+                              }}
+                            >
+                              {rowPrimaryTitle || thread.title}
+                            </span>
+                            {rowOriginalTitle && (
+                              <span
+                                className="truncate text-[11.5px] font-normal"
+                                style={{
+                                  color: active
+                                    ? "var(--text-secondary-on-active)"
+                                    : "var(--text-secondary)",
+                                }}
+                              >
+                                ({rowOriginalTitle})
+                              </span>
+                            )}
+                            {thread.is_hidden && (
+                          <span
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
+                            style={{
+                              background: active ? "rgba(255,255,255,0.2)" : "var(--accent-soft)",
+                              color: active ? "var(--text-on-active)" : "var(--accent)",
+                            }}
+                          >
+                            {isLockedHiddenRow ? (
+                              <Lock className="h-2.5 w-2.5" />
+                            ) : (
+                              <EyeOff className="h-2.5 w-2.5" />
+                            )}
+                            {t("hiddenBadge")}
+                          </span>
+                        )}
+                        {thread.is_low_priority && !thread.is_hidden && folder === "all" && (
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
+                            style={{
+                              background: active ? "rgba(255,255,255,0.2)" : "var(--bg-surface)",
+                              color: active ? "var(--text-on-active)" : "var(--text-secondary)",
+                            }}
+                          >
+                            {t("lowPriorityBadge")}
+                          </span>
+                        )}
+                        {thread.is_archived && folder !== "archived" && (
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
+                            style={{
+                              background: active ? "rgba(255,255,255,0.2)" : "var(--bg-surface)",
+                              color: active ? "var(--text-on-active)" : "var(--text-secondary)",
+                            }}
+                          >
+                            {t("archivedBadge")}
+                          </span>
+                        )}
+                        {(labelsByThreadId.get(thread.id) ?? []).slice(0, 2).map((lbl) => (
+                          <span
+                            key={lbl.id}
+                            title={lbl.name}
+                            className="inline-flex max-w-[78px] shrink-0 items-center gap-0.5 truncate rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
+                            style={{
+                              background: active
+                                ? "rgba(255,255,255,0.2)"
+                                : lbl.color
+                                  ? `${lbl.color}22`
+                                  : "var(--accent-soft)",
+                              color: active
+                                ? "var(--text-on-active)"
+                                : lbl.color || "var(--accent)",
+                            }}
+                          >
+                            <Tag className="h-2.5 w-2.5 shrink-0" />
+                            <span className="truncate">{lbl.name}</span>
+                          </span>
+                        ))}
+                          </span>
+                        );
+                      })()}
+                      <div
+                        className="flex shrink-0 items-center gap-1 text-xs"
+                        style={{
+                          color: active ? "var(--text-secondary-on-active)" : "var(--text-secondary)",
+                        }}
+                      >
+                        {threadMuted && <BellOff className="h-3 w-3 opacity-75" />}
+                        {thread.is_pinned && <Pin className="h-3 w-3 opacity-80" />}
+                        {hasSendingOutbox && !hasFailedOutbox && (
+                          <span title={t("sendingStatus")} className="inline-flex items-center">
+                            <Loader2 className="h-3 w-3 animate-spin opacity-80" />
+                          </span>
+                        )}
+                        {thread.last_ts > 0 &&
+                          thread.last_preview.startsWith("Bạn:") &&
+                          !unread &&
+                          !hasFailedOutbox &&
+                          !hasSendingOutbox && (
+                            thread.kind === "cloud" || (thread.peer_read_ts ?? 0) >= thread.last_ts ? (
+                              <span title={t("youSeenStatus")} className="inline-flex items-center">
+                                <CheckCheck
+                                  className="h-3.5 w-3.5"
+                                  style={{ color: active ? "var(--text-on-active)" : "var(--accent)" }}
+                                />
+                              </span>
+                            ) : (
+                              <span title={t("youSentStatus")} className="inline-flex items-center">
+                                <Check className="h-3 w-3 opacity-80" />
+                              </span>
+                            )
+                          )}
+                        {!isLockedHiddenRow && thread.last_ts > 0 && (
+                          <span>{formatThreadTime(thread.last_ts, lang)}</span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="mt-0.5 flex items-center justify-between gap-2">
+                      {(() => {
+                        const typingLabel = isLockedHiddenRow ? "" : formatTypingForThread(thread);
+                        return (
+                          <span
+                            className={`truncate text-[13.5px] ${
+                              isLockedHiddenRow
+                                ? "italic"
+                                : typingLabel
+                                  ? "font-medium italic"
+                                  : unread
+                                    ? "font-medium"
+                                    : ""
+                            }`}
+                            style={{
+                              color: typingLabel
+                                ? active
+                                  ? "var(--text-on-active)"
+                                  : "var(--accent)"
+                                : active
+                                  ? "var(--text-secondary-on-active)"
+                                  : unread
+                                    ? "var(--text-primary)"
+                                    : "var(--text-secondary)",
+                            }}
+                          >
+                            {isLockedHiddenRow ? (
+                              lockedHiddenPreview
+                            ) : typingLabel ? (
+                              typingLabel
+                            ) : hasFailedOutbox ? (
+                              <>
+                                <span
+                                  style={{
+                                    color: active ? "var(--text-on-active)" : "var(--danger-text)",
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  {t("sendFailedPrefix")}{" "}
+                                </span>
+                                {failedPreviewText || formatTezaAppPreview(thread.last_preview) || fallbackPreview}
+                              </>
+                            ) : draftText && !active ? (
+                              <>
+                                <span style={{ color: "var(--danger-text)", fontWeight: 600 }}>
+                                  {t("draftPrefix")}{" "}
+                                </span>
+                                {draftText}
+                              </>
+                            ) : (
+                              formatTezaAppPreview(thread.last_preview) || fallbackPreview
+                            )}
+                          </span>
+                        );
+                      })()}
+                      <div className="flex shrink-0 items-center gap-1">
+                        {hasFailedOutbox && (
+                          <span
+                            title={t("threadFailedMessagesTooltip", { count: outboxSummary.failedCount })}
+                            className="inline-flex items-center gap-0.5 rounded-full bg-rose-600 px-1.5 py-0.5 text-[11px] font-bold text-white"
+                          >
+                            <AlertCircle className="h-3 w-3" />
+                            {outboxSummary.failedCount > 1 && <span>{outboxSummary.failedCount}</span>}
+                          </span>
+                        )}
+                        {unread && (
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-0.5 text-xs font-bold"
+                            style={{
+                              background: active
+                                ? "rgba(255,255,255,0.2)"
+                                : threadMuted
+                                  ? "var(--chip-bg)"
+                                  : "var(--accent)",
+                              color: active
+                                ? "var(--text-on-active)"
+                                : threadMuted
+                                  ? "var(--text-secondary)"
+                                  : "var(--text-on-accent)",
+                            }}
+                          >
+                            {thread.unread_count > 99 ? "99+" : thread.unread_count}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              );
+            })
+          )}
+          {visibleThreads.length > threadRenderLimit && layout.mode !== "compact" && (
+            <button
+              type="button"
+              onClick={() => setThreadRenderLimit((prev) => prev + 100)}
+              className="hover-surface mt-1 w-full rounded-xl py-2 text-center text-xs font-medium transition"
+              style={{ color: "var(--accent)" }}
+            >
+              {t("loadMoreThreads", { count: visibleThreads.length - threadRenderLimit })}
+            </button>
+          )}
+          {sidebarMutualGroups.length > 0 && layout.mode !== "compact" && (
+            <div className="mt-2 pt-2" style={{ borderTop: "1px solid var(--border-subtle)" }}>
+              <div
+                className="mb-1 flex items-center gap-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <Users className="h-3 w-3 shrink-0" />
+                <span>
+                  {lang === "en" ? "Mutual groups" : lang === "ko" ? "공통 그룹" : "Nhóm chung"}
+                </span>
+              </div>
+              {sidebarMutualGroups.map((entry) => {
+                const group = entry.thread;
+                const active = !aiChatOpen && !contactsOpen && group.id === selectedId;
+                const { primary: groupPrimary, secondary: groupSecondary } =
+                  formatDisplayNameWithOriginal(group.title, group.alias, group.original_name);
+                const memberText = entry.memberNames.slice(0, 3).join(", ");
+                return (
+                  <button
+                    key={`sidebar-mutual-${group.id}`}
+                    type="button"
+                    onClick={() => {
+                      selectAndRevealThread(group.id);
+                      if (layout.mode === "single") setMobilePane("chat");
+                    }}
+                    className={`tf-row mb-0.5 flex w-full items-center gap-3 rounded-xl px-2.5 text-left transition ${
+                      active ? "" : "hover-surface"
+                    }`}
+                    style={{
+                      paddingBlock: "var(--row-py)",
+                      background: active ? "var(--bg-active)" : undefined,
+                      color: active ? "var(--text-on-active)" : "var(--text-primary)",
+                    }}
+                  >
+                    <ThreadAvatar
+                      avatar={group.avatar}
+                      title={groupPrimary || group.title}
+                      kind="group"
+                      size="md"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className="list-title-text truncate font-semibold"
+                          style={{
+                            color: active ? "var(--text-on-active)" : "var(--list-title)",
+                          }}
+                        >
+                          {groupPrimary || group.title}
+                        </span>
+                        {groupSecondary && (
+                          <span
+                            className="truncate text-[11.5px] font-normal"
+                            style={{
+                              color: active
+                                ? "var(--text-secondary-on-active)"
+                                : "var(--text-secondary)",
+                            }}
+                          >
+                            ({groupSecondary})
+                          </span>
+                        )}
+                        <span
+                          className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
+                          style={{
+                            background: active ? "rgba(255,255,255,0.2)" : "var(--accent-soft)",
+                            color: active ? "var(--text-on-active)" : "var(--accent)",
+                          }}
+                        >
+                          {lang === "en" ? "Mutual" : lang === "ko" ? "공통" : "Nhóm chung"}
+                        </span>
+                      </div>
+                      <div
+                        className="mt-0.5 truncate text-[12.5px]"
+                        style={{
+                          color: active
+                            ? "var(--text-secondary-on-active)"
+                            : "var(--text-secondary)",
+                        }}
+                      >
+                        {lang === "en"
+                          ? `With ${memberText}`
+                          : lang === "ko"
+                            ? `${memberText} 참여`
+                            : `Có ${memberText}`}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+        <PhoneSyncSidebarPill
+          syncStatus={phoneSyncStatus}
+          relinkProgress={phoneRelinkProgress}
+          sawActiveSync={phoneSyncSawActive}
+          dismissedKey={phoneSyncPillDismissedKey}
+          onDismiss={(key) => setPhoneSyncPillDismissedKey(key)}
+          onOpenModal={() => {
+            setPhoneSyncPostLoginBanner(false);
+            setPhoneSyncModalOpen(true);
+          }}
+          onCancelSync={() => {
+            void bridge
+              .phoneSyncCancel()
+              .then((st) => setPhoneSyncStatus(st))
+              .catch(showError);
+          }}
+        />
+      </section>
+      )}
+
+      {!isPopoutMode && layout.mode === "full" && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          title={t("resizeThreadsTitle")}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            sidebarDragCleanupRef.current?.();
+            const startX = e.clientX;
+            const startW = sidebarWidth;
+            const onMove = (ev: PointerEvent) => {
+              const rawW = startW + (ev.clientX - startX);
+              const next = Math.min(440, Math.max(240, rawW));
+              setSidebarWidth(next);
+            };
+            const cleanup = () => {
+              window.removeEventListener("pointermove", onMove);
+              window.removeEventListener("pointerup", onUp);
+              window.removeEventListener("pointercancel", onCancel);
+              if (sidebarDragCleanupRef.current === cleanup) {
+                sidebarDragCleanupRef.current = null;
+              }
+            };
+            const onUp = (ev: PointerEvent) => {
+              const rawW = startW + (ev.clientX - startX);
+              const finalW = Math.min(440, Math.max(240, rawW));
+              setSidebarWidth(finalW);
+              localStorage.setItem("litechat.sidebarWidth", String(finalW));
+              cleanup();
+            };
+            const onCancel = () => {
+              cleanup();
+            };
+            sidebarDragCleanupRef.current = cleanup;
+            window.addEventListener("pointermove", onMove);
+            window.addEventListener("pointerup", onUp);
+            window.addEventListener("pointercancel", onCancel);
+          }}
+          className="relative z-20 w-1.5 shrink-0 cursor-col-resize transition-colors hover:bg-sky-500/35"
+          style={{ background: "var(--bg-sidebar)", borderRight: "1px solid var(--border-subtle)" }}
+        />
+      )}
+    </>
+  );
+}

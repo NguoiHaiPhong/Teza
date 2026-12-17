@@ -3,11 +3,72 @@ import { bridge, isTauri } from "../bridge.ts";
 
 let relayMediaEnabled = false;
 const listeners = new Set<(v: boolean) => void>();
-const MAX_CACHE_ITEMS = 400;
+export const MAX_MEDIA_CACHE_ITEMS = 250;
+export const MAX_MEDIA_CACHE_BYTES = 24 * 1024 * 1024;
+export const MAX_SINGLE_CACHED_MEDIA_BYTES = 6 * 1024 * 1024;
+export const TRAY_TRIM_MEDIA_CACHE_BYTES = 4 * 1024 * 1024;
 const resolvedCache = new Map<string, string>();
+let resolvedCacheBytes = 0;
 const inFlight = new Map<string, Promise<string>>();
 let mediaProtocolToken: string | null = null;
 let mediaProtocolTokenPromise: Promise<string | null> | null = null;
+
+function estimateDataUrlBytes(dataUrl: string): number {
+  return dataUrl.length * 2;
+}
+
+function evictResolvedCacheToBudget(maxItems: number, maxBytes: number): void {
+  while (
+    resolvedCache.size > 0 &&
+    (resolvedCache.size > maxItems || resolvedCacheBytes > maxBytes)
+  ) {
+    const oldestKey = resolvedCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldestVal = resolvedCache.get(oldestKey);
+    resolvedCache.delete(oldestKey);
+    if (oldestVal) {
+      resolvedCacheBytes = Math.max(0, resolvedCacheBytes - estimateDataUrlBytes(oldestVal));
+    }
+  }
+  if (resolvedCache.size === 0) {
+    resolvedCacheBytes = 0;
+  }
+}
+
+export function putCachedMediaDataUrl(url: string, dataUrl: string): boolean {
+  const clean = normalizeMediaRequestUrl(url);
+  if (!clean || !dataUrl) return false;
+  const itemBytes = estimateDataUrlBytes(dataUrl);
+  if (itemBytes > MAX_SINGLE_CACHED_MEDIA_BYTES) {
+    return false;
+  }
+  const existing = resolvedCache.get(clean);
+  if (existing !== undefined) {
+    resolvedCache.delete(clean);
+    resolvedCacheBytes = Math.max(0, resolvedCacheBytes - estimateDataUrlBytes(existing));
+  }
+  evictResolvedCacheToBudget(
+    Math.max(0, MAX_MEDIA_CACHE_ITEMS - 1),
+    Math.max(0, MAX_MEDIA_CACHE_BYTES - itemBytes),
+  );
+  resolvedCache.set(clean, dataUrl);
+  resolvedCacheBytes += itemBytes;
+  return true;
+}
+
+export function trimResolvedMediaCache(maxBytes: number = TRAY_TRIM_MEDIA_CACHE_BYTES): void {
+  const safeMax = Math.max(0, Math.floor(maxBytes));
+  evictResolvedCacheToBudget(MAX_MEDIA_CACHE_ITEMS, safeMax);
+}
+
+export function clearResolvedMediaCache(): void {
+  resolvedCache.clear();
+  resolvedCacheBytes = 0;
+}
+
+export function getResolvedMediaCacheStats(): { count: number; bytes: number } {
+  return { count: resolvedCache.size, bytes: resolvedCacheBytes };
+}
 
 export type TezaMediaKind = "image" | "thumb" | "video" | "audio" | "file";
 
@@ -358,7 +419,11 @@ export function isRelayMediaRouting(): boolean {
 export function invalidateCachedMediaUrl(url?: string | null): void {
   const clean = normalizeMediaRequestUrl(url);
   if (!clean) return;
-  resolvedCache.delete(clean);
+  const existing = resolvedCache.get(clean);
+  if (existing !== undefined) {
+    resolvedCache.delete(clean);
+    resolvedCacheBytes = Math.max(0, resolvedCacheBytes - estimateDataUrlBytes(existing));
+  }
   inFlight.delete(clean);
 }
 
@@ -383,11 +448,7 @@ export async function fetchCachedMediaDataUrl(url: string): Promise<string> {
       if (commaIdx < 0 || dataUrl.length <= commaIdx + 8) {
         throw new Error("Dữ liệu ảnh trống hoặc không hợp lệ");
       }
-      if (resolvedCache.size >= MAX_CACHE_ITEMS) {
-        const oldest = resolvedCache.keys().next().value;
-        if (oldest) resolvedCache.delete(oldest);
-      }
-      resolvedCache.set(clean, dataUrl);
+      putCachedMediaDataUrl(clean, dataUrl);
       return dataUrl;
     })
     .finally(() => {

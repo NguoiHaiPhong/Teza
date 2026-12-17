@@ -5913,6 +5913,7 @@ async fn persist_sticker_suggest_entries(
         for item in &hydrated_batch {
             cache.sticker_details.insert(item.id as i64, item.clone());
         }
+        cache.enforce_limits();
         if let Some(ref mut index) = cache.suggest_index {
             for (raw_key, items) in entries {
                 let key = messaging::normalize_sticker_suggest_key(raw_key);
@@ -6297,6 +6298,7 @@ async fn load_pack_detail_inner(
                 for item in &list {
                     cache.sticker_details.insert(item.id as i64, item.clone());
                 }
+                cache.enforce_limits();
                 messaging::seed_sticker_detail_mem_cache(&list);
                 list
             }
@@ -6433,6 +6435,7 @@ pub(crate) async fn sticker_store_list(
         for cat in &categories {
             cache.category_by_id.insert(cat.id, cat.clone());
         }
+        cache.enforce_limits();
         cache.categories = Some((std::time::Instant::now(), categories.clone()));
     }
 
@@ -6489,6 +6492,7 @@ pub(crate) async fn sticker_detail_get(
             let mut cache = state.account.sticker_cache.lock().await;
             cache.ensure_epoch(epoch);
             cache.sticker_details.insert(sticker_id, hit.clone());
+            cache.enforce_limits();
             return Ok(hit);
         }
     }
@@ -6508,6 +6512,7 @@ pub(crate) async fn sticker_detail_get(
                 let mut cache = state.account.sticker_cache.lock().await;
                 cache.ensure_epoch(epoch);
                 cache.sticker_details.insert(sticker_id, item.clone());
+                cache.enforce_limits();
                 return Ok(item);
             }
             Err(err) => {
@@ -7192,12 +7197,14 @@ pub(crate) async fn search_global(
     state: State<'_, AppState>,
     query: String,
     limit: Option<usize>,
+    exclude_recalled: Option<bool>,
 ) -> Result<Vec<MessageDto>, String> {
     let capped_limit = clamp_search_global_limit(limit);
+    let hide_recalled = exclude_recalled.unwrap_or(false);
     let reader = state.store_reader.read().await.clone();
     tokio::task::spawn_blocking(move || {
         reader
-            .search_messages(&query, capped_limit)
+            .search_messages_with_options(&query, capped_limit, hide_recalled)
             .map_err(|e| e.to_string())
     })
     .await
@@ -8081,6 +8088,142 @@ pub(crate) async fn thread_set_ttl(
     Ok(updated)
 }
 
+const BANK_ACCOUNTS_META_KEY: &str = "bank_accounts_v1";
+const MAX_SAVED_BANK_ACCOUNTS: usize = 30;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct BankAccountItemDto {
+    pub id: String,
+    pub bank_bin: String,
+    pub bank_code: String,
+    pub bank_name: String,
+    pub account_number: String,
+    #[serde(default)]
+    pub account_holder: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub default_memo: String,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+pub(crate) fn validate_and_normalize_bank_accounts(
+    items: Vec<BankAccountItemDto>,
+) -> Result<Vec<BankAccountItemDto>, String> {
+    if items.len() > MAX_SAVED_BANK_ACCOUNTS {
+        return Err(format!(
+            "Chỉ lưu được tối đa {MAX_SAVED_BANK_ACCOUNTS} tài khoản ngân hàng"
+        ));
+    }
+    let mut normalized = Vec::with_capacity(items.len());
+    let mut seen_keys = std::collections::HashSet::new();
+    let mut default_assigned = false;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    for item in items {
+        let bin = item.bank_bin.trim().to_string();
+        if bin.len() != 6 || !bin.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Mã BIN ngân hàng không hợp lệ (cần đúng 6 chữ số)".into());
+        }
+        let acct: String = item
+            .account_number
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(32)
+            .collect();
+        if acct.is_empty() {
+            return Err("Số tài khoản không được để trống".into());
+        }
+        let dedup_key = format!("{bin}:{acct}").to_ascii_lowercase();
+        if !seen_keys.insert(dedup_key) {
+            continue;
+        }
+        let bank_code: String = item.bank_code.trim().chars().take(24).collect();
+        let bank_name: String = item.bank_name.trim().chars().take(120).collect();
+        if bank_code.is_empty() || bank_name.is_empty() {
+            return Err("Tên ngân hàng không được để trống".into());
+        }
+        let account_holder: String = item.account_holder.trim().chars().take(80).collect();
+        let label: String = item.label.trim().chars().take(60).collect();
+        let default_memo: String = item.default_memo.trim().chars().take(100).collect();
+        let id = {
+            let trimmed = item.id.trim();
+            if trimmed.is_empty() {
+                format!("bank_{bin}_{}", normalized.len() + 1)
+            } else {
+                trimmed.chars().take(64).collect()
+            }
+        };
+        let is_default = if item.is_default && !default_assigned {
+            default_assigned = true;
+            true
+        } else {
+            false
+        };
+        let updated_at = if item.updated_at > 0 {
+            item.updated_at
+        } else {
+            now_ms
+        };
+        normalized.push(BankAccountItemDto {
+            id,
+            bank_bin: bin,
+            bank_code,
+            bank_name,
+            account_number: acct,
+            account_holder,
+            label,
+            default_memo,
+            is_default,
+            updated_at,
+        });
+    }
+
+    if !normalized.is_empty() && !default_assigned {
+        normalized[0].is_default = true;
+    }
+    Ok(normalized)
+}
+
+#[tauri::command]
+pub(crate) async fn bank_accounts_list(
+    state: State<'_, AppState>,
+) -> Result<Vec<BankAccountItemDto>, String> {
+    let store = state.store.lock().await;
+    let raw = store
+        .get_meta_string(BANK_ACCOUNTS_META_KEY)
+        .map_err(|e| e.to_string())?;
+    match raw {
+        Some(json_str) if !json_str.trim().is_empty() => {
+            let parsed: Vec<BankAccountItemDto> =
+                serde_json::from_str(&json_str).unwrap_or_default();
+            Ok(parsed)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn bank_accounts_save(
+    state: State<'_, AppState>,
+    items: Vec<BankAccountItemDto>,
+) -> Result<Vec<BankAccountItemDto>, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
+    let normalized = validate_and_normalize_bank_accounts(items)?;
+    let serialized = serde_json::to_string(&normalized).map_err(|e| e.to_string())?;
+    let store = state.store.lock().await;
+    store
+        .set_meta_string(BANK_ACCOUNTS_META_KEY, &serialized)
+        .map_err(|e| e.to_string())?;
+    Ok(normalized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8322,5 +8465,84 @@ mod tests {
 
         locked.store(false, Ordering::Relaxed);
         assert!(ensure_not_passcode_locked(&locked).is_ok());
+    }
+
+    #[test]
+    fn bank_accounts_validation_sanitizes_dedupes_enforces_single_default_and_bounds() {
+        let valid = validate_and_normalize_bank_accounts(vec![
+            BankAccountItemDto {
+                id: "b1".into(),
+                bank_bin: "970422".into(),
+                bank_code: "MB".into(),
+                bank_name: "MB Bank".into(),
+                account_number: "0987-654 321".into(),
+                account_holder: "  Nguyen Van A ".into(),
+                label: " Ca nhan ".into(),
+                default_memo: " Thanh toan ".into(),
+                is_default: true,
+                updated_at: 100,
+            },
+            BankAccountItemDto {
+                id: "b1_dup".into(),
+                bank_bin: "970422".into(),
+                bank_code: "MB".into(),
+                bank_name: "MB Bank".into(),
+                account_number: "0987654321".into(),
+                account_holder: "Dup".into(),
+                label: "".into(),
+                default_memo: "".into(),
+                is_default: true,
+                updated_at: 101,
+            },
+            BankAccountItemDto {
+                id: "b2".into(),
+                bank_bin: "970436".into(),
+                bank_code: "VCB".into(),
+                bank_name: "Vietcombank".into(),
+                account_number: "0011001234567".into(),
+                account_holder: "CONG TY ABC".into(),
+                label: "Cong ty".into(),
+                default_memo: "".into(),
+                is_default: true,
+                updated_at: 102,
+            },
+        ])
+        .unwrap();
+
+        assert_eq!(valid.len(), 2);
+        assert_eq!(valid[0].account_number, "0987654321");
+        assert_eq!(valid[0].account_holder, "Nguyen Van A");
+        assert!(valid[0].is_default);
+        assert!(!valid[1].is_default);
+
+        let bad_bin = validate_and_normalize_bank_accounts(vec![BankAccountItemDto {
+            id: "bad".into(),
+            bank_bin: "12345".into(),
+            bank_code: "MB".into(),
+            bank_name: "MB Bank".into(),
+            account_number: "123456".into(),
+            account_holder: "".into(),
+            label: "".into(),
+            default_memo: "".into(),
+            is_default: false,
+            updated_at: 0,
+        }]);
+        assert!(bad_bin.is_err());
+
+        let too_many: Vec<BankAccountItemDto> = (0..31)
+            .map(|i| BankAccountItemDto {
+                id: format!("id_{i}"),
+                bank_bin: "970422".into(),
+                bank_code: "MB".into(),
+                bank_name: "MB Bank".into(),
+                account_number: format!("100000{i}"),
+                account_holder: "".into(),
+                label: "".into(),
+                default_memo: "".into(),
+                is_default: false,
+                updated_at: 0,
+            })
+            .collect();
+        assert!(validate_and_normalize_bank_accounts(too_many).is_err());
     }
 }

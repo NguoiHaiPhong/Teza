@@ -50,6 +50,7 @@ export interface UserProfileModalProps {
   onOpenImage: (url: string, title: string) => void;
   onRelationshipChanged?: () => void;
   onProfileUpdated?: (profile: UserProfileDto) => void;
+  onAliasUpdated?: (uid: string, nextAlias: string) => void;
 }
 
 type PendingRequestState = { kind: "received" | "sent"; message: string } | null;
@@ -64,6 +65,7 @@ type BusyActionKind =
   | "unblock"
   | "profile_save"
   | "avatar_upload"
+  | "alias_save"
   | null;
 
 function cleanError(err: unknown): string {
@@ -84,6 +86,7 @@ export function UserProfileModal({
   onOpenImage,
   onRelationshipChanged,
   onProfileUpdated,
+  onAliasUpdated,
 }: UserProfileModalProps) {
   const { lang, t } = useI18n();
   const [profile, setProfile] = useState<UserProfileDto | null>(null);
@@ -96,6 +99,8 @@ export function UserProfileModal({
   const [addFormOpen, setAddFormOpen] = useState(false);
   const [greetingText, setGreetingText] = useState("");
   const [selfEditing, setSelfEditing] = useState(false);
+  const [aliasEditing, setAliasEditing] = useState(false);
+  const [aliasDraft, setAliasDraft] = useState("");
   const [editName, setEditName] = useState("");
   const [editGender, setEditGender] = useState<0 | 1>(0);
   const [editDob, setEditDob] = useState("");
@@ -141,6 +146,9 @@ export function UserProfileModal({
           setConfirmAction(null);
         } else if (addFormOpen) {
           setAddFormOpen(false);
+        } else if (aliasEditing) {
+          setAliasEditing(false);
+          setActionError(null);
         } else if (selfEditing) {
           setSelfEditing(false);
           setActionError(null);
@@ -151,7 +159,17 @@ export function UserProfileModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [userId, isLocked, variant, actionBusy, confirmAction, addFormOpen, selfEditing, onClose]);
+  }, [
+    userId,
+    isLocked,
+    variant,
+    actionBusy,
+    confirmAction,
+    addFormOpen,
+    aliasEditing,
+    selfEditing,
+    onClose,
+  ]);
 
   useEffect(() => {
     if (!userId) {
@@ -161,6 +179,8 @@ export function UserProfileModal({
       setConfirmAction(null);
       setAddFormOpen(false);
       setSelfEditing(false);
+      setAliasEditing(false);
+      setAliasDraft("");
       setGreetingText("");
       setActionBusyKind(null);
       setActionError(null);
@@ -972,7 +992,158 @@ export function UserProfileModal({
                   </form>
                 ) : (
                   <div className="mt-3">
-                    <h3 className="selectable-text text-[17px] font-bold">{profile.display_name}</h3>
+                    {aliasEditing && !profile.is_self ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          if (actionBusy) return;
+                          const targetUid = profile.uid;
+                          const nextAlias = aliasDraft.trim();
+                          setActionBusyKind("alias_save");
+                          setActionError(null);
+                          setActionNotice(null);
+                          void bridge
+                            .setContactAlias(targetUid, nextAlias)
+                            .then(() => {
+                              if (!mountedRef.current || activeUserIdRef.current !== targetUid) return;
+                              setAliasEditing(false);
+                              setProfile((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      display_name: nextAlias || prev.account_name || prev.display_name,
+                                    }
+                                  : prev,
+                              );
+                              setActionNotice(
+                                nextAlias ? t("contactAliasSaved") : t("contactAliasCleared"),
+                              );
+                              onAliasUpdated?.(targetUid, nextAlias);
+                            })
+                            .catch((err) => {
+                              if (!mountedRef.current) return;
+                              setActionError(cleanError(err));
+                            })
+                            .finally(() => {
+                              if (mountedRef.current) setActionBusyKind(null);
+                            });
+                        }}
+                        className="space-y-2 rounded-xl p-2.5"
+                        style={{
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div className="text-[11.5px] font-semibold" style={{ color: "var(--text-secondary)" }}>
+                          {t("contactAliasEditBtn")}
+                        </div>
+                        <input
+                          type="text"
+                          autoFocus
+                          maxLength={60}
+                          disabled={actionBusy}
+                          value={aliasDraft}
+                          onChange={(e) => setAliasDraft(e.target.value)}
+                          placeholder={t("contactAliasPlaceholder")}
+                          data-testid="profile-alias-input"
+                          className="w-full rounded-lg px-2.5 py-1.5 text-[13px] outline-none"
+                          style={{
+                            background: "var(--bg-panel-solid)",
+                            border: "1px solid var(--border-subtle)",
+                            color: "var(--text-primary)",
+                          }}
+                        />
+                        <div className="flex items-center justify-end gap-1.5">
+                          {profile.account_name && profile.display_name !== profile.account_name && (
+                            <button
+                              type="button"
+                              disabled={actionBusy}
+                              onClick={() => {
+                                if (actionBusy) return;
+                                const targetUid = profile.uid;
+                                setActionBusyKind("alias_save");
+                                setActionError(null);
+                                void bridge
+                                  .setContactAlias(targetUid, "")
+                                  .then(() => {
+                                    if (!mountedRef.current || activeUserIdRef.current !== targetUid) return;
+                                    setAliasEditing(false);
+                                    setAliasDraft("");
+                                    setProfile((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            display_name: prev.account_name || prev.display_name,
+                                          }
+                                        : prev,
+                                    );
+                                    setActionNotice(t("contactAliasCleared"));
+                                    onAliasUpdated?.(targetUid, "");
+                                  })
+                                  .catch((err) => {
+                                    if (mountedRef.current) setActionError(cleanError(err));
+                                  })
+                                  .finally(() => {
+                                    if (mountedRef.current) setActionBusyKind(null);
+                                  });
+                              }}
+                              className="hover-menu mr-auto rounded-lg px-2 py-1 text-[11.5px] font-medium"
+                              style={{ color: "var(--danger-text)" }}
+                            >
+                              {t("contactAliasClearBtn")}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() => {
+                              setAliasEditing(false);
+                              setActionError(null);
+                            }}
+                            className="hover-menu rounded-lg px-2.5 py-1 text-[11.5px]"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {t("cancel")}
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={actionBusy}
+                            data-testid="profile-alias-save-btn"
+                            className="tf-btn rounded-lg px-2.5 py-1 text-[11.5px] font-semibold disabled:opacity-50"
+                          >
+                            {t("save")}
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <div className="flex items-center gap-1.5">
+                        <h3 className="selectable-text min-w-0 truncate text-[17px] font-bold">
+                          {profile.display_name}
+                        </h3>
+                        {!profile.is_self && (
+                          <button
+                            type="button"
+                            data-testid="profile-alias-edit-btn"
+                            title={t("contactAliasEditBtn")}
+                            aria-label={t("contactAliasEditBtn")}
+                            onClick={() => {
+                              setAliasDraft(
+                                profile.account_name && profile.display_name !== profile.account_name
+                                  ? profile.display_name
+                                  : "",
+                              );
+                              setAliasEditing(true);
+                              setActionError(null);
+                              setActionNotice(null);
+                            }}
+                            className="hover-menu shrink-0 rounded-lg p-1 transition opacity-75 hover:opacity-100"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    )}
                     {profile.account_name && profile.account_name !== profile.display_name && (
                       <div className="selectable-text text-[13px]" style={{ color: "var(--text-secondary)" }}>
                         {t("originalNameLabel", { name: profile.account_name })}
