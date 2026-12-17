@@ -112,6 +112,7 @@ interface Props {
   canManagePolls?: boolean;
   onReact: (msg: MessageDto, emoji: string) => void;
   onTapReaction?: (msg: MessageDto, emoji: string) => void;
+  onRemoveReactions?: (msg: MessageDto) => void;
   onRecall: (msg: MessageDto) => void;
   onDeleteLocal: (msg: MessageDto) => void;
   onDeleteForEveryone?: (msg: MessageDto) => void;
@@ -226,6 +227,7 @@ export function ReplyThreadPanel({
   canManagePolls,
   onReact,
   onTapReaction,
+  onRemoveReactions,
   onRecall,
   onDeleteLocal,
   onDeleteForEveryone,
@@ -652,6 +654,7 @@ export function ReplyThreadPanel({
                   }}
                   onReact={onReact}
                   onTapReaction={onTapReaction}
+                  onRemoveReactions={onRemoveReactions}
                   onRecall={onRecall}
                   onDeleteLocal={onDeleteLocal}
                   onDeleteForEveryone={onDeleteForEveryone}

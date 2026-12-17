@@ -149,7 +149,6 @@ import { isImeComposingEvent } from "../utils/searchNormalize";
 import {
   getDisplayBodyText,
   getSenderNameColor,
-  normalizeReactionEmoji,
   normalizeReactions,
   splitTextLinks,
 } from "../utils/threadState";
@@ -164,12 +163,16 @@ import {
   REACTION_POPOVER_HOVER_CLOSE_DELAY_MS,
   REACTION_POPOVER_HOVER_OPEN_DELAY_MS,
   ZALO_NATIVE_REACTION_EMOJIS,
+  canShowHoverReactionTrigger,
   computeHoverReactionBarPlacement,
   computeReactionPopoverPosition,
   exceededHoverDwellThreshold,
   filterReactionEmojis,
+  formatReactionQuickTooltip,
   getDirectHoverReactions,
+  groupReactionActorsByPerson,
   loadRecentReactions,
+  normalizeReactionActors,
   recordRecentReaction,
   shouldToggleCloseReactionPopoverOnClick,
   shouldTriggerBubbleCtrlClickReply,
@@ -211,6 +214,9 @@ interface Props {
   highlighted: boolean;
   isSeen?: boolean;
   senderAvatar?: string;
+  peerId?: string;
+  peerTitle?: string;
+  peerAvatar?: string;
   translation?: MessageTranslationState;
   replaceWithTranslation?: boolean;
   replyCount?: number;
@@ -225,6 +231,7 @@ interface Props {
   onReply: (msg: MessageDto) => void;
   onReact: (msg: MessageDto, emoji: string) => void;
   onTapReaction?: (msg: MessageDto, emoji: string) => void;
+  onRemoveReactions?: (msg: MessageDto) => void;
   onRecall: (msg: MessageDto) => void;
   onDeleteLocal: (msg: MessageDto) => void;
   onDeleteForEveryone?: (msg: MessageDto) => void;
@@ -1350,6 +1357,9 @@ export const MessageBubble = memo(function MessageBubble({
   highlighted,
   isSeen = false,
   senderAvatar,
+  peerId,
+  peerTitle,
+  peerAvatar,
   translation,
   replaceWithTranslation = false,
   replyCount = 0,
@@ -1364,6 +1374,7 @@ export const MessageBubble = memo(function MessageBubble({
   onReply,
   onReact,
   onTapReaction,
+  onRemoveReactions,
   onRecall,
   onDeleteLocal,
   onDeleteForEveryone,
@@ -2109,9 +2120,25 @@ export const MessageBubble = memo(function MessageBubble({
     }, REACTION_POPOVER_HOVER_CLOSE_DELAY_MS);
   };
 
-  const handlePickReaction = (emoji: string) => {
+  const handlePickReaction = (emoji: string, opts?: { keepHoverOpen?: boolean }) => {
     setRecentReactions(recordRecentReaction(emoji));
-    onReact(msg, emoji);
+    if (onTapReaction) {
+      onTapReaction(msg, emoji);
+    } else {
+      onReact(msg, emoji);
+    }
+    closeReactionPopover();
+    if (!opts?.keepHoverOpen) {
+      scheduleHoverHide(true);
+    }
+  };
+
+  const handleRemoveOwnReactions = () => {
+    if (onRemoveReactions) {
+      onRemoveReactions(msg);
+    } else if (reactionSummary.myEmojis.length > 0) {
+      onReact(msg, reactionSummary.myEmojis[0]);
+    }
     closeReactionPopover();
   };
 
@@ -2169,24 +2196,25 @@ export const MessageBubble = memo(function MessageBubble({
       hoverShowTimerRef.current = null;
     }
     hoverOriginRef.current = null;
-    if (pickerOpenRef.current) return;
+    if (!immediate && pickerOpenRef.current) return;
     if (hoverHideTimerRef.current !== null) {
       window.clearTimeout(hoverHideTimerRef.current);
       hoverHideTimerRef.current = null;
     }
     if (immediate) {
-      if (hoverVisibleRef.current) setHoverActionsVisible(false);
+      rowHoveredRef.current = false;
+      setHoverActionsVisible(false);
       return;
     }
-    if (!hoverVisibleRef.current) return;
     hoverHideTimerRef.current = window.setTimeout(() => {
       hoverHideTimerRef.current = null;
+      rowHoveredRef.current = false;
       setHoverActionsVisible(false);
     }, HOVER_REACTION_HIDE_DELAY_MS);
   };
 
   useEffect(() => {
-    if (selectMode || msg.is_recalled || msg.send_status) {
+    if (selectMode || msg.is_outgoing || msg.is_recalled || msg.send_status) {
       clearHoverTimers();
       rowHoveredRef.current = false;
       hoverOriginRef.current = null;
@@ -2198,7 +2226,7 @@ export const MessageBubble = memo(function MessageBubble({
     return () => {
       clearHoverTimers();
     };
-  }, [selectMode, msg.is_recalled, msg.send_status]);
+  }, [selectMode, msg.is_outgoing, msg.is_recalled, msg.send_status]);
 
   const directHoverReactions = useMemo(
     () => getDirectHoverReactions(recentReactions, MAX_DIRECT_HOVER_REACTIONS),
@@ -2380,40 +2408,43 @@ export const MessageBubble = memo(function MessageBubble({
     () => summarizeBubbleReactions(visibleReactions, 3),
     [visibleReactions],
   );
-  const normalizedReactionActors = useMemo(() => {
-    const raw = msg.reaction_actors;
-    if (!raw || raw.length === 0) return [];
-    const merged = new Map<
-      string,
-      { actor_id: string; emoji: string; count: number; me: boolean; order: number }
-    >();
-    let order = 0;
-    for (const actor of raw) {
-      if (!actor || actor.count <= 0) continue;
-      const emoji = normalizeReactionEmoji(actor.emoji);
-      if (!emoji) continue;
-      const key = `${actor.actor_id}\u0000${emoji}`;
-      const isMe = Boolean(actor.me) || Boolean(currentUserId && actor.actor_id === currentUserId);
-      const existing = merged.get(key);
-      if (existing) {
-        existing.count += actor.count;
-        existing.me = existing.me || isMe;
-      } else {
-        merged.set(key, {
-          actor_id: actor.actor_id,
-          emoji,
-          count: actor.count,
-          me: isMe,
-          order: order++,
-        });
-      }
+  const normalizedReactionActors = useMemo(
+    () => normalizeReactionActors(msg.reaction_actors, currentUserId),
+    [msg.reaction_actors, currentUserId],
+  );
+  const groupedReactionPeople = useMemo(
+    () => groupReactionActorsByPerson(normalizedReactionActors),
+    [normalizedReactionActors],
+  );
+
+  const resolveReactionActorDisplay = (actorId: string, me: boolean) => {
+    if (me) {
+      return { label: t("youLabel"), avatar: "", clickableUid: null as string | null };
     }
-    return [...merged.values()].sort((a, b) => {
-      if (a.me !== b.me) return a.me ? -1 : 1;
-      if (b.count !== a.count) return b.count - a.count;
-      return a.order - b.order;
-    });
-  }, [msg.reaction_actors, currentUserId]);
+    const mentionMember = mentionMembers.find((m) => m.id === actorId);
+    const matchedContact = contactCardCandidates?.find((c) => c.userId === actorId);
+    const isDirectPeer = threadKind === "direct" && (!peerId || actorId === peerId);
+    const label =
+      mentionMember?.name ||
+      matchedContact?.displayName ||
+      (isDirectPeer && peerTitle ? peerTitle : "") ||
+      (actorId === msg.sender_id && msg.sender_name ? msg.sender_name : actorId);
+    const avatar =
+      matchedContact?.avatar ||
+      (isDirectPeer && peerAvatar ? peerAvatar : "") ||
+      (actorId === msg.sender_id && senderAvatar ? senderAvatar : "");
+    const clickableUid =
+      onOpenProfile && actorId && actorId !== "me" && actorId !== "0" ? actorId : null;
+    return { label, avatar, clickableUid };
+  };
+
+  const reactionQuickTooltip = formatReactionQuickTooltip(
+    groupedReactionPeople,
+    reactionSummary,
+    (actorId, me) => resolveReactionActorDisplay(actorId, me).label,
+    (count) => t("reactionAndOthers", { count }),
+    5,
+  );
 
   useEffect(() => {
     if (!reactionDetailPos) return;
@@ -2431,6 +2462,12 @@ export const MessageBubble = memo(function MessageBubble({
   }, [reactionDetailPos, reactionSummary, reactionWhoTab]);
 
   const canInteractReactions = !selectMode && !msg.is_recalled && !msg.send_status;
+  const canShowHoverReactions = canShowHoverReactionTrigger({
+    isOutgoing: msg.is_outgoing,
+    selectMode,
+    isRecalled: msg.is_recalled,
+    hasSendStatus: Boolean(msg.send_status),
+  });
   const useInlineMeta = Boolean(
     renderedDisplayText &&
       !isBuzz &&
@@ -2678,7 +2715,7 @@ export const MessageBubble = memo(function MessageBubble({
 
   const hoverPillPosStyle: CSSProperties = (() => {
     if (!hoverPillPlacement) {
-      return msg.is_outgoing ? { left: 0, top: "50%" } : { right: 0, top: "50%" };
+      return { right: 0, top: "50%" };
     }
     const horizontal: CSSProperties =
       hoverPillPlacement.side === "left"
@@ -2701,41 +2738,7 @@ export const MessageBubble = memo(function MessageBubble({
       data-msg-row-id={msg.msg_id}
       onClick={handleRowClick}
       onDoubleClick={handleRowDoubleClick}
-      onMouseEnter={
-        canInteractReactions
-          ? (e) => {
-              rowHoveredRef.current = true;
-              scheduleHoverShow({ x: e.clientX, y: e.clientY });
-            }
-          : undefined
-      }
-      onMouseMove={
-        canInteractReactions
-          ? (e) => {
-              rowHoveredRef.current = true;
-              if (hoverVisibleRef.current) {
-                if (hoverHideTimerRef.current !== null) {
-                  window.clearTimeout(hoverHideTimerRef.current);
-                  hoverHideTimerRef.current = null;
-                }
-                return;
-              }
-              const pt = { x: e.clientX, y: e.clientY };
-              if (exceededHoverDwellThreshold(hoverOriginRef.current, pt)) {
-                scheduleHoverShow(pt);
-              }
-            }
-          : undefined
-      }
-      onMouseLeave={
-        canInteractReactions
-          ? () => {
-              rowHoveredRef.current = false;
-              scheduleHoverHide(false);
-            }
-          : undefined
-      }
-      onWheel={canInteractReactions ? () => scheduleHoverHide(true) : undefined}
+      onWheel={canShowHoverReactions ? () => scheduleHoverHide(true) : undefined}
       className={`group relative flex ${msg.is_outgoing ? "justify-end" : "justify-start"} ${
         isHoverPillVisible ? "z-30" : ""
       } ${selectMode ? "cursor-pointer rounded-xl px-1.5 py-0.5 transition" : ""}`}
@@ -2794,7 +2797,7 @@ export const MessageBubble = memo(function MessageBubble({
         </div>
       )}
 
-      {!selectMode && !msg.is_recalled && !msg.send_status && (
+      {canShowHoverReactions && (
         <div
           ref={hoverPillRef}
           data-testid="msg-hover-reactions"
@@ -2804,11 +2807,13 @@ export const MessageBubble = memo(function MessageBubble({
           onClick={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
           onMouseEnter={() => {
+            rowHoveredRef.current = true;
             if (hoverHideTimerRef.current !== null) {
               window.clearTimeout(hoverHideTimerRef.current);
               hoverHideTimerRef.current = null;
             }
           }}
+          onMouseLeave={() => scheduleHoverHide(false)}
           onFocus={() => {
             measureHoverPillPlacement();
             setHoverActionsVisible(true);
@@ -2831,8 +2836,17 @@ export const MessageBubble = memo(function MessageBubble({
             border: "1px solid var(--border-subtle)",
           }}
         >
+          {hoverPillPlacement?.mode === "beside" && hoverPillPlacement.side === "left" && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-auto absolute -left-3 inset-y-0 w-3"
+            />
+          )}
           {directHoverReactions.map((emoji) => {
             const active = visibleReactions.some((r) => r.emoji === emoji && r.me);
+            const reactionTitle = active
+              ? t("reactionTapPlusOneTitle", { emoji })
+              : t("reactWithTitle", { emoji });
             return (
               <button
                 key={emoji}
@@ -2840,9 +2854,9 @@ export const MessageBubble = memo(function MessageBubble({
                 data-testid="msg-hover-reaction-btn"
                 data-emoji={emoji}
                 aria-pressed={active}
-                aria-label={active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })}
-                title={active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })}
-                onClick={() => handlePickReaction(emoji)}
+                aria-label={reactionTitle}
+                title={reactionTitle}
+                onClick={() => handlePickReaction(emoji, { keepHoverOpen: true })}
                 className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-transform duration-150 hover:scale-125 active:scale-95"
                 style={
                   active
@@ -2857,6 +2871,22 @@ export const MessageBubble = memo(function MessageBubble({
               </button>
             );
           })}
+          {reactionSummary.hasMine && (
+            <button
+              type="button"
+              data-testid="msg-hover-remove-reactions-btn"
+              aria-label={t("reactionRemoveAllMineTitle")}
+              title={t("reactionRemoveAllMineTitle")}
+              onClick={() => {
+                handleRemoveOwnReactions();
+                scheduleHoverHide(true);
+              }}
+              className="hover-surface inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition active:scale-95"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
           <span
             aria-hidden="true"
             className="mx-0.5 h-3.5 w-px shrink-0 opacity-60"
@@ -2957,7 +2987,7 @@ export const MessageBubble = memo(function MessageBubble({
                     type="button"
                     aria-pressed={active}
                     onClick={() => handlePickReaction(emoji)}
-                    title={active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })}
+                    title={active ? t("reactionTapPlusOneTitle", { emoji }) : t("reactWithTitle", { emoji })}
                     className="inline-flex h-8 w-8 items-center justify-center rounded-full transition-transform duration-150 hover:scale-125 active:scale-95"
                     style={
                       active
@@ -3029,7 +3059,7 @@ export const MessageBubble = memo(function MessageBubble({
                           aria-pressed={active}
                           onClick={() => handlePickReaction(emoji)}
                           title={
-                            active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })
+                            active ? t("reactionTapPlusOneTitle", { emoji }) : t("reactWithTitle", { emoji })
                           }
                           className="hover-menu inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 active:scale-95"
                           style={
@@ -3075,7 +3105,7 @@ export const MessageBubble = memo(function MessageBubble({
                               onClick={() => handlePickReaction(emoji)}
                               title={
                                 active
-                                  ? t("reactToggleRemoveTitle")
+                                  ? t("reactionTapPlusOneTitle", { emoji })
                                   : t("reactWithTitle", { emoji })
                               }
                               className="hover-menu inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 active:scale-95"
@@ -3113,7 +3143,7 @@ export const MessageBubble = memo(function MessageBubble({
                             aria-pressed={active}
                             onClick={() => handlePickReaction(emoji)}
                             title={
-                              active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })
+                              active ? t("reactionTapPlusOneTitle", { emoji }) : t("reactWithTitle", { emoji })
                             }
                             className="hover-menu inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 active:scale-95"
                             style={
@@ -3149,7 +3179,7 @@ export const MessageBubble = memo(function MessageBubble({
                             aria-pressed={active}
                             onClick={() => handlePickReaction(emoji)}
                             title={
-                              active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })
+                              active ? t("reactionTapPlusOneTitle", { emoji }) : t("reactWithTitle", { emoji })
                             }
                             className="hover-menu inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 active:scale-95"
                             style={
@@ -3177,6 +3207,41 @@ export const MessageBubble = memo(function MessageBubble({
 
       <div
         ref={bubbleRef}
+        onMouseEnter={
+          canShowHoverReactions
+            ? (e) => {
+                rowHoveredRef.current = true;
+                scheduleHoverShow({ x: e.clientX, y: e.clientY });
+              }
+            : undefined
+        }
+        onMouseMove={
+          canShowHoverReactions
+            ? (e) => {
+                rowHoveredRef.current = true;
+                if (hoverVisibleRef.current) {
+                  if (hoverHideTimerRef.current !== null) {
+                    window.clearTimeout(hoverHideTimerRef.current);
+                    hoverHideTimerRef.current = null;
+                  }
+                  return;
+                }
+                if (hoverOriginRef.current === null) {
+                  scheduleHoverShow({ x: e.clientX, y: e.clientY });
+                  return;
+                }
+                if (
+                  exceededHoverDwellThreshold(hoverOriginRef.current, {
+                    x: e.clientX,
+                    y: e.clientY,
+                  })
+                ) {
+                  scheduleHoverShow({ x: e.clientX, y: e.clientY });
+                }
+              }
+            : undefined
+        }
+        onMouseLeave={canShowHoverReactions ? () => scheduleHoverHide(false) : undefined}
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -5965,7 +6030,7 @@ export const MessageBubble = memo(function MessageBubble({
             {reactionSummary.totalCount > 0 && (
               <div
                 data-no-dblclick-reply="true"
-                className="relative mr-auto flex items-center gap-1"
+                className="group/rxpill relative mr-auto flex items-center gap-1"
               >
                 <button
                   ref={reactionSummaryBtnRef}
@@ -5973,8 +6038,8 @@ export const MessageBubble = memo(function MessageBubble({
                   data-testid="msg-reaction-summary-pill"
                   aria-haspopup="dialog"
                   aria-expanded={Boolean(reactionDetailPos)}
-                  aria-label={`${t("reactionWhoTitle", { count: reactionSummary.totalCount })}: ${reactionSummary.breakdownLabel}`}
-                  title={reactionSummary.breakdownLabel}
+                  aria-label={`${t("reactionWhoTitle", { count: reactionSummary.totalCount })}: ${reactionQuickTooltip}`}
+                  title={reactionQuickTooltip}
                   onClick={(e) => {
                     if (selectMode) return;
                     e.stopPropagation();
@@ -6018,40 +6083,19 @@ export const MessageBubble = memo(function MessageBubble({
                     {reactionSummary.totalCount}
                   </span>
                 </button>
-                {reactionSummary.hasMine &&
-                  reactionSummary.myEmojis.length > 0 &&
-                  onTapReaction &&
-                  canInteractReactions && (
-                    <button
-                      type="button"
-                      data-testid="msg-reaction-quick-tap-btn"
-                      title={t("reactionTapPlusOneTitle", {
-                        emoji: reactionSummary.myEmojis[0],
-                      })}
-                      aria-label={t("reactionTapPlusOneTitle", {
-                        emoji: reactionSummary.myEmojis[0],
-                      })}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const primaryEmoji = reactionSummary.myEmojis[0];
-                        recordRecentReaction(primaryEmoji);
-                        onTapReaction(msg, primaryEmoji);
-                      }}
-                      className={`inline-flex h-[22px] items-center gap-0.5 rounded-full px-1.5 text-[10.5px] font-bold leading-none tabular-nums transition duration-150 hover:brightness-110 active:scale-95 ${
-                        isHoverPillVisible || Boolean(reactionDetailPos)
-                          ? "opacity-100"
-                          : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-                      }`}
-                      style={{
-                        background: "var(--accent-soft)",
-                        border: "1px solid var(--accent)",
-                        color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
-                      }}
-                    >
-                      <Plus className="h-2.5 w-2.5" />
-                      <span>1</span>
-                    </button>
-                  )}
+                {!reactionDetailPos && reactionQuickTooltip && (
+                  <div
+                    role="tooltip"
+                    className="pointer-events-none absolute bottom-full left-0 mb-1.5 z-30 max-w-[240px] truncate rounded-lg px-2 py-1 text-[11px] font-medium opacity-0 shadow-md transition-opacity duration-150 delay-150 group-hover/rxpill:opacity-100"
+                    style={{
+                      background: "var(--bg-panel-solid)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    {reactionQuickTooltip}
+                  </div>
+                )}
                 {reactionDetailPos &&
                   typeof document !== "undefined" &&
                   createPortal(
@@ -6168,89 +6212,68 @@ export const MessageBubble = memo(function MessageBubble({
                             })}
                           </div>
                           <div className="min-h-0 flex-1 space-y-1 overflow-y-auto px-2 py-2 text-[12.5px]">
-                            {filteredActors.length > 0
-                              ? filteredActors.map((a) => {
-                                  const matchedContact = contactCardCandidates?.find(
-                                    (c) => c.userId === a.actor_id,
-                                  );
-                                  const actorLabel = a.me
-                                    ? t("youLabel")
-                                    : mentionMembers.find((m) => m.id === a.actor_id)?.name ||
-                                      matchedContact?.displayName ||
-                                      (a.actor_id === msg.sender_id && msg.sender_name
-                                        ? msg.sender_name
-                                        : a.actor_id);
-                                  const actorAvatar =
-                                    matchedContact?.avatar ||
-                                    (a.actor_id === msg.sender_id && senderAvatar
-                                      ? senderAvatar
-                                      : "");
+                            {reactionWhoTab === "__all__" && groupedReactionPeople.length > 0
+                              ? groupedReactionPeople.map((person) => {
+                                  const { label, avatar, clickableUid } =
+                                    resolveReactionActorDisplay(person.actor_id, person.me);
                                   return (
                                     <div
-                                      key={`${a.actor_id}-${a.emoji}`}
+                                      key={`person-${person.actor_id}`}
                                       className="flex items-center justify-between gap-2 rounded-xl px-2 py-1.5 transition"
                                       style={{
-                                        background: a.me
+                                        background: person.me
                                           ? "var(--accent-soft)"
                                           : "var(--card-bg)",
                                       }}
                                     >
-                                      <div className="flex min-w-0 flex-1 items-center gap-2">
+                                      <button
+                                        type="button"
+                                        disabled={!clickableUid}
+                                        onClick={() => {
+                                          if (!clickableUid) return;
+                                          setReactionDetailPos(null);
+                                          onOpenProfile?.(clickableUid);
+                                        }}
+                                        className={`flex min-w-0 flex-1 items-center gap-2 text-left ${
+                                          clickableUid
+                                            ? "cursor-pointer hover:underline"
+                                            : "cursor-default"
+                                        }`}
+                                      >
                                         <ThreadAvatar
-                                          avatar={actorAvatar}
-                                          title={actorLabel}
+                                          avatar={avatar}
+                                          title={label}
                                           kind="direct"
                                           size="xs"
                                         />
-                                        <span className="truncate font-medium">{actorLabel}</span>
-                                      </div>
+                                        <span className="truncate font-medium">{label}</span>
+                                      </button>
                                       <div className="flex shrink-0 items-center gap-1.5">
-                                        <span className="inline-flex items-center gap-1 text-[12px] tabular-nums">
-                                          <EmojiGlyph
-                                            emoji={a.emoji}
-                                            size={16}
-                                            animated={false}
-                                          />
-                                          {a.count > 1 && (
+                                        <span className="inline-flex items-center gap-0.5 text-[12px] tabular-nums">
+                                          {person.emojis.slice(0, 4).map((em) => (
+                                            <EmojiGlyph
+                                              key={em.emoji}
+                                              emoji={em.emoji}
+                                              size={15}
+                                              animated={false}
+                                            />
+                                          ))}
+                                          {person.totalCount > 1 && (
                                             <span
-                                              className="font-semibold"
+                                              className="ml-0.5 font-semibold"
                                               style={{ color: "var(--text-secondary)" }}
                                             >
-                                              ×{a.count}
+                                              {person.totalCount}
                                             </span>
                                           )}
                                         </span>
-                                        {a.me && canInteractReactions && onTapReaction && (
-                                          <button
-                                            type="button"
-                                            data-testid="reaction-detail-tap-btn"
-                                            title={t("reactionTapPlusOneTitle", {
-                                              emoji: a.emoji,
-                                            })}
-                                            aria-label={t("reactionTapPlusOneTitle", {
-                                              emoji: a.emoji,
-                                            })}
-                                            onClick={() => {
-                                              recordRecentReaction(a.emoji);
-                                              onTapReaction(msg, a.emoji);
-                                            }}
-                                            className="inline-flex h-6 items-center justify-center rounded-full px-1.5 text-[11px] font-bold tabular-nums transition hover:brightness-110 active:scale-95"
-                                            style={{
-                                              background: "var(--bg-surface)",
-                                              color: "var(--accent)",
-                                              border: "1px solid var(--accent)",
-                                            }}
-                                          >
-                                            +1
-                                          </button>
-                                        )}
-                                        {a.me && canInteractReactions && (
+                                        {person.me && canInteractReactions && (
                                           <button
                                             type="button"
                                             data-testid="reaction-detail-remove-btn"
-                                            title={t("reactionRemoveMineLabel")}
-                                            aria-label={t("reactionRemoveMineLabel")}
-                                            onClick={() => onReact(msg, a.emoji)}
+                                            title={t("reactionRemoveAllMineTitle")}
+                                            aria-label={t("reactionRemoveAllMineTitle")}
+                                            onClick={handleRemoveOwnReactions}
                                             className="hover-surface inline-flex h-6 w-6 items-center justify-center rounded-full transition active:scale-95"
                                             style={{
                                               background: "var(--bg-surface)",
@@ -6265,101 +6288,198 @@ export const MessageBubble = memo(function MessageBubble({
                                     </div>
                                   );
                                 })
-                              : fallbackSummaryRows.map((vr) => (
-                                  <div
-                                    key={`fallback-${vr.emoji}`}
-                                    className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-2"
-                                    style={{
-                                      background: vr.me
-                                        ? "var(--accent-soft)"
-                                        : "var(--card-bg)",
-                                    }}
-                                  >
-                                    <div className="flex min-w-0 items-center gap-2">
-                                      <span
-                                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full"
+                              : filteredActors.length > 0
+                                ? filteredActors.map((a) => {
+                                    const { label, avatar, clickableUid } =
+                                      resolveReactionActorDisplay(a.actor_id, a.me);
+                                    return (
+                                      <div
+                                        key={`${a.actor_id}-${a.emoji}`}
+                                        className="flex items-center justify-between gap-2 rounded-xl px-2 py-1.5 transition"
                                         style={{
-                                          background: "var(--bg-elevated)",
-                                          border: "1px solid var(--border-subtle)",
+                                          background: a.me
+                                            ? "var(--accent-soft)"
+                                            : "var(--card-bg)",
                                         }}
                                       >
-                                        <EmojiGlyph emoji={vr.emoji} size={17} animated={false} />
-                                      </span>
-                                      <div className="min-w-0">
-                                        <div className="truncate font-medium tabular-nums">
-                                          {t("reactionSummaryCountLabel", { count: vr.count })}
+                                        <button
+                                          type="button"
+                                          disabled={!clickableUid}
+                                          onClick={() => {
+                                            if (!clickableUid) return;
+                                            setReactionDetailPos(null);
+                                            onOpenProfile?.(clickableUid);
+                                          }}
+                                          className={`flex min-w-0 flex-1 items-center gap-2 text-left ${
+                                            clickableUid
+                                              ? "cursor-pointer hover:underline"
+                                              : "cursor-default"
+                                          }`}
+                                        >
+                                          <ThreadAvatar
+                                            avatar={avatar}
+                                            title={label}
+                                            kind="direct"
+                                            size="xs"
+                                          />
+                                          <span className="truncate font-medium">{label}</span>
+                                        </button>
+                                        <div className="flex shrink-0 items-center gap-1.5">
+                                          <span className="inline-flex items-center gap-1 text-[12px] tabular-nums">
+                                            <EmojiGlyph
+                                              emoji={a.emoji}
+                                              size={16}
+                                              animated={false}
+                                            />
+                                            {a.count > 1 && (
+                                              <span
+                                                className="font-semibold"
+                                                style={{ color: "var(--text-secondary)" }}
+                                              >
+                                                ×{a.count}
+                                              </span>
+                                            )}
+                                          </span>
+                                          {a.me && canInteractReactions && onTapReaction && (
+                                            <button
+                                              type="button"
+                                              data-testid="reaction-detail-tap-btn"
+                                              title={t("reactionTapPlusOneTitle", {
+                                                emoji: a.emoji,
+                                              })}
+                                              aria-label={t("reactionTapPlusOneTitle", {
+                                                emoji: a.emoji,
+                                              })}
+                                              onClick={() => {
+                                                setRecentReactions(recordRecentReaction(a.emoji));
+                                                onTapReaction(msg, a.emoji);
+                                              }}
+                                              className="inline-flex h-6 items-center justify-center rounded-full px-1.5 text-[11px] font-bold tabular-nums transition hover:brightness-110 active:scale-95"
+                                              style={{
+                                                background: "var(--bg-surface)",
+                                                color: "var(--accent)",
+                                                border: "1px solid var(--accent)",
+                                              }}
+                                            >
+                                              +1
+                                            </button>
+                                          )}
+                                          {a.me && canInteractReactions && (
+                                            <button
+                                              type="button"
+                                              data-testid="reaction-detail-remove-btn"
+                                              title={t("reactionRemoveAllMineTitle")}
+                                              aria-label={t("reactionRemoveAllMineTitle")}
+                                              onClick={handleRemoveOwnReactions}
+                                              className="hover-surface inline-flex h-6 w-6 items-center justify-center rounded-full transition active:scale-95"
+                                              style={{
+                                                background: "var(--bg-surface)",
+                                                color: "var(--text-secondary)",
+                                                border: "1px solid var(--border-subtle)",
+                                              }}
+                                            >
+                                              <X className="h-3 w-3" />
+                                            </button>
+                                          )}
                                         </div>
-                                        {vr.me && (
-                                          <div
-                                            className="text-[11px] font-medium"
-                                            style={{ color: "var(--accent)" }}
-                                          >
-                                            {t("youLabel")}
+                                      </div>
+                                    );
+                                  })
+                                : fallbackSummaryRows.map((vr) => (
+                                    <div
+                                      key={`fallback-${vr.emoji}`}
+                                      className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-2"
+                                      style={{
+                                        background: vr.me
+                                          ? "var(--accent-soft)"
+                                          : "var(--card-bg)",
+                                      }}
+                                    >
+                                      <div className="flex min-w-0 items-center gap-2">
+                                        <span
+                                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full"
+                                          style={{
+                                            background: "var(--bg-elevated)",
+                                            border: "1px solid var(--border-subtle)",
+                                          }}
+                                        >
+                                          <EmojiGlyph emoji={vr.emoji} size={17} animated={false} />
+                                        </span>
+                                        <div className="min-w-0">
+                                          <div className="truncate font-medium tabular-nums">
+                                            {t("reactionSummaryCountLabel", { count: vr.count })}
                                           </div>
+                                          {vr.me && (
+                                            <div
+                                              className="text-[11px] font-medium"
+                                              style={{ color: "var(--accent)" }}
+                                            >
+                                              {t("youLabel")}
+                                            </div>
+                                          )}
+                                        </div>
+                                      </div>
+                                      <div className="flex shrink-0 items-center gap-1.5">
+                                        {vr.me && canInteractReactions && onTapReaction && (
+                                          <button
+                                            type="button"
+                                            data-testid="reaction-detail-tap-btn"
+                                            title={t("reactionTapPlusOneTitle", {
+                                              emoji: vr.emoji,
+                                            })}
+                                            aria-label={t("reactionTapPlusOneTitle", {
+                                              emoji: vr.emoji,
+                                            })}
+                                            onClick={() => {
+                                              setRecentReactions(recordRecentReaction(vr.emoji));
+                                              onTapReaction(msg, vr.emoji);
+                                            }}
+                                            className="inline-flex h-6 items-center justify-center rounded-full px-1.5 text-[11px] font-bold tabular-nums transition hover:brightness-110 active:scale-95"
+                                            style={{
+                                              background: "var(--bg-surface)",
+                                              color: "var(--accent)",
+                                              border: "1px solid var(--accent)",
+                                            }}
+                                          >
+                                            +1
+                                          </button>
+                                        )}
+                                        {vr.me && canInteractReactions && (
+                                          <button
+                                            type="button"
+                                            data-testid="reaction-detail-remove-btn"
+                                            title={t("reactionRemoveAllMineTitle")}
+                                            aria-label={t("reactionRemoveAllMineTitle")}
+                                            onClick={handleRemoveOwnReactions}
+                                            className="hover-surface inline-flex h-6 w-6 items-center justify-center rounded-full transition active:scale-95"
+                                            style={{
+                                              background: "var(--bg-surface)",
+                                              color: "var(--text-secondary)",
+                                              border: "1px solid var(--border-subtle)",
+                                            }}
+                                          >
+                                            <X className="h-3 w-3" />
+                                          </button>
+                                        )}
+                                        {!vr.me && canInteractReactions && (
+                                          <button
+                                            type="button"
+                                            title={t("reactWithTitle", { emoji: vr.emoji })}
+                                            aria-label={t("reactWithTitle", { emoji: vr.emoji })}
+                                            onClick={() => handlePickReaction(vr.emoji)}
+                                            className="hover-surface inline-flex h-6 w-6 items-center justify-center rounded-full transition active:scale-95"
+                                            style={{
+                                              background: "var(--bg-surface)",
+                                              color: "var(--text-secondary)",
+                                              border: "1px solid var(--border-subtle)",
+                                            }}
+                                          >
+                                            <Plus className="h-3 w-3" />
+                                          </button>
                                         )}
                                       </div>
                                     </div>
-                                    <div className="flex shrink-0 items-center gap-1.5">
-                                      {vr.me && canInteractReactions && onTapReaction && (
-                                        <button
-                                          type="button"
-                                          data-testid="reaction-detail-tap-btn"
-                                          title={t("reactionTapPlusOneTitle", {
-                                            emoji: vr.emoji,
-                                          })}
-                                          aria-label={t("reactionTapPlusOneTitle", {
-                                            emoji: vr.emoji,
-                                          })}
-                                          onClick={() => {
-                                            recordRecentReaction(vr.emoji);
-                                            onTapReaction(msg, vr.emoji);
-                                          }}
-                                          className="inline-flex h-6 items-center justify-center rounded-full px-1.5 text-[11px] font-bold tabular-nums transition hover:brightness-110 active:scale-95"
-                                          style={{
-                                            background: "var(--bg-surface)",
-                                            color: "var(--accent)",
-                                            border: "1px solid var(--accent)",
-                                          }}
-                                        >
-                                          +1
-                                        </button>
-                                      )}
-                                      {vr.me && canInteractReactions && (
-                                        <button
-                                          type="button"
-                                          data-testid="reaction-detail-remove-btn"
-                                          title={t("reactionRemoveMineLabel")}
-                                          aria-label={t("reactionRemoveMineLabel")}
-                                          onClick={() => onReact(msg, vr.emoji)}
-                                          className="hover-surface inline-flex h-6 w-6 items-center justify-center rounded-full transition active:scale-95"
-                                          style={{
-                                            background: "var(--bg-surface)",
-                                            color: "var(--text-secondary)",
-                                            border: "1px solid var(--border-subtle)",
-                                          }}
-                                        >
-                                          <X className="h-3 w-3" />
-                                        </button>
-                                      )}
-                                      {!vr.me && canInteractReactions && (
-                                        <button
-                                          type="button"
-                                          title={t("reactWithTitle", { emoji: vr.emoji })}
-                                          aria-label={t("reactWithTitle", { emoji: vr.emoji })}
-                                          onClick={() => handlePickReaction(vr.emoji)}
-                                          className="hover-surface inline-flex h-6 w-6 items-center justify-center rounded-full transition active:scale-95"
-                                          style={{
-                                            background: "var(--bg-surface)",
-                                            color: "var(--text-secondary)",
-                                            border: "1px solid var(--border-subtle)",
-                                          }}
-                                        >
-                                          <Plus className="h-3 w-3" />
-                                        </button>
-                                      )}
-                                    </div>
-                                  </div>
-                                ))}
+                                  ))}
                           </div>
                         </div>
                       );

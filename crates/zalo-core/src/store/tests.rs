@@ -1,4 +1,5 @@
 use super::*;
+use crate::chat::ReactionActorSummary;
 
 fn assert_split_v5_encrypted_on_disk(db_path: &Path, forbidden_plaintexts: &[&str]) {
     let (meta_path, hist_path) = split_db_paths_for(db_path);
@@ -4693,11 +4694,24 @@ fn search_messages_supports_korean_substrings_nfd_nfc_choseong_and_vietnamese() 
             vec!["ko-3"]
         );
 
-        let vi_ascii = store.search_messages("nguyen minh da nang", 20).unwrap();
+        let vi_ascii_sender = store.search_messages("nguyen van minh", 20).unwrap();
         assert_eq!(
-            vi_ascii.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+            vi_ascii_sender
+                .iter()
+                .map(|m| m.msg_id.as_str())
+                .collect::<Vec<_>>(),
             vec!["vi-1"]
         );
+        let vi_ascii_text = store.search_messages("da nang bao cao", 20).unwrap();
+        assert_eq!(
+            vi_ascii_text
+                .iter()
+                .map(|m| m.msg_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["vi-1"]
+        );
+        let vi_scattered = store.search_messages("nguyen minh da nang", 20).unwrap();
+        assert!(vi_scattered.is_empty());
         let vi_nfd = store
             .search_messages("Ba\u{0301}o ca\u{0301}o ti\u{0065}\u{0302}\u{0301}n", 20)
             .unwrap();
@@ -10074,6 +10088,80 @@ fn multi_tap_peer_and_cross_device_reactions_preserve_prior_emojis_p1_4() {
     assert_eq!(heart_after_remove.count, 2);
     assert!(!heart_after_remove.me);
 
+    let after_multi = store.tap_reaction("g888", "m-rx-1", "❤️").unwrap().unwrap();
+    let _ = store.tap_reaction("g888", "m-rx-1", "❤️").unwrap().unwrap();
+    let after_second_kind = store.tap_reaction("g888", "m-rx-1", "😆").unwrap().unwrap();
+    assert!(after_multi.reactions.iter().any(|r| r.emoji == "❤️" && r.me));
+    assert_eq!(
+        after_second_kind
+            .reactions
+            .iter()
+            .find(|r| r.emoji == "❤️")
+            .unwrap()
+            .count,
+        4
+    );
+    assert_eq!(
+        after_second_kind
+            .reactions
+            .iter()
+            .find(|r| r.emoji == "😆")
+            .unwrap()
+            .count,
+        1
+    );
+
+    let cleared = store.remove_own_reactions("g888", "m-rx-1").unwrap().unwrap();
+    assert!(!cleared.reactions.iter().any(|r| r.me));
+    assert!(!cleared.reaction_actors.iter().any(|a| a.me));
+    assert_eq!(
+        cleared.reactions.iter().find(|r| r.emoji == "❤️").unwrap().count,
+        2
+    );
+    assert_eq!(
+        cleared.reactions.iter().find(|r| r.emoji == "👍").unwrap().count,
+        1
+    );
+    assert!(cleared.reactions.iter().find(|r| r.emoji == "😆").is_none());
+
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-rx-hist".into(),
+            thread_id: "g888".into(),
+            sender_id: "u2".into(),
+            sender_name: "Peer".into(),
+            text: "Historical reactions".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_700_000_050_000,
+            reactions: vec![ReactionSummary {
+                emoji: "❤️".into(),
+                count: 3,
+                me: true,
+            }],
+            reaction_actors: vec![
+                ReactionActorSummary {
+                    actor_id: "me".into(),
+                    emoji: "❤️".into(),
+                    count: 1,
+                    me: true,
+                },
+                ReactionActorSummary {
+                    actor_id: "u2".into(),
+                    emoji: "❤️".into(),
+                    count: 2,
+                    me: false,
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+    let loaded_hist = store.get_message("g888", "m-rx-hist").unwrap().unwrap();
+    assert_eq!(loaded_hist.reaction_actors.len(), 2);
+    assert!(loaded_hist
+        .reaction_actors
+        .iter()
+        .any(|a| !a.me && a.actor_id == "u2" && a.emoji == "❤️" && a.count == 2));
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -15109,6 +15197,63 @@ fn message_store_and_reader_pool_shrink_memory_safely() {
     assert!(threads.is_empty());
 
     drop(reader);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn search_messages_requires_contiguous_phrase_and_prioritizes_exact_vietnamese_accents() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-phrase-search-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("msg.db")).unwrap();
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t_phrase".into(),
+            title: "Nhóm sản xuất".into(),
+            kind: ThreadKind::Group,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let samples = [
+        ("m_exact_older", "Anh ơi hàng này có không?", 1_000_001),
+        ("m_unaccented_newer", "Anh oi hang nay co khong?", 1_000_005),
+        ("m_scattered_prefix", "Công ty hôm nay không làm tăng ca", 1_000_006),
+        ("m_scattered_gap", "Có việc gấp nên không đi được", 1_000_007),
+        ("m_reversed", "Không có hàng trong kho đâu", 1_000_008),
+    ];
+    for (mid, text, ts) in samples {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: mid.into(),
+                thread_id: "t_phrase".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: text.into(),
+                ts,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    let global_hits = store.search_messages("có không", 20).unwrap();
+    let global_ids: Vec<&str> = global_hits.iter().map(|m| m.msg_id.as_str()).collect();
+    assert_eq!(global_ids, vec!["m_exact_older", "m_unaccented_newer"]);
+
+    let thread_hits = store
+        .search_thread_messages("t_phrase", "có không", None, None, None, None, 20)
+        .unwrap();
+    let thread_ids: Vec<&str> = thread_hits.iter().map(|m| m.msg_id.as_str()).collect();
+    assert_eq!(thread_ids, vec!["m_exact_older", "m_unaccented_newer"]);
+
+    let unaccented_query = store.search_messages("co khong", 20).unwrap();
+    let unaccented_ids: Vec<&str> = unaccented_query.iter().map(|m| m.msg_id.as_str()).collect();
+    assert_eq!(unaccented_ids, vec!["m_unaccented_newer", "m_exact_older"]);
+
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }

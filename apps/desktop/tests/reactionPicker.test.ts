@@ -17,12 +17,16 @@ import {
   REACTION_POPOVER_HOVER_OPEN_DELAY_MS,
   RECENT_REACTIONS_STORAGE_KEY,
   ZALO_NATIVE_REACTION_EMOJIS,
+  canShowHoverReactionTrigger,
   computeHoverReactionBarPlacement,
   computeReactionPopoverPosition,
   exceededHoverDwellThreshold,
   filterReactionEmojis,
+  formatReactionQuickTooltip,
   getDirectHoverReactions,
+  groupReactionActorsByPerson,
   loadRecentReactions,
+  normalizeReactionActors,
   recordRecentReaction,
   shouldToggleCloseReactionPopoverOnClick,
   shouldTriggerBubbleCtrlClickReply,
@@ -267,6 +271,52 @@ test("hover reaction dwell timing and movement threshold prevent accidental flic
 
   assert.equal(exceededHoverDwellThreshold({ x: 100, y: 200 }, { x: 113, y: 200 }), true);
   assert.equal(exceededHoverDwellThreshold({ x: 100, y: 200 }, { x: 110, y: 210 }), true);
+
+  assert.equal(
+    canShowHoverReactionTrigger({
+      isOutgoing: false,
+      selectMode: false,
+      isRecalled: false,
+      hasSendStatus: false,
+    }),
+    true,
+  );
+  assert.equal(
+    canShowHoverReactionTrigger({
+      isOutgoing: true,
+      selectMode: false,
+      isRecalled: false,
+      hasSendStatus: false,
+    }),
+    false,
+  );
+  assert.equal(
+    canShowHoverReactionTrigger({
+      isOutgoing: false,
+      selectMode: true,
+      isRecalled: false,
+      hasSendStatus: false,
+    }),
+    false,
+  );
+  assert.equal(
+    canShowHoverReactionTrigger({
+      isOutgoing: false,
+      selectMode: false,
+      isRecalled: true,
+      hasSendStatus: false,
+    }),
+    false,
+  );
+  assert.equal(
+    canShowHoverReactionTrigger({
+      isOutgoing: false,
+      selectMode: false,
+      isRecalled: false,
+      hasSendStatus: true,
+    }),
+    false,
+  );
 });
 
 test("hover-opened reaction popover timings and click guard prevent accidental immediate close", () => {
@@ -519,5 +569,61 @@ test("computeHoverReactionBarPlacement places 7-emoji bar beside short bubbles a
       pillWidth: 224,
     }),
     { mode: "above-corner", side: "right", offsetPx: 16 },
+  );
+});
+
+test("normalizeReactionActors, groupReactionActorsByPerson, and formatReactionQuickTooltip merge multi-emoji actors cleanly", () => {
+  const normalized = normalizeReactionActors(
+    [
+      { actor_id: "u2", emoji: "❤️", count: 2, me: false },
+      { actor_id: "u2", emoji: "😆", count: 1, me: false },
+      { actor_id: "u1", emoji: "👍", count: 1, me: false },
+      { actor_id: "u-me", emoji: "/-heart", count: 3, me: false },
+      { actor_id: "me", emoji: "🔥", count: 1, me: true },
+    ],
+    "u-me",
+  );
+  const grouped = groupReactionActorsByPerson(normalized);
+  assert.equal(grouped.length, 3);
+  assert.equal(grouped[0].me, true);
+  assert.equal(grouped[0].totalCount, 4);
+  assert.deepEqual(grouped[0].emojis, [
+    { emoji: "❤️", count: 3 },
+    { emoji: "🔥", count: 1 },
+  ]);
+  assert.equal(grouped[1].actor_id, "u2");
+  assert.equal(grouped[1].totalCount, 3);
+  assert.deepEqual(grouped[1].emojis, [
+    { emoji: "❤️", count: 2 },
+    { emoji: "😆", count: 1 },
+  ]);
+  assert.equal(grouped[2].actor_id, "u1");
+  assert.equal(grouped[2].totalCount, 1);
+
+  const summary = summarizeBubbleReactions([
+    { emoji: "❤️", count: 5, me: true },
+    { emoji: "😆", count: 1, me: false },
+    { emoji: "👍", count: 1, me: false },
+    { emoji: "🔥", count: 1, me: true },
+  ]);
+  const names: Record<string, string> = { u1: "Lan", u2: "Minh Anh" };
+  assert.equal(
+    formatReactionQuickTooltip(
+      grouped,
+      summary,
+      (id, me) => (me ? "Bạn" : names[id] || id),
+      (n) => `và ${n} người khác`,
+      2,
+    ),
+    "Bạn, Minh Anh và 1 người khác",
+  );
+  assert.equal(
+    formatReactionQuickTooltip(
+      [],
+      summary,
+      (id, me) => (me ? "Bạn" : id),
+      (n) => `và ${n} người khác`,
+    ),
+    summary.breakdownLabel,
   );
 });

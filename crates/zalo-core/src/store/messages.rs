@@ -1068,10 +1068,26 @@ impl MessageStore {
             cipher.encrypt_opt(&aad, styles_json.as_deref())?
         };
 
+        let enc_reaction_actors = if m.reaction_actors.is_empty() {
+            String::new()
+        } else {
+            let actors_map = summaries_to_reaction_actors_map(&m.reaction_actors);
+            if actors_map.is_empty() {
+                String::new()
+            } else {
+                let aj = serde_json::to_string(&actors_map).unwrap_or_default();
+                if aj.is_empty() || aj == "{}" {
+                    String::new()
+                } else {
+                    cipher.encrypt_str(&aad, &aj)?
+                }
+            }
+        };
+
         let mut upsert_stmt = tx.prepare_cached(
             r#"
-            INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, text_norm, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, updated_ts, index_mask, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, text_styles_json, ttl_ms)
-            VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19, ?22, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
+            INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, text_norm, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, updated_ts, index_mask, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19, ?22, ?24, ?25, ?26, ?27, ?28, ?33, ?29, ?30)
             ON CONFLICT(thread_id, msg_id) DO UPDATE SET
                 text = CASE
                     WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?20 = 1 OR ?32 = 1 THEN messages.text
@@ -1101,6 +1117,11 @@ impl MessageStore {
                 reactions_json = CASE
                     WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?16 = 1 THEN messages.reactions_json
                     ELSE excluded.reactions_json
+                END,
+                reaction_actors_json = CASE
+                    WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?16 = 1 THEN messages.reaction_actors_json
+                    WHEN excluded.reaction_actors_json != '' AND (messages.reaction_actors_json = '' OR ?18 = 1) THEN excluded.reaction_actors_json
+                    ELSE messages.reaction_actors_json
                 END,
                 cli_msg_id = CASE WHEN excluded.cli_msg_id != '' THEN excluded.cli_msg_id ELSE messages.cli_msg_id END,
                 attachment_url = CASE
@@ -1185,6 +1206,7 @@ impl MessageStore {
             m.ttl_ms.max(0),
             incoming_special_card_flag,
             preserve_special_card_flag,
+            enc_reaction_actors,
         ])?;
         drop(upsert_stmt);
         fts_upsert_row_in_tx(tx, &m.thread_id, &m.msg_id, ts, &sender_norm, &fts_text_norm)?;
@@ -3503,17 +3525,34 @@ impl MessageStore {
                             }
                         }
                     }
-                } else if let Some(pos) = msg.reactions.iter().position(|r| {
-                    r.me && canonical_emoji
-                        .as_deref()
-                        .is_none_or(|target| r.emoji == target)
-                }) {
-                    msg.reactions[pos].me = false;
-                    msg.reactions[pos].count = msg.reactions[pos].count.saturating_sub(1);
-                    if msg.reactions[pos].count == 0 {
-                        msg.reactions.remove(pos);
+                }
+                if canonical_emoji.is_none() {
+                    let mut idx = 0;
+                    while idx < msg.reactions.len() {
+                        if msg.reactions[idx].me {
+                            msg.reactions[idx].me = false;
+                            msg.reactions[idx].count = msg.reactions[idx].count.saturating_sub(1);
+                            changed = true;
+                            if msg.reactions[idx].count == 0 {
+                                msg.reactions.remove(idx);
+                                continue;
+                            }
+                        }
+                        idx += 1;
                     }
-                    changed = true;
+                } else if removed_entries.is_empty() {
+                    if let Some(pos) = msg.reactions.iter().position(|r| {
+                        r.me && canonical_emoji
+                            .as_deref()
+                            .is_none_or(|target| r.emoji == target)
+                    }) {
+                        msg.reactions[pos].me = false;
+                        msg.reactions[pos].count = msg.reactions[pos].count.saturating_sub(1);
+                        if msg.reactions[pos].count == 0 {
+                            msg.reactions.remove(pos);
+                        }
+                        changed = true;
+                    }
                 }
             } else {
                 let removed_entries: Vec<(String, u32)> = if let Some(ref ak) = actor_key {
@@ -3805,6 +3844,27 @@ impl MessageStore {
             false,
             None,
             true,
+        )
+    }
+
+    pub fn remove_own_reactions(
+        &mut self,
+        thread_id: &str,
+        msg_id: &str,
+    ) -> Result<Option<MessageDto>> {
+        let Some(msg) = self.get_message_by_ids(thread_id, msg_id, None)? else {
+            return Ok(None);
+        };
+        self.apply_reaction_event_with_count(
+            &msg.thread_id,
+            &msg.msg_id,
+            msg.cli_msg_id.as_deref(),
+            None,
+            None,
+            true,
+            true,
+            None,
+            false,
         )
     }
 
@@ -4960,6 +5020,21 @@ impl MessageStore {
                 self.cipher.encrypt_str(&aad, thumb_plain)?
             };
             let enc_styles = self.cipher.encrypt_opt(&aad, styles_json.as_deref())?;
+            let enc_reaction_actors = if m.reaction_actors.is_empty() {
+                String::new()
+            } else {
+                let actors_map = summaries_to_reaction_actors_map(&m.reaction_actors);
+                if actors_map.is_empty() {
+                    String::new()
+                } else {
+                    let aj = serde_json::to_string(&actors_map).unwrap_or_default();
+                    if aj.is_empty() || aj == "{}" {
+                        String::new()
+                    } else {
+                        self.cipher.encrypt_str(&aad, &aj)?
+                    }
+                }
+            };
 
             tx.prepare_cached(
                 "INSERT INTO messages (
@@ -4971,7 +5046,7 @@ impl MessageStore {
                  )
                  VALUES (
                      ?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                     0, ?16, ?17, ?18, ?19, ?20, ?21, '', ?22, ?23
+                     0, ?16, ?17, ?18, ?19, ?20, ?21, ?24, ?22, ?23
                  )",
             )?
             .execute(params![
@@ -4998,6 +5073,7 @@ impl MessageStore {
                 enc_thumb,
                 enc_styles,
                 m.ttl_ms.max(0),
+                enc_reaction_actors,
             ])?;
 
             let fts_text_norm = if m.is_recalled {

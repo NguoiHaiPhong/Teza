@@ -1011,6 +1011,20 @@ textarea {
     0 4px 12px -2px rgba(0, 0, 0, 0.22);
 }
 
+.teza-lightbox-ocr-text {
+  fill: transparent;
+  cursor: text;
+  pointer-events: auto;
+  user-select: text;
+  -webkit-user-select: text;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+.teza-lightbox-ocr-text::selection {
+  fill: transparent;
+  background: rgba(0, 145, 255, 0.38);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .buzz-shaking,
   .notify-buzz-shaking,

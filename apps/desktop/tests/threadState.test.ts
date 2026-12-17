@@ -6,6 +6,8 @@ import {
   QUICK_REACTION_EMOJIS,
   applyOpenThreadSearchState,
   applyOptimisticReaction,
+  applyOptimisticRemoveOwnReactions,
+  applyOptimisticTapReaction,
   applyPollUpdateToMessages,
   applyThreadReadSync,
   bumpThreadList,
@@ -1677,4 +1679,44 @@ test("upsertMsg deduplicates optimistic rem-* reminder against real server remin
   assert.equal(order2.length, 1);
   assert.equal(order2[0].msg_id, "8012345678955");
   assert.ok(order2[0].attachment_name?.includes(`"repeat":1`));
+});
+
+test("applyOptimisticTapReaction stacks same emoji and supports multiple emoji types while applyOptimisticRemoveOwnReactions clears only self", () => {
+  let state: {
+    reactions: Array<{ emoji: string; count: number; me: boolean }>;
+    reaction_actors: Array<{ actor_id: string; emoji: string; count: number; me: boolean }>;
+  } = {
+    reactions: [{ emoji: "❤️", count: 2, me: false }],
+    reaction_actors: [{ actor_id: "u-peer", emoji: "❤️", count: 2, me: false }],
+  };
+
+  state = applyOptimisticTapReaction(state, "❤️", "u-me");
+  state = applyOptimisticTapReaction(state, "❤️", "u-me");
+  state = applyOptimisticTapReaction(state, "😆", "u-me");
+
+  assert.deepEqual(state.reactions, [
+    { emoji: "❤️", count: 4, me: true },
+    { emoji: "😆", count: 1, me: true },
+  ]);
+  assert.deepEqual(state.reaction_actors, [
+    { actor_id: "u-peer", emoji: "❤️", count: 2, me: false },
+    { actor_id: "me", emoji: "❤️", count: 2, me: true },
+    { actor_id: "me", emoji: "😆", count: 1, me: true },
+  ]);
+
+  const cleared = applyOptimisticRemoveOwnReactions(state, "u-me");
+  assert.deepEqual(cleared.reactions, [{ emoji: "❤️", count: 2, me: false }]);
+  assert.deepEqual(cleared.reaction_actors, [
+    { actor_id: "u-peer", emoji: "❤️", count: 2, me: false },
+  ]);
+
+  const legacyCleared = applyOptimisticRemoveOwnReactions({
+    reactions: [
+      { emoji: "❤️", count: 2, me: true },
+      { emoji: "👍", count: 1, me: true },
+    ],
+    reaction_actors: [],
+  });
+  assert.deepEqual(legacyCleared.reactions, [{ emoji: "❤️", count: 1, me: false }]);
+  assert.deepEqual(legacyCleared.reaction_actors, []);
 });

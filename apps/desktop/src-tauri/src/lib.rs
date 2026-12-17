@@ -337,6 +337,7 @@ pub fn run() {
             commands::chat::message_send_link,
             commands::chat::typing_send,
             commands::chat::message_tap_reaction,
+            commands::chat::message_remove_reactions,
             commands::chat::messages_search_thread,
             commands::chat::thread_fetch_media_store,
             commands::chat::stickers_list,

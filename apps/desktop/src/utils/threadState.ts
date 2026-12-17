@@ -1,4 +1,11 @@
-import type { ChatFolderDto, MessageDto, PollDto, ReactionSummary, ThreadDto } from "../types.ts";
+import type {
+  ChatFolderDto,
+  MessageDto,
+  PollDto,
+  ReactionActorSummary,
+  ReactionSummary,
+  ThreadDto,
+} from "../types.ts";
 import type { UiLanguage } from "../i18n/types.ts";
 import { uiLanguageToLocale } from "../i18n/types.ts";
 import { isThreadCurrentlyMuted } from "./notifyPrefs.ts";
@@ -1307,6 +1314,102 @@ export function applyOptimisticReaction(
     }
   }
   return list.filter((r) => r.count > 0);
+}
+
+export function applyOptimisticTapReaction(
+  msg: Pick<MessageDto, "reactions" | "reaction_actors">,
+  rawEmoji: string,
+  currentUserId?: string,
+): { reactions: ReactionSummary[]; reaction_actors: ReactionActorSummary[] } {
+  const reactions = normalizeReactions(msg.reactions).map((r) => ({ ...r }));
+  const actors = (msg.reaction_actors ?? []).map((a) => ({ ...a }));
+  const target = normalizeReactionEmoji(rawEmoji);
+  if (!target) {
+    return { reactions, reaction_actors: actors };
+  }
+
+  const isMyActor = (a: ReactionActorSummary) =>
+    Boolean(a.me) ||
+    a.actor_id === "me" ||
+    Boolean(currentUserId && a.actor_id === currentUserId);
+
+  const myActorIdx = actors.findIndex(
+    (a) => isMyActor(a) && normalizeReactionEmoji(a.emoji) === target,
+  );
+  const existingReaction = reactions.find((r) => r.emoji === target);
+  const prevMine =
+    myActorIdx >= 0
+      ? Math.max(0, actors[myActorIdx].count)
+      : existingReaction?.me
+        ? 1
+        : 0;
+  const nextMine = Math.min(99, prevMine + 1);
+  const delta = nextMine - prevMine;
+
+  if (delta > 0) {
+    if (existingReaction) {
+      existingReaction.count = Math.min(999, existingReaction.count + delta);
+      existingReaction.me = true;
+    } else {
+      reactions.push({ emoji: target, count: delta, me: true });
+    }
+    if (myActorIdx >= 0) {
+      actors[myActorIdx] = {
+        ...actors[myActorIdx],
+        emoji: target,
+        count: nextMine,
+        me: true,
+      };
+    } else {
+      actors.push({
+        actor_id: "me",
+        emoji: target,
+        count: nextMine,
+        me: true,
+      });
+    }
+  }
+
+  return { reactions, reaction_actors: actors };
+}
+
+export function applyOptimisticRemoveOwnReactions(
+  msg: Pick<MessageDto, "reactions" | "reaction_actors">,
+  currentUserId?: string,
+): { reactions: ReactionSummary[]; reaction_actors: ReactionActorSummary[] } {
+  const reactions = normalizeReactions(msg.reactions).map((r) => ({ ...r }));
+  const rawActors = (msg.reaction_actors ?? []).map((a) => ({ ...a }));
+  const isMyActor = (a: ReactionActorSummary) =>
+    Boolean(a.me) ||
+    a.actor_id === "me" ||
+    Boolean(currentUserId && a.actor_id === currentUserId);
+
+  const myCountsByEmoji = new Map<string, number>();
+  const keptActors: ReactionActorSummary[] = [];
+  for (const a of rawActors) {
+    const canon = normalizeReactionEmoji(a.emoji);
+    if (!canon || a.count <= 0) continue;
+    if (isMyActor(a)) {
+      myCountsByEmoji.set(canon, (myCountsByEmoji.get(canon) ?? 0) + a.count);
+    } else {
+      keptActors.push({ ...a, emoji: canon });
+    }
+  }
+
+  const nextReactions: ReactionSummary[] = [];
+  for (const r of reactions) {
+    const sub = myCountsByEmoji.get(r.emoji) ?? (r.me ? 1 : 0);
+    const nextCount = Math.max(0, r.count - sub);
+    if (nextCount > 0) {
+      nextReactions.push({
+        emoji: r.emoji,
+        count: nextCount,
+        me: false,
+      });
+    }
+  }
+
+  return { reactions: nextReactions, reaction_actors: keptActors };
 }
 
 export function reconcileUpdatedMessage(

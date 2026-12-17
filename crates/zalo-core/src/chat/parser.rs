@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use crate::chat::{
     sanitize_text_styles, BoardUpdatedDto, MessageDto, MessageMention, PollDto, PollOptionDto,
-    PresenceUpdatedDto, QuickMessageItemDto, QuoteRef, ReactionSummary, TextStyleSpanDto,
-    ThreadDto, ThreadKind, TypingEventDto,
+    PresenceUpdatedDto, QuickMessageItemDto, QuoteRef, ReactionActorSummary, ReactionSummary,
+    TextStyleSpanDto, ThreadDto, ThreadKind, TypingEventDto,
 };
 use crate::socket::{
     WsEvent, CMD_AUTHEN, CMD_CLEAR_UNREAD_1_1, CMD_CLEAR_UNREAD_GROUP, CMD_CTRL_ACTION,
@@ -4491,9 +4491,36 @@ fn reaction_entry_count(r: &Value) -> u32 {
     1
 }
 
-fn extract_reactions(it: &Value, my_uid: &str) -> Vec<ReactionSummary> {
+fn extract_reactions_with_actors(
+    it: &Value,
+    my_uid: &str,
+) -> (Vec<ReactionSummary>, Vec<ReactionActorSummary>) {
     let mut map: std::collections::BTreeMap<String, (u32, bool)> =
         std::collections::BTreeMap::new();
+    let mut actors: std::collections::BTreeMap<(String, String), (u32, bool)> =
+        std::collections::BTreeMap::new();
+    let push_actor = |actors: &mut std::collections::BTreeMap<(String, String), (u32, bool)>,
+                      raw_uid: &str,
+                      emoji: &str,
+                      cnt: u32,
+                      my_uid: &str| {
+        let clean = raw_uid.trim();
+        let clean = clean.split('_').next().unwrap_or(clean).trim();
+        if clean.is_empty() {
+            return;
+        }
+        let is_me = is_self_reaction_uid(clean, my_uid);
+        let actor_id = if is_me {
+            "me".to_string()
+        } else {
+            clean.to_string()
+        };
+        let entry = actors
+            .entry((actor_id, emoji.to_string()))
+            .or_insert((0, is_me));
+        entry.0 = entry.0.saturating_add(cnt.max(1)).min(999);
+        entry.1 |= is_me;
+    };
     for key in ["reactions", "reacts", "reactionList", "react"] {
         let Some(raw) = it.get(key) else {
             continue;
@@ -4517,14 +4544,69 @@ fn extract_reactions(it: &Value, my_uid: &str) -> Vec<ReactionSummary> {
             };
             let count = reaction_entry_count(r);
             let is_me = reaction_entry_is_me(r, my_uid);
-            let entry = map.entry(e).or_insert((0, false));
+            let entry = map.entry(e.clone()).or_insert((0, false));
             entry.0 += count;
             entry.1 |= is_me;
+
+            let mut recorded_actor = false;
+            if let Some(users) = r.get("rUsers").and_then(Value::as_array) {
+                for u in users {
+                    if let Some(uid) = pick_str(u, &["uid", "uidFrom", "userId", "id"]) {
+                        let u_cnt = u
+                            .get("total")
+                            .or_else(|| u.get("count"))
+                            .or_else(|| u.get("rCount"))
+                            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
+                            .map(|n| (n as u32).max(1))
+                            .unwrap_or(1);
+                        push_actor(&mut actors, &uid, &e, u_cnt, my_uid);
+                        recorded_actor = true;
+                    }
+                }
+            }
+            if !recorded_actor {
+                if let Some(uids) = r.get("uids").and_then(Value::as_array) {
+                    for u in uids {
+                        let uid_str = u
+                            .as_str()
+                            .map(str::to_string)
+                            .or_else(|| u.as_i64().map(|n| n.to_string()));
+                        if let Some(uid) = uid_str {
+                            push_actor(&mut actors, &uid, &e, 1, my_uid);
+                            recorded_actor = true;
+                        }
+                    }
+                }
+            }
+            if !recorded_actor {
+                if let Some(uid) =
+                    pick_str(r, &["uid", "uidFrom", "fromUid", "userId", "ownerId", "id"])
+                {
+                    push_actor(&mut actors, &uid, &e, count, my_uid);
+                    recorded_actor = true;
+                }
+            }
+            if !recorded_actor && is_me {
+                let entry = actors.entry(("me".to_string(), e)).or_insert((0, true));
+                entry.0 = entry.0.saturating_add(1).min(999);
+                entry.1 = true;
+            }
         }
     }
-    map.into_iter()
+    let summaries = map
+        .into_iter()
         .map(|(emoji, (count, me))| ReactionSummary { emoji, count, me })
-        .collect()
+        .collect();
+    let actor_summaries = actors
+        .into_iter()
+        .map(|((actor_id, emoji), (count, me))| ReactionActorSummary {
+            actor_id,
+            emoji,
+            count,
+            me,
+        })
+        .collect();
+    (summaries, actor_summaries)
 }
 
 pub fn extract_thread_id(
@@ -5683,6 +5765,7 @@ pub fn parse_chat_message(
         .unwrap_or(0);
 
     if !is_tombstone && is_e2ee_message_payload(it, &msg_type) {
+        let (reactions, reaction_actors) = extract_reactions_with_actors(it, my_uid);
         return Some(MessageDto {
             msg_id,
             cli_msg_id,
@@ -5696,7 +5779,7 @@ pub fn parse_chat_message(
             is_recalled: false,
             is_pinned: false,
             quote: None,
-            reactions: extract_reactions(it, my_uid),
+            reactions,
             attachment_url: None,
             attachment_name: None,
             mentions: Vec::new(),
@@ -5704,7 +5787,7 @@ pub fn parse_chat_message(
             urgency: 0,
             duration_ms: None,
             thumb_url: None,
-            reaction_actors: Vec::new(),
+            reaction_actors,
             text_styles: None,
             ttl_ms,
             saved_path: None,
@@ -5739,6 +5822,7 @@ pub fn parse_chat_message(
         extract_text_styles(it, raw_content, &text)
     };
 
+    let (reactions, reaction_actors) = extract_reactions_with_actors(it, my_uid);
     Some(MessageDto {
         msg_id,
         cli_msg_id,
@@ -5752,7 +5836,7 @@ pub fn parse_chat_message(
         is_recalled: is_tombstone,
         is_pinned: false,
         quote,
-        reactions: extract_reactions(it, my_uid),
+        reactions,
         attachment_url,
         attachment_name,
         mentions,
@@ -5760,7 +5844,7 @@ pub fn parse_chat_message(
         urgency,
         duration_ms,
         thumb_url,
-        reaction_actors: Vec::new(),
+        reaction_actors,
         text_styles,
         ttl_ms,
         saved_path: None,
@@ -9330,6 +9414,55 @@ mod tests {
         let heart = msg.reactions.iter().find(|r| r.emoji == "❤️").unwrap();
         assert_eq!(heart.count, 2);
         assert!(!heart.me);
+
+        assert_eq!(msg.reaction_actors.len(), 3);
+        let me_like = msg
+            .reaction_actors
+            .iter()
+            .find(|a| a.me && a.emoji == "👍")
+            .unwrap();
+        assert_eq!(me_like.actor_id, "me");
+        assert_eq!(me_like.count, 1);
+        let peer_like = msg
+            .reaction_actors
+            .iter()
+            .find(|a| !a.me && a.actor_id == "111" && a.emoji == "👍")
+            .unwrap();
+        assert_eq!(peer_like.count, 1);
+        let peer_heart = msg
+            .reaction_actors
+            .iter()
+            .find(|a| !a.me && a.actor_id == "222" && a.emoji == "❤️")
+            .unwrap();
+        assert_eq!(peer_heart.count, 2);
+
+        let rusers_val = json!({
+            "msgId": "m2b",
+            "uidFrom": "999",
+            "idTo": "456",
+            "content": "rusers",
+            "ts": 1_700_000_002,
+            "reactions": [
+                {
+                    "rIcon": ":>",
+                    "total": 4,
+                    "rUsers": [
+                        { "uid": "456", "total": 3 },
+                        { "uid": "333", "count": 1 }
+                    ]
+                }
+            ]
+        });
+        let msg2 = parse_chat_message(&rusers_val, None, "456", "", false).unwrap();
+        assert_eq!(msg2.reaction_actors.len(), 2);
+        assert!(msg2
+            .reaction_actors
+            .iter()
+            .any(|a| a.me && a.actor_id == "me" && a.emoji == "😆" && a.count == 3));
+        assert!(msg2
+            .reaction_actors
+            .iter()
+            .any(|a| !a.me && a.actor_id == "333" && a.emoji == "😆" && a.count == 1));
     }
 
     #[test]

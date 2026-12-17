@@ -1,4 +1,4 @@
-import type { ReactionSummary } from "../types.ts";
+import type { ReactionActorSummary, ReactionSummary } from "../types.ts";
 import { EMOJI_CATEGORIES, searchEmojis } from "./emojiCatalog.ts";
 import { normalizeReactionEmoji, normalizeReactions } from "./threadState.ts";
 
@@ -314,6 +314,136 @@ export function summarizeBubbleReactions(
   };
 }
 
+export interface NormalizedReactionActor {
+  actor_id: string;
+  emoji: string;
+  count: number;
+  me: boolean;
+  order: number;
+}
+
+export function normalizeReactionActors(
+  raw: readonly ReactionActorSummary[] | null | undefined,
+  currentUserId?: string,
+): NormalizedReactionActor[] {
+  if (!raw || raw.length === 0) return [];
+  const merged = new Map<string, NormalizedReactionActor>();
+  let order = 0;
+  for (const actor of raw) {
+    if (!actor || actor.count <= 0) continue;
+    const emoji = normalizeReactionEmoji(actor.emoji);
+    if (!emoji) continue;
+    const isMe =
+      Boolean(actor.me) ||
+      actor.actor_id === "me" ||
+      Boolean(currentUserId && actor.actor_id === currentUserId);
+    const canonicalActorId = isMe ? "me" : actor.actor_id;
+    const key = `${canonicalActorId}\u0000${emoji}`;
+    const existing = merged.get(key);
+    if (existing) {
+      existing.count += actor.count;
+      existing.me = existing.me || isMe;
+    } else {
+      merged.set(key, {
+        actor_id: canonicalActorId,
+        emoji,
+        count: actor.count,
+        me: isMe,
+        order: order++,
+      });
+    }
+  }
+  return [...merged.values()].sort((a, b) => {
+    if (a.me !== b.me) return a.me ? -1 : 1;
+    if (b.count !== a.count) return b.count - a.count;
+    return a.order - b.order;
+  });
+}
+
+export interface GroupedReactionPerson {
+  actor_id: string;
+  me: boolean;
+  emojis: Array<{ emoji: string; count: number }>;
+  totalCount: number;
+  order: number;
+}
+
+export function groupReactionActorsByPerson(
+  actors: readonly NormalizedReactionActor[],
+): GroupedReactionPerson[] {
+  if (!actors || actors.length === 0) return [];
+  const byPerson = new Map<
+    string,
+    {
+      actor_id: string;
+      me: boolean;
+      emojiMap: Map<string, { emoji: string; count: number; order: number }>;
+      totalCount: number;
+      order: number;
+    }
+  >();
+  for (const a of actors) {
+    const key = a.me ? "__me__" : a.actor_id;
+    let person = byPerson.get(key);
+    if (!person) {
+      person = {
+        actor_id: a.me ? "me" : a.actor_id,
+        me: a.me,
+        emojiMap: new Map(),
+        totalCount: 0,
+        order: a.order,
+      };
+      byPerson.set(key, person);
+    }
+    const prev = person.emojiMap.get(a.emoji);
+    if (prev) {
+      prev.count += a.count;
+    } else {
+      person.emojiMap.set(a.emoji, { emoji: a.emoji, count: a.count, order: a.order });
+    }
+    person.totalCount += a.count;
+  }
+  return [...byPerson.values()]
+    .map((p) => ({
+      actor_id: p.actor_id,
+      me: p.me,
+      emojis: [...p.emojiMap.values()]
+        .sort((a, b) => b.count - a.count || a.order - b.order)
+        .map(({ emoji, count }) => ({ emoji, count })),
+      totalCount: p.totalCount,
+      order: p.order,
+    }))
+    .sort((a, b) => {
+      if (a.me !== b.me) return a.me ? -1 : 1;
+      if (b.totalCount !== a.totalCount) return b.totalCount - a.totalCount;
+      return a.order - b.order;
+    });
+}
+
+export function formatReactionQuickTooltip(
+  people: readonly GroupedReactionPerson[],
+  summary: BubbleReactionSummary,
+  resolveName: (actorId: string, me: boolean) => string,
+  formatMore: (extraCount: number) => string,
+  maxNames = 5,
+): string {
+  if (!people || people.length === 0) {
+    return summary.breakdownLabel;
+  }
+  const names = people
+    .map((p) => resolveName(p.actor_id, p.me).trim())
+    .filter((n) => n.length > 0);
+  if (names.length === 0) {
+    return summary.breakdownLabel;
+  }
+  if (names.length <= maxNames) {
+    return names.join(", ");
+  }
+  const shown = names.slice(0, maxNames).join(", ");
+  const extra = names.length - maxNames;
+  return `${shown} ${formatMore(extra)}`;
+}
+
 export function buildExtendedReactionCatalog(): string[] {
   const nativeSet = new Set<string>(ZALO_NATIVE_REACTION_EMOJIS);
   const seen = new Set<string>();
@@ -559,6 +689,17 @@ export function shouldTriggerBubbleDoubleClickReply(
     return false;
   }
   return params.isRowBackground;
+}
+
+export interface HoverReactionTriggerParams {
+  isOutgoing: boolean;
+  selectMode: boolean;
+  isRecalled: boolean;
+  hasSendStatus: boolean;
+}
+
+export function canShowHoverReactionTrigger(params: HoverReactionTriggerParams): boolean {
+  return !params.isOutgoing && !params.selectMode && !params.isRecalled && !params.hasSendStatus;
 }
 
 export function shouldTriggerBubbleCtrlClickReply(

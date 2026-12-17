@@ -5,6 +5,7 @@ import { useI18n } from "../i18n";
 import type { MessageDto, ThreadDto } from "../types";
 import { buildThreadSearchHaystack, formatDisplayNameWithOriginal } from "../utils/contactsHelpers";
 import {
+  buildHighlightedSearchSnippet,
   compareThreadSearchRank,
   isImeComposingEvent,
   normalizeSearchEpochMs,
@@ -109,13 +110,8 @@ export function QuickSearchModal({
         th.original_name ? scoreSearchMatch(th.original_name, trimmedQuery) : 0,
         scoreSearchMatch(haystack, trimmedQuery),
       );
-      const previewScore =
-        !th.is_hidden && titleScore === 0
-          ? scoreSearchMatch(th.last_preview || "", trimmedQuery) * 0.5
-          : 0;
-      const best = Math.max(titleScore, previewScore);
-      if (best > 0) {
-        scored.push({ th, score: best, titleMatched: titleScore > 0 });
+      if (titleScore > 0) {
+        scored.push({ th, score: titleScore, titleMatched: true });
       }
     }
     scored.sort((a, b) =>
@@ -683,7 +679,32 @@ export function QuickSearchModal({
                         {formatResultTime(m.ts, locale)}
                       </span>
                     </div>
-                    <span className="truncate text-[15px]">{formatTezaAppPreview(m.text)}</span>
+                    <span className="truncate text-[15px]">
+                      {(() => {
+                        const previewText = formatTezaAppPreview(m.text);
+                        const snippet = buildHighlightedSearchSnippet(
+                          previewText,
+                          trimmedQuery,
+                          110,
+                        );
+                        if (!snippet) return previewText;
+                        return (
+                          <>
+                            {snippet.before}
+                            <mark
+                              className="rounded-xs px-0.5 font-semibold"
+                              style={{
+                                background: "var(--accent-soft)",
+                                color: "var(--accent)",
+                              }}
+                            >
+                              {snippet.match}
+                            </mark>
+                            {snippet.after}
+                          </>
+                        );
+                      })()}
+                    </span>
                   </button>
                 );
               })}

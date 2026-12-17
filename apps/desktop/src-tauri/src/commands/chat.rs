@@ -4827,18 +4827,21 @@ pub(crate) async fn message_react(
         }
     }
     let mut store = state.store.lock().await;
-    let updated = store
-        .apply_reaction_event(
+    let updated = if remove {
+        store.remove_own_reactions(&msg.thread_id, &msg.msg_id)
+    } else {
+        store.apply_reaction_event(
             &msg.thread_id,
             &msg.msg_id,
             msg.cli_msg_id.as_deref(),
             None,
             Some(&canonical_emoji),
             true,
-            remove,
+            false,
         )
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Không cập nhật được cảm xúc".to_string())?;
+    }
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "Không cập nhật được cảm xúc".to_string())?;
     drop(store);
     state.gdrive.notify_sync();
     let _ = app.emit("core://message-updated", &updated);
@@ -5562,6 +5565,89 @@ pub(crate) async fn message_tap_reaction(
     let mut store = state.store.lock().await;
     let updated = store
         .tap_reaction(&msg.thread_id, &msg.msg_id, &canonical_emoji)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Không cập nhật được cảm xúc".to_string())?;
+    drop(store);
+    state.gdrive.notify_sync();
+    let _ = app.emit("core://message-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub(crate) async fn message_remove_reactions(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    msg_id: String,
+) -> Result<MessageDto, String> {
+    let (kind, msg) = {
+        let store = state.store.lock().await;
+        let msg = store
+            .get_message_by_ids(&thread_id, &msg_id, None)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Không tìm thấy tin nhắn".to_string())?;
+        let kind = store
+            .get_thread_kind(&msg.thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct);
+        (kind, msg)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if sess_snapshot.is_authenticated() {
+        let client_id = messaging::next_reaction_client_id();
+        let client_id_str = client_id.to_string();
+        state.record_own_reaction_cli_id(&client_id_str);
+        state.record_pending_own_reaction(&msg.thread_id, &msg.msg_id, "", true);
+        if crate::diag::enabled() {
+            crate::diag::log_line(
+                "react-send",
+                &format!(
+                    "cmd=message_remove_reactions msg_id={} cli_msg_id={:?} client_id={} remove=true",
+                    msg.msg_id, msg.cli_msg_id, client_id
+                ),
+            );
+        }
+        match messaging::send_reaction_using_client_id(
+            &sess_snapshot,
+            &msg.thread_id,
+            kind,
+            &msg,
+            "",
+            true,
+            client_id,
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(e) => {
+                state.forget_own_reaction_cli_id(&client_id_str);
+                state.forget_pending_own_reaction(&msg.thread_id, &msg.msg_id, "", true);
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Bỏ cảm xúc thất bại: {e}"));
+            }
+        }
+    }
+    let mut store = state.store.lock().await;
+    let updated = store
+        .remove_own_reactions(&msg.thread_id, &msg.msg_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Không cập nhật được cảm xúc".to_string())?;
     drop(store);

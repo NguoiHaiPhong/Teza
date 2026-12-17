@@ -1,4 +1,14 @@
-import type { Dispatch, MutableRefObject, ReactNode, RefObject, SetStateAction } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type MutableRefObject,
+  type ReactNode,
+  type RefObject,
+  type SetStateAction,
+} from "react";
 import {
   AlertCircle,
   Archive,
@@ -11,6 +21,7 @@ import {
   Link2,
   Loader2,
   Lock,
+  MessageSquareText,
   Pin,
   RefreshCw,
   Search,
@@ -31,6 +42,7 @@ import type {
   ChatFolderDto,
   FolderFilter,
   LocalMediaRelinkProgressDto,
+  MessageDto,
   PhoneSyncStatusDto,
   ThreadDto,
 } from "../types";
@@ -40,7 +52,14 @@ import { resolveClearCategoryTarget } from "../utils/folderCategoryBar";
 import { isThreadCurrentlyMuted } from "../utils/notifyPrefs";
 import { summarizeThreadOutbox, type OutboxByThread } from "../utils/outboxState";
 import { extractZaloGroupInviteLink } from "../utils/qrSvg";
-import { isImeComposingEvent } from "../utils/searchNormalize";
+import {
+  shouldIncludeRecalledInSearch,
+  type RecalledMessageDisplayMode,
+} from "../utils/recalledDisplay";
+import {
+  buildHighlightedSearchSnippet,
+  isImeComposingEvent,
+} from "../utils/searchNormalize";
 import { formatTezaAppPreview } from "../utils/tezaAppMessage";
 import {
   formatThreadTime,
@@ -90,6 +109,9 @@ export interface ThreadSidebarProps {
   setFolderMenu: Dispatch<SetStateAction<{ folder: ChatFolderDto; x: number; y: number } | null>>;
   filterText: string;
   setFilterText: Dispatch<SetStateAction<string>>;
+  searchInputRef: RefObject<HTMLInputElement | null>;
+  recalledDisplayMode: RecalledMessageDisplayMode;
+  onSelectSearchMessage: (msg: MessageDto) => void;
   setQuickSearchOpen: Dispatch<SetStateAction<boolean>>;
   setFindUserInitialPhone: Dispatch<SetStateAction<string>>;
   setFindUserOpen: Dispatch<SetStateAction<boolean>>;
@@ -178,6 +200,9 @@ export function ThreadSidebar({
   setFolderMenu,
   filterText,
   setFilterText,
+  searchInputRef,
+  recalledDisplayMode,
+  onSelectSearchMessage,
   setQuickSearchOpen,
   setFindUserInitialPhone,
   setFindUserOpen,
@@ -223,6 +248,107 @@ export function ThreadSidebar({
   showError,
 }: ThreadSidebarProps) {
   const { lang, t } = useI18n();
+  const [sidebarMsgHits, setSidebarMsgHits] = useState<MessageDto[]>([]);
+  const [sidebarMsgHitsQuery, setSidebarMsgHitsQuery] = useState("");
+  const [sidebarMsgSearching, setSidebarMsgSearching] = useState(false);
+  const [sidebarThreadsExpanded, setSidebarThreadsExpanded] = useState(false);
+  const [sidebarMessagesLimit, setSidebarMessagesLimit] = useState(12);
+  const [activeSearchMsgKey, setActiveSearchMsgKey] = useState<string | null>(null);
+  const msgSearchSeqRef = useRef(0);
+
+  const trimmedFilter = filterText.trim();
+  const isSidebarMessageSearchActive =
+    trimmedFilter.length > 0 &&
+    !isHiddenListVisible &&
+    !hiddenPinSearchMatched &&
+    layout.mode !== "compact";
+
+  const hiddenThreadIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const th of threads) {
+      if (th.is_hidden) set.add(th.id);
+    }
+    return set;
+  }, [threads]);
+
+  const threadByIdMap = useMemo(() => {
+    const map = new Map<string, ThreadDto>();
+    for (const th of threads) {
+      map.set(th.id, th);
+    }
+    return map;
+  }, [threads]);
+
+  useEffect(() => {
+    setSidebarThreadsExpanded(false);
+    setSidebarMessagesLimit(12);
+    setActiveSearchMsgKey(null);
+  }, [trimmedFilter]);
+
+  useEffect(() => {
+    const seq = ++msgSearchSeqRef.current;
+    if (!isSidebarMessageSearchActive) {
+      setSidebarMsgHits([]);
+      setSidebarMsgHitsQuery("");
+      setSidebarMsgSearching(false);
+      return;
+    }
+    let cancelled = false;
+    setSidebarMsgSearching(true);
+    const excludeRecalled = recalledDisplayMode === "hide";
+    const timer = window.setTimeout(() => {
+      void bridge
+        .searchGlobal(trimmedFilter, { limit: 60, excludeRecalled })
+        .then((hits) => {
+          if (cancelled || msgSearchSeqRef.current !== seq) return;
+          setSidebarMsgHits(hits);
+          setSidebarMsgHitsQuery(trimmedFilter);
+          setSidebarMsgSearching(false);
+        })
+        .catch(() => {
+          if (cancelled || msgSearchSeqRef.current !== seq) return;
+          setSidebarMsgHits([]);
+          setSidebarMsgHitsQuery(trimmedFilter);
+          setSidebarMsgSearching(false);
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isSidebarMessageSearchActive, trimmedFilter, recalledDisplayMode]);
+
+  const freshSidebarMsgHits = useMemo(() => {
+    if (!isSidebarMessageSearchActive || sidebarMsgHitsQuery !== trimmedFilter) {
+      return [];
+    }
+    return sidebarMsgHits.filter(
+      (hit) =>
+        !hiddenThreadIdSet.has(hit.thread_id) &&
+        shouldIncludeRecalledInSearch(hit, recalledDisplayMode),
+    );
+  }, [
+    isSidebarMessageSearchActive,
+    sidebarMsgHitsQuery,
+    trimmedFilter,
+    sidebarMsgHits,
+    hiddenThreadIdSet,
+    recalledDisplayMode,
+  ]);
+
+  const sidebarMsgResultsPending =
+    isSidebarMessageSearchActive &&
+    (sidebarMsgSearching || sidebarMsgHitsQuery !== trimmedFilter);
+
+  const effectiveThreadLimit =
+    isSidebarMessageSearchActive && !sidebarThreadsExpanded
+      ? Math.min(8, threadRenderLimit)
+      : threadRenderLimit;
+
+  const hasCollapsedSearchThreads =
+    isSidebarMessageSearchActive &&
+    !sidebarThreadsExpanded &&
+    visibleThreads.length > 8;
 
   return (
     <>
@@ -489,8 +615,16 @@ export function ThreadSidebar({
               className="flex w-full min-w-0 items-center gap-2 rounded-full px-3 py-1.5"
               style={{ background: "var(--bg-surface)" }}
             >
-              <Search className="h-4 w-4 shrink-0" style={{ color: "var(--text-secondary)" }} />
+              {sidebarMsgSearching ? (
+                <Loader2
+                  className="h-4 w-4 shrink-0 animate-spin"
+                  style={{ color: "var(--accent)" }}
+                />
+              ) : (
+                <Search className="h-4 w-4 shrink-0" style={{ color: "var(--text-secondary)" }} />
+              )}
               <input
+                ref={searchInputRef}
                 value={filterText}
                 onChange={(e) => setFilterText(e.target.value)}
                 onKeyDown={(e) => {
@@ -512,6 +646,12 @@ export function ThreadSidebar({
                     } else if (sidebarMutualGroups.length > 0) {
                       e.preventDefault();
                       selectAndRevealThread(sidebarMutualGroups[0].thread.id);
+                      if (layout.mode === "single") setMobilePane("chat");
+                    } else if (freshSidebarMsgHits.length > 0) {
+                      e.preventDefault();
+                      const firstHit = freshSidebarMsgHits[0];
+                      setActiveSearchMsgKey(`${firstHit.thread_id}:${firstHit.msg_id}`);
+                      onSelectSearchMessage(firstHit);
                       if (layout.mode === "single") setMobilePane("chat");
                     } else if (looksLikePhoneQuery(filterText)) {
                       e.preventDefault();
@@ -980,7 +1120,8 @@ export function ThreadSidebar({
           )}
 
           {visibleThreads.length === 0 && sidebarMutualGroups.length === 0 ? (
-            folderUnreadOnly &&
+            isSidebarMessageSearchActive &&
+            (sidebarMsgResultsPending || freshSidebarMsgHits.length > 0) ? null : folderUnreadOnly &&
             canFilterCurrentFolderUnread &&
             !filterText.trim() &&
             !hiddenPinSearchMatched &&
@@ -1016,17 +1157,29 @@ export function ThreadSidebar({
                   ? t("emptyCompact")
                   : isHiddenListVisible
                     ? t("emptyHiddenThreads")
-                    : filterText.trim()
-                      ? t("emptySearch")
-                      : folder === "archived"
-                        ? t("emptyArchived")
-                        : folder === "low_priority"
-                          ? t("emptyLowPriority")
-                          : t("emptyThreads")}
+                    : isSidebarMessageSearchActive
+                      ? t("sidebarSearchEmptyAll")
+                      : filterText.trim()
+                        ? t("emptySearch")
+                        : folder === "archived"
+                          ? t("emptyArchived")
+                          : folder === "low_priority"
+                            ? t("emptyLowPriority")
+                            : t("emptyThreads")}
               </div>
             )
           ) : (
-            visibleThreads.slice(0, threadRenderLimit).map((thread) => {
+            <>
+              {isSidebarMessageSearchActive && visibleThreads.length > 0 && (
+                <div
+                  className="mb-1 mt-0.5 flex items-center justify-between gap-2 px-2.5 text-[11px] font-semibold uppercase tracking-wider"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <span>{t("sidebarSearchThreadsSection")}</span>
+                  <span>{visibleThreads.length}</span>
+                </div>
+              )}
+              {visibleThreads.slice(0, effectiveThreadLimit).map((thread) => {
               const isLockedHiddenRow = Boolean(thread.is_hidden && !isHiddenListVisible);
               const active = !aiChatOpen && !isLockedHiddenRow && thread.id === selectedId;
               const unread = !isLockedHiddenRow && thread.unread_count > 0;
@@ -1402,9 +1555,19 @@ export function ThreadSidebar({
                   </button>
                 </div>
               );
-            })
+            })}
+            </>
           )}
-          {visibleThreads.length > threadRenderLimit && layout.mode !== "compact" && (
+          {hasCollapsedSearchThreads && layout.mode !== "compact" ? (
+            <button
+              type="button"
+              onClick={() => setSidebarThreadsExpanded(true)}
+              className="hover-surface mt-1 w-full rounded-xl py-2 text-center text-xs font-medium transition"
+              style={{ color: "var(--accent)" }}
+            >
+              {t("sidebarSearchShowMoreThreads", { count: visibleThreads.length - 8 })}
+            </button>
+          ) : visibleThreads.length > threadRenderLimit && layout.mode !== "compact" ? (
             <button
               type="button"
               onClick={() => setThreadRenderLimit((prev) => prev + 100)}
@@ -1413,7 +1576,7 @@ export function ThreadSidebar({
             >
               {t("loadMoreThreads", { count: visibleThreads.length - threadRenderLimit })}
             </button>
-          )}
+          ) : null}
           {sidebarMutualGroups.length > 0 && layout.mode !== "compact" && (
             <div className="mt-2 pt-2" style={{ borderTop: "1px solid var(--border-subtle)" }}>
               <div
@@ -1506,6 +1669,202 @@ export function ThreadSidebar({
               })}
             </div>
           )}
+          {isSidebarMessageSearchActive &&
+            (sidebarMsgResultsPending || freshSidebarMsgHits.length > 0) && (
+              <div
+                data-testid="sidebar-search-messages-section"
+                className={
+                  visibleThreads.length > 0 || sidebarMutualGroups.length > 0
+                    ? "mt-2 pt-2"
+                    : "mt-0.5"
+                }
+                style={
+                  visibleThreads.length > 0 || sidebarMutualGroups.length > 0
+                    ? { borderTop: "1px solid var(--border-subtle)" }
+                    : undefined
+                }
+              >
+                <div
+                  className="mb-1 flex items-center justify-between gap-2 px-2.5 text-[11px] font-semibold uppercase tracking-wider"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <MessageSquareText className="h-3 w-3 shrink-0" />
+                    <span>{t("sidebarSearchMessagesSection")}</span>
+                  </span>
+                  {sidebarMsgResultsPending ? (
+                    <Loader2
+                      className="h-3 w-3 animate-spin"
+                      style={{ color: "var(--accent)" }}
+                    />
+                  ) : (
+                    <span>{freshSidebarMsgHits.length}</span>
+                  )}
+                </div>
+                {sidebarMsgResultsPending && freshSidebarMsgHits.length === 0 ? (
+                  <div
+                    className="flex items-center gap-2 px-3 py-3 text-xs"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <Loader2
+                      className="h-3.5 w-3.5 shrink-0 animate-spin"
+                      style={{ color: "var(--accent)" }}
+                    />
+                    <span>{t("sidebarSearchMessagesSearching")}</span>
+                  </div>
+                ) : (
+                  <>
+                    {freshSidebarMsgHits.slice(0, sidebarMessagesLimit).map((hit) => {
+                      const hitKey = `${hit.thread_id}:${hit.msg_id}`;
+                      const isHitActive =
+                        !aiChatOpen &&
+                        !contactsOpen &&
+                        activeSearchMsgKey === hitKey &&
+                        selectedId === hit.thread_id;
+                      const th = threadByIdMap.get(hit.thread_id);
+                      const { primary: threadPrimary } = formatDisplayNameWithOriginal(
+                        th?.title || hit.thread_id,
+                        th?.alias,
+                        th?.original_name,
+                      );
+                      const displayTitle = threadPrimary || th?.title || hit.thread_id;
+                      const previewText = formatTezaAppPreview(hit.text);
+                      const snippet = buildHighlightedSearchSnippet(
+                        previewText,
+                        trimmedFilter,
+                        88,
+                      );
+                      const showGroupSender =
+                        th?.kind === "group" && Boolean(hit.sender_name?.trim());
+                      return (
+                        <button
+                          key={`sidebar-msg-${hitKey}`}
+                          type="button"
+                          onClick={() => {
+                            setActiveSearchMsgKey(hitKey);
+                            onSelectSearchMessage(hit);
+                            if (layout.mode === "single") setMobilePane("chat");
+                          }}
+                          className={`tf-row mb-0.5 flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition ${
+                            isHitActive ? "" : "hover-surface"
+                          }`}
+                          style={{
+                            background: isHitActive ? "var(--bg-active)" : undefined,
+                            color: isHitActive ? "var(--text-on-active)" : "var(--text-primary)",
+                          }}
+                        >
+                          <div className="mt-0.5 shrink-0">
+                            <ThreadAvatar
+                              avatar={th?.avatar ?? ""}
+                              title={displayTitle}
+                              kind={th?.kind ?? "direct"}
+                              size="sm"
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                <span
+                                  className="truncate text-[13.5px] font-semibold"
+                                  style={{
+                                    color: isHitActive
+                                      ? "var(--text-on-active)"
+                                      : "var(--list-title)",
+                                  }}
+                                >
+                                  {displayTitle}
+                                </span>
+                                {hit.is_recalled && (
+                                  <span
+                                    className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
+                                    style={{
+                                      background: isHitActive
+                                        ? "rgba(255,255,255,0.22)"
+                                        : "rgba(245, 158, 11, 0.16)",
+                                      color: isHitActive
+                                        ? "var(--text-on-active)"
+                                        : "var(--status-warn-text)",
+                                    }}
+                                  >
+                                    {t("recalledArchivedBadge")}
+                                  </span>
+                                )}
+                              </span>
+                              {hit.ts > 0 && (
+                                <span
+                                  className="shrink-0 text-[11px]"
+                                  style={{
+                                    color: isHitActive
+                                      ? "var(--text-secondary-on-active)"
+                                      : "var(--text-secondary)",
+                                  }}
+                                >
+                                  {formatThreadTime(hit.ts, lang)}
+                                </span>
+                              )}
+                            </div>
+                            <div
+                              className="mt-0.5 line-clamp-2 break-words text-[12.5px] leading-snug"
+                              style={{
+                                color: isHitActive
+                                  ? "var(--text-secondary-on-active)"
+                                  : "var(--text-secondary)",
+                              }}
+                            >
+                              {showGroupSender && (
+                                <span
+                                  className="font-medium"
+                                  style={{
+                                    color: isHitActive
+                                      ? "var(--text-on-active)"
+                                      : "var(--text-primary)",
+                                  }}
+                                >
+                                  {hit.sender_name}:{" "}
+                                </span>
+                              )}
+                              {snippet ? (
+                                <>
+                                  {snippet.before}
+                                  <mark
+                                    className="rounded-xs px-0.5 font-semibold"
+                                    style={{
+                                      background: isHitActive
+                                        ? "rgba(255, 255, 255, 0.25)"
+                                        : "var(--accent-soft)",
+                                      color: isHitActive
+                                        ? "var(--text-on-active)"
+                                        : "var(--accent)",
+                                    }}
+                                  >
+                                    {snippet.match}
+                                  </mark>
+                                  {snippet.after}
+                                </>
+                              ) : (
+                                previewText
+                              )}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                    {freshSidebarMsgHits.length > sidebarMessagesLimit && (
+                      <button
+                        type="button"
+                        onClick={() => setSidebarMessagesLimit((prev) => prev + 15)}
+                        className="hover-surface mt-1 w-full rounded-xl py-2 text-center text-xs font-medium transition"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        {t("sidebarSearchShowMoreMessages", {
+                          count: freshSidebarMsgHits.length - sidebarMessagesLimit,
+                        })}
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
         </div>
         <PhoneSyncSidebarPill
           syncStatus={phoneSyncStatus}

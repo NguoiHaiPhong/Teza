@@ -158,6 +158,8 @@ import {
 import {
   applyOpenThreadSearchState,
   applyOptimisticReaction,
+  applyOptimisticRemoveOwnReactions,
+  applyOptimisticTapReaction,
   applyPollUpdateToMessages,
   applyThreadReadSync,
   bumpThreadList,
@@ -184,6 +186,7 @@ import {
 import {
   compareThreadSearchRank,
   isImeComposingEvent,
+  matchesContiguousSearchPhrase,
   matchesSearchQuery,
   normalizeSearchEpochMs,
   scoreSearchMatch,
@@ -1246,9 +1249,11 @@ export default function App({
   const threadsRef = useRef<ThreadDto[]>(threads);
   const visibleThreadsRef = useRef<ThreadDto[]>([]);
   const sidebarListRef = useRef<HTMLDivElement | null>(null);
+  const sidebarSearchInputRef = useRef<HTMLInputElement | null>(null);
   const pendingSidebarScrollIdRef = useRef<string | null>(null);
   const reactionSeqCounterRef = useRef(0);
   const reactionSeqByMsgRef = useRef<Map<string, number>>(new Map());
+  const reactionQueueByMsgRef = useRef<Map<string, Promise<void>>>(new Map());
   const notifyPrefsRef = useRef<NotificationPrefs>(notifyPrefs);
   const blockedStickersCfgRef = useRef<BlockedStickersConfig>(blockedStickersCfg);
   const recalledDisplayModeRef = useRef<RecalledMessageDisplayMode>(recalledDisplayMode);
@@ -1716,6 +1721,8 @@ export default function App({
     () => computeLayoutMode(windowWidth, false),
     [windowWidth],
   );
+  const layoutModeRef = useRef(layout.mode);
+  layoutModeRef.current = layout.mode;
   progressiveEscStateRef.current.hasCompactDrawer = Boolean(drawerOpen && layout.autoCompactDrawer);
   const chatPaneVisible = isPopoutMode || !(layout.mode === "single" && mobilePane === "list");
   chatPaneVisibleRef.current = chatPaneVisible;
@@ -2339,7 +2346,32 @@ export default function App({
       if ((e.ctrlKey || e.metaKey) && isCodeOrKey("KeyK", "k")) {
         if (hasBlockingOverlayRef.current && !quickSearchOpenRef.current) return;
         e.preventDefault();
-        setQuickSearchOpen((v) => !v);
+        if (quickSearchOpenRef.current) {
+          setQuickSearchOpen(false);
+          return;
+        }
+        const canFocusSidebarSearch =
+          !isPopoutMode &&
+          layoutModeRef.current !== "compact" &&
+          !hasActiveWebAppRef.current &&
+          !webAppHubOpenRef.current &&
+          !contactsOpenRef.current;
+        if (canFocusSidebarSearch) {
+          if (layoutModeRef.current === "single") {
+            setMobilePane("list");
+          }
+          window.requestAnimationFrame(() => {
+            const input = sidebarSearchInputRef.current;
+            if (input) {
+              input.focus();
+              input.select();
+            } else {
+              setQuickSearchOpen(true);
+            }
+          });
+        } else {
+          setQuickSearchOpen((v) => !v);
+        }
       } else if ((e.ctrlKey || e.metaKey) && isCodeOrKey("KeyF", "f")) {
         if (hasBlockingOverlayRef.current) return;
         if (
@@ -5336,8 +5368,12 @@ export default function App({
   }, [tryAutoMarkReadActiveThread, syncRemoteThreads]);
 
   const selectAndRevealThread = useCallback(
-    (tid: string, opts?: { forceScroll?: boolean; listOverride?: ThreadDto[] }) => {
+    (
+      tid: string,
+      opts?: { forceScroll?: boolean; listOverride?: ThreadDto[]; preserveSearch?: boolean },
+    ) => {
       const sourceThreads = opts?.listOverride ?? threadsRef.current;
+      const preserveSearch = Boolean(opts?.preserveSearch);
       const next = applyOpenThreadSearchState(
         {
           filterText: filterTextRef.current,
@@ -5348,18 +5384,18 @@ export default function App({
         sourceThreads,
         customFoldersRef.current,
       );
-      if (next.clearedSearch) {
+      if (next.clearedSearch && !preserveSearch) {
         filterTextRef.current = "";
         setFilterText("");
       }
-      if (next.folder !== folderRef.current) {
+      if (next.folder !== folderRef.current && !preserveSearch) {
         folderRef.current = next.folder;
         setFolder(next.folder);
         setUnreadFilterPreservedId(null);
       } else if (folderUnreadOnlyRef.current) {
         setUnreadFilterPreservedId(tid);
       }
-      if (opts?.forceScroll || next.shouldScrollSidebar) {
+      if (!preserveSearch && (opts?.forceScroll || next.shouldScrollSidebar)) {
         pendingSidebarScrollIdRef.current = tid;
       } else {
         pendingSidebarScrollIdRef.current = null;
@@ -7843,11 +7879,15 @@ export default function App({
   }, [selectedId, hasMoreHistory, messages, showError]);
 
   const handleSelectSearchResult = useCallback(
-    async (hit: MessageDto) => {
+    async (hit: MessageDto, opts?: { preserveSearch?: boolean }) => {
+      const preserveSearch = Boolean(opts?.preserveSearch);
       leaveWebApps();
       setMobilePane("chat");
       if (hit.thread_id === selectedId) {
-        selectAndRevealThread(hit.thread_id, { forceScroll: true });
+        selectAndRevealThread(hit.thread_id, {
+          forceScroll: !preserveSearch,
+          preserveSearch,
+        });
         if (messages.some((m) => m.msg_id === hit.msg_id)) {
           setTimeout(() => jumpToMsg(hit.msg_id), 40);
         } else {
@@ -7873,7 +7913,10 @@ export default function App({
         }
       } else {
         pendingJumpRef.current = { threadId: hit.thread_id, msgId: hit.msg_id, ts: hit.ts };
-        selectAndRevealThread(hit.thread_id, { forceScroll: true });
+        selectAndRevealThread(hit.thread_id, {
+          forceScroll: !preserveSearch,
+          preserveSearch,
+        });
       }
     },
     [selectedId, messages, jumpToMsg, showError, leaveWebApps, selectAndRevealThread],
@@ -7945,7 +7988,7 @@ export default function App({
           scoreSearchMatch(haystack, q),
         );
         const previewScore =
-          titleScore === 0 ? scoreSearchMatch(t.last_preview || "", q) * 0.5 : 0;
+          titleScore === 0 && matchesContiguousSearchPhrase(t.last_preview || "", q) ? 25 : 0;
         const sc = Math.max(titleScore, previewScore);
         if (sc > 0) scoredHidden.push({ t, score: sc, titleMatched: titleScore > 0 });
       }
@@ -7981,11 +8024,8 @@ export default function App({
           t.original_name ? scoreSearchMatch(t.original_name, q) : 0,
           scoreSearchMatch(haystack, q),
         );
-        const previewScore =
-          !t.is_hidden && titleScore === 0 ? scoreSearchMatch(t.last_preview || "", q) * 0.5 : 0;
-        const best = Math.max(titleScore, previewScore);
-        if (best > 0) {
-          scored.push({ t, score: best, titleMatched: titleScore > 0 });
+        if (titleScore > 0) {
+          scored.push({ t, score: titleScore, titleMatched: true });
         }
       }
       scored.sort((a, b) =>
@@ -11114,14 +11154,108 @@ export default function App({
       const threadId = target.thread_id || selectedIdRef.current;
       const canonicalEmoji = normalizeReactionEmoji(emoji);
       if (!threadId || !canonicalEmoji || target.is_recalled || target.send_status) return;
-      void bridge
-        .tapReaction(threadId, target.msg_id, canonicalEmoji)
-        .then((updated) => {
-          if (selectedIdRef.current === updated.thread_id) {
-            setMessages((list) => reconcileUpdatedMessage(list, updated));
+
+      const msgKey = `${threadId}:${target.msg_id}`;
+      const seq = ++reactionSeqCounterRef.current;
+      reactionSeqByMsgRef.current.set(msgKey, seq);
+
+      setMessages((list) =>
+        list.map((m) =>
+          m.msg_id === target.msg_id
+            ? {
+                ...m,
+                ...applyOptimisticTapReaction(m, canonicalEmoji, myProfileRef.current?.uid),
+              }
+            : m,
+        ),
+      );
+
+      const prevQueue = reactionQueueByMsgRef.current.get(msgKey) ?? Promise.resolve();
+      const nextTask = prevQueue
+        .catch(() => {})
+        .then(async () => {
+          try {
+            const updated = await bridge.tapReaction(threadId, target.msg_id, canonicalEmoji);
+            if (reactionSeqByMsgRef.current.get(msgKey) !== seq) return;
+            reactionSeqByMsgRef.current.delete(msgKey);
+            if (selectedIdRef.current === updated.thread_id) {
+              setMessages((list) => reconcileUpdatedMessage(list, updated));
+            }
+          } catch (err) {
+            if (reactionSeqByMsgRef.current.get(msgKey) === seq) {
+              reactionSeqByMsgRef.current.delete(msgKey);
+              try {
+                const fresh = await bridge.getMessageById(threadId, target.msg_id);
+                if (fresh && selectedIdRef.current === fresh.thread_id) {
+                  setMessages((list) => reconcileUpdatedMessage(list, fresh));
+                }
+              } catch {
+              }
+            }
+            showError(err);
           }
-        })
-        .catch(showError);
+        });
+      reactionQueueByMsgRef.current.set(msgKey, nextTask);
+      void nextTask.finally(() => {
+        if (reactionQueueByMsgRef.current.get(msgKey) === nextTask) {
+          reactionQueueByMsgRef.current.delete(msgKey);
+        }
+      });
+    },
+    [showError],
+  );
+
+  const handleRemoveReactions = useCallback(
+    (target: MessageDto) => {
+      const threadId = target.thread_id || selectedIdRef.current;
+      if (!threadId || target.is_recalled || target.send_status) return;
+
+      const msgKey = `${threadId}:${target.msg_id}`;
+      const seq = ++reactionSeqCounterRef.current;
+      reactionSeqByMsgRef.current.set(msgKey, seq);
+
+      setMessages((list) =>
+        list.map((m) =>
+          m.msg_id === target.msg_id
+            ? {
+                ...m,
+                ...applyOptimisticRemoveOwnReactions(m, myProfileRef.current?.uid),
+              }
+            : m,
+        ),
+      );
+
+      const prevQueue = reactionQueueByMsgRef.current.get(msgKey) ?? Promise.resolve();
+      const nextTask = prevQueue
+        .catch(() => {})
+        .then(async () => {
+          try {
+            const updated = await bridge.removeReactions(threadId, target.msg_id);
+            if (reactionSeqByMsgRef.current.get(msgKey) !== seq) return;
+            reactionSeqByMsgRef.current.delete(msgKey);
+            if (selectedIdRef.current === updated.thread_id) {
+              setMessages((list) => reconcileUpdatedMessage(list, updated));
+            }
+          } catch (err) {
+            if (reactionSeqByMsgRef.current.get(msgKey) === seq) {
+              reactionSeqByMsgRef.current.delete(msgKey);
+              try {
+                const fresh = await bridge.getMessageById(threadId, target.msg_id);
+                if (fresh && selectedIdRef.current === fresh.thread_id) {
+                  setMessages((list) => reconcileUpdatedMessage(list, fresh));
+                }
+              } catch {
+              }
+            }
+            showError(err);
+          }
+        });
+      reactionQueueByMsgRef.current.set(msgKey, nextTask);
+      void nextTask.finally(() => {
+        if (reactionQueueByMsgRef.current.get(msgKey) === nextTask) {
+          reactionQueueByMsgRef.current.delete(msgKey);
+        }
+      });
     },
     [showError],
   );
@@ -14939,6 +15073,20 @@ export default function App({
                   (activeThread.peer_read_ts ?? 0) >= lastMsg.ts)
               }
               senderAvatar={avatarByUserId.get(firstMsg.sender_id)}
+              currentUserId={myProfile?.uid}
+              peerId={activeThread.kind === "direct" ? activeThread.id : undefined}
+              peerTitle={
+                activeThread.kind === "direct"
+                  ? formatDisplayNameWithOriginal(
+                      activeThread.title,
+                      activeThread.alias,
+                      activeThread.original_name,
+                    ).primary || activeThread.title
+                  : undefined
+              }
+              peerAvatar={activeThread.kind === "direct" ? activeThread.avatar : undefined}
+              mentionMembers={messageMentionCandidates}
+              contactCardCandidates={contactCardCandidates}
               selectMode={selectMode}
               selectedMsgIds={selectedMsgIds}
               timeUndoMsgSecs={shareFileLimits.time_undomsg_secs}
@@ -14947,6 +15095,8 @@ export default function App({
               onTogglePin={handleTogglePinMessage}
               onReply={handleReplyMessage}
               onReact={handleReactMessage}
+              onTapReaction={handleTapReaction}
+              onRemoveReactions={handleRemoveReactions}
               onRecall={handleRecallMessage}
               onDeleteLocal={handleDeleteLocalMessage}
               onOpenImage={openLightboxForUrl}
@@ -14977,6 +15127,17 @@ export default function App({
               (activeThread.kind === "cloud" || (activeThread.peer_read_ts ?? 0) >= m.ts)
             }
             senderAvatar={avatarByUserId.get(m.sender_id)}
+            peerId={activeThread.kind === "direct" ? activeThread.id : undefined}
+            peerTitle={
+              activeThread.kind === "direct"
+                ? formatDisplayNameWithOriginal(
+                    activeThread.title,
+                    activeThread.alias,
+                    activeThread.original_name,
+                  ).primary || activeThread.title
+                : undefined
+            }
+            peerAvatar={activeThread.kind === "direct" ? activeThread.avatar : undefined}
             translation={translationsByMsg[m.msg_id]}
             replaceWithTranslation={Boolean(activeThreadLang)}
             replyCount={replyGraph.repliesByRoot[m.msg_id]?.length ?? 0}
@@ -14990,6 +15151,7 @@ export default function App({
             onReply={handleReplyMessage}
             onReact={handleReactMessage}
             onTapReaction={handleTapReaction}
+            onRemoveReactions={handleRemoveReactions}
             onRecall={handleRecallMessage}
             onDeleteLocal={handleDeleteLocalMessage}
             onDeleteForEveryone={handleDeleteForEveryone}
@@ -15061,6 +15223,7 @@ export default function App({
       handleReplyMessage,
       handleReactMessage,
       handleTapReaction,
+      handleRemoveReactions,
       handleRecallMessage,
       handleDeleteLocalMessage,
       handleDeleteForEveryone,
@@ -15910,6 +16073,11 @@ export default function App({
         setFolderMenu={setFolderMenu}
         filterText={filterText}
         setFilterText={setFilterText}
+        searchInputRef={sidebarSearchInputRef}
+        recalledDisplayMode={recalledDisplayMode}
+        onSelectSearchMessage={(hit) =>
+          void handleSelectSearchResult(hit, { preserveSearch: true })
+        }
         setQuickSearchOpen={setQuickSearchOpen}
         setFindUserInitialPhone={setFindUserInitialPhone}
         setFindUserOpen={setFindUserOpen}
@@ -16173,6 +16341,7 @@ export default function App({
               canManagePolls={canManageActivePolls}
               onReact={handleReactMessage}
               onTapReaction={handleTapReaction}
+              onRemoveReactions={handleRemoveReactions}
               onRecall={handleRecallMessage}
               onDeleteLocal={handleDeleteLocalMessage}
               onDeleteForEveryone={handleDeleteForEveryone}

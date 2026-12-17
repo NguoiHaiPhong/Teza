@@ -1235,6 +1235,7 @@ pub(crate) async fn capture_ocr_rgba(
                 return Ok(OcrResultDto {
                     text,
                     lines,
+                    boxes: Vec::new(),
                     language_tag: "auto".to_string(),
                     available_languages: Vec::new(),
                     engine: "ai_vision".to_string(),

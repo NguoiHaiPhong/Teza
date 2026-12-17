@@ -6,16 +6,28 @@ import {
   Copy,
   CornerUpLeft,
   Download,
+  FileText,
+  Loader2,
   PictureInPicture2,
   Play,
   RotateCw,
+  ScanText,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import { bridge } from "../bridge";
 import { useI18n, type UiLanguage } from "../i18n";
-import { copyImageReliable } from "../utils/clipboard";
+import type { OcrResultDto } from "../types";
+import { copyImageReliable, copyTextReliable } from "../utils/clipboard";
+import {
+  LIGHTBOX_OCR_AUTO_SCAN_DEBOUNCE_MS,
+  extractImageElementRgba,
+  extractSelectedTextInsideContainer,
+  sanitizeOcrOverlayBoxes,
+  sharedLightboxOcrCache,
+  shouldAutoScanLightboxImage,
+} from "../utils/lightboxOcr";
 import {
   clampLightboxPan,
   clampLightboxZoom,
@@ -148,11 +160,23 @@ export function MediaLightbox({
   const [dragging, setDragging] = useState(false);
   const [rotation, setRotation] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [textCopied, setTextCopied] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; selectedText: string } | null>(null);
+  const [localViInstalled, setLocalViInstalled] = useState(false);
+  const [textLayerEnabled, setTextLayerEnabled] = useState(true);
+  const [highlightOcrBoxes, setHighlightOcrBoxes] = useState(false);
+  const [ocrScanning, setOcrScanning] = useState(false);
+  const [ocrResult, setOcrResult] = useState<OcrResultDto | null>(null);
+  const [imageReadyKey, setImageReadyKey] = useState("");
+  const [imgNaturalSize, setImgNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const ocrOverlayRef = useRef<SVGSVGElement | null>(null);
+  const ocrReqSeqRef = useRef(0);
+  const selectingTextRef = useRef(false);
+  const textCopiedTimerRef = useRef<number | null>(null);
   const filmstripRef = useRef<HTMLDivElement | null>(null);
   const activeThumbRef = useRef<HTMLButtonElement | null>(null);
   const zoomRef = useRef(zoom);
@@ -175,8 +199,97 @@ export function MediaLightbox({
 
   const valid = activeIndex !== null && activeIndex >= 0 && activeIndex < items.length;
   const current = valid ? items[activeIndex] : null;
+  const isVideoItem = current?.kind === "video";
+  const normalizedUrl = current ? normalizeMediaRequestUrl(current.url) : "";
+  const activeImageKey = current && !isVideoItem ? `${current.msgId ?? ""}|${normalizedUrl}` : "";
   const hasPrev = valid && activeIndex > 0;
   const hasNext = valid && activeIndex < items.length - 1;
+  const ocrBoxes = useMemo(() => sanitizeOcrOverlayBoxes(ocrResult?.boxes), [ocrResult]);
+
+  const showTextCopiedFeedback = useCallback(() => {
+    setTextCopied(true);
+    if (textCopiedTimerRef.current !== null) {
+      window.clearTimeout(textCopiedTimerRef.current);
+    }
+    textCopiedTimerRef.current = window.setTimeout(() => {
+      textCopiedTimerRef.current = null;
+      setTextCopied(false);
+    }, 1800);
+  }, []);
+
+  const copyOcrText = useCallback(
+    async (text: string) => {
+      const clean = text.trim();
+      if (!clean) return;
+      try {
+        await copyTextReliable(clean);
+        showTextCopiedFeedback();
+      } catch (err) {
+        onNotify?.(String(err));
+      }
+    },
+    [onNotify, showTextCopiedFeedback],
+  );
+
+  const runLightboxOcr = useCallback(
+    async (forceRun: boolean) => {
+      if (!activeImageKey || isVideoItem) return;
+      const cached = sharedLightboxOcrCache.get(activeImageKey);
+      if (cached) {
+        setOcrResult(cached);
+        setOcrScanning(false);
+        return;
+      }
+      const imgEl = stageRef.current?.querySelector("img");
+      if (!imgEl || !imgEl.complete || imgEl.naturalWidth === 0) return;
+      let extracted: { width: number; height: number; rgba: Uint8Array } | null = null;
+      try {
+        extracted = extractImageElementRgba(imgEl);
+      } catch {
+        try {
+          const dataUrl = await blobUrlToDataUrl(imgEl.currentSrc || imgEl.src, lang);
+          const cleanImg = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const el = new Image();
+            el.onload = () => resolve(el);
+            el.onerror = () => reject(new Error("decode failed"));
+            el.src = dataUrl;
+          });
+          extracted = extractImageElementRgba(cleanImg);
+        } catch {
+          extracted = null;
+        }
+      }
+      if (!extracted) return;
+
+      const reqSeq = ++ocrReqSeqRef.current;
+      setOcrScanning(true);
+      try {
+        const res = await bridge.captureOcrRgba(
+          extracted.width,
+          extracted.height,
+          extracted.rgba,
+          undefined,
+          "local_vi",
+        );
+        if (ocrReqSeqRef.current !== reqSeq) return;
+        sharedLightboxOcrCache.set(activeImageKey, res);
+        setOcrResult(res);
+        if (res.local_vi_installed) {
+          setLocalViInstalled(true);
+        }
+      } catch (err) {
+        if (ocrReqSeqRef.current !== reqSeq) return;
+        if (forceRun) {
+          onNotify?.(String(err));
+        }
+      } finally {
+        if (ocrReqSeqRef.current === reqSeq) {
+          setOcrScanning(false);
+        }
+      }
+    },
+    [activeImageKey, isVideoItem, lang, onNotify],
+  );
 
   const getMetrics = useCallback(() => {
     const stage = stageRef.current;
@@ -232,18 +345,95 @@ export function MediaLightbox({
 
   useEffect(() => {
     videoRef.current = null;
+    ocrReqSeqRef.current += 1;
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setDragging(false);
     dragRef.current.active = false;
     suppressClickRef.current = false;
+    selectingTextRef.current = false;
     setRotation(0);
     setCopied(false);
+    setTextCopied(false);
     setContextMenu(null);
+    setHighlightOcrBoxes(false);
+    setOcrScanning(false);
+    setImageReadyKey("");
+    setImgNaturalSize({ w: 0, h: 0 });
+    const cached = activeImageKey ? sharedLightboxOcrCache.get(activeImageKey) : null;
+    setOcrResult(cached);
     return () => {
       videoRef.current = null;
     };
-  }, [activeIndex, current?.url]);
+  }, [activeIndex, current?.url, activeImageKey]);
+
+  useEffect(() => {
+    if (!valid || isLocked || isVideoItem) return;
+    let alive = true;
+    void bridge
+      .captureLocalOcrStatus()
+      .then((st) => {
+        if (alive) setLocalViInstalled(Boolean(st?.installed));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [valid, isLocked, isVideoItem]);
+
+  useEffect(() => {
+    if (!valid || isLocked || !activeImageKey) return;
+    if (
+      !shouldAutoScanLightboxImage({
+        isVideo: isVideoItem,
+        imageLoaded: imageReadyKey === activeImageKey,
+        localViInstalled,
+        textLayerEnabled,
+      })
+    ) {
+      return;
+    }
+    const cached = sharedLightboxOcrCache.get(activeImageKey);
+    if (cached) {
+      setOcrResult(cached);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void runLightboxOcr(false);
+    }, LIGHTBOX_OCR_AUTO_SCAN_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [
+    valid,
+    isLocked,
+    activeImageKey,
+    isVideoItem,
+    imageReadyKey,
+    localViInstalled,
+    textLayerEnabled,
+    runLightboxOcr,
+  ]);
+
+  useEffect(() => {
+    if (!valid) return;
+    const onPointerUpGlobal = () => {
+      if (!selectingTextRef.current) return;
+      selectingTextRef.current = false;
+      suppressClickRef.current = true;
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 90);
+    };
+    window.addEventListener("pointerup", onPointerUpGlobal, true);
+    return () => window.removeEventListener("pointerup", onPointerUpGlobal, true);
+  }, [valid]);
+
+  useEffect(() => {
+    return () => {
+      if (textCopiedTimerRef.current !== null) {
+        window.clearTimeout(textCopiedTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -318,7 +508,27 @@ export function MediaLightbox({
     };
   }, [dragging, getMetrics]);
 
-  const isVideoItem = current?.kind === "video";
+  const canExport =
+    isRemoteMediaUrl(normalizedUrl) ||
+    isDataImageUrl(normalizedUrl) ||
+    isDataUrl(normalizedUrl) ||
+    (!isVideoItem && isBlobUrl(normalizedUrl));
+  const canCopyImage =
+    !isVideoItem &&
+    (isRemoteMediaUrl(normalizedUrl) ||
+      isDataImageUrl(normalizedUrl) ||
+      isBlobUrl(normalizedUrl));
+
+  const handleCopyImage = useCallback(async () => {
+    if (!canCopyImage || copied) return;
+    try {
+      await copyImageReliable(normalizedUrl);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch (err) {
+      onNotify?.(String(err));
+    }
+  }, [canCopyImage, copied, normalizedUrl, onNotify]);
 
   useEffect(() => {
     if (!valid || isLocked) return;
@@ -326,10 +536,28 @@ export function MediaLightbox({
       if (e.defaultPrevented || isImeComposingEvent(e)) return;
       if (document.querySelector("[data-teza-download-dialog]")) return;
       const videoActive = isVideoItem || document.activeElement?.tagName === "VIDEO";
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "c" && !videoActive) {
+        const selected = extractSelectedTextInsideContainer(ocrOverlayRef.current);
+        if (selected) {
+          e.preventDefault();
+          e.stopPropagation();
+          void copyOcrText(selected);
+          return;
+        }
+        if (canCopyImage) {
+          e.preventDefault();
+          e.stopPropagation();
+          void handleCopyImage();
+          return;
+        }
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        if (contextMenu) {
+        const selected = extractSelectedTextInsideContainer(ocrOverlayRef.current);
+        if (selected) {
+          window.getSelection?.()?.removeAllRanges();
+        } else if (contextMenu) {
           setContextMenu(null);
         } else {
           onClose();
@@ -344,6 +572,16 @@ export function MediaLightbox({
         e.preventDefault();
         e.stopPropagation();
         goNext();
+      } else if (!videoActive && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "t") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!ocrResult && !ocrScanning) {
+          setTextLayerEnabled(true);
+          void runLightboxOcr(true);
+        } else {
+          setTextLayerEnabled((prev) => !prev);
+          window.getSelection?.()?.removeAllRanges();
+        }
       } else if (!videoActive && (e.key === "+" || e.key === "=")) {
         e.preventDefault();
         e.stopPropagation();
@@ -360,7 +598,22 @@ export function MediaLightbox({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [valid, isLocked, isVideoItem, contextMenu, onClose, goPrev, goNext, applyZoom]);
+  }, [
+    valid,
+    isLocked,
+    isVideoItem,
+    contextMenu,
+    canCopyImage,
+    ocrResult,
+    ocrScanning,
+    onClose,
+    goPrev,
+    goNext,
+    applyZoom,
+    copyOcrText,
+    handleCopyImage,
+    runLightboxOcr,
+  ]);
 
   const filmstripWindow = useMemo(
     () => computeFilmstripWindow(items.length, activeIndex ?? 0),
@@ -377,29 +630,6 @@ export function MediaLightbox({
   }, [valid, activeIndex, items.length]);
 
   if (!current) return null;
-
-  const normalizedUrl = normalizeMediaRequestUrl(current.url);
-  const canExport =
-    isRemoteMediaUrl(normalizedUrl) ||
-    isDataImageUrl(normalizedUrl) ||
-    isDataUrl(normalizedUrl) ||
-    (!isVideoItem && isBlobUrl(normalizedUrl));
-  const canCopyImage =
-    !isVideoItem &&
-    (isRemoteMediaUrl(normalizedUrl) ||
-      isDataImageUrl(normalizedUrl) ||
-      isBlobUrl(normalizedUrl));
-
-  const handleCopyImage = async () => {
-    if (!canCopyImage || copied) return;
-    try {
-      await copyImageReliable(normalizedUrl);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch (err) {
-      onNotify?.(String(err));
-    }
-  };
 
   const handleSaveAs = async () => {
     if (!canExport || saving) return;
@@ -518,6 +748,66 @@ export function MediaLightbox({
               >
                 <RotateCw className="h-5 w-5" />
               </button>
+              <button
+                type="button"
+                data-testid="lightbox-livetext-toggle-btn"
+                disabled={ocrScanning}
+                onMouseEnter={() => {
+                  if (ocrBoxes.length > 0 && textLayerEnabled) setHighlightOcrBoxes(true);
+                }}
+                onMouseLeave={() => setHighlightOcrBoxes(false)}
+                onClick={() => {
+                  if (!ocrResult && !ocrScanning) {
+                    setTextLayerEnabled(true);
+                    void runLightboxOcr(true);
+                  } else {
+                    setTextLayerEnabled((prev) => !prev);
+                    setHighlightOcrBoxes(false);
+                    window.getSelection?.()?.removeAllRanges();
+                  }
+                }}
+                title={
+                  ocrScanning
+                    ? t("lightboxLiveTextScanningTitle")
+                    : !ocrResult && !localViInstalled
+                      ? t("lightboxLiveTextScanNowTitle")
+                      : textLayerEnabled
+                        ? t("lightboxLiveTextToggleOnTitle")
+                        : t("lightboxLiveTextToggleOffTitle")
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium transition ${
+                  textLayerEnabled && ocrBoxes.length > 0
+                    ? "bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/45 hover:bg-sky-500/35"
+                    : "text-white/80 hover:bg-white/10"
+                }`}
+              >
+                {ocrScanning ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <ScanText className="h-4 w-4" />
+                )}
+                {ocrBoxes.length > 0 && textLayerEnabled && (
+                  <span className="hidden md:inline">
+                    {t("lightboxLiveTextFoundCount", { count: ocrBoxes.length })}
+                  </span>
+                )}
+              </button>
+              {ocrResult?.text && textLayerEnabled && (
+                <button
+                  type="button"
+                  data-testid="lightbox-livetext-copy-all-btn"
+                  onClick={() => void copyOcrText(ocrResult.text)}
+                  title={t("lightboxLiveTextCopyAllBtn")}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-white/12 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-white/20"
+                >
+                  {textCopied ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
+                    <FileText className="h-3.5 w-3.5" />
+                  )}
+                  <span className="hidden sm:inline">{t("lightboxLiveTextCopyAllBtn")}</span>
+                </button>
+              )}
             </>
           )}
           {onJumpToMessage && current.msgId && (
@@ -574,8 +864,13 @@ export function MediaLightbox({
           applyZoom(e.deltaY < 0 ? zoom + 0.2 : zoom - 0.2, e.clientX, e.clientY);
         }}
         onPointerDown={(e) => {
-          if (isVideoItem || zoom <= 1 || e.button !== 0) return;
+          if (isVideoItem || e.button !== 0) return;
           if ((e.target as HTMLElement | null)?.closest("button")) return;
+          if ((e.target as Element | null)?.closest('[data-ocr-text-box="true"]')) {
+            selectingTextRef.current = true;
+            return;
+          }
+          if (zoom <= 1) return;
           e.preventDefault();
           suppressClickRef.current = false;
           dragRef.current = {
@@ -639,26 +934,34 @@ export function MediaLightbox({
             />
           </div>
         ) : (
-          <RelayImage
-            src={normalizedUrl}
-            threadId={current.threadId}
-            msgId={current.msgId}
-            alt={current.title}
-            referrerPolicy="no-referrer"
-            draggable={false}
+          <div
+            style={{
+              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom}) rotate(${rotation}deg)`,
+            }}
+            className={`relative inline-block leading-none ${
+              dragging ? "" : "transition-transform duration-150"
+            }`}
             onContextMenu={(e) => {
               if (!canExport) return;
               e.preventDefault();
               e.stopPropagation();
+              const sel = extractSelectedTextInsideContainer(ocrOverlayRef.current);
               setContextMenu({
-                x: Math.max(8, Math.min(e.clientX, window.innerWidth - 210)),
-                y: Math.max(8, Math.min(e.clientY, window.innerHeight - 108)),
+                x: Math.max(8, Math.min(e.clientX, window.innerWidth - 224)),
+                y: Math.max(8, Math.min(e.clientY, window.innerHeight - 176)),
+                selectedText: sel,
               });
             }}
             onClick={(e) => {
               e.stopPropagation();
               if (contextMenu) {
                 setContextMenu(null);
+                return;
+              }
+              if (
+                (e.target as Element | null)?.closest('[data-ocr-text-box="true"]') ||
+                extractSelectedTextInsideContainer(ocrOverlayRef.current)
+              ) {
                 return;
               }
               if (suppressClickRef.current) {
@@ -671,13 +974,83 @@ export function MediaLightbox({
                 applyZoom(2, e.clientX, e.clientY);
               }
             }}
-            style={{
-              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom}) rotate(${rotation}deg)`,
-            }}
-            className={`max-h-full max-w-full rounded-lg shadow-2xl select-none ${
-              dragging ? "" : "transition-transform duration-150"
-            } ${zoom > 1 ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"}`}
-          />
+          >
+            <RelayImage
+              src={normalizedUrl}
+              threadId={current.threadId}
+              msgId={current.msgId}
+              alt={current.title}
+              referrerPolicy="no-referrer"
+              draggable={false}
+              onLoad={(e) => {
+                const el = e.currentTarget;
+                if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+                  setImgNaturalSize({ w: el.naturalWidth, h: el.naturalHeight });
+                  setImageReadyKey(activeImageKey);
+                }
+              }}
+              className={`block max-h-[calc(100vh-11rem)] max-w-[calc(100vw-4rem)] h-auto w-auto rounded-lg shadow-2xl select-none ${
+                zoom > 1 ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"
+              }`}
+            />
+            {textLayerEnabled &&
+              ocrBoxes.length > 0 &&
+              imgNaturalSize.w > 0 &&
+              imgNaturalSize.h > 0 && (
+                <svg
+                  ref={ocrOverlayRef}
+                  data-testid="lightbox-ocr-layer"
+                  viewBox={`0 0 ${imgNaturalSize.w} ${imgNaturalSize.h}`}
+                  preserveAspectRatio="none"
+                  className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+                >
+                  {ocrBoxes.map((box, idx) => {
+                    const bx = box.x * imgNaturalSize.w;
+                    const by = box.y * imgNaturalSize.h;
+                    const bw = Math.max(4, box.width * imgNaturalSize.w);
+                    const bh = Math.max(8, box.height * imgNaturalSize.h);
+                    return (
+                      <g key={`${idx}-${box.x.toFixed(3)}-${box.y.toFixed(3)}`}>
+                        {highlightOcrBoxes && (
+                          <rect
+                            x={bx}
+                            y={by}
+                            width={bw}
+                            height={bh}
+                            rx={Math.max(2, bh * 0.12)}
+                            fill="rgba(0, 145, 255, 0.16)"
+                            stroke="rgba(56, 189, 248, 0.7)"
+                            strokeWidth={Math.max(1, imgNaturalSize.w * 0.0014)}
+                            pointerEvents="none"
+                          />
+                        )}
+                        <text
+                          data-ocr-text-box="true"
+                          x={bx}
+                          y={by + bh * 0.82}
+                          fontSize={Math.max(8, bh * 0.84)}
+                          textLength={bw}
+                          lengthAdjust="spacingAndGlyphs"
+                          className="teza-lightbox-ocr-text"
+                        >
+                          {box.text}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+              )}
+          </div>
+        )}
+
+        {textCopied && (
+          <div
+            role="status"
+            className="pointer-events-none fixed bottom-20 left-1/2 z-[72] -translate-x-1/2 inline-flex items-center gap-1.5 rounded-full bg-emerald-600/95 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xl"
+          >
+            <Check className="h-3.5 w-3.5" />
+            <span>{t("lightboxLiveTextCopiedToast")}</span>
+          </div>
         )}
 
         {contextMenu && canExport && !isVideoItem && (
@@ -685,7 +1058,7 @@ export function MediaLightbox({
             data-teza-floating-popup="true"
             onClick={(e) => e.stopPropagation()}
             onContextMenu={(e) => e.preventDefault()}
-            className="fixed z-[70] w-48 rounded-xl py-1 shadow-2xl"
+            className="fixed z-[70] w-56 rounded-xl py-1 shadow-2xl"
             style={{
               left: `${contextMenu.x}px`,
               top: `${contextMenu.y}px`,
@@ -694,6 +1067,35 @@ export function MediaLightbox({
               color: "var(--text-primary)",
             }}
           >
+            {contextMenu.selectedText && (
+              <button
+                type="button"
+                onClick={() => {
+                  const sel = contextMenu.selectedText;
+                  setContextMenu(null);
+                  void copyOcrText(sel);
+                }}
+                className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px] font-medium"
+                style={{ color: "var(--accent)" }}
+              >
+                <FileText className="h-3.5 w-3.5" />
+                <span>{t("lightboxLiveTextCopySelectedMenu")}</span>
+              </button>
+            )}
+            {ocrResult?.text && (
+              <button
+                type="button"
+                onClick={() => {
+                  const full = ocrResult.text;
+                  setContextMenu(null);
+                  void copyOcrText(full);
+                }}
+                className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+              >
+                <ScanText className="h-3.5 w-3.5" />
+                <span>{t("lightboxLiveTextCopyAllBtn")}</span>
+              </button>
+            )}
             <button
               type="button"
               disabled={saving}

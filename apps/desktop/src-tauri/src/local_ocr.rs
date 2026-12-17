@@ -17,7 +17,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use zalo_core::data_dir::ensure_private_dir;
 use zalo_core::relay::RelayConfig;
 
-use crate::ocr::OcrResultDto;
+use crate::ocr::{OcrBoxDto, OcrResultDto};
 
 pub const LOCAL_OCR_MODEL_PACK_VERSION: &str = "ppocrv5_vi_v1";
 pub const LOCAL_OCR_IDLE_UNLOAD_SECS: u64 = 180;
@@ -627,7 +627,38 @@ impl PositionedOcrBox {
     }
 }
 
-pub fn group_positioned_boxes_into_lines(mut boxes: Vec<PositionedOcrBox>) -> Vec<String> {
+pub fn group_positioned_boxes_into_lines(boxes: Vec<PositionedOcrBox>) -> Vec<String> {
+    let rows = cluster_positioned_boxes_into_rows(boxes);
+    let mut lines = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut line = String::new();
+        let mut prev_max_x: Option<f64> = None;
+        let mut prev_h: f64 = 16.0;
+        for item in row {
+            if !line.is_empty() {
+                let gap = prev_max_x.map(|px| item.min_x - px).unwrap_or(0.0);
+                let ref_h = prev_h.min(item.height()).max(8.0);
+                if gap > ref_h * 2.2 {
+                    line.push('\t');
+                } else {
+                    line.push(' ');
+                }
+            }
+            line.push_str(&item.text);
+            prev_max_x = Some(item.max_x);
+            prev_h = item.height();
+        }
+        let cleaned = line.trim_end().to_string();
+        if !cleaned.is_empty() {
+            lines.push(cleaned);
+        }
+    }
+    lines
+}
+
+fn cluster_positioned_boxes_into_rows(
+    mut boxes: Vec<PositionedOcrBox>,
+) -> Vec<Vec<PositionedOcrBox>> {
     if boxes.is_empty() {
         return Vec::new();
     }
@@ -666,32 +697,61 @@ pub fn group_positioned_boxes_into_lines(mut boxes: Vec<PositionedOcrBox>) -> Ve
         ay.total_cmp(&by)
     });
 
-    let mut lines = Vec::with_capacity(rows.len());
-    for mut row in rows {
+    for row in &mut rows {
         row.sort_by(|a, b| a.min_x.total_cmp(&b.min_x));
-        let mut line = String::new();
-        let mut prev_max_x: Option<f64> = None;
-        let mut prev_h: f64 = 16.0;
-        for item in row {
-            if !line.is_empty() {
-                let gap = prev_max_x.map(|px| item.min_x - px).unwrap_or(0.0);
-                let ref_h = prev_h.min(item.height()).max(8.0);
-                if gap > ref_h * 2.2 {
-                    line.push('\t');
-                } else {
-                    line.push(' ');
-                }
+    }
+    rows
+}
+
+pub fn to_normalized_ocr_boxes(
+    boxes: Vec<PositionedOcrBox>,
+    orig_w: u32,
+    orig_h: u32,
+    pad_px: u32,
+    upscale_2x: bool,
+) -> Vec<OcrBoxDto> {
+    if orig_w == 0 || orig_h == 0 || boxes.is_empty() {
+        return Vec::new();
+    }
+    let eff_scale = if upscale_2x
+        && orig_w.saturating_mul(2) <= 3200
+        && orig_h.saturating_mul(2) <= 3200
+    {
+        2.0
+    } else {
+        1.0
+    };
+    let pad = pad_px as f64;
+    let w_f = orig_w as f64;
+    let h_f = orig_h as f64;
+    let rows = cluster_positioned_boxes_into_rows(boxes);
+    let mut out = Vec::new();
+    for row in rows {
+        for b in row {
+            let trimmed = b.text.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            line.push_str(&item.text);
-            prev_max_x = Some(item.max_x);
-            prev_h = item.height();
-        }
-        let cleaned = line.trim_end().to_string();
-        if !cleaned.is_empty() {
-            lines.push(cleaned);
+            let ox1 = ((b.min_x - pad) / eff_scale).clamp(0.0, w_f);
+            let oy1 = ((b.min_y - pad) / eff_scale).clamp(0.0, h_f);
+            let ox2 = ((b.max_x - pad) / eff_scale).clamp(ox1, w_f);
+            let oy2 = ((b.max_y - pad) / eff_scale).clamp(oy1, h_f);
+            let x = (ox1 / w_f).clamp(0.0, 1.0);
+            let y = (oy1 / h_f).clamp(0.0, 1.0);
+            let width = ((ox2 - ox1) / w_f).clamp(0.0, 1.0 - x);
+            let height = ((oy2 - oy1) / h_f).clamp(0.0, 1.0 - y);
+            if width > 0.001 && height > 0.001 {
+                out.push(OcrBoxDto {
+                    text: trimmed.to_string(),
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            }
         }
     }
-    lines
+    out
 }
 
 impl LocalOcrEngine {
@@ -868,30 +928,34 @@ impl LocalOcrEngine {
         width: u32,
         height: u32,
         rgba: &[u8],
-    ) -> Result<(String, Vec<String>, u64), String> {
+    ) -> Result<(String, Vec<String>, Vec<OcrBoxDto>, u64), String> {
         let start = Instant::now();
         let small_crop = width < 480 || height < 96;
-        let pad_px = if small_crop { 20 } else { 12 };
-        let upscale = width < 320 || height < 56;
+        let mut used_pad_px = if small_crop { 20 } else { 12 };
+        let mut used_upscale = width < 320 || height < 56;
 
-        let mut img = rgba_to_padded_rgb(width, height, rgba, pad_px, upscale)?;
+        let mut img = rgba_to_padded_rgb(width, height, rgba, used_pad_px, used_upscale)?;
         let mut boxes = self.detect_boxes(&img)?;
 
-        if boxes.is_empty() && !upscale && width < 1400 && height < 900 {
+        if boxes.is_empty() && !used_upscale && width < 1400 && height < 900 {
             let retry_img = rgba_to_padded_rgb(width, height, rgba, 32, true)?;
             if let Ok(retry_boxes) = self.detect_boxes(&retry_img) {
                 if !retry_boxes.is_empty() {
                     img = retry_img;
                     boxes = retry_boxes;
+                    used_pad_px = 32;
+                    used_upscale = true;
                 }
             }
         }
 
         let positioned = self.recognize_boxes(&img, &boxes)?;
+        let norm_boxes =
+            to_normalized_ocr_boxes(positioned.clone(), width, height, used_pad_px, used_upscale);
         let lines = group_positioned_boxes_into_lines(positioned);
         let text = lines.join("\n");
         let elapsed_ms = start.elapsed().as_millis() as u64;
-        Ok((text, lines, elapsed_ms))
+        Ok((text, lines, norm_boxes, elapsed_ms))
     }
 }
 
@@ -1242,7 +1306,7 @@ impl LocalOcrManager {
         let dir = local_ocr_model_dir(data_root);
         let mgr_for_load = Arc::clone(self);
 
-        let (text, lines, elapsed_ms) = tokio::task::spawn_blocking(move || {
+        let (text, lines, boxes, elapsed_ms) = tokio::task::spawn_blocking(move || {
             let engine_arc = match existing {
                 Some(eng) => eng,
                 None => {
@@ -1276,6 +1340,7 @@ impl LocalOcrManager {
         Ok(OcrResultDto {
             text,
             lines,
+            boxes,
             language_tag: "vi".to_string(),
             available_languages: Vec::new(),
             engine: "local_vi_onnx".to_string(),
@@ -1374,6 +1439,42 @@ mod tests {
                 "Dòng thứ hai".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn to_normalized_ocr_boxes_unpads_unscales_and_orders_reading_flow() {
+        let boxes = vec![
+            PositionedOcrBox {
+                text: "Dòng 2".into(),
+                min_x: 20.0 + 20.0,
+                max_x: 20.0 + 120.0,
+                min_y: 20.0 + 60.0,
+                max_y: 20.0 + 80.0,
+            },
+            PositionedOcrBox {
+                text: "Phải".into(),
+                min_x: 20.0 + 200.0,
+                max_x: 20.0 + 300.0,
+                min_y: 20.0 + 10.0,
+                max_y: 20.0 + 30.0,
+            },
+            PositionedOcrBox {
+                text: "Trái".into(),
+                min_x: 20.0 + 20.0,
+                max_x: 20.0 + 100.0,
+                min_y: 20.0 + 10.0,
+                max_y: 20.0 + 30.0,
+            },
+        ];
+        let norm = to_normalized_ocr_boxes(boxes, 200, 100, 20, true);
+        assert_eq!(norm.len(), 3);
+        assert_eq!(norm[0].text, "Trái");
+        assert!((norm[0].x - 0.05).abs() < 1e-6);
+        assert!((norm[0].y - 0.05).abs() < 1e-6);
+        assert!((norm[0].width - 0.20).abs() < 1e-6);
+        assert!((norm[0].height - 0.10).abs() < 1e-6);
+        assert_eq!(norm[1].text, "Phải");
+        assert_eq!(norm[2].text, "Dòng 2");
     }
 
     #[test]

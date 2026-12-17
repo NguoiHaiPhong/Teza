@@ -7,9 +7,19 @@ pub struct OcrLanguageDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct OcrBoxDto {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct OcrResultDto {
     pub text: String,
     pub lines: Vec<String>,
+    pub boxes: Vec<OcrBoxDto>,
     pub language_tag: String,
     pub available_languages: Vec<OcrLanguageDto>,
     pub engine: String,
@@ -91,7 +101,7 @@ pub fn ocr_rgba_image(
 
 #[cfg(target_os = "windows")]
 mod winrt_impl {
-    use super::{select_preferred_ocr_language_index, OcrLanguageDto, OcrResultDto};
+    use super::{select_preferred_ocr_language_index, OcrBoxDto, OcrLanguageDto, OcrResultDto};
     use crate::screenshot::upscale_rgba_2x;
     use std::borrow::Cow;
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
@@ -188,14 +198,64 @@ mod winrt_impl {
             .map_err(|e| format!("Lỗi nhận diện chữ OCR: {e}"))?;
 
         let mut lines = Vec::new();
+        let mut boxes = Vec::new();
+        let img_w_f = (eff_w as f64).max(1.0);
+        let img_h_f = (eff_h as f64).max(1.0);
         if let Ok(line_view) = result.Lines() {
             let n = line_view.Size().unwrap_or(0);
             for i in 0..n {
                 if let Ok(line) = line_view.GetAt(i) {
                     if let Ok(line_text) = line.Text() {
                         let s = line_text.to_string();
-                        if !s.trim().is_empty() {
-                            lines.push(s);
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            lines.push(s.clone());
+                            if let Ok(words) = line.Words() {
+                                let wc = words.Size().unwrap_or(0);
+                                let mut min_x = f64::INFINITY;
+                                let mut min_y = f64::INFINITY;
+                                let mut max_x = f64::NEG_INFINITY;
+                                let mut max_y = f64::NEG_INFINITY;
+                                for wi in 0..wc {
+                                    if let Ok(word) = words.GetAt(wi) {
+                                        if let Ok(rect) = word.BoundingRect() {
+                                            let rx = rect.X as f64;
+                                            let ry = rect.Y as f64;
+                                            let rw = rect.Width as f64;
+                                            let rh = rect.Height as f64;
+                                            if rx.is_finite()
+                                                && ry.is_finite()
+                                                && rw > 0.0
+                                                && rh > 0.0
+                                            {
+                                                min_x = min_x.min(rx);
+                                                min_y = min_y.min(ry);
+                                                max_x = max_x.max(rx + rw);
+                                                max_y = max_y.max(ry + rh);
+                                            }
+                                        }
+                                    }
+                                }
+                                if min_x.is_finite()
+                                    && min_y.is_finite()
+                                    && max_x > min_x
+                                    && max_y > min_y
+                                {
+                                    let x = (min_x / img_w_f).clamp(0.0, 1.0);
+                                    let y = (min_y / img_h_f).clamp(0.0, 1.0);
+                                    let w = ((max_x - min_x) / img_w_f).clamp(0.0, 1.0 - x);
+                                    let h = ((max_y - min_y) / img_h_f).clamp(0.0, 1.0 - y);
+                                    if w > 0.001 && h > 0.001 {
+                                        boxes.push(OcrBoxDto {
+                                            text: trimmed.to_string(),
+                                            x,
+                                            y,
+                                            width: w,
+                                            height: h,
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -226,6 +286,7 @@ mod winrt_impl {
         Ok(OcrResultDto {
             text,
             lines,
+            boxes,
             language_tag: active_tag,
             available_languages,
             engine: "windows_ocr".to_string(),

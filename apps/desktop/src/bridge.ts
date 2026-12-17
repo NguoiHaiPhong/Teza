@@ -232,7 +232,7 @@ export type {
   AiStoredMessageDto,
   AiSummaryDto,
 } from "./utils/automationHelpers.ts";
-import { matchesSearchQuery } from "./utils/searchNormalize.ts";
+import { matchesContiguousSearchPhrase } from "./utils/searchNormalize.ts";
 import { validateZaloGroupInviteUrl } from "./utils/qrSvg.ts";
 import { filterDemoWebAppAccounts, upsertDemoWebAppAccount } from "./utils/webappAccounts.ts";
 
@@ -2525,17 +2525,68 @@ export const bridge = {
       const target = list.find((m) => m.msg_id === msgId);
       if (!target) throw new Error("Message not found");
       const reactions = target.reactions.map((r) => ({ ...r }));
-      const clicked = reactions.find((r) => r.emoji === emoji);
-      if (clicked) {
-        clicked.count = Math.min(99, clicked.count + 1);
-        clicked.me = true;
-      } else {
-        reactions.push({ emoji, count: 1, me: true });
+      const actors = (target.reaction_actors ?? []).map((a) => ({ ...a }));
+      const myActor = actors.find((a) => a.me && a.emoji === emoji);
+      const prevMine = myActor ? myActor.count : reactions.some((r) => r.emoji === emoji && r.me) ? 1 : 0;
+      const nextMine = Math.min(99, prevMine + 1);
+      const delta = nextMine - prevMine;
+      if (delta > 0) {
+        const clicked = reactions.find((r) => r.emoji === emoji);
+        if (clicked) {
+          clicked.count = Math.min(999, clicked.count + delta);
+          clicked.me = true;
+        } else {
+          reactions.push({ emoji, count: delta, me: true });
+        }
+        if (myActor) {
+          myActor.count = nextMine;
+        } else {
+          actors.push({ actor_id: "me", emoji, count: nextMine, me: true });
+        }
       }
       target.reactions = reactions;
-      return { ...target, reactions: [...target.reactions] };
+      target.reaction_actors = actors;
+      return {
+        ...target,
+        reactions: [...target.reactions],
+        reaction_actors: [...actors],
+      };
     }
     return invoke<MessageDto>("message_tap_reaction", { threadId, msgId, emoji });
+  },
+  async removeReactions(threadId: string, msgId: string): Promise<MessageDto> {
+    if (!isTauri()) {
+      const list = DEMO_MESSAGES[threadId] ?? [];
+      const target = list.find((m) => m.msg_id === msgId);
+      if (!target) throw new Error("Message not found");
+      const reactions = target.reactions.map((r) => ({ ...r }));
+      const actors = (target.reaction_actors ?? []).map((a) => ({ ...a }));
+      const myCounts = new Map<string, number>();
+      for (const a of actors) {
+        if (a.me) {
+          myCounts.set(a.emoji, (myCounts.get(a.emoji) ?? 0) + a.count);
+        }
+      }
+      const nextReactions = reactions
+        .map((r) => {
+          const sub = myCounts.get(r.emoji) ?? (r.me ? 1 : 0);
+          return {
+            emoji: r.emoji,
+            count: Math.max(0, r.count - sub),
+            me: false,
+          };
+        })
+        .filter((r) => r.count > 0);
+      const nextActors = actors.filter((a) => !a.me);
+      target.reactions = nextReactions;
+      target.reaction_actors = nextActors;
+      return {
+        ...target,
+        reactions: [...nextReactions],
+        reaction_actors: [...nextActors],
+      };
+    }
+    return invoke<MessageDto>("message_remove_reactions", { threadId, msgId });
   },
   async reactMessage(threadId: string, msgId: string, emoji: string): Promise<MessageDto> {
     if (!isTauri()) {
@@ -2923,7 +2974,7 @@ export const bridge = {
           (m) =>
             !hiddenIds.has(m.thread_id) &&
             (!excludeRecalled || !m.is_recalled) &&
-            matchesSearchQuery(`${m.text}\n${m.sender_name}`, q),
+            matchesContiguousSearchPhrase(`${m.text}\n${m.sender_name}`, q),
         )
         .slice(0, limit);
     }
@@ -7044,7 +7095,10 @@ export const bridge = {
         if (opts?.fromTs && m.ts < opts.fromTs) return false;
         if (opts?.toTs && m.ts > opts.toTs) return false;
         if (opts?.minUrgency && (m.urgency ?? 0) < opts.minUrgency) return false;
-        if (q && !matchesSearchQuery(`${m.text}\n${m.sender_name}\n${m.attachment_name ?? ""}`, q)) {
+        if (
+          q &&
+          !matchesContiguousSearchPhrase(`${m.text}\n${m.sender_name}\n${m.attachment_name ?? ""}`, q)
+        ) {
           return false;
         }
         return true;

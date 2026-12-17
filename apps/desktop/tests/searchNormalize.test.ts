@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildHighlightedSearchSnippet,
   compareThreadSearchRank,
   extractKoreanChoseong,
   filterThreadsBySearchQuery,
   isImeComposingEvent,
   isKoreanChoseongQuery,
   looksLikeInternationalPhoneQuery,
+  matchesContiguousSearchPhrase,
   matchesSearchQuery,
   normalizeForSearch,
   scoreSearchMatch,
@@ -280,4 +282,69 @@ test("thread search ranking prioritizes most recent interaction first while keep
     ranked.map((r) => r.id),
     ["title-recent", "title-old", "hidden-recent", "preview-newest"],
   );
+});
+
+test("matchesContiguousSearchPhrase requires adjacent phrase and rejects scattered words", () => {
+  assert.equal(matchesContiguousSearchPhrase("Kho mình có không anh?", "có không"), true);
+  assert.equal(matchesContiguousSearchPhrase("Kho minh co khong anh?", "có không"), true);
+  assert.equal(matchesContiguousSearchPhrase("Kho mình có không anh?", "co khong"), true);
+  assert.equal(matchesContiguousSearchPhrase("Trả lời: có, không vấn đề gì", "có không"), true);
+  assert.equal(matchesContiguousSearchPhrase("Công ty hôm nay không nghỉ", "có không"), false);
+  assert.equal(matchesContiguousSearchPhrase("Có việc gấp nên không đi được", "có không"), false);
+  assert.equal(matchesContiguousSearchPhrase("Không có hàng trong kho", "có không"), false);
+  assert.equal(matchesContiguousSearchPhrase("회의실에서 만나요", "ㅎㅇ"), true);
+  assert.equal(matchesContiguousSearchPhrase("회의실에서 만나요", "ㅎㅁ"), false);
+});
+
+test("buildHighlightedSearchSnippet highlights exact accented phrase first, supports unaccented Vietnamese, and centers long text", () => {
+  const exactPreferred = buildHighlightedSearchSnippet(
+    "Anh hoi co khong hay la có không vay?",
+    "có không",
+    120,
+  );
+  assert.deepEqual(exactPreferred, {
+    before: "Anh hoi co khong hay la ",
+    match: "có không",
+    after: " vay?",
+  });
+
+  const accentFolded = buildHighlightedSearchSnippet(
+    "Hàng ở Đà Nẵng có không em?",
+    "co khong",
+    120,
+  );
+  assert.deepEqual(accentFolded, {
+    before: "Hàng ở Đà Nẵng ",
+    match: "có không",
+    after: " em?",
+  });
+
+  const withEmoji = buildHighlightedSearchSnippet(
+    "🎉 Chào anh, đơn này có không ạ?",
+    "co khong",
+    120,
+  );
+  assert.deepEqual(withEmoji, {
+    before: "🎉 Chào anh, đơn này ",
+    match: "có không",
+    after: " ạ?",
+  });
+
+  const longText =
+    "Báo cáo kiểm kê hàng tồn kho sáng nay của toàn bộ khu vực miền Bắc và miền Trung đã hoàn tất, xin hỏi mã sản phẩm đặc biệt này có không ạ để bên kho xuất hàng kịp chuyến chiều nay luôn nhé.";
+  const centered = buildHighlightedSearchSnippet(longText, "có không", 72);
+  assert.ok(centered !== null);
+  assert.equal(centered.match, "có không");
+  assert.ok(centered.before.startsWith("…"));
+  assert.ok(centered.after.endsWith("…"));
+  assert.ok(centered.before.length + centered.match.length + centered.after.length <= 92);
+
+  assert.equal(buildHighlightedSearchSnippet("Công ty hôm nay không nghỉ", "có không"), null);
+
+  const krChoseong = buildHighlightedSearchSnippet("오늘 회의실에서 만나요", "ㅎㅇㅅ", 60);
+  assert.deepEqual(krChoseong, {
+    before: "오늘 ",
+    match: "회의실",
+    after: "에서 만나요",
+  });
 });

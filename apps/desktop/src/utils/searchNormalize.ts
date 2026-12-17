@@ -261,3 +261,186 @@ export function looksLikeInternationalPhoneQuery(query: string): boolean {
   }
   return /^(?:84\d{8,10}|82\d{8,11}|0\d{8,10}|[1-9]\d{8})$/.test(cleaned);
 }
+
+export interface HighlightedSearchSnippet {
+  before: string;
+  match: string;
+  after: string;
+}
+
+function foldCharForSearch(ch: string): string {
+  if (ch === "đ" || ch === "Đ" || ch === "ð" || ch === "Ð") return "d";
+  if (/[\u00C0-\u024F\u1E00-\u1EFF\u0300-\u036F]/.test(ch)) {
+    return ch.normalize("NFD").replace(/[\u0300-\u036F]/g, "").toLowerCase();
+  }
+  return ch.toLowerCase();
+}
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function locateContiguousSpan(
+  cleanedText: string,
+  rawQuery: string,
+): { start: number; end: number } | null {
+  const cleanedQuery = rawQuery.normalize("NFC").replace(/\s+/g, " ").trim();
+  if (!cleanedText || !cleanedQuery) return null;
+
+  if (isKoreanChoseongQuery(cleanedQuery)) {
+    const queryChoseong = cleanedQuery.replace(/\s+/g, " ");
+    let choseongText = "";
+    const starts: number[] = [];
+    const ends: number[] = [];
+    for (let i = 0; i < cleanedText.length; ) {
+      const cp = cleanedText.codePointAt(i);
+      if (cp === undefined) break;
+      const step = cp > 0xffff ? 2 : 1;
+      const ch = cleanedText.slice(i, i + step);
+      const mapped = extractKoreanChoseong(ch);
+      for (let j = 0; j < mapped.length; j += 1) {
+        choseongText += mapped[j];
+        starts.push(i);
+        ends.push(i + step);
+      }
+      i += step;
+    }
+    const idx = choseongText.indexOf(queryChoseong);
+    if (idx >= 0 && idx + queryChoseong.length <= ends.length) {
+      return {
+        start: starts[idx],
+        end: ends[idx + queryChoseong.length - 1],
+      };
+    }
+    return null;
+  }
+
+  let lowerAccented = "";
+  const accentedStarts: number[] = [];
+  const accentedEnds: number[] = [];
+  let folded = "";
+  const foldedStarts: number[] = [];
+  const foldedEnds: number[] = [];
+
+  for (let i = 0; i < cleanedText.length; ) {
+    const cp = cleanedText.codePointAt(i);
+    if (cp === undefined) break;
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = cleanedText.slice(i, i + step);
+    const low = ch.toLowerCase();
+    for (let j = 0; j < low.length; j += 1) {
+      lowerAccented += low[j];
+      accentedStarts.push(i);
+      accentedEnds.push(i + step);
+    }
+    const f = foldCharForSearch(ch);
+    for (let j = 0; j < f.length; j += 1) {
+      folded += f[j];
+      foldedStarts.push(i);
+      foldedEnds.push(i + step);
+    }
+    i += step;
+  }
+
+  const queryLowerAccented = cleanedQuery.toLowerCase();
+  const queryFolded = normalizeForSearch(cleanedQuery);
+  if (!queryFolded) return null;
+
+  if (queryLowerAccented !== queryFolded) {
+    const exactIdx = lowerAccented.indexOf(queryLowerAccented);
+    if (exactIdx >= 0 && exactIdx + queryLowerAccented.length <= accentedEnds.length) {
+      return {
+        start: accentedStarts[exactIdx],
+        end: accentedEnds[exactIdx + queryLowerAccented.length - 1],
+      };
+    }
+  }
+
+  const foldedIdx = folded.indexOf(queryFolded);
+  if (foldedIdx >= 0 && foldedIdx + queryFolded.length <= foldedEnds.length) {
+    return {
+      start: foldedStarts[foldedIdx],
+      end: foldedEnds[foldedIdx + queryFolded.length - 1],
+    };
+  }
+
+  const tokens = queryFolded.split(/\s+/).filter(Boolean);
+  if (tokens.length >= 2) {
+    const pattern = tokens.map(escapeRegExpLiteral).join("[\\s,.;:!?/\\\\|()\\[\\]{}\"'\\-]+");
+    const m = new RegExp(pattern).exec(folded);
+    if (m && m[0].length > 0 && m.index + m[0].length <= foldedEnds.length) {
+      return {
+        start: foldedStarts[m.index],
+        end: foldedEnds[m.index + m[0].length - 1],
+      };
+    }
+  }
+
+  return null;
+}
+
+export function matchesContiguousSearchPhrase(haystack: string, rawQuery: string): boolean {
+  const q = rawQuery.trim();
+  if (!q) return true;
+  const cleaned = haystack.normalize("NFC").replace(/\s+/g, " ").trim();
+  if (!cleaned) return false;
+  return locateContiguousSpan(cleaned, q) !== null;
+}
+
+export function buildHighlightedSearchSnippet(
+  text: string,
+  rawQuery: string,
+  maxChars = 96,
+): HighlightedSearchSnippet | null {
+  const cleaned = text.normalize("NFC").replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  const span = locateContiguousSpan(cleaned, rawQuery);
+  if (!span) return null;
+
+  const { start, end } = span;
+  const safeMax = Math.max(24, maxChars);
+
+  if (cleaned.length <= safeMax) {
+    return {
+      before: cleaned.slice(0, start),
+      match: cleaned.slice(start, end),
+      after: cleaned.slice(end),
+    };
+  }
+
+  const matchLen = end - start;
+  const leadBudget = Math.max(14, Math.floor((safeMax - Math.min(matchLen, safeMax - 20)) * 0.35));
+  let winStart = start <= leadBudget ? 0 : Math.max(0, start - leadBudget);
+  let winEnd = Math.min(cleaned.length, winStart + safeMax);
+
+  if (winEnd === cleaned.length) {
+    winStart = Math.max(0, cleaned.length - safeMax);
+  }
+  if (winStart > start) {
+    winStart = start;
+    winEnd = Math.min(cleaned.length, winStart + safeMax);
+  }
+  if (winEnd < end) {
+    winEnd = Math.min(cleaned.length, end);
+  }
+
+  if (winStart > 0) {
+    const spaceAfter = cleaned.indexOf(" ", winStart);
+    if (spaceAfter > winStart && spaceAfter <= winStart + 12 && spaceAfter + 1 <= start) {
+      winStart = spaceAfter + 1;
+    }
+  }
+
+  if (winEnd < cleaned.length) {
+    const spaceBefore = cleaned.lastIndexOf(" ", winEnd);
+    if (spaceBefore < winEnd && spaceBefore >= winEnd - 12 && spaceBefore >= end) {
+      winEnd = spaceBefore;
+    }
+  }
+
+  return {
+    before: `${winStart > 0 ? "…" : ""}${cleaned.slice(winStart, start)}`,
+    match: cleaned.slice(start, end),
+    after: `${cleaned.slice(end, winEnd)}${winEnd < cleaned.length ? "…" : ""}`,
+  };
+}

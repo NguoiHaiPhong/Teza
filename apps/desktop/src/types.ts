@@ -597,9 +597,18 @@ export interface OcrLanguageDto {
 
 export type CaptureOcrMode = "auto" | "local_vi" | "ai" | "windows";
 
+export interface OcrBoxDto {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface OcrResultDto {
   text: string;
   lines: string[];
+  boxes?: OcrBoxDto[];
   language_tag: string;
   available_languages: OcrLanguageDto[];
   engine: "local_vi_onnx" | "ai_vision" | "windows_ocr" | string;

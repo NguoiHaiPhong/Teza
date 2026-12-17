@@ -15,6 +15,63 @@ pub enum FtsWarmupStatus {
     Ready = 2,
 }
 
+fn tokenize_search_phrase(clean_query: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for w in clean_query.split(|c: char| c.is_whitespace() || c == '"' || c.is_control()) {
+        let trimmed = w.trim_matches(|c: char| !c.is_alphanumeric());
+        if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        tokens.push(trimmed.to_string());
+        if tokens.len() >= 32 {
+            break;
+        }
+    }
+    tokens
+}
+
+fn build_fts5_phrase_query(tokens: &[String]) -> String {
+    if tokens.is_empty() {
+        return String::new();
+    }
+    if tokens.len() == 1 {
+        return format!("\"{}\"*", tokens[0]);
+    }
+    let last_idx = tokens.len() - 1;
+    let mut parts = Vec::with_capacity(tokens.len());
+    for (idx, tok) in tokens.iter().enumerate() {
+        if idx == last_idx {
+            parts.push(format!("\"{tok}\"*"));
+        } else {
+            parts.push(format!("\"{tok}\""));
+        }
+    }
+    parts.join(" + ")
+}
+
+fn normalize_accented_phrase_lower(raw_query: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for w in raw_query.split(|c: char| c.is_whitespace() || c == '"' || c.is_control()) {
+        let trimmed = w.trim_matches(|c: char| !c.is_alphanumeric());
+        if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        parts.push(trimmed.to_lowercase());
+        if parts.len() >= 32 {
+            break;
+        }
+    }
+    parts.join(" ")
+}
+
+fn message_matches_exact_accented_phrase(msg: &MessageDto, accented_phrase_lower: &str) -> bool {
+    if accented_phrase_lower.is_empty() {
+        return false;
+    }
+    msg.text.to_lowercase().contains(accented_phrase_lower)
+        || msg.sender_name.to_lowercase().contains(accented_phrase_lower)
+}
+
 pub(super) fn fts_upsert_row_in_tx(
     tx: &Transaction<'_>,
     thread_id: &str,
@@ -154,24 +211,22 @@ impl MessageStore {
         exclude_recalled: bool,
     ) -> Result<Vec<MessageDto>> {
         let safe_limit = limit.clamp(1, 200);
-        let safe_limit_i64 = safe_limit as i64;
         let clean = strip_vi_accents(query);
-        let mut raw_tokens: Vec<String> = Vec::new();
-        for w in clean.split(|c: char| c.is_whitespace() || c == '"' || c.is_control()) {
-            let trimmed = w.trim_matches(|c: char| !c.is_alphanumeric());
-            if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
-                continue;
-            }
-            if !raw_tokens.iter().any(|existing| existing == trimmed) {
-                raw_tokens.push(trimmed.to_string());
-                if raw_tokens.len() >= 32 {
-                    break;
-                }
-            }
-        }
+        let raw_tokens = tokenize_search_phrase(&clean);
         if raw_tokens.is_empty() {
             return Ok(Vec::new());
         }
+
+        let phrase_norm = raw_tokens.join(" ");
+        let accented_phrase_lower = normalize_accented_phrase_lower(query);
+        let has_explicit_accents =
+            !accented_phrase_lower.is_empty() && accented_phrase_lower != phrase_norm;
+        let fetch_limit = if has_explicit_accents {
+            safe_limit.saturating_mul(3).clamp(safe_limit, 300)
+        } else {
+            safe_limit
+        };
+        let fetch_limit_i64 = fetch_limit as i64;
 
         let now_ms = super::current_store_now_ms();
         let has_choseong_token = raw_tokens.iter().any(|t| is_korean_choseong_query(t));
@@ -190,8 +245,7 @@ impl MessageStore {
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut ranked: Vec<(i64, String, String)> = Vec::new();
 
-        let fts_tokens: Vec<String> = raw_tokens.iter().map(|t| format!("\"{t}\"*")).collect();
-        let fts_query = fts_tokens.join(" ");
+        let fts_query = build_fts5_phrase_query(&raw_tokens);
         {
             let sql = format!(
                 "SELECT messages_fts.thread_id, messages_fts.msg_id, m.ts
@@ -206,7 +260,7 @@ impl MessageStore {
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
-                .query_map(params![fts_query, now_ms, safe_limit_i64], |r| {
+                .query_map(params![fts_query, now_ms, fetch_limit_i64], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -223,20 +277,15 @@ impl MessageStore {
 
         let needs_substring_scan = has_choseong_token
             || has_cjk_or_hangul_token
-            || (ranked.len() < safe_limit && (ranked.is_empty() || has_digit_token));
+            || (ranked.len() < fetch_limit && (ranked.is_empty() || has_digit_token));
         if !raw_tokens.is_empty() && needs_substring_scan {
             if !has_choseong_token {
-                let mut clauses = Vec::with_capacity(raw_tokens.len() + 3);
-                for idx in 1..=raw_tokens.len() {
-                    clauses.push(format!(
-                        "(INSTR(messages_fts.text_norm, ?{idx}) > 0 OR INSTR(messages_fts.sender_name, ?{idx}) > 0)"
-                    ));
-                }
-                let now_param = raw_tokens.len() + 1;
-                let limit_param = raw_tokens.len() + 2;
-                clauses.push(format!(
-                    "(m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?{now_param})"
-                ));
+                let mut clauses = Vec::with_capacity(4);
+                clauses.push(
+                    "(INSTR(messages_fts.text_norm, ?1) > 0 OR INSTR(messages_fts.sender_name, ?1) > 0)"
+                        .to_string(),
+                );
+                clauses.push("(m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?2)".to_string());
                 clauses.push(hidden_filter_sql.to_string());
                 if exclude_recalled {
                     clauses.push("m.is_recalled = 0".to_string());
@@ -248,18 +297,12 @@ impl MessageStore {
                        ON m.thread_id = messages_fts.thread_id AND m.msg_id = messages_fts.msg_id
                      WHERE {}
                      ORDER BY m.ts DESC
-                     LIMIT ?{limit_param}",
+                     LIMIT ?3",
                     clauses.join(" AND ")
                 );
                 let mut stmt = conn.prepare(&sql)?;
-                let mut sql_params: Vec<rusqlite::types::Value> = raw_tokens
-                    .iter()
-                    .map(|t| rusqlite::types::Value::Text(t.clone()))
-                    .collect();
-                sql_params.push(rusqlite::types::Value::Integer(now_ms));
-                sql_params.push(rusqlite::types::Value::Integer(safe_limit_i64));
                 let rows = stmt
-                    .query_map(rusqlite::params_from_iter(sql_params), |r| {
+                    .query_map(params![phrase_norm, now_ms, fetch_limit_i64], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -327,7 +370,7 @@ impl MessageStore {
                             ranked.push((ts, tid, mid));
                         }
                         matched_scan += 1;
-                        if matched_scan >= safe_limit {
+                        if matched_scan >= fetch_limit {
                             break;
                         }
                     }
@@ -336,13 +379,24 @@ impl MessageStore {
         }
 
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
-        ranked.truncate(safe_limit);
+        ranked.truncate(fetch_limit);
 
         let mut results = Vec::with_capacity(ranked.len());
         for (_ts, tid, mid) in ranked {
             if let Some(msg) = Self::get_message_with_conn(conn, cipher, &tid, &mid)? {
                 results.push(msg);
             }
+        }
+        if has_explicit_accents {
+            results.sort_by(|a, b| {
+                let a_exact = message_matches_exact_accented_phrase(a, &accented_phrase_lower);
+                let b_exact = message_matches_exact_accented_phrase(b, &accented_phrase_lower);
+                b_exact
+                    .cmp(&a_exact)
+                    .then_with(|| b.ts.cmp(&a.ts))
+                    .then_with(|| b.msg_id.cmp(&a.msg_id))
+            });
+            results.truncate(safe_limit);
         }
         Ok(results)
     }
@@ -391,19 +445,11 @@ impl MessageStore {
         let min_urg = min_urgency.filter(|&v| v > 0);
 
         let clean = strip_vi_accents(query);
-        let mut raw_tokens: Vec<String> = Vec::new();
-        for w in clean.split(|c: char| c.is_whitespace() || c == '"' || c.is_control()) {
-            let trimmed = w.trim_matches(|c: char| !c.is_alphanumeric());
-            if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
-                continue;
-            }
-            if !raw_tokens.iter().any(|existing| existing == trimmed) {
-                raw_tokens.push(trimmed.to_string());
-                if raw_tokens.len() >= 32 {
-                    break;
-                }
-            }
-        }
+        let raw_tokens = tokenize_search_phrase(&clean);
+        let phrase_norm = raw_tokens.join(" ");
+        let accented_phrase_lower = normalize_accented_phrase_lower(query);
+        let has_explicit_accents =
+            !accented_phrase_lower.is_empty() && accented_phrase_lower != phrase_norm;
 
         if raw_tokens.is_empty() && sender_filter.is_none() && from_ms.is_none() && to_ms.is_none() && min_urg.is_none() {
             return Ok(Vec::new());
@@ -582,8 +628,7 @@ impl MessageStore {
         let mut seen: HashSet<String> = HashSet::new();
         let mut ranked: Vec<(i64, String)> = Vec::new();
 
-        let fts_tokens: Vec<String> = raw_tokens.iter().map(|t| format!("\"{t}\"*")).collect();
-        let fts_query = fts_tokens.join(" ");
+        let fts_query = build_fts5_phrase_query(&raw_tokens);
         {
             let mut sql = String::from(
                 "SELECT messages_fts.msg_id, m.ts
@@ -664,14 +709,22 @@ impl MessageStore {
             if let Some(sender_clause) = append_sender_predicate(&mut sql_params, "m.") {
                 clauses.push(sender_clause);
             }
-            for tok in &plain_tokens {
-                sql_params.push(rusqlite::types::Value::Text((*tok).clone()));
+            let has_choseong = !choseong_tokens.is_empty();
+            if has_choseong {
+                for tok in &plain_tokens {
+                    sql_params.push(rusqlite::types::Value::Text((*tok).clone()));
+                    let idx = sql_params.len();
+                    clauses.push(format!(
+                        "(INSTR(messages_fts.text_norm, ?{idx}) > 0 OR INSTR(messages_fts.sender_name, ?{idx}) > 0)"
+                    ));
+                }
+            } else {
+                sql_params.push(rusqlite::types::Value::Text(phrase_norm.clone()));
                 let idx = sql_params.len();
                 clauses.push(format!(
                     "(INSTR(messages_fts.text_norm, ?{idx}) > 0 OR INSTR(messages_fts.sender_name, ?{idx}) > 0)"
                 ));
             }
-            let has_choseong = !choseong_tokens.is_empty();
             let sub_fetch_limit = safe_limit.saturating_add(ranked.len());
             let limit_clause = if !has_choseong && sql_can_filter_sender {
                 sql_params.push(rusqlite::types::Value::Integer(sub_fetch_limit as i64));
@@ -720,15 +773,31 @@ impl MessageStore {
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
         let mut results = Vec::new();
+        let collect_cap = if has_explicit_accents {
+            safe_limit.saturating_mul(3).clamp(safe_limit, 600)
+        } else {
+            safe_limit
+        };
         for (_ts, mid) in ranked {
             if let Some(msg) = Self::get_message_with_conn(conn, cipher, tid, &mid)? {
                 if matches_meta(&msg) {
                     results.push(msg);
-                    if results.len() >= safe_limit {
+                    if results.len() >= collect_cap {
                         break;
                     }
                 }
             }
+        }
+        if has_explicit_accents {
+            results.sort_by(|a, b| {
+                let a_exact = message_matches_exact_accented_phrase(a, &accented_phrase_lower);
+                let b_exact = message_matches_exact_accented_phrase(b, &accented_phrase_lower);
+                b_exact
+                    .cmp(&a_exact)
+                    .then_with(|| b.ts.cmp(&a.ts))
+                    .then_with(|| b.msg_id.cmp(&a.msg_id))
+            });
+            results.truncate(safe_limit);
         }
         Ok(results)
     }
