@@ -2,6 +2,31 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.27] - 2026-12-17
+
+### OCR Tiếng Việt Offline siêu tốc (PP-OCRv5 + Microsoft ONNX Runtime)
+- **Nhận diện chính xác 100% dấu ghép tiếng Việt ngay trên CPU (~106 ms):** Tích hợp bộ model **PP-OCRv5 mobile tinh chỉnh riêng cho tiếng Việt toàn dòng** chạy qua lõi **Microsoft ONNX Runtime (`onnxruntime.dll` C++ chính chủ)** nạp động lúc chạy — nhanh hơn hàng chục lần so với gửi ảnh lên AI, chuẩn từng dấu ghép (`ế, ệ, ữ, ợ, ẳ, ẵ, ặ...`) trên cả nền sáng lẫn nền tối, và giữ nguyên cột bảng bằng ký tự tab.
+- **Tải theo nhu cầu (~25 MB), không làm nặng bộ cài & 0 MB RAM khi nhàn rỗi:** Chỉ tải một lần khi bấm **VN Offline** (có thanh tiến trình trực tiếp, hỗ trợ Relay/Proxy và kiểm tra toàn vẹn **SHA-256 kép** cho cả gói nén lẫn DLL/model); tự động giải phóng phiên ONNX sau 3 phút nhàn rỗi, khi ẩn xuống khay hệ thống hoặc thoát app.
+- **Thanh chuyển 3 chế độ OCR & chống ghi đè kết quả cũ:** Cho phép chuyển linh hoạt **VN Offline / AI Vision / Windows** ngay trên khung chụp màn hình & ảnh ghim, kèm bộ đếm tuần tự loại bỏ tình trạng kết quả OCR cũ ghi đè lên ảnh mới.
+
+### Thu nhỏ / Tắt chuông cuộc gọi đến không cần hủy cuộc gọi
+- **Tiếp tục thao tác trên Teza khi không muốn nghe và cũng không muốn từ chối:** Bổ sung nút **Thu nhỏ & tắt chuông**, nút tắt chuông riêng trên hộp thoại, hỗ trợ bấm ra nền ngoài hoặc nhấn **`Esc`** để tắt chuông lập tức và thu gọn về **thanh nổi nhỏ gọn phía trên cùng** (tương thích cả chế độ WebApp) mà không gửi lệnh hủy tới người gọi.
+- **Linh hoạt hoàn toàn:** Từ thanh nổi có thể bấm **Nghe máy**, **Từ chối**, **Mở rộng**, mở hội thoại người gọi hoặc bấm **`×`** để ẩn hoàn toàn thanh thông báo; mọi cuộc gọi mới đến (`call_id` khác) sẽ tự động hiện và đổ chuông lại bình thường.
+
+### Đặt tên gợi nhớ & Gửi nhanh số tài khoản kèm mã VietQR Offline
+- **Đặt tên gợi nhớ mọi nơi như Zalo PC:** Hỗ trợ sửa và xóa tên gợi nhớ trực tiếp từ thanh tiêu đề hội thoại, menu chuột phải và cửa sổ Hồ sơ người dùng (`EditAliasModal`), giữ nguyên tên gốc song song.
+- **Gửi nhanh số tài khoản & VietQR Offline (`/stk`):** Lưu trữ danh sách tài khoản ngân hàng an toàn trong SQLite mã hóa, hỗ trợ 59 ngân hàng Việt Nam, sinh mã **NAPAS EMVCo VietQR 100% offline** (hỗ trợ cả số tài khoản dài với QR V9/V10), gửi nhanh qua nút công cụ hoặc lệnh gõ **`/stk`**.
+
+### Tối ưu sâu mức tiêu thụ RAM (Đợt 1 & Đợt 2)
+- **Tách và nạp lười toàn bộ cửa sổ phụ:** Giảm gói khởi động chính `index.js` xuống chỉ còn **3.63 kB**; không còn nạp trước ẩn cửa sổ chụp màn hình khi mở máy; tự hủy cửa sổ chụp màn hình sau 120s và cửa sổ thông báo sau 45s không dùng kèm xóa ngay bitmap trên canvas.
+- **Hạ mức RAM WebView2 & SQLite bản địa:** Gọi trực tiếp `ICoreWebView2_19::SetMemoryUsageTargetLevel(LOW)` và `PRAGMA shrink_memory` khi ẩn xuống khay hệ thống hoặc ẩn tab WebApp; giảm trần WAL reader pool (`4 → 2`) và bộ đệm SQLite (`120 MB → 24 MB`).
+- **Giới hạn LRU theo dung lượng byte:** Áp trần bộ nhớ cho cache media (`24 MB / 250 mục`, hạ còn `4 MB` khi thu xuống khay), cache sticker runtime, cache thành viên nhóm và bản dịch.
+
+### Cải tiến giao diện, Tìm nhanh `Ctrl+K` & Cấu trúc mã nguồn
+- **Khung soạn thảo tự thích ứng & thu nhỏ cửa sổ giữ hội thoại đang mở:** Đưa nút Tin nhắn nhanh & Ghi âm vào menu gọn; khi ô nhập bị hẹp `< 2×` vùng công cụ thì tự đưa thanh công cụ lên dòng trên và mở rộng các nút ra ngoài; khi thu nhỏ cửa sổ Teza dưới `640px` sẽ ưu tiên giữ nguyên cuộc hội thoại đang active thay vì ẩn mất.
+- **Sửa triệt để tìm nhanh `Ctrl+K` ở tầng SQL:** Lọc trực tiếp hội thoại ẩn và tin nhắn đã thu hồi ngay trong truy vấn FTS5 SQL, tránh bỏ sót kết quả hợp lệ và tăng tốc tìm kiếm.
+- **Tái cấu trúc mô-đun `App.tsx`:** Tách 5 thành phần độc lập (`AppRail`, `ThreadSidebar`, `ChatInfoDrawer`, `AppContextMenus`, `AppToastBanners`) giúp kiểm soát trạng thái và bảo trì ổn định hơn.
+
 ## [0.14.26] - 2026-12-16
 
 ### Mini App Đăng ký tăng ca (Manpower Daily) `v2.3.0` — Copy, Xuất & Gửi ảnh báo cáo vào nhóm
