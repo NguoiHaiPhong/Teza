@@ -59,6 +59,39 @@ pub(crate) fn set_window_low_memory(window: &WebviewWindow, low: bool) {
     }
 }
 
+#[cfg(windows)]
+fn low_physical_memory() -> bool {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: status is a writable MEMORYSTATUSEX with the required size field.
+    unsafe { GlobalMemoryStatusEx(&mut status) }.is_err()
+        || status.dwMemoryLoad >= 90
+        || status.ullAvailPhys < 1024 * 1024 * 1024
+}
+
+#[cfg(not(windows))]
+fn low_physical_memory() -> bool {
+    false
+}
+
+pub(crate) async fn sweep_sqlite_cache(st: &AppState) {
+    let reader = st.account.store_reader.read().await.clone();
+    let store = st.account.store.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let low = low_physical_memory();
+        reader.trim_idle_search_cache(low);
+        if low {
+            if let Ok(store) = store.try_lock() {
+                store.shrink_memory();
+            }
+        }
+    })
+    .await;
+}
+
 pub(crate) fn apply_tray_hidden_memory_profile(app: &AppHandle) {
     if let Some(main_wv) = app.get_webview("main") {
         set_webview_low_memory(&main_wv, true);

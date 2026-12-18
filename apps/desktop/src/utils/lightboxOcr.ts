@@ -1,4 +1,4 @@
-import type { OcrBoxDto, OcrResultDto } from "../types";
+import type { LocalOcrStatusDto, OcrBoxDto, OcrResultDto } from "../types";
 
 export const LIGHTBOX_OCR_CACHE_LIMIT = 24;
 export const LIGHTBOX_OCR_AUTO_SCAN_DEBOUNCE_MS = 220;
@@ -127,4 +127,18 @@ export function extractImageElementRgba(
     height,
     rgba: new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength),
   };
+}
+
+export function lightboxPackPrompt(
+  imageVisible: boolean,
+  status: Pick<LocalOcrStatusDto, "installed" | "downloading" | "version"> | null,
+  deferred: string | null,
+  requested: boolean,
+  failed: boolean,
+): "offer" | "progress" | "retry" | null {
+  if (!imageVisible || status?.installed) return null;
+  if (failed && requested) return "retry";
+  if (!status) return null;
+  if (status.downloading) return "progress";
+  return requested || deferred !== status.version ? "offer" : null;
 }

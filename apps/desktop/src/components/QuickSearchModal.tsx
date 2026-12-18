@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, Lock, Search, UserPlus, Users, X } from "lucide-react";
 import { bridge } from "../bridge";
+import { createSearchQueue } from "../utils/searchQueue";
 import { useI18n } from "../i18n";
 import type { MessageDto, ThreadDto } from "../types";
 import { buildThreadSearchHaystack, formatDisplayNameWithOriginal } from "../utils/contactsHelpers";
@@ -61,6 +62,7 @@ export function QuickSearchModal({
   const [activeIndex, setActiveIndex] = useState(0);
   const [mutualGroupsByUid, setMutualGroupsByUid] = useState<Record<string, string[]>>({});
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const [messageSearch] = useState(() => createSearchQueue());
   const mutualCacheRef = useRef<Map<string, Record<string, string[]>>>(new Map());
 
   const hiddenThreadIds = useMemo(() => {
@@ -311,8 +313,8 @@ export function QuickSearchModal({
     }
     setSearching(true);
     const excludeRecalled = recalledDisplayMode === "hide";
-    const timer = window.setTimeout(() => {
-      void bridge
+    const cancelSearch = messageSearch.schedule(() =>
+      bridge
         .searchGlobal(trimmedQuery, { excludeRecalled })
         .then((hits) => {
           if (cancelled) return;
@@ -325,13 +327,13 @@ export function QuickSearchModal({
           setResults([]);
           setResultsQuery(trimmedQuery);
           setSearching(false);
-        });
-    }, 120);
+        }),
+    );
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      cancelSearch();
     };
-  }, [open, trimmedQuery, recalledDisplayMode, resetState]);
+  }, [open, trimmedQuery, recalledDisplayMode, resetState, messageSearch]);
 
   useEffect(() => {
     if (!open || totalItems === 0) return;
@@ -409,6 +411,8 @@ export function QuickSearchModal({
                   const chosenMsg = freshResults[safeActiveIndex - msgOffset];
                   if (chosenMsg) handleSelectHit(chosenMsg);
                 }
+              } else if (e.key === "Enter" && trimmedQuery) {
+                messageSearch.flush();
               }
             }}
             placeholder={t("quickSearchPlaceholder")}

@@ -2,6 +2,16 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.30] - 2026-12-18
+
+### Mở hội thoại trong khi tìm kiếm
+- Teza dành riêng một kết nối SQLite để mở và cuộn hội thoại khi các truy vấn tìm kiếm đang chạy.
+- Bộ nhớ đệm tìm kiếm tăng theo nhu cầu và thu gọn khi không sử dụng. Thanh bên và Ctrl+K bỏ qua các từ khóa trung gian đang chờ khi bạn tiếp tục gõ.
+
+### Sao chép chữ trên ảnh
+- Trình xem ảnh mời bạn tải gói nhận dạng tiếng Việt một lần. Bạn có thể chọn **Để sau**, rồi mở lại bằng nút nhận dạng chữ hoặc phím **T**.
+- Bạn có thể tiếp tục xem ảnh khi tải. Cài xong, Teza nhận dạng chữ trên ảnh đang mở ngay trên máy.
+
 ## [0.14.29] - 2026-12-17
 
 ### Khóa ứng dụng Teza bằng mã PIN: luôn dễ tìm & lưu bền vững

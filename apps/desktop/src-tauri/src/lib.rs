@@ -616,9 +616,13 @@ pub fn run() {
                         commands::webapp::WEBAPP_IDLE_SWEEP_INTERVAL_SECS,
                     ));
                     interval.tick().await;
+                    if let Some(st) = app_sweeper.try_state::<AppState>() {
+                        webview_memory::sweep_sqlite_cache(&st).await;
+                    }
                     loop {
                         interval.tick().await;
                         if let Some(st) = app_sweeper.try_state::<AppState>() {
+                            webview_memory::sweep_sqlite_cache(&st).await;
                             commands::webapp::sweep_idle_webapps(&app_sweeper, &st).await;
                         }
                     }

@@ -15180,6 +15180,97 @@ fn search_messages_excludes_hidden_threads_and_recalled_in_sql_without_dropping_
 }
 
 #[test]
+fn fts_rowid_reuse_cannot_substitute_another_message() {
+    let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+    store.upsert_thread(&ThreadDto {
+        id: "chat".into(),
+        kind: ThreadKind::Group,
+        ..Default::default()
+    }).unwrap();
+    store.upsert_message(&MessageDto {
+        thread_id: "chat".into(),
+        msg_id: "current".into(),
+        text: "current message".into(),
+        ts: 123456789,
+        sender_id: "u1".into(),
+        ..Default::default()
+    }).unwrap();
+    // Simulate a stale FTS row left behind by an older database.
+    let changed = store.conn.execute(
+        "UPDATE hist.messages_fts SET msg_id='previous', text_norm='archivedword'
+         WHERE thread_id='chat' AND msg_id='current'",
+        [],
+    ).unwrap();
+    assert_eq!(changed, 1);
+    assert!(store.search_messages("archivedword", 10).unwrap().is_empty());
+    assert!(store.search_thread_messages("chat", "archivedword", None, None, None, None, 10)
+        .unwrap().is_empty());
+}
+
+#[test]
+fn chat_reads_do_not_wait_for_both_search_slots() {
+    let dir = std::env::temp_dir().join(format!("teza-chat-reader-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = MessageStore::open(&dir.join("msg.db")).unwrap();
+    let reader = store.create_reader().unwrap();
+    std::thread::scope(|scope| {
+        let guards = reader.pool.iter().map(|s| s.lock().unwrap()).collect::<Vec<_>>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = &reader;
+        scope.spawn(move || {
+            assert!(reader.get_thread_kind("test").unwrap().is_none());
+            assert!(!reader.has_duplicate_poll_messages("test").unwrap());
+            assert!(!reader.has_synthetic_reminder_messages("test").unwrap());
+            assert!(reader.load_messages_before("test", None, None, 61).unwrap().is_empty());
+            tx.send(()).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(3));
+        drop(guards);
+        result.expect("chat reads should not acquire a shared slot");
+    });
+    drop(reader);
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn search_cache_grows_per_slot_and_yields_to_idle_pressure_and_tray() {
+    let dir = std::env::temp_dir().join(format!("teza-search-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = MessageStore::open(&dir.join("msg.db")).unwrap();
+    let reader = store.create_reader().unwrap();
+    let history = |conn: &Connection| {
+        let value: i64 = conn.query_row("PRAGMA hist.cache_size", [], |r| r.get(0)).unwrap();
+        -value / 1024
+    };
+    let sizes = || reader.pool.iter().map(|s| history(&s.lock().unwrap().conn)).collect::<Vec<_>>();
+    let search = || reader.search_messages_with_options("abc", 60, false).unwrap();
+    assert_eq!(history(&reader.chat.lock().unwrap()), 14);
+    assert_eq!(sizes(), [4, 4]);
+    search();
+    assert_eq!(sizes(), [48, 4]);
+    for _ in 0..3 {
+        search();
+    }
+    assert_eq!(sizes(), [144, 144]);
+    reader.pool[0].lock().unwrap().last_search = Some(Instant::now() - SEARCH_IDLE);
+    reader.trim_idle_search_cache(false);
+    assert_eq!(sizes(), [4, 144]);
+    reader.trim_idle_search_cache(true);
+    search();
+    assert_eq!(sizes(), [4, 4]);
+    reader.trim_idle_search_cache(false);
+    search();
+    assert_eq!(sizes(), [4, 48]);
+    reader.shrink_memory();
+    assert_eq!(sizes(), [4, 4]);
+    assert_eq!(history(&reader.chat.lock().unwrap()), 14);
+    drop(reader);
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn message_store_and_reader_pool_shrink_memory_safely() {
     let dir = std::env::temp_dir().join(format!(
         "teza-store-shrink-mem-{}",

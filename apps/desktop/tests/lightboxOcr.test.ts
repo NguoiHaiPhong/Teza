@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   LightboxOcrCache,
+  lightboxPackPrompt,
   sanitizeOcrOverlayBoxes,
   shouldAutoScanLightboxImage,
 } from "../src/utils/lightboxOcr.ts";
@@ -78,4 +79,26 @@ test("sanitizeOcrOverlayBoxes filters empty/invalid entries and clamps bounds in
   assert.equal(cleaned[1].y, 0.9);
   assert.ok(Math.abs(cleaned[1].width - 0.2) < 1e-6);
   assert.ok(Math.abs(cleaned[1].height - 0.1) < 1e-6);
+});
+
+test("lightbox waits for a visible image and a confirmed missing pack", () => {
+  const missing = { installed: false, downloading: false, version: "v1" };
+  assert.equal(lightboxPackPrompt(false, missing, null, false, false), null);
+  assert.equal(lightboxPackPrompt(true, null, null, false, false), null);
+  assert.equal(lightboxPackPrompt(true, missing, null, false, false), "offer");
+  assert.equal(lightboxPackPrompt(true, { ...missing, installed: true }, null, true, false), null);
+});
+
+test("deferring hides the prompt until explicit request or a new pack version", () => {
+  const missing = { installed: false, downloading: false, version: "v1" };
+  assert.equal(lightboxPackPrompt(true, missing, "v1", false, false), null);
+  assert.equal(lightboxPackPrompt(true, missing, "v1", true, false), "offer");
+  assert.equal(lightboxPackPrompt(true, missing, "v0", false, false), "offer");
+});
+
+test("only the current image shows progress and failed downloads can be retried", () => {
+  const busy = { installed: false, downloading: true, version: "v1" };
+  assert.equal(lightboxPackPrompt(false, busy, null, true, false), null);
+  assert.equal(lightboxPackPrompt(true, busy, "v1", false, false), "progress");
+  assert.equal(lightboxPackPrompt(true, { ...busy, downloading: false }, null, true, true), "retry");
 });
