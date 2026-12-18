@@ -555,6 +555,7 @@ impl CallManager {
                                     let _ = win.show();
                                     let _ = win.unminimize();
                                 }
+                                crate::webview_memory::apply_main_window_active_memory_profile(&app_ev);
                                 let _ = win.request_user_attention(Some(
                                     tauri::UserAttentionType::Critical,
                                 ));

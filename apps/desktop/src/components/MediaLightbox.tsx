@@ -242,6 +242,7 @@ export function MediaLightbox({
       }
       const imgEl = stageRef.current?.querySelector("img");
       if (!imgEl || !imgEl.complete || imgEl.naturalWidth === 0) return;
+      const reqSeq = ++ocrReqSeqRef.current;
       let extracted: { width: number; height: number; rgba: Uint8Array } | null = null;
       try {
         extracted = extractImageElementRgba(imgEl);
@@ -254,14 +255,14 @@ export function MediaLightbox({
             el.onerror = () => reject(new Error("decode failed"));
             el.src = dataUrl;
           });
+          if (ocrReqSeqRef.current !== reqSeq) return;
           extracted = extractImageElementRgba(cleanImg);
         } catch {
           extracted = null;
         }
       }
-      if (!extracted) return;
+      if (!extracted || ocrReqSeqRef.current !== reqSeq) return;
 
-      const reqSeq = ++ocrReqSeqRef.current;
       setOcrScanning(true);
       try {
         const res = await bridge.captureOcrRgba(

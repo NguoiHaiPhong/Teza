@@ -23,7 +23,6 @@ use crate::{file_dialog, record_approved_attachment_path};
 pub(crate) const CAPTURE_OVERLAY_LABEL: &str = "teza-capture-overlay";
 pub(crate) const CAPTURE_PIN_LABEL_PREFIX: &str = "teza-pin-";
 const MAX_PINNED_CAPTURES: usize = 12;
-const CAPTURE_OVERLAY_IDLE_TTL_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveChatContextDto {
@@ -377,53 +376,11 @@ impl CaptureOverlayController {
         }
     }
 
-    pub fn destroy_idle_overlay_if_unused(&self, app: &AppHandle) {
-        if self.capturing.load(Ordering::SeqCst) {
+    pub fn prewarm_overlay_window(&self, app: &AppHandle) {
+        if app.get_webview_window(CAPTURE_OVERLAY_LABEL).is_some() {
             return;
         }
-        let has_active = self
-            .active_session
-            .lock()
-            .ok()
-            .is_some_and(|g| g.is_some());
-        if has_active {
-            return;
-        }
-        self.idle_generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(win) = app.get_webview_window(CAPTURE_OVERLAY_LABEL) {
-            let _ = win.hide();
-            let _ = win.destroy();
-        }
-    }
-
-    pub fn schedule_idle_overlay_cleanup(&self, app: &AppHandle) {
-        let gen = self.idle_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let app_bg = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(CAPTURE_OVERLAY_IDLE_TTL_SECS)).await;
-            let Some(st) = app_bg.try_state::<AppState>() else {
-                return;
-            };
-            if st.capture_overlay.idle_generation.load(Ordering::SeqCst) != gen {
-                return;
-            }
-            if st.capture_overlay.capturing.load(Ordering::SeqCst) {
-                return;
-            }
-            let has_active = st
-                .capture_overlay
-                .active_session
-                .lock()
-                .ok()
-                .is_some_and(|g| g.is_some());
-            if has_active {
-                return;
-            }
-            if let Some(win) = app_bg.get_webview_window(CAPTURE_OVERLAY_LABEL) {
-                let _ = win.hide();
-                let _ = win.destroy();
-            }
-        });
+        let _ = build_overlay_webview_window(app);
     }
 
     pub fn force_close_all_sync(&self, app: &AppHandle) {
@@ -526,9 +483,7 @@ fn cancel_active_capture_if_any(app: &AppHandle, state: &AppState) -> Result<(),
     if let Some(overlay) = app.get_webview_window(CAPTURE_OVERLAY_LABEL) {
         let _ = app.emit_to(CAPTURE_OVERLAY_LABEL, "teza://capture-clear", ());
         let _ = overlay.hide();
-        webview_memory::set_window_low_memory(&overlay, true);
     }
-    state.capture_overlay.schedule_idle_overlay_cleanup(app);
 
     if let Some(sess) = taken {
         let _ = std::fs::remove_file(&sess.snapshot_path);
@@ -572,11 +527,17 @@ fn restore_hidden_windows(
             let _ = origin.unminimize();
             let _ = origin.set_focus();
             screenshot::force_focus_window(collect_window_hwnd_usize(&origin));
+            if origin_label == "main" {
+                webview_memory::apply_main_window_active_memory_profile(app);
+            }
         } else if let Some(main_win) = app.get_window("main") {
             let _ = main_win.show();
             let _ = main_win.unminimize();
             let _ = main_win.set_focus();
+            webview_memory::apply_main_window_active_memory_profile(app);
         }
+    } else if hidden_labels.iter().any(|l| l == "main") {
+        webview_memory::apply_main_window_active_memory_profile(app);
     }
 }
 
@@ -942,9 +903,7 @@ pub(crate) async fn capture_overlay_complete(
     if let Some(ov) = app.get_webview_window(CAPTURE_OVERLAY_LABEL) {
         let _ = app.emit_to(CAPTURE_OVERLAY_LABEL, "teza://capture-clear", ());
         let _ = ov.hide();
-        webview_memory::set_window_low_memory(&ov, true);
     }
-    state.capture_overlay.schedule_idle_overlay_cleanup(&app);
 
     let Some(sess) = taken else {
         return Ok(());

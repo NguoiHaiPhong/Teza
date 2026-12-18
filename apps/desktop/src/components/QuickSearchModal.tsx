@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, Lock, Search, UserPlus, Users, X } from "lucide-react";
 import { bridge } from "../bridge";
+import { createSearchQueue } from "../utils/searchQueue";
 import { useI18n } from "../i18n";
-import type { MessageDto, ThreadDto } from "../types";
+import type { SearchPreview, ThreadDto } from "../types";
 import { buildThreadSearchHaystack, formatDisplayNameWithOriginal } from "../utils/contactsHelpers";
 import {
   buildHighlightedSearchSnippet,
   compareThreadSearchRank,
+  createThreadTitleScorer,
   isImeComposingEvent,
   normalizeSearchEpochMs,
-  scoreSearchMatch,
 } from "../utils/searchNormalize";
 import { formatTezaAppPreview } from "../utils/tezaAppMessage";
 import {
@@ -25,7 +26,7 @@ interface Props {
   threads: ThreadDto[];
   recalledDisplayMode?: RecalledMessageDisplayMode;
   onClose: () => void;
-  onSelectMessage: (msg: MessageDto) => void;
+  onSelectMessage: (msg: SearchPreview) => void;
   onSelectThread?: (threadId: string) => void;
   onRequestUnlockHiddenThread?: (thread: ThreadDto) => void;
   onFindPhone?: (phone: string) => void;
@@ -55,12 +56,13 @@ export function QuickSearchModal({
 }: Props) {
   const { lang, locale, t } = useI18n();
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<MessageDto[]>([]);
+  const [results, setResults] = useState<SearchPreview[]>([]);
   const [resultsQuery, setResultsQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const [mutualGroupsByUid, setMutualGroupsByUid] = useState<Record<string, string[]>>({});
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const [messageSearch] = useState(() => createSearchQueue());
   const mutualCacheRef = useRef<Map<string, Record<string, string[]>>>(new Map());
 
   const hiddenThreadIds = useMemo(() => {
@@ -100,16 +102,11 @@ export function QuickSearchModal({
 
   const matchedThreads = useMemo(() => {
     if (!trimmedQuery || (!onSelectThread && !onRequestUnlockHiddenThread)) return [];
+    const scoreTitle = createThreadTitleScorer<ThreadDto>(trimmedQuery, buildThreadSearchHaystack);
     const scored: Array<{ th: ThreadDto; score: number; titleMatched: boolean }> = [];
     for (const th of threads) {
       if (th.is_hidden && !onRequestUnlockHiddenThread) continue;
-      const haystack = buildThreadSearchHaystack(th);
-      const titleScore = Math.max(
-        scoreSearchMatch(th.title || "", trimmedQuery),
-        th.alias ? scoreSearchMatch(th.alias, trimmedQuery) : 0,
-        th.original_name ? scoreSearchMatch(th.original_name, trimmedQuery) : 0,
-        scoreSearchMatch(haystack, trimmedQuery),
-      );
+      const titleScore = scoreTitle(th);
       if (titleScore > 0) {
         scored.push({ th, score: titleScore, titleMatched: true });
       }
@@ -154,7 +151,7 @@ export function QuickSearchModal({
       setMutualGroupsByUid({});
       return;
     }
-    const cacheKey = `${trimmedQuery.toLowerCase()}::${matchedDirectUidsKey}`;
+    const cacheKey = matchedDirectUidsKey;
     const cached = mutualCacheRef.current.get(cacheKey);
     if (cached) {
       setMutualGroupsByUid(cached);
@@ -263,7 +260,7 @@ export function QuickSearchModal({
   }, [onClose, resetState]);
 
   const handleSelectHit = useCallback(
-    (hit: MessageDto) => {
+    (hit: SearchPreview) => {
       resetState();
       onSelectMessage(hit);
       onClose();
@@ -310,28 +307,30 @@ export function QuickSearchModal({
       return;
     }
     setSearching(true);
-    const excludeRecalled = recalledDisplayMode === "hide";
-    const timer = window.setTimeout(() => {
-      void bridge
-        .searchGlobal(trimmedQuery, { excludeRecalled })
-        .then((hits) => {
-          if (cancelled) return;
-          setResults(hits);
-          setResultsQuery(trimmedQuery);
-          setSearching(false);
-        })
-        .catch(() => {
-          if (cancelled) return;
-          setResults([]);
-          setResultsQuery(trimmedQuery);
-          setSearching(false);
-        });
-    }, 120);
+    const excludeRecalled = recalledDisplayMode !== "show";
+    const cancelSearch = messageSearch.schedule(
+      (signal) =>
+        bridge
+          .searchGlobal(trimmedQuery, { excludeRecalled, signal })
+          .then((hits) => {
+            if (cancelled) return;
+            setResults(hits);
+            setResultsQuery(trimmedQuery);
+            setSearching(false);
+          })
+          .catch(() => {
+            if (cancelled) return;
+            setResults([]);
+            setResultsQuery(trimmedQuery);
+            setSearching(false);
+          }),
+      trimmedQuery,
+    );
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      cancelSearch();
     };
-  }, [open, trimmedQuery, recalledDisplayMode, resetState]);
+  }, [open, trimmedQuery, recalledDisplayMode, resetState, messageSearch]);
 
   useEffect(() => {
     if (!open || totalItems === 0) return;
@@ -409,6 +408,8 @@ export function QuickSearchModal({
                   const chosenMsg = freshResults[safeActiveIndex - msgOffset];
                   if (chosenMsg) handleSelectHit(chosenMsg);
                 }
+              } else if (e.key === "Enter" && trimmedQuery) {
+                messageSearch.flush();
               }
             }}
             placeholder={t("quickSearchPlaceholder")}

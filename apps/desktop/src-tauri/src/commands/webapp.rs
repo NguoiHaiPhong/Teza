@@ -10,8 +10,8 @@ use crate::webview_memory;
 
 pub(crate) const WEBAPP_LABEL_PREFIX: &str = "teza-webapp-";
 pub(crate) const WEBAPP_POPUP_COOLDOWN_MS: u64 = 1500;
-pub(crate) const MAX_WARM_WEBAPPS: usize = 3;
-pub(crate) const WEBAPP_IDLE_TTL_MS: u64 = 10 * 60 * 1000;
+pub(crate) const MAX_WARM_WEBAPPS: usize = 6;
+pub(crate) const WEBAPP_IDLE_TTL_MS: u64 = 30 * 60 * 1000;
 pub(crate) const WEBAPP_IDLE_SWEEP_INTERVAL_SECS: u64 = 60;
 
 pub(crate) fn select_lru_eviction_victims(
@@ -522,27 +522,30 @@ mod tests {
     #[test]
     fn webapp_lru_evicts_least_recently_used_above_capacity_and_protects_active() {
         let mut lru = HashMap::new();
-        lru.insert("w1".to_string(), 1_000);
-        lru.insert("w2".to_string(), 2_000);
-        lru.insert("w3".to_string(), 3_000);
+        for i in 1..=MAX_WARM_WEBAPPS {
+            lru.insert(format!("w{i}"), (i as u64) * 1_000);
+        }
+        let last = format!("w{MAX_WARM_WEBAPPS}");
+        let overflow = format!("w{}", MAX_WARM_WEBAPPS + 1);
+        let now = ((MAX_WARM_WEBAPPS + 1) as u64) * 1_000;
 
-        assert!(select_lru_eviction_victims(&lru, Some("w3"), MAX_WARM_WEBAPPS, 4_000, WEBAPP_IDLE_TTL_MS).is_empty());
+        assert!(select_lru_eviction_victims(&lru, Some(&last), MAX_WARM_WEBAPPS, now, WEBAPP_IDLE_TTL_MS).is_empty());
 
-        lru.insert("w4".to_string(), 4_000);
+        lru.insert(overflow.clone(), now);
         assert_eq!(
-            select_lru_eviction_victims(&lru, Some("w4"), MAX_WARM_WEBAPPS, 4_000, WEBAPP_IDLE_TTL_MS),
+            select_lru_eviction_victims(&lru, Some(&overflow), MAX_WARM_WEBAPPS, now, WEBAPP_IDLE_TTL_MS),
             vec!["w1".to_string()]
         );
 
-        lru.insert("w1".to_string(), 5_000);
+        lru.insert("w1".to_string(), now + 1_000);
         assert_eq!(
-            select_lru_eviction_victims(&lru, Some("w4"), MAX_WARM_WEBAPPS, 5_000, WEBAPP_IDLE_TTL_MS),
+            select_lru_eviction_victims(&lru, Some(&overflow), MAX_WARM_WEBAPPS, now + 1_000, WEBAPP_IDLE_TTL_MS),
             vec!["w2".to_string()]
         );
 
-        lru.insert("w4".to_string(), 100);
-        let victims = select_lru_eviction_victims(&lru, Some("w4"), MAX_WARM_WEBAPPS, 5_000, WEBAPP_IDLE_TTL_MS);
-        assert!(!victims.contains(&"w4".to_string()));
+        lru.insert(overflow.clone(), 100);
+        let victims = select_lru_eviction_victims(&lru, Some(&overflow), MAX_WARM_WEBAPPS, now + 1_000, WEBAPP_IDLE_TTL_MS);
+        assert!(!victims.contains(&overflow));
         assert_eq!(victims, vec!["w2".to_string()]);
     }
 

@@ -15257,3 +15257,175 @@ fn search_messages_requires_contiguous_phrase_and_prioritizes_exact_vietnamese_a
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fts_rowid_reuse_cannot_substitute_another_message() {
+    let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "chat".into(),
+            kind: ThreadKind::Group,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            thread_id: "chat".into(),
+            msg_id: "current".into(),
+            text: "current message".into(),
+            ts: 123456789,
+            sender_id: "u1".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let changed = store
+        .conn
+        .execute(
+            "UPDATE hist.messages_fts SET msg_id='previous', text_norm='archivedword'
+             WHERE thread_id='chat' AND msg_id='current'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert!(store.search_messages("archivedword", 10).unwrap().is_empty());
+    assert!(store
+        .search_thread_messages("chat", "archivedword", None, None, None, None, 10)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn chat_reads_do_not_wait_for_search_or_pool_locks() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-chat-reader-isolated-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = MessageStore::open(&dir.join("msg.db")).unwrap();
+    let reader = store.create_reader().unwrap();
+    std::thread::scope(|scope| {
+        let _search_guard = reader.search.lock().unwrap();
+        let pool_guards = reader
+            .pool
+            .iter()
+            .map(|s| s.lock().unwrap())
+            .collect::<Vec<_>>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = &reader;
+        scope.spawn(move || {
+            assert!(reader.list_threads_window(FolderFilter::All, 50, 0).unwrap().0.is_empty());
+            assert!(reader.list_chat_folders().unwrap().is_empty());
+            assert!(reader.get_thread_kind("test").unwrap().is_none());
+            assert!(reader.list_pinned_messages("test", 10).unwrap().is_empty());
+            assert!(!reader.has_duplicate_poll_messages("test").unwrap());
+            assert!(!reader.has_synthetic_reminder_messages("test").unwrap());
+            assert!(reader
+                .load_thread_page_bundle("test", None, None, 61)
+                .unwrap()
+                .0
+                .is_empty());
+            assert!(reader.find_groups_by_member_uids(&["u1".into()]).unwrap().is_empty());
+            tx.send(()).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(3));
+        drop(pool_guards);
+        drop(_search_guard);
+        result.expect("chat reads must stay isolated from search and background pool locks");
+    });
+    drop(reader);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn search_previews_honors_cancellation_without_leaking_progress_hook() {
+    let dir = phase3_temp_dir("search-previews-smooth");
+    let mut store = MessageStore::open(&dir.join("msg.db")).unwrap();
+    for tid in ["alpha", "beta"] {
+        store
+            .upsert_thread(&ThreadDto {
+                id: tid.into(),
+                title: tid.into(),
+                kind: ThreadKind::Direct,
+                ..Default::default()
+            })
+            .unwrap();
+        for n in 0..50 {
+            store
+                .upsert_message(&MessageDto {
+                    thread_id: tid.into(),
+                    msg_id: format!("msg-{n:03}"),
+                    ts: 10_000 + n * 2 + i64::from(tid == "beta"),
+                    sender_id: "user".into(),
+                    sender_name: "Sender".into(),
+                    text: if n % 3 == 0 { "có hàng" } else { "co hang" }.into(),
+                    attachment_url: Some("https://example.com/test".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+    }
+    let reader = store.create_reader().unwrap();
+    let flag = Arc::new(AtomicBool::new(true));
+    assert!(reader
+        .search_previews("có", 60, true, flag.clone())
+        .unwrap()
+        .is_empty());
+    flag.store(false, Ordering::Relaxed);
+    for query in ["có", "co", "khongtimthay"] {
+        let full = store.search_messages_with_options(query, 60, true).unwrap();
+        let previews = reader
+            .search_previews(query, 60, true, flag.clone())
+            .unwrap();
+        assert_eq!(full.len(), previews.len());
+        assert_eq!(full.len(), if query == "khongtimthay" { 0 } else { 60 });
+        for (m, hit) in full.iter().zip(previews.iter()) {
+            assert_eq!(
+                (&m.thread_id, &m.msg_id, m.ts, &m.text, &m.sender_name),
+                (
+                    &hit.thread_id,
+                    &hit.msg_id,
+                    hit.ts,
+                    &hit.text,
+                    &hit.sender_name
+                )
+            );
+            assert!(hit.attachment_url.is_none());
+            assert!(m.attachment_url.is_some());
+        }
+    }
+    flag.store(true, Ordering::Relaxed);
+    for _ in 0..3 {
+        assert_eq!(reader.search_messages("co", 60).unwrap().len(), 60);
+    }
+    drop(reader);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synthetic_reminder_check_uses_glob_prefixes_precisely() {
+    let temp = phase3_temp_dir("reminder-glob-prefix");
+    let mut store = MessageStore::open(&temp.join("msg.db")).unwrap();
+    for (tid, msg_id, expected) in [
+        ("one", "rem-123", true),
+        ("two", "local-rem-456", true),
+        ("three", "not-rem-789", false),
+        ("four", "local-reminder", false),
+    ] {
+        store
+            .upsert_message(&MessageDto {
+                thread_id: tid.to_owned(),
+                msg_id: msg_id.to_owned(),
+                ts: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            store.has_synthetic_reminder_messages(tid).unwrap(),
+            expected
+        );
+    }
+    drop(store);
+    let _ = std::fs::remove_dir_all(&temp);
+}

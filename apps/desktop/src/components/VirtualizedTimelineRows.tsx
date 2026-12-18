@@ -140,7 +140,10 @@ export const VirtualizedTimelineRows = memo(
     const msgIdToEntryIndexRef = useRef(msgIdToEntryIndex);
     msgIdToEntryIndexRef.current = msgIdToEntryIndex;
 
-    let effectiveWindowScrollTop = windowAnchor.scrollTop;
+    const atTail = stickToBottomRef.current && !pendingPrependRef.current;
+    let effectiveWindowScrollTop = atTail
+      ? Math.max(0, layout.totalHeight - windowAnchor.viewportHeight)
+      : windowAnchor.scrollTop;
     const pendingPrepend = pendingPrependRef.current;
     if (pendingPrepend) {
       const nextIdx = msgIdToEntryIndex.get(pendingPrepend.msgId);
@@ -433,21 +436,15 @@ export const VirtualizedTimelineRows = memo(
           const bottomTop = Math.max(0, totalH - safeVh);
           lastScrollTopRef.current = bottomTop;
           lastViewportHeightRef.current = safeVh;
-          if (
-            shouldRecomputeVirtualWindow(
-              winRef.current,
-              layoutRef.current,
-              bottomTop,
-              safeVh,
-              DEFAULT_VIRTUAL_REWINDOW_MARGIN_PX,
-            )
-          ) {
-            setWindowAnchor((prev) => ({
-              scrollTop: bottomTop,
-              viewportHeight: safeVh,
-              layoutRev: prev.layoutRev,
-            }));
-          }
+          setWindowAnchor((prev) =>
+            Math.abs(prev.scrollTop - bottomTop) < 1 && Math.abs(prev.viewportHeight - safeVh) < 1
+              ? prev
+              : {
+                  scrollTop: bottomTop,
+                  viewportHeight: safeVh,
+                  layoutRev: prev.layoutRev,
+                },
+          );
           return totalH;
         },
         getFirstVisibleMeta(relScrollTop: number) {

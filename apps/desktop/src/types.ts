@@ -340,6 +340,19 @@ export interface MessageDto {
   saved_path?: string | null;
 }
 
+export type SearchPreview = Pick<
+  MessageDto,
+  | "thread_id"
+  | "msg_id"
+  | "ts"
+  | "sender_name"
+  | "text"
+  | "is_recalled"
+  | "attachment_name"
+  | "attachment_url"
+  | "quote"
+>;
+
 export interface SavedFileOpenResultDto {
   status: "opened" | "revealed_unsafe" | "revealed" | "missing";
   path: string | null;

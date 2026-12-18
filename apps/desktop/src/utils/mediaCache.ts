@@ -3,10 +3,10 @@ import { bridge, isTauri } from "../bridge.ts";
 
 let relayMediaEnabled = false;
 const listeners = new Set<(v: boolean) => void>();
-export const MAX_MEDIA_CACHE_ITEMS = 250;
-export const MAX_MEDIA_CACHE_BYTES = 24 * 1024 * 1024;
-export const MAX_SINGLE_CACHED_MEDIA_BYTES = 6 * 1024 * 1024;
-export const TRAY_TRIM_MEDIA_CACHE_BYTES = 4 * 1024 * 1024;
+export const MAX_MEDIA_CACHE_ITEMS = 800;
+export const MAX_MEDIA_CACHE_BYTES = 160 * 1024 * 1024;
+export const MAX_SINGLE_CACHED_MEDIA_BYTES = 24 * 1024 * 1024;
+export const TRAY_TRIM_MEDIA_CACHE_BYTES = 64 * 1024 * 1024;
 const resolvedCache = new Map<string, string>();
 let resolvedCacheBytes = 0;
 const inFlight = new Map<string, Promise<string>>();

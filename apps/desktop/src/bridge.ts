@@ -94,6 +94,7 @@ import type {
   MediaVaultStatsDto,
   ThreadMediaCleanupResultDto,
   MessageDto,
+  SearchPreview,
   MessagesAroundResult,
   MiniAppChatPostSummaryEvent,
   MiniAppComposerInsertEvent,
@@ -2961,8 +2962,8 @@ export const bridge = {
   },
   async searchGlobal(
     query: string,
-    opts?: { limit?: number; excludeRecalled?: boolean },
-  ): Promise<MessageDto[]> {
+    opts?: { limit?: number; excludeRecalled?: boolean; signal?: AbortSignal },
+  ): Promise<SearchPreview[]> {
     const excludeRecalled = Boolean(opts?.excludeRecalled);
     const limit = opts?.limit ?? 30;
     if (!isTauri()) {
@@ -2979,11 +2980,21 @@ export const bridge = {
         )
         .slice(0, limit);
     }
-    return invoke<MessageDto[]>("search_global", {
-      query,
-      limit,
-      excludeRecalled,
-    });
+    const signal = opts?.signal;
+    if (signal?.aborted) return [];
+    const requestId = crypto.randomUUID();
+    const cancel = () => {
+      void invoke("search_cancel", { requestId }).catch(() => undefined);
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      const hits = await invoke<SearchPreview[]>("search_global", {
+        request: { query, limit, excludeRecalled, requestId },
+      });
+      return signal?.aborted ? [] : hits;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+    }
   },
   async getTranslateConfig(): Promise<TranslateConfigSummary> {
     if (!isTauri()) {

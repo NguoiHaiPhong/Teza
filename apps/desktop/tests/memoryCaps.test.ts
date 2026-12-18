@@ -64,26 +64,27 @@ test("resolved media cache enforces byte budget, rejects oversized items, and tr
   clearResolvedMediaCache();
   assert.deepEqual(getResolvedMediaCacheStats(), { count: 0, bytes: 0 });
 
-  const oneMbChars = 512 * 1024;
-  const payload1Mb = "data:image/png;base64," + "A".repeat(oneMbChars - 22);
+  const expectedMaxItems = Math.floor(MAX_MEDIA_CACHE_BYTES / (2 * 1024 * 1024));
+  const twoMbChars = 1024 * 1024;
+  const payload2Mb = "data:image/png;base64," + "A".repeat(twoMbChars - 22);
 
-  for (let i = 0; i < 30; i += 1) {
-    assert.equal(putCachedMediaDataUrl(`https://cdn.example.com/img-${i}.png`, payload1Mb), true);
+  for (let i = 0; i < expectedMaxItems + 6; i += 1) {
+    assert.equal(putCachedMediaDataUrl(`https://cdn.example.com/img-${i}.png`, payload2Mb), true);
   }
   const stats = getResolvedMediaCacheStats();
   assert.ok(stats.bytes <= MAX_MEDIA_CACHE_BYTES);
-  assert.equal(stats.count, 24);
+  assert.equal(stats.count, expectedMaxItems);
 
   const giantPayload = "data:image/png;base64," + "B".repeat(MAX_SINGLE_CACHED_MEDIA_BYTES / 2 + 100);
   assert.equal(putCachedMediaDataUrl("https://cdn.example.com/giant.png", giantPayload), false);
-  assert.equal(getResolvedMediaCacheStats().count, 24);
+  assert.equal(getResolvedMediaCacheStats().count, expectedMaxItems);
 
-  invalidateCachedMediaUrl("https://cdn.example.com/img-29.png");
-  assert.equal(getResolvedMediaCacheStats().count, 23);
+  invalidateCachedMediaUrl(`https://cdn.example.com/img-${expectedMaxItems + 5}.png`);
+  assert.equal(getResolvedMediaCacheStats().count, expectedMaxItems - 1);
 
-  trimResolvedMediaCache(4 * 1024 * 1024);
+  trimResolvedMediaCache(8 * 1024 * 1024);
   const afterTrim = getResolvedMediaCacheStats();
-  assert.ok(afterTrim.bytes <= 4 * 1024 * 1024);
+  assert.ok(afterTrim.bytes <= 8 * 1024 * 1024);
   assert.equal(afterTrim.count, 4);
 
   clearResolvedMediaCache();

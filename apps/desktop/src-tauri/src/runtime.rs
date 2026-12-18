@@ -59,9 +59,9 @@ pub struct StagedRawUpload {
     pub created_ms: i64,
 }
 
-pub(crate) const MAX_STICKER_PACK_CACHE_ENTRIES: usize = 24;
-pub(crate) const MAX_STICKER_DETAIL_CACHE_ENTRIES: usize = 500;
-pub(crate) const MAX_STICKER_CATEGORY_CACHE_ENTRIES: usize = 200;
+pub(crate) const MAX_STICKER_PACK_CACHE_ENTRIES: usize = 64;
+pub(crate) const MAX_STICKER_DETAIL_CACHE_ENTRIES: usize = 2000;
+pub(crate) const MAX_STICKER_CATEGORY_CACHE_ENTRIES: usize = 500;
 
 #[derive(Debug, Default)]
 pub struct StickerRuntimeCache {
@@ -130,6 +130,7 @@ impl StickerRuntimeCache {
         }
     }
 
+    #[allow(dead_code)]
     pub fn trim_for_low_memory(&mut self) {
         self.categories = None;
         self.category_by_id.clear();

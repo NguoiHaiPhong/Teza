@@ -240,6 +240,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("teza-media", handle_teza_media_protocol)
         .register_asynchronous_uri_scheme_protocol("teza-app", handle_teza_app_protocol)
         .manage(state)
+        .manage(commands::chat::SearchJobs::default())
         .invoke_handler(tauri::generate_handler![
             commands::chat::app_bootstrap_snapshot,
             commands::chat::auth_get_status,
@@ -378,6 +379,7 @@ pub fn run() {
             commands::media::raw_attachment_stage_send,
             commands::media::raw_attachment_stage_abort,
             commands::chat::search_global,
+            commands::chat::search_cancel,
             commands::settings::translate_get_config,
             commands::settings::translate_save_config,
             commands::settings::translate_messages,
@@ -630,6 +632,12 @@ pub fn run() {
                     st.capture_overlay
                         .install_global_hotkeys(app_capture.clone(), &st.paths.root);
                 }
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+                    if let Some(st) = app_capture.try_state::<AppState>() {
+                        st.capture_overlay.prewarm_overlay_window(&app_capture);
+                    }
+                });
             }
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -774,6 +782,9 @@ pub fn run() {
                             st.capture_overlay.force_close_all_sync(window.app_handle());
                             notify_popup::force_destroy_sync(window.app_handle(), &st.notify_popup);
                         }
+                    }
+                    WindowEvent::Focused(true) => {
+                        webview_memory::apply_main_window_active_memory_profile(window.app_handle());
                     }
                     WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                         let st = window.state::<AppState>();

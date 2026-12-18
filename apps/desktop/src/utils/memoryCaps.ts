@@ -1,8 +1,8 @@
-export const MAX_SERVER_MEDIA_STORE_THREADS = 8;
-export const MAX_GROUP_MEMBERS_CACHE_THREADS = 25;
-export const MAX_TRANSLATION_CACHE_ENTRIES = 500;
-export const TRAY_TRIM_GROUP_MEMBERS_MAX = 8;
-export const TRAY_TRIM_TRANSLATION_MAX = 120;
+export const MAX_SERVER_MEDIA_STORE_THREADS = 32;
+export const MAX_GROUP_MEMBERS_CACHE_THREADS = 100;
+export const MAX_TRANSLATION_CACHE_ENTRIES = 2000;
+export const TRAY_TRIM_GROUP_MEMBERS_MAX = 40;
+export const TRAY_TRIM_TRANSLATION_MAX = 800;
 
 export function setBoundedRecordEntry<V>(
   record: Record<string, V>,

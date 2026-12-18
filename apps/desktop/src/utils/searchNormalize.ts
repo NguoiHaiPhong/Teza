@@ -166,6 +166,137 @@ export function scoreSearchMatch(title: string, rawQuery: string): number {
   return 0;
 }
 
+interface IndexedSearchField {
+  raw: string;
+  norm: string;
+  compact: string | null;
+  initials: string | null;
+  choseong: string | null;
+}
+
+interface IndexedThreadFields {
+  title: string;
+  alias: string;
+  originalName: string;
+  fields: IndexedSearchField[];
+}
+
+const threadSearchIndexCache = new WeakMap<object, IndexedThreadFields>();
+
+function makeIndexedField(raw: string): IndexedSearchField {
+  return {
+    raw,
+    norm: normalizeForSearch(raw),
+    compact: null,
+    initials: null,
+    choseong: null,
+  };
+}
+
+function scoreIndexedField(
+  field: IndexedSearchField,
+  normQuery: string,
+  compactQuery: string,
+  tokens: string[],
+  compactTokens: string[],
+  choseongTokens: boolean[],
+): number {
+  const normTitle = field.norm;
+  if (!normTitle) return 0;
+  if (normTitle === normQuery) return 100;
+  if (normTitle.startsWith(normQuery)) return 80;
+  if (
+    normTitle.includes(` ${normQuery}`) ||
+    normTitle.includes(`-${normQuery}`) ||
+    normTitle.includes(`_${normQuery}`) ||
+    normTitle.includes(`.${normQuery}`)
+  ) {
+    return 65;
+  }
+  if (normTitle.includes(normQuery)) return 50;
+  if (compactQuery.length >= 2) {
+    if (field.compact === null) {
+      field.compact = compactForSubstringSearch(normTitle);
+    }
+    if (field.compact.includes(compactQuery)) return 35;
+  }
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (normTitle.includes(token)) continue;
+    const compactToken = compactTokens[i];
+    if (compactToken.length >= 2) {
+      if (field.compact === null) {
+        field.compact = compactForSubstringSearch(normTitle);
+      }
+      if (field.compact.includes(compactToken)) continue;
+      if (compactToken.length <= 8 && /^[a-z0-9]+$/.test(compactToken)) {
+        if (field.initials === null) {
+          field.initials = extractInitials(normTitle);
+        }
+        if (field.initials.includes(compactToken)) continue;
+      }
+    }
+    if (choseongTokens[i]) {
+      if (field.choseong === null) {
+        field.choseong = extractKoreanChoseong(field.raw.normalize("NFC"));
+      }
+      if (field.choseong.includes(token)) continue;
+    }
+    return 0;
+  }
+  return 20;
+}
+
+export function createThreadTitleScorer<
+  T extends { title?: string; alias?: string; original_name?: string },
+>(rawQuery: string, buildHaystack: (thread: T) => string): (thread: T) => number {
+  const normQuery = normalizeForSearch(rawQuery).trim();
+  if (!normQuery) return () => 0;
+  const compactQuery = compactForSubstringSearch(normQuery);
+  const tokens = normQuery.split(/\s+/).filter(Boolean);
+  const compactTokens = tokens.map(compactForSubstringSearch);
+  const choseongTokens = tokens.map(isKoreanChoseongQuery);
+
+  return (thread: T): number => {
+    const title = thread.title || "";
+    const alias = thread.alias || "";
+    const originalName = thread.original_name || "";
+    let entry = threadSearchIndexCache.get(thread);
+    if (
+      !entry ||
+      entry.title !== title ||
+      entry.alias !== alias ||
+      entry.originalName !== originalName
+    ) {
+      const fields: IndexedSearchField[] = [makeIndexedField(title)];
+      if (alias) fields.push(makeIndexedField(alias));
+      if (originalName) fields.push(makeIndexedField(originalName));
+      const haystack = buildHaystack(thread);
+      if (haystack && haystack !== title) {
+        fields.push(makeIndexedField(haystack));
+      }
+      entry = { title, alias, originalName, fields };
+      threadSearchIndexCache.set(thread, entry);
+    }
+    let best = 0;
+    for (const field of entry.fields) {
+      const score = scoreIndexedField(
+        field,
+        normQuery,
+        compactQuery,
+        tokens,
+        compactTokens,
+        choseongTokens,
+      );
+      if (score > best) {
+        best = score;
+        if (best === 100) break;
+      }
+    }
+    return best;
+  };
+}
+
 export interface ThreadSearchRankEntry {
   id: string;
   score: number;

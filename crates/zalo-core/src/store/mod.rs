@@ -18,7 +18,7 @@ mod tests;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::chat::{ChatFolderDto, FolderFilter, MessageDto, ThreadDto, ThreadKind};
@@ -179,7 +179,15 @@ pub(super) fn generate_prefixed_id(prefix: &str) -> Result<String> {
     Ok(hex)
 }
 
-const WAL_READER_POOL_SIZE: usize = 2;
+const WAL_READER_POOL_SIZE: usize = 3;
+const WRITER_META_CACHE_KIB: i64 = -8192;
+const WRITER_HIST_CACHE_KIB: i64 = -32768;
+const CHAT_META_CACHE_KIB: i64 = -12288;
+const CHAT_HIST_CACHE_KIB: i64 = -49152;
+const SEARCH_META_CACHE_KIB: i64 = -8192;
+const SEARCH_HIST_CACHE_KIB: i64 = -196608;
+const POOL_META_CACHE_KIB: i64 = -4096;
+const POOL_HIST_CACHE_KIB: i64 = -16384;
 
 fn is_in_memory_db_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
@@ -205,7 +213,7 @@ fn open_encrypted_split_rw(
     conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
-    let _ = conn.pragma_update(None, "cache_size", -4096i64);
+    let _ = conn.pragma_update(None, "cache_size", WRITER_META_CACHE_KIB);
     let _ = conn.pragma_update(None, "wal_autocheckpoint", 1000i64);
     conn.pragma_update(None, "temp_store", "MEMORY")?;
 
@@ -217,12 +225,14 @@ fn open_encrypted_split_rw(
     conn.pragma_update(hist_db, "secure_delete", "ON")?;
     conn.pragma_update(hist_db, "journal_mode", "WAL")?;
     conn.pragma_update(hist_db, "synchronous", "NORMAL")?;
-    let _ = conn.pragma_update(hist_db, "cache_size", -8192i64);
+    let _ = conn.pragma_update(hist_db, "cache_size", WRITER_HIST_CACHE_KIB);
     let _ = conn.pragma_update(hist_db, "wal_autocheckpoint", 2000i64);
     Ok(conn)
 }
 
 fn open_encrypted_split_ro(
+    meta_cache_kib: i64,
+    hist_cache_kib: i64,
     meta_path: &Path,
     history_path: &Path,
     cipher: &DbCipher,
@@ -235,17 +245,23 @@ fn open_encrypted_split_ro(
     conn.pragma_update(None, "query_only", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
-    let _ = conn.pragma_update(None, "cache_size", -2048i64);
+    let _ = conn.pragma_update(None, "cache_size", meta_cache_kib);
 
     conn.execute(
         "ATTACH DATABASE ?1 AS hist KEY ?2",
         params![history_path.to_string_lossy().as_ref(), cipher.hist_pragma_key()],
     )?;
-    let _ = conn.pragma_update(Some(rusqlite::DatabaseName::Attached("hist")), "cache_size", -4096i64);
+    let _ = conn.pragma_update(
+        Some(rusqlite::DatabaseName::Attached("hist")),
+        "cache_size",
+        hist_cache_kib,
+    );
     Ok(conn)
 }
 
 pub struct MessageStoreReader {
+    chat: StdMutex<Connection>,
+    search: StdMutex<Connection>,
     pool: Vec<StdMutex<Connection>>,
     next_slot: AtomicUsize,
     cipher: Arc<DbCipher>,
@@ -262,16 +278,44 @@ impl MessageStoreReader {
         let mut pool = Vec::with_capacity(count);
         for _ in 0..count {
             pool.push(StdMutex::new(open_encrypted_split_ro(
+                POOL_META_CACHE_KIB,
+                POOL_HIST_CACHE_KIB,
                 meta_path,
                 history_path,
                 &cipher,
             )?));
         }
+        let chat = open_encrypted_split_ro(
+            CHAT_META_CACHE_KIB,
+            CHAT_HIST_CACHE_KIB,
+            meta_path,
+            history_path,
+            &cipher,
+        )?;
+        let search = open_encrypted_split_ro(
+            SEARCH_META_CACHE_KIB,
+            SEARCH_HIST_CACHE_KIB,
+            meta_path,
+            history_path,
+            &cipher,
+        )?;
         Ok(Self {
+            chat: StdMutex::new(chat),
+            search: StdMutex::new(search),
             pool,
             next_slot: AtomicUsize::new(0),
             cipher,
         })
+    }
+
+    fn with_chat_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let guard = self.chat.lock().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
+    }
+
+    fn with_search_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let guard = self.search.lock().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
     }
 
     fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -292,6 +336,12 @@ impl MessageStoreReader {
     }
 
     pub fn shrink_memory(&self) {
+        if let Ok(conn) = self.chat.try_lock() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+        if let Ok(conn) = self.search.try_lock() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
         for slot in &self.pool {
             if let Ok(conn) = slot.try_lock() {
                 let _ = conn.execute_batch("PRAGMA shrink_memory;");
@@ -300,7 +350,7 @@ impl MessageStoreReader {
     }
 
     pub fn list_threads(&self, folder: FolderFilter) -> Result<Vec<ThreadDto>> {
-        self.with_conn(|conn| MessageStore::list_threads_with_conn(conn, &self.cipher, folder))
+        self.with_chat_conn(|conn| MessageStore::list_threads_with_conn(conn, &self.cipher, folder))
     }
 
     pub fn list_threads_window(
@@ -309,7 +359,7 @@ impl MessageStoreReader {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<ThreadDto>, bool)> {
-        self.with_conn(|conn| {
+        self.with_chat_conn(|conn| {
             MessageStore::list_threads_window_with_conn(
                 conn,
                 &self.cipher,
@@ -321,19 +371,19 @@ impl MessageStoreReader {
     }
 
     pub fn list_chat_folders(&self) -> Result<Vec<ChatFolderDto>> {
-        self.with_conn(|conn| MessageStore::list_chat_folders_with_conn(conn, &self.cipher))
+        self.with_chat_conn(|conn| MessageStore::list_chat_folders_with_conn(conn, &self.cipher))
     }
 
     pub fn has_hidden_pin(&self) -> Result<bool> {
-        self.with_conn(|conn| MessageStore::has_hidden_pin_with_conn(conn, &self.cipher))
+        self.with_chat_conn(|conn| MessageStore::has_hidden_pin_with_conn(conn, &self.cipher))
     }
 
     pub fn get_thread_kind(&self, thread_id: &str) -> Result<Option<ThreadKind>> {
-        self.with_conn(|conn| MessageStore::get_thread_kind_with_conn(conn, thread_id))
+        self.with_chat_conn(|conn| MessageStore::get_thread_kind_with_conn(conn, thread_id))
     }
 
     pub fn get_thread_title(&self, thread_id: &str) -> Result<Option<String>> {
-        self.with_conn(|conn| {
+        self.with_chat_conn(|conn| {
             MessageStore::get_thread_title_with_conn(conn, &self.cipher, thread_id)
         })
     }
@@ -342,13 +392,17 @@ impl MessageStoreReader {
         &self,
         member_uids: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<String>>> {
-        self.with_conn(|conn| MessageStore::find_groups_by_member_uids_with_conn(conn, member_uids))
+        self.with_chat_conn(|conn| {
+            MessageStore::find_groups_by_member_uids_with_conn(conn, member_uids)
+        })
     }
 
     pub fn resolve_known_profiles(
         &self,
     ) -> Result<std::collections::HashMap<String, (String, String)>> {
-        self.with_conn(|conn| MessageStore::resolve_known_profiles_with_conn(conn, &self.cipher))
+        self.with_chat_conn(|conn| {
+            MessageStore::resolve_known_profiles_with_conn(conn, &self.cipher)
+        })
     }
 
     pub fn resolve_known_titles(&self) -> Result<std::collections::HashMap<String, String>> {
@@ -366,25 +420,25 @@ impl MessageStoreReader {
         thread_id: &str,
         limit: usize,
     ) -> Result<(Vec<MessageDto>, Vec<MessageDto>)> {
-        self.with_conn(|conn| {
+        self.with_chat_conn(|conn| {
             MessageStore::list_thread_media_with_conn(conn, &self.cipher, thread_id, limit)
         })
     }
 
     pub fn list_thread_links(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageDto>> {
-        self.with_conn(|conn| {
+        self.with_chat_conn(|conn| {
             MessageStore::list_thread_links_with_conn(conn, &self.cipher, thread_id, limit)
         })
     }
 
     pub fn list_pinned_messages(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageDto>> {
-        self.with_conn(|conn| {
+        self.with_chat_conn(|conn| {
             MessageStore::list_pinned_messages_with_conn(conn, &self.cipher, thread_id, limit)
         })
     }
 
     pub fn get_message(&self, thread_id: &str, msg_id: &str) -> Result<Option<MessageDto>> {
-        self.with_conn(|conn| {
+        self.with_chat_conn(|conn| {
             MessageStore::get_message_with_conn(conn, &self.cipher, thread_id, msg_id)
         })
     }
@@ -396,7 +450,7 @@ impl MessageStoreReader {
         before_msg_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MessageDto>> {
-        self.with_conn(|conn| {
+        self.with_chat_conn(|conn| {
             MessageStore::load_messages_before_with_conn(
                 conn,
                 &self.cipher,
@@ -405,6 +459,40 @@ impl MessageStoreReader {
                 before_msg_id,
                 limit,
             )
+        })
+    }
+
+    pub fn load_thread_page_bundle(
+        &self,
+        thread_id: &str,
+        before_ts: Option<i64>,
+        before_msg_id: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<MessageDto>, ThreadKind, bool)> {
+        self.with_chat_conn(|conn| {
+            let kind = MessageStore::get_thread_kind_with_conn(conn, thread_id)
+                .ok()
+                .flatten()
+                .unwrap_or(ThreadKind::Direct);
+            let needs_dedupe = before_ts.is_none()
+                && (((thread_id.starts_with('g') || kind == ThreadKind::Group)
+                    && MessageStore::has_duplicate_poll_messages_with_conn(
+                        conn,
+                        &self.cipher,
+                        thread_id,
+                    )
+                    .unwrap_or(false))
+                    || MessageStore::has_synthetic_reminder_messages_with_conn(conn, thread_id)
+                        .unwrap_or(false));
+            let msgs = MessageStore::load_messages_before_with_conn(
+                conn,
+                &self.cipher,
+                thread_id,
+                before_ts,
+                before_msg_id,
+                limit,
+            )?;
+            Ok((msgs, kind, needs_dedupe))
         })
     }
 
@@ -424,7 +512,7 @@ impl MessageStoreReader {
         context_before: usize,
         max_after: usize,
     ) -> Result<(Vec<MessageDto>, bool)> {
-        self.with_conn(|conn| {
+        self.with_chat_conn(|conn| {
             MessageStore::load_messages_around_with_meta_with_conn(
                 conn,
                 &self.cipher,
@@ -437,30 +525,70 @@ impl MessageStoreReader {
     }
 
     pub fn oldest_server_msg_id(&self, thread_id: &str) -> Result<Option<(i64, String)>> {
-        self.with_conn(|conn| MessageStore::oldest_server_msg_id_with_conn(conn, thread_id))
+        self.with_chat_conn(|conn| MessageStore::oldest_server_msg_id_with_conn(conn, thread_id))
     }
 
     pub fn is_ts_cleared(&self, thread_id: &str, ts: i64) -> bool {
-        self.with_conn(|conn| Ok(MessageStore::is_ts_cleared_with_conn(conn, thread_id, ts)))
+        self.with_chat_conn(|conn| Ok(MessageStore::is_ts_cleared_with_conn(conn, thread_id, ts)))
             .unwrap_or(false)
     }
 
     pub fn count_poll_candidates(&self, thread_id: &str) -> Result<usize> {
-        self.with_conn(|conn| MessageStore::count_poll_candidates_with_conn(conn, thread_id))
+        self.with_chat_conn(|conn| MessageStore::count_poll_candidates_with_conn(conn, thread_id))
     }
 
     pub fn has_duplicate_poll_messages(&self, thread_id: &str) -> Result<bool> {
-        self.with_conn(|conn| {
+        self.with_chat_conn(|conn| {
             MessageStore::has_duplicate_poll_messages_with_conn(conn, &self.cipher, thread_id)
         })
     }
 
     pub fn has_synthetic_reminder_messages(&self, thread_id: &str) -> Result<bool> {
-        self.with_conn(|conn| MessageStore::has_synthetic_reminder_messages_with_conn(conn, thread_id))
+        self.with_chat_conn(|conn| {
+            MessageStore::has_synthetic_reminder_messages_with_conn(conn, thread_id)
+        })
+    }
+
+    pub fn search_previews(
+        &self,
+        query: &str,
+        limit: usize,
+        exclude_recalled: bool,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Vec<MessageDto>> {
+        self.with_search_conn(|conn| {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(Vec::new());
+            }
+            struct ProgressReset<'a>(&'a Connection);
+            impl Drop for ProgressReset<'_> {
+                fn drop(&mut self) {
+                    self.0.progress_handler(0, None::<fn() -> bool>);
+                }
+            }
+            let flag = cancelled.clone();
+            conn.progress_handler(1000, Some(move || flag.load(Ordering::Relaxed)));
+            let _reset = ProgressReset(conn);
+            let hits = MessageStore::global_search(
+                conn,
+                &self.cipher,
+                query,
+                limit,
+                exclude_recalled,
+                Some(&cancelled),
+            );
+            if cancelled.load(Ordering::Relaxed) {
+                Ok(Vec::new())
+            } else {
+                hits
+            }
+        })
     }
 
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
-        self.with_conn(|conn| MessageStore::search_messages_with_conn(conn, &self.cipher, query, limit))
+        self.with_search_conn(|conn| {
+            MessageStore::search_messages_with_conn(conn, &self.cipher, query, limit)
+        })
     }
 
     pub fn search_messages_with_options(
@@ -469,7 +597,7 @@ impl MessageStoreReader {
         limit: usize,
         exclude_recalled: bool,
     ) -> Result<Vec<MessageDto>> {
-        self.with_conn(|conn| {
+        self.with_search_conn(|conn| {
             MessageStore::search_messages_with_conn_opts(
                 conn,
                 &self.cipher,
@@ -491,7 +619,7 @@ impl MessageStoreReader {
         min_urgency: Option<u8>,
         limit: usize,
     ) -> Result<Vec<MessageDto>> {
-        self.with_conn(|conn| {
+        self.with_search_conn(|conn| {
             MessageStore::search_thread_messages_with_conn(
                 conn,
                 &self.cipher,

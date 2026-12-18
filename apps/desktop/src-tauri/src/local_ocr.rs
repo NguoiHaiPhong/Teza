@@ -20,7 +20,7 @@ use zalo_core::relay::RelayConfig;
 use crate::ocr::{OcrBoxDto, OcrResultDto};
 
 pub const LOCAL_OCR_MODEL_PACK_VERSION: &str = "ppocrv5_vi_v1";
-pub const LOCAL_OCR_IDLE_UNLOAD_SECS: u64 = 180;
+pub const LOCAL_OCR_IDLE_UNLOAD_SECS: u64 = 1800;
 const MAX_LOCAL_OCR_DOWNLOAD_BYTES: u64 = 40 * 1024 * 1024;
 const DET_LIMIT_SIDE_LEN: u32 = 960;
 const DET_THRESH: f32 = 0.30;

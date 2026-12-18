@@ -3361,19 +3361,8 @@ pub(crate) async fn messages_load(
         let tid = thread_id.clone();
         let b_mid = before_msg_id.clone();
         tokio::task::spawn_blocking(move || -> Result<(Vec<MessageDto>, ThreadKind, bool), String> {
-            let kind = r
-                .get_thread_kind(&tid)
-                .ok()
-                .flatten()
-                .unwrap_or(ThreadKind::Direct);
-            let needs_dedupe = before_ts.is_none()
-                && (((tid.starts_with('g') || kind == ThreadKind::Group)
-                    && r.has_duplicate_poll_messages(&tid).unwrap_or(false))
-                    || r.has_synthetic_reminder_messages(&tid).unwrap_or(false));
-            let msgs = r
-                .load_messages_before(&tid, before_ts, b_mid.as_deref(), limit + 1)
-                .map_err(|e| e.to_string())?;
-            Ok((msgs, kind, needs_dedupe))
+            r.load_thread_page_bundle(&tid, before_ts, b_mid.as_deref(), limit + 1)
+                .map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| e.to_string())??
@@ -7278,23 +7267,100 @@ pub(crate) fn clamp_search_global_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(30).clamp(1, MAX_SEARCH_GLOBAL_LIMIT)
 }
 
+type SearchKey = (String, String);
+
+#[derive(Default)]
+pub(crate) struct SearchJobs(std::sync::Mutex<HashMap<SearchKey, Arc<AtomicBool>>>);
+
+#[derive(serde::Serialize)]
+pub(crate) struct SearchPreview {
+    thread_id: String,
+    msg_id: String,
+    ts: i64,
+    sender_name: String,
+    text: String,
+    is_recalled: bool,
+    attachment_name: Option<String>,
+    attachment_url: Option<String>,
+    quote: Option<zalo_core::chat::QuoteRef>,
+}
+
 #[tauri::command]
-pub(crate) async fn search_global(
-    state: State<'_, AppState>,
+pub(crate) fn search_cancel(
+    window: tauri::WebviewWindow,
+    jobs: State<'_, SearchJobs>,
+    request_id: String,
+) {
+    let key = (window.label().to_owned(), request_id);
+    if let Some(flag) = jobs.0.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SearchRequest {
     query: String,
     limit: Option<usize>,
     exclude_recalled: Option<bool>,
-) -> Result<Vec<MessageDto>, String> {
+    request_id: String,
+}
+
+#[tauri::command]
+pub(crate) async fn search_global(
+    window: tauri::WebviewWindow,
+    jobs: State<'_, SearchJobs>,
+    state: State<'_, AppState>,
+    request: SearchRequest,
+) -> Result<Vec<SearchPreview>, String> {
+    let SearchRequest {
+        query,
+        limit,
+        exclude_recalled,
+        request_id,
+    } = request;
     let capped_limit = clamp_search_global_limit(limit);
     let hide_recalled = exclude_recalled.unwrap_or(false);
+    let key = (window.label().to_owned(), request_id);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = jobs.0.lock().unwrap_or_else(|e| e.into_inner());
+        if active.contains_key(&key) {
+            return Err("Duplicate search request".into());
+        }
+        active.insert(key.clone(), cancelled.clone());
+    }
+    let epoch = state.account.current_epoch();
     let reader = state.store_reader.read().await.clone();
-    tokio::task::spawn_blocking(move || {
-        reader
-            .search_messages_with_options(&query, capped_limit, hide_recalled)
-            .map_err(|e| e.to_string())
+    let token = cancelled.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        reader.search_previews(&query, capped_limit, hide_recalled, token)
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await;
+    jobs.0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+    if cancelled.load(Ordering::Relaxed) || epoch != state.account.current_epoch() {
+        return Ok(Vec::new());
+    }
+    let hits = result
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    Ok(hits
+        .into_iter()
+        .map(|m| SearchPreview {
+            thread_id: m.thread_id,
+            msg_id: m.msg_id,
+            ts: m.ts,
+            sender_name: m.sender_name,
+            text: m.text,
+            is_recalled: m.is_recalled,
+            attachment_name: m.attachment_name,
+            attachment_url: m.attachment_url,
+            quote: m.quote,
+        })
+        .collect())
 }
 
 #[tauri::command]

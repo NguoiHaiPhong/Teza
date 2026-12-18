@@ -185,12 +185,21 @@ import {
 } from "./utils/threadState";
 import {
   compareThreadSearchRank,
+  createThreadTitleScorer,
   isImeComposingEvent,
   matchesContiguousSearchPhrase,
   matchesSearchQuery,
   normalizeSearchEpochMs,
-  scoreSearchMatch,
 } from "./utils/searchNormalize";
+import {
+  type CachedThreadPage,
+  getThreadPageCache,
+  patchThreadPageCacheDelete,
+  patchThreadPageCacheRecall,
+  patchThreadPageCacheUpsert,
+  reconcileFreshThreadPage,
+  saveThreadPageCache,
+} from "./utils/threadPageCache";
 import {
   buildThreadSearchHaystack,
   formatDisplayNameWithOriginal,
@@ -430,6 +439,7 @@ import type {
   MediaHubItemDto,
   MediaStoreItemDto,
   MessageDto,
+  SearchPreview,
   MiniAppChatPostSummaryEvent,
   MiniAppGroupDriverKind,
   MiniAppGroupOverviewDto,
@@ -1378,6 +1388,7 @@ export default function App({
     messages: MessageDto[];
     hasMore: boolean;
   } | null>(null);
+  const recentThreadPagesRef = useRef<Map<string, CachedThreadPage>>(new Map());
   const translationsRef = useRef(translationsByMsg);
   const translateCfgRef = useRef<TranslateConfigSummary | null>(translateCfg);
   const threadAutoTranslateRef = useRef<Record<string, string>>(threadAutoTranslate);
@@ -4968,6 +4979,7 @@ export default function App({
       }
       return changed ? next : prev;
     });
+    recentThreadPagesRef.current.delete(groupId);
     const clearedOutbox = removeOutboxEntriesForThread(outboxByThreadRef.current, groupId);
     if (clearedOutbox.removed.length > 0) {
       for (const entry of clearedOutbox.removed) {
@@ -6118,23 +6130,44 @@ export default function App({
           if (!report.accepted) return;
           threadsRef.current = chatStore.getThreads();
           for (const op of envelope.ops) {
-            if (op.op === "message_upsert" && op.thread_id === selectedIdRef.current) {
-              const parsedApp = parseTezaAppMessage(op.message?.text);
-              if (parsedApp && parsedApp.kind === "event") {
-                groupDbUpdateSeqRef.current += 1;
-                setGroupDbUpdateForMiniApp({
-                  seq: groupDbUpdateSeqRef.current,
-                  event: {
-                    group_id: op.thread_id,
-                    event: "group_db_updated",
-                    app_id: parsedApp.appId,
-                    collection: parsedApp.collection,
-                    record_id: parsedApp.recordId,
-                    op: parsedApp.op,
-                    updated_at: parsedApp.tsMs || op.message.ts || Date.now(),
-                  },
-                });
+            if (op.op === "message_upsert") {
+              patchThreadPageCacheUpsert(
+                recentThreadPagesRef.current,
+                op.thread_id,
+                op.message,
+                serverClockOffsetMsRef.current,
+              );
+              if (op.thread_id === selectedIdRef.current) {
+                const parsedApp = parseTezaAppMessage(op.message?.text);
+                if (parsedApp && parsedApp.kind === "event") {
+                  groupDbUpdateSeqRef.current += 1;
+                  setGroupDbUpdateForMiniApp({
+                    seq: groupDbUpdateSeqRef.current,
+                    event: {
+                      group_id: op.thread_id,
+                      event: "group_db_updated",
+                      app_id: parsedApp.appId,
+                      collection: parsedApp.collection,
+                      record_id: parsedApp.recordId,
+                      op: parsedApp.op,
+                      updated_at: parsedApp.tsMs || op.message.ts || Date.now(),
+                    },
+                  });
+                }
               }
+            } else if (op.op === "message_recalled") {
+              patchThreadPageCacheRecall(
+                recentThreadPagesRef.current,
+                op.thread_id,
+                op.msg_id,
+                op.message,
+              );
+            } else if (op.op === "message_deleted") {
+              patchThreadPageCacheDelete(recentThreadPagesRef.current, op.thread_id, op.msg_id);
+            } else if (op.op === "thread_delete") {
+              recentThreadPagesRef.current.delete(op.thread_id);
+            } else if (op.op === "thread_patch" && op.patch.is_hidden) {
+              recentThreadPagesRef.current.delete(op.thread_id);
             }
           }
           for (const deletedId of report.deletedThreadIds) {
@@ -6433,10 +6466,17 @@ export default function App({
   ]);
 
   useEffect(() => {
+    if (isLocked) {
+      recentThreadPagesRef.current.clear();
+    }
+  }, [isLocked]);
+
+  useEffect(() => {
     if (!authed) {
       bootstrappedAuthRef.current = false;
       bootstrappedMoreThreadsRef.current = false;
       bootstrappedMessagesRef.current = null;
+      recentThreadPagesRef.current.clear();
       return;
     }
     const initGen = ++threadsListGenRef.current;
@@ -7465,52 +7505,78 @@ export default function App({
     if (bootHit) {
       bootstrappedMessagesRef.current = null;
     }
-    const useBootMessages = Boolean(bootHit && bootHit.messages.length > 0);
-    if (!useBootMessages) {
+    const recentHit =
+      !bootHit &&
+      !current?.is_hidden &&
+      !isLockedRef.current &&
+      !(pendingJumpRef.current && pendingJumpRef.current.threadId === selectedId)
+        ? getThreadPageCache(recentThreadPagesRef.current, selectedId)
+        : null;
+    const instantHit =
+      bootHit && bootHit.messages.length > 0
+        ? bootHit
+        : recentHit && recentHit.messages.length > 0
+          ? recentHit
+          : null;
+    const useInstantMessages = Boolean(instantHit);
+    if (!useInstantMessages) {
       setMessages([]);
       setHasMoreHistory(false);
       setHasNewerHistory(false);
       setLoadingMessages(true);
     } else {
+      if (recentHit) {
+        setMessages(
+          mergeOutboxIntoMessages(
+            selectedId,
+            recentHit.messages,
+            outboxByThreadRef.current,
+            serverClockOffsetMsRef.current,
+          ),
+        );
+        setHasMoreHistory(recentHit.hasMore);
+      }
       setHasNewerHistory(false);
       setLoadingMessages(false);
-      const bootTid = selectedId;
-      timers.push(
-        window.setTimeout(() => {
-          if (!cancelled && selectedIdRef.current === bootTid) {
-            void bridge
-              .loadMessages(bootTid, undefined, true)
-              .then((page) => {
-                if (
-                  cancelled ||
-                  selectedIdRef.current !== bootTid ||
-                  hasNewerHistoryRef.current
-                ) {
-                  return;
-                }
-                const cleanMessages = dedupeOptimisticPollMessages(page.messages);
-                if (cleanMessages.length > 0) {
-                  setMessages((prevMsgs) => {
-                    let next = prevMsgs;
-                    for (const m of cleanMessages) {
-                      next = upsertMsg(next, m, serverClockOffsetMsRef.current);
-                    }
-                    return mergeOutboxIntoMessages(
-                      bootTid,
-                      next,
-                      outboxByThreadRef.current,
-                      serverClockOffsetMsRef.current,
-                    );
-                  });
-                }
-                if (page.has_more) {
-                  setHasMoreHistory((prev) => prev || page.has_more);
-                }
-              })
-              .catch(() => undefined);
-          }
-        }, 350),
-      );
+      const instantTid = selectedId;
+      const runBackgroundRefresh = () => {
+        if (cancelled || selectedIdRef.current !== instantTid) return;
+        void bridge
+          .loadMessages(instantTid, undefined, true)
+          .then((page) => {
+            if (
+              cancelled ||
+              selectedIdRef.current !== instantTid ||
+              hasNewerHistoryRef.current
+            ) {
+              return;
+            }
+            const cleanMessages = dedupeOptimisticPollMessages(page.messages);
+            setMessages((prevMsgs) => {
+              const reconciled = reconcileFreshThreadPage(
+                prevMsgs,
+                cleanMessages,
+                serverClockOffsetMsRef.current,
+              );
+              if (reconciled === prevMsgs) return prevMsgs;
+              return mergeOutboxIntoMessages(
+                instantTid,
+                reconciled,
+                outboxByThreadRef.current,
+                serverClockOffsetMsRef.current,
+              );
+            });
+            setHasMoreHistory((prev) =>
+              cleanMessages.length === 0 ? false : prev || page.has_more,
+            );
+          })
+          .catch(() => undefined);
+      };
+      if (bootHit) {
+        timers.push(window.setTimeout(runBackgroundRefresh, 350));
+      } else {
+        runBackgroundRefresh();
+      }
     }
     loadingOlderRef.current = false;
     setLoadingOlder(false);
@@ -7521,10 +7587,10 @@ export default function App({
     setLiveUnreadMentionIds(new Set());
     setVisitedMentionIds(new Set());
     void refreshPinnedMessages(selectedId);
-    const initialLoadPromise = useBootMessages
+    const initialLoadPromise = useInstantMessages
       ? Promise.resolve({
-          messages: bootHit!.messages,
-          has_more: bootHit!.hasMore,
+          messages: instantHit!.messages,
+          has_more: instantHit!.hasMore,
         })
       : bridge.loadMessages(selectedId, undefined, true);
     void initialLoadPromise
@@ -7591,15 +7657,18 @@ export default function App({
           );
         } else {
           const cleanMessages = dedupeOptimisticPollMessages(page.messages);
-          if (useBootMessages) {
+          if (useInstantMessages) {
             setMessages((prevMsgs) => {
-              let next = prevMsgs.filter((m) => m.thread_id === selectedId);
-              for (const m of cleanMessages) {
-                next = upsertMsg(next, m, serverClockOffsetMsRef.current);
-              }
+              const filtered = prevMsgs.filter((m) => m.thread_id === selectedId);
+              const reconciled = reconcileFreshThreadPage(
+                filtered,
+                cleanMessages,
+                serverClockOffsetMsRef.current,
+              );
+              if (reconciled === prevMsgs) return prevMsgs;
               return mergeOutboxIntoMessages(
                 selectedId,
-                next,
+                reconciled,
                 outboxByThreadRef.current,
                 serverClockOffsetMsRef.current,
               );
@@ -7740,6 +7809,16 @@ export default function App({
     snapScrollToBottom,
     replacePendingAttachments,
   ]);
+
+  useEffect(() => {
+    if (!authed || isLocked || !selectedId || hasNewerHistory || messages.length === 0) return;
+    const cur = threadsRef.current.find((t) => t.id === selectedId);
+    if (cur?.is_hidden) {
+      recentThreadPagesRef.current.delete(selectedId);
+      return;
+    }
+    saveThreadPageCache(recentThreadPagesRef.current, selectedId, messages, hasMoreHistory);
+  }, [authed, isLocked, selectedId, messages, hasMoreHistory, hasNewerHistory]);
 
   const activeThreadLang = selectedId ? threadAutoTranslate[selectedId] : undefined;
   const prevTranslateCodeRef = useRef(translateCode);
@@ -7886,7 +7965,7 @@ export default function App({
   }, [selectedId, hasMoreHistory, messages, showError]);
 
   const handleSelectSearchResult = useCallback(
-    async (hit: MessageDto, opts?: { preserveSearch?: boolean }) => {
+    async (hit: SearchPreview, opts?: { preserveSearch?: boolean }) => {
       const preserveSearch = Boolean(opts?.preserveSearch);
       leaveWebApps();
       setMobilePane("chat");
@@ -7980,6 +8059,7 @@ export default function App({
 
   const visibleThreads = useMemo(() => {
     const q = filterText.trim();
+    const scoreTitle = createThreadTitleScorer<ThreadDto>(q, buildThreadSearchHaystack);
     if (hiddenPinSearchMatched && isValidHiddenPin(q)) {
       return hiddenThreads;
     }
@@ -7987,13 +8067,7 @@ export default function App({
       if (!q) return hiddenThreads;
       const scoredHidden: Array<{ t: ThreadDto; score: number; titleMatched: boolean }> = [];
       for (const t of hiddenThreads) {
-        const haystack = buildThreadSearchHaystack(t);
-        const titleScore = Math.max(
-          scoreSearchMatch(t.title || "", q),
-          t.alias ? scoreSearchMatch(t.alias, q) : 0,
-          t.original_name ? scoreSearchMatch(t.original_name, q) : 0,
-          scoreSearchMatch(haystack, q),
-        );
+        const titleScore = scoreTitle(t);
         const previewScore =
           titleScore === 0 && matchesContiguousSearchPhrase(t.last_preview || "", q) ? 25 : 0;
         const sc = Math.max(titleScore, previewScore);
@@ -8024,13 +8098,7 @@ export default function App({
     if (q) {
       const scored: Array<{ t: ThreadDto; score: number; titleMatched: boolean }> = [];
       for (const t of threads) {
-        const haystack = buildThreadSearchHaystack(t);
-        const titleScore = Math.max(
-          scoreSearchMatch(t.title || "", q),
-          t.alias ? scoreSearchMatch(t.alias, q) : 0,
-          t.original_name ? scoreSearchMatch(t.original_name, q) : 0,
-          scoreSearchMatch(haystack, q),
-        );
+        const titleScore = scoreTitle(t);
         if (titleScore > 0) {
           scored.push({ t, score: titleScore, titleMatched: true });
         }
@@ -8093,7 +8161,7 @@ export default function App({
       setSidebarMutualGroupsByUid({});
       return;
     }
-    const cacheKey = `${sidebarTrimmedQuery.toLowerCase()}::${sidebarMatchedDirectUidsKey}`;
+    const cacheKey = sidebarMatchedDirectUidsKey;
     const cached = sidebarMutualCacheRef.current.get(cacheKey);
     if (cached) {
       setSidebarMutualGroupsByUid(cached);

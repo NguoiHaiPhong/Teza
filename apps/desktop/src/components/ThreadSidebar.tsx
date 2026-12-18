@@ -34,6 +34,7 @@ import {
   X,
 } from "lucide-react";
 import { bridge } from "../bridge";
+import { createSearchQueue } from "../utils/searchQueue";
 import { useI18n } from "../i18n";
 import type {
   AiConfigDto,
@@ -42,7 +43,7 @@ import type {
   ChatFolderDto,
   FolderFilter,
   LocalMediaRelinkProgressDto,
-  MessageDto,
+  SearchPreview,
   PhoneSyncStatusDto,
   ThreadDto,
 } from "../types";
@@ -111,7 +112,7 @@ export interface ThreadSidebarProps {
   setFilterText: Dispatch<SetStateAction<string>>;
   searchInputRef: RefObject<HTMLInputElement | null>;
   recalledDisplayMode: RecalledMessageDisplayMode;
-  onSelectSearchMessage: (msg: MessageDto) => void;
+  onSelectSearchMessage: (msg: SearchPreview) => void;
   setQuickSearchOpen: Dispatch<SetStateAction<boolean>>;
   setFindUserInitialPhone: Dispatch<SetStateAction<string>>;
   setFindUserOpen: Dispatch<SetStateAction<boolean>>;
@@ -248,13 +249,14 @@ export function ThreadSidebar({
   showError,
 }: ThreadSidebarProps) {
   const { lang, t } = useI18n();
-  const [sidebarMsgHits, setSidebarMsgHits] = useState<MessageDto[]>([]);
+  const [sidebarMsgHits, setSidebarMsgHits] = useState<SearchPreview[]>([]);
   const [sidebarMsgHitsQuery, setSidebarMsgHitsQuery] = useState("");
   const [sidebarMsgSearching, setSidebarMsgSearching] = useState(false);
   const [sidebarThreadsExpanded, setSidebarThreadsExpanded] = useState(false);
   const [sidebarMessagesLimit, setSidebarMessagesLimit] = useState(12);
   const [activeSearchMsgKey, setActiveSearchMsgKey] = useState<string | null>(null);
   const msgSearchSeqRef = useRef(0);
+  const [messageSearch] = useState(() => createSearchQueue());
 
   const trimmedFilter = filterText.trim();
   const isSidebarMessageSearchActive =
@@ -295,28 +297,30 @@ export function ThreadSidebar({
     }
     let cancelled = false;
     setSidebarMsgSearching(true);
-    const excludeRecalled = recalledDisplayMode === "hide";
-    const timer = window.setTimeout(() => {
-      void bridge
-        .searchGlobal(trimmedFilter, { limit: 60, excludeRecalled })
-        .then((hits) => {
-          if (cancelled || msgSearchSeqRef.current !== seq) return;
-          setSidebarMsgHits(hits);
-          setSidebarMsgHitsQuery(trimmedFilter);
-          setSidebarMsgSearching(false);
-        })
-        .catch(() => {
-          if (cancelled || msgSearchSeqRef.current !== seq) return;
-          setSidebarMsgHits([]);
-          setSidebarMsgHitsQuery(trimmedFilter);
-          setSidebarMsgSearching(false);
-        });
-    }, 180);
+    const excludeRecalled = recalledDisplayMode !== "show";
+    const cancelSearch = messageSearch.schedule(
+      (signal) =>
+        bridge
+          .searchGlobal(trimmedFilter, { limit: 60, excludeRecalled, signal })
+          .then((hits) => {
+            if (cancelled || msgSearchSeqRef.current !== seq) return;
+            setSidebarMsgHits(hits);
+            setSidebarMsgHitsQuery(trimmedFilter);
+            setSidebarMsgSearching(false);
+          })
+          .catch(() => {
+            if (cancelled || msgSearchSeqRef.current !== seq) return;
+            setSidebarMsgHits([]);
+            setSidebarMsgHitsQuery(trimmedFilter);
+            setSidebarMsgSearching(false);
+          }),
+      trimmedFilter,
+    );
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      cancelSearch();
     };
-  }, [isSidebarMessageSearchActive, trimmedFilter, recalledDisplayMode]);
+  }, [isSidebarMessageSearchActive, trimmedFilter, recalledDisplayMode, messageSearch]);
 
   const freshSidebarMsgHits = useMemo(() => {
     if (!isSidebarMessageSearchActive || sidebarMsgHitsQuery !== trimmedFilter) {
@@ -657,6 +661,8 @@ export function ThreadSidebar({
                       e.preventDefault();
                       setFindUserInitialPhone(filterText.trim());
                       setFindUserOpen(true);
+                    } else {
+                      messageSearch.flush();
                     }
                   }
                 }}

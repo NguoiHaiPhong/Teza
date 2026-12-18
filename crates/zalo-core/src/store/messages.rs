@@ -1892,9 +1892,9 @@ impl MessageStore {
         }
         let mut stmt = conn.prepare_cached(
             "SELECT EXISTS(
-                SELECT 1 FROM messages
-                WHERE thread_id = ?1
-                  AND (msg_id LIKE 'rem-%' OR msg_id LIKE 'local-rem-%')
+                SELECT 1 FROM messages WHERE thread_id = ?1 AND msg_id GLOB 'rem-*'
+            ) OR EXISTS(
+                SELECT 1 FROM messages WHERE thread_id = ?1 AND msg_id GLOB 'local-rem-*'
             )",
         )?;
         for tid in &tid_candidates {

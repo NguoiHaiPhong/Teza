@@ -182,6 +182,7 @@ pub(crate) async fn focus_main_window_thread(
         let _ = main_win.unminimize();
         let _ = main_win.set_focus();
     }
+    crate::webview_memory::apply_main_window_active_memory_profile(&app);
     if !clean_tid.is_empty() {
         let _ = app.emit_to("main", "core://open-thread", clean_tid);
     }
