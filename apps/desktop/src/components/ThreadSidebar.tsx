@@ -43,7 +43,7 @@ import type {
   ChatFolderDto,
   FolderFilter,
   LocalMediaRelinkProgressDto,
-  MessageDto,
+  SearchPreview,
   PhoneSyncStatusDto,
   ThreadDto,
 } from "../types";
@@ -112,7 +112,7 @@ export interface ThreadSidebarProps {
   setFilterText: Dispatch<SetStateAction<string>>;
   searchInputRef: RefObject<HTMLInputElement | null>;
   recalledDisplayMode: RecalledMessageDisplayMode;
-  onSelectSearchMessage: (msg: MessageDto) => void;
+  onSelectSearchMessage: (msg: SearchPreview) => void;
   setQuickSearchOpen: Dispatch<SetStateAction<boolean>>;
   setFindUserInitialPhone: Dispatch<SetStateAction<string>>;
   setFindUserOpen: Dispatch<SetStateAction<boolean>>;
@@ -249,16 +249,25 @@ export function ThreadSidebar({
   showError,
 }: ThreadSidebarProps) {
   const { lang, t } = useI18n();
-  const [sidebarMsgHits, setSidebarMsgHits] = useState<MessageDto[]>([]);
+  const [sidebarMsgHits, setSidebarMsgHits] = useState<SearchPreview[]>([]);
+  const [sidebarMsgTotal, setSidebarMsgTotal] = useState(0);
   const [sidebarMsgHitsQuery, setSidebarMsgHitsQuery] = useState("");
   const [sidebarMsgSearching, setSidebarMsgSearching] = useState(false);
   const [sidebarThreadsExpanded, setSidebarThreadsExpanded] = useState(false);
+  const [mutualExpanded, setMutualExpanded] = useState(false);
+  const [shortWindow, setShortWindow] = useState(() => window.innerHeight < 720);
+  useEffect(() => {
+    const resize = () => setShortWindow(window.innerHeight < 720);
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
   const [sidebarMessagesLimit, setSidebarMessagesLimit] = useState(12);
   const [activeSearchMsgKey, setActiveSearchMsgKey] = useState<string | null>(null);
   const msgSearchSeqRef = useRef(0);
   const [messageSearch] = useState(() => createSearchQueue());
 
   const trimmedFilter = filterText.trim();
+  const expandMessages = sidebarMsgHitsQuery === trimmedFilter && sidebarMessagesLimit > 12;
   const isSidebarMessageSearchActive =
     trimmedFilter.length > 0 &&
     !isHiddenListVisible &&
@@ -283,6 +292,7 @@ export function ThreadSidebar({
 
   useEffect(() => {
     setSidebarThreadsExpanded(false);
+    setMutualExpanded(false);
     setSidebarMessagesLimit(12);
     setActiveSearchMsgKey(null);
   }, [trimmedFilter]);
@@ -292,33 +302,49 @@ export function ThreadSidebar({
     if (!isSidebarMessageSearchActive) {
       setSidebarMsgHits([]);
       setSidebarMsgHitsQuery("");
+      setSidebarMsgTotal(0);
       setSidebarMsgSearching(false);
       return;
     }
     let cancelled = false;
     setSidebarMsgSearching(true);
-    const excludeRecalled = recalledDisplayMode === "hide";
-    const cancelSearch = messageSearch.schedule(() =>
+    const excludeRecalled = recalledDisplayMode !== "show";
+    const cancelSearch = messageSearch.schedule((signal) =>
       bridge
-        .searchGlobal(trimmedFilter, { limit: 60, excludeRecalled })
-        .then((hits) => {
+        .searchGlobal(trimmedFilter, {
+          limit: 60, pageSize: expandMessages ? 60 : 12, excludeRecalled, signal,
+        })
+        .then(async ({ hits, total }) => {
           if (cancelled || msgSearchSeqRef.current !== seq) return;
+          // A recalled placeholder can match the index but cannot be shown.
+          // Don't let an entirely filtered first page hide later matches.
+          if (!expandMessages && total > hits.length &&
+              !hits.some((hit) => shouldIncludeRecalledInSearch(hit, recalledDisplayMode))) {
+            ({ hits, total } = await bridge.searchGlobal(trimmedFilter, {
+              limit: 60, pageSize: 60, excludeRecalled, signal,
+            }));
+            if (cancelled || msgSearchSeqRef.current !== seq) return;
+          }
           setSidebarMsgHits(hits);
+          setSidebarMsgTotal(total);
           setSidebarMsgHitsQuery(trimmedFilter);
           setSidebarMsgSearching(false);
         })
         .catch(() => {
           if (cancelled || msgSearchSeqRef.current !== seq) return;
           setSidebarMsgHits([]);
+          setSidebarMsgTotal(0);
           setSidebarMsgHitsQuery(trimmedFilter);
           setSidebarMsgSearching(false);
         }),
+      trimmedFilter,
     );
+    if (expandMessages) messageSearch.flush();
     return () => {
       cancelled = true;
       cancelSearch();
     };
-  }, [isSidebarMessageSearchActive, trimmedFilter, recalledDisplayMode, messageSearch]);
+  }, [isSidebarMessageSearchActive, trimmedFilter, recalledDisplayMode, messageSearch, expandMessages]);
 
   const freshSidebarMsgHits = useMemo(() => {
     if (!isSidebarMessageSearchActive || sidebarMsgHitsQuery !== trimmedFilter) {
@@ -342,15 +368,21 @@ export function ThreadSidebar({
     isSidebarMessageSearchActive &&
     (sidebarMsgSearching || sidebarMsgHitsQuery !== trimmedFilter);
 
+  const messageCount = sidebarMsgHitsQuery === trimmedFilter
+    ? freshSidebarMsgHits.length + Math.max(0, sidebarMsgTotal - sidebarMsgHits.length)
+    : 0;
+  const initialThreads = shortWindow ? 2 : 3;
+  const initialGroups = shortWindow ? 1 : 2;
+  const shownGroups = mutualExpanded ? sidebarMutualGroups : sidebarMutualGroups.slice(0, initialGroups);
   const effectiveThreadLimit =
     isSidebarMessageSearchActive && !sidebarThreadsExpanded
-      ? Math.min(8, threadRenderLimit)
+      ? Math.min(initialThreads, threadRenderLimit)
       : threadRenderLimit;
 
   const hasCollapsedSearchThreads =
     isSidebarMessageSearchActive &&
     !sidebarThreadsExpanded &&
-    visibleThreads.length > 8;
+    visibleThreads.length > initialThreads;
 
   return (
     <>
@@ -1569,7 +1601,7 @@ export function ThreadSidebar({
               className="hover-surface mt-1 w-full rounded-xl py-2 text-center text-xs font-medium transition"
               style={{ color: "var(--accent)" }}
             >
-              {t("sidebarSearchShowMoreThreads", { count: visibleThreads.length - 8 })}
+              {t("sidebarSearchShowMoreThreads", { count: visibleThreads.length - initialThreads })}
             </button>
           ) : visibleThreads.length > threadRenderLimit && layout.mode !== "compact" ? (
             <button
@@ -1592,7 +1624,7 @@ export function ThreadSidebar({
                   {lang === "en" ? "Mutual groups" : lang === "ko" ? "공통 그룹" : "Nhóm chung"}
                 </span>
               </div>
-              {sidebarMutualGroups.map((entry) => {
+              {shownGroups.map((entry) => {
                 const group = entry.thread;
                 const active = !aiChatOpen && !contactsOpen && group.id === selectedId;
                 const { primary: groupPrimary, secondary: groupSecondary } =
@@ -1671,6 +1703,12 @@ export function ThreadSidebar({
                   </button>
                 );
               })}
+              {shownGroups.length < sidebarMutualGroups.length && (
+                <button type="button" className="hover-surface w-full rounded-xl py-1.5 text-xs font-semibold"
+                  style={{ color: "var(--accent)" }} onClick={() => setMutualExpanded(true)}>
+                  {t("sidebarMoreGroups", { count: sidebarMutualGroups.length - shownGroups.length })}
+                </button>
+              )}
             </div>
           )}
           {isSidebarMessageSearchActive &&
@@ -1702,7 +1740,7 @@ export function ThreadSidebar({
                       style={{ color: "var(--accent)" }}
                     />
                   ) : (
-                    <span>{freshSidebarMsgHits.length}</span>
+                    <span>{messageCount}</span>
                   )}
                 </div>
                 {sidebarMsgResultsPending && freshSidebarMsgHits.length === 0 ? (
@@ -1853,7 +1891,7 @@ export function ThreadSidebar({
                         </button>
                       );
                     })}
-                    {freshSidebarMsgHits.length > sidebarMessagesLimit && (
+                    {!sidebarMsgResultsPending && messageCount > sidebarMessagesLimit && (
                       <button
                         type="button"
                         onClick={() => setSidebarMessagesLimit((prev) => prev + 15)}
@@ -1861,7 +1899,7 @@ export function ThreadSidebar({
                         style={{ color: "var(--accent)" }}
                       >
                         {t("sidebarSearchShowMoreMessages", {
-                          count: freshSidebarMsgHits.length - sidebarMessagesLimit,
+                          count: messageCount - sidebarMessagesLimit,
                         })}
                       </button>
                     )}

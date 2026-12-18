@@ -3,7 +3,7 @@ import { Loader2, Lock, Search, UserPlus, Users, X } from "lucide-react";
 import { bridge } from "../bridge";
 import { createSearchQueue } from "../utils/searchQueue";
 import { useI18n } from "../i18n";
-import type { MessageDto, ThreadDto } from "../types";
+import type { SearchPreview, ThreadDto } from "../types";
 import { buildThreadSearchHaystack, formatDisplayNameWithOriginal } from "../utils/contactsHelpers";
 import {
   buildHighlightedSearchSnippet,
@@ -26,7 +26,7 @@ interface Props {
   threads: ThreadDto[];
   recalledDisplayMode?: RecalledMessageDisplayMode;
   onClose: () => void;
-  onSelectMessage: (msg: MessageDto) => void;
+  onSelectMessage: (msg: SearchPreview) => void;
   onSelectThread?: (threadId: string) => void;
   onRequestUnlockHiddenThread?: (thread: ThreadDto) => void;
   onFindPhone?: (phone: string) => void;
@@ -56,7 +56,7 @@ export function QuickSearchModal({
 }: Props) {
   const { lang, locale, t } = useI18n();
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<MessageDto[]>([]);
+  const [results, setResults] = useState<SearchPreview[]>([]);
   const [resultsQuery, setResultsQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -265,7 +265,7 @@ export function QuickSearchModal({
   }, [onClose, resetState]);
 
   const handleSelectHit = useCallback(
-    (hit: MessageDto) => {
+    (hit: SearchPreview) => {
       resetState();
       onSelectMessage(hit);
       onClose();
@@ -312,11 +312,11 @@ export function QuickSearchModal({
       return;
     }
     setSearching(true);
-    const excludeRecalled = recalledDisplayMode === "hide";
-    const cancelSearch = messageSearch.schedule(() =>
+    const excludeRecalled = recalledDisplayMode !== "show";
+    const cancelSearch = messageSearch.schedule((signal) =>
       bridge
-        .searchGlobal(trimmedQuery, { excludeRecalled })
-        .then((hits) => {
+        .searchGlobal(trimmedQuery, { excludeRecalled, signal })
+        .then(({ hits }) => {
           if (cancelled) return;
           setResults(hits);
           setResultsQuery(trimmedQuery);
@@ -328,6 +328,7 @@ export function QuickSearchModal({
           setResultsQuery(trimmedQuery);
           setSearching(false);
         }),
+      trimmedQuery,
     );
     return () => {
       cancelled = true;

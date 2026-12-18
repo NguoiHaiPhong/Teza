@@ -8,6 +8,14 @@ function getAudioContextCtor(): typeof AudioContext | null {
 }
 
 export function startIncomingRingtone(enabled: boolean): () => void {
+  return startRinging(enabled, false);
+}
+
+export function startOutgoingRingback(enabled: boolean): () => void {
+  return startRinging(enabled, true);
+}
+
+function startRinging(enabled: boolean, outgoing: boolean): () => void {
   if (!enabled || typeof window === "undefined") {
     return () => undefined;
   }
@@ -30,12 +38,14 @@ export function startIncomingRingtone(enabled: boolean): () => void {
         void ctx.resume().catch(() => undefined);
       }
       const now = ctx.currentTime;
-      const notes: [number, number, number][] = [
-        [0, 0.22, 659.25],
-        [0.24, 0.28, 880],
-        [0.58, 0.22, 659.25],
-        [0.82, 0.3, 880],
-      ];
+      const notes: [number, number, number][] = outgoing
+        ? [[0, 1, 425]]
+        : [
+            [0, 0.22, 659.25],
+            [0.24, 0.28, 880],
+            [0.58, 0.22, 659.25],
+            [0.82, 0.3, 880],
+          ];
       for (const [offset, dur, freq] of notes) {
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
@@ -43,6 +53,7 @@ export function startIncomingRingtone(enabled: boolean): () => void {
         osc.frequency.setValueAtTime(freq, now + offset);
         gain.gain.setValueAtTime(0.001, now + offset);
         gain.gain.exponentialRampToValueAtTime(0.055, now + offset + 0.02);
+        if (outgoing) gain.gain.setValueAtTime(0.055, now + offset + dur - 0.05);
         gain.gain.exponentialRampToValueAtTime(0.001, now + offset + dur);
         osc.connect(gain);
         gain.connect(ctx.destination);
@@ -54,7 +65,7 @@ export function startIncomingRingtone(enabled: boolean): () => void {
   };
 
   playBurst();
-  timer = window.setInterval(playBurst, 2600);
+  timer = window.setInterval(playBurst, outgoing ? 4000 : 2600);
 
   return () => {
     closed = true;

@@ -1,3 +1,4 @@
+import { typingEnabled } from "./utils/typingPrefs.ts";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { CoreDeltaEnvelope } from "./stores/chatStore";
@@ -94,6 +95,7 @@ import type {
   MediaVaultStatsDto,
   ThreadMediaCleanupResultDto,
   MessageDto,
+  SearchPreview,
   MessagesAroundResult,
   MiniAppChatPostSummaryEvent,
   MiniAppComposerInsertEvent,
@@ -2961,15 +2963,15 @@ export const bridge = {
   },
   async searchGlobal(
     query: string,
-    opts?: { limit?: number; excludeRecalled?: boolean },
-  ): Promise<MessageDto[]> {
+    opts?: { limit?: number; pageSize?: number; excludeRecalled?: boolean; signal?: AbortSignal },
+  ): Promise<{ hits: SearchPreview[]; total: number }> {
     const excludeRecalled = Boolean(opts?.excludeRecalled);
     const limit = opts?.limit ?? 30;
     if (!isTauri()) {
       const q = query.trim();
-      if (!q) return [];
+      if (!q) return { hits: [], total: 0 };
       const hiddenIds = new Set(DEMO_THREADS.filter((t) => t.is_hidden).map((t) => t.id));
-      return Object.values(DEMO_MESSAGES)
+      const hits = Object.values(DEMO_MESSAGES)
         .flat()
         .filter(
           (m) =>
@@ -2978,12 +2980,23 @@ export const bridge = {
             matchesContiguousSearchPhrase(`${m.text}\n${m.sender_name}`, q),
         )
         .slice(0, limit);
+      return { hits: hits.slice(0, opts?.pageSize ?? limit), total: hits.length };
     }
-    return invoke<MessageDto[]>("search_global", {
-      query,
-      limit,
-      excludeRecalled,
-    });
+    const signal = opts?.signal;
+    if (signal?.aborted) return { hits: [], total: 0 };
+    const requestId = crypto.randomUUID();
+    const cancel = () => {
+      void invoke("search_cancel", { requestId }).catch(() => undefined);
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      const [hits, total] = await invoke<[SearchPreview[], number]>("search_global", {
+        request: { query, limit, excludeRecalled, requestId, pageSize: opts?.pageSize },
+      });
+      return signal?.aborted ? { hits: [], total: 0 } : { hits, total };
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+    }
   },
   async getTranslateConfig(): Promise<TranslateConfigSummary> {
     if (!isTauri()) {
@@ -7069,7 +7082,7 @@ export const bridge = {
     });
   },
   async sendTyping(threadId: string): Promise<void> {
-    if (!isTauri()) return;
+    if (!isTauri() || !typingEnabled("send")) return;
     await invoke("typing_send", { threadId }).catch(() => undefined);
   },
   async onTyping(handler: (ev: TypingEventDto) => void): Promise<() => void> {

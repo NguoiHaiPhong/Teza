@@ -1,9 +1,12 @@
+import { layoutFingerprint } from "./utils/timelineMeasurements";
+import { setTypingEnabled, subscribeTypingPrefs, typingEnabled } from "./utils/typingPrefs.ts";
 import {
   Suspense,
   lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
+  useSyncExternalStore,
   useMemo,
   useRef,
   useState,
@@ -189,7 +192,7 @@ import {
   matchesContiguousSearchPhrase,
   matchesSearchQuery,
   normalizeSearchEpochMs,
-  scoreSearchMatch,
+  createThreadTitleScorer,
 } from "./utils/searchNormalize";
 import {
   buildThreadSearchHaystack,
@@ -212,6 +215,7 @@ import { validateZaloGroupInviteUrl } from "./utils/qrSvg";
 import {
   playCallCueTone,
   startIncomingRingtone,
+  startOutgoingRingback,
 } from "./utils/callRingtone";
 import {
   canStartVoiceCall,
@@ -221,6 +225,7 @@ import {
   resolveIncomingCallPresentation,
   shouldCaptureLocalVideo,
   shouldPlayIncomingRingtone,
+  shouldPlayOutgoingRingback,
   shouldShowVideoOverlay,
   type IncomingCallDismissState,
 } from "./utils/callState";
@@ -430,6 +435,7 @@ import type {
   MediaHubItemDto,
   MediaStoreItemDto,
   MessageDto,
+  SearchPreview,
   MiniAppChatPostSummaryEvent,
   MiniAppGroupDriverKind,
   MiniAppGroupOverviewDto,
@@ -2028,6 +2034,12 @@ export default function App({
     }
   }, [filterText, folderUnreadOnly]);
 
+  const sendTyping = useSyncExternalStore(subscribeTypingPrefs, () => typingEnabled("send"));
+  const showTyping = useSyncExternalStore(subscribeTypingPrefs, () => typingEnabled("show"));
+  useEffect(() => {
+    if (!showTyping) setTypingByThread({});
+  }, [showTyping]);
+
   const hasActiveTypers = Object.keys(typingByThread).length > 0;
   useEffect(() => {
     if (!hasActiveTypers) return;
@@ -3120,9 +3132,13 @@ export default function App({
   const snapScrollToBottom = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    lastProgrammaticScrollAtRef.current = performance.now();
-    const totalH = virtualTimelineRef.current?.snapToBottom(el.clientHeight || 720) ?? 0;
-    el.scrollTop = Math.max(el.scrollHeight, totalH);
+    const viewport = el.clientHeight;
+    const totalH = virtualTimelineRef.current?.snapToBottom(viewport || 720) ?? 0;
+    const height = el.scrollHeight;
+    if (height - viewport - el.scrollTop > 1) {
+      lastProgrammaticScrollAtRef.current = performance.now();
+      el.scrollTop = Math.max(height, totalH);
+    }
     if (selectedIdRef.current) {
       savedThreadScrollRef.current.set(selectedIdRef.current, {
         atBottom: true,
@@ -4332,6 +4348,18 @@ export default function App({
       setMutedIncomingRingCallId(null);
     }
   }, [callState.phase]);
+
+  const outgoingRingbackActive =
+    !isPopoutMode &&
+    authed &&
+    !isLocked &&
+    !callHangupBusy &&
+    shouldPlayOutgoingRingback(callState.active);
+
+  useEffect(() => {
+    if (!outgoingRingbackActive) return;
+    return startOutgoingRingback(notifyPrefs.sound);
+  }, [outgoingRingbackActive, notifyPrefs.sound]);
 
   const incomingRingtoneActive =
     !isPopoutMode &&
@@ -6074,6 +6102,7 @@ export default function App({
           scheduleRefreshLocalThreads();
         }),
         bridge.onTyping((ev: TypingEventDto) => {
+          if (!typingEnabled("show")) return;
           if (!ev?.thread_id || !ev.sender_id) return;
           if (ev.sender_id === myProfileRef.current?.uid) return;
           const nowTs = Date.now();
@@ -7686,27 +7715,13 @@ export default function App({
           } else {
             stickToBottomRef.current = true;
             raf1 = window.requestAnimationFrame(() => {
-              if (cancelled) return;
-              raf2 = window.requestAnimationFrame(() => {
-                if (cancelled) return;
-                if (stickToBottomRef.current) {
-                  snapScrollToBottom();
-                }
-                initialScrollReadyRef.current = true;
-                if (pendingMarkReadRef.current === selectedId) {
-                  tryAutoMarkReadActiveThread();
-                }
-              });
+              if (cancelled || selectedIdRef.current !== selectedId) return;
+              if (stickToBottomRef.current) snapScrollToBottom();
+              initialScrollReadyRef.current = true;
+              if (pendingMarkReadRef.current === selectedId) {
+                tryAutoMarkReadActiveThread();
+              }
             });
-            timers.push(
-              window.setTimeout(() => {
-                if (cancelled) return;
-                initialScrollReadyRef.current = true;
-                if (stickToBottomRef.current) {
-                  snapScrollToBottom();
-                }
-              }, 120),
-            );
           }
         }
       })
@@ -7886,7 +7901,7 @@ export default function App({
   }, [selectedId, hasMoreHistory, messages, showError]);
 
   const handleSelectSearchResult = useCallback(
-    async (hit: MessageDto, opts?: { preserveSearch?: boolean }) => {
+    async (hit: SearchPreview, opts?: { preserveSearch?: boolean }) => {
       const preserveSearch = Boolean(opts?.preserveSearch);
       leaveWebApps();
       setMobilePane("chat");
@@ -7980,6 +7995,7 @@ export default function App({
 
   const visibleThreads = useMemo(() => {
     const q = filterText.trim();
+    const scoreTitle = createThreadTitleScorer<ThreadDto>(q, buildThreadSearchHaystack);
     if (hiddenPinSearchMatched && isValidHiddenPin(q)) {
       return hiddenThreads;
     }
@@ -7987,13 +8003,7 @@ export default function App({
       if (!q) return hiddenThreads;
       const scoredHidden: Array<{ t: ThreadDto; score: number; titleMatched: boolean }> = [];
       for (const t of hiddenThreads) {
-        const haystack = buildThreadSearchHaystack(t);
-        const titleScore = Math.max(
-          scoreSearchMatch(t.title || "", q),
-          t.alias ? scoreSearchMatch(t.alias, q) : 0,
-          t.original_name ? scoreSearchMatch(t.original_name, q) : 0,
-          scoreSearchMatch(haystack, q),
-        );
+        const titleScore = scoreTitle(t);
         const previewScore =
           titleScore === 0 && matchesContiguousSearchPhrase(t.last_preview || "", q) ? 25 : 0;
         const sc = Math.max(titleScore, previewScore);
@@ -8024,13 +8034,7 @@ export default function App({
     if (q) {
       const scored: Array<{ t: ThreadDto; score: number; titleMatched: boolean }> = [];
       for (const t of threads) {
-        const haystack = buildThreadSearchHaystack(t);
-        const titleScore = Math.max(
-          scoreSearchMatch(t.title || "", q),
-          t.alias ? scoreSearchMatch(t.alias, q) : 0,
-          t.original_name ? scoreSearchMatch(t.original_name, q) : 0,
-          scoreSearchMatch(haystack, q),
-        );
+        const titleScore = scoreTitle(t);
         if (titleScore > 0) {
           scored.push({ t, score: titleScore, titleMatched: true });
         }
@@ -8093,13 +8097,14 @@ export default function App({
       setSidebarMutualGroupsByUid({});
       return;
     }
-    const cacheKey = `${sidebarTrimmedQuery.toLowerCase()}::${sidebarMatchedDirectUidsKey}`;
+    const cacheKey = sidebarMatchedDirectUidsKey;
     const cached = sidebarMutualCacheRef.current.get(cacheKey);
     if (cached) {
       setSidebarMutualGroupsByUid(cached);
       return;
     }
     let cancelled = false;
+    setSidebarMutualGroupsByUid({});
     const uids = sidebarMatchedDirectUidsKey.split(",").filter(Boolean);
     const timer = window.setTimeout(() => {
       void bridge
@@ -8467,6 +8472,9 @@ export default function App({
   }, [inChatActiveMatchId, scrollVirtualToMsgId, jumpToMsg]);
 
   const visibleMessages = useMemo(() => {
+    // Selection changes before the previous page is replaced. Never measure
+    // the old page under the new thread, even for a single frame.
+    if (messages.length && messages[0].thread_id !== selectedId) return [];
     const hideBlocked =
       blockedStickersCfg.mode === "hide" && blockedStickersCfg.rules.length > 0;
     if (!hideBlocked && recalledDisplayMode !== "hide") {
@@ -8481,7 +8489,7 @@ export default function App({
         matchBlockedStickerRule(m, blockedStickersCfg.rules) === null
       );
     });
-  }, [messages, blockedStickersCfg.mode, blockedStickersCfg.rules, recalledDisplayMode]);
+  }, [selectedId, messages, blockedStickersCfg.mode, blockedStickersCfg.rules, recalledDisplayMode]);
 
   const recalledCountInActiveChat = useMemo(
     () => countRecalledMessages(messages),
@@ -8795,13 +8803,25 @@ export default function App({
     const contentEl = messagesContentRef.current;
     if (!contentEl || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
-      if (stickToBottomRef.current) {
+      const el = scrollContainerRef.current;
+      if (el && stickToBottomRef.current && el.scrollHeight - el.clientHeight - el.scrollTop > 1) {
         snapScrollToBottom();
       }
     });
     observer.observe(contentEl);
     return () => observer.disconnect();
   }, [chatStageVisible, selectedId, snapScrollToBottom]);
+
+  useLayoutEffect(() => {
+    if (
+      chatStageVisible &&
+      stickToBottomRef.current &&
+      !initialScrollReadyRef.current &&
+      visibleMessages.length
+    ) {
+      snapScrollToBottom();
+    }
+  }, [chatStageVisible, visibleMessages, snapScrollToBottom]);
 
   const prevChatStageVisibleRef = useRef(chatStageVisible);
   useLayoutEffect(() => {
@@ -12614,6 +12634,7 @@ export default function App({
 
   const formatTypingForThread = useCallback(
     (thread: ThreadDto): string | null => {
+      if (!showTyping) return null;
       const typers = typingByThread[thread.id];
       if (!typers || typers.length === 0) return null;
       if (thread.kind === "direct") {
@@ -12632,7 +12653,7 @@ export default function App({
       }
       return t("typingMany", { count: typers.length });
     },
-    [typingByThread, groupMembersCache, activeThreadDetails, threads, t],
+    [showTyping, typingByThread, groupMembersCache, activeThreadDetails, threads, t],
   );
 
   const handleSaveAliasForUid = useCallback(
@@ -12884,7 +12905,12 @@ export default function App({
         dayKeyStr,
         firstMsgTs: firstMsg.ts,
       };
-      keys[i] = key;
+      keys[i] = [
+        key, est, firstMsg.msg_type, layoutFingerprint(firstMsg.text || ""),
+        firstMsg.is_recalled, firstMsg.reactions?.length, Boolean(firstMsg.quote),
+        Boolean(firstMsg.attachment_url), firstMsg.send_status, lastMsg.msg_id,
+        showDate, showUnread, groupedWithPrev, groupedWithNext,
+      ].join(":");
       estimates[i] = est;
 
       if (entry.kind === "album") {
@@ -15574,6 +15600,9 @@ export default function App({
               setMediaHubInitialThreadId(tid ?? null);
               setMediaHubOpen(true);
             }}
+            sendTyping={sendTyping}
+            showTyping={showTyping}
+            onToggleTyping={setTypingEnabled}
             shareTezaPresence={shareTezaPresence}
             onToggleShareTezaPresence={handleToggleShareTezaPresence}
             onClose={() => {
@@ -17675,6 +17704,8 @@ export default function App({
               <VirtualizedTimelineRows
                 ref={virtualTimelineRef}
                 threadId={selectedId}
+                layoutStyle={[myProfile?.uid, density, fontSize, activeThreadKindForLayout].join(":")}
+                rememberHeights={Boolean(myProfile?.uid && !isLocked && activeThread && !activeThread.is_hidden)}
                 timelineMeta={timelineMeta}
                 timelineKeys={timelineKeys}
                 timelineEstimates={timelineEstimates}
@@ -17956,7 +17987,7 @@ export default function App({
                   handleSendAttachment(att, caption, { album })
                 }
                 onTypingActivity={
-                  activeThread.kind !== "cloud"
+                  sendTyping && activeThread.kind !== "cloud"
                     ? () => void bridge.sendTyping(activeThread.id)
                     : undefined
                 }

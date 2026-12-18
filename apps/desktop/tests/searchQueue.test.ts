@@ -43,3 +43,36 @@ test("a previous search completing does not bypass the latest debounce", async (
   queue.flush();
   assert.equal(ran, true);
 });
+
+test("superseding and closing abort only the matching in-flight request", async () => {
+  const queue = createSearchQueue();
+  const seen: AbortSignal[] = [];
+  const task = (signal: AbortSignal) => new Promise<void>((resolve) => {
+    seen.push(signal);
+    signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+  const first = queue.schedule(task, "a");
+  queue.flush();
+  const second = queue.schedule(task, "anh");
+  assert.equal(seen[0].aborted, true);
+  queue.flush();
+  await setImmediate();
+  first();
+  assert.equal(seen[1].aborted, false);
+  second();
+  assert.equal(seen[1].aborted, true);
+});
+
+test("short Latin input waits for edits, Enter still bypasses the delay", async () => {
+  const queue = createSearchQueue(0);
+  let calls = 0;
+  const task = async () => { calls++; };
+  queue.schedule(task, "đ");
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(calls, 0);
+  queue.flush();
+  assert.equal(calls, 1);
+  queue.schedule(task, "한");
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(calls, 2);
+});

@@ -1,6 +1,7 @@
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{DbCipher, MessageStore};
 use crate::chat::{
@@ -210,11 +211,24 @@ impl MessageStore {
         limit: usize,
         exclude_recalled: bool,
     ) -> Result<Vec<MessageDto>> {
+        Self::global_search(conn, cipher, query, limit, exclude_recalled, None)
+            .map(|(hits, _)| hits)
+    }
+
+    pub(super) fn global_search(
+        conn: &Connection,
+        cipher: &DbCipher,
+        query: &str,
+        limit: usize,
+        exclude_recalled: bool,
+        preview: Option<(&AtomicBool, usize)>,
+    ) -> Result<(Vec<MessageDto>, usize)> {
+        let cancelled = || preview.is_some_and(|(flag, _)| flag.load(Ordering::Relaxed));
         let safe_limit = limit.clamp(1, 200);
         let clean = strip_vi_accents(query);
         let raw_tokens = tokenize_search_phrase(&clean);
         if raw_tokens.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
 
         let phrase_norm = raw_tokens.join(" ");
@@ -284,6 +298,9 @@ impl MessageStore {
             }
         }
 
+        if cancelled() {
+            return Ok((Vec::new(), 0));
+        }
         let needs_substring_scan = has_choseong_token
             || has_cjk_or_hangul_token
             || (ranked.len() < fetch_limit && (ranked.is_empty() || has_digit_token));
@@ -325,9 +342,8 @@ impl MessageStore {
                     }
                 }
             } else {
-                let (choseong_tokens, plain_tokens): (Vec<&String>, Vec<&String>) = raw_tokens
-                    .iter()
-                    .partition(|t| is_korean_choseong_query(t));
+                let (choseong_tokens, plain_tokens): (Vec<&String>, Vec<&String>) =
+                    raw_tokens.iter().partition(|t| is_korean_choseong_query(t));
                 let mut sql_params: Vec<rusqlite::types::Value> =
                     Vec::with_capacity(plain_tokens.len() + 1);
                 let mut clauses = Vec::with_capacity(plain_tokens.len() + 3);
@@ -361,6 +377,9 @@ impl MessageStore {
                 let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
                 let mut matched_scan = 0usize;
                 while let Some(r) = rows.next()? {
+                    if cancelled() {
+                        return Ok((Vec::new(), 0));
+                    }
                     let tid: String = r.get(0)?;
                     let mid: String = r.get(1)?;
                     let ts: i64 = r.get(2)?;
@@ -387,14 +406,88 @@ impl MessageStore {
             }
         }
 
+        if cancelled() {
+            return Ok((Vec::new(), 0));
+        }
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
         ranked.truncate(fetch_limit);
+        let total = ranked.len().min(safe_limit);
+        let page_size = preview.map_or(safe_limit, |(_, n)| n.clamp(1, safe_limit));
+        // Accented queries must rerank the same candidate set on every page.
+        if !has_explicit_accents {
+            ranked.truncate(page_size);
+        }
 
+        // Keep FTS ranking and logical IDs. Bound SQL parameters and cancellation
+        // latency even on older SQLite builds and for accent-expanded searches.
         let mut results = Vec::with_capacity(ranked.len());
-        for (_ts, tid, mid) in ranked {
-            if let Some(msg) = Self::get_message_with_conn(conn, cipher, &tid, &mid)? {
+        for batch in ranked.chunks(32) {
+            if cancelled() {
+                return Ok((Vec::new(), 0));
+            }
+            let values = (0..batch.len())
+                .map(|i| format!("({i}, ?, ?)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let columns = if preview.is_some() {
+                "m.msg_id, m.thread_id, m.sender_name, m.text, m.ts, m.is_recalled,
+                 m.attachment_url, m.attachment_name, m.quote_json"
+            } else {
+                "m.msg_id, m.thread_id, m.sender_id, m.sender_name, m.text, m.msg_type, m.ts,
+                 m.is_outgoing, m.is_recalled, m.is_pinned, m.quote_json, m.reactions_json,
+                 m.attachment_url, m.attachment_name, m.cli_msg_id, m.mentions_json, m.group_layout_id,
+                 m.urgency, m.duration_ms, m.thumb_url, m.reaction_actors_json, m.text_styles_json, m.ttl_ms"
+            };
+            let sql = format!(
+                "WITH wanted(pos, tid, mid) AS (VALUES {values})
+                 SELECT {columns} FROM wanted w JOIN hist.messages m
+                   ON m.thread_id = w.tid AND m.msg_id = w.mid
+                 WHERE (m.ttl_ms <= 0 OR m.ts <= 0 OR m.ts + m.ttl_ms > ?)
+                   AND {hidden_filter_sql}{recalled_filter_sql}
+                 ORDER BY w.pos"
+            );
+            let now = super::current_store_now_ms();
+            let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(batch.len() * 2 + 1);
+            for (_, tid, mid) in batch {
+                params.push(tid);
+                params.push(mid);
+            }
+            params.push(&now);
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params.as_slice())?;
+            while let Some(row) = rows.next()? {
+                if cancelled() {
+                    return Ok((Vec::new(), 0));
+                }
+                if preview.is_none() {
+                    results.push(Self::decrypt_raw_message_tuple_with_cipher(cipher, row)?);
+                    continue;
+                }
+                let msg_id: String = row.get(0)?;
+                let thread_id: String = row.get(1)?;
+                let aad = super::msg_aad(&thread_id, &msg_id);
+                let mut msg = MessageDto {
+                    msg_id,
+                    thread_id,
+                    sender_name: cipher.decrypt_str(&aad, &row.get::<_, String>(2)?)?,
+                    text: cipher.decrypt_str(&aad, &row.get::<_, String>(3)?)?,
+                    ts: row.get(4)?,
+                    is_recalled: row.get(5)?,
+                    ..Default::default()
+                };
+                // The UI needs these only to distinguish a recalled tombstone.
+                if msg.is_recalled {
+                    msg.attachment_url = cipher.decrypt_opt(&aad, row.get(6)?)?;
+                    msg.attachment_name = cipher.decrypt_opt(&aad, row.get(7)?)?;
+                    msg.quote = cipher
+                        .decrypt_opt(&aad, row.get(8)?)?
+                        .and_then(|raw| serde_json::from_str(&raw).ok());
+                }
                 results.push(msg);
             }
+        }
+        if cancelled() {
+            return Ok((Vec::new(), 0));
         }
         if has_explicit_accents {
             results.sort_by(|a, b| {
@@ -405,9 +498,9 @@ impl MessageStore {
                     .then_with(|| b.ts.cmp(&a.ts))
                     .then_with(|| b.msg_id.cmp(&a.msg_id))
             });
-            results.truncate(safe_limit);
         }
-        Ok(results)
+        results.truncate(page_size);
+        Ok((results, total))
     }
 
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {

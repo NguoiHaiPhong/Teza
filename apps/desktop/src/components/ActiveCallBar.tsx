@@ -1,3 +1,4 @@
+import { useCallBarPosition } from "./useCallBarPosition";
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -61,6 +62,7 @@ export function ActiveCallBar({
   onDevicesPopoverChange,
 }: Props) {
   const { t } = useI18n();
+  const { panel, grip } = useCallBarPosition(!inline, t("callMoveBar"));
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [localElapsed, setLocalElapsed] = useState(0);
   const onDevicesPopoverChangeRef = useRef(onDevicesPopoverChange);
@@ -162,6 +164,7 @@ export function ActiveCallBar({
       }
     >
       <div
+        ref={panel}
         className={`pointer-events-auto relative flex w-full flex-wrap items-center justify-between gap-3 ${
           inline
             ? "max-w-4xl rounded-xl px-3 py-1.5 shadow-sm"
@@ -173,6 +176,7 @@ export function ActiveCallBar({
           color: "var(--text-primary)",
         }}
       >
+        {grip}
         <div className="flex min-w-0 flex-1 items-center gap-2.5 text-left">
           <button
             type="button"
@@ -400,8 +404,11 @@ export function ActiveCallBar({
 
         {devicesOpen && (
           <div
-            className="absolute right-3 top-full z-[72] mt-2 w-80 space-y-2.5 rounded-xl p-3 text-xs shadow-2xl"
+            className="absolute right-3 z-[72] w-80 max-w-[calc(100%-24px)] space-y-2.5 overflow-y-auto rounded-xl p-3 text-xs shadow-2xl"
             style={{
+              top: "var(--devices-top, calc(100% + 8px))",
+              bottom: "var(--devices-bottom, auto)",
+              maxHeight: "var(--devices-height, 70vh)",
               background: "var(--bg-sidebar)",
               border: "1px solid var(--border-subtle)",
             }}

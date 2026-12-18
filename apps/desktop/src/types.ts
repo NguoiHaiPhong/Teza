@@ -307,6 +307,11 @@ export interface MediaStorePageDto {
   last_id: string | null;
 }
 
+export type SearchPreview = Pick<MessageDto,
+  "thread_id" | "msg_id" | "sender_name" | "text" | "ts" | "is_recalled" |
+  "attachment_name" | "attachment_url" | "quote"
+>;
+
 export interface MessageDto {
   msg_id: string;
   cli_msg_id?: string | null;

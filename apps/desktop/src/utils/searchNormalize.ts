@@ -100,10 +100,13 @@ export function matchesSearchQuery(haystack: string, rawQuery: string): boolean 
   const normQuery = normalizeForSearch(rawQuery).trim();
   if (!normQuery) return true;
 
+  return matchesNormalizedQuery(normalizeForSearch(haystack), normQuery, haystack);
+}
+
+function matchesNormalizedQuery(normHaystack: string, normQuery: string, haystack: string): boolean {
   const tokens = normQuery.split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return true;
 
-  const normHaystack = normalizeForSearch(haystack);
   let compactHaystack: string | null = null;
   let initialsHaystack: string | null = null;
   let choseongHaystack: string | null = null;
@@ -143,9 +146,39 @@ export function matchesSearchQuery(haystack: string, rawQuery: string): boolean 
 }
 
 export function scoreSearchMatch(title: string, rawQuery: string): number {
-  const normQuery = normalizeForSearch(rawQuery).trim();
+  return scoreNormalized(normalizeForSearch(title), normalizeForSearch(rawQuery), title);
+}
+
+// Threads are immutable store snapshots. A renamed thread gets a fresh entry,
+// and released snapshots (including on account switch) can be collected.
+const threadTitles = new WeakMap<object, Array<{ raw: string; normalized: string }>>();
+
+export function createThreadTitleScorer<T extends { title: string; alias?: string | null; original_name?: string | null }>(
+  query: string,
+  haystack: (thread: T) => string,
+) {
+  const normalizedQuery = normalizeForSearch(query);
+  return (thread: T) => {
+    let titles = threadTitles.get(thread);
+    if (!titles) {
+      const fields = new Set([thread.title, thread.alias, thread.original_name, haystack(thread)]);
+      titles = [];
+      for (const raw of fields) {
+        if (raw) titles.push({ raw, normalized: normalizeForSearch(raw) });
+      }
+      threadTitles.set(thread, titles);
+    }
+    let best = 0;
+    for (const { raw, normalized } of titles) {
+      best = Math.max(best, scoreNormalized(normalized, normalizedQuery, raw));
+      if (best === 100) break;
+    }
+    return best;
+  };
+}
+
+function scoreNormalized(normTitle: string, normQuery: string, title: string): number {
   if (!normQuery) return 0;
-  const normTitle = normalizeForSearch(title);
   if (!normTitle) return 0;
   if (normTitle === normQuery) return 100;
   if (normTitle.startsWith(normQuery)) return 80;
@@ -162,7 +195,7 @@ export function scoreSearchMatch(title: string, rawQuery: string): number {
   if (compactQuery.length >= 2 && compactForSubstringSearch(normTitle).includes(compactQuery)) {
     return 35;
   }
-  if (matchesSearchQuery(title, rawQuery)) return 20;
+  if (matchesNormalizedQuery(normTitle, normQuery, title)) return 20;
   return 0;
 }
 

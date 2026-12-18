@@ -3584,6 +3584,7 @@ export const MessageBubble = memo(function MessageBubble({
             }
           >
             <RelayImage
+              reservePhotoSpace
               key={mediaRetryKey}
               retryKey={mediaRetryKey}
               src={normalizedAttachmentUrl}
