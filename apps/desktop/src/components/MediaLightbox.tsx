@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronLeft,
@@ -17,6 +17,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { bridge } from "../bridge";
+import { useLightboxOcrPack } from "../hooks/useLightboxOcrPack";
 import { useI18n, type UiLanguage } from "../i18n";
 import type { OcrResultDto } from "../types";
 import { copyImageReliable, copyTextReliable } from "../utils/clipboard";
@@ -163,7 +164,6 @@ export function MediaLightbox({
   const [textCopied, setTextCopied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; selectedText: string } | null>(null);
-  const [localViInstalled, setLocalViInstalled] = useState(false);
   const [textLayerEnabled, setTextLayerEnabled] = useState(true);
   const [highlightOcrBoxes, setHighlightOcrBoxes] = useState(false);
   const [ocrScanning, setOcrScanning] = useState(false);
@@ -202,6 +202,11 @@ export function MediaLightbox({
   const isVideoItem = current?.kind === "video";
   const normalizedUrl = current ? normalizeMediaRequestUrl(current.url) : "";
   const activeImageKey = current && !isVideoItem ? `${current.msgId ?? ""}|${normalizedUrl}` : "";
+  const pack = useLightboxOcrPack(
+    valid && !isLocked && !isVideoItem,
+    Boolean(activeImageKey) && imageReadyKey === activeImageKey,
+  );
+  const { installed: localViInstalled, request: requestPack, recheck: recheckPack } = pack;
   const hasPrev = valid && activeIndex > 0;
   const hasNext = valid && activeIndex < items.length - 1;
   const ocrBoxes = useMemo(() => sanitizeOcrOverlayBoxes(ocrResult?.boxes), [ocrResult]);
@@ -233,15 +238,22 @@ export function MediaLightbox({
 
   const runLightboxOcr = useCallback(
     async (forceRun: boolean) => {
-      if (!activeImageKey || isVideoItem) return;
+      if (!activeImageKey || isVideoItem || isLocked) return;
       const cached = sharedLightboxOcrCache.get(activeImageKey);
       if (cached) {
         setOcrResult(cached);
         setOcrScanning(false);
         return;
       }
+      if (!localViInstalled) {
+        if (forceRun) requestPack();
+        return;
+      }
       const imgEl = stageRef.current?.querySelector("img");
       if (!imgEl || !imgEl.complete || imgEl.naturalWidth === 0) return;
+      // Reserve the request before decoding. A slower previous image must
+      // never take ownership of a newer image's text layer.
+      const reqSeq = ++ocrReqSeqRef.current;
       let extracted: { width: number; height: number; rgba: Uint8Array } | null = null;
       try {
         extracted = extractImageElementRgba(imgEl);
@@ -254,14 +266,13 @@ export function MediaLightbox({
             el.onerror = () => reject(new Error("decode failed"));
             el.src = dataUrl;
           });
+          if (ocrReqSeqRef.current !== reqSeq) return;
           extracted = extractImageElementRgba(cleanImg);
         } catch {
           extracted = null;
         }
       }
-      if (!extracted) return;
-
-      const reqSeq = ++ocrReqSeqRef.current;
+      if (!extracted || ocrReqSeqRef.current !== reqSeq) return;
       setOcrScanning(true);
       try {
         const res = await bridge.captureOcrRgba(
@@ -269,18 +280,16 @@ export function MediaLightbox({
           extracted.height,
           extracted.rgba,
           undefined,
-          "local_vi",
+          "local_vi_installed_only",
         );
         if (ocrReqSeqRef.current !== reqSeq) return;
         sharedLightboxOcrCache.set(activeImageKey, res);
         setOcrResult(res);
-        if (res.local_vi_installed) {
-          setLocalViInstalled(true);
-        }
       } catch (err) {
         if (ocrReqSeqRef.current !== reqSeq) return;
         if (forceRun) {
           onNotify?.(String(err));
+          recheckPack();
         }
       } finally {
         if (ocrReqSeqRef.current === reqSeq) {
@@ -288,7 +297,7 @@ export function MediaLightbox({
         }
       }
     },
-    [activeImageKey, isVideoItem, lang, onNotify],
+    [activeImageKey, isVideoItem, isLocked, lang, localViInstalled, onNotify, requestPack, recheckPack],
   );
 
   const getMetrics = useCallback(() => {
@@ -343,7 +352,7 @@ export function MediaLightbox({
     if (hasNext && activeIndex !== null) onIndexChange(activeIndex + 1);
   }, [hasNext, activeIndex, onIndexChange]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     videoRef.current = null;
     ocrReqSeqRef.current += 1;
     setZoom(1);
@@ -363,26 +372,19 @@ export function MediaLightbox({
     const cached = activeImageKey ? sharedLightboxOcrCache.get(activeImageKey) : null;
     setOcrResult(cached);
     return () => {
+      ++ocrReqSeqRef.current;
       videoRef.current = null;
     };
   }, [activeIndex, current?.url, activeImageKey]);
 
-  useEffect(() => {
-    if (!valid || isLocked || isVideoItem) return;
-    let alive = true;
-    void bridge
-      .captureLocalOcrStatus()
-      .then((st) => {
-        if (alive) setLocalViInstalled(Boolean(st?.installed));
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [valid, isLocked, isVideoItem]);
+  useLayoutEffect(() => {
+    if (!isLocked) return;
+    ++ocrReqSeqRef.current;
+    setOcrScanning(false);
+  }, [isLocked]);
 
   useEffect(() => {
-    if (!valid || isLocked || !activeImageKey) return;
+    if (!valid || isLocked || !activeImageKey || ocrResult) return;
     if (
       !shouldAutoScanLightboxImage({
         isVideo: isVideoItem,
@@ -398,8 +400,9 @@ export function MediaLightbox({
       setOcrResult(cached);
       return;
     }
+    const scheduledAt = ocrReqSeqRef.current;
     const timer = window.setTimeout(() => {
-      void runLightboxOcr(false);
+      if (scheduledAt === ocrReqSeqRef.current) void runLightboxOcr(false);
     }, LIGHTBOX_OCR_AUTO_SCAN_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
   }, [
@@ -410,6 +413,7 @@ export function MediaLightbox({
     imageReadyKey,
     localViInstalled,
     textLayerEnabled,
+    ocrResult,
     runLightboxOcr,
   ]);
 
@@ -751,7 +755,7 @@ export function MediaLightbox({
               <button
                 type="button"
                 data-testid="lightbox-livetext-toggle-btn"
-                disabled={ocrScanning}
+                disabled={ocrScanning || isLocked || pack.prompt === "progress"}
                 onMouseEnter={() => {
                   if (ocrBoxes.length > 0 && textLayerEnabled) setHighlightOcrBoxes(true);
                 }}
@@ -1152,6 +1156,44 @@ export function MediaLightbox({
           </button>
         )}
       </div>
+
+      {pack.prompt && (
+        <div
+          data-testid="lightbox-ocr-pack"
+          role="status"
+          onClick={(e) => e.stopPropagation()}
+          className="fixed bottom-24 left-1/2 z-[72] w-[min(26rem,92vw)] -translate-x-1/2 rounded-2xl border border-white/15 bg-zinc-900/95 p-4 text-sm text-white shadow-xl"
+        >
+          {pack.prompt === "progress" ? (
+            <>
+              <span>{t("captureOcrDownloadingLocalVi", { percent: pack.percent })}</span>
+              <progress className="mt-2 block h-1.5 w-full accent-sky-400" max={100} value={pack.percent} />
+            </>
+          ) : (
+            <>
+              <div className="flex items-center gap-2 font-semibold">
+                <ScanText className="h-4 w-4 text-sky-300" />
+                {t("lightboxOcrOffer")}
+              </div>
+              <p className="mt-1 text-xs leading-5 text-zinc-300">
+                {pack.prompt === "retry" ? t("lightboxOcrFailed") : t("lightboxOcrDetails", { size: pack.sizeMb })}
+              </p>
+              <div className="mt-3 flex justify-end gap-2 text-xs font-semibold">
+                <button type="button" className="rounded-lg px-3 py-2 hover:bg-white/10" onClick={pack.defer}>
+                  {t("lightboxOcrLater")}
+                </button>
+                <button
+                  type="button"
+                  className="rounded-lg bg-sky-600 px-3 py-2 hover:bg-sky-500"
+                  onClick={() => { setTextLayerEnabled(true); void pack.install(); }}
+                >
+                  {pack.prompt === "retry" ? t("retry") : t("lightboxOcrInstall")}
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
 
       {items.length > 1 && (
         <div

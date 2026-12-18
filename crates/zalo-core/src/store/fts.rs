@@ -235,7 +235,7 @@ impl MessageStore {
             .iter()
             .any(|t| t.chars().any(|c| c.is_ascii_digit()));
         let hidden_filter_sql =
-            "NOT EXISTS (SELECT 1 FROM main.threads t WHERE t.id = messages_fts.thread_id AND t.is_hidden != 0)";
+            "NOT EXISTS (SELECT 1 FROM main.threads t WHERE t.id = m.thread_id AND t.is_hidden != 0)";
         let recalled_filter_sql = if exclude_recalled {
             " AND m.is_recalled = 0"
         } else {
@@ -245,18 +245,27 @@ impl MessageStore {
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut ranked: Vec<(i64, String, String)> = Vec::new();
 
+        // Rank matches using only the FTS rowid and the original messages.
+        // Check both logical IDs on the short list, not on every MATCH hit.
+        // A stale rowid must never return the text of an unrelated message.
         let fts_query = build_fts5_phrase_query(&raw_tokens);
         {
             let sql = format!(
-                "SELECT messages_fts.thread_id, messages_fts.msg_id, m.ts
-                 FROM hist.messages_fts
-                 INNER JOIN hist.messages m
-                   ON m.thread_id = messages_fts.thread_id AND m.msg_id = messages_fts.msg_id
-                 WHERE messages_fts MATCH ?1
-                   AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?2)
-                   AND {hidden_filter_sql}{recalled_filter_sql}
-                 ORDER BY m.ts DESC
-                 LIMIT ?3"
+                "WITH hits AS MATERIALIZED (
+                    SELECT m.rowid AS rid, m.thread_id, m.msg_id, m.ts
+                    FROM hist.messages_fts
+                    INNER JOIN hist.messages m ON m.rowid = messages_fts.rowid
+                    WHERE messages_fts MATCH ?1
+                      AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?2)
+                      AND {hidden_filter_sql}{recalled_filter_sql}
+                    ORDER BY m.ts DESC
+                    LIMIT ?3
+                 )
+                 SELECT h.thread_id, h.msg_id, h.ts
+                 FROM hits h
+                 INNER JOIN hist.messages_fts f
+                   ON f.rowid = h.rid AND f.thread_id = h.thread_id AND f.msg_id = h.msg_id
+                 ORDER BY h.ts DESC"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
@@ -631,12 +640,13 @@ impl MessageStore {
         let fts_query = build_fts5_phrase_query(&raw_tokens);
         {
             let mut sql = String::from(
-                "SELECT messages_fts.msg_id, m.ts
+                "SELECT m.msg_id, m.ts
                  FROM hist.messages_fts
-                 INNER JOIN hist.messages m
-                   ON m.thread_id = messages_fts.thread_id AND m.msg_id = messages_fts.msg_id
+                 INNER JOIN hist.messages m ON m.rowid = messages_fts.rowid
                  WHERE messages_fts MATCH ?1
-                   AND messages_fts.thread_id = ?2
+                   AND m.thread_id = ?2
+                   AND messages_fts.thread_id = m.thread_id
+                   AND messages_fts.msg_id = m.msg_id
                    AND m.is_recalled = 0
                    AND (m.ttl_ms <= 0 OR m.ts <= 0 OR (m.ts + m.ttl_ms) > ?3)",
             );

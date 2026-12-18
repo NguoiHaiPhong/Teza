@@ -4016,7 +4016,7 @@ export const bridge = {
     height: number,
     rgba: Uint8Array,
     preferredLang?: string | null,
-    mode?: CaptureOcrMode,
+    mode?: CaptureOcrMode | "local_vi_installed_only",
   ): Promise<OcrResultDto> {
     if (!isTauri()) {
       throw new Error("Quét chữ OCR chỉ khả dụng trên ứng dụng desktop");

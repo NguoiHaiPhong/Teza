@@ -34,6 +34,7 @@ import {
   X,
 } from "lucide-react";
 import { bridge } from "../bridge";
+import { createSearchQueue } from "../utils/searchQueue";
 import { useI18n } from "../i18n";
 import type {
   AiConfigDto,
@@ -255,6 +256,7 @@ export function ThreadSidebar({
   const [sidebarMessagesLimit, setSidebarMessagesLimit] = useState(12);
   const [activeSearchMsgKey, setActiveSearchMsgKey] = useState<string | null>(null);
   const msgSearchSeqRef = useRef(0);
+  const [messageSearch] = useState(() => createSearchQueue());
 
   const trimmedFilter = filterText.trim();
   const isSidebarMessageSearchActive =
@@ -296,8 +298,8 @@ export function ThreadSidebar({
     let cancelled = false;
     setSidebarMsgSearching(true);
     const excludeRecalled = recalledDisplayMode === "hide";
-    const timer = window.setTimeout(() => {
-      void bridge
+    const cancelSearch = messageSearch.schedule(() =>
+      bridge
         .searchGlobal(trimmedFilter, { limit: 60, excludeRecalled })
         .then((hits) => {
           if (cancelled || msgSearchSeqRef.current !== seq) return;
@@ -310,13 +312,13 @@ export function ThreadSidebar({
           setSidebarMsgHits([]);
           setSidebarMsgHitsQuery(trimmedFilter);
           setSidebarMsgSearching(false);
-        });
-    }, 180);
+        }),
+    );
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      cancelSearch();
     };
-  }, [isSidebarMessageSearchActive, trimmedFilter, recalledDisplayMode]);
+  }, [isSidebarMessageSearchActive, trimmedFilter, recalledDisplayMode, messageSearch]);
 
   const freshSidebarMsgHits = useMemo(() => {
     if (!isSidebarMessageSearchActive || sidebarMsgHitsQuery !== trimmedFilter) {
@@ -657,6 +659,8 @@ export function ThreadSidebar({
                       e.preventDefault();
                       setFindUserInitialPhone(filterText.trim());
                       setFindUserOpen(true);
+                    } else {
+                      messageSearch.flush();
                     }
                   }
                 }}

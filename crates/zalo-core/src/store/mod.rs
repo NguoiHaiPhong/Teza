@@ -18,7 +18,8 @@ mod tests;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::chat::{ChatFolderDto, FolderFilter, MessageDto, ThreadDto, ThreadKind};
@@ -179,7 +180,13 @@ pub(super) fn generate_prefixed_id(prefix: &str) -> Result<String> {
     Ok(hex)
 }
 
+// Per store: writer 12 MiB + chat 16 MiB + two shared readers (2 MiB
+// metadata plus 4..144 MiB history each). SQLite fills these caches on demand.
 const WAL_READER_POOL_SIZE: usize = 2;
+const CHAT_HISTORY_MIB: i64 = 14;
+const BASE_HISTORY_MIB: i64 = 4;
+const SEARCH_IDLE: Duration = Duration::from_secs(5 * 60);
+const SEARCH_BURST: Duration = Duration::from_secs(30);
 
 fn is_in_memory_db_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
@@ -223,6 +230,7 @@ fn open_encrypted_split_rw(
 }
 
 fn open_encrypted_split_ro(
+    history_mib: i64,
     meta_path: &Path,
     history_path: &Path,
     cipher: &DbCipher,
@@ -241,12 +249,55 @@ fn open_encrypted_split_ro(
         "ATTACH DATABASE ?1 AS hist KEY ?2",
         params![history_path.to_string_lossy().as_ref(), cipher.hist_pragma_key()],
     )?;
-    let _ = conn.pragma_update(Some(rusqlite::DatabaseName::Attached("hist")), "cache_size", -4096i64);
+    set_history_cache(&conn, history_mib)?;
     Ok(conn)
 }
 
+fn set_history_cache(conn: &Connection, mib: i64) -> Result<()> {
+    conn.pragma_update(
+        Some(rusqlite::DatabaseName::Attached("hist")),
+        "cache_size",
+        -1024 * mib,
+    )?;
+    Ok(())
+}
+
+struct ReadSlot {
+    conn: Connection,
+    last_search: Option<Instant>,
+    history_mib: i64,
+}
+
+impl ReadSlot {
+    fn prepare_search(&mut self, now: Instant, low_memory: bool) {
+        let recent = self.last_search.is_some_and(|t| now.duration_since(t) < SEARCH_BURST);
+        let target = if low_memory {
+            BASE_HISTORY_MIB
+        } else if recent {
+            144
+        } else {
+            48
+        };
+        if target != self.history_mib && set_history_cache(&self.conn, target).is_ok() {
+            self.history_mib = target;
+        }
+        self.last_search = Some(now);
+    }
+
+    fn trim(&mut self) {
+        if set_history_cache(&self.conn, BASE_HISTORY_MIB).is_ok() {
+            self.history_mib = BASE_HISTORY_MIB;
+        }
+        self.last_search = None;
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+}
+
 pub struct MessageStoreReader {
-    pool: Vec<StdMutex<Connection>>,
+    // Never lend this connection to FTS or background jobs, even if the pool is busy.
+    chat: StdMutex<Connection>,
+    pool: Vec<StdMutex<ReadSlot>>,
+    low_memory: AtomicBool,
     next_slot: AtomicUsize,
     cipher: Arc<DbCipher>,
 }
@@ -261,13 +312,16 @@ impl MessageStoreReader {
         let count = pool_size.max(1);
         let mut pool = Vec::with_capacity(count);
         for _ in 0..count {
-            pool.push(StdMutex::new(open_encrypted_split_ro(
-                meta_path,
-                history_path,
-                &cipher,
-            )?));
+            pool.push(StdMutex::new(ReadSlot {
+                conn: open_encrypted_split_ro(BASE_HISTORY_MIB, meta_path, history_path, &cipher)?,
+                last_search: None,
+                history_mib: BASE_HISTORY_MIB,
+            }));
         }
+        let chat = open_encrypted_split_ro(CHAT_HISTORY_MIB, meta_path, history_path, &cipher)?;
         Ok(Self {
+            chat: StdMutex::new(chat),
+            low_memory: AtomicBool::new(false),
             pool,
             next_slot: AtomicUsize::new(0),
             cipher,
@@ -275,16 +329,32 @@ impl MessageStoreReader {
     }
 
     fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.with_slot(|slot| f(&slot.conn))
+    }
+
+    fn with_chat_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let guard = self.chat.lock().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
+    }
+
+    fn with_search_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.with_slot(|slot| {
+            slot.prepare_search(Instant::now(), self.low_memory.load(Ordering::Relaxed));
+            f(&slot.conn)
+        })
+    }
+
+    fn with_slot<T>(&self, f: impl FnOnce(&mut ReadSlot) -> Result<T>) -> Result<T> {
         let len = self.pool.len();
         let start = self.next_slot.fetch_add(1, Ordering::Relaxed) % len;
         for offset in 0..len {
             let idx = (start + offset) % len;
-            if let Ok(guard) = self.pool[idx].try_lock() {
-                return f(&guard);
+            if let Ok(mut guard) = self.pool[idx].try_lock() {
+                return f(&mut guard);
             }
         }
-        let guard = self.pool[start].lock().unwrap_or_else(|e| e.into_inner());
-        f(&guard)
+        let mut guard = self.pool[start].lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
     }
 
     pub fn fts_warmup_status(&self) -> FtsWarmupStatus {
@@ -292,9 +362,28 @@ impl MessageStoreReader {
     }
 
     pub fn shrink_memory(&self) {
+        if let Ok(conn) = self.chat.try_lock() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
         for slot in &self.pool {
-            if let Ok(conn) = slot.try_lock() {
-                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            if let Ok(mut slot) = slot.try_lock() {
+                slot.trim();
+            }
+        }
+    }
+
+    /// Called by the desktop memory sweep. Never block a foreground read.
+    pub fn trim_idle_search_cache(&self, low_memory: bool) {
+        self.low_memory.store(low_memory, Ordering::Relaxed);
+        if low_memory {
+            self.shrink_memory();
+            return;
+        }
+        for slot in &self.pool {
+            if let Ok(mut slot) = slot.try_lock() {
+                if slot.last_search.is_some_and(|t| t.elapsed() >= SEARCH_IDLE) {
+                    slot.trim();
+                }
             }
         }
     }
@@ -329,11 +418,11 @@ impl MessageStoreReader {
     }
 
     pub fn get_thread_kind(&self, thread_id: &str) -> Result<Option<ThreadKind>> {
-        self.with_conn(|conn| MessageStore::get_thread_kind_with_conn(conn, thread_id))
+        self.with_chat_conn(|conn| MessageStore::get_thread_kind_with_conn(conn, thread_id))
     }
 
     pub fn get_thread_title(&self, thread_id: &str) -> Result<Option<String>> {
-        self.with_conn(|conn| {
+        self.with_chat_conn(|conn| {
             MessageStore::get_thread_title_with_conn(conn, &self.cipher, thread_id)
         })
     }
@@ -384,7 +473,7 @@ impl MessageStoreReader {
     }
 
     pub fn get_message(&self, thread_id: &str, msg_id: &str) -> Result<Option<MessageDto>> {
-        self.with_conn(|conn| {
+        self.with_chat_conn(|conn| {
             MessageStore::get_message_with_conn(conn, &self.cipher, thread_id, msg_id)
         })
     }
@@ -396,7 +485,7 @@ impl MessageStoreReader {
         before_msg_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MessageDto>> {
-        self.with_conn(|conn| {
+        self.with_chat_conn(|conn| {
             MessageStore::load_messages_before_with_conn(
                 conn,
                 &self.cipher,
@@ -424,7 +513,7 @@ impl MessageStoreReader {
         context_before: usize,
         max_after: usize,
     ) -> Result<(Vec<MessageDto>, bool)> {
-        self.with_conn(|conn| {
+        self.with_chat_conn(|conn| {
             MessageStore::load_messages_around_with_meta_with_conn(
                 conn,
                 &self.cipher,
@@ -450,17 +539,17 @@ impl MessageStoreReader {
     }
 
     pub fn has_duplicate_poll_messages(&self, thread_id: &str) -> Result<bool> {
-        self.with_conn(|conn| {
+        self.with_chat_conn(|conn| {
             MessageStore::has_duplicate_poll_messages_with_conn(conn, &self.cipher, thread_id)
         })
     }
 
     pub fn has_synthetic_reminder_messages(&self, thread_id: &str) -> Result<bool> {
-        self.with_conn(|conn| MessageStore::has_synthetic_reminder_messages_with_conn(conn, thread_id))
+        self.with_chat_conn(|conn| MessageStore::has_synthetic_reminder_messages_with_conn(conn, thread_id))
     }
 
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
-        self.with_conn(|conn| MessageStore::search_messages_with_conn(conn, &self.cipher, query, limit))
+        self.with_search_conn(|conn| MessageStore::search_messages_with_conn(conn, &self.cipher, query, limit))
     }
 
     pub fn search_messages_with_options(
@@ -469,7 +558,7 @@ impl MessageStoreReader {
         limit: usize,
         exclude_recalled: bool,
     ) -> Result<Vec<MessageDto>> {
-        self.with_conn(|conn| {
+        self.with_search_conn(|conn| {
             MessageStore::search_messages_with_conn_opts(
                 conn,
                 &self.cipher,
@@ -491,7 +580,7 @@ impl MessageStoreReader {
         min_urgency: Option<u8>,
         limit: usize,
     ) -> Result<Vec<MessageDto>> {
-        self.with_conn(|conn| {
+        self.with_search_conn(|conn| {
             MessageStore::search_thread_messages_with_conn(
                 conn,
                 &self.cipher,

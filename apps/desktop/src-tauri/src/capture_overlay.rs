@@ -1145,8 +1145,10 @@ pub(crate) async fn capture_ocr_rgba(
     let local_vi_models_present = local_ocr::are_ppocr_models_present(&data_root);
     let mut local_vi_installed = local_ocr::are_local_ocr_models_installed(&data_root);
 
-    if mode == "local_vi" {
-        if !local_vi_installed {
+    // The image viewer asks for consent via capture_local_ocr_install.
+    // Never start a download or fall back to cloud OCR if the pack was removed.
+    if mode == "local_vi" || mode == "local_vi_installed_only" {
+        if !local_vi_installed && mode == "local_vi" {
             let app_emit = app.clone();
             state
                 .local_ocr
