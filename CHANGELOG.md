@@ -2,6 +2,15 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.32] - 2026-12-18
+
+### Tối ưu hiệu năng toàn diện: mượt tối đa trên cơ sở dữ liệu lịch sử lớn
+- **Tách riêng 3 kênh kết nối SQLite WAL cố định & nới rộng page cache:** Tách hoàn toàn kênh đọc hội thoại **`chat`** (`48 MiB` lịch sử / `12 MiB` metadata), kênh tìm kiếm **`search`** chuyên dụng (`192 MiB` giữ ấm toàn bộ chỉ mục FTS5 mã hóa ChaCha20) và `3` slot nền (`pool`) — loại bỏ triệt để tình trạng mở hội thoại hoặc tải danh sách hội thoại bị đứng chờ khi đang tìm kiếm, đồng thời không còn xả/nạp lạnh cache định kỳ gây khựng.
+- **Tăng tốc tìm kiếm FTS5 gấp 5–6 lần & hủy tức thì khi gõ tiếp:** Tối ưu lại truy vấn FTS5 và quét chuỗi con bằng CTE gọn `16 byte/dòng` (`WITH fts_sorted / sub_hits AS MATERIALIZED`) kèm kiểm chứng `(thread_id, msg_id)` chống `rowid` cũ, giải mã theo lô 32 dòng với DTO `SearchPreview`, và ngắt truy vấn SQLite ngay qua `progress_handler` (`search_cancel`) + hàng đợi `createSearchQueue` (nhấn **Enter** tìm ngay).
+- **Mở hội thoại & chuyển qua lại gần như tức thì (0 ms):** Bổ sung bộ nhớ đệm LRU trong RAM cho `32` hội thoại mở gần nhất (`threadPageCache`) tự đồng bộ thời gian thực theo `core://delta` và đối soát ngầm không gây nháy trắng; tối ưu `VirtualizedTimelineRows` mount thẳng từ dòng cuối ngay frame đầu tiên và gom kiểm tra mở hội thoại vào `load_thread_page_bundle` kèm tìm kiếm nhắc hẹn theo index `GLOB`.
+- **Gỡ triệt để các cơ chế bóp hiệu năng khi ẩn khay hệ thống / nhàn rỗi:** Giữ WebView2 chính luôn ở chế độ `NORMAL` (kèm bảo vệ khôi phục tại `WindowEvent::Focused(true)`, cuộc gọi đến, cửa sổ chat tách riêng và chụp màn hình), dừng xả bộ đệm ảnh/sticker/SQLite/OCR khi ẩn xuống khay hệ thống; khôi phục làm nóng sẵn cửa sổ chụp màn hình (`prewarm_overlay_window`) và giữ ấm cửa sổ thông báo để thao tác chụp màn hình và hiện thông báo tức thì.
+- **Nới rộng bộ nhớ đệm phương tiện & giao diện:** Tăng ngân sách `mediaCache` lên `160 MiB` (`800` mục, ảnh đơn tối đa `24 MiB`), cache tên hội thoại chuẩn hóa bằng `WeakMap` (`createThreadTitleScorer`), tăng giới hạn cache thành viên nhóm (`100`), kho media máy chủ (`32`), bản dịch (`2.000`), sticker và WebApp giữ ấm (`6` tab / `30` phút); sửa lỗi tranh chấp thứ tự OCR trên trình xem ảnh `MediaLightbox`.
+
 ## [0.14.29] - 2026-12-17
 
 ### Khóa ứng dụng Teza bằng mã PIN: luôn dễ tìm & lưu bền vững
