@@ -234,6 +234,9 @@ export interface SettingsModalProps {
   onOpenUpdateModal: () => void;
   onOpenLocalHistoryBackup?: (tab: "export" | "import") => void;
   onOpenMediaHub?: (threadId?: string | null) => void;
+  sendTyping?: boolean;
+  showTyping?: boolean;
+  onToggleTyping?: (direction: "send" | "show", enabled: boolean) => void;
   shareTezaPresence?: boolean;
   onToggleShareTezaPresence?: (enabled: boolean) => void;
   onClose: () => void;
@@ -415,6 +418,9 @@ export function SettingsModal({
   onOpenUpdateModal,
   onOpenLocalHistoryBackup,
   onOpenMediaHub,
+  sendTyping = true,
+  showTyping = true,
+  onToggleTyping,
   shareTezaPresence = true,
   onToggleShareTezaPresence,
   onClose,
@@ -4848,6 +4854,32 @@ export function SettingsModal({
                     </div>
                   </div>
                 </section>
+                {onToggleTyping && (
+                  <section data-setting-id="typing-send" className="space-y-2">
+                    <div className="rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
+                      <ToggleRow
+                        icon={<Keyboard className="h-4 w-4" />}
+                        label={t("sendTypingLabel")}
+                        desc={t("sendTypingDesc")}
+                        checked={sendTyping}
+                        onChange={(enabled) => onToggleTyping("send", enabled)}
+                      />
+                    </div>
+                  </section>
+                )}
+                {onToggleTyping && (
+                  <section data-setting-id="typing-show" className="space-y-2">
+                    <div className="rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
+                      <ToggleRow
+                        icon={<Eye className="h-4 w-4" />}
+                        label={t("showTypingLabel")}
+                        desc={t("showTypingDesc")}
+                        checked={showTyping}
+                        onChange={(enabled) => onToggleTyping("show", enabled)}
+                      />
+                    </div>
+                  </section>
+                )}
                 {onToggleShareTezaPresence && (
                   <section data-setting-id="teza-presence-share" className="space-y-2">
                     <div className="rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>

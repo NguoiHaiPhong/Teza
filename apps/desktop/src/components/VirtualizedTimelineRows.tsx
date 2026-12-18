@@ -1,3 +1,4 @@
+import { createTimelineMeasurements, recordHeight } from "../utils/timelineMeasurements";
 import {
   forwardRef,
   memo,
@@ -61,6 +62,8 @@ export interface VirtualizedTimelineHandle {
 
 interface Props {
   threadId: string | null;
+  layoutStyle: string;
+  rememberHeights: boolean;
   timelineMeta: ReadonlyArray<TimelineEntryMeta>;
   timelineKeys: ReadonlyArray<string>;
   timelineEstimates: ReadonlyArray<number>;
@@ -77,6 +80,8 @@ export const VirtualizedTimelineRows = memo(
   forwardRef<VirtualizedTimelineHandle, Props>(function VirtualizedTimelineRows(
     {
       threadId,
+      layoutStyle,
+      rememberHeights,
       timelineMeta,
       timelineKeys,
       timelineEstimates,
@@ -90,7 +95,27 @@ export const VirtualizedTimelineRows = memo(
     },
     ref,
   ) {
-    const heightsCacheRef = useRef<Map<string, number>>(new Map());
+    const [measurements] = useState(createTimelineMeasurements);
+    const [contentWidth, setContentWidth] = useState(0);
+    useLayoutEffect(() => {
+      const node = messagesContentRef.current;
+      if (!node || typeof ResizeObserver === "undefined") return;
+      if (node.clientWidth > 0) setContentWidth(node.clientWidth);
+      const observer = new ResizeObserver(([entry]) => {
+        const width = Math.round(entry.contentRect.width);
+        if (width > 0) setContentWidth(width);
+      });
+      observer.observe(node);
+      return () => observer.disconnect();
+    }, [messagesContentRef]);
+    const measuredRows = useMemo(
+      () => measurements.open(rememberHeights && threadId ? [threadId, contentWidth, layoutStyle].join(":") : null),
+      [measurements, rememberHeights, threadId, contentWidth, layoutStyle],
+    );
+    const heightsCacheRef = useRef(measuredRows);
+    heightsCacheRef.current = measuredRows;
+    const measureKeysRef = useRef(timelineKeys);
+    measureKeysRef.current = timelineKeys;
     const observedNodesRef = useRef<Map<string, HTMLElement>>(new Map());
     const observerRef = useRef<ResizeObserver | null>(null);
     const topSpacerRef = useRef<HTMLDivElement | null>(null);
@@ -116,7 +141,6 @@ export const VirtualizedTimelineRows = memo(
     const prevThreadIdRef = useRef<string | null>(threadId);
     if (prevThreadIdRef.current !== threadId) {
       prevThreadIdRef.current = threadId;
-      heightsCacheRef.current.clear();
       observedNodesRef.current.clear();
       topSpacerBiasRef.current = 0;
       pendingLayoutRevRef.current = false;
@@ -126,9 +150,8 @@ export const VirtualizedTimelineRows = memo(
     }
 
     const layout: VirtualTimelineLayout = useMemo(
-      () => buildVirtualOffsets(timelineKeys, timelineEstimates, heightsCacheRef.current),
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-      [timelineKeys, timelineEstimates, windowAnchor.layoutRev],
+      () => buildVirtualOffsets(timelineKeys, timelineEstimates, measuredRows),
+      [timelineKeys, timelineEstimates, measuredRows, windowAnchor.layoutRev],
     );
 
     const layoutRef = useRef(layout);
@@ -140,7 +163,12 @@ export const VirtualizedTimelineRows = memo(
     const msgIdToEntryIndexRef = useRef(msgIdToEntryIndex);
     msgIdToEntryIndexRef.current = msgIdToEntryIndex;
 
-    let effectiveWindowScrollTop = windowAnchor.scrollTop;
+    // When opening the latest page, mount its tail directly. A jump, unread
+    // divider, prepend or manual scroll uses the normal anchored window.
+    const atTail = stickToBottomRef.current && !pendingPrependRef.current;
+    let effectiveWindowScrollTop = atTail
+      ? Math.max(0, layout.totalHeight - windowAnchor.viewportHeight)
+      : windowAnchor.scrollTop;
     const pendingPrepend = pendingPrependRef.current;
     if (pendingPrepend) {
       const nextIdx = msgIdToEntryIndex.get(pendingPrepend.msgId);
@@ -155,15 +183,18 @@ export const VirtualizedTimelineRows = memo(
       }
     }
 
+    // Keep more than the 480px rewindow margin above the last row. Restore
+    // the full overscan as soon as the user navigates back into history.
+    const overscan = atTail ? 760 : DEFAULT_VIRTUAL_OVERSCAN_PX;
     const win: VirtualTimelineWindow = useMemo(
       () =>
         computeVirtualWindow(
           layout,
           effectiveWindowScrollTop,
           windowAnchor.viewportHeight,
-          DEFAULT_VIRTUAL_OVERSCAN_PX,
+          overscan,
         ),
-      [layout, effectiveWindowScrollTop, windowAnchor.viewportHeight],
+      [layout, effectiveWindowScrollTop, windowAnchor.viewportHeight, overscan],
     );
 
     const winRef = useRef(win);
@@ -238,17 +269,19 @@ export const VirtualizedTimelineRows = memo(
       let aboveDelta = 0;
       let anyMeasuredDiff = false;
 
-      for (const [vkey, el] of observedNodesRef.current.entries()) {
+      for (const el of observedNodesRef.current.values()) {
         const measured = Math.round(el.offsetHeight);
         if (measured <= 0) continue;
         const vidx = Number(el.dataset.vidx ?? "-1");
+        const vkey = timelineKeys[vidx];
+        if (!vkey) continue;
         const prevH =
           heightsCacheRef.current.get(vkey) ??
           (vidx >= 0 ? curLayout.heights[vidx] : undefined) ??
           measured;
         const diff = measured - prevH;
         if (Math.abs(diff) > 0.5) {
-          heightsCacheRef.current.set(vkey, measured);
+          recordHeight(heightsCacheRef.current, vkey, measured);
           anyMeasuredDiff = true;
           if (
             !skipCompensation &&
@@ -271,6 +304,8 @@ export const VirtualizedTimelineRows = memo(
       win.startIndex,
       win.endIndex,
       win.topSpacerPx,
+      timelineKeys,
+      measuredRows,
       scrollContainerRef,
       messagesContentRef,
       stickToBottomRef,
@@ -292,18 +327,19 @@ export const VirtualizedTimelineRows = memo(
 
         for (const entry of entries) {
           const el = entry.target as HTMLElement;
-          const vkey = el.dataset.vkey;
-          if (!vkey) continue;
+          if (!el.dataset.vkey || observedNodesRef.current.get(el.dataset.vkey) !== el) continue;
           const measured = Math.round(el.offsetHeight);
           if (measured <= 0) continue;
           const vidx = Number(el.dataset.vidx ?? "-1");
+          const vkey = measureKeysRef.current[vidx];
+          if (!vkey) continue;
           const prevH =
             heightsCacheRef.current.get(vkey) ??
             (vidx >= 0 ? curLayout.heights[vidx] : undefined) ??
             measured;
           const diff = measured - prevH;
           if (Math.abs(diff) >= 1) {
-            heightsCacheRef.current.set(vkey, measured);
+            recordHeight(heightsCacheRef.current, vkey, measured);
             changed = true;
             if (
               !pendingPrependRef.current &&

@@ -1890,11 +1890,13 @@ impl MessageStore {
         if tid_candidates.is_empty() {
             return Ok(false);
         }
+        // Match is_synthetic_reminder_msg_id exactly. Two independent prefix
+        // seeks on (thread_id, msg_id) avoid scanning the entire conversation.
         let mut stmt = conn.prepare_cached(
             "SELECT EXISTS(
-                SELECT 1 FROM messages
-                WHERE thread_id = ?1
-                  AND (msg_id LIKE 'rem-%' OR msg_id LIKE 'local-rem-%')
+                SELECT 1 FROM messages WHERE thread_id = ?1 AND msg_id GLOB 'rem-*'
+            ) OR EXISTS(
+                SELECT 1 FROM messages WHERE thread_id = ?1 AND msg_id GLOB 'local-rem-*'
             )",
         )?;
         for tid in &tid_candidates {

@@ -240,6 +240,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("teza-media", handle_teza_media_protocol)
         .register_asynchronous_uri_scheme_protocol("teza-app", handle_teza_app_protocol)
         .manage(state)
+        .manage(commands::chat::SearchJobs::default())
         .invoke_handler(tauri::generate_handler![
             commands::chat::app_bootstrap_snapshot,
             commands::chat::auth_get_status,
@@ -378,6 +379,7 @@ pub fn run() {
             commands::media::raw_attachment_stage_send,
             commands::media::raw_attachment_stage_abort,
             commands::chat::search_global,
+            commands::chat::search_cancel,
             commands::settings::translate_get_config,
             commands::settings::translate_save_config,
             commands::settings::translate_messages,

@@ -538,6 +538,22 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   },
 
   {
+    id: "typing-send",
+    tab: "zalo-privacy",
+    tabLabelKey: "tabZaloPrivacy",
+    titleKey: "sendTypingLabel",
+    descKey: "sendTypingDesc",
+    keywords: ["typing", "send", "đang soạn tin", "đang nhập", "입력 중"],
+  },
+  {
+    id: "typing-show",
+    tab: "zalo-privacy",
+    tabLabelKey: "tabZaloPrivacy",
+    titleKey: "showTypingLabel",
+    descKey: "showTypingDesc",
+    keywords: ["typing", "show", "đang soạn tin", "đang nhập", "입력 중"],
+  },
+  {
     id: "teza-presence-share",
     tab: "zalo-privacy",
     tabLabelKey: "tabZaloPrivacy",

@@ -120,6 +120,7 @@ function useRelayElement(
 }
 
 interface Props extends Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> {
+  reservePhotoSpace?: boolean;
   src: string;
   mediaKind?: "image" | "thumb";
   forceRelay?: boolean;
@@ -129,7 +130,11 @@ interface Props extends Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> {
   onFallbackFail?: () => void;
 }
 
+// Reuse only numeric dimensions of previously rendered standalone photos.
+const photoSizes = new Map<string, { width: number; height: number }>();
+
 export function RelayImage({
+  reservePhotoSpace = false,
   src,
   mediaKind = "image",
   forceRelay = false,
@@ -139,6 +144,7 @@ export function RelayImage({
   onFallbackFail,
   onError,
   className,
+  onLoad,
   ...rest
 }: Props) {
   const { resolvedSrc, loading, retryWaiting, triggerErrorFallback, autoRetry } = useRelayElement(
@@ -150,12 +156,16 @@ export function RelayImage({
     onFallbackFail,
     retryKey,
   );
+  const sizeKey = reservePhotoSpace && threadId && msgId
+    ? JSON.stringify([threadId, msgId]) : null;
+  const size = sizeKey ? photoSizes.get(sizeKey) : undefined;
   if (retryWaiting || loading || !resolvedSrc) {
     if (retryWaiting || loading) {
       return (
         <span
           aria-hidden="true"
           data-no-copy="true"
+          style={size}
           className={`inline-block min-h-[72px] min-w-[96px] animate-pulse rounded-xl bg-black/10 ${className ?? ""}`}
         />
       );
@@ -167,6 +177,18 @@ export function RelayImage({
     <img
       key={`${autoRetry}:${resolvedSrc.slice(0, 48)}`}
       {...rest}
+      width={rest.width ?? size?.width}
+      height={rest.height ?? size?.height}
+      onLoad={(event) => {
+        if (sizeKey) {
+          const { width, height } = event.currentTarget;
+          if (width && height) {
+            photoSizes.set(sizeKey, { width, height });
+            if (photoSizes.size > 256) photoSizes.delete(photoSizes.keys().next().value!);
+          }
+        }
+        onLoad?.(event);
+      }}
       className={className}
       src={resolvedSrc}
       onError={(e) => {

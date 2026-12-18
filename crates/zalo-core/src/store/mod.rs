@@ -548,6 +548,45 @@ impl MessageStoreReader {
         self.with_chat_conn(|conn| MessageStore::has_synthetic_reminder_messages_with_conn(conn, thread_id))
     }
 
+    /// Install only while the selected read slot is held. Never interrupt a
+    /// different request that later borrows the same SQLite connection.
+    pub fn search_previews(
+        &self,
+        query: &str,
+        limit: usize,
+        page_size: usize,
+        exclude_recalled: bool,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<(Vec<MessageDto>, usize)> {
+        self.with_search_conn(|conn| {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok((Vec::new(), 0));
+            }
+            struct Reset<'a>(&'a Connection);
+            impl Drop for Reset<'_> {
+                fn drop(&mut self) {
+                    self.0.progress_handler(0, None::<fn() -> bool>);
+                }
+            }
+            let flag = cancelled.clone();
+            conn.progress_handler(1000, Some(move || flag.load(Ordering::Relaxed)));
+            let _reset = Reset(conn);
+            let hits = MessageStore::global_search(
+                conn,
+                &self.cipher,
+                query,
+                limit,
+                exclude_recalled,
+                Some((&cancelled, page_size)),
+            );
+            if cancelled.load(Ordering::Relaxed) {
+                Ok((Vec::new(), 0))
+            } else {
+                hits
+            }
+        })
+    }
+
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
         self.with_search_conn(|conn| MessageStore::search_messages_with_conn(conn, &self.cipher, query, limit))
     }

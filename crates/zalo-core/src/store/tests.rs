@@ -15348,3 +15348,106 @@ fn search_messages_requires_contiguous_phrase_and_prioritizes_exact_vietnamese_a
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn search_previews_keep_rank_filters_and_full_message_queries_independent() {
+    let dir = phase3_temp_dir("previews");
+    let mut store = MessageStore::open(&dir.join("msg.db")).unwrap();
+    for tid in ["alpha", "beta"] {
+        store
+            .upsert_thread(&ThreadDto {
+                id: tid.into(),
+                title: tid.into(),
+                kind: ThreadKind::Direct,
+                ..Default::default()
+            })
+            .unwrap();
+        for n in 0..50 {
+            store
+                .upsert_message(&MessageDto {
+                    thread_id: tid.into(),
+                    msg_id: format!("msg-{n:03}"),
+                    ts: 10_000 + n * 2 + i64::from(tid == "beta"),
+                    sender_id: "user".into(),
+                    sender_name: "Sender".into(),
+                    text: if n % 3 == 0 { "có hàng" } else { "co hang" }.into(),
+                    attachment_url: Some("https://example.com/test".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+    }
+    let reader = store.create_reader().unwrap();
+    let flag = Arc::new(AtomicBool::new(true));
+    assert!(reader
+        .search_previews("có", 60, 12, true, flag.clone())
+        .unwrap()
+        .0
+        .is_empty());
+    flag.store(false, Ordering::Relaxed);
+    for query in ["có", "co", "khongtimthay"] {
+        let full = store.search_messages_with_options(query, 60, true).unwrap();
+        let (previews, _) = reader
+            .search_previews(query, 60, 60, true, flag.clone())
+            .unwrap();
+        let (first, total) = reader
+            .search_previews(query, 60, 12, true, flag.clone())
+            .unwrap();
+        assert_eq!(total, full.len());
+        assert_eq!(first.len(), total.min(12));
+        for (m, hit) in full.iter().zip(first) {
+            assert_eq!((&m.thread_id, &m.msg_id), (&hit.thread_id, &hit.msg_id));
+        }
+        assert_eq!(full.len(), if query == "khongtimthay" { 0 } else { 60 });
+        assert_eq!(full.len(), previews.len());
+        for (m, hit) in full.iter().zip(previews.iter()) {
+            assert_eq!(
+                (&m.thread_id, &m.msg_id, m.ts, &m.text, &m.sender_name),
+                (
+                    &hit.thread_id,
+                    &hit.msg_id,
+                    hit.ts,
+                    &hit.text,
+                    &hit.sender_name
+                )
+            );
+            assert!(hit.attachment_url.is_none());
+            assert!(m.attachment_url.is_some());
+        }
+    }
+    flag.store(true, Ordering::Relaxed);
+    // A leaked SQLite progress hook would abort this unrelated full search.
+    for _ in 0..3 {
+        assert_eq!(reader.search_messages("co", 60).unwrap().len(), 60);
+    }
+    drop(reader);
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn synthetic_reminder_check_uses_both_id_prefixes_without_matching_normal_ids() {
+    let temp = phase3_temp_dir("reminder-prefix");
+    let mut store = MessageStore::open(&temp.join("msg.db")).unwrap();
+    for (tid, msg_id, expected) in [
+        ("one", "rem-123", true),
+        ("two", "local-rem-456", true),
+        ("three", "not-rem-789", false),
+        ("four", "local-reminder", false),
+    ] {
+        store
+            .upsert_message(&MessageDto {
+                thread_id: tid.to_owned(),
+                msg_id: msg_id.to_owned(),
+                ts: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            store.has_synthetic_reminder_messages(tid).unwrap(),
+            expected
+        );
+    }
+    drop(store);
+    let _ = std::fs::remove_dir_all(temp);
+}

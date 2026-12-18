@@ -10,6 +10,7 @@ import {
   resolveIncomingCallPresentation,
   shouldCaptureLocalVideo,
   shouldPlayIncomingRingtone,
+  shouldPlayOutgoingRingback,
   shouldShowVideoOverlay,
 } from "../src/utils/callState.ts";
 import type { CallSnapshotDto } from "../src/types.ts";
@@ -311,4 +312,15 @@ test("incoming call minimize, hide, and silence controls do not decline and rese
   assert.equal(resolveIncomingCallPresentation(call2, minimized), "modal");
   assert.equal(resolveIncomingCallPresentation(call2, hidden), "modal");
   assert.equal(shouldPlayIncomingRingtone(call2, minimized, 101), true);
+});
+
+test("only the caller hears ringback, including video, until connection or termination", () => {
+  assert.equal(shouldPlayOutgoingRingback(null), false);
+  for (const call_type of ["DirectVoice", "DirectVideo"] as const) {
+    for (const phase of ["dialing", "ringing_outgoing", "incoming_ringing", "connecting", "connected", "idle"] as const) {
+      const active = { is_caller: true, call_type, phase } as CallSnapshotDto;
+      assert.equal(shouldPlayOutgoingRingback(active), ["dialing", "ringing_outgoing"].includes(phase));
+      assert.equal(shouldPlayOutgoingRingback({ ...active, is_caller: false }), false);
+    }
+  }
 });
