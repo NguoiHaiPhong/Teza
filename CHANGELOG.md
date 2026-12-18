@@ -2,6 +2,21 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.31] - 2026-12-18
+
+### Tìm kiếm và chuyển hội thoại
+- Khi bạn tiếp tục gõ ở thanh bên hoặc trong **Ctrl+K**, Teza dừng truy vấn cũ của ô tìm kiếm đó. Nhấn **Enter** để tìm ngay, kể cả khi mới gõ một chữ cái.
+- Thanh bên thu gọn các hội thoại và nhóm chung để bạn thấy kết quả tin nhắn sớm hơn. Teza tải trước 12 kết quả, giữ thứ tự ưu tiên từ có dấu khi bạn chọn **Xem thêm**.
+- Khi mở hội thoại ở tin mới nhất, Teza ưu tiên hiển thị các dòng cuối, ghi nhớ chiều cao dòng và kích thước ảnh đã xem để giảm nhảy khung hình. Teza cũng rút ngắn bước kiểm tra nhắc hẹn trong hội thoại dài.
+
+### Cuộc gọi
+- Khi bật âm thanh thông báo, bạn sẽ nghe âm chờ lúc gọi thoại hoặc video cho đến khi cuộc gọi bắt đầu kết nối hoặc kết thúc.
+- Kéo tay nắm trên thanh cuộc gọi nổi hoặc thanh cuộc gọi đến đã thu nhỏ để di chuyển. Nhấp đúp vào tay nắm để đặt lại. Bạn cũng có thể chọn tay nắm rồi dùng các phím mũi tên hoặc **Home**.
+
+### Quyền riêng tư khi soạn tin
+- Trong **Cài đặt Teza → Quyền riêng tư Zalo**, bạn có thể bật hoặc tắt riêng **Cho người khác thấy tôi đang soạn tin** và **Hiển thị khi người khác đang soạn tin**.
+- Cả hai tùy chọn mặc định bật và được lưu trên thiết bị, dùng chung cho cửa sổ chính và các cửa sổ trò chuyện tách riêng.
+
 ## [0.14.30] - 2026-12-18
 
 ### Mở hội thoại trong khi tìm kiếm
