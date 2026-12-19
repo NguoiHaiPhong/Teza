@@ -7,7 +7,9 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
+import { setTypingEnabled, subscribeTypingPrefs, typingEnabled } from "./utils/typingPrefs.ts";
 import { getVersion } from "@tauri-apps/api/app";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -221,6 +223,7 @@ import { validateZaloGroupInviteUrl } from "./utils/qrSvg";
 import {
   playCallCueTone,
   startIncomingRingtone,
+  startOutgoingRingback,
 } from "./utils/callRingtone";
 import {
   canStartVoiceCall,
@@ -230,6 +233,7 @@ import {
   resolveIncomingCallPresentation,
   shouldCaptureLocalVideo,
   shouldPlayIncomingRingtone,
+  shouldPlayOutgoingRingback,
   shouldShowVideoOverlay,
   type IncomingCallDismissState,
 } from "./utils/callState";
@@ -2038,6 +2042,12 @@ export default function App({
       setUnreadFilterPreservedId(null);
     }
   }, [filterText, folderUnreadOnly]);
+
+  const sendTyping = useSyncExternalStore(subscribeTypingPrefs, () => typingEnabled("send"));
+  const showTyping = useSyncExternalStore(subscribeTypingPrefs, () => typingEnabled("show"));
+  useEffect(() => {
+    if (!showTyping) setTypingByThread({});
+  }, [showTyping]);
 
   const hasActiveTypers = Object.keys(typingByThread).length > 0;
   useEffect(() => {
@@ -4344,6 +4354,18 @@ export default function App({
     }
   }, [callState.phase]);
 
+  const outgoingRingbackActive =
+    !isPopoutMode &&
+    authed &&
+    !isLocked &&
+    !callHangupBusy &&
+    shouldPlayOutgoingRingback(callState.active);
+
+  useEffect(() => {
+    if (!outgoingRingbackActive) return;
+    return startOutgoingRingback(notifyPrefs.sound);
+  }, [outgoingRingbackActive, notifyPrefs.sound]);
+
   const incomingRingtoneActive =
     !isPopoutMode &&
     authed &&
@@ -6086,6 +6108,7 @@ export default function App({
           scheduleRefreshLocalThreads();
         }),
         bridge.onTyping((ev: TypingEventDto) => {
+          if (!typingEnabled("show")) return;
           if (!ev?.thread_id || !ev.sender_id) return;
           if (ev.sender_id === myProfileRef.current?.uid) return;
           const nowTs = Date.now();
@@ -12682,6 +12705,7 @@ export default function App({
 
   const formatTypingForThread = useCallback(
     (thread: ThreadDto): string | null => {
+      if (!showTyping) return null;
       const typers = typingByThread[thread.id];
       if (!typers || typers.length === 0) return null;
       if (thread.kind === "direct") {
@@ -12700,7 +12724,7 @@ export default function App({
       }
       return t("typingMany", { count: typers.length });
     },
-    [typingByThread, groupMembersCache, activeThreadDetails, threads, t],
+    [showTyping, typingByThread, groupMembersCache, activeThreadDetails, threads, t],
   );
 
   const handleSaveAliasForUid = useCallback(
@@ -15642,6 +15666,9 @@ export default function App({
               setMediaHubInitialThreadId(tid ?? null);
               setMediaHubOpen(true);
             }}
+            sendTyping={sendTyping}
+            showTyping={showTyping}
+            onToggleTyping={setTypingEnabled}
             shareTezaPresence={shareTezaPresence}
             onToggleShareTezaPresence={handleToggleShareTezaPresence}
             onClose={() => {
@@ -18024,7 +18051,7 @@ export default function App({
                   handleSendAttachment(att, caption, { album })
                 }
                 onTypingActivity={
-                  activeThread.kind !== "cloud"
+                  sendTyping && activeThread.kind !== "cloud"
                     ? () => void bridge.sendTyping(activeThread.id)
                     : undefined
                 }

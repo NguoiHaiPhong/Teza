@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useCallBarPosition } from "./useCallBarPosition";
 import {
   BellOff,
   Headphones,
@@ -55,6 +56,7 @@ export function IncomingCallModal({
   onSelectDevices,
 }: Props) {
   const { t } = useI18n();
+  const { panel, grip } = useCallBarPosition(!inline && mode === "minimized", t("callMoveBar"));
   const [showDevices, setShowDevices] = useState(false);
   const isVideo = active.call_type === "DirectVideo";
   const badgeLabel = isVideo ? t("callIncomingVideoBadge") : t("callIncomingBadge");
@@ -90,6 +92,7 @@ export function IncomingCallModal({
         }
       >
         <div
+          ref={panel}
           role="region"
           aria-label={badgeLabel}
           className="pointer-events-auto flex max-w-full flex-wrap items-center gap-2.5 rounded-2xl px-3.5 py-2 shadow-xl"
@@ -99,6 +102,7 @@ export function IncomingCallModal({
             color: "var(--text-primary)",
           }}
         >
+          {grip}
           <button
             type="button"
             onClick={() => onSelectThread?.(active.partner_id)}

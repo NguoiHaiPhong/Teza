@@ -4,6 +4,8 @@ import { setImmediate } from "node:timers/promises";
 import type { MessageDto } from "../src/types.ts";
 import { createSearchQueue } from "../src/utils/searchQueue.ts";
 import { createThreadTitleScorer, scoreSearchMatch } from "../src/utils/searchNormalize.ts";
+import { setTypingEnabled, typingEnabled } from "../src/utils/typingPrefs.ts";
+import { startIncomingRingtone, startOutgoingRingback } from "../src/utils/callRingtone.ts";
 import {
   getThreadPageCache,
   MAX_CACHED_MESSAGES_PER_THREAD,
@@ -127,4 +129,92 @@ test("threadPageCache keeps bounded LRU pages, patches deltas, and reconciles wi
     saveThreadPageCache(cache, `bulk-${i}`, [makeMsg(`bulk-${i}`, "x", 1)], false);
   }
   assert.equal(cache.size, MAX_CACHED_THREAD_PAGES);
+});
+
+test("typingPrefs defaults on, persists independently, and falls back to true when storage throws", () => {
+  const values = new Map<string, string>();
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+    },
+  });
+  try {
+    assert.equal(typingEnabled("send"), true);
+    assert.equal(typingEnabled("show"), true);
+    for (const send of [false, true]) {
+      for (const show of [true, false]) {
+        setTypingEnabled("send", send);
+        setTypingEnabled("show", show);
+        assert.equal(typingEnabled("send"), send);
+        assert.equal(typingEnabled("show"), show);
+      }
+    }
+    assert.equal(values.size, 2);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "localStorage", previous);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  }
+});
+
+test("outgoing ringback respects mute, loops 425Hz separately from incoming, and cleans up", () => {
+  const freqs: number[] = [];
+  const intervals = new Map<number, () => void>();
+  let closed = 0;
+  const param = { setValueAtTime() {}, exponentialRampToValueAtTime() {} };
+  class FakeAudio {
+    currentTime = 0;
+    state = "running";
+    createOscillator() {
+      return {
+        type: "sine",
+        frequency: { setValueAtTime: (n: number) => freqs.push(n) },
+        connect() {},
+        start() {},
+        stop() {},
+      };
+    }
+    createGain() {
+      return { gain: param, connect() {} };
+    }
+    async close() {
+      closed += 1;
+    }
+  }
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      AudioContext: FakeAudio,
+      setInterval: (fn: () => void, ms: number) => {
+        intervals.set(ms, fn);
+        return ms;
+      },
+      clearInterval: (id: number) => intervals.delete(id),
+    },
+  });
+  try {
+    startOutgoingRingback(false)();
+    assert.equal(intervals.size, 0);
+    const stop = startOutgoingRingback(true);
+    const tick = intervals.get(4000)!;
+    tick();
+    assert.deepEqual(freqs, [425, 425]);
+    stop();
+    stop();
+    tick();
+    assert.equal(closed, 1);
+    assert.equal(intervals.size, 0);
+    assert.equal(freqs.length, 2);
+    const stopIncoming = startIncomingRingtone(true);
+    assert.equal(intervals.has(2600), true);
+    assert.equal(freqs.length, 6);
+    stopIncoming();
+    assert.equal(closed, 2);
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
 });

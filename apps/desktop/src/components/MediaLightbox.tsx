@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   Check,
   ChevronLeft,
@@ -16,9 +17,9 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { bridge } from "../bridge";
+import { bridge, isTauri } from "../bridge";
 import { useI18n, type UiLanguage } from "../i18n";
-import type { OcrResultDto } from "../types";
+import type { LocalOcrDownloadProgressDto, OcrResultDto } from "../types";
 import { copyImageReliable, copyTextReliable } from "../utils/clipboard";
 import {
   LIGHTBOX_OCR_AUTO_SCAN_DEBOUNCE_MS,
@@ -270,7 +271,7 @@ export function MediaLightbox({
           extracted.height,
           extracted.rgba,
           undefined,
-          "local_vi",
+          forceRun ? "local_vi" : "local_vi_installed_only",
         );
         if (ocrReqSeqRef.current !== reqSeq) return;
         sharedLightboxOcrCache.set(activeImageKey, res);
@@ -344,7 +345,7 @@ export function MediaLightbox({
     if (hasNext && activeIndex !== null) onIndexChange(activeIndex + 1);
   }, [hasNext, activeIndex, onIndexChange]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     videoRef.current = null;
     ocrReqSeqRef.current += 1;
     setZoom(1);
@@ -364,26 +365,58 @@ export function MediaLightbox({
     const cached = activeImageKey ? sharedLightboxOcrCache.get(activeImageKey) : null;
     setOcrResult(cached);
     return () => {
+      ocrReqSeqRef.current += 1;
       videoRef.current = null;
     };
   }, [activeIndex, current?.url, activeImageKey]);
 
+  useLayoutEffect(() => {
+    if (!isLocked) return;
+    ocrReqSeqRef.current += 1;
+    setOcrScanning(false);
+  }, [isLocked]);
+
   useEffect(() => {
-    if (!valid || isLocked || isVideoItem) return;
+    if (!valid || isLocked || isVideoItem || !isTauri()) return;
     let alive = true;
+    const unlistenPromise = listen<LocalOcrDownloadProgressDto>(
+      "teza://local-ocr-progress",
+      ({ payload }) => {
+        if (!alive || !payload) return;
+        if (payload.stage === "ready") {
+          setLocalViInstalled(true);
+        }
+      },
+    ).catch(() => undefined);
+
     void bridge
       .captureLocalOcrStatus()
       .then((st) => {
-        if (alive) setLocalViInstalled(Boolean(st?.installed));
+        if (!alive) return;
+        if (st?.installed) {
+          setLocalViInstalled(true);
+          return;
+        }
+        setLocalViInstalled(false);
+        void bridge
+          .captureLocalOcrInstall()
+          .then((next) => {
+            if (alive && next?.installed) {
+              setLocalViInstalled(true);
+            }
+          })
+          .catch(() => {});
       })
       .catch(() => {});
+
     return () => {
       alive = false;
+      void unlistenPromise.then((stop) => stop?.());
     };
   }, [valid, isLocked, isVideoItem]);
 
   useEffect(() => {
-    if (!valid || isLocked || !activeImageKey) return;
+    if (!valid || isLocked || !activeImageKey || ocrResult) return;
     if (
       !shouldAutoScanLightboxImage({
         isVideo: isVideoItem,
@@ -399,8 +432,11 @@ export function MediaLightbox({
       setOcrResult(cached);
       return;
     }
+    const scheduledAt = ocrReqSeqRef.current;
     const timer = window.setTimeout(() => {
-      void runLightboxOcr(false);
+      if (scheduledAt === ocrReqSeqRef.current) {
+        void runLightboxOcr(false);
+      }
     }, LIGHTBOX_OCR_AUTO_SCAN_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
   }, [
@@ -411,6 +447,7 @@ export function MediaLightbox({
     imageReadyKey,
     localViInstalled,
     textLayerEnabled,
+    ocrResult,
     runLightboxOcr,
   ]);
 

@@ -2592,6 +2592,11 @@ export const vi = {
   mediaHubUnpinMediaTitle: "Bỏ ghim media",
   mediaHubJumpToMsgBtn: "Tin nhắn gốc",
   mediaHubPageLocalSummary: "Đang hiển thị {count} mục • {size} trên PC",
+  sendTypingLabel: "Cho người khác thấy tôi đang soạn tin",
+  sendTypingDesc: "Tắt để Teza không gửi trạng thái đang soạn tin từ thiết bị này.",
+  showTypingLabel: "Hiển thị khi người khác đang soạn tin",
+  showTypingDesc: "Hiện trạng thái đang soạn trong danh sách và đầu cuộc trò chuyện.",
+  callMoveBar: "Kéo để di chuyển thanh cuộc gọi. Nhấp đúp để đặt lại.",
   tezaPresenceShareLabel: "Cho người khác biết tôi đang dùng Teza",
   tezaPresenceShareDesc:
     "Phát tín hiệu trong mạng LAN nội bộ và đánh dấu nhẹ tin nhắn để đồng nghiệp dùng Teza nhận ra bạn (hoàn toàn vô hình trên Zalo chính thức)",

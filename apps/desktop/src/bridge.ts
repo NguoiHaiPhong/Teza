@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { typingEnabled } from "./utils/typingPrefs.ts";
 import type { CoreDeltaEnvelope } from "./stores/chatStore";
 import {
   detectPermissionEscalation,
@@ -4027,7 +4028,7 @@ export const bridge = {
     height: number,
     rgba: Uint8Array,
     preferredLang?: string | null,
-    mode?: CaptureOcrMode,
+    mode?: CaptureOcrMode | "local_vi_installed_only",
   ): Promise<OcrResultDto> {
     if (!isTauri()) {
       throw new Error("Quét chữ OCR chỉ khả dụng trên ứng dụng desktop");
@@ -7080,7 +7081,7 @@ export const bridge = {
     });
   },
   async sendTyping(threadId: string): Promise<void> {
-    if (!isTauri()) return;
+    if (!isTauri() || !typingEnabled("send")) return;
     await invoke("typing_send", { threadId }).catch(() => undefined);
   },
   async onTyping(handler: (ev: TypingEventDto) => void): Promise<() => void> {

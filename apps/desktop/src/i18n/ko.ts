@@ -2597,6 +2597,11 @@ export const ko: Record<TranslationKey, string> = {
   mediaHubUnpinMediaTitle: "미디어 고정 해제",
   mediaHubJumpToMsgBtn: "원본 메시지",
   mediaHubPageLocalSummary: "{count}개 표시 중 • PC {size}",
+  sendTypingLabel: "상대방에게 입력 중 상태 표시",
+  sendTypingDesc: "끄면 이 기기의 Teza에서 입력 중 상태를 전송하지 않습니다.",
+  showTypingLabel: "상대방의 입력 중 상태 보기",
+  showTypingDesc: "대화 목록과 대화방 상단에 입력 중 상태를 표시합니다.",
+  callMoveBar: "드래그하여 통화 표시줄을 이동합니다. 더블클릭하면 초기화됩니다.",
   tezaPresenceShareLabel: "다른 Teza 사용자에게 내 Teza 사용 표시",
   tezaPresenceShareDesc:
     "사내 LAN에서 실시간 상태를 알리고 메시지에 보이지 않는 식별자를 표시합니다 (공식 Zalo에는 표시되지 않음)",

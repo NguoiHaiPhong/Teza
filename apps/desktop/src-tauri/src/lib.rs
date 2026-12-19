@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 use tokio::sync::{Mutex, RwLock};
 
 use zalo_core::ai::{
@@ -637,6 +637,26 @@ pub fn run() {
                     if let Some(st) = app_capture.try_state::<AppState>() {
                         st.capture_overlay.prewarm_overlay_window(&app_capture);
                     }
+                });
+            }
+            {
+                let app_ocr = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    let Some(st) = app_ocr.try_state::<AppState>() else {
+                        return;
+                    };
+                    if local_ocr::are_local_ocr_models_installed(&st.paths.root) {
+                        return;
+                    }
+                    let relay_cfg = st.relay_cfg.lock().await.clone();
+                    let app_emit = app_ocr.clone();
+                    let _ = st
+                        .local_ocr
+                        .ensure_downloaded(&st.paths.root, &relay_cfg, move |progress| {
+                            let _ = app_emit.emit("teza://local-ocr-progress", &progress);
+                        })
+                        .await;
                 });
             }
             tauri::async_runtime::spawn(async move {

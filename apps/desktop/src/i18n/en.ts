@@ -2596,6 +2596,11 @@ export const en: Record<TranslationKey, string> = {
   mediaHubUnpinMediaTitle: "Unpin media",
   mediaHubJumpToMsgBtn: "Original message",
   mediaHubPageLocalSummary: "Showing {count} items • {size} on PC",
+  sendTypingLabel: "Let others see when I'm typing",
+  sendTypingDesc: "Turn off to stop Teza from sending typing status from this device.",
+  showTypingLabel: "Show when others are typing",
+  showTypingDesc: "Show typing indicators in the chat list and conversation header.",
+  callMoveBar: "Drag to move the call bar. Double-click to reset.",
   tezaPresenceShareLabel: "Let other Teza users see I'm using Teza",
   tezaPresenceShareDesc:
     "Broadcast presence on your local LAN and apply a silent message ID marker so Teza peers recognize you (invisible on official Zalo)",

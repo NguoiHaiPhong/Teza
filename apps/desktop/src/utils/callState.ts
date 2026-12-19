@@ -264,6 +264,12 @@ export function resolveIncomingCallPresentation(
   return "modal";
 }
 
+export function shouldPlayOutgoingRingback(active: CallSnapshotDto | null): boolean {
+  return Boolean(
+    active?.is_caller && (active.phase === "dialing" || active.phase === "ringing_outgoing"),
+  );
+}
+
 export function shouldPlayIncomingRingtone(
   active: CallSnapshotDto | null,
   dismissed: IncomingCallDismissState | null,
