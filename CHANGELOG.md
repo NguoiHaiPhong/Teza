@@ -2,6 +2,19 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.33] - 2026-12-19
+
+### Quyền riêng tư trạng thái đang soạn tin
+- **Tách riêng 2 công tắc trong Cài đặt → Quyền riêng tư Zalo:** Cho phép bật/tắt độc lập **Cho người khác thấy tôi đang soạn tin** (chặn gửi sự kiện `typing_send` ở cả khung soạn lẫn tầng bridge) và **Hiển thị khi người khác đang soạn tin** (ẩn nhãn đang soạn ở thanh bên và tiêu đề hội thoại), hỗ trợ tìm nhanh trong Cài đặt và tự đồng bộ tức thì giữa cửa sổ chính với các cửa sổ chat tách riêng.
+
+### Trải nghiệm cuộc gọi thoại & video
+- **Âm chờ gọi đi (Outgoing Ringback):** Tự phát âm chờ chuẩn 425 Hz (tút 1s / nghỉ 3s) khi bắt đầu quay số hoặc chờ bên kia bắt máy cho cả gọi thoại và gọi video, tự dừng khi kết nối hoặc kết thúc, tôn trọng cài đặt tắt âm thông báo và khóa PIN.
+- **Kéo thả thanh cuộc gọi nổi & thanh cuộc gọi đến đã thu nhỏ:** Bổ sung tay nắm kéo vị trí thanh cuộc gọi bằng chuột hoặc phím mũi tên (**Home** / nhấp đúp để đặt lại vị trí giữa), tự giữ trong khung cửa sổ và tự đảo bảng chọn thiết bị âm thanh lên trên khi kéo gần mép dưới.
+
+### Tự động tải ngầm gói OCR tiếng Việt (PP-OCRv5 Offline)
+- **Sẵn sàng sao chép chữ trên ảnh mà không hiện hộp thoại làm phiền:** Khi mở Teza (sau 4 giây để không ảnh hưởng tốc độ khởi động), nếu chưa cài gói **PP-OCRv5 + Microsoft ONNX Runtime (~25 MB)**, Teza tự động tải ngầm và kiểm tra SHA-256 ở nền (tôn trọng cấu hình Relay/Proxy).
+- **Dự phòng tự tải khi mở ảnh trong Lightbox:** Nếu lúc mở ứng dụng chưa có mạng hoặc gói đang tải dở, khi mở ảnh trong `MediaLightbox` sẽ tiếp tục/chờ tải ngầm 1 luồng duy nhất và tự động kích hoạt lớp chọn chữ **Live Text** ngay khi cài xong, giữ chế độ cục bộ (`local_vi_installed_only`) cho quét tự động để không gửi ảnh ra dịch vụ đám mây.
+
 ## [0.14.32] - 2026-12-18
 
 ### Tối ưu hiệu năng toàn diện: mượt tối đa trên cơ sở dữ liệu lịch sử lớn
