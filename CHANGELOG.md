@@ -2,6 +2,14 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.34] - 2026-12-21
+
+### Đồng bộ ảnh, video & tệp từ điện thoại Android qua ADB (không cần root)
+- **Kéo trực tiếp media Zalo cũ từ Android vào kho mã hóa PC:** Bổ sung thẻ **Đồng bộ ảnh/video/tệp từ điện thoại Android (ADB)** trong **Cài đặt → Lưu trữ → Đồng bộ lịch sử điện thoại**, hỗ trợ cả cáp USB lẫn **Gỡ lỗi không dây (Wi-Fi ADB)** ngay trên Android 11–14 mà không cần root và không tạo tệp tạm trên điện thoại hay ổ đĩa PC.
+- **Khớp định danh chuẩn Zalo Android & giải mã JXL ngay trong RAM:** Tự động đối chiếu ảnh, video, `cacheimg` và tệp đính kèm theo quy tắc ánh xạ của Zalo Android (`md5(attachment_url + cli_msg_id)`, `md5(url)`, `base36(md5(url))`, tiền tố `<32-hex>_` và thư mục `group_<id>`) cho cả luồng ADB lẫn luồng **Khớp thư mục cục bộ**; kéo chọn lọc chỉ các mục chưa có trên PC qua **4 luồng TCP ADB `sync:RECV` song song**, tự giải mã ảnh `.jxl` sang JPEG/PNG rồi mã hóa lưu thẳng vào Media Vault.
+- **Linh hoạt phạm vi & tự tải công cụ ADB chính chủ:** Cho phép **Quét & Đối chiếu** trước khi kéo (hiển thị số lượng khớp và dung lượng ước tính), lọc theo mốc thời gian (**30 ngày / 3 tháng / 1 năm / Tất cả**), loại dữ liệu (**Ảnh / Video / Tệp**) hoặc chọn riêng **từng hội thoại cụ thể**, kèm nút **Dừng / tiếp tục lại không tải trùng** và nút tải tự động bộ **Android Platform Tools (~7 MB)** chính chủ từ Google nếu máy chưa cài sẵn `adb`.
+- **Mặc định chỉ lưu cục bộ trên PC (tùy chọn bật/tắt đồng bộ Google Drive):** Các ảnh/media cũ kéo về qua ADB mặc định được gắn cờ loại trừ đồng bộ đám mây (`cloud_excluded = 1`) để tránh làm đầy dung lượng Google Drive; người dùng có thể bật công tắc **Đồng bộ ảnh/tệp kéo từ ADB lên Google Drive** bất cứ lúc nào nếu muốn sao lưu lên Drive.
+
 ## [0.14.33] - 2026-12-19
 
 ### Quyền riêng tư trạng thái đang soạn tin
