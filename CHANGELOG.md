@@ -2,6 +2,22 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.36] - 2026-12-21
+
+### Tăng tốc vượt bậc đồng bộ ảnh/tệp Android qua ADB
+- **Lưu nguyên bản ảnh `.jxl` vào Kho Media mã hóa:** Không còn chuyển đổi hàng loạt hàng chục nghìn ảnh `.jxl` sang JPEG/PNG trong lúc kéo từ Android — giảm mạnh thời gian đồng bộ và tiết kiệm dung lượng lưu trữ. Ảnh vẫn hiển thị mượt trong WebView2 nhờ giải mã theo yêu cầu qua giao thức `teza-media://`, đồng thời tự động chuyển đổi sang JPEG/PNG khi người dùng **Lưu ảnh**, **Lưu tất cả** hoặc **Chuyển tiếp ảnh**.
+- **Gộp transaction SQLite & bỏ fsync từng tệp khi nhập hàng loạt:** Bổ sung `stage_bulk_relinked_bytes` và `commit_media_objects_batch` gom tối đa 64 mục trong 1 transaction SQLite (kèm trạng thái loại trừ Google Drive và alias thumbnail), loại bỏ nút cổ chai đĩa cứng khi nhập hàng chục nghìn ảnh.
+- **Tùy chọn kéo nhanh qua luồng `tar` vào thư mục tạm trên PC (rút điện thoại sớm):** Bổ sung chế độ truyền 1 luồng `tar` duy nhất qua ADB (trình giải nén POSIX ustar + GNU LongName + PAX thuần Rust), chỉ trích xuất đúng các tệp khớp lịch sử chat vào bucket phẳng chống lỗi `MAX_PATH`/ký tự NTFS cấm, tự dọn tệp tạm an toàn và tự động chuyển về `sync:RECV` nếu thiết bị cũ không hỗ trợ `exec:tar`.
+- **Cải thiện độ ổn định ADB:** Ưu tiên tự chọn đúng thiết bị có quyền đọc thư mục Zalo khi có nhiều thiết bị ADB cùng cắm, bỏ qua tệp rỗng `0 byte`, và tự tạm dừng rõ ràng khi đầy ổ đĩa hoặc mất kết nối cáp USB/Wi-Fi ADB.
+
+### Hộp thoại Cập nhật & "Có gì mới" (What's New) trực quan hơn
+- **Định dạng ghi chú phát hành sạch đẹp trong hộp thoại Cập nhật:** Nới rộng cửa sổ `UpdateModal`, hiển thị rõ tiêu đề, danh sách, chữ đậm, mã lệnh, ngày phát hành, nút **Để sau**, và tự động ẩn phần hướng dẫn cài đặt Offline thừa khỏi hộp thoại Auto-Update trong ứng dụng.
+- **Tự hiện bảng "Có gì mới" 1 lần sau khi cập nhật xong:** Sau khi cài đặt bản mới và mở lại ứng dụng, Teza hiển thị tóm tắt tính năng mới đúng 1 lần (không làm phiền người cài mới và không bị cửa sổ WebApp nhúng che khuất).
+
+### Nhật ký lỗi ẩn danh cục bộ (tùy chọn nâng cao dành cho Tester)
+- **Tắt mặc định, chỉ lưu cục bộ khi Tester bật:** Bổ sung thẻ **Nhật ký lỗi ẩn danh cục bộ (Tester)** trong **Cài đặt → Hệ thống** (tìm nhanh qua ô tìm kiếm Cài đặt) để ghi nhận Rust panic, lỗi JS chưa bắt, lỗi render React (`AppErrorBoundary`) và lỗi kỹ thuật ADB đã phân loại (`bug` / `protocol_drift` tách biệt với sự cố môi trường/đầy ổ).
+- **Lọc sạch dữ liệu nhạy cảm & báo lỗi 1 chạm:** Tự động che đường dẫn người dùng (`C:\Users\<user>`), query/fragment URL, header `Cookie`/`Authorization`, token, email, chuỗi hex dài và UID/SĐT dài; cho phép xem trước danh sách đã lọc, **Sao chép báo cáo** (dùng cả khi offline), **Báo lỗi GitHub** điền sẵn hoặc **Xóa nhật ký**.
+
 ## [0.14.35] - 2026-12-21
 
 ### Chia sẻ tệp trực tiếp qua mạng nội bộ (LAN)
