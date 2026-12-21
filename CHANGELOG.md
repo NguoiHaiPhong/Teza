@@ -2,6 +2,25 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.35] - 2026-12-21
+
+### Chia sẻ tệp trực tiếp qua mạng nội bộ (LAN)
+- **Truyền nhận tệp tốc độ LAN không qua máy chủ đám mây:** Bổ sung tính năng **Chia sẻ tệp qua mạng LAN** (Gửi & Nhận bằng mã QR trình duyệt cho mọi thiết bị cùng Wi-Fi/LAN và thẻ **tải 1 chạm** giữa hai máy dùng Teza ngay trong khung chat), hỗ trợ chọn nhiều tệp/thư mục, quản lý phiên gửi đang mở và theo dõi tiến độ tải trực tiếp.
+- **Menu đồng cấp Đính kèm (Zalo) & Chia sẻ LAN thông minh theo độ rộng cửa sổ:** Nút kẹp giấy trong khung soạn mở menu đồng cấp cho phép chọn **Đính kèm tệp / hình ảnh (Zalo)** hoặc **Chia sẻ tệp qua mạng LAN** (hiển thị nhãn nhận diện khi đối phương đang trực tuyến cùng LAN); khi thu hẹp cửa sổ khiến thanh công cụ trải lên dòng trên, cả hai nút được tách trực tiếp lên hàng công cụ trên để thao tác 1 chạm.
+
+### Sửa tên nhóm & đổi ảnh nhóm nhanh
+- **Đổi tên nhóm trực tiếp ngay cạnh avatar trên thanh tiêu đề chính:** Bổ sung nút bút chì cạnh tên nhóm (đồng bộ giao diện với đổi tên gợi nhớ người dùng, hiển thị cho trưởng/phó nhóm hoặc mọi thành viên khi nhóm không khóa đổi tên) cùng hộp thoại **Đổi tên nhóm** hỗ trợ `Enter` lưu / `Esc` hủy và kiểm tra giới hạn 100 ký tự.
+- **Sửa tên nội tuyến & đổi ảnh đại diện nhóm ngay đầu bảng thông tin hội thoại `(i)`:** Cho phép chỉnh tên nhóm tại chỗ và bấm biểu tượng máy ảnh trên avatar nhóm để cập nhật ảnh đại diện nhanh mà không cần cuộn sâu vào mục quản trị nhóm.
+
+### Tự nhận diện số tài khoản ngân hàng & mở thẻ VietQR tức thì
+- **Chip VietQR ngay dưới tin nhắn chứa thông tin chuyển khoản:** Tự động nhận diện offline số tài khoản, tên ngân hàng, số tiền (`500k`, `1.5tr`, `2.500.000đ`, `350 nghìn`...), chủ tài khoản và nội dung chuyển khoản trong tin nhắn đến (lọc chặt các chuỗi nhiễu như dung lượng tệp `MB`/`KB`, ngày tháng, URL, SĐT thường và thẻ LAN).
+- **Modal VietQR thuần offline:** Bấm chip để dựng mã VietQR SVG tức thì không cần gọi API ngoài, cho phép sao chép nhanh STK, chỉnh trực tiếp số tiền/nội dung CK, sao chép ảnh hoặc tải thẻ PNG.
+
+### Sửa lỗi đồng bộ Tên gợi nhớ, Trả lời kèm tệp & Trạng thái hoạt động
+- **Tên gợi nhớ bền vững sau Refresh & hiển thị đồng nhất trong nhóm chung:** Sửa lỗi phân trang/fallback `/api/alias/list/v2` → v1 tránh bị cắt cụt xóa alias khi làm mới, hủy cache danh bạ ngay sau khi đổi tên, lưu cục bộ tên gợi nhớ cho cả thành viên nhóm chưa từng nhắn riêng (giữ nguyên tên Zalo gốc khi xóa alias), và hiển thị đồng bộ tên gợi nhớ trong bong bóng tin nhắn nhóm, trích dẫn, cảm xúc, danh sách thành viên, `@mention`, tin ghim và bảng luồng phản hồi.
+- **Trả lời tin nhắn kèm tệp giữ nguyên trích dẫn & tự đóng thanh trả lời:** Khắc phục lỗi khi trả lời một tin nhắn (kể cả tin tệp) rồi đính kèm tệp kèm lời nhắn khiến lời nhắn bị mất trích dẫn và thanh *Đang trả lời...* bị treo mãi; giờ đây lời nhắn được gửi đúng trích dẫn trước khi tải tệp và tự đóng thanh trả lời trong mọi trường hợp.
+- **Trạng thái trực tuyến & "Truy cập ... trước" chính xác hai chiều:** Bổ sung nhịp báo hoạt động chuẩn Zalo (`api/social/profile/ping` định kỳ khi đang tương tác & `api/social/profile/deactive` khi thoát/đăng xuất), hợp nhất danh sách `onlines` với `lastActionTime`, làm mới định kỳ 75 giây kèm tự hạ trạng thái khi đối phương rời mạng, và cập nhật tức thời khi nhận tin mới, đang gõ, đã xem hoặc tín hiệu Teza LAN.
+
 ## [0.14.34] - 2026-12-21
 
 ### Đồng bộ ảnh, video & tệp từ điện thoại Android qua ADB (không cần root)
