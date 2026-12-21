@@ -629,8 +629,18 @@ const TranslateSettingsModal = lazy(() =>
     default: m.TranslateSettingsModal,
   })),
 );
+import {
+  clearPendingWhatsNew,
+  consumeWhatsNewForVersion,
+  markWhatsNewSeen,
+  savePendingWhatsNew,
+  type PendingWhatsNewRecord,
+} from "./utils/releaseNotes";
 const UpdateModal = lazy(() =>
   import("./components/UpdateModal").then((m) => ({ default: m.UpdateModal })),
+);
+const WhatsNewModal = lazy(() =>
+  import("./components/WhatsNewModal").then((m) => ({ default: m.WhatsNewModal })),
 );
 const UserProfileModal = lazy(() =>
   import("./components/UserProfileModal").then((m) => ({ default: m.UserProfileModal })),
@@ -1226,6 +1236,7 @@ export default function App({
   const cliWatermarkTrackerRef = useRef<CliWatermarkTracker>(new Map());
   const [appVersion, setAppVersion] = useState("0.6.1");
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [whatsNewEntry, setWhatsNewEntry] = useState<PendingWhatsNewRecord | null>(null);
   const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() =>
     loadDismissedUpdateVersion(),
@@ -1599,6 +1610,7 @@ export default function App({
       forwardMessages.length > 0 ||
     Boolean(forwardCaptureAttachment) ||
       updateModalOpen ||
+      Boolean(whatsNewEntry && !effectiveLocked) ||
       translateModalOpen ||
       Boolean(completedDownload) ||
       (showVideoOverlay && videoOverlayMode === "expanded") ||
@@ -2213,9 +2225,11 @@ export default function App({
           },
         );
       }
+      savePendingWhatsNew(availableUpdate);
       await bridge.installAppUpdate();
       await relaunch();
     } catch (err) {
+      clearPendingWhatsNew();
       setUpdateInstallError(String(err));
       updateInstallingRef.current = false;
       setUpdateInstalling(false);
@@ -2227,7 +2241,13 @@ export default function App({
   useEffect(() => {
     if (!isTauri() || isPopoutMode) return;
     void getVersion()
-      .then(setAppVersion)
+      .then((ver) => {
+        setAppVersion(ver);
+        const pending = consumeWhatsNewForVersion(ver);
+        if (pending) {
+          setWhatsNewEntry(pending);
+        }
+      })
       .catch(() => undefined);
     const timer = window.setTimeout(() => {
       void checkForUpdates(true);
@@ -9191,6 +9211,7 @@ export default function App({
       Boolean(deleteForEveryoneTarget) ||
       translateModalOpen ||
       updateModalOpen ||
+      Boolean(whatsNewEntry && !effectiveLocked) ||
       profileUid ||
       threadMenu ||
       folderMenu ||
@@ -15961,6 +15982,19 @@ export default function App({
               if (!updateInstallingRef.current) {
                 setUpdateModalOpen(false);
               }
+            }}
+          />
+        </Suspense>
+      )}
+
+      {whatsNewEntry && !effectiveLocked && (
+        <Suspense fallback={null}>
+          <WhatsNewModal
+            entry={whatsNewEntry}
+            isLocked={effectiveLocked}
+            onClose={() => {
+              markWhatsNewSeen(whatsNewEntry.version);
+              setWhatsNewEntry(null);
             }}
           />
         </Suspense>

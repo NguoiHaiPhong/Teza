@@ -58,6 +58,8 @@ import type {
   CreateGroupResultDto,
   CreateScheduledMessageInput,
   CreatedApiClientDto,
+  ErrorLogConfigDto,
+  ErrorLogEntryDto,
   DetectedZaloMediaDirDto,
   DraftTranslateTone,
   DraftTranslationResult,
@@ -3454,6 +3456,45 @@ export const bridge = {
   async installAppUpdate(): Promise<void> {
     if (!isTauri()) return;
     return invoke("app_install_update");
+  },
+  async getLocalErrorLogConfig(): Promise<ErrorLogConfigDto> {
+    if (!isTauri()) return { enabled: false };
+    return invoke<ErrorLogConfigDto>("error_log_get_config");
+  },
+  async setLocalErrorLogConfig(enabled: boolean): Promise<ErrorLogConfigDto> {
+    if (!isTauri()) return { enabled };
+    return invoke<ErrorLogConfigDto>("error_log_set_config", { enabled });
+  },
+  async listLocalErrorLogs(): Promise<ErrorLogEntryDto[]> {
+    if (!isTauri()) return [];
+    return invoke<ErrorLogEntryDto[]>("error_log_list");
+  },
+  async recordFrontendError(input: {
+    errorClass: "bug" | "protocol_drift" | "environment" | "storage_full";
+    component: string;
+    errorCode: string;
+    message: string;
+    location?: string | null;
+  }): Promise<void> {
+    if (!isTauri()) return;
+    try {
+      await invoke("error_log_record_frontend", {
+        errorClass: input.errorClass,
+        component: input.component,
+        errorCode: input.errorCode,
+        message: input.message,
+        location: input.location ?? null,
+      });
+    } catch {
+    }
+  },
+  async clearLocalErrorLogs(): Promise<void> {
+    if (!isTauri()) return;
+    return invoke("error_log_clear");
+  },
+  async buildLocalErrorReport(): Promise<string> {
+    if (!isTauri()) return "Teza demo mode — no local diagnostic errors.";
+    return invoke<string>("error_log_build_report");
   },
   async setCloseToTray(enabled: boolean): Promise<void> {
     if (!isTauri()) return;

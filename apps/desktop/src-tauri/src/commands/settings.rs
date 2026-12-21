@@ -1229,6 +1229,49 @@ pub(crate) async fn app_set_autostart_config(
     .map_err(|e| format!("Lỗi lưu cấu hình khởi động cùng Windows: {e}"))?
 }
 
+#[tauri::command]
+pub(crate) fn error_log_list() -> Vec<crate::error_log::ErrorLogEntryDto> {
+    crate::error_log::list_global()
+}
+
+#[tauri::command]
+pub(crate) fn error_log_get_config() -> crate::error_log::ErrorLogConfigDto {
+    crate::error_log::get_config_global()
+}
+
+#[tauri::command]
+pub(crate) fn error_log_set_config(enabled: bool) -> crate::error_log::ErrorLogConfigDto {
+    crate::error_log::set_config_global(enabled)
+}
+
+#[tauri::command]
+pub(crate) fn error_log_record_frontend(
+    error_class: String,
+    component: String,
+    error_code: String,
+    message: String,
+    location: Option<String>,
+) {
+    crate::error_log::record_global(
+        &error_class,
+        &component,
+        &error_code,
+        &message,
+        location.as_deref(),
+    );
+}
+
+#[tauri::command]
+pub(crate) fn error_log_clear() {
+    crate::error_log::clear_global();
+}
+
+#[tauri::command]
+pub(crate) fn error_log_build_report() -> String {
+    let entries = crate::error_log::list_global();
+    crate::error_log::build_markdown_report(&entries, env!("CARGO_PKG_VERSION"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

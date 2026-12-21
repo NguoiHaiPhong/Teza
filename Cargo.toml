@@ -45,6 +45,30 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.jxl-oxide]
 opt-level = 2
+[profile.dev.package.jxl-bitstream]
+opt-level = 2
+[profile.dev.package.jxl-coding]
+opt-level = 2
+[profile.dev.package.jxl-color]
+opt-level = 2
+[profile.dev.package.jxl-frame]
+opt-level = 2
+[profile.dev.package.jxl-grid]
+opt-level = 2
+[profile.dev.package.jxl-image]
+opt-level = 2
+[profile.dev.package.jxl-jbr]
+opt-level = 2
+[profile.dev.package.jxl-modular]
+opt-level = 2
+[profile.dev.package.jxl-oxide-common]
+opt-level = 2
+[profile.dev.package.jxl-render]
+opt-level = 2
+[profile.dev.package.jxl-threadpool]
+opt-level = 2
+[profile.dev.package.jxl-vardct]
+opt-level = 2
 [profile.dev.package.jpeg-encoder]
 opt-level = 2
 [profile.dev.package.image]

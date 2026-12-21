@@ -53,10 +53,11 @@ pub use local_api::{
 };
 pub use local_backup::LocalHistoryStoreImportStats;
 pub use media::{
-    LocalThreadStorageUsageDto, MediaHubItemDto, MediaHubPageDto, MediaHubQueryDto,
-    MediaHubSenderOptionDto, MediaMessagesEvictResultDto, MediaObjectRecord, MediaVaultStatsDto,
-    MessageMediaRecord, ThreadMediaCleanupResultDto, MEDIA_CDN_STATUS_EXPIRED, MEDIA_CDN_STATUS_OK,
-    MEDIA_CDN_STATUS_UNKNOWN, MEDIA_LOCAL_STATE_LOCAL, MEDIA_LOCAL_STATE_MISSING,
+    BulkMediaCommitItem, LocalThreadStorageUsageDto, MediaHubItemDto, MediaHubPageDto,
+    MediaHubQueryDto, MediaHubSenderOptionDto, MediaMessagesEvictResultDto, MediaObjectRecord,
+    MediaVaultStatsDto, MessageMediaRecord, ThreadMediaCleanupResultDto, MEDIA_CDN_STATUS_EXPIRED,
+    MEDIA_CDN_STATUS_OK, MEDIA_CDN_STATUS_UNKNOWN, MEDIA_LOCAL_STATE_LOCAL,
+    MEDIA_LOCAL_STATE_MISSING,
 };
 pub use messages::{
     compute_message_index_mask, is_permanent_cloud_media_url, PhotoSyncCoverageSummary,

@@ -3119,6 +3119,7 @@ pub(crate) async fn phone_sync_adb_start(
     let include_videos = options.include_videos;
     let include_files = options.include_files;
     let sync_to_gdrive = options.sync_to_gdrive;
+    let stage_to_temp = options.stage_to_temp;
     let max_items = options.max_items;
     let vault_for_plan = vault.clone();
 
@@ -3178,7 +3179,11 @@ pub(crate) async fn phone_sync_adb_start(
 
     let init_snap = AdbMediaSyncProgressDto {
         active: true,
-        phase: "syncing".to_string(),
+        phase: if stage_to_temp {
+            "staging".to_string()
+        } else {
+            "syncing".to_string()
+        },
         serial: serial.clone(),
         total_matched: plan.jobs.len(),
         processed: 0,
@@ -3213,6 +3218,7 @@ pub(crate) async fn phone_sync_adb_start(
             plan.jobs,
             plan.already_cached,
             sync_to_gdrive,
+            stage_to_temp,
             store_bg,
             vault,
             cancel_bg.clone(),

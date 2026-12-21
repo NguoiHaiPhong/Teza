@@ -581,6 +581,29 @@ export const vi = {
   updateFinishingRestart: "Đang hoàn tất cài đặt và khởi động lại...",
   updateInstallingBtn: "Đang cài đặt...",
   updateInstallRestartBtn: "Cập nhật & khởi động lại",
+  updateWhatsNewHeading: "Có gì mới trong bản cập nhật này",
+  updateNoReleaseNotes: "Phiên bản này bao gồm các cải tiến và sửa lỗi ổn định.",
+  whatsNewModalTitle: "Đã cập nhật lên Teza v{version}",
+  whatsNewModalSubtitle: "Tóm tắt các tính năng và sửa lỗi mới",
+  whatsNewGotItBtn: "Đã hiểu",
+  diagErrorLogTitle: "Nhật ký lỗi ẩn danh cục bộ",
+  diagErrorLogTesterBadge: "Tester",
+  diagErrorLogEnableLabel: "Bật ghi nhận lỗi kỹ thuật để hỗ trợ tìm lỗi",
+  diagErrorLogTesterHint:
+    "Tính năng nâng cao dành cho tester (mặc định tắt). Chỉ lưu cục bộ trên máy, tự che đường dẫn người dùng, UID, token, email và URL — không ghi nội dung tin nhắn và không tự gửi ra ngoài.",
+  diagErrorLogDisabledStatus: "Đang tắt ghi nhật ký lỗi.",
+  diagErrorLogEmpty: "Chưa ghi nhận lỗi cục bộ nào.",
+  diagErrorLogSummary: "Đã ghi {bugs} nhóm lỗi phần mềm • {env} sự cố môi trường ({total} lần).",
+  diagErrorLogCopyBtn: "Sao chép báo cáo",
+  diagErrorLogCopiedBtn: "Đã sao chép",
+  diagErrorLogReportBtn: "Báo lỗi GitHub",
+  diagErrorLogClearBtn: "Xóa nhật ký",
+  diagErrorLogShowBtn: "Xem chi tiết",
+  diagErrorLogHideBtn: "Thu gọn",
+  errorBoundaryTitle: "Đã xảy ra lỗi hiển thị",
+  errorBoundaryDesc:
+    "Nếu đã bật Nhật ký lỗi cục bộ (Tester), Teza đã ghi nhận sự cố ẩn danh trên máy để hỗ trợ khắc phục. Bạn có thể tải lại giao diện để tiếp tục sử dụng.",
+  errorBoundaryReloadBtn: "Tải lại Teza",
   folderModalTitle: "Quản lý thư mục hội thoại",
   createFolderBtn: "Tạo thư mục",
   syncTagsBtn: "Đồng bộ thẻ",
@@ -2878,6 +2901,11 @@ export const vi = {
     "Mặc định chỉ lưu mã hóa cục bộ trên PC — không đẩy lên Google Drive để tránh đầy dung lượng Drive.",
   adbSyncGdriveOnHint:
     "Các ảnh/tệp kéo về sẽ được đưa vào hàng đợi đồng bộ lên Google Drive (nếu đã kết nối).",
+  adbSyncStageToTempLabel: "Kéo nhanh vào thư mục tạm trên PC trước (rút điện thoại sớm)",
+  adbSyncStageToTempHint:
+    "Tải cả luồng tar một lần sang ổ đĩa chứa Kho Media rồi mới nhập mã hóa offline và tự xóa tệp tạm. Cần thêm dung lượng trống tạm thời tương đương gói ảnh/tệp đang kéo.",
+  adbSyncRawJxlNote:
+    "Ảnh .jxl từ Android được lưu nguyên bản vào kho mã hóa (không chuyển đổi hàng loạt) và tự giải mã khi hiển thị.",
   adbSyncScanBtn: "Quét & Đối chiếu",
   adbSyncScanningBtn: "Đang quét điện thoại...",
   adbSyncStartBtn: "Kéo {count} mục về PC",
@@ -2886,6 +2914,10 @@ export const vi = {
     "Trên điện thoại có {remoteTotal} tệp Zalo • Khớp {matched} mục chưa có trên PC ({photos} ảnh, {videos} video, {files} tệp • ước tính ~{estMb} MB). Đã có sẵn: {cached}.",
   adbSyncScanNoneMatched:
     "Không có mục nào mới cần kéo trong phạm vi đã chọn (đã có sẵn cục bộ: {cached}).",
+  adbSyncStagingProgress:
+    "Đang kéo nhanh sang thư mục tạm PC: {processed}/{total} • {transferred}",
+  adbSyncImportingProgress:
+    "Đang nhập vào kho mã hóa từ tệp tạm (có thể rút điện thoại): {processed}/{total} • Thành công: {imported} • Lỗi: {failed} • {transferred}",
   adbSyncRunningProgress:
     "Đang kéo {processed}/{total} • Thành công: {imported} • Lỗi: {failed} • {transferred}",
   adbSyncDoneTitle: "Đã hoàn tất đồng bộ từ điện thoại Android",

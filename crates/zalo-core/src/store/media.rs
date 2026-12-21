@@ -40,6 +40,17 @@ pub struct MediaObjectRecord {
     pub cloud_synced_ts: Option<i64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct BulkMediaCommitItem {
+    pub obj: MediaObjectRecord,
+    pub url_hash: String,
+    pub msg_ref: Option<(String, String, String)>,
+    pub original_name: Option<String>,
+    pub cdn_status: i32,
+    pub thumb_url_hash: Option<String>,
+    pub cloud_excluded: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageMediaRecord {
     pub thread_id: String,
@@ -621,6 +632,248 @@ impl MessageStore {
                 "DELETE FROM message_media WHERE thread_id = '__url__' AND url_hash = ?1 AND variant = ?2",
                 params![rec.url_hash, variant],
             )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn commit_media_objects_batch(&self, items: &[BulkMediaCommitItem]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut upsert_obj_stmt = tx.prepare_cached(
+                r#"
+                INSERT INTO media_objects (
+                    sha256, kind, mime, size_bytes, thumb_sha256, width, height, duration_ms,
+                    local_state, local_rel_path, is_encrypted, pin_count, created_ts, last_accessed_ts,
+                    cloud_provider, cloud_file_id, cloud_encrypted, cloud_key_ver, cloud_synced_ts
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                ON CONFLICT(sha256) DO UPDATE SET
+                    kind = CASE WHEN excluded.kind != '' THEN excluded.kind ELSE media_objects.kind END,
+                    mime = CASE
+                        WHEN excluded.mime != '' AND excluded.mime != 'application/octet-stream' THEN excluded.mime
+                        WHEN media_objects.mime != '' THEN media_objects.mime
+                        ELSE excluded.mime
+                    END,
+                    size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE media_objects.size_bytes END,
+                    thumb_sha256 = COALESCE(excluded.thumb_sha256, media_objects.thumb_sha256),
+                    width = COALESCE(excluded.width, media_objects.width),
+                    height = COALESCE(excluded.height, media_objects.height),
+                    duration_ms = COALESCE(excluded.duration_ms, media_objects.duration_ms),
+                    local_state = CASE
+                        WHEN excluded.local_state = 1 THEN 1
+                        ELSE media_objects.local_state
+                    END,
+                    local_rel_path = COALESCE(excluded.local_rel_path, media_objects.local_rel_path),
+                    is_encrypted = CASE
+                        WHEN excluded.local_state = 1 THEN excluded.is_encrypted
+                        ELSE media_objects.is_encrypted
+                    END,
+                    pin_count = MAX(media_objects.pin_count, excluded.pin_count),
+                    last_accessed_ts = MAX(media_objects.last_accessed_ts, excluded.last_accessed_ts),
+                    cloud_provider = COALESCE(excluded.cloud_provider, media_objects.cloud_provider),
+                    cloud_file_id = COALESCE(excluded.cloud_file_id, media_objects.cloud_file_id),
+                    cloud_encrypted = excluded.cloud_encrypted,
+                    cloud_key_ver = MAX(media_objects.cloud_key_ver, excluded.cloud_key_ver),
+                    cloud_synced_ts = COALESCE(excluded.cloud_synced_ts, media_objects.cloud_synced_ts),
+                    cloud_upload_fail_count = CASE
+                        WHEN excluded.local_state = 1 THEN 0
+                        ELSE media_objects.cloud_upload_fail_count
+                    END,
+                    cloud_upload_next_retry_ts = CASE
+                        WHEN excluded.local_state = 1 THEN 0
+                        ELSE media_objects.cloud_upload_next_retry_ts
+                    END
+                "#,
+            )?;
+            let mut link_stmt = tx.prepare_cached(
+                r#"
+                INSERT INTO message_media (
+                    thread_id, msg_id, variant, url_hash, sha256, original_name,
+                    saved_user_path, cdn_status, updated_ts
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(thread_id, msg_id, variant) DO UPDATE SET
+                    url_hash = CASE WHEN excluded.url_hash != '' THEN excluded.url_hash ELSE message_media.url_hash END,
+                    sha256 = COALESCE(excluded.sha256, message_media.sha256),
+                    original_name = COALESCE(excluded.original_name, message_media.original_name),
+                    saved_user_path = COALESCE(excluded.saved_user_path, message_media.saved_user_path),
+                    cdn_status = CASE WHEN excluded.cdn_status != 0 THEN excluded.cdn_status ELSE message_media.cdn_status END,
+                    updated_ts = MAX(message_media.updated_ts, excluded.updated_ts)
+                "#,
+            )?;
+            let mut del_pending_cloud_stmt =
+                tx.prepare_cached("DELETE FROM gdrive_pending_cloud_deletes WHERE sha256 = ?1")?;
+            let mut del_url_placeholder_stmt = tx.prepare_cached(
+                "DELETE FROM message_media WHERE thread_id = '__url__' AND url_hash = ?1 AND variant = ?2",
+            )?;
+            let mut thumb_check_stmt = tx.prepare_cached(
+                "SELECT sha256, url_hash, cdn_status FROM message_media WHERE thread_id = ?1 AND msg_id = ?2 AND variant = 'thumb' LIMIT 1",
+            )?;
+            let mut set_cloud_excl_true_stmt = tx.prepare_cached(
+                "UPDATE media_objects
+                 SET cloud_excluded = 1
+                 WHERE sha256 = ?1
+                   AND (cloud_file_id IS NULL OR cloud_file_id = '')",
+            )?;
+            let mut set_cloud_excl_false_stmt = tx.prepare_cached(
+                "UPDATE media_objects
+                 SET cloud_excluded = 0
+                 WHERE sha256 = ?1",
+            )?;
+
+            for item in items {
+                let obj = &item.obj;
+                let size_i64 = i64::try_from(obj.size_bytes).unwrap_or(i64::MAX);
+                let width_i64 = obj.width.map(i64::from);
+                let height_i64 = obj.height.map(i64::from);
+                let duration_i64 = obj
+                    .duration_ms
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+                upsert_obj_stmt.execute(params![
+                    obj.sha256,
+                    obj.kind,
+                    obj.mime,
+                    size_i64,
+                    obj.thumb_sha256.as_deref(),
+                    width_i64,
+                    height_i64,
+                    duration_i64,
+                    obj.local_state,
+                    obj.local_rel_path.as_deref(),
+                    obj.is_encrypted as i64,
+                    i64::from(obj.pin_count),
+                    obj.created_ts,
+                    obj.last_accessed_ts,
+                    obj.cloud_provider.as_deref(),
+                    obj.cloud_file_id.as_deref(),
+                    obj.cloud_encrypted as i64,
+                    obj.cloud_key_ver,
+                    obj.cloud_synced_ts,
+                ])?;
+
+                let default_variant = if obj.kind.eq_ignore_ascii_case("thumb") {
+                    "thumb"
+                } else {
+                    "primary"
+                };
+                if let Some((ref tid, ref mid, ref raw_variant)) = item.msg_ref {
+                    let variant = if raw_variant.trim().is_empty() {
+                        default_variant
+                    } else {
+                        raw_variant.trim()
+                    };
+                    let mut_ts = super::MessageStore::next_local_mutation_ts_in_tx(&tx)
+                        .unwrap_or_else(|_| obj.last_accessed_ts.max(1));
+                    let aad = message_media_aad(tid, mid, variant);
+                    let enc_orig_name = self
+                        .cipher
+                        .encrypt_opt(&aad, item.original_name.as_deref())?;
+                    let enc_saved_path: Option<Vec<u8>> = None;
+                    link_stmt.execute(params![
+                        tid,
+                        mid,
+                        variant,
+                        item.url_hash,
+                        obj.sha256,
+                        enc_orig_name,
+                        enc_saved_path,
+                        item.cdn_status,
+                        mut_ts,
+                    ])?;
+                    if !obj.sha256.trim().is_empty() {
+                        del_pending_cloud_stmt.execute(params![obj.sha256])?;
+                    }
+                    if tid != "__url__" && !item.url_hash.is_empty() {
+                        del_url_placeholder_stmt.execute(params![item.url_hash, variant])?;
+                    }
+
+                    if let Some(ref thumb_hash) = item.thumb_url_hash {
+                        let t_clean = thumb_hash.trim();
+                        if !t_clean.is_empty()
+                            && t_clean != item.url_hash.as_str()
+                            && obj.mime.trim().to_ascii_lowercase().starts_with("image/")
+                        {
+                            let existing_thumb: Option<(Option<String>, String, i32)> =
+                                thumb_check_stmt
+                                    .query_row(params![tid, mid], |r| {
+                                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                                    })
+                                    .optional()?;
+                            let already_matches = existing_thumb.as_ref().is_some_and(
+                                |(sha_opt, u_hash, cdn_st)| {
+                                    sha_opt.as_deref() == Some(obj.sha256.as_str())
+                                        && u_hash == t_clean
+                                        && (item.cdn_status != MEDIA_CDN_STATUS_EXPIRED
+                                            || *cdn_st == MEDIA_CDN_STATUS_EXPIRED)
+                                },
+                            );
+                            if !already_matches {
+                                let thumb_ts =
+                                    super::MessageStore::next_local_mutation_ts_in_tx(&tx)
+                                        .unwrap_or_else(|_| obj.last_accessed_ts.max(1));
+                                let thumb_cdn_status =
+                                    if item.cdn_status == MEDIA_CDN_STATUS_EXPIRED {
+                                        MEDIA_CDN_STATUS_EXPIRED
+                                    } else {
+                                        MEDIA_CDN_STATUS_OK
+                                    };
+                                let enc_none: Option<Vec<u8>> = None;
+                                link_stmt.execute(params![
+                                    tid,
+                                    mid,
+                                    "thumb",
+                                    t_clean,
+                                    obj.sha256,
+                                    enc_none,
+                                    enc_none,
+                                    thumb_cdn_status,
+                                    thumb_ts,
+                                ])?;
+                                del_pending_cloud_stmt.execute(params![obj.sha256])?;
+                                if tid != "__url__" {
+                                    del_url_placeholder_stmt.execute(params![t_clean, "thumb"])?;
+                                }
+                            }
+                        }
+                    }
+                } else if !item.url_hash.is_empty() {
+                    let mut_ts = super::MessageStore::next_local_mutation_ts_in_tx(&tx)
+                        .unwrap_or_else(|_| obj.last_accessed_ts.max(1));
+                    let aad = message_media_aad("__url__", &item.url_hash, default_variant);
+                    let enc_orig_name = self
+                        .cipher
+                        .encrypt_opt(&aad, item.original_name.as_deref())?;
+                    let enc_saved_path: Option<Vec<u8>> = None;
+                    link_stmt.execute(params![
+                        "__url__",
+                        item.url_hash,
+                        default_variant,
+                        item.url_hash,
+                        obj.sha256,
+                        enc_orig_name,
+                        enc_saved_path,
+                        item.cdn_status,
+                        mut_ts,
+                    ])?;
+                    if !obj.sha256.trim().is_empty() {
+                        del_pending_cloud_stmt.execute(params![obj.sha256])?;
+                    }
+                }
+
+                match item.cloud_excluded {
+                    Some(true) => {
+                        set_cloud_excl_true_stmt.execute(params![obj.sha256])?;
+                    }
+                    Some(false) => {
+                        set_cloud_excl_false_stmt.execute(params![obj.sha256])?;
+                    }
+                    None => {}
+                }
+            }
         }
         tx.commit()?;
         Ok(())

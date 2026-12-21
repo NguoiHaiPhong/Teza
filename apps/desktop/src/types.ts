@@ -2057,12 +2057,13 @@ export interface AdbMediaSyncOptionsDto {
   include_videos?: boolean;
   include_files?: boolean;
   sync_to_gdrive?: boolean;
+  stage_to_temp?: boolean;
   max_items?: number | null;
 }
 
 export interface AdbMediaSyncProgressDto {
   active: boolean;
-  phase: "idle" | "syncing" | "done" | "cancelled" | "error" | string;
+  phase: "idle" | "staging" | "importing" | "syncing" | "done" | "cancelled" | "error" | string;
   serial: string;
   total_matched: number;
   processed: number;
@@ -2081,6 +2082,24 @@ export interface AdbToolsInstallProgressDto {
   downloaded_bytes: number;
   total_bytes: number;
   percent: number;
+}
+
+export interface ErrorLogConfigDto {
+  enabled: boolean;
+}
+
+export interface ErrorLogEntryDto {
+  fingerprint: string;
+  error_class: "bug" | "protocol_drift" | "environment" | "storage_full" | "user_cancelled" | string;
+  component: string;
+  error_code: string;
+  message: string;
+  location: string | null;
+  count: number;
+  first_ts_ms: number;
+  last_ts_ms: number;
+  app_version: string;
+  os: string;
 }
 
 export interface BankAccountItemDto {

@@ -6,6 +6,7 @@ mod clipboard;
 mod commands;
 mod delta;
 pub(crate) mod diag;
+pub(crate) mod error_log;
 mod file_dialog;
 mod lan_presence;
 mod lan_share;
@@ -84,6 +85,7 @@ use runtime::*;
 
 pub fn run() {
     let paths = StoragePaths::resolve_default(None).expect("Failed to resolve storage directory");
+    error_log::install_panic_hook(&paths);
     let autostart_cfg = autostart::bootstrap_on_launch(&paths);
     let launched_via_autostart = autostart::launched_with_autostart_arg(std::env::args());
     let start_hidden_in_tray = launched_via_autostart && autostart_cfg.start_minimized;
@@ -558,6 +560,12 @@ pub fn run() {
             commands::settings::local_api_delete_client,
             commands::settings::local_api_list_audit_logs,
             commands::settings::local_api_clear_audit_logs,
+            commands::settings::error_log_list,
+            commands::settings::error_log_get_config,
+            commands::settings::error_log_set_config,
+            commands::settings::error_log_record_frontend,
+            commands::settings::error_log_clear,
+            commands::settings::error_log_build_report,
             commands::miniapps::miniapp_list_installed,
             commands::miniapps::miniapp_install_local,
             commands::miniapps::miniapp_uninstall,

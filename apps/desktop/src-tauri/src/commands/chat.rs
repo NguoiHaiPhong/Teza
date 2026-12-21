@@ -4546,7 +4546,7 @@ pub(crate) async fn message_forward(
                 "audio" => "voice",
                 _ => "attachment",
             });
-        let (resolved_name, _resolved_ext) = file_dialog::resolve_download_filename_and_ext(
+        let (mut resolved_name, _resolved_ext) = file_dialog::resolve_download_filename_and_ext(
             suggested_name,
             cd_name.as_deref(),
             &effective_url,
@@ -4566,10 +4566,34 @@ pub(crate) async fn message_forward(
         ));
         let tmp_guard = TempFileGuard::new(tmp_path);
 
-        vault
-            .export_to_path(&obj, tmp_guard.path())
+        if effective_mime.eq_ignore_ascii_case("image/jxl")
+            && obj.size_bytes > 0
+            && obj.size_bytes <= 64 * 1024 * 1024
+        {
+            let raw_jxl = vault
+                .read_range(&obj, 0, obj.size_bytes - 1)
+                .await
+                .map_err(|e| format!("Không đọc được ảnh JXL từ kho cục bộ: {e}"))?;
+            let (out_bytes, out_mime) = tokio::task::spawn_blocking(move || {
+                zalo_core::sync2_media::transcode_jxl_bytes_to_webview_image(&raw_jxl)
+            })
             .await
-            .map_err(|e| format!("Không xuất được phương tiện từ kho cục bộ: {e}"))?;
+            .map_err(|e| format!("Tác vụ chuyển đổi ảnh JXL bị hủy: {e}"))?
+            .map_err(|e| format!("Không chuyển đổi được ảnh JXL để chuyển tiếp: {e}"))?;
+            tokio::fs::write(tmp_guard.path(), &out_bytes)
+                .await
+                .map_err(|e| format!("Không ghi được ảnh tạm chuyển tiếp: {e}"))?;
+            if let Some(clean_name) =
+                zalo_core::sync2_media::rewrite_jxl_display_name(Some(&resolved_name), out_mime)
+            {
+                resolved_name = clean_name;
+            }
+        } else {
+            vault
+                .export_to_path(&obj, tmp_guard.path())
+                .await
+                .map_err(|e| format!("Không xuất được phương tiện từ kho cục bộ: {e}"))?;
+        }
 
         let is_photo_or_gif = matches!(
             mt_lower.as_str(),

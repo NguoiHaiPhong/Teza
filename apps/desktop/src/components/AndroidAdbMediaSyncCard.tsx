@@ -24,6 +24,7 @@ import type {
 } from "../types";
 
 const ADB_SYNC_GDRIVE_PREF_KEY = "teza.adb.syncToGdrive.v1";
+const ADB_STAGE_TO_TEMP_PREF_KEY = "teza.adb.stageToTemp.v1";
 
 function formatTransferBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -43,6 +44,21 @@ function readSyncGdrivePref(): boolean {
 function writeSyncGdrivePref(val: boolean): void {
   try {
     localStorage.setItem(ADB_SYNC_GDRIVE_PREF_KEY, val ? "1" : "0");
+  } catch {
+  }
+}
+
+function readStageToTempPref(): boolean {
+  try {
+    return localStorage.getItem(ADB_STAGE_TO_TEMP_PREF_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeStageToTempPref(val: boolean): void {
+  try {
+    localStorage.setItem(ADB_STAGE_TO_TEMP_PREF_KEY, val ? "1" : "0");
   } catch {
   }
 }
@@ -76,6 +92,7 @@ export default function AndroidAdbMediaSyncCard({ onSyncCompleted }: Props) {
   const [includeVideos, setIncludeVideos] = useState(true);
   const [includeFiles, setIncludeFiles] = useState(true);
   const [syncToGdrive, setSyncToGdrive] = useState<boolean>(() => readSyncGdrivePref());
+  const [stageToTemp, setStageToTemp] = useState<boolean>(() => readStageToTempPref());
 
   const [scanning, setScanning] = useState(false);
   const [scanSummary, setScanSummary] = useState<AdbScanSummaryDto | null>(null);
@@ -102,7 +119,10 @@ export default function AndroidAdbMediaSyncCard({ onSyncCompleted }: Props) {
       if (!mountedRef.current) return;
       setEnvStatus(st);
       const readyDevs = st.devices.filter((d) => d.state === "device");
+      const zaloDevs = readyDevs.filter((d) => d.zalo_accessible);
       setSelectedSerial((prev) => {
+        if (prev && zaloDevs.some((d) => d.serial === prev)) return prev;
+        if (zaloDevs[0]) return zaloDevs[0].serial;
         if (prev && readyDevs.some((d) => d.serial === prev)) return prev;
         return readyDevs[0]?.serial ?? st.devices[0]?.serial ?? "";
       });
@@ -183,8 +203,9 @@ export default function AndroidAdbMediaSyncCard({ onSyncCompleted }: Props) {
       if (!mountedRef.current) return;
       setEnvStatus(st);
       const readyDevs = st.devices.filter((d) => d.state === "device");
-      if (readyDevs[0]) {
-        setSelectedSerial(readyDevs[0].serial);
+      const preferredDev = readyDevs.find((d) => d.zalo_accessible) ?? readyDevs[0];
+      if (preferredDev) {
+        setSelectedSerial(preferredDev.serial);
       }
     } catch (err) {
       if (mountedRef.current) {
@@ -251,6 +272,7 @@ export default function AndroidAdbMediaSyncCard({ onSyncCompleted }: Props) {
         include_videos: includeVideos,
         include_files: includeFiles,
         sync_to_gdrive: syncToGdrive,
+        stage_to_temp: stageToTemp,
       });
       if (mountedRef.current) {
         setSyncProg(st);
@@ -290,6 +312,11 @@ export default function AndroidAdbMediaSyncCard({ onSyncCompleted }: Props) {
   const handleToggleGdrive = (checked: boolean) => {
     setSyncToGdrive(checked);
     writeSyncGdrivePref(checked);
+  };
+
+  const handleToggleStageToTemp = (checked: boolean) => {
+    setStageToTemp(checked);
+    writeStageToTempPref(checked);
   };
 
   const handleChangeScope = (days: number | null) => {
@@ -593,12 +620,32 @@ export default function AndroidAdbMediaSyncCard({ onSyncCompleted }: Props) {
               )}
 
               <div
-                className="rounded-lg px-2.5 py-2 text-[11.5px]"
+                className="space-y-2 rounded-lg px-2.5 py-2 text-[11.5px]"
                 style={{
                   background: "var(--bg-sidebar)",
                   border: "1px solid var(--border-subtle)",
                 }}
               >
+                <label className="flex cursor-pointer items-start gap-2">
+                  <input
+                    type="checkbox"
+                    data-testid="adb-sync-stage-temp-toggle"
+                    checked={stageToTemp}
+                    disabled={isSyncing}
+                    onChange={(e) => handleToggleStageToTemp(e.target.checked)}
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
+                  />
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-1.5 font-medium" style={{ color: "var(--text-primary)" }}>
+                      <HardDriveDownload className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                      <span>{t("adbSyncStageToTempLabel")}</span>
+                    </div>
+                    <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      {t("adbSyncStageToTempHint")}
+                    </div>
+                  </div>
+                </label>
+
                 <label className="flex cursor-pointer items-start gap-2">
                   <input
                     type="checkbox"
@@ -618,6 +665,10 @@ export default function AndroidAdbMediaSyncCard({ onSyncCompleted }: Props) {
                     </div>
                   </div>
                 </label>
+
+                <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  {t("adbSyncRawJxlNote")}
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -746,13 +797,27 @@ export default function AndroidAdbMediaSyncCard({ onSyncCompleted }: Props) {
           <div className="flex items-center justify-between gap-2 text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
             <span className="flex items-center gap-1.5">
               <Loader2 className="h-3.5 w-3.5 animate-spin" style={{ color: "var(--accent)" }} />
-              {t("adbSyncRunningProgress", {
-                processed: syncProg.processed.toLocaleString(),
-                total: syncProg.total_matched.toLocaleString(),
-                imported: syncProg.imported.toLocaleString(),
-                failed: syncProg.failed.toLocaleString(),
-                transferred: formatTransferBytes(syncProg.bytes_transferred),
-              })}
+              {syncProg.phase === "staging"
+                ? t("adbSyncStagingProgress", {
+                    processed: syncProg.processed.toLocaleString(),
+                    total: syncProg.total_matched.toLocaleString(),
+                    transferred: formatTransferBytes(syncProg.bytes_transferred),
+                  })
+                : syncProg.phase === "importing"
+                  ? t("adbSyncImportingProgress", {
+                      processed: syncProg.processed.toLocaleString(),
+                      total: syncProg.total_matched.toLocaleString(),
+                      imported: syncProg.imported.toLocaleString(),
+                      failed: syncProg.failed.toLocaleString(),
+                      transferred: formatTransferBytes(syncProg.bytes_transferred),
+                    })
+                  : t("adbSyncRunningProgress", {
+                      processed: syncProg.processed.toLocaleString(),
+                      total: syncProg.total_matched.toLocaleString(),
+                      imported: syncProg.imported.toLocaleString(),
+                      failed: syncProg.failed.toLocaleString(),
+                      transferred: formatTransferBytes(syncProg.bytes_transferred),
+                    })}
             </span>
             <span className="font-semibold" style={{ color: "var(--accent)" }}>
               {syncPct}%

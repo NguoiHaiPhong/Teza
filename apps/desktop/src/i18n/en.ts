@@ -583,6 +583,29 @@ export const en: Record<TranslationKey, string> = {
   updateFinishingRestart: "Finishing installation and restarting...",
   updateInstallingBtn: "Installing...",
   updateInstallRestartBtn: "Update & Restart",
+  updateWhatsNewHeading: "What's new in this update",
+  updateNoReleaseNotes: "This release includes stability improvements and bug fixes.",
+  whatsNewModalTitle: "Updated to Teza v{version}",
+  whatsNewModalSubtitle: "Summary of new features and fixes",
+  whatsNewGotItBtn: "Got it",
+  diagErrorLogTitle: "Local Anonymous Error Log",
+  diagErrorLogTesterBadge: "Tester",
+  diagErrorLogEnableLabel: "Enable technical error logging to help find bugs",
+  diagErrorLogTesterHint:
+    "Advanced tester option (off by default). Stored locally only; automatically redacts user paths, UIDs, tokens, emails, and URL queries — never stores chat content and never uploads automatically.",
+  diagErrorLogDisabledStatus: "Error logging is turned off.",
+  diagErrorLogEmpty: "No local errors recorded yet.",
+  diagErrorLogSummary: "Recorded {bugs} bug group(s) • {env} environment event(s) ({total} total).",
+  diagErrorLogCopyBtn: "Copy report",
+  diagErrorLogCopiedBtn: "Copied",
+  diagErrorLogReportBtn: "Report on GitHub",
+  diagErrorLogClearBtn: "Clear log",
+  diagErrorLogShowBtn: "View details",
+  diagErrorLogHideBtn: "Collapse",
+  errorBoundaryTitle: "Display error occurred",
+  errorBoundaryDesc:
+    "If Local Error Log (Tester) is enabled, Teza recorded an anonymized entry locally to help diagnose the issue. Reload the interface to continue.",
+  errorBoundaryReloadBtn: "Reload Teza",
   folderModalTitle: "Manage Conversation Folders",
   createFolderBtn: "New folder",
   syncTagsBtn: "Sync tags",
@@ -2882,6 +2905,11 @@ export const en: Record<TranslationKey, string> = {
     "Default: store locally encrypted on this PC only — excluded from Google Drive uploads to save Drive quota.",
   adbSyncGdriveOnHint:
     "Imported items will be queued for Google Drive sync (when Drive is connected).",
+  adbSyncStageToTempLabel: "Fast-stage to a temp folder on PC first (unplug phone sooner)",
+  adbSyncStageToTempHint:
+    "Streams a single tar archive into a temp folder on the Media Vault drive, then encrypts offline and deletes the temp files automatically. Requires extra free disk space temporarily.",
+  adbSyncRawJxlNote:
+    "Android .jxl photos are stored natively in the encrypted vault (no bulk transcoding) and decoded on demand for display.",
   adbSyncScanBtn: "Scan & Match",
   adbSyncScanningBtn: "Scanning phone...",
   adbSyncStartBtn: "Pull {count} item(s) to PC",
@@ -2890,6 +2918,10 @@ export const en: Record<TranslationKey, string> = {
     "Found {remoteTotal} Zalo files on phone • Matched {matched} missing item(s) ({photos} photos, {videos} videos, {files} files • est. ~{estMb} MB). Already local: {cached}.",
   adbSyncScanNoneMatched:
     "No missing media matched in the selected scope (already cached locally: {cached}).",
+  adbSyncStagingProgress:
+    "Fast-staging to PC temp folder: {processed}/{total} • {transferred}",
+  adbSyncImportingProgress:
+    "Importing from temp folder (safe to unplug phone): {processed}/{total} • Imported: {imported} • Failed: {failed} • {transferred}",
   adbSyncRunningProgress:
     "Pulling {processed}/{total} • Imported: {imported} • Failed: {failed} • {transferred}",
   adbSyncDoneTitle: "Android ADB media sync completed",

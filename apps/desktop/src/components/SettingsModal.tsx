@@ -55,6 +55,7 @@ import {
   Zap,
 } from "lucide-react";
 import { bridge } from "../bridge";
+import { ErrorDiagnosticsCard } from "./ErrorDiagnosticsCard";
 import { UI_LANGUAGE_OPTIONS, useI18n, type TranslationKey } from "../i18n";
 import {
   DEFAULT_CAPTURE_HIDE_HOTKEY,
@@ -5843,6 +5844,7 @@ export function SettingsModal({
                         {availableUpdate ? t("updateNowBtn") : t("checkBtn")}
                       </button>
                     </div>
+                    <ErrorDiagnosticsCard appVersion={appVersion || "0.6.1"} />
                   </div>
                 </section>
 

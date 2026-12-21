@@ -1,8 +1,15 @@
 import React, { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
 import { I18nProvider } from "./i18n";
+import { bridge } from "./bridge";
+import { AppErrorBoundary } from "./components/AppErrorBoundary";
+import { installFrontendErrorCapture } from "./utils/errorLog";
 import { parsePopoutWindowParams } from "./utils/popoutWindow";
 import "./styles.css";
+
+installFrontendErrorCapture((entry) => {
+  void bridge.recordFrontendError(entry);
+});
 
 const MainAppShell = lazy(async () => {
   const [{ default: App }, { EmojiStyleProvider }] = await Promise.all([
@@ -56,10 +63,12 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
         ) : view === "pin" ? (
           <PinnedCaptureWindow />
         ) : (
-          <MainAppShell
-            popoutThreadId={popoutParams?.threadId ?? null}
-            popoutTitleHint={popoutParams?.titleHint ?? ""}
-          />
+          <AppErrorBoundary>
+            <MainAppShell
+              popoutThreadId={popoutParams?.threadId ?? null}
+              popoutTitleHint={popoutParams?.titleHint ?? ""}
+            />
+          </AppErrorBoundary>
         )}
       </Suspense>
     </I18nProvider>

@@ -583,6 +583,29 @@ export const ko: Record<TranslationKey, string> = {
   updateFinishingRestart: "설치를 마무리하고 재시작하는 중...",
   updateInstallingBtn: "설치 중...",
   updateInstallRestartBtn: "업데이트 및 재시작",
+  updateWhatsNewHeading: "이번 업데이트의 새로운 기능",
+  updateNoReleaseNotes: "이 릴리스에는 안정성 개선 및 버그 수정이 포함되어 있습니다.",
+  whatsNewModalTitle: "Teza v{version}(으)로 업데이트됨",
+  whatsNewModalSubtitle: "새로운 기능 및 수정 사항 요약",
+  whatsNewGotItBtn: "확인",
+  diagErrorLogTitle: "로컬 익명 오류 로그",
+  diagErrorLogTesterBadge: "Tester",
+  diagErrorLogEnableLabel: "버그 발견을 돕기 위해 기술 오류 로그 기록 켜기",
+  diagErrorLogTesterHint:
+    "테스터용 고급 옵션입니다(기본값: 끔). 이 PC에만 로컬로 저장되며 사용자 경로, UID, 토큰, 이메일, URL 쿼리를 자동으로 가립니다. 대화 내용은 저장하지 않으며 외부로 자동 전송하지 않습니다.",
+  diagErrorLogDisabledStatus: "오류 로그 기록이 꺼져 있습니다.",
+  diagErrorLogEmpty: "아직 기록된 로컬 오류가 없습니다.",
+  diagErrorLogSummary: "소프트웨어 오류 그룹 {bugs}개 • 환경 이벤트 {env}개 (총 {total}회).",
+  diagErrorLogCopyBtn: "보고서 복사",
+  diagErrorLogCopiedBtn: "복사됨",
+  diagErrorLogReportBtn: "GitHub 오류 제보",
+  diagErrorLogClearBtn: "로그 지우기",
+  diagErrorLogShowBtn: "상세 보기",
+  diagErrorLogHideBtn: "접기",
+  errorBoundaryTitle: "화면 표시 오류가 발생했습니다",
+  errorBoundaryDesc:
+    "로컬 오류 로그(Tester)가 켜져 있으면 문제 해결을 위해 익명 오류가 로컬에 기록됩니다. 계속하려면 화면을 다시 불러오세요.",
+  errorBoundaryReloadBtn: "Teza 다시 불러오기",
   folderModalTitle: "대화 폴더 관리",
   createFolderBtn: "폴더 만들기",
   syncTagsBtn: "태그 동기화",
@@ -2883,6 +2906,11 @@ export const ko: Record<TranslationKey, string> = {
     "기본값: PC 로컬 암호화 보관함에만 저장하며 Google Drive 용량 절약을 위해 업로드에서 제외합니다.",
   adbSyncGdriveOnHint:
     "가져온 항목이 Google Drive 동기화 대기열에 추가됩니다 (연결된 경우).",
+  adbSyncStageToTempLabel: "PC 임시 폴더로 먼저 빠르게 복사 (휴대폰 먼저 분리 가능)",
+  adbSyncStageToTempHint:
+    "단일 tar 스트림으로 보관함 드라이브의 임시 폴더에 먼저 복사한 뒤 오프라인으로 암호화 저장하고 임시 파일을 자동 삭제합니다. 추가 여유 공간이 일시적으로 필요합니다.",
+  adbSyncRawJxlNote:
+    "Android .jxl 사진은 일괄 변환 없이 원본 그대로 암호화 보관하며 표시할 때 즉시 디코딩합니다.",
   adbSyncScanBtn: "스캔 및 매칭",
   adbSyncScanningBtn: "휴대폰 스캔 중...",
   adbSyncStartBtn: "{count}개 항목 PC로 가져오기",
@@ -2891,6 +2919,10 @@ export const ko: Record<TranslationKey, string> = {
     "휴대폰 Zalo 파일 {remoteTotal}개 • PC에 없는 {matched}개 매칭 (사진 {photos}, 동영상 {videos}, 파일 {files} • 예상 ~{estMb} MB). 이미 보관됨: {cached}.",
   adbSyncScanNoneMatched:
     "선택한 범위에 새로 가져올 항목이 없습니다 (로컬 보관됨: {cached}).",
+  adbSyncStagingProgress:
+    "PC 임시 폴더로 빠르게 복사 중: {processed}/{total} • {transferred}",
+  adbSyncImportingProgress:
+    "임시 폴더에서 암호화 보관 중 (휴대폰 분리 가능): {processed}/{total} • 완료: {imported} • 실패: {failed} • {transferred}",
   adbSyncRunningProgress:
     "가져오는 중 {processed}/{total} • 완료: {imported} • 실패: {failed} • {transferred}",
   adbSyncDoneTitle: "Android ADB 미디어 동기화 완료",

@@ -6,6 +6,8 @@ import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
 import type { AppUpdateInfo } from "../types";
 import { isImeComposingEvent } from "../utils/searchNormalize";
+import { clearPendingWhatsNew, formatReleaseDate, savePendingWhatsNew } from "../utils/releaseNotes";
+import { ReleaseNotesView } from "./ReleaseNotesView";
 
 export interface UpdateInstallProgress {
   downloadedBytes: number;
@@ -45,7 +47,7 @@ export function UpdateModal({
   onCheckNow,
   onClose,
 }: Props) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [localInstalling, setLocalInstalling] = useState(false);
   const [localInstallError, setLocalInstallError] = useState<string | null>(null);
   const [localDownloadedBytes, setLocalDownloadedBytes] = useState(0);
@@ -127,9 +129,11 @@ export function UpdateModal({
           }
         },
       );
+      savePendingWhatsNew(availableUpdate);
       await bridge.installAppUpdate();
       await relaunch();
     } catch (err) {
+      clearPendingWhatsNew();
       if (mountedRef.current) {
         setLocalInstallError(String(err));
         setLocalInstalling(false);
@@ -148,7 +152,7 @@ export function UpdateModal({
         role="dialog"
         aria-modal="true"
         aria-label={t("updateModalTitle")}
-        className="w-full max-w-md overflow-hidden rounded-2xl shadow-2xl"
+        className="w-full max-w-lg overflow-hidden rounded-2xl shadow-2xl"
         style={{
           background: "var(--bg-sidebar)",
           border: "1px solid var(--border-subtle)",
@@ -186,24 +190,49 @@ export function UpdateModal({
 
           {availableUpdate ? (
             <div
-              className="space-y-2 rounded-xl p-4"
+              className="space-y-3 rounded-xl p-4"
               style={{
                 background: "var(--accent-soft)",
                 border: "1px solid var(--accent)",
               }}
             >
-              <div className="flex items-center gap-2 text-[15px] font-semibold" style={{ color: "var(--accent)" }}>
-                <Sparkles className="h-4 w-4" />
-                <span>{t("newVersionReady", { version: availableUpdate.version })}</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[15px] font-semibold" style={{ color: "var(--accent)" }}>
+                  <Sparkles className="h-4 w-4 shrink-0" />
+                  <span>{t("newVersionReady", { version: availableUpdate.version })}</span>
+                </div>
+                {formatReleaseDate(availableUpdate.date, lang) && (
+                  <span
+                    className="rounded-full px-2 py-0.5 text-[11px] font-medium"
+                    style={{
+                      background: "var(--bg-surface)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    {formatReleaseDate(availableUpdate.date, lang)}
+                  </span>
+                )}
               </div>
-              {availableUpdate.body && (
-                <p
-                  className="max-h-36 overflow-y-auto whitespace-pre-wrap text-[13px] leading-relaxed"
-                  style={{ color: "var(--text-primary)" }}
+              <div className="space-y-1.5">
+                <div
+                  className="text-[11.5px] font-semibold uppercase tracking-wide"
+                  style={{ color: "var(--text-secondary)" }}
                 >
-                  {availableUpdate.body}
-                </p>
-              )}
+                  {t("updateWhatsNewHeading")}
+                </div>
+                <div
+                  className="max-h-72 overflow-y-auto rounded-lg p-3"
+                  style={{
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <ReleaseNotesView
+                    body={availableUpdate.body}
+                    emptyText={t("updateNoReleaseNotes")}
+                  />
+                </div>
+              </div>
             </div>
           ) : (
             <div
@@ -255,7 +284,7 @@ export function UpdateModal({
             </div>
           )}
 
-          <div className="flex justify-end gap-2 pt-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <button
               type="button"
               disabled={checking || effectiveInstalling}
@@ -269,17 +298,34 @@ export function UpdateModal({
               <RefreshCw className={`h-4 w-4 ${checking ? "animate-spin" : ""}`} />
               <span>{t("checkBtn")}</span>
             </button>
-            {availableUpdate && (
-              <button
-                type="button"
-                disabled={effectiveInstalling}
-                onClick={() => void handleInstall()}
-                className="tf-btn flex items-center gap-1.5 rounded-xl px-4 py-2 text-[14px] font-semibold disabled:opacity-60"
-              >
-                <ArrowDownToLine className="h-4 w-4" />
-                <span>{effectiveInstalling ? t("updateInstallingBtn") : t("updateInstallRestartBtn")}</span>
-              </button>
-            )}
+            <div className="flex items-center gap-2">
+              {availableUpdate && (
+                <button
+                  type="button"
+                  disabled={effectiveInstalling}
+                  onClick={handleRequestClose}
+                  className="rounded-xl px-3.5 py-2 text-[14px] font-medium disabled:opacity-55"
+                  style={{
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  {t("updateLaterTitle")}
+                </button>
+              )}
+              {availableUpdate && (
+                <button
+                  type="button"
+                  disabled={effectiveInstalling}
+                  onClick={() => void handleInstall()}
+                  className="tf-btn flex items-center gap-1.5 rounded-xl px-4 py-2 text-[14px] font-semibold disabled:opacity-60"
+                >
+                  <ArrowDownToLine className="h-4 w-4" />
+                  <span>{effectiveInstalling ? t("updateInstallingBtn") : t("updateInstallRestartBtn")}</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>

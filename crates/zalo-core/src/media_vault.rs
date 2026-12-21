@@ -826,6 +826,7 @@ impl ChunkedAeadFile {
             dst_file,
             key,
             sha256_bytes,
+            true,
         );
         if res.is_err() {
             let _ = std::fs::remove_file(dst_path);
@@ -839,6 +840,16 @@ impl ChunkedAeadFile {
         key: &[u8; 32],
         sha256_bytes: &[u8; 32],
     ) -> Result<u64> {
+        Self::encrypt_bytes_to_file_opt(bytes, dst_path, key, sha256_bytes, true)
+    }
+
+    pub fn encrypt_bytes_to_file_opt(
+        bytes: &[u8],
+        dst_path: &Path,
+        key: &[u8; 32],
+        sha256_bytes: &[u8; 32],
+        sync_file: bool,
+    ) -> Result<u64> {
         let mut cursor = std::io::Cursor::new(bytes);
         let dst_file = Self::open_private_write(dst_path)?;
         let res = Self::encrypt_reader_to_file(
@@ -847,6 +858,7 @@ impl ChunkedAeadFile {
             dst_file,
             key,
             sha256_bytes,
+            sync_file,
         );
         if res.is_err() {
             let _ = std::fs::remove_file(dst_path);
@@ -860,6 +872,7 @@ impl ChunkedAeadFile {
         dst_file: File,
         key: &[u8; 32],
         sha256_bytes: &[u8; 32],
+        sync_file: bool,
     ) -> Result<u64> {
         let cipher = Aes256Gcm::new_from_slice(key).expect("32-byte AES-256 key");
         let chunk_size = Self::DEFAULT_CHUNK_SIZE;
@@ -911,7 +924,9 @@ impl ChunkedAeadFile {
         }
 
         writer.flush()?;
-        writer.get_ref().sync_all()?;
+        if sync_file {
+            writer.get_ref().sync_all()?;
+        }
         Ok(plain_len)
     }
 
@@ -2735,6 +2750,112 @@ impl MediaVault {
             None,
         )
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stage_bulk_relinked_bytes(
+        &self,
+        bytes: Vec<u8>,
+        kind: &str,
+        mime: &str,
+        url_opt: Option<&str>,
+        original_name: Option<&str>,
+        msg_ref: Option<(&str, &str)>,
+        cdn_expired: bool,
+        thumb_url: Option<&str>,
+        cloud_excluded: Option<bool>,
+    ) -> Result<crate::store::BulkMediaCommitItem> {
+        let effective_mime = if is_generic_mime(mime) {
+            let probe = slice_head_and_tail_probe(&bytes);
+            resolve_effective_mime_from_probe(mime, &probe, original_name, url_opt)
+        } else {
+            mime.trim().to_string()
+        };
+
+        let digest = Sha256::digest(&bytes);
+        let mut sha256_bytes = [0u8; 32];
+        sha256_bytes.copy_from_slice(&digest);
+        let sha256_hex = encode_hex_lower(&sha256_bytes);
+        let size_bytes = bytes.len() as u64;
+        let encrypt = self.config().encrypt_at_rest;
+        let rel = build_rel_path(kind, &sha256_hex, encrypt);
+        let final_path = self.resolve_blob_path(&rel)?;
+
+        let already_on_disk = tokio::fs::metadata(&final_path)
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() > 0);
+        if !already_on_disk {
+            let stage_path = self.next_tmp_path("stage", if encrypt { "enc" } else { "bin" });
+            let key = self.key.clone();
+            let final_owned = final_path.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                if encrypt {
+                    ChunkedAeadFile::encrypt_bytes_to_file_opt(
+                        &bytes,
+                        &stage_path,
+                        key.as_bytes(),
+                        &sha256_bytes,
+                        false,
+                    )?;
+                } else {
+                    if let Some(parent) = stage_path.parent() {
+                        data_dir::ensure_private_dir(parent)?;
+                    }
+                    let mut f = ChunkedAeadFile::open_private_write(&stage_path)?;
+                    f.write_all(&bytes)?;
+                    f.flush()?;
+                }
+                finalize_staged_blob(&stage_path, &final_owned)
+            })
+            .await
+            .context("Tác vụ lưu media bị hủy")??;
+        }
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let default_variant = Self::default_variant_for_kind(kind);
+        let cdn_status = if cdn_expired {
+            MEDIA_CDN_STATUS_EXPIRED
+        } else if url_opt.is_some() {
+            MEDIA_CDN_STATUS_OK
+        } else {
+            MEDIA_CDN_STATUS_UNKNOWN
+        };
+        let url_hash = url_opt.map(Self::sha256_url).unwrap_or_default();
+        let thumb_url_hash = thumb_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && url_opt.map(str::trim) != Some(*s))
+            .map(Self::sha256_url)
+            .filter(|h| !h.is_empty());
+
+        Ok(crate::store::BulkMediaCommitItem {
+            obj: MediaObjectRecord {
+                sha256: sha256_hex,
+                kind: kind.to_string(),
+                mime: effective_mime,
+                size_bytes,
+                thumb_sha256: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                local_state: MEDIA_LOCAL_STATE_LOCAL,
+                local_rel_path: Some(rel),
+                is_encrypted: encrypt,
+                pin_count: 0,
+                created_ts: now,
+                last_accessed_ts: now,
+                cloud_provider: None,
+                cloud_file_id: None,
+                cloud_encrypted: true,
+                cloud_key_ver: 1,
+                cloud_synced_ts: None,
+            },
+            url_hash,
+            msg_ref: msg_ref.map(|(t, m)| (t.to_string(), m.to_string(), default_variant.to_string())),
+            original_name: original_name.map(str::to_string),
+            cdn_status,
+            thumb_url_hash,
+            cloud_excluded,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

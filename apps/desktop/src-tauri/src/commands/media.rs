@@ -1176,24 +1176,110 @@ pub(crate) async fn save_remote_file(
             ts_ms: img_ctx_owned.msg_ts_ms.or_else(|| Some(chrono_now_ms())),
             same_second_index: img_ctx_owned.same_second_index,
         };
-        let (resolved_name, resolved_ext) = file_dialog::resolve_image_download_filename_and_ext(
-            &suggested_name,
-            cd_name.as_deref(),
-            &effective_url,
-            &effective_url,
-            &obj.mime,
-            &probe_bytes,
-            &naming_ctx,
-        );
-        (
-            SaveSource::VaultObject {
-                vault,
-                obj: Box::new(obj),
-            },
-            total,
-            resolved_name,
-            resolved_ext,
-        )
+        let is_jxl_photo = obj.mime.eq_ignore_ascii_case("image/jxl")
+            && !obj.kind.eq_ignore_ascii_case("file")
+            && total > 0
+            && total <= 64 * 1024 * 1024;
+        if is_jxl_photo {
+            if let Ok(raw_jxl) = vault.read_range(&obj, 0, total - 1).await {
+                if let Ok(Ok((out_bytes, out_mime))) = tokio::task::spawn_blocking(move || {
+                    zalo_core::sync2_media::transcode_jxl_bytes_to_webview_image(&raw_jxl)
+                })
+                .await
+                {
+                    let out_len = out_bytes.len() as u64;
+                    let out_probe = &out_bytes[..out_bytes.len().min(64)];
+                    let (resolved_name, resolved_ext) =
+                        file_dialog::resolve_image_download_filename_and_ext(
+                            &suggested_name,
+                            cd_name.as_deref(),
+                            &effective_url,
+                            &effective_url,
+                            out_mime,
+                            out_probe,
+                            &naming_ctx,
+                        );
+                    let final_name = zalo_core::sync2_media::rewrite_jxl_display_name(
+                        Some(&resolved_name),
+                        out_mime,
+                    )
+                    .unwrap_or(resolved_name);
+                    let final_ext = if out_mime == "image/png" {
+                        Some("png".to_string())
+                    } else if out_mime == "image/jpeg" {
+                        Some("jpg".to_string())
+                    } else {
+                        resolved_ext
+                    };
+                    (
+                        SaveSource::InlineData(out_bytes),
+                        out_len,
+                        final_name,
+                        final_ext,
+                    )
+                } else {
+                    let (resolved_name, resolved_ext) =
+                        file_dialog::resolve_image_download_filename_and_ext(
+                            &suggested_name,
+                            cd_name.as_deref(),
+                            &effective_url,
+                            &effective_url,
+                            &obj.mime,
+                            &probe_bytes,
+                            &naming_ctx,
+                        );
+                    (
+                        SaveSource::VaultObject {
+                            vault,
+                            obj: Box::new(obj),
+                        },
+                        total,
+                        resolved_name,
+                        resolved_ext,
+                    )
+                }
+            } else {
+                let (resolved_name, resolved_ext) =
+                    file_dialog::resolve_image_download_filename_and_ext(
+                        &suggested_name,
+                        cd_name.as_deref(),
+                        &effective_url,
+                        &effective_url,
+                        &obj.mime,
+                        &probe_bytes,
+                        &naming_ctx,
+                    );
+                (
+                    SaveSource::VaultObject {
+                        vault,
+                        obj: Box::new(obj),
+                    },
+                    total,
+                    resolved_name,
+                    resolved_ext,
+                )
+            }
+        } else {
+            let (resolved_name, resolved_ext) =
+                file_dialog::resolve_image_download_filename_and_ext(
+                    &suggested_name,
+                    cd_name.as_deref(),
+                    &effective_url,
+                    &effective_url,
+                    &obj.mime,
+                    &probe_bytes,
+                    &naming_ctx,
+                );
+            (
+                SaveSource::VaultObject {
+                    vault,
+                    obj: Box::new(obj),
+                },
+                total,
+                resolved_name,
+                resolved_ext,
+            )
+        }
     };
 
     emit_download_progress(
@@ -1478,25 +1564,72 @@ pub(crate) async fn save_remote_files_batch(
                             .await
                             {
                                 Ok(obj) => {
-                                    let final_name =
-                                        append_mime_ext_if_missing(&safe_base_name, &obj.mime);
-                                    let target = allocate_unique_batch_path(
-                                        &dir,
-                                        &final_name,
-                                        &mut reserved,
-                                    );
-                                    vault
-                                        .export_to_path(&obj, &target)
-                                        .await
-                                        .map_err(|e| {
-                                            format!("Không xuất được tệp từ kho cục bộ: {e}")
-                                        })?;
-                                    let saved_name = target
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or(&final_name)
-                                        .to_string();
-                                    Ok((target, saved_name))
+                                    let decoded_jxl = if obj.mime.eq_ignore_ascii_case("image/jxl")
+                                        && !obj.kind.eq_ignore_ascii_case("file")
+                                        && obj.size_bytes > 0
+                                        && obj.size_bytes <= 64 * 1024 * 1024
+                                    {
+                                        if let Ok(raw_jxl) =
+                                            vault.read_range(&obj, 0, obj.size_bytes - 1).await
+                                        {
+                                            tokio::task::spawn_blocking(move || {
+                                                zalo_core::sync2_media::transcode_jxl_bytes_to_webview_image(
+                                                    &raw_jxl,
+                                                )
+                                            })
+                                            .await
+                                            .ok()
+                                            .and_then(Result::ok)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((out_bytes, out_mime)) = decoded_jxl {
+                                        let rewritten =
+                                            zalo_core::sync2_media::rewrite_jxl_display_name(
+                                                Some(&safe_base_name),
+                                                out_mime,
+                                            )
+                                            .unwrap_or_else(|| safe_base_name.clone());
+                                        let final_name =
+                                            append_mime_ext_if_missing(&rewritten, out_mime);
+                                        let target = allocate_unique_batch_path(
+                                            &dir,
+                                            &final_name,
+                                            &mut reserved,
+                                        );
+                                        tokio::fs::write(&target, &out_bytes)
+                                            .await
+                                            .map_err(|e| format!("Không ghi được ảnh đã giải mã: {e}"))?;
+                                        let saved_name = target
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or(&final_name)
+                                            .to_string();
+                                        Ok((target, saved_name))
+                                    } else {
+                                        let final_name =
+                                            append_mime_ext_if_missing(&safe_base_name, &obj.mime);
+                                        let target = allocate_unique_batch_path(
+                                            &dir,
+                                            &final_name,
+                                            &mut reserved,
+                                        );
+                                        vault
+                                            .export_to_path(&obj, &target)
+                                            .await
+                                            .map_err(|e| {
+                                                format!("Không xuất được tệp từ kho cục bộ: {e}")
+                                            })?;
+                                        let saved_name = target
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or(&final_name)
+                                            .to_string();
+                                        Ok((target, saved_name))
+                                    }
                                 }
                                 Err(e) => Err(e.to_string()),
                             }
