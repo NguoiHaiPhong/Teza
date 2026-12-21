@@ -1,6 +1,10 @@
 import {
   Suspense,
   lazy,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
   type Dispatch,
   type MutableRefObject,
   type RefObject,
@@ -12,6 +16,7 @@ import {
   ArrowLeft,
   Bell,
   BellOff,
+  Camera,
   Check,
   CheckCheck,
   ChevronDown,
@@ -77,6 +82,7 @@ import {
   canKickMember,
   canPromoteMember,
   computeGroupPermissions,
+  validateGroupName,
 } from "../utils/groupAdmin";
 import { classifyDrawerFileAction, normalizeMediaRequestUrl } from "../utils/mediaCache";
 import { isThreadCurrentlyMuted } from "../utils/notifyPrefs";
@@ -461,6 +467,99 @@ export function ChatInfoDrawer({
   showError,
 }: ChatInfoDrawerProps) {
   const { lang, t } = useI18n();
+  const [groupRenameOpen, setGroupRenameOpen] = useState(false);
+  const [groupRenameDraft, setGroupRenameDraft] = useState("");
+  const [groupRenameSaving, setGroupRenameSaving] = useState(false);
+  const [groupRenameError, setGroupRenameError] = useState<string | null>(null);
+  const [groupAvatarUploading, setGroupAvatarUploading] = useState(false);
+  const quickGroupAvatarInputRef = useRef<HTMLInputElement | null>(null);
+  const quickGroupActionTidRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    quickGroupActionTidRef.current = activeThread?.id ?? null;
+    setGroupRenameOpen(false);
+    setGroupRenameDraft(activeThread?.title ?? "");
+    setGroupRenameSaving(false);
+    setGroupRenameError(null);
+    setGroupAvatarUploading(false);
+  }, [activeThread?.id]);
+
+  const headerGroupPerms =
+    activeThread?.kind === "group" && activeThreadDetails
+      ? computeGroupPermissions(
+          myProfile?.uid?.trim() || "",
+          activeThreadDetails.creator_id?.trim() || "",
+          activeThreadDetails.admin_ids ?? [],
+          activeThreadDetails.settings ?? null,
+        )
+      : null;
+  const canQuickEditGroupInfo = Boolean(headerGroupPerms?.canEditInfo && !effectiveLocked);
+
+  const handleSubmitQuickGroupRename = async () => {
+    if (!activeThread || activeThread.kind !== "group" || !canQuickEditGroupInfo || groupRenameSaving) {
+      return;
+    }
+    const validation = validateGroupName(groupRenameDraft, true);
+    if (!validation.ok) {
+      setGroupRenameError(
+        validation.reason === "too_long"
+          ? groupAdminLabels.renameTooLongError ?? t("groupAdminRenameTooLongError")
+          : groupAdminLabels.renameEmptyError ?? t("groupAdminRenameEmptyError"),
+      );
+      return;
+    }
+    if (validation.value === activeThread.title.trim()) {
+      setGroupRenameOpen(false);
+      setGroupRenameError(null);
+      return;
+    }
+    const targetTid = activeThread.id;
+    setGroupRenameSaving(true);
+    setGroupRenameError(null);
+    try {
+      await handleRenameGroup(targetTid, validation.value);
+      if (quickGroupActionTidRef.current === targetTid) {
+        setGroupRenameOpen(false);
+        setGroupRenameError(null);
+      }
+    } catch (err) {
+      if (quickGroupActionTidRef.current === targetTid) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : String(err).replace(/^Error:\s*/i, "").trim();
+        setGroupRenameError(
+          msg || groupAdminLabels.settingsSaveError || t("groupAdminSettingsSaveError"),
+        );
+      }
+    } finally {
+      if (quickGroupActionTidRef.current === targetTid) {
+        setGroupRenameSaving(false);
+      }
+    }
+  };
+
+  const handleQuickGroupAvatarChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.currentTarget;
+    const file = inputEl.files?.[0];
+    inputEl.value = "";
+    if (!file || !activeThread || activeThread.kind !== "group" || !canQuickEditGroupInfo || groupAvatarUploading) {
+      return;
+    }
+    const targetTid = activeThread.id;
+    setGroupAvatarUploading(true);
+    try {
+      await handleChangeGroupAvatar(targetTid, file);
+    } catch (err) {
+      if (quickGroupActionTidRef.current === targetTid) {
+        showError(err);
+      }
+    } finally {
+      if (quickGroupActionTidRef.current === targetTid) {
+        setGroupAvatarUploading(false);
+      }
+    }
+  };
 
   return (
     <>
@@ -732,6 +831,46 @@ export function ChatInfoDrawer({
                     userId={activeThread.id}
                   />
                 </button>
+              ) : activeThread.kind === "group" && canQuickEditGroupInfo ? (
+                <div className="relative">
+                  <button
+                    type="button"
+                    data-testid="drawer-header-group-avatar-btn"
+                    disabled={groupAvatarUploading}
+                    onClick={() => quickGroupAvatarInputRef.current?.click()}
+                    title={groupAdminLabels.changeAvatarBtn}
+                    aria-label={groupAdminLabels.changeAvatarBtn}
+                    className="group relative rounded-full transition hover:opacity-90 disabled:opacity-60"
+                  >
+                    <ThreadAvatar
+                      avatar={activeThread.avatar}
+                      title={activeThread.title}
+                      kind={activeThread.kind}
+                      size="lg"
+                    />
+                    <span
+                      className="absolute bottom-0 right-0 flex h-6 w-6 items-center justify-center rounded-full shadow-sm transition group-hover:scale-105"
+                      style={{
+                        background: "var(--bg-panel-solid)",
+                        border: "1px solid var(--border-subtle)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {groupAvatarUploading ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" style={{ color: "var(--accent)" }} />
+                      ) : (
+                        <Camera className="h-3.5 w-3.5" />
+                      )}
+                    </span>
+                  </button>
+                  <input
+                    ref={quickGroupAvatarInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => void handleQuickGroupAvatarChange(e)}
+                  />
+                </div>
               ) : (
                 <ThreadAvatar
                   avatar={activeThread.avatar}
@@ -779,6 +918,85 @@ export function ChatInfoDrawer({
                     <X className="h-3.5 w-3.5" />
                   </button>
                 </form>
+              ) : groupRenameOpen && activeThread.kind === "group" && canQuickEditGroupInfo ? (
+                <form
+                  data-testid="drawer-header-group-rename-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSubmitQuickGroupRename();
+                  }}
+                  className="mt-2 flex w-full flex-col gap-1"
+                >
+                  <div className="flex w-full items-center gap-1.5">
+                    <input
+                      data-testid="drawer-header-group-rename-input"
+                      value={groupRenameDraft}
+                      onChange={(e) => {
+                        setGroupRenameDraft(e.target.value);
+                        if (groupRenameError) setGroupRenameError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === "Escape" && !groupRenameSaving) {
+                          e.preventDefault();
+                          setGroupRenameOpen(false);
+                          setGroupRenameError(null);
+                          setGroupRenameDraft(activeThread.title);
+                        }
+                      }}
+                      maxLength={100}
+                      placeholder={groupAdminLabels.renameInputPlaceholder}
+                      aria-label={groupAdminLabels.renameInputAriaLabel}
+                      disabled={groupRenameSaving}
+                      autoFocus
+                      className="min-w-0 flex-1 rounded-lg px-2.5 py-1 text-xs outline-none"
+                      style={{
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--border-subtle)",
+                        color: "var(--text-primary)",
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      data-testid="drawer-header-group-rename-save-btn"
+                      disabled={groupRenameSaving}
+                      title={groupAdminLabels.renameSaveBtn}
+                      aria-label={groupAdminLabels.renameSaveBtn}
+                      className="rounded-lg px-2 py-1 text-xs font-semibold transition hover:opacity-85 disabled:opacity-50"
+                      style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                    >
+                      {groupRenameSaving ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Check className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={groupRenameSaving}
+                      onClick={() => {
+                        setGroupRenameOpen(false);
+                        setGroupRenameError(null);
+                        setGroupRenameDraft(activeThread.title);
+                      }}
+                      title={groupAdminLabels.renameCancelBtn}
+                      aria-label={groupAdminLabels.renameCancelBtn}
+                      className="rounded-lg p-1 text-xs transition hover:opacity-85"
+                      style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  {groupRenameError && (
+                    <div
+                      role="alert"
+                      className="text-left text-[11px]"
+                      style={{ color: "var(--danger-text)" }}
+                    >
+                      {groupRenameError}
+                    </div>
+                  )}
+                </form>
               ) : (
                 (() => {
                   const { primary: drawerPrimaryTitle, secondary: drawerOriginalTitle } =
@@ -802,6 +1020,23 @@ export function ChatInfoDrawer({
                             }}
                             title={t("contactAliasEditBtn")}
                             aria-label={t("contactAliasEditBtn")}
+                            className="hover-menu rounded-md p-1 transition"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        {activeThread.kind === "group" && canQuickEditGroupInfo && (
+                          <button
+                            type="button"
+                            data-testid="drawer-header-group-rename-btn"
+                            onClick={() => {
+                              setGroupRenameDraft(activeThread.title);
+                              setGroupRenameError(null);
+                              setGroupRenameOpen(true);
+                            }}
+                            title={groupAdminLabels.renameGroupBtn}
+                            aria-label={groupAdminLabels.renameGroupBtn}
                             className="hover-menu rounded-md p-1 transition"
                             style={{ color: "var(--text-secondary)" }}
                           >

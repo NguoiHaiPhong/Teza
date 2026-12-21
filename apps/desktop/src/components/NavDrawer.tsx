@@ -19,6 +19,7 @@ import {
   Sun,
   UserCheck,
   UserPlus,
+  Wifi,
   X,
 } from "lucide-react";
 import { useI18n } from "../i18n";
@@ -68,6 +69,8 @@ export interface NavDrawerProps {
   onOpenPhoneSync?: () => void;
   phoneSyncActive?: boolean;
   phoneSyncHasFastKey?: boolean;
+  onOpenLanShare?: () => void;
+  lanShareActiveCount?: number;
   onLockApp: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
   onCycleTheme: () => void;
@@ -106,6 +109,8 @@ export function NavDrawer({
   onOpenPhoneSync,
   phoneSyncActive = false,
   phoneSyncHasFastKey = false,
+  onOpenLanShare,
+  lanShareActiveCount = 0,
   onLockApp,
   onOpenSettings,
   onCycleTheme,
@@ -528,6 +533,31 @@ export function NavDrawer({
                     {t("navPhoneSyncFastBadge")}
                   </span>
                 )
+              )}
+            </button>
+          )}
+
+          {onOpenLanShare && !isLocked && (
+            <button
+              type="button"
+              data-testid="drawer-lan-share-btn"
+              onClick={() => {
+                onOpenLanShare();
+                onClose();
+              }}
+              className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
+            >
+              <span className="flex min-w-0 items-center gap-3">
+                <Wifi className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                <span className="truncate">{t("navLanShareMenu")}</span>
+              </span>
+              {lanShareActiveCount > 0 && (
+                <span
+                  className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                >
+                  {t("navLanShareActiveBadge", { count: lanShareActiveCount })}
+                </span>
               )}
             </button>
           )}

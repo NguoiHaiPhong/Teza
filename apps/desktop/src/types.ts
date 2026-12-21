@@ -2095,3 +2095,88 @@ export interface BankAccountItemDto {
   is_default: boolean;
   updated_at: number;
 }
+
+export interface LanInterfaceDto {
+  ip: string;
+  label: string;
+  is_default: boolean;
+}
+
+export interface LanSharedFileDto {
+  id: string;
+  name: string;
+  rel_path: string;
+  size_bytes: number;
+}
+
+export interface LanReceivedFileDto {
+  name: string;
+  saved_path: string;
+  size_bytes: number;
+  received_at_ms: number;
+  can_open_directly: boolean;
+}
+
+export interface LanShareSessionDto {
+  id: string;
+  mode: "send" | "receive" | string;
+  token: string;
+  title: string;
+  url: string;
+  ip: string;
+  port: number;
+  has_pin: boolean;
+  pin_preview: string | null;
+  total_files: number;
+  total_bytes: number;
+  files: LanSharedFileDto[];
+  save_dir: string | null;
+  received_files: LanReceivedFileDto[];
+  downloads_count: number;
+  max_downloads: number | null;
+  active_transfers: number;
+  bytes_transferred: number;
+  last_client_ip: string | null;
+  created_at_ms: number;
+  expires_at_ms: number;
+}
+
+export interface LanShareStatusDto {
+  running: boolean;
+  port: number | null;
+  interfaces: LanInterfaceDto[];
+  sessions: LanShareSessionDto[];
+}
+
+export interface LanCreateSendSessionInput {
+  paths: string[];
+  pin?: string | null;
+  ttl_secs?: number | null;
+  max_downloads?: number | null;
+  selected_ip?: string | null;
+}
+
+export interface LanCreateReceiveSessionInput {
+  save_dir?: string | null;
+  pin?: string | null;
+  ttl_secs?: number | null;
+  selected_ip?: string | null;
+}
+
+export interface LanDownloadProgressDto {
+  download_id: string;
+  phase: "downloading" | "done" | "cancelled" | "error" | string;
+  file_name: string;
+  files_done: number;
+  files_total: number;
+  bytes_downloaded: number;
+  total_bytes: number;
+  speed_bps: number;
+  saved_paths: string[];
+  primary_path: string | null;
+  can_open_directly: boolean;
+  sha256: string | null;
+  done: boolean;
+  cancelled: boolean;
+  error_message: string | null;
+}

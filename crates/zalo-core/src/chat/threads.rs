@@ -2409,7 +2409,8 @@ pub fn apply_alias_map_to_threads(threads: &mut [ThreadDto], aliases: &HashMap<S
     }
     for t in threads.iter_mut() {
         if t.kind == ThreadKind::Direct {
-            if let Some(alias) = aliases.get(&t.id) {
+            let bare_id = clean_uid(&t.id);
+            if let Some(alias) = aliases.get(&t.id).or_else(|| aliases.get(&bare_id)) {
                 let clean_alias = alias.trim();
                 if clean_alias.is_empty() {
                     continue;
@@ -2424,6 +2425,24 @@ pub fn apply_alias_map_to_threads(threads: &mut [ThreadDto], aliases: &HashMap<S
                 }
                 t.alias = clean_alias.to_string();
                 t.title = clean_alias.to_string();
+            }
+        }
+    }
+}
+
+pub fn apply_aliases_to_group_members(
+    members: &mut [ThreadMemberDto],
+    aliases: &HashMap<String, String>,
+) {
+    if aliases.is_empty() {
+        return;
+    }
+    for m in members.iter_mut() {
+        let bare = clean_uid(&m.id);
+        if let Some(alias) = aliases.get(&m.id).or_else(|| aliases.get(&bare)) {
+            let clean = alias.trim();
+            if !clean.is_empty() {
+                m.name = clean.to_string();
             }
         }
     }
@@ -2479,6 +2498,14 @@ pub async fn fetch_alias_map(session: &Session) -> Result<HashMap<String, String
         .await;
         match page_res {
             Ok((entries, has_more)) => {
+                if page == 1 && entries.is_empty() && !has_more {
+                    if let Ok(v1_map) = fetch_alias_map_v1_fallback(session).await {
+                        if !v1_map.is_empty() {
+                            return Ok(v1_map);
+                        }
+                    }
+                    return Ok(aliases);
+                }
                 for (uid, alias) in entries {
                     aliases.insert(uid, alias);
                 }
@@ -2490,8 +2517,8 @@ pub async fn fetch_alias_map(session: &Session) -> Result<HashMap<String, String
             Err(_) if page == 1 => {
                 return fetch_alias_map_v1_fallback(session).await;
             }
-            Err(_) => {
-                return Ok(aliases);
+            Err(e) => {
+                return Err(e);
             }
         }
     }
@@ -3749,6 +3776,13 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
         }
     }
 
+    for (uid, alias) in &aliases {
+        let clean = alias.trim();
+        if !clean.is_empty() {
+            name_map.insert(uid.clone(), clean.to_string());
+        }
+    }
+
     let mut remote_read_known: HashSet<String> = HashSet::new();
     let mut last_messages: Vec<MessageDto> = Vec::new();
     let mut last_msg_ids: HashMap<String, String> = HashMap::new();
@@ -3927,9 +3961,19 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
     let mut friend_names = name_map;
     for t in &threads {
         if t.kind == ThreadKind::Direct && !t.title.is_empty() && t.title != t.id {
-            friend_names
-                .entry(t.id.clone())
-                .or_insert_with(|| t.title.clone());
+            if !t.alias.trim().is_empty() {
+                friend_names.insert(t.id.clone(), t.title.clone());
+            } else {
+                friend_names
+                    .entry(t.id.clone())
+                    .or_insert_with(|| t.title.clone());
+            }
+        }
+    }
+    for (uid, alias) in &aliases {
+        let clean = alias.trim();
+        if !clean.is_empty() {
+            friend_names.insert(uid.clone(), clean.to_string());
         }
     }
 
@@ -5986,6 +6030,8 @@ pub async fn fetch_user_profile(
             ("friend_pversion_map", json!([format!("{clean}_0")])),
             ("avatar_size", json!(240)),
             ("language", json!("vi")),
+            ("show_online_status", json!(1)),
+            ("imei", json!(&session.imei)),
         ]);
         if let Ok(params) = session.encoded_params(&body) {
             for host in &profile_hosts {
@@ -9155,12 +9201,75 @@ pub fn parse_friend_onlines_response(resp: &Value) -> Result<Vec<FriendOnlineSta
     Ok(out)
 }
 
+pub fn merge_friend_online_lists(
+    base: Vec<FriendOnlineStatusDto>,
+    onlines: Vec<FriendOnlineStatusDto>,
+) -> Vec<FriendOnlineStatusDto> {
+    let mut by_uid: HashMap<String, FriendOnlineStatusDto> =
+        HashMap::with_capacity(base.len() + onlines.len());
+    let mut order: Vec<String> = Vec::with_capacity(base.len() + onlines.len());
+
+    for item in base {
+        let uid = clean_uid(&item.uid);
+        if uid.is_empty() || uid == "0" {
+            continue;
+        }
+        if !by_uid.contains_key(&uid) {
+            order.push(uid.clone());
+        }
+        by_uid.insert(
+            uid.clone(),
+            FriendOnlineStatusDto {
+                uid,
+                ..item
+            },
+        );
+    }
+
+    for item in onlines {
+        let uid = clean_uid(&item.uid);
+        if uid.is_empty() || uid == "0" {
+            continue;
+        }
+        if let Some(existing) = by_uid.get_mut(&uid) {
+            existing.is_online = item.is_online;
+            if item.last_online_ts > 0 {
+                existing.last_online_ts = item.last_online_ts;
+            }
+            if !item.status.trim().is_empty() {
+                existing.status = item.status;
+            } else {
+                existing.status = if item.is_online {
+                    "online".to_string()
+                } else {
+                    "offline".to_string()
+                };
+            }
+        } else {
+            order.push(uid.clone());
+            by_uid.insert(
+                uid.clone(),
+                FriendOnlineStatusDto {
+                    uid,
+                    ..item
+                },
+            );
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|uid| by_uid.remove(&uid))
+        .collect()
+}
+
 pub async fn fetch_friend_onlines(session: &Session) -> Result<Vec<FriendOnlineStatusDto>> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
     let cache_key = friends_cache_key(session);
     let mut primary_err: Option<anyhow::Error> = None;
+    let mut primary_list: Option<Vec<FriendOnlineStatusDto>> = None;
 
     if !is_friend_onlines_404_cooled_down_at(&cache_key, Instant::now()) {
         let body = build_friend_onlines_body(&session.imei);
@@ -9169,7 +9278,7 @@ pub async fn fetch_friend_onlines(session: &Session) -> Result<Vec<FriendOnlineS
             Err(e) => Err(e),
         };
         match primary_res {
-            Ok(list) => return Ok(list),
+            Ok(list) => primary_list = Some(list),
             Err(e) if is_expired_err(&e) => return Err(e),
             Err(e) => {
                 if is_http_404_err(&e) {
@@ -9183,7 +9292,12 @@ pub async fn fetch_friend_onlines(session: &Session) -> Result<Vec<FriendOnlineS
     let friends_resp = match fetch_raw_friends_cached(session).await {
         Ok(v) => v,
         Err(e) if is_expired_err(&e) => return Err(e),
-        Err(fallback_err) => return Err(primary_err.unwrap_or(fallback_err)),
+        Err(fallback_err) => {
+            if let Some(list) = primary_list {
+                return Ok(list);
+            }
+            return Err(primary_err.unwrap_or(fallback_err));
+        }
     };
     let empty_close = HashSet::new();
     let empty_aliases = HashMap::new();
@@ -9194,7 +9308,11 @@ pub async fn fetch_friend_onlines(session: &Session) -> Result<Vec<FriendOnlineS
         &session.profile.uid,
         &session.profile.send2me_id,
     )?;
-    Ok(friend_onlines_from_contact_friends(&friends))
+    let base = friend_onlines_from_contact_friends(&friends);
+    if let Some(onlines) = primary_list {
+        return Ok(merge_friend_online_lists(base, onlines));
+    }
+    Ok(base)
 }
 
 pub fn parse_blocked_users_page(resp: &Value) -> Result<(Vec<BlockedUserDto>, bool)> {
@@ -13504,5 +13622,86 @@ mod tests {
     fn pinned_fallback_label_handles_numeric_photo_type_32() {
         assert_eq!(pinned_fallback_label_for_msg_type("32"), Some("[Hình ảnh]"));
         assert_eq!(pinned_fallback_label_for_msg_type("49"), Some("[GIF]"));
+    }
+
+    #[test]
+    fn apply_aliases_to_threads_and_group_members_handles_bare_and_suffixed_uids() {
+        let mut aliases = HashMap::new();
+        aliases.insert("1001".to_string(), "Anh An Kho".to_string());
+
+        let mut threads = vec![ThreadDto {
+            id: "1001_0".into(),
+            title: "Nguyễn Văn An".into(),
+            original_name: String::new(),
+            alias: String::new(),
+            kind: ThreadKind::Direct,
+            ..Default::default()
+        }];
+        apply_alias_map_to_threads(&mut threads, &aliases);
+        assert_eq!(threads[0].title, "Anh An Kho");
+        assert_eq!(threads[0].alias, "Anh An Kho");
+        assert_eq!(threads[0].original_name, "Nguyễn Văn An");
+
+        let mut members = vec![
+            ThreadMemberDto {
+                id: "1001".into(),
+                name: "Nguyễn Văn An".into(),
+                avatar: String::new(),
+                role: "Thành viên".into(),
+            },
+            ThreadMemberDto {
+                id: "1002".into(),
+                name: "Trần Bình".into(),
+                avatar: String::new(),
+                role: "Thành viên".into(),
+            },
+        ];
+        apply_aliases_to_group_members(&mut members, &aliases);
+        assert_eq!(members[0].name, "Anh An Kho");
+        assert_eq!(members[1].name, "Trần Bình");
+    }
+
+    #[test]
+    fn merge_friend_online_lists_combines_live_onlines_with_last_action_timestamps() {
+        let base = vec![
+            FriendOnlineStatusDto {
+                uid: "1001".into(),
+                is_online: false,
+                last_online_ts: 1_765_000_000_000,
+                status: "offline".into(),
+            },
+            FriendOnlineStatusDto {
+                uid: "1002".into(),
+                is_online: false,
+                last_online_ts: 1_764_900_000_000,
+                status: "offline".into(),
+            },
+        ];
+        let live_onlines = vec![
+            FriendOnlineStatusDto {
+                uid: "1001".into(),
+                is_online: true,
+                last_online_ts: 0,
+                status: "online".into(),
+            },
+            FriendOnlineStatusDto {
+                uid: "1003".into(),
+                is_online: true,
+                last_online_ts: 1_765_000_500_000,
+                status: "online".into(),
+            },
+        ];
+
+        let merged = merge_friend_online_lists(base, live_onlines);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].uid, "1001");
+        assert!(merged[0].is_online);
+        assert_eq!(merged[0].last_online_ts, 1_765_000_000_000);
+        assert_eq!(merged[1].uid, "1002");
+        assert!(!merged[1].is_online);
+        assert_eq!(merged[1].last_online_ts, 1_764_900_000_000);
+        assert_eq!(merged[2].uid, "1003");
+        assert!(merged[2].is_online);
+        assert_eq!(merged[2].last_online_ts, 1_765_000_500_000);
     }
 }

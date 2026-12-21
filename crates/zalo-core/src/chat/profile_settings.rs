@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use crate::chat::groups::validate_group_avatar_bytes;
 use crate::chat::parser::pick_str;
 use crate::chat::threads::{
-    build_user_profile_dto, clean_uid, ensure_not_expired, is_expired_err,
+    build_user_profile_dto, clean_uid, ensure_not_expired, get_protocol_hosts, is_expired_err,
     post_form_protocol_hosts, protocol_service_hosts, unwrap_data_str, unwrap_json_field,
     value_as_i64,
 };
@@ -19,6 +19,8 @@ use crate::session::Session;
 const PROFILE_ME_V2_ENDPOINT: &str = "api/social/profile/me-v2";
 const PROFILE_UPDATE_ENDPOINT: &str = "api/social/profile/update";
 const PROFILE_STATUS_ENDPOINT: &str = "api/social/profile/status";
+const PROFILE_PING_ENDPOINT: &str = "api/social/profile/ping";
+const PROFILE_DEACTIVE_ENDPOINT: &str = "api/social/profile/deactive";
 const PROFILE_UPAVATAR_ENDPOINT: &str = "api/profile/upavatar";
 const SETTING_ME_ENDPOINT: &str = "api/setting/me";
 const SETTING_UPDATE_ENDPOINT: &str = "api/setting/update";
@@ -76,6 +78,36 @@ pub fn build_profile_status_payload(status: &str) -> Result<Value> {
         bail!("Tiểu sử tối đa {MAX_STATUS_CHARS} ký tự");
     }
     Ok(json!({ "status": trimmed }))
+}
+
+pub fn build_active_status_payload(active: bool, imei: &str) -> Value {
+    json!({
+        "status": if active { 1 } else { 0 },
+        "imei": imei,
+    })
+}
+
+pub fn parse_active_status_response(resp: &Value) -> Result<bool> {
+    ensure_not_expired(resp)?;
+    let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
+    if code != 0 {
+        let msg = pick_str(resp, &["error_message", "message"])
+            .unwrap_or_else(|| format!("Không thể cập nhật trạng thái hoạt động (mã {code})"));
+        bail!("{msg}");
+    }
+    let data = resp
+        .get("data")
+        .and_then(unwrap_json_field)
+        .unwrap_or_else(|| resp.clone());
+    let status = data
+        .get("status")
+        .and_then(|v| {
+            v.as_bool()
+                .or_else(|| v.as_i64().map(|n| n != 0))
+                .or_else(|| v.as_str().map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true")))
+        })
+        .unwrap_or(true);
+    Ok(status)
 }
 
 pub fn build_profile_upavatar_params(
@@ -302,6 +334,28 @@ pub async fn update_self_profile(
         bail!("{msg}");
     }
     Ok(())
+}
+
+pub async fn update_active_status(session: &Session, active: bool) -> Result<bool> {
+    if !session.is_authenticated() {
+        bail!("Chưa đăng nhập");
+    }
+    let endpoint = if active {
+        PROFILE_PING_ENDPOINT
+    } else {
+        PROFILE_DEACTIVE_ENDPOINT
+    };
+    let payload = build_active_status_payload(active, &session.imei);
+    let resp = get_protocol_hosts(session, "profile", endpoint, &payload).await?;
+    parse_active_status_response(&resp)
+}
+
+pub async fn ping_active_status(session: &Session) -> Result<bool> {
+    update_active_status(session, true).await
+}
+
+pub async fn deactivate_active_status(session: &Session) -> Result<bool> {
+    update_active_status(session, false).await
 }
 
 pub async fn update_self_status(session: &Session, status: &str) -> Result<()> {
@@ -612,5 +666,23 @@ mod tests {
 
         let err_resp = json!({ "error_code": 500, "error_message": "Server busy" });
         assert!(parse_self_profile_me_v2_response(&err_resp, "888777", "", "").is_err());
+    }
+
+    #[test]
+    fn active_status_payload_and_response_parser_work() {
+        let ping_body = build_active_status_payload(true, "imei-123");
+        assert_eq!(ping_body, json!({ "status": 1, "imei": "imei-123" }));
+
+        let deactive_body = build_active_status_payload(false, "imei-123");
+        assert_eq!(deactive_body, json!({ "status": 0, "imei": "imei-123" }));
+
+        let ok_resp = json!({ "error_code": 0, "data": { "status": true } });
+        assert!(parse_active_status_response(&ok_resp).unwrap());
+
+        let false_resp = json!({ "error_code": 0, "data": { "status": false } });
+        assert!(!parse_active_status_response(&false_resp).unwrap());
+
+        let err_resp = json!({ "error_code": 112, "error_message": "Denied" });
+        assert!(parse_active_status_response(&err_resp).is_err());
     }
 }

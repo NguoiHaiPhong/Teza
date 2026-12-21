@@ -1916,6 +1916,36 @@ impl MessageStore {
         Self::resolve_known_profiles_with_conn(&self.conn, &self.cipher)
     }
 
+    pub(super) fn resolve_known_aliases_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let mut stmt = conn.prepare("SELECT id, alias FROM threads WHERE kind = 'direct'")?;
+        let mut rows = stmt.query([])?;
+        let mut map = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let enc_alias: String = row.get(1)?;
+            let aad = thread_aad(&id);
+            if let Ok(alias) = decrypt_thread_opt_field(cipher, &aad, &enc_alias) {
+                let clean = alias.trim();
+                if !clean.is_empty() && clean != id {
+                    map.insert(id.clone(), clean.to_string());
+                    let bare = id.split('_').next().unwrap_or(&id);
+                    if !bare.is_empty() && bare != id {
+                        map.entry(bare.to_string())
+                            .or_insert_with(|| clean.to_string());
+                    }
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn resolve_known_aliases(&self) -> Result<std::collections::HashMap<String, String>> {
+        Self::resolve_known_aliases_with_conn(&self.conn, &self.cipher)
+    }
+
     pub fn resolve_known_titles(&self) -> Result<std::collections::HashMap<String, String>> {
         Ok(self
             .resolve_known_profiles()?

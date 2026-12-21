@@ -465,3 +465,49 @@ test("CreateGroupModal enforces dialog accessibility, lifecycle cleanup, theme t
     "CreateGroupModal must localize all aria-label attributes via CreateGroupLabels",
   );
 });
+
+test("ChatInfoDrawer exposes quick inline group rename and avatar controls gated by canEditInfo", () => {
+  const drawerSrc = readFileSync(
+    join(__dirname, "../src/components/ChatInfoDrawer.tsx"),
+    "utf8",
+  );
+
+  for (const snippet of [
+    "canQuickEditGroupInfo = Boolean(headerGroupPerms?.canEditInfo && !effectiveLocked)",
+    'data-testid="drawer-header-group-rename-btn"',
+    'data-testid="drawer-header-group-rename-form"',
+    'data-testid="drawer-header-group-avatar-btn"',
+    "validateGroupName(groupRenameDraft, true)",
+    "handleRenameGroup(targetTid, validation.value)",
+    "handleChangeGroupAvatar(targetTid, file)",
+  ]) {
+    assert.ok(drawerSrc.includes(snippet), `ChatInfoDrawer must include ${snippet}`);
+  }
+});
+
+test("Main chat header exposes direct group rename button and EditGroupNameModal matching user alias UX", () => {
+  const appSrc = readFileSync(join(__dirname, "../src/App.tsx"), "utf8");
+  const modalSrc = readFileSync(
+    join(__dirname, "../src/components/EditGroupNameModal.tsx"),
+    "utf8",
+  );
+
+  for (const snippet of [
+    "canQuickEditActiveGroupInfo",
+    'data-testid="chat-header-group-rename-btn"',
+    "<EditGroupNameModal",
+    "handleSaveGroupNameModal",
+  ]) {
+    assert.ok(appSrc.includes(snippet), `App.tsx must include ${snippet}`);
+  }
+
+  for (const snippet of [
+    'data-testid="edit-group-name-modal"',
+    'data-testid="edit-group-name-input"',
+    'data-testid="edit-group-name-save-btn"',
+    "validateGroupName(draft, true)",
+    "GROUP_NAME_MAX_CHARS",
+  ]) {
+    assert.ok(modalSrc.includes(snippet), `EditGroupNameModal must include ${snippet}`);
+  }
+});

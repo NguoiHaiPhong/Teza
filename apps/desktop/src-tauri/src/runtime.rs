@@ -288,6 +288,7 @@ pub struct AppState {
     pub mcp_bridge: Arc<mcp_bridge::TezaMcpBridge>,
     pub miniapps: Arc<crate::commands::miniapps::MiniAppManager>,
     pub lan_presence: Arc<crate::lan_presence::LanPresenceManager>,
+    pub lan_share: Arc<crate::lan_share::LanShareManager>,
     pub taskbar_badge: Arc<Mutex<crate::taskbar_badge::TaskbarBadgeState>>,
 }
 
@@ -3414,6 +3415,21 @@ pub(crate) fn webview_window_hwnd(
 }
 
 pub(crate) async fn graceful_shutdown_services(state: &AppState) {
+    let sess_for_deactive = {
+        let sess = state.session.lock().await;
+        if sess.is_authenticated() {
+            Some(sess.clone_shallow())
+        } else {
+            None
+        }
+    };
+    if let Some(sess_snap) = sess_for_deactive {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(1200),
+            zalo_core::chat::profile_settings::deactivate_active_status(&sess_snap),
+        )
+        .await;
+    }
     let prev_ws_cmd = state.account.ws_cmd_tx.lock().await.take();
     let _ = state
         .account
@@ -3429,6 +3445,7 @@ pub(crate) async fn graceful_shutdown_services(state: &AppState) {
     state.antigravity_acp.shutdown_all().await;
     let _ = state.local_api.stop().await;
     state.lan_presence.shutdown().await;
+    state.lan_share.shutdown().await;
     state.gdrive.shutdown().await;
     let vault = state.media_vault.read().await.clone();
     vault.flush_access_touches(&state.store).await;

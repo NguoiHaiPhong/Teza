@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   COMPOSER_RIGHT_OVERHEAD_PX,
   COMPOSER_WRAP_HYSTERESIS_PX,
@@ -86,4 +89,40 @@ test("partitionComposerUtilityItems keeps utilities inside dropdown inline and p
   const noExtra = partitionComposerUtilityItems(true, 520, base.width, base.count, items, false);
   assert.equal(noExtra.promoted.length, 8);
   assert.equal(noExtra.overflow.length, 0);
+});
+
+test("composer layout accounts for attach/LAN dropdown width inline and dual attach + LAN buttons on wrapped top row", () => {
+  const inlineWithAttachDropdown = computeComposerInlineMenuWidth({
+    hasAttach: true,
+    hasAttachMenu: true,
+    hasScreenshot: true,
+    hasDraftTranslate: true,
+    hasUtilitiesButton: true,
+  });
+  assert.equal(inlineWithAttachDropdown, 180);
+
+  const wrappedBaseWithLan = computeComposerBaseButtonsWidth({
+    hasAttach: true,
+    hasLanShare: true,
+    hasScreenshot: true,
+    hasDraftTranslate: true,
+  });
+  assert.deepEqual(wrappedBaseWithLan, { width: 168, count: 4 });
+});
+
+test("Composer exposes peer attach/LAN dropdown inline, promotes both buttons on wrap, and preserves quote on reply+attachment", () => {
+  const dir = dirname(fileURLToPath(import.meta.url));
+  const composerSrc = readFileSync(join(dir, "../src/components/Composer.tsx"), "utf8");
+  for (const snippet of [
+    'data-testid="composer-attach-menu"',
+    'data-testid="composer-attach-menu-zalo"',
+    'data-testid="composer-attach-menu-lan"',
+    'data-testid="composer-lan-share-btn"',
+    "hasAttachDropdown && !toolbarWrapped",
+    "if (hasActiveReply && trimmedRawCaption)",
+    "if (hasActiveReply && !companionQuoteSent && enqueuedIndices.length > 0)",
+    "onCancelReply();",
+  ]) {
+    assert.ok(composerSrc.includes(snippet), `Composer must include ${snippet}`);
+  }
 });

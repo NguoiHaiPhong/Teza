@@ -1269,7 +1269,7 @@ pub(crate) async fn thread_get_details(
     state: State<'_, AppState>,
     thread_id: String,
 ) -> Result<ThreadDetailsDto, String> {
-    let (kind, media_items, file_items, link_items, known_profiles) = {
+    let (kind, media_items, file_items, link_items, known_profiles, known_aliases) = {
         let reader = state.store_reader.read().await.clone();
         let tid = thread_id.clone();
         tokio::task::spawn_blocking(move || {
@@ -1280,12 +1280,15 @@ pub(crate) async fn thread_get_details(
                 .unwrap_or(ThreadKind::Direct);
             let (media, files) = reader.list_thread_media(&tid, 500).unwrap_or_default();
             let links = reader.list_thread_links(&tid, 500).unwrap_or_default();
-            let known = if kind == ThreadKind::Group {
-                reader.resolve_known_profiles().unwrap_or_default()
+            let (known, aliases) = if kind == ThreadKind::Group {
+                (
+                    reader.resolve_known_profiles().unwrap_or_default(),
+                    reader.resolve_known_aliases().unwrap_or_default(),
+                )
             } else {
-                Default::default()
+                (Default::default(), Default::default())
             };
-            (kind, media, files, links, known)
+            (kind, media, files, links, known, aliases)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -1302,9 +1305,10 @@ pub(crate) async fn thread_get_details(
             sess.clone_shallow()
         };
         if sess_snapshot.is_authenticated() {
-            if let Ok(details) =
+            if let Ok(mut details) =
                 threads::fetch_group_details(&sess_snapshot, &thread_id, &known_profiles).await
             {
+                threads::apply_aliases_to_group_members(&mut details.members, &known_aliases);
                 total_members = details.total_members;
                 members = details.members;
                 creator_id = details.creator_id;
@@ -5262,13 +5266,18 @@ pub(crate) async fn contact_set_alias(
             }
             return Err(format!("Cập nhật tên gợi nhớ thất bại: {e}"));
         }
+        threads::invalidate_friends_cache(&sess_snapshot.profile.uid);
     }
     let updated_thread = {
         let store = state.store.lock().await;
-        store
-            .set_thread_alias(&clean_uid, &clean_alias)
-            .ok()
-            .flatten()
+        match store.set_thread_alias(&clean_uid, &clean_alias).ok().flatten() {
+            Some(row) => Some(row),
+            None if !clean_alias.is_empty() => {
+                let _ = store.ensure_direct_thread(&clean_uid, "", "");
+                store.set_thread_alias(&clean_uid, &clean_alias).ok().flatten()
+            }
+            None => None,
+        }
     };
     if let Some(mut updated) = updated_thread {
         if clean_alias.is_empty() && updated.original_name.trim().is_empty() {

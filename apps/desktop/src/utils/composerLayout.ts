@@ -1,4 +1,5 @@
 export const COMPOSER_BUTTON_WIDTH_PX = 36;
+export const COMPOSER_ATTACH_MENU_BUTTON_WIDTH_PX = 48;
 export const COMPOSER_SCREENSHOT_BUTTON_WIDTH_PX = 48;
 export const COMPOSER_BUTTON_GAP_PX = 4;
 export const COMPOSER_RIGHT_OVERHEAD_PX = 124;
@@ -7,6 +8,7 @@ export const COMPOSER_TOP_ROW_PADDING_PX = 28;
 
 export interface ComposerInlineMenuSpec {
   hasAttach: boolean;
+  hasAttachMenu?: boolean;
   hasScreenshot: boolean;
   hasDraftTranslate: boolean;
   hasUtilitiesButton: boolean;
@@ -14,7 +16,13 @@ export interface ComposerInlineMenuSpec {
 
 export function computeComposerInlineMenuWidth(spec: ComposerInlineMenuSpec): number {
   const widths: number[] = [];
-  if (spec.hasAttach) widths.push(COMPOSER_BUTTON_WIDTH_PX);
+  if (spec.hasAttach) {
+    widths.push(
+      spec.hasAttachMenu
+        ? COMPOSER_ATTACH_MENU_BUTTON_WIDTH_PX
+        : COMPOSER_BUTTON_WIDTH_PX,
+    );
+  }
   if (spec.hasScreenshot) widths.push(COMPOSER_SCREENSHOT_BUTTON_WIDTH_PX);
   if (spec.hasDraftTranslate) widths.push(COMPOSER_BUTTON_WIDTH_PX);
   if (spec.hasUtilitiesButton) widths.push(COMPOSER_BUTTON_WIDTH_PX);
@@ -25,12 +33,17 @@ export function computeComposerInlineMenuWidth(spec: ComposerInlineMenuSpec): nu
   );
 }
 
-export function computeComposerBaseButtonsWidth(spec: Omit<ComposerInlineMenuSpec, "hasUtilitiesButton">): {
+export function computeComposerBaseButtonsWidth(
+  spec: Omit<ComposerInlineMenuSpec, "hasUtilitiesButton" | "hasAttachMenu"> & {
+    hasLanShare?: boolean;
+  },
+): {
   width: number;
   count: number;
 } {
   const widths: number[] = [];
   if (spec.hasAttach) widths.push(COMPOSER_BUTTON_WIDTH_PX);
+  if (spec.hasLanShare) widths.push(COMPOSER_BUTTON_WIDTH_PX);
   if (spec.hasScreenshot) widths.push(COMPOSER_SCREENSHOT_BUTTON_WIDTH_PX);
   if (spec.hasDraftTranslate) widths.push(COMPOSER_BUTTON_WIDTH_PX);
   if (widths.length === 0) return { width: 0, count: 0 };

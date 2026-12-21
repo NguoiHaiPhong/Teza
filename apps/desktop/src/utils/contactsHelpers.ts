@@ -1,4 +1,9 @@
-import type { ContactFriendDto, ThreadDto } from "../types.ts";
+import type {
+  ContactFriendDto,
+  FriendOnlineStatusDto,
+  LanTezaPeerDto,
+  ThreadDto,
+} from "../types.ts";
 import {
   extractKoreanChoseong,
   matchesSearchQuery,
@@ -187,6 +192,187 @@ export function groupFriendsAlphabetically(
       items: entries.map((e) => e.friend),
     };
   });
+}
+
+export const PEER_ACTIVE_THRESHOLD_MS = 180_000;
+export const SERVER_ONLINE_STALE_MS = 300_000;
+
+export function normalizePresenceTsMs(rawTs: number | null | undefined): number {
+  if (typeof rawTs !== "number" || !Number.isFinite(rawTs) || rawTs <= 0) {
+    return 0;
+  }
+  return rawTs < 1_000_000_000_000 ? Math.floor(rawTs * 1000) : Math.floor(rawTs);
+}
+
+function cleanPresenceUid(rawUid: string | null | undefined): string {
+  const trimmed = (rawUid ?? "").trim();
+  if (!trimmed || trimmed === "0") return "";
+  if (
+    trimmed.startsWith("g") ||
+    trimmed.startsWith("G") ||
+    trimmed.startsWith("group_") ||
+    trimmed.startsWith("cloud_")
+  ) {
+    return "";
+  }
+  const suffixIdx = trimmed.indexOf("_");
+  const bare = suffixIdx > 0 ? trimmed.slice(0, suffixIdx) : trimmed;
+  return bare && bare !== "0" ? bare : "";
+}
+
+export function mergeServerOnlineStatuses(
+  prev: Readonly<Record<string, FriendOnlineStatusDto>>,
+  list: readonly FriendOnlineStatusDto[],
+  nowMs?: number,
+): Record<string, FriendOnlineStatusDto> {
+  const now = nowMs !== undefined && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const next: Record<string, FriendOnlineStatusDto> = {};
+  const seenUids = new Set<string>();
+
+  for (const item of list) {
+    const uid = cleanPresenceUid(item?.uid);
+    if (!uid) continue;
+    seenUids.add(uid);
+    const prevEntry = prev[uid];
+    const serverLastTs = normalizePresenceTsMs(item.last_online_ts);
+    const prevLastTs = normalizePresenceTsMs(prevEntry?.last_online_ts);
+    const bestLastTs = Math.max(serverLastTs, prevLastTs);
+    const recentlyActive = bestLastTs > 0 && now - bestLastTs <= PEER_ACTIVE_THRESHOLD_MS;
+    const isOnline = Boolean(item.is_online) || recentlyActive;
+    next[uid] = {
+      uid,
+      is_online: isOnline,
+      last_online_ts: bestLastTs,
+      status: isOnline ? "online" : item.status && item.status !== "online" ? item.status : "offline",
+    };
+  }
+
+  for (const [rawUid, prevEntry] of Object.entries(prev)) {
+    const uid = cleanPresenceUid(rawUid);
+    if (!uid || seenUids.has(uid)) continue;
+    const prevLastTs = normalizePresenceTsMs(prevEntry?.last_online_ts);
+    const recentlyActive = prevLastTs > 0 && now - prevLastTs <= PEER_ACTIVE_THRESHOLD_MS;
+    if (recentlyActive) {
+      next[uid] = {
+        uid,
+        is_online: true,
+        last_online_ts: prevLastTs,
+        status: "online",
+      };
+    } else if (prevLastTs > 0) {
+      next[uid] = {
+        uid,
+        is_online: false,
+        last_online_ts: prevLastTs,
+        status: "offline",
+      };
+    }
+  }
+
+  return next;
+}
+
+export function recordLivePeerActivity(
+  prev: Readonly<Record<string, FriendOnlineStatusDto>>,
+  rawUid: string | null | undefined,
+  activityTsMs: number,
+  nowMs?: number,
+): Record<string, FriendOnlineStatusDto> {
+  const uid = cleanPresenceUid(rawUid);
+  if (!uid) return prev as Record<string, FriendOnlineStatusDto>;
+  const now = nowMs !== undefined && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const normalized = normalizePresenceTsMs(activityTsMs);
+  if (normalized <= 0) return prev as Record<string, FriendOnlineStatusDto>;
+  const clampedTs = Math.min(normalized, now + 5_000);
+  const existing = prev[uid];
+  const existingLastTs = normalizePresenceTsMs(existing?.last_online_ts);
+  const nextLastTs = Math.max(existingLastTs, clampedTs);
+  const isFresh = now - clampedTs <= PEER_ACTIVE_THRESHOLD_MS;
+  const nextOnline = isFresh || Boolean(existing?.is_online && now - nextLastTs <= SERVER_ONLINE_STALE_MS);
+
+  if (
+    existing &&
+    existing.is_online === nextOnline &&
+    existingLastTs === nextLastTs &&
+    existing.status === (nextOnline ? "online" : "offline")
+  ) {
+    return prev as Record<string, FriendOnlineStatusDto>;
+  }
+
+  return {
+    ...prev,
+    [uid]: {
+      uid,
+      is_online: nextOnline,
+      last_online_ts: nextLastTs,
+      status: nextOnline ? "online" : "offline",
+    },
+  };
+}
+
+export function resolveEffectiveOnlineStatus(
+  entry: FriendOnlineStatusDto | undefined,
+  isLanOnline: boolean,
+  nowMs?: number,
+): FriendOnlineStatusDto | undefined {
+  const now = nowMs !== undefined && Number.isFinite(nowMs) ? nowMs : Date.now();
+  if (isLanOnline) {
+    const baseLast = normalizePresenceTsMs(entry?.last_online_ts);
+    return {
+      uid: entry?.uid ?? "",
+      is_online: true,
+      last_online_ts: Math.max(baseLast, now),
+      status: "online",
+    };
+  }
+  if (!entry) return undefined;
+  const lastMs = normalizePresenceTsMs(entry.last_online_ts);
+  if (lastMs > 0 && now - lastMs <= PEER_ACTIVE_THRESHOLD_MS) {
+    if (entry.is_online && entry.last_online_ts === lastMs) return entry;
+    return {
+      uid: entry.uid,
+      is_online: true,
+      last_online_ts: lastMs,
+      status: "online",
+    };
+  }
+  if (entry.is_online && lastMs > 0 && now - lastMs > SERVER_ONLINE_STALE_MS) {
+    return {
+      uid: entry.uid,
+      is_online: false,
+      last_online_ts: lastMs,
+      status: "offline",
+    };
+  }
+  return entry;
+}
+
+export function buildEffectiveOnlineByUid(
+  onlineByUid: Readonly<Record<string, FriendOnlineStatusDto>>,
+  lanPeersByUid: Readonly<Record<string, LanTezaPeerDto>>,
+  nowMs?: number,
+): Record<string, FriendOnlineStatusDto> {
+  const now = nowMs !== undefined && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const out: Record<string, FriendOnlineStatusDto> = {};
+  for (const [uid, entry] of Object.entries(onlineByUid)) {
+    const resolved = resolveEffectiveOnlineStatus(entry, Boolean(lanPeersByUid[uid]), now);
+    if (resolved) {
+      out[uid] = resolved.uid ? resolved : { ...resolved, uid };
+    }
+  }
+  for (const [rawUid, peer] of Object.entries(lanPeersByUid)) {
+    const uid = cleanPresenceUid(peer?.uid || rawUid);
+    if (!uid || out[uid]?.is_online) continue;
+    const baseLast = normalizePresenceTsMs(out[uid]?.last_online_ts);
+    const peerLast = normalizePresenceTsMs(peer?.last_seen_ts);
+    out[uid] = {
+      uid,
+      is_online: true,
+      last_online_ts: Math.max(baseLast, peerLast, now),
+      status: "online",
+    };
+  }
+  return out;
 }
 
 export function formatOnlinePresence(

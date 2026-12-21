@@ -128,6 +128,11 @@ import type {
   CaptureSavedFileDto,
   DesktopCaptureSessionDto,
   MiniAppPermissionDecision,
+  LanCreateReceiveSessionInput,
+  LanCreateSendSessionInput,
+  LanDownloadProgressDto,
+  LanShareSessionDto,
+  LanShareStatusDto,
   LanTezaPeerDto,
   LocalOcrStatusDto,
   OcrResultDto,
@@ -1878,6 +1883,7 @@ export const bridge = {
   },
   async logout(): Promise<void> {
     if (!isTauri()) return;
+    await invoke<boolean>("presence_deactivate").catch(() => undefined);
     return invoke("auth_logout");
   },
   async listThreads(folder: FolderFilter): Promise<ThreadDto[]> {
@@ -5373,6 +5379,18 @@ export const bridge = {
       }));
     }
     return invoke<FriendOnlineStatusDto[]>("contacts_get_online_statuses");
+  },
+  async presencePingActive(): Promise<boolean> {
+    if (!isTauri()) {
+      return true;
+    }
+    return invoke<boolean>("presence_ping_active");
+  },
+  async presenceDeactivate(): Promise<boolean> {
+    if (!isTauri()) {
+      return true;
+    }
+    return invoke<boolean>("presence_deactivate");
   },
   async groupInvitesList(
     page?: number,
@@ -9320,5 +9338,84 @@ export const bridge = {
       return items;
     }
     return invoke<BankAccountItemDto[]>("bank_accounts_save", { items });
+  },
+
+  async lanShareGetStatus(): Promise<LanShareStatusDto> {
+    if (!isTauri()) {
+      return { running: false, port: null, interfaces: [], sessions: [] };
+    }
+    return invoke<LanShareStatusDto>("lan_share_get_status");
+  },
+
+  async lanSharePickFiles(): Promise<string[]> {
+    if (!isTauri()) return [];
+    return invoke<string[]>("lan_share_pick_files");
+  },
+
+  async lanSharePickFolder(title?: string): Promise<string | null> {
+    if (!isTauri()) return null;
+    return invoke<string | null>("lan_share_pick_folder", { title: title ?? null });
+  },
+
+  async lanShareCreateSend(input: LanCreateSendSessionInput): Promise<LanShareSessionDto> {
+    return invoke<LanShareSessionDto>("lan_share_create_send", { input });
+  },
+
+  async lanShareCreateReceive(input: LanCreateReceiveSessionInput): Promise<LanShareSessionDto> {
+    return invoke<LanShareSessionDto>("lan_share_create_receive", { input });
+  },
+
+  async lanShareUpdateIp(sessionId: string, ip: string): Promise<LanShareStatusDto> {
+    if (!isTauri()) {
+      return { running: false, port: null, interfaces: [], sessions: [] };
+    }
+    return invoke<LanShareStatusDto>("lan_share_update_ip", { sessionId, ip });
+  },
+
+  async lanShareStopSession(sessionId: string): Promise<LanShareStatusDto> {
+    if (!isTauri()) {
+      return { running: false, port: null, interfaces: [], sessions: [] };
+    }
+    return invoke<LanShareStatusDto>("lan_share_stop_session", { sessionId });
+  },
+
+  async lanShareStopAll(): Promise<LanShareStatusDto> {
+    if (!isTauri()) {
+      return { running: false, port: null, interfaces: [], sessions: [] };
+    }
+    return invoke<LanShareStatusDto>("lan_share_stop_all");
+  },
+
+  async lanShareDownloadFromUrl(
+    downloadId: string,
+    url: string,
+    pin?: string | null,
+  ): Promise<LanDownloadProgressDto> {
+    return invoke<LanDownloadProgressDto>("lan_share_download_from_url", {
+      downloadId,
+      url,
+      pin: pin ?? null,
+    });
+  },
+
+  async lanShareCancelDownload(downloadId: string): Promise<boolean> {
+    if (!isTauri()) return false;
+    return invoke<boolean>("lan_share_cancel_download", { downloadId });
+  },
+
+  async onLanShareUpdated(cb: (status: LanShareStatusDto) => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<LanShareStatusDto>("core://lan-share-updated", (event) => {
+      cb(event.payload);
+    });
+  },
+
+  async onLanDownloadProgress(
+    cb: (progress: LanDownloadProgressDto) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<LanDownloadProgressDto>("core://lan-download-progress", (event) => {
+      cb(event.payload);
+    });
   },
 };

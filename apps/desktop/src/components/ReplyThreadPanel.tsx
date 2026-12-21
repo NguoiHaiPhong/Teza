@@ -31,6 +31,7 @@ import { extractCleanSelectionText } from "../utils/clipboard";
 import type { MentionCandidate } from "../utils/mentions";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import { formatTezaAppPreview } from "../utils/tezaAppMessage";
+import type { DetectedBankTransfer } from "../utils/vietQr";
 import { formatDayLabel } from "../utils/threadState";
 import { Composer, type DraftTranslateConfig } from "./Composer";
 import { MessageBubble, type MessageTranslationState } from "./MessageBubble";
@@ -170,6 +171,8 @@ interface Props {
   onUnblockSticker?: (ruleId: string) => void;
   onOpenStickerPack?: (cateId: number) => void;
   onOpenStickerStore?: (cateId?: number | null) => void;
+  aliasByUid?: ReadonlyMap<string, string>;
+  onOpenQuickVietQr?: (transfer: DetectedBankTransfer) => void;
   onRtfExpandedChange?: (open: boolean) => void;
   onError: (err: unknown) => void;
 }
@@ -257,6 +260,8 @@ export function ReplyThreadPanel({
   onUnblockSticker,
   onOpenStickerPack,
   onOpenStickerStore,
+  aliasByUid,
+  onOpenQuickVietQr,
   onRtfExpandedChange,
   onLookupPhone,
   onShowNotice,
@@ -694,6 +699,8 @@ export function ReplyThreadPanel({
                   onBlockSticker={onBlockSticker}
                   onUnblockSticker={onUnblockSticker}
                   onOpenStickerPack={onOpenStickerPack}
+                  aliasByUid={aliasByUid}
+                  onOpenQuickVietQr={onOpenQuickVietQr}
                 />
               </div>
             );

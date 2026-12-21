@@ -105,6 +105,13 @@ import {
 } from "../utils/retroEmoticons";
 import { EmojiGlyph, RetroEmoticon } from "./RetroEmoticon";
 import { XmlTableCard } from "./XmlTableCard";
+import { LanShareMessageCard } from "./LanShareMessageCard";
+import { parseLanShareCardMessage } from "../utils/lanShareCard";
+import {
+  detectBankTransferInText,
+  formatVndNumber,
+  type DetectedBankTransfer,
+} from "../utils/vietQr";
 import { isXmlAttachment } from "../utils/excelTableXml";
 import {
   classifyNonMediaAttachment,
@@ -313,6 +320,8 @@ interface Props {
   ) => void;
   onUnblockSticker?: (ruleId: string) => void;
   onOpenStickerPack?: (cateId: number) => void;
+  aliasByUid?: ReadonlyMap<string, string>;
+  onOpenQuickVietQr?: (transfer: DetectedBankTransfer) => void;
 }
 
 function formatClock(ts: number): string {
@@ -1421,6 +1430,8 @@ export const MessageBubble = memo(function MessageBubble({
   onBlockSticker,
   onUnblockSticker,
   onOpenStickerPack,
+  aliasByUid,
+  onOpenQuickVietQr,
 }: Props) {
   const { lang, locale, t } = useI18n();
   const { emojiStyle } = useEmojiStyle();
@@ -1736,6 +1747,33 @@ export const MessageBubble = memo(function MessageBubble({
     () => (tezaAppData ? extractBulletinCardView(tezaAppData) : null),
     [tezaAppData],
   );
+  const lanShareCardData = useMemo(() => {
+    if (
+      isRecalledTombstoneOnly ||
+      reminderData ||
+      pollData ||
+      callData ||
+      contactCardData ||
+      oaListData ||
+      zInstantData ||
+      locationCardData ||
+      tezaAppData
+    ) {
+      return null;
+    }
+    return parseLanShareCardMessage(msg.text);
+  }, [
+    isRecalledTombstoneOnly,
+    reminderData,
+    pollData,
+    callData,
+    contactCardData,
+    oaListData,
+    zInstantData,
+    locationCardData,
+    tezaAppData,
+    msg.text,
+  ]);
   const isRichCard = Boolean(
     reminderData ||
       pollData ||
@@ -1744,7 +1782,8 @@ export const MessageBubble = memo(function MessageBubble({
       oaListData ||
       zInstantData ||
       locationCardData ||
-      tezaAppData,
+      tezaAppData ||
+      lanShareCardData,
   );
   const isBuzz = !isRichCard && isBuzzMessage(msg);
   const isStickerKind =
@@ -1759,6 +1798,36 @@ export const MessageBubble = memo(function MessageBubble({
     !isVoiceKind &&
     !isVideoKind &&
     isImageAttachment(msg, normalizedAttachmentUrl);
+  const resolvedSenderName = useMemo(() => {
+    if (!msg.is_outgoing && msg.sender_id) {
+      const aliased = aliasByUid?.get(msg.sender_id)?.trim();
+      if (aliased) return aliased;
+    }
+    return msg.sender_name;
+  }, [aliasByUid, msg.is_outgoing, msg.sender_id, msg.sender_name]);
+  const detectedBankTransfer = useMemo(() => {
+    if (
+      isRecalledTombstoneOnly ||
+      isRichCard ||
+      isBuzz ||
+      isStickerKind ||
+      isVoiceKind ||
+      isVideoKind ||
+      isImageKind
+    ) {
+      return null;
+    }
+    return detectBankTransferInText(msg.text);
+  }, [
+    isRecalledTombstoneOnly,
+    isRichCard,
+    isBuzz,
+    isStickerKind,
+    isVoiceKind,
+    isVideoKind,
+    isImageKind,
+    msg.text,
+  ]);
   const isAnyMediaKind = isStickerKind || isVoiceKind || isVideoKind || isImageKind;
   const isSticker = isStickerKind && !mediaError;
   const isVoice = isVoiceKind && !mediaError;
@@ -2421,14 +2490,16 @@ export const MessageBubble = memo(function MessageBubble({
     if (me) {
       return { label: t("youLabel"), avatar: "", clickableUid: null as string | null };
     }
+    const aliasedActor = actorId ? aliasByUid?.get(actorId)?.trim() : "";
     const mentionMember = mentionMembers.find((m) => m.id === actorId);
     const matchedContact = contactCardCandidates?.find((c) => c.userId === actorId);
     const isDirectPeer = threadKind === "direct" && (!peerId || actorId === peerId);
     const label =
+      aliasedActor ||
       mentionMember?.name ||
       matchedContact?.displayName ||
       (isDirectPeer && peerTitle ? peerTitle : "") ||
-      (actorId === msg.sender_id && msg.sender_name ? msg.sender_name : actorId);
+      (actorId === msg.sender_id && resolvedSenderName ? resolvedSenderName : actorId);
     const avatar =
       matchedContact?.avatar ||
       (isDirectPeer && peerAvatar ? peerAvatar : "") ||
@@ -2787,7 +2858,7 @@ export const MessageBubble = memo(function MessageBubble({
             >
               <ThreadAvatar
                 avatar={senderAvatar || ""}
-                title={msg.sender_name}
+                title={resolvedSenderName}
                 kind="direct"
                 size="xs"
                 userId={msg.sender_id}
@@ -3391,10 +3462,10 @@ export const MessageBubble = memo(function MessageBubble({
             disabled={!onOpenProfile || !msg.sender_id}
             onClick={() => msg.sender_id && onOpenProfile?.(msg.sender_id)}
             className="mb-1 block select-none text-left text-[12.5px] font-semibold leading-tight hover:underline"
-            style={{ color: getSenderNameColor(msg.sender_id, msg.sender_name) }}
+            style={{ color: getSenderNameColor(msg.sender_id, resolvedSenderName) }}
             title={t("viewProfileTitle")}
           >
-            {msg.sender_name}
+            {resolvedSenderName}
           </button>
         )}
 
@@ -3436,7 +3507,11 @@ export const MessageBubble = memo(function MessageBubble({
                   className="truncate font-semibold"
                   style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
                 >
-                  {msg.quote.sender_name || t("originalMessageFallback")}
+                  {(quotedMessage && !quotedMessage.is_outgoing && quotedMessage.sender_id
+                    ? aliasByUid?.get(quotedMessage.sender_id)?.trim()
+                    : "") ||
+                    msg.quote.sender_name ||
+                    t("originalMessageFallback")}
                 </div>
                 <div
                   className="flex min-w-0 items-center gap-1"
@@ -5314,6 +5389,14 @@ export const MessageBubble = memo(function MessageBubble({
               </div>
             )}
           </div>
+        ) : lanShareCardData ? (
+          <LanShareMessageCard
+            card={lanShareCardData}
+            msgKey={msg.msg_id || msg.cli_msg_id || String(msg.ts)}
+            isOutgoing={msg.is_outgoing}
+            disabled={selectMode}
+            onOpenExternalLink={handleOpenExternalLink}
+          />
         ) : tezaAppData ? (
           <div
             data-testid="teza-app-rich-card"
@@ -5922,6 +6005,36 @@ export const MessageBubble = memo(function MessageBubble({
               )}
             </div>
           )
+        )}
+
+        {detectedBankTransfer && onOpenQuickVietQr && !selectMode && (
+          <button
+            type="button"
+            data-no-copy="true"
+            data-testid="msg-quick-vietqr-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenQuickVietQr(detectedBankTransfer);
+            }}
+            title={t("quickVietQrChipTitle")}
+            className="mt-1.5 inline-flex max-w-full select-none items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-90"
+            style={{
+              background: msg.is_outgoing ? "rgba(255,255,255,0.16)" : "var(--accent-soft)",
+              color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <QrCode className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">
+              {t("quickVietQrChipLabel", {
+                bank: detectedBankTransfer.bank.shortName,
+                acct: detectedBankTransfer.accountNumber,
+              })}
+              {detectedBankTransfer.amountVnd
+                ? ` • ${formatVndNumber(detectedBankTransfer.amountVnd)}đ`
+                : ""}
+            </span>
+          </button>
         )}
 
         {recalledView.canRevealOriginal && !selectMode && (

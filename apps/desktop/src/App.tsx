@@ -203,9 +203,12 @@ import {
   saveThreadPageCache,
 } from "./utils/threadPageCache";
 import {
+  buildEffectiveOnlineByUid,
   buildThreadSearchHaystack,
   formatDisplayNameWithOriginal,
   formatOnlinePresence,
+  mergeServerOnlineStatuses,
+  recordLivePeerActivity,
 } from "./utils/contactsHelpers";
 import { copyTextReliable, extractCleanSelectionText } from "./utils/clipboard";
 import {
@@ -261,6 +264,10 @@ import { AppToastBanners } from "./components/AppToastBanners";
 import { ChatInfoDrawer } from "./components/ChatInfoDrawer";
 import { Composer } from "./components/Composer";
 import { EditAliasModal, type EditAliasTarget } from "./components/EditAliasModal";
+import {
+  EditGroupNameModal,
+  type EditGroupNameTarget,
+} from "./components/EditGroupNameModal";
 import { ThreadSidebar } from "./components/ThreadSidebar";
 import type { LightboxItem } from "./components/MediaLightbox";
 import type { FloatingMediaVideoState } from "./components/MediaVideoPip";
@@ -549,6 +556,17 @@ const SendBankAccountModal = lazy(() =>
     default: m.SendBankAccountModal,
   })),
 );
+const LanShareModal = lazy(() =>
+  import("./components/LanShareModal").then((m) => ({
+    default: m.LanShareModal,
+  })),
+);
+const QuickVietQrModal = lazy(() =>
+  import("./components/QuickVietQrModal").then((m) => ({
+    default: m.QuickVietQrModal,
+  })),
+);
+import type { DetectedBankTransfer } from "./utils/vietQr";
 const DownloadOverlay = lazy(() =>
   import("./components/DownloadOverlay").then((m) => ({ default: m.DownloadOverlay })),
 );
@@ -847,6 +865,9 @@ export default function App({
   const [aliasDraft, setAliasDraft] = useState("");
   const [aliasSaving, setAliasSaving] = useState(false);
   const [aliasModalTarget, setAliasModalTarget] = useState<EditAliasTarget | null>(null);
+  const [groupRenameModalSaving, setGroupRenameModalSaving] = useState(false);
+  const [groupRenameModalTarget, setGroupRenameModalTarget] =
+    useState<EditGroupNameTarget | null>(null);
   const [serverMediaStoreCache, setServerMediaStoreCache] = useState<
     Record<
       string,
@@ -885,6 +906,10 @@ export default function App({
   const [pendingGroupInvitesCount, setPendingGroupInvitesCount] = useState(0);
   const [contactsOpen, setContactsOpen] = useState(false);
   const [onlineByUid, setOnlineByUid] = useState<Record<string, FriendOnlineStatusDto>>({});
+  const [presenceTickNow, setPresenceTickNow] = useState<number>(() => Date.now());
+  const lastUserActivityAtRef = useRef<number>(Date.now());
+  const lastPresencePingAtRef = useRef<number>(0);
+  const lastOnlineStatusesFetchAtRef = useRef<number>(0);
   const [sidebarMutualGroupsByUid, setSidebarMutualGroupsByUid] = useState<
     Record<string, string[]>
   >({});
@@ -918,6 +943,10 @@ export default function App({
   const [createReminderOpen, setCreateReminderOpen] = useState(false);
   const [sendContactCardOpen, setSendContactCardOpen] = useState(false);
   const [sendBankAccountOpen, setSendBankAccountOpen] = useState(false);
+  const [lanShareModalOpen, setLanShareModalOpen] = useState(false);
+  const [lanShareInitialMode, setLanShareInitialMode] = useState<"send" | "receive">("send");
+  const [lanShareActiveCount, setLanShareActiveCount] = useState(0);
+  const [quickVietQrTransfer, setQuickVietQrTransfer] = useState<DetectedBankTransfer | null>(null);
   const [createPollOpen, setCreatePollOpen] = useState(false);
   const [capturingScreen, setCapturingScreen] = useState(false);
   const [captureHotkeys, setCaptureHotkeys] = useState<{
@@ -1558,7 +1587,10 @@ export default function App({
       createReminderOpen ||
       sendContactCardOpen ||
       sendBankAccountOpen ||
+      lanShareModalOpen ||
+      Boolean(quickVietQrTransfer) ||
       Boolean(aliasModalTarget) ||
+      Boolean(groupRenameModalTarget) ||
       createPollOpen ||
       scheduledModalOpen ||
       screenshotEditor ||
@@ -3273,6 +3305,8 @@ export default function App({
     setGdriveRestoreBusy(false);
     setLocalBackupModalState({ open: false, tab: "export" });
     setPhoneSyncModalOpen(false);
+    setLanShareModalOpen(false);
+    setQuickVietQrTransfer(null);
     setPhoneSyncPostLoginBanner(false);
     setPhoneSyncStatus(null);
     setPhoneRelinkProgress(null);
@@ -3329,6 +3363,8 @@ export default function App({
     setInChatDeepResults(null);
     setAliasEditing(false);
     setAliasDraft("");
+    setAliasModalTarget(null);
+    setGroupRenameModalTarget(null);
     setDrawerMediaQuery("");
     setDrawerSenderFilter("");
     setDrawerFileSubFilter("all");
@@ -4933,16 +4969,41 @@ export default function App({
     try {
       const list = await bridge.contactsGetOnlineStatuses();
       if (!Array.isArray(list)) return;
-      setOnlineByUid((prev) => {
-        const next = { ...prev };
-        for (const item of list) {
-          if (item?.uid) next[item.uid] = item;
-        }
-        return next;
-      });
+      const now = Date.now();
+      lastOnlineStatusesFetchAtRef.current = now;
+      setOnlineByUid((prev) => mergeServerOnlineStatuses(prev, list, now));
     } catch {
     }
   }, []);
+
+  const touchLivePeerActivity = useCallback((uid: string | null | undefined, tsMs: number) => {
+    if (!uid) return;
+    setOnlineByUid((prev) => recordLivePeerActivity(prev, uid, tsMs));
+  }, []);
+
+  const pingPresenceIfActive = useCallback(
+    (force = false) => {
+      if (!authedRef.current || isLockedRef.current || isPopoutMode) return;
+      const now = Date.now();
+      if (!force) {
+        const recentlyInteracted = now - lastUserActivityAtRef.current <= 180_000;
+        const visible =
+          typeof document === "undefined" || document.visibilityState === "visible";
+        if (!visible && !recentlyInteracted) return;
+        if (now - lastPresencePingAtRef.current < 45_000) return;
+      }
+      lastPresencePingAtRef.current = now;
+      void bridge.presencePingActive().catch(() => undefined);
+    },
+    [isPopoutMode],
+  );
+
+  const refreshOnlineStatusesRef = useRef(refreshOnlineStatuses);
+  refreshOnlineStatusesRef.current = refreshOnlineStatuses;
+  const touchLivePeerActivityRef = useRef(touchLivePeerActivity);
+  touchLivePeerActivityRef.current = touchLivePeerActivity;
+  const pingPresenceIfActiveRef = useRef(pingPresenceIfActive);
+  pingPresenceIfActiveRef.current = pingPresenceIfActive;
 
   const handleRelationshipChanged = useCallback(() => {
     void refreshFriendRequestsCount();
@@ -5622,6 +5683,8 @@ export default function App({
           prevConnStatusRef.current = ev.payload;
           setConnStatus(ev.payload);
           if (prev !== "connected" && ev.payload === "connected") {
+            pingPresenceIfActiveRef.current(true);
+            void refreshOnlineStatusesRef.current();
             const curTid = selectedIdRef.current;
             if (curTid) {
               const curThread = threadsRef.current.find((t) => t.id === curTid);
@@ -6108,10 +6171,11 @@ export default function App({
           scheduleRefreshLocalThreads();
         }),
         bridge.onTyping((ev: TypingEventDto) => {
-          if (!typingEnabled("show")) return;
           if (!ev?.thread_id || !ev.sender_id) return;
           if (ev.sender_id === myProfileRef.current?.uid) return;
           const nowTs = Date.now();
+          touchLivePeerActivityRef.current(ev.sender_id, nowTs);
+          if (!typingEnabled("show")) return;
           setTypingByThread((prev) => {
             const cur = prev[ev.thread_id] ?? [];
             const filtered = cur.filter(
@@ -6154,6 +6218,16 @@ export default function App({
           threadsRef.current = chatStore.getThreads();
           for (const op of envelope.ops) {
             if (op.op === "message_upsert") {
+              if (
+                !op.message.is_outgoing &&
+                op.message.sender_id &&
+                op.message.sender_id !== myProfileRef.current?.uid
+              ) {
+                touchLivePeerActivityRef.current(
+                  op.message.sender_id,
+                  op.message.ts || Date.now(),
+                );
+              }
               patchThreadPageCacheUpsert(
                 recentThreadPagesRef.current,
                 op.thread_id,
@@ -6189,8 +6263,13 @@ export default function App({
               patchThreadPageCacheDelete(recentThreadPagesRef.current, op.thread_id, op.msg_id);
             } else if (op.op === "thread_delete") {
               recentThreadPagesRef.current.delete(op.thread_id);
-            } else if (op.op === "thread_patch" && op.patch.is_hidden) {
-              recentThreadPagesRef.current.delete(op.thread_id);
+            } else if (op.op === "thread_patch") {
+              if (typeof op.patch.peer_read_ts === "number" && op.patch.peer_read_ts > 0) {
+                touchLivePeerActivityRef.current(op.thread_id, op.patch.peer_read_ts);
+              }
+              if (op.patch.is_hidden) {
+                recentThreadPagesRef.current.delete(op.thread_id);
+              }
             }
           }
           for (const deletedId of report.deletedThreadIds) {
@@ -6726,6 +6805,58 @@ export default function App({
     refreshQuickMessages,
     hydrateThreadTtls,
   ]);
+
+  useEffect(() => {
+    if (!authed) return;
+    setPresenceTickNow(Date.now());
+    const tickTimer = window.setInterval(() => {
+      setPresenceTickNow(Date.now());
+    }, 60_000);
+    return () => {
+      window.clearInterval(tickTimer);
+    };
+  }, [authed]);
+
+  useEffect(() => {
+    if (!authed || effectiveLocked || isPopoutMode) return;
+    lastUserActivityAtRef.current = Date.now();
+    pingPresenceIfActive(true);
+
+    const recordUserActivity = () => {
+      const now = Date.now();
+      if (now - lastUserActivityAtRef.current >= 5_000) {
+        lastUserActivityAtRef.current = now;
+      }
+    };
+    const handleForeground = () => {
+      if (document.visibilityState !== "visible") return;
+      lastUserActivityAtRef.current = Date.now();
+      pingPresenceIfActive(false);
+      if (Date.now() - lastOnlineStatusesFetchAtRef.current >= 45_000) {
+        void refreshOnlineStatuses();
+      }
+    };
+
+    window.addEventListener("pointerdown", recordUserActivity, { passive: true });
+    window.addEventListener("keydown", recordUserActivity, { passive: true });
+    window.addEventListener("focus", handleForeground);
+    document.addEventListener("visibilitychange", handleForeground);
+
+    const intervalId = window.setInterval(() => {
+      pingPresenceIfActive(false);
+      if (document.visibilityState === "visible") {
+        void refreshOnlineStatuses();
+      }
+    }, 75_000);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener("pointerdown", recordUserActivity);
+      window.removeEventListener("keydown", recordUserActivity);
+      window.removeEventListener("focus", handleForeground);
+      document.removeEventListener("visibilitychange", handleForeground);
+    };
+  }, [authed, effectiveLocked, isPopoutMode, pingPresenceIfActive, refreshOnlineStatuses]);
 
   useEffect(() => {
     const q = filterText.trim();
@@ -8405,6 +8536,8 @@ export default function App({
   useEffect(() => {
     setAliasEditing(false);
     setAliasDraft("");
+    setAliasModalTarget(null);
+    setGroupRenameModalTarget(null);
     setDrawerMediaQuery("");
     setDrawerSenderFilter("");
     setDrawerFileSubFilter("all");
@@ -9005,6 +9138,37 @@ export default function App({
     };
   }, [authed]);
 
+  useEffect(() => {
+    let active = true;
+    let unlistenLanShare: (() => void) | null = null;
+    void bridge
+      .lanShareGetStatus()
+      .then((st) => {
+        if (active) {
+          setLanShareActiveCount(st.sessions.length);
+        }
+      })
+      .catch(() => {});
+    void bridge
+      .onLanShareUpdated((st) => {
+        if (active) {
+          setLanShareActiveCount(st.sessions.length);
+        }
+      })
+      .then((unsub) => {
+        if (active) {
+          unlistenLanShare = unsub;
+        } else {
+          unsub();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlistenLanShare?.();
+    };
+  }, []);
+
   const webappSuspended = Boolean(
     effectiveLocked ||
       rtfComposerModalOpen ||
@@ -9039,7 +9203,10 @@ export default function App({
       createReminderOpen ||
       sendContactCardOpen ||
       sendBankAccountOpen ||
+      lanShareModalOpen ||
+      Boolean(quickVietQrTransfer) ||
       Boolean(aliasModalTarget) ||
+      Boolean(groupRenameModalTarget) ||
       createPollOpen ||
       scheduledModalOpen ||
       screenshotEditor ||
@@ -10742,6 +10909,8 @@ export default function App({
     textStyles?: TextStyleSpanDto[],
   ): Promise<boolean> => {
     if (!selectedId) return false;
+    lastUserActivityAtRef.current = Date.now();
+    pingPresenceIfActiveRef.current(false);
     const q = replyTo;
     setReplyTo(null);
     setUnreadDividerCount(0);
@@ -12417,6 +12586,23 @@ export default function App({
   const activeMediaStoreLinksEntry = activeMediaStoreByTab?.links;
   const currentMediaStoreEntry = activeMediaStoreByTab?.[detailsTab];
 
+  const aliasByUid = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const th of threads) {
+      if (th.kind === "direct") {
+        const alias = (th.alias || "").trim();
+        if (alias) {
+          map.set(th.id, alias);
+          const bare = th.id.split("_")[0];
+          if (bare && bare !== th.id && !map.has(bare)) {
+            map.set(bare, alias);
+          }
+        }
+      }
+    }
+    return map;
+  }, [threads]);
+
   const drawerSenderNameMap = useMemo(() => {
     const map = new Map<string, string>();
     const put = (rawId: string | undefined | null, rawName: string | undefined | null) => {
@@ -12430,6 +12616,9 @@ export default function App({
     };
     if (myProfile?.uid) {
       put(myProfile.uid, myProfile.display_name);
+    }
+    for (const [uid, alias] of aliasByUid.entries()) {
+      put(uid, alias);
     }
     if (activeThread && activeThread.kind === "direct") {
       put(activeThread.id, activeThread.title);
@@ -12466,6 +12655,7 @@ export default function App({
     activeThreadDetails?.link_items,
     groupMembersCache,
     directDirectory,
+    aliasByUid,
     myProfile,
     messages,
   ]);
@@ -12766,6 +12956,22 @@ export default function App({
     [scheduleRefreshLocalThreads, showSocialNotice],
   );
 
+  const displayActiveThreadDetails = useMemo(() => {
+    if (!activeThreadDetails || aliasByUid.size === 0 || activeThreadDetails.members.length === 0) {
+      return activeThreadDetails;
+    }
+    let changed = false;
+    const nextMembers = activeThreadDetails.members.map((m) => {
+      const aliased = aliasByUid.get(m.id);
+      if (aliased && aliased !== m.name) {
+        changed = true;
+        return { ...m, name: aliased };
+      }
+      return m;
+    });
+    return changed ? { ...activeThreadDetails, members: nextMembers } : activeThreadDetails;
+  }, [activeThreadDetails, aliasByUid]);
+
   const inChatSenderOptions = useMemo(() => {
     if (!activeThread) return [];
     const map = new Map<string, string>();
@@ -12775,26 +12981,37 @@ export default function App({
     if (activeThread.kind === "direct") {
       map.set(activeThread.id, activeThread.title);
     } else if (activeThread.kind === "group") {
-      const members = activeThreadDetails?.members ?? groupMembersCache[activeThread.id] ?? [];
+      const members =
+        displayActiveThreadDetails?.members ?? groupMembersCache[activeThread.id] ?? [];
       for (const m of members) {
-        if (m.id) map.set(m.id, m.name || m.id);
+        if (m.id) map.set(m.id, aliasByUid.get(m.id) || m.name || m.id);
       }
     }
     for (const m of messages) {
       if (m.sender_id && !map.has(m.sender_id)) {
-        map.set(m.sender_id, m.sender_name || m.sender_id);
+        map.set(m.sender_id, aliasByUid.get(m.sender_id) || m.sender_name || m.sender_id);
       }
     }
     return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
-  }, [activeThread, myProfile, activeThreadDetails?.members, groupMembersCache, messages]);
+  }, [activeThread, myProfile, displayActiveThreadDetails?.members, groupMembersCache, messages, aliasByUid]);
 
   const activeMentionMembers = useMemo<ThreadMemberDto[]>(() => {
     if (!activeThread || activeThread.kind !== "group") return [];
-    if (activeThreadDetails && activeThreadDetails.members.length > 0) {
-      return activeThreadDetails.members;
-    }
-    return groupMembersCache[activeThread.id] ?? [];
-  }, [activeThread, activeThreadDetails, groupMembersCache]);
+    const rawMembers =
+      displayActiveThreadDetails && displayActiveThreadDetails.members.length > 0
+        ? displayActiveThreadDetails.members
+        : groupMembersCache[activeThread.id] ?? [];
+    if (aliasByUid.size === 0) return rawMembers;
+    return rawMembers.map((m) => {
+      const aliased = aliasByUid.get(m.id);
+      return aliased && aliased !== m.name ? { ...m, name: aliased } : m;
+    });
+  }, [activeThread, displayActiveThreadDetails, groupMembersCache, aliasByUid]);
+
+  const effectiveOnlineByUid = useMemo(
+    () => buildEffectiveOnlineByUid(onlineByUid, lanTezaPeersByUid, presenceTickNow),
+    [onlineByUid, lanTezaPeersByUid, presenceTickNow],
+  );
 
   const canManageActivePolls = useMemo(() => {
     if (!activeThread || activeThread.kind !== "group" || !myProfile?.uid) return false;
@@ -12805,6 +13022,18 @@ export default function App({
     const role = (meMember?.role || "").toLowerCase();
     return role === "creator" || role === "owner" || role === "admin" || role === "deputy";
   }, [activeThread, activeThreadDetails, activeMentionMembers, myProfile?.uid]);
+
+  const canQuickEditActiveGroupInfo = useMemo(() => {
+    if (!activeThread || activeThread.kind !== "group" || !activeThreadDetails || effectiveLocked) {
+      return false;
+    }
+    return computeGroupPermissions(
+      myProfile?.uid?.trim() || "",
+      activeThreadDetails.creator_id?.trim() || "",
+      activeThreadDetails.admin_ids ?? [],
+      activeThreadDetails.settings ?? null,
+    ).canEditInfo;
+  }, [activeThread, activeThreadDetails, effectiveLocked, myProfile?.uid]);
 
   const composerMentionMembers = useMemo<ThreadMemberDto[]>(
     () =>
@@ -13129,6 +13358,9 @@ export default function App({
     ): Promise<MessageDto | false> => {
       const targetThreadId = opts?.threadId || selectedIdRef.current;
       if (!targetThreadId) return false;
+      if (!opts?.rootMsgId && (!opts?.threadId || opts.threadId === selectedIdRef.current)) {
+        setReplyTo(null);
+      }
       const cleanCaption = caption.trim();
       setUnreadDividerCount(0);
       setUnreadWatermarkTs(0);
@@ -14268,6 +14500,19 @@ export default function App({
     [scheduleRefreshLocalThreads, showSocialNotice],
   );
 
+  const handleSaveGroupNameModal = useCallback(
+    async (groupId: string, nextName: string) => {
+      setGroupRenameModalSaving(true);
+      try {
+        await handleRenameGroup(groupId, nextName);
+        setGroupRenameModalTarget(null);
+      } finally {
+        setGroupRenameModalSaving(false);
+      }
+    },
+    [handleRenameGroup],
+  );
+
   const handleChangeGroupAvatar = useCallback(
     async (groupId: string, file: File) => {
       const avatarBase64 = await fileToBase64Payload(file);
@@ -15333,6 +15578,8 @@ export default function App({
             onBlockSticker={handleBlockSticker}
             onUnblockSticker={handleUnblockSticker}
             onOpenStickerPack={handleOpenStickerPack}
+            aliasByUid={aliasByUid}
+            onOpenQuickVietQr={setQuickVietQrTransfer}
           />
         </>
       );
@@ -15407,6 +15654,7 @@ export default function App({
       recalledDisplayMode,
       handleBlockSticker,
       handleUnblockSticker,
+      aliasByUid,
     ],
   );
 
@@ -15923,6 +16171,11 @@ export default function App({
             phoneSyncStatus?.active || (phoneRelinkProgress && !phoneRelinkProgress.done),
           )}
           phoneSyncHasFastKey={Boolean(phoneSyncStatus?.has_temp_key && !phoneSyncStatus?.active)}
+          onOpenLanShare={() => {
+            setLanShareInitialMode("send");
+            setLanShareModalOpen(true);
+          }}
+          lanShareActiveCount={lanShareActiveCount}
           onLockApp={handleLockAppOrSetup}
           onOpenSettings={(tab) => {
             setSettingsInitialTab(tab || "notifications");
@@ -16142,7 +16395,7 @@ export default function App({
         <Suspense fallback={webAppStageFallback}>
           <ContactsView
             threads={threads}
-            onlineByUid={onlineByUid}
+            onlineByUid={effectiveOnlineByUid}
             pendingFriendRequestsCount={pendingFriendRequestsCount}
             onOpenChatWithUser={(uid, name, avatar) => {
               setContactsOpen(false);
@@ -16516,6 +16769,8 @@ export default function App({
               onBlockSticker={handleBlockSticker}
               onRtfExpandedChange={setThreadRtfModalOpen}
               onUnblockSticker={handleUnblockSticker}
+              aliasByUid={aliasByUid}
+              onOpenQuickVietQr={setQuickVietQrTransfer}
               onOpenStickerPack={handleOpenStickerPack}
               onOpenStickerStore={handleOpenStickerStore}
               onError={showError}
@@ -16544,13 +16799,16 @@ export default function App({
                 )}
                 {(() => {
                   const activePresence =
-                    activeThread.kind === "direct" ? onlineByUid[activeThread.id] : undefined;
+                    activeThread.kind === "direct"
+                      ? effectiveOnlineByUid[activeThread.id]
+                      : undefined;
                   const activeIsOnline = Boolean(activePresence?.is_online);
                   const activePresenceLabel = activePresence
                     ? formatOnlinePresence(
                         activePresence.is_online,
                         activePresence.last_online_ts,
                         lang,
+                        presenceTickNow,
                       )
                     : "";
                   const { primary: headerPrimaryTitle, secondary: headerOriginalTitle } =
@@ -16621,6 +16879,25 @@ export default function App({
                               }
                               title={t("contactAliasEditBtn")}
                               aria-label={t("contactAliasEditBtn")}
+                              className="hover-menu shrink-0 rounded-md p-1 opacity-60 transition hover:opacity-100"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {activeThread.kind === "group" && canQuickEditActiveGroupInfo && (
+                            <button
+                              type="button"
+                              data-testid="chat-header-group-rename-btn"
+                              onClick={() =>
+                                setGroupRenameModalTarget({
+                                  groupId: activeThread.id,
+                                  title: activeThread.title,
+                                  avatar: activeThread.avatar,
+                                })
+                              }
+                              title={t("groupAdminRenameBtn")}
+                              aria-label={t("groupAdminRenameBtn")}
                               className="hover-menu shrink-0 rounded-md p-1 opacity-60 transition hover:opacity-100"
                               style={{ color: "var(--text-secondary)" }}
                             >
@@ -17066,7 +17343,13 @@ export default function App({
                         )}
                       </div>
                       <div className="truncate" style={{ color: "var(--text-primary)" }}>
-                        {currentPinned.sender_name ? `${currentPinned.sender_name}: ` : ""}
+                        {(() => {
+                          const pSender =
+                            (!currentPinned.is_outgoing && currentPinned.sender_id
+                              ? aliasByUid.get(currentPinned.sender_id)
+                              : undefined) || currentPinned.sender_name;
+                          return pSender ? `${pSender}: ` : "";
+                        })()}
                         {formatTezaAppPreview(currentPinned.text) ||
                           currentPinned.attachment_name ||
                           t("attachmentFallbackLabel")}
@@ -17271,8 +17554,12 @@ export default function App({
                                     #{origIdx + 1}
                                   </span>
                                   <span className="truncate">
-                                    {pm.sender_name || t("msgFallbackLabel")} ·{" "}
-                                    {pm.ts > 0 ? formatThreadTime(pm.ts, lang) : ""}
+                                    {((!pm.is_outgoing && pm.sender_id
+                                      ? aliasByUid.get(pm.sender_id)
+                                      : undefined) ||
+                                      pm.sender_name ||
+                                      t("msgFallbackLabel"))}{" "}
+                                    · {pm.ts > 0 ? formatThreadTime(pm.ts, lang) : ""}
                                   </span>
                                 </div>
                                 <div
@@ -18028,7 +18315,14 @@ export default function App({
             ) : (
               <Composer
                 threadKey={activeThread.id}
-                replyTo={replyTo}
+                replyTo={
+                  replyTo &&
+                  !replyTo.is_outgoing &&
+                  replyTo.sender_id &&
+                  aliasByUid.get(replyTo.sender_id)
+                    ? { ...replyTo, sender_name: aliasByUid.get(replyTo.sender_id)! }
+                    : replyTo
+                }
                 focusSignal={replyFocusSeq}
                 draft={draftsByThread[activeThread.id] ?? ""}
                 onDraftChange={(val, tid) => setDraftForThread(tid ?? activeThread.id, val)}
@@ -18063,6 +18357,18 @@ export default function App({
                   activeThread.kind !== "cloud" ? () => setSendContactCardOpen(true) : undefined
                 }
                 onOpenBankAccount={!effectiveLocked ? () => setSendBankAccountOpen(true) : undefined}
+                onOpenLanShare={
+                  !effectiveLocked
+                    ? () => {
+                        setLanShareInitialMode("send");
+                        setLanShareModalOpen(true);
+                      }
+                    : undefined
+                }
+                peerOnSameLan={Boolean(
+                  activeThread.kind === "direct" &&
+                    getTezaPeerStatus(activeThread.id)?.mode === "lan_online",
+                )}
                 onOpenPoll={
                   activeThread.kind === "group" || /^g\d+/i.test(activeThread.id)
                     ? () => setCreatePollOpen(true)
@@ -18200,7 +18506,7 @@ export default function App({
         handleRelationshipChanged={handleRelationshipChanged}
         handleSelfProfileUpdated={handleSelfProfileUpdated}
         handleAliasUpdatedExternal={handleAliasUpdatedExternal}
-        onlineByUid={onlineByUid}
+        onlineByUid={effectiveOnlineByUid}
         myProfile={myProfile}
         aliasEditing={aliasEditing}
         setAliasEditing={setAliasEditing}
@@ -18211,7 +18517,7 @@ export default function App({
         drawerIdCopied={drawerIdCopied}
         setDrawerIdCopied={setDrawerIdCopied}
         drawerIdCopiedTimerRef={drawerIdCopiedTimerRef}
-        activeThreadDetails={activeThreadDetails}
+        activeThreadDetails={displayActiveThreadDetails}
         detailsLoading={detailsLoading}
         drawerMuteOpen={drawerMuteOpen}
         setDrawerMuteOpen={setDrawerMuteOpen}
@@ -18548,6 +18854,41 @@ export default function App({
         </Suspense>
       )}
 
+      {lanShareModalOpen && (
+        <Suspense fallback={null}>
+          <LanShareModal
+            open={lanShareModalOpen}
+            initialMode={lanShareInitialMode}
+            activeThreadTitle={activeThread?.title ?? null}
+            peerOnSameLan={Boolean(
+              activeThread?.kind === "direct" &&
+                getTezaPeerStatus(activeThread.id)?.mode === "lan_online",
+            )}
+            onClose={() => setLanShareModalOpen(false)}
+            onSendChatMessage={
+              activeThread && !effectiveLocked
+                ? async (text) => {
+                    const sent = await handleSendText(text);
+                    if (sent === false) {
+                      throw new Error(t("sendFailedPrefix"));
+                    }
+                  }
+                : undefined
+            }
+            onOpenExternalUrl={handleOpenExternalUrl}
+          />
+        </Suspense>
+      )}
+
+      {quickVietQrTransfer && (
+        <Suspense fallback={null}>
+          <QuickVietQrModal
+            transfer={quickVietQrTransfer}
+            onClose={() => setQuickVietQrTransfer(null)}
+          />
+        </Suspense>
+      )}
+
       {activeThread && activeThread.kind === "group" && createPollOpen && (
         <Suspense fallback={null}>
           <CreatePollModal
@@ -18785,6 +19126,13 @@ export default function App({
         busy={aliasSaving}
         onClose={() => setAliasModalTarget(null)}
         onSave={handleSaveAliasForUid}
+      />
+
+      <EditGroupNameModal
+        target={groupRenameModalTarget}
+        busy={groupRenameModalSaving}
+        onClose={() => setGroupRenameModalTarget(null)}
+        onSave={handleSaveGroupNameModal}
       />
 
       {mediaHubOpen && (

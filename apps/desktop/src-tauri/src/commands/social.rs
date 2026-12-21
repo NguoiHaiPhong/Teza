@@ -236,14 +236,15 @@ pub(crate) async fn user_get_profile(
         .next()
         .unwrap_or(user_id.trim())
         .to_string();
-    let (known_profiles, group_threads, (msg_count, media_count, last_ts)) = {
+    let (known_profiles, known_aliases, group_threads, (msg_count, media_count, last_ts)) = {
         let store = state.store.lock().await;
         let known = store.resolve_known_profiles().unwrap_or_default();
+        let aliases = store.resolve_known_aliases().unwrap_or_default();
         let groups = store.list_threads(FolderFilter::Group).unwrap_or_default();
         let stats = store
             .thread_interaction_stats(&clean_uid)
             .unwrap_or((0, 0, 0));
-        (known, groups, stats)
+        (known, aliases, groups, stats)
     };
     let sess_snapshot = {
         let sess = state.session.lock().await;
@@ -271,6 +272,23 @@ pub(crate) async fn user_get_profile(
             .await
             .map_err(|e| format!("Không tra được thông tin tài khoản: {e}"))?
     };
+    if !profile.is_self {
+        if let Some(alias) = known_aliases
+            .get(&clean_uid)
+            .or_else(|| known_aliases.get(&profile.uid))
+        {
+            let clean_alias = alias.trim();
+            if !clean_alias.is_empty() {
+                if profile.zalo_name.trim().is_empty()
+                    && !profile.display_name.trim().is_empty()
+                    && profile.display_name.trim() != clean_alias
+                {
+                    profile.zalo_name = profile.display_name.clone();
+                }
+                profile.display_name = clean_alias.to_string();
+            }
+        }
+    }
     if !profile.is_self && sess_snapshot.is_authenticated() && !group_threads.is_empty() {
         profile.mutual_groups =
             threads::fetch_mutual_groups(&sess_snapshot, &profile.uid, &group_threads).await;
@@ -1490,6 +1508,35 @@ pub(crate) async fn contacts_get_online_statuses(
     match threads::fetch_friend_onlines(&sess_snapshot).await {
         Ok(list) => Ok(list),
         Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn presence_ping_active(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    match zalo_core::chat::profile_settings::ping_active_status(&sess_snapshot).await {
+        Ok(status) => Ok(status),
+        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn presence_deactivate(
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        if !sess.is_authenticated() {
+            return Ok(false);
+        }
+        sess.clone_shallow()
+    };
+    match zalo_core::chat::profile_settings::deactivate_active_status(&sess_snapshot).await {
+        Ok(status) => Ok(status),
+        Err(_) => Ok(false),
     }
 }
 

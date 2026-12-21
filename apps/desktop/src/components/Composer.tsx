@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Landmark, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RefreshCw, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Table2, Underline, Undo2, Upload, Users, Video, X, Zap } from "lucide-react";
+import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Landmark, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RefreshCw, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Table2, Underline, Undo2, Upload, Users, Video, Wifi, X, Zap } from "lucide-react";
 import { bridge, isTauri } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
 import type {
@@ -263,6 +263,8 @@ interface Props {
   onOpenReminder?: () => void;
   onOpenContactCard?: () => void;
   onOpenBankAccount?: () => void;
+  onOpenLanShare?: () => void;
+  peerOnSameLan?: boolean;
   onOpenPoll?: () => void;
   onOpenSchedule?: () => void;
   quickMessages?: QuickMessageItemDto[];
@@ -331,6 +333,8 @@ export function Composer({
   onOpenReminder,
   onOpenContactCard,
   onOpenBankAccount,
+  onOpenLanShare,
+  peerOnSameLan = false,
   onOpenPoll,
   onOpenSchedule,
   quickMessages,
@@ -398,6 +402,7 @@ export function Composer({
       setEmojiOpen(false);
       setActionsMenuOpen(false);
       setPendingExcelPaste(null);
+      setAttachMenuOpen(false);
       setScreenshotMenuOpen(false);
       setQuickMsgManualOpen(false);
       setQuickMsgDismissedAt(null);
@@ -490,12 +495,15 @@ export function Composer({
   const [pendingExcelPaste, setPendingExcelPaste] = useState<ClipboardTablePayload | null>(null);
   const [excelPasteBanner, setExcelPasteBanner] = useState<ExcelPasteMode | null>(null);
   const excelPasteBannerTimerRef = useRef<number | null>(null);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [screenshotMenuOpen, setScreenshotMenuOpen] = useState(false);
   const [composerWidth, setComposerWidth] = useState<number>(0);
   const [toolbarWrapped, setToolbarWrapped] = useState<boolean>(false);
   const buzzGuardUntilRef = useRef<number>(0);
   const actionsMenuRef = useRef<HTMLDivElement | null>(null);
   const actionsButtonRef = useRef<HTMLButtonElement | null>(null);
+  const attachMenuRef = useRef<HTMLDivElement | null>(null);
+  const attachButtonRef = useRef<HTMLButtonElement | null>(null);
   const screenshotMenuRef = useRef<HTMLDivElement | null>(null);
   const screenshotButtonRef = useRef<HTMLButtonElement | null>(null);
 
@@ -999,13 +1007,45 @@ export function Composer({
   const sendPendingAttachmentsWithCaption = async (
     rawCaption: string,
     submitThreadKey: string | undefined,
+    activeUrgency?: number,
   ): Promise<void> => {
     if (!onSendAttachment || pendingAttachments.length === 0) return;
     if (submittingAttachmentsRef.current) return;
     submittingAttachmentsRef.current = true;
     buzzGuardUntilRef.current = Date.now() + 700;
     setSending(true);
-    const cap = emojiStyle === "retro" ? convertRetroShortcutsToEmoji(rawCaption) : rawCaption;
+    const hasActiveReply = Boolean(replyTo);
+    const trimmedRawCaption = rawCaption.trim();
+    let companionQuoteSent = false;
+    if (hasActiveReply && trimmedRawCaption) {
+      const prepared = prepareComposerRichTextSubmit({
+        rawText: rawCaption,
+        rawStyles: textStylesRef.current,
+        completedMentions,
+        mentionMembers,
+        mentionOptions: { allowAll: mentionMembers.some(isMentionAllMember) },
+        convertRetro: emojiStyle === "retro",
+        convertMarkdown: rtfMdEnabled,
+      });
+      const finalQuoteText = prepared.text || trimmedRawCaption;
+      try {
+        const quoteOk = await onSendText(
+          finalQuoteText,
+          prepared.mentions.length > 0 ? prepared.mentions : undefined,
+          activeUrgency || undefined,
+          prepared.styles.length > 0 ? prepared.styles : undefined,
+        );
+        if (quoteOk !== false) {
+          companionQuoteSent = true;
+        }
+      } catch {
+      }
+    }
+    const cap = companionQuoteSent
+      ? ""
+      : emojiStyle === "retro"
+        ? convertRetroShortcutsToEmoji(rawCaption)
+        : rawCaption;
     const batch = buildAttachmentSendBatch(pendingAttachments, cap);
     const isAlbumPhoto = (att: PendingAttachment) =>
       att.isImage && !/\.gif$/i.test(att.fileName.trim());
@@ -1034,9 +1074,16 @@ export function Composer({
         }
       }
       if (threadKeyRef.current === submitThreadKey) {
+        if (hasActiveReply && !companionQuoteSent && enqueuedIndices.length > 0) {
+          onCancelReply();
+        }
         if (enqueuedIndices.length === batch.length) {
           onClearPendingAttachments?.();
           setDraft("");
+          setTextStyles([]);
+          setPendingTypingFormat(null);
+          undoStackRef.current.reset();
+          setUndoEpoch((n) => n + 1);
           setCursorPos(0);
           setMentionDismissedAt(null);
           setCompletedMentions([]);
@@ -1047,8 +1094,12 @@ export function Composer({
           for (let k = enqueuedIndices.length - 1; k >= 0; k--) {
             onRemovePendingAttachment?.(enqueuedIndices[k]);
           }
-          if (enqueuedIndices[0] === 0) {
+          if (enqueuedIndices[0] === 0 || companionQuoteSent) {
             setDraft("");
+            setTextStyles([]);
+            setPendingTypingFormat(null);
+            undoStackRef.current.reset();
+            setUndoEpoch((n) => n + 1);
             setCursorPos(0);
             setMentionDismissedAt(null);
             setCompletedMentions([]);
@@ -1056,6 +1107,18 @@ export function Composer({
             setDtUndoOriginalMentions([]);
             resetDraftTranslateState();
           }
+        } else if (companionQuoteSent) {
+          setDraft("");
+          setTextStyles([]);
+          setPendingTypingFormat(null);
+          undoStackRef.current.reset();
+          setUndoEpoch((n) => n + 1);
+          setCursorPos(0);
+          setMentionDismissedAt(null);
+          setCompletedMentions([]);
+          setDtUndoOriginalDraft(null);
+          setDtUndoOriginalMentions([]);
+          resetDraftTranslateState();
         }
       }
     } finally {
@@ -1363,9 +1426,46 @@ export function Composer({
 
   useEffect(() => {
     if (isLocked) {
+      setAttachMenuOpen(false);
       setScreenshotMenuOpen(false);
     }
   }, [isLocked]);
+
+  useEffect(() => {
+    if (toolbarWrapped) {
+      setAttachMenuOpen(false);
+    }
+  }, [toolbarWrapped]);
+
+  useEffect(() => {
+    if (!attachMenuOpen || isLocked) return;
+    const onOutsidePointer = (event: MouseEvent | PointerEvent) => {
+      const target = event.target instanceof Node ? event.target : null;
+      if (!target) return;
+      if (attachMenuRef.current?.contains(target)) return;
+      if (attachButtonRef.current?.contains(target)) return;
+      setAttachMenuOpen(false);
+    };
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        !isImeComposingEvent(event)
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        setAttachMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onOutsidePointer, true);
+    window.addEventListener("mousedown", onOutsidePointer, true);
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onOutsidePointer, true);
+      window.removeEventListener("mousedown", onOutsidePointer, true);
+      window.removeEventListener("keydown", onWindowKeyDown, true);
+    };
+  }, [attachMenuOpen, isLocked]);
 
   useEffect(() => {
     if (!screenshotMenuOpen || isLocked) return;
@@ -1911,6 +2011,7 @@ export function Composer({
       closeEmojiPicker();
       setActionsMenuOpen(false);
       setPendingExcelPaste(null);
+      setAttachMenuOpen(false);
       setScreenshotMenuOpen(false);
     }
   }, [quickMsgOpen]);
@@ -3308,8 +3409,10 @@ export function Composer({
   const handleSubmit = async () => {
     const submitThreadKey = threadKeyRef.current;
     if (hasPendingAttachments && onSendAttachment) {
+      const activeUrgency = urgency;
       setRtfBarOpen(false);
-      await sendPendingAttachmentsWithCaption(draft, submitThreadKey);
+      setUrgency(0);
+      await sendPendingAttachmentsWithCaption(draft, submitThreadKey, activeUrgency);
       return;
     }
 
@@ -3590,17 +3693,21 @@ export function Composer({
     }
   };
   const hasAttachButton = Boolean(onSendAttachment && onAddPendingAttachments);
+  const hasLanShareButton = Boolean(onOpenLanShare && !isLocked);
+  const hasAttachDropdown = hasAttachButton && hasLanShareButton;
   const hasScreenshotButton = Boolean(onCaptureScreen);
   const hasDraftTranslateButton = Boolean(draftTranslateConfig);
   const hasExcelPasteMenu = Boolean(onAddPendingAttachments && onSendAttachment);
   const inlineMenuWidth = computeComposerInlineMenuWidth({
-    hasAttach: hasAttachButton,
+    hasAttach: hasAttachButton || hasLanShareButton,
+    hasAttachMenu: hasAttachDropdown,
     hasScreenshot: hasScreenshotButton,
     hasDraftTranslate: hasDraftTranslateButton,
     hasUtilitiesButton: utilityItems.length > 0 || hasExcelPasteMenu,
   });
   const baseButtonsMetrics = computeComposerBaseButtonsWidth({
     hasAttach: hasAttachButton,
+    hasLanShare: hasLanShareButton,
     hasScreenshot: hasScreenshotButton,
     hasDraftTranslate: hasDraftTranslateButton,
   });
@@ -6306,26 +6413,161 @@ export function Composer({
               : "flex shrink-0 flex-nowrap items-center gap-1"
           }
         >
-          {hasAttachButton && (
-            <button
-              type="button"
-              data-testid="composer-attach-btn"
-              disabled={isLocked || voiceRecorderOpen}
-              onClick={() => {
-                setActionsMenuOpen(false);
-                setScreenshotMenuOpen(false);
-                closeEmojiPicker();
-                void handleAttachClick();
-              }}
-              title={t("composerAttachTitleDynamic", {
-                limit: formatFileSizeLimit(effectiveLimits.max_bytes),
-              })}
-              aria-label={t("composerAttachMenuLabel")}
-              className="hover-surface rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              <Paperclip className="h-5 w-5" />
-            </button>
+          {hasAttachDropdown && !toolbarWrapped ? (
+            <div className="relative">
+              <button
+                ref={attachButtonRef}
+                type="button"
+                data-testid="composer-attach-btn"
+                aria-haspopup="menu"
+                aria-expanded={attachMenuOpen}
+                disabled={isLocked || voiceRecorderOpen}
+                onClick={() => {
+                  setActionsMenuOpen(false);
+                  setScreenshotMenuOpen(false);
+                  closeEmojiPicker();
+                  setAttachMenuOpen((v) => !v);
+                }}
+                title={`${t("composerAttachMenuLabel")} / ${t("composerLanShareTitle")}`}
+                aria-label={`${t("composerAttachMenuLabel")} / ${t("composerLanShareTitle")}`}
+                className="hover-surface relative inline-flex items-center gap-0.5 rounded-lg px-2 py-2 transition disabled:cursor-not-allowed disabled:opacity-45"
+                style={{
+                  color: attachMenuOpen ? "var(--accent)" : "var(--text-secondary)",
+                  background: attachMenuOpen ? "var(--accent-soft)" : undefined,
+                }}
+              >
+                <Paperclip className="h-[19px] w-[19px]" />
+                <ChevronDown
+                  className={`h-3 w-3 opacity-75 transition-transform duration-150 ${
+                    attachMenuOpen ? "rotate-180" : ""
+                  }`}
+                />
+                {peerOnSameLan && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-emerald-400"
+                  />
+                )}
+              </button>
+
+              {attachMenuOpen && (
+                <div
+                  ref={attachMenuRef}
+                  role="menu"
+                  data-teza-floating-popup="true"
+                  data-testid="composer-attach-menu"
+                  className="teza-anim-pop absolute bottom-full left-0 z-30 mb-2 w-72 max-w-[calc(100vw-2rem)] rounded-2xl p-1.5 shadow-2xl"
+                  style={{
+                    background: "var(--bg-panel-solid)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="composer-attach-menu-zalo"
+                    onClick={() => {
+                      setAttachMenuOpen(false);
+                      void handleAttachClick();
+                    }}
+                    className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition"
+                  >
+                    <Paperclip className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                    <span className="min-w-0 flex-1 truncate">{t("composerAttachMenuLabel")}</span>
+                    <span
+                      className="shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium"
+                      style={{
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--border-subtle)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      ≤ {formatFileSizeLimit(effectiveLimits.max_bytes)}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="composer-attach-menu-lan"
+                    onClick={() => {
+                      setAttachMenuOpen(false);
+                      onOpenLanShare?.();
+                    }}
+                    className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition"
+                  >
+                    <Wifi className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                    <span className="min-w-0 flex-1 truncate">{t("composerLanShareTitle")}</span>
+                    {peerOnSameLan && (
+                      <span
+                        className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                        style={{
+                          background: "rgba(16, 185, 129, 0.14)",
+                          color: "var(--status-success-text, #34d399)",
+                        }}
+                      >
+                        {t("lanSharePeerSameLanBadge")}
+                      </span>
+                    )}
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              {hasAttachButton && (
+                <button
+                  type="button"
+                  data-testid="composer-attach-btn"
+                  disabled={isLocked || voiceRecorderOpen}
+                  onClick={() => {
+                    setActionsMenuOpen(false);
+                    setAttachMenuOpen(false);
+                    setScreenshotMenuOpen(false);
+                    closeEmojiPicker();
+                    void handleAttachClick();
+                  }}
+                  title={t("composerAttachTitleDynamic", {
+                    limit: formatFileSizeLimit(effectiveLimits.max_bytes),
+                  })}
+                  aria-label={t("composerAttachMenuLabel")}
+                  className="hover-surface rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <Paperclip className="h-5 w-5" />
+                </button>
+              )}
+              {hasLanShareButton && (
+                <button
+                  type="button"
+                  data-testid="composer-lan-share-btn"
+                  disabled={isLocked || voiceRecorderOpen}
+                  onClick={() => {
+                    setActionsMenuOpen(false);
+                    setAttachMenuOpen(false);
+                    setScreenshotMenuOpen(false);
+                    closeEmojiPicker();
+                    onOpenLanShare?.();
+                  }}
+                  title={
+                    peerOnSameLan
+                      ? `${t("composerLanShareTitle")} (${t("lanSharePeerSameLanBadge")})`
+                      : t("composerLanShareTitle")
+                  }
+                  aria-label={t("composerLanShareTitle")}
+                  className="hover-surface relative rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <Wifi className="h-5 w-5" />
+                  {peerOnSameLan && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-emerald-400"
+                    />
+                  )}
+                </button>
+              )}
+            </>
           )}
 
           {onCaptureScreen && (
@@ -6339,6 +6581,7 @@ export function Composer({
                 disabled={capturingScreen || sending || isLocked}
                 onClick={() => {
                   setActionsMenuOpen(false);
+                  setAttachMenuOpen(false);
                   closeEmojiPicker();
                   setScreenshotMenuOpen((v) => !v);
                 }}

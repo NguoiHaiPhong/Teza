@@ -466,3 +466,418 @@ export async function renderVietQrCardToFile(opts: {
   });
   return { file, payload };
 }
+
+export interface DetectedBankTransfer {
+  bank: BankDirectoryItem;
+  accountNumber: string;
+  accountHolder: string;
+  amountVnd: number | null;
+  description: string;
+}
+
+interface BankTokenEntry {
+  bank: BankDirectoryItem;
+  token: string;
+  requiresContext: boolean;
+}
+
+const CONTEXT_REQUIRED_BANK_TOKENS = new Set([
+  "mb",
+  "kb",
+  "cake",
+  "public",
+  "ocean",
+  "coop",
+  "citi",
+  "dbs",
+  "abb",
+  "bab",
+  "bvb",
+  "eib",
+  "gpb",
+  "hdb",
+  "icb",
+  "ivb",
+  "klb",
+  "lpb",
+  "msb",
+  "nab",
+  "ncb",
+  "nhb",
+  "ocb",
+  "pgb",
+  "scb",
+  "shb",
+  "stb",
+  "tpb",
+  "uob",
+  "vab",
+  "vba",
+  "vbb",
+  "vcb",
+  "vib",
+  "vpb",
+  "vrb",
+  "wvn",
+  "tcb",
+  "acb",
+  "ctg",
+  "dob",
+  "sgb",
+  "cbb",
+]);
+
+const SKIPPED_GENERIC_BANK_TOKENS = new Set(["public", "ocean", "dau tu", "quoc te", "quoc dan", "ban viet"]);
+
+const BANK_TOKEN_INDEX: readonly BankTokenEntry[] = (() => {
+  const entries: BankTokenEntry[] = [];
+  const seen = new Set<string>();
+  const add = (bank: BankDirectoryItem, rawToken: string, requiresContext?: boolean) => {
+    const clean = stripViDiacriticsAscii(rawToken)
+      .toLowerCase()
+      .replace(/[^a-z0-9\s-]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!clean || clean.length < 2) return;
+    if (SKIPPED_GENERIC_BANK_TOKENS.has(clean)) return;
+    const key = `${bank.bin}:${clean}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    entries.push({
+      bank,
+      token: clean,
+      requiresContext: requiresContext ?? CONTEXT_REQUIRED_BANK_TOKENS.has(clean),
+    });
+  };
+  for (const bank of VIETNAM_BANKS) {
+    add(bank, bank.shortName, false);
+    add(bank, bank.code);
+    for (const alias of bank.aliases ?? []) {
+      add(bank, alias);
+    }
+    const noSpaceShort = stripViDiacriticsAscii(bank.shortName).toLowerCase().replace(/\s+/g, "");
+    if (noSpaceShort.length >= 4) {
+      add(bank, noSpaceShort, false);
+    }
+  }
+  const mb = VIETNAM_BANKS.find((b) => b.bin === "970422");
+  if (mb) {
+    add(mb, "mb bank", false);
+    add(mb, "mbbank", false);
+    add(mb, "ngan hang quan doi", false);
+  }
+  const vcb = VIETNAM_BANKS.find((b) => b.bin === "970436");
+  if (vcb) add(vcb, "vietcombank", false);
+  const tcb = VIETNAM_BANKS.find((b) => b.bin === "970407");
+  if (tcb) add(tcb, "techcombank", false);
+  const vtb = VIETNAM_BANKS.find((b) => b.bin === "970415");
+  if (vtb) add(vtb, "vietinbank", false);
+  const pb = VIETNAM_BANKS.find((b) => b.bin === "970439");
+  if (pb) add(pb, "public bank", false);
+  const mbv = VIETNAM_BANKS.find((b) => b.bin === "970414");
+  if (mbv) add(mbv, "ocean bank", false);
+  entries.sort((a, b) => b.token.length - a.token.length);
+  return entries;
+})();
+
+const BANK_CONTEXT_HINT_RE =
+  /(?:^|[^a-z0-9])(?:stk|so\s*tk|so\s*tai\s*khoan|tai\s*khoan|tk\b|ck\b|chuyen\s*khoan|chuyen\s*tien|ngan\s*hang|bank|vietqr|qr|account\s*(?:no|number)?|acct|chu\s*tk|chu\s*tai\s*khoan|noi\s*dung\s*ck|계좌|은행)(?:$|[^a-z0-9])/i;
+
+const PHONE_PREFIX_HINT_RE =
+  /(?:^|[^a-z0-9])(?:sdt|so\s*dt|dien\s*thoai|so\s*dien\s*thoai|dt|tel|phone|hotline|lien\s*he|lh|call|goi|zalo)\s*[:=\-#]?\s*$/i;
+
+const STORAGE_UNIT_BEFORE_RE = /\d(?:[.,]\d+)?\s*$/;
+
+function isWordBoundaryChar(ch: string | undefined): boolean {
+  if (!ch) return true;
+  return !/[a-z0-9]/i.test(ch);
+}
+
+function findTokenMatch(
+  folded: string,
+  token: string,
+): { start: number; end: number } | null {
+  let idx = 0;
+  while (idx <= folded.length - token.length) {
+    const pos = folded.indexOf(token, idx);
+    if (pos < 0) return null;
+    const before = pos > 0 ? folded[pos - 1] : undefined;
+    const after = pos + token.length < folded.length ? folded[pos + token.length] : undefined;
+    if (isWordBoundaryChar(before) && isWordBoundaryChar(after)) {
+      if (token === "mb" || token === "kb") {
+        const prefixSlice = folded.slice(Math.max(0, pos - 12), pos);
+        const suffixSlice = folded.slice(pos + token.length, pos + token.length + 4);
+        if (STORAGE_UNIT_BEFORE_RE.test(prefixSlice) || /^\/s|^ps/i.test(suffixSlice)) {
+          idx = pos + token.length;
+          continue;
+        }
+      }
+      return { start: pos, end: pos + token.length };
+    }
+    idx = pos + 1;
+  }
+  return null;
+}
+
+function maskNonAccountSpans(folded: string): string {
+  return folded
+    .replace(/https?:\/\/\S+/gi, (m) => " ".repeat(m.length))
+    .replace(/\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b/g, (m) => " ".repeat(m.length))
+    .replace(/\b\d{4}[/.-]\d{1,2}[/.-]\d{1,2}\b/g, (m) => " ".repeat(m.length))
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, (m) => " ".repeat(m.length));
+}
+
+function isLikelyVnPhoneNumber(digits: string): boolean {
+  return /^0(?:3|5|7|8|9)\d{8}$/.test(digits);
+}
+
+function extractDetectedAccountNumber(
+  rawText: string,
+  folded: string,
+  bankPos: number,
+  bankEnd: number,
+): { accountNumber: string; spanStart: number; spanEnd: number } | null {
+  const maskedFolded = maskNonAccountSpans(folded);
+
+  const explicitLabelRe =
+    /(?:^|[^a-z0-9])(?:stk|so\s*tai\s*khoan|so\s*tk|tai\s*khoan|account\s*(?:no|number)?|acct|계좌번호|계좌)\s*[:=\-#]?\s*([0-9][0-9\s.\-]{4,24}[0-9]|[a-z0-9]{6,20})/gi;
+  let labelMatch: RegExpExecArray | null;
+  while ((labelMatch = explicitLabelRe.exec(maskedFolded)) !== null) {
+    const rawCandidate = labelMatch[1] ?? "";
+    const spanStart = labelMatch.index + labelMatch[0].length - rawCandidate.length;
+    const spanEnd = spanStart + rawCandidate.length;
+    const originalSlice = rawText.slice(spanStart, spanEnd);
+    const cleaned = sanitizeBankAccountNumber(originalSlice);
+    if (cleaned.length >= 6 && cleaned.length <= 20 && /\d/.test(cleaned)) {
+      return { accountNumber: cleaned, spanStart, spanEnd };
+    }
+  }
+
+  const candidateRe = /(?:^|[^a-z0-9])(\d(?:[\s.\-]?\d){5,19})(?=$|[^a-z0-9])/gi;
+  let best: { accountNumber: string; spanStart: number; spanEnd: number; distance: number } | null =
+    null;
+  let m: RegExpExecArray | null;
+  while ((m = candidateRe.exec(maskedFolded)) !== null) {
+    const rawNum = m[1] ?? "";
+    const spanStart = m.index + m[0].length - rawNum.length;
+    const spanEnd = spanStart + rawNum.length;
+    const digits = rawNum.replace(/\D/g, "");
+    if (digits.length < 6 || digits.length > 20) continue;
+
+    const afterSlice = maskedFolded.slice(spanEnd, spanEnd + 10);
+    if (
+      /^\s*(?:d\b|vnd\b|k\b|tr\b|trieu\b|nghin\b|ngan\b|usd\b|%|mb\b|gb\b|kb\b|kg\b|cm\b|mm\b|pcs\b|ea\b)/i.test(
+        afterSlice,
+      )
+    ) {
+      continue;
+    }
+
+    const beforeSlice = maskedFolded.slice(Math.max(0, spanStart - 22), spanStart);
+    if (isLikelyVnPhoneNumber(digits) && PHONE_PREFIX_HINT_RE.test(beforeSlice)) {
+      continue;
+    }
+
+    const hasThousandsSep = /^\d{1,3}(?:[.,]\d{3})+$/.test(rawNum.trim());
+    if (hasThousandsSep && digits.length <= 9 && digits.endsWith("000")) {
+      continue;
+    }
+
+    const distance =
+      spanStart >= bankEnd
+        ? spanStart - bankEnd
+        : bankPos >= spanEnd
+          ? bankPos - spanEnd
+          : 0;
+    if (distance > 180) continue;
+
+    if (!best || distance < best.distance) {
+      best = { accountNumber: digits, spanStart, spanEnd, distance };
+    }
+  }
+
+  if (!best) return null;
+  return {
+    accountNumber: best.accountNumber,
+    spanStart: best.spanStart,
+    spanEnd: best.spanEnd,
+  };
+}
+
+function parseCompactVndAmountFromFolded(foldedWithoutAcct: string): number | null {
+  const clampAmount = (val: number): number | null => {
+    const rounded = Math.round(val);
+    if (!Number.isSafeInteger(rounded) || rounded < 1_000 || rounded > 999_999_999_999) {
+      return null;
+    }
+    return rounded;
+  };
+
+  const trSplitMatch =
+    /(?:^|[^a-z0-9])(\d{1,4})\s*(?:trieu|tr)\s*(\d{1,3})(?=$|[^a-z0-9])/i.exec(foldedWithoutAcct);
+  if (trSplitMatch) {
+    const major = Number.parseInt(trSplitMatch[1], 10);
+    const fracStr = trSplitMatch[2];
+    const scale = fracStr.length === 1 ? 100_000 : fracStr.length === 2 ? 10_000 : 1_000;
+    const minor = Number.parseInt(fracStr, 10) * scale;
+    const parsed = clampAmount(major * 1_000_000 + minor);
+    if (parsed !== null) return parsed;
+  }
+
+  const trDecMatch =
+    /(?:^|[^a-z0-9])(\d{1,4}(?:[.,]\d{1,3})?)\s*(?:trieu|tr)(?=$|[^a-z0-9])/i.exec(
+      foldedWithoutAcct,
+    );
+  if (trDecMatch) {
+    const num = Number.parseFloat(trDecMatch[1].replace(",", "."));
+    const parsed = clampAmount(num * 1_000_000);
+    if (parsed !== null) return parsed;
+  }
+
+  const kMatch =
+    /(?:^|[^a-z0-9])(\d{1,3}(?:[.,]\d{3})+|\d{1,6}(?:[.,]\d{1,2})?)\s*(?:nghin|ngan|k)(?=$|[^a-z0-9])/i.exec(
+      foldedWithoutAcct,
+    );
+  if (kMatch) {
+    const raw = kMatch[1];
+    const normalized = /^\d{1,3}(?:[.,]\d{3})+$/.test(raw)
+      ? raw.replace(/[.,]/g, "")
+      : raw.replace(",", ".");
+    const num = Number.parseFloat(normalized);
+    const parsed = clampAmount(num * 1_000);
+    if (parsed !== null) return parsed;
+  }
+
+  const vndMatch =
+    /(?:^|[^a-z0-9])(\d{1,3}(?:[.,]\d{3})+|\d{4,12})\s*(?:vnd|d)(?=$|[^a-z0-9])/i.exec(
+      foldedWithoutAcct,
+    );
+  if (vndMatch) {
+    const digits = vndMatch[1].replace(/[^\d]/g, "");
+    const parsed = clampAmount(Number.parseInt(digits, 10));
+    if (parsed !== null) return parsed;
+  }
+
+  const labeledAmountMatch =
+    /(?:^|[^a-z0-9])(?:so\s*tien|tien|amount|금액)\s*[:=\-]\s*(\d{1,3}(?:[.,]\d{3})+|\d{4,12})(?=$|[^a-z0-9])/i.exec(
+      foldedWithoutAcct,
+    );
+  if (labeledAmountMatch) {
+    const digits = labeledAmountMatch[1].replace(/[^\d]/g, "");
+    const parsed = clampAmount(Number.parseInt(digits, 10));
+    if (parsed !== null) return parsed;
+  }
+
+  return null;
+}
+
+function extractDetectedAccountHolder(rawText: string): string {
+  const lines = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    const foldedLine = stripViDiacriticsAscii(line);
+    const labeled =
+      /^(?:[•\-*]\s*)?(?:chu\s*tai\s*khoan|chu\s*tk|ten\s*chu\s*tk|ten\s*tk|account\s*name|holder|예금주)\s*[:=\-]\s*(.+)$/i.exec(
+        foldedLine,
+      );
+    if (labeled) {
+      const colonIdx = line.indexOf(":");
+      const value = (colonIdx >= 0 ? line.slice(colonIdx + 1) : labeled[1]).trim();
+      if (value && value.length <= 60 && !/\d{5,}/.test(value)) {
+        return value;
+      }
+    }
+  }
+  for (const line of lines) {
+    const clean = line.replace(/^[•\-*]\s*/, "").trim();
+    if (clean.length < 5 || clean.length > 44) continue;
+    if (/\d/.test(clean) || /https?:\/\//i.test(clean) || /[:@#/.]/.test(clean)) continue;
+    const words = clean.split(/\s+/);
+    if (words.length < 2 || words.length > 5) continue;
+    if (clean === clean.toUpperCase() && /^[A-ZÀ-Ỹ\s]+$/.test(clean)) {
+      const foldedClean = stripViDiacriticsAscii(clean).toLowerCase();
+      const isBankName = VIETNAM_BANKS.some(
+        (b) =>
+          stripViDiacriticsAscii(b.shortName).toLowerCase() === foldedClean ||
+          b.code.toLowerCase() === foldedClean,
+      );
+      if (!isBankName) {
+        return clean;
+      }
+    }
+  }
+  return "";
+}
+
+function extractDetectedMemo(rawText: string): string {
+  const lines = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    const foldedLine = stripViDiacriticsAscii(line);
+    const labeled =
+      /^(?:[•\-*]\s*)?(?:noi\s*dung(?:\s*ck|\s*chuyen\s*khoan)?|nd(?:\s*ck)?|memo|loi\s*nhan|메모)\s*[:=\-]\s*(.+)$/i.exec(
+        foldedLine,
+      );
+    if (labeled) {
+      const colonIdx = line.indexOf(":");
+      const value = (colonIdx >= 0 ? line.slice(colonIdx + 1) : labeled[1]).trim();
+      if (value) {
+        return value.slice(0, 50);
+      }
+    }
+  }
+  return "";
+}
+
+export function detectBankTransferInText(
+  raw: string | null | undefined,
+): DetectedBankTransfer | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed.length < 8) return null;
+  const sample = trimmed.length > 1500 ? trimmed.slice(0, 1500) : trimmed;
+  if (/http:\/\/(?:\d{1,3}\.){3}\d{1,3}:\d{4,5}\/s\/[0-9a-f]{16,64}/i.test(sample)) {
+    return null;
+  }
+
+  const folded = stripViDiacriticsAscii(sample).toLowerCase();
+  const hasBankContext = BANK_CONTEXT_HINT_RE.test(folded);
+
+  let matchedBank: { bank: BankDirectoryItem; start: number; end: number } | null = null;
+  for (const entry of BANK_TOKEN_INDEX) {
+    const found = findTokenMatch(folded, entry.token);
+    if (!found) continue;
+    if (entry.requiresContext && !hasBankContext) {
+      const windowStart = Math.max(0, found.start - 26);
+      const windowEnd = Math.min(folded.length, found.end + 26);
+      const nearby = folded.slice(windowStart, windowEnd);
+      const hasAdjacentLongDigits = /\d{7,16}/.test(nearby);
+      if (!hasAdjacentLongDigits) {
+        continue;
+      }
+      if (entry.token === "mb" || entry.token === "kb" || entry.token === "cake") {
+        continue;
+      }
+    }
+    matchedBank = { bank: entry.bank, start: found.start, end: found.end };
+    break;
+  }
+  if (!matchedBank) return null;
+
+  const acct = extractDetectedAccountNumber(sample, folded, matchedBank.start, matchedBank.end);
+  if (!acct) return null;
+
+  const foldedWithoutAcct =
+    folded.slice(0, acct.spanStart) +
+    " ".repeat(Math.max(0, acct.spanEnd - acct.spanStart)) +
+    folded.slice(acct.spanEnd);
+  const amountVnd = parseCompactVndAmountFromFolded(maskNonAccountSpans(foldedWithoutAcct));
+  const accountHolder = extractDetectedAccountHolder(sample);
+  const description = extractDetectedMemo(sample);
+
+  return {
+    bank: matchedBank.bank,
+    accountNumber: acct.accountNumber,
+    accountHolder,
+    amountVnd,
+    description,
+  };
+}

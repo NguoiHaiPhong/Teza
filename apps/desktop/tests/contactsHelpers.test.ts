@@ -2,12 +2,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { ContactFriendDto, ThreadDto } from "../src/types.ts";
 import {
+  buildEffectiveOnlineByUid,
   buildThreadSearchHaystack,
   filterAndSortGroups,
   formatDisplayNameWithOriginal,
   formatOnlinePresence,
   getContactBucketLetter,
   groupFriendsAlphabetically,
+  mergeServerOnlineStatuses,
+  PEER_ACTIVE_THRESHOLD_MS,
+  recordLivePeerActivity,
+  resolveEffectiveOnlineStatus,
+  SERVER_ONLINE_STALE_MS,
 } from "../src/utils/contactsHelpers.ts";
 import { matchesSearchQuery } from "../src/utils/searchNormalize.ts";
 
@@ -320,4 +326,108 @@ test("filterAndSortGroups filters strictly non-hidden groups, supports %% search
     threads.map((t) => t.id),
     origOrder,
   );
+});
+
+test("mergeServerOnlineStatuses downgrades vanished online peers while preserving fresher live activity", () => {
+  const now = 1_797_843_300_000;
+  const prev = {
+    "1001": {
+      uid: "1001",
+      is_online: true,
+      last_online_ts: now - 10 * 60_000,
+      status: "online",
+    },
+    "1002": {
+      uid: "1002",
+      is_online: true,
+      last_online_ts: now - 30_000,
+      status: "online",
+    },
+    "1003": {
+      uid: "1003",
+      is_online: true,
+      last_online_ts: 0,
+      status: "online",
+    },
+  };
+
+  const merged = mergeServerOnlineStatuses(
+    prev,
+    [
+      {
+        uid: "1002",
+        is_online: false,
+        last_online_ts: now - 23 * 3_600_000,
+        status: "offline",
+      },
+      {
+        uid: "1004",
+        is_online: true,
+        last_online_ts: now - 5_000,
+        status: "online",
+      },
+    ],
+    now,
+  );
+
+  assert.equal(merged["1001"].is_online, false);
+  assert.equal(merged["1001"].last_online_ts, now - 10 * 60_000);
+  assert.equal(merged["1002"].is_online, true);
+  assert.equal(merged["1002"].last_online_ts, now - 30_000);
+  assert.equal(merged["1003"], undefined);
+  assert.equal(merged["1004"].is_online, true);
+});
+
+test("recordLivePeerActivity promotes fresh messages/typing/seen, ignores old history and group IDs, and decays cleanly", () => {
+  const now = 1_797_843_300_000;
+  const initial = {
+    "8344052058834250119": {
+      uid: "8344052058834250119",
+      is_online: false,
+      last_online_ts: now - 23 * 3_600_000,
+      status: "offline",
+    },
+  };
+
+  const afterOldBackfill = recordLivePeerActivity(
+    initial,
+    "8344052058834250119",
+    now - 2 * 3_600_000,
+    now,
+  );
+  assert.equal(afterOldBackfill["8344052058834250119"].is_online, false);
+  assert.equal(afterOldBackfill["8344052058834250119"].last_online_ts, now - 2 * 3_600_000);
+
+  const afterGroup = recordLivePeerActivity(afterOldBackfill, "g12345", now, now);
+  assert.equal(afterGroup, afterOldBackfill);
+
+  const afterLiveMsg = recordLivePeerActivity(
+    afterOldBackfill,
+    "8344052058834250119_0",
+    now - 10_000,
+    now,
+  );
+  assert.equal(afterLiveMsg["8344052058834250119"].is_online, true);
+  assert.equal(afterLiveMsg["8344052058834250119"].last_online_ts, now - 10_000);
+
+  const expired = resolveEffectiveOnlineStatus(
+    afterLiveMsg["8344052058834250119"],
+    false,
+    now + SERVER_ONLINE_STALE_MS + 1_000,
+  );
+  assert.equal(expired?.is_online, false);
+
+  const lanEffective = buildEffectiveOnlineByUid(
+    initial,
+    {
+      "8344052058834250119": {
+        uid: "8344052058834250119",
+        display_name: "Phong",
+        app_version: "0.14.34",
+        last_seen_ts: now - 5_000,
+      },
+    },
+    now + PEER_ACTIVE_THRESHOLD_MS + 60_000,
+  );
+  assert.equal(lanEffective["8344052058834250119"].is_online, true);
 });

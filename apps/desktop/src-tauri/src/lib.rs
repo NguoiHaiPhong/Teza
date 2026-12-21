@@ -8,6 +8,7 @@ mod delta;
 pub(crate) mod diag;
 mod file_dialog;
 mod lan_presence;
+mod lan_share;
 mod local_api;
 mod local_ocr;
 mod mcp_bridge;
@@ -220,6 +221,7 @@ pub fn run() {
         mcp_bridge,
         miniapps,
         lan_presence,
+        lan_share: Arc::new(lan_share::LanShareManager::new()),
         taskbar_badge: Arc::new(Mutex::new(taskbar_badge::TaskbarBadgeState::default())),
     };
 
@@ -283,6 +285,8 @@ pub fn run() {
             commands::social::friend_list_blocked,
             commands::social::contacts_list_friends,
             commands::social::contacts_get_online_statuses,
+            commands::social::presence_ping_active,
+            commands::social::presence_deactivate,
             commands::social::group_invites_list,
             commands::social::group_invite_accept,
             commands::social::group_invite_reject,
@@ -503,6 +507,16 @@ pub fn run() {
             commands::phone_sync::phone_sync_adb_status,
             commands::phone_sync::phone_sync_adb_start,
             commands::phone_sync::phone_sync_adb_cancel,
+            commands::lan_share::lan_share_get_status,
+            commands::lan_share::lan_share_pick_files,
+            commands::lan_share::lan_share_pick_folder,
+            commands::lan_share::lan_share_create_send,
+            commands::lan_share::lan_share_create_receive,
+            commands::lan_share::lan_share_update_ip,
+            commands::lan_share::lan_share_stop_session,
+            commands::lan_share::lan_share_stop_all,
+            commands::lan_share::lan_share_download_from_url,
+            commands::lan_share::lan_share_cancel_download,
             commands::ai::ai_get_config,
             commands::ai::ai_update_config,
             commands::ai::ai_probe_cli,

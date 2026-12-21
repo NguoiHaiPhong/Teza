@@ -4,6 +4,7 @@ import { generateQrMatrix, generateQrSvg } from "../src/utils/qrSvg.ts";
 import {
   buildVietQrPayload,
   computeCrc16CcittFalse,
+  detectBankTransferInText,
   findBankByBin,
   formatBankAccountDisplay,
   formatBankTransferText,
@@ -159,4 +160,76 @@ test("sanitizers and formatters handle account numbers, amounts, memos, and loca
   });
   assert.ok(koText.includes("계좌 이체 정보"));
   assert.ok(koText.includes("500.000 VND"));
+});
+
+test("detectBankTransferInText detects VN bank, account number, amounts, holder, and memo accurately", () => {
+  const m1 = detectBankTransferInText("Ck giúp mình 500k vào VCB 0123456789 NGUYEN VAN AN nhé");
+  assert.ok(m1);
+  assert.equal(m1.bank.code, "VCB");
+  assert.equal(m1.accountNumber, "0123456789");
+  assert.equal(m1.amountVnd, 500_000);
+
+  const m2 = detectBankTransferInText(
+    "Techcombank\n1903 6543 2100 12\nTRAN THI BINH\nSố tiền: 1tr25\nNội dung: Tien com trua",
+  );
+  assert.ok(m2);
+  assert.equal(m2.bank.code, "TCB");
+  assert.equal(m2.accountNumber, "19036543210012");
+  assert.equal(m2.accountHolder, "TRAN THI BINH");
+  assert.equal(m2.amountVnd, 1_250_000);
+  assert.equal(m2.description, "Tien com trua");
+
+  const m3 = detectBankTransferInText("STK MB Bank 0912345678 chuyển 2.500.000đ");
+  assert.ok(m3);
+  assert.equal(m3.bank.code, "MB");
+  assert.equal(m3.accountNumber, "0912345678");
+  assert.equal(m3.amountVnd, 2_500_000);
+
+  const m4 = detectBankTransferInText("Gửi BIDV 31410001234567 giúp em 1.5tr nhé");
+  assert.ok(m4);
+  assert.equal(m4.bank.code, "BIDV");
+  assert.equal(m4.accountNumber, "31410001234567");
+  assert.equal(m4.amountVnd, 1_500_000);
+
+  const m5 = detectBankTransferInText("Chuyển 350 nghìn qua ACB 12345678");
+  assert.ok(m5);
+  assert.equal(m5.bank.code, "ACB");
+  assert.equal(m5.accountNumber, "12345678");
+  assert.equal(m5.amountVnd, 350_000);
+
+  const m6 = detectBankTransferInText(
+    formatBankTransferText({
+      bankShortName: "VietinBank",
+      bankCode: "ICB",
+      accountNumber: "108870123456",
+      accountHolder: "LE VAN C",
+      amountVnd: 750_000,
+      description: "Thanh toan don 45",
+      lang: "vi",
+    }),
+  );
+  assert.ok(m6);
+  assert.equal(m6.bank.code, "ICB");
+  assert.equal(m6.accountNumber, "108870123456");
+  assert.equal(m6.accountHolder, "LE VAN C");
+  assert.equal(m6.amountVnd, 750_000);
+  assert.equal(m6.description, "Thanh toan don 45");
+});
+
+test("detectBankTransferInText avoids false positives on file sizes, dates, orders, and plain phone numbers", () => {
+  assert.equal(detectBankTransferInText("File báo cáo nặng 50 MB ngày 21/12/2026"), null);
+  assert.equal(detectBankTransferInText("Tải file 120MB mã đơn 20261221001"), null);
+  assert.equal(detectBankTransferInText("Ảnh 250 KB kích thước 19201080"), null);
+  assert.equal(detectBankTransferInText("SĐT liên hệ: 0912345678"), null);
+  assert.equal(detectBankTransferInText("Mã vận đơn 849102938471 đang giao"), null);
+  assert.equal(detectBankTransferInText("Birthday cake 20261221 vui vẻ"), null);
+  assert.equal(detectBankTransferInText("File public 1234567890 trên server"), null);
+  assert.equal(
+    detectBankTransferInText("MB Bank hotline liên hệ SĐT: 0912345678"),
+    null,
+  );
+  assert.equal(
+    detectBankTransferInText("📡 Chia sẻ tệp qua mạng LAN (Teza)\n📦 MB_report_12345678.zip • 50 MB\n🔗 http://192.168.1.5:51234/s/0123456789abcdef0123456789abcdef"),
+    null,
+  );
 });
