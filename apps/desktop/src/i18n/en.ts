@@ -2851,4 +2851,51 @@ export const en: Record<TranslationKey, string> = {
   bankSendQrCardBtn: "Send VietQR card",
   bankErrAccountRequired: "Please enter a valid account number (letters and digits only).",
   bankSendFailed: "Could not send bank account details. Please try again.",
+  adbSyncTitle: "Sync photos/videos/files from Android phone (ADB)",
+  adbSyncDesc:
+    "Pull older photos, videos, and attachments (even expired on Zalo CDN) directly from your Android phone over USB or Wireless Debugging into Teza's encrypted PC vault — no root and no temp files.",
+  adbSyncRefreshBtn: "Check devices",
+  adbSyncToolsMissingNote:
+    "Android connection tool (ADB) is not installed yet. Download official Google Android Platform Tools (~7 MB) automatically inside Teza.",
+  adbSyncInstallToolsBtn: "Download Android tool (~7 MB)",
+  adbSyncInstallingToolsBtn: "Downloading ADB ({pct}%)...",
+  adbSyncExtractingToolsBtn: "Extracting ADB...",
+  adbSyncNoDeviceTitle: "No Android phone detected",
+  adbSyncSetupGuide:
+    "1. Enable Developer Options → USB Debugging (or Wireless Debugging) on your phone. 2. Connect via USB and tap \"Allow\" on your phone screen. 3. Click \"Check devices\".",
+  adbSyncUnauthorizedBadge: "Tap Allow on phone",
+  adbSyncNoZaloAccessBadge: "Zalo folder inaccessible",
+  adbSyncReadyBadge: "Ready",
+  adbSyncScopeLabel: "Time range",
+  adbSyncScope30d: "30 days",
+  adbSyncScope90d: "3 months",
+  adbSyncScope365d: "1 year",
+  adbSyncScopeAll: "All",
+  adbSyncTypesLabel: "Media types",
+  adbSyncTypePhotos: "Photos",
+  adbSyncTypeVideos: "Videos",
+  adbSyncTypeFiles: "Files",
+  adbSyncThreadFilterLabel: "Conversation",
+  adbSyncAllThreadsOption: "All conversations",
+  adbSyncGdriveToggleLabel: "Also sync ADB-imported media to Google Drive",
+  adbSyncGdriveOffHint:
+    "Default: store locally encrypted on this PC only — excluded from Google Drive uploads to save Drive quota.",
+  adbSyncGdriveOnHint:
+    "Imported items will be queued for Google Drive sync (when Drive is connected).",
+  adbSyncScanBtn: "Scan & Match",
+  adbSyncScanningBtn: "Scanning phone...",
+  adbSyncStartBtn: "Pull {count} item(s) to PC",
+  adbSyncStopBtn: "Stop",
+  adbSyncScanSummary:
+    "Found {remoteTotal} Zalo files on phone • Matched {matched} missing item(s) ({photos} photos, {videos} videos, {files} files • est. ~{estMb} MB). Already local: {cached}.",
+  adbSyncScanNoneMatched:
+    "No missing media matched in the selected scope (already cached locally: {cached}).",
+  adbSyncRunningProgress:
+    "Pulling {processed}/{total} • Imported: {imported} • Failed: {failed} • {transferred}",
+  adbSyncDoneTitle: "Android ADB media sync completed",
+  adbSyncCancelledTitle: "Android ADB media sync stopped",
+  adbSyncDoneSummary:
+    "Imported {imported} item(s) ({transferred}) into encrypted PC vault • Failed/skipped: {failed}. {cloudNote}",
+  adbSyncCloudLocalOnlyNote: "Stored locally on PC only (excluded from Google Drive).",
+  adbSyncCloudQueuedNote: "Queued for Google Drive sync.",
 };

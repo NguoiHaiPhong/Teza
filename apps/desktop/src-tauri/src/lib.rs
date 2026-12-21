@@ -1,3 +1,4 @@
+mod adb_sync;
 mod autostart;
 mod call;
 mod capture_overlay;
@@ -496,6 +497,12 @@ pub fn run() {
             commands::phone_sync::phone_sync_recent_media_cache_status,
             commands::phone_sync::phone_sync_start_recent_media_cache,
             commands::phone_sync::phone_sync_cancel_recent_media_cache,
+            commands::phone_sync::phone_sync_adb_env_status,
+            commands::phone_sync::phone_sync_adb_install_tools,
+            commands::phone_sync::phone_sync_adb_scan,
+            commands::phone_sync::phone_sync_adb_status,
+            commands::phone_sync::phone_sync_adb_start,
+            commands::phone_sync::phone_sync_adb_cancel,
             commands::ai::ai_get_config,
             commands::ai::ai_update_config,
             commands::ai::ai_probe_cli,

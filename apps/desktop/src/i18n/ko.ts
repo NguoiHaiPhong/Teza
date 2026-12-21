@@ -2852,4 +2852,51 @@ export const ko: Record<TranslationKey, string> = {
   bankSendQrCardBtn: "VietQR 카드 보내기",
   bankErrAccountRequired: "유효한 계좌번호(영문/숫자)를 입력해 주세요.",
   bankSendFailed: "계좌 정보를 전송하지 못했습니다. 다시 시도해 주세요.",
+  adbSyncTitle: "Android 휴대폰에서 사진/동영상/파일 동기화 (ADB)",
+  adbSyncDesc:
+    "USB 또는 무선 디버깅을 통해 Android 휴대폰의 이전 Zalo 사진·동영상·첨부파일(서버 만료 포함)을 루팅이나 임시 파일 없이 PC 암호화 보관함으로 직접 가져옵니다.",
+  adbSyncRefreshBtn: "기기 확인",
+  adbSyncToolsMissingNote:
+    "Android 연결 도구(ADB)가 아직 없습니다. Google 공식 Android Platform Tools(~7 MB)를 Teza에서 바로 다운로드할 수 있습니다.",
+  adbSyncInstallToolsBtn: "Android 도구 다운로드 (~7 MB)",
+  adbSyncInstallingToolsBtn: "ADB 다운로드 중 ({pct}%)...",
+  adbSyncExtractingToolsBtn: "ADB 압축 해제 중...",
+  adbSyncNoDeviceTitle: "연결된 Android 휴대폰이 없습니다",
+  adbSyncSetupGuide:
+    "1. 휴대폰에서 개발자 옵션 → USB 디버깅(또는 무선 디버깅)을 켜세요. 2. USB 연결 후 휴대폰 화면에서 \"허용\"을 누르세요. 3. \"기기 확인\"을 클릭하세요.",
+  adbSyncUnauthorizedBadge: "휴대폰에서 허용 필요",
+  adbSyncNoZaloAccessBadge: "Zalo 폴더 접근 불가",
+  adbSyncReadyBadge: "준비됨",
+  adbSyncScopeLabel: "기간 범위",
+  adbSyncScope30d: "30일",
+  adbSyncScope90d: "3개월",
+  adbSyncScope365d: "1년",
+  adbSyncScopeAll: "전체",
+  adbSyncTypesLabel: "항목 유형",
+  adbSyncTypePhotos: "사진",
+  adbSyncTypeVideos: "동영상",
+  adbSyncTypeFiles: "파일",
+  adbSyncThreadFilterLabel: "대화",
+  adbSyncAllThreadsOption: "모든 대화",
+  adbSyncGdriveToggleLabel: "ADB로 가져온 미디어를 Google Drive에도 동기화",
+  adbSyncGdriveOffHint:
+    "기본값: PC 로컬 암호화 보관함에만 저장하며 Google Drive 용량 절약을 위해 업로드에서 제외합니다.",
+  adbSyncGdriveOnHint:
+    "가져온 항목이 Google Drive 동기화 대기열에 추가됩니다 (연결된 경우).",
+  adbSyncScanBtn: "스캔 및 매칭",
+  adbSyncScanningBtn: "휴대폰 스캔 중...",
+  adbSyncStartBtn: "{count}개 항목 PC로 가져오기",
+  adbSyncStopBtn: "중지",
+  adbSyncScanSummary:
+    "휴대폰 Zalo 파일 {remoteTotal}개 • PC에 없는 {matched}개 매칭 (사진 {photos}, 동영상 {videos}, 파일 {files} • 예상 ~{estMb} MB). 이미 보관됨: {cached}.",
+  adbSyncScanNoneMatched:
+    "선택한 범위에 새로 가져올 항목이 없습니다 (로컬 보관됨: {cached}).",
+  adbSyncRunningProgress:
+    "가져오는 중 {processed}/{total} • 완료: {imported} • 실패: {failed} • {transferred}",
+  adbSyncDoneTitle: "Android ADB 미디어 동기화 완료",
+  adbSyncCancelledTitle: "Android ADB 미디어 동기화 중지됨",
+  adbSyncDoneSummary:
+    "{imported}개 항목({transferred})을 PC 암호화 보관함에 저장했습니다 • 실패/건너뜀: {failed}. {cloudNote}",
+  adbSyncCloudLocalOnlyNote: "PC 로컬 전용 저장 (Google Drive 제외).",
+  adbSyncCloudQueuedNote: "Google Drive 동기화 대기열에 추가됨.",
 };

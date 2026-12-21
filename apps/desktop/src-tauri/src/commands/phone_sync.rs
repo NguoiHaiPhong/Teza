@@ -11,7 +11,7 @@ use tokio::sync::{broadcast, mpsc, Mutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 use zalo_core::chat::parser::normalize_ts_ms;
-use zalo_core::chat::{ThreadDto, ThreadKind};
+use zalo_core::chat::{FolderFilter, ThreadDto, ThreadKind};
 use zalo_core::session::{MediaDownloadError, Session};
 use zalo_core::socket::WsCommandSender;
 use zalo_core::store::{
@@ -31,6 +31,11 @@ use zalo_core::sync2_media::{
     DetectedZaloMediaDirDto, LocalMediaRelinkProgressDto,
 };
 
+use crate::adb_sync::{
+    build_adb_match_plan, inspect_adb_environment, install_adb_platform_tools, run_adb_pull_jobs,
+    scan_remote_android_index, AdbEnvStatusDto, AdbMediaSyncOptionsDto, AdbMediaSyncProgressDto,
+    AdbScanOptionsDto, AdbScanSummaryDto, AndroidRemoteIndex,
+};
 use crate::delta::{emit_core_delta, CoreDeltaOp};
 use crate::file_dialog;
 use crate::runtime::{chrono_now_ms, main_window_hwnd, AppState};
@@ -494,6 +499,11 @@ pub struct PhoneSyncRuntime {
     recent_cache_starting: Arc<AtomicBool>,
     recent_cache_cancel: Mutex<Option<Arc<AtomicBool>>>,
     recent_cache_auto_epoch: AtomicU64,
+    adb_sync_status: std::sync::Mutex<AdbMediaSyncProgressDto>,
+    adb_sync_task: Mutex<Option<JoinHandle<()>>>,
+    adb_sync_starting: Arc<AtomicBool>,
+    adb_sync_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    adb_index_cache: Mutex<Option<(u64, Arc<AndroidRemoteIndex>)>>,
 }
 
 impl Default for PhoneSyncRuntime {
@@ -524,6 +534,11 @@ impl PhoneSyncRuntime {
             recent_cache_starting: Arc::new(AtomicBool::new(false)),
             recent_cache_cancel: Mutex::new(None),
             recent_cache_auto_epoch: AtomicU64::new(0),
+            adb_sync_status: std::sync::Mutex::new(AdbMediaSyncProgressDto::default()),
+            adb_sync_task: Mutex::new(None),
+            adb_sync_starting: Arc::new(AtomicBool::new(false)),
+            adb_sync_cancel: Mutex::new(None),
+            adb_index_cache: Mutex::new(None),
         }
     }
 
@@ -539,6 +554,47 @@ impl PhoneSyncRuntime {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()
             .map(|_| StartingGuard(self.recent_cache_starting.clone()))
+    }
+
+    fn try_begin_adb_sync_start(&self) -> Option<StartingGuard> {
+        self.adb_sync_starting
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| StartingGuard(self.adb_sync_starting.clone()))
+    }
+
+    pub fn adb_sync_status_snapshot(&self) -> AdbMediaSyncProgressDto {
+        self.adb_sync_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub async fn cancel_adb_sync(&self, app: Option<&AppHandle>) -> AdbMediaSyncProgressDto {
+        if let Some(token) = self.adb_sync_cancel.lock().await.take() {
+            token.store(true, Ordering::SeqCst);
+        }
+        if let Some(handle) = self.adb_sync_task.lock().await.take() {
+            handle.abort();
+        }
+        let snapshot = {
+            let mut st = self
+                .adb_sync_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.active {
+                st.active = false;
+                st.done = true;
+                st.cancelled = true;
+                st.phase = "cancelled".to_string();
+                st.error_message = None;
+            }
+            st.clone()
+        };
+        if let Some(app_handle) = app {
+            let _ = app_handle.emit("core://phone-adb-progress", &snapshot);
+        }
+        snapshot
     }
 
     async fn install_new_cancel_token(&self) -> Arc<AtomicBool> {
@@ -734,6 +790,16 @@ impl PhoneSyncRuntime {
         self.set_ws_connected(false);
         self.cancel_relink();
         let _ = self.cancel_recent_cache(None).await;
+        let _ = self.cancel_adb_sync(None).await;
+        *self.adb_index_cache.lock().await = None;
+        let reset_adb = {
+            let mut ast = self
+                .adb_sync_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *ast = AdbMediaSyncProgressDto::default();
+            ast.clone()
+        };
         self.recent_cache_auto_epoch.store(0, Ordering::SeqCst);
         let reset_recent = {
             let mut rst = self.recent_cache_status.lock().await;
@@ -750,6 +816,7 @@ impl PhoneSyncRuntime {
         if let Some(app_handle) = app {
             let _ = app_handle.emit("core://phone-sync-status", &reset);
             let _ = app_handle.emit("core://recent-media-cache-status", &reset_recent);
+            let _ = app_handle.emit("core://phone-adb-progress", &reset_adb);
         }
     }
 }
@@ -2859,6 +2926,361 @@ pub(crate) async fn phone_sync_cancel_recent_media_cache(
         .phone_sync
         .cancel_recent_cache(Some(&app))
         .await)
+}
+
+async fn get_or_scan_android_remote_index(
+    state: &AppState,
+    serial: &str,
+    auth_epoch: u64,
+    force_rescan: bool,
+) -> Result<Arc<AndroidRemoteIndex>, String> {
+    if !force_rescan {
+        let guard = state.account.phone_sync.adb_index_cache.lock().await;
+        if let Some((cached_epoch, ref idx)) = *guard {
+            if cached_epoch == auth_epoch && idx.is_fresh_for(serial) {
+                return Ok(Arc::clone(idx));
+            }
+        }
+    }
+    let idx = Arc::new(
+        scan_remote_android_index(serial)
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Tài khoản đã thay đổi.".into());
+    }
+    *state.account.phone_sync.adb_index_cache.lock().await = Some((auth_epoch, Arc::clone(&idx)));
+    Ok(idx)
+}
+
+#[tauri::command]
+pub(crate) async fn phone_sync_adb_env_status(
+    state: State<'_, AppState>,
+) -> Result<AdbEnvStatusDto, String> {
+    Ok(inspect_adb_environment(&state.paths.root).await)
+}
+
+#[tauri::command]
+pub(crate) async fn phone_sync_adb_install_tools(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AdbEnvStatusDto, String> {
+    let app_prog = app.clone();
+    install_adb_platform_tools(&state.paths.root, move |prog| {
+        let _ = app_prog.emit("core://phone-adb-tools-progress", &prog);
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(inspect_adb_environment(&state.paths.root).await)
+}
+
+#[tauri::command]
+pub(crate) async fn phone_sync_adb_scan(
+    state: State<'_, AppState>,
+    options: AdbScanOptionsDto,
+) -> Result<AdbScanSummaryDto, String> {
+    let serial = options.serial.trim().to_string();
+    if serial.is_empty() {
+        return Err("Chưa chọn thiết bị Android ADB.".into());
+    }
+    let auth_epoch = state.account.current_epoch();
+    let idx = get_or_scan_android_remote_index(&state, &serial, auth_epoch, options.force_rescan)
+        .await?;
+
+    let reader = state.store_reader.read().await.clone();
+    let (candidates, thread_titles) = tokio::task::spawn_blocking(move || {
+        let cands = reader.list_media_messages_for_relink(250_000)?;
+        let titles: HashMap<String, String> = reader
+            .list_threads(FolderFilter::All)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|th| {
+                let title = th.title.trim().to_string();
+                (!title.is_empty()).then_some((th.id, title))
+            })
+            .collect();
+        Ok::<_, anyhow::Error>((cands, titles))
+    })
+    .await
+    .map_err(|e| format!("Lỗi đọc danh sách media lịch sử: {e}"))?
+    .map_err(|e| e.to_string())?;
+
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Tài khoản đã thay đổi.".into());
+    }
+
+    let local_url_map = {
+        let guard = state.store.lock().await;
+        guard.load_local_media_url_map().unwrap_or_default()
+    };
+    let vault = state.media_vault.read().await.clone();
+    let idx_clone = Arc::clone(&idx);
+    let now_ms = chrono_now_ms();
+    let scope_days = options.scope_days;
+    let thread_id = options.thread_id.clone();
+    let include_photos = options.include_photos;
+    let include_videos = options.include_videos;
+    let include_files = options.include_files;
+
+    let plan = tokio::task::spawn_blocking(move || {
+        build_adb_match_plan(
+            &idx_clone,
+            candidates,
+            &local_url_map,
+            &vault,
+            &thread_titles,
+            scope_days,
+            thread_id.as_deref(),
+            include_photos,
+            include_videos,
+            include_files,
+            now_ms,
+        )
+    })
+    .await
+    .map_err(|e| format!("Lỗi đối chiếu ảnh/tệp Android: {e}"))?;
+
+    Ok(AdbScanSummaryDto {
+        serial,
+        remote_total_files: idx.remote_total_files,
+        remote_photos: idx.remote_photos,
+        remote_videos: idx.remote_videos,
+        remote_files: idx.remote_files,
+        remote_cache_files: idx.remote_cache_files,
+        matched_photos: plan.matched_photos,
+        matched_videos: plan.matched_videos,
+        matched_files: plan.matched_files,
+        matched_total: plan.jobs.len(),
+        already_cached: plan.already_cached,
+        estimated_vault_mb: plan.estimated_vault_mb,
+        top_threads: plan.top_threads,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn phone_sync_adb_status(
+    state: State<'_, AppState>,
+) -> Result<AdbMediaSyncProgressDto, String> {
+    Ok(state.account.phone_sync.adb_sync_status_snapshot())
+}
+
+#[tauri::command]
+pub(crate) async fn phone_sync_adb_cancel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AdbMediaSyncProgressDto, String> {
+    Ok(state.account.phone_sync.cancel_adb_sync(Some(&app)).await)
+}
+
+#[tauri::command]
+pub(crate) async fn phone_sync_adb_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    options: AdbMediaSyncOptionsDto,
+) -> Result<AdbMediaSyncProgressDto, String> {
+    let serial = options.serial.trim().to_string();
+    if serial.is_empty() {
+        return Err("Chưa chọn thiết bị Android ADB.".into());
+    }
+    let rt = state.account.phone_sync.clone();
+    let Some(_start_guard) = rt.try_begin_adb_sync_start() else {
+        return Ok(rt.adb_sync_status_snapshot());
+    };
+    {
+        let task_guard = rt.adb_sync_task.lock().await;
+        if task_guard.as_ref().is_some_and(|h| !h.is_finished()) {
+            return Ok(rt.adb_sync_status_snapshot());
+        }
+    }
+
+    let auth_epoch = state.account.current_epoch();
+    let idx = get_or_scan_android_remote_index(&state, &serial, auth_epoch, false).await?;
+
+    let reader = state.store_reader.read().await.clone();
+    let candidates = tokio::task::spawn_blocking(move || reader.list_media_messages_for_relink(250_000))
+        .await
+        .map_err(|e| format!("Lỗi đọc danh sách media lịch sử: {e}"))?
+        .map_err(|e| e.to_string())?;
+
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Tài khoản đã thay đổi.".into());
+    }
+
+    let local_url_map = {
+        let guard = state.store.lock().await;
+        guard.load_local_media_url_map().unwrap_or_default()
+    };
+    let vault = state.media_vault.read().await.clone();
+    let now_ms = chrono_now_ms();
+    let scope_days = options.scope_days;
+    let thread_id = options.thread_id.clone();
+    let include_photos = options.include_photos;
+    let include_videos = options.include_videos;
+    let include_files = options.include_files;
+    let sync_to_gdrive = options.sync_to_gdrive;
+    let max_items = options.max_items;
+    let vault_for_plan = vault.clone();
+
+    let mut plan = tokio::task::spawn_blocking(move || {
+        build_adb_match_plan(
+            &idx,
+            candidates,
+            &local_url_map,
+            &vault_for_plan,
+            &HashMap::new(),
+            scope_days,
+            thread_id.as_deref(),
+            include_photos,
+            include_videos,
+            include_files,
+            now_ms,
+        )
+    })
+    .await
+    .map_err(|e| format!("Lỗi lập kế hoạch kéo ảnh Android: {e}"))?;
+
+    if let Some(cap) = max_items.filter(|&n| n > 0) {
+        plan.jobs.truncate(cap);
+    }
+
+    if plan.jobs.is_empty() {
+        let done_snap = AdbMediaSyncProgressDto {
+            active: false,
+            phase: "done".to_string(),
+            serial,
+            total_matched: 0,
+            processed: 0,
+            imported: 0,
+            already_cached: plan.already_cached,
+            failed: 0,
+            bytes_transferred: 0,
+            sync_to_gdrive,
+            done: true,
+            cancelled: false,
+            error_message: None,
+        };
+        *rt
+            .adb_sync_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = done_snap.clone();
+        let _ = app.emit("core://phone-adb-progress", &done_snap);
+        return Ok(done_snap);
+    }
+
+    let cancel_token = Arc::new(AtomicBool::new(false));
+    {
+        let mut cguard = rt.adb_sync_cancel.lock().await;
+        if let Some(prev) = cguard.replace(cancel_token.clone()) {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let init_snap = AdbMediaSyncProgressDto {
+        active: true,
+        phase: "syncing".to_string(),
+        serial: serial.clone(),
+        total_matched: plan.jobs.len(),
+        processed: 0,
+        imported: 0,
+        already_cached: plan.already_cached,
+        failed: 0,
+        bytes_transferred: 0,
+        sync_to_gdrive,
+        done: false,
+        cancelled: false,
+        error_message: None,
+    };
+    *rt
+        .adb_sync_status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = init_snap.clone();
+    let _ = app.emit("core://phone-adb-progress", &init_snap);
+
+    let app_bg = app.clone();
+    let rt_bg = rt.clone();
+    let store_bg = state.store.clone();
+    let gdrive_bg = state.gdrive.clone();
+    let cancel_bg = cancel_token.clone();
+
+    let handle = tokio::spawn(async move {
+        let app_for_epoch = app_bg.clone();
+        let app_for_prog = app_bg.clone();
+        let rt_for_prog = rt_bg.clone();
+
+        let res = run_adb_pull_jobs(
+            serial.clone(),
+            plan.jobs,
+            plan.already_cached,
+            sync_to_gdrive,
+            store_bg,
+            vault,
+            cancel_bg.clone(),
+            move || {
+                app_for_epoch
+                    .try_state::<AppState>()
+                    .is_some_and(|st| st.account.current_epoch() == auth_epoch)
+            },
+            move |prog| {
+                if app_for_prog
+                    .try_state::<AppState>()
+                    .is_some_and(|st| st.account.current_epoch() == auth_epoch)
+                {
+                    *rt_for_prog
+                        .adb_sync_status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = prog.clone();
+                    let _ = app_for_prog.emit("core://phone-adb-progress", prog);
+                }
+            },
+        )
+        .await;
+
+        let is_current = {
+            let mut cguard = rt_bg.adb_sync_cancel.lock().await;
+            if cguard
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &cancel_bg))
+            {
+                *cguard = None;
+                true
+            } else {
+                false
+            }
+        };
+        if !is_current {
+            return;
+        }
+        let still_epoch = app_bg
+            .try_state::<AppState>()
+            .is_some_and(|st| st.account.current_epoch() == auth_epoch);
+        if !still_epoch {
+            return;
+        }
+
+        let final_snap = match res {
+            Ok(snap) => snap,
+            Err(e) => {
+                let mut cur = rt_bg.adb_sync_status_snapshot();
+                cur.active = false;
+                cur.done = true;
+                cur.phase = "error".to_string();
+                cur.error_message = Some(e.to_string());
+                cur
+            }
+        };
+        *rt_bg
+            .adb_sync_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = final_snap.clone();
+        let _ = app_bg.emit("core://phone-adb-progress", &final_snap);
+        if sync_to_gdrive && final_snap.imported > 0 {
+            gdrive_bg.notify_sync();
+        }
+    });
+
+    *rt.adb_sync_task.lock().await = Some(handle);
+    Ok(init_snap)
 }
 
 #[cfg(test)]

@@ -576,6 +576,26 @@ impl MessageStore {
         Ok(affected)
     }
 
+    pub fn set_media_cloud_excluded(&self, sha256: &str, excluded: bool) -> Result<()> {
+        if excluded {
+            self.conn.execute(
+                "UPDATE media_objects
+                 SET cloud_excluded = 1
+                 WHERE sha256 = ?1
+                   AND (cloud_file_id IS NULL OR cloud_file_id = '')",
+                params![sha256],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE media_objects
+                 SET cloud_excluded = 0
+                 WHERE sha256 = ?1",
+                params![sha256],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn compute_cloud_media_breakdown(&self) -> Result<CloudMediaBreakdown> {
         let breakdown = self.conn.query_row(
             r#"

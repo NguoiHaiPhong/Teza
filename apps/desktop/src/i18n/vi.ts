@@ -2847,6 +2847,53 @@ export const vi = {
   bankSendQrCardBtn: "Gửi ảnh VietQR",
   bankErrAccountRequired: "Vui lòng nhập số tài khoản hợp lệ (chỉ gồm chữ và số).",
   bankSendFailed: "Không thể gửi thông tin tài khoản. Vui lòng thử lại.",
+  adbSyncTitle: "Đồng bộ ảnh/video/tệp từ điện thoại Android (ADB)",
+  adbSyncDesc:
+    "Kéo trực tiếp ảnh, video và tệp cũ (kể cả đã hết hạn trên Zalo) từ điện thoại Android qua USB hoặc Gỡ lỗi không dây vào kho mã hóa trên PC — không cần root và không tạo tệp tạm.",
+  adbSyncRefreshBtn: "Kiểm tra thiết bị",
+  adbSyncToolsMissingNote:
+    "Máy chưa có công cụ kết nối Android (ADB). Bạn có thể tải bộ Android Platform Tools chính chủ từ Google (~7 MB) ngay trong Teza.",
+  adbSyncInstallToolsBtn: "Tải công cụ kết nối Android (~7 MB)",
+  adbSyncInstallingToolsBtn: "Đang tải công cụ ADB ({pct}%)...",
+  adbSyncExtractingToolsBtn: "Đang giải nén công cụ ADB...",
+  adbSyncNoDeviceTitle: "Chưa phát hiện điện thoại Android nào",
+  adbSyncSetupGuide:
+    "1. Bật Tùy chọn nhà phát triển → Gỡ lỗi USB (hoặc Gỡ lỗi không dây) trên điện thoại. 2. Cắm cáp USB vào PC và bấm \"Cho phép\" trên màn hình điện thoại. 3. Nhấn \"Kiểm tra thiết bị\".",
+  adbSyncUnauthorizedBadge: "Chờ bấm Cho phép trên điện thoại",
+  adbSyncNoZaloAccessBadge: "Không đọc được thư mục Zalo",
+  adbSyncReadyBadge: "Sẵn sàng",
+  adbSyncScopeLabel: "Phạm vi thời gian",
+  adbSyncScope30d: "30 ngày",
+  adbSyncScope90d: "3 tháng",
+  adbSyncScope365d: "1 năm",
+  adbSyncScopeAll: "Tất cả",
+  adbSyncTypesLabel: "Loại dữ liệu",
+  adbSyncTypePhotos: "Ảnh",
+  adbSyncTypeVideos: "Video",
+  adbSyncTypeFiles: "Tệp",
+  adbSyncThreadFilterLabel: "Hội thoại",
+  adbSyncAllThreadsOption: "Tất cả hội thoại",
+  adbSyncGdriveToggleLabel: "Đồng bộ ảnh/tệp kéo từ ADB lên Google Drive",
+  adbSyncGdriveOffHint:
+    "Mặc định chỉ lưu mã hóa cục bộ trên PC — không đẩy lên Google Drive để tránh đầy dung lượng Drive.",
+  adbSyncGdriveOnHint:
+    "Các ảnh/tệp kéo về sẽ được đưa vào hàng đợi đồng bộ lên Google Drive (nếu đã kết nối).",
+  adbSyncScanBtn: "Quét & Đối chiếu",
+  adbSyncScanningBtn: "Đang quét điện thoại...",
+  adbSyncStartBtn: "Kéo {count} mục về PC",
+  adbSyncStopBtn: "Dừng kéo",
+  adbSyncScanSummary:
+    "Trên điện thoại có {remoteTotal} tệp Zalo • Khớp {matched} mục chưa có trên PC ({photos} ảnh, {videos} video, {files} tệp • ước tính ~{estMb} MB). Đã có sẵn: {cached}.",
+  adbSyncScanNoneMatched:
+    "Không có mục nào mới cần kéo trong phạm vi đã chọn (đã có sẵn cục bộ: {cached}).",
+  adbSyncRunningProgress:
+    "Đang kéo {processed}/{total} • Thành công: {imported} • Lỗi: {failed} • {transferred}",
+  adbSyncDoneTitle: "Đã hoàn tất đồng bộ từ điện thoại Android",
+  adbSyncCancelledTitle: "Đã dừng đồng bộ từ điện thoại Android",
+  adbSyncDoneSummary:
+    "Đã nhập {imported} mục ({transferred}) vào kho mã hóa PC • Lỗi/bỏ qua: {failed}. {cloudNote}",
+  adbSyncCloudLocalOnlyNote: "Chỉ lưu cục bộ trên PC (không tải lên Google Drive).",
+  adbSyncCloudQueuedNote: "Đã mở hàng đợi đồng bộ lên Google Drive.",
 } as const;
 
 export type TranslationKey = keyof typeof vi;

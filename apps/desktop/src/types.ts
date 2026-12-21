@@ -1994,6 +1994,95 @@ export interface RecentMediaCacheStatusDto {
   error_message: string | null;
 }
 
+export interface AdbDeviceDto {
+  serial: string;
+  state: string;
+  brand: string;
+  model: string;
+  product: string;
+  android_version: string;
+  sdk_int: number;
+  is_wireless: boolean;
+  zalo_accessible: boolean;
+}
+
+export interface AdbEnvStatusDto {
+  adb_available: boolean;
+  adb_path: string | null;
+  server_running: boolean;
+  devices: AdbDeviceDto[];
+  error_message: string | null;
+}
+
+export interface AdbThreadMatchCountDto {
+  thread_id: string;
+  thread_title: string;
+  photo_count: number;
+  video_count: number;
+  file_count: number;
+  total_count: number;
+}
+
+export interface AdbScanSummaryDto {
+  serial: string;
+  remote_total_files: number;
+  remote_photos: number;
+  remote_videos: number;
+  remote_files: number;
+  remote_cache_files: number;
+  matched_photos: number;
+  matched_videos: number;
+  matched_files: number;
+  matched_total: number;
+  already_cached: number;
+  estimated_vault_mb: number;
+  top_threads: AdbThreadMatchCountDto[];
+}
+
+export interface AdbScanOptionsDto {
+  serial: string;
+  scope_days?: number | null;
+  thread_id?: string | null;
+  include_photos?: boolean;
+  include_videos?: boolean;
+  include_files?: boolean;
+  force_rescan?: boolean;
+}
+
+export interface AdbMediaSyncOptionsDto {
+  serial: string;
+  scope_days?: number | null;
+  thread_id?: string | null;
+  include_photos?: boolean;
+  include_videos?: boolean;
+  include_files?: boolean;
+  sync_to_gdrive?: boolean;
+  max_items?: number | null;
+}
+
+export interface AdbMediaSyncProgressDto {
+  active: boolean;
+  phase: "idle" | "syncing" | "done" | "cancelled" | "error" | string;
+  serial: string;
+  total_matched: number;
+  processed: number;
+  imported: number;
+  already_cached: number;
+  failed: number;
+  bytes_transferred: number;
+  sync_to_gdrive: boolean;
+  done: boolean;
+  cancelled: boolean;
+  error_message: string | null;
+}
+
+export interface AdbToolsInstallProgressDto {
+  stage: "downloading" | "extracting" | "done" | string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+}
+
 export interface BankAccountItemDto {
   id: string;
   bank_bin: string;

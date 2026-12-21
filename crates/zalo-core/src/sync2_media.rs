@@ -200,12 +200,14 @@ impl LocalMediaIndex {
                     "picture" | "photo" | "image" | "images" => {
                         (FOLDER_HINT_PHOTO, QUALITY_ORIGINAL)
                     }
-                    "cache" => (FOLDER_HINT_PHOTO, QUALITY_NORMAL_CACHE),
+                    "cache" | "cacheimg" | "diskcache" => (FOLDER_HINT_PHOTO, QUALITY_NORMAL_CACHE),
                     "richthumb" => (FOLDER_HINT_PHOTO, QUALITY_RICH_THUMB),
                     "filethumb" => (FOLDER_HINT_UNKNOWN, QUALITY_RICH_THUMB),
                     "video" | "videos" => (FOLDER_HINT_VIDEO, QUALITY_ORIGINAL),
                     "voice" | "audio" => (FOLDER_HINT_VOICE, QUALITY_ORIGINAL),
-                    "file" | "files" => (FOLDER_HINT_FILE, QUALITY_ORIGINAL),
+                    "file" | "files" | "file_resource" | "downloads" => {
+                        (FOLDER_HINT_FILE, QUALITY_ORIGINAL)
+                    }
                     _ => (inherited_hint, inherited_quality),
                 };
                 let normalized_thread = normalize_thread_dir_hint(&dname);
@@ -301,6 +303,18 @@ impl LocalMediaIndex {
                 extra_msg_ids.push(parsed.msg_id_key);
                 extra_stems.extend(parsed.strong_hashes);
             }
+            else if let Some((hex_prefix, rest)) =
+                parse_android_download_prefixed_filename(&lower_name)
+            {
+                extra_stems.push(hex_prefix);
+                if !rest.is_empty() {
+                    extra_basenames.push(rest.clone());
+                    let rest_stem = file_stem_lower(&rest);
+                    if is_strong_hash_or_unique_stem(&rest_stem) {
+                        extra_stems.push(rest_stem);
+                    }
+                }
+            }
             else if ext_lower.is_empty()
                 && lower_name.len() >= 8
                 && lower_name.chars().all(|c| c.is_ascii_digit())
@@ -335,6 +349,10 @@ impl LocalMediaIndex {
                 self.by_msg_id.entry(mid_k).or_default().push(idx);
             }
             for b in extra_basenames {
+                self.by_name_and_size
+                    .entry((b.clone(), size))
+                    .or_default()
+                    .push(idx);
                 self.by_basename.entry(b).or_default().push(idx);
             }
             for st in extra_stems {
@@ -566,6 +584,51 @@ impl LocalMediaIndex {
             }
         }
 
+        let android_keys = android_candidate_hash_keys(cand);
+        let android_stem_probes: Vec<&str> = match cand_kind_hint {
+            FOLDER_HINT_PHOTO => android_keys
+                .picture_stems
+                .iter()
+                .chain(android_keys.cache_b36_keys.iter())
+                .map(String::as_str)
+                .collect(),
+            FOLDER_HINT_VIDEO => android_keys
+                .video_stems
+                .iter()
+                .map(String::as_str)
+                .collect(),
+            _ => Vec::new(),
+        };
+        for ak in android_stem_probes {
+            if let Some(indices) = self.by_stem.get(ak).cloned() {
+                let compat: Vec<usize> = indices
+                    .into_iter()
+                    .filter(|&idx| {
+                        Self::is_file_compatible_with_primary_kind(&self.files[idx], cand_kind_hint)
+                    })
+                    .collect();
+                if compat.len() == 1 {
+                    return Some(self.files[compat[0]].path.clone());
+                }
+                if !compat.is_empty() {
+                    let best = compat.into_iter().max_by_key(|&idx| {
+                        Self::score_indexed_file(
+                            &self.files[idx],
+                            &clean_tid,
+                            &group_folder_hint,
+                            cand_kind_hint,
+                            url_base.as_deref(),
+                            Some(ak),
+                            expected_size,
+                        )
+                    });
+                    if let Some(idx) = best {
+                        return Some(self.files[idx].path.clone());
+                    }
+                }
+            }
+        }
+
         if let Some(att_name) = cand
             .attachment_name
             .as_deref()
@@ -764,6 +827,7 @@ impl LocalMediaIndex {
 fn normalize_thread_dir_hint(lower_dir_name: &str) -> Option<String> {
     let base = lower_dir_name
         .strip_suffix("_group")
+        .or_else(|| lower_dir_name.strip_prefix("group_"))
         .or_else(|| lower_dir_name.strip_prefix('g'))
         .unwrap_or(lower_dir_name);
     if base.len() >= 6 && base.chars().all(|c| c.is_ascii_digit()) {
@@ -771,6 +835,122 @@ fn normalize_thread_dir_hint(lower_dir_name: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+pub fn md5_hex_str(input: &str) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(input.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+pub fn md5_base36_str(input: &str) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(input.as_bytes());
+    let digest = hasher.finalize();
+    let mut num = u128::from_be_bytes(digest.into());
+    if num == 0 {
+        return "0".to_string();
+    }
+    const CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut out = Vec::with_capacity(26);
+    while num > 0 {
+        out.push(CHARS[(num % 36) as usize] as char);
+        num /= 36;
+    }
+    out.into_iter().rev().collect()
+}
+
+pub fn url_without_query(url: &str) -> &str {
+    url.split_once('?').map(|(base, _)| base).unwrap_or(url).trim()
+}
+
+pub fn parse_android_download_prefixed_filename(lower_name: &str) -> Option<(String, String)> {
+    let (prefix, rest) = lower_name.split_once('_')?;
+    if prefix.len() == 32
+        && prefix.chars().all(|c| c.is_ascii_hexdigit())
+        && !rest.is_empty()
+    {
+        Some((prefix.to_string(), rest.to_string()))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AndroidHashKeys {
+    pub picture_stems: Vec<String>,
+    pub video_stems: Vec<String>,
+    pub cache_b36_keys: Vec<String>,
+}
+
+pub fn android_candidate_hash_keys(cand: &MediaRelinkCandidate) -> AndroidHashKeys {
+    let mut out = AndroidHashKeys::default();
+    let url = cand.attachment_url.trim();
+    if url.is_empty() {
+        return out;
+    }
+    let url_noq = url_without_query(url);
+    let cli_opt = cand
+        .cli_msg_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0");
+    let thumb_opt = cand
+        .thumb_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != url);
+
+    let push_uniq = |vec: &mut Vec<String>, val: String| {
+        if !vec.contains(&val) {
+            vec.push(val);
+        }
+    };
+
+    if let Some(cli) = cli_opt {
+        push_uniq(&mut out.picture_stems, md5_hex_str(&format!("{url}{cli}")));
+        if url_noq != url {
+            push_uniq(
+                &mut out.picture_stems,
+                md5_hex_str(&format!("{url_noq}{cli}")),
+            );
+        }
+    }
+    let mid = cand.msg_id.trim();
+    if !mid.is_empty() && mid != "0" {
+        push_uniq(&mut out.picture_stems, md5_hex_str(&format!("{url}{mid}")));
+    }
+    if let (Some(thumb), Some(cli)) = (thumb_opt, cli_opt) {
+        push_uniq(&mut out.picture_stems, md5_hex_str(&format!("{thumb}{cli}")));
+        let thumb_noq = url_without_query(thumb);
+        if thumb_noq != thumb {
+            push_uniq(
+                &mut out.picture_stems,
+                md5_hex_str(&format!("{thumb_noq}{cli}")),
+            );
+        }
+    }
+
+    if let Some(cli) = cli_opt {
+        push_uniq(&mut out.video_stems, md5_hex_str(&format!("{url}{cli}")));
+        if url_noq != url {
+            push_uniq(&mut out.video_stems, md5_hex_str(&format!("{url_noq}{cli}")));
+        }
+    }
+    push_uniq(&mut out.video_stems, md5_hex_str(url));
+    if url_noq != url {
+        push_uniq(&mut out.video_stems, md5_hex_str(url_noq));
+    }
+
+    push_uniq(&mut out.cache_b36_keys, md5_base36_str(url));
+    if url_noq != url {
+        push_uniq(&mut out.cache_b36_keys, md5_base36_str(url_noq));
+    }
+    if let Some(thumb) = thumb_opt {
+        push_uniq(&mut out.cache_b36_keys, md5_base36_str(thumb));
+    }
+
+    out
 }
 
 fn parse_zalo_gen_cache_filename(lower_stem: &str) -> Option<(u8, String)> {
@@ -1124,13 +1304,42 @@ fn infer_media_kind_for_vault(msg_type: &str, path: &Path, mime: &str) -> &'stat
     }
 }
 
-fn is_jxl_magic(head: &[u8]) -> bool {
+pub fn is_jxl_magic(head: &[u8]) -> bool {
     if head.starts_with(&[
         0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
     ]) {
         return true;
     }
     head.len() >= 2 && head[0] == 0xFF && head[1] == 0x0A
+}
+
+pub fn detect_mime_for_bytes(file_name_hint: Option<&str>, head: &[u8]) -> String {
+    let ext_is_jxl = file_name_hint
+        .and_then(|n| Path::new(n).extension().and_then(|e| e.to_str()))
+        .is_some_and(|e| e.eq_ignore_ascii_case("jxl"));
+    if ext_is_jxl || is_jxl_magic(head) {
+        return "image/jxl".to_string();
+    }
+    if let Some(sniffed) = sniff_mime_from_bytes(head) {
+        return sniffed.to_string();
+    }
+    if let Some(ext) = file_name_hint
+        .and_then(|n| Path::new(n).extension().and_then(|e| e.to_str()))
+    {
+        if let Some(m) = mime_from_extension_safe(ext) {
+            return m.to_string();
+        }
+    }
+    "application/octet-stream".to_string()
+}
+
+pub fn infer_media_kind_for_bytes(
+    msg_type: &str,
+    file_name_hint: Option<&str>,
+    mime: &str,
+) -> &'static str {
+    let path = Path::new(file_name_hint.unwrap_or(""));
+    infer_media_kind_for_vault(msg_type, path, mime)
 }
 
 fn is_jxl_local_file(path: &Path, head: &[u8]) -> bool {
@@ -2361,6 +2570,131 @@ mod tests {
         assert!(labels.contains("Zalo Received Files (Documents)"));
         assert!(labels.contains("Zalo Received Files (Downloads)"));
         assert!(labels.contains("Zalo Received Files (OneDrive Downloads)"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn matches_android_zalo_picture_video_cacheimg_and_downloads() {
+        let tmp = std::env::temp_dir().join(format!(
+            "teza_sync2_media_android_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let pic_dir = tmp.join("files").join("zalo").join("picture");
+        let pic_grp_dir = pic_dir.join("group").join("group_97134852");
+        let vid_grp_dir = tmp
+            .join("files")
+            .join("zalo")
+            .join("video")
+            .join("chat_msg")
+            .join("group_97134852");
+        let vid_chat_dir = tmp.join("files").join("zalo").join("video").join("chat");
+        let cache_dir = tmp.join("cache").join("zalo").join("cacheimg");
+        let dl_dir = tmp.join("files").join("zalo").join("downloads");
+        for d in [
+            &pic_dir,
+            &pic_grp_dir,
+            &vid_grp_dir,
+            &vid_chat_dir,
+            &cache_dir,
+            &dl_dir,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let photo_url = "https://f64-zpg-r.zdn.vn/jxl/1234567890123456789/abcdef0123456789abcd.jxl";
+        let photo_cli = "1797816425577";
+        let photo_hash = md5_hex_str(&format!("{photo_url}{photo_cli}"));
+        let photo_file = pic_grp_dir.join(format!("{photo_hash}.jxl"));
+        fs::write(&photo_file, b"\xff\x0a\x22\x11android-jxl").unwrap();
+
+        let vid_url = "https://v1-zdn.vn/video/clip_test_1.mp4";
+        let vid_cli = "1797816999001";
+        let vid_hash = md5_hex_str(&format!("{vid_url}{vid_cli}"));
+        let vid_file = vid_grp_dir.join(format!("{vid_hash}.mp4"));
+        fs::write(&vid_file, b"\x00\x00\x00\x1cftypmp42").unwrap();
+
+        let vid2_url = "https://v1-zdn.vn/video/clip_test_2.mp4";
+        let vid2_hash = md5_hex_str(vid2_url);
+        let vid2_file = vid_chat_dir.join(vid2_hash);
+        fs::write(&vid2_file, b"\x00\x00\x00\x1cftypmp42").unwrap();
+
+        let cache_url = "https://photo-stal-12.zdn.vn/no/11223344556677889900/onlycache.jpg";
+        let cache_key = md5_base36_str(cache_url);
+        let cache_file = cache_dir.join(&cache_key);
+        fs::write(&cache_file, b"\xff\xd8\xff\xe0android-cacheimg").unwrap();
+
+        let dl_file = dl_dir.join("40b88be052f2424ea5dde856184e2b37_BaoCao_Android.pdf");
+        fs::write(&dl_file, b"%PDF-1.7 android-download").unwrap();
+
+        let mut idx = LocalMediaIndex::build(std::slice::from_ref(&tmp));
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        let photo_cand = MediaRelinkCandidate {
+            thread_id: "g97134852".to_string(),
+            msg_id: "9001".to_string(),
+            cli_msg_id: Some(photo_cli.to_string()),
+            sender_id: "111".to_string(),
+            msg_type: "chat.photo".to_string(),
+            attachment_url: photo_url.to_string(),
+            attachment_name: None,
+            thumb_url: None,
+            ts: now_ms - 60 * 86_400_000,
+        };
+        assert_eq!(idx.find_match(&photo_cand, None, None), Some(photo_file));
+
+        let vid_cand = MediaRelinkCandidate {
+            thread_id: "g97134852".to_string(),
+            msg_id: "9002".to_string(),
+            cli_msg_id: Some(vid_cli.to_string()),
+            sender_id: "111".to_string(),
+            msg_type: "chat.video.msg".to_string(),
+            attachment_url: vid_url.to_string(),
+            attachment_name: None,
+            thumb_url: None,
+            ts: now_ms - 60 * 86_400_000,
+        };
+        assert_eq!(idx.find_match(&vid_cand, None, None), Some(vid_file));
+
+        let vid2_cand = MediaRelinkCandidate {
+            thread_id: "222".to_string(),
+            msg_id: "9003".to_string(),
+            cli_msg_id: None,
+            sender_id: "222".to_string(),
+            msg_type: "chat.video.msg".to_string(),
+            attachment_url: vid2_url.to_string(),
+            attachment_name: None,
+            thumb_url: None,
+            ts: now_ms - 60 * 86_400_000,
+        };
+        assert_eq!(idx.find_match(&vid2_cand, None, None), Some(vid2_file));
+
+        let cache_cand = MediaRelinkCandidate {
+            thread_id: "222".to_string(),
+            msg_id: "9004".to_string(),
+            cli_msg_id: Some("999999".to_string()),
+            sender_id: "222".to_string(),
+            msg_type: "chat.photo".to_string(),
+            attachment_url: cache_url.to_string(),
+            attachment_name: None,
+            thumb_url: None,
+            ts: now_ms - 60 * 86_400_000,
+        };
+        assert_eq!(idx.find_match(&cache_cand, None, None), Some(cache_file));
+
+        let dl_cand = MediaRelinkCandidate {
+            thread_id: "222".to_string(),
+            msg_id: "9005".to_string(),
+            cli_msg_id: None,
+            sender_id: "222".to_string(),
+            msg_type: "share.file".to_string(),
+            attachment_url: "https://f61-zpg-r.zdn.vn/dl/expired".to_string(),
+            attachment_name: Some("BaoCao_Android.pdf".to_string()),
+            thumb_url: None,
+            ts: now_ms,
+        };
+        assert_eq!(idx.find_match(&dl_cand, None, None), Some(dl_file));
 
         let _ = fs::remove_dir_all(&tmp);
     }

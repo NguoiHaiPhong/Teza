@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
+import AndroidAdbMediaSyncCard from "./AndroidAdbMediaSyncCard";
 import type {
   ConnectionStatus,
   DetectedZaloMediaDirDto,
@@ -1236,6 +1237,13 @@ export default function PhoneHistorySyncPanel({
           )}
         </div>
       )}
+
+      <AndroidAdbMediaSyncCard
+        onSyncCompleted={() => {
+          void loadPhotoCoverage();
+          onStorageStatsChangedRef.current?.();
+        }}
+      />
 
       <div
         ref={relinkCardRef}

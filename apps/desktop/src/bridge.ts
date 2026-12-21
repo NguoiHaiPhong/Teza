@@ -9,6 +9,12 @@ import {
 } from "./utils/miniAppBridge.ts";
 import type {
   AccountProfile,
+  AdbEnvStatusDto,
+  AdbMediaSyncOptionsDto,
+  AdbMediaSyncProgressDto,
+  AdbScanOptionsDto,
+  AdbScanSummaryDto,
+  AdbToolsInstallProgressDto,
   AddGroupMembersResultDto,
   AiApprovalDecision,
   AiCliProbeDto,
@@ -9155,6 +9161,138 @@ export const bridge = {
       return () => {};
     }
     return listen<RecentMediaCacheStatusDto>("core://recent-media-cache-status", (event) => {
+      cb(event.payload);
+    });
+  },
+
+  async phoneSyncAdbEnvStatus(): Promise<AdbEnvStatusDto> {
+    if (!isTauri()) {
+      return {
+        adb_available: false,
+        adb_path: null,
+        server_running: false,
+        devices: [],
+        error_message: null,
+      };
+    }
+    return invoke<AdbEnvStatusDto>("phone_sync_adb_env_status");
+  },
+
+  async phoneSyncAdbInstallTools(): Promise<AdbEnvStatusDto> {
+    if (!isTauri()) {
+      return {
+        adb_available: false,
+        adb_path: null,
+        server_running: false,
+        devices: [],
+        error_message: null,
+      };
+    }
+    return invoke<AdbEnvStatusDto>("phone_sync_adb_install_tools");
+  },
+
+  async phoneSyncAdbScan(options: AdbScanOptionsDto): Promise<AdbScanSummaryDto> {
+    if (!isTauri()) {
+      return {
+        serial: options.serial,
+        remote_total_files: 0,
+        remote_photos: 0,
+        remote_videos: 0,
+        remote_files: 0,
+        remote_cache_files: 0,
+        matched_photos: 0,
+        matched_videos: 0,
+        matched_files: 0,
+        matched_total: 0,
+        already_cached: 0,
+        estimated_vault_mb: 0,
+        top_threads: [],
+      };
+    }
+    return invoke<AdbScanSummaryDto>("phone_sync_adb_scan", { options });
+  },
+
+  async phoneSyncAdbStatus(): Promise<AdbMediaSyncProgressDto> {
+    if (!isTauri()) {
+      return {
+        active: false,
+        phase: "idle",
+        serial: "",
+        total_matched: 0,
+        processed: 0,
+        imported: 0,
+        already_cached: 0,
+        failed: 0,
+        bytes_transferred: 0,
+        sync_to_gdrive: false,
+        done: false,
+        cancelled: false,
+        error_message: null,
+      };
+    }
+    return invoke<AdbMediaSyncProgressDto>("phone_sync_adb_status");
+  },
+
+  async phoneSyncAdbStart(options: AdbMediaSyncOptionsDto): Promise<AdbMediaSyncProgressDto> {
+    if (!isTauri()) {
+      return {
+        active: false,
+        phase: "done",
+        serial: options.serial,
+        total_matched: 0,
+        processed: 0,
+        imported: 0,
+        already_cached: 0,
+        failed: 0,
+        bytes_transferred: 0,
+        sync_to_gdrive: Boolean(options.sync_to_gdrive),
+        done: true,
+        cancelled: false,
+        error_message: null,
+      };
+    }
+    return invoke<AdbMediaSyncProgressDto>("phone_sync_adb_start", { options });
+  },
+
+  async phoneSyncAdbCancel(): Promise<AdbMediaSyncProgressDto> {
+    if (!isTauri()) {
+      return {
+        active: false,
+        phase: "cancelled",
+        serial: "",
+        total_matched: 0,
+        processed: 0,
+        imported: 0,
+        already_cached: 0,
+        failed: 0,
+        bytes_transferred: 0,
+        sync_to_gdrive: false,
+        done: true,
+        cancelled: true,
+        error_message: null,
+      };
+    }
+    return invoke<AdbMediaSyncProgressDto>("phone_sync_adb_cancel");
+  },
+
+  async onPhoneAdbProgress(
+    cb: (progress: AdbMediaSyncProgressDto) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      return () => {};
+    }
+    return listen<AdbMediaSyncProgressDto>("core://phone-adb-progress", (event) => {
+      cb(event.payload);
+    });
+  },
+
+  async onPhoneAdbToolsProgress(
+    cb: (progress: AdbToolsInstallProgressDto) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      return () => {};
+    }
+    return listen<AdbToolsInstallProgressDto>("core://phone-adb-tools-progress", (event) => {
       cb(event.payload);
     });
   },
