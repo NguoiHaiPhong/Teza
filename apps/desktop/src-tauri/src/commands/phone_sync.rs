@@ -32,9 +32,9 @@ use zalo_core::sync2_media::{
 };
 
 use crate::adb_sync::{
-    build_adb_match_plan, inspect_adb_environment, install_adb_platform_tools, run_adb_pull_jobs,
-    scan_remote_android_index, AdbEnvStatusDto, AdbMediaSyncOptionsDto, AdbMediaSyncProgressDto,
-    AdbScanOptionsDto, AdbScanSummaryDto, AndroidRemoteIndex,
+    adb_scope_min_ts_ms, inspect_adb_environment, install_adb_platform_tools, run_adb_pull_jobs,
+    scan_remote_android_index, AdbEnvStatusDto, AdbMatchPlanBuilder, AdbMediaSyncOptionsDto,
+    AdbMediaSyncProgressDto, AdbScanOptionsDto, AdbScanSummaryDto, AndroidRemoteIndex,
 };
 use crate::delta::{emit_core_delta, CoreDeltaOp};
 use crate::file_dialog;
@@ -2419,8 +2419,10 @@ pub(crate) async fn phone_sync_relink_local_media(
     let _guard = ResetFlag(running_flag);
 
     let reader = state.store_reader.read().await.clone();
-    let candidates = tokio::task::spawn_blocking(move || {
-        reader.list_media_messages_for_relink(200_000)
+    let candidates = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<_>> {
+        let mut out = Vec::new();
+        reader.for_each_media_message_for_relink(None, None, |cand| out.push(cand))?;
+        Ok(out)
     })
     .await
     .map_err(|e| format!("Lỗi đọc danh sách media lịch sử: {e}"))?
@@ -2988,10 +2990,26 @@ pub(crate) async fn phone_sync_adb_scan(
     let idx = get_or_scan_android_remote_index(&state, &serial, auth_epoch, options.force_rescan)
         .await?;
 
+    let local_url_map = {
+        let guard = state.store.lock().await;
+        guard.load_local_media_url_map().unwrap_or_default()
+    };
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Tài khoản đã thay đổi.".into());
+    }
+    let vault = state.media_vault.read().await.clone();
     let reader = state.store_reader.read().await.clone();
-    let (candidates, thread_titles) = tokio::task::spawn_blocking(move || {
-        let cands = reader.list_media_messages_for_relink(250_000)?;
-        let titles: HashMap<String, String> = reader
+    let idx_clone = Arc::clone(&idx);
+    let now_ms = chrono_now_ms();
+    let scope_days = options.scope_days;
+    let thread_id = options.thread_id.clone();
+    let include_photos = options.include_photos;
+    let include_videos = options.include_videos;
+    let include_files = options.include_files;
+    let min_ts_ms = adb_scope_min_ts_ms(scope_days, now_ms);
+
+    let plan = tokio::task::spawn_blocking(move || {
+        let thread_titles: HashMap<String, String> = reader
             .list_threads(FolderFilter::All)
             .unwrap_or_default()
             .into_iter()
@@ -3000,33 +3018,8 @@ pub(crate) async fn phone_sync_adb_scan(
                 (!title.is_empty()).then_some((th.id, title))
             })
             .collect();
-        Ok::<_, anyhow::Error>((cands, titles))
-    })
-    .await
-    .map_err(|e| format!("Lỗi đọc danh sách media lịch sử: {e}"))?
-    .map_err(|e| e.to_string())?;
-
-    if state.account.current_epoch() != auth_epoch {
-        return Err("Tài khoản đã thay đổi.".into());
-    }
-
-    let local_url_map = {
-        let guard = state.store.lock().await;
-        guard.load_local_media_url_map().unwrap_or_default()
-    };
-    let vault = state.media_vault.read().await.clone();
-    let idx_clone = Arc::clone(&idx);
-    let now_ms = chrono_now_ms();
-    let scope_days = options.scope_days;
-    let thread_id = options.thread_id.clone();
-    let include_photos = options.include_photos;
-    let include_videos = options.include_videos;
-    let include_files = options.include_files;
-
-    let plan = tokio::task::spawn_blocking(move || {
-        build_adb_match_plan(
+        let mut builder = AdbMatchPlanBuilder::new(
             &idx_clone,
-            candidates,
             &local_url_map,
             &vault,
             &thread_titles,
@@ -3036,10 +3029,17 @@ pub(crate) async fn phone_sync_adb_scan(
             include_videos,
             include_files,
             now_ms,
-        )
+        );
+        reader.for_each_media_message_for_relink(
+            min_ts_ms,
+            thread_id.as_deref(),
+            |cand| builder.push_candidate(cand),
+        )?;
+        Ok::<_, anyhow::Error>(builder.finish())
     })
     .await
-    .map_err(|e| format!("Lỗi đối chiếu ảnh/tệp Android: {e}"))?;
+    .map_err(|e| format!("Lỗi đối chiếu ảnh/tệp Android: {e}"))?
+    .map_err(|e| e.to_string())?;
 
     Ok(AdbScanSummaryDto {
         serial,
@@ -3097,21 +3097,15 @@ pub(crate) async fn phone_sync_adb_start(
     let auth_epoch = state.account.current_epoch();
     let idx = get_or_scan_android_remote_index(&state, &serial, auth_epoch, false).await?;
 
-    let reader = state.store_reader.read().await.clone();
-    let candidates = tokio::task::spawn_blocking(move || reader.list_media_messages_for_relink(250_000))
-        .await
-        .map_err(|e| format!("Lỗi đọc danh sách media lịch sử: {e}"))?
-        .map_err(|e| e.to_string())?;
-
-    if state.account.current_epoch() != auth_epoch {
-        return Err("Tài khoản đã thay đổi.".into());
-    }
-
     let local_url_map = {
         let guard = state.store.lock().await;
         guard.load_local_media_url_map().unwrap_or_default()
     };
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Tài khoản đã thay đổi.".into());
+    }
     let vault = state.media_vault.read().await.clone();
+    let reader = state.store_reader.read().await.clone();
     let now_ms = chrono_now_ms();
     let scope_days = options.scope_days;
     let thread_id = options.thread_id.clone();
@@ -3122,24 +3116,32 @@ pub(crate) async fn phone_sync_adb_start(
     let stage_to_temp = options.stage_to_temp;
     let max_items = options.max_items;
     let vault_for_plan = vault.clone();
+    let min_ts_ms = adb_scope_min_ts_ms(scope_days, now_ms);
 
     let mut plan = tokio::task::spawn_blocking(move || {
-        build_adb_match_plan(
+        let empty_titles = HashMap::new();
+        let mut builder = AdbMatchPlanBuilder::new(
             &idx,
-            candidates,
             &local_url_map,
             &vault_for_plan,
-            &HashMap::new(),
+            &empty_titles,
             scope_days,
             thread_id.as_deref(),
             include_photos,
             include_videos,
             include_files,
             now_ms,
-        )
+        );
+        reader.for_each_media_message_for_relink(
+            min_ts_ms,
+            thread_id.as_deref(),
+            |cand| builder.push_candidate(cand),
+        )?;
+        Ok::<_, anyhow::Error>(builder.finish())
     })
     .await
-    .map_err(|e| format!("Lỗi lập kế hoạch kéo ảnh Android: {e}"))?;
+    .map_err(|e| format!("Lỗi lập kế hoạch kéo ảnh Android: {e}"))?
+    .map_err(|e| e.to_string())?;
 
     if let Some(cap) = max_items.filter(|&n| n > 0) {
         plan.jobs.truncate(cap);

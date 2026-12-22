@@ -11,9 +11,10 @@ import {
 
 interface Props {
   appVersion: string;
+  standalone?: boolean;
 }
 
-export function ErrorDiagnosticsCard({ appVersion }: Props) {
+export function ErrorDiagnosticsCard({ appVersion, standalone = false }: Props) {
   const { t } = useI18n();
   const [entries, setEntries] = useState<ErrorLogEntryDto[]>([]);
   const [loggingEnabled, setLoggingEnabled] = useState(false);
@@ -101,8 +102,12 @@ export function ErrorDiagnosticsCard({ appVersion }: Props) {
     <div
       data-setting-id="system-diagnostics"
       data-testid="error-diagnostics-card"
-      className="space-y-2.5 border-t px-3 py-3"
-      style={{ borderColor: "var(--border-subtle)" }}
+      className={standalone ? "space-y-2.5 rounded-xl p-3.5" : "space-y-2.5 border-t px-3 py-3"}
+      style={
+        standalone
+          ? { background: "var(--bg-surface)", border: "1px solid var(--border-subtle)" }
+          : { borderColor: "var(--border-subtle)" }
+      }
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1 space-y-1">

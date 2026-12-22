@@ -8,6 +8,7 @@ import {
   Bell,
   Bookmark,
   Bot,
+  Bug,
   CheckCircle2,
   Cloud,
   Download,
@@ -21,6 +22,7 @@ import {
   Globe,
   HardDrive,
   Headphones,
+  History,
   Image,
   Keyboard,
   Languages,
@@ -56,6 +58,7 @@ import {
 } from "lucide-react";
 import { bridge } from "../bridge";
 import { ErrorDiagnosticsCard } from "./ErrorDiagnosticsCard";
+import { VersionHistoryPanel } from "./VersionHistoryPanel";
 import { UI_LANGUAGE_OPTIONS, useI18n, type TranslationKey } from "../i18n";
 import {
   DEFAULT_CAPTURE_HIDE_HOTKEY,
@@ -138,16 +141,19 @@ export type DensityMode = "comfortable" | "compact";
 export type SettingsTab =
   | "account"
   | "zalo-privacy"
-  | "notifications"
+  | "security"
   | "appearance"
+  | "notifications"
   | "folders"
-  | "webapps"
+  | "shortcuts"
+  | "storage"
+  | "sync-backup"
   | "calls"
   | "translate"
   | "ai"
-  | "local-api"
-  | "storage"
+  | "webapps"
   | "network"
+  | "local-api"
   | "system";
 
 export interface SettingsModalProps {
@@ -251,21 +257,156 @@ const THEMES: { id: ThemeMode; labelKey: TranslationKey; dot: string }[] = [
   { id: "dark", labelKey: "themeDarkViolet", dot: "#7c68cf" },
 ];
 
-const NAV_TABS: { id: SettingsTab; labelKey: TranslationKey; icon: typeof Bell }[] = [
-  { id: "notifications", labelKey: "tabNotifications", icon: Bell },
-  { id: "appearance", labelKey: "tabAppearance", icon: Palette },
-  { id: "folders", labelKey: "tabFolders", icon: FolderKanban },
-  { id: "webapps", labelKey: "tabWebApps", icon: Globe },
-  { id: "calls", labelKey: "tabCalls", icon: Phone },
-  { id: "translate", labelKey: "tabTranslate", icon: Languages },
-  { id: "ai", labelKey: "tabAiAssistant", icon: Bot },
-  { id: "local-api", labelKey: "tabLocalApi", icon: Terminal },
-  { id: "storage", labelKey: "settingsTabStorage", icon: HardDrive },
-  { id: "network", labelKey: "tabNetwork", icon: Network },
-  { id: "account", labelKey: "tabAccount", icon: User },
-  { id: "zalo-privacy", labelKey: "tabZaloPrivacy", icon: Shield },
-  { id: "system", labelKey: "tabSystem", icon: SlidersHorizontal },
+const NAV_GROUPS: {
+  id: string;
+  labelKey: TranslationKey;
+  tabs: { id: SettingsTab; labelKey: TranslationKey; icon: typeof Bell }[];
+}[] = [
+  {
+    id: "account-security",
+    labelKey: "settingsGroupAccountSecurity",
+    tabs: [
+      { id: "account", labelKey: "tabAccount", icon: User },
+      { id: "zalo-privacy", labelKey: "tabZaloPrivacy", icon: Shield },
+      { id: "security", labelKey: "tabSecurity", icon: Lock },
+    ],
+  },
+  {
+    id: "experience",
+    labelKey: "settingsGroupExperience",
+    tabs: [
+      { id: "appearance", labelKey: "tabAppearance", icon: Palette },
+      { id: "notifications", labelKey: "tabNotifications", icon: Bell },
+      { id: "folders", labelKey: "tabFolders", icon: FolderKanban },
+      { id: "shortcuts", labelKey: "tabShortcuts", icon: Keyboard },
+    ],
+  },
+  {
+    id: "data-sync",
+    labelKey: "settingsGroupDataSync",
+    tabs: [
+      { id: "storage", labelKey: "settingsTabStorage", icon: HardDrive },
+      { id: "sync-backup", labelKey: "tabSyncBackup", icon: Cloud },
+    ],
+  },
+  {
+    id: "tools-system",
+    labelKey: "settingsGroupToolsSystem",
+    tabs: [
+      { id: "calls", labelKey: "tabCalls", icon: Phone },
+      { id: "translate", labelKey: "tabTranslate", icon: Languages },
+      { id: "ai", labelKey: "tabAiAssistant", icon: Bot },
+      { id: "webapps", labelKey: "tabWebApps", icon: Globe },
+      { id: "network", labelKey: "tabNetwork", icon: Network },
+      { id: "local-api", labelKey: "tabLocalApi", icon: Terminal },
+      { id: "system", labelKey: "tabSystem", icon: SlidersHorizontal },
+    ],
+  },
 ];
+
+const NAV_TABS = NAV_GROUPS.flatMap((group) => group.tabs);
+
+const DEFAULT_SUB_TABS: Record<string, string> = {
+  notifications: "general",
+  appearance: "display",
+  "zalo-privacy": "teza",
+  security: "passcode",
+  storage: "vault",
+  "sync-backup": "gdrive",
+  system: "general",
+};
+
+const SETTING_SUBTAB_MAP: Record<string, { tab: SettingsTab; subTab: string }> = {
+  "notify-general": { tab: "notifications", subTab: "general" },
+  "notify-rules": { tab: "notifications", subTab: "general" },
+  "notify-position": { tab: "notifications", subTab: "display" },
+  "notify-privacy": { tab: "notifications", subTab: "display" },
+  "notify-badge": { tab: "notifications", subTab: "display" },
+  "appearance-language": { tab: "appearance", subTab: "display" },
+  "appearance-theme": { tab: "appearance", subTab: "display" },
+  "appearance-font-density": { tab: "appearance", subTab: "display" },
+  "appearance-composer": { tab: "appearance", subTab: "composer" },
+  "appearance-quick-messages": { tab: "appearance", subTab: "composer" },
+  "appearance-blocked-stickers": { tab: "appearance", subTab: "stickers" },
+  "privacy-passcode-shortcut": { tab: "zalo-privacy", subTab: "teza" },
+  "typing-send": { tab: "zalo-privacy", subTab: "teza" },
+  "typing-show": { tab: "zalo-privacy", subTab: "teza" },
+  "teza-presence-share": { tab: "zalo-privacy", subTab: "teza" },
+  "zalo-privacy-settings": { tab: "zalo-privacy", subTab: "zalo" },
+  "system-passcode": { tab: "security", subTab: "passcode" },
+  "system-hidden-chat-pin": { tab: "security", subTab: "hidden-pin" },
+  "storage-vault": { tab: "storage", subTab: "vault" },
+  "storage-keep-recalled": { tab: "storage", subTab: "vault" },
+  "storage-auto-download": { tab: "storage", subTab: "auto-download" },
+  "storage-by-thread": { tab: "storage", subTab: "by-thread" },
+  "storage-gdrive": { tab: "sync-backup", subTab: "gdrive" },
+  "storage-phone-sync": { tab: "sync-backup", subTab: "phone-sync" },
+  "storage-local-backup": { tab: "sync-backup", subTab: "local-backup" },
+  "system-tray-update": { tab: "system", subTab: "general" },
+  "system-changelog": { tab: "system", subTab: "history" },
+  "system-diagnostics": { tab: "system", subTab: "diagnostics" },
+};
+
+interface SubTabItem {
+  id: string;
+  label: string;
+  icon?: typeof Bell;
+  badge?: string | number | null;
+  dot?: boolean;
+}
+
+function SubTabBar({
+  items,
+  activeId,
+  onSelect,
+}: {
+  items: SubTabItem[];
+  activeId: string;
+  onSelect: (id: string) => void;
+}) {
+  return (
+    <div
+      className="scrollbar-none sticky top-0 z-10 flex items-center gap-1.5 overflow-x-auto px-5 py-2.5"
+      style={{
+        background: "var(--bg-panel-solid)",
+        borderBottom: "1px solid var(--border-subtle)",
+      }}
+    >
+      {items.map((item) => {
+        const Icon = item.icon;
+        const active = activeId === item.id;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => onSelect(item.id)}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition"
+            style={{
+              background: active ? "var(--accent-soft)" : "var(--bg-surface)",
+              color: active ? "var(--accent)" : "var(--text-secondary)",
+              border: active ? "1px solid var(--accent)" : "1px solid var(--border-subtle)",
+            }}
+          >
+            {Icon && <Icon className="h-3.5 w-3.5 shrink-0" />}
+            <span>{item.label}</span>
+            {item.badge !== undefined && item.badge !== null && item.badge !== "" && (
+              <span
+                className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
+                style={{
+                  background: active ? "var(--accent)" : "var(--bg-sidebar)",
+                  color: active ? "var(--text-on-accent)" : "var(--text-secondary)",
+                }}
+              >
+                {item.badge}
+              </span>
+            )}
+            {item.dot && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 const STORAGE_QUOTA_OPTIONS: { mb: number; label: string | null }[] = [
   { mb: 500, label: "500 MB" },
@@ -429,6 +570,20 @@ export function SettingsModal({
   const { lang, setLang, translateCode, t } = useI18n();
   const { emojiStyle, setEmojiStyle } = useEmojiStyle();
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [subTabs, setSubTabs] = useState<Record<string, string>>(DEFAULT_SUB_TABS);
+  const getSubTab = (tab: SettingsTab): string => subTabs[tab] ?? DEFAULT_SUB_TABS[tab] ?? "";
+  const selectSubTab = (tab: SettingsTab, subTab: string) => {
+    setSubTabs((prev) => (prev[tab] === subTab ? prev : { ...prev, [tab]: subTab }));
+    rightPanelRef.current?.scrollTo({ top: 0 });
+  };
+  const applySubTabForSetting = (settingId?: string) => {
+    if (!settingId) return;
+    const mapped = SETTING_SUBTAB_MAP[settingId];
+    if (!mapped) return;
+    setSubTabs((prev) =>
+      prev[mapped.tab] === mapped.subTab ? prev : { ...prev, [mapped.tab]: mapped.subTab },
+    );
+  };
   const [callDevicesSaved, setCallDevicesSaved] = useState(false);
   const [callAudioTesting, setCallAudioTesting] = useState(false);
   const [callAudioTestResult, setCallAudioTestResult] = useState<{
@@ -589,7 +744,7 @@ export function SettingsModal({
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       if (clearTimer !== null) window.clearTimeout(clearTimer);
     };
-  }, [open, activeTab, highlightedSettingId]);
+  }, [open, activeTab, subTabs, highlightedSettingId]);
   const storageConfigRef = useRef<MediaVaultConfigDto | null>(null);
   storageConfigRef.current = storageConfig;
 
@@ -613,7 +768,8 @@ export function SettingsModal({
       return;
     }
     setConfirmAction(null);
-    setActiveTab(focusRelay ? "network" : focusPasscode ? "system" : initialTab);
+    setSubTabs(DEFAULT_SUB_TABS);
+    setActiveTab(focusRelay ? "network" : focusPasscode ? "security" : initialTab);
     setCallDevicesSaved(false);
     setCallAudioTesting(false);
     setCallAudioTestResult(null);
@@ -638,6 +794,7 @@ export function SettingsModal({
       return () => window.clearTimeout(timer);
     }
     if (focusPasscode) {
+      applySubTabForSetting("system-passcode");
       setHighlightedSettingId("system-passcode");
     }
   }, [open, focusRelay, focusPasscode, initialTab]);
@@ -661,9 +818,8 @@ export function SettingsModal({
   }, [open, activeTab, onRefreshCallDevices]);
 
   useEffect(() => {
-    if (!open || activeTab !== "system") return;
+    if (!open || activeTab !== "shortcuts") return;
     let cancelled = false;
-    setAutoStartError(null);
     setCaptureHotkeyError(null);
     void bridge
       .captureGetHotkeys()
@@ -671,6 +827,15 @@ export function SettingsModal({
         if (!cancelled && mountedRef.current) setCaptureHotkeys(st);
       })
       .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, activeTab]);
+
+  useEffect(() => {
+    if (!open || activeTab !== "system") return;
+    let cancelled = false;
+    setAutoStartError(null);
     void bridge
       .getAutoStartConfig()
       .then((status) => {
@@ -1085,8 +1250,11 @@ export function SettingsModal({
   const requestTabChange = (nextTab: SettingsTab, targetSettingId?: string) => {
     if (nextTab === activeTab) {
       if (targetSettingId) {
+        applySubTabForSetting(targetSettingId);
         setHighlightedSettingId(null);
         window.requestAnimationFrame(() => setHighlightedSettingId(targetSettingId));
+      } else {
+        rightPanelRef.current?.scrollTo({ top: 0 });
       }
       return;
     }
@@ -1112,7 +1280,10 @@ export function SettingsModal({
     setConfirmAction(null);
     setActiveTab(nextTab);
     if (targetSettingId) {
+      applySubTabForSetting(targetSettingId);
       setHighlightedSettingId(targetSettingId);
+    } else {
+      rightPanelRef.current?.scrollTo({ top: 0 });
     }
   };
 
@@ -1459,7 +1630,7 @@ export function SettingsModal({
         role="dialog"
         aria-modal="true"
         aria-label={t("settingsTeza")}
-        className="flex h-[82vh] max-h-[680px] w-full max-w-3xl flex-col overflow-hidden rounded-2xl shadow-2xl"
+        className="flex h-[86vh] max-h-[780px] w-full max-w-4xl flex-col overflow-hidden rounded-2xl shadow-2xl"
         style={{
           background: "var(--bg-panel-solid)",
           border: "1px solid var(--border-subtle)",
@@ -1650,7 +1821,10 @@ export function SettingsModal({
                   } else {
                     setActiveTab(action.tab);
                     if (action.settingId) {
+                      applySubTabForSetting(action.settingId);
                       setHighlightedSettingId(action.settingId);
+                    } else {
+                      rightPanelRef.current?.scrollTo({ top: 0 });
                     }
                   }
                 }}
@@ -1664,44 +1838,67 @@ export function SettingsModal({
 
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
           <nav
-            className="scrollbar-none flex shrink-0 gap-1 overflow-x-auto p-2.5 md:w-52 md:flex-col md:overflow-y-auto"
+            className="scrollbar-none flex shrink-0 gap-1 overflow-x-auto p-2.5 md:w-56 md:flex-col md:gap-2.5 md:overflow-y-auto"
             style={{
               borderBottom: "1px solid var(--border-subtle)",
               borderRight: "1px solid var(--border-subtle)",
               background: "var(--bg-stage)",
             }}
           >
-            {NAV_TABS.map((tab) => {
-              const Icon = tab.icon;
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  ref={(el) => {
-                    tabBtnRefs.current[tab.id] = el;
-                  }}
-                  type="button"
-                  onClick={() => requestTabChange(tab.id)}
-                  className="flex shrink-0 items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition"
-                  style={{
-                    background: active ? "var(--accent-soft)" : "transparent",
-                    color: active ? "var(--accent)" : "var(--text-secondary)",
-                  }}
+            {NAV_GROUPS.map((group, groupIdx) => (
+              <div key={group.id} className="contents md:block md:space-y-0.5">
+                <div
+                  className={`hidden px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider md:block ${
+                    groupIdx === 0 ? "pt-0.5" : "pt-1"
+                  }`}
+                  style={{ color: "var(--text-secondary)", opacity: 0.78 }}
                 >
-                  <Icon className="h-4 w-4 shrink-0" />
-                  <span className="truncate">{t(tab.labelKey)}</span>
-                  {tab.id === "system" && availableUpdate && (
-                    <span className="ml-auto h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
-                  )}
-                </button>
-              );
-            })}
+                  {t(group.labelKey)}
+                </div>
+                {group.tabs.map((tab) => {
+                  const Icon = tab.icon;
+                  const active = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      ref={(el) => {
+                        tabBtnRefs.current[tab.id] = el;
+                      }}
+                      type="button"
+                      onClick={() => requestTabChange(tab.id)}
+                      className="flex shrink-0 items-center gap-2.5 rounded-xl px-3 py-1.5 text-left text-[13px] font-medium transition md:w-full"
+                      style={{
+                        background: active ? "var(--accent-soft)" : "transparent",
+                        color: active ? "var(--accent)" : "var(--text-secondary)",
+                      }}
+                    >
+                      <Icon className="h-4 w-4 shrink-0" />
+                      <span className="truncate">{t(tab.labelKey)}</span>
+                      {tab.id === "system" && availableUpdate && (
+                        <span className="ml-auto h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
           </nav>
 
-          <div ref={rightPanelRef} className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5">
+          <div ref={rightPanelRef} className="min-h-0 flex-1 overflow-y-auto">
             {activeTab === "notifications" && (
               <>
-                <section data-setting-id="notify-general" className="space-y-2">
+                <SubTabBar
+                  activeId={getSubTab("notifications")}
+                  onSelect={(id) => selectSubTab("notifications", id)}
+                  items={[
+                    { id: "general", label: t("subTabNotifyGeneral"), icon: Bell },
+                    { id: "display", label: t("subTabNotifyDisplay"), icon: Monitor },
+                  ]}
+                />
+                <div className="space-y-5 p-5">
+                  {getSubTab("notifications") === "general" && (
+                    <>
+                      <section data-setting-id="notify-general" className="space-y-2">
                   <h4
                     className="text-xs font-semibold uppercase tracking-wider"
                     style={{ color: "var(--text-secondary)" }}
@@ -1780,17 +1977,21 @@ export function SettingsModal({
                       checked={notifyPrefs.notifyGroup}
                       onChange={(notifyGroup) => patchNotify({ notifyGroup })}
                     />
-                    <ToggleRow
-                      icon={<AtSign className="h-4 w-4" />}
-                      label={t("notifyMentionLabel")}
-                      desc={t("notifyMentionDesc")}
-                      checked={notifyPrefs.mentionOverride}
-                      onChange={(mentionOverride) => patchNotify({ mentionOverride })}
-                    />
-                  </div>
-                </section>
+                      <ToggleRow
+                        icon={<AtSign className="h-4 w-4" />}
+                        label={t("notifyMentionLabel")}
+                        desc={t("notifyMentionDesc")}
+                        checked={notifyPrefs.mentionOverride}
+                        onChange={(mentionOverride) => patchNotify({ mentionOverride })}
+                      />
+                    </div>
+                  </section>
+                    </>
+                  )}
 
-                <section data-setting-id="notify-position" className="space-y-2.5">
+                  {getSubTab("notifications") === "display" && (
+                    <>
+                      <section data-setting-id="notify-position" className="space-y-2.5">
                   <div className="flex items-center justify-between">
                     <h4
                       className="text-xs font-semibold uppercase tracking-wider"
@@ -1964,12 +2165,39 @@ export function SettingsModal({
                     />
                   </div>
                 </section>
+                    </>
+                  )}
+                </div>
               </>
             )}
 
             {activeTab === "appearance" && (
               <>
-                <section data-setting-id="appearance-language" className="space-y-2.5">
+                <SubTabBar
+                  activeId={getSubTab("appearance")}
+                  onSelect={(id) => selectSubTab("appearance", id)}
+                  items={[
+                    { id: "display", label: t("subTabAppearanceDisplay"), icon: Palette },
+                    { id: "composer", label: t("subTabAppearanceComposer"), icon: MessageSquareText },
+                    ...(blockedStickersConfig
+                      ? [
+                          {
+                            id: "stickers",
+                            label: t("subTabAppearanceStickers"),
+                            icon: EyeOff,
+                            badge:
+                              blockedStickersConfig.rules.length > 0
+                                ? blockedStickersConfig.rules.length
+                                : null,
+                          },
+                        ]
+                      : []),
+                  ]}
+                />
+                <div className="space-y-5 p-5">
+                  {getSubTab("appearance") === "display" && (
+                    <>
+                      <section data-setting-id="appearance-language" className="space-y-2.5">
                   <h4
                     className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
                     style={{ color: "var(--text-secondary)" }}
@@ -2109,8 +2337,12 @@ export function SettingsModal({
                     </div>
                   </div>
                 </section>
+                    </>
+                  )}
 
-                <section data-setting-id="appearance-composer" className="space-y-2">
+                  {getSubTab("appearance") === "composer" && (
+                    <>
+                      <section data-setting-id="appearance-composer" className="space-y-2">
                   <h4
                     className="text-xs font-semibold uppercase tracking-wider"
                     style={{ color: "var(--text-secondary)" }}
@@ -2247,9 +2479,11 @@ export function SettingsModal({
                     </div>
                   </section>
                 )}
+                    </>
+                  )}
 
-                {blockedStickersConfig && (
-                  <section data-setting-id="appearance-blocked-stickers" className="space-y-3">
+                  {getSubTab("appearance") === "stickers" && blockedStickersConfig && (
+                    <section data-setting-id="appearance-blocked-stickers" className="space-y-3">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <h4
@@ -2468,12 +2702,13 @@ export function SettingsModal({
                       </div>
                     </div>
                   </section>
-                )}
+                  )}
+                </div>
               </>
             )}
 
             {activeTab === "folders" && (
-              <section data-setting-id="folders-manage" className="space-y-3">
+              <section data-setting-id="folders-manage" className="space-y-3 p-5">
                 <h4
                   className="text-xs font-semibold uppercase tracking-wider"
                   style={{ color: "var(--text-secondary)" }}
@@ -2574,7 +2809,7 @@ export function SettingsModal({
             )}
 
             {activeTab === "webapps" && (
-              <section data-setting-id="webapps-hub" className="space-y-3">
+              <section data-setting-id="webapps-hub" className="space-y-3 p-5">
                 <h4
                   className="text-xs font-semibold uppercase tracking-wider"
                   style={{ color: "var(--text-secondary)" }}
@@ -2862,7 +3097,7 @@ export function SettingsModal({
             )}
 
             {activeTab === "calls" && (
-              <section data-setting-id="calls-audio" className="space-y-4">
+              <section data-setting-id="calls-audio" className="space-y-4 p-5">
                 <h4
                   className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
                   style={{ color: "var(--text-secondary)" }}
@@ -3154,7 +3389,7 @@ export function SettingsModal({
             )}
 
             {activeTab === "translate" && (
-              <section data-setting-id="translate-config" className="space-y-3">
+              <section data-setting-id="translate-config" className="space-y-3 p-5">
                 <h4
                   className="text-xs font-semibold uppercase tracking-wider"
                   style={{ color: "var(--text-secondary)" }}
@@ -3198,7 +3433,7 @@ export function SettingsModal({
             )}
 
             {activeTab === "ai" && (
-              <div data-setting-id="ai-assistant" className="space-y-4">
+              <div data-setting-id="ai-assistant" className="space-y-4 p-5">
                 {onToggleShowTezaAiCard && (
                   <div
                     className="rounded-xl px-4 py-1"
@@ -3312,7 +3547,7 @@ export function SettingsModal({
             )}
 
             {activeTab === "local-api" && (
-              <div data-setting-id="local-api-server">
+              <div data-setting-id="local-api-server" className="p-5">
               <Suspense
                 fallback={
                   <div
@@ -3429,48 +3664,60 @@ export function SettingsModal({
             )}
 
             {activeTab === "storage" && (
-              <div data-setting-id="storage-vault" className="space-y-4">
-                <div className="space-y-1">
-                  <h4
-                    className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    <HardDrive className="h-3.5 w-3.5" />
-                    {t("storageHeading")}
-                  </h4>
-                  <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                    {t("storageDesc")}
-                  </p>
-                </div>
-
-                {storageFeedback && (
-                  <div
-                    className="flex items-start gap-2 rounded-xl px-3 py-2 text-xs"
-                    style={{
-                      background: storageFeedback.ok ? "rgba(16,185,129,0.12)" : "var(--danger-bg)",
-                      color: storageFeedback.ok ? "var(--status-success-text)" : "var(--danger-text)",
-                    }}
-                  >
-                    {storageFeedback.ok ? (
-                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    ) : (
-                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    )}
-                    <span>{storageFeedback.text}</span>
+              <>
+                <SubTabBar
+                  activeId={getSubTab("storage")}
+                  onSelect={(id) => selectSubTab("storage", id)}
+                  items={[
+                    { id: "vault", label: t("subTabStorageVault"), icon: HardDrive },
+                    { id: "auto-download", label: t("subTabStorageAutoDownload"), icon: Download },
+                    { id: "by-thread", label: t("subTabStorageByThread"), icon: MessageSquare },
+                  ]}
+                />
+                <div className="space-y-4 p-5">
+                  <div className="space-y-1">
+                    <h4
+                      className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <HardDrive className="h-3.5 w-3.5" />
+                      {t("storageHeading")}
+                    </h4>
+                    <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                      {t("storageDesc")}
+                    </p>
                   </div>
-                )}
 
-                {storageLoading && !storageConfig && !storageStats ? (
-                  <div
-                    className="flex items-center justify-center gap-2 rounded-xl p-6 text-xs"
-                    style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-                  >
-                    <Loader2 className="h-4 w-4 animate-spin" style={{ color: "var(--accent)" }} />
-                    <span>{t("storageLoading")}</span>
-                  </div>
-                ) : (
-                  <>
-                    <section data-setting-id="storage-keep-recalled" className="space-y-2">
+                  {storageFeedback && (
+                    <div
+                      className="flex items-start gap-2 rounded-xl px-3 py-2 text-xs"
+                      style={{
+                        background: storageFeedback.ok ? "rgba(16,185,129,0.12)" : "var(--danger-bg)",
+                        color: storageFeedback.ok ? "var(--status-success-text)" : "var(--danger-text)",
+                      }}
+                    >
+                      {storageFeedback.ok ? (
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      ) : (
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span>{storageFeedback.text}</span>
+                    </div>
+                  )}
+
+                  {storageLoading && !storageConfig && !storageStats ? (
+                    <div
+                      className="flex items-center justify-center gap-2 rounded-xl p-6 text-xs"
+                      style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                    >
+                      <Loader2 className="h-4 w-4 animate-spin" style={{ color: "var(--accent)" }} />
+                      <span>{t("storageLoading")}</span>
+                    </div>
+                  ) : (
+                    <>
+                      {getSubTab("storage") === "vault" && (
+                        <div data-setting-id="storage-vault" className="space-y-4">
+                          <section data-setting-id="storage-keep-recalled" className="space-y-2">
                       <h5
                         className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
                         style={{ color: "var(--text-secondary)" }}
@@ -3839,8 +4086,11 @@ export function SettingsModal({
                         </div>
                       </div>
                     </section>
+                        </div>
+                      )}
 
-                    <section data-setting-id="storage-by-thread" className="space-y-2">
+                      {getSubTab("storage") === "by-thread" && (
+                        <section data-setting-id="storage-by-thread" className="space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <h5
                           className="text-xs font-semibold uppercase tracking-wider"
@@ -4009,14 +4259,17 @@ export function SettingsModal({
                         )}
                       </div>
                     </section>
+                      )}
 
-                    <section className="space-y-2">
-                      <h5
-                        className="text-xs font-semibold uppercase tracking-wider"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        {t("storageVaultFolderLabel")}
-                      </h5>
+                      {getSubTab("storage") === "vault" && (
+                        <>
+                          <section className="space-y-2">
+                            <h5
+                              className="text-xs font-semibold uppercase tracking-wider"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {t("storageVaultFolderLabel")}
+                            </h5>
                       <div
                         className="space-y-2.5 rounded-xl p-3.5"
                         style={{ background: "var(--bg-surface)" }}
@@ -4139,8 +4392,11 @@ export function SettingsModal({
                         </div>
                       </div>
                     </section>
+                        </>
+                      )}
 
-                    <section data-setting-id="storage-auto-download" className="space-y-2">
+                      {getSubTab("storage") === "auto-download" && (
+                        <section data-setting-id="storage-auto-download" className="space-y-2">
                       <h5
                         className="text-xs font-semibold uppercase tracking-wider"
                         style={{ color: "var(--text-secondary)" }}
@@ -4306,15 +4562,17 @@ export function SettingsModal({
                         </div>
                       </div>
                     </section>
+                      )}
 
-                    <section className="space-y-2">
-                      <div
-                        className="space-y-1 rounded-xl p-2"
-                        style={{ background: "var(--bg-surface)" }}
-                      >
-                        <ToggleRow
-                          icon={<Shield className="h-4 w-4" />}
-                          label={t("storageEncryptLabel")}
+                      {getSubTab("storage") === "vault" && (
+                        <section className="space-y-2">
+                          <div
+                            className="space-y-1 rounded-xl p-2"
+                            style={{ background: "var(--bg-surface)" }}
+                          >
+                            <ToggleRow
+                              icon={<Shield className="h-4 w-4" />}
+                              label={t("storageEncryptLabel")}
                           desc={t("storageEncryptDesc")}
                           checked={storageConfig?.encrypt_at_rest ?? true}
                           disabled={storageBusy || !storageConfig}
@@ -4373,7 +4631,26 @@ export function SettingsModal({
                         </div>
                       </div>
                     </section>
+                      )}
+                    </>
+                  )}
+                </div>
+              </>
+            )}
 
+            {activeTab === "sync-backup" && (
+              <>
+                <SubTabBar
+                  activeId={getSubTab("sync-backup")}
+                  onSelect={(id) => selectSubTab("sync-backup", id)}
+                  items={[
+                    { id: "gdrive", label: t("subTabSyncGDrive"), icon: Cloud },
+                    { id: "phone-sync", label: t("subTabSyncPhone"), icon: Phone },
+                    { id: "local-backup", label: t("subTabSyncLocalBackup"), icon: ArchiveRestore },
+                  ]}
+                />
+                <div className="space-y-5 p-5">
+                  {getSubTab("sync-backup") === "gdrive" && (
                     <section data-setting-id="storage-gdrive" className="space-y-2">
                       <h5
                         className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
@@ -4408,7 +4685,9 @@ export function SettingsModal({
                         />
                       </Suspense>
                     </section>
+                  )}
 
+                  {getSubTab("sync-backup") === "phone-sync" && (
                     <section data-setting-id="storage-phone-sync" className="space-y-2">
                       <h5
                         className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
@@ -4442,7 +4721,9 @@ export function SettingsModal({
                         />
                       </Suspense>
                     </section>
+                  )}
 
+                  {getSubTab("sync-backup") === "local-backup" && (
                     <section data-setting-id="storage-local-backup" className="space-y-2">
                       <h5
                         className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
@@ -4512,13 +4793,13 @@ export function SettingsModal({
                         </div>
                       </div>
                     </section>
-                  </>
-                )}
-              </div>
+                  )}
+                </div>
+              </>
             )}
 
             {activeTab === "network" && (
-              <div ref={relaySectionRef} data-setting-id="network-relay" className="space-y-2.5">
+              <div ref={relaySectionRef} data-setting-id="network-relay" className="space-y-2.5 p-5">
                 <h4
                   className="text-xs font-semibold uppercase tracking-wider"
                   style={{ color: "var(--text-secondary)" }}
@@ -4722,7 +5003,7 @@ export function SettingsModal({
             )}
 
             {activeTab === "account" && (
-              <section data-setting-id="account-current" className="space-y-3">
+              <section data-setting-id="account-current" className="space-y-3 p-5">
                 <h4
                   className="text-xs font-semibold uppercase tracking-wider"
                   style={{ color: "var(--text-secondary)" }}
@@ -4742,7 +5023,8 @@ export function SettingsModal({
                     />
                     <div className="min-w-0">
                       <div className="truncate text-[15px] font-bold">
-                        {myProfile?.display_name || t("notSignedIn")}
+                        {myProfile?.display_name ||
+                          (myProfile?.uid ? t("accountFallbackName") : t("notSignedIn"))}
                       </div>
                       {myProfile?.uid && (
                         <div className="truncate text-xs" style={{ color: "var(--text-secondary)" }}>
@@ -4803,7 +5085,18 @@ export function SettingsModal({
 
             {activeTab === "zalo-privacy" && (
               <>
-                <section data-setting-id="privacy-passcode-shortcut" className="space-y-2">
+                <SubTabBar
+                  activeId={getSubTab("zalo-privacy")}
+                  onSelect={(id) => selectSubTab("zalo-privacy", id)}
+                  items={[
+                    { id: "teza", label: t("subTabPrivacyTeza"), icon: Eye },
+                    { id: "zalo", label: t("subTabPrivacyZalo"), icon: Shield },
+                  ]}
+                />
+                <div className="space-y-5 p-5">
+                  {getSubTab("zalo-privacy") === "teza" && (
+                    <>
+                      <section data-setting-id="privacy-passcode-shortcut" className="space-y-2">
                   <div
                     className="flex flex-wrap items-center justify-between gap-3 rounded-xl p-3.5"
                     style={{ background: "var(--bg-surface)" }}
@@ -4847,7 +5140,7 @@ export function SettingsModal({
                       )}
                       <button
                         type="button"
-                        onClick={() => requestTabChange("system", "system-passcode")}
+                        onClick={() => requestTabChange("security", "system-passcode")}
                         className="tf-btn rounded-lg px-3 py-1.5 text-xs font-semibold"
                       >
                         {passcodeCfg.enabled ? t("passcodeManageBtn") : t("passcodeEnableBtn")}
@@ -4894,7 +5187,10 @@ export function SettingsModal({
                     </div>
                   </section>
                 )}
-              <section data-setting-id="zalo-privacy-settings" className="space-y-4">
+                    </>
+                  )}
+                  {getSubTab("zalo-privacy") === "zalo" && (
+                    <section data-setting-id="zalo-privacy-settings" className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <h4
@@ -5311,12 +5607,24 @@ export function SettingsModal({
                   </div>
                 ) : null}
               </section>
+                  )}
+                </div>
               </>
             )}
 
-            {activeTab === "system" && (
+            {activeTab === "security" && (
               <>
-                <section data-setting-id="system-passcode" className="space-y-2">
+                <SubTabBar
+                  activeId={getSubTab("security")}
+                  onSelect={(id) => selectSubTab("security", id)}
+                  items={[
+                    { id: "passcode", label: t("subTabSecurityAppPin"), icon: Lock },
+                    { id: "hidden-pin", label: t("subTabSecurityHiddenPin"), icon: EyeOff },
+                  ]}
+                />
+                <div className="space-y-5 p-5">
+                  {getSubTab("security") === "passcode" && (
+                    <section data-setting-id="system-passcode" className="space-y-2">
                   <div className="flex items-center justify-between">
                     <h4
                       className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
@@ -5601,8 +5909,10 @@ export function SettingsModal({
                     )}
                   </div>
                 </section>
+                  )}
 
-                <section data-setting-id="system-hidden-chat-pin" className="space-y-2">
+                  {getSubTab("security") === "hidden-pin" && (
+                    <section data-setting-id="system-hidden-chat-pin" className="space-y-2">
                   <div className="flex items-center justify-between">
                     <h4
                       className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
@@ -5734,8 +6044,30 @@ export function SettingsModal({
                     </div>
                   </div>
                 </section>
+                  )}
+                </div>
+              </>
+            )}
 
-                <section data-setting-id="system-tray-update" className="space-y-2">
+            {activeTab === "system" && (
+              <>
+                <SubTabBar
+                  activeId={getSubTab("system")}
+                  onSelect={(id) => selectSubTab("system", id)}
+                  items={[
+                    {
+                      id: "general",
+                      label: t("subTabSystemGeneral"),
+                      icon: SlidersHorizontal,
+                      dot: Boolean(availableUpdate),
+                    },
+                    { id: "history", label: t("subTabSystemHistory"), icon: History },
+                    { id: "diagnostics", label: t("subTabSystemDiagnostics"), icon: Bug },
+                  ]}
+                />
+                <div className="space-y-5 p-5">
+                  {getSubTab("system") === "general" && (
+                    <section data-setting-id="system-tray-update" className="space-y-2">
                   <h4
                     className="text-xs font-semibold uppercase tracking-wider"
                     style={{ color: "var(--text-secondary)" }}
@@ -5820,7 +6152,7 @@ export function SettingsModal({
                       onChange={onCloseToTrayChange}
                     />
                     <div
-                      className="flex items-center justify-between border-t px-3 py-2.5"
+                      className="flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2.5"
                       style={{ borderColor: "var(--border-subtle)" }}
                     >
                       <div>
@@ -5833,22 +6165,49 @@ export function SettingsModal({
                             : t("appUpdateCheckDesc")}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onClose();
-                          onOpenUpdateModal();
-                        }}
-                        className="tf-btn rounded-lg px-3 py-1.5 text-xs font-semibold"
-                      >
-                        {availableUpdate ? t("updateNowBtn") : t("checkBtn")}
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => selectSubTab("system", "history")}
+                          className="hover-menu inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium"
+                          style={{
+                            background: "var(--bg-sidebar)",
+                            border: "1px solid var(--border-subtle)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          <History className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                          <span>{t("versionHistoryOpenBtn")}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onOpenUpdateModal();
+                          }}
+                          className="tf-btn rounded-lg px-3 py-1.5 text-xs font-semibold"
+                        >
+                          {availableUpdate ? t("updateNowBtn") : t("checkBtn")}
+                        </button>
+                      </div>
                     </div>
-                    <ErrorDiagnosticsCard appVersion={appVersion || "0.6.1"} />
                   </div>
                 </section>
+                  )}
 
-                <section data-setting-id="system-shortcuts" className="space-y-3">
+                  {getSubTab("system") === "history" && (
+                    <VersionHistoryPanel currentVersion={appVersion || "0.6.1"} />
+                  )}
+
+                  {getSubTab("system") === "diagnostics" && (
+                    <ErrorDiagnosticsCard standalone appVersion={appVersion || "0.6.1"} />
+                  )}
+                </div>
+              </>
+            )}
+
+            {activeTab === "shortcuts" && (
+              <section data-setting-id="system-shortcuts" className="space-y-3 p-5">
                   <div className="flex items-center justify-between gap-2">
                     <h4
                       className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
@@ -6061,7 +6420,6 @@ export function SettingsModal({
                     ))}
                   </div>
                 </section>
-              </>
             )}
           </div>
         </div>

@@ -276,7 +276,7 @@ export function NavDrawer({
             />
             <div className="min-w-0 flex-1 pr-4">
               <div className="truncate text-[15px] font-bold">
-                {myProfile?.display_name || "Tài khoản Teza"}
+                {myProfile?.display_name || t("accountFallbackName")}
               </div>
               {myProfile?.uid && (
                 <div className="truncate text-xs" style={{ color: "var(--text-secondary)" }}>

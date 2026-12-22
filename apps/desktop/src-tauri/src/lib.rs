@@ -416,6 +416,7 @@ pub fn run() {
             commands::settings::buzz_shake_screen,
             commands::settings::app_check_update,
             commands::settings::app_install_update,
+            commands::settings::app_get_changelog,
             commands::settings::app_set_close_to_tray,
             taskbar_badge::app_set_unread_badge,
             commands::settings::app_set_passcode_locked,

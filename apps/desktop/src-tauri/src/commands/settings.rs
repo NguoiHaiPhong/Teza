@@ -1272,6 +1272,11 @@ pub(crate) fn error_log_build_report() -> String {
     crate::error_log::build_markdown_report(&entries, env!("CARGO_PKG_VERSION"))
 }
 
+#[tauri::command]
+pub(crate) fn app_get_changelog() -> String {
+    include_str!("../../../../../CHANGELOG.md").to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1299,5 +1304,12 @@ mod tests {
         assert!(!is_draft_non_translatable("네", "VI"));
         assert!(!is_draft_non_translatable("好", "EN"));
         assert!(!is_draft_non_translatable("Hello world", "VI"));
+    }
+
+    #[test]
+    fn app_get_changelog_embeds_release_history() {
+        let raw = app_get_changelog();
+        assert!(raw.len() > 200);
+        assert!(raw.contains("## ["));
     }
 }

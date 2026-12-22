@@ -2032,34 +2032,64 @@ impl Session {
         self.check_session_inner().await.0
     }
 
-    pub async fn verify_and_refresh_profile(&mut self) -> SessionStatus {
+    pub fn apply_me_v2_profile_node(&mut self, node: &Value) {
+        let data_cow = node.get("data").and_then(parse_json_object_or_str);
+        let data = data_cow.as_deref().unwrap_or(node);
+        let profile_cow = data.get("profile").and_then(parse_json_object_or_str);
+        let p = profile_cow
+            .as_deref()
+            .filter(|v| v.is_object())
+            .unwrap_or(data);
+        if let Some(uid) = value_as_nonempty_str(
+            p.get("userId")
+                .or_else(|| p.get("uid"))
+                .or_else(|| p.get("id"))
+                .or_else(|| data.get("userId"))
+                .or_else(|| data.get("uid")),
+        ) {
+            self.profile.uid = uid;
+        }
+        if let Some(name) = value_as_nonempty_str(
+            p.get("displayName")
+                .or_else(|| p.get("zaloName"))
+                .or_else(|| p.get("display_name"))
+                .or_else(|| p.get("dName"))
+                .or_else(|| p.get("dpn"))
+                .or_else(|| p.get("name")),
+        ) {
+            self.profile.display_name = name;
+        }
+        if let Some(avt) = value_as_nonempty_str(
+            p.get("avatar")
+                .or_else(|| p.get("avt"))
+                .or_else(|| p.get("profile_avatar")),
+        ) {
+            self.profile.avatar = crate::chat::parser::normalize_avatar_url(&avt);
+        }
+    }
+
+    pub async fn verify_and_refresh_profile_full(
+        &mut self,
+    ) -> (SessionStatus, Option<crate::chat::UserProfileDto>) {
         let (status, profile_node) = self.check_session_inner().await;
         if status == SessionStatus::Valid {
             if let Some(node) = profile_node {
-                let data = node.get("data").unwrap_or(&node);
-                let p = data.get("profile").unwrap_or(data);
-                if let Some(uid) = value_as_nonempty_str(
-                    p.get("userId")
-                        .or_else(|| p.get("uid"))
-                        .or_else(|| data.get("userId"))
-                        .or_else(|| data.get("uid")),
-                ) {
-                    self.profile.uid = uid;
-                }
-                if let Some(name) = value_as_nonempty_str(
-                    p.get("displayName")
-                        .or_else(|| p.get("zaloName"))
-                        .or_else(|| p.get("display_name")),
-                ) {
-                    self.profile.display_name = name;
-                }
-                if let Some(avt) = value_as_nonempty_str(p.get("avatar").or_else(|| p.get("avt")))
-                {
-                    self.profile.avatar = crate::chat::parser::normalize_avatar_url(&avt);
-                }
+                self.apply_me_v2_profile_node(&node);
+                let dto = crate::chat::profile_settings::parse_self_profile_me_v2_response(
+                    &node,
+                    &self.profile.uid,
+                    &self.profile.display_name,
+                    &self.profile.avatar,
+                )
+                .ok();
+                return (status, dto);
             }
         }
-        status
+        (status, None)
+    }
+
+    pub async fn verify_and_refresh_profile(&mut self) -> SessionStatus {
+        self.verify_and_refresh_profile_full().await.0
     }
 
     async fn check_session_inner(&self) -> (SessionStatus, Option<Value>) {
@@ -2067,39 +2097,57 @@ impl Session {
             return (SessionStatus::Expired { code: 102 }, None);
         }
         let body = serde_json::json!({
-            "avatar_size": 160,
+            "avatar_size": 240,
             "imei": self.imei,
         });
         let Ok(enc) = self.encoded_params(&body) else {
             return (SessionStatus::Expired { code: 102 }, None);
         };
-        let profile_host = if is_allowed_zalo_http_url(&self.domains.profile) {
-            self.domains.profile.trim_end_matches('/')
-        } else {
-            endpoints::service("profile").unwrap_or("https://tt-profile-wpa.chat.zalo.me")
-        };
-        let url = format!(
-            "{profile_host}/api/social/profile/me-v2?{}&params={enc}&os=8",
-            self.common_params()
-        );
-        let resp = match tokio::time::timeout(std::time::Duration::from_secs(6), self.get_json(&url)).await {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => {
-                if let Some(SessionError::Expired { code }) = e.downcast_ref::<SessionError>() {
-                    return (SessionStatus::Expired { code: *code }, None);
-                }
-                return (SessionStatus::Unreachable, None);
+        let mut hosts = self.domains.candidates("profile");
+        for extra in [
+            "https://profile-wpa.zaloapp.com",
+            "https://tt-profile-wpa.chat.zalo.me",
+        ] {
+            if !hosts.iter().any(|h| h == extra) {
+                hosts.push(extra.to_string());
             }
-            Err(_) => return (SessionStatus::Unreachable, None),
-        };
-        let Ok(dec) = self.maybe_decrypt_strict(resp, Some(self.session_key_bytes())) else {
-            return (SessionStatus::Unreachable, None);
-        };
-        match dec.get("error_code").and_then(Value::as_i64) {
-            Some(0) => (SessionStatus::Valid, Some(dec)),
-            Some(code) if is_session_expired_code(code) => (SessionStatus::Expired { code }, None),
-            _ => (SessionStatus::Unreachable, None),
         }
+        let common = self.common_params();
+        for host in hosts {
+            if !is_allowed_zalo_http_url(&host) {
+                continue;
+            }
+            let url = format!(
+                "{}/api/social/profile/me-v2?{common}&params={enc}&os=8",
+                host.trim_end_matches('/')
+            );
+            let resp =
+                match tokio::time::timeout(std::time::Duration::from_secs(6), self.get_json(&url))
+                    .await
+                {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => {
+                        if let Some(SessionError::Expired { code }) = e.downcast_ref::<SessionError>() {
+                            return (SessionStatus::Expired { code: *code }, None);
+                        }
+                        continue;
+                    }
+                    Err(_) => continue,
+                };
+            let outer_code = resp.get("error_code").and_then(Value::as_i64);
+            let Ok(dec) = self.maybe_decrypt_strict(resp, Some(self.session_key_bytes())) else {
+                continue;
+            };
+            let inner_code = dec.get("error_code").and_then(Value::as_i64);
+            match inner_code.or(outer_code) {
+                Some(0) => return (SessionStatus::Valid, Some(dec)),
+                Some(code) if is_session_expired_code(code) => {
+                    return (SessionStatus::Expired { code }, None)
+                }
+                _ => continue,
+            }
+        }
+        (SessionStatus::Unreachable, None)
     }
 
     pub fn maybe_decrypt(&self, v: Value, key: &[u8]) -> Value {
@@ -4877,5 +4925,34 @@ mod tests {
             raw_req.contains("connection: close\r\n"),
             "missing Connection: close header: {raw_req}"
         );
+    }
+
+    #[test]
+    fn apply_me_v2_profile_node_handles_nested_stringified_and_flat_payloads() {
+        let mut sess = Session::new().unwrap();
+        let nested = serde_json::json!({
+            "error_code": 0,
+            "data": {
+                "profile": {
+                    "userId": "1943001684283423421",
+                    "displayName": "Nam",
+                    "avatar": "https://s160-ava-talk.zadn.vn/a.jpg"
+                }
+            }
+        });
+        sess.apply_me_v2_profile_node(&nested);
+        assert_eq!(sess.profile.uid, "1943001684283423421");
+        assert_eq!(sess.profile.display_name, "Nam");
+        assert_eq!(sess.profile.avatar, "https://s160-ava-talk.zadn.vn/a.jpg");
+
+        let mut sess2 = Session::new().unwrap();
+        let stringified = serde_json::json!({
+            "error_code": 0,
+            "data": "{\"profile\":\"{\\\"uid\\\":\\\"555\\\",\\\"zaloName\\\":\\\"Minh\\\",\\\"avt\\\":\\\"https://s160-ava-talk.zadn.vn/b.jpg\\\"}\"}"
+        });
+        sess2.apply_me_v2_profile_node(&stringified);
+        assert_eq!(sess2.profile.uid, "555");
+        assert_eq!(sess2.profile.display_name, "Minh");
+        assert_eq!(sess2.profile.avatar, "https://s160-ava-talk.zadn.vn/b.jpg");
     }
 }

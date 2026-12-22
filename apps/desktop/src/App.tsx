@@ -630,9 +630,10 @@ const TranslateSettingsModal = lazy(() =>
   })),
 );
 import {
+  checkWhatsNewOnLaunch,
   clearPendingWhatsNew,
-  consumeWhatsNewForVersion,
   markWhatsNewSeen,
+  resolveManualUpgradeWhatsNew,
   savePendingWhatsNew,
   type PendingWhatsNewRecord,
 } from "./utils/releaseNotes";
@@ -2240,19 +2241,37 @@ export default function App({
 
   useEffect(() => {
     if (!isTauri() || isPopoutMode) return;
+    let cancelled = false;
     void getVersion()
-      .then((ver) => {
+      .then(async (ver) => {
+        if (cancelled) return;
         setAppVersion(ver);
-        const pending = consumeWhatsNewForVersion(ver);
-        if (pending) {
-          setWhatsNewEntry(pending);
+        const launchCheck = checkWhatsNewOnLaunch(ver);
+        if (launchCheck.kind === "pending") {
+          setWhatsNewEntry(launchCheck.record);
+        } else if (launchCheck.kind === "manual_upgrade") {
+          try {
+            const raw = await bridge.getAppChangelog();
+            if (cancelled) return;
+            const resolved = resolveManualUpgradeWhatsNew(ver, raw);
+            if (resolved) {
+              setWhatsNewEntry(resolved);
+            }
+          } catch {
+            if (!cancelled) {
+              markWhatsNewSeen(ver);
+            }
+          }
         }
       })
       .catch(() => undefined);
     const timer = window.setTimeout(() => {
       void checkForUpdates(true);
     }, 4500);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [checkForUpdates, isPopoutMode]);
 
   const availableUpdateVersion = useMemo(
@@ -2417,7 +2436,7 @@ export default function App({
           setIsLocked(true);
         } else if (!hasBlockingOverlayRef.current) {
           setFocusRelaySettings(false);
-          setSettingsInitialTab("system");
+          setSettingsInitialTab("security");
           setFocusPasscodeSettings(true);
           setSettingsOpen(true);
         }
@@ -5597,7 +5616,7 @@ export default function App({
       if (status.relay_blocked || relayCfg?.enabled) {
         showSocialNotice(tRef.current("historyRestoreGDriveRelayBlockedToast"), "warn");
         setFocusRelaySettings(false);
-        setSettingsInitialTab("storage");
+        setSettingsInitialTab("sync-backup");
         setSettingsOpen(true);
         return;
       }
@@ -5620,7 +5639,7 @@ export default function App({
       }
       showSocialNotice(tRef.current("historyRestoreGDriveSetupToast"), "info");
       setFocusRelaySettings(false);
-      setSettingsInitialTab("storage");
+      setSettingsInitialTab("sync-backup");
       setSettingsOpen(true);
     } catch (err) {
       showError(err);
@@ -6730,13 +6749,46 @@ export default function App({
         };
       }
       if (!updated.is_self && prev.uid !== updated.uid) return prev;
+      const nextName =
+        updated.display_name && updated.display_name.trim() !== prev.uid
+          ? updated.display_name
+          : prev.display_name;
+      const nextAvatar = updated.avatar || prev.avatar;
+      if (nextName === prev.display_name && nextAvatar === prev.avatar) return prev;
       return {
         ...prev,
-        display_name: updated.display_name || prev.display_name,
-        avatar: updated.avatar || prev.avatar,
+        display_name: nextName,
+        avatar: nextAvatar,
       };
     });
   }, []);
+
+  const selfProfileBackfillUidRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!authed) {
+      selfProfileBackfillUidRef.current = null;
+      return;
+    }
+    const uid = myProfile?.uid?.trim() || "";
+    if (!uid) return;
+    const hasName = Boolean(myProfile?.display_name?.trim());
+    const hasAvatar = Boolean(myProfile?.avatar?.trim());
+    if (hasName && hasAvatar) return;
+    if (selfProfileBackfillUidRef.current === uid) return;
+    selfProfileBackfillUidRef.current = uid;
+    let cancelled = false;
+    void bridge
+      .getUserProfile(uid)
+      .then((res) => {
+        if (!cancelled && res) {
+          handleSelfProfileUpdated({ ...res, is_self: true });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [authed, myProfile?.uid, myProfile?.display_name, myProfile?.avatar, handleSelfProfileUpdated]);
 
   const handleJumpToDrawerTtl = useCallback(() => {
     setDrawerStack([]);
@@ -8938,7 +8990,7 @@ export default function App({
       setIsLocked(true);
     } else {
       setFocusRelaySettings(false);
-      setSettingsInitialTab("system");
+      setSettingsInitialTab("security");
       setFocusPasscodeSettings(true);
       setSettingsOpen(true);
     }

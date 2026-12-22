@@ -108,7 +108,9 @@ fn spawn_authenticated_background_boot(
             .ensure_started_from_session(&app_bg, &sess_arc, &store_arc)
             .await;
 
-        match sess_snapshot.verify_and_refresh_profile().await {
+        let (status, refreshed_profile_dto) =
+            sess_snapshot.verify_and_refresh_profile_full().await;
+        match status {
             SessionStatus::Valid => {
                 if !is_same_epoch() {
                     return;
@@ -150,6 +152,21 @@ fn spawn_authenticated_background_boot(
                             merge_refreshed_server_info(&mut sess, &sess_snapshot);
                         }
                         let _ = sess.save_to_file(&paths_bg.session_file());
+                    }
+                    if profile_changed && is_same_epoch() {
+                        let mut dto = refreshed_profile_dto.unwrap_or_else(|| {
+                            let known = HashMap::new();
+                            threads::build_user_profile_dto(
+                                &updated_profile.uid,
+                                None,
+                                &updated_profile.uid,
+                                &updated_profile.display_name,
+                                &updated_profile.avatar,
+                                &known,
+                            )
+                        });
+                        dto.is_self = true;
+                        let _ = app_bg.emit("core://profile-updated", &dto);
                     }
                     if uid_changed && !updated_profile.uid.is_empty() && is_same_epoch() {
                         gdrive_arc
@@ -364,7 +381,7 @@ pub(crate) async fn auth_start_qr(
                 if !is_current() {
                     return;
                 }
-                let _ = app.emit("core://qr-scanned", scanned_name);
+                let _ = app.emit("core://qr-scanned", scanned_name.clone());
                 let _ = app.emit(
                     "core://auth-stage",
                     "Đã quét mã — vui lòng bấm Xác nhận trên điện thoại...",
@@ -374,6 +391,19 @@ pub(crate) async fn auth_start_qr(
                         let _ = app.emit("core://auth-error", e.to_string());
                     }
                     return;
+                }
+                if !is_current() {
+                    return;
+                }
+                if sess_snapshot.profile.display_name.trim().is_empty() {
+                    if let Some(name) = scanned_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        sess_snapshot.profile.display_name = name.to_string();
+                    }
+                }
+                if sess_snapshot.profile.display_name.trim().is_empty()
+                    || sess_snapshot.profile.avatar.trim().is_empty()
+                {
+                    let _ = sess_snapshot.verify_and_refresh_profile().await;
                 }
                 if !is_current() {
                     return;

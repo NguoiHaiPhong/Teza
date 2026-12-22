@@ -2,9 +2,21 @@ import {
   normalizeUpdateVersion,
   type UpdateVersionStorage,
 } from "./updateBanner.ts";
+import { matchesSearchQuery } from "./searchNormalize.ts";
 
 export const PENDING_WHATS_NEW_STORAGE_KEY = "teza.whatsNew.pending.v1";
 export const LAST_SEEN_VERSION_STORAGE_KEY = "teza.whatsNew.lastSeenVersion.v1";
+
+export interface ChangelogVersionEntry {
+  version: string;
+  date: string | null;
+  body: string;
+}
+
+export type WhatsNewLaunchCheck =
+  | { kind: "pending"; record: PendingWhatsNewRecord }
+  | { kind: "manual_upgrade"; version: string; previousVersion: string }
+  | { kind: "none" };
 
 export type ReleaseNoteInline =
   | { kind: "text"; text: string }
@@ -237,4 +249,162 @@ export function markWhatsNewSeen(
     storage.removeItem(PENDING_WHATS_NEW_STORAGE_KEY);
   } catch {
   }
+}
+
+export function compareVersionStrings(a: string, b: string): number {
+  const normA = normalizeUpdateVersion(a);
+  const normB = normalizeUpdateVersion(b);
+  if (normA === normB) return 0;
+  const [coreA, preA = ""] = normA.split("-", 2);
+  const [coreB, preB = ""] = normB.split("-", 2);
+  const partsA = coreA.split(".").map((n) => Number.parseInt(n, 10));
+  const partsB = coreB.split(".").map((n) => Number.parseInt(n, 10));
+  const maxLen = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const va = Number.isFinite(partsA[i]) ? partsA[i] : 0;
+    const vb = Number.isFinite(partsB[i]) ? partsB[i] : 0;
+    if (va !== vb) return va > vb ? 1 : -1;
+  }
+  if (!preA && preB) return 1;
+  if (preA && !preB) return -1;
+  return preA.localeCompare(preB);
+}
+
+const CHANGELOG_VERSION_HEADING_RE =
+  /^##\s+(?:\[([^\]]+)\]|v?(\d+\.\d+(?:\.\d+)?(?:-[^\s]+)?))(?:\s*[-–—]\s*(.+))?$/;
+
+export function parseChangelogVersions(
+  raw: string | null | undefined,
+): ChangelogVersionEntry[] {
+  if (typeof raw !== "string") return [];
+  const normalized = raw.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  const entries: ChangelogVersionEntry[] = [];
+  let currentVersion: string | null = null;
+  let currentDate: string | null = null;
+  let buffer: string[] = [];
+
+  const flush = () => {
+    if (!currentVersion) return;
+    const body = stripOfflineInstallSection(buffer.join("\n"));
+    if (body) {
+      entries.push({
+        version: currentVersion,
+        date: currentDate,
+        body,
+      });
+    }
+    currentVersion = null;
+    currentDate = null;
+    buffer = [];
+  };
+
+  for (const line of lines) {
+    const headingMatch = CHANGELOG_VERSION_HEADING_RE.exec(line.trim());
+    if (headingMatch) {
+      flush();
+      const rawVer = (headingMatch[1] ?? headingMatch[2] ?? "").trim();
+      const normVer = normalizeUpdateVersion(rawVer);
+      if (normVer && /^\d+\.\d+/.test(normVer)) {
+        currentVersion = normVer;
+        const rawDate = headingMatch[3]?.trim() ?? "";
+        currentDate = rawDate || null;
+      }
+      continue;
+    }
+    if (currentVersion) {
+      buffer.push(line);
+    }
+  }
+  flush();
+  return entries;
+}
+
+export function findChangelogVersion(
+  entries: ChangelogVersionEntry[],
+  version: string | null | undefined,
+): ChangelogVersionEntry | null {
+  const target = normalizeUpdateVersion(version);
+  if (!target) return null;
+  return entries.find((entry) => normalizeUpdateVersion(entry.version) === target) ?? null;
+}
+
+export function filterChangelogVersions(
+  entries: ChangelogVersionEntry[],
+  query: string,
+): ChangelogVersionEntry[] {
+  const trimmed = query.trim();
+  if (!trimmed) return entries;
+  return entries.filter((entry) => {
+    const haystack = `${entry.version} v${entry.version} ${entry.date ?? ""} ${entry.body}`;
+    return matchesSearchQuery(haystack, trimmed);
+  });
+}
+
+export function checkWhatsNewOnLaunch(
+  currentVersion: string | null | undefined,
+  storage: UpdateVersionStorage | null = getDefaultStorage(),
+): WhatsNewLaunchCheck {
+  if (!storage) return { kind: "none" };
+  const currentNorm = normalizeUpdateVersion(currentVersion);
+  if (!currentNorm) return { kind: "none" };
+  try {
+    const rawPending = storage.getItem(PENDING_WHATS_NEW_STORAGE_KEY);
+    if (rawPending) {
+      const parsed = JSON.parse(rawPending) as Partial<PendingWhatsNewRecord>;
+      const pendingVersion = normalizeUpdateVersion(parsed?.version);
+      const pendingBody = stripOfflineInstallSection(
+        typeof parsed?.body === "string" ? parsed.body : "",
+      );
+      if (pendingVersion && pendingVersion === currentNorm && pendingBody) {
+        return {
+          kind: "pending",
+          record: {
+            version: pendingVersion,
+            body: pendingBody,
+            date: typeof parsed?.date === "string" ? parsed.date : null,
+          },
+        };
+      }
+    }
+    const lastSeen = normalizeUpdateVersion(storage.getItem(LAST_SEEN_VERSION_STORAGE_KEY));
+    if (!lastSeen) {
+      storage.setItem(LAST_SEEN_VERSION_STORAGE_KEY, currentNorm);
+      return { kind: "none" };
+    }
+    if (lastSeen === currentNorm) {
+      return { kind: "none" };
+    }
+    if (compareVersionStrings(currentNorm, lastSeen) > 0) {
+      return {
+        kind: "manual_upgrade",
+        version: currentNorm,
+        previousVersion: lastSeen,
+      };
+    }
+    storage.setItem(LAST_SEEN_VERSION_STORAGE_KEY, currentNorm);
+    storage.removeItem(PENDING_WHATS_NEW_STORAGE_KEY);
+  } catch {
+  }
+  return { kind: "none" };
+}
+
+export function resolveManualUpgradeWhatsNew(
+  currentVersion: string | null | undefined,
+  changelogRaw: string | null | undefined,
+  storage: UpdateVersionStorage | null = getDefaultStorage(),
+): PendingWhatsNewRecord | null {
+  const currentNorm = normalizeUpdateVersion(currentVersion);
+  if (!currentNorm) return null;
+  const entries = parseChangelogVersions(changelogRaw);
+  const found = findChangelogVersion(entries, currentNorm);
+  if (found && found.body) {
+    return {
+      version: found.version,
+      body: found.body,
+      date: found.date,
+    };
+  }
+  markWhatsNewSeen(currentNorm, storage);
+  return null;
 }

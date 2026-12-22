@@ -5140,6 +5140,230 @@ impl MessageStore {
         Ok(stats)
     }
 
+    #[allow(clippy::type_complexity)]
+    fn decode_media_relink_row(
+        cipher: &DbCipher,
+        row: (
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+        ),
+    ) -> Option<crate::sync2_media::MediaRelinkCandidate> {
+        let (tid, mid, cli_raw, enc_sender, msg_type, enc_url, enc_name, enc_thumb, ts) = row;
+        let aad = msg_aad(&tid, &mid);
+        let url = match enc_url.as_deref() {
+            Some(raw) if !raw.is_empty() => cipher.decrypt_str(&aad, raw).unwrap_or_default(),
+            _ => String::new(),
+        };
+        let clean_url = url.trim();
+        if clean_url.is_empty() {
+            return None;
+        }
+        let name = enc_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| cipher.decrypt_str(&aad, raw).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if name
+            .as_deref()
+            .is_some_and(|n| n.starts_with("teza-") || n.starts_with("sticker:"))
+        {
+            return None;
+        }
+        let sender_id = if enc_sender.is_empty() {
+            String::new()
+        } else {
+            cipher
+                .decrypt_or_legacy(&aad, &enc_sender)
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+        let thumb = enc_thumb
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| cipher.decrypt_str(&aad, raw).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cli_msg_id = cli_raw
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "0");
+        Some(crate::sync2_media::MediaRelinkCandidate {
+            thread_id: tid,
+            msg_id: mid,
+            cli_msg_id,
+            sender_id,
+            msg_type,
+            attachment_url: clean_url.to_string(),
+            attachment_name: name,
+            thumb_url: thumb,
+            ts,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn extract_media_relink_row(
+        r: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<(
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+    )> {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3).unwrap_or_default(),
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, i64>(8).unwrap_or(0),
+        ))
+    }
+
+    pub(super) fn for_each_media_message_for_relink_with_conn<F>(
+        conn: &Connection,
+        cipher: &DbCipher,
+        min_ts_ms: Option<i64>,
+        thread_filter: Option<&str>,
+        mut on_candidate: F,
+    ) -> Result<()>
+    where
+        F: FnMut(crate::sync2_media::MediaRelinkCandidate),
+    {
+        let media_mask = MSG_INDEX_PHOTO | MSG_INDEX_VIDEO | MSG_INDEX_VOICE | MSG_INDEX_FILE;
+        let now_ms = super::current_store_now_ms();
+        let clean_thread = thread_filter.map(str::trim).filter(|s| !s.is_empty());
+
+        match (clean_thread, min_ts_ms) {
+            (Some(tid), Some(min_ts)) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT thread_id, msg_id, cli_msg_id, sender_id, msg_type, attachment_url, attachment_name, thumb_url, ts
+                     FROM messages
+                     WHERE thread_id = ?3
+                       AND ts >= ?4
+                       AND is_recalled = 0
+                       AND (index_mask & 31) != 0
+                       AND attachment_url IS NOT NULL
+                       AND attachment_url != ''
+                       AND (index_mask & ?1) != 0
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
+                     ORDER BY ts DESC, msg_id DESC",
+                )?;
+                let rows = stmt.query_map(
+                    params![media_mask, now_ms, tid, min_ts],
+                    Self::extract_media_relink_row,
+                )?;
+                for row_res in rows {
+                    if let Some(cand) = Self::decode_media_relink_row(cipher, row_res?) {
+                        on_candidate(cand);
+                    }
+                }
+            }
+            (Some(tid), None) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT thread_id, msg_id, cli_msg_id, sender_id, msg_type, attachment_url, attachment_name, thumb_url, ts
+                     FROM messages
+                     WHERE thread_id = ?3
+                       AND is_recalled = 0
+                       AND (index_mask & 31) != 0
+                       AND attachment_url IS NOT NULL
+                       AND attachment_url != ''
+                       AND (index_mask & ?1) != 0
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
+                     ORDER BY ts DESC, msg_id DESC",
+                )?;
+                let rows = stmt.query_map(
+                    params![media_mask, now_ms, tid],
+                    Self::extract_media_relink_row,
+                )?;
+                for row_res in rows {
+                    if let Some(cand) = Self::decode_media_relink_row(cipher, row_res?) {
+                        on_candidate(cand);
+                    }
+                }
+            }
+            (None, Some(min_ts)) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT thread_id, msg_id, cli_msg_id, sender_id, msg_type, attachment_url, attachment_name, thumb_url, ts
+                     FROM messages
+                     WHERE is_recalled = 0
+                       AND (index_mask & 31) != 0
+                       AND ts >= ?3
+                       AND attachment_url IS NOT NULL
+                       AND attachment_url != ''
+                       AND (index_mask & ?1) != 0
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
+                     ORDER BY ts DESC, msg_id DESC",
+                )?;
+                let rows = stmt.query_map(
+                    params![media_mask, now_ms, min_ts],
+                    Self::extract_media_relink_row,
+                )?;
+                for row_res in rows {
+                    if let Some(cand) = Self::decode_media_relink_row(cipher, row_res?) {
+                        on_candidate(cand);
+                    }
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT thread_id, msg_id, cli_msg_id, sender_id, msg_type, attachment_url, attachment_name, thumb_url, ts
+                     FROM messages
+                     WHERE is_recalled = 0
+                       AND (index_mask & 31) != 0
+                       AND attachment_url IS NOT NULL
+                       AND attachment_url != ''
+                       AND (index_mask & ?1) != 0
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
+                     ORDER BY ts DESC, msg_id DESC",
+                )?;
+                let rows = stmt.query_map(
+                    params![media_mask, now_ms],
+                    Self::extract_media_relink_row,
+                )?;
+                for row_res in rows {
+                    if let Some(cand) = Self::decode_media_relink_row(cipher, row_res?) {
+                        on_candidate(cand);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn for_each_media_message_for_relink<F>(
+        &self,
+        min_ts_ms: Option<i64>,
+        thread_filter: Option<&str>,
+        on_candidate: F,
+    ) -> Result<()>
+    where
+        F: FnMut(crate::sync2_media::MediaRelinkCandidate),
+    {
+        Self::for_each_media_message_for_relink_with_conn(
+            &self.conn,
+            &self.cipher,
+            min_ts_ms,
+            thread_filter,
+            on_candidate,
+        )
+    }
+
     pub(super) fn list_media_messages_for_relink_with_conn(
         conn: &Connection,
         cipher: &DbCipher,
@@ -5160,72 +5384,15 @@ impl MessageStore {
              ORDER BY ts DESC, msg_id DESC
              LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![media_mask, now_ms, cap], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3).unwrap_or_default(),
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, i64>(8).unwrap_or(0),
-            ))
-        })?;
+        let rows = stmt.query_map(
+            params![media_mask, now_ms, cap],
+            Self::extract_media_relink_row,
+        )?;
         let mut out = Vec::new();
         for row_res in rows {
-            let (tid, mid, cli_raw, enc_sender, msg_type, enc_url, enc_name, enc_thumb, ts) =
-                row_res?;
-            let aad = msg_aad(&tid, &mid);
-            let url = match enc_url.as_deref() {
-                Some(raw) if !raw.is_empty() => cipher.decrypt_str(&aad, raw).unwrap_or_default(),
-                _ => String::new(),
-            };
-            let clean_url = url.trim();
-            if clean_url.is_empty() {
-                continue;
+            if let Some(cand) = Self::decode_media_relink_row(cipher, row_res?) {
+                out.push(cand);
             }
-            let name = enc_name
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .and_then(|raw| cipher.decrypt_str(&aad, raw).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            if name.as_deref().is_some_and(|n| {
-                n.starts_with("teza-") || n.starts_with("sticker:")
-            }) {
-                continue;
-            }
-            let sender_id = if enc_sender.is_empty() {
-                String::new()
-            } else {
-                cipher
-                    .decrypt_or_legacy(&aad, &enc_sender)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string()
-            };
-            let thumb = enc_thumb
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .and_then(|raw| cipher.decrypt_str(&aad, raw).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let cli_msg_id = cli_raw
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty() && s != "0");
-            out.push(crate::sync2_media::MediaRelinkCandidate {
-                thread_id: tid,
-                msg_id: mid,
-                cli_msg_id,
-                sender_id,
-                msg_type,
-                attachment_url: clean_url.to_string(),
-                attachment_name: name,
-                thumb_url: thumb,
-                ts,
-            });
         }
         Ok(out)
     }

@@ -25,7 +25,8 @@ const ADB_HOST_ADDR: &str = "127.0.0.1:5037";
 const ADB_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ADB_SHELL_TIMEOUT: Duration = Duration::from_secs(45);
 const ADB_RECV_TIMEOUT: Duration = Duration::from_secs(60);
-const ADB_PULL_CONCURRENCY: usize = 4;
+const ADB_PULL_CONCURRENCY_USB: usize = 8;
+const ADB_PULL_CONCURRENCY_WIFI: usize = 4;
 const ADB_MAX_PHOTO_PULL_BYTES: u64 = 64 * 1024 * 1024;
 const ADB_MAX_MEDIA_PULL_BYTES: u64 = 256 * 1024 * 1024;
 const ZALO_CDN_LIKELY_EXPIRED_AGE_MS: i64 = 14 * 24 * 60 * 60 * 1000;
@@ -977,6 +978,196 @@ pub(crate) struct AdbMatchPlan {
     pub top_threads: Vec<AdbThreadMatchCountDto>,
 }
 
+pub(crate) fn adb_pull_concurrency_for_serial(serial: &str) -> usize {
+    if serial.contains(':') {
+        ADB_PULL_CONCURRENCY_WIFI
+    } else {
+        ADB_PULL_CONCURRENCY_USB
+    }
+}
+
+pub(crate) fn adb_scope_min_ts_ms(scope_days: Option<u32>, now_ms: i64) -> Option<i64> {
+    scope_days
+        .filter(|&d| d > 0)
+        .map(|d| now_ms.saturating_sub(i64::from(d) * 86_400_000))
+}
+
+pub(crate) struct AdbMatchPlanBuilder<'a> {
+    index: &'a AndroidRemoteIndex,
+    local_url_map: &'a HashMap<String, zalo_core::store::MediaObjectRecord>,
+    vault: &'a MediaVault,
+    thread_titles: &'a HashMap<String, String>,
+    min_ts_ms: Option<i64>,
+    clean_thread_filter: Option<String>,
+    include_photos: bool,
+    include_videos: bool,
+    include_files: bool,
+    now_ms: i64,
+    blob_exists_cache: HashMap<String, bool>,
+    jobs: Vec<AdbPullJob>,
+    matched_photos: usize,
+    matched_videos: usize,
+    matched_files: usize,
+    already_cached: usize,
+    by_thread: HashMap<String, (usize, usize, usize)>,
+}
+
+impl<'a> AdbMatchPlanBuilder<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        index: &'a AndroidRemoteIndex,
+        local_url_map: &'a HashMap<String, zalo_core::store::MediaObjectRecord>,
+        vault: &'a MediaVault,
+        thread_titles: &'a HashMap<String, String>,
+        scope_days: Option<u32>,
+        thread_filter: Option<&str>,
+        include_photos: bool,
+        include_videos: bool,
+        include_files: bool,
+        now_ms: i64,
+    ) -> Self {
+        let min_ts_ms = adb_scope_min_ts_ms(scope_days, now_ms);
+        let clean_thread_filter = thread_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        Self {
+            index,
+            local_url_map,
+            vault,
+            thread_titles,
+            min_ts_ms,
+            clean_thread_filter,
+            include_photos,
+            include_videos,
+            include_files,
+            now_ms,
+            blob_exists_cache: HashMap::new(),
+            jobs: Vec::new(),
+            matched_photos: 0,
+            matched_videos: 0,
+            matched_files: 0,
+            already_cached: 0,
+            by_thread: HashMap::new(),
+        }
+    }
+
+    fn is_cached_locally(&mut self, url: &str) -> bool {
+        let h = MediaVault::sha256_url(url);
+        let Some(obj) = self.local_url_map.get(&h) else {
+            return false;
+        };
+        let Some(rel) = obj.local_rel_path.as_deref() else {
+            return false;
+        };
+        let vault = self.vault;
+        *self
+            .blob_exists_cache
+            .entry(obj.sha256.clone())
+            .or_insert_with(|| vault.resolve_blob_path(rel).is_ok_and(|p| p.exists()))
+    }
+
+    pub(crate) fn push_candidate(&mut self, cand: MediaRelinkCandidate) {
+        if let Some(ref tf) = self.clean_thread_filter {
+            if cand.thread_id != *tf {
+                return;
+            }
+        }
+        if let Some(min_ts) = self.min_ts_ms {
+            if cand.ts > 0 && cand.ts < min_ts {
+                return;
+            }
+        }
+        let url = cand.attachment_url.trim();
+        if url.is_empty() {
+            return;
+        }
+        if self.is_cached_locally(url) {
+            self.already_cached += 1;
+            return;
+        }
+        if let Some((cat, remote_path)) = self.index.match_candidate(
+            &cand,
+            self.include_photos,
+            self.include_videos,
+            self.include_files,
+        ) {
+            let entry = self
+                .by_thread
+                .entry(cand.thread_id.clone())
+                .or_insert((0, 0, 0));
+            match cat {
+                AdbMediaCategory::Photo => {
+                    self.matched_photos += 1;
+                    entry.0 += 1;
+                }
+                AdbMediaCategory::Video => {
+                    self.matched_videos += 1;
+                    entry.1 += 1;
+                }
+                AdbMediaCategory::File => {
+                    self.matched_files += 1;
+                    entry.2 += 1;
+                }
+            }
+            let cdn_expired =
+                cand.ts > 0 && self.now_ms.saturating_sub(cand.ts) >= ZALO_CDN_LIKELY_EXPIRED_AGE_MS;
+            self.jobs.push(AdbPullJob {
+                cand,
+                category: cat,
+                remote_path,
+                cdn_expired,
+            });
+        }
+    }
+
+    pub(crate) fn finish(self) -> AdbMatchPlan {
+        let est_kb = (self.matched_photos as u64)
+            .saturating_mul(135)
+            .saturating_add((self.matched_videos as u64).saturating_mul(2_600))
+            .saturating_add((self.matched_files as u64).saturating_mul(1_500));
+        let estimated_vault_mb = if est_kb == 0 {
+            0
+        } else {
+            est_kb.div_ceil(1024)
+        };
+
+        let mut top_threads: Vec<AdbThreadMatchCountDto> = self
+            .by_thread
+            .into_iter()
+            .map(|(tid, (p, v, f))| {
+                let title = self
+                    .thread_titles
+                    .get(&tid)
+                    .filter(|t| !t.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| tid.clone());
+                AdbThreadMatchCountDto {
+                    thread_id: tid,
+                    thread_title: title,
+                    photo_count: p,
+                    video_count: v,
+                    file_count: f,
+                    total_count: p + v + f,
+                }
+            })
+            .collect();
+        top_threads.sort_by_key(|a| std::cmp::Reverse(a.total_count));
+        top_threads.truncate(20);
+
+        AdbMatchPlan {
+            jobs: self.jobs,
+            matched_photos: self.matched_photos,
+            matched_videos: self.matched_videos,
+            matched_files: self.matched_files,
+            already_cached: self.already_cached,
+            estimated_vault_mb,
+            top_threads,
+        }
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_adb_match_plan(
     index: &AndroidRemoteIndex,
@@ -991,123 +1182,22 @@ pub(crate) fn build_adb_match_plan(
     include_files: bool,
     now_ms: i64,
 ) -> AdbMatchPlan {
-    let min_ts_ms = scope_days
-        .filter(|&d| d > 0)
-        .map(|d| now_ms.saturating_sub(i64::from(d) * 86_400_000));
-    let clean_thread_filter = thread_filter
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
-
-    let mut blob_exists_cache: HashMap<String, bool> = HashMap::new();
-    let mut is_cached_locally = |url: &str| -> bool {
-        let h = MediaVault::sha256_url(url);
-        let Some(obj) = local_url_map.get(&h) else {
-            return false;
-        };
-        let Some(rel) = obj.local_rel_path.as_deref() else {
-            return false;
-        };
-        *blob_exists_cache
-            .entry(obj.sha256.clone())
-            .or_insert_with(|| vault.resolve_blob_path(rel).is_ok_and(|p| p.exists()))
-    };
-
-    let mut jobs = Vec::new();
-    let mut matched_photos = 0usize;
-    let mut matched_videos = 0usize;
-    let mut matched_files = 0usize;
-    let mut already_cached = 0usize;
-    let mut by_thread: HashMap<String, (usize, usize, usize)> = HashMap::new();
-
+    let mut builder = AdbMatchPlanBuilder::new(
+        index,
+        local_url_map,
+        vault,
+        thread_titles,
+        scope_days,
+        thread_filter,
+        include_photos,
+        include_videos,
+        include_files,
+        now_ms,
+    );
     for cand in candidates {
-        if let Some(ref tf) = clean_thread_filter {
-            if cand.thread_id != *tf {
-                continue;
-            }
-        }
-        if let Some(min_ts) = min_ts_ms {
-            if cand.ts > 0 && cand.ts < min_ts {
-                continue;
-            }
-        }
-        let url = cand.attachment_url.trim();
-        if url.is_empty() {
-            continue;
-        }
-        if is_cached_locally(url) {
-            already_cached += 1;
-            continue;
-        }
-        if let Some((cat, remote_path)) =
-            index.match_candidate(&cand, include_photos, include_videos, include_files)
-        {
-            let entry = by_thread.entry(cand.thread_id.clone()).or_insert((0, 0, 0));
-            match cat {
-                AdbMediaCategory::Photo => {
-                    matched_photos += 1;
-                    entry.0 += 1;
-                }
-                AdbMediaCategory::Video => {
-                    matched_videos += 1;
-                    entry.1 += 1;
-                }
-                AdbMediaCategory::File => {
-                    matched_files += 1;
-                    entry.2 += 1;
-                }
-            }
-            let cdn_expired =
-                cand.ts > 0 && now_ms.saturating_sub(cand.ts) >= ZALO_CDN_LIKELY_EXPIRED_AGE_MS;
-            jobs.push(AdbPullJob {
-                cand,
-                category: cat,
-                remote_path,
-                cdn_expired,
-            });
-        }
+        builder.push_candidate(cand);
     }
-
-    let est_kb = (matched_photos as u64)
-        .saturating_mul(135)
-        .saturating_add((matched_videos as u64).saturating_mul(2_600))
-        .saturating_add((matched_files as u64).saturating_mul(1_500));
-    let estimated_vault_mb = if est_kb == 0 {
-        0
-    } else {
-        est_kb.div_ceil(1024)
-    };
-
-    let mut top_threads: Vec<AdbThreadMatchCountDto> = by_thread
-        .into_iter()
-        .map(|(tid, (p, v, f))| {
-            let title = thread_titles
-                .get(&tid)
-                .filter(|t| !t.trim().is_empty())
-                .cloned()
-                .unwrap_or_else(|| tid.clone());
-            AdbThreadMatchCountDto {
-                thread_id: tid,
-                thread_title: title,
-                photo_count: p,
-                video_count: v,
-                file_count: f,
-                total_count: p + v + f,
-            }
-        })
-        .collect();
-    top_threads.sort_by_key(|a| std::cmp::Reverse(a.total_count));
-    top_threads.truncate(20);
-
-    AdbMatchPlan {
-        jobs,
-        matched_photos,
-        matched_videos,
-        matched_files,
-        already_cached,
-        estimated_vault_mb,
-        top_threads,
-    }
+    builder.finish()
 }
 
 pub(crate) struct AdbSyncStream {
@@ -1859,7 +1949,7 @@ where
     let use_staged_files = !staged_rel_map.is_empty();
     let staged_map_arc = Arc::new(staged_rel_map);
     let queue = Arc::new(AsyncMutex::new(VecDeque::from(jobs)));
-    let (commit_tx, mut commit_rx) = mpsc::channel::<PendingBatchCommit>(256);
+    let (commit_tx, mut commit_rx) = mpsc::channel::<PendingBatchCommit>(512);
 
     let store_flusher = store.clone();
     let prog_flusher = progress_state.clone();
@@ -1926,7 +2016,7 @@ where
             .unwrap_or(4)
             .min(total_matched.max(1))
     } else {
-        ADB_PULL_CONCURRENCY.min(total_matched.max(1))
+        adb_pull_concurrency_for_serial(&serial).min(total_matched.max(1))
     };
     let mut handles = Vec::with_capacity(worker_count);
 
@@ -2553,6 +2643,85 @@ ABC12345               unauthorized transport_id:4\n";
             .expect("read raw jxl");
         assert_eq!(roundtrip, fake_jxl);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn concurrency_uses_8_for_usb_and_4_for_wifi_adb() {
+        assert_eq!(adb_pull_concurrency_for_serial("10CF4214B3001RT"), 8);
+        assert_eq!(adb_pull_concurrency_for_serial("192.168.1.50:38421"), 4);
+    }
+
+    #[test]
+    fn streaming_match_plan_builder_matches_batch_plan_output() {
+        let pic_url = "https://f64-zpg-r.zdn.vn/jxl/99/abc.jxl";
+        let pic_cli = "1797816425577";
+        let pic_hash = md5_hex_str(&format!("{pic_url}{pic_cli}"));
+        let media_paths = vec![format!(
+            "/sdcard/Android/data/com.zing.zalo/files/zalo/picture/group/group_1/{pic_hash}.jxl"
+        )];
+        let idx = AndroidRemoteIndex::from_remote_paths("USB123".to_string(), &media_paths, &[]);
+        let tmp = std::env::temp_dir().join(format!(
+            "teza_adb_builder_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = zalo_core::data_dir::StoragePaths::from_dir(&tmp).expect("paths");
+        let vault = MediaVault::open(
+            &paths,
+            Some("10002"),
+            zalo_core::media_vault::MediaVaultConfig::default(),
+        )
+        .expect("vault");
+
+        let cand = MediaRelinkCandidate {
+            thread_id: "g1".to_string(),
+            msg_id: "10".to_string(),
+            cli_msg_id: Some(pic_cli.to_string()),
+            sender_id: "u1".to_string(),
+            msg_type: "chat.photo".to_string(),
+            attachment_url: pic_url.to_string(),
+            attachment_name: None,
+            thumb_url: None,
+            ts: 1_700_000_000_000,
+        };
+        let local_map = HashMap::new();
+        let titles = HashMap::from([("g1".to_string(), "Group One".to_string())]);
+        let batch = build_adb_match_plan(
+            &idx,
+            vec![cand.clone()],
+            &local_map,
+            &vault,
+            &titles,
+            None,
+            None,
+            true,
+            true,
+            true,
+            1_700_000_100_000,
+        );
+        let mut builder = AdbMatchPlanBuilder::new(
+            &idx,
+            &local_map,
+            &vault,
+            &titles,
+            None,
+            None,
+            true,
+            true,
+            true,
+            1_700_000_100_000,
+        );
+        builder.push_candidate(cand);
+        let streamed = builder.finish();
+        assert_eq!(batch.jobs.len(), streamed.jobs.len());
+        assert_eq!(batch.matched_photos, streamed.matched_photos);
+        assert_eq!(batch.estimated_vault_mb, streamed.estimated_vault_mb);
+        assert_eq!(batch.top_threads.len(), streamed.top_threads.len());
+        assert_eq!(batch.top_threads[0].thread_title, "Group One");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

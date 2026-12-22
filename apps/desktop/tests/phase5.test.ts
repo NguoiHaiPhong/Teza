@@ -161,7 +161,7 @@ test("formatBackupFileSize formats byte counts cleanly", () => {
 test("SETTINGS_SEARCH_INDEX includes storage-local-backup and discovers .tezabak across vi, en, and ko", () => {
   const entry = SETTINGS_SEARCH_INDEX.find((item) => item.id === "storage-local-backup");
   assert.ok(entry, "storage-local-backup must be indexed in SETTINGS_SEARCH_INDEX");
-  assert.equal(entry.tab, "storage");
+  assert.equal(entry.tab, "sync-backup");
   assert.equal(entry.titleKey, "storageLocalBackupHeading");
 
   const tVi = (k: TranslationKey) => vi[k];
@@ -170,7 +170,7 @@ test("SETTINGS_SEARCH_INDEX includes storage-local-backup and discovers .tezabak
 
   const tezabakHits = searchSettingsEntries("tezabak", tVi);
   assert.equal(tezabakHits[0]?.entry.id, "storage-local-backup");
-  assert.equal(tezabakHits[0]?.entry.tab, "storage");
+  assert.equal(tezabakHits[0]?.entry.tab, "sync-backup");
 
   const viHits = searchSettingsEntries("sao luu cuc bo", tVi);
   assert.equal(viHits[0]?.entry.id, "storage-local-backup");

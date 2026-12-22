@@ -14454,6 +14454,32 @@ fn expired_ttl_messages_never_leak_across_reads_search_media_ai_or_exports() {
         relink.iter().map(|c| c.msg_id.as_str()).collect::<Vec<_>>(),
         vec!["m_live_ttl"]
     );
+    let mut streamed_all = Vec::new();
+    store
+        .for_each_media_message_for_relink(None, None, |c| streamed_all.push(c.msg_id))
+        .unwrap();
+    assert_eq!(streamed_all, vec!["m_live_ttl"]);
+    let mut streamed_thread = Vec::new();
+    store
+        .for_each_media_message_for_relink(Some(now_ms - 86_400_000), Some("t_ttl_guard"), |c| {
+            streamed_thread.push(c.msg_id)
+        })
+        .unwrap();
+    assert_eq!(streamed_thread, vec!["m_live_ttl"]);
+    let mut streamed_other_thread = Vec::new();
+    store
+        .for_each_media_message_for_relink(None, Some("t_other"), |c| {
+            streamed_other_thread.push(c.msg_id)
+        })
+        .unwrap();
+    assert!(streamed_other_thread.is_empty());
+    let mut streamed_future = Vec::new();
+    store
+        .for_each_media_message_for_relink(Some(now_ms + 86_400_000), None, |c| {
+            streamed_future.push(c.msg_id)
+        })
+        .unwrap();
+    assert!(streamed_future.is_empty());
     let coverage = store.compute_photo_sync_coverage(now_ms - 86_400_000).unwrap();
     assert_eq!(coverage.total_photos, 1);
 

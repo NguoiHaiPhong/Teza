@@ -115,6 +115,8 @@ export function UserProfileModal({
   const mountedRef = useRef(true);
   const activeUserIdRef = useRef<string | null>(userId);
   activeUserIdRef.current = userId;
+  const onProfileUpdatedRef = useRef(onProfileUpdated);
+  onProfileUpdatedRef.current = onProfileUpdated;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -226,6 +228,9 @@ export function UserProfileModal({
           }
           return res;
         });
+        if (res.is_self) {
+          onProfileUpdatedRef.current?.(res);
+        }
       })
       .catch((err) => {
         if (!cancelled && !hasInitial) setError(String(err));
@@ -272,6 +277,13 @@ export function UserProfileModal({
           return {
             ...prev,
             ...updated,
+            display_name: updated.display_name || prev.display_name,
+            account_name: updated.account_name || prev.account_name,
+            avatar: updated.avatar || prev.avatar,
+            cover: updated.cover || prev.cover,
+            status: updated.status || prev.status,
+            sdob: updated.sdob || prev.sdob,
+            phone_number: updated.phone_number || prev.phone_number,
             is_self: prev.is_self || updated.is_self,
           };
         });

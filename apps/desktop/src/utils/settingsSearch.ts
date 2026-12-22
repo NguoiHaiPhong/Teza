@@ -6,15 +6,18 @@ export type SettingsSearchTabId =
   | "notifications"
   | "appearance"
   | "folders"
+  | "shortcuts"
   | "webapps"
   | "calls"
   | "translate"
   | "ai"
   | "local-api"
   | "storage"
+  | "sync-backup"
   | "network"
   | "account"
   | "zalo-privacy"
+  | "security"
   | "system";
 
 export interface SettingsSearchEntry {
@@ -403,9 +406,24 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
   {
-    id: "storage-gdrive",
+    id: "storage-by-thread",
     tab: "storage",
     tabLabelKey: "settingsTabStorage",
+    titleKey: "storageByThreadHeading",
+    descKey: "storageByThreadDesc",
+    keywords: [
+      "storage by thread",
+      "dung luong theo hoi thoai",
+      "don cache",
+      "clear cache",
+      "conversation storage",
+      "대화별 용량",
+    ],
+  },
+  {
+    id: "storage-gdrive",
+    tab: "sync-backup",
+    tabLabelKey: "tabSyncBackup",
     titleKey: "storageCloudSectionTitle",
     descKey: "storageCloudReadyHint",
     keywords: [
@@ -425,8 +443,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   },
   {
     id: "storage-phone-sync",
-    tab: "storage",
-    tabLabelKey: "settingsTabStorage",
+    tab: "sync-backup",
+    tabLabelKey: "tabSyncBackup",
     titleKey: "phoneSyncSectionHeading",
     descKey: "phoneSyncDesc",
     keywords: [
@@ -453,8 +471,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   },
   {
     id: "storage-local-backup",
-    tab: "storage",
-    tabLabelKey: "settingsTabStorage",
+    tab: "sync-backup",
+    tabLabelKey: "tabSyncBackup",
     titleKey: "storageLocalBackupHeading",
     descKey: "storageLocalBackupDesc",
     keywords: [
@@ -607,8 +625,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
 
   {
     id: "system-passcode",
-    tab: "system",
-    tabLabelKey: "tabSystem",
+    tab: "security",
+    tabLabelKey: "tabSecurity",
     titleKey: "passcodeHeading",
     keywords: [
       "passcode",
@@ -626,8 +644,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   },
   {
     id: "system-hidden-chat-pin",
-    tab: "system",
-    tabLabelKey: "tabSystem",
+    tab: "security",
+    tabLabelKey: "tabSecurity",
     titleKey: "hiddenChatPinHeading",
     descKey: "hiddenChatPinDesc",
     keywords: [
@@ -691,6 +709,28 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
   {
+    id: "system-changelog",
+    tab: "system",
+    tabLabelKey: "tabSystem",
+    titleKey: "versionHistoryHeading",
+    descKey: "versionHistoryDesc",
+    keywords: [
+      "changelog",
+      "release notes",
+      "version history",
+      "whats new",
+      "what's new",
+      "lich su phien ban",
+      "mo ta phien ban",
+      "tinh nang moi",
+      "co gi moi",
+      "phat hanh",
+      "버전 기록",
+      "변경 내역",
+      "새 기능",
+    ],
+  },
+  {
     id: "system-diagnostics",
     tab: "system",
     tabLabelKey: "tabSystem",
@@ -714,8 +754,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   },
   {
     id: "system-shortcuts",
-    tab: "system",
-    tabLabelKey: "tabSystem",
+    tab: "shortcuts",
+    tabLabelKey: "tabShortcuts",
     titleKey: "shortcutsHeading",
     keywords: [
       "shortcut",

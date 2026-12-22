@@ -650,6 +650,26 @@ impl MessageStoreReader {
         })
     }
 
+    pub fn for_each_media_message_for_relink<F>(
+        &self,
+        min_ts_ms: Option<i64>,
+        thread_filter: Option<&str>,
+        on_candidate: F,
+    ) -> Result<()>
+    where
+        F: FnMut(crate::sync2_media::MediaRelinkCandidate),
+    {
+        self.with_conn(|conn| {
+            MessageStore::for_each_media_message_for_relink_with_conn(
+                conn,
+                &self.cipher,
+                min_ts_ms,
+                thread_filter,
+                on_candidate,
+            )
+        })
+    }
+
     pub fn list_recent_uncached_photo_candidates(
         &self,
         min_ts_ms: i64,

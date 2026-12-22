@@ -3553,6 +3553,10 @@ export const bridge = {
     if (!isTauri()) return;
     return invoke("app_save_passcode_config", { config });
   },
+  async getAppChangelog(): Promise<string> {
+    if (!isTauri()) return "";
+    return invoke<string>("app_get_changelog");
+  },
   async openChatPopoutWindow(threadId: string, title?: string): Promise<string> {
     if (!isTauri()) {
       throw new Error("Tính năng mở cửa sổ chat riêng chỉ khả dụng trên ứng dụng Teza Desktop.");

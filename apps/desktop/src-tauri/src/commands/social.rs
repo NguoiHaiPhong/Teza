@@ -227,9 +227,11 @@ pub(crate) async fn profile_upload_avatar(
 
 #[tauri::command]
 pub(crate) async fn user_get_profile(
+    app: AppHandle,
     state: State<'_, AppState>,
     user_id: String,
 ) -> Result<UserProfileDto, String> {
+    let auth_epoch = state.account.current_epoch();
     let clean_uid = user_id
         .trim()
         .split('_')
@@ -296,6 +298,23 @@ pub(crate) async fn user_get_profile(
     profile.local_message_count = msg_count;
     profile.local_media_count = media_count;
     profile.last_interaction_ts = last_ts;
+    if is_self_query {
+        let name_usable = !profile.display_name.trim().is_empty()
+            && profile.display_name.trim() != self_uid_clean;
+        let avatar_usable = !profile.avatar.trim().is_empty();
+        let needs_sync = (name_usable && sess_snapshot.profile.display_name != profile.display_name)
+            || (avatar_usable && sess_snapshot.profile.avatar != profile.avatar);
+        if needs_sync {
+            sync_self_profile_to_session_and_emit(
+                &app,
+                &state,
+                auth_epoch,
+                &sess_snapshot.profile.uid,
+                &profile,
+            )
+            .await;
+        }
+    }
     Ok(profile)
 }
 

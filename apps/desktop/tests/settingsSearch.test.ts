@@ -14,7 +14,7 @@ const tVi = (k: TranslationKey) => vi[k];
 const tEn = (k: TranslationKey) => en[k];
 const tKo = (k: TranslationKey) => ko[k];
 
-test("SETTINGS_SEARCH_INDEX covers all 12 SettingsModal tabs with unique IDs and valid i18n keys", () => {
+test("SETTINGS_SEARCH_INDEX covers all 16 SettingsModal tabs with unique IDs and valid i18n keys", () => {
   const tabs = new Set<SettingsSearchTabId>();
   const ids = new Set<string>();
   for (const item of SETTINGS_SEARCH_INDEX) {
@@ -30,17 +30,21 @@ test("SETTINGS_SEARCH_INDEX covers all 12 SettingsModal tabs with unique IDs and
     }
   }
   const expectedTabs: SettingsSearchTabId[] = [
-    "notifications",
+    "account",
+    "zalo-privacy",
+    "security",
     "appearance",
+    "notifications",
     "folders",
-    "webapps",
+    "shortcuts",
+    "storage",
+    "sync-backup",
     "calls",
     "translate",
     "ai",
-    "local-api",
-    "storage",
+    "webapps",
     "network",
-    "account",
+    "local-api",
     "system",
   ];
   for (const tab of expectedTabs) {
@@ -64,5 +68,17 @@ test("searchSettingsEntries finds settings across vi accent-free, en, ko, and te
 
   const pinHits = searchSettingsEntries("잠금", tKo);
   assert.equal(pinHits[0]?.entry.id, "system-passcode");
-  assert.equal(pinHits[0]?.entry.tab, "system");
+  assert.equal(pinHits[0]?.entry.tab, "security");
+
+  const changelogHits = searchSettingsEntries("lich su phien ban", tVi);
+  assert.equal(changelogHits[0]?.entry.id, "system-changelog");
+  assert.equal(changelogHits[0]?.entry.tab, "system");
+
+  const shortcutHits = searchSettingsEntries("screenshot", tEn);
+  assert.equal(shortcutHits[0]?.entry.id, "system-shortcuts");
+  assert.equal(shortcutHits[0]?.entry.tab, "shortcuts");
+
+  const adbHits = searchSettingsEntries("adb", tVi);
+  assert.equal(adbHits[0]?.entry.id, "storage-phone-sync");
+  assert.equal(adbHits[0]?.entry.tab, "sync-backup");
 });
