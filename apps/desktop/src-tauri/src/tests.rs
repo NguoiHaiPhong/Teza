@@ -324,16 +324,22 @@ fn mark_of_the_web_ads_path_appends_zone_identifier() {
     );
     assert!(super::commands::media::should_apply_mark_of_the_web(p));
     assert!(super::commands::media::should_apply_mark_of_the_web(Path::new(r"C:\a\setup.exe")));
-    for excel in [
+    for macro_excel in [
         r"C:\a\report.xls",
-        r"C:\a\report.xlsx",
         r"C:\a\macro.xlsm",
         r"C:\a\binary.xlsb",
         r"C:\a\tpl.xltm",
+        r"C:\a\addin.xlam",
     ] {
         assert!(
-            !super::commands::media::should_apply_mark_of_the_web(Path::new(excel)),
-            "Excel workbook should not be tagged with Zone.Identifier: {excel}"
+            super::commands::media::should_apply_mark_of_the_web(Path::new(macro_excel)),
+            "Macro-capable Excel workbook must be tagged with Zone.Identifier: {macro_excel}"
+        );
+    }
+    for macro_free in [r"C:\a\report.xlsx", r"C:\a\template.xltx"] {
+        assert!(
+            !super::commands::media::should_apply_mark_of_the_web(Path::new(macro_free)),
+            "Macro-free Excel workbook should not be tagged with Zone.Identifier: {macro_free}"
         );
     }
 }
@@ -793,7 +799,7 @@ fn media_protocol_responses_set_security_and_range_headers() {
     );
     assert_eq!(
         resp.headers().get("cache-control").unwrap(),
-        "private, max-age=86400"
+        "no-store"
     );
     assert_eq!(
         resp.headers().get("access-control-allow-origin").unwrap(),

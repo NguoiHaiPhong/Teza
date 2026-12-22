@@ -3507,11 +3507,35 @@ export const MessageBubble = memo(function MessageBubble({
                   className="truncate font-semibold"
                   style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
                 >
-                  {(quotedMessage && !quotedMessage.is_outgoing && quotedMessage.sender_id
-                    ? aliasByUid?.get(quotedMessage.sender_id)?.trim()
-                    : "") ||
-                    msg.quote.sender_name ||
-                    t("originalMessageFallback")}
+                  {(() => {
+                    const directQuotedAlias =
+                      quotedMessage && !quotedMessage.is_outgoing && quotedMessage.sender_id
+                        ? aliasByUid?.get(quotedMessage.sender_id)?.trim()
+                        : "";
+                    if (directQuotedAlias) return directQuotedAlias;
+                    const rawQuoteSender = (msg.quote.sender_name || "").trim();
+                    if (
+                      !quotedMessage &&
+                      rawQuoteSender &&
+                      rawQuoteSender !== "Bạn" &&
+                      rawQuoteSender !== t("youLabel")
+                    ) {
+                      if (threadKind === "direct" && peerId) {
+                        const peerAlias = aliasByUid?.get(peerId)?.trim();
+                        if (peerAlias) return peerAlias;
+                      }
+                      const matchedMember = mentionMembers?.find(
+                        (m) =>
+                          m.id &&
+                          (m.name.trim().toLowerCase() === rawQuoteSender.toLowerCase()),
+                      );
+                      const memberAlias = matchedMember
+                        ? aliasByUid?.get(matchedMember.id)?.trim()
+                        : "";
+                      if (memberAlias) return memberAlias;
+                    }
+                    return rawQuoteSender || t("originalMessageFallback");
+                  })()}
                 </div>
                 <div
                   className="flex min-w-0 items-center gap-1"

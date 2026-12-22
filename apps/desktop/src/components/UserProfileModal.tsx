@@ -200,6 +200,8 @@ export function UserProfileModal({
     setConfirmAction(null);
     setAddFormOpen(false);
     setSelfEditing(false);
+    setAliasEditing(false);
+    setAliasDraft("");
     setGreetingText("");
     setActionBusyKind(null);
     setActionError(null);
@@ -1033,11 +1035,13 @@ export function UserProfileModal({
                               onAliasUpdated?.(targetUid, nextAlias);
                             })
                             .catch((err) => {
-                              if (!mountedRef.current) return;
+                              if (!mountedRef.current || activeUserIdRef.current !== targetUid) return;
                               setActionError(cleanError(err));
                             })
                             .finally(() => {
-                              if (mountedRef.current) setActionBusyKind(null);
+                              if (mountedRef.current && activeUserIdRef.current === targetUid) {
+                                setActionBusyKind(null);
+                              }
                             });
                         }}
                         className="space-y-2 rounded-xl p-2.5"
@@ -1093,10 +1097,13 @@ export function UserProfileModal({
                                     onAliasUpdated?.(targetUid, "");
                                   })
                                   .catch((err) => {
-                                    if (mountedRef.current) setActionError(cleanError(err));
+                                    if (!mountedRef.current || activeUserIdRef.current !== targetUid) return;
+                                    setActionError(cleanError(err));
                                   })
                                   .finally(() => {
-                                    if (mountedRef.current) setActionBusyKind(null);
+                                    if (mountedRef.current && activeUserIdRef.current === targetUid) {
+                                      setActionBusyKind(null);
+                                    }
                                   });
                               }}
                               className="hover-menu mr-auto rounded-lg px-2 py-1 text-[11.5px] font-medium"

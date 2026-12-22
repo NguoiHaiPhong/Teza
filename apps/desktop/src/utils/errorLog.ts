@@ -138,7 +138,16 @@ export function installFrontendErrorCapture(report: FrontendErrorReporter): void
       );
       return;
     }
-    const text = typeof reason === "string" ? reason : JSON.stringify(reason ?? "unknown");
+    let text: string;
+    if (typeof reason === "string") {
+      text = reason;
+    } else {
+      try {
+        text = JSON.stringify(reason ?? "unknown") || String(reason ?? "unknown");
+      } catch {
+        text = String(reason ?? "unknown");
+      }
+    }
     emit("frontend_promise", "UNHANDLED_REJECTION", text || "unhandled rejection", null);
   });
 }

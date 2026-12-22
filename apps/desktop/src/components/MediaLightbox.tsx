@@ -382,6 +382,11 @@ export function MediaLightbox({
     if (!isLocked) return;
     ocrReqSeqRef.current += 1;
     setOcrScanning(false);
+    if (videoRef.current && !videoRef.current.paused) {
+      try {
+        videoRef.current.pause();
+      } catch {}
+    }
   }, [isLocked]);
 
   useEffect(() => {
@@ -1197,7 +1202,9 @@ export function MediaLightbox({
                 type="button"
                 onClick={() => {
                   setContextMenu(null);
-                  onClose();
+                  if (!standaloneWindow) {
+                    onClose();
+                  }
                   onJumpToMessage(current);
                 }}
                 className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"

@@ -358,6 +358,21 @@ fn detect_default_route_ipv4() -> Option<Ipv4Addr> {
 }
 
 pub fn list_lan_ipv4_addresses() -> Vec<LanInterfaceDto> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(Instant, Vec<LanInterfaceDto>)>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        std::sync::Mutex::new((
+            Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .unwrap_or_else(Instant::now),
+            Vec::new(),
+        ))
+    });
+    if let Ok(guard) = cache.lock() {
+        if !guard.1.is_empty() && guard.0.elapsed() < Duration::from_secs(5) {
+            return guard.1.clone();
+        }
+    }
     let default_ip = detect_default_route_ipv4();
     let mut seen: HashSet<Ipv4Addr> = HashSet::new();
     let mut ips: Vec<Ipv4Addr> = Vec::new();
@@ -392,7 +407,8 @@ pub fn list_lan_ipv4_addresses() -> Vec<LanInterfaceDto> {
         ips.push(Ipv4Addr::LOCALHOST);
     }
 
-    ips.into_iter()
+    let result: Vec<LanInterfaceDto> = ips
+        .into_iter()
         .enumerate()
         .map(|(idx, ip)| {
             let is_def = default_ip.map(|d| d == ip).unwrap_or(idx == 0);
@@ -402,7 +418,11 @@ pub fn list_lan_ipv4_addresses() -> Vec<LanInterfaceDto> {
                 is_default: is_def,
             }
         })
-        .collect()
+        .collect();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = (Instant::now(), result.clone());
+    }
+    result
 }
 
 fn sanitize_pin_opt(raw: Option<String>) -> Result<Option<String>> {
@@ -1428,6 +1448,7 @@ impl LanShareManager {
 
         let client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(6))
             .build()
             .context("Không khởi tạo được HTTP client nội bộ")?;
@@ -1514,6 +1535,9 @@ impl LanShareManager {
                 }
                 return Ok(prog);
             }
+            if !is_safe_lan_file_id(&file_meta.id) {
+                bail!("Mã tệp từ máy gửi LAN không hợp lệ");
+            }
             prog.file_name = file_meta.name.clone();
             let clean_name = sanitize_batch_file_name(&file_meta.name, idx + 1);
             let final_path =
@@ -1521,7 +1545,7 @@ impl LanShareManager {
             let part_path = target_root.join(format!(
                 ".teza-lan-{}-{}.part",
                 &token[..8.min(token.len())],
-                file_meta.id
+                idx
             ));
 
             let existing_offset = std::fs::metadata(&part_path)
@@ -2416,6 +2440,14 @@ async fn handle_receive_route(
     .await
 }
 
+pub(crate) fn is_safe_lan_file_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2619,5 +2651,19 @@ mod tests {
             mgr.shutdown().await;
             let _ = std::fs::remove_dir_all(&tmp);
         });
+    }
+
+    #[test]
+    fn lan_file_id_validation_blocks_path_traversal_and_url_injection() {
+        assert!(is_safe_lan_file_id("f0"));
+        assert!(is_safe_lan_file_id("file_12-AB"));
+        assert!(!is_safe_lan_file_id(""));
+        assert!(!is_safe_lan_file_id(".."));
+        assert!(!is_safe_lan_file_id("../secret"));
+        assert!(!is_safe_lan_file_id("..\\..\\Startup\\evil"));
+        assert!(!is_safe_lan_file_id("f0?pin=1"));
+        assert!(!is_safe_lan_file_id("f0#frag"));
+        assert!(!is_safe_lan_file_id("a/b"));
+        assert!(!is_safe_lan_file_id(&"a".repeat(65)));
     }
 }

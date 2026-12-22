@@ -40,6 +40,7 @@ pub struct LanPresenceBeacon {
 enum LanPresenceControl {
     RefreshSharing(bool),
     AnnounceNow,
+    AnnounceOfflineNow,
     Shutdown,
 }
 
@@ -396,6 +397,20 @@ impl LanPresenceManager {
                                     }
                                 }
                             }
+                            Some(LanPresenceControl::AnnounceOfflineNow) => {
+                                if let Some(prev) = last_announced_uid.take() {
+                                    send_beacon(&sock, &prev, &app_version, false).await;
+                                }
+                                let cleared = {
+                                    let mut map = peers_arc.lock().await;
+                                    let had = !map.is_empty();
+                                    map.clear();
+                                    had
+                                };
+                                if cleared {
+                                    let _ = app.emit(EVENT_LAN_PEERS_UPDATED, Vec::<LanTezaPeerDto>::new());
+                                }
+                            }
                             Some(LanPresenceControl::Shutdown) | None => {
                                 if let Some(prev) = last_announced_uid.take() {
                                     send_beacon(&sock, &prev, &app_version, false).await;
@@ -420,6 +435,12 @@ impl LanPresenceManager {
     pub async fn announce_now(&self) {
         if let Some(tx) = self.control_tx.lock().await.as_ref() {
             let _ = tx.send(LanPresenceControl::AnnounceNow);
+        }
+    }
+
+    pub async fn announce_offline_now(&self) {
+        if let Some(tx) = self.control_tx.lock().await.as_ref() {
+            let _ = tx.send(LanPresenceControl::AnnounceOfflineNow);
         }
     }
 

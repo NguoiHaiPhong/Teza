@@ -1036,6 +1036,10 @@ impl LocalOcrManager {
     }
 
     pub fn delete_models(&self, data_root: &Path) -> Result<LocalOcrStatusDto, String> {
+        let _dl_guard = self
+            .download_lock
+            .try_lock()
+            .map_err(|_| "Đang tải mô hình OCR tiếng Việt, vui lòng đợi hoàn tất rồi thử xóa lại.".to_string())?;
         self.unload_engine();
         let dir = local_ocr_model_dir(data_root);
         if dir.exists() {

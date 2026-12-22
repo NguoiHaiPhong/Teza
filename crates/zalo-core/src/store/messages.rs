@@ -729,10 +729,12 @@ impl MessageStore {
             enc_text: String,
             enc_att_url: Option<String>,
             enc_att_name: Option<String>,
+            ts: i64,
+            enc_sender_name: String,
         }
         let existing_row: Option<ExistingUpsertMsg> = tx
             .prepare_cached(
-                "SELECT is_recalled, is_pinned, msg_type, text, attachment_url, attachment_name
+                "SELECT is_recalled, is_pinned, msg_type, text, attachment_url, attachment_name, ts, sender_name
                  FROM messages
                  WHERE thread_id = ?1 AND msg_id = ?2
                  LIMIT 1",
@@ -745,6 +747,8 @@ impl MessageStore {
                     enc_text: r.get(3)?,
                     enc_att_url: r.get(4)?,
                     enc_att_name: r.get(5)?,
+                    ts: r.get(6)?,
+                    enc_sender_name: r.get(7)?,
                 })
             })
             .optional()?;
@@ -1209,7 +1213,33 @@ impl MessageStore {
             enc_reaction_actors,
         ])?;
         drop(upsert_stmt);
-        fts_upsert_row_in_tx(tx, &m.thread_id, &m.msg_id, ts, &sender_norm, &fts_text_norm)?;
+        let (fts_ts, fts_sender_norm) = if let Some(cur) = &existing_row {
+            let keep_cur_ts = preserve_existing_recall
+                || preserve_existing_content_on_recall
+                || m.is_recalled
+                || ts <= 0
+                || cur.msg_type.eq_ignore_ascii_case("chat.poll");
+            let effective_ts = if keep_cur_ts { cur.ts } else { ts };
+            let cur_sender_plain = cipher
+                .decrypt_or_legacy(&aad, &cur.enc_sender_name)
+                .unwrap_or_default();
+            let effective_sender_norm = if cur_sender_plain.is_empty() {
+                sender_norm.clone()
+            } else {
+                strip_vi_accents(&cur_sender_plain)
+            };
+            (effective_ts, effective_sender_norm)
+        } else {
+            (ts, sender_norm.clone())
+        };
+        fts_upsert_row_in_tx(
+            tx,
+            &m.thread_id,
+            &m.msg_id,
+            fts_ts,
+            &fts_sender_norm,
+            &fts_text_norm,
+        )?;
         if update_peer_read_ts && !m.is_outgoing {
             tx.prepare_cached(
                 "UPDATE threads SET peer_read_ts = MAX(peer_read_ts, ?2) WHERE id = ?1",
@@ -2604,6 +2634,8 @@ impl MessageStore {
                      quote_json = NULL,
                      attachment_url = NULL,
                      attachment_name = NULL,
+                     mentions_json = '',
+                     thumb_url = '',
                      text_styles_json = NULL,
                      updated_ts = ?4,
                      index_mask = ?5
@@ -2670,16 +2702,31 @@ impl MessageStore {
             )?;
             if affected > 0 {
                 let mut_ts = Self::next_local_mutation_ts_in_tx(&tx)?;
-                let deleted_ts = mut_ts.max(msg_ts);
+                let norm_msg_ts = normalize_ts_ms(msg_ts);
+                let deleted_ts = mut_ts.max(norm_msg_ts);
                 tx.execute(
-                    "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts)
-                     VALUES (?1, ?2, ?3, ?4)
+                    "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts, msg_ts)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(thread_id, msg_id) DO UPDATE SET
                          deleted_ts = MAX(gdrive_deleted_messages.deleted_ts, excluded.deleted_ts),
-                         local_mutation_ts = MAX(gdrive_deleted_messages.local_mutation_ts, excluded.local_mutation_ts)",
-                    params![&canonical_tid, &canonical_mid, deleted_ts, mut_ts],
+                         local_mutation_ts = MAX(gdrive_deleted_messages.local_mutation_ts, excluded.local_mutation_ts),
+                         msg_ts = CASE
+                             WHEN excluded.msg_ts > 0 THEN excluded.msg_ts
+                             ELSE gdrive_deleted_messages.msg_ts
+                         END",
+                    params![&canonical_tid, &canonical_mid, deleted_ts, mut_ts, norm_msg_ts],
                 )?;
-                let _ = Self::recompute_thread_preview_in_tx(&tx, &self.cipher, &canonical_tid)?;
+                let cur_thread_last_ts: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
+                        params![&canonical_tid],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                if norm_msg_ts <= 0 || normalize_ts_ms(cur_thread_last_ts) <= norm_msg_ts {
+                    let _ = Self::recompute_thread_preview_in_tx(&tx, &self.cipher, &canonical_tid)?;
+                }
             }
             orphans
         };
@@ -2742,14 +2789,19 @@ impl MessageStore {
                     params![mid],
                 )?;
                 let mut_ts = Self::next_local_mutation_ts_in_tx(&tx)?;
-                let deleted_ts = mut_ts.max(*row_ts);
+                let norm_row_ts = normalize_ts_ms(*row_ts);
+                let deleted_ts = mut_ts.max(norm_row_ts);
                 tx.execute(
-                    "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts)
-                     VALUES (?1, ?2, ?3, ?4)
+                    "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts, msg_ts)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(thread_id, msg_id) DO UPDATE SET
                          deleted_ts = MAX(gdrive_deleted_messages.deleted_ts, excluded.deleted_ts),
-                         local_mutation_ts = MAX(gdrive_deleted_messages.local_mutation_ts, excluded.local_mutation_ts)",
-                    params![*tid, mid, deleted_ts, mut_ts],
+                         local_mutation_ts = MAX(gdrive_deleted_messages.local_mutation_ts, excluded.local_mutation_ts),
+                         msg_ts = CASE
+                             WHEN excluded.msg_ts > 0 THEN excluded.msg_ts
+                             ELSE gdrive_deleted_messages.msg_ts
+                         END",
+                    params![*tid, mid, deleted_ts, mut_ts, norm_row_ts],
                 )?;
             }
             let affected = tx.execute(
@@ -3002,7 +3054,8 @@ impl MessageStore {
                      0
                  )
                  AND COALESCE(
-                     (SELECT MAX(d.deleted_ts) FROM gdrive_deleted_messages d WHERE d.thread_id = t.id),
+                     (SELECT MAX(CASE WHEN d.msg_ts > 0 THEN d.msg_ts ELSE d.deleted_ts END)
+                      FROM gdrive_deleted_messages d WHERE d.thread_id = t.id),
                      0
                  ) >= t.last_ts",
             )?;
@@ -3097,7 +3150,8 @@ impl MessageStore {
         let max_deleted_msg_ts: i64 = self
             .conn
             .query_row(
-                "SELECT COALESCE(MAX(deleted_ts), 0) FROM gdrive_deleted_messages WHERE thread_id = ?1",
+                "SELECT COALESCE(MAX(CASE WHEN msg_ts > 0 THEN msg_ts ELSE deleted_ts END), 0)
+                 FROM gdrive_deleted_messages WHERE thread_id = ?1",
                 params![tid],
                 |r| r.get(0),
             )
@@ -3139,16 +3193,31 @@ impl MessageStore {
         )?;
         if affected > 0 {
             let mut_ts = Self::next_local_mutation_ts_in_tx(&tx)?;
-            let deleted_ts = mut_ts.max(existing_ts.unwrap_or(0));
+            let norm_existing_ts = normalize_ts_ms(existing_ts.unwrap_or(0));
+            let deleted_ts = mut_ts.max(norm_existing_ts);
             tx.execute(
-                "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts, msg_ts)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(thread_id, msg_id) DO UPDATE SET
                      deleted_ts = MAX(gdrive_deleted_messages.deleted_ts, excluded.deleted_ts),
-                     local_mutation_ts = MAX(gdrive_deleted_messages.local_mutation_ts, excluded.local_mutation_ts)",
-                params![thread_id, msg_id, deleted_ts, mut_ts],
+                     local_mutation_ts = MAX(gdrive_deleted_messages.local_mutation_ts, excluded.local_mutation_ts),
+                     msg_ts = CASE
+                         WHEN excluded.msg_ts > 0 THEN excluded.msg_ts
+                         ELSE gdrive_deleted_messages.msg_ts
+                     END",
+                params![thread_id, msg_id, deleted_ts, mut_ts, norm_existing_ts],
             )?;
-            let _ = Self::recompute_thread_preview_in_tx(&tx, &self.cipher, thread_id)?;
+            let cur_thread_last_ts: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
+                    params![thread_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            if norm_existing_ts <= 0 || normalize_ts_ms(cur_thread_last_ts) <= norm_existing_ts {
+                let _ = Self::recompute_thread_preview_in_tx(&tx, &self.cipher, thread_id)?;
+            }
         }
         tx.commit()?;
 
@@ -3180,7 +3249,8 @@ impl MessageStore {
             return Ok((Vec::new(), 0, Vec::new()));
         }
 
-        let mut affected_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut affected_max_ts: std::collections::BTreeMap<String, i64> =
+            std::collections::BTreeMap::new();
         let mut orphaned_paths: Vec<String> = Vec::new();
         let mut deleted_count = 0usize;
         let norm_now_ms = normalize_ts_ms(now_ms);
@@ -3204,23 +3274,41 @@ impl MessageStore {
             )?;
             if rows_deleted > 0 {
                 let mut_ts = Self::next_local_mutation_ts_in_tx(&tx)?;
-                let deleted_ts = mut_ts.max(normalize_ts_ms(*msg_ts)).max(norm_now_ms);
+                let norm_msg_ts = normalize_ts_ms(*msg_ts);
+                let deleted_ts = mut_ts.max(norm_msg_ts).max(norm_now_ms);
                 tx.execute(
-                    "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts)
-                     VALUES (?1, ?2, ?3, ?4)
+                    "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts, msg_ts)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(thread_id, msg_id) DO UPDATE SET
                          deleted_ts = MAX(gdrive_deleted_messages.deleted_ts, excluded.deleted_ts),
-                         local_mutation_ts = MAX(gdrive_deleted_messages.local_mutation_ts, excluded.local_mutation_ts)",
-                    params![thread_id, msg_id, deleted_ts, mut_ts],
+                         local_mutation_ts = MAX(gdrive_deleted_messages.local_mutation_ts, excluded.local_mutation_ts),
+                         msg_ts = CASE
+                             WHEN excluded.msg_ts > 0 THEN excluded.msg_ts
+                             ELSE gdrive_deleted_messages.msg_ts
+                         END",
+                    params![thread_id, msg_id, deleted_ts, mut_ts, norm_msg_ts],
                 )?;
                 deleted_count += rows_deleted;
-                affected_set.insert(thread_id.clone());
+                let entry = affected_max_ts.entry(thread_id.clone()).or_insert(0);
+                if norm_msg_ts > *entry {
+                    *entry = norm_msg_ts;
+                }
             }
         }
 
-        let affected_thread_ids: Vec<String> = affected_set.into_iter().collect();
-        for tid in &affected_thread_ids {
-            let _ = Self::recompute_thread_preview_in_tx(&tx, &self.cipher, tid)?;
+        let affected_thread_ids: Vec<String> = affected_max_ts.keys().cloned().collect();
+        for (tid, max_del_msg_ts) in &affected_max_ts {
+            let cur_thread_last_ts: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
+                    params![tid],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            if *max_del_msg_ts <= 0 || normalize_ts_ms(cur_thread_last_ts) <= *max_del_msg_ts {
+                let _ = Self::recompute_thread_preview_in_tx(&tx, &self.cipher, tid)?;
+            }
         }
         tx.commit()?;
         Ok((affected_thread_ids, deleted_count, orphaned_paths))

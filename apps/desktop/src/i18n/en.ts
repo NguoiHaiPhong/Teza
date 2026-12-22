@@ -3042,4 +3042,6 @@ export const en: Record<TranslationKey, string> = {
   appearanceMediaViewerLabel: "Open photos & videos in a separate window",
   appearanceMediaViewerDesc:
     "Open media in an independent window (like Zalo PC) so you can chat side-by-side, move it to another monitor, or pin it on top.",
+  groupSendLockedNotice: "Only group leaders and deputies can send messages in this group.",
+  showPinnedMessagesCount: "Show pinned messages ({count})",
 };

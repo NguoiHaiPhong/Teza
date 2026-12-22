@@ -151,6 +151,7 @@ export interface ChatInfoDrawerProps {
   handleSelfProfileUpdated: (updated: UserProfileDto) => void;
   handleAliasUpdatedExternal: (uid: string, nextAlias: string) => void;
   onlineByUid: Record<string, FriendOnlineStatusDto>;
+  presenceTickNow?: number;
   myProfile: AccountProfile | null;
   aliasEditing: boolean;
   setAliasEditing: Dispatch<SetStateAction<boolean>>;
@@ -347,6 +348,7 @@ export function ChatInfoDrawer({
   handleSelfProfileUpdated,
   handleAliasUpdatedExternal,
   onlineByUid,
+  presenceTickNow,
   myProfile,
   aliasEditing,
   setAliasEditing,
@@ -890,6 +892,13 @@ export function ChatInfoDrawer({
                   <input
                     value={aliasDraft}
                     onChange={(e) => setAliasDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === "Escape" && !aliasSaving) {
+                        e.preventDefault();
+                        setAliasEditing(false);
+                      }
+                    }}
                     placeholder={t("contactAliasPlaceholder")}
                     disabled={aliasSaving}
                     autoFocus
@@ -1061,6 +1070,7 @@ export function ChatInfoDrawer({
                       drawerPresence.is_online,
                       drawerPresence.last_online_ts,
                       lang,
+                      presenceTickNow,
                     )
                   : "";
                 return (

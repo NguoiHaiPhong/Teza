@@ -600,13 +600,16 @@ export function GroupBoardPanel({
 
   useEffect(() => {
     if (!threadId || threadKind === "cloud") return;
+    if (!sectionOpen) return;
     let active = true;
     let unsub: (() => void) | null = null;
+    const normTid = (id: string) => id.trim().replace(/^(?:group_|g)/i, "");
     void bridge
       .onBoardUpdated((ev) => {
         if (!active) return;
         const evTid = (ev?.thread_id || "").trim();
-        if (!evTid || evTid === activeThreadRef.current) {
+        const curTid = (activeThreadRef.current || "").trim();
+        if (!evTid || evTid === curTid || normTid(evTid) === normTid(curTid)) {
           void loadBoard();
         }
       })
@@ -619,7 +622,7 @@ export function GroupBoardPanel({
       active = false;
       unsub?.();
     };
-  }, [threadId, threadKind, loadBoard]);
+  }, [threadId, threadKind, sectionOpen, loadBoard]);
 
   const notes = useMemo(() => {
     return items

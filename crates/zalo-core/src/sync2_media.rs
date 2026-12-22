@@ -1544,11 +1544,14 @@ pub fn rewrite_jxl_display_name(raw_name: Option<&str>, target_mime: &str) -> Op
     } else {
         "jpg"
     };
-    if let Some(stem) = name
-        .strip_suffix(".jxl")
-        .or_else(|| name.strip_suffix(".JXL"))
-    {
-        return Some(format!("{stem}.{ext}"));
+    if let Some((stem, orig_ext)) = name.rsplit_once('.') {
+        if orig_ext.eq_ignore_ascii_case("jxl")
+            || (target_mime == "image/png"
+                && (orig_ext.eq_ignore_ascii_case("jpg")
+                    || orig_ext.eq_ignore_ascii_case("jpeg")))
+        {
+            return Some(format!("{stem}.{ext}"));
+        }
     }
     Some(name.to_string())
 }

@@ -71,6 +71,7 @@ interface Props {
   peerAvatar?: string;
   mentionMembers?: MentionCandidate[];
   contactCardCandidates?: ReadonlyArray<ContactCardCandidateLike>;
+  aliasByUid?: ReadonlyMap<string, string>;
   selectMode?: boolean;
   selectedMsgIds?: ReadonlySet<string>;
   timeUndoMsgSecs?: number;
@@ -83,6 +84,8 @@ interface Props {
   onRemoveReactions?: (msg: MessageDto) => void;
   onRecall: (msg: MessageDto) => void;
   onDeleteLocal: (msg: MessageDto) => void;
+  onDeleteForEveryone?: (msg: MessageDto) => void;
+  canDeleteForEveryone?: boolean;
   onOpenImage: (url: string, title: string, opts?: { threadId?: string; msgId?: string }) => void;
   onOpenProfile?: (userId: string) => void;
   onForward?: (msg: MessageDto) => void;
@@ -110,6 +113,7 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
   peerAvatar,
   mentionMembers = [],
   contactCardCandidates,
+  aliasByUid,
   selectMode = false,
   selectedMsgIds,
   timeUndoMsgSecs = DEFAULT_TIME_UNDOMSG_SECS,
@@ -122,6 +126,8 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
   onRemoveReactions,
   onRecall,
   onDeleteLocal,
+  onDeleteForEveryone,
+  canDeleteForEveryone = false,
   onOpenImage,
   onOpenProfile,
   onForward,
@@ -136,7 +142,9 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
     y: number;
   } | null>(null);
   const [hoverActionsVisible, setHoverActionsVisible] = useState(false);
+  const [hoverBarBelow, setHoverBarBelow] = useState(false);
   const [recentReactions, setRecentReactions] = useState<string[]>(() => loadRecentReactions());
+  const bubbleRef = useRef<HTMLDivElement | null>(null);
   const [reactionDetailPos, setReactionDetailPos] = useState<{
     layout: PopoverLayout;
     anchorTop: number;
@@ -159,6 +167,10 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
   const first = messages[0];
   const last = messages[messages.length - 1];
   const isOutgoing = first.is_outgoing;
+  const displaySenderName =
+    (!isOutgoing && first.sender_id ? aliasByUid?.get(first.sender_id)?.trim() : "") ||
+    first.sender_name ||
+    first.sender_id;
 
   const layout = useMemo(() => computeAlbumMosaicLayout(messages.length), [messages.length]);
 
@@ -223,10 +235,12 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
     if (me) {
       return { label: t("youLabel"), avatar: "", clickableUid: null as string | null };
     }
+    const aliasLabel = actorId ? aliasByUid?.get(actorId)?.trim() : "";
     const mentionMember = mentionMembers.find((m) => m.id === actorId);
     const matchedContact = contactCardCandidates?.find((c) => c.userId === actorId);
     const isDirectPeer = threadKind === "direct" && (!peerId || actorId === peerId);
     const label =
+      aliasLabel ||
       mentionMember?.name ||
       matchedContact?.displayName ||
       (isDirectPeer && peerTitle ? peerTitle : "") ||
@@ -463,7 +477,7 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
             >
               <ThreadAvatar
                 avatar={senderAvatar || ""}
-                title={first.sender_name}
+                title={displaySenderName}
                 kind="direct"
                 size="xs"
                 userId={first.sender_id}
@@ -474,8 +488,15 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
       )}
 
       <div
+        ref={bubbleRef}
         onMouseEnter={
-          canShowHoverReactions ? (e) => scheduleHoverShow({ x: e.clientX, y: e.clientY }) : undefined
+          canShowHoverReactions
+            ? (e) => {
+                const top = bubbleRef.current?.getBoundingClientRect().top ?? 999;
+                setHoverBarBelow(top < 96);
+                scheduleHoverShow({ x: e.clientX, y: e.clientY });
+              }
+            : undefined
         }
         onMouseMove={
           canShowHoverReactions
@@ -532,7 +553,9 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
                 scheduleHoverHide(false);
               }
             }}
-            className={`teza-reaction-hover-bar absolute -top-3.5 left-1.5 z-20 flex select-none items-center gap-0.5 rounded-full px-1.5 py-0.5 shadow-lg transition-all duration-150 ${
+            className={`teza-reaction-hover-bar absolute ${
+              hoverBarBelow ? "-bottom-3.5" : "-top-3.5"
+            } left-1.5 z-20 flex select-none items-center gap-0.5 rounded-full px-1.5 py-0.5 shadow-lg transition-all duration-150 ${
               hoverActionsVisible
                 ? "pointer-events-auto scale-100 opacity-100"
                 : "pointer-events-none scale-95 opacity-0 focus-within:pointer-events-auto focus-within:scale-100 focus-within:opacity-100"
@@ -595,7 +618,7 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
               className="text-xs font-semibold hover:underline disabled:no-underline"
               style={{ color: getSenderNameColor(first.sender_id, first.sender_name) }}
             >
-              {first.sender_name || first.sender_id}
+              {displaySenderName}
             </button>
           </div>
         )}
@@ -1311,6 +1334,22 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
                   <RotateCcw className="h-3.5 w-3.5" /> {t("recallMessage")}
                 </button>
               )}
+              {canDeleteForEveryone &&
+                onDeleteForEveryone &&
+                !contextTarget.msg.is_recalled &&
+                !contextTarget.msg.send_status && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDeleteForEveryone(contextTarget.msg);
+                      setContextTarget(null);
+                    }}
+                    className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+                    style={{ color: "var(--danger-text)" }}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" /> {t("deleteForEveryone")}
+                  </button>
+                )}
               <button
                 type="button"
                 onClick={() => {

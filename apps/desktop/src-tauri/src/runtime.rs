@@ -173,7 +173,9 @@ pub(crate) fn clamp_recently_marked_read_threads_in_map(
     guard_window: std::time::Duration,
 ) {
     map.retain(|_, entry| {
-        entry.epoch == epoch && now.saturating_duration_since(entry.marked_at) <= guard_window
+        entry.epoch == epoch
+            && (entry.marked_at >= sync_started_at
+                || now.saturating_duration_since(entry.marked_at) <= guard_window)
     });
     if map.is_empty() {
         return;
@@ -813,26 +815,44 @@ pub(crate) fn is_matching_account_epoch(app: &AppHandle, expected_epoch: Option<
     }
 }
 
+pub(crate) async fn cleanup_ephemeral_session_resources(app: &AppHandle, st: &AppState) {
+    crate::commands::webapp::hide_all_webapp_children(app);
+    crate::notify_popup::force_destroy_sync(app, &st.notify_popup);
+    let _ = st.lan_share.stop_all().await;
+    st.lan_presence.announce_offline_now().await;
+    if let Ok(mut approved) = st.approved_attachment_paths.lock() {
+        approved.clear();
+    }
+    st.recent_saved_files.lock().await.clear();
+    let staged_paths: Vec<PathBuf> = {
+        if let Ok(mut staged) = st.staged_raw_uploads.lock() {
+            staged.drain().map(|(_, entry)| entry.path).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    for p in staged_paths {
+        let _ = tokio::fs::remove_file(p).await;
+    }
+}
+
 pub(crate) async fn clear_expired_session(
     app: &AppHandle,
     sess_arc: &Arc<Mutex<Session>>,
     ws_task_arc: Option<&Arc<Mutex<Option<JoinHandle<()>>>>>,
     paths: &StoragePaths,
+    expected_epoch: Option<u64>,
     reason: String,
     emit_event: bool,
 ) {
-    crate::commands::popout::close_all_chat_popout_windows(app);
-    if let Some(ws_arc) = ws_task_arc {
-        if let Some(handle) = ws_arc.lock().await.take() {
-            abort_handle_if_not_current_task(&handle);
-        }
-    } else if let Some(st) = app.try_state::<AppState>() {
-        if let Some(handle) = st.ws_task.lock().await.take() {
-            abort_handle_if_not_current_task(&handle);
-        }
+    if !is_matching_account_epoch(app, expected_epoch) {
+        return;
     }
     {
         let mut sess = sess_arc.lock().await;
+        if !is_matching_account_epoch(app, expected_epoch) {
+            return;
+        }
         let stable_imei =
             Session::load_or_create_device_imei(&paths.device_imei_file(), Some(&sess.imei))
                 .unwrap_or_else(|_| sess.imei.clone());
@@ -843,7 +863,21 @@ pub(crate) async fn clear_expired_session(
             sess.secret_key = None;
         }
     }
+    crate::commands::popout::close_all_chat_popout_windows(app);
+    if let Some(ws_arc) = ws_task_arc {
+        if let Some(handle) = ws_arc.lock().await.take() {
+            abort_handle_if_not_current_task(&handle);
+        }
+    } else if let Some(st) = app.try_state::<AppState>() {
+        if let Some(handle) = st.ws_task.lock().await.take() {
+            abort_handle_if_not_current_task(&handle);
+        }
+    }
     if let Some(st) = app.try_state::<AppState>() {
+        st.qr_generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(handle) = st.qr_task.lock().await.take() {
+            abort_handle_if_not_current_task(&handle);
+        }
         let prev_ws_cmd = st.account.ws_cmd_tx.lock().await.take();
         st.account
             .phone_sync
@@ -855,6 +889,7 @@ pub(crate) async fn clear_expired_session(
         bump_all_ai_session_epochs(&st.ai_session_epochs).await;
         cancel_all_ai_tokens(&st.ai_cancel_tokens).await;
         cancel_all_upload_flags(&st.upload_cancel_flags).await;
+        cleanup_ephemeral_session_resources(app, &st).await;
         st.mcp_bridge.reset_for_logout().await;
         st.miniapps.clear_all_sessions();
         st.zeroclaw_acp.shutdown_all().await;
@@ -866,6 +901,7 @@ pub(crate) async fn clear_expired_session(
         }
         let fallback_db = st.paths.history_db(None);
         rebind_store_and_reader(&st.store, &st.store_reader, &fallback_db, false).await;
+        emit_core_delta_for_app(app, vec![CoreDeltaOp::ThreadsInvalidate]);
         st.scheduler.notify_changed();
         rebind_media_vault_unlocked(&st.media_vault, &st.paths, None).await;
         st.gdrive
@@ -883,6 +919,7 @@ pub(crate) async fn clear_expired_session(
 
 pub(crate) async fn clear_expired_session_for_app(
     app: &AppHandle,
+    expected_epoch: Option<u64>,
     reason: String,
     emit_event: bool,
 ) {
@@ -892,6 +929,7 @@ pub(crate) async fn clear_expired_session_for_app(
             &st.session,
             Some(&st.ws_task),
             &st.paths,
+            expected_epoch,
             reason,
             emit_event,
         )
@@ -1889,6 +1927,7 @@ pub(crate) async fn restart_ws_worker(
                         &sess_arc_for_ws,
                         None,
                         &paths,
+                        ws_epoch,
                         reason,
                         true,
                     )
@@ -2404,6 +2443,9 @@ pub(crate) async fn restart_ws_worker(
                             }
                             if clear_unread && msg_ts_norm > thread_last_read_in_ts {
                                 thread_read_ts_cache.insert(msg.thread_id.clone(), msg_ts_norm);
+                                if let Some(st) = app.try_state::<AppState>() {
+                                    st.account.record_local_mark_read(&msg.thread_id, msg_ts_norm);
+                                }
                             }
                             let fallback_title = ws_message_fallback_title(&msg);
                             let created = store
@@ -2538,6 +2580,16 @@ pub(crate) async fn restart_ws_worker(
                                         &thread_id,
                                         if is_unread { 1 } else { 0 },
                                     );
+                                    if let Some(st) = app.try_state::<AppState>() {
+                                        if is_unread {
+                                            st.account.clear_local_mark_read(&thread_id);
+                                        } else {
+                                            let read_ts = store
+                                                .get_thread_last_read_in_ts(&thread_id)
+                                                .unwrap_or(0);
+                                            st.account.record_local_mark_read(&thread_id, read_ts);
+                                        }
+                                    }
                                     read_synced_events.push((thread_id, is_unread));
                                 }
                                 WsParsedAction::PeerSeen {
@@ -3535,6 +3587,10 @@ pub(crate) fn webview_window_hwnd(
 }
 
 pub(crate) async fn graceful_shutdown_services(state: &AppState) {
+    static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
+    if SHUTDOWN_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let sess_for_deactive = {
         let sess = state.session.lock().await;
         if sess.is_authenticated() {

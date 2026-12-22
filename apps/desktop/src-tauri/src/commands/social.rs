@@ -348,9 +348,9 @@ pub(crate) async fn group_add_members(
     thread_id: String,
     member_ids: Vec<String>,
 ) -> Result<AddGroupMembersResultDto, String> {
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
     if !sess_snapshot.is_authenticated() {
         return Ok(AddGroupMembersResultDto {
@@ -371,6 +371,7 @@ pub(crate) async fn group_add_members(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -436,34 +437,15 @@ pub(crate) fn normalize_friend_request_message(message: Option<&str>) -> Option<
         .map(|s| s.chars().take(150).collect())
 }
 
-pub(crate) async fn require_authenticated_session(state: &State<'_, AppState>) -> Result<Session, String> {
+pub(crate) async fn require_authenticated_session(
+    state: &State<'_, AppState>,
+) -> Result<(Session, u64), String> {
     let sess = state.session.lock().await;
     if !sess.is_authenticated() {
         return Err("Chưa đăng nhập".into());
     }
-    Ok(sess.clone_shallow())
-}
-
-pub(crate) async fn map_social_call_error(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
-    err: anyhow::Error,
-) -> String {
-    if let Some(code) = expired_code(&err) {
-        let reason =
-            format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
-        clear_expired_session(
-            app,
-            &state.session,
-            Some(&state.ws_task),
-            &state.paths,
-            reason.clone(),
-            true,
-        )
-        .await;
-        return reason;
-    }
-    err.to_string()
+    let auth_epoch = state.account.current_epoch();
+    Ok((sess.clone_shallow(), auth_epoch))
 }
 
 pub(crate) async fn map_social_call_error_for_epoch(
@@ -475,17 +457,16 @@ pub(crate) async fn map_social_call_error_for_epoch(
     if let Some(code) = expired_code(&err) {
         let reason =
             format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
-        if state.account.current_epoch() == expected_epoch {
-            clear_expired_session(
-                app,
-                &state.session,
-                Some(&state.ws_task),
-                &state.paths,
-                reason.clone(),
-                true,
-            )
-            .await;
-        }
+        clear_expired_session(
+            app,
+            &state.session,
+            Some(&state.ws_task),
+            &state.paths,
+            Some(expected_epoch),
+            reason.clone(),
+            true,
+        )
+        .await;
         return reason;
     }
     err.to_string()
@@ -506,6 +487,17 @@ pub(crate) fn spawn_best_effort_threads_refresh(
         if !is_same_epoch() {
             return;
         }
+        let sync_lock = app
+            .try_state::<AppState>()
+            .map(|st| st.account.threads_sync_lock.clone());
+        let _sync_guard = match sync_lock {
+            Some(ref lock) => Some(lock.lock().await),
+            None => None,
+        };
+        if !is_same_epoch() {
+            return;
+        }
+        let sync_started_at = std::time::Instant::now();
         let sess_snapshot = {
             let sess = sess_arc.lock().await;
             if !is_same_epoch() || !sess.is_authenticated() {
@@ -517,10 +509,24 @@ pub(crate) fn spawn_best_effort_threads_refresh(
             if !is_same_epoch() {
                 return;
             }
+            if let Some(st) = app.try_state::<AppState>() {
+                st.account.clamp_recently_marked_read_threads(
+                    &mut remote.threads,
+                    auth_epoch,
+                    sync_started_at,
+                );
+            }
             let inserted_last_msgs = {
                 let mut store = store_arc.lock().await;
                 if !is_same_epoch() {
                     return;
+                }
+                if let Some(st) = app.try_state::<AppState>() {
+                    st.account.clamp_recently_marked_read_threads(
+                        &mut remote.threads,
+                        auth_epoch,
+                        sync_started_at,
+                    );
                 }
                 let _ = store
                     .filter_tombstoned_synced_threads(&mut remote.threads, &remote.last_msg_ids);
@@ -572,10 +578,10 @@ pub(crate) async fn friend_remove(
     user_id: String,
 ) -> Result<FriendActionResultDto, String> {
     let clean_uid = validate_social_user_id(&user_id)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let res = match threads::remove_friend(&sess_snapshot, &clean_uid).await {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     if res.ok {
         threads::invalidate_friends_cache(&sess_snapshot.profile.uid);
@@ -602,11 +608,11 @@ pub(crate) async fn friend_send_request(
     let clean_uid = validate_social_user_id(&user_id)?;
     let clean_msg = normalize_friend_request_message(message.as_deref());
     let account_epoch = state.account.current_epoch();
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let res =
         match threads::send_friend_request(&sess_snapshot, &clean_uid, clean_msg.as_deref()).await {
             Ok(r) => r,
-            Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+            Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
         };
     if res.auto_accepted && state.account.current_epoch() == account_epoch {
         threads::invalidate_friends_cache(&sess_snapshot.profile.uid);
@@ -648,10 +654,10 @@ pub(crate) async fn friend_accept_request(
 ) -> Result<FriendActionResultDto, String> {
     let clean_uid = validate_social_user_id(&user_id)?;
     let account_epoch = state.account.current_epoch();
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let res = match threads::accept_friend_request(&sess_snapshot, &clean_uid).await {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     if res.ok && state.account.current_epoch() == account_epoch {
         threads::invalidate_friends_cache(&sess_snapshot.profile.uid);
@@ -682,10 +688,10 @@ pub(crate) async fn friend_reject_request(
     user_id: String,
 ) -> Result<FriendActionResultDto, String> {
     let clean_uid = validate_social_user_id(&user_id)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let res = match threads::reject_friend_request(&sess_snapshot, &clean_uid).await {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     if res.ok {
         let _ = app.emit(
@@ -708,10 +714,10 @@ pub(crate) async fn friend_undo_request(
     user_id: String,
 ) -> Result<FriendActionResultDto, String> {
     let clean_uid = validate_social_user_id(&user_id)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let res = match threads::undo_friend_request(&sess_snapshot, &clean_uid).await {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     if res.ok {
         let _ = app.emit(
@@ -732,10 +738,10 @@ pub(crate) async fn friend_list_requests(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<FriendRequestsListDto, String> {
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     match threads::list_friend_requests(&sess_snapshot).await {
         Ok(list) => Ok(list),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -746,10 +752,10 @@ pub(crate) async fn friend_block_user(
     user_id: String,
 ) -> Result<FriendActionResultDto, String> {
     let clean_uid = validate_social_user_id(&user_id)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let res = match threads::block_user(&sess_snapshot, &clean_uid).await {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     if res.ok {
         threads::invalidate_friends_cache(&sess_snapshot.profile.uid);
@@ -773,10 +779,10 @@ pub(crate) async fn friend_unblock_user(
     user_id: String,
 ) -> Result<FriendActionResultDto, String> {
     let clean_uid = validate_social_user_id(&user_id)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let res = match threads::unblock_user(&sess_snapshot, &clean_uid).await {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     if res.ok {
         threads::invalidate_friends_cache(&sess_snapshot.profile.uid);
@@ -801,9 +807,8 @@ pub(crate) async fn group_leave(
     silent: Option<bool>,
 ) -> Result<LeaveGroupResultDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
-    let auth_epoch = state.account.current_epoch();
     let vault_for_epoch = state.media_vault.read().await.clone();
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let expected_uid = sess_snapshot.profile.uid.clone();
     let res =
         match threads::leave_group(&sess_snapshot, &clean_gid, silent.unwrap_or(false)).await {
@@ -874,13 +879,13 @@ pub(crate) async fn group_kick_members(
     member_ids: Vec<String>,
 ) -> Result<KickGroupMembersResultDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let my_uid = (!sess_snapshot.profile.uid.trim().is_empty())
         .then_some(sess_snapshot.profile.uid.as_str());
     let clean_members = normalize_social_member_ids(&member_ids, my_uid)?;
     let res = match threads::kick_group_members(&sess_snapshot, &clean_gid, &clean_members).await {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     if !res.removed.is_empty() {
         let _ = app.emit(
@@ -1014,7 +1019,7 @@ pub(crate) async fn group_create(
         None => None,
     };
     let account_epoch = state.account.current_epoch();
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let my_uid = (!sess_snapshot.profile.uid.trim().is_empty())
         .then_some(sess_snapshot.profile.uid.as_str());
     let clean_members = normalize_group_create_member_ids(&member_ids, my_uid)?;
@@ -1028,7 +1033,7 @@ pub(crate) async fn group_create(
     .await
     {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
 
     if state.account.current_epoch() == account_epoch && !res.group_id.is_empty() {
@@ -1098,11 +1103,11 @@ pub(crate) async fn group_rename(
     let clean_gid = validate_social_group_id(&group_id)?;
     let clean_name = validate_group_name_input(&name)?;
     let account_epoch = state.account.current_epoch();
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
 
     let res = match groups::rename_group(&sess_snapshot, &clean_gid, &clean_name).await {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
 
     if res.ok && state.account.current_epoch() == account_epoch {
@@ -1112,11 +1117,11 @@ pub(crate) async fn group_rename(
                 return Ok(res);
             }
             let updated = store
-                .upsert_thread_profile_meta(&clean_gid, &clean_name, "")
+                .set_group_thread_title(&clean_gid, &clean_name)
                 .unwrap_or(false);
             let raw_trimmed = group_id.trim();
             if !updated && !raw_trimmed.is_empty() && raw_trimmed != clean_gid {
-                let _ = store.upsert_thread_profile_meta(raw_trimmed, &clean_name, "");
+                let _ = store.set_group_thread_title(raw_trimmed, &clean_name);
             }
         }
         if state.account.current_epoch() != account_epoch {
@@ -1145,11 +1150,11 @@ pub(crate) async fn group_change_avatar(
     let clean_gid = validate_social_group_id(&group_id)?;
     let bytes = decode_group_avatar_base64(&avatar_base64)?;
     let account_epoch = state.account.current_epoch();
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
 
     let res = match groups::change_group_avatar_bytes(&sess_snapshot, &clean_gid, &bytes).await {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
 
     if res.ok && state.account.current_epoch() == account_epoch {
@@ -1174,10 +1179,10 @@ pub(crate) async fn group_add_deputy(
 ) -> Result<GroupDeputyResultDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
     let clean_members = normalize_group_action_member_ids(&member_ids)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     match groups::add_group_deputy(&sess_snapshot, &clean_gid, &clean_members).await {
         Ok(r) => Ok(r),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -1190,10 +1195,10 @@ pub(crate) async fn group_remove_deputy(
 ) -> Result<GroupDeputyResultDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
     let clean_members = normalize_group_action_member_ids(&member_ids)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     match groups::remove_group_deputy(&sess_snapshot, &clean_gid, &clean_members).await {
         Ok(r) => Ok(r),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -1205,10 +1210,10 @@ pub(crate) async fn group_update_settings(
     settings: GroupSettingsDto,
 ) -> Result<GroupActionResultDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     match groups::update_group_settings(&sess_snapshot, &clean_gid, &settings).await {
         Ok(r) => Ok(r),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -1219,10 +1224,10 @@ pub(crate) async fn group_list_pending_members(
     group_id: String,
 ) -> Result<PendingGroupMembersResultDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     match groups::get_pending_group_members(&sess_snapshot, &clean_gid).await {
         Ok(r) => Ok(r),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -1236,11 +1241,11 @@ pub(crate) async fn group_review_pending_members(
 ) -> Result<ReviewPendingMembersResultDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
     let clean_members = normalize_group_action_member_ids(&member_ids)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     match groups::review_pending_members(&sess_snapshot, &clean_gid, &clean_members, approve).await
     {
         Ok(r) => Ok(r),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -1251,10 +1256,10 @@ pub(crate) async fn group_get_link_detail(
     group_id: String,
 ) -> Result<GroupLinkDetailDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     match groups::get_group_link_detail(&sess_snapshot, &clean_gid).await {
         Ok(r) => Ok(r),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -1265,10 +1270,10 @@ pub(crate) async fn group_enable_link(
     group_id: String,
 ) -> Result<GroupLinkDetailDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     match groups::enable_group_link(&sess_snapshot, &clean_gid).await {
         Ok(r) => Ok(r),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -1279,10 +1284,10 @@ pub(crate) async fn group_disable_link(
     group_id: String,
 ) -> Result<GroupActionResultDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     match groups::disable_group_link(&sess_snapshot, &clean_gid).await {
         Ok(r) => Ok(r),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -1299,10 +1304,10 @@ pub(crate) async fn group_change_owner(
 ) -> Result<GroupActionResultDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
     let clean_new_owner = validate_social_user_id(&new_owner_id)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let res = match groups::change_group_owner(&sess_snapshot, &clean_gid, &clean_new_owner).await {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     if res.ok {
         let _ = app.emit(
@@ -1325,9 +1330,8 @@ pub(crate) async fn group_disperse(
     group_id: String,
 ) -> Result<GroupActionResultDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
-    let auth_epoch = state.account.current_epoch();
     let vault_for_epoch = state.media_vault.read().await.clone();
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let expected_uid = sess_snapshot.profile.uid.clone();
     let res = match groups::disperse_group(&sess_snapshot, &clean_gid).await {
         Ok(r) => r,
@@ -1397,10 +1401,10 @@ pub(crate) async fn group_blocked_members_list(
     page: Option<u32>,
 ) -> Result<GroupBlockedMembersListDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     match groups::list_blocked_group_members(&sess_snapshot, &clean_gid, page.unwrap_or(1)).await {
         Ok(r) => Ok(r),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -1412,7 +1416,7 @@ pub(crate) async fn group_blocked_members_add(
     member_ids: Vec<String>,
 ) -> Result<GroupActionResultDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let my_uid = (!sess_snapshot.profile.uid.trim().is_empty())
         .then_some(sess_snapshot.profile.uid.as_str());
     let clean_members = normalize_social_member_ids(&member_ids, my_uid)?;
@@ -1420,7 +1424,7 @@ pub(crate) async fn group_blocked_members_add(
         .await
     {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     if res.ok {
         let _ = app.emit(
@@ -1445,12 +1449,12 @@ pub(crate) async fn group_blocked_members_remove(
 ) -> Result<GroupActionResultDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
     let clean_members = normalize_group_action_member_ids(&member_ids)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let res =
         match groups::remove_blocked_group_members(&sess_snapshot, &clean_gid, &clean_members).await
         {
             Ok(r) => r,
-            Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+            Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
         };
     if res.ok {
         let _ = app.emit(
@@ -1473,10 +1477,10 @@ pub(crate) async fn group_link_preview(
     link: String,
 ) -> Result<GroupLinkPreviewDto, String> {
     let clean_link = validate_group_invite_link_input(&link)?;
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     match groups::get_group_link_info(&sess_snapshot, &clean_link).await {
         Ok(r) => Ok(r),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -1488,10 +1492,10 @@ pub(crate) async fn group_link_join(
 ) -> Result<GroupActionResultDto, String> {
     let clean_link = validate_group_invite_link_input(&link)?;
     let account_epoch = state.account.current_epoch();
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let res = match groups::join_group_by_link(&sess_snapshot, &clean_link).await {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     if res.ok && state.account.current_epoch() == account_epoch {
         let _ = app.emit("core://threads-updated", ());
@@ -1511,10 +1515,10 @@ pub(crate) async fn contacts_list_friends(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<ContactFriendDto>, String> {
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     match threads::fetch_all_friends(&sess_snapshot).await {
         Ok(list) => Ok(list),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -1523,10 +1527,10 @@ pub(crate) async fn contacts_get_online_statuses(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<FriendOnlineStatusDto>, String> {
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     match threads::fetch_friend_onlines(&sess_snapshot).await {
         Ok(list) => Ok(list),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -1535,10 +1539,10 @@ pub(crate) async fn presence_ping_active(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     match zalo_core::chat::profile_settings::ping_active_status(&sess_snapshot).await {
         Ok(status) => Ok(status),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -1566,7 +1570,7 @@ pub(crate) async fn group_invites_list(
     page: Option<u32>,
     last_group_id: Option<String>,
 ) -> Result<GroupInvitesListDto, String> {
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let clean_last_gid = last_group_id
         .as_deref()
         .map(clean_group_id)
@@ -1577,7 +1581,7 @@ pub(crate) async fn group_invites_list(
         .await
     {
         Ok(list) => Ok(list),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -1589,10 +1593,10 @@ pub(crate) async fn group_invite_accept(
 ) -> Result<GroupActionResultDto, String> {
     let clean_gid = validate_social_group_id(&group_id)?;
     let account_epoch = state.account.current_epoch();
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let res = match groups::accept_group_invite(&sess_snapshot, &clean_gid).await {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     if state.account.current_epoch() == account_epoch {
         let _ = app.emit(
@@ -1634,12 +1638,12 @@ pub(crate) async fn group_invite_reject(
         return Err("Vui lòng chọn ít nhất 1 lời mời nhóm".into());
     }
     let account_epoch = state.account.current_epoch();
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     let res = match groups::reject_group_invites(&sess_snapshot, &clean_gids, block.unwrap_or(false))
         .await
     {
         Ok(r) => r,
-        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     if state.account.current_epoch() == account_epoch {
         let _ = app.emit(
@@ -1660,10 +1664,10 @@ pub(crate) async fn friend_list_blocked(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<BlockedUserDto>, String> {
-    let sess_snapshot = require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
     match threads::fetch_blocked_users(&sess_snapshot).await {
         Ok(list) => Ok(list),
-        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 

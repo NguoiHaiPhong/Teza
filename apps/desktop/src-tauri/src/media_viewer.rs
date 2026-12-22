@@ -117,6 +117,19 @@ pub(crate) fn is_media_viewer_label(label: &str) -> bool {
     label == MEDIA_VIEWER_WINDOW_LABEL
 }
 
+fn is_safe_raster_data_image_url(lower: &str) -> bool {
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/jpg;base64,",
+        "data:image/webp;base64,",
+        "data:image/gif;base64,",
+        "data:image/bmp;base64,",
+        "data:image/avif;base64,",
+    ];
+    ALLOWED_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
 pub(crate) fn is_allowed_media_viewer_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -126,7 +139,18 @@ pub(crate) fn is_allowed_media_viewer_url(raw: &str) -> bool {
     lower.starts_with("teza-media://")
         || lower.starts_with("https://")
         || lower.starts_with("http://")
-        || lower.starts_with("data:image/")
+        || is_safe_raster_data_image_url(&lower)
+}
+
+pub(crate) fn is_allowed_media_viewer_video_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("teza-media://")
+        || lower.starts_with("https://")
+        || lower.starts_with("http://")
 }
 
 pub(crate) fn clamp_media_viewer_items(
@@ -369,9 +393,11 @@ pub(crate) fn media_viewer_set_title(
 #[tauri::command]
 pub(crate) fn media_viewer_jump_to_message(
     app: AppHandle,
+    state: State<'_, AppState>,
     thread_id: String,
     msg_id: String,
 ) -> Result<(), String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     let clean_tid = thread_id.trim().to_string();
     let clean_mid = msg_id.trim().to_string();
     if clean_mid.is_empty() {
@@ -397,9 +423,11 @@ pub(crate) fn media_viewer_jump_to_message(
 #[tauri::command]
 pub(crate) fn media_viewer_open_video_pip(
     app: AppHandle,
+    state: State<'_, AppState>,
     payload: MediaViewerPipPayload,
 ) -> Result<(), String> {
-    if !is_allowed_media_viewer_url(&payload.url) {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
+    if !is_allowed_media_viewer_video_url(&payload.url) {
         return Err("Đường dẫn video không hợp lệ.".into());
     }
     hide_and_clear_media_viewer(&app);
@@ -503,5 +531,15 @@ mod tests {
         assert_eq!(v["items"][0]["threadId"], "t1");
         assert_eq!(v["items"][0]["msgId"], "m1");
         assert_eq!(v["items"][0]["initialTime"], 12.5);
+    }
+
+    #[test]
+    fn media_viewer_url_allowlist_blocks_svg_and_non_video_data_urls() {
+        assert!(is_allowed_media_viewer_url("data:image/png;base64,AAAA"));
+        assert!(is_allowed_media_viewer_url("teza-media://localhost/m?t=1"));
+        assert!(!is_allowed_media_viewer_url("data:image/svg+xml;base64,PHN2Zz4="));
+        assert!(!is_allowed_media_viewer_url("data:image/svg+xml,<svg/>"));
+        assert!(!is_allowed_media_viewer_video_url("data:image/png;base64,AAAA"));
+        assert!(is_allowed_media_viewer_video_url("teza-media://localhost/v?t=1"));
     }
 }

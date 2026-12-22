@@ -791,11 +791,30 @@ pub(crate) fn app_save_passcode_config(
     config: PasscodeConfigDto,
 ) -> Result<(), String> {
     let clean = sanitize_passcode_dto(config);
+    let path = state.paths.root.join("passcode.json");
+    if state.passcode_locked.load(Ordering::Acquire) {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(existing_raw) = serde_json::from_str::<PasscodeConfigDto>(&raw) {
+                let existing = sanitize_passcode_dto(existing_raw);
+                if existing.enabled {
+                    let allowed_lockout_update = clean.enabled
+                        && clean.salt == existing.salt
+                        && clean.hash == existing.hash
+                        && clean.failed_attempts >= existing.failed_attempts;
+                    if !allowed_lockout_update {
+                        return Err(
+                            "Ứng dụng đang khóa bằng mật khẩu. Vui lòng mở khóa trước khi thay đổi cài đặt."
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+    }
     if let Some(parent) = state.paths.root.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::create_dir_all(&state.paths.root);
-    let path = state.paths.root.join("passcode.json");
     let tmp = state.paths.root.join("passcode.json.tmp");
     let payload = serde_json::to_string_pretty(&clean)
         .map_err(|e| format!("Không mã hóa được cấu hình mã khóa: {e}"))?;
@@ -811,15 +830,17 @@ pub(crate) fn app_save_passcode_config(
 
 #[tauri::command]
 pub(crate) fn app_set_passcode_locked(app: AppHandle, state: State<'_, AppState>, locked: bool) {
-    state.passcode_locked.store(locked, Ordering::Relaxed);
+    state.passcode_locked.store(locked, Ordering::SeqCst);
     if locked {
         crate::commands::popout::close_all_chat_popout_windows(&app);
+        hide_all_webapp_children(&app);
+        notify_popup::force_destroy_sync(&app, &state.notify_popup);
     }
 }
 
 #[tauri::command]
 pub(crate) fn app_get_passcode_locked(state: State<'_, AppState>) -> bool {
-    state.passcode_locked.load(Ordering::Relaxed)
+    state.passcode_locked.load(Ordering::Acquire)
 }
 
 #[tauri::command]
@@ -1109,6 +1130,7 @@ pub(crate) async fn privacy_settings_get(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ZaloPrivacySettingsDto, String> {
+    let auth_epoch = state.account.current_epoch();
     let sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
@@ -1127,6 +1149,7 @@ pub(crate) async fn privacy_settings_get(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -1147,6 +1170,7 @@ pub(crate) async fn privacy_settings_update(
 ) -> Result<ZaloPrivacySettingsDto, String> {
     let allowed_key = profile_settings::validate_privacy_setting_key(&key)
         .map_err(|e| e.to_string())?;
+    let auth_epoch = state.account.current_epoch();
     let sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
@@ -1164,6 +1188,7 @@ pub(crate) async fn privacy_settings_update(
                 &state.session,
                 Some(&state.ws_task),
                 &state.paths,
+                Some(auth_epoch),
                 reason.clone(),
                 true,
             )

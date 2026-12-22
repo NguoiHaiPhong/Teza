@@ -326,7 +326,7 @@ impl EventSink {
             expire_session_fn: Some(Arc::new(move |reason| {
                 let app_handle = app_for_expire.clone();
                 Box::pin(async move {
-                    crate::clear_expired_session_for_app(&app_handle, reason, true).await;
+                    crate::clear_expired_session_for_app(&app_handle, None, reason, true).await;
                 })
             })),
         }

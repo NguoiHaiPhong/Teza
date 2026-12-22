@@ -385,10 +385,14 @@ export function createChatStore(): ChatStore {
           }
           case "unread_changed": {
             const patch: ThreadDeltaPatch = {};
+            const existing = threadsById.get(op.thread_id);
             if (op.unread_count !== undefined) {
               patch.unread_count = op.unread_count;
             } else if (op.is_unread !== undefined) {
-              patch.unread_count = op.is_unread ? Math.max(1, threadsById.get(op.thread_id)?.unread_count ?? 1) : 0;
+              patch.unread_count = op.is_unread ? Math.max(1, existing?.unread_count ?? 1) : 0;
+            }
+            if (patch.unread_count === 0 && existing && existing.last_ts > 0) {
+              patch.last_read_in_ts = Math.max(existing.last_read_in_ts ?? 0, existing.last_ts);
             }
             if (op.peer_read_ts !== undefined) {
               patch.peer_read_ts = op.peer_read_ts;
@@ -477,6 +481,7 @@ export function createChatStore(): ChatStore {
       selectedId = null;
       rebuildMessageIndex([]);
       deltaSeq = 0;
+      deltaEpoch = 0;
       emitSet(threadsListeners);
       for (const tid of prevTids) {
         emitChannel(threadListeners, tid);

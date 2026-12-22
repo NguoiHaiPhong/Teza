@@ -15455,3 +15455,99 @@ fn synthetic_reminder_check_uses_glob_prefixes_precisely() {
     drop(store);
     let _ = std::fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn deleting_old_message_does_not_corrupt_newer_unfetched_preview_or_unread() {
+    let temp = phase3_temp_dir("delete-old-msg-preserves-newer-preview");
+    let mut store = MessageStore::open(&temp.join("msg.db")).unwrap();
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t-gap-del".into(),
+            title: "Lan".into(),
+            kind: ThreadKind::Direct,
+            last_preview: "Tin mới chưa tải về".into(),
+            last_ts: 1_796_500_050_000,
+            unread_count: 2,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            thread_id: "t-gap-del".into(),
+            msg_id: "m-old".into(),
+            sender_id: "u2".into(),
+            sender_name: "Lan".into(),
+            text: "Tin cũ đã xem".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_796_500_010_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    assert!(store.delete_message("t-gap-del", "m-old").unwrap());
+    assert_eq!(store.repair_stale_deleted_thread_previews().unwrap(), 0);
+    assert!(store.has_thread_preview_message_gap("t-gap-del").unwrap());
+
+    let th = store.get_thread_by_id("t-gap-del").unwrap().unwrap();
+    assert_eq!(th.last_preview, "Tin mới chưa tải về");
+    assert_eq!(th.last_ts, 1_796_500_050_000);
+    assert_eq!(th.unread_count, 2);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn messages_fts_preserves_existing_ts_and_sender_on_conflict() {
+    let temp = phase3_temp_dir("fts-conflict-preserves-ts-sender");
+    let mut store = MessageStore::open(&temp.join("msg.db")).unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t-fts-c".into(),
+            title: "Group FTS".into(),
+            kind: ThreadKind::Group,
+            last_ts: 1_796_500_100_000,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            thread_id: "t-fts-c".into(),
+            msg_id: "m-fts-1".into(),
+            sender_id: "u1".into(),
+            sender_name: "Nguyễn Văn An".into(),
+            text: "Báo cáo lô hàng SMT".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_796_500_100_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    store
+        .upsert_message(&MessageDto {
+            thread_id: "t-fts-c".into(),
+            msg_id: "m-fts-1".into(),
+            sender_id: "u1".into(),
+            sender_name: String::new(),
+            text: "Báo cáo lô hàng SMT cập nhật".into(),
+            msg_type: "chat.text".into(),
+            ts: 0,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let (fts_ts, fts_sender): (i64, String) = store
+        .conn
+        .query_row(
+            "SELECT ts, sender_name FROM hist.messages_fts WHERE thread_id = ?1 AND msg_id = ?2",
+            params!["t-fts-c", "m-fts-1"],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(fts_ts, 1_796_500_100_000);
+    assert!(fts_sender.contains("nguyen van an"));
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&temp);
+}

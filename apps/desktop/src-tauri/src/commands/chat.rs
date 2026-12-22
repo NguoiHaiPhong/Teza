@@ -43,11 +43,11 @@ use crate::commands::sync::{
 use crate::delta::{emit_core_delta, emit_core_delta_for_app, CoreDeltaOp, ThreadDeltaPatch};
 use crate::file_dialog;
 use crate::runtime::{
-    cancel_all_upload_flags, chrono_now_ms, clear_expired_session, ensure_ws_worker, expired_code,
-    is_matching_account_epoch, pick_latest_incoming_meta_for_seen, rebind_store_and_reader,
-    restart_ws_worker, upsert_ws_non_poll_batch_with_fallback, AppBootstrapSnapshotDto, AppState,
-    AuthStatusDto, MessagesAroundResult, MessagesPageDto, QrStartDto, TempFileGuard,
-    ThreadMessagesSyncedPayload,
+    cancel_all_upload_flags, chrono_now_ms, cleanup_ephemeral_session_resources,
+    clear_expired_session, ensure_ws_worker, expired_code, is_matching_account_epoch,
+    pick_latest_incoming_meta_for_seen, rebind_store_and_reader, restart_ws_worker,
+    upsert_ws_non_poll_batch_with_fallback, AppBootstrapSnapshotDto, AppState, AuthStatusDto,
+    MessagesAroundResult, MessagesPageDto, QrStartDto, TempFileGuard, ThreadMessagesSyncedPayload,
 };
 
 pub(crate) fn merge_refreshed_server_info(live: &mut Session, refreshed: &Session) {
@@ -73,12 +73,14 @@ fn spawn_authenticated_background_boot(
     let auth_epoch = state.account.current_epoch();
     let sess_arc = state.session.clone();
     let store_arc = state.store.clone();
+    let store_reader_arc = state.store_reader.clone();
     let media_vault_arc = state.media_vault.clone();
     let ws_task_arc = state.ws_task.clone();
     let active_thread_arc = state.active_thread_id.clone();
     let call_mgr_arc = state.call_mgr.clone();
     let gdrive_arc = state.gdrive.clone();
     let relay_cfg_arc = state.relay_cfg.clone();
+    let scheduler_bg = state.scheduler.clone();
     let paths_bg = state.paths.clone();
     let initial_profile = profile;
     tauri::async_runtime::spawn(async move {
@@ -94,7 +96,7 @@ fn spawn_authenticated_background_boot(
             app_bg.clone(),
             sess_arc.clone(),
             store_arc.clone(),
-            media_vault_arc,
+            media_vault_arc.clone(),
             ws_task_arc.clone(),
             active_thread_arc,
             call_mgr_arc.clone(),
@@ -140,13 +142,32 @@ fn spawn_authenticated_background_boot(
                 }
 
                 if profile_changed || server_info_refreshed {
+                    let mut effective_profile = updated_profile.clone();
+                    let mut should_rebind_uid = false;
                     {
                         let mut sess = sess_arc.lock().await;
                         if !is_same_epoch() || !sess.is_authenticated() {
                             return;
                         }
                         if profile_changed {
-                            sess.profile = updated_profile.clone();
+                            if uid_changed
+                                && !updated_profile.uid.is_empty()
+                                && sess.profile.uid == initial_profile.uid
+                            {
+                                sess.profile.uid = updated_profile.uid.clone();
+                                should_rebind_uid = true;
+                            }
+                            if updated_profile.display_name != initial_profile.display_name
+                                && sess.profile.display_name == initial_profile.display_name
+                            {
+                                sess.profile.display_name = updated_profile.display_name.clone();
+                            }
+                            if updated_profile.avatar != initial_profile.avatar
+                                && sess.profile.avatar == initial_profile.avatar
+                            {
+                                sess.profile.avatar = updated_profile.avatar.clone();
+                            }
+                            effective_profile = sess.profile.clone();
                         }
                         if server_info_refreshed {
                             merge_refreshed_server_info(&mut sess, &sess_snapshot);
@@ -157,22 +178,38 @@ fn spawn_authenticated_background_boot(
                         let mut dto = refreshed_profile_dto.unwrap_or_else(|| {
                             let known = HashMap::new();
                             threads::build_user_profile_dto(
-                                &updated_profile.uid,
+                                &effective_profile.uid,
                                 None,
-                                &updated_profile.uid,
-                                &updated_profile.display_name,
-                                &updated_profile.avatar,
+                                &effective_profile.uid,
+                                &effective_profile.display_name,
+                                &effective_profile.avatar,
                                 &known,
                             )
                         });
+                        dto.uid = effective_profile.uid.clone();
+                        dto.display_name = effective_profile.display_name.clone();
+                        dto.avatar = effective_profile.avatar.clone();
                         dto.is_self = true;
                         let _ = app_bg.emit("core://profile-updated", &dto);
                     }
-                    if uid_changed && !updated_profile.uid.is_empty() && is_same_epoch() {
+                    if should_rebind_uid && !effective_profile.uid.is_empty() && is_same_epoch() {
+                        let prev_vault = media_vault_arc.read().await.clone();
+                        prev_vault.flush_access_touches(&store_arc).await;
+                        let db_path = paths_bg.history_db(Some(&effective_profile.uid));
+                        rebind_store_and_reader(&store_arc, &store_reader_arc, &db_path, true)
+                            .await;
+                        emit_core_delta_for_app(&app_bg, vec![CoreDeltaOp::ThreadsInvalidate]);
+                        scheduler_bg.notify_changed();
+                        rebind_media_vault_unlocked(
+                            &media_vault_arc,
+                            &paths_bg,
+                            Some(&effective_profile.uid),
+                        )
+                        .await;
                         gdrive_arc
                             .rebind_for_uid_and_emit(
                                 &app_bg,
-                                Some(&updated_profile.uid),
+                                Some(&effective_profile.uid),
                                 &relay_cfg_arc,
                                 &store_arc,
                             )
@@ -224,6 +261,7 @@ fn spawn_authenticated_background_boot(
                     &sess_arc,
                     Some(&ws_task_arc),
                     &paths_bg,
+                    Some(auth_epoch),
                     reason,
                     true,
                 )
@@ -547,6 +585,8 @@ pub(crate) async fn auth_logout(app: AppHandle, state: State<'_, AppState>) -> R
     bump_all_ai_session_epochs(&state.ai_session_epochs).await;
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
     cancel_all_upload_flags(&state.upload_cancel_flags).await;
+    cleanup_ephemeral_session_resources(&app, &state).await;
+    state.passcode_locked.store(false, Ordering::SeqCst);
     state.mcp_bridge.reset_for_logout().await;
     state.miniapps.clear_all_sessions();
     state.zeroclaw_acp.shutdown_all().await;
@@ -623,7 +663,16 @@ pub(crate) async fn threads_sync(
             if let Some(code) = expired_code(&e) {
                 let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
                 if state.account.current_epoch() == auth_epoch {
-                    clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, reason.clone(), true).await;
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        Some(auth_epoch),
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
                 }
                 return Err(reason);
             }
@@ -821,6 +870,7 @@ pub(crate) fn spawn_best_effort_thread_sync<F>(
 ) where
     F: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
 {
+    let auth_epoch = state.account.current_epoch();
     let sess_arc = state.session.clone();
     let ws_arc = state.ws_task.clone();
     let paths = state.paths.clone();
@@ -837,7 +887,16 @@ pub(crate) fn spawn_best_effort_thread_sync<F>(
                 let reason = format!(
                     "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
                 );
-                clear_expired_session(&app, &sess_arc, Some(&ws_arc), &paths, reason, true).await;
+                clear_expired_session(
+                    &app,
+                    &sess_arc,
+                    Some(&ws_arc),
+                    &paths,
+                    Some(auth_epoch),
+                    reason,
+                    true,
+                )
+                .await;
             }
         }
     });
@@ -858,10 +917,13 @@ pub(crate) async fn thread_mark_read(
     state: State<'_, AppState>,
     thread_id: String,
 ) -> Result<(), String> {
-    let (kind, latest_incoming, read_up_to_ts) = {
+    let (kind, latest_incoming) = {
         let store = state.store.lock().await;
         store.mark_thread_read(&thread_id).map_err(|e| e.to_string())?;
         let read_up_to_ts = store.get_thread_last_read_in_ts(&thread_id).unwrap_or(0);
+        state
+            .account
+            .record_local_mark_read(&thread_id, read_up_to_ts);
         let kind = store
             .get_thread_kind(&thread_id)
             .ok()
@@ -872,11 +934,8 @@ pub(crate) async fn thread_mark_read(
             .ok()
             .flatten()
             .filter(|(mid, _, _, _, _)| is_server_msg_id(mid));
-        (kind, latest, read_up_to_ts)
+        (kind, latest)
     };
-    state
-        .account
-        .record_local_mark_read(&thread_id, read_up_to_ts);
     emit_core_delta(
         &app,
         &state.account,
@@ -1771,12 +1830,12 @@ pub(crate) async fn folders_sync_remote_labels(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<ChatFolderDto>, String> {
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
         if !sess.is_authenticated() {
             return Err("Chưa đăng nhập".into());
         }
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
     let synced = match threads::fetch_remote_labels_with_version(&sess_snapshot).await {
         Ok(res) => res,
@@ -1790,6 +1849,7 @@ pub(crate) async fn folders_sync_remote_labels(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -1850,9 +1910,9 @@ pub(crate) async fn reminder_create(
             .flatten()
             .unwrap_or(ThreadKind::Direct)
     };
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
     let msg = if sess_snapshot.is_authenticated() {
         match threads::create_reminder(
@@ -1875,6 +1935,7 @@ pub(crate) async fn reminder_create(
                         &state.session,
                         Some(&state.ws_task),
                         &state.paths,
+                        Some(auth_epoch),
                         reason.clone(),
                         true,
                     )
@@ -1964,7 +2025,8 @@ pub(crate) async fn board_list(
     last_id: Option<String>,
     last_type: Option<i32>,
 ) -> Result<BoardListDto, String> {
-    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) =
+        crate::commands::social::require_authenticated_session(&state).await?;
     let effective_thread_id = if is_group {
         crate::commands::social::validate_social_group_id(&thread_id)?
     } else {
@@ -1998,7 +2060,7 @@ pub(crate) async fn board_list(
     .await
     {
         Ok(list) => Ok(list),
-        Err(e) => Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(crate::commands::social::map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -2012,7 +2074,8 @@ pub(crate) async fn board_create_note(
 ) -> Result<BoardTopicItemDto, String> {
     let clean_gid = crate::commands::social::validate_social_group_id(&group_id)?;
     let clean_title = validate_board_title_input(&title)?;
-    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) =
+        crate::commands::social::require_authenticated_session(&state).await?;
     let item = match board::create_group_note(
         &sess_snapshot,
         &clean_gid,
@@ -2022,7 +2085,7 @@ pub(crate) async fn board_create_note(
     .await
     {
         Ok(it) => it,
-        Err(e) => return Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(crate::commands::social::map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     let _ = app.emit(
         "core://board-updated",
@@ -2048,7 +2111,8 @@ pub(crate) async fn board_update_note(
     let clean_gid = crate::commands::social::validate_social_group_id(&group_id)?;
     let clean_topic_id = validate_board_topic_id_input(&topic_id)?;
     let clean_title = validate_board_title_input(&title)?;
-    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) =
+        crate::commands::social::require_authenticated_session(&state).await?;
     let item = match board::update_group_note(
         &sess_snapshot,
         &clean_gid,
@@ -2059,7 +2123,7 @@ pub(crate) async fn board_update_note(
     .await
     {
         Ok(it) => it,
-        Err(e) => return Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(crate::commands::social::map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     let _ = app.emit(
         "core://board-updated",
@@ -2082,7 +2146,8 @@ pub(crate) async fn board_remove_topic(
     topic_id: String,
 ) -> Result<GroupActionResultDto, String> {
     let clean_topic_id = validate_board_topic_id_input(&topic_id)?;
-    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) =
+        crate::commands::social::require_authenticated_session(&state).await?;
     let effective_thread_id = if is_group {
         crate::commands::social::validate_social_group_id(&thread_id)?
     } else {
@@ -2113,7 +2178,7 @@ pub(crate) async fn board_remove_topic(
     .await
     {
         Ok(r) => r,
-        Err(e) => return Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(crate::commands::social::map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     if res.ok {
         let _ = app.emit(
@@ -2157,7 +2222,8 @@ pub(crate) async fn board_update_reminder(
 ) -> Result<BoardTopicItemDto, String> {
     let clean_topic_id = validate_board_topic_id_input(&topic_id)?;
     let clean_title = validate_board_title_input(&title)?;
-    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) =
+        crate::commands::social::require_authenticated_session(&state).await?;
     let effective_thread_id = if is_group {
         crate::commands::social::validate_social_group_id(&thread_id)?
     } else {
@@ -2193,7 +2259,7 @@ pub(crate) async fn board_update_reminder(
     .await
     {
         Ok(it) => it,
-        Err(e) => return Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(crate::commands::social::map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     let _ = app.emit(
         "core://board-updated",
@@ -2222,10 +2288,11 @@ pub(crate) async fn board_get_reminder_detail(
     event_id: String,
 ) -> Result<BoardTopicItemDto, String> {
     let clean_event_id = validate_board_topic_id_input(&event_id)?;
-    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) =
+        crate::commands::social::require_authenticated_session(&state).await?;
     match board::get_reminder_detail(&sess_snapshot, &clean_event_id).await {
         Ok(it) => Ok(it),
-        Err(e) => Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(crate::commands::social::map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -2239,7 +2306,8 @@ pub(crate) async fn board_reminder_rsvp(
 ) -> Result<ReminderRsvpListDto, String> {
     let clean_gid = crate::commands::social::validate_social_group_id(&group_id)?;
     let clean_event_id = validate_board_topic_id_input(&event_id)?;
-    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) =
+        crate::commands::social::require_authenticated_session(&state).await?;
     let rsvp = match board::update_reminder_rsvp(
         &sess_snapshot,
         &clean_gid,
@@ -2249,7 +2317,7 @@ pub(crate) async fn board_reminder_rsvp(
     .await
     {
         Ok(r) => r,
-        Err(e) => return Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+        Err(e) => return Err(crate::commands::social::map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     };
     let _ = app.emit(
         "core://board-updated",
@@ -2274,10 +2342,11 @@ pub(crate) async fn board_reminder_rsvp_list(
     event_id: String,
 ) -> Result<ReminderRsvpListDto, String> {
     let clean_event_id = validate_board_topic_id_input(&event_id)?;
-    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    let (sess_snapshot, auth_epoch) =
+        crate::commands::social::require_authenticated_session(&state).await?;
     match board::list_reminder_rsvp(&sess_snapshot, &clean_event_id).await {
         Ok(r) => Ok(r),
-        Err(e) => Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+        Err(e) => Err(crate::commands::social::map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
     }
 }
 
@@ -2306,9 +2375,9 @@ pub(crate) async fn poll_create(
     if clean_opts.len() < 2 {
         return Err("Cần ít nhất 2 lựa chọn để tạo bình chọn".into());
     }
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
     let msg = if sess_snapshot.is_authenticated() {
         match threads::create_poll(
@@ -2333,6 +2402,7 @@ pub(crate) async fn poll_create(
                         &state.session,
                         Some(&state.ws_task),
                         &state.paths,
+                        Some(auth_epoch),
                         reason.clone(),
                         true,
                     )
@@ -2645,9 +2715,9 @@ pub(crate) async fn poll_get_detail(
     thread_id: Option<String>,
     msg_id: Option<String>,
 ) -> Result<PollDto, String> {
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
     if !sess_snapshot.is_authenticated() {
         return Err("Chế độ xem trước không đồng bộ dữ liệu máy chủ".into());
@@ -2663,6 +2733,7 @@ pub(crate) async fn poll_get_detail(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -2692,9 +2763,9 @@ pub(crate) async fn poll_vote(
     thread_id: Option<String>,
     msg_id: Option<String>,
 ) -> Result<PollDto, String> {
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
     if !sess_snapshot.is_authenticated() {
         return Err("Chế độ xem trước không đồng bộ bình chọn máy chủ".into());
@@ -2710,6 +2781,7 @@ pub(crate) async fn poll_vote(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -2748,9 +2820,9 @@ pub(crate) async fn poll_add_options(
     if clean_opts.is_empty() {
         return Err("Lựa chọn mới không được để trống".into());
     }
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
     if !sess_snapshot.is_authenticated() {
         return Err("Chế độ xem trước không đồng bộ bình chọn máy chủ".into());
@@ -2773,6 +2845,7 @@ pub(crate) async fn poll_add_options(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -2801,9 +2874,9 @@ pub(crate) async fn poll_lock(
     poll_id: i64,
     msg_id: Option<String>,
 ) -> Result<PollDto, String> {
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
     if !sess_snapshot.is_authenticated() {
         return Err("Chế độ xem trước không đồng bộ bình chọn máy chủ".into());
@@ -2819,6 +2892,7 @@ pub(crate) async fn poll_lock(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -3277,6 +3351,7 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
                         &ctx.session,
                         Some(&ctx.ws_task),
                         &ctx.paths,
+                        Some(ctx.auth_epoch),
                         reason,
                         true,
                     )
@@ -3381,6 +3456,7 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
                             &ctx.session,
                             Some(&ctx.ws_task),
                             &ctx.paths,
+                            Some(ctx.auth_epoch),
                             reason,
                             true,
                         )
@@ -3409,6 +3485,7 @@ pub(crate) async fn messages_load(
     limit: Option<usize>,
     sync_remote: Option<bool>,
 ) -> Result<MessagesPageDto, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     let auth_epoch = state.account.current_epoch();
     let limit = limit.unwrap_or(50).clamp(1, 200);
     let reader = state.store_reader.read().await.clone();
@@ -3641,6 +3718,7 @@ pub(crate) async fn messages_load(
                                     &state.session,
                                     Some(&state.ws_task),
                                     &state.paths,
+                                    Some(auth_epoch),
                                     reason,
                                     true,
                                 )
@@ -3681,6 +3759,7 @@ pub(crate) async fn messages_load_around(
     thread_id: String,
     target_ts: i64,
 ) -> Result<MessagesAroundResult, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     let reader = state.store_reader.read().await.clone();
     let needs_dedupe = {
         let r = reader.clone();
@@ -3950,9 +4029,9 @@ pub(crate) async fn message_send_text(
         let ttl = store.get_thread_ttl(&thread_id).unwrap_or(0);
         (kind, ttl)
     };
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
 
     let msg = if sess_snapshot.is_authenticated() {
@@ -3972,7 +4051,7 @@ pub(crate) async fn message_send_text(
             Err(e) => {
                 if let Some(code) = expired_code(&e) {
                     let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
-                    clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, reason.clone(), true).await;
+                    clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, Some(auth_epoch), reason.clone(), true).await;
                     return Err(reason);
                 }
                 return Err(format!("Gửi tin nhắn thất bại: {e}"));
@@ -4079,9 +4158,9 @@ pub(crate) async fn message_send_quote(
         quoted_msg_type.as_deref(),
         quoted_attach_json.as_deref(),
     );
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
 
     let msg = if sess_snapshot.is_authenticated() {
@@ -4104,7 +4183,7 @@ pub(crate) async fn message_send_quote(
             Err(e) => {
                 if let Some(code) = expired_code(&e) {
                     let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
-                    clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, reason.clone(), true).await;
+                    clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, Some(auth_epoch), reason.clone(), true).await;
                     return Err(reason);
                 }
                 return Err(format!("Gửi trích dẫn thất bại: {e}"));
@@ -4305,9 +4384,9 @@ pub(crate) async fn message_forward(
         return Err("Không thể chuyển tiếp tin nhắn đã thu hồi".into());
     }
 
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
 
     if sess_snapshot.is_authenticated()
@@ -4337,6 +4416,7 @@ pub(crate) async fn message_forward(
                         &state.session,
                         Some(&state.ws_task),
                         &state.paths,
+                        Some(auth_epoch),
                         reason.clone(),
                         true,
                     )
@@ -4391,6 +4471,7 @@ pub(crate) async fn message_forward(
                                     &state.session,
                                     Some(&state.ws_task),
                                     &state.paths,
+                                    Some(auth_epoch),
                                     reason.clone(),
                                     true,
                                 )
@@ -4681,6 +4762,7 @@ pub(crate) async fn message_forward(
                         &state.session,
                         Some(&state.ws_task),
                         &state.paths,
+                        Some(auth_epoch),
                         reason.clone(),
                         true,
                     )
@@ -4788,6 +4870,7 @@ pub(crate) async fn message_forward(
                         &state.session,
                         Some(&state.ws_task),
                         &state.paths,
+                        Some(auth_epoch),
                         reason.clone(),
                         true,
                     )
@@ -4848,9 +4931,9 @@ pub(crate) async fn message_react(
             .unwrap_or(ThreadKind::Direct);
         (kind, msg)
     };
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
     let remove = msg.reactions.iter().any(|r| {
         r.me && (r.emoji == canonical_emoji
@@ -4888,7 +4971,7 @@ pub(crate) async fn message_react(
                 state.forget_pending_own_reaction(&msg.thread_id, &msg.msg_id, &canonical_emoji, remove);
                 if let Some(code) = expired_code(&e) {
                     let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
-                    clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, reason.clone(), true).await;
+                    clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, Some(auth_epoch), reason.clone(), true).await;
                     return Err(reason);
                 }
                 return Err(format!("Thả cảm xúc thất bại: {e}"));
@@ -4937,9 +5020,9 @@ pub(crate) async fn message_recall(
             .ok_or_else(|| "Không tìm thấy tin nhắn".to_string())?;
         (kind, msg)
     };
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
     if sess_snapshot.is_authenticated() {
         let max_undo_secs = sess_snapshot.sharefile_limits().effective_time_undomsg_secs();
@@ -4955,7 +5038,7 @@ pub(crate) async fn message_recall(
         if let Err(e) = messaging::recall_message(&sess_snapshot, &thread_id, kind, &msg).await {
             if let Some(code) = expired_code(&e) {
                 let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
-                clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, reason.clone(), true).await;
+                clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, Some(auth_epoch), reason.clone(), true).await;
                 return Err(reason);
             }
             return Err(format!("Thu hồi tin nhắn thất bại: {e}"));
@@ -5132,12 +5215,13 @@ pub(crate) async fn message_toggle_pin(
             .ok_or_else(|| "Không tìm thấy tin nhắn để ghim".to_string())?;
         (updated, kind)
     };
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
+        let ep = state.account.current_epoch();
         if sess.is_authenticated() {
-            Some(sess.clone_shallow())
+            (Some(sess.clone_shallow()), ep)
         } else {
-            None
+            (None, ep)
         }
     };
     if let Some(sess) = sess_snapshot {
@@ -5151,6 +5235,7 @@ pub(crate) async fn message_toggle_pin(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason,
                     true,
                 )
@@ -5203,9 +5288,9 @@ pub(crate) async fn messages_forward_batch(
     if src.is_recalled {
         return Err("Không thể chuyển tiếp tin nhắn đã thu hồi".into());
     }
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
     let mut sent = Vec::new();
     let mut succeeded_tids: HashSet<String> = HashSet::new();
@@ -5238,6 +5323,7 @@ pub(crate) async fn messages_forward_batch(
                                     &state.session,
                                     Some(&state.ws_task),
                                     &state.paths,
+                                    Some(auth_epoch),
                                     reason.clone(),
                                     true,
                                 )
@@ -5259,6 +5345,7 @@ pub(crate) async fn messages_forward_batch(
                         &state.session,
                         Some(&state.ws_task),
                         &state.paths,
+                        Some(auth_epoch),
                         reason.clone(),
                         true,
                     )
@@ -5314,9 +5401,9 @@ pub(crate) async fn contact_set_alias(
         return Err("Mã người dùng không hợp lệ".into());
     }
     let clean_alias = alias.trim().to_string();
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
     if sess_snapshot.is_authenticated() {
         let res = if clean_alias.is_empty() {
@@ -5334,6 +5421,7 @@ pub(crate) async fn contact_set_alias(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -5456,9 +5544,9 @@ pub(crate) async fn message_send_link(
         let ttl = store.get_thread_ttl(&thread_id).unwrap_or(0);
         (kind, ttl)
     };
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
     let msg = if sess_snapshot.is_authenticated() {
         match messaging::send_link_message_with_styles_and_ttl(
@@ -5485,6 +5573,7 @@ pub(crate) async fn message_send_link(
                         &state.session,
                         Some(&state.ws_task),
                         &state.paths,
+                        Some(auth_epoch),
                         reason.clone(),
                         true,
                     )
@@ -5584,9 +5673,9 @@ pub(crate) async fn message_tap_reaction(
             .unwrap_or(ThreadKind::Direct);
         (kind, msg)
     };
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
     if sess_snapshot.is_authenticated() {
         let client_id = messaging::next_reaction_client_id();
@@ -5626,6 +5715,7 @@ pub(crate) async fn message_tap_reaction(
                         &state.session,
                         Some(&state.ws_task),
                         &state.paths,
+                        Some(auth_epoch),
                         reason.clone(),
                         true,
                     )
@@ -5667,9 +5757,9 @@ pub(crate) async fn message_remove_reactions(
             .unwrap_or(ThreadKind::Direct);
         (kind, msg)
     };
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
     if sess_snapshot.is_authenticated() {
         let client_id = messaging::next_reaction_client_id();
@@ -5709,6 +5799,7 @@ pub(crate) async fn message_remove_reactions(
                         &state.session,
                         Some(&state.ws_task),
                         &state.paths,
+                        Some(auth_epoch),
                         reason.clone(),
                         true,
                     )
@@ -6318,6 +6409,7 @@ const STICKER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30
 async fn handle_sticker_session_expired(
     app: &AppHandle,
     state: &AppState,
+    expected_epoch: u64,
     err: &anyhow::Error,
 ) -> Option<String> {
     let code = expired_code(err)?;
@@ -6327,6 +6419,7 @@ async fn handle_sticker_session_expired(
         &state.session,
         Some(&state.ws_task),
         &state.paths,
+        Some(expected_epoch),
         reason.clone(),
         true,
     )
@@ -6365,7 +6458,7 @@ async fn load_personalized_ids_cached(
                 return Ok((ver, cates));
             }
             Err(err) => {
-                if let Some(reason) = handle_sticker_session_expired(app, state, &err).await {
+                if let Some(reason) = handle_sticker_session_expired(app, state, epoch, &err).await {
                     return Err(reason);
                 }
                 if force_refresh {
@@ -6421,7 +6514,7 @@ async fn load_pack_detail_inner(
         match stickers::fetch_sticker_category_detail(sess_snapshot, cate_id).await {
             Ok(c) => c,
             Err(err) => {
-                if let Some(reason) = handle_sticker_session_expired(app, state, &err).await {
+                if let Some(reason) = handle_sticker_session_expired(app, state, epoch, &err).await {
                     return Err(reason);
                 }
                 StickerCategoryDto {
@@ -6463,7 +6556,7 @@ async fn load_pack_detail_inner(
                 list
             }
             Err(err) => {
-                if let Some(reason) = handle_sticker_session_expired(app, state, &err).await {
+                if let Some(reason) = handle_sticker_session_expired(app, state, epoch, &err).await {
                     return Err(reason);
                 }
                 let fallback = {
@@ -6564,7 +6657,7 @@ pub(crate) async fn sticker_store_list(
                 list
             }
             Err(err) => {
-                if let Some(reason) = handle_sticker_session_expired(&app, &state, &err).await {
+                if let Some(reason) = handle_sticker_session_expired(&app, &state, epoch, &err).await {
                     return Err(reason);
                 }
                 if force {
@@ -6676,7 +6769,7 @@ pub(crate) async fn sticker_detail_get(
                 return Ok(item);
             }
             Err(err) => {
-                if let Some(reason) = handle_sticker_session_expired(&app, &state, &err).await {
+                if let Some(reason) = handle_sticker_session_expired(&app, &state, epoch, &err).await {
                     return Err(reason);
                 }
             }
@@ -6741,7 +6834,7 @@ pub(crate) async fn sticker_personalized_update(
             match stickers::fetch_personalized_sticker_list(&sess_snapshot).await {
                 Ok((v, _)) => v,
                 Err(err) => {
-                    if let Some(reason) = handle_sticker_session_expired(&app, &state, &err).await {
+                    if let Some(reason) = handle_sticker_session_expired(&app, &state, epoch, &err).await {
                         return Err(reason);
                     }
                     0
@@ -6753,7 +6846,7 @@ pub(crate) async fn sticker_personalized_update(
         {
             Ok(res) => res,
             Err(err) => {
-                if let Some(reason) = handle_sticker_session_expired(&app, &state, &err).await {
+                if let Some(reason) = handle_sticker_session_expired(&app, &state, epoch, &err).await {
                     return Err(reason);
                 }
                 return Err(err.to_string());
@@ -6822,7 +6915,7 @@ pub(crate) async fn stickers_search(
             Ok(items)
         }
         Err(err) => {
-            if let Some(reason) = handle_sticker_session_expired(&app, &state, &err).await {
+            if let Some(reason) = handle_sticker_session_expired(&app, &state, epoch, &err).await {
                 return Err(reason);
             }
             let fallback =
@@ -6887,7 +6980,7 @@ pub(crate) async fn stickers_suggest(
             })
         }
         Err(err) => {
-            if let Some(reason) = handle_sticker_session_expired(&app, &state, &err).await {
+            if let Some(reason) = handle_sticker_session_expired(&app, &state, epoch, &err).await {
                 return Err(reason);
             }
             let matched =
@@ -6930,9 +7023,9 @@ pub(crate) async fn message_send_sticker(
         let ttl = store.get_thread_ttl(&thread_id).unwrap_or(0);
         (kind, ttl)
     };
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
 
     let msg = if sess_snapshot.is_authenticated() {
@@ -6958,6 +7051,7 @@ pub(crate) async fn message_send_sticker(
                         &state.session,
                         Some(&state.ws_task),
                         &state.paths,
+                        Some(auth_epoch),
                         reason.clone(),
                         true,
                     )
@@ -7088,9 +7182,9 @@ pub(crate) async fn message_send_gif(
         let ttl = store.get_thread_ttl(&tid_trimmed).unwrap_or(0);
         (kind, ttl)
     };
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
 
     if !sess_snapshot.is_authenticated() {
@@ -7155,6 +7249,7 @@ pub(crate) async fn message_send_gif(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -7219,9 +7314,9 @@ pub(crate) async fn message_send_contact_card(
         let ttl = store.get_thread_ttl(&thread_id).unwrap_or(0);
         (kind, ttl)
     };
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
 
     let msg = if sess_snapshot.is_authenticated() {
@@ -7249,6 +7344,7 @@ pub(crate) async fn message_send_contact_card(
                         &state.session,
                         Some(&state.ws_task),
                         &state.paths,
+                        Some(auth_epoch),
                         reason.clone(),
                         true,
                     )
@@ -7398,6 +7494,7 @@ pub(crate) async fn search_global(
     state: State<'_, AppState>,
     request: SearchRequest,
 ) -> Result<Vec<SearchPreview>, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     let SearchRequest {
         query,
         limit,
@@ -7796,12 +7893,12 @@ pub(crate) async fn quick_messages_list(
                 items: Vec::new(),
             })
     };
-    let mut sess_snapshot = {
+    let (mut sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
         if !sess.is_authenticated() {
             return Ok(cached);
         }
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
 
     ensure_quick_message_host(&state, &mut sess_snapshot).await;
@@ -7831,6 +7928,7 @@ pub(crate) async fn quick_messages_list(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -7862,12 +7960,12 @@ pub(crate) async fn quick_message_create(
     let clean_title = quick_messages::validate_quick_message_body(&title, has_image)
         .map_err(|e| e.to_string())?;
 
-    let mut sess_snapshot = {
+    let (mut sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
         if !sess.is_authenticated() {
             return Err("Chưa đăng nhập".into());
         }
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
 
     {
@@ -7905,6 +8003,7 @@ pub(crate) async fn quick_message_create(
                         &state.session,
                         Some(&state.ws_task),
                         &state.paths,
+                        Some(auth_epoch),
                         reason.clone(),
                         true,
                     )
@@ -7936,6 +8035,7 @@ pub(crate) async fn quick_message_create(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -7970,12 +8070,12 @@ pub(crate) async fn quick_message_update(
     if item_id <= 0 {
         return Err("Mã mẫu tin nhắn nhanh không hợp lệ".into());
     }
-    let mut sess_snapshot = {
+    let (mut sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
         if !sess.is_authenticated() {
             return Err("Chưa đăng nhập".into());
         }
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
 
     let raw_image_path = image_path
@@ -8025,6 +8125,7 @@ pub(crate) async fn quick_message_update(
                         &state.session,
                         Some(&state.ws_task),
                         &state.paths,
+                        Some(auth_epoch),
                         reason.clone(),
                         true,
                     )
@@ -8057,6 +8158,7 @@ pub(crate) async fn quick_message_update(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -8088,12 +8190,12 @@ pub(crate) async fn quick_message_delete(
     if clean_ids.is_empty() {
         return Err("Chưa chọn mẫu tin nhắn nhanh cần xóa".into());
     }
-    let mut sess_snapshot = {
+    let (mut sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
         if !sess.is_authenticated() {
             return Err("Chưa đăng nhập".into());
         }
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
 
     ensure_quick_message_host(&state, &mut sess_snapshot).await;
@@ -8111,6 +8213,7 @@ pub(crate) async fn quick_message_delete(
                         &state.session,
                         Some(&state.ws_task),
                         &state.paths,
+                        Some(auth_epoch),
                         reason.clone(),
                         true,
                     )
@@ -8145,12 +8248,12 @@ pub(crate) async fn autodelete_get_convers(
         let store = state.store.lock().await;
         store.list_thread_ttls().unwrap_or_default()
     };
-    let sess_snapshot = {
+    let (sess_snapshot, auth_epoch) = {
         let sess = state.session.lock().await;
         if !sess.is_authenticated() {
             return Ok(cached);
         }
-        sess.clone_shallow()
+        (sess.clone_shallow(), state.account.current_epoch())
     };
 
     let force = force_refresh.unwrap_or(false);
@@ -8202,6 +8305,7 @@ pub(crate) async fn autodelete_get_convers(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -8229,12 +8333,16 @@ pub(crate) async fn thread_set_ttl(
         return Err("Mã hội thoại không hợp lệ".into());
     }
 
-    let (sess_snapshot, send2me_id) = {
+    let (sess_snapshot, send2me_id, auth_epoch) = {
         let sess = state.session.lock().await;
         if !sess.is_authenticated() {
             return Err("Chưa đăng nhập".into());
         }
-        (sess.clone_shallow(), sess.profile.send2me_id.clone())
+        (
+            sess.clone_shallow(),
+            sess.profile.send2me_id.clone(),
+            state.account.current_epoch(),
+        )
     };
 
     let existing_thread = {
@@ -8265,6 +8373,7 @@ pub(crate) async fn thread_set_ttl(
                 &state.session,
                 Some(&state.ws_task),
                 &state.paths,
+                Some(auth_epoch),
                 reason.clone(),
                 true,
             )
@@ -8432,6 +8541,7 @@ pub(crate) fn validate_and_normalize_bank_accounts(
 pub(crate) async fn bank_accounts_list(
     state: State<'_, AppState>,
 ) -> Result<Vec<BankAccountItemDto>, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     let store = state.store.lock().await;
     let raw = store
         .get_meta_string(BANK_ACCOUNTS_META_KEY)

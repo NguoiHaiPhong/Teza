@@ -1255,6 +1255,47 @@ impl MessageStore {
         Self::upsert_thread_profile_meta_on_conn(&self.conn, &self.cipher, thread_id, title, avatar)
     }
 
+    pub fn set_group_thread_title(&self, group_id: &str, new_title: &str) -> Result<bool> {
+        let clean_title = new_title.trim();
+        let raw_gid = group_id.trim();
+        if raw_gid.is_empty() || clean_title.is_empty() {
+            return Ok(false);
+        }
+        let bare = raw_gid
+            .strip_prefix("group_")
+            .or_else(|| raw_gid.strip_prefix('g'))
+            .unwrap_or(raw_gid);
+        let candidates = [bare.to_string(), format!("g{bare}"), raw_gid.to_string()];
+        let mut updated = false;
+        let mut seen = std::collections::HashSet::new();
+        for tid in candidates {
+            if tid.is_empty() || !seen.insert(tid.clone()) {
+                continue;
+            }
+            let exists: bool = self
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?1)",
+                    params![&tid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !exists {
+                continue;
+            }
+            let aad = thread_aad(&tid);
+            let enc_title = self.cipher.encrypt_str(&aad, clean_title)?;
+            let rows = self.conn.execute(
+                "UPDATE threads SET title = ?2, title_norm = '', original_name = ?2 WHERE id = ?1",
+                params![&tid, enc_title],
+            )?;
+            if rows > 0 {
+                updated = true;
+            }
+        }
+        Ok(updated)
+    }
+
     pub fn upsert_thread_profiles_batch(
         &mut self,
         items: &[(String, String, String)],

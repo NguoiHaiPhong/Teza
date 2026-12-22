@@ -219,6 +219,8 @@ export default function AndroidAdbMediaSyncCard({ onSyncCompleted }: Props) {
     }
   };
 
+  const scanSeqRef = useRef(0);
+
   const runScan = async (
     nextScopeDays: number | null,
     nextThreadId: string,
@@ -227,12 +229,14 @@ export default function AndroidAdbMediaSyncCard({ onSyncCompleted }: Props) {
     nextFiles: boolean,
     forceRescan: boolean,
   ) => {
-    if (!activeDevice || !deviceReady || scanning || isSyncing) return;
+    if (!activeDevice || !deviceReady || isSyncing) return;
+    const reqSeq = ++scanSeqRef.current;
+    const targetSerial = activeDevice.serial;
     setScanning(true);
     setErrorMsg(null);
     try {
       const summary = await bridge.phoneSyncAdbScan({
-        serial: activeDevice.serial,
+        serial: targetSerial,
         scope_days: nextScopeDays,
         thread_id: nextThreadId || null,
         include_photos: nextPhotos,
@@ -240,18 +244,18 @@ export default function AndroidAdbMediaSyncCard({ onSyncCompleted }: Props) {
         include_files: nextFiles,
         force_rescan: forceRescan,
       });
-      if (mountedRef.current) {
+      if (mountedRef.current && scanSeqRef.current === reqSeq) {
         setScanSummary(summary);
         if (!nextThreadId) {
           setAvailableThreads(summary.top_threads);
         }
       }
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && scanSeqRef.current === reqSeq) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && scanSeqRef.current === reqSeq) {
         setScanning(false);
       }
     }

@@ -2,6 +2,21 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.39] - 2026-12-22
+
+### Tăng cường bảo mật & toàn vẹn dữ liệu (Audit 3 đợt)
+- **Bảo vệ truyền tệp mạng LAN (LAN Share):** Chặn lỗ hổng ghi tệp/chèn đường dẫn từ mã tệp không hợp lệ (`file_meta.id`), tắt chuyển hướng HTTP tự động chống SSRF, ràng buộc danh sách tệp/thư mục đã chọn qua hộp thoại hệ thống và khóa thao tác khi ứng dụng đang khóa mật khẩu.
+- **Giữ nguyên Mark-of-the-Web cho Excel chứa Macro & khóa mật khẩu chặt chẽ hơn:** Bắt buộc gắn `:Zone.Identifier` cho mọi định dạng Excel có thể chứa macro (`.xls`, `.xlsm`, `.xlsb`, `.xltm`, `.xlam`), đổi `teza-media://` sang `cache-control: no-store` để không lưu đệm media rõ lên đĩa, ẩn MiniApp nhúng & đóng popup thông báo khi khóa mật khẩu, dừng sạch LAN Share/beacon khi đăng xuất hoặc hết phiên.
+- **Ẩn danh nhật ký lỗi chuẩn hơn & toàn vẹn SQLite:** Chặn rò rỉ chuỗi mật khẩu/JSON có dấu ngoặc và đường dẫn tên người dùng có khoảng trắng trong `error_log.rs`, sửa nút Xóa log hoạt động cả khi tắt ghi log; lưu `msg_ts` riêng trong `gdrive_deleted_messages` để xóa/hết hạn tin cũ không làm tụt preview hay mất số chưa đọc của tin mới, giữ nguyên `ts` & người gửi trong chỉ mục tìm kiếm `messages_fts`, và thêm bảo vệ `account_epoch` chống đăng xuất nhầm khi chuyển tài khoản.
+
+### Hoàn thiện giao diện Chat Cá nhân (1-1) & Hội thoại Nhóm
+- **Thực thi quyền nhóm ngay trên khung soạn tin:** Hiển thị thanh thông báo khóa khi nhóm bật *"Chỉ trưởng/phó nhóm gửi tin"* (`lock_send_msg`), ẩn nút tạo bình chọn khi khóa bình chọn (`lock_create_poll`) và kiểm tra quyền khi ghim tin (`lock_create_post`).
+- **Đồng nhất Tên gợi nhớ (`alias`) & thao tác nhóm:** Áp dụng đồng nhất tên gợi nhớ cho Album ảnh, Luồng trả lời (`ReplyThreadPanel`), bộ lọc tin đã ghim và trích dẫn ngoài trang; bổ sung quyền **Xóa với mọi người** cho trưởng/phó nhóm trên Album ảnh, tự lật thanh thả cảm xúc khi ở sát mép trên, cho phép nhấn avatar nhóm để mở thông tin nhóm, nén header gọn hơn ở cửa sổ hẹp, bật chỉ báo cùng mạng LAN cho nhóm và cập nhật trạng thái online theo phút trong Ngăn thông tin.
+
+### Ổn định `Teza Media Viewer`, Unread/Scroll, Đồng bộ ADB 8 luồng & CI
+- **Media Viewer độc lập & danh sách tin chưa đọc:** Sửa tranh chấp sự kiện khi đóng/mở nhanh tránh phát tiếng video ẩn, đồng bộ theme tối/cỡ chữ trên cửa sổ ảnh độc lập, bỏ qua bộ đệm trang cũ khi có tin chưa đọc mới hơn để không bỏ sót vạch chưa đọc, sửa lỗi nháp tên gợi nhớ khi chuyển nhanh giữa 2 hồ sơ người dùng và bịt các race `mark_read`.
+- **Đồng bộ ADB 8 luồng, LAN Share & quy trình phát hành:** Quản lý toàn bộ luồng tải/ghi ADB bằng `JoinSet` để hủy sạch tức thì khi dừng, kiểm tra phiên tài khoản trước khi commit SQLite, tự fallback `sync:RECV` khi luồng `tar` chỉ trích xuất một phần, cache IP LAN giảm gọi DNS lặp, chặn chạy trùng tắt dịch vụ lúc thoát ứng dụng, hỗ trợ đổi tên nhóm thuần số, cập nhật trạng thái offline bạn bè chuẩn xác hơn và tối ưu workflow `release.yml`.
+
 ## [0.14.38] - 2026-12-22
 
 ### Cửa sổ xem ảnh & video độc lập (`Teza Media Viewer`)

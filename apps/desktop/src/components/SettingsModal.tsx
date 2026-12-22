@@ -1163,7 +1163,7 @@ export function SettingsModal({
     value: number,
   ) => {
     if (!authed || !zaloPrivacy || zaloPrivacySavingKeys[key]) return;
-    const prevSnapshot = zaloPrivacy;
+    const prevKeyVal = zaloPrivacy[key];
     setZaloPrivacyError(null);
     setZaloPrivacy((cur) =>
       cur
@@ -1178,7 +1178,18 @@ export function SettingsModal({
     try {
       const updated = await bridge.privacySettingsUpdate(key, value);
       if (!mountedRef.current) return;
-      setZaloPrivacy(updated);
+      setZaloPrivacy((cur) => {
+        if (!cur) return updated;
+        return {
+          ...cur,
+          [key]: updated[key] ?? value,
+          raw: {
+            ...updated.raw,
+            ...cur.raw,
+            [key]: updated.raw?.[key] ?? value,
+          },
+        };
+      });
       setZaloPrivacySavedKey(key);
       if (zaloPrivacySavedTimerRef.current !== null) {
         window.clearTimeout(zaloPrivacySavedTimerRef.current);
@@ -1189,7 +1200,15 @@ export function SettingsModal({
       }, 1800);
     } catch (err) {
       if (!mountedRef.current) return;
-      setZaloPrivacy(prevSnapshot);
+      setZaloPrivacy((cur) =>
+        cur
+          ? {
+              ...cur,
+              [key]: prevKeyVal,
+              raw: { ...cur.raw, [key]: prevKeyVal },
+            }
+          : cur,
+      );
       setZaloPrivacyError(
         String(err).replace(/^Error:\s*/i, "").trim() || t("zaloPrivacyLoadError"),
       );
@@ -1818,6 +1837,14 @@ export function SettingsModal({
                   aiDirtyRef.current = false;
                   localApiDirtyRef.current = false;
                   localApiHasUnsavedSecretRef.current = false;
+                  setRelayEnabled(relayCfg?.enabled ?? false);
+                  setRelayMode(relayCfg?.mode ?? "socks5");
+                  setRelayHost(relayCfg?.host ?? "");
+                  setRelayPort(String(relayCfg?.port || 1088));
+                  setRelayUser(relayCfg?.username ?? "");
+                  setRelayPassword("");
+                  setClearRelayPw(false);
+                  setRouteMedia(relayCfg?.route_webview_media ?? true);
                   if (action.kind === "close") {
                     onClose();
                   } else if (action.kind === "open-ai-chat") {

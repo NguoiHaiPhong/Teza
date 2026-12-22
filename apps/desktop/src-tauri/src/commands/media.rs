@@ -804,17 +804,34 @@ pub(crate) fn validate_approved_attachment_path(
         })
 }
 
-pub(crate) fn is_excel_workbook_ext(path: &Path) -> bool {
+pub(crate) fn validate_approved_attachment_or_dir_path(
+    list: &VecDeque<PathBuf>,
+    candidate: &Path,
+) -> Result<PathBuf, String> {
+    let canonical = std::fs::canonicalize(candidate).map_err(|_| {
+        "Tệp hoặc thư mục không nằm trong danh sách đã chọn trong phiên này".to_string()
+    })?;
+    if list
+        .iter()
+        .any(|p| *p == canonical || (p.is_dir() && canonical.starts_with(p)))
+    {
+        Ok(canonical)
+    } else {
+        Err("Tệp hoặc thư mục không nằm trong danh sách đã chọn trong phiên này".to_string())
+    }
+}
+
+pub(crate) fn is_macro_free_excel_ext(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
     let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
-    lower.starts_with("xls") || matches!(lower.as_str(), "xlt" | "xltx" | "xltm" | "xla" | "xlam")
+    matches!(lower.as_str(), "xlsx" | "xltx")
 }
 
 #[cfg(target_os = "windows")]
 pub(crate) fn should_apply_mark_of_the_web(path: &Path) -> bool {
-    !is_excel_workbook_ext(path)
+    !is_macro_free_excel_ext(path)
 }
 
 #[cfg(target_os = "windows")]
@@ -1702,7 +1719,7 @@ pub(crate) async fn open_saved_file(state: State<'_, AppState>, path: String) ->
     };
     tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
-        if is_excel_workbook_ext(&canonical) {
+        if is_macro_free_excel_ext(&canonical) {
             let _ = std::fs::remove_file(mark_of_the_web_ads_path(&canonical));
         }
         file_dialog::open_local_file(&canonical)
@@ -1782,7 +1799,7 @@ pub(crate) async fn open_message_saved_file(
             file_dialog::reveal_local_file(&open_target)
         } else {
             #[cfg(target_os = "windows")]
-            if is_excel_workbook_ext(&open_target) {
+            if is_macro_free_excel_ext(&open_target) {
                 let _ = std::fs::remove_file(mark_of_the_web_ads_path(&open_target));
             }
             file_dialog::open_local_file(&open_target)
@@ -2328,6 +2345,7 @@ pub(crate) async fn dispatch_file_companion_caption(
     if msg_type != "chat.file" || clean.is_empty() || !sess_snapshot.is_authenticated() {
         return Ok(());
     }
+    let auth_epoch = state.account.current_epoch();
     match messaging::send_text(sess_snapshot, thread_id, kind, clean).await {
         Ok(caption_msg) => {
             let _ = persist_and_emit_sent_message(app, state, caption_msg).await;
@@ -2343,6 +2361,7 @@ pub(crate) async fn dispatch_file_companion_caption(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -2595,6 +2614,7 @@ pub(crate) async fn message_send_attachment_path(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -3058,6 +3078,7 @@ pub(crate) async fn message_send_video(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -3495,6 +3516,7 @@ pub(crate) async fn message_send_voice(
                         &state.session,
                         Some(&state.ws_task),
                         &state.paths,
+                        Some(auth_epoch),
                         reason.clone(),
                         true,
                     )
@@ -3916,6 +3938,7 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -4451,6 +4474,7 @@ pub(crate) async fn raw_attachment_stage_send(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -5403,7 +5427,7 @@ pub(crate) fn build_media_success_response(
         .header("content-length", content_length.to_string())
         .header("x-content-type-options", "nosniff")
         .header("content-security-policy", "default-src 'none'; sandbox")
-        .header("cache-control", "private, max-age=86400");
+        .header("cache-control", "no-store");
     if let Some(cr) = content_range {
         builder = builder.header("content-range", cr);
     }
@@ -5740,6 +5764,20 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
     };
 
     let state = ctx.app_handle().state::<AppState>();
+    if state.passcode_locked.load(Ordering::Acquire) {
+        let mut resp = build_media_error_response(
+            403,
+            "Locked",
+            cors_origin.as_deref(),
+            None,
+        );
+        resp.headers_mut().insert(
+            tauri::http::header::CACHE_CONTROL,
+            tauri::http::HeaderValue::from_static("no-store"),
+        );
+        responder.respond(resp);
+        return;
+    }
     if params.token.is_empty()
         || !constant_time_eq(
             params.token.as_bytes(),
@@ -6930,5 +6968,24 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'demo.mp4':
         assert!(!should_auto_ingest_outgoing_attachment(
             MEDIA_VAULT_AUTO_INGEST_MAX_BYTES + 1
         ));
+
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(should_apply_mark_of_the_web(Path::new("report.xlsm")));
+            assert!(should_apply_mark_of_the_web(Path::new("report.xlsb")));
+            assert!(should_apply_mark_of_the_web(Path::new("report.xls")));
+            assert!(should_apply_mark_of_the_web(Path::new("template.xltm")));
+            assert!(should_apply_mark_of_the_web(Path::new("addin.xlam")));
+            assert!(should_apply_mark_of_the_web(Path::new("setup.exe")));
+            assert!(!should_apply_mark_of_the_web(Path::new("plain.xlsx")));
+            assert!(!should_apply_mark_of_the_web(Path::new("plain.xltx")));
+        }
     }
 }

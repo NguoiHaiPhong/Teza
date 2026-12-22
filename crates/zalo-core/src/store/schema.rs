@@ -144,6 +144,7 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
             msg_id TEXT NOT NULL,
             deleted_ts INTEGER NOT NULL,
             local_mutation_ts INTEGER NOT NULL DEFAULT 0,
+            msg_ts INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (thread_id, msg_id)
         );
         CREATE INDEX IF NOT EXISTS main.idx_gdrive_deleted_messages_mut
@@ -487,6 +488,13 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
     ensure_column_on_conn(conn, "main", "threads", "is_hidden", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column_on_conn(conn, "main", "threads", "is_low_priority", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column_on_conn(conn, "main", "threads", "ttl_ms", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column_on_conn(
+        conn,
+        "main",
+        "gdrive_deleted_messages",
+        "msg_ts",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     ensure_column_on_conn(conn, "hist", "messages", "cli_msg_id", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column_on_conn(conn, "hist", "messages", "reaction_actors_json", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column_on_conn(conn, "hist", "messages", "updated_ts", "INTEGER NOT NULL DEFAULT 0")?;
@@ -881,12 +889,17 @@ impl MessageStore {
                 } else {
                     "0"
                 };
+                let msg_ts_col = if legacy_has_col(&legacy_conn, "gdrive_deleted_messages", "msg_ts")? {
+                    "msg_ts"
+                } else {
+                    "0"
+                };
                 let mut stmt = legacy_conn.prepare(&format!(
-                    "SELECT thread_id, msg_id, deleted_ts, {mut_col} FROM gdrive_deleted_messages"
+                    "SELECT thread_id, msg_id, deleted_ts, {mut_col}, {msg_ts_col} FROM gdrive_deleted_messages"
                 ))?;
                 let mut rows = stmt.query([])?;
                 let mut ins = tx.prepare(
-                    "INSERT OR REPLACE INTO main.gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts) VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT OR REPLACE INTO main.gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts, msg_ts) VALUES (?1, ?2, ?3, ?4, ?5)",
                 )?;
                 while let Some(r) = rows.next()? {
                     ins.execute(params![
@@ -894,6 +907,7 @@ impl MessageStore {
                         r.get::<_, String>(1)?,
                         r.get::<_, i64>(2)?,
                         r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
                     ])?;
                 }
             }

@@ -1729,13 +1729,26 @@ impl MessageStore {
             if tid.is_empty() || mid.is_empty() {
                 continue;
             }
+            let local_msg_ts: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(ts, 0) FROM messages WHERE thread_id = ?1 AND msg_id = ?2 LIMIT 1",
+                    params![tid, mid],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let norm_local_msg_ts = normalize_ts_ms(local_msg_ts);
             let del_ts = normalize_ts_ms(dm.deleted_ts);
             tx.execute(
-                "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts)
-                 VALUES (?1, ?2, ?3, 0)
+                "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts, msg_ts)
+                 VALUES (?1, ?2, ?3, 0, ?4)
                  ON CONFLICT(thread_id, msg_id) DO UPDATE SET
-                     deleted_ts = MAX(gdrive_deleted_messages.deleted_ts, excluded.deleted_ts)",
-                params![tid, mid, del_ts],
+                     deleted_ts = MAX(gdrive_deleted_messages.deleted_ts, excluded.deleted_ts),
+                     msg_ts = CASE
+                         WHEN excluded.msg_ts > 0 THEN excluded.msg_ts
+                         ELSE gdrive_deleted_messages.msg_ts
+                     END",
+                params![tid, mid, del_ts, norm_local_msg_ts],
             )?;
             let orphans = Self::cleanup_orphaned_media_for_msg_in_tx(
                 &tx,
@@ -2721,7 +2734,7 @@ impl MessageStore {
                 .query_row(
                     "SELECT CASE
                          WHEN t.last_ts > COALESCE((SELECT MAX(m.ts) FROM messages m WHERE m.thread_id = t.id), 0)
-                          AND COALESCE((SELECT MAX(d.deleted_ts) FROM gdrive_deleted_messages d WHERE d.thread_id = t.id), 0) >= t.last_ts
+                          AND COALESCE((SELECT MAX(CASE WHEN d.msg_ts > 0 THEN d.msg_ts ELSE d.deleted_ts END) FROM gdrive_deleted_messages d WHERE d.thread_id = t.id), 0) >= t.last_ts
                          THEN 1 ELSE 0
                      END
                      FROM threads t WHERE t.id = ?1 LIMIT 1",

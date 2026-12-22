@@ -14,16 +14,22 @@ import {
 
 export interface QuickVietQrModalProps {
   transfer: DetectedBankTransfer | null;
+  isLocked?: boolean;
   onClose: () => void;
 }
 
-export function QuickVietQrModal({ transfer, onClose }: QuickVietQrModalProps) {
+export function QuickVietQrModal({
+  transfer,
+  isLocked = false,
+  onClose,
+}: QuickVietQrModalProps) {
   const { t } = useI18n();
   const [amountInput, setAmountInput] = useState("");
   const [memoInput, setMemoInput] = useState("");
   const [copiedAcct, setCopiedAcct] = useState(false);
   const [copiedQrImg, setCopiedQrImg] = useState(false);
   const [busyImg, setBusyImg] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!transfer) return;
@@ -34,7 +40,7 @@ export function QuickVietQrModal({ transfer, onClose }: QuickVietQrModalProps) {
   }, [transfer]);
 
   useEffect(() => {
-    if (!transfer) return;
+    if (!transfer || isLocked) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -44,9 +50,14 @@ export function QuickVietQrModal({ transfer, onClose }: QuickVietQrModalProps) {
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [transfer, onClose]);
+  }, [transfer, isLocked, onClose]);
 
-  const parsedAmount = useMemo(() => parseVndAmountInput(amountInput), [amountInput]);
+  const rawAmountDigits = useMemo(() => amountInput.replace(/\D/g, ""), [amountInput]);
+  const amountTooLarge = rawAmountDigits.length > 12;
+  const parsedAmount = useMemo(
+    () => (amountTooLarge ? undefined : parseVndAmountInput(amountInput)),
+    [amountInput, amountTooLarge],
+  );
 
   const qrDataUri = useMemo(() => {
     if (!transfer) return "";
@@ -64,7 +75,7 @@ export function QuickVietQrModal({ transfer, onClose }: QuickVietQrModalProps) {
     }
   }, [transfer, parsedAmount, memoInput]);
 
-  if (!transfer) return null;
+  if (!transfer || isLocked) return null;
 
   const handleCopyAccount = () => {
     void copyTextReliable(transfer.accountNumber)
@@ -78,6 +89,7 @@ export function QuickVietQrModal({ transfer, onClose }: QuickVietQrModalProps) {
   const handleCopyQrImage = async () => {
     if (busyImg) return;
     setBusyImg(true);
+    setActionError(null);
     try {
       const { file } = await renderVietQrCardToFile({
         bankBin: transfer.bank.bin,
@@ -98,7 +110,8 @@ export function QuickVietQrModal({ transfer, onClose }: QuickVietQrModalProps) {
       }
       setCopiedQrImg(true);
       window.setTimeout(() => setCopiedQrImg(false), 1800);
-    } catch {
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyImg(false);
     }
@@ -107,6 +120,7 @@ export function QuickVietQrModal({ transfer, onClose }: QuickVietQrModalProps) {
   const handleDownloadQrImage = async () => {
     if (busyImg) return;
     setBusyImg(true);
+    setActionError(null);
     try {
       const { file } = await renderVietQrCardToFile({
         bankBin: transfer.bank.bin,
@@ -127,7 +141,8 @@ export function QuickVietQrModal({ transfer, onClose }: QuickVietQrModalProps) {
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-    } catch {
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyImg(false);
     }
@@ -243,10 +258,20 @@ export function QuickVietQrModal({ transfer, onClose }: QuickVietQrModalProps) {
                 className="w-full rounded-xl px-3 py-1.5 text-xs outline-none"
                 style={{
                   background: "var(--bg-surface)",
-                  border: "1px solid var(--border-subtle)",
+                  border: `1px solid ${amountTooLarge ? "var(--danger-text)" : "var(--border-subtle)"}`,
                   color: "var(--text-primary)",
                 }}
               />
+              {amountTooLarge && (
+                <div className="text-[11px]" style={{ color: "var(--danger-text)" }}>
+                  VietQR: tối đa 12 chữ số (đang tạo mã QR không kèm số tiền)
+                </div>
+              )}
+              {actionError && (
+                <div className="text-[11px]" style={{ color: "var(--danger-text)" }}>
+                  {actionError}
+                </div>
+              )}
             </label>
 
             <label className="block space-y-1">
@@ -262,10 +287,20 @@ export function QuickVietQrModal({ transfer, onClose }: QuickVietQrModalProps) {
                 className="w-full rounded-xl px-3 py-1.5 text-xs outline-none"
                 style={{
                   background: "var(--bg-surface)",
-                  border: "1px solid var(--border-subtle)",
+                  border: `1px solid ${amountTooLarge ? "var(--danger-text)" : "var(--border-subtle)"}`,
                   color: "var(--text-primary)",
                 }}
               />
+              {amountTooLarge && (
+                <div className="text-[11px]" style={{ color: "var(--danger-text)" }}>
+                  VietQR: tối đa 12 chữ số (đang tạo mã QR không kèm số tiền)
+                </div>
+              )}
+              {actionError && (
+                <div className="text-[11px]" style={{ color: "var(--danger-text)" }}>
+                  {actionError}
+                </div>
+              )}
             </label>
           </div>
 

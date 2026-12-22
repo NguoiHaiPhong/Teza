@@ -172,6 +172,23 @@ interface Props {
   onOpenStickerPack?: (cateId: number) => void;
   onOpenStickerStore?: (cateId?: number | null) => void;
   aliasByUid?: ReadonlyMap<string, string>;
+  peerId?: string;
+  peerTitle?: string;
+  peerAvatar?: string;
+  contactCardCandidates?: ReadonlyArray<{
+    userId: string;
+    displayName: string;
+    avatar: string;
+    phone?: string;
+  }>;
+  onOpenContactCardChat?: (contact: {
+    userId: string;
+    displayName: string;
+    avatar?: string;
+  }) => void;
+  onOpenGroupInviteLink?: (url: string) => void;
+  onStartVoiceCall?: (partnerId: string, partnerName?: string) => void;
+  sendLockedReason?: string | null;
   onOpenQuickVietQr?: (transfer: DetectedBankTransfer) => void;
   onRtfExpandedChange?: (open: boolean) => void;
   onError: (err: unknown) => void;
@@ -261,6 +278,14 @@ export function ReplyThreadPanel({
   onOpenStickerPack,
   onOpenStickerStore,
   aliasByUid,
+  peerId,
+  peerTitle,
+  peerAvatar,
+  contactCardCandidates,
+  onOpenContactCardChat,
+  onOpenGroupInviteLink,
+  onStartVoiceCall,
+  sendLockedReason = null,
   onOpenQuickVietQr,
   onRtfExpandedChange,
   onLookupPhone,
@@ -275,6 +300,10 @@ export function ReplyThreadPanel({
   const listBottomRef = useRef<HTMLDivElement | null>(null);
   const prevCountRef = useRef(replies.length);
   const highlightTimerRef = useRef<number | null>(null);
+
+  const resolveSenderDisplay = (m: MessageDto): string =>
+    (!m.is_outgoing && m.sender_id ? aliasByUid?.get(m.sender_id)?.trim() : "") ||
+    m.sender_name;
 
   const replyById = useMemo(() => {
     const map = new Map<string, MessageDto>();
@@ -565,7 +594,7 @@ export function ReplyThreadPanel({
                 className="font-semibold hover:underline"
                 style={{ color: "var(--accent)" }}
               >
-                {rootMessage.sender_name}
+                {resolveSenderDisplay(rootMessage)}
               </button>
               <span style={{ color: "var(--text-secondary)" }}>{t("rootMsgLabel")}</span>
             </div>
@@ -700,6 +729,13 @@ export function ReplyThreadPanel({
                   onUnblockSticker={onUnblockSticker}
                   onOpenStickerPack={onOpenStickerPack}
                   aliasByUid={aliasByUid}
+                  peerId={peerId}
+                  peerTitle={peerTitle}
+                  peerAvatar={peerAvatar}
+                  contactCardCandidates={contactCardCandidates}
+                  onOpenContactCardChat={onOpenContactCardChat}
+                  onOpenGroupInviteLink={onOpenGroupInviteLink}
+                  onStartVoiceCall={onStartVoiceCall}
                   onOpenQuickVietQr={onOpenQuickVietQr}
                 />
               </div>
@@ -709,90 +745,111 @@ export function ReplyThreadPanel({
         <div ref={listBottomRef} />
       </div>
 
-      <Composer
-        threadKey={`${rootMessage.thread_id}:thread:${rootMessage.msg_id}`}
-        replyTo={
-          effectiveReplyTarget.msg_id !== rootMessage.msg_id ? effectiveReplyTarget : null
-        }
-        focusSignal={replyFocusSeq}
-        draft={draft}
-        onDraftChange={onDraftChange}
-        pendingAttachments={pendingAttachments}
-        onAddPendingAttachments={onAddPendingAttachments}
-        onRemovePendingAttachment={onRemovePendingAttachment}
-        onClearPendingAttachments={onClearPendingAttachments}
-        onCaptureScreen={onCaptureScreen}
-        capturingScreen={capturingScreen}
-        captureHideHotkey={captureHideHotkey}
-        captureIncludeHotkey={captureIncludeHotkey}
-        onEditPendingImage={onEditPendingImage}
-        shareFileLimits={shareFileLimits}
-        activeUploads={activeUploads}
-        onCancelUpload={onCancelUpload}
-        draftTranslateConfig={draftTranslateConfig}
-        onOpenTranslateSettings={onOpenTranslateSettings}
-        onOpenAiSettings={onOpenAiSettings}
-        mentionMembers={mentionMembers}
-        onSendSticker={
-          onSendThreadSticker
-            ? async (sticker) => {
-                const targetRootId = rootMessage.msg_id;
-                await onSendThreadSticker(sticker, effectiveReplyTarget.msg_id);
-                if (rootMsgIdRef.current === targetRootId) {
-                  setReplyTarget(rootMessageRef.current);
+      {sendLockedReason ? (
+        <div
+          data-testid="reply-thread-send-locked-banner"
+          className="flex shrink-0 items-center justify-center px-4 py-3 text-center text-[13px] font-medium"
+          style={{
+            background: "var(--bg-sidebar)",
+            borderTop: "1px solid var(--border-subtle)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          {sendLockedReason}
+        </div>
+      ) : (
+        <Composer
+          threadKey={`${rootMessage.thread_id}:thread:${rootMessage.msg_id}`}
+          replyTo={
+            effectiveReplyTarget.msg_id !== rootMessage.msg_id
+              ? {
+                  ...effectiveReplyTarget,
+                  sender_name: resolveSenderDisplay(effectiveReplyTarget),
                 }
-              }
-            : onSendSticker
-        }
-        onOpenStickerStore={onOpenStickerStore}
-        onSendGif={
-          onSendGif
-            ? async (gif) => {
-                const targetRootId = rootMessage.msg_id;
-                await onSendGif(gif, { rootMsgId: effectiveReplyTarget.msg_id });
-                if (rootMsgIdRef.current === targetRootId) {
-                  setReplyTarget(rootMessageRef.current);
+              : null
+          }
+          focusSignal={replyFocusSeq}
+          draft={draft}
+          onDraftChange={onDraftChange}
+          pendingAttachments={pendingAttachments}
+          onAddPendingAttachments={onAddPendingAttachments}
+          onRemovePendingAttachment={onRemovePendingAttachment}
+          onClearPendingAttachments={onClearPendingAttachments}
+          onCaptureScreen={onCaptureScreen}
+          capturingScreen={capturingScreen}
+          captureHideHotkey={captureHideHotkey}
+          captureIncludeHotkey={captureIncludeHotkey}
+          onEditPendingImage={onEditPendingImage}
+          shareFileLimits={shareFileLimits}
+          activeUploads={activeUploads}
+          onCancelUpload={onCancelUpload}
+          draftTranslateConfig={draftTranslateConfig}
+          onOpenTranslateSettings={onOpenTranslateSettings}
+          onOpenAiSettings={onOpenAiSettings}
+          mentionMembers={mentionMembers}
+          onSendSticker={
+            onSendThreadSticker
+              ? async (sticker) => {
+                  const targetRootId = rootMessage.msg_id;
+                  await onSendThreadSticker(sticker, effectiveReplyTarget.msg_id);
+                  if (rootMsgIdRef.current === targetRootId) {
+                    setReplyTarget(rootMessageRef.current);
+                  }
                 }
-              }
-            : undefined
-        }
-        onSendVoice={onSendVoice}
-        quickMessages={quickMessages}
-        onSendLink={onSendLink}
-        onCancelReply={() => setReplyTarget(rootMessage)}
-        onSendText={async (text, mentions, urgency, textStyles) => {
-          const targetRootId = rootMessage.msg_id;
-          const ok = await onSendThreadReply(
-            text,
-            effectiveReplyTarget,
-            mentions,
-            urgency,
-            textStyles,
-          );
-          if (ok !== false && rootMsgIdRef.current === targetRootId) {
-            setReplyTarget(rootMessageRef.current);
+              : onSendSticker
           }
-          return ok;
-        }}
-        onSendAttachment={async (att, cap, album) => {
-          const targetRootId = rootMessage.msg_id;
-          const ok = await onSendThreadAttachment(att, cap, effectiveReplyTarget.msg_id, album);
-          if (ok !== false && rootMsgIdRef.current === targetRootId) {
-            setReplyTarget(rootMessageRef.current);
+          onOpenStickerStore={onOpenStickerStore}
+          onSendGif={
+            onSendGif
+              ? async (gif) => {
+                  const targetRootId = rootMessage.msg_id;
+                  await onSendGif(gif, { rootMsgId: effectiveReplyTarget.msg_id });
+                  if (rootMsgIdRef.current === targetRootId) {
+                    setReplyTarget(rootMessageRef.current);
+                  }
+                }
+              : undefined
           }
-          return ok;
-        }}
-        onBuzz={onBuzz}
-        buzzCooldownSec={buzzCooldownSec}
-        sendOnEnter={sendOnEnter}
-        stickerSuggestEnabled={stickerSuggestEnabled}
-        globalPasteFallback={globalPasteFallback && !isLocked && !hasBlockingOverlay}
-        hasBlockingOverlay={hasBlockingOverlay}
-        isLocked={isLocked}
-        onRtfExpandedChange={onRtfExpandedChange}
-        placeholder={t("replyInThreadPlaceholder", { name: effectiveReplyTarget.sender_name })}
-        onError={onError}
-      />
+          onSendVoice={onSendVoice}
+          quickMessages={quickMessages}
+          onSendLink={onSendLink}
+          onCancelReply={() => setReplyTarget(rootMessage)}
+          onSendText={async (text, mentions, urgency, textStyles) => {
+            const targetRootId = rootMessage.msg_id;
+            const ok = await onSendThreadReply(
+              text,
+              effectiveReplyTarget,
+              mentions,
+              urgency,
+              textStyles,
+            );
+            if (ok !== false && rootMsgIdRef.current === targetRootId) {
+              setReplyTarget(rootMessageRef.current);
+            }
+            return ok;
+          }}
+          onSendAttachment={async (att, cap, album) => {
+            const targetRootId = rootMessage.msg_id;
+            const ok = await onSendThreadAttachment(att, cap, effectiveReplyTarget.msg_id, album);
+            if (ok !== false && rootMsgIdRef.current === targetRootId) {
+              setReplyTarget(rootMessageRef.current);
+            }
+            return ok;
+          }}
+          onBuzz={onBuzz}
+          buzzCooldownSec={buzzCooldownSec}
+          sendOnEnter={sendOnEnter}
+          stickerSuggestEnabled={stickerSuggestEnabled}
+          globalPasteFallback={globalPasteFallback && !isLocked && !hasBlockingOverlay}
+          hasBlockingOverlay={hasBlockingOverlay}
+          isLocked={isLocked}
+          onRtfExpandedChange={onRtfExpandedChange}
+          placeholder={t("replyInThreadPlaceholder", {
+            name: resolveSenderDisplay(effectiveReplyTarget),
+          })}
+          onError={onError}
+        />
+      )}
     </div>
   );
 }

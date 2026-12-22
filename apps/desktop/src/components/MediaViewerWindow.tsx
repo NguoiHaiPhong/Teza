@@ -21,14 +21,77 @@ export function MediaViewerWindow() {
   }, []);
 
   useEffect(() => {
+    const syncAppearance = () => {
+      try {
+        const theme = window.localStorage.getItem("litechat.theme");
+        if (theme) {
+          document.documentElement.setAttribute("data-theme", theme);
+        }
+        const fontSize = window.localStorage.getItem("litechat.fontSize");
+        if (fontSize) {
+          document.documentElement.setAttribute("data-font-size", fontSize);
+        }
+      } catch {
+      }
+    };
+    syncAppearance();
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "litechat.theme" || e.key === "litechat.fontSize") {
+        syncAppearance();
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
     let unlistenUpdate: (() => void) | null = null;
     let unlistenClear: (() => void) | null = null;
+    let receivedLiveEvent = false;
 
-    void bridge
-      .mediaViewerGetState()
-      .then((state) => {
-        if (cancelled) return;
+    const init = async () => {
+      const [fnUpdate, fnClear] = await Promise.all([
+        bridge
+          .onMediaViewerUpdate((state) => {
+            if (cancelled) return;
+            receivedLiveEvent = true;
+            if (state && state.items.length > 0) {
+              setItems(state.items);
+              setActiveIndex(
+                Math.max(0, Math.min(state.activeIndex, state.items.length - 1)),
+              );
+              setAlwaysOnTop(Boolean(state.alwaysOnTop));
+            } else {
+              setItems([]);
+              setActiveIndex(null);
+              setAlwaysOnTop(false);
+            }
+          })
+          .catch(() => null),
+        bridge
+          .onMediaViewerClear(() => {
+            if (cancelled) return;
+            receivedLiveEvent = true;
+            setItems([]);
+            setActiveIndex(null);
+            setAlwaysOnTop(false);
+            setNotice(null);
+          })
+          .catch(() => null),
+      ]);
+
+      if (cancelled) {
+        fnUpdate?.();
+        fnClear?.();
+        return;
+      }
+      unlistenUpdate = fnUpdate;
+      unlistenClear = fnClear;
+
+      try {
+        const state = await bridge.mediaViewerGetState();
+        if (cancelled || receivedLiveEvent) return;
         if (state && state.items.length > 0) {
           setItems(state.items);
           setActiveIndex(
@@ -36,49 +99,11 @@ export function MediaViewerWindow() {
           );
           setAlwaysOnTop(Boolean(state.alwaysOnTop));
         }
-      })
-      .catch(() => undefined);
+      } catch {
+      }
+    };
 
-    void bridge
-      .onMediaViewerUpdate((state) => {
-        if (cancelled) return;
-        if (state && state.items.length > 0) {
-          setItems(state.items);
-          setActiveIndex(
-            Math.max(0, Math.min(state.activeIndex, state.items.length - 1)),
-          );
-          setAlwaysOnTop(Boolean(state.alwaysOnTop));
-        } else {
-          setItems([]);
-          setActiveIndex(null);
-          setAlwaysOnTop(false);
-        }
-      })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlistenUpdate = fn;
-        }
-      })
-      .catch(() => undefined);
-
-    void bridge
-      .onMediaViewerClear(() => {
-        if (cancelled) return;
-        setItems([]);
-        setActiveIndex(null);
-        setAlwaysOnTop(false);
-        setNotice(null);
-      })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlistenClear = fn;
-        }
-      })
-      .catch(() => undefined);
+    void init();
 
     return () => {
       cancelled = true;
@@ -130,9 +155,6 @@ export function MediaViewerWindow() {
 
   const handleOpenVideoPip = useCallback(
     (item: LightboxItem, currentTime: number, autoPlay: boolean) => {
-      setItems([]);
-      setActiveIndex(null);
-      setAlwaysOnTop(false);
       void bridge
         .mediaViewerOpenVideoPip({
           url: item.url,
@@ -141,6 +163,11 @@ export function MediaViewerWindow() {
           msgId: item.msgId,
           initialTime: currentTime,
           autoPlay,
+        })
+        .then(() => {
+          setItems([]);
+          setActiveIndex(null);
+          setAlwaysOnTop(false);
         })
         .catch((err) => showNotice(String(err)));
     },

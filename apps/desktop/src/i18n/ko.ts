@@ -3043,4 +3043,6 @@ export const ko: Record<TranslationKey, string> = {
   appearanceMediaViewerLabel: "별도 창에서 사진 및 동영상 열기",
   appearanceMediaViewerDesc:
     "독립 창에서 미디어를 열어 채팅과 동시에 보거나 보조 모니터로 이동하고 항상 위에 고정할 수 있습니다.",
+  groupSendLockedNotice: "그룹 방장 및 부방장만 이 그룹에 메시지를 보낼 수 있습니다.",
+  showPinnedMessagesCount: "고정 메시지 표시 ({count})",
 };

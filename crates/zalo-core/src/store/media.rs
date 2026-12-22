@@ -1712,19 +1712,31 @@ impl MessageStore {
                     }
                 }
 
+                let local_msg_ts: i64 = tx
+                    .prepare_cached(
+                        "SELECT COALESCE(ts, 0) FROM messages WHERE thread_id = ?1 AND msg_id = ?2 LIMIT 1",
+                    )?
+                    .query_row(params![tid, mid], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(0);
+                let norm_local_msg_ts = crate::chat::parser::normalize_ts_ms(local_msg_ts);
                 fts_delete_row_in_tx(&tx, tid, mid)?;
                 tx.prepare_cached(
                     "DELETE FROM messages WHERE thread_id = ?1 AND msg_id = ?2",
                 )?
                 .execute(params![tid, mid])?;
                 tx.prepare_cached(
-                    "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts)
-                     VALUES (?1, ?2, ?3, ?4)
+                    "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts, msg_ts)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(thread_id, msg_id) DO UPDATE SET
                          deleted_ts = excluded.deleted_ts,
-                         local_mutation_ts = excluded.local_mutation_ts",
+                         local_mutation_ts = excluded.local_mutation_ts,
+                         msg_ts = CASE
+                             WHEN excluded.msg_ts > 0 THEN excluded.msg_ts
+                             ELSE gdrive_deleted_messages.msg_ts
+                         END",
                 )?
-                .execute(params![tid, mid, now_ms, mut_ts])?;
+                .execute(params![tid, mid, now_ms, mut_ts, norm_local_msg_ts])?;
                 stats.removed_messages += 1;
             }
 

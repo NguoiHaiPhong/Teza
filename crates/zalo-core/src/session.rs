@@ -2040,14 +2040,22 @@ impl Session {
             .as_deref()
             .filter(|v| v.is_object())
             .unwrap_or(data);
-        if let Some(uid) = value_as_nonempty_str(
+        if let Some(raw_uid) = value_as_nonempty_str(
             p.get("userId")
                 .or_else(|| p.get("uid"))
                 .or_else(|| p.get("id"))
                 .or_else(|| data.get("userId"))
                 .or_else(|| data.get("uid")),
         ) {
-            self.profile.uid = uid;
+            let clean = raw_uid
+                .trim()
+                .split('_')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !clean.is_empty() && clean != "0" {
+                self.profile.uid = clean.to_string();
+            }
         }
         if let Some(name) = value_as_nonempty_str(
             p.get("displayName")

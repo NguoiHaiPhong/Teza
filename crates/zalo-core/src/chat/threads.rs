@@ -9221,7 +9221,9 @@ pub fn merge_friend_online_lists(
             uid.clone(),
             FriendOnlineStatusDto {
                 uid,
-                ..item
+                is_online: false,
+                status: "offline".to_string(),
+                last_online_ts: item.last_online_ts,
             },
         );
     }
@@ -13672,9 +13674,9 @@ mod tests {
             },
             FriendOnlineStatusDto {
                 uid: "1002".into(),
-                is_online: false,
+                is_online: true,
                 last_online_ts: 1_764_900_000_000,
-                status: "offline".into(),
+                status: "online".into(),
             },
         ];
         let live_onlines = vec![

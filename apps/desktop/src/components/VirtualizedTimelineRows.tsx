@@ -453,6 +453,10 @@ export const VirtualizedTimelineRows = memo(
         ) {
           const idx = msgIdToEntryIndexRef.current.get(msgId);
           if (idx === undefined) return null;
+          if (idleReconcileTimerRef.current !== null) {
+            window.clearTimeout(idleReconcileTimerRef.current);
+            idleReconcileTimerRef.current = null;
+          }
           topSpacerBiasRef.current = 0;
           const safeVh = Math.max(120, viewportHeight || lastViewportHeightRef.current);
           const targetTop = computeScrollTopForIndex(layoutRef.current, idx, safeVh, align);
@@ -467,6 +471,10 @@ export const VirtualizedTimelineRows = memo(
           return targetTop;
         },
         snapToBottom(viewportHeight: number) {
+          if (idleReconcileTimerRef.current !== null) {
+            window.clearTimeout(idleReconcileTimerRef.current);
+            idleReconcileTimerRef.current = null;
+          }
           topSpacerBiasRef.current = 0;
           const safeVh = Math.max(120, viewportHeight || lastViewportHeightRef.current);
           const totalH = layoutRef.current.totalHeight;

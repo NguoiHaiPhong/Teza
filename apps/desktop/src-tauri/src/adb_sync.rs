@@ -1463,7 +1463,14 @@ impl Drop for StagingDirGuard {
             let _ = std::thread::Builder::new()
                 .name("adb-stage-cleanup".into())
                 .spawn(move || {
-                    let _ = std::fs::remove_dir_all(dir);
+                    for attempt in 0..5 {
+                        if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                            break;
+                        }
+                        if attempt < 4 {
+                            std::thread::sleep(Duration::from_millis(150 * (attempt + 1) as u64));
+                        }
+                    }
                 });
         }
     }
@@ -1706,9 +1713,14 @@ async fn flush_commit_batch(
     prog_ref: &Arc<std::sync::Mutex<(AdbMediaSyncProgressDto, Instant, impl FnMut(&AdbMediaSyncProgressDto))>>,
     fatal_ref: &Arc<std::sync::Mutex<Option<String>>>,
     cancel_ref: &Arc<AtomicBool>,
+    valid_ref: &(dyn Fn() -> bool + Send + Sync),
     logged_ref: &Arc<AtomicUsize>,
 ) {
     if batch.is_empty() {
+        return;
+    }
+    if !valid_ref() {
+        batch.clear();
         return;
     }
     let items: Vec<BulkMediaCommitItem> = batch.iter().map(|b| b.item.clone()).collect();
@@ -1718,6 +1730,9 @@ async fn flush_commit_batch(
 
     let commit_res = {
         let guard = store.lock().await;
+        if !valid_ref() {
+            return;
+        }
         guard.commit_media_objects_batch(&items)
     };
 
@@ -1955,9 +1970,11 @@ where
     let prog_flusher = progress_state.clone();
     let fatal_flusher = fatal_error.clone();
     let cancel_flusher = cancel_flag.clone();
+    let valid_flusher = valid_fn.clone();
     let logged_flusher = logged_failures.clone();
 
-    let flusher_handle = tokio::spawn(async move {
+    let mut flusher_set = tokio::task::JoinSet::new();
+    flusher_set.spawn(async move {
         let mut batch: Vec<PendingBatchCommit> = Vec::with_capacity(ADB_DB_BATCH_SIZE);
         let mut ticker = tokio::time::interval(ADB_DB_BATCH_FLUSH_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1974,6 +1991,7 @@ where
                                     &prog_flusher,
                                     &fatal_flusher,
                                     &cancel_flusher,
+                                    valid_flusher.as_ref(),
                                     &logged_flusher,
                                 )
                                 .await;
@@ -1986,6 +2004,7 @@ where
                                 &prog_flusher,
                                 &fatal_flusher,
                                 &cancel_flusher,
+                                valid_flusher.as_ref(),
                                 &logged_flusher,
                             )
                             .await;
@@ -2001,6 +2020,7 @@ where
                             &prog_flusher,
                             &fatal_flusher,
                             &cancel_flusher,
+                            valid_flusher.as_ref(),
                             &logged_flusher,
                         )
                         .await;
@@ -2018,7 +2038,7 @@ where
     } else {
         adb_pull_concurrency_for_serial(&serial).min(total_matched.max(1))
     };
-    let mut handles = Vec::with_capacity(worker_count);
+    let mut worker_set = tokio::task::JoinSet::new();
 
     for _ in 0..worker_count {
         let q = queue.clone();
@@ -2033,7 +2053,7 @@ where
         let staged_map_ref = staged_map_arc.clone();
         let tx_ref = commit_tx.clone();
 
-        handles.push(tokio::spawn(async move {
+        worker_set.spawn(async move {
             let mut sync_conn: Option<AdbSyncStream> = None;
             loop {
                 if cancel_ref.load(Ordering::Acquire) || !valid_ref() {
@@ -2054,6 +2074,7 @@ where
 
                 let mut pulled: Option<Vec<u8>> = None;
                 let mut last_pull_err: Option<anyhow::Error> = None;
+                let mut pulled_from_stage = false;
 
                 if use_staged_files {
                     let rel_opt = job
@@ -2065,18 +2086,20 @@ where
                             Ok(bytes) => {
                                 if (bytes.len() as u64) <= max_bytes {
                                     pulled = Some(bytes);
+                                    pulled_from_stage = true;
                                 } else {
                                     last_pull_err = Some(anyhow!("Tệp vượt quá giới hạn kích thước cho phép"));
+                                    pulled_from_stage = true;
                                 }
                             }
                             Err(e) => {
                                 last_pull_err = Some(anyhow::Error::new(e));
                             }
                         }
-                    } else {
-                        last_pull_err = Some(anyhow!("Không tìm thấy tệp trong thư mục tạm"));
                     }
-                } else {
+                }
+
+                if pulled.is_none() && !pulled_from_stage {
                     for attempt in 0..2 {
                         if cancel_ref.load(Ordering::Acquire) || !valid_ref() {
                             break;
@@ -2228,14 +2251,12 @@ where
             if let Some(conn) = sync_conn {
                 conn.quit().await;
             }
-        }));
+        });
     }
 
     drop(commit_tx);
-    for h in handles {
-        let _ = h.await;
-    }
-    let _ = flusher_handle.await;
+    while worker_set.join_next().await.is_some() {}
+    while flusher_set.join_next().await.is_some() {}
 
     if let Some(mut guard) = staging_guard.take() {
         guard.cleanup_async().await;

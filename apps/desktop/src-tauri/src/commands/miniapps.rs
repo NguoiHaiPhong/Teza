@@ -4621,6 +4621,7 @@ async fn handle_group_db_rpc(
                         }
                     };
 
+                    let auth_epoch = state.account.current_epoch();
                     match messaging::send_text(&sess_snapshot, &gid, ThreadKind::Group, &encoded)
                         .await
                     {
@@ -4665,6 +4666,7 @@ async fn handle_group_db_rpc(
                                     &state.session,
                                     Some(&state.ws_task),
                                     &state.paths,
+                                    Some(auth_epoch),
                                     format!("Phiên Zalo đã hết hạn (mã {code})."),
                                     true,
                                 )

@@ -110,6 +110,36 @@ fn normalize_identifier(raw: &str, fallback: &str, max_chars: usize) -> String {
     }
 }
 
+fn scan_user_path_segment_end(bytes: &[u8], start: usize, primary_sep: u8) -> usize {
+    let mut scan = start;
+    let max_look = (start + 64).min(bytes.len());
+    while scan < max_look {
+        let b = bytes[scan];
+        if b == primary_sep {
+            return scan;
+        }
+        if matches!(
+            b,
+            b'"' | b'\'' | b'\r' | b'\n' | b'\t' | b':' | b'=' | b',' | b';' | b'(' | b')'
+                | b'[' | b']' | b'{' | b'}' | b'<' | b'>'
+        ) {
+            break;
+        }
+        scan += 1;
+    }
+    let mut end = start;
+    while end < bytes.len()
+        && !matches!(
+            bytes[end],
+            b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b';' | b')'
+                | b']' | b'}'
+        )
+    {
+        end += 1;
+    }
+    end
+}
+
 fn redact_user_paths(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let lower = input.to_ascii_lowercase();
@@ -120,28 +150,19 @@ fn redact_user_paths(input: &str) -> String {
     while i < bytes.len() {
         if i + 7 <= lower_bytes.len() && &lower_bytes[i..i + 7] == b"\\users\\" {
             out.push_str(&input[i..i + 7]);
-            i += 7;
-            while i < bytes.len() && !matches!(bytes[i], b'\\' | b'/' | b' ' | b'\t' | b'"' | b'\'') {
-                i += 1;
-            }
+            i = scan_user_path_segment_end(bytes, i + 7, b'\\');
             out.push_str("<user>");
             continue;
         }
         if i + 7 <= lower_bytes.len() && &lower_bytes[i..i + 7] == b"/users/" {
             out.push_str(&input[i..i + 7]);
-            i += 7;
-            while i < bytes.len() && !matches!(bytes[i], b'/' | b'\\' | b' ' | b'\t' | b'"' | b'\'') {
-                i += 1;
-            }
+            i = scan_user_path_segment_end(bytes, i + 7, b'/');
             out.push_str("<user>");
             continue;
         }
         if i + 6 <= lower_bytes.len() && &lower_bytes[i..i + 6] == b"/home/" {
             out.push_str(&input[i..i + 6]);
-            i += 6;
-            while i < bytes.len() && !matches!(bytes[i], b'/' | b'\\' | b' ' | b'\t' | b'"' | b'\'') {
-                i += 1;
-            }
+            i = scan_user_path_segment_end(bytes, i + 6, b'/');
             out.push_str("<user>");
             continue;
         }
@@ -153,18 +174,15 @@ fn redact_user_paths(input: &str) -> String {
 }
 
 fn redact_url_queries(input: &str) -> String {
+    let schemes = ["http://", "https://", "ws://", "wss://", "teza-media://"];
     let mut out = String::with_capacity(input.len());
     let mut remaining = input;
     while !remaining.is_empty() {
         let lower = remaining.to_ascii_lowercase();
-        let next_http = lower.find("http://");
-        let next_https = lower.find("https://");
-        let pos_opt = match (next_http, next_https) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let pos_opt = schemes
+            .iter()
+            .filter_map(|scheme| lower.find(scheme))
+            .min();
         let Some(pos) = pos_opt else {
             out.push_str(remaining);
             break;
@@ -190,21 +208,58 @@ fn redact_url_queries(input: &str) -> String {
     out
 }
 
+fn find_quoted_value_end(s: &str, quote: u8) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
 fn redact_secret_kv_pairs(input: &str) -> String {
     let sensitive_keys: &[(&str, bool)] = &[
         ("authorization:", true),
+        ("\"authorization\":", false),
         ("cookie:", true),
+        ("\"cookie\":", false),
         ("set-cookie:", true),
+        ("\"set-cookie\":", false),
         ("bearer ", false),
         ("zpw_sek=", false),
-        ("token=", false),
+        ("\"zpw_sek\":", false),
+        ("zpw_sek:", false),
         ("access_token=", false),
+        ("\"access_token\":", false),
+        ("access_token:", false),
         ("refresh_token=", false),
+        ("\"refresh_token\":", false),
+        ("refresh_token:", false),
+        ("token=", false),
+        ("\"token\":", false),
+        ("token:", false),
         ("api_key=", false),
+        ("\"api_key\":", false),
+        ("api_key:", false),
         ("apikey=", false),
+        ("\"apikey\":", false),
+        ("apikey:", false),
         ("secret=", false),
+        ("\"secret\":", false),
+        ("secret:", false),
         ("password=", false),
+        ("\"password\":", false),
+        ("password:", false),
         ("imei=", false),
+        ("\"imei\":", false),
+        ("imei:", false),
     ];
     let mut out = String::with_capacity(input.len());
     let mut remaining = input;
@@ -213,7 +268,9 @@ fn redact_secret_kv_pairs(input: &str) -> String {
         let mut earliest: Option<(usize, usize, bool)> = None;
         for &(key, is_header) in sensitive_keys {
             if let Some(pos) = lower.find(key) {
-                if earliest.is_none_or(|(best, _, _)| pos < best) {
+                if earliest.is_none_or(|(best, best_len, _)| {
+                    pos < best || (pos == best && key.len() > best_len)
+                }) {
                     earliest = Some((pos, key.len(), is_header));
                 }
             }
@@ -236,18 +293,28 @@ fn redact_secret_kv_pairs(input: &str) -> String {
         if ws_len > 0 {
             out.push_str(&after_key[..ws_len]);
         }
-        out.push_str("<redacted>");
         let value_part = &after_key[ws_len..];
-        let skip = if is_header {
-            value_part
-                .find(['"', '\'', ')', ']', '}'])
-                .unwrap_or(value_part.len())
+        let first_byte = value_part.as_bytes().first().copied();
+        if matches!(first_byte, Some(b'"' | b'\'')) {
+            let q = first_byte.unwrap();
+            let skip = find_quoted_value_end(value_part, q);
+            out.push(q as char);
+            out.push_str("<redacted>");
+            out.push(q as char);
+            remaining = &value_part[skip..];
         } else {
-            value_part
-                .find([' ', '\t', ',', ';', '&', ')', ']', '}', '"', '\''])
-                .unwrap_or(value_part.len())
-        };
-        remaining = &value_part[skip..];
+            out.push_str("<redacted>");
+            let skip = if is_header {
+                value_part
+                    .find(['"', '\'', ')', ']', '}'])
+                    .unwrap_or(value_part.len())
+            } else {
+                value_part
+                    .find([' ', '\t', ',', ';', '&', ')', ']', '}', '"', '\''])
+                    .unwrap_or(value_part.len())
+            };
+            remaining = &value_part[skip..];
+        }
     }
     out
 }
@@ -258,7 +325,12 @@ fn redact_emails(input: &str) -> String {
         if idx > 0 {
             out.push(' ');
         }
-        let cleaned = part.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '(' | '<' | '>' | '"' | '\''));
+        let cleaned = part.trim_matches(|c: char| {
+            matches!(
+                c,
+                ',' | ';' | ')' | '(' | '<' | '>' | '"' | '\'' | '.' | '?' | '!' | ':'
+            )
+        });
         let looks_like_email = if let Some((local, domain)) = cleaned.split_once('@') {
             !local.is_empty()
                 && domain.contains('.')
@@ -560,9 +632,6 @@ pub fn list_global() -> Vec<ErrorLogEntryDto> {
 }
 
 pub fn clear_global() {
-    if !ERROR_LOG_ENABLED.load(Ordering::Acquire) {
-        return;
-    }
     let Some(lock) = GLOBAL_ERROR_LOG.get() else {
         return;
     };
@@ -639,6 +708,21 @@ mod tests {
         assert!(!hdr_clean.contains("aaa"));
         assert!(!hdr_clean.contains("bbb"));
         assert!(!hdr_clean.contains("dXNlcjpwYXNz"));
+
+        let quoted_json = r#"password="MySecret123" token='TokVal99' {"api_key": "KeyABC", "zpw_sek": "SekXYZ"} C:\Users\Nguyen Van A\AppData\Local\teza.db teza-media://localhost/m?t=ProtoSecret&u=1 wss://chat.zalo.me/ws?sid=WsSecret user@corp.vn."#;
+        let q_clean = sanitize_error_text(quoted_json, 500);
+        assert!(!q_clean.contains("MySecret123"));
+        assert!(!q_clean.contains("TokVal99"));
+        assert!(!q_clean.contains("KeyABC"));
+        assert!(!q_clean.contains("SekXYZ"));
+        assert!(!q_clean.contains("Nguyen Van A"));
+        assert!(q_clean.contains(r"C:\Users\<user>\AppData\Local\teza.db"));
+        assert!(!q_clean.contains("ProtoSecret"));
+        assert!(q_clean.contains("teza-media://localhost/m?<redacted>"));
+        assert!(!q_clean.contains("WsSecret"));
+        assert!(q_clean.contains("wss://chat.zalo.me/ws?<redacted>"));
+        assert!(!q_clean.contains("user@corp.vn"));
+        assert!(q_clean.contains("<email>"));
     }
 
     #[test]

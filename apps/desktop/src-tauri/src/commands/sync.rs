@@ -2765,6 +2765,7 @@ pub(crate) async fn execute_preload_convers(
                     &state.session,
                     Some(&state.ws_task),
                     &state.paths,
+                    Some(auth_epoch),
                     reason.clone(),
                     true,
                 )
@@ -2998,6 +2999,7 @@ async fn sync_recent_group_and_cloud_threads(
                             &st.session,
                             Some(&st.ws_task),
                             &st.paths,
+                            Some(account_epoch),
                             reason,
                             true,
                         )

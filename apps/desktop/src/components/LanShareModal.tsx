@@ -736,7 +736,18 @@ export function LanShareModal({
                 {sessions.length > 1 && (
                   <button
                     type="button"
-                    onClick={() => void bridge.lanShareStopAll().then(setStatus)}
+                    onClick={() =>
+                      void bridge
+                        .lanShareStopAll()
+                        .then((st) => {
+                          if (mountedRef.current) setStatus(st);
+                        })
+                        .catch((err) => {
+                          if (mountedRef.current) {
+                            setErrorMsg(err instanceof Error ? err.message : String(err));
+                          }
+                        })
+                    }
                     className="rounded-lg px-2 py-1 text-[11px] font-semibold transition hover:opacity-85"
                     style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
                   >
@@ -827,10 +838,21 @@ export function LanShareModal({
                               onChange={(e) =>
                                 void bridge
                                   .lanShareUpdateIp(sess.id, e.target.value)
-                                  .then(setStatus)
-                                  .catch((err) =>
-                                    setErrorMsg(err instanceof Error ? err.message : String(err)),
-                                  )
+                                  .then((st) => {
+                                    if (!mountedRef.current) return;
+                                    setStatus(st);
+                                    setSentSessionIds((prev) => {
+                                      if (!prev.has(sess.id)) return prev;
+                                      const next = new Set(prev);
+                                      next.delete(sess.id);
+                                      return next;
+                                    });
+                                  })
+                                  .catch((err) => {
+                                    if (mountedRef.current) {
+                                      setErrorMsg(err instanceof Error ? err.message : String(err));
+                                    }
+                                  })
                               }
                               className="max-w-[128px] shrink-0 rounded-lg px-1.5 py-1 text-[11px] outline-none"
                               style={{
@@ -926,7 +948,16 @@ export function LanShareModal({
                           <button
                             type="button"
                             onClick={() =>
-                              void bridge.lanShareStopSession(sess.id).then(setStatus)
+                              void bridge
+                                .lanShareStopSession(sess.id)
+                                .then((st) => {
+                                  if (mountedRef.current) setStatus(st);
+                                })
+                                .catch((err) => {
+                                  if (mountedRef.current) {
+                                    setErrorMsg(err instanceof Error ? err.message : String(err));
+                                  }
+                                })
                             }
                             className="ml-auto inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-85"
                             style={{

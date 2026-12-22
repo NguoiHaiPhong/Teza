@@ -3038,6 +3038,8 @@ export const vi = {
   appearanceMediaViewerLabel: "Mở ảnh & video ở cửa sổ riêng",
   appearanceMediaViewerDesc:
     "Xem ảnh/video ở cửa sổ độc lập (giống Zalo PC) để vừa xem vừa chat, kéo sang màn hình thứ 2 hoặc ghim luôn trên cùng.",
+  groupSendLockedNotice: "Chỉ trưởng nhóm và phó nhóm mới có thể gửi tin nhắn vào nhóm này.",
+  showPinnedMessagesCount: "Hiện tin đã ghim ({count})",
 } as const;
 
 export type TranslationKey = keyof typeof vi;

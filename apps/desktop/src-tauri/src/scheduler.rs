@@ -546,7 +546,13 @@ pub fn spawn_scheduler(
                             )
                             .await
                             {
-                                crate::clear_expired_session_for_app(&app, reason, true).await;
+                                crate::clear_expired_session_for_app(
+                                    &app,
+                                    claimed_epoch,
+                                    reason,
+                                    true,
+                                )
+                                .await;
                             }
                         }
                         break;
