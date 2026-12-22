@@ -1,14 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { translateKey } from "../src/i18n/core.ts";
 import {
+  checkWhatsNewOnLaunch,
+  compareVersionStrings,
   consumeWhatsNewForVersion,
+  filterChangelogVersions,
+  findChangelogVersion,
   formatReleaseDate,
   LAST_SEEN_VERSION_STORAGE_KEY,
   markWhatsNewSeen,
+  parseChangelogVersions,
   parseReleaseNoteInlines,
   parseReleaseNotes,
   PENDING_WHATS_NEW_STORAGE_KEY,
+  resolveManualUpgradeWhatsNew,
   savePendingWhatsNew,
   stripOfflineInstallSection,
 } from "../src/utils/releaseNotes.ts";
@@ -118,5 +127,81 @@ test("new release-notes and whats-new i18n keys exist across vi, en, and ko", ()
     assert.ok(translateKey(lang, "whatsNewModalTitle", { version: "0.14.36" }).includes("0.14.36"));
     assert.ok(translateKey(lang, "whatsNewModalSubtitle").trim().length > 0);
     assert.ok(translateKey(lang, "whatsNewGotItBtn").trim().length > 0);
+    assert.ok(translateKey(lang, "versionHistoryHeading").trim().length > 0);
+    assert.ok(translateKey(lang, "versionHistoryCount", { count: 17 }).includes("17"));
+    assert.ok(translateKey(lang, "tabSecurity").trim().length > 0);
+    assert.ok(translateKey(lang, "tabSyncBackup").trim().length > 0);
+    assert.ok(translateKey(lang, "tabShortcuts").trim().length > 0);
   }
+});
+
+test("parseChangelogVersions parses real CHANGELOG.md and filters accent-insensitively", () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const changelogPath = path.resolve(here, "../../../CHANGELOG.md");
+  const raw = fs.readFileSync(changelogPath, "utf8");
+  const entries = parseChangelogVersions(raw);
+  assert.ok(entries.length >= 16, `expected >= 16 releases, got ${entries.length}`);
+  assert.equal(entries[0].version, "0.14.37");
+  assert.equal(entries[0].date, "2026-12-22");
+  assert.ok(entries[0].body.includes("SubTabBar"));
+
+  const v36 = findChangelogVersion(entries, "0.14.36");
+  assert.ok(v36);
+  assert.ok(v36.body.includes(".jxl"));
+
+  const v35 = findChangelogVersion(entries, "v0.14.35");
+  assert.ok(v35);
+  assert.ok(v35.body.includes("VietQR"));
+
+  const vietQrHits = filterChangelogVersions(entries, "vietqr");
+  assert.ok(vietQrHits.some((e) => e.version === "0.14.35"));
+
+  const accentHits = filterChangelogVersions(entries, "nhat ky loi");
+  assert.ok(accentHits.some((e) => e.version === "0.14.36"));
+});
+
+test("checkWhatsNewOnLaunch & resolveManualUpgradeWhatsNew support manual upgrades without firing on fresh install or downgrade", () => {
+  const sampleChangelog = `# Changelog
+
+## [0.14.36] - 2026-12-21
+### Mới
+- Hỗ trợ \`.jxl\` nguyên bản
+
+## [0.14.35] - 2026-12-21
+### Cũ hơn
+- VietQR`;
+
+  assert.equal(compareVersionStrings("0.14.36", "0.14.35"), 1);
+  assert.equal(compareVersionStrings("0.14.10", "0.14.9"), 1);
+  assert.equal(compareVersionStrings("0.14.35", "0.14.36"), -1);
+  assert.equal(compareVersionStrings("v0.14.36", "0.14.36"), 0);
+
+  const storage = createMemoryStorage();
+  assert.deepEqual(checkWhatsNewOnLaunch("0.14.35", storage), { kind: "none" });
+  assert.equal(storage.dump()[LAST_SEEN_VERSION_STORAGE_KEY], "0.14.35");
+
+  assert.deepEqual(checkWhatsNewOnLaunch("0.14.35", storage), { kind: "none" });
+
+  const upgradeCheck = checkWhatsNewOnLaunch("0.14.36", storage);
+  assert.deepEqual(upgradeCheck, {
+    kind: "manual_upgrade",
+    version: "0.14.36",
+    previousVersion: "0.14.35",
+  });
+  const resolved = resolveManualUpgradeWhatsNew("0.14.36", sampleChangelog, storage);
+  assert.ok(resolved);
+  assert.equal(resolved.version, "0.14.36");
+  assert.equal(resolved.date, "2026-12-21");
+  assert.ok(resolved.body.includes(".jxl"));
+
+  markWhatsNewSeen("0.14.36", storage);
+  assert.deepEqual(checkWhatsNewOnLaunch("0.14.36", storage), { kind: "none" });
+
+  assert.deepEqual(checkWhatsNewOnLaunch("0.14.35", storage), { kind: "none" });
+  assert.equal(storage.dump()[LAST_SEEN_VERSION_STORAGE_KEY], "0.14.35");
+
+  const missingCheck = checkWhatsNewOnLaunch("0.14.99", storage);
+  assert.equal(missingCheck.kind, "manual_upgrade");
+  assert.equal(resolveManualUpgradeWhatsNew("0.14.99", sampleChangelog, storage), null);
+  assert.equal(storage.dump()[LAST_SEEN_VERSION_STORAGE_KEY], "0.14.99");
 });

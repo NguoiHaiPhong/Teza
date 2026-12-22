@@ -2,6 +2,23 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.37] - 2026-12-22
+
+### Giao diện Cài đặt mới gọn gàng & ít phải cuộn
+- **Chia 4 nhóm thanh điều hướng & tách 3 mục chuyên biệt:** Mở rộng khung Cài đặt, phân nhóm thanh bên trái thành *Tài khoản & Bảo mật*, *Hiển thị & Tương tác*, *Dữ liệu & Đồng bộ*, *Mở rộng & Hệ thống*, đồng thời tách riêng **Bảo mật & Khóa**, **Phím tắt** và **Đồng bộ & Sao lưu** để tìm nhanh trong 1 chạm.
+- **Thanh sub-tab ngang dính cố định (`SubTabBar`):** Chia gọn nội dung dài trong *Lưu trữ & Media*, *Đồng bộ & Sao lưu*, *Giao diện*, *Thông báo*, *Quyền riêng tư Zalo*, *Bảo mật & Khóa* và *Hệ thống*; ô tìm kiếm Cài đặt (`Ctrl+F`) và các lối tắt (như `Ctrl+L`, khôi phục Google Drive) tự động mở đúng cả tab lẫn sub-tab tương ứng.
+
+### Trình xem Lịch sử phiên bản (Changelog) ngoại tuyến
+- **Xem mô tả đầy đủ mọi phiên bản ngay trong ứng dụng:** Bổ sung tab **Cài đặt → Hệ thống → Lịch sử phiên bản** (kèm nút mở nhanh ngay cạnh số phiên bản `Teza vX.Y.Z`), nhúng trực tiếp ở tầng Rust để hoạt động 100% ngoại tuyến mà không tăng dung lượng gói JS khởi động; hỗ trợ lọc nhanh theo tên tính năng (như `ADB`, `VietQR`, `LAN`) hoặc số phiên bản và đánh dấu phiên bản **Đang dùng**.
+- **Hiển thị "Có gì mới" cả khi nâng cấp thủ công:** Khi cập nhật bằng bộ cài `.exe`/`.msi` tải tay, Teza tự đối chiếu changelog nhúng để hiển thị bảng tóm tắt tính năng mới đúng 1 lần duy nhất.
+
+### Tăng tốc đồng bộ ADB USB & bỏ giới hạn quét 250.000 tin media
+- **8 luồng tải song song qua cáp USB (4 luồng qua Wi-Fi ADB):** Tận dụng băng thông USB Type-C / USB 3.0 kèm hàng đợi gộp transaction SQLite `512` mục.
+- **Quét lịch sử media không giới hạn bằng streaming SQLite:** Loại bỏ trần `250.000` tin nhắn khi quét & đối chiếu media ở cả đồng bộ ADB và khớp thư mục cục bộ.
+
+### Sửa lỗi đồng bộ & hiển thị thông tin tài khoản tại "Hồ sơ cá nhân"
+- **Hiển thị ngay tên & ảnh đại diện sau khi đăng nhập QR hoặc mở lại ứng dụng:** Làm mới đầy đủ hồ sơ cá nhân ngay sau khi xác nhận quét QR, phát sự kiện `core://profile-updated` lên giao diện khi luồng nền làm mới phiên, đồng bộ ngược vào `session.json` khi xem Hồ sơ cá nhân, và loại bỏ tình trạng hiển thị *"Tài khoản Teza"* hoặc *"Chưa đăng nhập"* dù tài khoản đã đăng nhập.
+
 ## [0.14.36] - 2026-12-21
 
 ### Tăng tốc vượt bậc đồng bộ ảnh/tệp Android qua ADB
