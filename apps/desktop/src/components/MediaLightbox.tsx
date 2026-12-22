@@ -10,6 +10,8 @@ import {
   FileText,
   Loader2,
   PictureInPicture2,
+  Pin,
+  PinOff,
   Play,
   RotateCw,
   ScanText,
@@ -138,6 +140,9 @@ interface Props {
   items: LightboxItem[];
   activeIndex: number | null;
   isLocked?: boolean;
+  standaloneWindow?: boolean;
+  alwaysOnTop?: boolean;
+  onToggleAlwaysOnTop?: () => void;
   onIndexChange: (index: number) => void;
   onClose: () => void;
   onNotify?: (msg: string) => void;
@@ -149,6 +154,9 @@ export function MediaLightbox({
   items,
   activeIndex,
   isLocked = false,
+  standaloneWindow = false,
+  alwaysOnTop = false,
+  onToggleAlwaysOnTop,
   onIndexChange,
   onClose,
   onNotify,
@@ -708,9 +716,13 @@ export function MediaLightbox({
   return (
     <div
       role="dialog"
-      aria-modal="true"
+      aria-modal={!standaloneWindow}
       data-teza-lightbox="true"
-      className="fixed inset-0 z-[65] flex flex-col bg-black/90 backdrop-blur-sm"
+      className={
+        standaloneWindow
+          ? "flex h-screen w-screen flex-col bg-[#0b0e14]"
+          : "fixed inset-0 z-[65] flex flex-col bg-black/90 backdrop-blur-sm"
+      }
       onClick={() => {
         if (contextMenu) {
           setContextMenu(null);
@@ -720,7 +732,9 @@ export function MediaLightbox({
           suppressClickRef.current = false;
           return;
         }
-        onClose();
+        if (!standaloneWindow) {
+          onClose();
+        }
       }}
     >
       <div
@@ -852,7 +866,9 @@ export function MediaLightbox({
             <button
               type="button"
               onClick={() => {
-                onClose();
+                if (!standaloneWindow) {
+                  onClose();
+                }
                 onJumpToMessage(current);
               }}
               title={t("drawerCtxJumpToMsg")}
@@ -860,6 +876,21 @@ export function MediaLightbox({
             >
               <CornerUpLeft className="h-4 w-4" />
               <span className="hidden sm:inline">{t("drawerCtxJumpToMsg")}</span>
+            </button>
+          )}
+          {standaloneWindow && onToggleAlwaysOnTop && (
+            <button
+              type="button"
+              data-testid="media-viewer-pin-btn"
+              onClick={onToggleAlwaysOnTop}
+              title={alwaysOnTop ? t("mediaViewerUnpinTitle") : t("mediaViewerPinTitle")}
+              className={`rounded-lg p-2 transition ${
+                alwaysOnTop
+                  ? "bg-sky-500/30 text-sky-200 ring-1 ring-sky-400/55 hover:bg-sky-500/40"
+                  : "hover:bg-white/10"
+              }`}
+            >
+              {alwaysOnTop ? <PinOff className="h-5 w-5" /> : <Pin className="h-5 w-5" />}
             </button>
           )}
           {canCopyImage && (
@@ -887,9 +918,11 @@ export function MediaLightbox({
               <Download className="h-5 w-5" />
             </button>
           )}
-          <button onClick={onClose} title={t("close")} className="rounded-lg p-2 hover:bg-white/10">
-            <X className="h-5 w-5" />
-          </button>
+          {!standaloneWindow && (
+            <button onClick={onClose} title={t("close")} className="rounded-lg p-2 hover:bg-white/10">
+              <X className="h-5 w-5" />
+            </button>
+          )}
         </div>
       </div>
 

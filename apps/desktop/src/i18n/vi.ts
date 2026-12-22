@@ -69,6 +69,7 @@ export const vi = {
   loadOlderMessages: "Tải thêm tin nhắn cũ",
   loadingOlderMessages: "Đang tải tin nhắn cũ hơn...",
   unreadDivider: "{count} tin nhắn chưa đọc",
+  unreadNewBelowPill: "{count} tin mới",
   scrollToBottomTitle: "Cuộn xuống tin nhắn mới nhất",
   selectedMessagesCount: "Đã chọn {count} tin nhắn",
   forwardSelected: "Chuyển tiếp",
@@ -3032,6 +3033,11 @@ export const vi = {
   versionHistoryNoMatch: "Không tìm thấy phiên bản nào khớp từ khóa.",
   versionHistoryOpenBtn: "Lịch sử phiên bản",
   accountFallbackName: "Tài khoản Teza",
+  mediaViewerPinTitle: "Ghim luôn trên cùng",
+  mediaViewerUnpinTitle: "Bỏ ghim trên cùng",
+  appearanceMediaViewerLabel: "Mở ảnh & video ở cửa sổ riêng",
+  appearanceMediaViewerDesc:
+    "Xem ảnh/video ở cửa sổ độc lập (giống Zalo PC) để vừa xem vừa chat, kéo sang màn hình thứ 2 hoặc ghim luôn trên cùng.",
 } as const;
 
 export type TranslationKey = keyof typeof vi;

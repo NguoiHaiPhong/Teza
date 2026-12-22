@@ -3574,6 +3574,138 @@ export const bridge = {
     if (!isTauri()) return [];
     return invoke<string[]>("list_open_chat_popout_windows");
   },
+  async mediaViewerOpen(
+    items: Array<{
+      url: string;
+      title: string;
+      kind?: "image" | "video";
+      thumbUrl?: string;
+      threadId?: string;
+      msgId?: string;
+      initialTime?: number;
+    }>,
+    activeIndex: number,
+  ): Promise<void> {
+    if (!isTauri()) {
+      throw new Error("Standalone media viewer is only available on Teza Desktop.");
+    }
+    return invoke("media_viewer_open", { items, activeIndex });
+  },
+  async mediaViewerGetState(): Promise<{
+    items: Array<{
+      url: string;
+      title: string;
+      kind?: "image" | "video";
+      thumbUrl?: string;
+      threadId?: string;
+      msgId?: string;
+      initialTime?: number;
+    }>;
+    activeIndex: number;
+    alwaysOnTop: boolean;
+  } | null> {
+    if (!isTauri()) return null;
+    return invoke("media_viewer_get_state");
+  },
+  async mediaViewerHide(): Promise<void> {
+    if (!isTauri()) return;
+    return invoke("media_viewer_hide");
+  },
+  async mediaViewerSetAlwaysOnTop(enabled: boolean): Promise<boolean> {
+    if (!isTauri()) return enabled;
+    return invoke<boolean>("media_viewer_set_always_on_top", { enabled });
+  },
+  async mediaViewerSetTitle(title: string, index: number, total: number): Promise<void> {
+    if (!isTauri()) return;
+    return invoke("media_viewer_set_title", { title, index, total });
+  },
+  async mediaViewerJumpToMessage(threadId: string, msgId: string): Promise<void> {
+    if (!isTauri()) return;
+    return invoke("media_viewer_jump_to_message", { threadId, msgId });
+  },
+  async mediaViewerOpenVideoPip(payload: {
+    url: string;
+    title: string;
+    threadId?: string;
+    msgId?: string;
+    initialTime?: number;
+    autoPlay: boolean;
+  }): Promise<void> {
+    if (!isTauri()) return;
+    return invoke("media_viewer_open_video_pip", { payload });
+  },
+  async onMediaViewerUpdate(
+    cb: (state: {
+      items: Array<{
+        url: string;
+        title: string;
+        kind?: "image" | "video";
+        thumbUrl?: string;
+        threadId?: string;
+        msgId?: string;
+        initialTime?: number;
+      }>;
+      activeIndex: number;
+      alwaysOnTop: boolean;
+    }) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen("core://media-viewer-update", (event) => {
+      cb(
+        event.payload as {
+          items: Array<{
+            url: string;
+            title: string;
+            kind?: "image" | "video";
+            thumbUrl?: string;
+            threadId?: string;
+            msgId?: string;
+            initialTime?: number;
+          }>;
+          activeIndex: number;
+          alwaysOnTop: boolean;
+        },
+      );
+    });
+  },
+  async onMediaViewerClear(cb: () => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen("core://media-viewer-clear", () => {
+      cb();
+    });
+  },
+  async onMediaViewerJump(
+    cb: (payload: { threadId: string; msgId: string }) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<{ threadId: string; msgId: string }>("core://media-viewer-jump", (event) => {
+      cb(event.payload);
+    });
+  },
+  async onMediaViewerPip(
+    cb: (payload: {
+      url: string;
+      title: string;
+      threadId?: string;
+      msgId?: string;
+      initialTime?: number;
+      autoPlay: boolean;
+    }) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen("core://media-viewer-pip", (event) => {
+      cb(
+        event.payload as {
+          url: string;
+          title: string;
+          threadId?: string;
+          msgId?: string;
+          initialTime?: number;
+          autoPlay: boolean;
+        },
+      );
+    });
+  },
   async webappOpen(
     id: string,
     url: string,

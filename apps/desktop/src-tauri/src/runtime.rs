@@ -155,6 +155,49 @@ impl StickerRuntimeCache {
     }
 }
 
+pub const RECENT_LOCAL_MARK_READ_GUARD: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug)]
+pub struct RecentLocalMarkRead {
+    pub epoch: u64,
+    pub marked_at: std::time::Instant,
+    pub read_up_to_ts: i64,
+}
+
+pub(crate) fn clamp_recently_marked_read_threads_in_map(
+    map: &mut HashMap<String, RecentLocalMarkRead>,
+    threads: &mut [zalo_core::chat::ThreadDto],
+    epoch: u64,
+    sync_started_at: std::time::Instant,
+    now: std::time::Instant,
+    guard_window: std::time::Duration,
+) {
+    map.retain(|_, entry| {
+        entry.epoch == epoch && now.saturating_duration_since(entry.marked_at) <= guard_window
+    });
+    if map.is_empty() {
+        return;
+    }
+    for t in threads.iter_mut() {
+        let Some(entry) = map.get(&t.id).copied() else {
+            continue;
+        };
+        let t_ts = zalo_core::chat::parser::normalize_ts_ms(t.last_ts);
+        if entry.read_up_to_ts > 0 && t_ts > entry.read_up_to_ts {
+            map.remove(&t.id);
+            continue;
+        }
+        let marked_during_sync = entry.marked_at >= sync_started_at;
+        let within_guard = now.saturating_duration_since(entry.marked_at) <= guard_window;
+        if (marked_during_sync || within_guard) && t.unread_count > 0 {
+            t.unread_count = 0;
+            if entry.read_up_to_ts > 0 {
+                t.last_read_in_ts = t.last_read_in_ts.max(entry.read_up_to_ts);
+            }
+        }
+    }
+}
+
 pub struct AccountRuntime {
     pub session: Arc<Mutex<Session>>,
     pub store: Arc<Mutex<MessageStore>>,
@@ -177,6 +220,7 @@ pub struct AccountRuntime {
     pub preload_convers_last_run: Arc<std::sync::Mutex<Option<(u64, std::time::Instant)>>>,
     pub threads_sync_lock: Arc<Mutex<()>>,
     pub threads_sync_last_ok: Arc<std::sync::Mutex<Option<(u64, std::time::Instant)>>>,
+    pub recent_local_mark_read: Arc<std::sync::Mutex<HashMap<String, RecentLocalMarkRead>>>,
 }
 
 impl AccountRuntime {
@@ -185,7 +229,68 @@ impl AccountRuntime {
     }
 
     pub fn bump_epoch(&self) -> u64 {
-        self.account_epoch.fetch_add(1, Ordering::AcqRel) + 1
+        let next = self.account_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut guard = self
+            .recent_local_mark_read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        next
+    }
+
+    pub fn record_local_mark_read(&self, thread_id: &str, read_up_to_ts: i64) {
+        let epoch = self.current_epoch();
+        let now = std::time::Instant::now();
+        let ts_norm = zalo_core::chat::parser::normalize_ts_ms(read_up_to_ts);
+        let mut guard = self
+            .recent_local_mark_read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| {
+            entry.epoch == epoch
+                && now.saturating_duration_since(entry.marked_at) <= RECENT_LOCAL_MARK_READ_GUARD
+        });
+        let next_ts = guard
+            .get(thread_id)
+            .map(|prev| prev.read_up_to_ts.max(ts_norm))
+            .unwrap_or(ts_norm);
+        guard.insert(
+            thread_id.to_string(),
+            RecentLocalMarkRead {
+                epoch,
+                marked_at: now,
+                read_up_to_ts: next_ts,
+            },
+        );
+    }
+
+    pub fn clear_local_mark_read(&self, thread_id: &str) {
+        let mut guard = self
+            .recent_local_mark_read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(thread_id);
+    }
+
+    pub fn clamp_recently_marked_read_threads(
+        &self,
+        threads: &mut [zalo_core::chat::ThreadDto],
+        epoch: u64,
+        sync_started_at: std::time::Instant,
+    ) {
+        let now = std::time::Instant::now();
+        let mut guard = self
+            .recent_local_mark_read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clamp_recently_marked_read_threads_in_map(
+            &mut guard,
+            threads,
+            epoch,
+            sync_started_at,
+            now,
+            RECENT_LOCAL_MARK_READ_GUARD,
+        );
     }
 
     pub fn next_delta_seq(&self) -> u64 {
@@ -263,6 +368,7 @@ pub struct AppState {
     pub passcode_locked: Arc<AtomicBool>,
     pub notify_popup: notify_popup::NotifyPopupController,
     pub capture_overlay: capture_overlay::CaptureOverlayController,
+    pub media_viewer: crate::media_viewer::MediaViewerController,
     pub local_ocr: Arc<crate::local_ocr::LocalOcrManager>,
     pub webapp_op_lock: Arc<Mutex<()>>,
     pub webapp_epoch: Arc<AtomicU64>,
@@ -1949,6 +2055,7 @@ pub(crate) async fn restart_ws_worker(
                     let mut typing_events: Vec<zalo_core::chat::TypingEventDto> = Vec::new();
                     let mut presence_events: Vec<zalo_core::chat::PresenceUpdatedDto> = Vec::new();
                     let mut read_synced_events: Vec<(String, bool)> = Vec::new();
+                    let mut ws_unread_bumped_threads: Vec<String> = Vec::new();
                     let mut social_events: Vec<SocialWsEventDto> = Vec::new();
                     let mut poll_updated_events: Vec<(String, Option<i64>)> = Vec::new();
                     let mut board_updated_events: Vec<zalo_core::chat::BoardUpdatedDto> =
@@ -2293,6 +2400,7 @@ pub(crate) async fn restart_ws_worker(
                                 );
                             if inc_unread {
                                 unread_incremented_threads.insert(msg.thread_id.clone());
+                                ws_unread_bumped_threads.push(msg.thread_id.clone());
                             }
                             if clear_unread && msg_ts_norm > thread_last_read_in_ts {
                                 thread_read_ts_cache.insert(msg.thread_id.clone(), msg_ts_norm);
@@ -3102,7 +3210,19 @@ pub(crate) async fn restart_ws_worker(
                     if resync_labels {
                         let _ = app.emit("core://labels-updated", ());
                     }
+                    if !ws_unread_bumped_threads.is_empty() {
+                        if let Some(st) = app.try_state::<AppState>() {
+                            for tid in ws_unread_bumped_threads {
+                                st.account.clear_local_mark_read(&tid);
+                            }
+                        }
+                    }
                     for (thread_id, is_unread) in read_synced_events {
+                        if is_unread {
+                            if let Some(st) = app.try_state::<AppState>() {
+                                st.account.clear_local_mark_read(&thread_id);
+                            }
+                        }
                         let _ = app.emit(
                             "core://thread-read-synced",
                             build_thread_read_synced_payload(&thread_id, is_unread),
@@ -4395,5 +4515,83 @@ mod tests {
         assert!(cache.sticker_details.is_empty());
         assert!(cache.category_by_id.is_empty());
         assert!(cache.categories.is_none());
+    }
+
+    #[test]
+    fn clamp_recently_marked_read_threads_blocks_stale_sync_resurrection_and_allows_newer_msgs() {
+        let base = std::time::Instant::now();
+        let sync_started = base;
+        let marked_at = base + std::time::Duration::from_millis(200);
+        let now = base + std::time::Duration::from_secs(2);
+        let guard = std::time::Duration::from_secs(15);
+
+        let mut map = HashMap::new();
+        map.insert(
+            "t-read".to_string(),
+            RecentLocalMarkRead {
+                epoch: 7,
+                marked_at,
+                read_up_to_ts: 1_700_000_020_000,
+            },
+        );
+        map.insert(
+            "t-newer".to_string(),
+            RecentLocalMarkRead {
+                epoch: 7,
+                marked_at,
+                read_up_to_ts: 1_700_000_020_000,
+            },
+        );
+        map.insert(
+            "t-other-epoch".to_string(),
+            RecentLocalMarkRead {
+                epoch: 6,
+                marked_at,
+                read_up_to_ts: 1_700_000_020_000,
+            },
+        );
+
+        let mk = |id: &str, last_ts: i64, unread: u32| zalo_core::chat::ThreadDto {
+            id: id.into(),
+            title: id.into(),
+            original_name: String::new(),
+            alias: String::new(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "Hi".into(),
+            last_ts,
+            unread_count: unread,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 1_700_000_010_000,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+            ttl_ms: 0,
+        };
+
+        let mut threads = vec![
+            mk("t-read", 1_700_000_020_000, 3),
+            mk("t-newer", 1_700_000_025_000, 1),
+            mk("t-other-epoch", 1_700_000_020_000, 2),
+        ];
+
+        clamp_recently_marked_read_threads_in_map(
+            &mut map,
+            &mut threads,
+            7,
+            sync_started,
+            now,
+            guard,
+        );
+
+        assert_eq!(threads[0].unread_count, 0);
+        assert_eq!(threads[0].last_read_in_ts, 1_700_000_020_000);
+        assert_eq!(threads[1].unread_count, 1);
+        assert!(!map.contains_key("t-newer"));
+        assert_eq!(threads[2].unread_count, 2);
+        assert!(!map.contains_key("t-other-epoch"));
     }
 }

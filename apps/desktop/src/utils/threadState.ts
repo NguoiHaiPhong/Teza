@@ -1044,6 +1044,47 @@ export function applyThreadReadSync(
   return next;
 }
 
+export const RECENT_MARK_READ_GUARD_MS = 15_000;
+
+export interface RecentMarkReadEntry {
+  markedAt: number;
+  readUpToTs: number;
+}
+
+export function reconcileRecentlyMarkedReadThreads(
+  threads: ThreadDto[],
+  recentMarks: Map<string, RecentMarkReadEntry>,
+  nowMs = Date.now(),
+  guardMs = RECENT_MARK_READ_GUARD_MS,
+): ThreadDto[] {
+  for (const [tid, entry] of recentMarks.entries()) {
+    if (nowMs - entry.markedAt > guardMs) {
+      recentMarks.delete(tid);
+    }
+  }
+  if (recentMarks.size === 0 || threads.length === 0) return threads;
+  let changed = false;
+  const next = threads.map((t) => {
+    const entry = recentMarks.get(t.id);
+    if (!entry) return t;
+    if (entry.readUpToTs > 0 && t.last_ts > entry.readUpToTs) {
+      recentMarks.delete(t.id);
+      return t;
+    }
+    const nextWatermark = Math.max(t.last_read_in_ts ?? 0, entry.readUpToTs);
+    if (t.unread_count === 0 && (t.last_read_in_ts ?? 0) >= nextWatermark) {
+      return t;
+    }
+    changed = true;
+    return {
+      ...t,
+      unread_count: 0,
+      last_read_in_ts: nextWatermark,
+    };
+  });
+  return changed ? next : threads;
+}
+
 export interface AutoMarkReadOnFocusParams {
   authed: boolean;
   isLocked: boolean;
@@ -1059,6 +1100,8 @@ export interface AutoMarkReadOnFocusParams {
   chatPaneVisible?: boolean;
   initialScrollReady?: boolean;
   nearBottomThresholdPx?: number;
+  allowUnfocusedOnUserScroll?: boolean;
+  latestMessageVisible?: boolean;
 }
 
 export function shouldAutoMarkReadOnFocus(params: AutoMarkReadOnFocusParams): boolean {
@@ -1067,7 +1110,8 @@ export function shouldAutoMarkReadOnFocus(params: AutoMarkReadOnFocusParams): bo
   if (params.hasActiveWebApp || params.webAppHubOpen) return false;
   if (params.chatPaneVisible === false) return false;
   if (params.initialScrollReady === false) return false;
-  if (!params.windowFocused || params.visibilityState !== "visible") return false;
+  if (params.visibilityState !== "visible") return false;
+  if (!params.windowFocused && !params.allowUnfocusedOnUserScroll) return false;
   if (!params.selectedId) return false;
 
   const hasUnread =
@@ -1075,6 +1119,7 @@ export function shouldAutoMarkReadOnFocus(params: AutoMarkReadOnFocusParams): bo
   if (!hasUnread) return false;
 
   if (params.isScrollable === false) return true;
+  if (params.latestMessageVisible === true) return true;
   if (params.distFromBottom === null) return false;
   const threshold = params.nearBottomThresholdPx ?? 90;
   return params.distFromBottom < threshold;

@@ -30,6 +30,8 @@ import {
   moveArrayItem,
   normalizeReactionEmoji,
   normalizeReactions,
+  type RecentMarkReadEntry,
+  reconcileRecentlyMarkedReadThreads,
   reconcileUpdatedMessage,
   resolveFolderForOpenedThread,
   shouldAutoMarkReadOnFocus,
@@ -1719,4 +1721,98 @@ test("applyOptimisticTapReaction stacks same emoji and supports multiple emoji t
   });
   assert.deepEqual(legacyCleared.reactions, [{ emoji: "❤️", count: 1, me: false }]);
   assert.deepEqual(legacyCleared.reaction_actors, []);
+});
+
+test("shouldAutoMarkReadOnFocus supports explicit unfocused user scroll and visible latest message", () => {
+  const base = {
+    authed: true,
+    isLocked: false,
+    hasActiveWebApp: false,
+    webAppHubOpen: false,
+    windowFocused: false,
+    visibilityState: "visible",
+    selectedId: "t1",
+    pendingMarkReadId: "t1",
+    activeThreadUnread: 3,
+    distFromBottom: 140,
+    isScrollable: true,
+    chatPaneVisible: true,
+    initialScrollReady: true,
+    nearBottomThresholdPx: 180,
+  };
+
+  assert.equal(shouldAutoMarkReadOnFocus(base), false);
+  assert.equal(
+    shouldAutoMarkReadOnFocus({ ...base, allowUnfocusedOnUserScroll: true }),
+    true,
+  );
+  assert.equal(
+    shouldAutoMarkReadOnFocus({
+      ...base,
+      windowFocused: true,
+      distFromBottom: 240,
+      latestMessageVisible: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldAutoMarkReadOnFocus({
+      ...base,
+      visibilityState: "hidden",
+      allowUnfocusedOnUserScroll: true,
+      latestMessageVisible: true,
+    }),
+    false,
+  );
+});
+
+test("reconcileRecentlyMarkedReadThreads prevents stale sync unread resurrection while allowing newer messages", () => {
+  const now = 1_700_000_050_000;
+  const recent = new Map<string, RecentMarkReadEntry>([
+    ["t-stale", { markedAt: now - 2_000, readUpToTs: 1_700_000_040_000 }],
+    ["t-newer", { markedAt: now - 2_000, readUpToTs: 1_700_000_040_000 }],
+    ["t-expired", { markedAt: now - 25_000, readUpToTs: 1_700_000_040_000 }],
+  ]);
+
+  const synced = [
+    makeThread({
+      id: "t-stale",
+      last_ts: 1_700_000_040_000,
+      unread_count: 4,
+      last_read_in_ts: 1_700_000_010_000,
+    }),
+    makeThread({
+      id: "t-newer",
+      last_ts: 1_700_000_045_000,
+      unread_count: 1,
+      last_read_in_ts: 1_700_000_040_000,
+    }),
+    makeThread({
+      id: "t-expired",
+      last_ts: 1_700_000_040_000,
+      unread_count: 2,
+      last_read_in_ts: 1_700_000_010_000,
+    }),
+  ];
+
+  const reconciled = reconcileRecentlyMarkedReadThreads(synced, recent, now, 15_000);
+  assert.equal(reconciled[0].unread_count, 0);
+  assert.equal(reconciled[0].last_read_in_ts, 1_700_000_040_000);
+  assert.equal(reconciled[1].unread_count, 1);
+  assert.equal(recent.has("t-newer"), false);
+  assert.equal(reconciled[2].unread_count, 2);
+  assert.equal(recent.has("t-expired"), false);
+
+  const alreadyClean = [
+    makeThread({
+      id: "t-stale",
+      last_ts: 1_700_000_040_000,
+      unread_count: 0,
+      last_read_in_ts: 1_700_000_040_000,
+    }),
+  ];
+  assert.equal(
+    reconcileRecentlyMarkedReadThreads(alreadyClean, recent, now + 1_000, 15_000),
+    alreadyClean,
+  );
 });

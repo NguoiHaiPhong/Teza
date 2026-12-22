@@ -181,6 +181,8 @@ import {
   isValidHiddenPin,
   normalizeReactionEmoji,
   normalizeReactions,
+  type RecentMarkReadEntry,
+  reconcileRecentlyMarkedReadThreads,
   reconcileUpdatedMessage,
   shouldAutoMarkReadOnFocus,
   upsertMsg,
@@ -311,6 +313,7 @@ import {
   computeAnchorScrollDelta,
   estimateTimelineEntryHeight,
   getTimelineEntryKey,
+  resolveStickyBottomOnScroll,
 } from "./utils/virtualTimeline";
 import { aiStreamStore } from "./stores/aiStreamStore";
 import {
@@ -629,6 +632,12 @@ const TranslateSettingsModal = lazy(() =>
     default: m.TranslateSettingsModal,
   })),
 );
+import {
+  MEDIA_VIEWER_STANDALONE_STORAGE_KEY,
+  loadMediaViewerStandalone,
+  prepareItemsForStandaloneViewer,
+  saveMediaViewerStandalone,
+} from "./utils/mediaViewerPref";
 import {
   checkWhatsNewOnLaunch,
   clearPendingWhatsNew,
@@ -972,6 +981,15 @@ export default function App({
   const [hideWindowOnCapture, setHideWindowOnCapture] = useState(
     () => localStorage.getItem("teza.screenshotHideWindow") !== "0",
   );
+  const [standaloneMediaViewer, setStandaloneMediaViewer] = useState<boolean>(() =>
+    loadMediaViewerStandalone(),
+  );
+  const standaloneMediaViewerRef = useRef<boolean>(standaloneMediaViewer);
+  standaloneMediaViewerRef.current = standaloneMediaViewer;
+  const handleStandaloneMediaViewerChange = useCallback((enabled: boolean) => {
+    setStandaloneMediaViewer(enabled);
+    saveMediaViewerStandalone(enabled);
+  }, []);
   const [screenshotEditor, setScreenshotEditor] = useState<{
     sourceUrl: string;
     revokeUrl?: string;
@@ -1443,6 +1461,14 @@ export default function App({
   const lastOlderCursorRef = useRef<string | null>(null);
   const pinnedMsgIdsRef = useRef<Set<string>>(new Set());
   const pendingMarkReadRef = useRef<string | null>(null);
+  const recentlyMarkedReadRef = useRef<Map<string, RecentMarkReadEntry>>(new Map());
+  const latestMsgSeenForThreadRef = useRef<string | null>(null);
+  const prevSelectedIdForReadRef = useRef<string | null>(null);
+  const visibleMessagesRef = useRef<MessageDto[]>([]);
+  const lastUserScrollIntentAtRef = useRef<number>(0);
+  const threadSwitchAtRef = useRef<number>(0);
+  const lastObservedScrollTopRef = useRef<number>(0);
+  const lastObservedScrollHeightRef = useRef<number>(0);
   const isLockedRef = useRef<boolean>(isLocked);
   const passcodeEnabledRef = useRef<boolean>(passcodeCfg.enabled);
   const customFoldersRef = useRef<ChatFolderDto[]>(customFolders);
@@ -3215,6 +3241,8 @@ export default function App({
     lastProgrammaticScrollAtRef.current = performance.now();
     const totalH = virtualTimelineRef.current?.snapToBottom(el.clientHeight || 720) ?? 0;
     el.scrollTop = Math.max(el.scrollHeight, totalH);
+    lastObservedScrollTopRef.current = el.scrollTop;
+    lastObservedScrollHeightRef.current = el.scrollHeight;
     if (selectedIdRef.current) {
       savedThreadScrollRef.current.set(selectedIdRef.current, {
         atBottom: true,
@@ -3237,6 +3265,8 @@ export default function App({
       const contentTop = messagesContentRef.current?.offsetTop ?? 0;
       lastProgrammaticScrollAtRef.current = performance.now();
       el.scrollTop = contentTop + targetTop;
+      lastObservedScrollTopRef.current = el.scrollTop;
+      lastObservedScrollHeightRef.current = el.scrollHeight;
       return true;
     },
     [],
@@ -3387,6 +3417,9 @@ export default function App({
     setTranslationsByMsg({});
     translationCacheRef.current.clear();
     stickToBottomRef.current = false;
+    recentlyMarkedReadRef.current.clear();
+    latestMsgSeenForThreadRef.current = null;
+    prevSelectedIdForReadRef.current = null;
     setThreadAutoTranslate({});
     setThreads([]);
     setCustomFolders([]);
@@ -4775,12 +4808,17 @@ export default function App({
         .listThreads("all")
         .then((list) => {
           if (gen === threadsListGenRef.current) {
-            setThreads(list);
-            if (!selectedIdRef.current && list.length > 0) {
+            const reconciled = reconcileRecentlyMarkedReadThreads(
+              list,
+              recentlyMarkedReadRef.current,
+            );
+            threadsRef.current = reconciled;
+            setThreads(reconciled);
+            if (!selectedIdRef.current && reconciled.length > 0) {
               const firstVisible =
-                list.find((t) => !t.is_hidden && !t.is_archived && !t.is_low_priority) ??
-                list.find((t) => !t.is_hidden && !t.is_archived) ??
-                list.find((t) => !t.is_hidden);
+                reconciled.find((t) => !t.is_hidden && !t.is_archived && !t.is_low_priority) ??
+                reconciled.find((t) => !t.is_hidden && !t.is_archived) ??
+                reconciled.find((t) => !t.is_hidden);
               if (firstVisible) {
                 setSelectedId(firstVisible.id);
               }
@@ -4854,10 +4892,12 @@ export default function App({
     }
     try {
       const prevThreads = threadsRef.current;
-      const list = await bridge.syncThreads("all");
+      const rawList = await bridge.syncThreads("all");
+      const list = reconcileRecentlyMarkedReadThreads(rawList, recentlyMarkedReadRef.current);
       sidebarMutualCacheRef.current.clear();
       setSidebarMutualEpoch((n) => n + 1);
       threadsListGenRef.current += 1;
+      threadsRef.current = list;
       setThreads(list);
       void bridge
         .autodeleteGetConvers(true)
@@ -4928,10 +4968,12 @@ export default function App({
     silentSyncInFlightRef.current = true;
     try {
       const prevThreads = threadsRef.current;
-      const list = await bridge.syncThreads("all");
+      const rawList = await bridge.syncThreads("all");
+      const list = reconcileRecentlyMarkedReadThreads(rawList, recentlyMarkedReadRef.current);
       sidebarMutualCacheRef.current.clear();
       setSidebarMutualEpoch((n) => n + 1);
       threadsListGenRef.current += 1;
+      threadsRef.current = list;
       setThreads(list);
       void bridge
         .autodeleteGetConvers(true)
@@ -5384,12 +5426,57 @@ export default function App({
       });
   }, [refreshQr, syncRemoteThreads, isPopoutMode, popoutThreadId, showError]);
 
+  const isLatestMessageVisibleInViewport = useCallback(
+    (el: HTMLDivElement | null, msgs: MessageDto[]): boolean => {
+      if (!el || el.clientHeight <= 0) return false;
+      if (el.scrollHeight <= el.clientHeight + 2) return true;
+      const distFromBottom = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
+      if (distFromBottom < 180) return true;
+      const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+      if (!lastMsg) return false;
+      const lastEl = document.getElementById(`msg-${lastMsg.msg_id}`);
+      if (!lastEl) return false;
+      const containerRect = el.getBoundingClientRect();
+      const msgRect = lastEl.getBoundingClientRect();
+      return msgRect.top < containerRect.bottom - 8 && msgRect.bottom > containerRect.top + 8;
+    },
+    [],
+  );
+
   const completeMarkReadForThread = useCallback(
     (tid: string) => {
       if (pendingMarkReadRef.current === tid) {
         pendingMarkReadRef.current = null;
       }
-      threadsRef.current = applyThreadReadSync(threadsRef.current, tid, false);
+      const curThread = threadsRef.current.find((t) => t.id === tid);
+      let latestLoadedTs = 0;
+      if (tid === selectedIdRef.current) {
+        for (const m of messagesRef.current) {
+          if (m.thread_id === tid && m.ts > latestLoadedTs) {
+            latestLoadedTs = m.ts;
+          }
+        }
+        setUnreadBelow(0);
+      }
+      const readUpToTs = Math.max(
+        curThread?.last_ts ?? 0,
+        curThread?.last_read_in_ts ?? 0,
+        latestLoadedTs,
+      );
+      recentlyMarkedReadRef.current.set(tid, {
+        markedAt: Date.now(),
+        readUpToTs,
+      });
+      const applyReadWithTs = (list: ThreadDto[]) => {
+        const synced = applyThreadReadSync(list, tid, false);
+        if (readUpToTs <= 0) return synced;
+        const idx = synced.findIndex((t) => t.id === tid);
+        if (idx < 0 || (synced[idx].last_read_in_ts ?? 0) >= readUpToTs) return synced;
+        const next = [...synced];
+        next[idx] = { ...next[idx], last_read_in_ts: readUpToTs };
+        return next;
+      };
+      threadsRef.current = applyReadWithTs(threadsRef.current);
       void bridge.markRead(tid);
       if (
         !isPopoutMode &&
@@ -5403,44 +5490,56 @@ export default function App({
       ) {
         void bridge.setActiveThread(tid);
       }
-      setThreads((prev) => applyThreadReadSync(prev, tid, false));
+      setThreads(applyReadWithTs);
     },
     [isPopoutMode],
   );
 
-  const tryAutoMarkReadActiveThread = useCallback(() => {
-    const tid = selectedIdRef.current;
-    if (!tid || aiChatOpenRef.current) return;
-    const activeThreadUnread =
-      threadsRef.current.find((t) => t.id === tid)?.unread_count ?? 0;
-    const el = scrollContainerRef.current;
-    const isMountedVisible = Boolean(el && el.clientHeight > 0);
-    const isScrollable = isMountedVisible
-      ? el!.scrollHeight > el!.clientHeight + 1
-      : undefined;
-    const distFromBottom = isMountedVisible
-      ? Math.max(0, el!.scrollHeight - el!.scrollTop - el!.clientHeight)
-      : null;
-    if (
-      shouldAutoMarkReadOnFocus({
-        authed: authedRef.current,
-        isLocked: isLockedRef.current,
-        hasActiveWebApp: hasActiveWebAppRef.current,
-        webAppHubOpen: webAppHubOpenRef.current,
-        windowFocused: document.hasFocus(),
-        visibilityState: document.visibilityState,
-        selectedId: tid,
-        pendingMarkReadId: pendingMarkReadRef.current,
-        activeThreadUnread,
-        distFromBottom,
-        isScrollable,
-        chatPaneVisible: chatPaneVisibleRef.current && !aiChatOpenRef.current,
-        initialScrollReady: initialScrollReadyRef.current,
-      })
-    ) {
-      completeMarkReadForThread(tid);
-    }
-  }, [completeMarkReadForThread]);
+  const tryAutoMarkReadActiveThread = useCallback(
+    (opts?: { fromUserScroll?: boolean }) => {
+      const tid = selectedIdRef.current;
+      if (!tid || aiChatOpenRef.current || hasNewerHistoryRef.current) return;
+      const activeThreadUnread =
+        threadsRef.current.find((t) => t.id === tid)?.unread_count ?? 0;
+      const el = scrollContainerRef.current;
+      const isMountedVisible = Boolean(el && el.clientHeight > 0);
+      const isScrollable = isMountedVisible
+        ? el!.scrollHeight > el!.clientHeight + 1
+        : undefined;
+      const distFromBottom = isMountedVisible
+        ? Math.max(0, el!.scrollHeight - el!.scrollTop - el!.clientHeight)
+        : null;
+      const latestVisible = isMountedVisible
+        ? isLatestMessageVisibleInViewport(el, visibleMessagesRef.current)
+        : false;
+      if (latestVisible && initialScrollReadyRef.current) {
+        latestMsgSeenForThreadRef.current = tid;
+      }
+      if (
+        shouldAutoMarkReadOnFocus({
+          authed: authedRef.current,
+          isLocked: isLockedRef.current,
+          hasActiveWebApp: hasActiveWebAppRef.current,
+          webAppHubOpen: webAppHubOpenRef.current,
+          windowFocused: document.hasFocus(),
+          visibilityState: document.visibilityState,
+          selectedId: tid,
+          pendingMarkReadId: pendingMarkReadRef.current,
+          activeThreadUnread,
+          distFromBottom,
+          isScrollable,
+          chatPaneVisible: chatPaneVisibleRef.current && !aiChatOpenRef.current,
+          initialScrollReady: initialScrollReadyRef.current,
+          nearBottomThresholdPx: 180,
+          allowUnfocusedOnUserScroll: Boolean(opts?.fromUserScroll),
+          latestMessageVisible: latestVisible,
+        })
+      ) {
+        completeMarkReadForThread(tid);
+      }
+    },
+    [completeMarkReadForThread, isLatestMessageVisibleInViewport],
+  );
 
   useEffect(() => {
     let rafId = 0;
@@ -5862,6 +5961,12 @@ export default function App({
             !msg.suppress_unread &&
             !alreadyReadByWatermark &&
             !duplicateInActive;
+          if (incUnread) {
+            const recentRead = recentlyMarkedReadRef.current.get(msg.thread_id);
+            if (recentRead && msg.ts > recentRead.readUpToTs) {
+              recentlyMarkedReadRef.current.delete(msg.thread_id);
+            }
+          }
           if (!isBlockedSticker || !hasThread) {
             setThreads((prev) => bumpThreadList(prev, msg, incUnread));
           }
@@ -6325,6 +6430,15 @@ export default function App({
         }),
         listen<{ thread_id: string; is_unread: boolean }>("core://thread-read-synced", (ev) => {
           const { thread_id, is_unread } = ev.payload;
+          if (is_unread) {
+            recentlyMarkedReadRef.current.delete(thread_id);
+          } else {
+            const cur = threadsRef.current.find((t) => t.id === thread_id);
+            recentlyMarkedReadRef.current.set(thread_id, {
+              markedAt: Date.now(),
+              readUpToTs: Math.max(cur?.last_ts ?? 0, cur?.last_read_in_ts ?? 0),
+            });
+          }
           threadsRef.current = applyThreadReadSync(threadsRef.current, thread_id, is_unread);
           setThreads((prev) => applyThreadReadSync(prev, thread_id, is_unread));
           if (thread_id === selectedIdRef.current) {
@@ -6529,6 +6643,39 @@ export default function App({
             return;
           }
           openThreadById(ev.payload);
+        }),
+        listen<{ threadId: string; msgId: string }>("core://media-viewer-jump", (ev) => {
+          if (isPopoutMode || isLockedRef.current || !ev.payload?.msgId) return;
+          setMediaHubOpen(false);
+          setContactsOpen(false);
+          handleJumpToPipMessageRef.current(
+            ev.payload.threadId || selectedIdRef.current || "",
+            ev.payload.msgId,
+          );
+        }),
+        listen<{
+          url: string;
+          title: string;
+          threadId?: string;
+          msgId?: string;
+          initialTime?: number;
+          autoPlay?: boolean;
+        }>("core://media-viewer-pip", (ev) => {
+          if (isPopoutMode || isLockedRef.current || !ev.payload?.url) return;
+          const p = ev.payload;
+          const threadTitle = p.threadId
+            ? threadsRef.current.find((th) => th.id === p.threadId)?.title
+            : undefined;
+          setLightboxState(null);
+          setFloatingMediaVideo({
+            url: normalizeMediaRequestUrl(p.url) || p.url,
+            title: p.title,
+            threadId: p.threadId,
+            threadTitle,
+            msgId: p.msgId,
+            initialTime: p.initialTime,
+            autoPlay: p.autoPlay ?? true,
+          });
         }),
         listen("teza://memory-trim", () => {
           trimResolvedMediaCache(TRAY_TRIM_MEDIA_CACHE_BYTES);
@@ -7672,24 +7819,43 @@ export default function App({
   }, [authed, showError, addPendingAttachments]);
 
   useEffect(() => {
+    const prevTid = prevSelectedIdForReadRef.current;
+    prevSelectedIdForReadRef.current = authed ? selectedId : null;
+    if (
+      authed &&
+      prevTid &&
+      prevTid !== selectedId &&
+      pendingMarkReadRef.current === prevTid &&
+      latestMsgSeenForThreadRef.current === prevTid
+    ) {
+      completeMarkReadForThread(prevTid);
+    }
+    latestMsgSeenForThreadRef.current = null;
     if (!authed || !selectedId) return;
     let cancelled = false;
+    threadSwitchAtRef.current = performance.now();
     jumpSeqRef.current += 1;
     if (jumpRetryTimerRef.current !== null) {
       window.clearTimeout(jumpRetryTimerRef.current);
       jumpRetryTimerRef.current = null;
     }
     initialScrollReadyRef.current = false;
-    stickToBottomRef.current = false;
     savedThreadScrollRef.current.delete(selectedId);
+    lastObservedScrollTopRef.current = 0;
+    lastObservedScrollHeightRef.current = 0;
     let raf1 = 0;
     let raf2 = 0;
+    let raf3 = 0;
     const timers: number[] = [];
     let detachUserWatch: (() => void) | null = null;
 
     const current = threadsRef.current.find((t) => t.id === selectedId);
     const initUnread = current?.unread_count ?? 0;
     const initWatermark = current?.last_read_in_ts ?? 0;
+    const hasPendingJumpForSelected = Boolean(
+      pendingJumpRef.current && pendingJumpRef.current.threadId === selectedId,
+    );
+    stickToBottomRef.current = initUnread === 0 && !hasPendingJumpForSelected;
     setUnreadDividerCount(initUnread);
     setUnreadWatermarkTs(initWatermark);
     const chatObscured = Boolean(
@@ -7929,29 +8095,59 @@ export default function App({
               if (cancelled) return;
               raf2 = window.requestAnimationFrame(() => {
                 if (cancelled) return;
+                const syncVirtualAnchorNow = () => {
+                  const scroller = scrollContainerRef.current;
+                  if (!scroller) return;
+                  const contentTop = messagesContentRef.current?.offsetTop ?? 0;
+                  virtualTimelineRef.current?.commitScrollAnchor(
+                    Math.max(0, scroller.scrollTop - contentTop),
+                    scroller.clientHeight || 720,
+                  );
+                  lastObservedScrollTopRef.current = scroller.scrollTop;
+                  lastObservedScrollHeightRef.current = scroller.scrollHeight;
+                };
+                const finalizeUnreadAlignment = () => {
+                  if (cancelled) return;
+                  syncVirtualAnchorNow();
+                  const scroller = scrollContainerRef.current;
+                  initialScrollReadyRef.current = true;
+                  const distFromBottom = scroller
+                    ? Math.max(0, scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight)
+                    : 0;
+                  const latestVisible = isLatestMessageVisibleInViewport(
+                    scroller,
+                    visibleForUnread,
+                  );
+                  if (latestVisible) {
+                    latestMsgSeenForThreadRef.current = selectedId;
+                  }
+                  if (!scroller || distFromBottom < 180 || latestVisible) {
+                    stickToBottomRef.current = true;
+                    tryAutoMarkReadActiveThread();
+                  } else {
+                    setShowScrollDown(true);
+                    setUnreadBelow(initUnread);
+                  }
+                };
                 lastProgrammaticScrollAtRef.current = performance.now();
                 const unreadEl = document.getElementById("unread-divider");
                 if (unreadEl) {
                   unreadEl.scrollIntoView({ block: "start" });
+                  finalizeUnreadAlignment();
                 } else if (scrollVirtualToMsgId(targetUnreadId, "start")) {
-                  window.requestAnimationFrame(() => {
-                    if (!cancelled) {
-                      document
-                        .getElementById("unread-divider")
-                        ?.scrollIntoView({ block: "start" });
-                    }
+                  raf3 = window.requestAnimationFrame(() => {
+                    if (cancelled) return;
+                    lastProgrammaticScrollAtRef.current = performance.now();
+                    document
+                      .getElementById("unread-divider")
+                      ?.scrollIntoView({ block: "start" });
+                    finalizeUnreadAlignment();
                   });
-                }
-                const el = scrollContainerRef.current;
-                initialScrollReadyRef.current = true;
-                if (!el || el.scrollHeight - el.scrollTop - el.clientHeight < 90) {
-                  stickToBottomRef.current = true;
-                  tryAutoMarkReadActiveThread();
                 } else {
-                  setShowScrollDown(true);
-                  setUnreadBelow(initUnread);
+                  finalizeUnreadAlignment();
                 }
 
+                const el = scrollContainerRef.current;
                 let userInteracted = false;
                 const markUserInteracted = () => {
                   userInteracted = true;
@@ -7973,6 +8169,17 @@ export default function App({
                     if (divider) {
                       lastProgrammaticScrollAtRef.current = performance.now();
                       divider.scrollIntoView({ block: "start" });
+                      syncVirtualAnchorNow();
+                      const scroller = scrollContainerRef.current;
+                      const latestVisible = isLatestMessageVisibleInViewport(
+                        scroller,
+                        visibleForUnread,
+                      );
+                      if (latestVisible) {
+                        latestMsgSeenForThreadRef.current = selectedId;
+                        stickToBottomRef.current = true;
+                        tryAutoMarkReadActiveThread();
+                      }
                     }
                   }, 150),
                 );
@@ -8002,6 +8209,14 @@ export default function App({
                 }
               }, 120),
             );
+            timers.push(
+              window.setTimeout(() => {
+                if (cancelled) return;
+                if (stickToBottomRef.current) {
+                  snapScrollToBottom();
+                }
+              }, 280),
+            );
           }
         }
       })
@@ -8021,6 +8236,7 @@ export default function App({
       }
       if (raf1) window.cancelAnimationFrame(raf1);
       if (raf2) window.cancelAnimationFrame(raf2);
+      if (raf3) window.cancelAnimationFrame(raf3);
       for (const id of timers) window.clearTimeout(id);
       detachUserWatch?.();
       detachUserWatch = null;
@@ -8032,7 +8248,9 @@ export default function App({
     refreshPinnedMessages,
     completeMarkReadForThread,
     tryAutoMarkReadActiveThread,
+    isLatestMessageVisibleInViewport,
     snapScrollToBottom,
+    scrollVirtualToMsgId,
     replacePendingAttachments,
   ]);
 
@@ -8778,6 +8996,7 @@ export default function App({
       );
     });
   }, [messages, blockedStickersCfg.mode, blockedStickersCfg.rules, recalledDisplayMode]);
+  visibleMessagesRef.current = visibleMessages;
 
   const recalledCountInActiveChat = useMemo(
     () => countRecalledMessages(messages),
@@ -10611,6 +10830,10 @@ export default function App({
     async (target: ThreadDto) => {
       try {
         await bridge.markRead(target.id);
+        recentlyMarkedReadRef.current.set(target.id, {
+          markedAt: Date.now(),
+          readUpToTs: Math.max(target.last_ts ?? 0, target.last_read_in_ts ?? 0),
+        });
         if (pendingMarkReadRef.current === target.id) {
           pendingMarkReadRef.current = null;
         }
@@ -10640,6 +10863,10 @@ export default function App({
 
   const handleMarkUnread = async (target: ThreadDto) => {
     try {
+      recentlyMarkedReadRef.current.delete(target.id);
+      if (latestMsgSeenForThreadRef.current === target.id) {
+        latestMsgSeenForThreadRef.current = null;
+      }
       await bridge.markUnread(target.id);
       if (selectedIdRef.current === target.id) {
         pendingMarkReadRef.current = target.id;
@@ -10673,6 +10900,13 @@ export default function App({
       if (targets.length === 0) return;
       try {
         await Promise.all(targets.map((t) => bridge.markRead(t.id)));
+        const markedAt = Date.now();
+        for (const t of targets) {
+          recentlyMarkedReadRef.current.set(t.id, {
+            markedAt,
+            readUpToTs: Math.max(t.last_ts ?? 0, t.last_read_in_ts ?? 0),
+          });
+        }
         const ids = new Set(targets.map((t) => t.id));
         const curTid = selectedIdRef.current;
         if (curTid && ids.has(curTid)) {
@@ -11329,6 +11563,62 @@ export default function App({
     return out;
   }, []);
 
+  useEffect(() => {
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === MEDIA_VIEWER_STANDALONE_STORAGE_KEY) {
+        setStandaloneMediaViewer(loadMediaViewerStandalone());
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  const openMediaLightbox = useCallback((items: LightboxItem[], index: number) => {
+    if (!items.length) return;
+    const clampedIdx = Math.max(0, Math.min(index, items.length - 1));
+    if (isTauri() && standaloneMediaViewerRef.current) {
+      const convertBlobImage = async (blobUrl: string): Promise<string | null> => {
+        try {
+          const res = await fetch(blobUrl);
+          if (!res.ok) return null;
+          const blob = await res.blob();
+          if (!blob.type.startsWith("image/")) return null;
+          return await new Promise<string | null>((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () =>
+              resolve(
+                typeof reader.result === "string" &&
+                  reader.result.startsWith("data:image/")
+                  ? reader.result
+                  : null,
+              );
+            reader.onerror = () => resolve(null);
+            reader.readAsDataURL(blob);
+          });
+        } catch {
+          return null;
+        }
+      };
+      void prepareItemsForStandaloneViewer(items, clampedIdx, convertBlobImage)
+        .then(async (prepared) => {
+          if (!prepared) {
+            setLightboxState({ items, index: clampedIdx });
+            return;
+          }
+          try {
+            await bridge.mediaViewerOpen(prepared.items, prepared.activeIndex);
+          } catch {
+            setLightboxState({ items, index: clampedIdx });
+          }
+        })
+        .catch(() => {
+          setLightboxState({ items, index: clampedIdx });
+        });
+      return;
+    }
+    setLightboxState({ items, index: clampedIdx });
+  }, []);
+
   const openLightboxForUrl = useCallback(
     (url: string, title: string, opts?: { threadId?: string; msgId?: string }) => {
       const targetUrl = normalizeMediaRequestUrl(url) || url;
@@ -11339,10 +11629,10 @@ export default function App({
       const resolvedIdx =
         foundIdx >= 0 ? foundIdx : gallery.findIndex((item) => item.url === targetUrl);
       if (resolvedIdx >= 0) {
-        setLightboxState({ items: gallery, index: resolvedIdx });
+        openMediaLightbox(gallery, resolvedIdx);
       } else {
-        setLightboxState({
-          items: [
+        openMediaLightbox(
+          [
             {
               url: targetUrl,
               title,
@@ -11351,11 +11641,11 @@ export default function App({
               msgId: opts?.msgId,
             },
           ],
-          index: 0,
-        });
+          0,
+        );
       }
     },
-    [buildThreadLightboxGallery],
+    [buildThreadLightboxGallery, openMediaLightbox],
   );
 
   const openLightboxForVideo = useCallback(
@@ -11378,10 +11668,10 @@ export default function App({
                 idx === resolvedIdx ? { ...item, initialTime: opts.initialTime } : item,
               )
             : gallery;
-        setLightboxState({ items: itemsWithSeek, index: resolvedIdx });
+        openMediaLightbox(itemsWithSeek, resolvedIdx);
       } else {
-        setLightboxState({
-          items: [
+        openMediaLightbox(
+          [
             {
               url: targetUrl,
               title,
@@ -11391,11 +11681,11 @@ export default function App({
               initialTime: opts?.initialTime,
             },
           ],
-          index: 0,
-        });
+          0,
+        );
       }
     },
-    [buildThreadLightboxGallery],
+    [buildThreadLightboxGallery, openMediaLightbox],
   );
 
   const handleOpenMediaVideoPip = useCallback(
@@ -15482,13 +15772,32 @@ export default function App({
       ) : null;
 
       const unreadDividerEl = showUnread ? (
-        <div id="unread-divider" data-no-copy="true" className="my-2 flex select-none items-center gap-3">
-          <div className="h-px flex-1" style={{ background: "var(--accent)", opacity: 0.35 }} />
+        <div
+          id="unread-divider"
+          data-no-copy="true"
+          className="my-3 flex select-none items-center gap-3 rounded-xl px-3 py-1.5"
+          style={{ background: "var(--unread-band-bg)" }}
+        >
+          <div
+            className="h-[2px] flex-1 rounded-full"
+            style={{
+              background: "linear-gradient(90deg, transparent, var(--unread-line))",
+            }}
+          />
           <span
-            className="rounded-full px-3 py-0.5 text-xs font-semibold"
-            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+            className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1 text-[12.5px] font-bold tracking-[0.01em] shadow-sm"
+            style={{
+              background: "var(--unread-pill-bg)",
+              color: "var(--unread-pill-text)",
+              border: "1px solid var(--unread-pill-border)",
+            }}
           >
-            {t("unreadDivider", { count: unreadDividerCount })}
+            <span
+              aria-hidden="true"
+              className="h-2 w-2 shrink-0 rounded-full"
+              style={{ background: "currentColor" }}
+            />
+            <span>{t("unreadDivider", { count: unreadDividerCount })}</span>
           </span>
           {aiConfig?.enabled && !relayCfg?.enabled && (
             <AiUnreadSummaryButton
@@ -15496,7 +15805,12 @@ export default function App({
               onSummarize={(tid) => void handleSummarizeUnread(tid)}
             />
           )}
-          <div className="h-px flex-1" style={{ background: "var(--accent)", opacity: 0.35 }} />
+          <div
+            className="h-[2px] flex-1 rounded-full"
+            style={{
+              background: "linear-gradient(90deg, var(--unread-line), transparent)",
+            }}
+          />
         </div>
       ) : null;
 
@@ -15864,6 +16178,8 @@ export default function App({
             onFontSizeChange={setFontSize}
             density={density}
             onDensityChange={setDensity}
+            standaloneMediaViewer={standaloneMediaViewer}
+            onStandaloneMediaViewerChange={handleStandaloneMediaViewerChange}
             sendOnEnter={sendOnEnter}
             onSendOnEnterChange={setSendOnEnter}
             stickerSuggestEnabled={stickerSuggestEnabled}
@@ -17994,10 +18310,12 @@ export default function App({
                 onMouseDown={handleTimelineMouseDown}
                 onClickCapture={handleTimelineClickCapture}
                 onWheel={(e) => {
+                  lastUserScrollIntentAtRef.current = performance.now();
                   if (e.deltaY < 0) stickToBottomRef.current = false;
                 }}
                 onPointerDown={(e) => {
                   if (e.target === e.currentTarget) {
+                    lastUserScrollIntentAtRef.current = performance.now();
                     stickToBottomRef.current = false;
                   }
                 }}
@@ -18008,29 +18326,45 @@ export default function App({
                     scrollRafRef.current = null;
                     const el = scrollContainerRef.current;
                     if (!el || restoringChatStageScrollRef.current) return;
+                    const nowMs = performance.now();
                     const contentTopOffset = messagesContentRef.current?.offsetTop ?? 0;
                     const relScrollTop = Math.max(0, el.scrollTop - contentTopOffset);
                     virtualTimelineRef.current?.handleScroll(relScrollTop, el.clientHeight || 720);
                     updateFloatingDateFromScroll(el);
+                    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+                    if (hasNewerHistoryRef.current && distFromBottom < 40 && selectedId) {
+                      void reloadLatestMessages(selectedId);
+                      return;
+                    }
+                    const stickyDecision = resolveStickyBottomOnScroll({
+                      currentlySticky: stickToBottomRef.current,
+                      prevScrollTop: lastObservedScrollTopRef.current,
+                      prevScrollHeight: lastObservedScrollHeightRef.current,
+                      nextScrollTop: el.scrollTop,
+                      nextScrollHeight: el.scrollHeight,
+                      clientHeight: el.clientHeight,
+                      msSinceProgrammaticScroll: nowMs - lastProgrammaticScrollAtRef.current,
+                      msSinceUserScrollIntent: nowMs - lastUserScrollIntentAtRef.current,
+                    });
+                    if (stickyDecision.shouldSnapToBottom) {
+                      snapScrollToBottom();
+                      return;
+                    }
+                    stickToBottomRef.current = stickyDecision.nextSticky;
+                    lastObservedScrollTopRef.current = el.scrollTop;
+                    lastObservedScrollHeightRef.current = el.scrollHeight;
                     if (
                       initialScrollReadyRef.current &&
+                      !stickToBottomRef.current &&
+                      nowMs - threadSwitchAtRef.current > 300 &&
+                      nowMs - lastProgrammaticScrollAtRef.current > 180 &&
                       el.scrollTop < 480 &&
                       hasMoreHistory &&
                       !loadingOlderRef.current
                     ) {
                       void loadOlderMessages();
                     }
-                    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-                    if (hasNewerHistoryRef.current && distFromBottom < 40 && selectedId) {
-                      void reloadLatestMessages(selectedId);
-                      return;
-                    }
-                    if (performance.now() - lastProgrammaticScrollAtRef.current > 120) {
-                      if (distFromBottom > 120) {
-                        stickToBottomRef.current = false;
-                      } else if (distFromBottom < 40) {
-                        stickToBottomRef.current = true;
-                      }
+                    if (nowMs - lastProgrammaticScrollAtRef.current > 180) {
                       if (initialScrollReadyRef.current && selectedId && chatStageVisibleRef.current) {
                         savedThreadScrollRef.current.set(selectedId, {
                           atBottom: stickToBottomRef.current,
@@ -18046,8 +18380,13 @@ export default function App({
                       setUnreadBelow((prev) => (prev > 0 ? 0 : prev));
                       setLiveUnreadMentionIds((prev) => (prev.size > 0 ? new Set() : prev));
                     }
-                    if (distFromBottom < 90 && selectedId && !hasNewerHistoryRef.current) {
-                      tryAutoMarkReadActiveThread();
+                    const latestVisible =
+                      !hasNewerHistoryRef.current &&
+                      isLatestMessageVisibleInViewport(el, visibleMessagesRef.current);
+                    if ((distFromBottom < 180 || latestVisible) && selectedId && !hasNewerHistoryRef.current) {
+                      tryAutoMarkReadActiveThread({
+                        fromUserScroll: nowMs - lastUserScrollIntentAtRef.current < 600,
+                      });
                     }
                   });
                 }}
@@ -18195,7 +18534,12 @@ export default function App({
                           return;
                         }
                         stickToBottomRef.current = true;
-                        bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+                        snapScrollToBottom();
+                        window.requestAnimationFrame(() => {
+                          if (stickToBottomRef.current) {
+                            snapScrollToBottom();
+                          }
+                        });
                         setUnreadBelow(0);
                         setShowScrollDown(false);
                         setLiveUnreadMentionIds((prev) => (prev.size > 0 ? new Set() : prev));
@@ -18203,23 +18547,30 @@ export default function App({
                       }}
                       title={t("scrollToBottomTitle")}
                       aria-label={t("scrollToBottomTitle")}
-                      className="teza-anim-float-in pointer-events-auto relative flex h-10 w-10 items-center justify-center rounded-full shadow-lg transition hover:-translate-y-0.5 hover:opacity-95"
-                      style={{
-                        background: "var(--bg-panel-solid)",
-                        color: "var(--text-primary)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
+                      className={`teza-anim-float-in pointer-events-auto relative flex h-10 items-center justify-center rounded-full shadow-lg transition hover:-translate-y-0.5 hover:opacity-95 ${
+                        unreadBelow > 0 ? "gap-1.5 px-3.5 text-xs font-bold" : "w-10"
+                      }`}
+                      style={
+                        unreadBelow > 0
+                          ? {
+                              background: "var(--unread-pill-bg)",
+                              color: "var(--unread-pill-text)",
+                              border: "1px solid var(--unread-pill-border)",
+                            }
+                          : {
+                              background: "var(--bg-panel-solid)",
+                              color: "var(--text-primary)",
+                              border: "1px solid var(--border-subtle)",
+                            }
+                      }
                     >
-                      <ChevronDown className="h-5 w-5" style={{ color: "var(--accent)" }} />
+                      <ChevronDown
+                        className={unreadBelow > 0 ? "h-4 w-4 shrink-0" : "h-5 w-5"}
+                        style={{ color: unreadBelow > 0 ? "currentColor" : "var(--accent)" }}
+                      />
                       {unreadBelow > 0 && (
-                        <span
-                          className="absolute -right-1 -top-1.5 min-w-[18px] rounded-full px-1.5 py-0.5 text-center text-[10px] font-bold leading-none shadow-sm"
-                          style={{
-                            background: "var(--accent)",
-                            color: "var(--text-on-accent)",
-                          }}
-                        >
-                          {formatCornerBadgeCount(unreadBelow)}
+                        <span>
+                          {t("unreadNewBelowPill", { count: formatCornerBadgeCount(unreadBelow) })}
                         </span>
                       )}
                     </button>
@@ -19248,7 +19599,7 @@ export default function App({
                 (g) => g.msgId === item.msg_id && g.threadId === item.thread_id,
               );
               if (idx >= 0) {
-                setLightboxState({ items: gallery, index: idx });
+                openMediaLightbox(gallery, idx);
               } else if (item.attachment_url) {
                 const singleItem: LightboxItem & { thumbUrl?: string } = {
                   url: normalizeMediaRequestUrl(item.attachment_url) || item.attachment_url,
@@ -19258,10 +19609,7 @@ export default function App({
                   msgId: item.msg_id,
                   thumbUrl: normalizeMediaRequestUrl(item.thumb_url) || item.thumb_url || undefined,
                 };
-                setLightboxState({
-                  items: [singleItem],
-                  index: 0,
-                });
+                openMediaLightbox([singleItem], 0);
               }
             }}
             onSaveFile={(url, fileName, ref) => handleSaveRemoteFile(url, fileName, ref)}

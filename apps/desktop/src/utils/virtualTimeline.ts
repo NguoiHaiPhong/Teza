@@ -102,7 +102,7 @@ export function estimateTimelineEntryHeight(
   }
 
   if (opts.showDate) height += 40;
-  if (opts.showUnread) height += 38;
+  if (opts.showUnread) height += 48;
   if (opts.isGroupIncoming) height += 28;
 
   return Math.max(36, Math.round(height));
@@ -286,5 +286,73 @@ export function absorbHeightDeltaIntoTopSpacer(
   return {
     nextTopSpacerPx: 0,
     scrollTopFallbackDelta: heightDelta,
+  };
+}
+
+export interface StickyBottomScrollParams {
+  currentlySticky: boolean;
+  prevScrollTop: number;
+  prevScrollHeight: number;
+  nextScrollTop: number;
+  nextScrollHeight: number;
+  clientHeight: number;
+  msSinceProgrammaticScroll: number;
+  msSinceUserScrollIntent: number;
+  programmaticGuardMs?: number;
+  detachThresholdPx?: number;
+  reattachThresholdPx?: number;
+}
+
+export interface StickyBottomScrollDecision {
+  nextSticky: boolean;
+  shouldSnapToBottom: boolean;
+}
+
+export function resolveStickyBottomOnScroll(
+  params: StickyBottomScrollParams,
+): StickyBottomScrollDecision {
+  const programmaticGuardMs = params.programmaticGuardMs ?? 180;
+  const detachThresholdPx = params.detachThresholdPx ?? 120;
+  const reattachThresholdPx = params.reattachThresholdPx ?? 40;
+  const distFromBottom = Math.max(
+    0,
+    params.nextScrollHeight - params.nextScrollTop - params.clientHeight,
+  );
+
+  if (params.msSinceProgrammaticScroll <= programmaticGuardMs) {
+    return {
+      nextSticky: params.currentlySticky,
+      shouldSnapToBottom: false,
+    };
+  }
+
+  if (distFromBottom < reattachThresholdPx) {
+    return {
+      nextSticky: true,
+      shouldSnapToBottom: false,
+    };
+  }
+
+  if (distFromBottom > detachThresholdPx) {
+    const movedUpward = params.nextScrollTop < params.prevScrollTop - 2;
+    const contentGrew = params.nextScrollHeight > params.prevScrollHeight + 2;
+    const recentUserIntent = params.msSinceUserScrollIntent <= 450;
+
+    if (params.currentlySticky && !movedUpward && (contentGrew || !recentUserIntent)) {
+      return {
+        nextSticky: true,
+        shouldSnapToBottom: true,
+      };
+    }
+
+    return {
+      nextSticky: false,
+      shouldSnapToBottom: false,
+    };
+  }
+
+  return {
+    nextSticky: params.currentlySticky,
+    shouldSnapToBottom: false,
   };
 }

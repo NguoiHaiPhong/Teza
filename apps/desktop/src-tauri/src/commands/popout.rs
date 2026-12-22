@@ -79,6 +79,7 @@ pub(crate) fn build_chat_popout_url(thread_id: &str, title: Option<&str>) -> Str
 }
 
 pub(crate) fn close_all_chat_popout_windows(app: &AppHandle) {
+    crate::media_viewer::destroy_media_viewer_window(app);
     for (label, win) in app.webview_windows() {
         if is_chat_popout_label(&label) {
             let _ = win.close();

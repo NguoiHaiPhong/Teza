@@ -13,6 +13,7 @@ mod lan_share;
 mod local_api;
 mod local_ocr;
 mod mcp_bridge;
+mod media_viewer;
 pub(crate) mod miniapps;
 mod notify_popup;
 mod ocr;
@@ -185,6 +186,7 @@ pub fn run() {
         preload_convers_last_run: Arc::new(std::sync::Mutex::new(None)),
         threads_sync_lock: Arc::new(Mutex::new(())),
         threads_sync_last_ok: Arc::new(std::sync::Mutex::new(None)),
+        recent_local_mark_read: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
     let state = AppState {
         paths,
@@ -198,6 +200,7 @@ pub fn run() {
         passcode_locked,
         notify_popup: notify_popup::NotifyPopupController::new(),
         capture_overlay: capture_overlay::CaptureOverlayController::new(),
+        media_viewer: media_viewer::MediaViewerController::new(),
         local_ocr: Arc::new(local_ocr::LocalOcrManager::new()),
         webapp_op_lock: Arc::new(Mutex::new(())),
         webapp_epoch: Arc::new(AtomicU64::new(0)),
@@ -426,6 +429,13 @@ pub fn run() {
             commands::popout::open_chat_popout_window,
             commands::popout::focus_main_window_thread,
             commands::popout::list_open_chat_popout_windows,
+            media_viewer::media_viewer_open,
+            media_viewer::media_viewer_get_state,
+            media_viewer::media_viewer_hide,
+            media_viewer::media_viewer_set_always_on_top,
+            media_viewer::media_viewer_set_title,
+            media_viewer::media_viewer_jump_to_message,
+            media_viewer::media_viewer_open_video_pip,
             commands::settings::app_get_keep_recalled_messages,
             commands::settings::app_set_keep_recalled_messages,
             commands::settings::clipboard_copy_text,
@@ -816,6 +826,7 @@ pub fn run() {
             let label = window.label();
             let is_main = label == "main";
             let is_popout = commands::popout::is_chat_popout_label(label);
+            let is_media_viewer = media_viewer::is_media_viewer_label(label);
             if is_main {
                 match event {
                     WindowEvent::CloseRequested { api, .. } => {
@@ -845,6 +856,22 @@ pub fn run() {
                         for p in paths {
                             record_approved_attachment_path(&mut approved, p);
                         }
+                    }
+                    _ => {}
+                }
+            } else if is_media_viewer {
+                let st = window.state::<AppState>();
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        if !st.media_viewer.allow_destroy() && !st.allow_exit.load(Ordering::SeqCst)
+                        {
+                            api.prevent_close();
+                            media_viewer::hide_and_clear_media_viewer(window.app_handle());
+                        }
+                    }
+                    WindowEvent::Destroyed => {
+                        st.media_viewer.clear_state();
+                        st.media_viewer.reset_destroy_flag();
                     }
                     _ => {}
                 }

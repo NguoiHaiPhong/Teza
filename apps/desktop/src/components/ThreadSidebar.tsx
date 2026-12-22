@@ -1242,7 +1242,7 @@ export function ThreadSidebar({
                       setThreadMenu({ thread, x: e.clientX, y: e.clientY });
                     }}
                     className={`mb-1 flex w-full items-center justify-center rounded-xl py-2 transition ${
-                      active ? "" : "hover-surface"
+                      active ? "" : unread ? "unread-thread-row" : "hover-surface"
                     }`}
                     style={{
                       background: active ? "var(--bg-active)" : undefined,
@@ -1269,8 +1269,12 @@ export function ThreadSidebar({
                         <span
                           className="absolute -right-1 -top-1 min-w-[18px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none shadow"
                           style={{
-                            background: threadMuted ? "var(--chip-bg)" : "var(--accent)",
-                            color: threadMuted ? "var(--text-secondary)" : "var(--text-on-accent)",
+                            background: threadMuted
+                              ? "var(--unread-muted-badge-bg)"
+                              : "var(--unread-pill-bg)",
+                            color: threadMuted
+                              ? "var(--unread-muted-badge-text)"
+                              : "var(--unread-pill-text)",
                           }}
                         >
                           {thread.unread_count > 99 ? "99+" : thread.unread_count}
@@ -1303,8 +1307,8 @@ export function ThreadSidebar({
                     setFolderMenu(null);
                     setThreadMenu({ thread, x: e.clientX, y: e.clientY });
                   }}
-                  className={`tf-row thread-row-perf mb-0.5 flex w-full cursor-pointer items-center gap-3 rounded-xl px-2.5 text-left ${
-                    active ? "" : "hover-surface"
+                  className={`tf-row thread-row-perf relative mb-0.5 flex w-full cursor-pointer items-center gap-3 rounded-xl px-2.5 text-left ${
+                    active ? "" : unread ? "unread-thread-row" : "hover-surface"
                   }`}
                   style={{
                     paddingBlock: "var(--row-py)",
@@ -1312,6 +1316,15 @@ export function ThreadSidebar({
                     color: active ? "var(--text-on-active)" : "var(--text-primary)",
                   }}
                 >
+                  {unread && !active && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute bottom-2 left-0.5 top-2 w-[3px] rounded-full"
+                      style={{
+                        background: threadMuted ? "var(--text-secondary)" : "var(--unread-row-bar)",
+                      }}
+                    />
+                  )}
                   {thread.kind === "direct" && !isLockedHiddenRow ? (
                     <button
                       type="button"
@@ -1352,12 +1365,12 @@ export function ThreadSidebar({
                         return (
                           <span className="flex min-w-0 items-center gap-1.5">
                             <span
-                              className={`list-title-text truncate ${unread ? "font-bold" : "font-semibold"}`}
+                              className={`list-title-text truncate ${unread ? "font-bold" : "font-medium"}`}
                               style={{
                                 color: active
                                   ? "var(--text-on-active)"
                                   : unread
-                                    ? "var(--text-primary)"
+                                    ? "var(--unread-title)"
                                     : "var(--list-title)",
                               }}
                             >
@@ -1437,9 +1450,13 @@ export function ThreadSidebar({
                         );
                       })()}
                       <div
-                        className="flex shrink-0 items-center gap-1 text-xs"
+                        className={`flex shrink-0 items-center gap-1 text-xs ${unread && !active ? "font-semibold" : ""}`}
                         style={{
-                          color: active ? "var(--text-secondary-on-active)" : "var(--text-secondary)",
+                          color: active
+                            ? "var(--text-secondary-on-active)"
+                            : unread && !threadMuted
+                              ? "var(--accent)"
+                              : "var(--text-secondary)",
                         }}
                       >
                         {threadMuted && <BellOff className="h-3 w-3 opacity-75" />}
@@ -1483,7 +1500,7 @@ export function ThreadSidebar({
                                 : typingLabel
                                   ? "font-medium italic"
                                   : unread
-                                    ? "font-medium"
+                                    ? "font-semibold"
                                     : ""
                             }`}
                             style={{
@@ -1494,7 +1511,7 @@ export function ThreadSidebar({
                                 : active
                                   ? "var(--text-secondary-on-active)"
                                   : unread
-                                    ? "var(--text-primary)"
+                                    ? "var(--unread-title)"
                                     : "var(--text-secondary)",
                             }}
                           >
@@ -1539,18 +1556,18 @@ export function ThreadSidebar({
                         )}
                         {unread && (
                           <span
-                            className="shrink-0 rounded-full px-1.5 py-0.5 text-xs font-bold"
+                            className="shrink-0 rounded-full px-1.5 py-0.5 text-xs font-bold leading-none shadow-xs"
                             style={{
                               background: active
-                                ? "rgba(255,255,255,0.2)"
+                                ? "rgba(255,255,255,0.24)"
                                 : threadMuted
-                                  ? "var(--chip-bg)"
-                                  : "var(--accent)",
+                                  ? "var(--unread-muted-badge-bg)"
+                                  : "var(--unread-pill-bg)",
                               color: active
                                 ? "var(--text-on-active)"
                                 : threadMuted
-                                  ? "var(--text-secondary)"
-                                  : "var(--text-on-accent)",
+                                  ? "var(--unread-muted-badge-text)"
+                                  : "var(--unread-pill-text)",
                             }}
                           >
                             {thread.unread_count > 99 ? "99+" : thread.unread_count}

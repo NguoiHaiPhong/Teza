@@ -11,6 +11,7 @@ import {
   estimateTimelineEntryHeight,
   findFirstVisibleIndex,
   getTimelineEntryKey,
+  resolveStickyBottomOnScroll,
   shouldRecomputeVirtualWindow,
 } from "../src/utils/virtualTimeline.ts";
 
@@ -192,4 +193,76 @@ test("prepend anchor delta keeps currently visible rows mounted inside the same 
   const effectiveWin = computeVirtualWindow(afterLayout, scrollTopBefore + prependDelta, 720, 1400);
   assert.equal(effectiveWin.virtualized, true);
   assert.ok(effectiveWin.startIndex <= anchorIdxAfter && anchorIdxAfter <= effectiveWin.endIndex);
+});
+
+test("resolveStickyBottomOnScroll preserves bottom lock on async layout growth while detaching on real upward scroll", () => {
+  assert.deepEqual(
+    resolveStickyBottomOnScroll({
+      currentlySticky: true,
+      prevScrollTop: 2280,
+      prevScrollHeight: 3000,
+      nextScrollTop: 2280,
+      nextScrollHeight: 3420,
+      clientHeight: 720,
+      msSinceProgrammaticScroll: 260,
+      msSinceUserScrollIntent: 5000,
+    }),
+    { nextSticky: true, shouldSnapToBottom: true },
+  );
+
+  assert.deepEqual(
+    resolveStickyBottomOnScroll({
+      currentlySticky: true,
+      prevScrollTop: 2280,
+      prevScrollHeight: 3000,
+      nextScrollTop: 2050,
+      nextScrollHeight: 3000,
+      clientHeight: 720,
+      msSinceProgrammaticScroll: 300,
+      msSinceUserScrollIntent: 100,
+    }),
+    { nextSticky: false, shouldSnapToBottom: false },
+  );
+
+  assert.deepEqual(
+    resolveStickyBottomOnScroll({
+      currentlySticky: true,
+      prevScrollTop: 2280,
+      prevScrollHeight: 3000,
+      nextScrollTop: 1900,
+      nextScrollHeight: 3000,
+      clientHeight: 720,
+      msSinceProgrammaticScroll: 300,
+      msSinceUserScrollIntent: 5000,
+    }),
+    { nextSticky: false, shouldSnapToBottom: false },
+  );
+
+  assert.deepEqual(
+    resolveStickyBottomOnScroll({
+      currentlySticky: false,
+      prevScrollTop: 1800,
+      prevScrollHeight: 3000,
+      nextScrollTop: 2250,
+      nextScrollHeight: 3000,
+      clientHeight: 720,
+      msSinceProgrammaticScroll: 500,
+      msSinceUserScrollIntent: 80,
+    }),
+    { nextSticky: true, shouldSnapToBottom: false },
+  );
+
+  assert.deepEqual(
+    resolveStickyBottomOnScroll({
+      currentlySticky: false,
+      prevScrollTop: 1200,
+      prevScrollHeight: 3000,
+      nextScrollTop: 1200,
+      nextScrollHeight: 3300,
+      clientHeight: 720,
+      msSinceProgrammaticScroll: 500,
+      msSinceUserScrollIntent: 5000,
+    }),
+    { nextSticky: false, shouldSnapToBottom: false },
+  );
 });

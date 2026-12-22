@@ -104,10 +104,12 @@ export const VirtualizedTimelineRows = memo(
     const lastViewportHeightRef = useRef(720);
 
     const [windowAnchor, setWindowAnchor] = useState<{
+      threadId: string | null;
       scrollTop: number;
       viewportHeight: number;
       layoutRev: number;
     }>({
+      threadId,
       scrollTop: 0,
       viewportHeight: 720,
       layoutRev: 0,
@@ -116,6 +118,10 @@ export const VirtualizedTimelineRows = memo(
     const prevThreadIdRef = useRef<string | null>(threadId);
     if (prevThreadIdRef.current !== threadId) {
       prevThreadIdRef.current = threadId;
+      if (idleReconcileTimerRef.current !== null) {
+        window.clearTimeout(idleReconcileTimerRef.current);
+        idleReconcileTimerRef.current = null;
+      }
       heightsCacheRef.current.clear();
       observedNodesRef.current.clear();
       topSpacerBiasRef.current = 0;
@@ -140,10 +146,11 @@ export const VirtualizedTimelineRows = memo(
     const msgIdToEntryIndexRef = useRef(msgIdToEntryIndex);
     msgIdToEntryIndexRef.current = msgIdToEntryIndex;
 
+    const anchorScrollTop = windowAnchor.threadId === threadId ? windowAnchor.scrollTop : 0;
     const atTail = stickToBottomRef.current && !pendingPrependRef.current;
     let effectiveWindowScrollTop = atTail
       ? Math.max(0, layout.totalHeight - windowAnchor.viewportHeight)
-      : windowAnchor.scrollTop;
+      : anchorScrollTop;
     const pendingPrepend = pendingPrependRef.current;
     if (pendingPrepend) {
       const nextIdx = msgIdToEntryIndex.get(pendingPrepend.msgId);
@@ -152,7 +159,7 @@ export const VirtualizedTimelineRows = memo(
         const prependDelta = computeAnchorScrollDelta(pendingPrepend.prevEntryOffset, nextOffset);
         if (Math.abs(prependDelta) >= 1) {
           topSpacerBiasRef.current = 0;
-          effectiveWindowScrollTop = Math.max(0, windowAnchor.scrollTop + prependDelta);
+          effectiveWindowScrollTop = Math.max(0, anchorScrollTop + prependDelta);
           suppressAboveDeltaRef.current = true;
         }
       }
@@ -197,9 +204,19 @@ export const VirtualizedTimelineRows = memo(
           lastScrollTopRef.current = Math.max(0, scroller.scrollTop - contentTop);
         }
         if (shouldBumpRev) {
+          const nextVh = Math.max(120, scroller?.clientHeight || lastViewportHeightRef.current);
+          const contentTop = messagesContentRef.current?.offsetTop ?? 0;
+          const nextTop = stickToBottomRef.current
+            ? Math.max(0, layoutRef.current.totalHeight - nextVh)
+            : scroller
+              ? Math.max(0, scroller.scrollTop - contentTop)
+              : lastScrollTopRef.current;
+          lastScrollTopRef.current = nextTop;
+          lastViewportHeightRef.current = nextVh;
           setWindowAnchor((prev) => ({
-            scrollTop: lastScrollTopRef.current,
-            viewportHeight: lastViewportHeightRef.current,
+            threadId: prevThreadIdRef.current,
+            scrollTop: nextTop,
+            viewportHeight: nextVh,
             layoutRev: prev.layoutRev + 1,
           }));
         }
@@ -265,6 +282,15 @@ export const VirtualizedTimelineRows = memo(
         }
       }
 
+      if (
+        stickToBottomRef.current &&
+        scroller &&
+        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 2
+      ) {
+        lastProgrammaticScrollAtRef.current = performance.now();
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+
       if (!skipCompensation && Math.abs(aboveDelta) >= 1) {
         applyAboveViewportDelta(aboveDelta, anyMeasuredDiff);
       } else if (anyMeasuredDiff) {
@@ -274,9 +300,12 @@ export const VirtualizedTimelineRows = memo(
       win.startIndex,
       win.endIndex,
       win.topSpacerPx,
+      win.totalHeight,
+      windowAnchor.layoutRev,
       scrollContainerRef,
       messagesContentRef,
       stickToBottomRef,
+      lastProgrammaticScrollAtRef,
       applyAboveViewportDelta,
       scheduleIdleReconcile,
     ]);
@@ -323,6 +352,10 @@ export const VirtualizedTimelineRows = memo(
         if (Math.abs(aboveDelta) >= 1) {
           applyAboveViewportDelta(aboveDelta, changed);
         } else if (changed) {
+          if (stickToBottomRef.current && scroller) {
+            lastProgrammaticScrollAtRef.current = performance.now();
+            scroller.scrollTop = scroller.scrollHeight;
+          }
           scheduleIdleReconcile(true);
         }
       });
@@ -343,6 +376,7 @@ export const VirtualizedTimelineRows = memo(
       scrollContainerRef,
       messagesContentRef,
       stickToBottomRef,
+      lastProgrammaticScrollAtRef,
       applyAboveViewportDelta,
       scheduleIdleReconcile,
     ]);
@@ -384,6 +418,7 @@ export const VirtualizedTimelineRows = memo(
             )
           ) {
             setWindowAnchor((prev) => ({
+              threadId: prevThreadIdRef.current,
               scrollTop: safeTop,
               viewportHeight: safeVh,
               layoutRev: prev.layoutRev + 1,
@@ -404,6 +439,7 @@ export const VirtualizedTimelineRows = memo(
             )
           ) {
             setWindowAnchor((prev) => ({
+              threadId: prevThreadIdRef.current,
               scrollTop: lastScrollTopRef.current,
               viewportHeight: safeVh,
               layoutRev: prev.layoutRev,
@@ -423,6 +459,7 @@ export const VirtualizedTimelineRows = memo(
           lastScrollTopRef.current = targetTop;
           lastViewportHeightRef.current = safeVh;
           setWindowAnchor((prev) => ({
+            threadId: prevThreadIdRef.current,
             scrollTop: targetTop,
             viewportHeight: safeVh,
             layoutRev: prev.layoutRev,
@@ -437,9 +474,12 @@ export const VirtualizedTimelineRows = memo(
           lastScrollTopRef.current = bottomTop;
           lastViewportHeightRef.current = safeVh;
           setWindowAnchor((prev) =>
-            Math.abs(prev.scrollTop - bottomTop) < 1 && Math.abs(prev.viewportHeight - safeVh) < 1
+            prev.threadId === prevThreadIdRef.current &&
+            Math.abs(prev.scrollTop - bottomTop) < 1 &&
+            Math.abs(prev.viewportHeight - safeVh) < 1
               ? prev
               : {
+                  threadId: prevThreadIdRef.current,
                   scrollTop: bottomTop,
                   viewportHeight: safeVh,
                   layoutRev: prev.layoutRev,
@@ -555,9 +595,12 @@ export const VirtualizedTimelineRows = memo(
           lastScrollTopRef.current = safeTop;
           lastViewportHeightRef.current = safeVh;
           setWindowAnchor((prev) =>
-            Math.abs(prev.scrollTop - safeTop) < 1 && Math.abs(prev.viewportHeight - safeVh) < 1
+            prev.threadId === prevThreadIdRef.current &&
+            Math.abs(prev.scrollTop - safeTop) < 1 &&
+            Math.abs(prev.viewportHeight - safeVh) < 1
               ? prev
               : {
+                  threadId: prevThreadIdRef.current,
                   scrollTop: safeTop,
                   viewportHeight: safeVh,
                   layoutRev: prev.layoutRev,

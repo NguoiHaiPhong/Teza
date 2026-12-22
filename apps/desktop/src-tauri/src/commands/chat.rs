@@ -616,6 +616,7 @@ pub(crate) async fn threads_sync(
         .await
         .map_err(|e| e.to_string())?;
     }
+    let sync_started_at = std::time::Instant::now();
     let mut remote = match threads::sync_threads_full(&sess_snapshot).await {
         Ok(res) => res,
         Err(e) => {
@@ -644,6 +645,11 @@ pub(crate) async fn threads_sync(
             return Err("Phiên tài khoản đã thay đổi".into());
         }
         let _ = store.filter_tombstoned_synced_threads(&mut remote.threads, &remote.last_msg_ids);
+        state.account.clamp_recently_marked_read_threads(
+            &mut remote.threads,
+            auth_epoch,
+            sync_started_at,
+        );
         let batch: Vec<(&ThreadDto, bool, bool)> = remote
             .threads
             .iter()
@@ -852,9 +858,10 @@ pub(crate) async fn thread_mark_read(
     state: State<'_, AppState>,
     thread_id: String,
 ) -> Result<(), String> {
-    let (kind, latest_incoming) = {
+    let (kind, latest_incoming, read_up_to_ts) = {
         let store = state.store.lock().await;
         store.mark_thread_read(&thread_id).map_err(|e| e.to_string())?;
+        let read_up_to_ts = store.get_thread_last_read_in_ts(&thread_id).unwrap_or(0);
         let kind = store
             .get_thread_kind(&thread_id)
             .ok()
@@ -865,8 +872,21 @@ pub(crate) async fn thread_mark_read(
             .ok()
             .flatten()
             .filter(|(mid, _, _, _, _)| is_server_msg_id(mid));
-        (kind, latest)
+        (kind, latest, read_up_to_ts)
     };
+    state
+        .account
+        .record_local_mark_read(&thread_id, read_up_to_ts);
+    emit_core_delta(
+        &app,
+        &state.account,
+        vec![CoreDeltaOp::UnreadChanged {
+            thread_id: thread_id.clone(),
+            unread_count: Some(0),
+            is_unread: Some(false),
+            peer_read_ts: None,
+        }],
+    );
     if thread_id != "cloud-me" {
         let tid = thread_id.clone();
         spawn_best_effort_thread_sync(app, &state, move |sess| async move {
@@ -914,6 +934,7 @@ pub(crate) async fn thread_mark_unread(
     state: State<'_, AppState>,
     thread_id: String,
 ) -> Result<(), String> {
+    state.account.clear_local_mark_read(&thread_id);
     {
         let mut active = state.active_thread_id.lock().await;
         if active.as_deref() == Some(thread_id.as_str()) {
@@ -1274,6 +1295,7 @@ pub(crate) async fn thread_delete_history(
         let vault = state.media_vault.read().await.clone();
         vault.unlink_rel_paths(&orphaned_paths).await;
     }
+    state.account.clear_local_mark_read(&tid);
     {
         let mut active = state.active_thread_id.lock().await;
         if active.as_deref() == Some(tid.as_str()) {

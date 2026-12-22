@@ -173,6 +173,8 @@ export interface SettingsModalProps {
   onFontSizeChange: (f: FontSizeScale) => void;
   density: DensityMode;
   onDensityChange: (d: DensityMode) => void;
+  standaloneMediaViewer?: boolean;
+  onStandaloneMediaViewerChange?: (v: boolean) => void;
   sendOnEnter: boolean;
   onSendOnEnterChange: (v: boolean) => void;
   stickerSuggestEnabled: boolean;
@@ -325,6 +327,7 @@ const SETTING_SUBTAB_MAP: Record<string, { tab: SettingsTab; subTab: string }> =
   "appearance-language": { tab: "appearance", subTab: "display" },
   "appearance-theme": { tab: "appearance", subTab: "display" },
   "appearance-font-density": { tab: "appearance", subTab: "display" },
+  "appearance-media-viewer": { tab: "appearance", subTab: "display" },
   "appearance-composer": { tab: "appearance", subTab: "composer" },
   "appearance-quick-messages": { tab: "appearance", subTab: "composer" },
   "appearance-blocked-stickers": { tab: "appearance", subTab: "stickers" },
@@ -497,6 +500,8 @@ export function SettingsModal({
   onFontSizeChange,
   density,
   onDensityChange,
+  standaloneMediaViewer = true,
+  onStandaloneMediaViewerChange,
   sendOnEnter,
   onSendOnEnterChange,
   stickerSuggestEnabled,
@@ -2337,6 +2342,20 @@ export function SettingsModal({
                     </div>
                   </div>
                 </section>
+
+                {onStandaloneMediaViewerChange && (
+                  <section data-setting-id="appearance-media-viewer" className="space-y-2">
+                    <div className="rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
+                      <ToggleRow
+                        icon={<ExternalLink className="h-4 w-4" />}
+                        label={t("appearanceMediaViewerLabel")}
+                        desc={t("appearanceMediaViewerDesc")}
+                        checked={standaloneMediaViewer}
+                        onChange={onStandaloneMediaViewerChange}
+                      />
+                    </div>
+                  </section>
+                )}
                     </>
                   )}
 

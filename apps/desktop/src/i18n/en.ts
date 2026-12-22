@@ -71,6 +71,7 @@ export const en: Record<TranslationKey, string> = {
   loadOlderMessages: "Load older messages",
   loadingOlderMessages: "Loading older messages...",
   unreadDivider: "{count} unread messages",
+  unreadNewBelowPill: "{count} new",
   scrollToBottomTitle: "Scroll to latest messages",
   selectedMessagesCount: "{count} selected",
   forwardSelected: "Forward",
@@ -3036,4 +3037,9 @@ export const en: Record<TranslationKey, string> = {
   versionHistoryNoMatch: "No versions match your search.",
   versionHistoryOpenBtn: "Version History",
   accountFallbackName: "Teza Account",
+  mediaViewerPinTitle: "Always on top",
+  mediaViewerUnpinTitle: "Disable always on top",
+  appearanceMediaViewerLabel: "Open photos & videos in a separate window",
+  appearanceMediaViewerDesc:
+    "Open media in an independent window (like Zalo PC) so you can chat side-by-side, move it to another monitor, or pin it on top.",
 };

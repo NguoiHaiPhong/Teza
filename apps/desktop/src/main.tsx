@@ -46,10 +46,16 @@ const PinnedCaptureWindow = lazy(() =>
     default: m.PinnedCaptureWindow,
   })),
 );
+const MediaViewerWindow = lazy(() =>
+  import("./components/MediaViewerWindow").then((m) => ({
+    default: m.MediaViewerWindow,
+  })),
+);
 
 const search = typeof window !== "undefined" ? window.location.search : "";
 const view = new URLSearchParams(search).get("view");
-const isAuxiliaryView = view === "notify" || view === "capture" || view === "pin";
+const isAuxiliaryView =
+  view === "notify" || view === "capture" || view === "pin" || view === "media";
 const popoutParams = isAuxiliaryView ? null : parsePopoutWindowParams(search);
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
@@ -62,6 +68,8 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
           <CaptureOverlayWindow />
         ) : view === "pin" ? (
           <PinnedCaptureWindow />
+        ) : view === "media" ? (
+          <MediaViewerWindow />
         ) : (
           <AppErrorBoundary>
             <MainAppShell
