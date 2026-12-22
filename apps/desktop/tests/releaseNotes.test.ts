@@ -138,12 +138,18 @@ test("new release-notes and whats-new i18n keys exist across vi, en, and ko", ()
 test("parseChangelogVersions parses real CHANGELOG.md and filters accent-insensitively", () => {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const changelogPath = path.resolve(here, "../../../CHANGELOG.md");
+  const pkgPath = path.resolve(here, "../package.json");
+  const pkgVersion = (JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version: string }).version;
   const raw = fs.readFileSync(changelogPath, "utf8");
   const entries = parseChangelogVersions(raw);
-  assert.ok(entries.length >= 16, `expected >= 16 releases, got ${entries.length}`);
-  assert.equal(entries[0].version, "0.14.37");
+  assert.ok(entries.length >= 17, `expected >= 17 releases, got ${entries.length}`);
+  assert.equal(entries[0].version, pkgVersion);
   assert.equal(entries[0].date, "2026-12-22");
-  assert.ok(entries[0].body.includes("SubTabBar"));
+  assert.ok(entries[0].body.includes("Teza Media Viewer"));
+
+  const v37 = findChangelogVersion(entries, "0.14.37");
+  assert.ok(v37);
+  assert.ok(v37.body.includes("SubTabBar"));
 
   const v36 = findChangelogVersion(entries, "0.14.36");
   assert.ok(v36);

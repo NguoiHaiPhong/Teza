@@ -1,0 +1,87 @@
+name: Warm Rust Cache
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/*/Cargo.toml"
+      - "apps/desktop/src-tauri/Cargo.toml"
+      - ".github/workflows/warm-rust-cache.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: warm-rust-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  warm-verify:
+    name: Warm Verify Cache
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:TEMP" -ErrorAction SilentlyContinue
+          } catch {}
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust (verify)
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "verify"
+
+      - name: Build verify artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "apps/desktop/dist" | Out-Null
+          Set-Content -Path "apps/desktop/dist/index.html" -Value "<!doctype html><html><body></body></html>" -Encoding UTF8
+          cargo clippy --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --no-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  warm-release:
+    name: Warm Release Cache
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:TEMP" -ErrorAction SilentlyContinue
+          } catch {}
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust (release)
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "release"
+
+      - name: Build release dependencies
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "apps/desktop/dist" | Out-Null
+          Set-Content -Path "apps/desktop/dist/index.html" -Value "<!doctype html><html><body></body></html>" -Encoding UTF8
+          cargo build --release -p litechat-desktop -p litechat-relay
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -2,6 +2,20 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.38] - 2026-12-22
+
+### Cửa sổ xem ảnh & video độc lập (`Teza Media Viewer`)
+- **Mở ảnh/video ở cửa sổ riêng không che khung chat:** Nhấn vào ảnh hoặc video trong hội thoại giờ sẽ mở bằng cửa sổ riêng tái sử dụng `Teza Media Viewer` (tự nhớ kích thước hợp lý, phóng to/xoay/OCR chọn chữ trên ảnh/lưu ảnh/chuyển tiếp/tải cả album đầy đủ), có nút **Ghim luôn trên cùng** và tự ẩn nhanh khi đóng hoặc nhấn `Esc`.
+- **An toàn phiên & tùy chọn linh hoạt:** Tự động đóng sạch cửa sổ xem ảnh khi khóa PIN, đăng xuất, hết phiên hoặc thoát ứng dụng; hỗ trợ **Đi tới tin nhắn** ngay trên cửa sổ chính mà vẫn giữ cửa sổ ảnh mở, và cho phép bật/tắt chế độ mở cửa sổ riêng trong **Cài đặt → Giao diện**.
+
+### Nâng cấp giao diện tin nhắn mới chưa đọc (cả 5 theme)
+- **Thanh phân cách & pill tin mới rõ ràng, dễ nhận diện:** Nâng cấp thanh phân cách tin chưa đọc trong khung chat thành dải nhấn toàn chiều rộng có đường kẻ gradient `2px` và pill viền tương phản cao (tách biệt rõ với nhãn ngày trên cả `zalo-light`, `light`, `triforce`, `night-blue`, `dark`); nâng cấp nút cuộn xuống khi có tin mới thành pill hiển thị rõ số tin (`X tin mới`).
+- **Dòng hội thoại chưa đọc nổi bật hơn ở Sidebar:** Bổ sung nền nhấn nhẹ, vạch nhấn cạnh trái, tăng chênh lệch độ đậm/màu chữ tiêu đề, tô màu nhấn mốc giờ và tăng độ tương phản badge chưa đọc (kể cả hội thoại tắt thông báo và chế độ thu gọn).
+
+### Sửa triệt để lỗi nhảy cuộn lên trên khi chuyển hội thoại rồi quay lại
+- **Chốt chính xác trạng thái đã đọc & chống đồng bộ ngược:** Sửa điều kiện đo vị trí sau khi danh sách ảo hóa render xong, cho phép tự đánh dấu đã đọc khi người dùng chủ động cuộn đọc tới tin cuối (kể cả lúc cửa sổ chưa focus hoặc ngay khi rời hội thoại đã đọc tới cuối), đồng thời thêm lớp bảo vệ ở cả Rust lẫn frontend ngăn các lượt đồng bộ danh sách hội thoại đang chạy song song ghi đè ngược `unread_count`.
+- **Giữ ổn định vị trí cuộn của danh sách ảo hóa:** Khóa neo đáy ngay trước khi nạp cache hội thoại đã đọc, gắn `threadId` cho cửa sổ ảo hóa `VirtualizedTimelineRows` (hủy timer reconcile cũ khi đổi phòng), phân biệt thao tác cuộn lên thật của người dùng với việc giãn chiều cao bất đồng bộ khi ảnh tải xong, và chặn kích hoạt nhầm tải lịch sử cũ lúc vừa chuyển hội thoại.
+
 ## [0.14.37] - 2026-12-22
 
 ### Giao diện Cài đặt mới gọn gàng & ít phải cuộn

@@ -10,7 +10,66 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    name: Verify (Clippy, Tests, TypeScript)
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:TEMP" -ErrorAction SilentlyContinue
+          } catch {}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "pnpm"
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Restore Rust cache (verify)
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "verify"
+          save-if: "true"
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend checks
+        shell: pwsh
+        run: |
+          pnpm --dir apps/desktop exec tsc --noEmit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --dir apps/desktop test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Rust clippy and tests
+        shell: pwsh
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   publish-tauri:
+    name: Build Windows Release
     strategy:
       fail-fast: false
       matrix:
@@ -19,38 +78,44 @@ jobs:
             args: ""
 
     runs-on: ${{ matrix.platform }}
+    outputs:
+      release_id: ${{ steps.tauri_build.outputs.releaseId }}
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:TEMP" -ErrorAction SilentlyContinue
+          } catch {}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
           version: 10
 
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "pnpm"
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust cache (release)
+        uses: Swatinem/rust-cache@v2
         with:
-          components: clippy
+          shared-key: "release"
+          save-if: "true"
 
       - name: Install frontend dependencies
         working-directory: apps/desktop
         run: pnpm install --frozen-lockfile
-
-      - name: Pre-build checks
-        run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --workspace
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm --dir apps/desktop exec tsc --noEmit
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm --dir apps/desktop test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Prepare release notes
         id: release_notes
@@ -106,6 +171,7 @@ jobs:
           Write-Host "Prepared release notes for v$ver ($($section.Length) chars from changelog/tag)."
 
       - name: Build and release Tauri app
+        id: tauri_build
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -119,17 +185,47 @@ jobs:
           tagName: v__VERSION__
           releaseName: "Teza v__VERSION__"
           releaseBody: ${{ steps.release_notes.outputs.body }}
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
 
       - name: Build and upload litechat-relay.exe
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && steps.tauri_build.outputs.releaseId != ''
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cargo build --release -p litechat-relay
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $tag = $env:GITHUB_REF_NAME
-          gh release upload $tag "target/release/litechat-relay.exe" --clobber
+          $releaseId = "${{ steps.tauri_build.outputs.releaseId }}"
+          $repo = $env:GITHUB_REPOSITORY
+          $assetsJson = gh api "repos/$repo/releases/$releaseId/assets"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $assets = $assetsJson | ConvertFrom-Json
+          foreach ($asset in $assets) {
+            if ($asset.name -eq "litechat-relay.exe") {
+              gh api -X DELETE "repos/$repo/releases/assets/$($asset.id)"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+          $uploadUrl = "https://uploads.github.com/repos/$repo/releases/$releaseId/assets?name=litechat-relay.exe"
+          curl.exe -fsSL --fail-with-body -X POST `
+            -H "Authorization: Bearer $env:GH_TOKEN" `
+            -H "Accept: application/vnd.github+json" `
+            -H "Content-Type: application/octet-stream" `
+            --data-binary "@target/release/litechat-relay.exe" `
+            "$uploadUrl"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, publish-tauri]
+    if: ${{ needs.publish-tauri.outputs.release_id != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.publish-tauri.outputs.release_id }}
+        run: |
+          gh api -X PATCH "repos/${{ github.repository }}/releases/$RELEASE_ID" -f draft=false
