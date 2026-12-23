@@ -391,6 +391,7 @@ import {
   applyFolderUnreadFilter,
   countUnreadThreadsInFolder,
   resolveAppRailFolderClick,
+  resolveCloudDirectOpenThreadId,
   supportsFolderKeyUnreadFilter,
 } from "./utils/folderUnreadFilter";
 import { buildScreenshotFileName } from "./utils/screenshotEditor";
@@ -1515,8 +1516,7 @@ export default function App({
   if (
     folder === "priority" ||
     folder === "low_priority" ||
-    folder === "all" ||
-    folder === "cloud"
+    folder === "all"
   ) {
     lastBuiltInFolderRef.current = folder;
   }
@@ -4639,7 +4639,7 @@ export default function App({
       }
       if (toFetch.length === 0) return;
 
-      const activeProvider = translateCfgRef.current?.provider ?? "deepl";
+      const activeProvider = translateCfgRef.current?.provider ?? "google";
       const waves = splitNewestFirstTranslateWaves(toFetch, activeProvider);
       const originThreadId = selectedIdRef.current;
       const pendingSet = new Set(toFetch.map(({ msg: m }) => m.msg_id));
@@ -9277,6 +9277,24 @@ export default function App({
 
   const handleRailFolderClick = useCallback(
     (targetFolderKey: string) => {
+      if (targetFolderKey === "cloud") {
+        const cloudId = resolveCloudDirectOpenThreadId(threadsRef.current);
+        if (folderRef.current === "cloud") {
+          const fallbackFolder: FolderFilter =
+            lastBuiltInFolderRef.current !== "cloud" &&
+            (lastBuiltInFolderRef.current === "priority" ||
+              !hiddenBuiltInFoldersRef.current.includes(lastBuiltInFolderRef.current))
+              ? lastBuiltInFolderRef.current
+              : "priority";
+          prevFolderKeyRef.current = fallbackFolder;
+          folderRef.current = fallbackFolder;
+          setFolder(fallbackFolder);
+          setFolderUnreadOnly(false);
+          setUnreadFilterPreservedId(null);
+        }
+        openThreadById(cloudId);
+        return;
+      }
       const overlayOpen = Boolean(
         activeWebApp || webAppHubVisible || miniAppFullVisible || aiChatOpen || contactsOpen,
       );
@@ -9306,6 +9324,7 @@ export default function App({
       folder,
       folderUnreadOnly,
       leaveWebApps,
+      openThreadById,
     ],
   );
 
@@ -14262,12 +14281,13 @@ export default function App({
 
   const draftTranslateConfig = useMemo(
     () => ({
+      preferredProvider: translateCfg?.provider ?? "google",
       hasDeeplKey: Boolean(translateCfg?.has_deepl_key),
       aiEnabled: Boolean(aiConfig?.enabled),
       relayEnabled: Boolean(relayCfg?.enabled),
       defaultTargetLang: lang === "en" ? "VI" : "EN",
     }),
-    [translateCfg?.has_deepl_key, aiConfig?.enabled, relayCfg?.enabled, lang],
+    [translateCfg?.provider, translateCfg?.has_deepl_key, aiConfig?.enabled, relayCfg?.enabled, lang],
   );
 
   const handleSendGif = useCallback(
@@ -16682,6 +16702,7 @@ export default function App({
           aiChatOpen={aiChatOpen}
           folder={folder}
           folderUnreadOnly={folderUnreadOnly}
+          isCloudThreadActive={Boolean(activeThread?.kind === "cloud")}
           threads={threads}
           customFolders={customFolders}
           muteTickNow={muteTickNow}

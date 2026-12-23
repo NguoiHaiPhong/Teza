@@ -2,6 +2,16 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.41] - 2026-12-23
+
+### Dịch mặc định bằng Google Translate (không cần API key)
+- **Sẵn sàng dịch ngay khi cài:** Đặt **Google Translate** làm công cụ dịch mặc định cho cả dịch tin nhắn trong hội thoại lẫn khung dịch trước khi gửi (`Ctrl+Shift+T`), không cần nhập API key, hỗ trợ gom nhiều tin và hoạt động qua Corporate Relay.
+- **Tương thích cấu hình cũ & linh hoạt chuyển đổi:** Tài khoản đã cấu hình sẵn DeepL API key hoặc Trợ lý AI vẫn được giữ nguyên; người dùng vẫn có thể chọn giữa **Google**, **DeepL** và **AI** ngay trong cài đặt dịch hoặc trên thanh dịch bản nháp.
+
+### Mở thẳng "Cloud của tôi" & Sửa lỗi xóa tin nhắn
+- **Thẻ `Cloud` trên thanh điều hướng mở thẳng hội thoại Cloud của tôi:** Nhấn biểu tượng **Cloud** ở cột trái sẽ chuyển ngay vào hội thoại **Cloud của tôi** mà không làm trống hay thay đổi danh sách hội thoại đang xem.
+- **Sửa lỗi xóa tin nhắn sau khi nâng cấp:** Tự động bổ sung cột dữ liệu bị thiếu cho các cơ sở dữ liệu lịch sử cũ (từ bản `v0.14.38` trở về trước), khắc phục triệt để lỗi khi xóa tin nhắn trên phiên bản mới.
+
 ## [0.14.40] - 2026-12-23
 
 ### Sửa lỗi màn hình đen trên `Teza Media Viewer`

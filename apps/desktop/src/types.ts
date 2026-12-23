@@ -1,6 +1,6 @@
 export type ThemeMode = "triforce" | "night-blue" | "dark" | "light" | "zalo-light";
 
-export type TranslateProvider = "deepl" | "ai";
+export type TranslateProvider = "google" | "deepl" | "ai";
 
 export type TranslateDetectMode = "api_cache" | "local_smart_skip";
 

@@ -38,6 +38,7 @@ export interface AppRailProps {
   aiChatOpen: boolean;
   folder: string;
   folderUnreadOnly: boolean;
+  isCloudThreadActive?: boolean;
   threads: ThreadDto[];
   customFolders: ChatFolderDto[];
   muteTickNow: number;
@@ -78,6 +79,7 @@ export function AppRail({
   aiChatOpen,
   folder,
   folderUnreadOnly,
+  isCloudThreadActive = false,
   threads,
   customFolders,
   muteTickNow,
@@ -158,22 +160,26 @@ export function AppRail({
       <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto px-1.5 py-1.5">
         {visibleBuiltInFolders.map((item) => {
           const Icon = item.icon;
-          const active =
+          const isCloudItem = item.id === "cloud";
+          const noOverlayCoveringChat =
             !activeWebApp &&
             !webAppHubVisible &&
             !miniAppFullVisible &&
             !contactsOpen &&
-            !aiChatOpen &&
-            folder === item.id;
+            !aiChatOpen;
+          const active =
+            noOverlayCoveringChat &&
+            (isCloudItem ? Boolean(isCloudThreadActive) : folder === item.id);
           const supportsUnread = supportsFolderKeyUnreadFilter(item.id);
           const unreadFilterActive = active && folderUnreadOnly && supportsUnread;
           const badge =
-            item.id === "all"
+            item.id === "all" || isCloudItem
               ? 0
               : countFolderUnread(threads, item.id, customFolders, muteTickNow);
           const itemLabel = t(item.labelKey);
-          const itemTitle =
-            active && supportsUnread
+          const itemTitle = isCloudItem
+            ? t("myCloudShort")
+            : active && supportsUnread
               ? unreadFilterActive
                 ? t("railUnreadHintActive", { label: itemLabel })
                 : t("railUnreadHintClickToFilter", { label: itemLabel })

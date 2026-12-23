@@ -4,6 +4,8 @@ export const AI_TRANSLATE_WAVE_MAX_ITEMS = 80;
 export const AI_TRANSLATE_WAVE_MAX_CHARS = 16_000;
 export const DEEPL_TRANSLATE_WAVE_MAX_ITEMS = 100;
 export const DEEPL_TRANSLATE_WAVE_MAX_BYTES = 160 * 1024;
+export const GOOGLE_TRANSLATE_WAVE_MAX_ITEMS = 40;
+export const GOOGLE_TRANSLATE_WAVE_MAX_BYTES = 12 * 1024;
 
 function utf8ByteLength(text: string): number {
   let bytes = 0;
@@ -29,8 +31,17 @@ export function splitNewestFirstTranslateWaves<T extends { text: string }>(
 ): T[][] {
   if (items.length === 0) return [];
   const isAi = provider === "ai";
-  const maxItems = isAi ? AI_TRANSLATE_WAVE_MAX_ITEMS : DEEPL_TRANSLATE_WAVE_MAX_ITEMS;
-  const maxBudget = isAi ? AI_TRANSLATE_WAVE_MAX_CHARS : DEEPL_TRANSLATE_WAVE_MAX_BYTES;
+  const isGoogle = provider === "google";
+  const maxItems = isAi
+    ? AI_TRANSLATE_WAVE_MAX_ITEMS
+    : isGoogle
+      ? GOOGLE_TRANSLATE_WAVE_MAX_ITEMS
+      : DEEPL_TRANSLATE_WAVE_MAX_ITEMS;
+  const maxBudget = isAi
+    ? AI_TRANSLATE_WAVE_MAX_CHARS
+    : isGoogle
+      ? GOOGLE_TRANSLATE_WAVE_MAX_BYTES
+      : DEEPL_TRANSLATE_WAVE_MAX_BYTES;
 
   const waves: T[][] = [];
   let end = items.length;
@@ -64,7 +75,10 @@ export function formatTranslateProviderLabel(
   provider: TranslateProvider | undefined,
   aiConfig?: AiConfigDto | null,
 ): string {
-  if (provider !== "ai") {
+  if (!provider || provider === "google") {
+    return "Google Translate";
+  }
+  if (provider === "deepl") {
     return "DeepL";
   }
   switch (aiConfig?.backend) {

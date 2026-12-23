@@ -4,7 +4,7 @@ import {
   type MentionCandidate,
 } from "./mentions.ts";
 
-export type DraftTranslateEngine = "deepl" | "ai";
+export type DraftTranslateEngine = "google" | "deepl" | "ai";
 export type ResolvedDraftTranslateEngine = DraftTranslateEngine | "none";
 export type DraftTranslateTone = "natural" | "polite";
 
@@ -564,18 +564,29 @@ export function writeOutgoingTranslateLang(
 }
 
 export interface ResolveDraftEngineInput {
+  preferredProvider?: DraftTranslateEngine;
   hasDeeplKey: boolean;
   aiEnabled: boolean;
   relayEnabled: boolean;
 }
 
 export function resolveDefaultDraftEngine({
+  preferredProvider,
   hasDeeplKey,
   aiEnabled,
   relayEnabled,
 }: ResolveDraftEngineInput): ResolvedDraftTranslateEngine {
+  if (preferredProvider === "google") {
+    return "google";
+  }
+  if (preferredProvider === "deepl") {
+    return hasDeeplKey ? "deepl" : "google";
+  }
+  if (preferredProvider === "ai") {
+    return !relayEnabled && aiEnabled ? "ai" : "google";
+  }
   if (relayEnabled) {
-    return hasDeeplKey ? "deepl" : "none";
+    return hasDeeplKey ? "deepl" : "google";
   }
   if (hasDeeplKey) {
     return "deepl";
@@ -583,5 +594,5 @@ export function resolveDefaultDraftEngine({
   if (aiEnabled) {
     return "ai";
   }
-  return "none";
+  return "google";
 }

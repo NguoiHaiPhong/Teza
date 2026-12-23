@@ -142,6 +142,12 @@ export interface AppRailFolderClickResult {
   shouldScrollToTop: boolean;
 }
 
+export function resolveCloudDirectOpenThreadId<
+  T extends Pick<ThreadDto, "id" | "kind">,
+>(threads: readonly T[]): string {
+  return threads.find((t) => t.kind === "cloud")?.id || "cloud-me";
+}
+
 export function resolveAppRailFolderClick(
   input: AppRailFolderClickInput,
 ): AppRailFolderClickResult {

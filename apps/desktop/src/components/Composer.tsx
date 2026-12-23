@@ -215,6 +215,7 @@ function saveRtfMarkdownEnabled(enabled: boolean): void {
 }
 
 export interface DraftTranslateConfig {
+  preferredProvider?: DraftTranslateEngine;
   hasDeeplKey: boolean;
   aiEnabled: boolean;
   relayEnabled: boolean;
@@ -682,6 +683,8 @@ export function Composer({
     [t],
   );
 
+  const dtPreferredProvider: DraftTranslateEngine =
+    draftTranslateConfig?.preferredProvider ?? "google";
   const dtHasDeeplKey = Boolean(draftTranslateConfig?.hasDeeplKey);
   const dtAiEnabled = Boolean(draftTranslateConfig?.aiEnabled);
   const dtRelayEnabled = Boolean(draftTranslateConfig?.relayEnabled);
@@ -694,12 +697,14 @@ export function Composer({
   );
   const [dtEngine, setDtEngine] = useState<DraftTranslateEngine>(() => {
     const resolved = resolveDefaultDraftEngine({
+      preferredProvider: dtPreferredProvider,
       hasDeeplKey: dtHasDeeplKey,
       aiEnabled: dtAiEnabled,
       relayEnabled: dtRelayEnabled,
     });
-    return resolved === "ai" ? "ai" : "deepl";
+    return resolved === "none" ? "google" : resolved;
   });
+  const prevDtPreferredProviderRef = useRef<DraftTranslateEngine>(dtPreferredProvider);
   const [dtTone, setDtTone] = useState<DraftTranslateTone>("natural");
   const [dtTranslatedText, setDtTranslatedText] = useState("");
   const [dtRestoredMentions, setDtRestoredMentions] = useState<CompletedMentionSpan[]>([]);
@@ -720,6 +725,7 @@ export function Composer({
       targetLangAriaLabel: t("draftTranslateTargetLang"),
       engineGroupAriaLabel: t("draftTranslateEngineAriaLabel"),
       toneGroupAriaLabel: t("draftTranslateToneAriaLabel"),
+      engineGoogle: t("draftTranslateEngineGoogle"),
       engineDeepl: t("draftTranslateEngineDeepl"),
       engineAi: t("draftTranslateEngineAi"),
       aiBlockedByRelayTooltip: t("draftTranslateAiBlockedRelay"),
@@ -794,10 +800,22 @@ export function Composer({
   }, [isLocked, resetDraftTranslateState]);
 
   useEffect(() => {
+    if (prevDtPreferredProviderRef.current === dtPreferredProvider) return;
+    prevDtPreferredProviderRef.current = dtPreferredProvider;
+    const resolved = resolveDefaultDraftEngine({
+      preferredProvider: dtPreferredProvider,
+      hasDeeplKey: dtHasDeeplKey,
+      aiEnabled: dtAiEnabled,
+      relayEnabled: dtRelayEnabled,
+    });
+    setDtEngine(resolved === "none" ? "google" : resolved);
+  }, [dtPreferredProvider, dtHasDeeplKey, dtAiEnabled, dtRelayEnabled]);
+
+  useEffect(() => {
     if (dtRelayEnabled && dtEngine === "ai") {
-      setDtEngine("deepl");
+      setDtEngine(dtHasDeeplKey ? "deepl" : "google");
     }
-  }, [dtRelayEnabled, dtEngine]);
+  }, [dtRelayEnabled, dtEngine, dtHasDeeplKey]);
 
   useEffect(() => {
     if (!draft.trim() && dtUndoOriginalDraft !== null) {
@@ -855,8 +873,8 @@ export function Composer({
       try {
         let rawTranslated = "";
         let detected: string | null = null;
-        if (eng === "deepl") {
-          const res = await bridge.translateDraftText(protectedText, target, "deepl");
+        if (eng === "google" || eng === "deepl") {
+          const res = await bridge.translateDraftText(protectedText, target, eng);
           rawTranslated = res.translated_text;
           detected = res.detected_source_lang ?? null;
         } else {
@@ -895,16 +913,18 @@ export function Composer({
     setActionsMenuOpen(false);
     closeEmojiPicker();
     const currentReady =
+      dtEngine === "google" ||
       (dtEngine === "deepl" && dtHasDeeplKey) ||
       (dtEngine === "ai" && dtAiEnabled && !dtRelayEnabled);
     let chosenEngine: DraftTranslateEngine = dtEngine;
     if (!currentReady) {
       const resolved = resolveDefaultDraftEngine({
+        preferredProvider: dtPreferredProvider,
         hasDeeplKey: dtHasDeeplKey,
         aiEnabled: dtAiEnabled,
         relayEnabled: dtRelayEnabled,
       });
-      chosenEngine = resolved === "ai" ? "ai" : "deepl";
+      chosenEngine = resolved === "none" ? "google" : resolved;
       setDtEngine(chosenEngine);
     }
     setDtError(null);
@@ -931,6 +951,7 @@ export function Composer({
     draftTranslateOpen,
     resetDraftTranslateState,
     dtEngine,
+    dtPreferredProvider,
     dtHasDeeplKey,
     dtAiEnabled,
     dtRelayEnabled,

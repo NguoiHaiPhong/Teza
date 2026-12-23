@@ -25,6 +25,7 @@ export interface DraftTranslateLabels {
   targetLangAriaLabel: string;
   engineGroupAriaLabel: string;
   toneGroupAriaLabel: string;
+  engineGoogle: string;
   engineDeepl: string;
   engineAi: string;
   aiBlockedByRelayTooltip: string;
@@ -59,9 +60,10 @@ export const DEFAULT_DRAFT_TRANSLATE_LABELS: DraftTranslateLabels = {
   targetLangAriaLabel: "Ngôn ngữ đích",
   engineGroupAriaLabel: "Công cụ dịch",
   toneGroupAriaLabel: "Giọng điệu dịch AI",
+  engineGoogle: "Google",
   engineDeepl: "DeepL",
   engineAi: "AI",
-  aiBlockedByRelayTooltip: "Dịch bằng AI bị chặn khi đang bật Corporate Relay (hãy dùng DeepL)",
+  aiBlockedByRelayTooltip: "Dịch bằng AI bị chặn khi đang bật Corporate Relay (hãy dùng Google hoặc DeepL)",
   aiNotConfiguredTooltip: "Trợ lý AI đang tắt — mở Cài đặt để bật",
   deeplNotConfiguredTooltip: "Chưa cấu hình DeepL API key — mở Cài đặt dịch thuật",
   toneNatural: "Tự nhiên",
@@ -77,7 +79,7 @@ export const DEFAULT_DRAFT_TRANSLATE_LABELS: DraftTranslateLabels = {
   deeplMissingConfig: "Chưa cấu hình khóa API DeepL để dịch tin nhắn.",
   aiMissingConfig: "Trợ lý AI đang tắt. Hãy bật Trợ lý AI trong Cài đặt để dùng dịch AI.",
   aiBlockedByRelayError:
-    "Corporate Relay đang bật nên dịch bằng AI tạm khóa. Hãy chuyển sang DeepL.",
+    "Corporate Relay đang bật nên dịch bằng AI tạm khóa. Hãy chuyển sang Google hoặc DeepL.",
   openSettingsBtn: "Mở Cài đặt",
   sendTranslatedBtn: "Gửi bản dịch",
   sendBilingualBtn: "Gửi song ngữ",
@@ -248,10 +250,10 @@ export function DraftTranslateBar({
 
   const bannerMessage = error?.trim() || unconfiguredMessage;
   const isErrorBanner = Boolean(error?.trim()) || isAiBlockedByRelay;
-  const settingsTarget: DraftTranslateEngine = isAiBlockedByRelay ? "deepl" : engine;
+  const settingsTarget: DraftTranslateEngine = isAiBlockedByRelay ? "google" : engine;
   const showOpenSettingsBtn =
     Boolean(onOpenSettings) &&
-    (isDeeplUnconfigured || isAiUnconfigured || (isAiBlockedByRelay && !hasDeeplKey) || Boolean(error?.trim()));
+    (isDeeplUnconfigured || isAiUnconfigured || Boolean(error?.trim()));
 
   const controlsDisabled = isLocked || sending;
   const canRetranslate = !controlsDisabled && !translating && hasSource && isEngineReady;
@@ -358,6 +360,21 @@ export function DraftTranslateBar({
               border: "1px solid var(--border-subtle)",
             }}
           >
+            <button
+              type="button"
+              data-testid="draft-translate-engine-google"
+              aria-pressed={engine === "google"}
+              disabled={controlsDisabled || translating}
+              title={l.engineGoogle}
+              onClick={() => onEngineChange("google")}
+              className="rounded-md px-2 py-0.5 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45"
+              style={{
+                background: engine === "google" ? "var(--accent-soft)" : "transparent",
+                color: engine === "google" ? "var(--accent)" : "var(--text-secondary)",
+              }}
+            >
+              {l.engineGoogle}
+            </button>
             <button
               type="button"
               data-testid="draft-translate-engine-deepl"

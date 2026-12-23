@@ -4,6 +4,7 @@ import {
   AI_TRANSLATE_WAVE_MAX_CHARS,
   AI_TRANSLATE_WAVE_MAX_ITEMS,
   DEEPL_TRANSLATE_WAVE_MAX_ITEMS,
+  GOOGLE_TRANSLATE_WAVE_MAX_ITEMS,
   formatTranslateProviderLabel,
   splitNewestFirstTranslateWaves,
 } from "../src/utils/translateBatch.ts";
@@ -69,11 +70,25 @@ test("splitNewestFirstTranslateWaves respects 16k char AI budget and 100-item De
   assert.equal(deeplWaves[1].length, 45);
   assert.equal(deeplWaves[1][0].id, 0);
   assert.equal(deeplWaves[1][44].id, 44);
+
+  const googleItems = Array.from({ length: 55 }, (_, i) => ({
+    id: i,
+    text: `Google item ${i}`,
+  }));
+  const googleWaves = splitNewestFirstTranslateWaves(googleItems, "google");
+  assert.equal(googleWaves.length, 2);
+  assert.equal(googleWaves[0].length, GOOGLE_TRANSLATE_WAVE_MAX_ITEMS);
+  assert.equal(googleWaves[0][0].id, 15);
+  assert.equal(googleWaves[0][googleWaves[0].length - 1].id, 54);
+  assert.equal(googleWaves[1].length, 15);
+  assert.equal(googleWaves[1][0].id, 0);
+  assert.equal(googleWaves[1][14].id, 14);
 });
 
-test("formatTranslateProviderLabel formats DeepL and configured AI backends", () => {
+test("formatTranslateProviderLabel formats Google Translate default, DeepL, and configured AI backends", () => {
+  assert.equal(formatTranslateProviderLabel("google", null), "Google Translate");
+  assert.equal(formatTranslateProviderLabel(undefined, null), "Google Translate");
   assert.equal(formatTranslateProviderLabel("deepl", null), "DeepL");
-  assert.equal(formatTranslateProviderLabel(undefined, null), "DeepL");
   assert.equal(
     formatTranslateProviderLabel("ai", {
       enabled: true,

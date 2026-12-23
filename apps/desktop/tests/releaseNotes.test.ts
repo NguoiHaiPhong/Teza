@@ -145,7 +145,11 @@ test("parseChangelogVersions parses real CHANGELOG.md and filters accent-insensi
   assert.ok(entries.length >= 19, `expected >= 19 releases, got ${entries.length}`);
   assert.equal(entries[0].version, pkgVersion);
   assert.match(entries[0].date ?? "", /^\d{4}-\d{2}-\d{2}$/);
-  assert.ok(entries[0].body.includes("Teza Media Viewer"));
+  assert.ok(entries[0].body.includes("Google Translate"));
+
+  const v40 = findChangelogVersion(entries, "0.14.40");
+  assert.ok(v40);
+  assert.ok(v40.body.includes("Teza Media Viewer"));
 
   const v38 = findChangelogVersion(entries, "0.14.38");
   assert.ok(v38);

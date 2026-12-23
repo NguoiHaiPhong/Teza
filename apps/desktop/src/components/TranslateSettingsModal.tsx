@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, Check, KeyRound, Languages, Loader2, Sparkles, Trash2, X } from "lucide-react";
+import { AlertCircle, Check, Globe, KeyRound, Languages, Loader2, Sparkles, Trash2, X } from "lucide-react";
 import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
 import type {
@@ -53,7 +53,7 @@ export function TranslateSettingsModal({
   onCacheCleared,
 }: Props) {
   const { t } = useI18n();
-  const [provider, setProvider] = useState<TranslateProvider>("deepl");
+  const [provider, setProvider] = useState<TranslateProvider>("google");
   const [detectMode, setDetectMode] = useState<TranslateDetectMode>("api_cache");
   const [targetLang, setTargetLang] = useState("VI");
   const [deeplKey, setDeeplKey] = useState("");
@@ -78,7 +78,13 @@ export function TranslateSettingsModal({
     prevOpenRef.current = open;
     if (!open) return;
     if (config) {
-      setProvider(config.provider === "ai" ? "ai" : "deepl");
+      setProvider(
+        config.provider === "ai"
+          ? "ai"
+          : config.provider === "deepl"
+            ? "deepl"
+            : "google",
+      );
       setDetectMode(config.detect_mode || "api_cache");
       setTargetLang(config.target_lang || "VI");
     }
@@ -235,6 +241,12 @@ export function TranslateSettingsModal({
               {(
                 [
                   {
+                    id: "google" as const,
+                    title: t("translateProviderGoogleTitle"),
+                    desc: t("translateProviderGoogleDesc"),
+                    icon: Globe,
+                  },
+                  {
                     id: "deepl" as const,
                     title: t("translateProviderDeeplTitle"),
                     desc: t("translateProviderDeeplDesc"),
@@ -374,7 +386,23 @@ export function TranslateSettingsModal({
             </div>
           </div>
 
-          {provider === "ai" ? (
+          {provider === "google" ? (
+            <div
+              className="space-y-2 rounded-xl p-3.5"
+              style={{
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border)",
+              }}
+            >
+              <div className="flex items-center gap-1.5 text-[13px] font-medium">
+                <Globe className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                <span>{t("translateGoogleReadyTitle")}</span>
+              </div>
+              <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                {t("translateGoogleReadyDesc")}
+              </p>
+            </div>
+          ) : provider === "ai" ? (
             <div
               className="space-y-2.5 rounded-xl p-3.5"
               style={{

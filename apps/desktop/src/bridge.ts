@@ -1404,7 +1404,7 @@ let DEMO_MEDIA_VAULT_STATS: MediaVaultStatsDto = {
 };
 
 let DEMO_TRANSLATE_CONFIG: TranslateConfigSummary = {
-  provider: "deepl",
+  provider: "google",
   detect_mode: "api_cache",
   target_lang: "VI",
   has_deepl_key: false,
@@ -3028,7 +3028,7 @@ export const bridge = {
           ? `${newKey.slice(0, 4)}****`
           : DEMO_TRANSLATE_CONFIG.deepl_preview;
       DEMO_TRANSLATE_CONFIG = {
-        provider: update.provider ?? "deepl",
+        provider: update.provider ?? "google",
         detect_mode: update.detect_mode ?? DEMO_TRANSLATE_CONFIG.detect_mode,
         target_lang: update.target_lang,
         has_deepl_key: hasKey,

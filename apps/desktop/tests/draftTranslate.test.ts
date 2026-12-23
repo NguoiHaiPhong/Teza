@@ -200,7 +200,7 @@ test("formatBilingualDraft formats single-line, multi-line, and identical drafts
   assert.equal(formatBilingualDraft("  ", "  "), "");
 });
 
-test("resolveDefaultDraftEngine enforces Relay policy and fallback preference order", () => {
+test("resolveDefaultDraftEngine enforces Relay policy, preferred provider, and Google default fallback", () => {
   assert.equal(
     resolveDefaultDraftEngine({ hasDeeplKey: true, aiEnabled: true, relayEnabled: true }),
     "deepl",
@@ -211,11 +211,11 @@ test("resolveDefaultDraftEngine enforces Relay policy and fallback preference or
   );
   assert.equal(
     resolveDefaultDraftEngine({ hasDeeplKey: false, aiEnabled: true, relayEnabled: true }),
-    "none",
+    "google",
   );
   assert.equal(
     resolveDefaultDraftEngine({ hasDeeplKey: false, aiEnabled: false, relayEnabled: true }),
-    "none",
+    "google",
   );
 
   assert.equal(
@@ -232,7 +232,44 @@ test("resolveDefaultDraftEngine enforces Relay policy and fallback preference or
   );
   assert.equal(
     resolveDefaultDraftEngine({ hasDeeplKey: false, aiEnabled: false, relayEnabled: false }),
-    "none",
+    "google",
+  );
+
+  assert.equal(
+    resolveDefaultDraftEngine({
+      preferredProvider: "google",
+      hasDeeplKey: true,
+      aiEnabled: true,
+      relayEnabled: false,
+    }),
+    "google",
+  );
+  assert.equal(
+    resolveDefaultDraftEngine({
+      preferredProvider: "deepl",
+      hasDeeplKey: false,
+      aiEnabled: true,
+      relayEnabled: false,
+    }),
+    "google",
+  );
+  assert.equal(
+    resolveDefaultDraftEngine({
+      preferredProvider: "ai",
+      hasDeeplKey: true,
+      aiEnabled: true,
+      relayEnabled: false,
+    }),
+    "ai",
+  );
+  assert.equal(
+    resolveDefaultDraftEngine({
+      preferredProvider: "ai",
+      hasDeeplKey: false,
+      aiEnabled: true,
+      relayEnabled: true,
+    }),
+    "google",
   );
 });
 
@@ -391,6 +428,7 @@ test("DraftTranslateBar & Composer i18n labels and empty-draft / attachment / Es
   for (const lang of ["vi", "en", "ko"] as const) {
     assert.ok(translateKey(lang, "draftTranslateEngineAriaLabel").trim().length > 0);
     assert.ok(translateKey(lang, "draftTranslateToneAriaLabel").trim().length > 0);
+    assert.ok(translateKey(lang, "draftTranslateEngineGoogle").trim().length > 0);
     assert.ok(translateKey(lang, "ecardAlt").trim().length > 0);
   }
 

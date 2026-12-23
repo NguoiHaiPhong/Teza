@@ -321,7 +321,7 @@ pub(crate) async fn translate_messages(
             .await
             .map_err(|e| e.to_string())?
         }
-        TranslateProvider::Deepl => translate_api_only_with_relay(
+        TranslateProvider::Google | TranslateProvider::Deepl => translate_api_only_with_relay(
             &cfg,
             &relay,
             &api_items,
@@ -433,7 +433,7 @@ pub(crate) async fn translate_draft_text(
                 None,
             )
         }
-        TranslateProvider::Deepl => {
+        TranslateProvider::Google | TranslateProvider::Deepl => {
             let item = TranslateInputItem {
                 msg_id: "draft".to_string(),
                 text: text.clone(),

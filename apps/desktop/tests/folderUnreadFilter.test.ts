@@ -5,6 +5,7 @@ import {
   countUnreadThreadsInFolder,
   parseAppFolderKey,
   resolveAppRailFolderClick,
+  resolveCloudDirectOpenThreadId,
   resolveRailFolderClick,
   supportsFolderKeyUnreadFilter,
   supportsRailUnreadFilter,
@@ -191,4 +192,23 @@ test("applyFolderUnreadFilter preserves selectedId after it becomes read and cou
   ];
   assert.equal(countUnreadThreadsInFolder(allRead), 0);
   assert.deepEqual(applyFolderUnreadFilter(allRead, true, null), []);
+});
+
+test("resolveCloudDirectOpenThreadId finds real cloud thread id or falls back to cloud-me", () => {
+  assert.equal(
+    resolveCloudDirectOpenThreadId([
+      { id: "u1", kind: "direct" },
+      { id: "900123456", kind: "cloud" },
+      { id: "g1", kind: "group" },
+    ]),
+    "900123456",
+  );
+  assert.equal(
+    resolveCloudDirectOpenThreadId([
+      { id: "u1", kind: "direct" },
+      { id: "g1", kind: "group" },
+    ]),
+    "cloud-me",
+  );
+  assert.equal(resolveCloudDirectOpenThreadId([]), "cloud-me");
 });

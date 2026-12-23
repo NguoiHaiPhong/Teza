@@ -15551,3 +15551,93 @@ fn messages_fts_preserves_existing_ts_and_sender_on_conflict() {
     drop(store);
     let _ = std::fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn upgrade_existing_v5_db_without_gdrive_deleted_msg_ts_allows_message_deletion() {
+    let temp = phase3_temp_dir("upgrade-v5-missing-msg-ts");
+    let db_path = temp.join("msg.db");
+    {
+        let mut store = MessageStore::open(&db_path).unwrap();
+        store
+            .upsert_thread(&ThreadDto {
+                id: "t-up".into(),
+                title: "Upgrade Test".into(),
+                original_name: "Upgrade Test".into(),
+                alias: String::new(),
+                avatar: String::new(),
+                kind: ThreadKind::Direct,
+                last_preview: "hello".into(),
+                last_ts: 1_796_500_000_000,
+                unread_count: 0,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+                is_hidden: false,
+                is_low_priority: false,
+                ttl_ms: 0,
+            })
+            .unwrap();
+        store
+            .upsert_message(&MessageDto {
+                msg_id: "m-up-1".into(),
+                cli_msg_id: None,
+                thread_id: "t-up".into(),
+                sender_id: "u1".into(),
+                sender_name: "Tester".into(),
+                text: "message to delete".into(),
+                msg_type: "webchat".into(),
+                ts: 1_796_500_000_000,
+                is_outgoing: true,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: vec![],
+                reaction_actors: vec![],
+                attachment_url: None,
+                attachment_name: None,
+                saved_path: None,
+                mentions: vec![],
+                group_layout_id: None,
+                urgency: 0,
+                duration_ms: None,
+                thumb_url: None,
+                text_styles: None,
+                ttl_ms: 0,
+            })
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE main.gdrive_deleted_messages;
+                 CREATE TABLE main.gdrive_deleted_messages (
+                     thread_id TEXT NOT NULL,
+                     msg_id TEXT NOT NULL,
+                     deleted_ts INTEGER NOT NULL,
+                     local_mutation_ts INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY (thread_id, msg_id)
+                 );
+                 DELETE FROM main.store_meta WHERE k = 'migrated_v5_gdrive_deleted_msg_ts_v1';",
+            )
+            .unwrap();
+    }
+
+    let mut reopened = MessageStore::open(&db_path).unwrap();
+    let deleted = reopened.delete_message("t-up", "m-up-1").unwrap();
+    assert!(deleted);
+
+    let stored_msg_ts: i64 = reopened
+        .conn
+        .query_row(
+            "SELECT msg_ts FROM main.gdrive_deleted_messages WHERE thread_id = ?1 AND msg_id = ?2",
+            params!["t-up", "m-up-1"],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_msg_ts, 1_796_500_000_000);
+
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&temp);
+}
