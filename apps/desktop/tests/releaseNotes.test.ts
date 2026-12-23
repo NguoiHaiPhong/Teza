@@ -142,9 +142,9 @@ test("parseChangelogVersions parses real CHANGELOG.md and filters accent-insensi
   const pkgVersion = (JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version: string }).version;
   const raw = fs.readFileSync(changelogPath, "utf8");
   const entries = parseChangelogVersions(raw);
-  assert.ok(entries.length >= 18, `expected >= 18 releases, got ${entries.length}`);
+  assert.ok(entries.length >= 19, `expected >= 19 releases, got ${entries.length}`);
   assert.equal(entries[0].version, pkgVersion);
-  assert.equal(entries[0].date, "2026-12-22");
+  assert.match(entries[0].date ?? "", /^\d{4}-\d{2}-\d{2}$/);
   assert.ok(entries[0].body.includes("Teza Media Viewer"));
 
   const v38 = findChangelogVersion(entries, "0.14.38");

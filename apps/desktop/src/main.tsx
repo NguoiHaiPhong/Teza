@@ -69,7 +69,9 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
         ) : view === "pin" ? (
           <PinnedCaptureWindow />
         ) : view === "media" ? (
-          <MediaViewerWindow />
+          <AppErrorBoundary>
+            <MediaViewerWindow />
+          </AppErrorBoundary>
         ) : (
           <AppErrorBoundary>
             <MainAppShell

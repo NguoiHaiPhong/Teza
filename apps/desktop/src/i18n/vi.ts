@@ -3035,6 +3035,7 @@ export const vi = {
   accountFallbackName: "Tài khoản Teza",
   mediaViewerPinTitle: "Ghim luôn trên cùng",
   mediaViewerUnpinTitle: "Bỏ ghim trên cùng",
+  mediaViewerImageLoadFailed: "Không tải được hình ảnh.",
   appearanceMediaViewerLabel: "Mở ảnh & video ở cửa sổ riêng",
   appearanceMediaViewerDesc:
     "Xem ảnh/video ở cửa sổ độc lập (giống Zalo PC) để vừa xem vừa chat, kéo sang màn hình thứ 2 hoặc ghim luôn trên cùng.",

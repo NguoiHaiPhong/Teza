@@ -8,6 +8,45 @@ export function MediaViewerWindow() {
   const [alwaysOnTop, setAlwaysOnTop] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const syncSeqRef = useRef(0);
+  const hasItemsRef = useRef(false);
+  const closingRef = useRef(false);
+  hasItemsRef.current = items.length > 0 && activeIndex !== null;
+
+  const applyViewerState = useCallback(
+    (
+      state: {
+        items: LightboxItem[];
+        activeIndex: number;
+        alwaysOnTop: boolean;
+      } | null,
+    ) => {
+      if (state && state.items.length > 0) {
+        setItems(state.items);
+        setActiveIndex(
+          Math.max(0, Math.min(state.activeIndex, state.items.length - 1)),
+        );
+        setAlwaysOnTop(Boolean(state.alwaysOnTop));
+      } else {
+        setItems([]);
+        setActiveIndex(null);
+        setAlwaysOnTop(false);
+      }
+    },
+    [],
+  );
+
+  const syncStateFromBackend = useCallback(async () => {
+    const seq = ++syncSeqRef.current;
+    try {
+      const state = await bridge.mediaViewerGetState();
+      if (syncSeqRef.current !== seq) return;
+      if (state && state.items.length > 0) {
+        applyViewerState(state);
+      }
+    } catch {
+    }
+  }, [applyViewerState]);
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -48,37 +87,41 @@ export function MediaViewerWindow() {
     let cancelled = false;
     let unlistenUpdate: (() => void) | null = null;
     let unlistenClear: (() => void) | null = null;
-    let receivedLiveEvent = false;
+
+    const reportListenError = (eventName: string, err: unknown) => {
+      void bridge.recordFrontendError({
+        errorClass: "bug",
+        component: "media_viewer",
+        errorCode: "EVENT_LISTEN_FAILED",
+        message: `${eventName}: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    };
 
     const init = async () => {
       const [fnUpdate, fnClear] = await Promise.all([
         bridge
           .onMediaViewerUpdate((state) => {
             if (cancelled) return;
-            receivedLiveEvent = true;
-            if (state && state.items.length > 0) {
-              setItems(state.items);
-              setActiveIndex(
-                Math.max(0, Math.min(state.activeIndex, state.items.length - 1)),
-              );
-              setAlwaysOnTop(Boolean(state.alwaysOnTop));
-            } else {
-              setItems([]);
-              setActiveIndex(null);
-              setAlwaysOnTop(false);
-            }
+            closingRef.current = false;
+            syncSeqRef.current += 1;
+            applyViewerState(state);
           })
-          .catch(() => null),
+          .catch((err) => {
+            reportListenError("core://media-viewer-update", err);
+            return null;
+          }),
         bridge
           .onMediaViewerClear(() => {
             if (cancelled) return;
-            receivedLiveEvent = true;
-            setItems([]);
-            setActiveIndex(null);
-            setAlwaysOnTop(false);
+            closingRef.current = false;
+            syncSeqRef.current += 1;
+            applyViewerState(null);
             setNotice(null);
           })
-          .catch(() => null),
+          .catch((err) => {
+            reportListenError("core://media-viewer-clear", err);
+            return null;
+          }),
       ]);
 
       if (cancelled) {
@@ -89,24 +132,35 @@ export function MediaViewerWindow() {
       unlistenUpdate = fnUpdate;
       unlistenClear = fnClear;
 
-      try {
-        const state = await bridge.mediaViewerGetState();
-        if (cancelled || receivedLiveEvent) return;
-        if (state && state.items.length > 0) {
-          setItems(state.items);
-          setActiveIndex(
-            Math.max(0, Math.min(state.activeIndex, state.items.length - 1)),
-          );
-          setAlwaysOnTop(Boolean(state.alwaysOnTop));
-        }
-      } catch {
-      }
+      await syncStateFromBackend();
     };
 
     void init();
 
+    const onVisibilityChange = () => {
+      if (cancelled) return;
+      if (document.visibilityState === "hidden") {
+        closingRef.current = false;
+        return;
+      }
+      if (!hasItemsRef.current && !closingRef.current) {
+        void syncStateFromBackend();
+      }
+    };
+    const onFocusSync = () => {
+      if (cancelled || hasItemsRef.current || closingRef.current) return;
+      if (document.visibilityState === "visible") {
+        void syncStateFromBackend();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", onFocusSync);
+
     return () => {
       cancelled = true;
+      syncSeqRef.current += 1;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onFocusSync);
       unlistenUpdate?.();
       unlistenClear?.();
       if (noticeTimerRef.current !== null) {
@@ -114,7 +168,7 @@ export function MediaViewerWindow() {
         noticeTimerRef.current = null;
       }
     };
-  }, []);
+  }, [applyViewerState, syncStateFromBackend]);
 
   useEffect(() => {
     if (activeIndex === null || !items[activeIndex]) return;
@@ -137,10 +191,17 @@ export function MediaViewerWindow() {
   }, [alwaysOnTop, showNotice]);
 
   const handleClose = useCallback(() => {
+    closingRef.current = true;
+    syncSeqRef.current += 1;
     setItems([]);
     setActiveIndex(null);
     setAlwaysOnTop(false);
-    void bridge.mediaViewerHide().catch(() => undefined);
+    void bridge
+      .mediaViewerHide()
+      .catch(() => undefined)
+      .finally(() => {
+        closingRef.current = false;
+      });
   }, []);
 
   const handleJumpToMessage = useCallback(

@@ -3040,6 +3040,7 @@ export const ko: Record<TranslationKey, string> = {
   accountFallbackName: "Teza 계정",
   mediaViewerPinTitle: "항상 위에 고정",
   mediaViewerUnpinTitle: "항상 위 고정 해제",
+  mediaViewerImageLoadFailed: "이미지를 불러올 수 없습니다.",
   appearanceMediaViewerLabel: "별도 창에서 사진 및 동영상 열기",
   appearanceMediaViewerDesc:
     "독립 창에서 미디어를 열어 채팅과 동시에 보거나 보조 모니터로 이동하고 항상 위에 고정할 수 있습니다.",

@@ -178,6 +178,8 @@ export function MediaLightbox({
   const [ocrScanning, setOcrScanning] = useState(false);
   const [ocrResult, setOcrResult] = useState<OcrResultDto | null>(null);
   const [imageReadyKey, setImageReadyKey] = useState("");
+  const [imageFailed, setImageFailed] = useState(false);
+  const [imageRetryKey, setImageRetryKey] = useState(0);
   const [imgNaturalSize, setImgNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
 
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -369,6 +371,8 @@ export function MediaLightbox({
     setHighlightOcrBoxes(false);
     setOcrScanning(false);
     setImageReadyKey("");
+    setImageFailed(false);
+    setImageRetryKey(0);
     setImgNaturalSize({ w: 0, h: 0 });
     const cached = activeImageKey ? sharedLightboxOcrCache.get(activeImageKey) : null;
     setOcrResult(cached);
@@ -1051,24 +1055,46 @@ export function MediaLightbox({
               }
             }}
           >
-            <RelayImage
-              src={normalizedUrl}
-              threadId={current.threadId}
-              msgId={current.msgId}
-              alt={current.title}
-              referrerPolicy="no-referrer"
-              draggable={false}
-              onLoad={(e) => {
-                const el = e.currentTarget;
-                if (el.naturalWidth > 0 && el.naturalHeight > 0) {
-                  setImgNaturalSize({ w: el.naturalWidth, h: el.naturalHeight });
-                  setImageReadyKey(activeImageKey);
-                }
-              }}
-              className={`block max-h-[calc(100vh-11rem)] max-w-[calc(100vw-4rem)] h-auto w-auto rounded-lg shadow-2xl select-none ${
-                zoom > 1 ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"
-              }`}
-            />
+            {imageFailed ? (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-white/15 bg-white/5 px-8 py-6 text-center text-white/85"
+              >
+                <span className="text-sm font-medium">{t("mediaViewerImageLoadFailed")}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImageFailed(false);
+                    setImageRetryKey((k) => k + 1);
+                  }}
+                  className="rounded-lg bg-white/15 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-white/25"
+                >
+                  {t("retryShort")}
+                </button>
+              </div>
+            ) : (
+              <RelayImage
+                src={normalizedUrl}
+                threadId={current.threadId}
+                msgId={current.msgId}
+                retryKey={imageRetryKey}
+                alt={current.title}
+                referrerPolicy="no-referrer"
+                draggable={false}
+                onFallbackFail={() => setImageFailed(true)}
+                onLoad={(e) => {
+                  setImageFailed(false);
+                  const el = e.currentTarget;
+                  if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+                    setImgNaturalSize({ w: el.naturalWidth, h: el.naturalHeight });
+                    setImageReadyKey(activeImageKey);
+                  }
+                }}
+                className={`block max-h-[calc(100vh-11rem)] max-w-[calc(100vw-4rem)] h-auto w-auto rounded-lg shadow-2xl select-none ${
+                  zoom > 1 ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"
+                }`}
+              />
+            )}
             {textLayerEnabled &&
               ocrBoxes.length > 0 &&
               imgNaturalSize.w > 0 &&

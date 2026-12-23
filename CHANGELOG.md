@@ -2,6 +2,12 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được ghi nhận chi tiết theo từng phiên bản dưới đây. Nội dung của mỗi phiên bản cũng được tự động đính kèm vào trang GitHub Release và hộp thoại Auto-Update trong ứng dụng.
 
+## [0.14.40] - 2026-12-23
+
+### Sửa lỗi màn hình đen trên `Teza Media Viewer`
+- **Cấp đầy đủ phân quyền Tauri v2 cho cửa sổ xem ảnh độc lập (`media-viewer`):** Bổ sung `capabilities/media-viewer.json` (`core:default` và quyền cửa sổ) để cửa sổ nhận được sự kiện `core://media-viewer-update` và `core://media-viewer-clear` mỗi lần mở ảnh tiếp theo sau khi ẩn cửa sổ, xử lý triệt để lỗi chỉ hiển thị nền đen `#0b0e14`.
+- **Tự phục hồi trạng thái & báo lỗi ảnh rõ ràng:** Tự động đồng bộ lại trạng thái từ backend khi cửa sổ xem ảnh hiện lại (`visibilitychange`/`focus`), ghi nhận lỗi đăng ký sự kiện vào nhật ký chẩn đoán thay vì bỏ qua im lặng, bọc cửa sổ xem ảnh bằng `AppErrorBoundary`, thêm trạng thái báo lỗi + nút **Thử lại** khi ảnh hỏng/hết hạn, và thêm unit test xác thực capability để chống tái diễn.
+
 ## [0.14.39] - 2026-12-22
 
 ### Tăng cường bảo mật & toàn vẹn dữ liệu (Audit 3 đợt)

@@ -3039,6 +3039,7 @@ export const en: Record<TranslationKey, string> = {
   accountFallbackName: "Teza Account",
   mediaViewerPinTitle: "Always on top",
   mediaViewerUnpinTitle: "Disable always on top",
+  mediaViewerImageLoadFailed: "Failed to load image.",
   appearanceMediaViewerLabel: "Open photos & videos in a separate window",
   appearanceMediaViewerDesc:
     "Open media in an independent window (like Zalo PC) so you can chat side-by-side, move it to another monitor, or pin it on top.",

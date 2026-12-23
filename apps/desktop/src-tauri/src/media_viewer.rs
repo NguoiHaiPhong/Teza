@@ -301,10 +301,10 @@ pub(crate) async fn media_viewer_open(
     if let Some(existing) = app.get_webview_window(MEDIA_VIEWER_WINDOW_LABEL) {
         let _ = existing.set_title(&window_title);
         let _ = existing.set_always_on_top(always_on_top);
-        let _ = app.emit_to(MEDIA_VIEWER_WINDOW_LABEL, "core://media-viewer-update", &dto);
         let _ = existing.show();
         let _ = existing.unminimize();
         let _ = existing.set_focus();
+        let _ = app.emit_to(MEDIA_VIEWER_WINDOW_LABEL, "core://media-viewer-update", &dto);
         return Ok(());
     }
 
@@ -334,6 +334,7 @@ pub(crate) async fn media_viewer_open(
     .min_inner_size(MEDIA_VIEWER_MIN_WIDTH, MEDIA_VIEWER_MIN_HEIGHT)
     .resizable(true)
     .decorations(true)
+    .background_color(tauri::window::Color(11, 14, 20, 255))
     .visible(true)
     .focused(true)
     .center();
@@ -541,5 +542,29 @@ mod tests {
         assert!(!is_allowed_media_viewer_url("data:image/svg+xml,<svg/>"));
         assert!(!is_allowed_media_viewer_video_url("data:image/png;base64,AAAA"));
         assert!(is_allowed_media_viewer_video_url("teza-media://localhost/v?t=1"));
+    }
+
+    #[test]
+    fn media_viewer_capability_allows_events_for_media_viewer_webview() {
+        let raw = include_str!("../capabilities/media-viewer.json");
+        let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let webviews = parsed["webviews"]
+            .as_array()
+            .expect("media-viewer capability must declare webviews");
+        assert!(
+            webviews
+                .iter()
+                .any(|v| v.as_str() == Some(MEDIA_VIEWER_WINDOW_LABEL)),
+            "media-viewer capability must include {MEDIA_VIEWER_WINDOW_LABEL}"
+        );
+        let permissions = parsed["permissions"]
+            .as_array()
+            .expect("media-viewer capability must declare permissions");
+        assert!(
+            permissions
+                .iter()
+                .any(|v| v.as_str() == Some("core:default")),
+            "media-viewer capability must include core:default for event listeners"
+        );
     }
 }
