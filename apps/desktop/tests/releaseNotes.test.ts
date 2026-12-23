@@ -168,6 +168,25 @@ test("parseChangelogVersions parses real CHANGELOG.md and filters accent-insensi
 
   const accentHits = filterChangelogVersions(entries, "nhat ky loi");
   assert.ok(accentHits.some((e) => e.version === "0.14.36"));
+
+  const forbiddenTerms = [
+    /\bZalo PC\b/i,
+    /\bZalo Android\b/i,
+    /\/api\/alias\//i,
+    /api\/social\/profile\//i,
+    /\bzpw_sek\b/i,
+    /\brType=-?1\b/i,
+    /\bgetServerInfo\b/i,
+    /\bmd5\(/i,
+    /\bcacheimg\b/i,
+  ];
+  for (const pattern of forbiddenTerms) {
+    assert.equal(
+      pattern.test(raw),
+      false,
+      `CHANGELOG.md must not expose internal or brand-comparison term: ${pattern}`,
+    );
+  }
 });
 
 test("checkWhatsNewOnLaunch & resolveManualUpgradeWhatsNew support manual upgrades without firing on fresh install or downgrade", () => {
