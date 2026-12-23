@@ -144,7 +144,10 @@ import {
   type RecalledMessageDisplayMode,
 } from "./utils/recalledDisplay";
 import type { AiCommandResultDto, AiSessionDto } from "./utils/automationHelpers";
-import { stripAntigravityAuthMarker } from "./utils/antigravity";
+import {
+  isAntigravityAuthRequiredError,
+  stripAntigravityAuthMarker,
+} from "./utils/antigravity";
 import {
   formatTranslateProviderLabel,
   splitNewestFirstTranslateWaves,
@@ -634,6 +637,11 @@ const TranslateSettingsModal = lazy(() =>
     default: m.TranslateSettingsModal,
   })),
 );
+const AiTranslateSetupModal = lazy(() =>
+  import("./components/AiTranslateSetupModal").then((m) => ({
+    default: m.AiTranslateSetupModal,
+  })),
+);
 import {
   MEDIA_VIEWER_STANDALONE_STORAGE_KEY,
   loadMediaViewerStandalone,
@@ -1027,6 +1035,14 @@ export default function App({
   const [threadRenderLimit, setThreadRenderLimit] = useState(100);
   const [translateCfg, setTranslateCfg] = useState<TranslateConfigSummary | null>(null);
   const [translateModalOpen, setTranslateModalOpen] = useState(false);
+  const [aiTranslateSetupOpen, setAiTranslateSetupOpen] = useState(false);
+  const [draftTranslateResumeSeq, setDraftTranslateResumeSeq] = useState(0);
+  const pendingTranslateActionRef = useRef<
+    | { kind: "thread"; threadId: string; targetLang: string }
+    | { kind: "single"; msg: MessageDto; targetLang: string }
+    | { kind: "draft" }
+    | null
+  >(null);
   const [translationsByMsg, setTranslationsByMsg] = useState<
     Record<string, MessageTranslationState>
   >({});
@@ -1271,6 +1287,8 @@ export default function App({
   );
   const [updateInstallError, setUpdateInstallError] = useState<string | null>(null);
   const [relayCfg, setRelayCfg] = useState<RelayConfigSummary | null>(null);
+  const relayCfgRef = useRef<RelayConfigSummary | null>(relayCfg);
+  relayCfgRef.current = relayCfg;
   const [relayCfgLoaded, setRelayCfgLoaded] = useState(false);
   const [focusRelaySettings, setFocusRelaySettings] = useState(false);
   const [focusPasscodeSettings, setFocusPasscodeSettings] = useState(false);
@@ -1640,6 +1658,7 @@ export default function App({
       updateModalOpen ||
       Boolean(whatsNewEntry && !effectiveLocked) ||
       translateModalOpen ||
+      aiTranslateSetupOpen ||
       Boolean(completedDownload) ||
       (showVideoOverlay && videoOverlayMode === "expanded") ||
       activeCallDevicesOpen ||
@@ -4639,7 +4658,7 @@ export default function App({
       }
       if (toFetch.length === 0) return;
 
-      const activeProvider = translateCfgRef.current?.provider ?? "google";
+      const activeProvider = translateCfgRef.current?.provider ?? "ai";
       const waves = splitNewestFirstTranslateWaves(toFetch, activeProvider);
       const originThreadId = selectedIdRef.current;
       const pendingSet = new Set(toFetch.map(({ msg: m }) => m.msg_id));
@@ -4732,18 +4751,53 @@ export default function App({
         }
       } catch (err) {
         const msg = String(err);
+        if (
+          activeProvider === "ai" &&
+          !relayCfgRef.current?.enabled &&
+          isAntigravityAuthRequiredError(msg)
+        ) {
+          setTranslationsByMsg((prev) => {
+            const next = { ...prev };
+            for (const mid of pendingSet) {
+              delete next[mid];
+            }
+            return next;
+          });
+          if (!singleMode && originThreadId) {
+            setThreadAutoTranslate((prev) => {
+              if (!(originThreadId in prev)) return prev;
+              const next = { ...prev };
+              delete next[originThreadId];
+              return next;
+            });
+            pendingTranslateActionRef.current = {
+              kind: "thread",
+              threadId: originThreadId,
+              targetLang,
+            };
+          } else if (singleMode && toFetch[0]) {
+            pendingTranslateActionRef.current = {
+              kind: "single",
+              msg: toFetch[0].msg,
+              targetLang,
+            };
+          }
+          setAiTranslateSetupOpen(true);
+          return;
+        }
+        const cleanMsg = stripAntigravityAuthMarker(msg) || msg;
         setTranslationsByMsg((prev) => {
           const next = { ...prev };
           for (const mid of pendingSet) {
             if (singleMode) {
-              next[mid] = { targetLang, loading: false, error: msg };
+              next[mid] = { targetLang, loading: false, error: cleanMsg };
             } else {
               delete next[mid];
             }
           }
           return next;
         });
-        showError(msg);
+        showError(cleanMsg);
       } finally {
         if (pendingSet.size > 0) {
           setTranslationsByMsg((prev) => {
@@ -4770,9 +4824,22 @@ export default function App({
       const targetLang =
         (selectedIdRef.current && threadAutoTranslate[selectedIdRef.current]) ||
         translateCode;
+      const effProvider = translateCfgRef.current?.provider ?? "ai";
+      if (effProvider === "ai") {
+        if (relayCfgRef.current?.enabled) {
+          showError(t("translateAiRelayBlocked"));
+          setTranslateModalOpen(true);
+          return;
+        }
+        if (!aiConfigRef.current?.enabled) {
+          pendingTranslateActionRef.current = { kind: "single", msg, targetLang };
+          setAiTranslateSetupOpen(true);
+          return;
+        }
+      }
       void translateBatchMessages([msg], targetLang, true);
     },
-    [threadAutoTranslate, translateCode, translateBatchMessages],
+    [threadAutoTranslate, translateCode, translateBatchMessages, showError, t],
   );
 
   const handleToggleThreadTranslate = useCallback(() => {
@@ -4792,9 +4859,59 @@ export default function App({
         return next;
       });
     } else {
+      const effProvider = translateCfgRef.current?.provider ?? "ai";
+      if (effProvider === "ai") {
+        if (relayCfgRef.current?.enabled) {
+          showError(t("translateAiRelayBlocked"));
+          setTranslateModalOpen(true);
+          return;
+        }
+        if (!aiConfigRef.current?.enabled) {
+          pendingTranslateActionRef.current = {
+            kind: "thread",
+            threadId: selectedId,
+            targetLang: translateCode,
+          };
+          setAiTranslateSetupOpen(true);
+          return;
+        }
+      }
       setThreadAutoTranslate((prev) => ({ ...prev, [selectedId]: translateCode }));
     }
-  }, [selectedId, threadAutoTranslate, translateCode, messages]);
+  }, [selectedId, threadAutoTranslate, translateCode, messages, showError, t]);
+
+  const handleOpenDraftAiTranslateSetup = useCallback(() => {
+    pendingTranslateActionRef.current = { kind: "draft" };
+    setAiTranslateSetupOpen(true);
+  }, []);
+
+  const handleAiTranslateSetupReady = useCallback(() => {
+    setAiTranslateSetupOpen(false);
+    const curTranslate = translateCfgRef.current;
+    if (curTranslate && curTranslate.provider !== "ai") {
+      void bridge
+        .saveTranslateConfig({
+          provider: "ai",
+          target_lang: curTranslate.target_lang || translateCode,
+          detect_mode: curTranslate.detect_mode,
+        })
+        .then((saved) => {
+          translateCfgRef.current = saved;
+          setTranslateCfg(saved);
+        })
+        .catch(() => undefined);
+    }
+    const pending = pendingTranslateActionRef.current;
+    pendingTranslateActionRef.current = null;
+    if (!pending) return;
+    if (pending.kind === "thread") {
+      setThreadAutoTranslate((prev) => ({ ...prev, [pending.threadId]: pending.targetLang }));
+    } else if (pending.kind === "single") {
+      void translateBatchMessages([pending.msg], pending.targetLang, true);
+    } else if (pending.kind === "draft") {
+      setDraftTranslateResumeSeq((n) => n + 1);
+    }
+  }, [translateCode, translateBatchMessages]);
 
   const scheduleRefreshLocalThreads = useCallback((immediate = false) => {
     const run = () => {
@@ -9517,6 +9634,7 @@ export default function App({
       Boolean(deleteThreadTarget) ||
       Boolean(deleteForEveryoneTarget) ||
       translateModalOpen ||
+      aiTranslateSetupOpen ||
       updateModalOpen ||
       Boolean(whatsNewEntry && !effectiveLocked) ||
       profileUid ||
@@ -14281,7 +14399,7 @@ export default function App({
 
   const draftTranslateConfig = useMemo(
     () => ({
-      preferredProvider: translateCfg?.provider ?? "google",
+      preferredProvider: translateCfg?.provider ?? "ai",
       hasDeeplKey: Boolean(translateCfg?.has_deepl_key),
       aiEnabled: Boolean(aiConfig?.enabled),
       relayEnabled: Boolean(relayCfg?.enabled),
@@ -16463,6 +16581,11 @@ export default function App({
             config={translateCfg}
             aiConfig={aiConfig}
             relayEnabled={Boolean(relayCfg?.enabled)}
+            onOpenAiTranslateSetup={() => {
+              setTranslateModalOpen(false);
+              pendingTranslateActionRef.current = null;
+              setAiTranslateSetupOpen(true);
+            }}
             onOpenAiSettings={() => {
               setTranslateModalOpen(false);
               setSettingsInitialTab("ai");
@@ -16499,6 +16622,37 @@ export default function App({
               if (selectedId && threadAutoTranslate[selectedId]) {
                 void translateBatchMessages(messages, threadAutoTranslate[selectedId], false, false);
               }
+            }}
+          />
+        </Suspense>
+      )}
+      {aiTranslateSetupOpen && (
+        <Suspense fallback={null}>
+          <AiTranslateSetupModal
+            open={aiTranslateSetupOpen}
+            isLocked={effectiveLocked}
+            aiConfig={aiConfig}
+            relayEnabled={Boolean(relayCfg?.enabled)}
+            onProbeAntigravity={handleProbeAntigravity}
+            onInstallAntigravity={handleInstallAntigravity}
+            onAntigravityLogin={handleAntigravityLogin}
+            onSubscribeAntigravityInstallProgress={handleSubscribeAntigravityProgress}
+            onEnableAiConfig={handleAiQuickSwitchConfig}
+            onReady={handleAiTranslateSetupReady}
+            onOpenDeepLSettings={() => {
+              pendingTranslateActionRef.current = null;
+              setAiTranslateSetupOpen(false);
+              setTranslateModalOpen(true);
+            }}
+            onOpenFullAiSettings={() => {
+              pendingTranslateActionRef.current = null;
+              setAiTranslateSetupOpen(false);
+              setSettingsInitialTab("ai");
+              setSettingsOpen(true);
+            }}
+            onClose={() => {
+              pendingTranslateActionRef.current = null;
+              setAiTranslateSetupOpen(false);
             }}
           />
         </Suspense>
@@ -17186,7 +17340,9 @@ export default function App({
               activeUploads={activeUploads}
               onCancelUpload={handleCancelUpload}
               draftTranslateConfig={draftTranslateConfig}
+              draftTranslateResumeSeq={draftTranslateResumeSeq}
               onOpenTranslateSettings={() => setTranslateModalOpen(true)}
+              onOpenAiTranslateSetup={handleOpenDraftAiTranslateSetup}
               onOpenAiSettings={() => {
                 setSettingsInitialTab("ai");
                 setSettingsOpen(true);
@@ -18936,7 +19092,9 @@ export default function App({
                 quickMessages={quickMessages}
                 onOpenQuickMessagesModal={() => setQuickMessagesModalOpen(true)}
                 draftTranslateConfig={draftTranslateConfig}
+                draftTranslateResumeSeq={draftTranslateResumeSeq}
                 onOpenTranslateSettings={() => setTranslateModalOpen(true)}
+                onOpenAiTranslateSetup={handleOpenDraftAiTranslateSetup}
                 onOpenAiSettings={() => {
                   setSettingsInitialTab("ai");
                   setSettingsOpen(true);

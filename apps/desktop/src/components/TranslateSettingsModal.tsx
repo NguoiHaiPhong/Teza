@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, Check, Globe, KeyRound, Languages, Loader2, Sparkles, Trash2, X } from "lucide-react";
+import { AlertCircle, Check, KeyRound, Languages, Loader2, LogIn, Sparkles, Trash2, X } from "lucide-react";
 import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
 import type {
@@ -35,6 +35,7 @@ interface Props {
   config: TranslateConfigSummary | null;
   aiConfig?: AiConfigDto | null;
   relayEnabled?: boolean;
+  onOpenAiTranslateSetup?: () => void;
   onOpenAiSettings?: () => void;
   onClose: () => void;
   onSaved: (cfg: TranslateConfigSummary) => void;
@@ -47,13 +48,14 @@ export function TranslateSettingsModal({
   config,
   aiConfig = null,
   relayEnabled = false,
+  onOpenAiTranslateSetup,
   onOpenAiSettings,
   onClose,
   onSaved,
   onCacheCleared,
 }: Props) {
   const { t } = useI18n();
-  const [provider, setProvider] = useState<TranslateProvider>("google");
+  const [provider, setProvider] = useState<TranslateProvider>("ai");
   const [detectMode, setDetectMode] = useState<TranslateDetectMode>("api_cache");
   const [targetLang, setTargetLang] = useState("VI");
   const [deeplKey, setDeeplKey] = useState("");
@@ -78,13 +80,7 @@ export function TranslateSettingsModal({
     prevOpenRef.current = open;
     if (!open) return;
     if (config) {
-      setProvider(
-        config.provider === "ai"
-          ? "ai"
-          : config.provider === "deepl"
-            ? "deepl"
-            : "google",
-      );
+      setProvider(config.provider === "deepl" ? "deepl" : "ai");
       setDetectMode(config.detect_mode || "api_cache");
       setTargetLang(config.target_lang || "VI");
     }
@@ -241,22 +237,16 @@ export function TranslateSettingsModal({
               {(
                 [
                   {
-                    id: "google" as const,
-                    title: t("translateProviderGoogleTitle"),
-                    desc: t("translateProviderGoogleDesc"),
-                    icon: Globe,
+                    id: "ai" as const,
+                    title: t("translateProviderAiTitle"),
+                    desc: t("translateProviderAiDesc"),
+                    icon: Sparkles,
                   },
                   {
                     id: "deepl" as const,
                     title: t("translateProviderDeeplTitle"),
                     desc: t("translateProviderDeeplDesc"),
                     icon: KeyRound,
-                  },
-                  {
-                    id: "ai" as const,
-                    title: t("translateProviderAiTitle"),
-                    desc: t("translateProviderAiDesc"),
-                    icon: Sparkles,
                   },
                 ]
               ).map((opt) => {
@@ -386,23 +376,7 @@ export function TranslateSettingsModal({
             </div>
           </div>
 
-          {provider === "google" ? (
-            <div
-              className="space-y-2 rounded-xl p-3.5"
-              style={{
-                background: "var(--bg-surface)",
-                border: "1px solid var(--border)",
-              }}
-            >
-              <div className="flex items-center gap-1.5 text-[13px] font-medium">
-                <Globe className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
-                <span>{t("translateGoogleReadyTitle")}</span>
-              </div>
-              <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                {t("translateGoogleReadyDesc")}
-              </p>
-            </div>
-          ) : provider === "ai" ? (
+          {provider === "ai" ? (
             <div
               className="space-y-2.5 rounded-xl p-3.5"
               style={{
@@ -417,19 +391,32 @@ export function TranslateSettingsModal({
                     backend: formatTranslateProviderLabel("ai", aiConfig),
                   })}
                 </span>
-                {onOpenAiSettings && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenAiSettings()}
-                    className="rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-85"
-                    style={{
-                      background: "var(--accent-soft)",
-                      color: "var(--accent)",
-                    }}
-                  >
-                    {t("translateOpenAiSettingsBtn")}
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {!relayEnabled && !aiConfig?.enabled && onOpenAiTranslateSetup && (
+                    <button
+                      type="button"
+                      data-testid="translate-settings-google-login-btn"
+                      onClick={() => onOpenAiTranslateSetup()}
+                      className="tf-btn inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-90"
+                    >
+                      <LogIn className="h-3 w-3" />
+                      <span>{t("aiTranslateSetupGoogleLoginBtn")}</span>
+                    </button>
+                  )}
+                  {onOpenAiSettings && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenAiSettings()}
+                      className="rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-85"
+                      style={{
+                        background: "var(--accent-soft)",
+                        color: "var(--accent)",
+                      }}
+                    >
+                      {t("translateOpenAiSettingsBtn")}
+                    </button>
+                  )}
+                </div>
               </div>
               {relayEnabled ? (
                 <div

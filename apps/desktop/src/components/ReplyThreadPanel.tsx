@@ -62,7 +62,9 @@ interface Props {
   activeUploads?: UploadProgressEntry[];
   onCancelUpload?: (uploadId: string) => void;
   draftTranslateConfig?: DraftTranslateConfig;
+  draftTranslateResumeSeq?: number;
   onOpenTranslateSettings?: () => void;
+  onOpenAiTranslateSetup?: () => void;
   onOpenAiSettings?: () => void;
   draft?: string;
   onDraftChange?: (val: string, threadKey?: string) => void;
@@ -213,7 +215,9 @@ export function ReplyThreadPanel({
   activeUploads,
   onCancelUpload,
   draftTranslateConfig,
+  draftTranslateResumeSeq = 0,
   onOpenTranslateSettings,
+  onOpenAiTranslateSetup,
   onOpenAiSettings,
   draft,
   onDraftChange,
@@ -784,7 +788,9 @@ export function ReplyThreadPanel({
           activeUploads={activeUploads}
           onCancelUpload={onCancelUpload}
           draftTranslateConfig={draftTranslateConfig}
+          draftTranslateResumeSeq={draftTranslateResumeSeq}
           onOpenTranslateSettings={onOpenTranslateSettings}
+          onOpenAiTranslateSetup={onOpenAiTranslateSetup}
           onOpenAiSettings={onOpenAiSettings}
           mentionMembers={mentionMembers}
           onSendSticker={

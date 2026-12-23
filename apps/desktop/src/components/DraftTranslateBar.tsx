@@ -5,6 +5,7 @@ import {
   Columns2,
   Languages,
   Loader2,
+  LogIn,
   RefreshCw,
   Send,
   Settings,
@@ -12,6 +13,10 @@ import {
   Undo2,
   X,
 } from "lucide-react";
+import {
+  isAntigravityAuthRequiredError,
+  stripAntigravityAuthMarker,
+} from "../utils/antigravity";
 import {
   DRAFT_TRANSLATE_LANG_OPTIONS,
   type DraftTranslateEngine,
@@ -25,7 +30,6 @@ export interface DraftTranslateLabels {
   targetLangAriaLabel: string;
   engineGroupAriaLabel: string;
   toneGroupAriaLabel: string;
-  engineGoogle: string;
   engineDeepl: string;
   engineAi: string;
   aiBlockedByRelayTooltip: string;
@@ -45,6 +49,7 @@ export interface DraftTranslateLabels {
   aiMissingConfig: string;
   aiBlockedByRelayError: string;
   openSettingsBtn: string;
+  loginGoogleBtn: string;
   sendTranslatedBtn: string;
   sendBilingualBtn: string;
   sendBilingualTooltip: string;
@@ -60,11 +65,10 @@ export const DEFAULT_DRAFT_TRANSLATE_LABELS: DraftTranslateLabels = {
   targetLangAriaLabel: "Ngôn ngữ đích",
   engineGroupAriaLabel: "Công cụ dịch",
   toneGroupAriaLabel: "Giọng điệu dịch AI",
-  engineGoogle: "Google",
   engineDeepl: "DeepL",
   engineAi: "AI",
-  aiBlockedByRelayTooltip: "Dịch bằng AI bị chặn khi đang bật Corporate Relay (hãy dùng Google hoặc DeepL)",
-  aiNotConfiguredTooltip: "Trợ lý AI đang tắt — mở Cài đặt để bật",
+  aiBlockedByRelayTooltip: "Dịch bằng AI bị chặn khi đang bật Corporate Relay (hãy dùng DeepL)",
+  aiNotConfiguredTooltip: "Đăng nhập Google để bật dịch bằng Trợ lý AI",
   deeplNotConfiguredTooltip: "Chưa cấu hình DeepL API key — mở Cài đặt dịch thuật",
   toneNatural: "Tự nhiên",
   tonePolite: "Lịch sự",
@@ -77,10 +81,11 @@ export const DEFAULT_DRAFT_TRANSLATE_LABELS: DraftTranslateLabels = {
   previewPlaceholder: "Bản dịch sẽ hiển thị ở đây — bạn có thể chỉnh sửa trước khi gửi...",
   emptySourceHint: "Nhập nội dung tin nhắn để dịch trước khi gửi.",
   deeplMissingConfig: "Chưa cấu hình khóa API DeepL để dịch tin nhắn.",
-  aiMissingConfig: "Trợ lý AI đang tắt. Hãy bật Trợ lý AI trong Cài đặt để dùng dịch AI.",
+  aiMissingConfig: "Trợ lý AI chưa bật. Đăng nhập bằng tài khoản Google để dịch tin nhắn không cần API key.",
   aiBlockedByRelayError:
-    "Corporate Relay đang bật nên dịch bằng AI tạm khóa. Hãy chuyển sang Google hoặc DeepL.",
+    "Corporate Relay đang bật nên dịch bằng AI tạm khóa. Hãy chuyển sang DeepL.",
   openSettingsBtn: "Mở Cài đặt",
+  loginGoogleBtn: "Đăng nhập Google",
   sendTranslatedBtn: "Gửi bản dịch",
   sendBilingualBtn: "Gửi song ngữ",
   sendBilingualTooltip: "Gửi kèm cả bản dịch và câu gốc ở dòng dưới trong dấu ngoặc",
@@ -248,12 +253,18 @@ export function DraftTranslateBar({
         ? l.aiMissingConfig
         : null;
 
-  const bannerMessage = error?.trim() || unconfiguredMessage;
-  const isErrorBanner = Boolean(error?.trim()) || isAiBlockedByRelay;
-  const settingsTarget: DraftTranslateEngine = isAiBlockedByRelay ? "google" : engine;
+  const cleanedError = error?.trim()
+    ? stripAntigravityAuthMarker(error) || error.trim()
+    : "";
+  const isAuthError = Boolean(error && isAntigravityAuthRequiredError(error));
+  const bannerMessage = cleanedError || unconfiguredMessage;
+  const isErrorBanner = Boolean(cleanedError) || isAiBlockedByRelay;
+  const settingsTarget: DraftTranslateEngine = isAiBlockedByRelay ? "deepl" : engine;
+  const isGoogleLoginAction =
+    settingsTarget === "ai" && !relayEnabled && (isAiUnconfigured || isAuthError);
   const showOpenSettingsBtn =
     Boolean(onOpenSettings) &&
-    (isDeeplUnconfigured || isAiUnconfigured || Boolean(error?.trim()));
+    (isDeeplUnconfigured || isAiUnconfigured || (isAiBlockedByRelay && !hasDeeplKey) || Boolean(cleanedError));
 
   const controlsDisabled = isLocked || sending;
   const canRetranslate = !controlsDisabled && !translating && hasSource && isEngineReady;
@@ -362,18 +373,19 @@ export function DraftTranslateBar({
           >
             <button
               type="button"
-              data-testid="draft-translate-engine-google"
-              aria-pressed={engine === "google"}
-              disabled={controlsDisabled || translating}
-              title={l.engineGoogle}
-              onClick={() => onEngineChange("google")}
-              className="rounded-md px-2 py-0.5 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45"
+              data-testid="draft-translate-engine-ai"
+              aria-pressed={engine === "ai"}
+              disabled={controlsDisabled || translating || relayEnabled}
+              title={aiButtonTooltip}
+              onClick={() => onEngineChange("ai")}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40"
               style={{
-                background: engine === "google" ? "var(--accent-soft)" : "transparent",
-                color: engine === "google" ? "var(--accent)" : "var(--text-secondary)",
+                background: engine === "ai" ? "var(--accent-soft)" : "transparent",
+                color: engine === "ai" ? "var(--accent)" : "var(--text-secondary)",
               }}
             >
-              {l.engineGoogle}
+              <Sparkles className="h-3 w-3" />
+              <span>{l.engineAi}</span>
             </button>
             <button
               type="button"
@@ -389,22 +401,6 @@ export function DraftTranslateBar({
               }}
             >
               {l.engineDeepl}
-            </button>
-            <button
-              type="button"
-              data-testid="draft-translate-engine-ai"
-              aria-pressed={engine === "ai"}
-              disabled={controlsDisabled || translating || relayEnabled}
-              title={aiButtonTooltip}
-              onClick={() => onEngineChange("ai")}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40"
-              style={{
-                background: engine === "ai" ? "var(--accent-soft)" : "transparent",
-                color: engine === "ai" ? "var(--accent)" : "var(--text-secondary)",
-              }}
-            >
-              <Sparkles className="h-3 w-3" />
-              <span>{l.engineAi}</span>
             </button>
           </div>
 
@@ -526,8 +522,12 @@ export function DraftTranslateBar({
                 color: "var(--accent)",
               }}
             >
-              <Settings className="h-3 w-3" />
-              <span>{l.openSettingsBtn}</span>
+              {isGoogleLoginAction ? (
+                <LogIn className="h-3 w-3" />
+              ) : (
+                <Settings className="h-3 w-3" />
+              )}
+              <span>{isGoogleLoginAction ? l.loginGoogleBtn : l.openSettingsBtn}</span>
             </button>
           )}
         </div>

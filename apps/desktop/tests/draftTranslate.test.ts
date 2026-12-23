@@ -200,7 +200,7 @@ test("formatBilingualDraft formats single-line, multi-line, and identical drafts
   assert.equal(formatBilingualDraft("  ", "  "), "");
 });
 
-test("resolveDefaultDraftEngine enforces Relay policy, preferred provider, and Google default fallback", () => {
+test("resolveDefaultDraftEngine enforces Relay policy, preferred provider, and AI default preference", () => {
   assert.equal(
     resolveDefaultDraftEngine({ hasDeeplKey: true, aiEnabled: true, relayEnabled: true }),
     "deepl",
@@ -211,16 +211,16 @@ test("resolveDefaultDraftEngine enforces Relay policy, preferred provider, and G
   );
   assert.equal(
     resolveDefaultDraftEngine({ hasDeeplKey: false, aiEnabled: true, relayEnabled: true }),
-    "google",
+    "none",
   );
   assert.equal(
     resolveDefaultDraftEngine({ hasDeeplKey: false, aiEnabled: false, relayEnabled: true }),
-    "google",
+    "none",
   );
 
   assert.equal(
     resolveDefaultDraftEngine({ hasDeeplKey: true, aiEnabled: true, relayEnabled: false }),
-    "deepl",
+    "ai",
   );
   assert.equal(
     resolveDefaultDraftEngine({ hasDeeplKey: true, aiEnabled: false, relayEnabled: false }),
@@ -232,17 +232,17 @@ test("resolveDefaultDraftEngine enforces Relay policy, preferred provider, and G
   );
   assert.equal(
     resolveDefaultDraftEngine({ hasDeeplKey: false, aiEnabled: false, relayEnabled: false }),
-    "google",
+    "none",
   );
 
   assert.equal(
     resolveDefaultDraftEngine({
-      preferredProvider: "google",
+      preferredProvider: "deepl",
       hasDeeplKey: true,
       aiEnabled: true,
       relayEnabled: false,
     }),
-    "google",
+    "deepl",
   );
   assert.equal(
     resolveDefaultDraftEngine({
@@ -251,16 +251,16 @@ test("resolveDefaultDraftEngine enforces Relay policy, preferred provider, and G
       aiEnabled: true,
       relayEnabled: false,
     }),
-    "google",
+    "ai",
   );
   assert.equal(
     resolveDefaultDraftEngine({
       preferredProvider: "ai",
       hasDeeplKey: true,
-      aiEnabled: true,
+      aiEnabled: false,
       relayEnabled: false,
     }),
-    "ai",
+    "none",
   );
   assert.equal(
     resolveDefaultDraftEngine({
@@ -269,7 +269,7 @@ test("resolveDefaultDraftEngine enforces Relay policy, preferred provider, and G
       aiEnabled: true,
       relayEnabled: true,
     }),
-    "google",
+    "none",
   );
 });
 
@@ -428,7 +428,9 @@ test("DraftTranslateBar & Composer i18n labels and empty-draft / attachment / Es
   for (const lang of ["vi", "en", "ko"] as const) {
     assert.ok(translateKey(lang, "draftTranslateEngineAriaLabel").trim().length > 0);
     assert.ok(translateKey(lang, "draftTranslateToneAriaLabel").trim().length > 0);
-    assert.ok(translateKey(lang, "draftTranslateEngineGoogle").trim().length > 0);
+    assert.ok(translateKey(lang, "aiTranslateSetupTitle").trim().length > 0);
+    assert.ok(translateKey(lang, "aiTranslateSetupGoogleLoginBtn").trim().length > 0);
+    assert.ok(translateKey(lang, "aiTranslateSetupInstallAndLoginBtn").trim().length > 0);
     assert.ok(translateKey(lang, "ecardAlt").trim().length > 0);
   }
 

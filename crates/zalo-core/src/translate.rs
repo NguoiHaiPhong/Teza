@@ -13,12 +13,16 @@ use crate::{data_dir, dpapi};
 #[serde(rename_all = "snake_case")]
 pub enum TranslateProvider {
     #[default]
-    #[serde(alias = "google_translate", alias = "google_free")]
-    Google,
+    #[serde(
+        alias = "antigravity",
+        alias = "antigravity_cli",
+        alias = "google",
+        alias = "google_translate",
+        alias = "google_free"
+    )]
+    Ai,
     #[serde(alias = "opencode_zen", alias = "gemini", alias = "azure")]
     Deepl,
-    #[serde(alias = "antigravity", alias = "antigravity_cli")]
-    Ai,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -31,14 +35,11 @@ pub enum TranslateDetectMode {
 
 pub fn provider_name(p: TranslateProvider) -> &'static str {
     match p {
-        TranslateProvider::Google => "google",
-        TranslateProvider::Deepl => "deepl",
         TranslateProvider::Ai => "ai",
+        TranslateProvider::Deepl => "deepl",
     }
 }
 
-pub const GOOGLE_MAX_BATCH_ITEMS: usize = 20;
-pub const GOOGLE_MAX_BATCH_BYTES: usize = 3_200;
 pub const DEEPL_MAX_BATCH_ITEMS: usize = 50;
 pub const DEEPL_MAX_BATCH_BYTES: usize = 80 * 1024;
 
@@ -48,7 +49,7 @@ pub fn check_translate_relay_policy(
 ) -> Result<()> {
     if relay.enabled && provider == TranslateProvider::Ai {
         bail!(
-            "Dịch hội thoại bằng Trợ lý AI tạm khóa khi đang bật chế độ kết nối qua mạng nội bộ công ty. Hãy chuyển sang Google Translate hoặc DeepL."
+            "Dịch hội thoại bằng Trợ lý AI tạm khóa khi đang bật chế độ kết nối qua mạng nội bộ công ty. Hãy chuyển sang DeepL."
         );
     }
     Ok(())
@@ -77,7 +78,7 @@ impl std::fmt::Debug for TranslateConfig {
 impl Default for TranslateConfig {
     fn default() -> Self {
         Self {
-            provider: TranslateProvider::Google,
+            provider: TranslateProvider::Ai,
             detect_mode: TranslateDetectMode::ApiCache,
             target_lang: "VI".into(),
             deepl_key: String::new(),
@@ -98,7 +99,7 @@ struct SealedTranslateFile {
 }
 
 fn default_provider_raw() -> String {
-    "google".into()
+    "ai".into()
 }
 
 fn default_target_lang() -> String {
@@ -180,16 +181,14 @@ impl TranslateConfig {
         };
         let deepl_key = dpapi::unprotect_secret(&file.sealed_deepl_key).unwrap_or_default();
         let provider = match file.provider.trim().to_ascii_lowercase().as_str() {
-            "google" | "google_translate" | "google_free" => TranslateProvider::Google,
-            "ai" | "antigravity" | "antigravity_cli" => TranslateProvider::Ai,
             "deepl" | "opencode_zen" | "gemini" | "azure" => {
                 if deepl_key.trim().is_empty() {
-                    TranslateProvider::Google
+                    TranslateProvider::Ai
                 } else {
                     TranslateProvider::Deepl
                 }
             }
-            _ => TranslateProvider::Google,
+            _ => TranslateProvider::Ai,
         };
         Self {
             provider,
@@ -259,26 +258,6 @@ pub fn normalize_deepl_target_lang(code: &str) -> String {
         "ZH-CN" => "ZH-HANS".to_string(),
         "ZH-TW" | "ZH-HK" => "ZH-HANT".to_string(),
         _ => upper,
-    }
-}
-
-pub fn normalize_google_target_lang(code: &str) -> String {
-    let upper = code.trim().to_ascii_uppercase();
-    match upper.as_str() {
-        "EN" | "EN-US" | "EN-GB" => "en".to_string(),
-        "VI" => "vi".to_string(),
-        "KO" => "ko".to_string(),
-        "JA" => "ja".to_string(),
-        "ZH" | "ZH-CN" | "ZH-HANS" => "zh-CN".to_string(),
-        "ZH-TW" | "ZH-HK" | "ZH-HANT" => "zh-TW".to_string(),
-        "PT" | "PT-PT" => "pt".to_string(),
-        "PT-BR" => "pt-BR".to_string(),
-        "FR" => "fr".to_string(),
-        "DE" => "de".to_string(),
-        "RU" => "ru".to_string(),
-        "TH" => "th".to_string(),
-        "ID" => "id".to_string(),
-        _ => upper.to_ascii_lowercase(),
     }
 }
 
@@ -1506,15 +1485,6 @@ pub async fn translate_api_only_with_relay(
 
     let mut results = Vec::with_capacity(items.len());
     match provider {
-        TranslateProvider::Google => {
-            for chunk in
-                chunk_translate_items_by_byte_budget(items, GOOGLE_MAX_BATCH_ITEMS, GOOGLE_MAX_BATCH_BYTES)
-            {
-                let mut part = translate_google(&client, chunk, &target_lang).await?;
-                finalize_translation_results(chunk, &mut part, &target_lang);
-                results.append(&mut part);
-            }
-        }
         TranslateProvider::Deepl => {
             for chunk in
                 chunk_translate_items_by_byte_budget(items, DEEPL_MAX_BATCH_ITEMS, DEEPL_MAX_BATCH_BYTES)
@@ -1572,252 +1542,6 @@ pub async fn translate_batch_with_relay(
         results.append(&mut api_res);
     }
     Ok(results)
-}
-
-const GOOGLE_TRANSLATE_GTX_ENDPOINT: &str = "https://translate.googleapis.com/translate_a/single";
-
-fn pick_google_batch_tag(items: &[TranslateInputItem]) -> String {
-    let mut seed: u32 = 918273;
-    loop {
-        let candidate = seed.to_string();
-        if !items.iter().any(|it| it.text.contains(&candidate)) {
-            return candidate;
-        }
-        seed = seed.wrapping_add(7919);
-    }
-}
-
-pub fn parse_google_translate_payload(body: &Value) -> Result<(String, Option<String>)> {
-    let segments = body
-        .get(0)
-        .and_then(Value::as_array)
-        .context("Phản hồi Google Translate thiếu nội dung dịch")?;
-    let mut translated = String::new();
-    for seg in segments {
-        if let Some(piece) = seg.get(0).and_then(Value::as_str) {
-            translated.push_str(piece);
-        }
-    }
-    let detected = body
-        .get(2)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_uppercase());
-    Ok((translated, detected))
-}
-
-fn is_google_open_bracket(ch: char) -> bool {
-    matches!(ch, '<' | '＜' | '«')
-}
-
-fn is_google_close_bracket(ch: char) -> bool {
-    matches!(ch, '>' | '＞' | '»')
-}
-
-pub fn split_google_batch_output(
-    raw: &str,
-    tag: &str,
-    expected_count: usize,
-) -> Option<Vec<String>> {
-    if expected_count <= 1 {
-        return Some(vec![raw.trim().to_string()]);
-    }
-    if tag.is_empty() {
-        return None;
-    }
-    let chars: Vec<(usize, char)> = raw.char_indices().collect();
-    let tag_chars: Vec<char> = tag.chars().collect();
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut idx = 0usize;
-
-    while idx < chars.len() {
-        if is_google_open_bracket(chars[idx].1) {
-            let start_byte = chars[idx].0;
-            let mut j = idx;
-            let mut open_cnt = 0usize;
-            while j < chars.len() && (is_google_open_bracket(chars[j].1) || chars[j].1.is_whitespace()) {
-                if is_google_open_bracket(chars[j].1) {
-                    open_cnt += 1;
-                }
-                j += 1;
-            }
-            if open_cnt >= 2 && j + tag_chars.len() <= chars.len() {
-                let mut matched_tag = true;
-                for (k, tc) in tag_chars.iter().enumerate() {
-                    if chars[j + k].1 != *tc {
-                        matched_tag = false;
-                        break;
-                    }
-                }
-                if matched_tag {
-                    let mut m = j + tag_chars.len();
-                    let mut close_cnt = 0usize;
-                    while m < chars.len()
-                        && (is_google_close_bracket(chars[m].1) || chars[m].1.is_whitespace())
-                    {
-                        if is_google_close_bracket(chars[m].1) {
-                            close_cnt += 1;
-                            if close_cnt >= 3 {
-                                m += 1;
-                                break;
-                            }
-                        }
-                        m += 1;
-                    }
-                    if close_cnt >= 2 {
-                        let end_byte = if m < chars.len() {
-                            chars[m].0
-                        } else {
-                            raw.len()
-                        };
-                        spans.push((start_byte, end_byte));
-                        idx = m;
-                        continue;
-                    }
-                }
-            }
-        }
-        idx += 1;
-    }
-
-    if spans.len() != expected_count.saturating_sub(1) {
-        return None;
-    }
-
-    let mut parts = Vec::with_capacity(expected_count);
-    let mut cursor = 0usize;
-    for (s, e) in spans {
-        let piece = raw[cursor..s].trim_matches(|c| c == '\r' || c == '\n').trim();
-        parts.push(piece.to_string());
-        cursor = e;
-    }
-    let tail = raw[cursor..].trim_matches(|c| c == '\r' || c == '\n').trim();
-    parts.push(tail.to_string());
-
-    if parts.len() == expected_count {
-        Some(parts)
-    } else {
-        None
-    }
-}
-
-async fn translate_google_raw(
-    client: &Client,
-    text: &str,
-    normalized_target: &str,
-) -> Result<(String, Option<String>)> {
-    let mut last_status = 0u16;
-    for attempt in 0..2 {
-        let resp = client
-            .post(GOOGLE_TRANSLATE_GTX_ENDPOINT)
-            .header(
-                reqwest::header::USER_AGENT,
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            )
-            .query(&[
-                ("client", "gtx"),
-                ("sl", "auto"),
-                ("tl", normalized_target),
-                ("dt", "t"),
-            ])
-            .form(&[("q", text)])
-            .send()
-            .await
-            .context("Không kết nối được Google Translate")?;
-
-        let status = resp.status();
-        last_status = status.as_u16();
-        if status.is_success() {
-            let body: Value = resp
-                .json()
-                .await
-                .context("Phản hồi Google Translate không hợp lệ")?;
-            return parse_google_translate_payload(&body);
-        }
-        if (last_status == 429 || last_status == 503) && attempt == 0 {
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            continue;
-        }
-        break;
-    }
-    if last_status == 429 {
-        bail!("Google Translate đang giới hạn tần suất tạm thời từ mạng này (HTTP 429). Vui lòng thử lại sau ít phút hoặc chuyển sang DeepL / Trợ lý AI.");
-    }
-    bail!("Google Translate lỗi HTTP {last_status}");
-}
-
-async fn translate_google(
-    client: &Client,
-    items: &[TranslateInputItem],
-    target_lang: &str,
-) -> Result<Vec<TranslationResult>> {
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
-    let normalized_target = normalize_google_target_lang(target_lang);
-    if items.len() == 1 {
-        let item = &items[0];
-        let (translated_text, detected) =
-            translate_google_raw(client, &item.text, &normalized_target).await?;
-        return Ok(vec![TranslationResult {
-            msg_id: item.msg_id.clone(),
-            translated_text,
-            detected_source_lang: detected,
-            skipped: false,
-        }]);
-    }
-
-    let tag = pick_google_batch_tag(items);
-    let sep = format!("\n<<<{tag}>>>\n");
-    let joined = items
-        .iter()
-        .map(|it| it.text.as_str())
-        .collect::<Vec<_>>()
-        .join(&sep);
-
-    if let Ok((raw_translated, batch_detected)) =
-        translate_google_raw(client, &joined, &normalized_target).await
-    {
-        if let Some(parts) = split_google_batch_output(&raw_translated, &tag, items.len()) {
-            let batch_det_same = is_same_lang_code(batch_detected.as_deref(), target_lang);
-            return Ok(items
-                .iter()
-                .zip(parts)
-                .map(|(item, translated_text)| {
-                    let item_detected = if batch_det_same
-                        && !is_effectively_same_text(&item.text, &translated_text)
-                    {
-                        None
-                    } else {
-                        batch_detected.clone()
-                    };
-                    TranslationResult {
-                        msg_id: item.msg_id.clone(),
-                        translated_text,
-                        detected_source_lang: item_detected,
-                        skipped: false,
-                    }
-                })
-                .collect());
-        }
-    }
-
-    let mut fallback = Vec::with_capacity(items.len());
-    for (idx, item) in items.iter().enumerate() {
-        if idx > 0 {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-        }
-        let (translated_text, detected) =
-            translate_google_raw(client, &item.text, &normalized_target).await?;
-        fallback.push(TranslationResult {
-            msg_id: item.msg_id.clone(),
-            translated_text,
-            detected_source_lang: detected,
-            skipped: false,
-        });
-    }
-    Ok(fallback)
 }
 
 async fn translate_deepl(
@@ -1926,7 +1650,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("translate.json");
 
-        assert_eq!(TranslateConfig::default().provider, TranslateProvider::Google);
+        assert_eq!(TranslateConfig::default().provider, TranslateProvider::Ai);
         assert_eq!(TranslateConfig::default().detect_mode, TranslateDetectMode::ApiCache);
         let cfg = TranslateConfig {
             provider: TranslateProvider::Deepl,
@@ -1951,7 +1675,7 @@ mod tests {
         )
         .unwrap();
         let migrated = TranslateConfig::load_from_file(&legacy_file);
-        assert_eq!(migrated.provider, TranslateProvider::Google);
+        assert_eq!(migrated.provider, TranslateProvider::Ai);
         assert!(migrated.deepl_key.is_empty());
 
         let legacy_empty_deepl = dir.join("translate_empty_deepl.json");
@@ -1961,47 +1685,10 @@ mod tests {
         )
         .unwrap();
         let upgraded = TranslateConfig::load_from_file(&legacy_empty_deepl);
-        assert_eq!(upgraded.provider, TranslateProvider::Google);
+        assert_eq!(upgraded.provider, TranslateProvider::Ai);
         assert_eq!(upgraded.target_lang, "EN");
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn google_translate_target_lang_payload_and_batch_split_work_cleanly() {
-        assert_eq!(normalize_google_target_lang("VI"), "vi");
-        assert_eq!(normalize_google_target_lang("EN-US"), "en");
-        assert_eq!(normalize_google_target_lang("ZH"), "zh-CN");
-        assert_eq!(normalize_google_target_lang("ZH-HANS"), "zh-CN");
-        assert_eq!(normalize_google_target_lang("ZH-TW"), "zh-TW");
-        assert_eq!(normalize_google_target_lang("ZH-HANT"), "zh-TW");
-        assert_eq!(normalize_google_target_lang("KO"), "ko");
-
-        let sample = json!([
-            [
-                ["Xin chào\n", "Hello\n", null, null, 10],
-                ["Thế giới", "World", null, null, 10]
-            ],
-            null,
-            "en"
-        ]);
-        let (text, detected) = parse_google_translate_payload(&sample).unwrap();
-        assert_eq!(text, "Xin chào\nThế giới");
-        assert_eq!(detected.as_deref(), Some("EN"));
-
-        let raw_batch = "Xin chào\n<<< 918273 >>>\nHẹn gặp lại\n＜＜＜918273＞＞＞\nCảm ơn";
-        let split = split_google_batch_output(raw_batch, "918273", 3).unwrap();
-        assert_eq!(split, vec!["Xin chào", "Hẹn gặp lại", "Cảm ơn"]);
-
-        assert!(split_google_batch_output("Xin chào\nHẹn gặp lại", "918273", 3).is_none());
-
-        let relay = RelayConfig {
-            enabled: true,
-            ..Default::default()
-        };
-        assert!(check_translate_relay_policy(TranslateProvider::Google, &relay).is_ok());
-        assert!(check_translate_relay_policy(TranslateProvider::Deepl, &relay).is_ok());
-        assert!(check_translate_relay_policy(TranslateProvider::Ai, &relay).is_err());
     }
 
     #[test]
@@ -2384,23 +2071,31 @@ mod tests {
     }
 
     #[test]
-    fn google_provider_default_migration_and_relay_policy() {
-        let dir = std::env::temp_dir().join(format!("litechat-tr-google-{}", std::process::id()));
+    fn ai_provider_default_migration_and_relay_policy() {
+        let dir = std::env::temp_dir().join(format!("litechat-tr-ai-default-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("translate.json");
 
         let default_cfg = TranslateConfig::default();
-        assert_eq!(default_cfg.provider, TranslateProvider::Google);
-        assert_eq!(provider_name(default_cfg.provider), "google");
+        assert_eq!(default_cfg.provider, TranslateProvider::Ai);
+        assert_eq!(provider_name(default_cfg.provider), "ai");
+
+        std::fs::write(
+            &file,
+            r#"{"provider":"google","detect_mode":"api_cache","target_lang":"VI","sealed_deepl_key":""}"#,
+        )
+        .unwrap();
+        let from_google = TranslateConfig::load_from_file(&file);
+        assert_eq!(from_google.provider, TranslateProvider::Ai);
 
         std::fs::write(
             &file,
             r#"{"provider":"deepl","detect_mode":"api_cache","target_lang":"VI","sealed_deepl_key":""}"#,
         )
         .unwrap();
-        let migrated = TranslateConfig::load_from_file(&file);
-        assert_eq!(migrated.provider, TranslateProvider::Google);
+        let migrated_empty = TranslateConfig::load_from_file(&file);
+        assert_eq!(migrated_empty.provider, TranslateProvider::Ai);
 
         let mut with_key = TranslateConfig {
             provider: TranslateProvider::Deepl,
@@ -2412,17 +2107,22 @@ mod tests {
         assert_eq!(kept_deepl.provider, TranslateProvider::Deepl);
         assert_eq!(kept_deepl.deepl_key, "saved-key:fx");
 
-        with_key.provider = TranslateProvider::Google;
+        with_key.provider = TranslateProvider::Ai;
         with_key.save_to_file(&file).unwrap();
-        let explicit_google = TranslateConfig::load_from_file(&file);
-        assert_eq!(explicit_google.provider, TranslateProvider::Google);
-        assert_eq!(explicit_google.deepl_key, "saved-key:fx");
+        let explicit_ai = TranslateConfig::load_from_file(&file);
+        assert_eq!(explicit_ai.provider, TranslateProvider::Ai);
+        assert_eq!(explicit_ai.deepl_key, "saved-key:fx");
+
+        let from_alias: TranslateConfigUpdate =
+            serde_json::from_str(r#"{"provider":"google","target_lang":"VI"}"#).unwrap();
+        assert_eq!(from_alias.provider, TranslateProvider::Ai);
 
         let relay_on = RelayConfig {
             enabled: true,
             ..RelayConfig::default()
         };
-        assert!(check_translate_relay_policy(TranslateProvider::Google, &relay_on).is_ok());
+        assert!(check_translate_relay_policy(TranslateProvider::Ai, &relay_on).is_err());
+        assert!(check_translate_relay_policy(TranslateProvider::Deepl, &relay_on).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

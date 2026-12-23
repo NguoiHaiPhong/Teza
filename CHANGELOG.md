@@ -2,6 +2,12 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.42] - 2026-12-23
+
+### Dịch mặc định bằng Trợ lý AI & Đăng nhập Google 1-chạm
+- **Đặt Trợ lý AI làm công cụ dịch mặc định:** Gỡ bỏ endpoint dịch công khai không ổn định và chuyển mặc định cả dịch hội thoại lẫn dịch trước khi gửi (`Ctrl+Shift+T`) sang **Trợ lý AI** (tài khoản đã cấu hình sẵn DeepL API key vẫn được giữ nguyên).
+- **Lần đầu bấm Dịch tự nhảy sang bước đăng nhập tài khoản Google:** Khi người dùng bấm dịch hội thoại, dịch từng tin hoặc dịch trước khi gửi mà chưa bật AI hay chưa đăng nhập Google, Teza mở thẳng hộp thoại **Đăng nhập bằng Google** (tự tải Antigravity CLI nếu máy chưa có), đăng nhập xong tự bật Trợ lý AI và chạy tiếp ngay lệnh dịch mà không cần tạo tài khoản hay nhập API key DeepL.
+
 ## [0.14.41] - 2026-12-23
 
 ### Dịch mặc định bằng Google Translate (không cần API key)

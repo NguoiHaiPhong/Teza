@@ -22,6 +22,10 @@ import type {
 } from "../types";
 import { extFromMime, extractAttachmentsFromClipboard } from "../utils/clipboardParse";
 import {
+  isAntigravityAuthRequiredError,
+  stripAntigravityAuthMarker,
+} from "../utils/antigravity";
+import {
   computeComposerBaseButtonsWidth,
   computeComposerInlineMenuWidth,
   computeComposerToolbarWrapped,
@@ -276,7 +280,9 @@ interface Props {
   captureIncludeHotkey?: string;
   onEditPendingImage?: (attachmentId?: string) => void;
   draftTranslateConfig?: DraftTranslateConfig;
+  draftTranslateResumeSeq?: number;
   onOpenTranslateSettings?: () => void;
+  onOpenAiTranslateSetup?: () => void;
   onOpenAiSettings?: () => void;
   buzzCooldownSec?: number;
   placeholder?: string;
@@ -346,7 +352,9 @@ export function Composer({
   captureIncludeHotkey = "Ctrl+Alt+D",
   onEditPendingImage,
   draftTranslateConfig,
+  draftTranslateResumeSeq = 0,
   onOpenTranslateSettings,
+  onOpenAiTranslateSetup,
   onOpenAiSettings,
   buzzCooldownSec = 0,
   placeholder,
@@ -684,7 +692,7 @@ export function Composer({
   );
 
   const dtPreferredProvider: DraftTranslateEngine =
-    draftTranslateConfig?.preferredProvider ?? "google";
+    draftTranslateConfig?.preferredProvider ?? "ai";
   const dtHasDeeplKey = Boolean(draftTranslateConfig?.hasDeeplKey);
   const dtAiEnabled = Boolean(draftTranslateConfig?.aiEnabled);
   const dtRelayEnabled = Boolean(draftTranslateConfig?.relayEnabled);
@@ -702,9 +710,11 @@ export function Composer({
       aiEnabled: dtAiEnabled,
       relayEnabled: dtRelayEnabled,
     });
-    return resolved === "none" ? "google" : resolved;
+    if (resolved !== "none") return resolved;
+    return dtRelayEnabled ? "deepl" : "ai";
   });
   const prevDtPreferredProviderRef = useRef<DraftTranslateEngine>(dtPreferredProvider);
+  const prevDtResumeSeqRef = useRef(draftTranslateResumeSeq);
   const [dtTone, setDtTone] = useState<DraftTranslateTone>("natural");
   const [dtTranslatedText, setDtTranslatedText] = useState("");
   const [dtRestoredMentions, setDtRestoredMentions] = useState<CompletedMentionSpan[]>([]);
@@ -725,7 +735,6 @@ export function Composer({
       targetLangAriaLabel: t("draftTranslateTargetLang"),
       engineGroupAriaLabel: t("draftTranslateEngineAriaLabel"),
       toneGroupAriaLabel: t("draftTranslateToneAriaLabel"),
-      engineGoogle: t("draftTranslateEngineGoogle"),
       engineDeepl: t("draftTranslateEngineDeepl"),
       engineAi: t("draftTranslateEngineAi"),
       aiBlockedByRelayTooltip: t("draftTranslateAiBlockedRelay"),
@@ -745,6 +754,7 @@ export function Composer({
       aiMissingConfig: t("draftTranslateAiMissing"),
       aiBlockedByRelayError: t("draftTranslateAiBlockedRelayError"),
       openSettingsBtn: t("draftTranslateOpenSettings"),
+      loginGoogleBtn: t("aiTranslateSetupGoogleLoginBtn"),
       sendTranslatedBtn: t("draftTranslateSendBtn"),
       sendBilingualBtn: t("draftTranslateSendBilingualBtn"),
       sendBilingualTooltip: t("draftTranslateSendBilingualTooltip"),
@@ -808,14 +818,14 @@ export function Composer({
       aiEnabled: dtAiEnabled,
       relayEnabled: dtRelayEnabled,
     });
-    setDtEngine(resolved === "none" ? "google" : resolved);
+    setDtEngine(resolved !== "none" ? resolved : dtRelayEnabled ? "deepl" : "ai");
   }, [dtPreferredProvider, dtHasDeeplKey, dtAiEnabled, dtRelayEnabled]);
 
   useEffect(() => {
     if (dtRelayEnabled && dtEngine === "ai") {
-      setDtEngine(dtHasDeeplKey ? "deepl" : "google");
+      setDtEngine("deepl");
     }
-  }, [dtRelayEnabled, dtEngine, dtHasDeeplKey]);
+  }, [dtRelayEnabled, dtEngine]);
 
   useEffect(() => {
     if (!draft.trim() && dtUndoOriginalDraft !== null) {
@@ -873,8 +883,8 @@ export function Composer({
       try {
         let rawTranslated = "";
         let detected: string | null = null;
-        if (eng === "google" || eng === "deepl") {
-          const res = await bridge.translateDraftText(protectedText, target, eng);
+        if (eng === "deepl") {
+          const res = await bridge.translateDraftText(protectedText, target, "deepl");
           rawTranslated = res.translated_text;
           detected = res.detected_source_lang ?? null;
         } else {
@@ -897,12 +907,63 @@ export function Composer({
         if (dtRequestSeqRef.current !== seq || threadKeyRef.current !== reqThreadKey) {
           return;
         }
-        setDtError(err instanceof Error ? err.message : String(err));
+        const rawErr = err instanceof Error ? err.message : String(err);
+        if (
+          eng === "ai" &&
+          !dtRelayEnabled &&
+          isAntigravityAuthRequiredError(rawErr) &&
+          onOpenAiTranslateSetup
+        ) {
+          setDtError(null);
+          setDtTranslating(false);
+          onOpenAiTranslateSetup();
+          return;
+        }
+        setDtError(stripAntigravityAuthMarker(rawErr) || rawErr);
         setDtTranslating(false);
       }
     },
-    [isLocked, dtTargetLang, dtEngine, dtTone, dtHasDeeplKey, dtRelayEnabled, dtAiEnabled],
+    [
+      isLocked,
+      dtTargetLang,
+      dtEngine,
+      dtTone,
+      dtHasDeeplKey,
+      dtRelayEnabled,
+      dtAiEnabled,
+      onOpenAiTranslateSetup,
+    ],
   );
+
+  useEffect(() => {
+    if (draftTranslateResumeSeq === prevDtResumeSeqRef.current) return;
+    prevDtResumeSeqRef.current = draftTranslateResumeSeq;
+    if (isLocked || voiceRecorderOpen || dtRelayEnabled || !dtAiEnabled) return;
+    setDtEngine("ai");
+    setDtError(null);
+    setDraftTranslateOpen(true);
+    if (draftRef.current.trim()) {
+      void runDraftTranslation({
+        sourceText: draftRef.current,
+        targetLang: dtTargetLang,
+        engine: "ai",
+        tone: dtTone,
+      });
+    } else {
+      requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    }
+  }, [
+    draftTranslateResumeSeq,
+    isLocked,
+    voiceRecorderOpen,
+    dtRelayEnabled,
+    dtAiEnabled,
+    runDraftTranslation,
+    dtTargetLang,
+    dtTone,
+  ]);
 
   const handleToggleDraftTranslate = useCallback(() => {
     if (isLocked || voiceRecorderOpen) return;
@@ -913,7 +974,6 @@ export function Composer({
     setActionsMenuOpen(false);
     closeEmojiPicker();
     const currentReady =
-      dtEngine === "google" ||
       (dtEngine === "deepl" && dtHasDeeplKey) ||
       (dtEngine === "ai" && dtAiEnabled && !dtRelayEnabled);
     let chosenEngine: DraftTranslateEngine = dtEngine;
@@ -924,7 +984,11 @@ export function Composer({
         aiEnabled: dtAiEnabled,
         relayEnabled: dtRelayEnabled,
       });
-      chosenEngine = resolved === "none" ? "google" : resolved;
+      if (resolved === "none" && !dtRelayEnabled && onOpenAiTranslateSetup) {
+        onOpenAiTranslateSetup();
+        return;
+      }
+      chosenEngine = resolved !== "none" ? resolved : dtRelayEnabled ? "deepl" : "ai";
       setDtEngine(chosenEngine);
     }
     setDtError(null);
@@ -955,6 +1019,7 @@ export function Composer({
     dtHasDeeplKey,
     dtAiEnabled,
     dtRelayEnabled,
+    onOpenAiTranslateSetup,
     runDraftTranslation,
     dtTargetLang,
     dtTone,
@@ -4464,10 +4529,14 @@ export function Composer({
             onReplaceDraft={handleReplaceDraftWithTranslation}
             onClose={resetDraftTranslateState}
             onOpenSettings={
-              onOpenTranslateSettings || onOpenAiSettings
+              onOpenTranslateSettings || onOpenAiTranslateSetup || onOpenAiSettings
                 ? (target) => {
                     if (target === "ai") {
-                      onOpenAiSettings?.();
+                      if (!dtRelayEnabled && onOpenAiTranslateSetup) {
+                        onOpenAiTranslateSetup();
+                      } else {
+                        onOpenAiSettings?.();
+                      }
                     } else {
                       onOpenTranslateSettings?.();
                     }
