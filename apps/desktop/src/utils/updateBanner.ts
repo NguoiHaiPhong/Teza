@@ -1,6 +1,53 @@
 import type { AppUpdateInfo } from "../types.ts";
 
 export const DISMISSED_UPDATE_VERSION_STORAGE_KEY = "teza.dismissedUpdateVersion";
+export const UPDATE_INITIAL_CHECK_DELAY_MS = 4_500;
+export const UPDATE_PERIODIC_INTERVAL_MS = 30 * 60 * 1_000;
+export const UPDATE_FOCUS_STALE_MS = 15 * 60 * 1_000;
+export const UPDATE_ONLINE_MIN_GAP_MS = 30_000;
+export const UPDATE_RETRY_DELAYS_MS = [
+  2 * 60 * 1_000,
+  5 * 60 * 1_000,
+  15 * 60 * 1_000,
+] as const;
+
+export interface BackgroundUpdateCheckInput {
+  nowMs: number;
+  lastSuccessAtMs: number | null;
+  lastAttemptAtMs: number | null;
+  inFlight: boolean;
+  installing: boolean;
+  minStaleMs: number;
+  minAttemptGapMs?: number;
+}
+
+export function shouldRunBackgroundUpdateCheck(
+  input: BackgroundUpdateCheckInput,
+): boolean {
+  if (input.inFlight || input.installing) return false;
+  const minGap = input.minAttemptGapMs ?? 0;
+  if (
+    minGap > 0 &&
+    input.lastAttemptAtMs !== null &&
+    input.nowMs - input.lastAttemptAtMs < minGap
+  ) {
+    return false;
+  }
+  if (input.lastSuccessAtMs === null) {
+    return true;
+  }
+  return input.nowMs - input.lastSuccessAtMs >= input.minStaleMs;
+}
+
+export function computeUpdateRetryDelayMs(consecutiveFailures: number): number | null {
+  if (!Number.isFinite(consecutiveFailures) || consecutiveFailures <= 0) {
+    return null;
+  }
+  const idx = Math.floor(consecutiveFailures) - 1;
+  return idx >= 0 && idx < UPDATE_RETRY_DELAYS_MS.length
+    ? UPDATE_RETRY_DELAYS_MS[idx]
+    : null;
+}
 
 export type UpdateVersionStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 

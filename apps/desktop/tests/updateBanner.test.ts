@@ -1,13 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { translateKey } from "../src/i18n/core.ts";
 import {
   DISMISSED_UPDATE_VERSION_STORAGE_KEY,
+  UPDATE_FOCUS_STALE_MS,
+  UPDATE_INITIAL_CHECK_DELAY_MS,
+  UPDATE_ONLINE_MIN_GAP_MS,
+  UPDATE_PERIODIC_INTERVAL_MS,
+  UPDATE_RETRY_DELAYS_MS,
+  computeUpdateRetryDelayMs,
   formatUpdateVersionTag,
   isUpdateBannerVisible,
   loadDismissedUpdateVersion,
   normalizeUpdateVersion,
   saveDismissedUpdateVersion,
+  shouldRunBackgroundUpdateCheck,
   type UpdateVersionStorage,
 } from "../src/utils/updateBanner.ts";
 
@@ -110,4 +120,122 @@ test("update banner and rail update i18n keys interpolate versions across vi, en
     assert.ok(updateNow.trim().length > 0, `${lang}.updateNowBtn should be non-empty`);
     assert.ok(later.trim().length > 0, `${lang}.updateLaterTitle should be non-empty`);
   }
+});
+
+test("shouldRunBackgroundUpdateCheck enforces in-flight, installing, cooldown, and staleness bounds", () => {
+  const now = 1_000_000;
+  assert.equal(
+    shouldRunBackgroundUpdateCheck({
+      nowMs: now,
+      lastSuccessAtMs: null,
+      lastAttemptAtMs: null,
+      inFlight: false,
+      installing: false,
+      minStaleMs: UPDATE_FOCUS_STALE_MS,
+      minAttemptGapMs: UPDATE_ONLINE_MIN_GAP_MS,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldRunBackgroundUpdateCheck({
+      nowMs: now,
+      lastSuccessAtMs: null,
+      lastAttemptAtMs: now - 10_000,
+      inFlight: false,
+      installing: false,
+      minStaleMs: UPDATE_FOCUS_STALE_MS,
+      minAttemptGapMs: UPDATE_ONLINE_MIN_GAP_MS,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRunBackgroundUpdateCheck({
+      nowMs: now,
+      lastSuccessAtMs: null,
+      lastAttemptAtMs: now - UPDATE_ONLINE_MIN_GAP_MS,
+      inFlight: false,
+      installing: false,
+      minStaleMs: UPDATE_FOCUS_STALE_MS,
+      minAttemptGapMs: UPDATE_ONLINE_MIN_GAP_MS,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldRunBackgroundUpdateCheck({
+      nowMs: now,
+      lastSuccessAtMs: now - UPDATE_FOCUS_STALE_MS + 1,
+      lastAttemptAtMs: now - UPDATE_FOCUS_STALE_MS + 1,
+      inFlight: false,
+      installing: false,
+      minStaleMs: UPDATE_FOCUS_STALE_MS,
+      minAttemptGapMs: UPDATE_ONLINE_MIN_GAP_MS,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRunBackgroundUpdateCheck({
+      nowMs: now,
+      lastSuccessAtMs: now - UPDATE_FOCUS_STALE_MS,
+      lastAttemptAtMs: now - UPDATE_FOCUS_STALE_MS,
+      inFlight: false,
+      installing: false,
+      minStaleMs: UPDATE_FOCUS_STALE_MS,
+      minAttemptGapMs: UPDATE_ONLINE_MIN_GAP_MS,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldRunBackgroundUpdateCheck({
+      nowMs: now,
+      lastSuccessAtMs: 0,
+      lastAttemptAtMs: 0,
+      inFlight: true,
+      installing: false,
+      minStaleMs: UPDATE_PERIODIC_INTERVAL_MS,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRunBackgroundUpdateCheck({
+      nowMs: now,
+      lastSuccessAtMs: 0,
+      lastAttemptAtMs: 0,
+      inFlight: false,
+      installing: true,
+      minStaleMs: UPDATE_PERIODIC_INTERVAL_MS,
+    }),
+    false,
+  );
+});
+
+test("computeUpdateRetryDelayMs returns bounded backoff schedule and stops after max retries", () => {
+  assert.equal(computeUpdateRetryDelayMs(0), null);
+  assert.equal(computeUpdateRetryDelayMs(-1), null);
+  assert.equal(computeUpdateRetryDelayMs(1), UPDATE_RETRY_DELAYS_MS[0]);
+  assert.equal(computeUpdateRetryDelayMs(2), UPDATE_RETRY_DELAYS_MS[1]);
+  assert.equal(computeUpdateRetryDelayMs(3), UPDATE_RETRY_DELAYS_MS[2]);
+  assert.equal(computeUpdateRetryDelayMs(4), null);
+  assert.ok(UPDATE_INITIAL_CHECK_DELAY_MS > 0);
+  assert.equal(UPDATE_PERIODIC_INTERVAL_MS, 30 * 60 * 1_000);
+});
+
+test("App.tsx wires periodic, focus/visibility, online, and relay update checks with full-shell banner", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const appSrc = readFileSync(join(here, "../src/App.tsx"), "utf8");
+  assert.ok(appSrc.includes("UPDATE_PERIODIC_INTERVAL_MS"));
+  assert.ok(appSrc.includes("UPDATE_FOCUS_STALE_MS"));
+  assert.ok(appSrc.includes("computeUpdateRetryDelayMs("));
+  assert.ok(appSrc.includes("shouldRunBackgroundUpdateCheck("));
+  assert.ok(
+    appSrc.includes("window.setInterval(() => {"),
+    "App.tsx must run periodic background update checks",
+  );
+  assert.ok(
+    appSrc.includes('window.addEventListener("online", triggerOnlineCheck)'),
+    "App.tsx must re-check updates when network reconnects",
+  );
+  assert.ok(
+    appSrc.includes('ref={appShellRef} className="relative flex h-full w-full min-w-0 flex-1 flex-col overflow-hidden"'),
+    "App.tsx must host UpdateBanner at the top of the full app shell",
+  );
 });

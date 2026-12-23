@@ -2,6 +2,12 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.43] - 2026-12-23
+
+### Tự động kiểm tra & thông báo phiên bản mới ổn định hơn
+- **Kiểm tra cập nhật định kỳ & tự thử lại thông minh:** Bổ sung lịch kiểm tra tự động mỗi **30 phút** khi ứng dụng chạy nền/khay hệ thống, tự kiểm tra lại khi mở cửa sổ trở lại (sau 15 phút), khi mạng kết nối lại hoặc khi lưu cấu hình Relay, kèm cơ chế tự thử lại (`2 → 5 → 15 phút`) nếu lần kiểm tra đầu lúc khởi động gặp lỗi mạng.
+- **Hiển thị thanh cập nhật trên toàn màn hình & chống cache proxy:** Đưa thanh thông báo phiên bản mới lên đầu toàn khung ứng dụng (hiển thị cả khi đang mở WebApp, Mini App, Danh bạ hoặc chế độ 1 cột), tăng thời gian chờ lên 30 giây, gắn header `no-cache` chống bản tin cũ trên proxy và ghi nhận lỗi vào nhật ký chẩn đoán cục bộ khi tester bật log.
+
 ## [0.14.42] - 2026-12-23
 
 ### Dịch mặc định bằng Trợ lý AI & Đăng nhập Google 1-chạm

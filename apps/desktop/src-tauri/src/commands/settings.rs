@@ -625,7 +625,11 @@ pub(crate) async fn app_check_update(
     let app_before_exit = app.clone();
     let mut builder = app
         .updater_builder()
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(30))
+        .header("Cache-Control", "no-cache")
+        .map_err(|e| e.to_string())?
+        .header("Pragma", "no-cache")
+        .map_err(|e| e.to_string())?
         .on_before_exit(move || {
             if let Some(st) = app_before_exit.try_state::<AppState>() {
                 st.allow_exit.store(true, Ordering::SeqCst);
@@ -649,8 +653,28 @@ pub(crate) async fn app_check_update(
         }
     }
 
-    let updater = builder.build().map_err(|e| e.to_string())?;
-    let found = updater.check().await.map_err(|e| e.to_string())?;
+    let updater = builder.build().map_err(|e| {
+        let msg = e.to_string();
+        crate::error_log::record_global(
+            crate::error_log::ERROR_CLASS_ENVIRONMENT,
+            "updater",
+            "builder_failed",
+            &msg,
+            None,
+        );
+        msg
+    })?;
+    let found = updater.check().await.map_err(|e| {
+        let msg = e.to_string();
+        crate::error_log::record_global(
+            crate::error_log::ERROR_CLASS_ENVIRONMENT,
+            "updater",
+            "check_failed",
+            &msg,
+            None,
+        );
+        msg
+    })?;
     let mut pending = state.pending_update.lock().await;
     if let Some(upd) = found {
         let dto = AppUpdateDto {
@@ -705,11 +729,19 @@ pub(crate) async fn app_install_update(app: AppHandle, state: State<'_, AppState
     {
         Ok(b) => b,
         Err(e) => {
+            let msg = e.to_string();
+            crate::error_log::record_global(
+                crate::error_log::ERROR_CLASS_ENVIRONMENT,
+                "updater",
+                "download_failed",
+                &msg,
+                None,
+            );
             let mut pending = state.pending_update.lock().await;
             if pending.is_none() {
                 *pending = Some(upd);
             }
-            return Err(e.to_string());
+            return Err(msg);
         }
     };
 
@@ -718,7 +750,17 @@ pub(crate) async fn app_install_update(app: AppHandle, state: State<'_, AppState
     notify_popup::force_hide_or_destroy(&app, &state.notify_popup).await;
     graceful_shutdown_services(&state).await;
 
-    let res = upd.install(&bytes).map_err(|e| e.to_string());
+    let res = upd.install(&bytes).map_err(|e| {
+        let msg = e.to_string();
+        crate::error_log::record_global(
+            crate::error_log::ERROR_CLASS_ENVIRONMENT,
+            "updater",
+            "install_failed",
+            &msg,
+            None,
+        );
+        msg
+    });
     if res.is_err() {
         state.allow_exit.store(false, Ordering::SeqCst);
         let mut pending = state.pending_update.lock().await;

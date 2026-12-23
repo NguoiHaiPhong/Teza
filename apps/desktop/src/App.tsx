@@ -337,11 +337,17 @@ import {
 } from "./utils/drawerStack";
 import { useI18n, type TranslationKey } from "./i18n";
 import {
+  UPDATE_FOCUS_STALE_MS,
+  UPDATE_INITIAL_CHECK_DELAY_MS,
+  UPDATE_ONLINE_MIN_GAP_MS,
+  UPDATE_PERIODIC_INTERVAL_MS,
+  computeUpdateRetryDelayMs,
   formatUpdateVersionTag,
   isUpdateBannerVisible,
   loadDismissedUpdateVersion,
   normalizeUpdateVersion,
   saveDismissedUpdateVersion,
+  shouldRunBackgroundUpdateCheck,
 } from "./utils/updateBanner";
 import {
   DEFAULT_PASSCODE_CONFIG,
@@ -1370,6 +1376,11 @@ export default function App({
   const loadingLatestHistoryRef = useRef(false);
   const qrRefreshingRef = useRef(false);
   const updateInstallingRef = useRef(false);
+  const updateCheckInFlightRef = useRef(false);
+  const lastUpdateSuccessAtRef = useRef<number | null>(null);
+  const lastUpdateAttemptAtRef = useRef<number | null>(null);
+  const updateCheckFailuresRef = useRef(0);
+  const updateRetryTimerRef = useRef<number | null>(null);
   const quickSearchOpenRef = useRef(false);
   const olderScrollAnchorRef = useRef<{
     threadId: string;
@@ -2212,15 +2223,37 @@ export default function App({
       }
       return;
     }
+    if (updateCheckInFlightRef.current || updateInstallingRef.current) {
+      return;
+    }
+    if (updateRetryTimerRef.current !== null) {
+      window.clearTimeout(updateRetryTimerRef.current);
+      updateRetryTimerRef.current = null;
+    }
+    updateCheckInFlightRef.current = true;
+    lastUpdateAttemptAtRef.current = Date.now();
     setCheckingUpdate(true);
     if (!silent) setUpdateError(null);
     try {
       const update = await bridge.checkAppUpdate();
       setAvailableUpdate(update);
-      setLastUpdateCheckAt(Date.now());
+      const now = Date.now();
+      lastUpdateSuccessAtRef.current = now;
+      updateCheckFailuresRef.current = 0;
+      setLastUpdateCheckAt(now);
+      if (!silent) setUpdateError(null);
     } catch (err) {
+      updateCheckFailuresRef.current += 1;
       if (!silent) setUpdateError(String(err));
+      const retryDelayMs = computeUpdateRetryDelayMs(updateCheckFailuresRef.current);
+      if (retryDelayMs !== null && !updateInstallingRef.current) {
+        updateRetryTimerRef.current = window.setTimeout(() => {
+          updateRetryTimerRef.current = null;
+          void checkForUpdates(true);
+        }, retryDelayMs);
+      }
     } finally {
+      updateCheckInFlightRef.current = false;
       setCheckingUpdate(false);
     }
   }, []);
@@ -2311,12 +2344,69 @@ export default function App({
         }
       })
       .catch(() => undefined);
-    const timer = window.setTimeout(() => {
+    const initialTimer = window.setTimeout(() => {
       void checkForUpdates(true);
-    }, 4500);
+    }, UPDATE_INITIAL_CHECK_DELAY_MS);
+    const periodicTimer = window.setInterval(() => {
+      if (
+        shouldRunBackgroundUpdateCheck({
+          nowMs: Date.now(),
+          lastSuccessAtMs: lastUpdateSuccessAtRef.current,
+          lastAttemptAtMs: lastUpdateAttemptAtRef.current,
+          inFlight: updateCheckInFlightRef.current,
+          installing: updateInstallingRef.current,
+          minStaleMs: UPDATE_PERIODIC_INTERVAL_MS,
+          minAttemptGapMs: UPDATE_ONLINE_MIN_GAP_MS,
+        })
+      ) {
+        void checkForUpdates(true);
+      }
+    }, UPDATE_PERIODIC_INTERVAL_MS);
+    const triggerResumeCheck = () => {
+      if (document.visibilityState !== "visible") return;
+      if (
+        shouldRunBackgroundUpdateCheck({
+          nowMs: Date.now(),
+          lastSuccessAtMs: lastUpdateSuccessAtRef.current,
+          lastAttemptAtMs: lastUpdateAttemptAtRef.current,
+          inFlight: updateCheckInFlightRef.current,
+          installing: updateInstallingRef.current,
+          minStaleMs: UPDATE_FOCUS_STALE_MS,
+          minAttemptGapMs: UPDATE_ONLINE_MIN_GAP_MS,
+        })
+      ) {
+        void checkForUpdates(true);
+      }
+    };
+    const triggerOnlineCheck = () => {
+      if (
+        shouldRunBackgroundUpdateCheck({
+          nowMs: Date.now(),
+          lastSuccessAtMs: lastUpdateSuccessAtRef.current,
+          lastAttemptAtMs: lastUpdateAttemptAtRef.current,
+          inFlight: updateCheckInFlightRef.current,
+          installing: updateInstallingRef.current,
+          minStaleMs: UPDATE_ONLINE_MIN_GAP_MS,
+          minAttemptGapMs: UPDATE_ONLINE_MIN_GAP_MS,
+        })
+      ) {
+        void checkForUpdates(true);
+      }
+    };
+    window.addEventListener("focus", triggerResumeCheck);
+    document.addEventListener("visibilitychange", triggerResumeCheck);
+    window.addEventListener("online", triggerOnlineCheck);
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      window.clearTimeout(initialTimer);
+      window.clearInterval(periodicTimer);
+      if (updateRetryTimerRef.current !== null) {
+        window.clearTimeout(updateRetryTimerRef.current);
+        updateRetryTimerRef.current = null;
+      }
+      window.removeEventListener("focus", triggerResumeCheck);
+      document.removeEventListener("visibilitychange", triggerResumeCheck);
+      window.removeEventListener("online", triggerOnlineCheck);
     };
   }, [checkForUpdates, isPopoutMode]);
 
@@ -16490,6 +16580,8 @@ export default function App({
             relayCfg={relayCfg}
             onRelaySaved={(cfg) => {
               applyRelaySummary(cfg);
+              updateCheckFailuresRef.current = 0;
+              void checkForUpdates(true);
               if (!authed) {
                 void refreshQr();
               }
@@ -16755,7 +16847,15 @@ export default function App({
   return (
     <TezaPresenceProvider getPeerStatus={getTezaPeerStatus}>
     <div className={`relative flex h-full w-full overflow-hidden ${buzzShaking ? "buzz-shaking" : ""}`}>
-      <div ref={appShellRef} className="relative flex h-full w-full min-w-0 flex-1 overflow-hidden">
+      <div ref={appShellRef} className="relative flex h-full w-full min-w-0 flex-1 flex-col overflow-hidden">
+      {!isPopoutMode && showUpdateBanner && availableUpdate && (
+        <UpdateBanner
+          availableUpdate={availableUpdate}
+          onOpenUpdateModal={() => setUpdateModalOpen(true)}
+          onDismiss={handleDismissUpdateBanner}
+        />
+      )}
+      <div className="relative flex min-h-0 w-full flex-1 overflow-hidden">
       <Suspense fallback={null}>
         <NavDrawer
           open={navDrawerOpen}
@@ -17237,14 +17337,6 @@ export default function App({
             <RefreshCw className="h-3.5 w-3.5 animate-spin" />
             <span>{t("reconnectingServerBanner")}</span>
           </div>
-        )}
-
-        {showUpdateBanner && availableUpdate && (
-          <UpdateBanner
-            availableUpdate={availableUpdate}
-            onOpenUpdateModal={() => setUpdateModalOpen(true)}
-            onDismiss={handleDismissUpdateBanner}
-          />
         )}
 
         {aiBackgroundBanner}
@@ -20205,6 +20297,7 @@ export default function App({
         toastError={toastError}
         onDismissToastError={dismissToastError}
       />
+      </div>
       </div>
 
       <Suspense fallback={null}>
