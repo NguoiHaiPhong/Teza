@@ -2199,3 +2199,73 @@ export interface LanDownloadProgressDto {
   cancelled: boolean;
   error_message: string | null;
 }
+
+export interface P2pRelayConfigDto {
+  relay_url: string;
+  pipe_host: string;
+  pipe_port: number;
+  prefer_pipe_relay: boolean;
+  has_pipe_token: boolean;
+  pipe_token_source: "custom" | "env" | "builtin" | "none" | string;
+}
+
+export interface P2pSaveRelayConfigInput {
+  relay_url: string;
+  pipe_host: string;
+  pipe_port: number;
+  pipe_auth_token?: string | null;
+  prefer_pipe_relay: boolean;
+}
+
+export interface P2pCreateSendInput {
+  paths: string[];
+  pin?: string | null;
+  ttl_secs?: number | null;
+  title?: string | null;
+}
+
+export interface P2pShareSessionDto {
+  id: string;
+  title: string;
+  ticket: string;
+  endpoint_id: string;
+  has_pin: boolean;
+  pin_preview: string | null;
+  total_files: number;
+  total_bytes: number;
+  files: LanSharedFileDto[];
+  active_transfers: number;
+  completed_files: number;
+  bytes_sent: number;
+  failed_pin_attempts: number;
+  pin_locked: boolean;
+  relay_url: string;
+  pipe_enabled: boolean;
+  created_at_ms: number;
+  expires_at_ms: number;
+}
+
+export interface P2pStatusDto {
+  relay: P2pRelayConfigDto;
+  sessions: P2pShareSessionDto[];
+}
+
+export interface P2pDownloadProgressDto {
+  download_id: string;
+  phase: "connecting" | "downloading" | "done" | "cancelled" | "error" | string;
+  file_name: string;
+  files_done: number;
+  files_total: number;
+  bytes_downloaded: number;
+  total_bytes: number;
+  speed_bps: number;
+  transport: "direct" | "pipe_relay" | "relay" | "mixed" | "unknown" | string;
+  remote_addr: string;
+  saved_paths: string[];
+  primary_path: string | null;
+  can_open_directly: boolean;
+  sha256: string | null;
+  done: boolean;
+  cancelled: boolean;
+  error_message: string | null;
+}

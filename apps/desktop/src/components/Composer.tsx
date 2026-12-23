@@ -26,6 +26,12 @@ import {
   stripAntigravityAuthMarker,
 } from "../utils/antigravity";
 import {
+  LONG_MESSAGE_TXT_SUGGEST_UTF16,
+  LONG_MESSAGE_WARN_UTF16,
+  buildLongMessageTextFileName,
+  estimateOutgoingMessageParts,
+} from "../utils/longMessage";
+import {
   computeComposerBaseButtonsWidth,
   computeComposerInlineMenuWidth,
   computeComposerToolbarWrapped,
@@ -3200,6 +3206,38 @@ export function Composer({
   const attachRawFilesRef = useRef(attachRawFiles);
   attachRawFilesRef.current = attachRawFiles;
 
+  const draftCharCount = draft.length;
+  const showLongDraftHint =
+    !voiceRecorderOpen && !isLocked && draftCharCount >= LONG_MESSAGE_WARN_UTF16;
+  const estimatedLongDraftParts = useMemo(
+    () => (showLongDraftHint ? estimateOutgoingMessageParts(draft) : 1),
+    [showLongDraftHint, draft],
+  );
+  const canStageLongDraftAsTxt =
+    showLongDraftHint &&
+    draftCharCount >= LONG_MESSAGE_TXT_SUGGEST_UTF16 &&
+    Boolean(onAddPendingAttachments);
+
+  const handleStageLongDraftAsTxt = useCallback(() => {
+    if (!draft.trim() || !onAddPendingAttachments) return;
+    const file = new File([draft], buildLongMessageTextFileName(), {
+      type: "text/plain;charset=utf-8",
+    });
+    attachRawFilesRef.current([file]);
+    setDraft("");
+    setTextStyles([]);
+    setPendingTypingFormat(null);
+    undoStackRef.current.reset();
+    setUndoEpoch((n) => n + 1);
+    setCursorPos(0);
+    setSelectionRange({ start: 0, end: 0 });
+    setCompletedMentions([]);
+    setLinkPreview(null);
+    setLinkPreviewLoading(false);
+    setDismissedLinkUrl(null);
+    lastFetchedLinkUrlRef.current = null;
+  }, [draft, onAddPendingAttachments, setDraft]);
+
   const formatExcelPasteModeLabel = (mode: ExcelPasteMode): string => {
     if (mode === "image") return t("excelPasteModeImage");
     if (mode === "xml") return t("excelPasteModeXml");
@@ -4483,6 +4521,44 @@ export function Composer({
           </div>
         </div>
       ) : null}
+
+      {showLongDraftHint && (
+        <div
+          data-testid="composer-long-draft-hint"
+          className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[11.5px] @[540px]:px-4"
+          style={{
+            background: "var(--bg-sidebar)",
+            borderTop: "1px solid var(--border-subtle)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <span className="min-w-0 truncate">
+            {estimatedLongDraftParts > 1
+              ? t("composerLongDraftAutoSplit", {
+                  count: draftCharCount.toLocaleString(),
+                  parts: estimatedLongDraftParts,
+                })
+              : t("composerLongDraftCount", {
+                  count: draftCharCount.toLocaleString(),
+                })}
+          </span>
+          {canStageLongDraftAsTxt && (
+            <button
+              type="button"
+              data-testid="composer-send-as-txt-btn"
+              onClick={handleStageLongDraftAsTxt}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold transition hover:opacity-90"
+              style={{
+                background: "var(--accent-soft)",
+                color: "var(--accent)",
+              }}
+            >
+              <FileText className="h-3 w-3" />
+              <span>{t("composerLongDraftSendTxtBtn")}</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {!voiceRecorderOpen && dtUndoOriginalDraft !== null && !draftTranslateOpen && (
         <Suspense fallback={null}>

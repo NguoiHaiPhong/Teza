@@ -217,6 +217,7 @@ import {
   recordLivePeerActivity,
 } from "./utils/contactsHelpers";
 import { copyTextReliable, extractCleanSelectionText } from "./utils/clipboard";
+import { splitOutgoingMessageChunks } from "./utils/longMessage";
 import {
   computeGroupPermissions,
   fileToBase64Payload,
@@ -11319,7 +11320,7 @@ export default function App({
     });
   }, []);
 
-  const sendTextInternal = useCallback(
+  const sendSingleTextChunk = useCallback(
     async (
       targetThreadId: string,
       text: string,
@@ -11453,6 +11454,38 @@ export default function App({
     [commitOutbox, lang, myProfile?.uid, nextOptimisticTs, showError],
   );
 
+  const sendTextInternal = useCallback(
+    async (
+      targetThreadId: string,
+      text: string,
+      quoteTarget: MessageDto | null,
+      mentions?: OutgoingMention[],
+      urgency?: number,
+      textStyles?: TextStyleSpanDto[],
+    ): Promise<boolean> => {
+      const normalizedUrgency = urgency === 1 || urgency === 2 ? urgency : 0;
+      const chunks = splitOutgoingMessageChunks({
+        text,
+        mentions,
+        styles: textStyles,
+      });
+      if (chunks.length === 0) return false;
+      for (let i = 0; i < chunks.length; i += 1) {
+        const ch = chunks[i];
+        await sendSingleTextChunk(
+          targetThreadId,
+          ch.text,
+          i === 0 ? quoteTarget : null,
+          ch.mentions.length > 0 ? ch.mentions : undefined,
+          i === 0 ? normalizedUrgency : 0,
+          ch.styles.length > 0 ? ch.styles : undefined,
+        );
+      }
+      return true;
+    },
+    [sendSingleTextChunk],
+  );
+
   const handleSendText = async (
     text: string,
     mentions?: OutgoingMention[],
@@ -11485,13 +11518,23 @@ export default function App({
       setUnreadWatermarkTs(0);
       completeMarkReadForThread(targetThreadId);
       try {
+        const chunks = splitOutgoingMessageChunks({
+          text,
+          mentions,
+          styles: textStyles,
+        });
+        const first = chunks[0] ?? {
+          text,
+          mentions: mentions ?? [],
+          styles: textStyles ?? [],
+        };
         const msg = await bridge.sendLinkMessage(
           targetThreadId,
-          text,
+          first.text,
           preview,
-          mentions,
+          first.mentions.length > 0 ? first.mentions : undefined,
           urgency,
-          textStyles,
+          first.styles.length > 0 ? first.styles : undefined,
         );
         if (!authedRef.current) return false;
         if (selectedIdRef.current === targetThreadId) {
@@ -11500,13 +11543,24 @@ export default function App({
           setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
         }
         setThreads((prev) => bumpThreadList(prev, msg, false));
+        for (let i = 1; i < chunks.length; i += 1) {
+          const rest = chunks[i];
+          await sendSingleTextChunk(
+            targetThreadId,
+            rest.text,
+            null,
+            rest.mentions.length > 0 ? rest.mentions : undefined,
+            0,
+            rest.styles.length > 0 ? rest.styles : undefined,
+          );
+        }
         return true;
       } catch (err) {
         showError(err);
         return false;
       }
     },
-    [completeMarkReadForThread, showError],
+    [completeMarkReadForThread, sendSingleTextChunk, showError],
   );
 
   const handleSendThreadReply = useCallback(

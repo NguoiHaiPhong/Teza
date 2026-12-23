@@ -58,6 +58,7 @@ import {
 } from "lucide-react";
 import { bridge } from "../bridge";
 import { ErrorDiagnosticsCard } from "./ErrorDiagnosticsCard";
+import { P2pRelaySettingsSection } from "./P2pRelaySettingsSection";
 import { VersionHistoryPanel } from "./VersionHistoryPanel";
 import { UI_LANGUAGE_OPTIONS, useI18n, type TranslationKey } from "../i18n";
 import {
@@ -5045,6 +5046,7 @@ export function SettingsModal({
                     </div>
                   </div>
                 </div>
+                <P2pRelaySettingsSection />
               </div>
             )}
 

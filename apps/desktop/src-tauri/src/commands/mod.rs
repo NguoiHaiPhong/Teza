@@ -1,6 +1,7 @@
 pub(crate) mod ai;
 pub(crate) mod call;
 pub(crate) mod chat;
+pub(crate) mod internet_p2p;
 pub(crate) mod lan_share;
 pub(crate) mod media;
 pub(crate) mod miniapps;

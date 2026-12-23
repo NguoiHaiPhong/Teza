@@ -138,6 +138,11 @@ import type {
   LanTezaPeerDto,
   LocalOcrStatusDto,
   OcrResultDto,
+  P2pCreateSendInput,
+  P2pDownloadProgressDto,
+  P2pSaveRelayConfigInput,
+  P2pShareSessionDto,
+  P2pStatusDto,
   PinnedCaptureDto,
   MiniAppPermissionDto,
   MiniAppPreviewDraftEvent,
@@ -9592,6 +9597,72 @@ export const bridge = {
   ): Promise<() => void> {
     if (!isTauri()) return () => {};
     return listen<LanDownloadProgressDto>("core://lan-download-progress", (event) => {
+      cb(event.payload);
+    });
+  },
+
+  async p2pGetStatus(): Promise<P2pStatusDto> {
+    if (!isTauri()) {
+      return {
+        relay: {
+          relay_url: "https://relay.longvu.xyz/",
+          pipe_host: "relay.longvu.xyz",
+          pipe_port: 443,
+          prefer_pipe_relay: true,
+          has_pipe_token: false,
+          pipe_token_source: "none",
+        },
+        sessions: [],
+      };
+    }
+    return invoke<P2pStatusDto>("p2p_get_status");
+  },
+
+  async p2pSaveRelayConfig(input: P2pSaveRelayConfigInput): Promise<P2pStatusDto> {
+    return invoke<P2pStatusDto>("p2p_save_relay_config", { input });
+  },
+
+  async p2pCreateSend(input: P2pCreateSendInput): Promise<P2pShareSessionDto> {
+    return invoke<P2pShareSessionDto>("p2p_create_send", { input });
+  },
+
+  async p2pStopSession(sessionId: string): Promise<P2pStatusDto> {
+    return invoke<P2pStatusDto>("p2p_stop_session", { sessionId });
+  },
+
+  async p2pStopAll(): Promise<P2pStatusDto> {
+    return invoke<P2pStatusDto>("p2p_stop_all");
+  },
+
+  async p2pDownloadFromTicket(
+    downloadId: string,
+    ticket: string,
+    pin?: string | null,
+  ): Promise<P2pDownloadProgressDto> {
+    return invoke<P2pDownloadProgressDto>("p2p_download_from_ticket", {
+      downloadId,
+      ticket,
+      pin: pin ?? null,
+    });
+  },
+
+  async p2pCancelDownload(downloadId: string): Promise<boolean> {
+    if (!isTauri()) return false;
+    return invoke<boolean>("p2p_cancel_download", { downloadId });
+  },
+
+  async onP2pShareUpdated(cb: (status: P2pStatusDto) => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<P2pStatusDto>("core://p2p-share-updated", (event) => {
+      cb(event.payload);
+    });
+  },
+
+  async onP2pDownloadProgress(
+    cb: (progress: P2pDownloadProgressDto) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<P2pDownloadProgressDto>("core://p2p-download-progress", (event) => {
       cb(event.payload);
     });
   },

@@ -8,6 +8,7 @@ mod delta;
 pub(crate) mod diag;
 pub(crate) mod error_log;
 mod file_dialog;
+mod internet_p2p;
 mod lan_presence;
 mod lan_share;
 mod local_api;
@@ -188,6 +189,7 @@ pub fn run() {
         threads_sync_last_ok: Arc::new(std::sync::Mutex::new(None)),
         recent_local_mark_read: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
+    let internet_p2p = Arc::new(internet_p2p::InternetP2pManager::new(&paths.root));
     let state = AppState {
         paths,
         account,
@@ -227,6 +229,7 @@ pub fn run() {
         miniapps,
         lan_presence,
         lan_share: Arc::new(lan_share::LanShareManager::new()),
+        internet_p2p,
         taskbar_badge: Arc::new(Mutex::new(taskbar_badge::TaskbarBadgeState::default())),
     };
 
@@ -530,6 +533,13 @@ pub fn run() {
             commands::lan_share::lan_share_stop_all,
             commands::lan_share::lan_share_download_from_url,
             commands::lan_share::lan_share_cancel_download,
+            commands::internet_p2p::p2p_get_status,
+            commands::internet_p2p::p2p_save_relay_config,
+            commands::internet_p2p::p2p_create_send,
+            commands::internet_p2p::p2p_stop_session,
+            commands::internet_p2p::p2p_stop_all,
+            commands::internet_p2p::p2p_download_from_ticket,
+            commands::internet_p2p::p2p_cancel_download,
             commands::ai::ai_get_config,
             commands::ai::ai_update_config,
             commands::ai::ai_probe_cli,

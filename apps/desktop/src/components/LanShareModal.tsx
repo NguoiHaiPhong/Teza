@@ -2,11 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
+  Download,
   ExternalLink,
   FilePlus,
   FolderOpen,
   FolderPlus,
+  Globe,
   HardDriveDownload,
   Loader2,
   Lock,
@@ -14,6 +19,7 @@ import {
   RefreshCw,
   Send,
   Shield,
+  SlidersHorizontal,
   Smartphone,
   Square,
   Trash2,
@@ -23,8 +29,18 @@ import {
 } from "lucide-react";
 import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
-import type { LanShareSessionDto, LanShareStatusDto } from "../types";
+import type {
+  P2pDownloadProgressDto,
+  P2pShareSessionDto,
+  P2pStatusDto,
+  LanShareSessionDto,
+  LanShareStatusDto,
+} from "../types";
 import { copyTextReliable } from "../utils/clipboard";
+import {
+  buildInternetP2pChatMessage,
+  formatP2pTransportLabel,
+} from "../utils/internetP2pCard";
 import { buildLanShareChatMessage, formatLanBytes } from "../utils/lanShareCard";
 import { generateQrSvg } from "../utils/qrSvg";
 
@@ -41,7 +57,7 @@ export interface LanShareModalProps {
 
 function qrToDataUri(url: string): string {
   try {
-    const svg = generateQrSvg(url, 168);
+    const svg = generateQrSvg(url, 152);
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
   } catch {
     return "";
@@ -68,45 +84,60 @@ export function LanShareModal({
   onSendChatMessage,
   onOpenExternalUrl,
 }: LanShareModalProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const mountedRef = useRef(true);
+  const p2pDlIdRef = useRef(`p2p-modal-${Date.now().toString(36)}`);
 
+  const defaultRoute: "lan" | "internet" =
+    activeThreadTitle && !peerOnSameLan ? "internet" : "lan";
   const [tab, setTab] = useState<"send" | "receive">(initialMode);
-  const [status, setStatus] = useState<LanShareStatusDto | null>(null);
+  const [route, setRoute] = useState<"lan" | "internet">(defaultRoute);
+  const [showOptions, setShowOptions] = useState(false);
+
+  const [lanStatus, setLanStatus] = useState<LanShareStatusDto | null>(null);
+  const [p2pStatus, setP2pStatus] = useState<P2pStatusDto | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
 
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
-  const [selectedIp, setSelectedIp] = useState<string>("");
-  const [ttlSecs, setTtlSecs] = useState<number>(1800);
-  const [pinDraft, setPinDraft] = useState<string>("");
-  const [maxDownloads, setMaxDownloads] = useState<number>(0);
-  const [saveDir, setSaveDir] = useState<string>("");
+  const [selectedIp, setSelectedIp] = useState("");
+  const [ttlSecs, setTtlSecs] = useState(1800);
+  const [pinDraft, setPinDraft] = useState("");
+  const [maxDownloads, setMaxDownloads] = useState(0);
+  const [saveDir, setSaveDir] = useState("");
 
   const [creating, setCreating] = useState(false);
   const [sendingSessionId, setSendingSessionId] = useState<string | null>(null);
   const [sentSessionIds, setSentSessionIds] = useState<Set<string>>(() => new Set());
   const [copiedSessionId, setCopiedSessionId] = useState<string | null>(null);
+  const [expandedSessionId, setExpandedSessionId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const refreshStatus = useCallback(async () => {
+  const [ticketDraft, setTicketDraft] = useState("");
+  const [recvPin, setRecvPin] = useState("");
+  const [downloading, setDownloading] = useState(false);
+  const [dlProgress, setDlProgress] = useState<P2pDownloadProgressDto | null>(null);
+
+  const refreshAll = useCallback(async () => {
     setLoadingStatus(true);
     try {
-      const st = await bridge.lanShareGetStatus();
+      const [lan, p2p] = await Promise.all([
+        bridge.lanShareGetStatus(),
+        bridge.p2pGetStatus(),
+      ]);
       if (!mountedRef.current) return;
-      setStatus(st);
+      setLanStatus(lan);
+      setP2pStatus(p2p);
       setSelectedIp((prev) => {
-        if (prev && st.interfaces.some((i) => i.ip === prev)) return prev;
-        return st.interfaces.find((i) => i.is_default)?.ip ?? st.interfaces[0]?.ip ?? "";
+        if (prev && lan.interfaces.some((i) => i.ip === prev)) return prev;
+        return lan.interfaces.find((i) => i.is_default)?.ip ?? lan.interfaces[0]?.ip ?? "";
       });
     } catch (err) {
       if (mountedRef.current) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (mountedRef.current) {
-        setLoadingStatus(false);
-      }
+      if (mountedRef.current) setLoadingStatus(false);
     }
   }, []);
 
@@ -114,6 +145,8 @@ export function LanShareModal({
     if (!open) return;
     mountedRef.current = true;
     setTab(initialMode);
+    setRoute(activeThreadTitle && !peerOnSameLan ? "internet" : "lan");
+    setShowOptions(false);
     setErrorMsg(null);
     if (initialPaths && initialPaths.length > 0) {
       setSelectedPaths((prev) => {
@@ -128,21 +161,41 @@ export function LanShareModal({
         return next;
       });
     }
-    void refreshStatus();
+    void refreshAll();
 
-    let unlisten: (() => void) | null = null;
+    let unlistenLan: (() => void) | null = null;
+    let unlistenP2p: (() => void) | null = null;
+    let unlistenDl: (() => void) | null = null;
     void bridge
       .onLanShareUpdated((st) => {
-        if (mountedRef.current) {
-          setStatus(st);
-        }
+        if (mountedRef.current) setLanStatus(st);
       })
       .then((fn) => {
-        if (mountedRef.current) {
-          unlisten = fn;
-        } else {
-          fn();
-        }
+        if (mountedRef.current) unlistenLan = fn;
+        else fn();
+      })
+      .catch(() => undefined);
+
+    void bridge
+      .onP2pShareUpdated((st) => {
+        if (mountedRef.current) setP2pStatus(st);
+      })
+      .then((fn) => {
+        if (mountedRef.current) unlistenP2p = fn;
+        else fn();
+      })
+      .catch(() => undefined);
+
+    void bridge
+      .onP2pDownloadProgress((ev) => {
+        if (!mountedRef.current) return;
+        if (ev.download_id !== p2pDlIdRef.current) return;
+        setDlProgress(ev);
+        if (ev.done) setDownloading(false);
+      })
+      .then((fn) => {
+        if (mountedRef.current) unlistenDl = fn;
+        else fn();
       })
       .catch(() => undefined);
 
@@ -150,9 +203,11 @@ export function LanShareModal({
     return () => {
       mountedRef.current = false;
       window.clearInterval(timer);
-      unlisten?.();
+      unlistenLan?.();
+      unlistenP2p?.();
+      unlistenDl?.();
     };
-  }, [open, initialMode, initialPaths, refreshStatus]);
+  }, [open, initialMode, initialPaths, activeThreadTitle, peerOnSameLan, refreshAll]);
 
   useEffect(() => {
     if (!open) return;
@@ -183,9 +238,7 @@ export function LanShareModal({
         return next;
       });
     } catch (err) {
-      if (mountedRef.current) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
-      }
+      if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -194,14 +247,11 @@ export function LanShareModal({
     try {
       const picked = await bridge.lanSharePickFolder();
       if (!picked || !mountedRef.current) return;
-      setSelectedPaths((prev) => {
-        if (prev.some((p) => p.toLowerCase() === picked.toLowerCase())) return prev;
-        return [...prev, picked];
-      });
+      setSelectedPaths((prev) =>
+        prev.some((p) => p.toLowerCase() === picked.toLowerCase()) ? prev : [...prev, picked],
+      );
     } catch (err) {
-      if (mountedRef.current) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
-      }
+      if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -209,40 +259,75 @@ export function LanShareModal({
     setErrorMsg(null);
     try {
       const picked = await bridge.lanSharePickFolder(t("lanSharePickSaveDirBtn"));
-      if (picked && mountedRef.current) {
-        setSaveDir(picked);
-      }
+      if (picked && mountedRef.current) setSaveDir(picked);
     } catch (err) {
-      if (mountedRef.current) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
-      }
+      if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleCreateSend = async () => {
+  const markSent = (id: string) => {
+    setSentSessionIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  };
+
+  const handlePrimarySend = async () => {
     if (creating || selectedPaths.length === 0) return;
     setCreating(true);
     setErrorMsg(null);
+    const shouldAutoSend = Boolean(onSendChatMessage && activeThreadTitle);
     try {
-      await bridge.lanShareCreateSend({
-        paths: selectedPaths,
-        pin: pinDraft.trim() || null,
-        ttl_secs: ttlSecs,
-        max_downloads: maxDownloads > 0 ? maxDownloads : null,
-        selected_ip: selectedIp || null,
-      });
+      if (route === "lan") {
+        const sess = await bridge.lanShareCreateSend({
+          paths: selectedPaths,
+          pin: pinDraft.trim() || null,
+          ttl_secs: ttlSecs,
+          max_downloads: maxDownloads > 0 ? maxDownloads : null,
+          selected_ip: selectedIp || null,
+        });
+        if (shouldAutoSend && onSendChatMessage) {
+          const text = buildLanShareChatMessage({
+            title: sess.title,
+            totalFiles: sess.total_files,
+            totalBytes: sess.total_bytes,
+            url: sess.url,
+            hasPin: sess.has_pin,
+          });
+          await onSendChatMessage(text);
+          if (mountedRef.current) markSent(sess.id);
+        } else if (mountedRef.current) {
+          setExpandedSessionId(sess.id);
+        }
+      } else {
+        const sess = await bridge.p2pCreateSend({
+          paths: selectedPaths,
+          pin: pinDraft.trim() || null,
+          ttl_secs: ttlSecs,
+        });
+        if (shouldAutoSend && onSendChatMessage) {
+          const text = buildInternetP2pChatMessage({
+            title: sess.title,
+            totalFiles: sess.total_files,
+            totalBytes: sess.total_bytes,
+            ticket: sess.ticket,
+            hasPin: sess.has_pin,
+          });
+          await onSendChatMessage(text);
+          if (mountedRef.current) markSent(sess.id);
+        } else if (mountedRef.current) {
+          setExpandedSessionId(sess.id);
+        }
+      }
       if (mountedRef.current) {
         setSelectedPaths([]);
-        void refreshStatus();
+        void refreshAll();
       }
     } catch (err) {
-      if (mountedRef.current) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
-      }
+      if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      if (mountedRef.current) {
-        setCreating(false);
-      }
+      if (mountedRef.current) setCreating(false);
     }
   };
 
@@ -251,80 +336,133 @@ export function LanShareModal({
     setCreating(true);
     setErrorMsg(null);
     try {
-      await bridge.lanShareCreateReceive({
+      const sess = await bridge.lanShareCreateReceive({
         save_dir: saveDir.trim() || null,
         pin: pinDraft.trim() || null,
         ttl_secs: ttlSecs,
         selected_ip: selectedIp || null,
       });
       if (mountedRef.current) {
-        void refreshStatus();
+        setExpandedSessionId(sess.id);
+        void refreshAll();
       }
     } catch (err) {
-      if (mountedRef.current) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
-      }
+      if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      if (mountedRef.current) {
-        setCreating(false);
-      }
+      if (mountedRef.current) setCreating(false);
     }
   };
 
-  const handleSendCardToChat = async (sess: LanShareSessionDto) => {
+  const handleSendLanCard = async (sess: LanShareSessionDto) => {
     if (!onSendChatMessage || sendingSessionId) return;
     setSendingSessionId(sess.id);
     setErrorMsg(null);
     try {
-      const text = buildLanShareChatMessage({
-        title: sess.title,
-        totalFiles: sess.total_files,
-        totalBytes: sess.total_bytes,
-        url: sess.url,
-        hasPin: sess.has_pin,
-      });
-      await onSendChatMessage(text);
-      if (mountedRef.current) {
-        setSentSessionIds((prev) => {
-          const next = new Set(prev);
-          next.add(sess.id);
-          return next;
-        });
-      }
+      await onSendChatMessage(
+        buildLanShareChatMessage({
+          title: sess.title,
+          totalFiles: sess.total_files,
+          totalBytes: sess.total_bytes,
+          url: sess.url,
+          hasPin: sess.has_pin,
+        }),
+      );
+      if (mountedRef.current) markSent(sess.id);
     } catch (err) {
-      if (mountedRef.current) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
-      }
+      if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      if (mountedRef.current) {
-        setSendingSessionId(null);
-      }
+      if (mountedRef.current) setSendingSessionId(null);
     }
   };
 
-  const handleCopyUrl = (sess: LanShareSessionDto) => {
-    void copyTextReliable(sess.url)
+  const handleSendP2pCard = async (sess: P2pShareSessionDto) => {
+    if (!onSendChatMessage || sendingSessionId) return;
+    setSendingSessionId(sess.id);
+    setErrorMsg(null);
+    try {
+      await onSendChatMessage(
+        buildInternetP2pChatMessage({
+          title: sess.title,
+          totalFiles: sess.total_files,
+          totalBytes: sess.total_bytes,
+          ticket: sess.ticket,
+          hasPin: sess.has_pin,
+        }),
+      );
+      if (mountedRef.current) markSent(sess.id);
+    } catch (err) {
+      if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) setSendingSessionId(null);
+    }
+  };
+
+  const handleCopy = (id: string, value: string) => {
+    void copyTextReliable(value)
       .then(() => {
         if (!mountedRef.current) return;
-        setCopiedSessionId(sess.id);
+        setCopiedSessionId(id);
         window.setTimeout(() => {
           if (mountedRef.current) {
-            setCopiedSessionId((cur) => (cur === sess.id ? null : cur));
+            setCopiedSessionId((cur) => (cur === id ? null : cur));
           }
-        }, 1600);
+        }, 1500);
       })
       .catch(() => undefined);
   };
 
-  const interfaces = status?.interfaces ?? [];
-  const sessions = status?.sessions ?? [];
+  const handleDownloadTicket = async () => {
+    const raw = ticketDraft.trim();
+    if (!raw || downloading) return;
+    const dlId = `p2p-modal-${Date.now().toString(36)}`;
+    p2pDlIdRef.current = dlId;
+    setDownloading(true);
+    setErrorMsg(null);
+    setDlProgress(null);
+    try {
+      const res = await bridge.p2pDownloadFromTicket(dlId, raw, recvPin.trim() || null);
+      if (mountedRef.current) setDlProgress(res);
+    } catch (err) {
+      if (mountedRef.current) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setErrorMsg(msg.replace(/^Error:\s*/i, "").trim());
+      }
+    } finally {
+      if (mountedRef.current) setDownloading(false);
+    }
+  };
+
+  const interfaces = lanStatus?.interfaces ?? [];
+  const lanSendSessions = useMemo(
+    () => (lanStatus?.sessions ?? []).filter((s) => s.mode !== "receive"),
+    [lanStatus],
+  );
+  const lanRecvSessions = useMemo(
+    () => (lanStatus?.sessions ?? []).filter((s) => s.mode === "receive"),
+    [lanStatus],
+  );
+  const p2pSessions = useMemo(() => p2pStatus?.sessions ?? [], [p2pStatus]);
+
+  const sendRowsCount = lanSendSessions.length + p2pSessions.length;
+
   const qrCache = useMemo(() => {
     const map = new Map<string, string>();
-    for (const s of sessions) {
+    for (const s of [...lanSendSessions, ...lanRecvSessions]) {
       map.set(s.url, qrToDataUri(s.url));
     }
     return map;
-  }, [sessions]);
+  }, [lanSendSessions, lanRecvSessions]);
+
+  const dlPct =
+    dlProgress && dlProgress.total_bytes > 0
+      ? Math.min(100, Math.round((dlProgress.bytes_downloaded / dlProgress.total_bytes) * 100))
+      : 0;
+  const dlSpeed =
+    dlProgress && dlProgress.speed_bps > 0
+      ? `${(dlProgress.speed_bps / (1024 * 1024)).toFixed(1)} MB/s`
+      : "";
+
+  const canDirectChatSend = Boolean(onSendChatMessage && activeThreadTitle);
 
   if (!open) return null;
 
@@ -340,7 +478,7 @@ export function LanShareModal({
         role="dialog"
         aria-modal="true"
         aria-label={t("lanShareModalTitle")}
-        className="flex max-h-[88vh] w-full max-w-[660px] flex-col overflow-hidden rounded-2xl shadow-2xl"
+        className="flex max-h-[86vh] w-full max-w-[540px] flex-col overflow-hidden rounded-2xl shadow-2xl"
         style={{
           background: "var(--bg-panel-solid)",
           border: "1px solid var(--border-subtle)",
@@ -356,23 +494,10 @@ export function LanShareModal({
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl"
               style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
             >
-              <Wifi className="h-4 w-4" />
+              {route === "internet" ? <Globe className="h-4 w-4" /> : <Wifi className="h-4 w-4" />}
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h2 className="truncate text-sm font-semibold">{t("lanShareModalTitle")}</h2>
-                {peerOnSameLan && (
-                  <span
-                    className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                    style={{
-                      background: "rgba(16, 185, 129, 0.14)",
-                      color: "var(--status-success-text, #34d399)",
-                    }}
-                  >
-                    {t("lanSharePeerSameLanBadge")}
-                  </span>
-                )}
-              </div>
+              <h2 className="truncate text-sm font-semibold">{t("lanShareModalTitle")}</h2>
               <p className="truncate text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
                 {t("lanShareModalSubtitle")}
               </p>
@@ -382,7 +507,7 @@ export function LanShareModal({
             <button
               type="button"
               disabled={loadingStatus}
-              onClick={() => void refreshStatus()}
+              onClick={() => void refreshAll()}
               className="hover-menu rounded-lg p-1.5 transition disabled:opacity-50"
               style={{ color: "var(--text-secondary)" }}
               title={t("photoCoverageRefreshBtn")}
@@ -401,7 +526,7 @@ export function LanShareModal({
           </div>
         </div>
 
-        <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto p-4">
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
           <div
             role="tablist"
             className="grid grid-cols-2 gap-1 rounded-xl p-1"
@@ -414,7 +539,10 @@ export function LanShareModal({
               type="button"
               role="tab"
               aria-selected={tab === "send"}
-              onClick={() => setTab("send")}
+              onClick={() => {
+                setTab("send");
+                setErrorMsg(null);
+              }}
               className="flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition"
               style={
                 tab === "send"
@@ -429,7 +557,10 @@ export function LanShareModal({
               type="button"
               role="tab"
               aria-selected={tab === "receive"}
-              onClick={() => setTab("receive")}
+              onClick={() => {
+                setTab("receive");
+                setErrorMsg(null);
+              }}
               className="flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition"
               style={
                 tab === "receive"
@@ -437,27 +568,27 @@ export function LanShareModal({
                   : { color: "var(--text-secondary)" }
               }
             >
-              <Smartphone className="h-3.5 w-3.5" />
+              <Download className="h-3.5 w-3.5" />
               <span>{t("lanShareTabReceive")}</span>
             </button>
           </div>
 
-          <div
-            className="space-y-3 rounded-xl p-3.5"
-            style={{
-              background: "var(--bg-surface)",
-              border: "1px solid var(--border-subtle)",
-            }}
-          >
-            {tab === "send" ? (
-              <>
+          {tab === "send" ? (
+            <>
+              <div
+                className="space-y-3 rounded-xl p-3.5"
+                style={{
+                  background: "var(--bg-surface)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     data-testid="lan-share-pick-files-btn"
                     disabled={creating}
                     onClick={() => void handlePickFiles()}
-                    className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition hover:opacity-85 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition hover:opacity-85 disabled:opacity-50"
                     style={{
                       background: "var(--chip-bg)",
                       border: "1px solid var(--chip-border)",
@@ -472,7 +603,7 @@ export function LanShareModal({
                     data-testid="lan-share-pick-folder-btn"
                     disabled={creating}
                     onClick={() => void handlePickFolder()}
-                    className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition hover:opacity-85 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-medium transition hover:opacity-85 disabled:opacity-50"
                     style={{
                       background: "var(--chip-bg)",
                       border: "1px solid var(--chip-border)",
@@ -496,30 +627,14 @@ export function LanShareModal({
                   )}
                 </div>
 
-                {selectedPaths.length === 0 ? (
+                {selectedPaths.length > 0 && (
                   <div
-                    className="rounded-lg px-3 py-2.5 text-xs"
-                    style={{
-                      background: "var(--bg-sidebar)",
-                      color: "var(--text-secondary)",
-                    }}
-                  >
-                    {t("lanShareEmptySelectionHint")}
-                  </div>
-                ) : (
-                  <div
-                    className="max-h-32 divide-y overflow-y-auto rounded-lg"
+                    className="max-h-28 divide-y overflow-y-auto rounded-lg"
                     style={{
                       background: "var(--bg-sidebar)",
                       border: "1px solid var(--border-subtle)",
                     }}
                   >
-                    <div
-                      className="px-2.5 py-1.5 text-[11px] font-semibold"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      {t("lanShareSelectedItemsHeading", { count: selectedPaths.length })}
-                    </div>
                     {selectedPaths.map((p) => (
                       <div
                         key={p}
@@ -543,11 +658,548 @@ export function LanShareModal({
                     ))}
                   </div>
                 )}
-              </>
-            ) : (
-              <div className="space-y-1.5">
-                <div className="text-[11.5px] font-medium" style={{ color: "var(--text-secondary)" }}>
-                  {t("lanShareSaveDirLabel")}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
+                      style={{
+                        background:
+                          route === "lan"
+                            ? "rgba(16, 185, 129, 0.12)"
+                            : "var(--accent-soft)",
+                        color:
+                          route === "lan"
+                            ? "var(--status-success-text, #34d399)"
+                            : "var(--accent)",
+                      }}
+                    >
+                      {route === "lan" ? (
+                        <Wifi className="h-3 w-3" />
+                      ) : (
+                        <Globe className="h-3 w-3" />
+                      )}
+                      <span>
+                        {route === "lan" ? t("p2pScopeLan") : t("p2pScopeInternet")}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowOptions((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium transition hover:opacity-80"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <SlidersHorizontal className="h-3 w-3" />
+                      <span>{t("quickShareOptionsBtn")}</span>
+                      {showOptions ? (
+                        <ChevronUp className="h-3 w-3" />
+                      ) : (
+                        <ChevronDown className="h-3 w-3" />
+                      )}
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="lan-share-create-send-btn"
+                    disabled={creating || selectedPaths.length === 0}
+                    onClick={() => void handlePrimarySend()}
+                    className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold shadow-xs transition hover:opacity-90 disabled:opacity-50"
+                    style={{
+                      background: "var(--accent)",
+                      color: "var(--text-on-accent)",
+                    }}
+                  >
+                    {creating ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : canDirectChatSend ? (
+                      <Send className="h-3.5 w-3.5" />
+                    ) : (
+                      <QrCode className="h-3.5 w-3.5" />
+                    )}
+                    <span className="max-w-[200px] truncate">
+                      {creating
+                        ? t("p2pCreatingBtn")
+                        : canDirectChatSend
+                          ? t("quickShareSendBtn", { title: activeThreadTitle! })
+                          : t("p2pCreateSendBtn")}
+                    </span>
+                  </button>
+                </div>
+
+                {showOptions && (
+                  <div
+                    className="space-y-2.5 border-t pt-3"
+                    style={{ borderColor: "var(--border-subtle)" }}
+                  >
+                    <div className="space-y-1">
+                      <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                        {t("quickShareModeLabel")}
+                      </div>
+                      <div
+                        className="grid grid-cols-2 gap-1 rounded-lg p-1"
+                        style={{ background: "var(--bg-sidebar)" }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setRoute("lan")}
+                          className="flex items-center justify-center gap-1.5 rounded-md py-1.5 text-[11.5px] font-medium transition"
+                          style={
+                            route === "lan"
+                              ? { background: "var(--bg-surface)", color: "var(--accent)" }
+                              : { color: "var(--text-secondary)" }
+                          }
+                        >
+                          <Wifi className="h-3 w-3" />
+                          <span>{t("p2pScopeLan")}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRoute("internet")}
+                          className="flex items-center justify-center gap-1.5 rounded-md py-1.5 text-[11.5px] font-medium transition"
+                          style={
+                            route === "internet"
+                              ? { background: "var(--bg-surface)", color: "var(--accent)" }
+                              : { color: "var(--text-secondary)" }
+                          }
+                        >
+                          <Globe className="h-3 w-3" />
+                          <span>{t("p2pScopeInternet")}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <label
+                          className="block text-[11px]"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {t("lanSharePinLabel")}
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={pinDraft}
+                          onChange={(e) =>
+                            setPinDraft(e.target.value.replace(/\D/g, "").slice(0, 6))
+                          }
+                          placeholder={t("lanSharePinPlaceholder")}
+                          className="w-full rounded-lg px-2.5 py-1.5 text-xs outline-none"
+                          style={{
+                            background: "var(--bg-sidebar)",
+                            border: "1px solid var(--border-subtle)",
+                            color: "var(--text-primary)",
+                          }}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label
+                          className="block text-[11px]"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {t("lanShareTtlLabel")}
+                        </label>
+                        <select
+                          value={ttlSecs}
+                          onChange={(e) => setTtlSecs(Number(e.target.value) || 1800)}
+                          className="w-full rounded-lg px-2.5 py-1.5 text-xs outline-none"
+                          style={{
+                            background: "var(--bg-sidebar)",
+                            border: "1px solid var(--border-subtle)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          <option value={600}>{t("lanShareTtl10m")}</option>
+                          <option value={1800}>{t("lanShareTtl30m")}</option>
+                          <option value={7200}>{t("lanShareTtl2h")}</option>
+                          <option value={86400}>{t("lanShareTtl24h")}</option>
+                        </select>
+                      </div>
+                      {route === "lan" && (
+                        <>
+                          <div className="space-y-1">
+                            <label
+                              className="block text-[11px]"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {t("lanShareIpLabel")}
+                            </label>
+                            <select
+                              value={selectedIp}
+                              disabled={interfaces.length === 0}
+                              onChange={(e) => setSelectedIp(e.target.value)}
+                              className="w-full rounded-lg px-2.5 py-1.5 text-xs outline-none"
+                              style={{
+                                background: "var(--bg-sidebar)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              {interfaces.map((iface) => (
+                                <option key={iface.ip} value={iface.ip}>
+                                  {iface.ip} — {iface.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="space-y-1">
+                            <label
+                              className="block text-[11px]"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {t("lanShareMaxDownloadsLabel")}
+                            </label>
+                            <select
+                              value={maxDownloads}
+                              onChange={(e) => setMaxDownloads(Number(e.target.value) || 0)}
+                              className="w-full rounded-lg px-2.5 py-1.5 text-xs outline-none"
+                              style={{
+                                background: "var(--bg-sidebar)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              <option value={0}>{t("lanShareMaxDownloadsUnlimited")}</option>
+                              <option value={1}>1</option>
+                              <option value={5}>5</option>
+                              <option value={20}>20</option>
+                            </select>
+                          </div>
+                        </>
+                      )}
+                    </div>
+
+                    {route === "lan" && (
+                      <div
+                        className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[11px]"
+                        style={{
+                          background: "var(--bg-sidebar)",
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                        <span>{t("lanShareFirewallHint")}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {errorMsg && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-xl px-3 py-2 text-xs"
+                  style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span className="break-words">{errorMsg}</span>
+                </div>
+              )}
+
+              {sendRowsCount > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold">
+                      {t("quickShareActiveCount", { count: sendRowsCount })}
+                    </span>
+                    {sendRowsCount > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void Promise.all([
+                            bridge.lanShareStopAll(),
+                            bridge.p2pStopAll(),
+                          ]).then(([lan, p2p]) => {
+                            if (mountedRef.current) {
+                              setLanStatus(lan);
+                              setP2pStatus(p2p);
+                            }
+                          });
+                        }}
+                        className="rounded-lg px-2 py-0.5 text-[11px] font-semibold"
+                        style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                      >
+                        {t("lanShareStopAllBtn")}
+                      </button>
+                    )}
+                  </div>
+
+                  {lanSendSessions.map((sess) => {
+                    const expanded = expandedSessionId === sess.id;
+                    const qrUri = qrCache.get(sess.url) ?? "";
+                    const isSent = sentSessionIds.has(sess.id);
+                    const isCopied = copiedSessionId === sess.id;
+                    return (
+                      <div
+                        key={sess.id}
+                        className="space-y-2 rounded-xl p-2.5"
+                        style={{
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div className="flex items-center gap-2">
+                          <Wifi
+                            className="h-4 w-4 shrink-0"
+                            style={{ color: "var(--status-success-text, #34d399)" }}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate text-xs font-semibold" title={sess.title}>
+                                {sess.title}
+                              </span>
+                              {sess.has_pin && (
+                                <Lock
+                                  className="h-3 w-3 shrink-0"
+                                  style={{ color: "var(--status-warn-text, #f59e0b)" }}
+                                />
+                              )}
+                            </div>
+                            <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                              {formatLanBytes(sess.total_bytes)} •{" "}
+                              {t("lanShareSessionExpiresIn", {
+                                time: formatRemainingMins(sess.expires_at_ms, nowMs),
+                              })}
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setExpandedSessionId(expanded ? null : sess.id)}
+                              title={expanded ? t("quickShareHideQrBtn") : t("quickShareShowQrBtn")}
+                              className="rounded-lg p-1.5 transition hover:opacity-80"
+                              style={{ background: "var(--bg-sidebar)", color: "var(--text-primary)" }}
+                            >
+                              <QrCode className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCopy(sess.id, sess.url)}
+                              title={t("lanShareCopyLinkBtn")}
+                              className="rounded-lg p-1.5 transition hover:opacity-80"
+                              style={{ background: "var(--bg-sidebar)", color: "var(--text-primary)" }}
+                            >
+                              {isCopied ? (
+                                <Check className="h-3.5 w-3.5" style={{ color: "var(--status-success-text)" }} />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                            {canDirectChatSend && (
+                              <button
+                                type="button"
+                                disabled={sendingSessionId === sess.id}
+                                onClick={() => void handleSendLanCard(sess)}
+                                title={t("lanShareSendToChatBtn", { title: activeThreadTitle! })}
+                                className="rounded-lg p-1.5 transition hover:opacity-85 disabled:opacity-50"
+                                style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                              >
+                                {isSent ? <Check className="h-3.5 w-3.5" /> : <Send className="h-3.5 w-3.5" />}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void bridge
+                                  .lanShareStopSession(sess.id)
+                                  .then((st) => mountedRef.current && setLanStatus(st))
+                              }
+                              title={t("lanShareStopSessionBtn")}
+                              className="rounded-lg p-1.5 transition hover:opacity-80"
+                              style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                            >
+                              <Square className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {expanded && (
+                          <div
+                            className="flex flex-col items-center gap-2.5 border-t pt-2.5 sm:flex-row"
+                            style={{ borderColor: "var(--border-subtle)" }}
+                          >
+                            {qrUri && (
+                              <div className="shrink-0 rounded-lg bg-white p-1.5">
+                                <img src={qrUri} alt={sess.url} className="h-[112px] w-[112px]" />
+                              </div>
+                            )}
+                            <div className="w-full min-w-0 flex-1 space-y-1.5">
+                              <input
+                                type="text"
+                                readOnly
+                                value={sess.url}
+                                onFocus={(e) => e.currentTarget.select()}
+                                className="w-full rounded-lg px-2 py-1 font-mono text-[11px] outline-none"
+                                style={{
+                                  background: "var(--bg-sidebar)",
+                                  border: "1px solid var(--border-subtle)",
+                                  color: "var(--text-primary)",
+                                }}
+                              />
+                              <div className="flex flex-wrap items-center gap-2 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                                {sess.has_pin && <span>PIN: {sess.pin_preview}</span>}
+                                <span>
+                                  {sess.downloads_count} lượt • {sess.active_transfers} đang truyền
+                                </span>
+                                {onOpenExternalUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenExternalUrl(sess.url)}
+                                    className="inline-flex items-center gap-1 hover:underline"
+                                    style={{ color: "var(--accent)" }}
+                                  >
+                                    <ExternalLink className="h-3 w-3" />
+                                    <span>{t("lanShareOpenInBrowserBtn")}</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {p2pSessions.map((sess) => {
+                    const expanded = expandedSessionId === sess.id;
+                    const isSent = sentSessionIds.has(sess.id);
+                    const isCopied = copiedSessionId === sess.id;
+                    return (
+                      <div
+                        key={sess.id}
+                        className="space-y-2 rounded-xl p-2.5"
+                        style={{
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div className="flex items-center gap-2">
+                          <Globe
+                            className="h-4 w-4 shrink-0"
+                            style={{ color: "var(--accent)" }}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate text-xs font-semibold" title={sess.title}>
+                                {sess.title}
+                              </span>
+                              {sess.has_pin && (
+                                <Lock
+                                  className="h-3 w-3 shrink-0"
+                                  style={{ color: "var(--status-warn-text, #f59e0b)" }}
+                                />
+                              )}
+                            </div>
+                            <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                              {formatLanBytes(sess.total_bytes)} •{" "}
+                              {t("lanShareSessionExpiresIn", {
+                                time: formatRemainingMins(sess.expires_at_ms, nowMs),
+                              })}
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setExpandedSessionId(expanded ? null : sess.id)}
+                              title={expanded ? t("quickShareHideQrBtn") : t("quickShareShowQrBtn")}
+                              className="rounded-lg p-1.5 transition hover:opacity-80"
+                              style={{ background: "var(--bg-sidebar)", color: "var(--text-primary)" }}
+                            >
+                              {expanded ? (
+                                <ChevronUp className="h-3.5 w-3.5" />
+                              ) : (
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCopy(sess.id, sess.ticket)}
+                              title={t("p2pCopyTicketBtn")}
+                              className="rounded-lg p-1.5 transition hover:opacity-80"
+                              style={{ background: "var(--bg-sidebar)", color: "var(--text-primary)" }}
+                            >
+                              {isCopied ? (
+                                <Check className="h-3.5 w-3.5" style={{ color: "var(--status-success-text)" }} />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                            {canDirectChatSend && (
+                              <button
+                                type="button"
+                                disabled={sendingSessionId === sess.id}
+                                onClick={() => void handleSendP2pCard(sess)}
+                                title={t("lanShareSendToChatBtn", { title: activeThreadTitle! })}
+                                className="rounded-lg p-1.5 transition hover:opacity-85 disabled:opacity-50"
+                                style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                              >
+                                {isSent ? <Check className="h-3.5 w-3.5" /> : <Send className="h-3.5 w-3.5" />}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void bridge
+                                  .p2pStopSession(sess.id)
+                                  .then((st) => mountedRef.current && setP2pStatus(st))
+                              }
+                              title={t("lanShareStopSessionBtn")}
+                              className="rounded-lg p-1.5 transition hover:opacity-80"
+                              style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                            >
+                              <Square className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {expanded && (
+                          <div
+                            className="space-y-1.5 border-t pt-2"
+                            style={{ borderColor: "var(--border-subtle)" }}
+                          >
+                            <input
+                              type="text"
+                              readOnly
+                              value={sess.ticket}
+                              onFocus={(e) => e.currentTarget.select()}
+                              className="w-full rounded-lg px-2 py-1 font-mono text-[11px] outline-none"
+                              style={{
+                                background: "var(--bg-sidebar)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--text-primary)",
+                              }}
+                            />
+                            <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                              {sess.has_pin ? `PIN: ${sess.pin_preview} • ` : ""}
+                              {t("p2pSessionStats", {
+                                files: sess.total_files,
+                                size: formatLanBytes(sess.total_bytes),
+                                sent: formatLanBytes(sess.bytes_sent),
+                                active: sess.active_transfers,
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="space-y-3">
+              <div
+                className="space-y-2.5 rounded-xl p-3.5"
+                style={{
+                  background: "var(--bg-surface)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  <Smartphone className="h-4 w-4" style={{ color: "var(--accent)" }} />
+                  <span>{t("quickSharePhoneReceiveTitle")}</span>
                 </div>
                 <div className="flex items-center gap-2">
                   <div
@@ -565,7 +1217,7 @@ export function LanShareModal({
                     type="button"
                     disabled={creating}
                     onClick={() => void handlePickSaveDir()}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition hover:opacity-85 disabled:opacity-50"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium"
                     style={{
                       background: "var(--chip-bg)",
                       border: "1px solid var(--chip-border)",
@@ -576,496 +1228,258 @@ export function LanShareModal({
                     <span>{t("lanSharePickSaveDirBtn")}</span>
                   </button>
                 </div>
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <div className="space-y-1">
-                <label className="block text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                  {t("lanShareIpLabel")}
-                </label>
-                <select
-                  value={selectedIp}
-                  disabled={creating || interfaces.length === 0}
-                  onChange={(e) => setSelectedIp(e.target.value)}
-                  className="w-full rounded-lg px-2.5 py-1.5 text-xs outline-none"
-                  style={{
-                    background: "var(--bg-sidebar)",
-                    border: "1px solid var(--border-subtle)",
-                    color: "var(--text-primary)",
-                  }}
-                >
-                  {interfaces.map((iface) => (
-                    <option key={iface.ip} value={iface.ip}>
-                      {iface.ip} — {iface.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="space-y-1">
-                <label className="block text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                  {t("lanShareTtlLabel")}
-                </label>
-                <select
-                  value={ttlSecs}
-                  disabled={creating}
-                  onChange={(e) => setTtlSecs(Number(e.target.value) || 1800)}
-                  className="w-full rounded-lg px-2.5 py-1.5 text-xs outline-none"
-                  style={{
-                    background: "var(--bg-sidebar)",
-                    border: "1px solid var(--border-subtle)",
-                    color: "var(--text-primary)",
-                  }}
-                >
-                  <option value={600}>{t("lanShareTtl10m")}</option>
-                  <option value={1800}>{t("lanShareTtl30m")}</option>
-                  <option value={7200}>{t("lanShareTtl2h")}</option>
-                  <option value={86400}>{t("lanShareTtl24h")}</option>
-                </select>
-              </div>
-
-              <div className="space-y-1">
-                <label className="block text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                  {t("lanSharePinLabel")}
-                </label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  disabled={creating}
-                  value={pinDraft}
-                  onChange={(e) => setPinDraft(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                  placeholder={t("lanSharePinPlaceholder")}
-                  className="w-full rounded-lg px-2.5 py-1.5 text-xs outline-none"
-                  style={{
-                    background: "var(--bg-sidebar)",
-                    border: "1px solid var(--border-subtle)",
-                    color: "var(--text-primary)",
-                  }}
-                />
-              </div>
-
-              {tab === "send" && (
-                <div className="space-y-1">
-                  <label className="block text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                    {t("lanShareMaxDownloadsLabel")}
-                  </label>
-                  <select
-                    value={maxDownloads}
-                    disabled={creating}
-                    onChange={(e) => setMaxDownloads(Number(e.target.value) || 0)}
-                    className="w-full rounded-lg px-2.5 py-1.5 text-xs outline-none"
-                    style={{
-                      background: "var(--bg-sidebar)",
-                      border: "1px solid var(--border-subtle)",
-                      color: "var(--text-primary)",
-                    }}
-                  >
-                    <option value={0}>{t("lanShareMaxDownloadsUnlimited")}</option>
-                    <option value={1}>1</option>
-                    <option value={5}>5</option>
-                    <option value={20}>20</option>
-                  </select>
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center justify-end">
-              {tab === "send" ? (
-                <button
-                  type="button"
-                  data-testid="lan-share-create-send-btn"
-                  disabled={creating || selectedPaths.length === 0}
-                  onClick={() => void handleCreateSend()}
-                  className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold shadow-xs transition hover:opacity-90 disabled:opacity-50"
-                  style={{
-                    background: "var(--accent)",
-                    color: "var(--text-on-accent)",
-                  }}
-                >
-                  {creating ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <QrCode className="h-3.5 w-3.5" />
-                  )}
-                  <span>{creating ? t("lanShareCreatingBtn") : t("lanShareCreateSendBtn")}</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  data-testid="lan-share-create-receive-btn"
-                  disabled={creating}
-                  onClick={() => void handleCreateReceive()}
-                  className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold shadow-xs transition hover:opacity-90 disabled:opacity-50"
-                  style={{
-                    background: "var(--accent)",
-                    color: "var(--text-on-accent)",
-                  }}
-                >
-                  {creating ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <HardDriveDownload className="h-3.5 w-3.5" />
-                  )}
-                  <span>
-                    {creating ? t("lanShareCreatingBtn") : t("lanShareCreateReceiveBtn")}
-                  </span>
-                </button>
-              )}
-            </div>
-          </div>
-
-          {errorMsg && (
-            <div
-              role="alert"
-              className="flex items-start gap-2 rounded-xl px-3 py-2 text-xs"
-              style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
-            >
-              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span>{errorMsg}</span>
-            </div>
-          )}
-
-          {sessions.length > 0 && (
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold">
-                  {t("lanShareActiveSessionsHeading", { count: sessions.length })}
-                </span>
-                {sessions.length > 1 && (
+                <div className="flex justify-end">
                   <button
                     type="button"
-                    onClick={() =>
-                      void bridge
-                        .lanShareStopAll()
-                        .then((st) => {
-                          if (mountedRef.current) setStatus(st);
-                        })
-                        .catch((err) => {
-                          if (mountedRef.current) {
-                            setErrorMsg(err instanceof Error ? err.message : String(err));
-                          }
-                        })
-                    }
-                    className="rounded-lg px-2 py-1 text-[11px] font-semibold transition hover:opacity-85"
-                    style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                    data-testid="lan-share-create-receive-btn"
+                    disabled={creating}
+                    onClick={() => void handleCreateReceive()}
+                    className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition hover:opacity-90 disabled:opacity-50"
+                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
                   >
-                    {t("lanShareStopAllBtn")}
+                    {creating ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <HardDriveDownload className="h-3.5 w-3.5" />
+                    )}
+                    <span>{t("lanShareCreateReceiveBtn")}</span>
                   </button>
-                )}
-              </div>
+                </div>
 
-              {sessions.map((sess) => {
-                const qrUri = qrCache.get(sess.url) ?? "";
-                const isReceive = sess.mode === "receive";
-                const isSent = sentSessionIds.has(sess.id);
-                const isCopied = copiedSessionId === sess.id;
-                return (
-                  <div
-                    key={sess.id}
-                    data-testid={`lan-share-session-${sess.id}`}
-                    className="space-y-2.5 rounded-xl p-3"
-                    style={{
-                      background: "var(--bg-surface)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    <div className="flex flex-col gap-3 sm:flex-row">
-                      {qrUri && (
-                        <div className="flex shrink-0 items-center justify-center self-center rounded-xl bg-white p-2 shadow-xs">
-                          <img
-                            src={qrUri}
-                            alt={sess.url}
-                            className="h-[136px] w-[136px] select-none"
-                          />
-                        </div>
-                      )}
-                      <div className="min-w-0 flex-1 space-y-2">
-                        <div className="flex flex-wrap items-center justify-between gap-1.5">
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <span
-                              className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                              style={{
-                                background: "var(--accent-soft)",
-                                color: "var(--accent)",
-                              }}
-                            >
-                              {isReceive
-                                ? t("lanShareModeReceiveBadge")
-                                : t("lanShareModeSendBadge")}
-                            </span>
-                            {sess.has_pin && (
-                              <span
-                                className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                                style={{
-                                  background: "rgba(245, 158, 11, 0.14)",
-                                  color: "var(--status-warn-text, #f59e0b)",
-                                }}
-                              >
-                                <Lock className="h-2.5 w-2.5" />
-                                <span>PIN: {sess.pin_preview}</span>
-                              </span>
-                            )}
+                {lanRecvSessions.map((sess) => {
+                  const qrUri = qrCache.get(sess.url) ?? "";
+                  return (
+                    <div
+                      key={sess.id}
+                      className="space-y-2 border-t pt-3"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                    >
+                      <div className="flex flex-col items-center gap-3 sm:flex-row">
+                        {qrUri && (
+                          <div className="shrink-0 rounded-lg bg-white p-1.5">
+                            <img src={qrUri} alt={sess.url} className="h-[116px] w-[116px]" />
                           </div>
-                          <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                            {t("lanShareSessionExpiresIn", {
-                              time: formatRemainingMins(sess.expires_at_ms, nowMs),
-                            })}
-                          </span>
-                        </div>
-
-                        <div className="truncate text-[13px] font-semibold" title={sess.title}>
-                          {sess.title}
-                        </div>
-
-                        <div className="flex items-center gap-1.5">
+                        )}
+                        <div className="w-full min-w-0 flex-1 space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                            <span>
+                              {t("lanShareSessionExpiresIn", {
+                                time: formatRemainingMins(sess.expires_at_ms, nowMs),
+                              })}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void bridge
+                                  .lanShareStopSession(sess.id)
+                                  .then((st) => mountedRef.current && setLanStatus(st))
+                              }
+                              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold"
+                              style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                            >
+                              <Square className="h-2.5 w-2.5" />
+                              <span>{t("lanShareStopSessionBtn")}</span>
+                            </button>
+                          </div>
                           <input
                             type="text"
                             readOnly
                             value={sess.url}
                             onFocus={(e) => e.currentTarget.select()}
-                            className="min-w-0 flex-1 rounded-lg px-2 py-1 font-mono text-[11px] outline-none"
+                            className="w-full rounded-lg px-2 py-1 font-mono text-[11px] outline-none"
                             style={{
                               background: "var(--bg-sidebar)",
                               border: "1px solid var(--border-subtle)",
                               color: "var(--text-primary)",
                             }}
                           />
-                          {interfaces.length > 1 && (
-                            <select
-                              value={sess.ip}
-                              onChange={(e) =>
-                                void bridge
-                                  .lanShareUpdateIp(sess.id, e.target.value)
-                                  .then((st) => {
-                                    if (!mountedRef.current) return;
-                                    setStatus(st);
-                                    setSentSessionIds((prev) => {
-                                      if (!prev.has(sess.id)) return prev;
-                                      const next = new Set(prev);
-                                      next.delete(sess.id);
-                                      return next;
-                                    });
-                                  })
-                                  .catch((err) => {
-                                    if (mountedRef.current) {
-                                      setErrorMsg(err instanceof Error ? err.message : String(err));
-                                    }
-                                  })
-                              }
-                              className="max-w-[128px] shrink-0 rounded-lg px-1.5 py-1 text-[11px] outline-none"
-                              style={{
-                                background: "var(--bg-sidebar)",
-                                border: "1px solid var(--border-subtle)",
-                                color: "var(--text-primary)",
-                              }}
-                              title={t("lanShareIpLabel")}
-                            >
-                              {interfaces.map((iface) => (
-                                <option key={iface.ip} value={iface.ip}>
-                                  {iface.ip}
-                                </option>
-                              ))}
-                            </select>
-                          )}
-                        </div>
-
-                        <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                          {t("lanShareSessionStats", {
-                            files: isReceive ? sess.received_files.length : sess.total_files,
-                            size: formatLanBytes(
-                              isReceive ? sess.bytes_transferred : sess.total_bytes,
-                            ),
-                            downloads: sess.downloads_count,
-                            active: sess.active_transfers,
-                          })}
-                          {sess.last_client_ip ? ` • ${sess.last_client_ip}` : ""}
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handleCopyUrl(sess)}
-                            className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition hover:opacity-85"
-                            style={{
-                              background: "var(--bg-sidebar)",
-                              border: "1px solid var(--border-subtle)",
-                              color: "var(--text-primary)",
-                            }}
-                          >
-                            {isCopied ? (
-                              <Check className="h-3.5 w-3.5" style={{ color: "var(--status-success-text)" }} />
-                            ) : (
-                              <Copy className="h-3.5 w-3.5" />
-                            )}
-                            <span>{isCopied ? t("lanShareCopiedBtn") : t("lanShareCopyLinkBtn")}</span>
-                          </button>
-
-                          {!isReceive && onSendChatMessage && activeThreadTitle && (
-                            <button
-                              type="button"
-                              data-testid="lan-share-send-to-chat-btn"
-                              disabled={sendingSessionId === sess.id}
-                              onClick={() => void handleSendCardToChat(sess)}
-                              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-90 disabled:opacity-50"
-                              style={{
-                                background: "var(--accent)",
-                                color: "var(--text-on-accent)",
-                              }}
-                            >
-                              {sendingSessionId === sess.id ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : isSent ? (
-                                <Check className="h-3.5 w-3.5" />
-                              ) : (
-                                <Send className="h-3.5 w-3.5" />
-                              )}
-                              <span className="max-w-[180px] truncate">
-                                {isSent
-                                  ? t("lanShareSentToChatBtn")
-                                  : t("lanShareSendToChatBtn", { title: activeThreadTitle })}
-                              </span>
-                            </button>
-                          )}
-
-                          {onOpenExternalUrl && (
-                            <button
-                              type="button"
-                              onClick={() => onOpenExternalUrl(sess.url)}
-                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium transition hover:opacity-85"
-                              style={{
-                                background: "var(--bg-sidebar)",
-                                border: "1px solid var(--border-subtle)",
-                                color: "var(--text-secondary)",
-                              }}
-                              title={t("lanShareOpenInBrowserBtn")}
-                            >
-                              <ExternalLink className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void bridge
-                                .lanShareStopSession(sess.id)
-                                .then((st) => {
-                                  if (mountedRef.current) setStatus(st);
-                                })
-                                .catch((err) => {
-                                  if (mountedRef.current) {
-                                    setErrorMsg(err instanceof Error ? err.message : String(err));
-                                  }
-                                })
-                            }
-                            className="ml-auto inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-85"
-                            style={{
-                              background: "var(--danger-bg)",
-                              color: "var(--danger-text)",
-                            }}
-                          >
-                            <Square className="h-3 w-3" />
-                            <span>{t("lanShareStopSessionBtn")}</span>
-                          </button>
+                          <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                            {sess.received_files.length === 0
+                              ? t("lanShareWaitingPhoneUpload")
+                              : t("lanShareReceivedFilesHeading", {
+                                  count: sess.received_files.length,
+                                })}
+                          </div>
                         </div>
                       </div>
-                    </div>
-
-                    {isReceive && (
-                      <div
-                        className="space-y-1.5 rounded-lg p-2.5 text-xs"
-                        style={{
-                          background: "var(--bg-sidebar)",
-                          border: "1px solid var(--border-subtle)",
-                        }}
-                      >
-                        <div className="font-semibold" style={{ color: "var(--text-secondary)" }}>
-                          {t("lanShareReceivedFilesHeading", {
-                            count: sess.received_files.length,
-                          })}
-                        </div>
-                        {sess.received_files.length === 0 ? (
-                          <div className="text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
-                            {t("lanShareWaitingPhoneUpload")}
-                          </div>
-                        ) : (
-                          <div className="max-h-36 divide-y overflow-y-auto">
-                            {sess.received_files.map((rf) => (
-                              <div
-                                key={`${rf.saved_path}-${rf.received_at_ms}`}
-                                className="flex items-center justify-between gap-2 py-1.5"
-                                style={{ borderColor: "var(--border-subtle)" }}
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <div className="truncate font-medium">{rf.name}</div>
-                                  <div
-                                    className="text-[10.5px]"
-                                    style={{ color: "var(--text-secondary)" }}
-                                  >
-                                    {formatLanBytes(rf.size_bytes)}
-                                    {!rf.can_open_directly
-                                      ? ` • ${t("lanShareDangerousFileBlocked")}`
-                                      : ""}
-                                  </div>
-                                </div>
-                                <div className="flex shrink-0 items-center gap-1">
-                                  {rf.can_open_directly && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        void bridge.openSavedFile(rf.saved_path).catch((err) =>
-                                          setErrorMsg(
-                                            err instanceof Error ? err.message : String(err),
-                                          ),
-                                        )
-                                      }
-                                      className="rounded-md px-2 py-1 text-[11px] font-semibold"
-                                      style={{
-                                        background: "var(--accent-soft)",
-                                        color: "var(--accent)",
-                                      }}
-                                    >
-                                      {t("lanShareOpenFileBtn")}
-                                    </button>
-                                  )}
+                      {sess.received_files.length > 0 && (
+                        <div className="max-h-28 divide-y overflow-y-auto rounded-lg px-2" style={{ background: "var(--bg-sidebar)" }}>
+                          {sess.received_files.map((rf) => (
+                            <div
+                              key={`${rf.saved_path}-${rf.received_at_ms}`}
+                              className="flex items-center justify-between gap-2 py-1.5 text-xs"
+                              style={{ borderColor: "var(--border-subtle)" }}
+                            >
+                              <span className="min-w-0 flex-1 truncate">{rf.name}</span>
+                              <div className="flex shrink-0 items-center gap-1">
+                                {rf.can_open_directly && (
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      void bridge.revealSavedFile(rf.saved_path).catch(() => undefined)
-                                    }
-                                    className="rounded-md px-2 py-1 text-[11px] font-medium"
-                                    style={{
-                                      background: "var(--bg-surface)",
-                                      border: "1px solid var(--border-subtle)",
-                                      color: "var(--text-secondary)",
-                                    }}
+                                    onClick={() => void bridge.openSavedFile(rf.saved_path)}
+                                    className="rounded px-2 py-0.5 text-[11px] font-semibold"
+                                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
                                   >
-                                    {t("lanShareRevealFolderBtn")}
+                                    {t("lanShareOpenFileBtn")}
                                   </button>
-                                </div>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => void bridge.revealSavedFile(rf.saved_path)}
+                                  className="rounded px-2 py-0.5 text-[11px]"
+                                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                                >
+                                  {t("lanShareRevealFolderBtn")}
+                                </button>
                               </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div
+                className="space-y-2.5 rounded-xl p-3.5"
+                style={{
+                  background: "var(--bg-surface)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  <Globe className="h-4 w-4" style={{ color: "var(--accent)" }} />
+                  <span>{t("p2pReceiveSectionHeading")}</span>
+                </div>
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="text"
+                    value={ticketDraft}
+                    disabled={downloading}
+                    onChange={(e) => setTicketDraft(e.target.value)}
+                    placeholder={t("p2pTicketPlaceholder")}
+                    className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 font-mono text-xs outline-none"
+                    style={{
+                      background: "var(--bg-sidebar)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }}
+                  />
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={recvPin}
+                    disabled={downloading}
+                    onChange={(e) => setRecvPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                    placeholder="PIN"
+                    className="w-full rounded-lg px-2.5 py-1.5 text-xs outline-none sm:w-20"
+                    style={{
+                      background: "var(--bg-sidebar)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }}
+                  />
+                  {downloading ? (
+                    <button
+                      type="button"
+                      onClick={() => void bridge.p2pCancelDownload(p2pDlIdRef.current)}
+                      className="inline-flex shrink-0 items-center justify-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold"
+                      style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                    >
+                      <Square className="h-3 w-3" />
+                      <span>{t("lanShareCardCancelBtn")}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={!ticketDraft.trim()}
+                      onClick={() => void handleDownloadTicket()}
+                      className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-90 disabled:opacity-50"
+                      style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>{t("p2pDownloadByTicketBtn")}</span>
+                    </button>
+                  )}
+                </div>
+
+                {downloading && (
+                  <div className="space-y-1">
+                    <div
+                      className="h-1.5 w-full overflow-hidden rounded-full"
+                      style={{ background: "var(--bg-sidebar)" }}
+                    >
+                      <div
+                        className="h-full rounded-full transition-all duration-150"
+                        style={{ width: `${Math.max(4, dlPct)}%`, background: "var(--accent)" }}
+                      />
+                    </div>
+                    <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      {dlProgress?.phase === "connecting"
+                        ? t("p2pCardConnecting")
+                        : `${dlPct}% • ${formatLanBytes(dlProgress?.bytes_downloaded ?? 0)}${
+                            dlSpeed ? ` • ${dlSpeed}` : ""
+                          } • ${formatP2pTransportLabel(dlProgress?.transport, lang)}`}
+                    </div>
                   </div>
-                );
-              })}
+                )}
+
+                {dlProgress && dlProgress.done && !dlProgress.cancelled && dlProgress.primary_path && (
+                  <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
+                    <span
+                      className="inline-flex items-center gap-1 font-medium"
+                      style={{ color: "var(--status-success-text, #34d399)" }}
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>
+                        {t("lanShareCardDone", {
+                          count: dlProgress.saved_paths.length,
+                          size: formatLanBytes(dlProgress.bytes_downloaded),
+                        })}
+                        {dlSpeed ? ` • ${dlSpeed}` : ""} (
+                        {formatP2pTransportLabel(dlProgress.transport, lang)})
+                      </span>
+                    </span>
+                    {dlProgress.can_open_directly && (
+                      <button
+                        type="button"
+                        onClick={() => void bridge.openSavedFile(dlProgress.primary_path!)}
+                        className="rounded-md px-2 py-0.5 text-[11px] font-semibold"
+                        style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                      >
+                        {t("lanShareOpenFileBtn")}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void bridge.revealSavedFile(dlProgress.primary_path!)}
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium"
+                      style={{
+                        background: "var(--bg-sidebar)",
+                        border: "1px solid var(--border-subtle)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      <FolderOpen className="h-3 w-3" />
+                      <span>{t("lanShareRevealFolderBtn")}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {errorMsg && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-xl px-3 py-2 text-xs"
+                  style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span className="break-words">{errorMsg}</span>
+                </div>
+              )}
             </div>
           )}
-
-          <div
-            className="flex items-start gap-2 rounded-xl px-3 py-2 text-[11px]"
-            style={{
-              background: "var(--bg-sidebar)",
-              color: "var(--text-secondary)",
-            }}
-          >
-            <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
-            <span>{t("lanShareFirewallHint")}</span>
-          </div>
         </div>
       </div>
     </div>

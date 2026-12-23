@@ -397,6 +397,7 @@ pub struct AppState {
     pub miniapps: Arc<crate::commands::miniapps::MiniAppManager>,
     pub lan_presence: Arc<crate::lan_presence::LanPresenceManager>,
     pub lan_share: Arc<crate::lan_share::LanShareManager>,
+    pub internet_p2p: Arc<crate::internet_p2p::InternetP2pManager>,
     pub taskbar_badge: Arc<Mutex<crate::taskbar_badge::TaskbarBadgeState>>,
 }
 
@@ -819,6 +820,7 @@ pub(crate) async fn cleanup_ephemeral_session_resources(app: &AppHandle, st: &Ap
     crate::commands::webapp::hide_all_webapp_children(app);
     crate::notify_popup::force_destroy_sync(app, &st.notify_popup);
     let _ = st.lan_share.stop_all().await;
+    let _ = st.internet_p2p.stop_all(None).await;
     st.lan_presence.announce_offline_now().await;
     if let Ok(mut approved) = st.approved_attachment_paths.lock() {
         approved.clear();
@@ -3622,6 +3624,7 @@ pub(crate) async fn graceful_shutdown_services(state: &AppState) {
     let _ = state.local_api.stop().await;
     state.lan_presence.shutdown().await;
     state.lan_share.shutdown().await;
+    state.internet_p2p.shutdown().await;
     state.gdrive.shutdown().await;
     let vault = state.media_vault.read().await.clone();
     vault.flush_access_touches(&state.store).await;

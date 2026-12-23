@@ -1,0 +1,30 @@
+[package]
+name = "teza-p2p"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Isolated pure-Rust Internet P2P QUIC file & folder transfer engine (iroh) with E2EE relay fallback for Teza"
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+base64 = "0.22"
+getrandom = { version = "0.3", features = ["std"] }
+hex = "0.4"
+iroh = "1.7"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "sync", "fs", "io-util", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+
+[[bin]]
+name = "p2p_lab"
+path = "src/bin/p2p_lab.rs"
+
+[[bin]]
+name = "pipe_lab"
+path = "src/bin/pipe_lab.rs"

@@ -7,11 +7,13 @@ members = [
     "crates/teza-call",
     "crates/teza-video",
     "crates/teza-hub",
+    "crates/teza-p2p",
+    "crates/teza-pipe-relay",
     "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
-version = "0.14.43"
+version = "0.14.44"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 

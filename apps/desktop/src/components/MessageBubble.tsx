@@ -107,6 +107,8 @@ import { EmojiGlyph, RetroEmoticon } from "./RetroEmoticon";
 import { XmlTableCard } from "./XmlTableCard";
 import { LanShareMessageCard } from "./LanShareMessageCard";
 import { parseLanShareCardMessage } from "../utils/lanShareCard";
+import { InternetP2pMessageCard } from "./InternetP2pMessageCard";
+import { parseInternetP2pCardMessage } from "../utils/internetP2pCard";
 import {
   detectBankTransferInText,
   formatVndNumber,
@@ -1774,6 +1776,35 @@ export const MessageBubble = memo(function MessageBubble({
     tezaAppData,
     msg.text,
   ]);
+  const internetP2pCardData = useMemo(() => {
+    if (
+      isRecalledTombstoneOnly ||
+      reminderData ||
+      pollData ||
+      callData ||
+      contactCardData ||
+      oaListData ||
+      zInstantData ||
+      locationCardData ||
+      tezaAppData ||
+      lanShareCardData
+    ) {
+      return null;
+    }
+    return parseInternetP2pCardMessage(msg.text);
+  }, [
+    isRecalledTombstoneOnly,
+    reminderData,
+    pollData,
+    callData,
+    contactCardData,
+    oaListData,
+    zInstantData,
+    locationCardData,
+    tezaAppData,
+    lanShareCardData,
+    msg.text,
+  ]);
   const isRichCard = Boolean(
     reminderData ||
       pollData ||
@@ -1783,7 +1814,8 @@ export const MessageBubble = memo(function MessageBubble({
       zInstantData ||
       locationCardData ||
       tezaAppData ||
-      lanShareCardData,
+      lanShareCardData ||
+      internetP2pCardData,
   );
   const isBuzz = !isRichCard && isBuzzMessage(msg);
   const isStickerKind =
@@ -5420,6 +5452,12 @@ export const MessageBubble = memo(function MessageBubble({
             isOutgoing={msg.is_outgoing}
             disabled={selectMode}
             onOpenExternalLink={handleOpenExternalLink}
+          />
+        ) : internetP2pCardData ? (
+          <InternetP2pMessageCard
+            card={internetP2pCardData}
+            msgKey={msg.msg_id || msg.cli_msg_id || String(msg.ts)}
+            disabled={selectMode}
           />
         ) : tezaAppData ? (
           <div

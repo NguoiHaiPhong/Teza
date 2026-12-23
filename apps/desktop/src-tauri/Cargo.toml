@@ -34,6 +34,7 @@ tauri-plugin-updater = "2"
 tokio = { version = "1", features = ["fs", "io-util", "net", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 teza-call = { path = "../../../crates/teza-call" }
+teza-p2p = { path = "../../../crates/teza-p2p" }
 teza-video = { path = "../../../crates/teza-video" }
 zalo-core = { path = "../../../crates/zalo-core" }
 

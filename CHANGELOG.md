@@ -2,6 +2,15 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.44] - 2026-12-23
+
+### Gửi tệp nhanh qua Internet (mã hóa đầu-cuối) & giao diện gọn hơn
+- **Gửi tệp dung lượng lớn xuyên mạng Internet:** Bổ sung truyền tệp trực tiếp giữa 2 máy khác mạng (mã hóa đầu-cuối, tự ưu tiên kết nối P2P trực tiếp và tự tăng tốc đa luồng qua relay khi bị NAT đối xứng chặn), kèm thẻ tải trực tiếp trong khung chat, hiển thị tốc độ/kênh truyền, hỗ trợ mã PIN, hủy và nối tiếp khi gián đoạn.
+- **Đơn giản hóa giao diện `Gửi tệp nhanh`:** Đổi tên thống nhất từ *Chia sẻ tệp qua mạng LAN* thành **Gửi tệp nhanh**, gộp còn 2 tab duy nhất (**Gửi** | **Nhận**), tự động chọn kênh phù hợp theo trạng thái cùng mạng, gửi thẻ vào chat trong 1 lần bấm, thu gọn tùy chọn nâng cao và chuyển phần cấu hình máy chủ Relay sang **Cài đặt → Mạng & Proxy**.
+
+### Tự động chia nhỏ tin nhắn dài
+- **Gửi tin nhắn dài không còn thất bại:** Tự động chia thông minh tin nhắn vượt quá ngưỡng ký tự thành nhiều đoạn an toàn theo đoạn văn/dòng, hiển thị bộ đếm khi soạn tin dài và thêm nút chuyển nhanh thành tệp `.txt` cho văn bản rất dài.
+
 ## [0.14.43] - 2026-12-23
 
 ### Tự động kiểm tra & thông báo phiên bản mới ổn định hơn
