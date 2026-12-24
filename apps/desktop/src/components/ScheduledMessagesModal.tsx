@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Ban,
   CalendarClock,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Cloud,
   FileText,
@@ -17,6 +19,7 @@ import {
   Search,
   Send,
   Sparkles,
+  Tag,
   Trash2,
   User,
   Users,
@@ -24,17 +27,30 @@ import {
 } from "lucide-react";
 import { bridge, isTauri } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
-import type { AttachmentMeta, ThreadDto, ThreadKind } from "../types";
+import type {
+  AttachmentMeta,
+  ChatFolderDto,
+  TextStyleSpanDto,
+  ThreadDto,
+  ThreadKind,
+} from "../types";
 import { filterThreadsBySearchQuery, isImeComposingEvent } from "../utils/searchNormalize";
+import { filterThreadsByFolder } from "../utils/threadState";
+import { renderRichTextToHtml } from "../utils/wysiwygModel";
+import { fileToBase64 } from "../utils/cardRenderer";
+import { MiniRichTextEditor } from "./MiniRichTextEditor";
+import { AiComposeModal } from "./AiComposeModal";
 import {
   MAX_SCHEDULE_HORIZON_MS,
   extractAttachmentBasename,
   formatLocalDateTime,
   getScheduleStatusTone,
+  groupSchedulesIntoCampaigns,
   isImageAttachmentPath,
   toLocalDatetimeInputValue,
   validateScheduleTimestamp,
   type BadgeTone,
+  type CreateBatchScheduledMessageInput,
   type CreateScheduledMessageInput,
   type ScheduleMisfirePolicy,
   type ScheduleRecurrence,
@@ -47,21 +63,29 @@ import {
 export interface ScheduledMessagesModalProps {
   open: boolean;
   threads: ThreadDto[];
+  customFolders?: ChatFolderDto[];
   schedules: ScheduledMessageDto[];
   loading?: boolean;
   initialThreadId?: string | null;
+  initialSendAtTs?: number | null;
+  initialPromptContext?: { recipientName?: string; preset?: string } | null;
+  aiSetupOpen?: boolean;
   isLocked?: boolean;
   onClose: () => void;
   onRefresh?: () => Promise<void> | void;
   onPickAttachment?: () => Promise<AttachmentMeta | null>;
   onCreate: (input: CreateScheduledMessageInput) => Promise<ScheduledMessageDto | void>;
+  onCreateBatch?: (input: CreateBatchScheduledMessageInput) => Promise<ScheduledMessageDto[] | void>;
   onUpdate: (
     id: string,
     input: UpdateScheduledMessageInput,
   ) => Promise<ScheduledMessageDto | null | void>;
   onCancel: (id: string) => Promise<boolean | void>;
+  onCancelBatch?: (batchId: string) => Promise<number | void>;
   onDelete: (id: string) => Promise<boolean | void>;
+  onDeleteBatch?: (batchId: string) => Promise<number | void>;
   onSendNow: (id: string) => Promise<ScheduledMessageDto | null | void>;
+  onOpenAiSetup?: () => void;
 }
 
 function formatAttachmentBytes(bytes: number): string {
@@ -70,7 +94,7 @@ function formatAttachmentBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-type RecipientMode = "thread" | "manual";
+type RecipientMode = "thread" | "tag" | "manual";
 type ScheduleFilterTab = "pending" | "sent" | "attention" | "all";
 
 const RECURRENCE_OPTIONS: { value: ScheduleRecurrence; labelKey: TranslationKey }[] = [
@@ -151,23 +175,33 @@ const MISFIRE_GRACE_OPTIONS: { secs: number; labelKey: "schedGrace5m" | "schedGr
 export function ScheduledMessagesModal({
   open,
   threads,
+  customFolders = [],
   schedules,
   loading = false,
   initialThreadId = null,
+  initialSendAtTs = null,
+  initialPromptContext = null,
+  aiSetupOpen = false,
   isLocked = false,
   onClose,
   onRefresh,
   onPickAttachment,
   onCreate,
+  onCreateBatch,
   onUpdate,
   onCancel,
+  onCancelBatch,
   onDelete,
+  onDeleteBatch,
   onSendNow,
+  onOpenAiSetup,
 }: ScheduledMessagesModalProps) {
-  const { locale, t } = useI18n();
+  const { locale, lang, t } = useI18n();
   const [recipientMode, setRecipientMode] = useState<RecipientMode>("thread");
   const [threadSearch, setThreadSearch] = useState("");
   const [selectedThreadId, setSelectedThreadId] = useState("");
+  const [selectedTagId, setSelectedTagId] = useState("");
+  const [selectedTagThreadIds, setSelectedTagThreadIds] = useState<string[]>([]);
   const [manualThreadId, setManualThreadId] = useState("");
   const [manualThreadTitle, setManualThreadTitle] = useState("");
   const [manualKind, setManualKind] = useState<ThreadKind>("direct");
@@ -175,6 +209,9 @@ export function ScheduledMessagesModal({
   const [taskKind, setTaskKind] = useState<ScheduleTaskKind>("message");
   const [noTargetForAi, setNoTargetForAi] = useState(false);
   const [text, setText] = useState("");
+  const [textStyles, setTextStyles] = useState<TextStyleSpanDto[]>([]);
+  const [composeView, setComposeView] = useState<"text" | "card" | null>(null);
+  const [expandedBatchIds, setExpandedBatchIds] = useState<Record<string, boolean>>({});
   const [attachmentPath, setAttachmentPath] = useState("");
   const [snapshotAttachment, setSnapshotAttachment] = useState(false);
   const [attachmentSizeBytes, setAttachmentSizeBytes] = useState<number | null>(null);
@@ -209,6 +246,10 @@ export function ScheduledMessagesModal({
   const fallbackFileInputRef = useRef<HTMLInputElement | null>(null);
   const threadsRef = useRef(threads);
   threadsRef.current = threads;
+  const firstFolderRef = useRef(customFolders[0]?.id);
+  firstFolderRef.current = customFolders[0]?.id;
+  const cardRequest = useRef(0);
+  useLayoutEffect(() => () => { cardRequest.current++; }, [composeView, isLocked, aiSetupOpen, open]);
   const hasDraftRef = useRef(false);
   hasDraftRef.current = Boolean(text.trim() || attachmentPath.trim());
 
@@ -229,10 +270,18 @@ export function ScheduledMessagesModal({
     setTaskKind("message");
     setNoTargetForAi(false);
     setText("");
+    setTextStyles([]);
     setAttachmentPath("");
     setSnapshotAttachment(false);
     setAttachmentSizeBytes(null);
-    setDateTimeStr(toLocalDatetimeInputValue(Date.now() + 10 * 60_000));
+    const defaultTs =
+      initialSendAtTs && initialSendAtTs > Date.now() + 60_000
+        ? initialSendAtTs
+        : Date.now() + 10 * 60_000;
+    setDateTimeStr(toLocalDatetimeInputValue(defaultTs));
+    setSelectedTagId(firstFolderRef.current ?? "");
+    setSelectedTagThreadIds([]);
+    setComposeView(null);
     setRecurrence("once");
     setMisfirePolicy("send_on_resume");
     setMisfireGraceSecs(600);
@@ -261,10 +310,10 @@ export function ScheduledMessagesModal({
       setRecipientMode("manual");
       setSelectedThreadId("");
     }
-  }, [open, initialThreadId]);
+  }, [open, initialThreadId, initialSendAtTs]);
 
   useEffect(() => {
-    if (!open || isLocked) return;
+    if (!open || isLocked || composeView || aiSetupOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (isImeComposingEvent(e)) return;
       if (e.defaultPrevented || e.key !== "Escape") return;
@@ -283,7 +332,7 @@ export function ScheduledMessagesModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, isLocked, confirmCloseDraft, onClose]);
+  }, [open, isLocked, composeView, aiSetupOpen, confirmCloseDraft, onClose]);
 
   const RECIPIENT_THREAD_LIMIT = 60;
   const { filteredThreads, totalMatchingThreads } = useMemo(() => {
@@ -299,6 +348,23 @@ export function ScheduledMessagesModal({
     () => threads.find((t) => t.id === selectedThreadId) ?? null,
     [threads, selectedThreadId],
   );
+
+  const selectedTagFolder = useMemo(
+    () => customFolders.find((f) => f.id === selectedTagId) ?? null,
+    [customFolders, selectedTagId],
+  );
+
+  const tagMatchingThreads = useMemo(() => {
+    if (!selectedTagId || !selectedTagFolder) return [];
+    return filterThreadsByFolder(threads, `custom:${selectedTagId}`, customFolders, Date.now()).filter(
+      (th) => !th.is_hidden,
+    );
+  }, [threads, selectedTagId, selectedTagFolder, customFolders]);
+
+  useEffect(() => {
+    if (!open || recipientMode !== "tag") return;
+    setSelectedTagThreadIds(tagMatchingThreads.slice(0, 50).map((th) => th.id));
+  }, [open, recipientMode, selectedTagId, tagMatchingThreads]);
 
   const tabCounts = useMemo(() => {
     let pending = 0;
@@ -331,6 +397,11 @@ export function ScheduledMessagesModal({
     });
   }, [schedules, filterTab]);
 
+  const campaignEntries = useMemo(
+    () => groupSchedulesIntoCampaigns(filteredSchedules),
+    [filteredSchedules],
+  );
+
   if (!open) return null;
 
   const applyTimePreset = (mode: "10m" | "1h" | "today18" | "tomorrow9") => {
@@ -362,6 +433,7 @@ export function ScheduledMessagesModal({
     setTaskKind("message");
     setNoTargetForAi(false);
     setText("");
+    setTextStyles([]);
     setAttachmentPath("");
     setSnapshotAttachment(false);
     setAttachmentSizeBytes(null);
@@ -384,6 +456,7 @@ export function ScheduledMessagesModal({
     setTaskKind(item.task_kind === "ai_prompt" ? "ai_prompt" : "message");
     setNoTargetForAi(item.task_kind === "ai_prompt" && !item.thread_id.trim());
     setText(item.text);
+    setTextStyles(item.text_styles ?? []);
     setAttachmentPath(item.attachment_path || "");
     setSnapshotAttachment(Boolean(item.snapshot_attachment));
     setAttachmentSizeBytes(null);
@@ -577,12 +650,26 @@ export function ScheduledMessagesModal({
           setFeedback({ tone: "error", text: t("schedEnterThreadIdError") });
           return;
         }
+        if (recipientMode === "tag" && selectedTagThreadIds.length === 0) {
+          setFeedback({
+            tone: "error",
+            text:
+              lang === "en"
+                ? "Please select at least 1 conversation from the tag."
+                : lang === "ko"
+                  ? "태그에서 최소 1개의 대화를 선택해 주세요."
+                  : "Vui lòng chọn ít nhất 1 cuộc hội thoại trong thẻ.",
+          });
+          return;
+        }
       }
 
       if (isAiPrompt && noTargetForAi) {
         targetId = "";
         targetTitle = t("schedAiTaskDefaultTitle");
         targetKind = "direct";
+      } else if (recipientMode === "tag") {
+        targetId = "batch";
       } else if (recipientMode === "thread") {
         if (selectedThread && selectedThread.id.trim()) {
           targetId = selectedThread.id.trim();
@@ -622,6 +709,7 @@ export function ScheduledMessagesModal({
         const updated = await onUpdate(editingItem.id, {
           task_kind: taskKind,
           text: cleanText,
+          text_styles: taskKind === "message" ? textStyles : [],
           attachment_path: cleanAttachment,
           snapshot_attachment: Boolean(cleanAttachment && snapshotAttachment),
           send_at_ts: parsedMs,
@@ -640,6 +728,84 @@ export function ScheduledMessagesModal({
         if (previousStatus !== "pending") {
           setFilterTab("pending");
         }
+      } else if (!isAiPrompt && recipientMode === "tag") {
+        const pickedTargets = tagMatchingThreads
+          .filter((th) => selectedTagThreadIds.includes(th.id))
+          .map((th) => ({
+            thread_id: th.id,
+            thread_title: th.title || th.id,
+            thread_kind: th.kind,
+          }));
+        if (pickedTargets.length === 0) {
+          setFeedback({
+            tone: "error",
+            text:
+              lang === "en"
+                ? "Please select at least 1 conversation from the tag."
+                : lang === "ko"
+                  ? "태그에서 최소 1개의 대화를 선택해 주세요."
+                  : "Vui lòng chọn ít nhất 1 cuộc hội thoại trong thẻ.",
+          });
+          return;
+        }
+        if (pickedTargets.length > 50) {
+          setFeedback({
+            tone: "error",
+            text:
+              lang === "en"
+                ? "Maximum 50 conversations per batch."
+                : lang === "ko"
+                  ? "한 번에 최대 50개 대화까지 가능합니다."
+                  : "Tối đa 50 cuộc hội thoại mỗi lượt để bảo vệ tài khoản.",
+          });
+          return;
+        }
+        const batchLabel = selectedTagFolder?.name || "Gửi theo thẻ";
+        if (onCreateBatch) {
+          await onCreateBatch({
+            targets: pickedTargets,
+            batch_label: batchLabel,
+            text: cleanText,
+            text_styles: textStyles,
+            attachment_path: cleanAttachment || undefined,
+            snapshot_attachment: Boolean(cleanAttachment && snapshotAttachment),
+            send_at_ts: parsedMs,
+            recurrence,
+            misfire_policy: misfirePolicy,
+            misfire_grace_secs: misfireGraceSecs,
+            stagger_min_secs: 3,
+            stagger_max_secs: 6,
+          });
+        } else {
+          for (let i = 0; i < pickedTargets.length; i += 1) {
+            const tgt = pickedTargets[i];
+            await onCreate({
+              thread_id: tgt.thread_id,
+              thread_title: tgt.thread_title,
+              thread_kind: tgt.thread_kind,
+              task_kind: "message",
+              text: cleanText.replace(/\{(?:tên|ten|name)\}/gi, tgt.thread_title),
+              text_styles: textStyles,
+              attachment_path: cleanAttachment || undefined,
+              snapshot_attachment: Boolean(cleanAttachment && snapshotAttachment),
+              send_at_ts: parsedMs + i * 4000,
+              recurrence,
+              misfire_policy: misfirePolicy,
+              misfire_grace_secs: misfireGraceSecs,
+            });
+          }
+        }
+        setFeedback({
+          tone: "ok",
+          text:
+            lang === "en"
+              ? `Scheduled for ${pickedTargets.length} chats (auto-staggered 3–6s).`
+              : lang === "ko"
+                ? `${pickedTargets.length}개 대화에 예약되었습니다 (3~6초 간격 자동 발송).`
+                : `Đã lên lịch cho ${pickedTargets.length} hội thoại (tự giãn cách 3–6 giây).`,
+        });
+        resetFormFields();
+        setFilterTab("pending");
       } else {
         await onCreate({
           thread_id: targetId,
@@ -647,6 +813,7 @@ export function ScheduledMessagesModal({
           thread_kind: targetKind,
           task_kind: taskKind,
           text: cleanText,
+          text_styles: taskKind === "message" ? textStyles : [],
           attachment_path: cleanAttachment || undefined,
           snapshot_attachment: Boolean(cleanAttachment && snapshotAttachment),
           send_at_ts: parsedMs,
@@ -731,13 +898,16 @@ export function ScheduledMessagesModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
-      onClick={requestCloseModal}
+      style={aiSetupOpen ? { display: "none" } : undefined}
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !composeView) requestCloseModal();
+      }}
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-label={t("navScheduledMessagesMenu")}
-        className="flex h-[86vh] max-h-[760px] w-full max-w-5xl flex-col overflow-hidden rounded-2xl shadow-2xl"
+        className="flex h-[88vh] max-h-[820px] w-full max-w-6xl flex-col overflow-hidden rounded-2xl shadow-2xl"
         style={{
           background: "var(--bg-panel-solid)",
           border: "1px solid var(--border-subtle)",
@@ -828,7 +998,7 @@ export function ScheduledMessagesModal({
                 e.preventDefault();
               }
             }}
-            className="flex flex-col gap-3.5 p-4 md:w-[390px] md:shrink-0 md:overflow-y-auto"
+            className="flex flex-col gap-3.5 p-4 md:w-[490px] md:shrink-0 md:overflow-y-auto"
             style={{
               background: "var(--bg-stage)",
               borderRight: "1px solid var(--border-subtle)",
@@ -957,11 +1127,11 @@ export function ScheduledMessagesModal({
                 )}
                 {!(taskKind === "ai_prompt" && noTargetForAi) && (
                   <>
-                <div className="grid grid-cols-2 gap-1.5 rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
+                <div className="grid grid-cols-3 gap-1.5 rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
                   <button
                     type="button"
                     onClick={() => setRecipientMode("thread")}
-                    className="rounded-lg px-2.5 py-1.5 text-xs font-medium transition"
+                    className="rounded-lg px-2 py-1.5 text-xs font-medium transition"
                     style={{
                       background: recipientMode === "thread" ? "var(--bg-active)" : "transparent",
                       color:
@@ -974,8 +1144,24 @@ export function ScheduledMessagesModal({
                   </button>
                   <button
                     type="button"
+                    disabled={taskKind === "ai_prompt"}
+                    onClick={() => setRecipientMode("tag")}
+                    className="inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition disabled:opacity-45"
+                    style={{
+                      background: recipientMode === "tag" ? "var(--bg-active)" : "transparent",
+                      color:
+                        recipientMode === "tag"
+                          ? "var(--text-on-active)"
+                          : "var(--text-secondary)",
+                    }}
+                  >
+                    <Tag className="h-3 w-3 shrink-0" />
+                    <span>{lang === "en" ? "By Tag" : lang === "ko" ? "태그별" : "Theo thẻ"}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setRecipientMode("manual")}
-                    className="rounded-lg px-2.5 py-1.5 text-xs font-medium transition"
+                    className="rounded-lg px-2 py-1.5 text-xs font-medium transition"
                     style={{
                       background: recipientMode === "manual" ? "var(--bg-active)" : "transparent",
                       color:
@@ -988,7 +1174,142 @@ export function ScheduledMessagesModal({
                   </button>
                 </div>
 
-                {recipientMode === "thread" ? (
+                {recipientMode === "tag" ? (
+                  <div className="space-y-2">
+                    {customFolders.length === 0 ? (
+                      <div
+                        className="rounded-xl px-3 py-3 text-xs"
+                        style={{
+                          background: "var(--bg-surface)",
+                          color: "var(--text-secondary)",
+                          border: "1px dashed var(--border-subtle)",
+                        }}
+                      >
+                        {lang === "en"
+                          ? "No chat tags available yet. Create tags in the sidebar first."
+                          : lang === "ko"
+                            ? "생성된 대화 태그가 없습니다. 사이드바에서 먼저 태그를 추가해 주세요."
+                            : "Chưa có thẻ hội thoại nào. Hãy tạo thẻ ở cột trái trước khi gửi hàng loạt."}
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex flex-wrap gap-1.5">
+                          {customFolders.map((cf) => {
+                            const active = cf.id === selectedTagId;
+                            return (
+                              <button
+                                key={cf.id}
+                                type="button"
+                                onClick={() => setSelectedTagId(cf.id)}
+                                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition"
+                                style={{
+                                  background: active ? "var(--accent)" : "var(--bg-surface)",
+                                  color: active ? "var(--text-on-accent)" : "var(--text-primary)",
+                                  border: `1px solid ${active ? "var(--accent)" : "var(--border-subtle)"}`,
+                                }}
+                              >
+                                <span
+                                  className="h-2 w-2 shrink-0 rounded-full"
+                                  style={{ background: active ? "#fff" : cf.color || "var(--accent)" }}
+                                />
+                                <span>{cf.name}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <div
+                          className="flex items-center justify-between gap-2 text-[11px]"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          <span>
+                            {lang === "en"
+                              ? `Selected ${selectedTagThreadIds.length}/${tagMatchingThreads.length} chats`
+                              : lang === "ko"
+                                ? `${selectedTagThreadIds.length}/${tagMatchingThreads.length}개 선택됨`
+                                : `Đã chọn ${selectedTagThreadIds.length}/${tagMatchingThreads.length} hội thoại`}
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedTagThreadIds(tagMatchingThreads.slice(0, 50).map((th) => th.id))
+                              }
+                              className="font-medium hover:underline"
+                              style={{ color: "var(--accent)" }}
+                            >
+                              {lang === "en" ? "All" : lang === "ko" ? "전체" : "Chọn hết"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedTagThreadIds([])}
+                              className="font-medium hover:underline"
+                            >
+                              {lang === "en" ? "Clear" : lang === "ko" ? "해제" : "Bỏ chọn"}
+                            </button>
+                          </div>
+                        </div>
+                        <div
+                          className="max-h-36 space-y-1 overflow-y-auto rounded-xl p-1.5"
+                          style={{
+                            background: "var(--bg-surface)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {tagMatchingThreads.map((th) => {
+                            const checked = selectedTagThreadIds.includes(th.id);
+                            return (
+                              <label
+                                key={th.id}
+                                className="hover-menu flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-xs"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    setSelectedTagThreadIds((prev) =>
+                                      prev.includes(th.id)
+                                        ? prev.filter((id) => id !== th.id)
+                                        : prev.length < 50
+                                          ? [...prev, th.id]
+                                          : prev,
+                                    )
+                                  }
+                                  className="h-3.5 w-3.5 accent-[var(--accent)]"
+                                />
+                                <span className="min-w-0 flex-1 truncate">{th.title || th.id}</span>
+                                <span
+                                  className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px]"
+                                  style={{ background: "var(--chip-bg)", color: "var(--text-secondary)" }}
+                                >
+                                  {getThreadKindLabel(th.kind)}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                        <div
+                          className="rounded-xl px-2.5 py-1.5 text-[11px]"
+                          style={{
+                            background:
+                              selectedTagThreadIds.length > 20
+                                ? "rgba(245, 158, 11, 0.14)"
+                                : "var(--accent-soft)",
+                            color:
+                              selectedTagThreadIds.length > 20
+                                ? "var(--status-warn-text)"
+                                : "var(--accent)",
+                          }}
+                        >
+                          {lang === "en"
+                            ? "Auto-staggered 3–6s between recipients to protect your account (max 50). Use {tên} for personalized names."
+                            : lang === "ko"
+                              ? "계정 보호를 위해 3~6초 간격으로 자동 발송됩니다 (최대 50명). {tên}으로 이름을 자동 치환할 수 있습니다."
+                              : "Tự giãn cách 3–6 giây mỗi người để an toàn tài khoản (tối đa 50). Có thể dùng {tên} để tự điền tên người nhận."}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                ) : recipientMode === "thread" ? (
                   <div className="space-y-1.5">
                     {selectedThread && (
                       <div
@@ -1168,22 +1489,37 @@ export function ScheduledMessagesModal({
                   {text.length}/4000
                 </span>
               </div>
-              <textarea
-                rows={4}
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-                placeholder={
-                  taskKind === "ai_prompt"
-                    ? t("schedAiPromptPlaceholder")
-                    : t("schedMessageTextPlaceholder")
-                }
-                className="w-full resize-y rounded-xl px-3 py-2 text-xs leading-relaxed outline-none"
-                style={{
-                  background: "var(--bg-surface)",
-                  border: "1px solid var(--border-subtle)",
-                  color: "var(--text-primary)",
-                }}
-              />
+              {taskKind === "message" ? (
+                <MiniRichTextEditor
+                  value={text}
+                  textStyles={textStyles}
+                  onChange={(nextText, nextStyles) => {
+                    setText(nextText);
+                    setTextStyles(nextStyles);
+                  }}
+                  placeholder={t("schedMessageTextPlaceholder")}
+                  rows={4}
+                  showVariableChip={recipientMode === "tag" && !editingItem}
+                  pickingAttachment={pickingAttachment}
+                  disabled={submitting}
+                  onAttachFile={() => void handlePickAttachment()}
+                  onOpenAiCompose={() => setComposeView("text")}
+                  onOpenCardStudio={() => setComposeView("card")}
+                />
+              ) : (
+                <textarea
+                  rows={4}
+                  value={text}
+                  onChange={(e) => setText(e.target.value)}
+                  placeholder={t("schedAiPromptPlaceholder")}
+                  className="w-full resize-y rounded-xl px-3 py-2 text-xs leading-relaxed outline-none"
+                  style={{
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                />
+              )}
             </div>
 
             <div className="space-y-1.5">
@@ -1540,7 +1876,97 @@ export function ScheduledMessagesModal({
                   </div>
                 </div>
               ) : (
-                filteredSchedules.map((item) => {
+                <>
+                {campaignEntries.some((e) => e.kind === "campaign") && (
+                  <div className="space-y-2">
+                    {campaignEntries
+                      .filter((e) => e.kind === "campaign")
+                      .map((camp) => {
+                        const expanded = Boolean(expandedBatchIds[camp.batchId]);
+                        const pct = Math.round(((camp.sentCount + camp.cancelledCount + camp.failedCount) / Math.max(1, camp.total)) * 100);
+                        return (
+                          <div
+                            key={camp.key}
+                            className="overflow-hidden rounded-xl"
+                            style={{
+                              background: "var(--bg-surface)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedBatchIds((prev) => ({
+                                    ...prev,
+                                    [camp.batchId]: !prev[camp.batchId],
+                                  }))
+                                }
+                                className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                              >
+                                {expanded ? (
+                                  <ChevronDown className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                                ) : (
+                                  <ChevronRight className="h-4 w-4 shrink-0" style={{ color: "var(--text-secondary)" }} />
+                                )}
+                                <Tag className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                                <span className="truncate text-xs font-semibold">{camp.batchLabel}</span>
+                                <span
+                                  className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                                  style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                                >
+                                  {camp.sentCount}/{camp.total}
+                                </span>
+                              </button>
+                              <div className="flex items-center gap-1.5">
+                                {onCancelBatch && camp.pendingCount > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void onCancelBatch(camp.batchId)}
+                                    className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
+                                    style={{ border: "1px solid var(--border-subtle)", color: "var(--status-warn-text)" }}
+                                  >
+                                    {lang === "en" ? "Cancel all" : lang === "ko" ? "전체 취소" : "Hủy lô"}
+                                  </button>
+                                )}
+                                {onDeleteBatch && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void onDeleteBatch(camp.batchId)}
+                                    className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
+                                    style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                                  >
+                                    {lang === "en" ? "Delete all" : lang === "ko" ? "전체 삭제" : "Xóa lô"}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <div className="h-1 w-full" style={{ background: "var(--chip-bg)" }}>
+                              <div className="h-full transition-all" style={{ width: `${pct}%`, background: "var(--accent)" }} />
+                            </div>
+                            {expanded && (
+                              <div className="divide-y px-3 py-1 text-[11px]" style={{ borderColor: "var(--border-subtle)" }}>
+                                {camp.items.map((sub) => (
+                                  <div key={sub.id} className="flex items-center justify-between gap-2 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                                    <span className="min-w-0 flex-1 truncate font-medium">{sub.thread_title || sub.thread_id}</span>
+                                    <span className="shrink-0 font-mono text-[10px]" style={{ color: "var(--text-secondary)" }}>
+                                      {formatLocalDateTime(sub.send_at_ts, false, locale)}
+                                    </span>
+                                    <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold" style={badgeStyle(getScheduleStatusTone(sub.status))}>
+                                      {getStatusLabel(sub.status)}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+                {filteredSchedules
+                  .filter((item) => !(item.batch_id || "").trim())
+                  .map((item) => {
                   const isBusy = busyRowId === item.id;
                   const canSendNow =
                     item.status === "pending" ||
@@ -1659,9 +2085,18 @@ export function ScheduledMessagesModal({
                           </div>
                         )}
                         {item.text.trim() ? (
-                          <div className="selectable-text wrap-anywhere whitespace-pre-wrap">
-                            {item.text}
-                          </div>
+                          item.text_styles && item.text_styles.length > 0 ? (
+                            <div
+                              className="selectable-text wrap-anywhere whitespace-pre-wrap"
+                              dangerouslySetInnerHTML={{
+                                __html: renderRichTextToHtml(item.text, item.text_styles),
+                              }}
+                            />
+                          ) : (
+                            <div className="selectable-text wrap-anywhere whitespace-pre-wrap">
+                              {item.text}
+                            </div>
+                          )
                         ) : !hasItemAttachment ? (
                           <div style={{ color: "var(--text-secondary)" }}>—</div>
                         ) : null}
@@ -1881,12 +2316,42 @@ export function ScheduledMessagesModal({
                       </div>
                     </div>
                   );
-                })
+                })}
+                </>
               )}
             </div>
           </div>
         </div>
       </div>
+      {composeView && (
+        <AiComposeModal
+          initialView={composeView}
+          initialPreset={initialPromptContext?.preset || "birthday"}
+          initialRecipientName={recipientMode === "thread"
+            ? selectedThread?.title || (selectedThreadId === initialThreadId ? initialPromptContext?.recipientName : "")
+            : recipientMode === "manual"
+              ? manualThreadTitle || (manualThreadId === initialThreadId ? initialPromptContext?.recipientName : "")
+              : ""}
+          action="schedule"
+          isLocked={isLocked || aiSetupOpen}
+          onClose={() => setComposeView(null)}
+          onOpenAiSetup={onOpenAiSetup}
+          onApply={(res) => {
+            setText(res.text);
+            setTextStyles(res.text_styles);
+          }}
+          onSubmitFile={async (file) => {
+            const token = ++cardRequest.current;
+            const b64 = await fileToBase64(file);
+            if (token !== cardRequest.current) return;
+            const saved = await bridge.scheduleSaveGeneratedMedia(file.name, b64);
+            if (token !== cardRequest.current) return;
+            setAttachmentPath(saved.path);
+            setAttachmentSizeBytes(saved.size);
+            setSnapshotAttachment(false);
+          }}
+        />
+      )}
     </div>
   );
 }

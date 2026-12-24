@@ -1,6 +1,11 @@
 import { useMemo } from "react";
 import { bridge } from "../bridge";
-import { parseReleaseNotes, type ReleaseNoteInline } from "../utils/releaseNotes";
+import { useI18n } from "../i18n";
+import {
+  parseReleaseNotes,
+  type ReleaseNoteBadgeKind,
+  type ReleaseNoteInline,
+} from "../utils/releaseNotes";
 
 interface Props {
   body: string | null | undefined;
@@ -55,7 +60,36 @@ function renderInlines(inlines: ReleaseNoteInline[]) {
   });
 }
 
+function badgePresentation(badge: ReleaseNoteBadgeKind, lang: string) {
+  if (badge === "new") {
+    return {
+      label: lang === "en" ? "New" : lang === "ko" ? "신규" : "Mới",
+      style: {
+        background: "var(--accent-soft)",
+        color: "var(--accent)",
+      },
+    };
+  }
+  if (badge === "improved") {
+    return {
+      label: lang === "en" ? "Improved" : lang === "ko" ? "개선" : "Cải tiến",
+      style: {
+        background: "rgba(34, 197, 94, 0.14)",
+        color: "var(--status-success-text)",
+      },
+    };
+  }
+  return {
+    label: lang === "en" ? "Fixed" : lang === "ko" ? "수정" : "Sửa lỗi",
+    style: {
+      background: "rgba(245, 158, 11, 0.16)",
+      color: "var(--status-warn-text)",
+    },
+  };
+}
+
 export function ReleaseNotesView({ body, emptyText }: Props) {
+  const { lang } = useI18n();
   const blocks = useMemo(() => parseReleaseNotes(body), [body]);
 
   if (blocks.length === 0) {
@@ -85,13 +119,23 @@ export function ReleaseNotesView({ body, emptyText }: Props) {
           );
         }
         if (block.kind === "bullet") {
+          const pill = block.badge ? badgePresentation(block.badge, lang) : null;
           return (
-            <div key={idx} className="flex items-start gap-2 pl-1">
-              <span
-                aria-hidden="true"
-                className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full"
-                style={{ background: "var(--accent)" }}
-              />
+            <div key={idx} className="flex items-start gap-2 pl-0.5">
+              {pill ? (
+                <span
+                  className="mt-0.5 inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none"
+                  style={pill.style}
+                >
+                  {pill.label}
+                </span>
+              ) : (
+                <span
+                  aria-hidden="true"
+                  className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full"
+                  style={{ background: "var(--accent)" }}
+                />
+              )}
               <span className="min-w-0 flex-1">{renderInlines(block.inlines)}</span>
             </div>
           );

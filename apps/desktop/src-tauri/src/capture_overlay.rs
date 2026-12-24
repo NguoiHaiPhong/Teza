@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -24,19 +25,83 @@ pub(crate) const CAPTURE_OVERLAY_LABEL: &str = "teza-capture-overlay";
 pub(crate) const CAPTURE_PIN_LABEL_PREFIX: &str = "teza-pin-";
 const MAX_PINNED_CAPTURES: usize = 12;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ActiveChatContextDto {
-    pub origin_window_label: String,
-    pub thread_id: String,
-    #[serde(default)]
-    pub thread_title: String,
-    #[serde(default)]
-    pub theme: String,
-    #[serde(default)]
-    pub authed: bool,
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureChatContext {
+    window_instance: String,
+    account_uid: Option<String>,
+    thread_id: Option<String>,
+    root_msg_id: Option<String>,
+    thread_title: String,
+    theme: String,
+}
+
+#[derive(Clone)]
+struct CaptureOrigin {
+    label: String,
+    epoch: u64,
+    chat: CaptureChatContext,
+}
+
+#[derive(Clone, Default, Serialize)]
+struct CaptureTarget {
+    target_window_label: String,
+    #[serde(skip)]
+    window_instance: Option<String>,
+    account_epoch: u64,
+    account_uid: Option<String>,
+    target_thread_id: Option<String>,
+    root_msg_id: Option<String>,
+}
+
+impl CaptureTarget {
+    fn snapshot(origin: Option<&CaptureOrigin>, epoch: u64, uid: Option<String>) -> Self {
+        let mut target = Self {
+            target_window_label: "main".into(),
+            account_epoch: epoch,
+            account_uid: uid,
+            ..Self::default()
+        };
+        if let Some(origin) = origin {
+            let chat = &origin.chat;
+            target.target_window_label = origin.label.clone();
+            target.window_instance = Some(chat.window_instance.clone());
+            if origin.epoch != epoch || chat.account_uid != target.account_uid {
+                target.account_uid = None;
+            }
+            if target.account_uid.is_some() && !chat.window_instance.is_empty() {
+                target.target_thread_id = chat.thread_id.clone().filter(|s| !s.trim().is_empty());
+                if target.target_thread_id.is_some() {
+                    target.root_msg_id = chat.root_msg_id.clone().filter(|s| !s.trim().is_empty());
+                }
+            }
+        }
+        target
+    }
+
+    fn for_action(mut self, action: &str) -> Self {
+        if action == "forward" {
+            self.target_window_label = "main".into();
+            self.window_instance = None;
+            self.target_thread_id = None;
+            self.root_msg_id = None;
+        }
+        self
+    }
+}
+
+async fn capture_account_uid(state: &AppState, epoch: u64) -> Option<String> {
+    let sess = state.account.session.lock().await;
+    let uid = sess.profile.uid.trim();
+    (sess.is_authenticated()
+        && !uid.is_empty()
+        && !state.passcode_locked.load(Ordering::SeqCst)
+        && state.account.current_epoch() == epoch)
+        .then(|| uid.to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(Default))]
 pub struct DesktopCaptureSessionDto {
     pub session_id: String,
     pub origin_window_label: String,
@@ -56,7 +121,7 @@ pub struct DesktopCaptureSessionDto {
     pub theme: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct CaptureOverlayCompletePayload {
     pub session_id: String,
     pub action: String,
@@ -70,19 +135,65 @@ pub struct CaptureOverlayCompletePayload {
     pub saved_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Serialize)]
 pub struct CaptureOverlayResultEvent {
-    pub session_id: String,
-    pub action: String,
-    pub target_thread_id: Option<String>,
-    pub file_path: Option<String>,
-    pub file_name: Option<String>,
-    pub size_bytes: Option<u64>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    pub caption: Option<String>,
-    pub ocr_text: Option<String>,
-    pub saved_path: Option<String>,
+    #[serde(flatten)]
+    target: CaptureTarget,
+    #[serde(flatten)]
+    payload: CaptureOverlayCompletePayload,
+}
+
+const MAX_CAPTURE_RESULTS: usize = 16;
+const CAPTURE_RESULT_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct CaptureResults(VecDeque<(Instant, CaptureOverlayResultEvent)>);
+
+impl CaptureResults {
+    fn push(&mut self, result: CaptureOverlayResultEvent) {
+        self.0.retain(|(at, _)| at.elapsed() < CAPTURE_RESULT_TTL);
+        if self.0.len() >= MAX_CAPTURE_RESULTS {
+            self.0.pop_front();
+        }
+        self.0.push_back((Instant::now(), result));
+    }
+
+    fn claim(
+        &mut self,
+        session_id: &str,
+        label: &str,
+        instance: &str,
+        epoch: u64,
+        uid: Option<&str>,
+    ) -> Option<CaptureOverlayResultEvent> {
+        let index = self.0.iter().position(|(_, result)| {
+            result.payload.session_id == session_id
+                && result.target.target_window_label == label
+                && result
+                    .target
+                    .window_instance
+                    .as_deref()
+                    .is_none_or(|id| id == instance)
+        })?;
+        let (created, result) = self.0.remove(index)?;
+        if created.elapsed() >= CAPTURE_RESULT_TTL {
+            return None;
+        }
+        let target = &result.target;
+        let same_account =
+            uid.is_some() && target.account_uid.as_deref() == uid && target.account_epoch == epoch;
+        let allowed = match result.payload.action.as_str() {
+            "send" | "attach" | "ocr_insert" => {
+                same_account
+                    && target.target_thread_id.is_some()
+                    && target.window_instance.is_some()
+            }
+            "forward" => same_account && label == "main",
+            "save" | "copy" | "pin" => true,
+            _ => false,
+        };
+        allowed.then_some(result)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -172,6 +283,7 @@ fn save_capture_hotkeys_config(
 
 struct ActiveCaptureSession {
     dto: DesktopCaptureSessionDto,
+    target: CaptureTarget,
     snapshot_path: PathBuf,
     hidden_window_labels: Vec<String>,
     origin_was_visible: bool,
@@ -180,6 +292,7 @@ struct ActiveCaptureSession {
 
 struct PinnedCaptureEntry {
     dto: PinnedCaptureDto,
+    forward_target: CaptureTarget,
     disk_path: PathBuf,
 }
 
@@ -187,8 +300,9 @@ pub struct CaptureOverlayController {
     seq: AtomicU64,
     idle_generation: AtomicU64,
     capturing: AtomicBool,
-    active_chat: StdMutex<Option<ActiveChatContextDto>>,
+    active_chat: StdMutex<Option<CaptureOrigin>>,
     active_session: StdMutex<Option<ActiveCaptureSession>>,
+    results: StdMutex<CaptureResults>,
     pinned: StdMutex<HashMap<String, PinnedCaptureEntry>>,
     hotkeys: StdMutex<Option<GlobalCaptureHotkeys>>,
     hotkey_status: StdMutex<CaptureHotkeysStatusDto>,
@@ -202,47 +316,40 @@ impl CaptureOverlayController {
             capturing: AtomicBool::new(false),
             active_chat: StdMutex::new(None),
             active_session: StdMutex::new(None),
+            results: StdMutex::new(CaptureResults::default()),
             pinned: StdMutex::new(HashMap::new()),
             hotkeys: StdMutex::new(None),
             hotkey_status: StdMutex::new(CaptureHotkeysStatusDto::default()),
         }
     }
 
-    pub fn update_active_chat_for_window(
-        &self,
-        window_label: String,
-        thread_id: String,
-        thread_title: String,
-        theme: String,
-        authed: bool,
-    ) {
-        if let Ok(mut guard) = self.active_chat.lock() {
-            if thread_id.is_empty() {
-                let owned_by_other = guard.as_ref().is_some_and(|c| {
-                    c.origin_window_label != window_label && !c.thread_id.trim().is_empty()
-                });
-                if !owned_by_other {
-                    *guard = Some(ActiveChatContextDto {
-                        origin_window_label: window_label,
-                        thread_id: String::new(),
-                        thread_title: String::new(),
-                        theme,
-                        authed,
-                    });
-                } else if let Some(existing) = guard.as_mut() {
-                    existing.authed = authed;
-                    existing.theme = theme;
-                }
-            } else {
-                *guard = Some(ActiveChatContextDto {
-                    origin_window_label: window_label,
-                    thread_id,
-                    thread_title,
-                    theme,
-                    authed,
-                });
-            }
+    fn take_session(&self, id: &str) -> Result<Option<ActiveCaptureSession>, String> {
+        let mut active = self
+            .active_session
+            .lock()
+            .map_err(|_| "Lỗi khóa phiên chụp".to_string())?;
+        Ok(active.take_if(|s| s.dto.session_id == id))
+    }
+
+    fn publish_result(&self, app: &AppHandle, result: CaptureOverlayResultEvent) {
+        let label = result.target.target_window_label.clone();
+        if app.get_webview_window(&label).is_none() {
+            return;
         }
+        let notice = serde_json::json!({
+            "session_id": result.payload.session_id,
+            "target_window_label": label,
+        });
+        let Ok(mut results) = self.results.lock() else {
+            return;
+        };
+        results.push(result);
+        drop(results);
+        let _ = app.emit_to(
+            tauri::EventTarget::webview_window(label),
+            "teza://capture-result",
+            notice,
+        );
     }
 
     pub fn install_global_hotkeys(&self, app: AppHandle, data_root: &std::path::Path) {
@@ -347,15 +454,8 @@ impl CaptureOverlayController {
                 let app_clone = app_cb.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Some(st) = app_clone.try_state::<AppState>() {
-                        let _ = start_capture_session_internal(
-                            &app_clone,
-                            &st,
-                            None,
-                            hide_window,
-                            None,
-                            None,
-                        )
-                        .await;
+                        let _ = start_capture_session_internal(&app_clone, &st, None, hide_window)
+                            .await;
                     }
                 });
             });
@@ -393,6 +493,9 @@ impl CaptureOverlayController {
             if let Some(sess) = guard.take() {
                 let _ = std::fs::remove_file(&sess.snapshot_path);
             }
+        }
+        if let Ok(mut results) = self.results.lock() {
+            results.0.clear();
         }
         self.capturing.store(false, Ordering::SeqCst);
         if let Some(win) = app.get_webview_window(CAPTURE_OVERLAY_LABEL) {
@@ -444,10 +547,24 @@ fn build_overlay_webview_window(app: &AppHandle) -> Result<WebviewWindow, String
     built.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
+            let Some(session_id) = app_handle.try_state::<AppState>().and_then(|st| {
+                let active = st.capture_overlay.active_session.lock().ok()?;
+                active.as_ref().map(|sess| sess.dto.session_id.clone())
+            }) else {
+                return;
+            };
             let app_clone = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 if let Some(st) = app_clone.try_state::<AppState>() {
-                    let _ = cancel_active_capture_if_any(&app_clone, &st);
+                    let _ = finish_capture_session(
+                        &app_clone,
+                        &st,
+                        CaptureOverlayCompletePayload {
+                            session_id,
+                            action: "cancel".into(),
+                            ..Default::default()
+                        },
+                    );
                 }
             });
         }
@@ -466,47 +583,6 @@ fn collect_window_hwnd_usize(win: &WebviewWindow) -> Option<usize> {
         let _ = win;
         None
     }
-}
-
-fn cancel_active_capture_if_any(app: &AppHandle, state: &AppState) -> Result<(), String> {
-    let taken = state
-        .capture_overlay
-        .active_session
-        .lock()
-        .map_err(|_| "Lỗi khóa phiên chụp".to_string())?
-        .take();
-    state
-        .capture_overlay
-        .capturing
-        .store(false, Ordering::SeqCst);
-
-    if let Some(overlay) = app.get_webview_window(CAPTURE_OVERLAY_LABEL) {
-        let _ = app.emit_to(CAPTURE_OVERLAY_LABEL, "teza://capture-clear", ());
-        let _ = overlay.hide();
-    }
-
-    if let Some(sess) = taken {
-        let _ = std::fs::remove_file(&sess.snapshot_path);
-        restore_hidden_windows(app, &sess.hidden_window_labels, &sess.dto.origin_window_label, sess.origin_was_visible);
-        let _ = app.emit_to(
-            &sess.dto.origin_window_label,
-            "teza://capture-result",
-            CaptureOverlayResultEvent {
-                session_id: sess.dto.session_id,
-                action: "cancel".into(),
-                target_thread_id: sess.dto.target_thread_id,
-                file_path: None,
-                file_name: None,
-                size_bytes: None,
-                width: None,
-                height: None,
-                caption: None,
-                ocr_text: None,
-                saved_path: None,
-            },
-        );
-    }
-    Ok(())
 }
 
 fn restore_hidden_windows(
@@ -541,49 +617,30 @@ fn restore_hidden_windows(
     }
 }
 
-pub(crate) async fn start_capture_session_internal(
+async fn start_capture_session_internal(
     app: &AppHandle,
     state: &AppState,
-    explicit_origin: Option<String>,
+    explicit_origin: Option<CaptureOrigin>,
     hide_window: bool,
-    explicit_thread_id: Option<String>,
-    explicit_theme: Option<String>,
-) -> Result<DesktopCaptureSessionDto, String> {
+) -> Result<Option<DesktopCaptureSessionDto>, String> {
     if state
         .capture_overlay
         .capturing
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        if let Ok(guard) = state.capture_overlay.active_session.lock() {
-            if let Some(ref active) = *guard {
-                if let Some(ov) = app.get_webview_window(CAPTURE_OVERLAY_LABEL) {
-                    screenshot::position_overlay_window_physical(
-                        collect_window_hwnd_usize(&ov),
-                        active.dto.vx,
-                        active.dto.vy,
-                        active.dto.vw as i32,
-                        active.dto.vh as i32,
-                    );
-                }
-                return Ok(active.dto.clone());
-            }
-        }
-        state.capture_overlay.capturing.store(false, Ordering::SeqCst);
+        return Ok(None);
     }
 
-    let result = start_capture_session_inner(
-        app,
-        state,
-        explicit_origin,
-        hide_window,
-        explicit_thread_id,
-        explicit_theme,
-    )
-    .await;
+    let result = start_capture_session_inner(app, state, explicit_origin, hide_window)
+        .await
+        .map(Some);
 
     if result.is_err() {
-        state.capture_overlay.capturing.store(false, Ordering::SeqCst);
+        state
+            .capture_overlay
+            .capturing
+            .store(false, Ordering::SeqCst);
     }
     result
 }
@@ -591,54 +648,33 @@ pub(crate) async fn start_capture_session_internal(
 async fn start_capture_session_inner(
     app: &AppHandle,
     state: &AppState,
-    explicit_origin: Option<String>,
+    explicit_origin: Option<CaptureOrigin>,
     hide_window: bool,
-    explicit_thread_id: Option<String>,
-    explicit_theme: Option<String>,
 ) -> Result<DesktopCaptureSessionDto, String> {
-    let tracked_chat = state
-        .capture_overlay
-        .active_chat
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
-
-    let origin_window_label = explicit_origin
-        .or_else(|| tracked_chat.as_ref().map(|c| c.origin_window_label.clone()))
-        .unwrap_or_else(|| "main".to_string());
-
-    let is_passcode_locked = state.passcode_locked.load(Ordering::SeqCst);
-    let target_thread_id = if is_passcode_locked {
-        None
-    } else {
-        explicit_thread_id
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                tracked_chat
-                    .as_ref()
-                    .map(|c| c.thread_id.clone())
-                    .filter(|s| !s.trim().is_empty())
-            })
-    };
-    let target_thread_title = if target_thread_id.is_some() {
-        tracked_chat
-            .as_ref()
-            .map(|c| c.thread_title.clone())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let can_send_to_chat = target_thread_id.is_some() && !is_passcode_locked;
-    let is_authed = tracked_chat.as_ref().is_some_and(|c| c.authed) || can_send_to_chat;
-    let can_forward_to_chat = is_authed && !is_passcode_locked;
-    let theme = explicit_theme
+    let origin = explicit_origin.or_else(|| {
+        let tracked = state.capture_overlay.active_chat.lock().ok()?.clone()?;
+        let window = app.get_webview_window(&tracked.label)?;
+        (window.is_visible().unwrap_or(false)
+            && !window.is_minimized().unwrap_or(true)
+            && window.is_focused().unwrap_or(false))
+        .then_some(tracked)
+    });
+    let epoch = state.account.current_epoch();
+    let uid = capture_account_uid(state, epoch).await;
+    let target = CaptureTarget::snapshot(origin.as_ref(), epoch, uid);
+    let origin_window_label = target.target_window_label.clone();
+    let target_thread_id = target.target_thread_id.clone();
+    let can_send_to_chat = target_thread_id.is_some();
+    let can_forward_to_chat = target.account_uid.is_some();
+    let target_thread_title = origin
+        .as_ref()
+        .filter(|_| can_send_to_chat)
+        .map(|o| o.chat.thread_title.clone())
+        .unwrap_or_default();
+    let theme = origin
+        .as_ref()
+        .map(|o| o.chat.theme.clone())
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            tracked_chat
-                .as_ref()
-                .map(|c| c.theme.clone())
-                .filter(|s| !s.trim().is_empty())
-        })
         .unwrap_or_else(|| "zalo-light".to_string());
 
     state
@@ -730,6 +766,7 @@ async fn start_capture_session_inner(
             let _ = std::fs::remove_file(&prev.snapshot_path);
         }
         *guard = Some(ActiveCaptureSession {
+            target,
             dto: dto.clone(),
             snapshot_path: snap.image_path,
             hidden_window_labels,
@@ -818,26 +855,21 @@ pub(crate) async fn capture_overlay_ready(
 pub(crate) async fn capture_set_active_chat(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
-    thread_id: Option<String>,
-    thread_title: Option<String>,
-    theme: Option<String>,
-    authed: Option<bool>,
+    context: CaptureChatContext,
 ) -> Result<(), String> {
-    let label = window.label().to_string();
-    let tid = thread_id.unwrap_or_default().trim().to_string();
-    let resolved_theme = theme
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "zalo-light".to_string());
-    let is_authed = authed.unwrap_or(!tid.is_empty());
-
-    state.capture_overlay.update_active_chat_for_window(
-        label,
-        tid,
-        thread_title.unwrap_or_default(),
-        resolved_theme,
-        is_authed,
-    );
+    if !is_capture_hideable_window(window.label()) || !window.is_focused().unwrap_or(false) {
+        return Ok(());
+    }
+    let mut active = state
+        .capture_overlay
+        .active_chat
+        .lock()
+        .map_err(|e| e.to_string())?;
+    *active = Some(CaptureOrigin {
+        label: window.label().to_owned(),
+        epoch: state.account.current_epoch(),
+        chat: context,
+    });
     Ok(())
 }
 
@@ -847,18 +879,40 @@ pub(crate) async fn capture_overlay_start(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     hide_window: Option<bool>,
-    thread_id: Option<String>,
-    theme: Option<String>,
-) -> Result<DesktopCaptureSessionDto, String> {
-    start_capture_session_internal(
-        &app,
-        &state,
-        Some(window.label().to_string()),
-        hide_window.unwrap_or(true),
-        thread_id,
-        theme,
-    )
-    .await
+    context: CaptureChatContext,
+) -> Result<Option<DesktopCaptureSessionDto>, String> {
+    if !is_capture_hideable_window(window.label()) {
+        return Err("Cửa sổ chụp không hợp lệ".into());
+    }
+    let origin = CaptureOrigin {
+        label: window.label().to_owned(),
+        epoch: state.account.current_epoch(),
+        chat: context,
+    };
+    start_capture_session_internal(&app, &state, Some(origin), hide_window.unwrap_or(true)).await
+}
+
+#[tauri::command]
+pub(crate) async fn capture_overlay_claim_result(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: String,
+    window_instance: String,
+) -> Result<Option<CaptureOverlayResultEvent>, String> {
+    let epoch = state.account.current_epoch();
+    let uid = capture_account_uid(&state, epoch).await;
+    let mut results = state
+        .capture_overlay
+        .results
+        .lock()
+        .map_err(|e| e.to_string())?;
+    Ok(results.claim(
+        &session_id,
+        window.label(),
+        &window_instance,
+        epoch,
+        uid.as_deref(),
+    ))
 }
 
 #[tauri::command]
@@ -877,49 +931,36 @@ pub(crate) async fn capture_overlay_get_session(
 pub(crate) async fn capture_overlay_complete(
     app: AppHandle,
     state: State<'_, AppState>,
+    window: WebviewWindow,
     payload: CaptureOverlayCompletePayload,
 ) -> Result<(), String> {
-    let taken = {
-        let mut guard = state
-            .capture_overlay
-            .active_session
-            .lock()
-            .map_err(|_| "Lỗi khóa phiên chụp".to_string())?;
-        match guard.as_ref() {
-            Some(s)
-                if s.dto.session_id == payload.session_id
-                    || (payload.session_id.is_empty() && payload.action == "cancel") =>
-            {
-                guard.take()
-            }
-            _ => None,
-        }
+    if window.label() != CAPTURE_OVERLAY_LABEL {
+        return Err("Cửa sổ chụp không hợp lệ".into());
+    }
+    finish_capture_session(&app, &state, payload)
+}
+
+fn finish_capture_session(
+    app: &AppHandle,
+    state: &AppState,
+    payload: CaptureOverlayCompletePayload,
+) -> Result<(), String> {
+    let Some(sess) = state.capture_overlay.take_session(&payload.session_id)? else {
+        return Ok(());
     };
-    state
-        .capture_overlay
-        .capturing
-        .store(false, Ordering::SeqCst);
 
     if let Some(ov) = app.get_webview_window(CAPTURE_OVERLAY_LABEL) {
         let _ = app.emit_to(CAPTURE_OVERLAY_LABEL, "teza://capture-clear", ());
         let _ = ov.hide();
     }
 
-    let Some(sess) = taken else {
-        return Ok(());
-    };
     let _ = std::fs::remove_file(&sess.snapshot_path);
 
     let wants_chat_focus = matches!(
         payload.action.as_str(),
         "attach" | "send" | "ocr_insert" | "forward"
     );
-    let target_window_label = if payload.action == "forward" && app.get_webview_window("main").is_some()
-    {
-        "main".to_string()
-    } else {
-        sess.dto.origin_window_label.clone()
-    };
+    let target = sess.target.for_action(&payload.action);
     let should_focus_origin = if payload.action == "pin" {
         false
     } else {
@@ -927,29 +968,21 @@ pub(crate) async fn capture_overlay_complete(
     };
 
     restore_hidden_windows(
-        &app,
+        app,
         &sess.hidden_window_labels,
-        &target_window_label,
+        &target.target_window_label,
         should_focus_origin,
     );
 
-    let _ = app.emit_to(
-        &target_window_label,
-        "teza://capture-result",
-        CaptureOverlayResultEvent {
-            session_id: sess.dto.session_id,
-            action: payload.action,
-            target_thread_id: sess.dto.target_thread_id,
-            file_path: payload.file_path,
-            file_name: payload.file_name,
-            size_bytes: payload.size_bytes,
-            width: payload.width,
-            height: payload.height,
-            caption: payload.caption,
-            ocr_text: payload.ocr_text,
-            saved_path: payload.saved_path,
-        },
-    );
+    if payload.action != "cancel" {
+        state
+            .capture_overlay
+            .publish_result(app, CaptureOverlayResultEvent { target, payload });
+    }
+    state
+        .capture_overlay
+        .capturing
+        .store(false, Ordering::SeqCst);
 
     Ok(())
 }
@@ -1242,9 +1275,21 @@ pub(crate) async fn capture_ocr_rgba(
 #[tauri::command]
 pub(crate) async fn capture_pin_rgba(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<PinnedCaptureDto, String> {
+    if window.label() != CAPTURE_OVERLAY_LABEL {
+        return Err("Cửa sổ chụp không hợp lệ".into());
+    }
+    let forward_target = state
+        .capture_overlay
+        .active_session
+        .lock()
+        .map_err(|_| "Lỗi khóa phiên chụp".to_string())?
+        .as_ref()
+        .map(|sess| sess.target.clone().for_action("forward"))
+        .ok_or_else(|| "Phiên chụp đã kết thúc".to_string())?;
     let (width, height, bytes) = parse_rgba_request(&request)?;
     let screen_x = request
         .headers()
@@ -1316,6 +1361,7 @@ pub(crate) async fn capture_pin_rgba(
             pin_id.clone(),
             PinnedCaptureEntry {
                 dto: dto.clone(),
+                forward_target,
                 disk_path: disk_path.clone(),
             },
         );
@@ -1440,11 +1486,29 @@ pub(crate) async fn capture_set_hotkeys(
 #[tauri::command]
 pub(crate) async fn capture_pin_forward(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
     if state.passcode_locked.load(Ordering::SeqCst) {
         return Err("Ứng dụng đang khóa mật mã".to_string());
+    }
+    let pin_id = window
+        .label()
+        .strip_prefix(CAPTURE_PIN_LABEL_PREFIX)
+        .ok_or_else(|| "Cửa sổ ghim ảnh không hợp lệ".to_string())?;
+    let target = state
+        .capture_overlay
+        .pinned
+        .lock()
+        .map_err(|_| "Lỗi khóa danh sách ghim ảnh".to_string())?
+        .get(pin_id)
+        .map(|entry| entry.forward_target.clone())
+        .ok_or_else(|| "Ảnh ghim đã đóng".to_string())?;
+    if target.account_uid.is_none()
+        || capture_account_uid(&state, target.account_epoch).await != target.account_uid
+    {
+        return Err("Phiên đăng nhập đã thay đổi, không thể chuyển tiếp ảnh ghim.".into());
     }
     let (width, height, bytes) = parse_rgba_request(&request)?;
     let capture_dir = state.paths.root.join("tmp_captures");
@@ -1463,22 +1527,178 @@ pub(crate) async fn capture_pin_forward(
 
     restore_hidden_windows(&app, &[], "main", true);
     let seq = state.capture_overlay.seq.fetch_add(1, Ordering::Relaxed);
-    let _ = app.emit_to(
-        "main",
-        "teza://capture-result",
+    state.capture_overlay.publish_result(
+        &app,
         CaptureOverlayResultEvent {
-            session_id: format!("pin_fwd_{seq}"),
-            action: "forward".to_string(),
-            target_thread_id: None,
-            file_path: Some(display_path),
-            file_name: Some(file_name),
-            size_bytes: Some(size_bytes),
-            width: Some(eff_w),
-            height: Some(eff_h),
-            caption: None,
-            ocr_text: None,
-            saved_path: None,
+            target,
+            payload: CaptureOverlayCompletePayload {
+                session_id: format!("pin_fwd_{seq}"),
+                action: "forward".to_string(),
+                file_path: Some(display_path),
+                file_name: Some(file_name),
+                size_bytes: Some(size_bytes),
+                width: Some(eff_w),
+                height: Some(eff_h),
+                ..Default::default()
+            },
         },
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod capture_routing_tests {
+    use super::*;
+
+    fn origin(label: &str) -> CaptureOrigin {
+        CaptureOrigin {
+            label: label.into(),
+            epoch: 7,
+            chat: CaptureChatContext {
+                account_uid: Some("me".into()),
+                thread_id: Some("chat-a".into()),
+                root_msg_id: Some("reply-1".into()),
+                window_instance: "first".into(),
+                thread_title: "A".into(),
+                theme: "dark".into(),
+            },
+        }
+    }
+
+    fn result(owner: &CaptureOrigin, action: &str) -> CaptureOverlayResultEvent {
+        CaptureOverlayResultEvent {
+            target: CaptureTarget::snapshot(Some(owner), 7, Some("me".into())).for_action(action),
+            payload: CaptureOverlayCompletePayload {
+                session_id: "cap_1".into(),
+                action: action.into(),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn stale_cancel_and_duplicate_completion_leave_new_session_alone() {
+        let controller = CaptureOverlayController::new();
+        *controller.active_session.lock().unwrap() = Some(ActiveCaptureSession {
+            dto: DesktopCaptureSessionDto {
+                session_id: "cap_2".into(),
+                ..Default::default()
+            },
+            target: CaptureTarget::default(),
+            snapshot_path: PathBuf::new(),
+            hidden_window_labels: Vec::new(),
+            origin_was_visible: false,
+            revealed: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(controller.take_session("").unwrap().is_none());
+        assert!(controller.take_session("cap_1").unwrap().is_none());
+        assert!(controller.take_session("cap_2").unwrap().is_some());
+        assert!(controller.take_session("cap_2").unwrap().is_none());
+    }
+
+    #[test]
+    fn only_original_window_can_send_once_even_after_chat_change() {
+        for windows in [1, 2, 4] {
+            let labels = ["main", "chat-popout-a", "chat-popout-b", "chat-popout-c"];
+            for label in &labels[..windows] {
+                let mut owner = origin(label);
+                let mut queue = CaptureResults::default();
+                queue.push(result(&owner, "send"));
+                owner.chat.thread_id = Some("other".into());
+                owner.chat.root_msg_id = None;
+                assert!(queue
+                    .claim("cap_1", label, "reopened", 7, Some("me"))
+                    .is_none());
+                let mut sends = 0;
+                for candidate in labels[..windows].iter().cycle().take(2 * windows) {
+                    if let Some(event) = queue.claim("cap_1", candidate, "first", 7, Some("me")) {
+                        assert_eq!(candidate, label);
+                        assert_eq!(event.target.target_thread_id.as_deref(), Some("chat-a"));
+                        assert_eq!(event.target.root_msg_id.as_deref(), Some("reply-1"));
+                        sends += 1;
+                    }
+                }
+                assert_eq!(sends, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn invalidated_or_cancelled_sessions_never_send() {
+        let mut queue = CaptureResults::default();
+        let owner = origin("main");
+        for (action, epoch, uid) in [
+            ("send", 8, Some("me")),
+            ("send", 7, None),
+            ("attach", 7, Some("other")),
+            ("forward", 8, Some("me")),
+            ("cancel", 7, Some("me")),
+        ] {
+            queue.push(result(&owner, action));
+            assert!(queue.claim("cap_1", "main", "first", epoch, uid).is_none());
+            assert!(queue
+                .claim("cap_1", "main", "first", 7, Some("me"))
+                .is_none());
+        }
+        assert!(CaptureTarget::snapshot(Some(&owner), 8, Some("me".into()))
+            .target_thread_id
+            .is_none());
+        queue.push(result(&owner, "send"));
+        queue.0[0].0 -= CAPTURE_RESULT_TTL;
+        assert!(queue
+            .claim("cap_1", "main", "first", 7, Some("me"))
+            .is_none());
+    }
+
+    #[test]
+    fn unfocused_global_capture_and_empty_explicit_target_cannot_send() {
+        let mut owner = origin("main");
+        owner.chat.thread_id = None;
+        for origin in [None, Some(&owner)] {
+            let target = CaptureTarget::snapshot(origin, 7, Some("me".into()));
+            assert!(target.account_uid.is_some());
+            assert!(target.target_thread_id.is_none() && target.root_msg_id.is_none());
+            let mut queue = CaptureResults::default();
+            queue.push(CaptureOverlayResultEvent {
+                target,
+                payload: result(&owner, "send").payload,
+            });
+            assert!(queue
+                .claim("cap_1", "main", "first", 7, Some("me"))
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn pending_claims_are_bounded_without_blocking_new_captures() {
+        let mut queue = CaptureResults::default();
+        for i in 0..=MAX_CAPTURE_RESULTS {
+            let mut event = result(&origin("main"), "send");
+            event.payload.session_id = format!("cap_{i}");
+            queue.push(event);
+        }
+        assert_eq!(queue.0.len(), MAX_CAPTURE_RESULTS);
+        assert!(queue
+            .claim("cap_0", "main", "first", 7, Some("me"))
+            .is_none());
+        assert!(queue
+            .claim("cap_1", "main", "first", 7, Some("me"))
+            .is_some());
+        assert!(queue
+            .claim("cap_2", "main", "first", 7, Some("me"))
+            .is_some());
+    }
+
+    #[test]
+    fn intentional_forward_uses_main_window_without_auto_send_target() {
+        let mut queue = CaptureResults::default();
+        queue.push(result(&origin("chat-popout-a"), "forward"));
+        assert!(queue
+            .claim("cap_1", "chat-popout-a", "first", 7, Some("me"))
+            .is_none());
+        let event = queue
+            .claim("cap_1", "main", "main-instance", 7, Some("me"))
+            .unwrap();
+        assert!(event.target.target_thread_id.is_none() && event.target.root_msg_id.is_none());
+    }
 }

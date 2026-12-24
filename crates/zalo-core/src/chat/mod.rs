@@ -62,6 +62,8 @@ pub struct ThreadDto {
     pub is_low_priority: bool,
     #[serde(default)]
     pub ttl_ms: i64,
+    #[serde(default)]
+    pub birthday_sdob: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

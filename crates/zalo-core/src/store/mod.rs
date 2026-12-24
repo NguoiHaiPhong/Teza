@@ -40,7 +40,7 @@ use crate::dpapi;
 use crate::translate::TranslationResult;
 
 pub use ai::{AiSessionDto, AiStoredMessageDto};
-pub use fts::FtsWarmupStatus;
+pub use fts::{FtsWarmupStatus, ThreadSearchHit};
 pub use messages::is_synthetic_reminder_msg_id;
 pub use gdrive::{
     CloudMediaBreakdown, GDriveCloudItemDto, GDriveThreadUsageDto, HistoryCloudMediaRecord,
@@ -73,9 +73,10 @@ pub use miniapps::{
 };
 pub use schedules::{
     compute_next_occurrence_in_tz, compute_next_occurrence_ts,
-    compute_next_occurrence_ts_with_anchor, NewScheduledMessageInput, ScheduledMessageDto,
-    UpdateScheduledMessageInput,
+    compute_next_occurrence_ts_with_anchor, expand_schedule_recipient_template,
+    NewScheduledMessageInput, ScheduledMessageDto, UpdateScheduledMessageInput,
 };
+pub use threads::ContactBirthdayNoteDto;
 
 use crypto::{
     ai_msg_aad, ai_session_aad, api_audit_aad, api_idem_aad, folder_aad, message_media_aad,
@@ -611,6 +612,24 @@ impl MessageStoreReader {
                 query,
                 limit,
                 exclude_recalled,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_thread_hits(
+        &self,
+        thread_id: &str,
+        query: &str,
+        sender_id: Option<&str>,
+        from_ts: Option<i64>,
+        to_ts: Option<i64>,
+        min_urgency: Option<u8>,
+        limit: usize,
+    ) -> Result<Vec<ThreadSearchHit>> {
+        self.with_search_conn(|conn| {
+            MessageStore::search_thread_hits_with_conn(
+                conn, &self.cipher, thread_id, query, sender_id, from_ts, to_ts, min_urgency, limit,
             )
         })
     }

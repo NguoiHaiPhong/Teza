@@ -4074,6 +4074,402 @@ pub async fn run_antigravity_headless(
     }
 }
 
+#[path = "meme_artifact.rs"]
+mod meme_artifact;
+
+const MEME_ACP_ARGS: &[&str] = &[
+    "acp",
+    "--process-per-session",
+    "--disable-telemetry",
+    "--sandbox",
+];
+const MEME_PROMPT_ID: u64 = 4;
+const MEME_REPLY_BYTES: usize = 16 * 1024;
+
+#[derive(Default)]
+struct MemeGeneration {
+    reference: Option<String>,
+    call: Option<(String, Value)>,
+    completed: bool,
+}
+
+fn is_meme_session_uuid(id: &str) -> bool {
+    id.len() == 36 && id.bytes().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    }) && id != "00000000-0000-0000-0000-000000000000"
+}
+
+fn create_meme_reference(cwd: &Path, png: &[u8]) -> Result<(String, std::fs::File)> {
+    let path = cwd.join("reviewed_input.png");
+    let name = path.to_str().filter(|s| {
+        path.is_absolute() && !s.starts_with("\\\\") && !s.starts_with("//")
+            && !s.contains(['@', '`', '$', '"', '<', '>']) && !s.chars().any(char::is_control)
+    }).ok_or_else(|| anyhow!("MEME_IMAGE_INPUT"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(|_| anyhow!("MEME_IMAGE_INPUT"))?;
+    std::io::Write::write_all(&mut file, png).map_err(|_| anyhow!("MEME_IMAGE_INPUT"))?;
+    Ok((name.to_owned(), file))
+}
+
+impl MemeGeneration {
+    fn permits_description(description: &str) -> bool {
+        let lower = description.to_ascii_lowercase();
+        !lower.contains(['@', '$', '\\', '/'])
+            && !["file:", "data:", "http:", "https:", "www.", ".jpg", ".jpeg", ".png", ".webp"]
+                .iter().any(|s| lower.contains(*s))
+    }
+
+    fn permits_prompt(&self, prompt: &str) -> bool {
+        let Some(reference) = &self.reference else {
+            return Self::permits_description(prompt);
+        };
+        let text = prompt.replace('\\', "/");
+        let path = reference.replace('\\', "/");
+        let Some((before, after)) = text.split_once(&path) else { return false; };
+        if before.ends_with(|c: char| !c.is_whitespace() && !"\"'`(:[".contains(c))
+            || after.starts_with(|c: char| !c.is_whitespace() && !"\"'`).,;]".contains(c))
+            || after.strip_prefix('.').is_some_and(|s| s.starts_with(|c: char| !c.is_whitespace()))
+        {
+            return false;
+        }
+        Self::permits_description(before) && Self::permits_description(after)
+    }
+
+    fn tool(&mut self, update: &Value) -> Result<()> {
+        let raw = &update["rawInput"];
+        let call = update["toolCallId"].as_str().filter(|s| !s.trim().is_empty() && s.len() <= 256)
+            .ok_or_else(|| anyhow!("MEME_CLI_PERMISSION"))?;
+        if self.completed || update["name"] != "invoke_subagent" || raw["TypeName"] != "image-generator"
+            || raw.as_object().map(|m| m.len()) != Some(3)
+            || !raw["Role"].as_str().is_some_and(Self::permits_description)
+            || (!update["args"].is_null() && update["args"] != *raw)
+            || !raw["Prompt"].as_str().is_some_and(|p| !p.trim().is_empty() && self.permits_prompt(p))
+        {
+            bail!("MEME_CLI_PERMISSION");
+        }
+        let same_call = self.call.as_ref().is_some_and(|(id, input)| id == call && input == raw);
+        match (update["sessionUpdate"].as_str(), update["status"].as_str()) {
+            (Some("tool_call"), Some("in_progress")) if self.call.is_none() => {
+                self.call = Some((call.to_owned(), raw.clone()));
+            }
+            (Some("tool_call_update"), Some("completed")) if same_call => {
+                self.completed = true;
+            }
+            (Some("tool_call_update"), Some("failed")) if same_call => {
+                bail!("MEME_IMAGE_UNAVAILABLE");
+            }
+            _ => bail!("MEME_CLI_PERMISSION"),
+        }
+        Ok(())
+    }
+}
+
+struct MemeAcp<'a, R, W> {
+    reader: AgyLineReader<R>,
+    writer: Arc<AsyncMutex<W>>,
+    cancel: &'a AiCancelToken,
+    session: String,
+    reply: String,
+    received: usize,
+    generation: Option<MemeGeneration>,
+}
+
+impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> MemeAcp<'a, R, W> {
+    fn new(reader: R, writer: W, cancel: &'a AiCancelToken) -> Self {
+        Self {
+            reader: AgyLineReader::new(reader, 256 * 1024),
+            writer: Arc::new(AsyncMutex::new(writer)),
+            cancel,
+            session: String::new(),
+            reply: String::new(),
+            received: 0,
+            generation: None,
+        }
+    }
+
+    async fn rpc(&mut self, id: u64, request: String) -> Result<Value> {
+        write_agy_line_with_timeout(
+            &self.writer, &request, AGY_STDIN_WRITE_TIMEOUT, Some(self.cancel), None,
+        )
+        .await
+        .map_err(|_| anyhow!("MEME_CLI_REPLY"))?;
+        loop {
+            if self.cancel.is_cancelled() {
+                bail!("MEME_CLI_CANCELLED");
+            }
+            let Some(line) = self.reader.pop_complete_line().map_err(|_| anyhow!("MEME_CLI_REPLY"))? else {
+                let n = self.reader.read_more().await.map_err(|_| anyhow!("MEME_CLI_REPLY"))?;
+                self.received += n;
+                if n == 0 || self.received > 2 * 1024 * 1024 {
+                    bail!("MEME_CLI_REPLY");
+                }
+                continue;
+            };
+            let msg: Value = serde_json::from_str(&line).map_err(|_| anyhow!("MEME_CLI_REPLY"))?;
+            if let Some(method) = msg["method"].as_str() {
+                if !msg["id"].is_null() {
+                    let rejection = if method == "session/request_permission" {
+                        build_acp_permission_response(&msg["id"], &[], AcpPermissionDecision::Cancelled)
+                    } else {
+                        build_agy_method_not_found_response(&msg["id"])
+                    };
+                    let _ = write_agy_line_with_timeout(
+                        &self.writer, &rejection, AGY_CANCEL_WRITE_TIMEOUT, None, None,
+                    ).await;
+                    bail!("MEME_CLI_PERMISSION");
+                }
+                if method != "session/update" {
+                    if self.generation.is_some() {
+                        bail!("MEME_CLI_PERMISSION");
+                    }
+                    continue;
+                }
+                let params = &msg["params"];
+                let update = &params["update"];
+                match update["sessionUpdate"].as_str() {
+                    Some("tool_call" | "tool_call_update") => {
+                        if id != MEME_PROMPT_ID || params["sessionId"] != self.session {
+                            bail!("MEME_CLI_PERMISSION");
+                        }
+                        self.generation.as_mut().ok_or_else(|| anyhow!("MEME_CLI_PERMISSION"))?.tool(update)?;
+                    }
+                    Some("agent_message_chunk") => {
+                        if id != MEME_PROMPT_ID || params["sessionId"] != self.session
+                            || update["content"]["type"] != "text"
+                        {
+                            bail!("MEME_CLI_REPLY");
+                        }
+                        if self.generation.as_ref().is_some_and(|g| !g.completed) {
+                            continue;
+                        }
+                        let chunk = update["content"]["text"].as_str().ok_or_else(|| anyhow!("MEME_CLI_REPLY"))?;
+                        if self.reply.len() + chunk.len() > MEME_REPLY_BYTES {
+                            bail!("MEME_CLI_REPLY");
+                        }
+                        self.reply.push_str(chunk);
+                    }
+                    Some("agent_thought_chunk" | "available_commands_update" | "session_info_update"
+                        | "config_option_update" | "usage_update" | "current_mode_update" | "plan") => {}
+                    _ if self.generation.is_some() => bail!("MEME_CLI_PERMISSION"),
+                    _ => {}
+                }
+                continue;
+            }
+            if !msg["error"].is_null() {
+                let err = &msg["error"];
+                if is_auth_required_rpc_error(err["code"].as_i64(), err["message"].as_str().unwrap_or_default()) {
+                    bail!("MEME_CLI_LOGIN");
+                }
+                if id == 3 {
+                    bail!("MEME_CLI_MODEL");
+                }
+                bail!("MEME_CLI_REPLY");
+            }
+            if msg["id"].as_u64() != Some(id) || !msg["result"].is_object() {
+                bail!("MEME_CLI_REPLY");
+            }
+            return Ok(msg["result"].clone());
+        }
+    }
+
+    async fn prompt(
+        &mut self,
+        cwd: &Path,
+        model: &str,
+        prompt: &str,
+        photo_png: Option<&[u8]>,
+    ) -> Result<String> {
+        use base64::Engine as _;
+
+        let init = self.rpc(1, build_agy_initialize_request(1)).await?;
+        if photo_png.is_some()
+            && init.pointer("/agentCapabilities/promptCapabilities/image").and_then(Value::as_bool) != Some(true)
+        {
+            bail!("MEME_CLI_IMAGE");
+        }
+        let session = self.rpc(2, build_agy_session_new_request(2, cwd, json!([]))).await?;
+        self.session = session["sessionId"].as_str().filter(|id| !id.trim().is_empty() && id.len() <= 256)
+            .ok_or_else(|| anyhow!("MEME_CLI_REPLY"))?.to_owned();
+        if self.generation.is_some() && !is_meme_session_uuid(&self.session) {
+            bail!("MEME_IMAGE_UNAVAILABLE");
+        }
+        let meta = parse_agy_session_metadata(&session);
+        if !model.is_empty() && meta.current_model.as_deref() != Some(model) {
+            if !meta.has_model_config || !meta.models.iter().any(|m| m.value == model) {
+                bail!("MEME_CLI_MODEL");
+            }
+            let change = build_agy_set_config_option_request(3, &self.session, "model", model);
+            let result = self.rpc(3, change).await?;
+            if parse_agy_session_metadata(&result).current_model.as_deref() != Some(model) {
+                bail!("MEME_CLI_MODEL");
+            }
+        }
+        let edit_prompt;
+        let prompt = match self.generation.as_ref().and_then(|g| g.reference.as_deref()) {
+            Some(path) => {
+                edit_prompt = format!("The attached image and this sole reference are identical. Pass the exact reference path verbatim to image-generator for ImagePaths: {path}\n{prompt}");
+                &edit_prompt
+            }
+            None => prompt,
+        };
+        let request = match photo_png {
+            Some(png) => build_agy_session_prompt_with_image_request(
+                MEME_PROMPT_ID, &self.session, &base64::engine::general_purpose::STANDARD.encode(png),
+                "image/png", prompt,
+            ),
+            None => build_agy_session_prompt_request(MEME_PROMPT_ID, &self.session, prompt),
+        };
+        let result = self.rpc(MEME_PROMPT_ID, request).await?;
+        if self.generation.as_ref().is_some_and(|g| !g.completed || self.reply.trim().is_empty()) {
+            bail!("MEME_IMAGE_UNAVAILABLE");
+        }
+        if result["stopReason"] != "end_turn" || self.reply.trim().is_empty() {
+            bail!("MEME_CLI_REPLY");
+        }
+        Ok(std::mem::take(&mut self.reply))
+    }
+
+    async fn run(
+        &mut self,
+        cwd: &Path,
+        model: &str,
+        prompt: &str,
+        photo_png: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<String> {
+        let cancel = self.cancel;
+        let result = tokio::select! {
+            biased;
+            _ = cancel.notified() => Err(anyhow!("MEME_CLI_CANCELLED")),
+            _ = tokio::time::sleep(timeout) => Err(anyhow!("MEME_CLI_TIMEOUT")),
+            response = self.prompt(cwd, model, prompt, photo_png) => response,
+        };
+        if result.is_err() && !self.session.is_empty() {
+            let line = build_agy_session_cancel_notification(&self.session);
+            let _ = write_agy_line_with_timeout(
+                &self.writer, &line, AGY_CANCEL_WRITE_TIMEOUT, None, None,
+            ).await;
+        }
+        result
+    }
+}
+
+pub(crate) async fn run_antigravity_meme(
+    cfg: &AiConfig,
+    data_dir_hint: Option<&Path>,
+    prompt: &str,
+    photo_png: Option<&[u8]>,
+    cancel: &AiCancelToken,
+) -> Result<String> {
+    run_meme_turn(cfg, data_dir_hint, prompt, photo_png, cancel, false).await.map(|(_, text)| text)
+}
+
+pub(crate) async fn run_antigravity_meme_image(
+    cfg: &AiConfig,
+    data_dir_hint: Option<&Path>,
+    prompt: &str,
+    photo_png: Option<&[u8]>,
+    cancel: &AiCancelToken,
+) -> Result<Vec<u8>> {
+    let started_at = std::time::SystemTime::now();
+    let (session, text) = run_meme_turn(cfg, data_dir_hint, prompt, photo_png, cancel, true).await?;
+    let token = cancel.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        if token.is_cancelled() {
+            bail!("MEME_CLI_CANCELLED");
+        }
+        meme_artifact::read_meme_artifact(&session, text.trim(), started_at)
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.notified() => bail!("MEME_CLI_CANCELLED"),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => bail!("MEME_CLI_TIMEOUT"),
+        bytes = read => bytes.map_err(|_| anyhow!("MEME_IMAGE_OUTPUT"))?,
+    }
+}
+
+async fn run_meme_turn(
+    cfg: &AiConfig,
+    data_dir_hint: Option<&Path>,
+    prompt: &str,
+    photo_png: Option<&[u8]>,
+    cancel: &AiCancelToken,
+    generate: bool,
+) -> Result<(String, String)> {
+    if cancel.is_cancelled() {
+        bail!("MEME_CLI_CANCELLED");
+    }
+    if !cfg.enabled || cfg.backend != AiBackend::Antigravity
+        || prompt.trim().is_empty() || prompt.len() > 16 * 1024 || prompt.trim_start().starts_with('/')
+    {
+        bail!("MEME_CLI_REPLY");
+    }
+    if photo_png.is_some_and(|bytes| !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.len() > 2 * 1024 * 1024) {
+        bail!("MEME_CLI_IMAGE");
+    }
+    let model = crate::ai::validate_ai_model(&cfg.model).map_err(|_| anyhow!("MEME_CLI_MODEL"))?;
+    let model = if model.eq_ignore_ascii_case(DEFAULT_ZEROCLAW_MODEL) { "" } else { &model };
+    let executable = resolve_antigravity_executable_in_dir(&cfg.antigravity_path, data_dir_hint)
+        .ok_or_else(|| anyhow!("MEME_CLI_MISSING"))?;
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| anyhow!("MEME_CLI_REPLY"))?;
+    let path = std::env::temp_dir().join(format!("teza-meme-{:032x}", u128::from_ne_bytes(nonce)));
+    let directory = &mut std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory.create(&path).map_err(|_| anyhow!("MEME_CLI_REPLY"))?;
+    let cwd = EphemeralDirGuard { path };
+    let reference = photo_png.filter(|_| generate).map(|png| create_meme_reference(cwd.path(), png)).transpose()?;
+    let mut cmd = Command::new(executable);
+    cmd.args(MEME_ACP_ARGS)
+        .current_dir(cwd.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    configure_background_command(&mut cmd);
+    let mut child = cmd.spawn().map_err(|_| anyhow!("MEME_CLI_MISSING"))?;
+    let result = match (child.stdout.take(), child.stdin.take()) {
+        (Some(reader), Some(writer)) => {
+            let mut acp = MemeAcp::new(reader, writer, cancel);
+            if generate {
+                acp.generation = Some(MemeGeneration {
+                    reference: reference.as_ref().map(|(path, _)| path.clone()),
+                    ..Default::default()
+                });
+            }
+            let timeout = if generate { AGY_PROMPT_TIMEOUT } else { AGY_HEADLESS_TIMEOUT };
+            acp.run(cwd.path(), model, prompt, photo_png, timeout).await.map(|text| (acp.session, text))
+        }
+        _ => Err(anyhow!("MEME_CLI_REPLY")),
+    };
+    if !matches!(tokio::time::timeout(AGY_SHUTDOWN_GRACE_TIMEOUT, child.wait()).await, Ok(Ok(_))) {
+        let pid = child.id();
+        if let Some(pid) = pid {
+            force_kill_process_tree(pid).await;
+        }
+        kill_and_reap_acp_child(&mut child, pid).await;
+    }
+    if cancel.is_cancelled() {
+        bail!("MEME_CLI_CANCELLED");
+    }
+    result
+}
+
 pub async fn run_antigravity_vision_ocr(
     cfg: &AiConfig,
     data_dir_hint: Option<&Path>,
@@ -5430,6 +5826,264 @@ mod tests {
         assert!(should_evict_agy_slot(false, false, false, false, None));
         assert!(should_evict_agy_slot(true, true, false, false, None));
         assert!(should_evict_agy_slot(true, false, true, true, None));
+    }
+
+    async fn meme_script(
+        messages: Vec<Value>,
+        model: &str,
+        image: bool,
+    ) -> (Result<String>, Vec<Value>) {
+        let input = messages.into_iter().map(|msg| format!("{msg}\n")).collect::<String>();
+        let mut output = Vec::new();
+        let cancel = AiCancelToken::new();
+        let result = MemeAcp::new(input.as_bytes(), &mut output, &cancel)
+            .run(Path::new("empty"), model, "test topic", image.then_some(b"png"), Duration::from_secs(2))
+            .await;
+        let sent = String::from_utf8(output).unwrap().lines()
+            .map(|s| serde_json::from_str(s).unwrap()).collect();
+        (result, sent)
+    }
+
+    fn meme_start() -> Vec<Value> {
+        vec![
+            json!({"id":1, "result":{"agentCapabilities":{"promptCapabilities":{"image":true}}}}),
+            json!({"id":2, "result":{"sessionId":"s"}}),
+        ]
+    }
+
+    fn meme_update(session: &str, kind: &str, text: &str) -> Value {
+        json!({"method":"session/update", "params":{"sessionId":session, "update":{
+            "sessionUpdate":kind, "content":{"type":"text", "text":text}
+        }}})
+    }
+
+    #[tokio::test]
+    async fn meme_acp_one_fresh_sandboxed_turn_only_returns_agent_text() {
+        assert_eq!(MEME_ACP_ARGS, ["acp", "--process-per-session", "--disable-telemetry", "--sandbox"]);
+        for image in [false, true] {
+            let mut messages = meme_start();
+            messages.extend([
+                meme_update("s", "agent_thought_chunk", "private"),
+                meme_update("s", "agent_message_chunk", "first"),
+                meme_update("s", "agent_message_chunk", " second"),
+                json!({"id":4, "result":{"stopReason":"end_turn"}}),
+            ]);
+            let (reply, sent) = meme_script(messages, "", image).await;
+            assert_eq!(reply.unwrap(), "first second");
+            assert_eq!(sent.len(), 3);
+            assert_eq!(sent[0]["method"], "initialize");
+            assert_eq!(sent[1]["method"], "session/new");
+            assert_eq!(sent[1]["params"], json!({"cwd":"empty","mcpServers":[]}));
+            assert_eq!(sent[2]["method"], "session/prompt");
+            let blocks = sent[2]["params"]["prompt"].as_array().unwrap();
+            assert_eq!(blocks.len(), if image { 2 } else { 1 });
+            if image {
+                assert_eq!(blocks[0], json!({"type":"image", "mimeType":"image/png", "data":"cG5n"}));
+            }
+            assert_eq!(blocks.last().unwrap(), &json!({"type":"text", "text":"test topic"}));
+        }
+    }
+
+    #[tokio::test]
+    async fn meme_acp_pins_model_and_image_capability_before_releasing_prompt() {
+        for capability in [Value::Null, json!(false)] {
+            let mut messages = meme_start();
+            messages[0]["result"]["agentCapabilities"]["promptCapabilities"]["image"] = capability;
+            let (reply, sent) = meme_script(messages, "", true).await;
+            assert_eq!(reply.unwrap_err().to_string(), "MEME_CLI_IMAGE");
+            assert_eq!(sent.len(), 1);
+        }
+        let mut messages = meme_start();
+        messages[1]["result"]["configOptions"] = json!([{
+            "id":"model", "currentValue":"old", "options":[{"value":"chosen"}]
+        }]);
+        messages.push(json!({"id":3,"result":{"configOptions":[{"id":"model","currentValue":"old"}]}}));
+        let (reply, sent) = meme_script(messages.clone(), "chosen", false).await;
+        assert_eq!(reply.unwrap_err().to_string(), "MEME_CLI_MODEL");
+        assert!(sent.iter().all(|v| v["method"] != "session/prompt"));
+        messages[2]["result"]["configOptions"][0]["currentValue"] = json!("chosen");
+        messages.push(meme_update("s", "agent_message_chunk", "ok"));
+        messages.push(json!({"id":4,"result":{"stopReason":"end_turn"}}));
+        let (reply, sent) = meme_script(messages, "chosen", false).await;
+        assert_eq!(reply.unwrap(), "ok");
+        assert_eq!(sent[2]["params"]["value"], "chosen");
+        assert_eq!(sent[3]["method"], "session/prompt");
+    }
+
+    #[tokio::test]
+    async fn meme_acp_rejects_permissions_and_tools_without_revealing_cli_errors() {
+        let request = json!({"id":"ask", "method":"session/request_permission", "params":{
+            "options":[{"kind":"allow_always", "optionId":"yes"}, {"kind":"reject_always", "optionId":"no"}]
+        }});
+        let (reply, sent) = meme_script(vec![request], "", false).await;
+        assert_eq!(reply.unwrap_err().to_string(), "MEME_CLI_PERMISSION");
+        assert_eq!(sent[1]["result"]["outcome"], json!({"outcome":"cancelled"}));
+        for (msg, code) in [
+            (json!({"method":"fs/read_text_file", "id":7}), "MEME_CLI_PERMISSION"),
+            (meme_update("s", "tool_call", "private"), "MEME_CLI_PERMISSION"),
+            (meme_update("s", "tool_call_update", "private"), "MEME_CLI_PERMISSION"),
+            (meme_update("wrong", "agent_message_chunk", "private"), "MEME_CLI_REPLY"),
+            (meme_update("s", "agent_message_chunk", &"a".repeat(MEME_REPLY_BYTES + 1)), "MEME_CLI_REPLY"),
+            (json!({"id":4, "error":{"code":-32000,"message":"private"}}), "MEME_CLI_LOGIN"),
+            (json!({"id":4, "error":{"message":"private"}}), "MEME_CLI_REPLY"),
+            (json!({"id":4, "result":{"stopReason":"max_tokens"}}), "MEME_CLI_REPLY"),
+        ] {
+            let mut messages = meme_start();
+            messages.push(msg);
+            let (reply, sent) = meme_script(messages, "", false).await;
+            assert_eq!(reply.unwrap_err().to_string(), code);
+            assert_eq!(sent.last().unwrap()["method"], "session/cancel");
+        }
+    }
+
+    #[tokio::test]
+    async fn meme_acp_cancels_or_times_out_without_another_prompt() {
+        for abort in [false, true] {
+            let (mut server, reader) = tokio::io::duplex(1024);
+            let input = meme_start().into_iter().map(|msg| format!("{msg}\n")).collect::<String>();
+            server.write_all(input.as_bytes()).await.unwrap();
+            let mut output = Vec::new();
+            let cancel = AiCancelToken::new();
+            let mut acp = MemeAcp::new(reader, &mut output, &cancel);
+            let turn = acp.run(Path::new("empty"), "", "test", None, Duration::from_millis(100));
+            let (_, reply) = tokio::join!(async {
+                tokio::task::yield_now().await;
+                if abort { cancel.cancel(); }
+            }, turn);
+            assert_eq!(reply.unwrap_err().to_string(), if abort { "MEME_CLI_CANCELLED" } else { "MEME_CLI_TIMEOUT" });
+            drop(acp);
+            let wire = String::from_utf8(output).unwrap();
+            assert_eq!(wire.matches("session/prompt").count(), 1);
+            assert_eq!(wire.matches("session/cancel").count(), 1);
+        }
+    }
+
+    const IMAGE_SESSION: &str = "780cb46b-7574-4f03-8afb-6d6ee439c87d";
+    const IMAGE_REF: &str = r"L:\mock\reviewed_input.png";
+
+    fn image_calls(prompt: &str) -> [Value; 2] {
+        let input = json!({"TypeName":"image-generator", "Role":"illustrator", "Prompt":prompt});
+        [("tool_call", "in_progress"), ("tool_call_update", "completed")].map(|(kind, status)| {
+            json!({"method":"session/update","params":{"sessionId":IMAGE_SESSION,"update":{
+                "sessionUpdate":kind,"toolCallId":"one","status":status,"name":"invoke_subagent",
+                "rawInput":input,"args":input
+            }}})
+        })
+    }
+
+    async fn image_script(steps: Vec<Value>, edit: bool) -> (Result<String>, Vec<Value>) {
+        let mut messages = meme_start();
+        messages[1]["result"]["sessionId"] = json!(IMAGE_SESSION);
+        messages.extend(steps);
+        messages.push(json!({"id":4,"result":{"stopReason":"end_turn"}}));
+        let input = messages.into_iter().map(|msg| format!("{msg}\n")).collect::<String>();
+        let cancel = AiCancelToken::new();
+        let mut output = Vec::new();
+        let mut acp = MemeAcp::new(input.as_bytes(), &mut output, &cancel);
+        acp.generation = Some(MemeGeneration {
+            reference: edit.then(|| IMAGE_REF.to_owned()),
+            ..Default::default()
+        });
+        let result = acp.run(Path::new("empty"), "", "test", edit.then_some(b"png"), Duration::from_secs(2)).await;
+        drop(acp);
+        let sent = String::from_utf8(output).unwrap().lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        (result, sent)
+    }
+
+    #[tokio::test]
+    async fn meme_image_acp_only_collects_final_text_from_one_verified_generation() {
+        for edit in [false, true] {
+            let prompt = if edit { format!("Add a hat to {IMAGE_REF}.") } else { "Create a robot".to_owned() };
+            let [start, done] = image_calls(&prompt);
+            let (result, sent) = image_script(vec![
+                meme_update(IMAGE_SESSION, "agent_message_chunk", "untrusted preface"),
+                start, done,
+                meme_update(IMAGE_SESSION, "agent_thought_chunk", "ignored"),
+                meme_update(IMAGE_SESSION, "agent_message_chunk", "final"),
+                meme_update(IMAGE_SESSION, "agent_message_chunk", ".jpg"),
+            ], edit).await;
+            assert_eq!(result.unwrap(), "final.jpg");
+            assert_eq!(sent.len(), 3);
+            assert_eq!(sent[1]["params"], json!({"cwd":"empty", "mcpServers":[]}));
+            let blocks = sent[2]["params"]["prompt"].as_array().unwrap();
+            assert_eq!(blocks.len(), if edit {2} else {1});
+            assert_eq!(blocks.last().unwrap()["text"].as_str().unwrap().contains(IMAGE_REF), edit);
+            if edit {
+                assert_eq!(blocks[0], json!({"type":"image","mimeType":"image/png","data":"cG5n"}));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn meme_image_acp_rejects_unverified_failed_repeated_and_unrelated_tools() {
+        let [start, done] = image_calls("Create a robot");
+        let mut failed = done.clone();
+        failed["params"]["update"]["status"] = json!("failed");
+        let forged = meme_update(IMAGE_SESSION, "agent_message_chunk", "image.jpg");
+        for (steps, code) in [
+            (vec![forged.clone()], "MEME_IMAGE_UNAVAILABLE"),
+            (vec![start.clone(), forged], "MEME_IMAGE_UNAVAILABLE"),
+            (vec![start.clone(), failed], "MEME_IMAGE_UNAVAILABLE"),
+            (vec![done.clone()], "MEME_CLI_PERMISSION"),
+            (vec![start.clone(), start.clone()], "MEME_CLI_PERMISSION"),
+            (vec![start.clone(), done.clone(), done.clone()], "MEME_CLI_PERMISSION"),
+            (vec![start.clone(), image_calls("altered")[1].clone()], "MEME_CLI_PERMISSION"),
+            (vec![meme_update(IMAGE_SESSION, "subagent_update", "child")], "MEME_CLI_PERMISSION"),
+            (vec![json!({"method":"session/request_permission", "id":8})], "MEME_CLI_PERMISSION"),
+        ] {
+            let (result, sent) = image_script(steps, false).await;
+            assert_eq!(result.unwrap_err().to_string(), code);
+            assert_eq!(sent.last().unwrap()["method"], "session/cancel");
+            if sent.len() == 5 {
+                assert_eq!(sent[3]["result"]["outcome"], json!({"outcome":"cancelled"}));
+            }
+        }
+        for (pointer, value) in [
+            ("/params/sessionId", "wrong"),
+            ("/params/update/toolCallId", "other"),
+            ("/params/update/name", "run_command"),
+            ("/params/update/rawInput/TypeName", "other"),
+            ("/params/update/args/TypeName", "other"),
+        ] {
+            let mut event = done.clone();
+            *event.pointer_mut(pointer).unwrap() = json!(value);
+            let (result, _) = image_script(vec![start.clone(), event], false).await;
+            assert_eq!(result.unwrap_err().to_string(), "MEME_CLI_PERMISSION");
+        }
+    }
+
+    #[test]
+    fn meme_image_edit_requires_exactly_the_reviewed_reference_and_a_session_uuid() {
+        assert!(is_meme_session_uuid(IMAGE_SESSION));
+        for invalid in ["", "session", "../other", "00000000-0000-0000-0000-000000000000"] {
+            assert!(!is_meme_session_uuid(invalid));
+        }
+        let edit = MemeGeneration { reference: Some(IMAGE_REF.to_owned()), ..Default::default() };
+        assert!(edit.permits_prompt("Use L:/mock/reviewed_input.png to draw a robot"));
+        for bad in ["No file".to_owned(), format!("{IMAGE_REF}.bak"), format!("{IMAGE_REF}:other"),
+            format!("{IMAGE_REF} and C:/private.jpg"), format!("{IMAGE_REF} and https://host/path"),
+            format!("{IMAGE_REF} and {IMAGE_REF}"), format!("../{IMAGE_REF}"),
+            format!("{IMAGE_REF} also use ~/secret"), format!("{IMAGE_REF} also use (relative/path)")]
+        {
+            assert!(!edit.permits_prompt(&bad));
+        }
+        assert!(!MemeGeneration::default().permits_prompt(IMAGE_REF));
+    }
+
+    #[test]
+    fn meme_image_reference_is_exclusive_and_removed_on_drop() {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let path = std::env::temp_dir().join(format!("teza-meme-test-{:032x}", u128::from_ne_bytes(nonce)));
+        std::fs::create_dir(&path).unwrap();
+        {
+            let dir = EphemeralDirGuard { path: path.clone() };
+            let (name, file) = create_meme_reference(dir.path(), b"approved").unwrap();
+            assert!(create_meme_reference(dir.path(), b"other").is_err());
+            assert_eq!(std::fs::read(&name).unwrap(), b"approved");
+            drop(file);
+        }
+        assert!(!path.exists());
     }
 
     #[test]

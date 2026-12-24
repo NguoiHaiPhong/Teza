@@ -49,12 +49,14 @@ export const sharedLightboxOcrCache = new LightboxOcrCache();
 
 export function shouldAutoScanLightboxImage(params: {
   isVideo: boolean;
+  scanStarted: boolean;
   imageLoaded: boolean;
   localViInstalled: boolean;
   textLayerEnabled: boolean;
 }): boolean {
   return (
     !params.isVideo &&
+    !params.scanStarted &&
     params.imageLoaded &&
     params.localViInstalled &&
     params.textLayerEnabled
@@ -86,22 +88,16 @@ export function sanitizeOcrOverlayBoxes(boxes: readonly OcrBoxDto[] | undefined)
 }
 
 export function extractSelectedTextInsideContainer(containerEl: Element | null): string {
-  if (!containerEl || typeof window === "undefined") return "";
-  const sel = window.getSelection?.();
+  if (!containerEl) return "";
+  const sel = containerEl.ownerDocument.getSelection();
   if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return "";
-  const raw = sel.toString().trim();
-  if (!raw) return "";
   for (let i = 0; i < sel.rangeCount; i += 1) {
     const range = sel.getRangeAt(i);
-    if (
-      containerEl.contains(range.commonAncestorContainer) ||
-      containerEl.contains(range.startContainer) ||
-      containerEl.contains(range.endContainer)
-    ) {
-      return raw;
+    if (!containerEl.contains(range.startContainer) || !containerEl.contains(range.endContainer)) {
+      return "";
     }
   }
-  return "";
+  return sel.toString().trim();
 }
 
 export function extractImageElementRgba(

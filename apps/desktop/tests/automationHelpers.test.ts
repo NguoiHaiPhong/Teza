@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { THEME_MODES } from "../src/utils/theme.ts";
 import {
   AI_CLOUD_PROVIDERS,
   AI_SLASH_COMMANDS,
@@ -665,11 +666,10 @@ test("formatAiHelpMarkdown renders clean Vietnamese markdown for ZeroClaw and Cl
   assert.ok(cloudBlocks.some((b) => b.kind === "ul"));
 });
 
-test("styles.css defines --bg-input, --text-muted, and --bg-elevated across all 4 themes with select option contrast", () => {
+test("styles.css defines --bg-input, --text-muted, and --bg-elevated across all themes with select option contrast", () => {
   const testDir = dirname(fileURLToPath(import.meta.url));
   const css = readFileSync(resolve(testDir, "../src/styles.css"), "utf8");
-  const themes = ["triforce", "night-blue", "dark", "light"] as const;
-  for (const theme of themes) {
+  for (const theme of THEME_MODES) {
     const startIdx = css.indexOf(`[data-theme="${theme}"]`);
     assert.ok(startIdx >= 0, `missing theme block for ${theme}`);
     const openBrace = css.indexOf("{", startIdx);

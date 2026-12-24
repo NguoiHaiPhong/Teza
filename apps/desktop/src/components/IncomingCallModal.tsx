@@ -117,8 +117,8 @@ export function IncomingCallModal({
                 size="sm"
               />
               <span
-                className="absolute -right-0.5 -bottom-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full text-white"
-                style={{ background: "var(--accent)" }}
+                className="absolute -right-0.5 -bottom-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full"
+                style={{ background: "var(--accent)", color: "var(--text-on-accent-strong)" }}
               >
                 {isVideo ? (
                   <Video className="h-2 w-2 animate-pulse" />

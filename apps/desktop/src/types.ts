@@ -1,4 +1,4 @@
-export type ThemeMode = "triforce" | "night-blue" | "dark" | "light" | "zalo-light";
+export type { ThemeMode } from "./utils/theme.ts";
 
 export type TranslateProvider = "ai" | "deepl";
 
@@ -90,6 +90,14 @@ export interface ThreadDto {
   is_hidden?: boolean;
   is_low_priority?: boolean;
   ttl_ms?: number;
+  birthday_sdob?: string;
+}
+
+export interface ContactBirthdayNoteDto {
+  thread_id: string;
+  birthday_md: string;
+  note: string;
+  updated_ts: number;
 }
 
 export type NotifyPosition = "top-left" | "top-right" | "bottom-left" | "bottom-right";
@@ -473,6 +481,7 @@ export type PendingAttachment =
   | {
       id?: string;
       kind: "path";
+      captureAccountEpoch?: number;
       path: string;
       fileName: string;
       sizeBytes: number;
@@ -539,6 +548,14 @@ export interface WindowSnapRectDto {
   title: string;
 }
 
+export interface CaptureChatContext {
+  accountUid: string | null;
+  threadId: string | null;
+  rootMsgId: string | null;
+  threadTitle: string;
+  theme: string;
+}
+
 export interface DesktopCaptureSessionDto {
   session_id: string;
   origin_window_label: string;
@@ -584,7 +601,11 @@ export interface CaptureOverlayCompletePayload {
 export interface CaptureOverlayResultEvent {
   session_id: string;
   action: CaptureOverlayAction;
+  target_window_label: string;
+  account_epoch: number;
+  account_uid: string | null;
   target_thread_id: string | null;
+  root_msg_id: string | null;
   file_path: string | null;
   file_name: string | null;
   size_bytes: number | null;

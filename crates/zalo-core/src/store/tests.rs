@@ -105,6 +105,7 @@ fn stores_encrypted_rows_on_disk_and_rejects_wrong_key() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             })
             .unwrap();
         store
@@ -353,6 +354,7 @@ fn threads_sort_newest_message_first_and_auto_create_missing_preview() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     store
@@ -375,6 +377,7 @@ fn threads_sort_newest_message_first_and_auto_create_missing_preview() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     store
@@ -669,6 +672,7 @@ fn upsert_thread_synced_updates_remote_unpin_while_preserves_on_non_synced() {
         is_hidden: false,
         is_low_priority: false,
         ttl_ms: 0,
+        birthday_sdob: String::new(),
     };
     store.upsert_thread(&t).unwrap();
     assert!(store.list_threads(FolderFilter::All).unwrap()[0].is_pinned);
@@ -1086,6 +1090,7 @@ fn read_watermarks_and_peer_seen_persist_correctly() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
 
@@ -1204,6 +1209,7 @@ fn timed_mute_persists_and_expires_in_list_threads() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     store
@@ -1226,6 +1232,7 @@ fn timed_mute_persists_and_expires_in_list_threads() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
 
@@ -1275,6 +1282,7 @@ fn archive_and_folder_reorder_and_excluded_ids_persist() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     store.set_thread_archived("arch-1", true).unwrap();
@@ -1301,6 +1309,7 @@ fn archive_and_folder_reorder_and_excluded_ids_persist() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     let list = store.list_threads(FolderFilter::All).unwrap();
@@ -1622,6 +1631,7 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     store
@@ -1672,6 +1682,7 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     store
@@ -1694,6 +1705,7 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     store
@@ -1716,6 +1728,7 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     let listed = store.list_threads(FolderFilter::All).unwrap();
@@ -1978,6 +1991,7 @@ fn upsert_thread_synced_with_read_state_clears_offline_read_and_protects_newer_w
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+        birthday_sdob: String::new(),
     };
     store.upsert_thread(&initial).unwrap();
 
@@ -2476,6 +2490,7 @@ fn cloud_storage_manager_queries_breakdown_thread_usage_exclusive_prune_and_clea
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             })
             .unwrap();
     }
@@ -2721,6 +2736,7 @@ fn history_delta_export_and_idempotent_import_preserve_state_and_avoid_regressio
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+        birthday_sdob: String::new(),
     })
     .unwrap();
 
@@ -3015,6 +3031,7 @@ fn delete_thread_cleans_messages_fts_translations_folders_and_orphans_without_to
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+        birthday_sdob: String::new(),
     };
     store.upsert_thread(&make_thread("grp-del", "Nhóm Rời")).unwrap();
     store.upsert_thread(&make_thread("grp-keep", "Nhóm Giữ")).unwrap();
@@ -3883,6 +3900,7 @@ fn list_unread_messages_for_summary_respects_watermark_and_fallback() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     for (id, ts, out, rec) in [
@@ -3926,6 +3944,7 @@ fn list_unread_messages_for_summary_respects_watermark_and_fallback() {
             is_hidden: false,
             is_low_priority: false,
             ttl_ms: 0,
+            birthday_sdob: String::new(),
         })
         .unwrap();
     for i in 1..=15_i64 {
@@ -4108,6 +4127,7 @@ fn scheduled_messages_encrypted_atomic_claim_recovery_recurrence_and_misfire() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
 
@@ -5415,6 +5435,7 @@ fn stranger_thread_fallback_meta_profile_upsert_ensure_and_unresolved_listing() 
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         }
     };
     store
@@ -5561,6 +5582,7 @@ fn suffixed_numeric_uid_title_is_treated_as_placeholder_rejected_as_fallback_and
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     assert_eq!(
@@ -5821,6 +5843,7 @@ fn delete_message_and_delete_thread_tombstones_sync_prevent_resurrection_and_han
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+        birthday_sdob: String::new(),
     };
     let make_msg = |tid: &str, mid: &str, text: &str, ts: i64| MessageDto {
         msg_id: mid.into(),
@@ -6309,6 +6332,7 @@ fn delete_thread_anchors_to_server_clock_and_step5_blocks_zombie_cloud_media() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+        birthday_sdob: String::new(),
     })
     .unwrap();
     src.upsert_message(&MessageDto {
@@ -6366,6 +6390,7 @@ fn delete_thread_anchors_to_server_clock_and_step5_blocks_zombie_cloud_media() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         }],
         messages: vec![MessageDto {
             msg_id: "m_rejoin".into(),
@@ -7368,6 +7393,7 @@ fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_mess
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
 
@@ -7466,6 +7492,7 @@ fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_mess
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     assert!(store.list_threads(FolderFilter::All).unwrap().is_empty());
@@ -7500,6 +7527,7 @@ fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_mess
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     assert_eq!(store.get_thread_row(tid).unwrap().unwrap().last_preview, "");
@@ -7568,6 +7596,7 @@ fn get_image_download_context_resolves_thread_title_ts_and_album_same_second_ind
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
 
@@ -7651,6 +7680,7 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     let sched = store
@@ -7694,6 +7724,7 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     store
@@ -7751,6 +7782,7 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     let batch = HistoryDeltaBatch {
@@ -7827,6 +7859,7 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     assert!(store.get_thread_row("t-remote-del").unwrap().is_none());
@@ -8129,6 +8162,7 @@ fn wal_reader_pool_reads_concurrently_and_async_fts_warmup_preserves_live_writes
                 is_hidden: false,
                 is_low_priority: false,
                 ttl_ms: 0,
+                birthday_sdob: String::new(),
             })
             .unwrap();
         for i in 0..620i64 {
@@ -8254,6 +8288,7 @@ fn contact_card_upsert_preserves_rich_metadata_across_sparse_ws_echoes() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+        birthday_sdob: String::new(),
     };
     store.upsert_thread(&thread).unwrap();
 
@@ -8359,6 +8394,7 @@ fn hidden_threads_pin_and_priority_persist_and_exclude_search_leaks() {
         ttl_ms: 0,
         original_name: String::new(),
         alias: String::new(),
+        birthday_sdob: String::new(),
     };
 
     store.upsert_thread(&make_thread("t-pri", "Lan Anh")).unwrap();
@@ -8515,6 +8551,7 @@ fn schema_v4_repairs_inflated_unread_batch_upserts_poll_dedupe_and_cursor_pagina
         ttl_ms: 0,
         original_name: String::new(),
         alias: String::new(),
+        birthday_sdob: String::new(),
     };
 
     let make_msg = |tid: &str, mid: &str, ts: i64, is_outgoing: bool, text: &str| MessageDto {
@@ -8674,6 +8711,7 @@ fn list_threads_window_and_reader_bootstrap_queries_paginate_accurately() {
                     ttl_ms: 0,
                     original_name: String::new(),
                     alias: String::new(),
+                    birthday_sdob: String::new(),
                 })
                 .unwrap();
         }
@@ -9356,6 +9394,7 @@ fn v5_page_encrypted_store_handles_literal_enc_v1_prefix_without_dos() {
             alias: String::new(),
             last_read_in_ts: 0,
             peer_read_ts: 0,
+            birthday_sdob: String::new(),
         };
         store.upsert_thread(&thread).unwrap();
 
@@ -9437,6 +9476,7 @@ fn insert_missing_messages_batch_respects_gdrive_deleted_threads_tombstone() {
             alias: String::new(),
             last_read_in_ts: 0,
             peer_read_ts: 0,
+            birthday_sdob: String::new(),
         };
         store.upsert_thread(&thread).unwrap();
         store
@@ -9620,6 +9660,7 @@ fn phase_a_b_reconcile_hidden_archive_mute_pin_multitap_and_scoped_fts() {
                 ttl_ms: 0,
                 original_name: String::new(),
                 alias: String::new(),
+                birthday_sdob: String::new(),
             })
             .unwrap();
     }
@@ -9838,6 +9879,7 @@ fn existing_v5_db_without_rich_columns_migrates_cleanly_on_reopen_p0_1() {
                 ttl_ms: 0,
                 original_name: String::new(),
                 alias: String::new(),
+                birthday_sdob: String::new(),
             })
             .unwrap();
         let rich = MessageDto {
@@ -9909,6 +9951,7 @@ fn gdrive_export_and_import_preserves_all_six_rich_columns_p1_5() {
         ttl_ms: 0,
         original_name: String::new(),
         alias: String::new(),
+        birthday_sdob: String::new(),
     })
     .unwrap();
     let orig = MessageDto {
@@ -10289,6 +10332,7 @@ fn text_styles_preserved_across_upsert_load_search_and_cleared_on_recall() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
 
@@ -10405,6 +10449,7 @@ fn gdrive_export_import_and_encrypted_delta_preserve_text_styles() {
         ttl_ms: 0,
         original_name: String::new(),
         alias: String::new(),
+        birthday_sdob: String::new(),
     })
     .unwrap();
 
@@ -10528,6 +10573,7 @@ fn delete_message_recomputes_sidebar_preview_and_blocks_resurrection() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
 
@@ -10600,6 +10646,7 @@ fn delete_message_recomputes_sidebar_preview_and_blocks_resurrection() {
         ttl_ms: 0,
         original_name: String::new(),
         alias: String::new(),
+        birthday_sdob: String::new(),
     }];
     let mut last_msg_ids = std::collections::HashMap::new();
     last_msg_ids.insert("cloud-me".to_string(), "m3".to_string());
@@ -10657,6 +10704,7 @@ fn delete_message_by_any_id_only_me_recomputes_group_sidebar_preview() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
 
@@ -10731,6 +10779,7 @@ fn repair_stale_deleted_thread_previews_heals_legacy_cloud_and_preserves_fresh_d
                 ttl_ms: 0,
                 original_name: String::new(),
                 alias: String::new(),
+                birthday_sdob: String::new(),
             })
             .unwrap();
         store
@@ -10775,6 +10824,7 @@ fn repair_stale_deleted_thread_previews_heals_legacy_cloud_and_preserves_fresh_d
                 ttl_ms: 0,
                 original_name: String::new(),
                 alias: String::new(),
+                birthday_sdob: String::new(),
             })
             .unwrap();
     }
@@ -10821,6 +10871,7 @@ fn reconcile_authoritative_preview_and_gdrive_tombstone_update_sidebar() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     store
@@ -10863,6 +10914,7 @@ fn reconcile_authoritative_preview_and_gdrive_tombstone_update_sidebar() {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
     store
@@ -11586,6 +11638,7 @@ fn existing_v5_encrypted_db_migrates_miniapp_tables_safely_on_reopen() {
                 ttl_ms: 0,
                 original_name: String::new(),
                 alias: String::new(),
+                birthday_sdob: String::new(),
             })
             .unwrap();
         store
@@ -11676,6 +11729,7 @@ fn upsert_messages_batch_returning_persisted_and_preview_gap_detection() {
         ttl_ms: 0,
         original_name: String::new(),
         alias: String::new(),
+        birthday_sdob: String::new(),
     };
     let mk_msg = |tid: &str, mid: &str, text: &str, ts: i64| MessageDto {
         msg_id: mid.into(),
@@ -12709,6 +12763,9 @@ fn scheduled_weekdays_ai_prompt_snapshot_and_api_attachment_roots_roundtrip() {
             recurrence: "weekdays".into(),
             misfire_policy: "ask".into(),
             misfire_grace_secs: 600,
+            text_styles: Vec::new(),
+            batch_id: String::new(),
+            batch_label: String::new(),
         })
         .unwrap();
     assert_eq!(ai_job.task_kind, "ai_prompt");
@@ -12774,6 +12831,37 @@ fn scheduled_weekdays_ai_prompt_snapshot_and_api_attachment_roots_roundtrip() {
 
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sticker_picker_snapshot_survives_reopen_and_refreshes_only_stale_data() {
+    let dir = phase3_temp_dir("sticker_picker_snapshot");
+    let mut store = MessageStore::open(&dir).unwrap();
+    let make = |id| crate::chat::messaging::StickerItem { id, cate_id: 44, ..Default::default() };
+    let cat = crate::chat::StickerCategoryDto { id: 44, name: "Pack".into(), ..Default::default() };
+    store.set_sticker_personalized_meta(9, &[44, 45]).unwrap();
+    store.cache_sticker_pack(&cat, &[make(99), make(77), make(88)]).unwrap();
+    store.cache_sticker_pack(&cat, &[make(88), make(77)]).unwrap();
+    store.upsert_cached_sticker_suggest_entries(&[("hi".into(), vec![make(77)])]).unwrap();
+    drop(store);
+    let store = MessageStore::open(&dir).unwrap();
+    let (version, ids, ts) = store.sticker_personalized_snapshot().unwrap();
+    assert_eq!(version, 9);
+    assert!(ts > 0);
+    let (packs, missing) = store.local_sticker_packs(&ids, 1).unwrap();
+    assert_eq!(missing, [45]);
+    assert_eq!(packs[0].category.name, "Pack");
+    assert_eq!(packs[0].stickers, [make(88), make(77)]);
+    assert!(packs[1].stickers.is_empty());
+    assert_eq!(store.local_sticker_packs(&ids, i64::MAX).unwrap().1, ids);
+    let (suggestions, stale) = store.sticker_picker_suggestions(1).unwrap();
+    assert_eq!(suggestions, [make(77)]);
+    assert!(stale.contains(&"love") && !stale.contains(&"hi"));
+    let (older, stale) = store.sticker_picker_suggestions(i64::MAX).unwrap();
+    assert_eq!(older, suggestions);
+    assert!(stale.contains(&"hi"));
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -12890,6 +12978,9 @@ fn fast_path_startup_backfills_missing_scheduled_messages_and_api_clients_column
             task_kind: "message".into(),
             snapshot_attachment: false,
             attachment_source_name: String::new(),
+            text_styles: Vec::new(),
+            batch_id: String::new(),
+            batch_label: String::new(),
         })
         .unwrap();
     assert_eq!(created.task_kind, "message");
@@ -12899,6 +12990,86 @@ fn fast_path_startup_backfills_missing_scheduled_messages_and_api_clients_column
 
     let api_clients = store.list_api_clients().unwrap();
     assert!(api_clients.is_empty());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fast_path_startup_backfills_birthday_and_batch_schedule_schema() {
+    let dir = std::env::temp_dir().join(format!(
+        "litechat_fast_path_bday_batch_{}_{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("history.db");
+
+    {
+        let store = MessageStore::open(&db_path).unwrap();
+        store
+            .conn
+            .execute_batch(
+                r#"
+                DROP TABLE main.contact_birthday_notes;
+                DROP TABLE main.threads;
+                CREATE TABLE main.threads (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    title_norm TEXT NOT NULL DEFAULT '',
+                    original_name TEXT NOT NULL DEFAULT '',
+                    alias TEXT NOT NULL DEFAULT '',
+                    avatar TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT 'direct',
+                    last_preview TEXT NOT NULL DEFAULT '',
+                    last_ts INTEGER NOT NULL DEFAULT 0,
+                    unread_count INTEGER NOT NULL DEFAULT 0,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    is_muted INTEGER NOT NULL DEFAULT 0,
+                    last_read_in_ts INTEGER NOT NULL DEFAULT 0,
+                    peer_read_ts INTEGER NOT NULL DEFAULT 0,
+                    muted_until_ts INTEGER NOT NULL DEFAULT 0,
+                    is_archived INTEGER NOT NULL DEFAULT 0,
+                    is_hidden INTEGER NOT NULL DEFAULT 0,
+                    is_low_priority INTEGER NOT NULL DEFAULT 0,
+                    ttl_ms INTEGER NOT NULL DEFAULT 0
+                );
+                DROP TABLE main.scheduled_messages;
+                CREATE TABLE main.scheduled_messages (
+                    id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    thread_title TEXT NOT NULL,
+                    thread_kind TEXT NOT NULL DEFAULT 'direct',
+                    text TEXT NOT NULL,
+                    attachment_path TEXT NOT NULL DEFAULT '',
+                    send_at_ts INTEGER NOT NULL,
+                    next_attempt_ts INTEGER,
+                    bypass_misfire INTEGER NOT NULL DEFAULT 0,
+                    anchor_day INTEGER,
+                    recurrence TEXT NOT NULL DEFAULT 'once',
+                    misfire_policy TEXT NOT NULL DEFAULT 'send_on_resume',
+                    misfire_grace_secs INTEGER NOT NULL DEFAULT 600,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    sent_at_ts INTEGER NOT NULL DEFAULT 0,
+                    task_kind TEXT NOT NULL DEFAULT 'message',
+                    snapshot_attachment INTEGER NOT NULL DEFAULT 0,
+                    attachment_source_name TEXT NOT NULL DEFAULT '',
+                    last_result TEXT NOT NULL DEFAULT ''
+                );
+                "#,
+            )
+            .unwrap();
+    }
+
+    let store = MessageStore::open(&db_path).unwrap();
+    assert!(store.list_threads(FolderFilter::All).unwrap().is_empty());
+    assert!(store.list_scheduled_messages(None, 20).unwrap().is_empty());
+    assert!(store.list_contact_birthday_notes().unwrap().is_empty());
 
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
@@ -14538,6 +14709,80 @@ fn expired_ttl_messages_never_leak_across_reads_search_media_ai_or_exports() {
 }
 
 #[test]
+fn search_thread_hits_keep_filters_ranking_and_substrings() {
+    let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+    let base = current_store_now_ms() - 60_000;
+    for (offset, id, text) in [
+        (1, "exact", "Lịch MAABC123 한국"),
+        (2, "folded", "lich ABC123"),
+        (3, "expired", "Lịch ABC123"),
+        (4, "recalled", "Lịch ABC123"),
+        (5, "other", "Lịch ABC123"),
+    ] {
+        store.upsert_message(&MessageDto {
+            msg_id: id.into(),
+            thread_id: if id == "other" { "other" } else { "room" }.into(),
+            text: text.into(),
+            ts: base + offset,
+            sender_name: "Linh".into(),
+            sender_id: "u1".into(),
+            is_outgoing: id == "exact",
+            urgency: if id == "exact" { 2 } else { 0 },
+            is_recalled: id == "recalled",
+            ttl_ms: if id == "expired" { 1 } else { 0 },
+            ..Default::default()
+        }).unwrap();
+    }
+    let find = |query: &str, sender: Option<&str>, from, to, urgency, limit| {
+        MessageStore::search_thread_hits_with_conn(
+            &store.conn, &store.cipher, "room", query, sender, from, to, urgency, limit,
+        ).unwrap()
+    };
+    let hits = find("abc123", None, None, None, None, 10);
+    assert_eq!(serde_json::to_value(hits).unwrap(), serde_json::json!([
+        {"msg_id": "folded", "ts": base + 2}, {"msg_id": "exact", "ts": base + 1}
+    ]));
+    assert_eq!(find("lịch", None, None, None, None, 1)[0].msg_id, "exact");
+    assert_eq!(find("lich", None, None, None, None, 1)[0].msg_id, "folded");
+    assert_eq!(find("ㅎㄱ abc123", None, None, None, None, 1)[0].msg_id, "exact");
+    assert_eq!(find("국", Some("me"), None, None, None, 1)[0].msg_id, "exact");
+    assert_eq!(find("", Some("linh"), None, None, Some(2), 10).len(), 1);
+    assert_eq!(find("abc123", Some("u1"), Some(base + 1), Some(base + 1), Some(2), 10).len(), 1);
+    assert!(find("abc123", Some("u1"), Some(base + 2), None, Some(2), 10).is_empty());
+    assert!(find("missing", None, None, None, None, 10).is_empty());
+}
+
+#[test]
+fn search_thread_hits_filter_legacy_encrypted_senders() {
+    let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+    let cipher = DbCipher::from_raw_key_legacy_v4(&[7; 32]);
+    for (id, ts, name) in [("a", 1000, "Linh"), ("b", 2000, "Hai")] {
+        store.upsert_message(&MessageDto {
+            msg_id: id.into(),
+            thread_id: "room".into(),
+            text: "Lịch MAABC123".into(),
+            sender_name: name.into(),
+            sender_id: id.into(),
+            ts,
+            ..Default::default()
+        }).unwrap();
+        let aad = msg_aad("room", id);
+        store.conn.execute(
+            "UPDATE hist.messages SET sender_id=?1, sender_name=?2, text=?3 WHERE msg_id=?4",
+            params![cipher.encrypt_str(&aad, id).unwrap(), cipher.encrypt_str(&aad, name).unwrap(),
+                    cipher.encrypt_str(&aad, "Lịch MAABC123").unwrap(), id],
+        ).unwrap();
+    }
+    for (query, sender) in [("lịch", "linh"), ("abc123", "a"), ("", "a")] {
+        let hits = MessageStore::search_thread_hits_with_conn(
+            &store.conn, &cipher, "room", query, Some(sender), None, None, None, 1,
+        ).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].msg_id, "a");
+    }
+}
+
+#[test]
 fn search_thread_messages_sender_filter_accurate_in_busy_group() {
     let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
     let now_ms = Utc::now().timestamp_millis();
@@ -15578,6 +15823,7 @@ fn upgrade_existing_v5_db_without_gdrive_deleted_msg_ts_allows_message_deletion(
                 is_hidden: false,
                 is_low_priority: false,
                 ttl_ms: 0,
+                birthday_sdob: String::new(),
             })
             .unwrap();
         store

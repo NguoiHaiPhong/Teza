@@ -65,9 +65,25 @@ import {
   Zap,
 } from "lucide-react";
 import { bridge, isTauri } from "./bridge";
+import { isThemeMode, nextTheme } from "./utils/theme";
+import type { MemeSource } from "./components/MemeStudioModal";
+import {
+  assertMemeAccess,
+  canEditDraftImage,
+  createMemeAttachment,
+  loadMemePhoto,
+  matchesDraftReply,
+  matchesMemeDestination,
+  matchesMemeSource,
+  visibleDraftAttachments,
+  type DraftAttachment,
+  type MemeDestination,
+  type MemeSelection,
+} from "./utils/memeDraft";
 import {
   BUZZ_COOLDOWN_MS,
-  BUZZ_TEXT,
+  sendConfirmedBuzz,
+  type BuzzTarget,
   type BuzzStreakMap,
   computeBuzzCooldownSec,
   evaluateIncomingBuzzEffect,
@@ -134,6 +150,9 @@ import {
   type BlockedStickerKind,
   type BlockedStickersConfig,
 } from "./utils/blockedStickers";
+import { stickerExclusions } from "./utils/stickerLibrary";
+import { clearStickerDetailCache } from "./utils/stickerCache";
+import { sharedStickerSuggestCache } from "./utils/stickerSuggest";
 import {
   RECALLED_DISPLAY_MODE_KEY,
   countHiddenRecalledMessages,
@@ -141,7 +160,6 @@ import {
   loadRecalledDisplayMode,
   normalizeRecalledDisplayMode,
   saveRecalledDisplayMode,
-  shouldIncludeRecalledInSearch,
   shouldIncludeRecalledInTimeline,
   type RecalledMessageDisplayMode,
 } from "./utils/recalledDisplay";
@@ -201,6 +219,14 @@ import {
   matchesSearchQuery,
   normalizeSearchEpochMs,
 } from "./utils/searchNormalize";
+import { createSearchQueue } from "./utils/searchQueue";
+import {
+  isExcludedThreadHit,
+  loadedThreadHits,
+  nextThreadHit,
+  type ThreadSearchHit,
+  type ThreadSearchRequest,
+} from "./utils/inChatSearch";
 import {
   type CachedThreadPage,
   getThreadPageCache,
@@ -458,6 +484,7 @@ import type {
   CallVideoKeyframeRequestDto,
   ChatFolderDto,
   ConnectionStatus,
+  ContactBirthdayNoteDto,
   DownloadProgressDto,
   MessageSavedPathEventDto,
   FolderFilter,
@@ -651,6 +678,26 @@ const AiTranslateSetupModal = lazy(() =>
     default: m.AiTranslateSetupModal,
   })),
 );
+const MemeStudioModal = lazy(() =>
+  import("./components/MemeStudioModal").then((m) => ({ default: m.MemeStudioModal })),
+);
+
+type MemeStudioSession = {
+  target: MemeDestination;
+  selection: MemeSelection;
+  source: MemeSource;
+  destination: string;
+};
+
+const AiComposeModal = lazy(() =>
+  import("./components/AiComposeModal").then((m) => ({
+    default: m.AiComposeModal,
+  })),
+);
+import {
+  computeUpcomingBirthdays,
+  getBirthdayScheduleTimestamp,
+} from "./utils/birthdays";
 import {
   MEDIA_VIEWER_STANDALONE_STORAGE_KEY,
   loadMediaViewerStandalone,
@@ -771,13 +818,7 @@ export default function App({
   const { lang, translateCode, t } = useI18n();
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem("litechat.theme");
-    return saved === "night-blue" ||
-      saved === "dark" ||
-      saved === "light" ||
-      saved === "zalo-light" ||
-      saved === "triforce"
-      ? saved
-      : "zalo-light";
+    return isThemeMode(saved) ? saved : "zalo-light";
   });
   const [authChecking, setAuthChecking] = useState(true);
   const [authed, setAuthed] = useState(false);
@@ -982,6 +1023,39 @@ export default function App({
   const [createReminderOpen, setCreateReminderOpen] = useState(false);
   const [sendContactCardOpen, setSendContactCardOpen] = useState(false);
   const [sendBankAccountOpen, setSendBankAccountOpen] = useState(false);
+  const [birthdayNotes, setBirthdayNotes] = useState<ContactBirthdayNoteDto[]>([]);
+  const [showBirthdayReminders, setShowBirthdayReminders] = useState<boolean>(
+    () => localStorage.getItem("teza.showBirthdayReminders") !== "0",
+  );
+  const [scheduledInitialSendAtTs, setScheduledInitialSendAtTs] = useState<number | null>(null);
+  const [scheduledInitialPromptContext, setScheduledInitialPromptContext] = useState<{
+    recipientName?: string;
+    preset?: string;
+  } | null>(null);
+  const [memeStudio, setMemeStudio] = useState<MemeStudioSession | null>(null);
+  const memeStudioRef = useRef<MemeStudioSession | null>(null);
+  const closeMemeStudio = useCallback(() => {
+    memeStudioRef.current = null;
+    setMemeStudio(null);
+  }, []);
+  useLayoutEffect(() => () => {
+    memeStudioRef.current = null;
+  }, []);
+  const [aiComposeModalState, setAiComposeModalState] = useState<{
+    view: "text" | "card";
+    action: "draft" | "send";
+    preset: string;
+    recipientName: string;
+    targetName: string;
+    targetThreadId: string;
+    accountUid: string | undefined;
+    apply?: (text: string, styles: TextStyleSpanDto[]) => void;
+  } | null>(null);
+  useEffect(() => {
+    if (aiComposeModalState && (!authed || aiComposeModalState.accountUid !== myProfile?.uid)) {
+      setAiComposeModalState(null);
+    }
+  }, [aiComposeModalState, authed, myProfile?.uid]);
   const [lanShareModalOpen, setLanShareModalOpen] = useState(false);
   const [lanShareInitialMode, setLanShareInitialMode] = useState<"send" | "receive">("send");
   const [lanShareInitialPaths, setLanShareInitialPaths] = useState<string[]>([]);
@@ -989,12 +1063,11 @@ export default function App({
   const [quickVietQrTransfer, setQuickVietQrTransfer] = useState<DetectedBankTransfer | null>(null);
   const [createPollOpen, setCreatePollOpen] = useState(false);
   const [capturingScreen, setCapturingScreen] = useState(false);
-  const [captureHotkeys, setCaptureHotkeys] = useState<{
-    hide_hotkey: string;
-    include_hotkey: string;
-  }>({
+  const [captureHotkeys, setCaptureHotkeys] = useState({
     hide_hotkey: DEFAULT_CAPTURE_HIDE_HOTKEY,
     include_hotkey: DEFAULT_CAPTURE_INCLUDE_HOTKEY,
+    hide_registered: false,
+    include_registered: false,
   });
   const captureHotkeysRef = useRef(captureHotkeys);
   captureHotkeysRef.current = captureHotkeys;
@@ -1246,9 +1319,19 @@ export default function App({
   const [inChatSearchFromDate, setInChatSearchFromDate] = useState("");
   const [inChatSearchToDate, setInChatSearchToDate] = useState("");
   const [inChatSearchUrgentOnly, setInChatSearchUrgentOnly] = useState(false);
-  const [inChatDeepResults, setInChatDeepResults] = useState<MessageDto[] | null>(null);
-  const [inChatSearchBusy, setInChatSearchBusy] = useState(false);
-  const [inChatMatchIdx, setInChatMatchIdx] = useState(0);
+  const [inChatComposing, setInChatComposing] = useState(false);
+  const [inChatSearchRevision, setInChatSearchRevision] = useState(0);
+  const [inChatQueue] = useState(() => createSearchQueue());
+  const [inChatDeepResults, setInChatDeepResults] = useState<{
+    request: ThreadSearchRequest;
+    hits: ThreadSearchHit[] | null;
+  } | null>(null);
+  const [inChatSelection, setInChatSelection] = useState<{
+    request: ThreadSearchRequest;
+    id: string;
+  } | null>(null);
+  const pendingInChatStep = useRef<1 | -1 | null>(null);
+  const inChatJumpSeq = useRef<number | null>(null);
   const [unreadDividerCount, setUnreadDividerCount] = useState(0);
   const [unreadWatermarkTs, setUnreadWatermarkTs] = useState(0);
   const [draftsByThread, setDraftsByThread] = useState<Record<string, string>>(() => {
@@ -1270,6 +1353,12 @@ export default function App({
   const [buzzToastHovered, setBuzzToastHovered] = useState(false);
   const [buzzCooldownUntil, setBuzzCooldownUntil] = useState<Record<string, number>>({});
   const buzzSendingThreadRef = useRef<Set<string>>(new Set());
+  const buzzTargetRef = useRef<BuzzTarget | null>(null);
+  const resetBuzzDispatch = useCallback(() => {
+    buzzTargetRef.current = null;
+    buzzSendingThreadRef.current = new Set();
+    setBuzzCooldownUntil({});
+  }, []);
   const [buzzNow, setBuzzNow] = useState(() => Date.now());
   const [shareTezaPresence, setShareTezaPresence] = useState<boolean>(() =>
     loadTezaPresenceShareEnabled(),
@@ -1420,7 +1509,18 @@ export default function App({
   const lastPliRequestAtRef = useRef<number>(0);
   const inFlightVideoPushesRef = useRef(0);
   const groupMembersCacheRef = useRef<Record<string, ThreadMemberDto[]>>(groupMembersCache);
-  const pendingAttachmentsRef = useRef<PendingAttachment[]>(pendingAttachments);
+  const pendingAttachmentsRef = useRef<DraftAttachment[]>(pendingAttachments);
+  const composerTarget = useMemo<MemeDestination>(() => ({
+    accountUid: authed ? myProfile?.uid ?? (isTauri() ? "" : "demo") : "",
+    threadId: selectedId ?? "",
+    rootMsgId: activeThreadRootId,
+  }), [authed, myProfile?.uid, selectedId, activeThreadRootId]);
+  const composerTargetRef = useRef(composerTarget);
+  composerTargetRef.current = composerTarget;
+  const composerAttachments = useMemo(
+    () => visibleDraftAttachments(pendingAttachments, composerTarget),
+    [pendingAttachments, composerTarget],
+  );
   const outboxByThreadRef = useRef<OutboxByThread>(outboxByThread);
   const reconciledOutboxIdsRef = useRef<Set<string>>(new Set());
   const reconciledOutboxTimersRef = useRef<Map<string, number>>(new Map());
@@ -1436,6 +1536,7 @@ export default function App({
   const aiConfigRef = useRef<AiConfigDto | null>(aiConfig);
   const aiEmergencyStoppingRef = useRef(false);
   const effectiveLockedRef = useRef(false);
+  const groupSendLockedRef = useRef(false);
   const openThreadByIdRef = useRef<(tid: string) => void>(() => undefined);
   const aiAutoProbeDoneRef = useRef(false);
   const aiMsgFetchSeqRef = useRef(0);
@@ -1659,6 +1760,8 @@ export default function App({
       createReminderOpen ||
       sendContactCardOpen ||
       sendBankAccountOpen ||
+      Boolean(aiComposeModalState) ||
+      Boolean(memeStudio) ||
       lanShareModalOpen ||
       Boolean(quickVietQrTransfer) ||
       Boolean(aliasModalTarget) ||
@@ -1826,9 +1929,24 @@ export default function App({
     }
   }, []);
 
-  const clearPendingAttachments = useCallback(() => {
-    replacePendingAttachments([]);
-  }, [replacePendingAttachments]);
+  const removeComposerAttachment = useCallback((index: number) => {
+    if (composerTargetRef.current !== composerTarget) return;
+    const item = composerAttachments[index];
+    if (item) removePendingAttachment(pendingAttachmentsRef.current.indexOf(item));
+  }, [composerAttachments, composerTarget, removePendingAttachment]);
+
+  const clearComposerAttachments = useCallback(() => {
+    if (composerTargetRef.current !== composerTarget) return;
+    replacePendingAttachments(pendingAttachmentsRef.current.filter((item) => !composerAttachments.includes(item)));
+  }, [composerAttachments, composerTarget, replacePendingAttachments]);
+
+  useLayoutEffect(() => {
+    const items = pendingAttachmentsRef.current;
+    const kept = items.filter(({ memeTarget }) => !memeTarget || (
+      memeTarget.accountUid === composerTarget.accountUid && memeTarget.threadId === composerTarget.threadId
+    ));
+    if (kept.length !== items.length) replacePendingAttachments(kept);
+  }, [composerTarget.accountUid, composerTarget.threadId, replacePendingAttachments]);
 
   const leaveWebApps = useCallback(() => {
     setActiveWebAppId(null);
@@ -1932,15 +2050,7 @@ export default function App({
     const onStorage = (e: StorageEvent) => {
       if (e.key === "litechat.theme") {
         const next = e.newValue;
-        if (
-          next === "night-blue" ||
-          next === "dark" ||
-          next === "light" ||
-          next === "zalo-light" ||
-          next === "triforce"
-        ) {
-          setTheme(next);
-        }
+        if (isThemeMode(next)) setTheme(next);
       } else if (e.key === "litechat.fontSize") {
         const next = e.newValue;
         if (next === "sm" || next === "md" || next === "lg") {
@@ -1978,8 +2088,8 @@ export default function App({
 
   useLayoutEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
-    localStorage.setItem("litechat.theme", theme);
-  }, [theme]);
+    if (!isPopoutMode) localStorage.setItem("litechat.theme", theme);
+  }, [theme, isPopoutMode]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-font-size", fontSize);
@@ -1998,6 +2108,45 @@ export default function App({
   useEffect(() => {
     saveBlockedStickersConfig(blockedStickersCfg);
   }, [blockedStickersCfg]);
+
+  useEffect(() => {
+    clearStickerDetailCache();
+    sharedStickerSuggestCache.clear();
+  }, [authed, myProfile?.uid]);
+
+  useEffect(() => {
+    const uid = myProfile?.uid?.trim();
+    if (!authed || effectiveLocked || !uid || !isTauri()) return;
+    let disposed = false;
+    let idle: number | undefined;
+    let unlisten: (() => void) | undefined;
+    const refresh = (pickerOpened = false) => {
+      if (disposed) return;
+      const blocked = stickerExclusions(blockedStickersCfgRef.current.rules);
+      void bridge.refreshStickerLibrary(uid, [...blocked.stickers], [...blocked.packs], pickerOpened).catch(() => undefined);
+    };
+    const sync = () => refresh(false);
+    const openPicker = () => refresh(true);
+    const timer = isPopoutMode ? undefined : window.setTimeout(() => {
+      if (typeof window.requestIdleCallback === "function") {
+        idle = window.requestIdleCallback(sync, { timeout: 5000 });
+      } else refresh();
+    }, 2500);
+    if (!isPopoutMode) {
+      void bridge.onStickersSynced(sync).then((off) => {
+        if (disposed) off();
+        else unlisten = off;
+      }).catch(() => undefined);
+    }
+    window.addEventListener("teza:sticker-picker-opened", openPicker);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      if (idle !== undefined) window.cancelIdleCallback(idle);
+      window.removeEventListener("teza:sticker-picker-opened", openPicker);
+      unlisten?.();
+    };
+  }, [authed, effectiveLocked, isPopoutMode, myProfile?.uid]);
 
   const handleRecalledDisplayModeChange = useCallback((nextMode: RecalledMessageDisplayMode) => {
     const normalized = normalizeRecalledDisplayMode(nextMode);
@@ -2563,8 +2712,11 @@ export default function App({
         captureHotkeysRef.current.include_hotkey,
       );
       if (isHideScreenshotShortcut || isIncludeScreenshotShortcut) {
-        if (!capturingScreenRef.current && !screenshotEditorRef.current) {
-          e.preventDefault();
+        e.preventDefault();
+        const registered = isHideScreenshotShortcut
+          ? captureHotkeysRef.current.hide_registered
+          : captureHotkeysRef.current.include_registered;
+        if (!registered && !e.repeat && !capturingScreenRef.current && !screenshotEditorRef.current) {
           handleCaptureScreenRef.current({ hideWindow: isHideScreenshotShortcut });
         }
         return;
@@ -3474,6 +3626,7 @@ export default function App({
   }, []);
 
   const resetSessionUi = useCallback(() => {
+    closeMemeStudio();
     setMyProfile(null);
     setProfileUid(null);
     setFriendRequestsOpen(false);
@@ -3628,8 +3781,7 @@ export default function App({
     aiIsStreamingRef.current = false;
     aiMsgFetchSeqRef.current += 1;
     aiSessionsReqSeqRef.current += 1;
-    buzzSendingThreadRef.current.clear();
-    setBuzzCooldownUntil({});
+    resetBuzzDispatch();
     const prevMiniApp = activeMiniAppSessionRef.current;
     if (prevMiniApp) {
       void bridge.miniappCloseSession(prevMiniApp.session_id).catch(() => undefined);
@@ -3670,7 +3822,7 @@ export default function App({
     setHasNewerHistory(false);
     pendingOpenThreadIdRef.current = null;
     leaveWebApps();
-  }, [stopLocalCameraEncoder, replacePendingAttachments, commitOutbox, leaveWebApps]);
+  }, [stopLocalCameraEncoder, replacePendingAttachments, commitOutbox, leaveWebApps, closeMemeStudio, resetBuzzDispatch]);
 
   const pendingSchedulesCount = useMemo(
     () => schedules.filter((s) => s.status === "pending" || s.status === "sending").length,
@@ -6005,7 +6157,20 @@ export default function App({
         listen<string>("core://auth-stage", (ev) => {
           setQrStatus(ev.payload);
         }),
+        listen("teza://signing-out", () => {
+          buzzTargetRef.current = null;
+          closeMemeStudio();
+        }),
+        listen("teza://passcode-locked", () => {
+          if (isPopoutMode) {
+            effectiveLockedRef.current = true;
+            setIsLocked(true);
+            closeMemeStudio();
+          }
+        }),
         listen<AccountProfile>("core://auth-authenticated", (ev) => {
+          resetBuzzDispatch();
+          closeMemeStudio();
           setMyProfile(ev.payload);
           setAuthed(true);
           setQrError(null);
@@ -6018,6 +6183,8 @@ export default function App({
         }),
         listen<string>("core://auth-expired", (ev) => {
           if (isPopoutMode) {
+            authedRef.current = false;
+            closeMemeStudio();
             if (isTauri()) {
               void getCurrentWindow().close().catch(() => undefined);
             }
@@ -6488,6 +6655,7 @@ export default function App({
             const mid = payload?.msg_id;
             if (!tid || !mid) return;
             if (tid === selectedIdRef.current) {
+              if (inChatSearchInputRef.current) setInChatSearchRevision((v) => v + 1);
               if ("ts" in payload && typeof payload.ts === "number") {
                 setMessages((prev) =>
                   reconcileUpdatedMessage(prev, {
@@ -6518,6 +6686,7 @@ export default function App({
         ),
         listen<{ thread_id: string; msg_id: string }>("core://message-deleted", (ev) => {
           if (ev.payload.thread_id === selectedIdRef.current) {
+            if (inChatSearchInputRef.current) setInChatSearchRevision((v) => v + 1);
             setMessages((prev) => prev.filter((m) => m.msg_id !== ev.payload.msg_id));
             if (pinnedMsgIdsRef.current.has(ev.payload.msg_id)) {
               void refreshPinnedMessages(ev.payload.thread_id);
@@ -6965,6 +7134,8 @@ export default function App({
     reloadLatestMessages,
     applyLanPeersList,
     observeIncomingTezaMessages,
+    closeMemeStudio,
+    resetBuzzDispatch,
   ]);
 
   useEffect(() => {
@@ -7558,6 +7729,7 @@ export default function App({
         const affected = ev.thread_ids ?? [];
         const curTid = selectedIdRef.current;
         if (curTid && affected.includes(curTid)) {
+          if (inChatSearchInputRef.current) setInChatSearchRevision((v) => v + 1);
           void bridge
             .loadMessages(curTid, undefined, false)
             .then((page) => {
@@ -7867,13 +8039,15 @@ export default function App({
   }, [pinnedListOpen, effectiveLocked]);
 
   const jumpToMsg = useCallback(
-    async (msgId: string) => {
+    async (msgId: string, fromSearch = false) => {
       const seq = ++jumpSeqRef.current;
+      if (fromSearch) inChatJumpSeq.current = seq;
       if (jumpRetryTimerRef.current !== null) {
         window.clearTimeout(jumpRetryTimerRef.current);
         jumpRetryTimerRef.current = null;
       }
       const triggerHighlight = (targetId: string) => {
+        if (fromSearch) return;
         setHighlightedId(targetId);
         if (jumpHighlightTimerRef.current !== null) {
           window.clearTimeout(jumpHighlightTimerRef.current);
@@ -7894,6 +8068,7 @@ export default function App({
           triggerHighlight(targetId);
           window.requestAnimationFrame(() => {
             window.requestAnimationFrame(() => {
+              if (jumpSeqRef.current !== seq) return;
               document
                 .getElementById(`msg-${targetId}`)
                 ?.scrollIntoView({ behavior: "auto", block: "center" });
@@ -8091,7 +8266,7 @@ export default function App({
     }
     setInChatSearchOpen(false);
     setInChatSearchQuery("");
-    setInChatMatchIdx(0);
+    setInChatSelection(null);
     setSelectMode(false);
     setSelectedMsgIds(new Set());
     setPinnedMessages([]);
@@ -8701,6 +8876,27 @@ export default function App({
     [nonHiddenThreads, folder, customFolders, muteTickNow],
   );
 
+  const birthdaySummary = useMemo(
+    () => computeUpcomingBirthdays(nonHiddenThreads, birthdayNotes),
+    [nonHiddenThreads, birthdayNotes],
+  );
+
+  useEffect(() => {
+    if (!authed) {
+      setBirthdayNotes([]);
+      return;
+    }
+    const loadBirthdays = () => {
+      void bridge
+        .birthdayListNotes()
+        .then((rows) => setBirthdayNotes(rows))
+        .catch(() => {});
+    };
+    loadBirthdays();
+    window.addEventListener("teza:birthdays-changed", loadBirthdays);
+    return () => window.removeEventListener("teza:birthdays-changed", loadBirthdays);
+  }, [authed]);
+
   const activeFolderUnreadCount = useMemo(
     () => countUnreadThreadsInFolder(folderBaseThreads),
     [folderBaseThreads],
@@ -9069,145 +9265,82 @@ export default function App({
     setInChatDeepResults(null);
   }, [selectedId]);
 
-  useEffect(() => {
-    if (!inChatSearchOpen || !selectedId || !hasInChatSearchCriteria) {
-      setInChatDeepResults(null);
-      setInChatSearchBusy(false);
-      return;
-    }
-    let cancelled = false;
-    setInChatSearchBusy(true);
-    const timer = window.setTimeout(() => {
-      const fromTs = inChatSearchFromDate
-        ? parseLocalDateToStartMs(inChatSearchFromDate)
-        : null;
-      const toStart = inChatSearchToDate
-        ? parseLocalDateToStartMs(inChatSearchToDate)
-        : null;
-      const toTs = toStart !== null ? toStart + 86_400_000 - 1 : null;
-      void bridge
-        .searchThreadMessages(selectedId, inChatSearchQuery.trim(), {
-          senderId: inChatSearchSender || null,
-          fromTs,
-          toTs,
-          minUrgency: inChatSearchUrgentOnly ? 1 : null,
-          limit: 120,
-        })
-        .then((rows) => {
-          if (cancelled) return;
-          const sorted = [...rows].sort((a, b) => a.ts - b.ts);
-          setInChatDeepResults(sorted);
-        })
-        .catch(() => {
-          if (!cancelled) setInChatDeepResults(null);
-        })
-        .finally(() => {
-          if (!cancelled) setInChatSearchBusy(false);
-        });
-    }, 200);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
+  const inChatRequest = useMemo<ThreadSearchRequest | null>(() => {
+    if (!inChatSearchOpen || !selectedId || !hasInChatSearchCriteria ||
+        !authed || effectiveLocked || inChatComposing) return null;
+    const toStart = parseLocalDateToStartMs(inChatSearchToDate);
+    const toEnd = toStart === null ? null : new Date(toStart);
+    return {
+      threadId: selectedId,
+      query: inChatSearchQuery.trim(),
+      senderId: inChatSearchSender || null,
+      fromTs: parseLocalDateToStartMs(inChatSearchFromDate),
+      toTs: toEnd?.setHours(23, 59, 59, 999) ?? null,
+      minUrgency: inChatSearchUrgentOnly ? 1 : null,
+      limit: 120,
     };
   }, [
-    inChatSearchOpen,
-    selectedId,
-    hasInChatSearchCriteria,
-    inChatSearchQuery,
-    inChatSearchSender,
-    inChatSearchFromDate,
-    inChatSearchToDate,
-    inChatSearchUrgentOnly,
+    inChatSearchOpen, selectedId, hasInChatSearchCriteria, authed, effectiveLocked,
+    myAccountUid, inChatComposing, inChatSearchRevision, inChatSearchQuery, inChatSearchSender,
+    inChatSearchFromDate, inChatSearchToDate, inChatSearchUrgentOnly,
   ]);
 
-  const inChatMatches = useMemo(() => {
-    if (!inChatSearchOpen || !hasInChatSearchCriteria) return [];
-    if (inChatDeepResults !== null) {
-      return inChatDeepResults
-        .filter((m) => shouldIncludeRecalledInSearch(m, recalledDisplayMode))
-        .map((m) => m.msg_id);
-    }
-    const q = inChatSearchQuery.trim();
-    const fromTs = inChatSearchFromDate
-      ? parseLocalDateToStartMs(inChatSearchFromDate)
-      : null;
-    const toStart = inChatSearchToDate
-      ? parseLocalDateToStartMs(inChatSearchToDate)
-      : null;
-    const toTs = toStart !== null ? toStart + 86_400_000 - 1 : null;
-    return messages
-      .filter((m) => {
-        if (!shouldIncludeRecalledInSearch(m, recalledDisplayMode)) return false;
-        if (inChatSearchSender && m.sender_id !== inChatSearchSender) return false;
-        if (fromTs !== null && m.ts < fromTs) return false;
-        if (toTs !== null && m.ts > toTs) return false;
-        if (inChatSearchUrgentOnly && (m.urgency ?? 0) < 1) return false;
-        if (!q) return true;
-        let extra = "";
-        if (m.attachment_name) {
-          if (m.attachment_name.startsWith("teza-poll:")) {
-            const poll = parsePollPayload(m);
-            extra = poll
-              ? `${poll.question} ${poll.options.map((o) => o.content).join(" ")}`
-              : "";
-          } else if (
-            !m.attachment_name.startsWith("teza-reminder:") &&
-            !m.attachment_name.startsWith("teza-call:")
-          ) {
-            extra = m.attachment_name;
-          }
-        }
-        return matchesSearchQuery(`${m.text}\n${m.sender_name}\n${extra}`, q);
-      })
-      .map((m) => m.msg_id);
-  }, [
-    inChatSearchOpen,
-    hasInChatSearchCriteria,
-    inChatDeepResults,
-    inChatSearchQuery,
-    inChatSearchSender,
-    inChatSearchFromDate,
-    inChatSearchToDate,
-    inChatSearchUrgentOnly,
-    messages,
-    recalledDisplayMode,
-  ]);
-
-  const inChatActiveMatchId =
-    inChatMatches.length > 0
-      ? inChatMatches[Math.min(inChatMatchIdx, inChatMatches.length - 1)]
-      : null;
-
-  useEffect(() => {
-    if (inChatMatches.length === 0) {
-      setInChatMatchIdx(0);
-    } else if (inChatMatchIdx >= inChatMatches.length) {
-      setInChatMatchIdx(inChatMatches.length - 1);
-    }
-  }, [inChatMatches, inChatMatchIdx]);
-
-  const lastDeepJumpMatchRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!inChatActiveMatchId) {
-      lastDeepJumpMatchRef.current = null;
+  useLayoutEffect(() => {
+    if (!inChatRequest) {
+      setInChatDeepResults(null);
+      setInChatSelection(null);
+      if (!inChatSearchOpen) setInChatComposing(false);
       return;
     }
-    const el = document.getElementById(`msg-${inChatActiveMatchId}`);
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
-    } else if (scrollVirtualToMsgId(inChatActiveMatchId, "center")) {
-      window.requestAnimationFrame(() => {
-        window.requestAnimationFrame(() => {
-          document
-            .getElementById(`msg-${inChatActiveMatchId}`)
-            ?.scrollIntoView({ behavior: "auto", block: "center" });
-        });
-      });
-    } else if (lastDeepJumpMatchRef.current !== inChatActiveMatchId) {
-      lastDeepJumpMatchRef.current = inChatActiveMatchId;
-      void jumpToMsg(inChatActiveMatchId);
+    const cancel = inChatQueue.schedule(async (signal) => {
+      const hits = await bridge.searchThreadMessages(inChatRequest).catch(() => null);
+      if (!signal.aborted) setInChatDeepResults({ request: inChatRequest, hits });
+    }, inChatRequest.query);
+    return () => {
+      cancel();
+      pendingInChatStep.current = null;
+      if (inChatJumpSeq.current === jumpSeqRef.current) jumpSeqRef.current += 1;
+      inChatJumpSeq.current = null;
+    };
+  }, [inChatRequest, inChatQueue, inChatSearchOpen]);
+
+  const inChatSearchBusy = !!inChatRequest && inChatDeepResults?.request !== inChatRequest;
+  const inChatMatches = useMemo(() => {
+    if (!inChatRequest) return [];
+    if (inChatDeepResults?.request !== inChatRequest || !inChatDeepResults.hits) {
+      return loadedThreadHits(messages, inChatRequest);
     }
-  }, [inChatActiveMatchId, scrollVirtualToMsgId, jumpToMsg]);
+    const now = Date.now();
+    const excluded = new Set(messages
+      .filter((m) => m.thread_id === inChatRequest.threadId && isExcludedThreadHit(m, now))
+      .map((m) => m.msg_id));
+    return inChatDeepResults.hits.filter((hit) => !excluded.has(hit.msg_id));
+  }, [inChatRequest, inChatDeepResults, messages]);
+
+  const inChatMatchIdx = inChatSelection?.request === inChatRequest
+    ? inChatMatches.findIndex((hit) => hit.msg_id === inChatSelection.id)
+    : -1;
+  const inChatActiveMatchId = inChatMatches[inChatMatchIdx]?.msg_id ?? null;
+  const stepInChat = useCallback((direction: 1 | -1) => {
+    if (!inChatRequest) return;
+    const hit = nextThreadHit(inChatMatches, inChatMatchIdx, direction);
+    pendingInChatStep.current = null;
+    if (!hit) {
+      if (inChatSearchBusy) {
+        pendingInChatStep.current = direction;
+        inChatQueue.flush();
+      }
+      return;
+    }
+    if (hit.msg_id === inChatActiveMatchId) return;
+    setInChatSelection({ request: inChatRequest, id: hit.msg_id });
+    void jumpToMsg(hit.msg_id, true);
+  }, [inChatRequest, inChatMatches, inChatMatchIdx, inChatActiveMatchId,
+    inChatSearchBusy, inChatQueue, jumpToMsg]);
+
+  useEffect(() => {
+    if (!inChatSearchBusy && pendingInChatStep.current) stepInChat(pendingInChatStep.current);
+  }, [inChatSearchBusy, stepInChat]);
 
   const visibleMessages = useMemo(() => {
     const hideBlocked =
@@ -9744,6 +9877,8 @@ export default function App({
       createReminderOpen ||
       sendContactCardOpen ||
       sendBankAccountOpen ||
+      Boolean(aiComposeModalState) ||
+      Boolean(memeStudio) ||
       lanShareModalOpen ||
       Boolean(quickVietQrTransfer) ||
       Boolean(aliasModalTarget) ||
@@ -11610,6 +11745,12 @@ export default function App({
       if (!removed) {
         return;
       }
+      const retryAttachment: DraftAttachment | undefined = removed.attachment?.att;
+      if (retryAttachment?.memeTarget && (
+        !authedRef.current || effectiveLockedRef.current || groupSendLockedRef.current ||
+        !matchesMemeDestination(retryAttachment.memeTarget, composerTargetRef.current) ||
+        !matchesDraftReply(retryAttachment.memeTarget, removed.attachment?.rootMsgId ?? null, replyGraphRef.current?.repliesByRoot)
+      )) return;
       commitOutbox(next);
       removeLocalThreadLink(failedMsg.msg_id);
       setMessages((prev) => prev.filter((m) => m.msg_id !== failedMsg.msg_id));
@@ -13709,6 +13850,8 @@ export default function App({
     return Boolean(activeThreadDetails?.settings?.lock_send_msg) && !canManageActivePolls;
   }, [activeThread, activeThreadDetails?.settings?.lock_send_msg, canManageActivePolls]);
 
+  groupSendLockedRef.current = isGroupSendLocked;
+
   const canCreateGroupPoll = useMemo(() => {
     if (!activeThread) return false;
     if (activeThread.kind !== "group" && !/^g\d+/i.test(activeThread.id)) return false;
@@ -14079,6 +14222,63 @@ export default function App({
 
   replyGraphRef.current = replyGraph;
 
+  const isCurrentMemeStudio = useCallback((studio: MemeStudioSession) => {
+    const { selection, target } = studio;
+    const graph = replyGraphRef.current;
+    return memeStudioRef.current === studio && authedRef.current && !effectiveLockedRef.current &&
+      chatStageVisibleRef.current && selectedIdRef.current === target.threadId &&
+      composerTargetRef.current === target && matchesMemeSource(selection, graph?.byId.get(selection.msgId)) &&
+      (!target.rootMsgId || Boolean(graph?.repliesByRoot[target.rootMsgId]?.some((m) => m.msg_id === selection.msgId)));
+  }, []);
+
+  const validateMemeStudio = useCallback(async (studio: MemeStudioSession) => {
+    try {
+      await assertMemeAccess(() => isCurrentMemeStudio(studio), bridge.appGetPasscodeLocked);
+    } catch (err) {
+      if (studio === memeStudioRef.current) closeMemeStudio();
+      throw err;
+    }
+  }, [closeMemeStudio, isCurrentMemeStudio]);
+
+  const handleOpenMeme = useCallback((selection: MemeSelection) => {
+    if (hasBlockingOverlayRef.current || selection.threadId !== composerTarget.threadId ||
+        composerTargetRef.current !== composerTarget || !composerTarget.accountUid) return;
+    const title = activeThread?.title || composerTarget.threadId;
+    const rootId = composerTarget.rootMsgId;
+    const studio: MemeStudioSession = {
+      target: composerTarget,
+      selection,
+      destination: rootId
+        ? tRef.current("replyThreadTitle", { title, count: replyGraphRef.current?.repliesByRoot[rootId]?.length ?? 0 })
+        : title,
+      source: selection.kind === "text" ? { kind: "text", text: selection.text } : {
+        kind: "photo",
+        loadImage: async (signal) => {
+          await validateMemeStudio(studio);
+          const photo = await loadMemePhoto(selection, signal);
+          await validateMemeStudio(studio);
+          return photo;
+        },
+      },
+    };
+    memeStudioRef.current = studio;
+    void validateMemeStudio(studio).then(() => {
+      if (isCurrentMemeStudio(studio)) setMemeStudio(studio);
+    }).catch(() => undefined);
+  }, [composerTarget, activeThread?.title, validateMemeStudio, isCurrentMemeStudio]);
+
+  const memeAiConfig = useMemo(() => relayCfgLoaded && relayCfg && aiConfig ? {
+    enabled: aiConfig.enabled,
+    backend: aiConfig.backend,
+    has_api_key: aiConfig.has_api_key,
+    api_base_url: aiConfig.api_base_url,
+    model: aiConfig.model,
+  } : null, [relayCfgLoaded, relayCfg, aiConfig]);
+  const activeMemeStudio = memeStudio && isCurrentMemeStudio(memeStudio) ? memeStudio : null;
+  useLayoutEffect(() => {
+    if (memeStudio && !activeMemeStudio) closeMemeStudio();
+  }, [memeStudio, activeMemeStudio, closeMemeStudio]);
+
   const handleOpenReplyThread = useCallback((target: MessageDto) => {
     const graph = replyGraphRef.current;
     if (!graph) {
@@ -14116,7 +14316,7 @@ export default function App({
 
   const handleSendAttachment = useCallback(
     async (
-      att: PendingAttachment,
+      att: DraftAttachment,
       caption: string,
       opts?: {
         threadId?: string;
@@ -14129,6 +14329,13 @@ export default function App({
     ): Promise<MessageDto | false> => {
       const targetThreadId = opts?.threadId || selectedIdRef.current;
       if (!targetThreadId) return false;
+      const { memeTarget } = att;
+      if (memeTarget && (!authedRef.current || effectiveLockedRef.current || groupSendLockedRef.current ||
+          !matchesMemeDestination(memeTarget, composerTargetRef.current) ||
+          targetThreadId !== memeTarget.threadId ||
+          !matchesDraftReply(memeTarget, opts?.rootMsgId ?? null, replyGraphRef.current?.repliesByRoot))) {
+        return false;
+      }
       if (!opts?.rootMsgId && (!opts?.threadId || opts.threadId === selectedIdRef.current)) {
         setReplyTo(null);
       }
@@ -14340,6 +14547,10 @@ export default function App({
             }
             const msg = await runAttachmentSendWithAutoRetry(
               async (attempt) => {
+                if (memeTarget && (!authedRef.current || effectiveLockedRef.current ||
+                    composerTargetRef.current.accountUid !== memeTarget.accountUid)) {
+                  throw new Error(tRef.current("sendErrorFallback"));
+                }
                 if (att.kind === "path" && !cachedRawBytes) {
                   if (isVideoAtt) {
                     return bridge.sendVideo(targetThreadId, att.path, caption, {
@@ -14368,6 +14579,7 @@ export default function App({
                     uploadId,
                     activeClientId,
                     opts?.album ?? null,
+                    att.captureAccountEpoch,
                   );
                 }
                 return bridge.sendRawAttachment(
@@ -14918,7 +15130,10 @@ export default function App({
     try {
       await bridge.captureOverlayStart({
         hideWindow: hideWin,
+        accountUid: authedRef.current && !effectiveLockedRef.current ? myProfileRef.current?.uid ?? null : null,
         threadId: canSendToChat ? selectedIdRef.current : null,
+        rootMsgId: canSendToChat ? activeThreadRootIdRef.current : null,
+        threadTitle: canSendToChat ? activeThread?.title ?? "" : "",
         theme: themeRef.current,
       });
     } catch (err) {
@@ -14933,10 +15148,8 @@ export default function App({
     async (attachmentId?: string) => {
       const list = pendingAttachmentsRef.current;
       const target = attachmentId
-        ? list.find((a) => a.id === attachmentId && a.isImage)
-        : list.length === 1 && list[0].isImage
-          ? list[0]
-          : list.find((a) => a.isImage);
+        ? list.find((a) => a.id === attachmentId && canEditDraftImage(a))
+        : list.find(canEditDraftImage);
       if (!target) return;
 
       let sourceUrl = "";
@@ -15439,6 +15652,7 @@ export default function App({
   useEffect(() => {
     if (!isTauri()) return;
     const syncActiveCaptureChat = () => {
+      if (!document.hasFocus()) return;
       const canSend =
         authed &&
         !effectiveLocked &&
@@ -15453,7 +15667,8 @@ export default function App({
           threadId: canSend ? selectedId : null,
           threadTitle: canSend ? (activeThread?.title ?? "") : "",
           theme,
-          authed: authed && !effectiveLocked,
+          rootMsgId: canSend ? activeThreadRootId : null,
+          accountUid: authed && !effectiveLocked ? myProfile?.uid ?? null : null,
         })
         .catch(() => undefined);
     };
@@ -15463,6 +15678,8 @@ export default function App({
       window.removeEventListener("focus", syncActiveCaptureChat);
     };
   }, [
+    myProfile?.uid,
+    activeThreadRootId,
     authed,
     effectiveLocked,
     selectedId,
@@ -15477,14 +15694,10 @@ export default function App({
 
   useEffect(() => {
     if (!isTauri()) return;
-    let disposed = false;
-    let unlistenFn: (() => void) | null = null;
+    const controller = new AbortController();
+    const { signal } = controller;
     void bridge
-      .onCaptureOverlayResult((ev) => {
-        if (disposed || !ev) return;
-        capturingScreenRef.current = false;
-        setCapturingScreen(false);
-
+      .onCaptureOverlayResult(signal, (ev) => {
         if (ev.action === "cancel") return;
         if (ev.action === "copy") {
           showSocialNotice(tRef.current("screenshotCopiedNotice"), "info");
@@ -15499,17 +15712,24 @@ export default function App({
           return;
         }
 
-        if (!authedRef.current || effectiveLockedRef.current) return;
+        const isCurrentCapture = () =>
+          !signal.aborted &&
+          authedRef.current &&
+          !effectiveLockedRef.current &&
+          Boolean(ev.account_uid) &&
+          ev.account_uid === myProfileRef.current?.uid;
+        if (!isCurrentCapture()) return;
 
         if (ev.action === "forward" && ev.file_path) {
           const filePath = ev.file_path;
           void buildTezaLocalAttachmentUrl(filePath)
             .catch(() => null)
             .then((previewUrl) => {
-              if (disposed || !authedRef.current || effectiveLockedRef.current) return;
+              if (!isCurrentCapture()) return;
               const attachment: PendingAttachment = {
-                id: `path-${Date.now()}-${++outboxSeqRef.current}`,
+                id: `capture-${ev.session_id}`,
                 kind: "path",
+                captureAccountEpoch: ev.account_epoch,
                 path: filePath,
                 fileName: ev.file_name || buildScreenshotFileName(new Date(), "jpg"),
                 sizeBytes: ev.size_bytes ?? 0,
@@ -15527,16 +15747,13 @@ export default function App({
           return;
         }
 
-        const targetTid = ev.target_thread_id || selectedIdRef.current;
+        const targetTid = ev.target_thread_id;
         if (!targetTid) return;
 
         if (ev.action === "ocr_insert") {
           const text = (ev.ocr_text ?? "").trim();
           if (!text) return;
-          const draftKey =
-            selectedIdRef.current === targetTid && activeThreadRootIdRef.current
-              ? `${targetTid}:thread:${activeThreadRootIdRef.current}`
-              : targetTid;
+          const draftKey = ev.root_msg_id ? `${targetTid}:thread:${ev.root_msg_id}` : targetTid;
           const cur = draftsSnapshotRef.current[draftKey] ?? "";
           setDraftForThread(draftKey, mergeComposerInsertText(cur, text, "append"));
           setReplyFocusSeq((n) => n + 1);
@@ -15549,10 +15766,11 @@ export default function App({
           void buildTezaLocalAttachmentUrl(filePath)
             .catch(() => null)
             .then(async (previewUrl) => {
-              if (disposed || !authedRef.current || effectiveLockedRef.current) return;
+              if (!isCurrentCapture()) return;
               const attachment: PendingAttachment = {
-                id: `path-${Date.now()}-${++outboxSeqRef.current}`,
+                id: `capture-${ev.session_id}`,
                 kind: "path",
+                captureAccountEpoch: ev.account_epoch,
                 path: filePath,
                 fileName: ev.file_name || buildScreenshotFileName(new Date(), "jpg"),
                 sizeBytes: ev.size_bytes ?? 0,
@@ -15561,34 +15779,20 @@ export default function App({
                 skipNormalize: true,
               };
               if (ev.action === "attach") {
-                if (selectedIdRef.current !== targetTid) return;
+                if (selectedIdRef.current !== targetTid || activeThreadRootIdRef.current !== ev.root_msg_id) return;
                 addPendingAttachments([attachment]);
                 setReplyFocusSeq((n) => n + 1);
                 return;
               }
-              const rootMsgId =
-                selectedIdRef.current === targetTid
-                  ? (activeThreadRootIdRef.current ?? undefined)
-                  : undefined;
               await handleSendAttachmentRef.current(attachment, ev.caption ?? "", {
                 threadId: targetTid,
-                rootMsgId,
+                rootMsgId: ev.root_msg_id ?? undefined,
               });
             });
         }
       })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenFn = fn;
-        }
-      });
-
-    return () => {
-      disposed = true;
-      unlistenFn?.();
-    };
+      .catch(() => undefined);
+    return () => controller.abort();
   }, [addPendingAttachments, setDraftForThread, showSocialNotice]);
 
   useEffect(() => {
@@ -15599,20 +15803,14 @@ export default function App({
       .captureGetHotkeys()
       .then((st) => {
         if (!disposed) {
-          setCaptureHotkeys({
-            hide_hotkey: st.hide_hotkey,
-            include_hotkey: st.include_hotkey,
-          });
+          setCaptureHotkeys(st);
         }
       })
       .catch(() => undefined);
     void bridge
       .onCaptureHotkeysUpdated((st) => {
         if (!disposed) {
-          setCaptureHotkeys({
-            hide_hotkey: st.hide_hotkey,
-            include_hotkey: st.include_hotkey,
-          });
+          setCaptureHotkeys(st);
         }
       })
       .then((fn) => {
@@ -15653,30 +15851,48 @@ export default function App({
       rootMsgId: string,
       album?: PhotoAlbumBundle | null,
     ): Promise<boolean> => {
-      const sent = await handleSendAttachment(att, caption, { rootMsgId, album });
+      if (composerTargetRef.current !== composerTarget || !matchesDraftReply(
+        composerTarget, rootMsgId, replyGraphRef.current?.repliesByRoot,
+      )) return false;
+      const sent = await handleSendAttachment(att, caption, { threadId: composerTarget.threadId, rootMsgId, album });
       return Boolean(sent);
     },
-    [handleSendAttachment],
+    [handleSendAttachment, composerTarget],
   );
 
-  const handleSendBuzz = async () => {
-    const targetTid = selectedIdRef.current;
-    if (!targetTid) return;
-    if (buzzSendingThreadRef.current.has(targetTid)) return;
+  const buzzSession = buzzSendingThreadRef.current;
+  const buzzAvailable = Boolean(composerTarget.accountUid) && chatStageVisible &&
+    !selectMode && !hasBlockingOverlay && !isGroupSendLocked &&
+    activeThread?.kind !== "cloud" && activeThread?.id === composerTarget.threadId &&
+    (!popoutThreadId || popoutThreadId === composerTarget.threadId) &&
+    (!composerTarget.rootMsgId || activeThreadRootMsg?.msg_id === composerTarget.rootMsgId);
+  const buzzTarget = useMemo(() => buzzAvailable ? { ...composerTarget } : null,
+    [buzzAvailable, composerTarget, buzzSession]);
+  useLayoutEffect(() => {
+    buzzTargetRef.current = buzzTarget;
+    return () => { buzzTargetRef.current = null; };
+  }, [buzzTarget]);
+
+  const handleSendBuzz = useCallback(async () => {
+    if (!buzzTarget || buzzSession !== buzzSendingThreadRef.current) return;
+    const targetTid = buzzTarget.threadId;
+    if (buzzSession.has(targetTid) || activeBuzzUntil > Date.now()) return;
+    const current = () => authedRef.current && !effectiveLockedRef.current && !groupSendLockedRef.current &&
+      !hasBlockingOverlayRef.current && chatStageVisibleRef.current && selectedIdRef.current === targetTid &&
+      composerTargetRef.current === composerTarget && document.visibilityState === "visible" && document.hasFocus()
+        ? buzzTargetRef.current : null;
+    if (current() !== buzzTarget) return;
+    buzzSession.add(targetTid);
     const now = Date.now();
-    const prevUntil = buzzCooldownUntil[targetTid] ?? 0;
-    if (prevUntil > now) {
-      showError(
-        `Vui lòng chờ ${Math.ceil((prevUntil - now) / 1000)} giây trước khi gửi BUZZ tiếp.`,
-      );
-      return;
-    }
     const optimisticUntil = now + BUZZ_COOLDOWN_MS;
-    buzzSendingThreadRef.current.add(targetTid);
     setBuzzCooldownUntil((prev) => ({ ...prev, [targetTid]: optimisticUntil }));
     setBuzzNow(now);
+    let sent = false;
     try {
-      const msg = await bridge.sendText(targetTid, BUZZ_TEXT);
+      const msg = await sendConfirmedBuzz(buzzTarget, current, bridge.appGetPasscodeLocked, bridge.sendText);
+      sent = Boolean(msg);
+      if (!msg || buzzSession !== buzzSendingThreadRef.current || !authedRef.current ||
+          composerTargetRef.current.accountUid !== buzzTarget.accountUid) return;
       const sentAt = Date.now();
       setBuzzCooldownUntil((prev) => ({ ...prev, [targetTid]: sentAt + BUZZ_COOLDOWN_MS }));
       setBuzzNow(sentAt);
@@ -15684,40 +15900,26 @@ export default function App({
       if (selectedIdRef.current === targetTid) {
         setMessages((prev) => upsertMsg(prev, msg));
         setTimeout(() => {
-          if (selectedIdRef.current === targetTid) {
-            bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-          }
+          if (current() === buzzTarget) bottomRef.current?.scrollIntoView({ behavior: "smooth" });
         }, 40);
       }
     } catch (err) {
-      setBuzzCooldownUntil((prev) => {
-        if (prev[targetTid] !== optimisticUntil) return prev;
-        if (prevUntil > 0) {
-          return { ...prev, [targetTid]: prevUntil };
-        }
-        const next = { ...prev };
-        delete next[targetTid];
-        return next;
-      });
-      setBuzzNow(Date.now());
-      showError(err);
+      if (current() === buzzTarget) showError(err);
     } finally {
-      buzzSendingThreadRef.current.delete(targetTid);
+      buzzSession.delete(targetTid);
+      if (!sent && buzzSession === buzzSendingThreadRef.current) {
+        setBuzzCooldownUntil((prev) => {
+          if (prev[targetTid] !== optimisticUntil) return prev;
+          const next = { ...prev };
+          delete next[targetTid];
+          return next;
+        });
+      }
     }
-  };
+  }, [buzzTarget, buzzSession, activeBuzzUntil, composerTarget, showError]);
 
   const cycleTheme = () => {
-    setTheme((prev) =>
-      prev === "triforce"
-        ? "night-blue"
-        : prev === "night-blue"
-          ? "dark"
-          : prev === "dark"
-            ? "light"
-            : prev === "light"
-              ? "zalo-light"
-              : "triforce",
-    );
+    setTheme(nextTheme);
   };
 
   const webAppStageFallback = (
@@ -16281,6 +16483,7 @@ export default function App({
               onOpenImage={openLightboxForUrl}
               onOpenProfile={handleOpenProfileModal}
               onForward={handleForwardSingle}
+              onCreateMeme={handleOpenMeme}
               onSaveFile={handleSaveRemoteFile}
               onCopyError={showError}
             />
@@ -16348,6 +16551,7 @@ export default function App({
             onPinToBulletinBoard={handlePinMessageToBulletinBoard}
             onSendToMiniApp={handleForwardMessageToMiniApp}
             onOpenMiniAppCard={handleOpenMiniAppFromCard}
+            onCreateMeme={handleOpenMeme}
             onTranslate={handleTranslateSingle}
             onHideTranslation={handleHideTranslation}
             onOpenThread={handleOpenReplyThread}
@@ -16412,6 +16616,7 @@ export default function App({
       openLightboxForUrl,
       handleOpenProfileModal,
       handleForwardSingle,
+      handleOpenMeme,
       handleOpenMiniAppFromCard,
       handleSaveRemoteFile,
       handleOpenSavedMessageFile,
@@ -16593,6 +16798,14 @@ export default function App({
             onDensityChange={setDensity}
             standaloneMediaViewer={standaloneMediaViewer}
             onStandaloneMediaViewerChange={handleStandaloneMediaViewerChange}
+            showBirthdayReminders={showBirthdayReminders}
+            onShowBirthdayRemindersChange={(next) => {
+              setShowBirthdayReminders(next);
+              try {
+                localStorage.setItem("teza.showBirthdayReminders", next ? "1" : "0");
+              } catch {
+              }
+            }}
             sendOnEnter={sendOnEnter}
             onSendOnEnterChange={setSendOnEnter}
             stickerSuggestEnabled={stickerSuggestEnabled}
@@ -16872,14 +17085,27 @@ export default function App({
           <ScheduledMessagesModal
             open={scheduledModalOpen}
             isLocked={effectiveLocked}
+            aiSetupOpen={aiTranslateSetupOpen || translateModalOpen || settingsOpen}
             threads={nonHiddenThreads}
+            customFolders={customFolders}
             schedules={schedules}
             loading={schedulesLoading}
             initialThreadId={scheduledInitialThreadId}
-            onClose={() => setScheduledModalOpen(false)}
+            initialSendAtTs={scheduledInitialSendAtTs}
+            initialPromptContext={scheduledInitialPromptContext}
+            onClose={() => {
+              setScheduledModalOpen(false);
+              setScheduledInitialSendAtTs(null);
+              setScheduledInitialPromptContext(null);
+            }}
             onRefresh={refreshSchedules}
             onCreate={async (input) => {
               const created = await bridge.scheduleCreate(input);
+              await refreshSchedules();
+              return created;
+            }}
+            onCreateBatch={async (input) => {
+              const created = await bridge.scheduleCreateBatch(input);
               await refreshSchedules();
               return created;
             }}
@@ -16893,16 +17119,27 @@ export default function App({
               await refreshSchedules();
               return ok;
             }}
+            onCancelBatch={async (batchId) => {
+              const count = await bridge.scheduleCancelBatch(batchId);
+              await refreshSchedules();
+              return count;
+            }}
             onDelete={async (id) => {
               const ok = await bridge.scheduleDelete(id);
               await refreshSchedules();
               return ok;
+            }}
+            onDeleteBatch={async (batchId) => {
+              const count = await bridge.scheduleDeleteBatch(batchId);
+              await refreshSchedules();
+              return count;
             }}
             onSendNow={async (id) => {
               const updated = await bridge.scheduleSendNow(id);
               await refreshSchedules();
               return updated;
             }}
+            onOpenAiSetup={handleOpenDraftAiTranslateSetup}
           />
         </Suspense>
       )}
@@ -17374,6 +17611,26 @@ export default function App({
         setPhoneSyncPostLoginBanner={setPhoneSyncPostLoginBanner}
         setPhoneSyncModalOpen={setPhoneSyncModalOpen}
         setPhoneSyncStatus={setPhoneSyncStatus}
+        birthdaySummary={birthdaySummary}
+        showBirthdayReminders={showBirthdayReminders}
+        onGreetBirthday={(th, mode) => {
+          selectAndRevealThread(th.id);
+          setAiComposeModalState({
+            view: mode === "card" ? "card" : "text",
+            action: "send",
+            preset: "birthday",
+            recipientName: th.title,
+            targetName: th.title || th.id,
+            targetThreadId: th.id,
+            accountUid: myProfile?.uid,
+          });
+        }}
+        onScheduleBirthday={(th, nextDate) => {
+          setScheduledInitialThreadId(th.id);
+          setScheduledInitialSendAtTs(getBirthdayScheduleTimestamp(nextDate, 8, 0));
+          setScheduledInitialPromptContext({ recipientName: th.title, preset: "birthday" });
+          setScheduledModalOpen(true);
+        }}
         showError={showError}
       />
 
@@ -17538,10 +17795,10 @@ export default function App({
               }
               globalPasteFallback={!effectiveLocked && !hasBlockingOverlay}
               isLocked={effectiveLocked}
-              pendingAttachments={pendingAttachments}
+              pendingAttachments={composerAttachments}
               onAddPendingAttachments={addPendingAttachments}
-              onRemovePendingAttachment={removePendingAttachment}
-              onClearPendingAttachments={clearPendingAttachments}
+              onRemovePendingAttachment={removeComposerAttachment}
+              onClearPendingAttachments={clearComposerAttachments}
               onCaptureScreen={(opts) => void handleCaptureScreenRegion(opts)}
               capturingScreen={capturingScreen}
               captureHideHotkey={captureHotkeys.hide_hotkey}
@@ -17572,7 +17829,7 @@ export default function App({
               onSendVoice={handleSendVoice}
               quickMessages={quickMessages}
               onSendLink={handleSendLink}
-              onBuzz={activeThread.kind === "cloud" ? undefined : handleSendBuzz}
+              onBuzz={buzzTarget ? handleSendBuzz : undefined}
               buzzCooldownSec={buzzCooldownSec}
               sendOnEnter={sendOnEnter}
               stickerSuggestEnabled={stickerSuggestEnabled}
@@ -17606,6 +17863,7 @@ export default function App({
               onLookupPhone={handleLookupContactCardPhone}
               onShowNotice={showSocialNotice}
               onForward={(target) => setForwardMessages([target])}
+              onCreateMeme={handleOpenMeme}
               onTranslate={handleTranslateSingle}
               onHideTranslation={(msgId) =>
                 setTranslationsByMsg((prev) => {
@@ -18520,23 +18778,21 @@ export default function App({
                   <input
                     ref={inChatSearchInputRef}
                     value={inChatSearchQuery}
-                    onChange={(e) => {
-                      setInChatSearchQuery(e.target.value);
-                      setInChatMatchIdx(0);
+                    onChange={(e) => setInChatSearchQuery(e.target.value)}
+                    onCompositionStart={() => setInChatComposing(true)}
+                    onCompositionEnd={(e) => {
+                      setInChatSearchQuery(e.currentTarget.value);
+                      setInChatComposing(false);
                     }}
                     onKeyDown={(e) => {
-                      if (isImeComposingEvent(e)) return;
+                      if (inChatComposing || isImeComposingEvent(e)) return;
                       if (e.key === "Escape") {
                         e.preventDefault();
                         setInChatSearchOpen(false);
                         setInChatSearchQuery("");
-                      } else if (e.key === "Enter" && inChatMatches.length > 0) {
+                      } else if (e.key === "Enter") {
                         e.preventDefault();
-                        setInChatMatchIdx((i) =>
-                          e.shiftKey
-                            ? (i - 1 + inChatMatches.length) % inChatMatches.length
-                            : (i + 1) % inChatMatches.length,
-                        );
+                        stepInChat(e.shiftKey ? -1 : 1);
                       }
                     }}
                     placeholder={t("searchInChatPlaceholder")}
@@ -18545,21 +18801,17 @@ export default function App({
                   {inChatSearchBusy && (
                     <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin opacity-70" />
                   )}
-                  {hasInChatSearchCriteria && (
+                  {inChatRequest && (
                     <span className="shrink-0 text-xs font-mono" style={{ color: "var(--text-secondary)" }}>
-                      {inChatMatches.length > 0
-                        ? `${Math.min(inChatMatchIdx, inChatMatches.length - 1) + 1}/${inChatMatches.length}`
-                        : "0/0"}
+                      {inChatMatchIdx >= 0
+                        ? `${inChatMatchIdx + 1}/${inChatMatches.length}`
+                        : t("searchResultsCount", { count: inChatMatches.length })}
                     </span>
                   )}
                   <button
                     type="button"
                     disabled={inChatMatches.length === 0}
-                    onClick={() =>
-                      setInChatMatchIdx(
-                        (i) => (i - 1 + inChatMatches.length) % inChatMatches.length,
-                      )
-                    }
+                    onClick={() => stepInChat(-1)}
                     title="Kết quả trước"
                     className="hover-menu rounded p-1 disabled:opacity-35"
                   >
@@ -18568,9 +18820,7 @@ export default function App({
                   <button
                     type="button"
                     disabled={inChatMatches.length === 0}
-                    onClick={() =>
-                      setInChatMatchIdx((i) => (i + 1) % inChatMatches.length)
-                    }
+                    onClick={() => stepInChat(1)}
                     title="Kết quả sau"
                     className="hover-menu rounded p-1 disabled:opacity-35"
                   >
@@ -18588,10 +18838,7 @@ export default function App({
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
                   <select
                     value={inChatSearchSender}
-                    onChange={(e) => {
-                      setInChatSearchSender(e.target.value);
-                      setInChatMatchIdx(0);
-                    }}
+                    onChange={(e) => setInChatSearchSender(e.target.value)}
                     className="max-w-[160px] rounded-md px-2 py-1 text-xs outline-none"
                     style={{
                       background: "var(--bg-panel-solid)",
@@ -18609,10 +18856,7 @@ export default function App({
                   <input
                     type="date"
                     value={inChatSearchFromDate}
-                    onChange={(e) => {
-                      setInChatSearchFromDate(e.target.value);
-                      setInChatMatchIdx(0);
-                    }}
+                    onChange={(e) => setInChatSearchFromDate(e.target.value)}
                     title={t("searchFilterFromDate")}
                     aria-label={t("searchFilterFromDate")}
                     className="rounded-md px-1.5 py-0.5 text-xs outline-none"
@@ -18626,10 +18870,7 @@ export default function App({
                   <input
                     type="date"
                     value={inChatSearchToDate}
-                    onChange={(e) => {
-                      setInChatSearchToDate(e.target.value);
-                      setInChatMatchIdx(0);
-                    }}
+                    onChange={(e) => setInChatSearchToDate(e.target.value)}
                     title={t("searchFilterToDate")}
                     aria-label={t("searchFilterToDate")}
                     className="rounded-md px-1.5 py-0.5 text-xs outline-none"
@@ -18641,10 +18882,7 @@ export default function App({
                   />
                   <button
                     type="button"
-                    onClick={() => {
-                      setInChatSearchUrgentOnly((v) => !v);
-                      setInChatMatchIdx(0);
-                    }}
+                    onClick={() => setInChatSearchUrgentOnly((v) => !v)}
                     className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition"
                     style={{
                       background: inChatSearchUrgentOnly
@@ -18668,7 +18906,6 @@ export default function App({
                         setInChatSearchFromDate("");
                         setInChatSearchToDate("");
                         setInChatSearchUrgentOnly(false);
-                        setInChatMatchIdx(0);
                       }}
                       className="rounded-md px-2 py-1 text-xs font-medium hover:underline"
                       style={{ color: "var(--accent)" }}
@@ -19253,10 +19490,10 @@ export default function App({
                 focusSignal={replyFocusSeq}
                 draft={draftsByThread[activeThread.id] ?? ""}
                 onDraftChange={(val, tid) => setDraftForThread(tid ?? activeThread.id, val)}
-                pendingAttachments={pendingAttachments}
+                pendingAttachments={composerAttachments}
                 onAddPendingAttachments={addPendingAttachments}
-                onRemovePendingAttachment={removePendingAttachment}
-                onClearPendingAttachments={clearPendingAttachments}
+                onRemovePendingAttachment={removeComposerAttachment}
+                onClearPendingAttachments={clearComposerAttachments}
                 shareFileLimits={shareFileLimits}
                 activeUploads={activeUploads}
                 onCancelUpload={handleCancelUpload}
@@ -19269,14 +19506,16 @@ export default function App({
                 onSendText={handleSendText}
                 onSendLink={handleSendLink}
                 onSendAttachment={(att, caption, album) =>
-                  handleSendAttachment(att, caption, { album })
+                  composerTargetRef.current === composerTarget && !composerTarget.rootMsgId
+                    ? handleSendAttachment(att, caption, { threadId: composerTarget.threadId, album })
+                    : Promise.resolve(false)
                 }
                 onTypingActivity={
                   sendTyping && activeThread.kind !== "cloud"
                     ? () => void bridge.sendTyping(activeThread.id)
                     : undefined
                 }
-                onBuzz={activeThread.kind === "cloud" ? undefined : handleSendBuzz}
+                onBuzz={buzzTarget ? handleSendBuzz : undefined}
                 onOpenReminder={
                   activeThread.kind !== "cloud" ? () => setCreateReminderOpen(true) : undefined
                 }
@@ -19284,6 +19523,35 @@ export default function App({
                   activeThread.kind !== "cloud" ? () => setSendContactCardOpen(true) : undefined
                 }
                 onOpenBankAccount={!effectiveLocked ? () => setSendBankAccountOpen(true) : undefined}
+                onOpenAiCompose={
+                  !effectiveLocked
+                    ? (apply) =>
+                        setAiComposeModalState({
+                          view: "text",
+                          action: "draft",
+                          preset: "custom",
+                          recipientName: activeThread.kind === "direct" ? activeThread.title : "",
+                          targetName: activeThread.title || activeThread.id,
+                          targetThreadId: activeThread.id,
+                          accountUid: myProfile?.uid,
+                          apply,
+                        })
+                    : undefined
+                }
+                onOpenAiCardStudio={
+                  !effectiveLocked
+                    ? () =>
+                        setAiComposeModalState({
+                          view: "card",
+                          action: "send",
+                          preset: "birthday",
+                          recipientName: activeThread.kind === "direct" ? activeThread.title : "",
+                          targetName: activeThread.title || activeThread.id,
+                          targetThreadId: activeThread.id,
+                          accountUid: myProfile?.uid,
+                        })
+                    : undefined
+                }
                 onOpenLanShare={
                   !effectiveLocked
                     ? () => {
@@ -19778,6 +20046,82 @@ export default function App({
         </Suspense>
       )}
 
+      {activeMemeStudio && (
+        <Suspense fallback={null}>
+          <MemeStudioModal
+            source={activeMemeStudio.source}
+            destination={activeMemeStudio.destination}
+            canAttach={!isGroupSendLocked}
+            aiConfig={memeAiConfig}
+            relayEnabled={Boolean(relayCfg?.enabled)}
+            onClose={() => {
+              if (memeStudioRef.current === activeMemeStudio) closeMemeStudio();
+            }}
+            onAttach={async (file, signal) => {
+              await validateMemeStudio(activeMemeStudio);
+              signal.throwIfAborted();
+              if (!isCurrentMemeStudio(activeMemeStudio) || groupSendLockedRef.current) {
+                throw new DOMException("", "AbortError");
+              }
+              const att = createMemeAttachment(file, activeMemeStudio.target);
+              if (!addPendingAttachments([att])) throw new Error(t("composerAttachmentsMaxLimit", { max: MAX_STAGED_ATTACHMENTS }));
+              closeMemeStudio();
+              setReplyFocusSeq((n) => n + 1);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {aiComposeModalState && authed && aiComposeModalState.accountUid === myProfile?.uid && (
+        <Suspense fallback={null}>
+          <AiComposeModal
+            key={aiComposeModalState.targetThreadId}
+            initialView={aiComposeModalState.view}
+            initialPreset={aiComposeModalState.preset}
+            initialRecipientName={aiComposeModalState.recipientName}
+            action={aiComposeModalState.action}
+            destination={aiComposeModalState.targetName}
+            isLocked={effectiveLocked || aiTranslateSetupOpen || translateModalOpen || settingsOpen}
+            onClose={() => setAiComposeModalState(null)}
+            onOpenAiSetup={handleOpenDraftAiTranslateSetup}
+            onApply={async (res) => {
+              const { action, accountUid, targetThreadId, apply } = aiComposeModalState;
+              if (!targetThreadId || effectiveLockedRef.current || !authedRef.current || myProfileRef.current?.uid !== accountUid) {
+                throw new Error(t("sendErrorFallback"));
+              }
+              if (action === "draft") {
+                if (!apply || selectedIdRef.current !== targetThreadId) {
+                  throw new Error(lang === "en" ? "The chat has changed. Your draft was not replaced." : lang === "ko" ? "채팅이 변경되어 초안을 바꾸지 않았습니다." : "Hội thoại đã thay đổi. Bản nháp chưa bị thay thế.");
+                }
+                apply(res.text, res.text_styles);
+                return;
+              }
+              const sent = await sendTextInternal(targetThreadId, res.text, null, undefined, 0, res.text_styles);
+              if (!sent) throw new Error(t("sendErrorFallback"));
+            }}
+            onSubmitFile={async (file, caption) => {
+              const { targetThreadId, accountUid } = aiComposeModalState;
+              if (!targetThreadId || effectiveLockedRef.current || !authedRef.current || myProfileRef.current?.uid !== accountUid) {
+                throw new Error(t("sendErrorFallback"));
+              }
+              const att: PendingAttachment = {
+                kind: "raw",
+                file,
+                fileName: file.name,
+                sizeBytes: file.size,
+                isImage: true,
+                previewUrl: null,
+                skipNormalize: true,
+              };
+              const sent = await handleSendAttachment(att, caption, { threadId: targetThreadId });
+              if (sent === false) {
+                throw new Error(t("sendFailedPrefix"));
+              }
+            }}
+          />
+        </Suspense>
+      )}
+
       {lanShareModalOpen && (
         <Suspense fallback={null}>
           <LanShareModal
@@ -20251,7 +20595,7 @@ export default function App({
                 if (matchIdx >= 0) {
                   replacePendingAttachments(cur.map((item, i) => (i === matchIdx ? withId : item)));
                 } else if (!editId) {
-                  replacePendingAttachments([withId]);
+                  replacePendingAttachments([...cur.filter((item) => item.memeTarget), withId]);
                 } else {
                   const added = addPendingAttachments([withId]);
                   if (!added) return false;
@@ -20285,7 +20629,7 @@ export default function App({
                     removePendingAttachment(idx);
                   }
                 } else {
-                  clearPendingAttachments();
+                  replacePendingAttachments(pendingAttachmentsRef.current.filter((item) => item.memeTarget));
                 }
               }
               return sent;

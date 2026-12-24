@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   BUZZ_STREAK_WINDOW_MS,
+  sendConfirmedBuzz,
+  type BuzzTarget,
   type BuzzStreakMap,
   computeBuzzCooldownSec,
   evaluateIncomingBuzzEffect,
@@ -10,6 +12,40 @@ import {
   recordIncomingBuzz,
   resetBuzzStreak,
 } from "../src/utils/buzz.ts";
+
+test("a confirmed BUZZ is bound to a single mounted chat, account and reply root", async () => {
+  const target: BuzzTarget = { accountUid: "me", threadId: "group", rootMsgId: "parent" };
+  const fail = async (): Promise<never> => assert.fail("Unexpected BUZZ");
+  for (const current of [
+    null,
+    { ...target, accountUid: "new" },
+    { ...target, threadId: "other" },
+    { ...target, rootMsgId: null },
+    { ...target, rootMsgId: "child" },
+    { ...target },
+  ]) {
+    assert.equal(await sendConfirmedBuzz(target, () => current, fail, fail), null);
+    let active: BuzzTarget | null = target;
+    const pending = sendConfirmedBuzz(target, () => active, async () => false, fail);
+    active = current;
+    assert.equal(await pending, null);
+  }
+  for (const invalid of [{ ...target, accountUid: "" }, { ...target, threadId: "" }]) {
+    assert.equal(await sendConfirmedBuzz(invalid, () => invalid, fail, fail), null);
+  }
+  assert.equal(await sendConfirmedBuzz(target, () => target, async () => true, fail), null);
+  await assert.rejects(sendConfirmedBuzz(target, () => target, async () => { throw Error("locked"); }, fail), /locked/);
+});
+
+test("confirmed BUZZ sends one exact marker and does not automatically retry a failure", async () => {
+  const target: BuzzTarget = { accountUid: "me", threadId: "direct", rootMsgId: null };
+  const calls: string[][] = [];
+  await assert.rejects(sendConfirmedBuzz(target, () => target, async () => false, async (...args) => {
+    calls.push(args);
+    throw Error("offline");
+  }), /offline/);
+  assert.deepEqual(calls, [["direct", "⚡ BUZZ!"]]);
+});
 
 test("isBuzzMessage detects active BUZZ markers and ignores recalled or normal texts", () => {
   assert.equal(isBuzzMessage({ is_recalled: false, text: "⚡ BUZZ!" }), true);

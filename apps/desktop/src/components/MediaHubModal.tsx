@@ -1027,9 +1027,10 @@ export default function MediaHubModal({
                       <div className="absolute left-1.5 top-1.5 flex items-center gap-1">
                         {selectMode && (
                           <span
-                            className="flex h-5 w-5 items-center justify-center rounded-md border text-white"
+                            className="flex h-5 w-5 items-center justify-center rounded-md border"
                             style={{
                               background: isSelected ? "var(--accent)" : "rgba(0,0,0,0.55)",
+                              color: isSelected ? "var(--text-on-accent-strong)" : "#fff",
                               borderColor: isSelected ? "var(--accent)" : "rgba(255,255,255,0.5)",
                             }}
                           >

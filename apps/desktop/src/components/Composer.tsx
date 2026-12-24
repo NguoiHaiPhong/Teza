@@ -1,6 +1,6 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Landmark, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RefreshCw, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Table2, Underline, Undo2, Upload, Users, Video, Wifi, X, Zap } from "lucide-react";
+import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Landmark, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RefreshCw, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Table2, Underline, Undo2, Upload, Users, Video, Wand2, Wifi, X, Zap } from "lucide-react";
 import { bridge, isTauri } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
 import type {
@@ -49,6 +49,7 @@ import {
   type ExcelPasteMode,
 } from "../utils/excelTableXml";
 import { fetchCachedMediaDataUrl, isDataUrl } from "../utils/mediaCache";
+import { canEditDraftImage } from "../utils/memeDraft";
 import {
   applyQuickMessageSelection,
   detectSlashQuery,
@@ -111,6 +112,7 @@ import {
   type RichTextSelectionRect,
 } from "./RichTextWysiwygEditor";
 import { isImeComposingEvent } from "../utils/searchNormalize";
+import { blockBuzzKey, isBuzzActivation, isCurrentBuzzRequest, type BuzzRequest } from "../utils/buzzActivation";
 import {
   convertRetroShortcutsToEmoji,
   RETRO_EMOTICONS,
@@ -137,6 +139,8 @@ import { EmojiGlyph, RetroEmoticon } from "./RetroEmoticon";
 import { ThreadAvatar } from "./ThreadAvatar";
 import type { VoiceRecorderLabels, VoiceRecordingResult } from "./VoiceRecorderBar";
 import { seedStickerDetailCache } from "../utils/stickerCache";
+import { loadBlockedStickersConfig } from "../utils/blockedStickers";
+import { promoteRecentSticker, stickerExclusions, STICKER_FIRST_VIEW } from "../utils/stickerLibrary";
 
 const VoiceRecorderBar = lazy(() =>
   import("./VoiceRecorderBar").then((m) => ({ default: m.VoiceRecorderBar })),
@@ -274,6 +278,8 @@ interface Props {
   onOpenReminder?: () => void;
   onOpenContactCard?: () => void;
   onOpenBankAccount?: () => void;
+  onOpenAiCompose?: (apply: (text: string, styles: TextStyleSpanDto[]) => void) => void;
+  onOpenAiCardStudio?: () => void;
   onOpenLanShare?: () => void;
   peerOnSameLan?: boolean;
   onOpenPoll?: () => void;
@@ -346,6 +352,8 @@ export function Composer({
   onOpenReminder,
   onOpenContactCard,
   onOpenBankAccount,
+  onOpenAiCompose,
+  onOpenAiCardStudio,
   onOpenLanShare,
   peerOnSameLan = false,
   onOpenPoll,
@@ -515,6 +523,11 @@ export function Composer({
   const [composerWidth, setComposerWidth] = useState<number>(0);
   const [toolbarWrapped, setToolbarWrapped] = useState<boolean>(false);
   const buzzGuardUntilRef = useRef<number>(0);
+  const [buzzRequest, setBuzzRequest] = useState<BuzzRequest | null>(null);
+  const buzzDialogRef = useRef<HTMLDialogElement>(null);
+  const buzzCancelRef = useRef<HTMLButtonElement>(null);
+  const buzzTitleId = useId();
+  const buzzDescriptionId = useId();
   const actionsMenuRef = useRef<HTMLDivElement | null>(null);
   const actionsButtonRef = useRef<HTMLButtonElement | null>(null);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
@@ -549,7 +562,7 @@ export function Composer({
   const [stickerQuery, setStickerQuery] = useState("");
   const [stickerCategory, setStickerCategory] = useState<(typeof STICKER_CATEGORY_TABS)[number]>("Tất cả");
   const [installedStickerPacks, setInstalledStickerPacks] = useState<StickerPackDetailDto[]>([]);
-  const [installedPacksLoaded, setInstalledPacksLoaded] = useState(false);
+  const [loadingStickerPack, setLoadingStickerPack] = useState<number | null>(null);
   const [activeStickerPackId, setActiveStickerPackId] = useState<number | "default">("default");
   const [searchedStickers, setSearchedStickers] = useState<StickerItem[] | null>(null);
   const [stickersSearching, setStickersSearching] = useState(false);
@@ -1038,6 +1051,7 @@ export function Composer({
     if (isLocked || voiceRecorderOpen || !draftTranslateConfig) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isComposingRef.current || isImeComposingEvent(e)) return;
+      if (buzzDialogRef.current?.open) return;
       if (
         (e.ctrlKey || e.metaKey) &&
         e.shiftKey &&
@@ -1630,86 +1644,57 @@ export function Composer({
     }
   }, [selectionRange.start, selectionRange.end, rtfMiniColorOpen]);
 
-  useEffect(() => {
-    if (!emojiOpen || pickerMode !== "sticker" || stickers !== null || !onSendSticker) return;
-    let cancelled = false;
-    setStickersLoading(true);
-    void bridge
-      .listStickers()
-      .then((list) => {
-        if (!cancelled) {
-          seedStickerDetailCache(list);
-          setStickers(list);
-          setStickersLoading(false);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setStickers([]);
-          setStickersLoading(false);
-          onError(err);
-        }
-      });
-    return () => {
-      cancelled = true;
-      setStickersLoading(false);
-    };
-  }, [emojiOpen, pickerMode, stickers, onSendSticker, onError]);
-
-  const refreshInstalledStickerPacks = useCallback(
-    async (forceRefresh = false) => {
-      if (!onSendSticker) return;
-      try {
-        const state = await bridge.stickerPersonalizedList(forceRefresh);
-        const packs = Array.isArray(state.installed_packs) ? state.installed_packs : [];
-        for (const pack of packs) {
-          seedStickerDetailCache(pack.stickers, { hydrated: true });
-        }
-        setInstalledStickerPacks(packs);
-        setInstalledPacksLoaded(true);
-        setActiveStickerPackId((cur) => {
-          if (cur === "default") return cur;
-          return packs.some((p) => p.category.id === cur) ? cur : "default";
-        });
-      } catch {
-        setInstalledPacksLoaded(true);
-      }
-    },
-    [onSendSticker],
+  const canSendSticker = Boolean(onSendSticker);
+  const stickerPickerOpen = emojiOpen && pickerMode === "sticker" && canSendSticker;
+  const stickerErrorRef = useRef(onError);
+  stickerErrorRef.current = onError;
+  const stickerRules = useMemo(
+    () => stickerExclusions(loadBlockedStickersConfig().rules, baseThreadId ?? ""),
+    [baseThreadId, stickerPickerOpen],
   );
-
   useEffect(() => {
-    if (!emojiOpen || pickerMode !== "sticker" || installedPacksLoaded || !onSendSticker) return;
-    void refreshInstalledStickerPacks(false);
-  }, [emojiOpen, pickerMode, installedPacksLoaded, onSendSticker, refreshInstalledStickerPacks]);
-
-  useEffect(() => {
-    if (!onSendSticker) return;
+    if (!stickerPickerOpen) return;
     let disposed = false;
-    let unlisten: (() => void) | undefined;
-    const onLocalSync = () => {
-      if (!disposed) {
-        void refreshInstalledStickerPacks(false);
-      }
+    let revision = 0;
+    const listeners: Array<() => void> = [];
+    const readLocal = () => {
+      if (disposed) return;
+      const seq = ++revision;
+      void bridge.listStickers().then((items) => {
+        if (disposed || revision !== seq) return;
+        seedStickerDetailCache(items);
+        setStickers(items);
+      }).catch((err) => {
+        if (!disposed && revision === seq) stickerErrorRef.current(err);
+      }).finally(() => {
+        if (!disposed && revision === seq) setStickersLoading(false);
+      });
+      void bridge.stickerPersonalizedList().then(({ installed_packs: packs }) => {
+        if (disposed || revision !== seq) return;
+        for (const pack of packs) seedStickerDetailCache(pack.stickers, { hydrated: true });
+        setInstalledStickerPacks(packs);
+        setActiveStickerPackId((cur) => packs.some((p) => p.category.id === cur) ? cur : "default");
+      }).catch(() => undefined);
     };
-    window.addEventListener("teza:stickers-updated", onLocalSync);
-    void bridge
-      .onStickersSynced(() => {
-        if (!disposed) {
-          void refreshInstalledStickerPacks(false);
-        }
-      })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => undefined);
+    setStickersLoading(true);
+    readLocal();
+    window.addEventListener("teza:stickers-updated", readLocal);
+    for (const pending of [bridge.onStickersSynced(readLocal), bridge.onStickerLibraryUpdated(readLocal)]) {
+      void pending.then((off) => {
+        if (disposed) off();
+        else listeners.push(off);
+      }).catch(() => undefined);
+    }
+    const frame = window.requestAnimationFrame(() => {
+      window.dispatchEvent(new Event("teza:sticker-picker-opened"));
+    });
     return () => {
       disposed = true;
-      window.removeEventListener("teza:stickers-updated", onLocalSync);
-      unlisten?.();
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("teza:stickers-updated", readLocal);
+      listeners.forEach((off) => off());
     };
-  }, [onSendSticker, refreshInstalledStickerPacks]);
+  }, [stickerPickerOpen]);
 
   useEffect(() => {
     if (!emojiOpen || pickerMode !== "sticker" || !onSendSticker) return;
@@ -1841,13 +1826,33 @@ export function Composer({
     [activeStickerPackId, installedStickerPacks],
   );
 
+  const missingPackId = stickerPickerOpen && !stickerQuery.trim() && activeInstalledPack &&
+    !activeInstalledPack.stickers.length && !stickerRules.packs.has(activeInstalledPack.category.id)
+    ? activeInstalledPack.category.id : null;
+  useEffect(() => {
+    if (missingPackId === null) return;
+    let disposed = false;
+    setLoadingStickerPack(missingPackId);
+    void bridge.stickerCategoryDetail(missingPackId).then((detail) => {
+      if (disposed || !detail.stickers.length) return;
+      seedStickerDetailCache(detail.stickers, { hydrated: true });
+      setInstalledStickerPacks((packs) => packs.map((p) => p.category.id === missingPackId ? detail : p));
+    }).catch(() => undefined).finally(() => {
+      if (!disposed) setLoadingStickerPack(null);
+    });
+    return () => {
+      disposed = true;
+      setLoadingStickerPack(null);
+    };
+  }, [missingPackId]);
+
   const visibleStickers = useMemo(() => {
-    if (stickerQuery.trim()) return searchedStickers ?? [];
-    if (activeInstalledPack) return activeInstalledPack.stickers;
-    if (!stickers) return [];
-    if (stickerCategory === "Tất cả") return stickers;
-    return stickers.filter((s) => (s.category ?? "Mặc định") === stickerCategory);
-  }, [stickerQuery, searchedStickers, activeInstalledPack, stickers, stickerCategory]);
+    const items = stickerQuery.trim() ? searchedStickers : activeInstalledPack?.stickers ?? stickers;
+    return (items ?? []).filter((s) => stickerRules.allows(s) && Boolean(
+      stickerQuery.trim() || activeInstalledPack || stickerCategory === "Tất cả" ||
+      (s.category ?? "Mặc định") === stickerCategory,
+    ));
+  }, [stickerQuery, searchedStickers, activeInstalledPack, stickers, stickerCategory, stickerRules]);
 
   const visibleGifs = useMemo(() => {
     if (gifQuery.trim()) return searchedGifs ?? [];
@@ -2210,6 +2215,7 @@ export function Composer({
       void bridge
         .suggestStickers(activeSuggestQuery, STICKER_SUGGEST_LIMIT)
         .then((res) => {
+          if (cancelled) return;
           let finalItems = res.items;
           const finalGifs = Array.isArray(res.gifs) ? res.gifs : [];
           const degraded = res.degraded;
@@ -2241,6 +2247,7 @@ export function Composer({
           }
         })
         .catch(() => {
+          if (cancelled) return;
           const { installedStickerPacks: packs, stickers: known } =
             localStickerFallbackRef.current;
           const fallbackItems = matchLocalFallbackStickers(
@@ -2280,8 +2287,9 @@ export function Composer({
     ) {
       return [];
     }
-    return suggestedStickers;
+    return suggestedStickers.filter(stickerRules.allows);
   }, [
+    stickerRules,
     draftTranslateOpen,
     activeSuggestQuery,
     suggestDismissedFor,
@@ -2316,14 +2324,7 @@ export function Composer({
   ]);
 
   const handleSendSuggestedSticker = (sticker: StickerItem) => {
-    setStickers((prev) =>
-      prev
-        ? [
-            { ...sticker, category: "Gần đây" },
-            ...prev.filter((item) => !(item.id === sticker.id && item.cate_id === sticker.cate_id)),
-          ]
-        : prev,
-    );
+    setStickers((prev) => promoteRecentSticker(prev, sticker));
     setDraft("");
     setCursorPos(0);
     setMentionDismissedAt(null);
@@ -3627,7 +3628,9 @@ export function Composer({
     | "poll"
     | "schedule"
     | "contactCard"
-    | "bankAccount";
+    | "bankAccount"
+    | "aiCompose"
+    | "aiCard";
   const utilityItems: Array<{
     key: UtilityItemKey;
     label: string;
@@ -3765,6 +3768,52 @@ export function Composer({
       dataTestId: "composer-bank-account-btn",
     });
   }
+  if (onOpenAiCompose && !isLocked) {
+    utilityItems.push({
+      key: "aiCompose",
+      label: lang === "en" ? "AI Styled Message" : lang === "ko" ? "AI 서식 메시지" : "AI soạn tin đẹp",
+      title:
+        lang === "en"
+          ? "Describe and format message with AI"
+          : lang === "ko"
+            ? "AI로 서식 메시지 작성"
+            : "Mô tả để AI soạn & định dạng tin nhắn đẹp",
+      onClick: () =>
+        onOpenAiCompose((composedText, composedStyles) => {
+          restoredDraftSeedRef.current = null;
+          setLocalDraft(composedText);
+          draftRef.current = composedText;
+          setTextStyles(composedStyles);
+          textStylesRef.current = composedStyles;
+          if (onDraftChangeRef.current) {
+            onDraftChangeRef.current(composedText, threadKeyRef.current);
+          }
+          requestAnimationFrame(() => textareaRef.current?.focus());
+        }),
+      icon: "aiCompose",
+      dataTestId: "composer-ai-compose-btn",
+    });
+  }
+  if (onOpenAiCardStudio && !isLocked) {
+    utilityItems.push({
+      key: "aiCard",
+      label:
+        lang === "en"
+          ? "Card / Animated GIF"
+          : lang === "ko"
+            ? "카드 / 움직이는 GIF"
+            : "Tạo thiệp / GIF động",
+      title:
+        lang === "en"
+          ? "Create personalized greeting card or GIF"
+          : lang === "ko"
+            ? "맞춤 카드 또는 GIF 만들기"
+            : "Tạo thiệp ảnh hoặc ảnh động GIF tùy biến",
+      onClick: onOpenAiCardStudio,
+      icon: "aiCard",
+      dataTestId: "composer-ai-card-btn",
+    });
+  }
   const renderUtilityIcon = (icon: UtilityItemKey, size: "menu" | "toolbar") => {
     const cls = size === "menu" ? "h-4 w-4 shrink-0" : "h-5 w-5";
     const iconStyle = size === "menu" ? { color: "var(--accent)" } : undefined;
@@ -3810,6 +3859,10 @@ export function Composer({
         return <Contact className={cls} style={iconStyle} />;
       case "bankAccount":
         return <Landmark className={cls} style={iconStyle} />;
+      case "aiCompose":
+        return <Sparkles className={cls} style={iconStyle} />;
+      case "aiCard":
+        return <Wand2 className={cls} style={iconStyle} />;
       case "poll":
         return <BarChart3 className={cls} style={iconStyle} />;
       case "schedule":
@@ -3862,6 +3915,28 @@ export function Composer({
       ? overflowUtilityItems.map((item) => item.label).join(" · ")
       : t("composerUtilitiesMenuTitle");
   const showSendAction = Boolean(draft.trim()) || hasPendingAttachments || sending;
+  const buzzDisabled = !threadKey || showSendAction || isLocked || hasBlockingOverlay ||
+    isComposing || voiceRecorderOpen || rtfModalVisible || !!pendingExcelPaste || buzzCooldownSec > 0;
+  const showBuzzConfirmation = isCurrentBuzzRequest(buzzRequest, threadKey, onBuzz, buzzDisabled);
+
+  useLayoutEffect(() => {
+    if (!buzzRequest) return;
+    const dialog = buzzDialogRef.current;
+    if (!showBuzzConfirmation || !dialog) {
+      setBuzzRequest(null);
+      return;
+    }
+    dialog.showModal();
+    buzzCancelRef.current?.focus();
+    return () => dialog.close();
+  }, [buzzRequest, showBuzzConfirmation]);
+
+  const guardBuzzKey = (e: React.KeyboardEvent) => {
+    if (blockBuzzKey(e.nativeEvent)) e.preventDefault();
+  };
+  const allowBuzzClick = (e: React.MouseEvent<HTMLButtonElement>) =>
+    !isComposingRef.current && Date.now() >= buzzGuardUntilRef.current &&
+    isBuzzActivation(e.nativeEvent, e.currentTarget === document.activeElement);
 
   const renderMentionListbox = (positionClass: string) => (
     <div
@@ -4390,7 +4465,7 @@ export function Composer({
             </div>
           </div>
           <div className="flex items-center gap-1">
-            {singlePendingAttachment.isImage && onEditPendingImage && (
+            {canEditDraftImage(singlePendingAttachment) && onEditPendingImage && (
               <button
                 type="button"
                 onClick={() => onEditPendingImage(singlePendingAttachment.id)}
@@ -4493,7 +4568,7 @@ export function Composer({
                       {formatBytes(att.sizeBytes)}
                     </div>
                   </div>
-                  {att.isImage && onEditPendingImage && (
+                  {canEditDraftImage(att) && onEditPendingImage && (
                     <button
                       type="button"
                       onClick={() => onEditPendingImage(att.id)}
@@ -5905,7 +5980,8 @@ export function Composer({
 
                 {(stickerQuery.trim()
                   ? stickersSearching
-                  : activeStickerPackId === "default" && stickersLoading) ? (
+                  : activeStickerPackId === "default" ? stickersLoading && stickers === null
+                    : loadingStickerPack === activeStickerPackId && visibleStickers.length === 0) ? (
                   <div
                     className="flex h-48 items-center justify-center gap-2 text-xs"
                     style={{ color: "var(--text-secondary)" }}
@@ -5924,17 +6000,10 @@ export function Composer({
                   <div className="grid max-h-56 grid-cols-4 gap-2 overflow-y-auto pr-1">
                     {visibleStickers.map((s, idx) => (
                       <button
-                        key={`${s.cate_id}-${s.id}-${idx}`}
+                        key={`${s.cate_id}-${s.id}`}
                         type="button"
                         onClick={() => {
-                          setStickers((prev) =>
-                            prev
-                              ? [
-                                  { ...s, category: "Gần đây" },
-                                  ...prev.filter((item) => !(item.id === s.id && item.cate_id === s.cate_id)),
-                                ]
-                              : prev,
-                          );
+                          setStickers((prev) => promoteRecentSticker(prev, s));
                           closeEmojiPicker();
                           void onSendSticker?.(s);
                         }}
@@ -5942,6 +6011,7 @@ export function Composer({
                       >
                         <AnimatedSticker
                           sticker={s}
+                          priority={idx < STICKER_FIRST_VIEW}
                           size={56}
                           autoPlay={false}
                           maxLoops={3}
@@ -5980,13 +6050,13 @@ export function Composer({
                     >
                       <Clock className="h-4 w-4" />
                     </button>
-                    {installedStickerPacks.map((pack) => {
+                    {installedStickerPacks.filter((p) => !stickerRules.packs.has(p.category.id)).map((pack) => {
                       const active =
                         !stickerQuery.trim() && activeStickerPackId === pack.category.id;
                       const iconSrc =
                         pack.category.icon_url ||
                         pack.category.icon_preview ||
-                        pack.stickers[0]?.url ||
+                        pack.stickers.find(stickerRules.allows)?.url ||
                         "";
                       return (
                         <button
@@ -7085,6 +7155,7 @@ export function Composer({
 
           {showSendAction ? (
             <button
+              key={`send:${threadKey}`}
               type="button"
               onClick={() => {
                 closeEmojiPicker();
@@ -7098,13 +7169,19 @@ export function Composer({
             </button>
           ) : onBuzz ? (
             <button
+              key={`buzz:${threadKey}`}
               type="button"
-              disabled={sending || buzzCooldownSec > 0}
-              onClick={() => {
-                if (Date.now() < buzzGuardUntilRef.current) return;
+              data-testid="composer-buzz"
+              aria-haspopup="dialog"
+              aria-label={t("composerBuzzTitle")}
+              disabled={buzzDisabled}
+              onKeyDown={guardBuzzKey}
+              onKeyUp={guardBuzzKey}
+              onClick={(e) => {
+                if (!threadKey || buzzDisabled || buzzRequest || !allowBuzzClick(e)) return;
                 setActionsMenuOpen(false);
                 closeEmojiPicker();
-                void onBuzz();
+                setBuzzRequest({ threadKey, send: onBuzz });
               }}
               title={
                 buzzCooldownSec > 0
@@ -7126,6 +7203,59 @@ export function Composer({
           ) : null}
         </div>
       </div>
+      )}
+
+      {showBuzzConfirmation && (
+        <dialog
+          ref={buzzDialogRef}
+          data-testid="composer-buzz-confirm"
+          data-teza-floating-popup="true"
+          aria-labelledby={buzzTitleId}
+          aria-describedby={buzzDescriptionId}
+          className="fixed inset-0 m-auto w-[calc(100%-1.5rem)] max-w-sm rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-panel-solid)] p-5 text-[var(--text-primary)] shadow-2xl backdrop:bg-black/40 [&_button:focus-visible]:outline-2 [&_button:focus-visible]:outline-offset-2 [&_button:focus-visible]:outline-[var(--accent)]"
+          onCancel={(e) => { e.preventDefault(); setBuzzRequest(null); }}
+          onClick={(e) => { if (e.target === e.currentTarget) setBuzzRequest(null); }}
+          onPaste={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            if ((e.ctrlKey || e.metaKey) && (e.code === "KeyL" || e.key.toLowerCase() === "l")) return;
+            e.stopPropagation();
+            guardBuzzKey(e);
+          }}
+          onKeyUp={guardBuzzKey}
+        >
+          <h2 id={buzzTitleId} className="flex items-center gap-2 text-base font-semibold">
+            <Zap className="size-5 shrink-0 text-[var(--status-warn-text)]" />
+            {t("composerBuzzConfirmTitle")}
+          </h2>
+          <p id={buzzDescriptionId} className="mt-2 text-sm text-[var(--text-secondary)]">
+            {t("composerBuzzConfirmDescription")}
+          </p>
+          <div className="mt-5 flex flex-wrap justify-end gap-2 text-sm font-semibold">
+            <button
+              ref={buzzCancelRef}
+              type="button"
+              className="hover-surface rounded-xl border border-[var(--border-subtle)] px-4 py-2"
+              onClick={() => setBuzzRequest(null)}
+            >
+              {t("cancel")}
+            </button>
+            <button
+              type="button"
+              data-testid="composer-buzz-send"
+              className="tf-btn rounded-xl px-4 py-2"
+              onClick={(e) => {
+                const dialog = buzzDialogRef.current;
+                if (!dialog?.open || !allowBuzzClick(e)) return;
+                dialog.close();
+                setBuzzRequest(null);
+                textareaRef.current?.focus();
+                void buzzRequest.send();
+              }}
+            >
+              {t("composerBuzzConfirmSend")}
+            </button>
+          </div>
+        </dialog>
       )}
 
       {editorContextMenu &&

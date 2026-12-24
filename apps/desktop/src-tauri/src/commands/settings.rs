@@ -20,7 +20,7 @@ use zalo_core::translate::{
 };
 
 use crate::commands::ai::cancel_all_ai_tokens;
-use crate::commands::chat::merge_refreshed_server_info;
+use crate::commands::chat::{ensure_not_passcode_locked, merge_refreshed_server_info};
 use crate::commands::webapp::hide_all_webapp_children;
 use crate::local_api;
 use crate::notify_popup;
@@ -363,6 +363,7 @@ pub(crate) async fn translate_draft_text(
     target_lang: String,
     provider: Option<TranslateProvider>,
 ) -> Result<DraftTranslationResult, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     validate_draft_translate_len(&text)?;
     let cfg = state.translate_cfg.lock().await.clone();
     let relay = state.relay_cfg.lock().await.clone();
@@ -414,6 +415,7 @@ pub(crate) async fn translate_draft_text(
             }
             check_ai_relay_policy(&ai_cfg, &relay, AiOperation::Translate)
                 .map_err(|e| e.to_string())?;
+            ensure_not_passcode_locked(&state.passcode_locked)?;
             let translated = ai_translate_text_with_tone_and_relay(
                 &ai_cfg,
                 &relay,
@@ -438,6 +440,7 @@ pub(crate) async fn translate_draft_text(
                 msg_id: "draft".to_string(),
                 text: text.clone(),
             };
+            ensure_not_passcode_locked(&state.passcode_locked)?;
             let api_res = translate_api_only_with_relay(
                 &cfg,
                 &relay,
@@ -462,6 +465,7 @@ pub(crate) async fn translate_draft_text(
         }
     };
 
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     Ok(DraftTranslationResult {
         translated_text,
         detected_source_lang,
@@ -874,6 +878,7 @@ pub(crate) fn app_save_passcode_config(
 pub(crate) fn app_set_passcode_locked(app: AppHandle, state: State<'_, AppState>, locked: bool) {
     state.passcode_locked.store(locked, Ordering::SeqCst);
     if locked {
+        let _ = app.emit("teza://passcode-locked", ());
         crate::commands::popout::close_all_chat_popout_windows(&app);
         hide_all_webapp_children(&app);
         notify_popup::force_destroy_sync(&app, &state.notify_popup);

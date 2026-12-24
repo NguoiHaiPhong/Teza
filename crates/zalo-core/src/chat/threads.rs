@@ -371,6 +371,7 @@ pub async fn get_friends(session: &Session) -> Result<Vec<ThreadDto>> {
             is_hidden: false,
             is_low_priority: false,
             ttl_ms: 0,
+            birthday_sdob: String::new(),
         });
     }
 
@@ -544,6 +545,7 @@ pub async fn get_groups_with_member_uids(
             is_hidden: false,
             is_low_priority: false,
             ttl_ms: 0,
+            birthday_sdob: String::new(),
         });
     }
 
@@ -3534,6 +3536,7 @@ fn materialize_discovered_direct_threads(
             is_hidden: false,
             is_low_priority: false,
             ttl_ms: 0,
+            birthday_sdob: String::new(),
         });
         created.push(uid);
     }
@@ -5280,6 +5283,7 @@ pub fn apply_last_msgs_to_threads_with_ids(
             is_hidden: false,
             is_low_priority: false,
             ttl_ms: 0,
+            birthday_sdob: String::new(),
         });
     }
 
@@ -10231,6 +10235,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             },
             ThreadDto {
                 id: "friend-a".into(),
@@ -10251,6 +10256,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             },
             ThreadDto {
                 id: "888111".into(),
@@ -10271,6 +10277,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             },
         ];
 
@@ -10340,6 +10347,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             },
             ThreadDto {
                 id: "999888777".into(),
@@ -10360,6 +10368,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             },
         ];
 
@@ -10850,6 +10859,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             },
             ThreadDto {
                 id: "u-seen-bool".into(),
@@ -10870,6 +10880,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             },
             ThreadDto {
                 id: "u-unknown".into(),
@@ -10890,6 +10901,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             },
             ThreadDto {
                 id: "u-no-last-msg".into(),
@@ -10910,6 +10922,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             },
         ];
 
@@ -11968,6 +11981,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             },
             ThreadDto {
                 id: "888001".into(),
@@ -11988,6 +12002,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             },
         ];
 
@@ -12132,6 +12147,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         }];
         let last_msgs = json!({
             "msgs": [

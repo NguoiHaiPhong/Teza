@@ -77,6 +77,29 @@ async fn sync_self_profile_to_session_and_emit(
 }
 
 #[tauri::command]
+pub(crate) async fn birthday_list_notes(
+    state: State<'_, AppState>,
+) -> Result<Vec<zalo_core::store::ContactBirthdayNoteDto>, String> {
+    let store = state.store.lock().await;
+    store
+        .list_contact_birthday_notes()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn birthday_set_note(
+    state: State<'_, AppState>,
+    thread_id: String,
+    birthday_md: String,
+    note: Option<String>,
+) -> Result<Option<zalo_core::store::ContactBirthdayNoteDto>, String> {
+    let store = state.store.lock().await;
+    store
+        .set_contact_birthday_note(&thread_id, &birthday_md, note.as_deref().unwrap_or(""))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub(crate) async fn profile_update(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -289,6 +312,13 @@ pub(crate) async fn user_get_profile(
                 }
                 profile.display_name = clean_alias.to_string();
             }
+        }
+    }
+    if !profile.is_self && !profile.sdob.trim().is_empty() {
+        let store = state.store.lock().await;
+        let _ = store.update_thread_birthday_sdob(&profile.uid, &profile.sdob);
+        if clean_uid != profile.uid {
+            let _ = store.update_thread_birthday_sdob(&clean_uid, &profile.sdob);
         }
     }
     if !profile.is_self && sess_snapshot.is_authenticated() && !group_threads.is_empty() {
@@ -1060,6 +1090,7 @@ pub(crate) async fn group_create(
             is_hidden: false,
             is_low_priority: false,
             ttl_ms: 0,
+            birthday_sdob: String::new(),
         };
         let mut initial_members = res.success_members.clone();
         if let Some(self_uid) = my_uid {

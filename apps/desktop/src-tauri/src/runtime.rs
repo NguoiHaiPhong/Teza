@@ -63,6 +63,15 @@ pub(crate) const MAX_STICKER_PACK_CACHE_ENTRIES: usize = 64;
 pub(crate) const MAX_STICKER_DETAIL_CACHE_ENTRIES: usize = 2000;
 pub(crate) const MAX_STICKER_CATEGORY_CACHE_ENTRIES: usize = 500;
 
+#[derive(Default)]
+pub struct StickerLibrary {
+    pub refresh: Mutex<()>,
+    pub thumbnails: Mutex<()>,
+    pub personalized: Mutex<()>,
+    pub pack_gates: [Mutex<()>; 16],
+    pub cancel: tokio::sync::watch::Sender<()>,
+}
+
 #[derive(Debug, Default)]
 pub struct StickerRuntimeCache {
     pub epoch: u64,
@@ -74,6 +83,8 @@ pub struct StickerRuntimeCache {
     pub suggest_index: Option<HashMap<String, Vec<StickerItem>>>,
     pub suggest_keywords: Option<(i64, Arc<std::collections::HashSet<String>>)>,
     pub suggest_keywords_refreshing: bool,
+    pub library_attempt: Option<(std::time::Instant, i64)>,
+    pub library_cleared: bool,
 }
 
 impl StickerRuntimeCache {
@@ -88,6 +99,8 @@ impl StickerRuntimeCache {
             self.suggest_index = None;
             self.suggest_keywords = None;
             self.suggest_keywords_refreshing = false;
+            self.library_attempt = None;
+            self.library_cleared = false;
         }
     }
 
@@ -219,6 +232,7 @@ pub struct AccountRuntime {
     pub account_epoch: Arc<AtomicU64>,
     pub delta_seq: Arc<AtomicU64>,
     pub sticker_cache: Arc<Mutex<StickerRuntimeCache>>,
+    pub sticker_library: StickerLibrary,
     pub preload_convers_last_run: Arc<std::sync::Mutex<Option<(u64, std::time::Instant)>>>,
     pub threads_sync_lock: Arc<Mutex<()>>,
     pub threads_sync_last_ok: Arc<std::sync::Mutex<Option<(u64, std::time::Instant)>>>,
@@ -232,6 +246,8 @@ impl AccountRuntime {
 
     pub fn bump_epoch(&self) -> u64 {
         let next = self.account_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.sticker_library.cancel.send_replace(());
+        zalo_core::chat::messaging::clear_sticker_detail_mem_cache();
         let mut guard = self
             .recent_local_mark_read
             .lock()
@@ -2925,11 +2941,11 @@ pub(crate) async fn restart_ws_worker(
                                     version,
                                     sticker_cates,
                                 } => {
-                                    let _ = store.set_sticker_personalized_meta(
-                                        version,
-                                        &sticker_cates,
-                                    );
-                                    stickers_synced_events.push((version, sticker_cates));
+                                    let (current, ids) = store.get_sticker_personalized_meta().unwrap_or_default();
+                                    if version > current || (version == current && sticker_cates != ids) {
+                                        let _ = store.set_sticker_personalized_meta(version, &sticker_cates);
+                                        stickers_synced_events.push((version, sticker_cates));
+                                    }
                                 }
                                 WsParsedAction::FileUploadDone { .. }
                                 | WsParsedAction::PhotoUploadDone(_)
@@ -2941,11 +2957,14 @@ pub(crate) async fn restart_ws_worker(
                             }
                         }
                     }
-                    if !stickers_synced_events.is_empty() {
+                    if !stickers_synced_events.is_empty() && is_matching_account_epoch(&app, ws_epoch) {
                         if let Some(st) = app.try_state::<AppState>() {
-                            let cur_epoch = st.account.current_epoch();
                             let mut cache = st.account.sticker_cache.lock().await;
-                            cache.ensure_epoch(cur_epoch);
+                            if !is_matching_account_epoch(&app, ws_epoch) {
+                                return;
+                            }
+                            cache.ensure_epoch(st.account.current_epoch());
+                            cache.library_attempt = None;
                             if let Some((last_ver, last_cates)) = stickers_synced_events.last() {
                                 cache.personalized = Some((
                                     std::time::Instant::now(),
@@ -3941,6 +3960,7 @@ mod tests {
             is_hidden: false,
             is_low_priority: false,
             ttl_ms: 0,
+            birthday_sdob: String::new(),
         }
     }
 
@@ -4629,6 +4649,7 @@ mod tests {
             is_hidden: false,
             is_low_priority: false,
             ttl_ms: 0,
+            birthday_sdob: String::new(),
         };
 
         let mut threads = vec![

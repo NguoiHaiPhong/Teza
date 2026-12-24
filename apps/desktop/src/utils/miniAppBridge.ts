@@ -10,6 +10,7 @@ import type {
   ThemeMode,
   ThreadKind,
 } from "../types.ts";
+import { THEMES } from "./theme.ts";
 
 export const MINIAPP_IFRAME_SANDBOX = "allow-scripts allow-forms";
 
@@ -416,11 +417,11 @@ export function buildMiniAppThemePayload(
     dangerText: string;
   };
 } {
-  const isDark = theme !== "light" && theme !== "zalo-light";
+  const mode = THEMES[theme].mode;
   return {
     theme,
-    mode: isDark ? "dark" : "light",
-    isDark,
+    mode,
+    isDark: mode === "dark",
     vars: { ...vars },
     tokens: {
       accent: vars["--accent"] ?? "",

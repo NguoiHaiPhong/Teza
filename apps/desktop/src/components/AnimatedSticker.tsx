@@ -9,12 +9,14 @@ import {
   type SpriteSheetLayout,
 } from "../utils/stickerAnim";
 import { RelayImage } from "./RelayImage";
+import { stickerPreviewUrls } from "../utils/stickerLibrary";
 
 export interface AnimatedStickerProps {
   sticker?: StickerItem | null;
   fallbackUrl?: string;
   size?: number;
   autoPlay?: boolean;
+  priority?: boolean;
   maxLoops?: number;
   className?: string;
   alt?: string;
@@ -35,8 +37,26 @@ function prefersReducedMotion(): boolean {
   }
 }
 
-export function AnimatedSticker({
+export function AnimatedSticker(props: AnimatedStickerProps) {
+  const [visible, setVisible] = useState(false);
+  const probe = useRef<HTMLSpanElement>(null);
+  const deferred = props.autoPlay === false && !props.priority && !visible && typeof IntersectionObserver !== "undefined";
+  useEffect(() => {
+    if (!deferred || !probe.current) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry?.isIntersecting) setVisible(true);
+    });
+    observer.observe(probe.current);
+    return () => observer.disconnect();
+  }, [deferred]);
+  if (!deferred) return <StickerContent {...props} />;
+  const size = props.size ?? 128;
+  return <span ref={probe} role="img" aria-label={props.alt ?? "Sticker"} style={{ width: size, height: size }} />;
+}
+
+function StickerContent({
   sticker,
+  priority = false,
   fallbackUrl,
   size = 128,
   autoPlay = true,
@@ -62,11 +82,12 @@ export function AnimatedSticker({
   const [spriteLayout, setSpriteLayout] = useState<SpriteSheetLayout>("pending");
   const spriteProbeRef = useRef<HTMLImageElement | null>(null);
 
-  const spriteRawUrl = normalizeMediaRequestUrl(sticker?.sticker_sprite_url || "");
-  const webpStaticRawUrl = normalizeMediaRequestUrl(
-    sticker?.sticker_webp_url || sticker?.url || fallbackUrl || "",
-  );
-  const staticRawUrl = normalizeMediaRequestUrl(sticker?.url || fallbackUrl || "");
+  const { sprite, preview } = stickerPreviewUrls(sticker, fallbackUrl);
+  const spriteRawUrl = normalizeMediaRequestUrl(sprite);
+  const staticRawUrl = normalizeMediaRequestUrl(mode === "static" ? sticker?.url || fallbackUrl : preview ||
+    (sticker?.id ? `https://api.zaloapp.com/api/emoticon/sticker/webpc?eid=${sticker.id}&size=130` : ""));
+  const loading = priority ? "eager" : "lazy";
+  const fetchPriority = priority ? "high" : "auto";
 
   const effectiveMode = mode === "sprite" && spriteBroken ? "static" : mode;
 
@@ -83,7 +104,7 @@ export function AnimatedSticker({
     loading: spriteLoading,
     failed: spriteFetchFailed,
     requestFallback: requestSpriteFallback,
-  } = useResolvedMediaUrl(effectiveMode === "sprite" ? spriteRawUrl : "", false, {
+  } = useResolvedMediaUrl(effectiveMode === "sprite" && playing ? spriteRawUrl : "", true, {
     kind: "image",
   });
 
@@ -184,7 +205,7 @@ export function AnimatedSticker({
 
   if (effectiveMode === "sprite") {
     const frameStyle = computeSpriteFrameStyle(totalFrames, frameIndex, size);
-    const hasSprite = Boolean(resolvedSpriteSrc && !spriteLoading);
+    const hasSprite = Boolean(playing && resolvedSpriteSrc && !spriteLoading);
     const handleSpriteProbeError = () => {
       if (!requestSpriteFallback()) {
         setSpriteBroken(true);
@@ -227,7 +248,8 @@ export function AnimatedSticker({
             src={staticRawUrl}
             alt={alt}
             referrerPolicy="no-referrer"
-            loading="lazy"
+            loading={loading}
+            fetchPriority={fetchPriority}
             decoding="async"
             onFallbackFail={onFallbackFail}
             className="h-full w-full object-contain"
@@ -263,8 +285,8 @@ export function AnimatedSticker({
   }
 
   if (effectiveMode === "webp") {
-    const webpPlayUrl = spriteRawUrl || webpStaticRawUrl;
-    const activeUrl = playing ? webpPlayUrl : webpStaticRawUrl || webpPlayUrl;
+    const webpPlayUrl = spriteRawUrl || sticker?.sticker_webp_url || sticker?.url || staticRawUrl;
+    const activeUrl = playing ? webpPlayUrl : staticRawUrl;
     return (
       <div
         onMouseEnter={handleMouseEnter}
@@ -279,7 +301,8 @@ export function AnimatedSticker({
             src={activeUrl}
             alt={alt}
             referrerPolicy="no-referrer"
-            loading="lazy"
+            loading={loading}
+            fetchPriority={fetchPriority}
             decoding="async"
             onFallbackFail={onFallbackFail}
             className="h-full w-full object-contain"
@@ -300,7 +323,8 @@ export function AnimatedSticker({
           src={staticRawUrl}
           alt={alt}
           referrerPolicy="no-referrer"
-          loading="lazy"
+          loading={loading}
+          fetchPriority={fetchPriority}
           decoding="async"
           onFallbackFail={onFallbackFail}
           className="h-full w-full object-contain"

@@ -3,6 +3,7 @@ import {
   type MouseEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -12,6 +13,7 @@ import { bridge, isTauri } from "../bridge";
 import { useI18n } from "../i18n";
 import type { NotifyToastPayload } from "../types";
 import { isImeComposingEvent } from "../utils/searchNormalize";
+import { applyWindowTheme, watchWindowTheme } from "../utils/theme";
 import { ThreadAvatar } from "./ThreadAvatar";
 import {
   classifyNotifyPopupKey,
@@ -103,7 +105,7 @@ export function NotifyToastWindow() {
       if (next.is_buzz) {
         setBuzzPulseKey((k) => k + 1);
       }
-      document.documentElement.setAttribute("data-theme", next.theme || "zalo-light");
+      applyWindowTheme(next.theme);
     },
     [clearFailsafeTimer, resetQuickReplyState],
   );
@@ -228,15 +230,9 @@ export function NotifyToastWindow() {
     [dismissNow],
   );
 
-  useEffect(() => {
-    try {
-      const savedTheme = localStorage.getItem("litechat.theme");
-      if (savedTheme && !document.documentElement.getAttribute("data-theme")) {
-        document.documentElement.setAttribute("data-theme", savedTheme);
-      }
-    } catch {
-    }
+  useLayoutEffect(watchWindowTheme, []);
 
+  useEffect(() => {
     let cancelled = false;
     let unlistenPayload: (() => void) | undefined;
     let unlistenHidden: (() => void) | undefined;

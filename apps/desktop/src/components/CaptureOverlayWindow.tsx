@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   Check,
@@ -24,6 +24,9 @@ import {
 } from "lucide-react";
 import { bridge } from "../bridge";
 import { useCaptureOcr } from "../hooks/useCaptureOcr";
+import { useCaptureTranslation } from "../hooks/useOcrTranslation";
+import { CaptureTranslationButtons, OcrTranslationPanel } from "./OcrTranslationPanel";
+import { applyWindowTheme, watchWindowTheme } from "../utils/theme";
 import { useI18n } from "../i18n";
 import type { DesktopCaptureSessionDto } from "../types";
 import {
@@ -94,6 +97,7 @@ type DragState =
 
 export function CaptureOverlayWindow() {
   const { t } = useI18n();
+  useLayoutEffect(watchWindowTheme, []);
 
   const [session, setSession] = useState<DesktopCaptureSessionDto | null>(null);
   const [imgEl, setImgEl] = useState<HTMLImageElement | null>(null);
@@ -136,6 +140,12 @@ export function CaptureOverlayWindow() {
     closeOcr,
     resetOcr,
   } = useCaptureOcr(() => ocrExtractRef.current());
+  const translation = useCaptureTranslation(
+    session?.session_id ?? "",
+    ocrText,
+    !session || !ocrOpen || ocrLoading || Boolean(ocrError),
+  );
+  const { isOpen: translating, close: closeTranslation } = translation;
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const stageCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -226,7 +236,7 @@ export function CaptureOverlayWindow() {
     }
     setSession(next);
     if (next) {
-      document.documentElement.setAttribute("data-theme", next.theme || "zalo-light");
+      applyWindowTheme(next.theme);
       setCursorPx({ x: next.initial_cursor_x, y: next.initial_cursor_y });
       setViewport({ w: window.innerWidth, h: window.innerHeight });
       window.focus();
@@ -767,23 +777,31 @@ export function CaptureOverlayWindow() {
     }
   }, [ocrText, showToast, t]);
 
-  const handleInsertOcrToChat = useCallback(async () => {
-    if (!session || !ocrText.trim() || busyAction) return;
+  const handleInsertOcrToChat = useCallback(async (text: string) => {
+    if (!session?.can_send_to_chat || !text.trim() || busyAction) return;
     setBusyAction("ocr_insert");
     try {
       await bridge.captureOverlayComplete({
         session_id: session.session_id,
         action: "ocr_insert",
-        ocr_text: ocrText,
+        ocr_text: text,
       });
     } finally {
       setBusyAction(null);
     }
-  }, [session, ocrText, busyAction]);
+  }, [session, busyAction]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isImeComposingEvent(e)) return;
+      if (translating) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          closeTranslation();
+        }
+        return;
+      }
       const inInput =
         document.activeElement instanceof HTMLInputElement ||
         document.activeElement instanceof HTMLTextAreaElement ||
@@ -808,7 +826,7 @@ export function CaptureOverlayWindow() {
         return;
       }
 
-      if (!session || inInput) return;
+      if (!session || inInput || ocrOpen || document.activeElement instanceof HTMLButtonElement) return;
 
       const keyLower = e.key.toLowerCase();
       const isCodeOrKey = (code: string, key: string) => e.code === code || keyLower === key;
@@ -882,6 +900,8 @@ export function CaptureOverlayWindow() {
     textDraft,
     ocrOpen,
     closeOcr,
+    translating,
+    closeTranslation,
     activeTool,
     activeMonitorInfo.box,
     resolveActionRect,
@@ -1234,7 +1254,7 @@ export function CaptureOverlayWindow() {
       : 0;
   const ocrPos =
     ocrOpen && selCss
-      ? computeOcrPopoverPosition(selCss, activeMonitorCss, 360, 330, ocrRightClearance)
+      ? computeOcrPopoverPosition(selCss, activeMonitorCss, 360, 404, ocrRightClearance)
       : null;
 
   const drawToolItems: { id: DrawTool; icon: typeof Square; title: string }[] = [
@@ -1697,12 +1717,14 @@ export function CaptureOverlayWindow() {
       {ocrOpen && ocrPos && (
         <div
           data-testid="capture-ocr-popover"
+          onContextMenu={(e) => e.stopPropagation()}
           onPointerDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
-          className="absolute z-40 flex w-[360px] flex-col overflow-hidden rounded-2xl shadow-2xl backdrop-blur-md"
+          className="absolute z-40 flex w-[360px] flex-col overflow-y-auto rounded-2xl shadow-2xl backdrop-blur-md"
           style={{
             left: `${ocrPos.left}px`,
             top: `${ocrPos.top}px`,
+            maxHeight: Math.max(100, activeMonitorCss.y + activeMonitorCss.h - ocrPos.top - 8),
             background: "rgba(17, 24, 39, 0.96)",
             border: "1px solid rgba(148, 163, 184, 0.3)",
             color: "#f1f5f9",
@@ -1840,6 +1862,7 @@ export function CaptureOverlayWindow() {
               </div>
             ) : (
               <textarea
+                {...translation.textarea}
                 value={ocrText}
                 onChange={(e) => setOcrText(e.target.value)}
                 rows={7}
@@ -1849,7 +1872,8 @@ export function CaptureOverlayWindow() {
             )}
           </div>
 
-          <div className="flex items-center justify-end gap-2 border-t border-white/10 px-3 py-2.5">
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-white/10 px-3 py-2.5">
+            {translation.canTranslate && <CaptureTranslationButtons translation={translation} />}
             <button
               type="button"
               disabled={!ocrText.trim() || ocrLoading}
@@ -1863,7 +1887,7 @@ export function CaptureOverlayWindow() {
               <button
                 type="button"
                 disabled={!ocrText.trim() || ocrLoading || busyAction !== null}
-                onClick={() => void handleInsertOcrToChat()}
+                onClick={() => void handleInsertOcrToChat(ocrText).catch((err) => showToast(String(err)))}
                 className="flex items-center gap-1 rounded-lg bg-[#0068ff] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#1a78ff] disabled:opacity-40"
               >
                 <Send className="h-3.5 w-3.5" />
@@ -1873,6 +1897,12 @@ export function CaptureOverlayWindow() {
           </div>
         </div>
       )}
+
+      <OcrTranslationPanel
+        translation={translation}
+        monitor={activeMonitorCss}
+        onInsert={session.can_send_to_chat ? handleInsertOcrToChat : undefined}
+      />
 
       {toastMsg && (
         <div

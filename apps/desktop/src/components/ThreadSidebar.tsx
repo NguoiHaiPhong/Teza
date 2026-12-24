@@ -14,6 +14,7 @@ import {
   Archive,
   ArrowLeft,
   BellOff,
+  Cake,
   Check,
   CheckCheck,
   EyeOff,
@@ -63,6 +64,11 @@ import {
 } from "../utils/searchNormalize";
 import { formatTezaAppPreview } from "../utils/tezaAppMessage";
 import { sanitizeE2eePreviewText } from "../utils/e2eeDetect";
+import {
+  dismissBirthdayBannerForToday,
+  isBirthdayBannerDismissedToday,
+  type BirthdaySummary,
+} from "../utils/birthdays";
 import {
   formatThreadTime,
   looksLikePhoneQuery,
@@ -161,6 +167,10 @@ export interface ThreadSidebarProps {
   setPhoneSyncPostLoginBanner: Dispatch<SetStateAction<boolean>>;
   setPhoneSyncModalOpen: Dispatch<SetStateAction<boolean>>;
   setPhoneSyncStatus: Dispatch<SetStateAction<PhoneSyncStatusDto | null>>;
+  birthdaySummary?: BirthdaySummary | null;
+  showBirthdayReminders?: boolean;
+  onGreetBirthday?: (thread: ThreadDto, mode: "message" | "card") => void;
+  onScheduleBirthday?: (thread: ThreadDto, nextDate: Date) => void;
   showError: (err: unknown) => void;
 }
 
@@ -247,8 +257,14 @@ export function ThreadSidebar({
   setPhoneSyncPostLoginBanner,
   setPhoneSyncModalOpen,
   setPhoneSyncStatus,
+  birthdaySummary,
+  showBirthdayReminders = true,
+  onGreetBirthday,
+  onScheduleBirthday,
   showError,
 }: ThreadSidebarProps) {
+  const [birthdayDismissed, setBirthdayDismissed] = useState(() => isBirthdayBannerDismissedToday());
+  const [birthdayExpanded, setBirthdayExpanded] = useState(false);
   const { lang, t } = useI18n();
   const [sidebarMsgHits, setSidebarMsgHits] = useState<SearchPreview[]>([]);
   const [sidebarMsgHitsQuery, setSidebarMsgHitsQuery] = useState("");
@@ -1055,6 +1071,121 @@ export function ThreadSidebar({
             )
           )}
 
+          {showBirthdayReminders &&
+            !birthdayDismissed &&
+            birthdaySummary &&
+            (birthdaySummary.today.length > 0 || birthdaySummary.upcoming.length > 0) &&
+            !filterText.trim() &&
+            layout.mode !== "compact" && (
+              <div
+                className="mb-1.5 rounded-xl px-2.5 py-2 text-xs"
+                style={{
+                  background: "var(--accent-soft)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBirthdayExpanded((v) => !v)}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                  >
+                    <Cake className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                    <span className="truncate font-semibold" style={{ color: "var(--text-primary)" }}>
+                      {birthdaySummary.today.length > 0
+                        ? lang === "en"
+                          ? `Birthday today: ${birthdaySummary.today.map((x) => x.thread.title).join(", ")}`
+                          : lang === "ko"
+                            ? `오늘 생일: ${birthdaySummary.today.map((x) => x.thread.title).join(", ")}`
+                            : `Sinh nhật hôm nay: ${birthdaySummary.today.map((x) => x.thread.title).join(", ")}`
+                        : lang === "en"
+                          ? `${birthdaySummary.upcoming.length} upcoming birthday(s)`
+                          : lang === "ko"
+                            ? `다가오는 생일 ${birthdaySummary.upcoming.length}명`
+                            : `${birthdaySummary.upcoming.length} sinh nhật sắp tới`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      dismissBirthdayBannerForToday();
+                      setBirthdayDismissed(true);
+                    }}
+                    className="rounded p-0.5 hover:bg-black/10"
+                    title={t("close")}
+                  >
+                    <X className="h-3.5 w-3.5" style={{ color: "var(--text-secondary)" }} />
+                  </button>
+                </div>
+                {birthdaySummary.today.length > 0 && (onGreetBirthday || onScheduleBirthday) && (
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {birthdaySummary.today.slice(0, 2).map((item) => (
+                      <div key={item.thread.id} className="flex items-center gap-1">
+                        {onGreetBirthday && (
+                          <button
+                            type="button"
+                            onClick={() => onGreetBirthday(item.thread, "card")}
+                            className="rounded-lg px-2 py-0.5 text-[11px] font-semibold"
+                            style={{ background: "var(--accent)", color: "var(--text-on-accent-strong)" }}
+                          >
+                            {lang === "en"
+                              ? `Send card`
+                              : lang === "ko"
+                                ? `카드 보내기`
+                                : `Gửi thiệp (${item.thread.title.split(" ").slice(-1)[0]})`}
+                          </button>
+                        )}
+                        {onGreetBirthday && (
+                          <button
+                            type="button"
+                            onClick={() => onGreetBirthday(item.thread, "message")}
+                            className="rounded-lg px-2 py-0.5 text-[11px] font-medium"
+                            style={{
+                              background: "var(--bg-surface)",
+                              color: "var(--accent)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            {lang === "en" ? "AI wish" : lang === "ko" ? "AI 축하" : "Lời chúc AI"}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {birthdayExpanded && birthdaySummary.upcoming.length > 0 && (
+                  <div className="mt-2 space-y-1 border-t pt-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                    {birthdaySummary.upcoming.slice(0, 5).map((item) => (
+                      <div key={item.thread.id} className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="min-w-0 flex-1 truncate">
+                          {item.thread.title}{" "}
+                          <span style={{ color: "var(--text-secondary)" }}>
+                            ({String(item.day).padStart(2, "0")}/{String(item.month).padStart(2, "0")} ·{" "}
+                            {lang === "en"
+                              ? `in ${item.daysUntil}d`
+                              : lang === "ko"
+                                ? `${item.daysUntil}일 후`
+                                : `còn ${item.daysUntil} ngày`}
+                            )
+                          </span>
+                        </span>
+                        {onScheduleBirthday && (
+                          <button
+                            type="button"
+                            onClick={() => onScheduleBirthday(item.thread, item.nextDate)}
+                            className="shrink-0 font-semibold hover:underline"
+                            style={{ color: "var(--accent)" }}
+                          >
+                            {lang === "en" ? "Schedule 08:00" : lang === "ko" ? "08:00 예약" : "Hẹn 08:00"}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
           {(folder === "priority" || folder === "all") &&
             !filterText.trim() &&
             !folderUnreadOnly &&
@@ -1382,6 +1513,15 @@ export function ThreadSidebar({
                         >
                           {rowPrimaryTitle || thread.title}
                         </span>
+                        {birthdaySummary?.birthdayTodayIds.has(thread.id) && (
+                          <span
+                            title={lang === "en" ? "Birthday today!" : lang === "ko" ? "오늘 생일!" : "Sinh nhật hôm nay!"}
+                            className="inline-flex shrink-0 items-center"
+                            style={{ color: active ? "#fef08a" : "#ec4899" }}
+                          >
+                            <Cake className="h-3.5 w-3.5" />
+                          </span>
+                        )}
                         {rowLabels.length > 0 && (
                           <span className="inline-flex shrink-0 items-center gap-1">
                             {rowLabels.slice(0, 3).map((lbl) => (

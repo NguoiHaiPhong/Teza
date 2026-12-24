@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -14,6 +14,9 @@ import {
 } from "lucide-react";
 import { bridge } from "../bridge";
 import { useCaptureOcr } from "../hooks/useCaptureOcr";
+import { useCaptureTranslation } from "../hooks/useOcrTranslation";
+import { CaptureTranslationButtons, OcrTranslationPanel } from "./OcrTranslationPanel";
+import { applyWindowTheme, watchWindowTheme } from "../utils/theme";
 import { useI18n } from "../i18n";
 import type { PinnedCaptureDto } from "../types";
 import { copyTextReliable } from "../utils/clipboard";
@@ -26,6 +29,7 @@ const ZOOM_STEP = 0.1;
 
 export function PinnedCaptureWindow() {
   const { t } = useI18n();
+  useLayoutEffect(watchWindowTheme, []);
   const pinId = useMemo(() => {
     if (typeof window === "undefined") return "";
     return new URLSearchParams(window.location.search).get("id")?.trim() || "";
@@ -64,6 +68,8 @@ export function PinnedCaptureWindow() {
     },
     updateLangOnlyWhenUnset: true,
   });
+  const translation = useCaptureTranslation(pinId, ocrText, !ocrOpen || ocrLoading || Boolean(ocrError));
+  const { isOpen: translating, close: closeTranslation } = translation;
   const toastTimerRef = useRef<number | null>(null);
   const zoomRef = useRef(1);
   zoomRef.current = zoom;
@@ -105,9 +111,7 @@ export function PinnedCaptureWindow() {
           return;
         }
         setMeta(dto);
-        if (dto.theme) {
-          document.documentElement.setAttribute("data-theme", dto.theme);
-        }
+        applyWindowTheme(dto.theme);
       })
       .catch((err) => {
         if (!cancelled) {
@@ -248,6 +252,14 @@ export function PinnedCaptureWindow() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      if (translating) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeTranslation();
+        }
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const isEditingText =
         target instanceof HTMLTextAreaElement ||
@@ -295,7 +307,7 @@ export function PinnedCaptureWindow() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [applyZoom, closeOcr, handleClose, handleCopyImage, handleSaveImage, menuPos, ocrOpen]);
+  }, [applyZoom, closeOcr, handleClose, handleCopyImage, handleSaveImage, menuPos, ocrOpen, translating, closeTranslation]);
 
   const handleWheel = useCallback(
     (e: React.WheelEvent<HTMLDivElement>) => {
@@ -424,7 +436,8 @@ export function PinnedCaptureWindow() {
 
       {ocrOpen && (
         <div
-          className="absolute inset-x-1.5 bottom-1.5 top-9 z-30 flex flex-col overflow-hidden rounded-xl border border-white/15 bg-slate-900/95 text-slate-100 shadow-2xl backdrop-blur-md"
+          className="absolute inset-x-1.5 bottom-1.5 top-9 z-30 flex flex-col overflow-auto rounded-xl border border-white/15 bg-slate-900/95 text-slate-100 shadow-2xl backdrop-blur-md"
+          onContextMenu={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
           onWheel={(e) => e.stopPropagation()}
@@ -491,7 +504,7 @@ export function PinnedCaptureWindow() {
             </div>
           </div>
 
-          <div className="flex min-h-0 flex-1 flex-col gap-1.5 p-2">
+          <div className="flex flex-1 flex-col gap-1.5 p-2">
             {ocrResult?.warning && !ocrLoading && !ocrError && (
               <div className="rounded border border-amber-400/30 bg-amber-500/12 px-2 py-1 text-[10px] leading-snug text-amber-200">
                 {ocrResult.warning}
@@ -538,15 +551,17 @@ export function PinnedCaptureWindow() {
               </div>
             ) : (
               <textarea
+                {...translation.textarea}
                 value={ocrText}
                 onChange={(e) => setOcrText(e.target.value)}
                 placeholder={t("captureOcrEmpty")}
-                className="min-h-0 flex-1 w-full resize-none rounded-lg border border-white/12 bg-slate-950/80 p-2 text-xs leading-relaxed text-slate-100 outline-none focus:border-sky-500"
+                className="min-h-16 flex-1 w-full resize-none rounded-lg border border-white/12 bg-slate-950/80 p-2 text-xs leading-relaxed text-slate-100 outline-none focus:border-sky-500"
               />
             )}
           </div>
 
-          <div className="flex items-center justify-end gap-1.5 border-t border-white/10 px-2.5 py-1.5">
+          <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-white/10 px-2.5 py-1.5">
+            {translation.canTranslate && <CaptureTranslationButtons translation={translation} />}
             <button
               type="button"
               disabled={!ocrText.trim() || ocrLoading}
@@ -559,6 +574,8 @@ export function PinnedCaptureWindow() {
           </div>
         </div>
       )}
+
+      <OcrTranslationPanel translation={translation} />
 
       {menuPos && (
         <div

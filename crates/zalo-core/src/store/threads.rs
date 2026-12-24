@@ -3,6 +3,7 @@ use base64::Engine as _;
 use chrono::Utc;
 use ring::pbkdf2;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 
 use super::{folder_aad, fts_delete_thread_in_tx, sched_aad, thread_aad, DbCipher, MessageStore};
@@ -280,8 +281,8 @@ impl MessageStore {
         };
         let mut stmt = conn.prepare_cached(
             r#"
-            INSERT INTO threads (id, title, title_norm, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms)
-            VALUES (?1, ?2, '', ?22, ?23, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?15, ?16, ?17, ?18, ?20, ?21, ?26)
+            INSERT INTO threads (id, title, title_norm, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms, birthday_sdob)
+            VALUES (?1, ?2, '', ?22, ?23, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?15, ?16, ?17, ?18, ?20, ?21, ?26, ?28)
             ON CONFLICT(id) DO UPDATE SET
                 title = CASE
                     WHEN ?25 = 0 THEN excluded.title
@@ -328,6 +329,10 @@ impl MessageStore {
                 ttl_ms = CASE
                     WHEN excluded.ttl_ms > 0 THEN excluded.ttl_ms
                     ELSE threads.ttl_ms
+                END,
+                birthday_sdob = CASE
+                    WHEN excluded.birthday_sdob != '' THEN excluded.birthday_sdob
+                    ELSE threads.birthday_sdob
                 END
             "#,
         )?;
@@ -359,6 +364,7 @@ impl MessageStore {
             alias_empty,
             t.ttl_ms.max(0),
             overwrite_aliases as i64,
+            t.birthday_sdob.trim(),
         ])?;
         Ok(())
     }
@@ -395,13 +401,13 @@ impl MessageStore {
         offset: usize,
     ) -> Result<(Vec<ThreadDto>, bool)> {
         let base_sql = match folder {
-            FolderFilter::All => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms FROM threads ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::Priority => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority = 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::LowPriority => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority != 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::Unread => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms FROM threads WHERE unread_count > 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::Direct => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms FROM threads WHERE kind = 'direct' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::Group => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms FROM threads WHERE kind = 'group' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::Cloud => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms FROM threads WHERE kind = 'cloud' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::All => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms, birthday_sdob FROM threads ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Priority => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms, birthday_sdob FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority = 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::LowPriority => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms, birthday_sdob FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority != 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Unread => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms, birthday_sdob FROM threads WHERE unread_count > 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Direct => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms, birthday_sdob FROM threads WHERE kind = 'direct' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Group => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms, birthday_sdob FROM threads WHERE kind = 'group' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Cloud => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms, birthday_sdob FROM threads WHERE kind = 'cloud' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
         };
         if let Some(0) = limit {
             return Ok((Vec::new(), false));
@@ -426,6 +432,7 @@ impl MessageStore {
             hidden: i64,
             low_priority: i64,
             ttl_ms: i64,
+            birthday_sdob: String,
         }
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawThreadRow> {
             Ok(RawThreadRow {
@@ -447,6 +454,7 @@ impl MessageStore {
                 hidden: row.get::<_, i64>(15)?,
                 low_priority: row.get::<_, i64>(16)?,
                 ttl_ms: row.get::<_, i64>(17).unwrap_or(0),
+                birthday_sdob: row.get::<_, String>(18).unwrap_or_default(),
             })
         };
 
@@ -495,6 +503,7 @@ impl MessageStore {
             hidden,
             low_priority,
             ttl_ms,
+            birthday_sdob,
         } in raw_rows
         {
             let aad = thread_aad(&id);
@@ -531,6 +540,7 @@ impl MessageStore {
                 is_hidden: hidden != 0,
                 is_low_priority: low_priority != 0,
                 ttl_ms: ttl_ms.max(0),
+                birthday_sdob,
             });
         }
         Ok((out, has_more))
@@ -833,11 +843,12 @@ impl MessageStore {
             hidden: i64,
             low_priority: i64,
             ttl_ms: i64,
+            birthday_sdob: String,
         }
         let row: Option<RawThreadRow> = self
             .conn
             .query_row(
-                "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms
+                "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms, birthday_sdob
                  FROM threads WHERE id = ?1 LIMIT 1",
                 params![thread_id],
                 |row| {
@@ -860,6 +871,7 @@ impl MessageStore {
                         hidden: row.get(15)?,
                         low_priority: row.get(16)?,
                         ttl_ms: row.get::<_, i64>(17).unwrap_or(0),
+                        birthday_sdob: row.get::<_, String>(18).unwrap_or_default(),
                     })
                 },
             )
@@ -883,6 +895,7 @@ impl MessageStore {
             hidden,
             low_priority,
             ttl_ms,
+            birthday_sdob,
         }) = row
         else {
             return Ok(None);
@@ -921,6 +934,7 @@ impl MessageStore {
             is_hidden: hidden != 0,
             is_low_priority: low_priority != 0,
             ttl_ms: ttl_ms.max(0),
+            birthday_sdob,
         }))
     }
 
@@ -1077,6 +1091,7 @@ impl MessageStore {
                 is_hidden: false,
                 is_low_priority: false,
                 ttl_ms: 0,
+                birthday_sdob: String::new(),
             })?;
             return Ok(true);
         }
@@ -1360,6 +1375,7 @@ impl MessageStore {
             is_hidden: false,
             is_low_priority: false,
             ttl_ms: 0,
+            birthday_sdob: String::new(),
         };
         self.upsert_thread_inner(&dto, false, false, false, true)?;
         Ok(dto)
@@ -2373,4 +2389,81 @@ impl MessageStore {
         self.set_meta_string("ws_queue_cursors_v1", "{}")
     }
 
+    pub fn update_thread_birthday_sdob(&self, thread_id: &str, sdob: &str) -> Result<()> {
+        let tid = thread_id.trim();
+        let clean = sdob.trim();
+        if tid.is_empty() || clean.is_empty() || clean.contains('*') || clean.contains('•') {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE threads SET birthday_sdob = ?2 WHERE id = ?1 AND kind = 'direct'",
+            params![tid, clean],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_contact_birthday_note(
+        &self,
+        thread_id: &str,
+        birthday_md: &str,
+        note: &str,
+    ) -> Result<Option<ContactBirthdayNoteDto>> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(None);
+        }
+        let clean_md = birthday_md.trim();
+        if clean_md.is_empty() {
+            self.conn.execute(
+                "DELETE FROM contact_birthday_notes WHERE thread_id = ?1",
+                params![tid],
+            )?;
+            return Ok(None);
+        }
+        let clean_note = note.trim().chars().take(120).collect::<String>();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.conn.execute(
+            "INSERT INTO contact_birthday_notes (thread_id, birthday_md, note, updated_ts)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                 birthday_md = excluded.birthday_md,
+                 note = excluded.note,
+                 updated_ts = excluded.updated_ts",
+            params![tid, clean_md, clean_note, now_ms],
+        )?;
+        Ok(Some(ContactBirthdayNoteDto {
+            thread_id: tid.to_string(),
+            birthday_md: clean_md.to_string(),
+            note: clean_note,
+            updated_ts: now_ms,
+        }))
+    }
+
+    pub fn list_contact_birthday_notes(&self) -> Result<Vec<ContactBirthdayNoteDto>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, birthday_md, note, updated_ts FROM contact_birthday_notes ORDER BY thread_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ContactBirthdayNoteDto {
+                    thread_id: r.get(0)?,
+                    birthday_md: r.get(1)?,
+                    note: r.get(2)?,
+                    updated_ts: r.get(3)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactBirthdayNoteDto {
+    pub thread_id: String,
+    pub birthday_md: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub updated_ts: i64,
 }

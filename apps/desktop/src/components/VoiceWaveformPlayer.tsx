@@ -208,7 +208,7 @@ export function VoiceWaveformPlayer({
         className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition hover:brightness-110 disabled:opacity-50"
         style={{
           background: isOutgoing ? "rgba(255,255,255,0.22)" : "var(--accent)",
-          color: "#fff",
+          color: isOutgoing ? "#fff" : "var(--text-on-accent-strong)",
         }}
       >
         {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="ml-0.5 h-3.5 w-3.5" />}

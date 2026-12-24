@@ -107,6 +107,30 @@ export function UserProfileModal({
   const [editStatus, setEditStatus] = useState("");
   const [actionBusyKind, setActionBusyKind] = useState<BusyActionKind>(null);
   const actionBusy = actionBusyKind !== null;
+  const [birthdayNoteEditing, setBirthdayNoteEditing] = useState(false);
+  const [birthdayNoteDraft, setBirthdayNoteDraft] = useState("");
+  const [birthdayNoteSaved, setBirthdayNoteSaved] = useState("");
+  const [birthdayNoteSaving, setBirthdayNoteSaving] = useState(false);
+
+  useEffect(() => {
+    setBirthdayNoteEditing(false);
+    if (!profile || profile.is_self) {
+      setBirthdayNoteSaved("");
+      return;
+    }
+    let cancelled = false;
+    void bridge
+      .birthdayListNotes()
+      .then((notes) => {
+        if (cancelled) return;
+        const found = notes.find((n) => n.thread_id === profile.uid);
+        setBirthdayNoteSaved(found?.birthday_md ?? "");
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [profile?.uid, profile?.is_self]);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const copiedTimerRef = useRef<number | null>(null);
@@ -1197,6 +1221,90 @@ export function UserProfileModal({
                         <Calendar className="h-3.5 w-3.5" /> {t("dobLabel")}
                       </span>
                       <span className="font-medium">{profile.sdob}</span>
+                    </div>
+                  )}
+                  {!profile.is_self && (
+                    <div className="space-y-1.5 border-t pt-2" style={{ borderColor: "var(--border-subtle)" }}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-xs" style={{ color: "var(--text-secondary)" }}>
+                          <Calendar className="h-3.5 w-3.5" />
+                          {lang === "en" ? "Birthday reminder" : lang === "ko" ? "생일 알림" : "Ghi chú sinh nhật"}
+                        </span>
+                        {!birthdayNoteEditing ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBirthdayNoteDraft(birthdayNoteSaved || profile.sdob || "");
+                              setBirthdayNoteEditing(true);
+                            }}
+                            className="text-xs font-medium hover:underline"
+                            style={{ color: "var(--accent)" }}
+                          >
+                            {birthdayNoteSaved
+                              ? birthdayNoteSaved
+                              : lang === "en"
+                                ? "Set DD/MM"
+                                : lang === "ko"
+                                  ? "월/일 설정"
+                                  : "Thêm ngày/tháng"}
+                          </button>
+                        ) : (
+                          <div className="flex items-center gap-1">
+                            <input
+                              value={birthdayNoteDraft}
+                              onChange={(e) => setBirthdayNoteDraft(e.target.value)}
+                              placeholder="DD/MM"
+                              className="w-20 rounded-lg px-2 py-0.5 text-xs outline-none"
+                              style={{
+                                background: "var(--bg-stage)",
+                                border: "1px solid var(--border-subtle)",
+                              }}
+                            />
+                            <button
+                              type="button"
+                              disabled={birthdayNoteSaving}
+                              onClick={() => {
+                                setBirthdayNoteSaving(true);
+                                const clean = birthdayNoteDraft.trim();
+                                void bridge
+                                  .birthdaySetNote(profile.uid, clean, "")
+                                  .then(() => {
+                                    setBirthdayNoteSaved(clean);
+                                    setBirthdayNoteEditing(false);
+                                    window.dispatchEvent(new Event("teza:birthdays-changed"));
+                                    setActionNotice(
+                                      clean
+                                        ? lang === "en"
+                                          ? "Saved birthday reminder."
+                                          : lang === "ko"
+                                            ? "생일 알림이 저장되었습니다."
+                                            : "Đã lưu ghi chú sinh nhật."
+                                        : lang === "en"
+                                          ? "Removed birthday reminder."
+                                          : lang === "ko"
+                                            ? "생일 알림이 삭제되었습니다."
+                                            : "Đã xóa ghi chú sinh nhật.",
+                                    );
+                                  })
+                                  .catch((err) => setActionError(String(err)))
+                                  .finally(() => setBirthdayNoteSaving(false));
+                              }}
+                              className="rounded-lg px-2 py-0.5 text-xs font-semibold"
+                              style={{ background: "var(--accent)", color: "var(--text-on-accent-strong)" }}
+                            >
+                              {t("save")}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setBirthdayNoteEditing(false)}
+                              className="rounded-lg px-1.5 py-0.5 text-xs"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {t("cancel")}
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
                   {profile.phone_number && (

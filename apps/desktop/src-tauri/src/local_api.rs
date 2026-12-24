@@ -3145,6 +3145,9 @@ async fn handle_schedule_message(
             recurrence,
             misfire_policy,
             misfire_grace_secs: effective_grace_secs,
+            text_styles: Vec::new(),
+            batch_id: String::new(),
+            batch_label: String::new(),
         };
         let res = store.create_scheduled_message(&input);
         match res {
@@ -3297,6 +3300,7 @@ mod tests {
                 is_hidden: false,
                 is_low_priority: false,
                 ttl_ms: 0,
+                birthday_sdob: String::new(),
             },
             ThreadDto {
                 id: "g_ops".into(),
@@ -3317,6 +3321,7 @@ mod tests {
                 is_hidden: false,
                 is_low_priority: false,
                 ttl_ms: 0,
+                birthday_sdob: String::new(),
             },
             ThreadDto {
                 id: "u_secret".into(),
@@ -3337,6 +3342,7 @@ mod tests {
                 is_hidden: false,
                 is_low_priority: false,
                 ttl_ms: 0,
+                birthday_sdob: String::new(),
             },
         ] {
             store.upsert_thread(&thread).unwrap();

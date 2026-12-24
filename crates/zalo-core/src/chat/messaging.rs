@@ -310,6 +310,11 @@ fn record_healthy_sticker_host(host: &str) {
     *guard = Some(clean.to_string());
 }
 
+pub fn clear_sticker_detail_mem_cache() {
+    let mut guard = sticker_detail_mem_cache().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = StickerDetailMemCache::default();
+}
+
 pub fn seed_sticker_detail_mem_cache(items: &[StickerItem]) {
     let mut guard = sticker_detail_mem_cache()
         .lock()
@@ -1310,70 +1315,40 @@ fn merge_unique_gifs(
     }
 }
 
-pub async fn list_stickers_with_buckets(
-    session: &Session,
-    recent: Vec<StickerItem>,
-) -> Result<(Vec<StickerItem>, Vec<(String, Vec<StickerItem>)>)> {
+pub const STICKER_PICKER_KEYWORDS: [&str; 11] = [
+    "haha", "hi", "love", "ok", "cry", "thanks", "angry", "happy", "cute", "bye", "good",
+];
+
+pub fn local_sticker_list(recent: Vec<StickerItem>, suggestions: Vec<StickerItem>) -> Vec<StickerItem> {
     let mut out = Vec::new();
-    let mut buckets: Vec<(String, Vec<StickerItem>)> = Vec::new();
-    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    for mut s in recent {
-        if s.id > 0 && seen.insert(s.id) {
-            if s.category.is_empty() {
-                s.category = "Gần đây".into();
-            }
-            out.push(s);
-        }
-    }
-
-    if session.is_authenticated() {
-        let keywords = [
-            "haha", "hi", "love", "ok", "cry", "thanks", "angry", "happy", "cute", "bye", "good",
-        ];
-        let (_, _, _, max_concurrent) = sticker_suggest_timeouts(session.relay.enabled);
-        let sem = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
-        let mut set = tokio::task::JoinSet::new();
-        for kw in keywords {
-            let sess_c = session.clone_shallow();
-            let kw_s = kw.to_string();
-            let sem_c = Arc::clone(&sem);
-            set.spawn(async move {
-                let _permit = sem_c.acquire_owned().await.ok();
-                let res = fetch_sticker_suggest_result(&sess_c, &kw_s, "Gợi ý", 6).await;
-                (kw_s, res)
-            });
-        }
-        while let Some(res) = set.join_next().await {
-            if let Ok((kw_s, Ok(items))) = res {
-                if !kw_s.is_empty() && !items.is_empty() {
-                    buckets.push((kw_s, items.clone()));
-                }
-                for s in items {
-                    if seen.insert(s.id) {
-                        out.push(s);
-                    }
+    let mut seen = std::collections::HashSet::new();
+    for (category, items, limit) in [
+        ("Gần đây", recent, 40),
+        ("Mặc định", default_stickers(), 30),
+        ("Gợi ý", suggestions, 64),
+    ] {
+        let cap = out.len() + limit;
+        for mut item in items {
+            if item.id > 0 && seen.insert(item.id) {
+                item.category = category.into();
+                out.push(item);
+                if out.len() == cap {
+                    break;
                 }
             }
         }
     }
-
-    for s in default_stickers() {
-        if seen.insert(s.id) {
-            out.push(s);
-        }
-    }
-    Ok((out, buckets))
+    out
 }
 
-pub async fn list_stickers(session: &Session, recent: Vec<StickerItem>) -> Result<Vec<StickerItem>> {
-    let (items, _) = list_stickers_with_buckets(session, recent).await?;
-    Ok(items)
+pub async fn refresh_picker_suggestion(session: &Session, keyword: &str) -> Result<Vec<StickerItem>> {
+    fetch_sticker_suggest_result(session, keyword, "Gợi ý", 1).await
 }
 
 pub async fn search_stickers(session: &Session, keyword: &str) -> Result<Vec<StickerItem>> {
     let trimmed = keyword.trim();
     if trimmed.is_empty() {
-        return list_stickers(session, Vec::new()).await;
+        return Ok(default_stickers());
     }
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -9033,6 +9008,19 @@ mod tests {
             assert_eq!(second.len(), 4);
             assert_eq!(third.len(), 2);
         });
+    }
+
+    #[test]
+    fn sticker_picker_local_precedence_dedup_and_limits() {
+        let item = |id| StickerItem { id, ..Default::default() };
+        let list = local_sticker_list(vec![item(88), item(4), item(88), item(0)], (1..=150).map(item).collect());
+        assert_eq!((list[0].id, list[1].id, list[2].id), (88, 4, 1));
+        assert_eq!(list[0].category, "Gần đây");
+        assert_eq!(list[2].category, "Mặc định");
+        assert_eq!(list[31].category, "Gợi ý");
+        assert_eq!(list.len(), 2 + 29 + 64);
+        assert_eq!(list.iter().map(|s| s.id).collect::<std::collections::HashSet<_>>().len(), list.len());
+        assert_eq!(local_sticker_list(vec![], vec![]), default_stickers());
     }
 
     #[test]

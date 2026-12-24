@@ -1,4 +1,4 @@
-import type { ThreadKind } from "../types.ts";
+import type { TextStyleSpanDto, ThreadKind } from "../types.ts";
 import type { SystemAccessLevel, TezaAccessLevel } from "./aiPermissions.ts";
 
 export type AiBackendKind = "zeroclaw" | "cloud_api";
@@ -491,6 +491,9 @@ export interface ScheduledMessageDto {
   retry_count: number;
   last_error: string;
   last_result?: string;
+  text_styles?: TextStyleSpanDto[];
+  batch_id?: string;
+  batch_label?: string;
   created_at: number;
   updated_at: number;
   sent_at_ts: number;
@@ -502,6 +505,7 @@ export interface CreateScheduledMessageInput {
   thread_kind: ThreadKind;
   task_kind?: ScheduleTaskKind;
   text: string;
+  text_styles?: TextStyleSpanDto[];
   attachment_path?: string;
   snapshot_attachment?: boolean;
   attachment_source_name?: string;
@@ -509,6 +513,117 @@ export interface CreateScheduledMessageInput {
   recurrence: ScheduleRecurrence;
   misfire_policy: ScheduleMisfirePolicy;
   misfire_grace_secs?: number;
+  batch_id?: string;
+  batch_label?: string;
+}
+
+export interface BatchScheduleTarget {
+  thread_id: string;
+  thread_title: string;
+  thread_kind: ThreadKind;
+}
+
+export interface CreateBatchScheduledMessageInput {
+  targets: BatchScheduleTarget[];
+  batch_label: string;
+  text: string;
+  text_styles?: TextStyleSpanDto[];
+  attachment_path?: string;
+  snapshot_attachment?: boolean;
+  attachment_source_name?: string;
+  send_at_ts: number;
+  recurrence: ScheduleRecurrence;
+  misfire_policy: ScheduleMisfirePolicy;
+  misfire_grace_secs?: number;
+  stagger_min_secs?: number;
+  stagger_max_secs?: number;
+}
+
+export interface ScheduleCampaignEntry {
+  kind: "single" | "campaign";
+  key: string;
+  batchId: string;
+  batchLabel: string;
+  earliestSendAtTs: number;
+  total: number;
+  pendingCount: number;
+  sentCount: number;
+  failedCount: number;
+  cancelledCount: number;
+  missedCount: number;
+  items: ScheduledMessageDto[];
+}
+
+export interface AiComposedMessageDto {
+  text: string;
+  text_styles: TextStyleSpanDto[];
+}
+
+export interface AiCardDesignDto {
+  headline: string;
+  subtitle: string;
+  body_lines: string[];
+  footer: string;
+  template_id: string;
+  animate: boolean;
+}
+
+export function groupSchedulesIntoCampaigns(
+  schedules: readonly ScheduledMessageDto[],
+): ScheduleCampaignEntry[] {
+  const entries: ScheduleCampaignEntry[] = [];
+  const campaignByBatch = new Map<string, ScheduleCampaignEntry>();
+
+  for (const item of schedules) {
+    const bid = (item.batch_id || "").trim();
+    if (!bid) {
+      entries.push({
+        kind: "single",
+        key: item.id,
+        batchId: "",
+        batchLabel: "",
+        earliestSendAtTs: item.send_at_ts,
+        total: 1,
+        pendingCount: item.status === "pending" || item.status === "sending" ? 1 : 0,
+        sentCount: item.status === "sent" ? 1 : 0,
+        failedCount: item.status === "failed" ? 1 : 0,
+        cancelledCount: item.status === "cancelled" ? 1 : 0,
+        missedCount: item.status === "missed" ? 1 : 0,
+        items: [item],
+      });
+      continue;
+    }
+    let grp = campaignByBatch.get(bid);
+    if (!grp) {
+      grp = {
+        kind: "campaign",
+        key: `campaign:${bid}`,
+        batchId: bid,
+        batchLabel: (item.batch_label || "").trim() || bid,
+        earliestSendAtTs: item.send_at_ts,
+        total: 0,
+        pendingCount: 0,
+        sentCount: 0,
+        failedCount: 0,
+        cancelledCount: 0,
+        missedCount: 0,
+        items: [],
+      };
+      campaignByBatch.set(bid, grp);
+      entries.push(grp);
+    }
+    grp.items.push(item);
+    grp.total += 1;
+    if (item.send_at_ts < grp.earliestSendAtTs) {
+      grp.earliestSendAtTs = item.send_at_ts;
+    }
+    if (item.status === "pending" || item.status === "sending") grp.pendingCount += 1;
+    else if (item.status === "sent") grp.sentCount += 1;
+    else if (item.status === "failed") grp.failedCount += 1;
+    else if (item.status === "cancelled") grp.cancelledCount += 1;
+    else if (item.status === "missed") grp.missedCount += 1;
+  }
+  return entries;
 }
 
 export interface UpdateScheduledMessageInput {
@@ -516,6 +631,7 @@ export interface UpdateScheduledMessageInput {
   thread_kind?: ThreadKind;
   task_kind?: ScheduleTaskKind;
   text?: string;
+  text_styles?: TextStyleSpanDto[];
   attachment_path?: string;
   snapshot_attachment?: boolean;
   attachment_source_name?: string;

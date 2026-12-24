@@ -440,6 +440,7 @@ mod tests {
             is_hidden: false,
             is_low_priority: false,
             ttl_ms: 86_400_000,
+            birthday_sdob: String::new(),
         };
         let msgs = vec![
             MessageDto {

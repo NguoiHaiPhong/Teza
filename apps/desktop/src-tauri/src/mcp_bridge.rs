@@ -5024,6 +5024,9 @@ async fn tool_create_schedule(
         recurrence,
         misfire_policy,
         misfire_grace_secs: 600,
+        text_styles: Vec::new(),
+        batch_id: String::new(),
+        batch_label: String::new(),
     };
 
     let created_res = {
@@ -8297,6 +8300,7 @@ mod tests {
                     is_hidden: false,
                     is_low_priority: false,
                     ttl_ms: 0,
+                    birthday_sdob: String::new(),
                 })
                 .expect("upsert thread");
             store
@@ -8737,6 +8741,7 @@ mod tests {
                         is_hidden: false,
                         is_low_priority: false,
                         ttl_ms: 0,
+                        birthday_sdob: String::new(),
                     })
                     .expect("upsert thread");
             }
@@ -9742,6 +9747,7 @@ mod tests {
                     is_hidden: false,
                     is_low_priority: false,
                     ttl_ms: 0,
+                    birthday_sdob: String::new(),
                 })
                 .unwrap();
             store
@@ -9777,6 +9783,7 @@ mod tests {
                     is_hidden: false,
                     is_low_priority: false,
                     ttl_ms: 0,
+                    birthday_sdob: String::new(),
                 })
                 .unwrap();
             store

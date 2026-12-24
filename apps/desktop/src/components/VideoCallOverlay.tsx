@@ -1184,7 +1184,7 @@ export function VideoCallOverlay({
                           className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold transition"
                           style={{
                             background: isCurrent ? "var(--accent)" : "transparent",
-                            color: isCurrent ? "#ffffff" : "#cbd5e1",
+                            color: isCurrent ? "var(--text-on-accent-strong)" : "#cbd5e1",
                           }}
                         >
                           {PIP_PRESET_LABELS[key]}

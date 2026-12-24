@@ -118,6 +118,7 @@ fn decrypt_thread_row_on_conn(
         is_hidden: r.hidden != 0,
         is_low_priority: r.low_priority != 0,
         ttl_ms: r.ttl_ms.max(0),
+        birthday_sdob: String::new(),
     }))
 }
 

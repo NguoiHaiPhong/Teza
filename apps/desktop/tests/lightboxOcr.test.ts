@@ -2,10 +2,41 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   LightboxOcrCache,
+  extractSelectedTextInsideContainer,
   sanitizeOcrOverlayBoxes,
   shouldAutoScanLightboxImage,
 } from "../src/utils/lightboxOcr.ts";
 import type { OcrResultDto } from "../src/types.ts";
+
+function makeOverlay(ranges: [boolean, boolean][], text = "  Xin chào 안녕!  ", isCollapsed = false) {
+  const selection = {
+    rangeCount: ranges.length,
+    isCollapsed,
+    getRangeAt(index: number) {
+      return { startContainer: ranges[index][0], endContainer: ranges[index][1] };
+    },
+    toString: () => text,
+  };
+  return {
+    ownerDocument: { getSelection: () => selection },
+    contains: (inside: boolean) => inside,
+  } as unknown as Element;
+}
+
+test("lightbox OCR uses only text selected entirely inside its own SVG", () => {
+  assert.equal(extractSelectedTextInsideContainer(makeOverlay([[true, true]])), "Xin chào 안녕!");
+  assert.equal(extractSelectedTextInsideContainer(makeOverlay([[true, true]], "   ")), "");
+  assert.equal(extractSelectedTextInsideContainer(makeOverlay([[true, true]], "x", true)), "");
+  assert.equal(extractSelectedTextInsideContainer(makeOverlay([])), "");
+  assert.equal(extractSelectedTextInsideContainer(null), "");
+});
+
+test("lightbox OCR refuses mixed, crossing or entirely unrelated selection ranges", () => {
+  for (const range of [[true, false], [false, true], [false, false]] as [boolean, boolean][]) {
+    assert.equal(extractSelectedTextInsideContainer(makeOverlay([range])), "");
+    assert.equal(extractSelectedTextInsideContainer(makeOverlay([[true, true], range])), "");
+  }
+});
 
 function makeResult(text: string): OcrResultDto {
   return {
@@ -38,6 +69,7 @@ test("shouldAutoScanLightboxImage only enables silent scan for loaded images wit
   assert.equal(
     shouldAutoScanLightboxImage({
       isVideo: false,
+      scanStarted: false,
       imageLoaded: true,
       localViInstalled: true,
       textLayerEnabled: true,
@@ -46,6 +78,7 @@ test("shouldAutoScanLightboxImage only enables silent scan for loaded images wit
   );
   for (const override of [
     { isVideo: true },
+    { scanStarted: true },
     { imageLoaded: false },
     { localViInstalled: false },
     { textLayerEnabled: false },
@@ -53,6 +86,7 @@ test("shouldAutoScanLightboxImage only enables silent scan for loaded images wit
     assert.equal(
       shouldAutoScanLightboxImage({
         isVideo: false,
+        scanStarted: false,
         imageLoaded: true,
         localViInstalled: true,
         textLayerEnabled: true,

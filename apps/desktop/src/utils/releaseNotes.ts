@@ -25,9 +25,11 @@ export type ReleaseNoteInline =
   | { kind: "code"; text: string }
   | { kind: "link"; text: string; url: string };
 
+export type ReleaseNoteBadgeKind = "new" | "improved" | "fixed";
+
 export type ReleaseNoteBlock =
   | { kind: "heading"; level: 2 | 3 | 4; inlines: ReleaseNoteInline[] }
-  | { kind: "bullet"; inlines: ReleaseNoteInline[] }
+  | { kind: "bullet"; badge?: ReleaseNoteBadgeKind | null; inlines: ReleaseNoteInline[] }
   | { kind: "paragraph"; inlines: ReleaseNoteInline[] };
 
 export interface PendingWhatsNewRecord {
@@ -106,6 +108,28 @@ export function parseReleaseNoteInlines(text: string): ReleaseNoteInline[] {
   return out;
 }
 
+function extractBulletBadge(
+  rawText: string,
+): { badge: ReleaseNoteBadgeKind | null; text: string } {
+  const match = /^\[(Mới|Moi|New|신규|Cải tiến|Cai tien|Improved|개선|Sửa lỗi|Sua loi|Fixed|수정)\]\s+(.+)$/i.exec(
+    rawText.trim(),
+  );
+  if (!match) return { badge: null, text: rawText.trim() };
+  const token = match[1].toLowerCase();
+  if (token === "mới" || token === "moi" || token === "new" || token === "신규") {
+    return { badge: "new", text: match[2].trim() };
+  }
+  if (
+    token === "cải tiến" ||
+    token === "cai tien" ||
+    token === "improved" ||
+    token === "개선"
+  ) {
+    return { badge: "improved", text: match[2].trim() };
+  }
+  return { badge: "fixed", text: match[2].trim() };
+}
+
 export function parseReleaseNotes(raw: string | null | undefined): ReleaseNoteBlock[] {
   const cleaned = stripOfflineInstallSection(raw);
   if (!cleaned) return [];
@@ -128,9 +152,11 @@ export function parseReleaseNotes(raw: string | null | undefined): ReleaseNoteBl
     }
     const bulletMatch = /^[-*•]\s+(.+)$/.exec(line);
     if (bulletMatch) {
+      const { badge, text } = extractBulletBadge(bulletMatch[1]);
       blocks.push({
         kind: "bullet",
-        inlines: parseReleaseNoteInlines(bulletMatch[1].trim()),
+        badge,
+        inlines: parseReleaseNoteInlines(text),
       });
       continue;
     }

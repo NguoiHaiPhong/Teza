@@ -2663,6 +2663,7 @@ mod media_management_tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         }
     }
 

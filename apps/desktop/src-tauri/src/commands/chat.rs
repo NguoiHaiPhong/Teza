@@ -5832,12 +5832,12 @@ pub(crate) async fn messages_search_thread(
     to_ts: Option<i64>,
     min_urgency: Option<u8>,
     limit: Option<usize>,
-) -> Result<Vec<MessageDto>, String> {
+) -> Result<Vec<zalo_core::store::ThreadSearchHit>, String> {
     let reader = state.store_reader.read().await.clone();
     let lim = limit.unwrap_or(80).clamp(1, 300);
     tokio::task::spawn_blocking(move || {
         reader
-            .search_thread_messages(
+            .search_thread_hits(
                 &thread_id,
                 &query,
                 sender_id.as_deref(),
@@ -6106,6 +6106,9 @@ async fn load_or_refresh_sticker_keywords(
                         .unwrap_or(0);
                     {
                         let store = store_arc.lock().await;
+                        if account_epoch.load(Ordering::Acquire) != epoch {
+                            return;
+                        }
                         let _ = store.set_cached_sticker_keywords(ts, &keywords);
                     }
                     let set: Arc<HashSet<String>> = Arc::new(keywords.into_iter().collect());
@@ -6133,7 +6136,7 @@ async fn persist_sticker_suggest_entries(
     epoch: u64,
     entries: &[(String, Vec<messaging::StickerItem>)],
 ) {
-    if entries.is_empty() {
+    if entries.is_empty() || state.account.current_epoch() != epoch {
         return;
     }
     let mut hydrated_batch: Vec<messaging::StickerItem> = Vec::new();
@@ -6153,6 +6156,9 @@ async fn persist_sticker_suggest_entries(
     }
     {
         let mut store = state.store.lock().await;
+        if state.account.current_epoch() != epoch {
+            return;
+        }
         let _ = store.upsert_cached_sticker_suggest_entries(entries);
         if !hydrated_batch.is_empty() {
             let _ = store.upsert_cached_stickers_batch(&hydrated_batch);
@@ -6160,6 +6166,9 @@ async fn persist_sticker_suggest_entries(
     }
     {
         let mut cache = state.account.sticker_cache.lock().await;
+        if state.account.current_epoch() != epoch {
+            return;
+        }
         cache.ensure_epoch(epoch);
         for item in &hydrated_batch {
             cache.sticker_details.insert(item.id as i64, item.clone());
@@ -6354,12 +6363,18 @@ async fn resolve_local_sticker_suggest_fallback(
     out
 }
 
-#[tauri::command]
-pub(crate) async fn stickers_list(state: State<'_, AppState>) -> Result<Vec<messaging::StickerItem>, String> {
-    let epoch = state.account.current_epoch();
-    let recent: Vec<messaging::StickerItem> = {
-        let store = state.store.lock().await;
-        store
+mod sticker_library;
+
+fn check_sticker_epoch(state: &AppState, epoch: u64) -> Result<(), String> {
+    if state.account.current_epoch() == epoch {
+        Ok(())
+    } else {
+        Err("Tài khoản đã thay đổi".into())
+    }
+}
+
+fn local_sticker_items(store: &MessageStore) -> Vec<messaging::StickerItem> {
+    let recent = store
             .list_recent_stickers_with_types(40)
             .unwrap_or_default()
             .into_iter()
@@ -6387,21 +6402,34 @@ pub(crate) async fn stickers_list(state: State<'_, AppState>) -> Result<Vec<mess
                     }
                 }
             })
-            .collect()
+            .collect();
+    let (suggestions, _) = store.sticker_picker_suggestions(0).unwrap_or_default();
+    messaging::local_sticker_list(recent, suggestions)
+}
+
+#[tauri::command]
+pub(crate) async fn stickers_list(state: State<'_, AppState>) -> Result<Vec<messaging::StickerItem>, String> {
+    let epoch = state.account.current_epoch();
+    let items = {
+        let store = state.store.lock().await;
+        check_sticker_epoch(&state, epoch)?;
+        local_sticker_items(&store)
     };
-    messaging::seed_sticker_detail_mem_cache(&recent);
-    let sess_snapshot = {
-        let sess = state.session.lock().await;
-        sess.clone_shallow()
-    };
-    let (items, buckets) = messaging::list_stickers_with_buckets(&sess_snapshot, recent)
-        .await
-        .map_err(|e| e.to_string())?;
+    check_sticker_epoch(&state, epoch)?;
     messaging::seed_sticker_detail_mem_cache(&items);
-    if !buckets.is_empty() {
-        persist_sticker_suggest_entries(&state, epoch, &buckets).await;
-    }
     Ok(items)
+}
+
+#[tauri::command]
+pub(crate) async fn sticker_library_refresh(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_uid: String,
+    blocked_stickers: Vec<String>,
+    blocked_packs: Vec<i64>,
+    picker_opened: bool,
+) -> Result<(), String> {
+    sticker_library::refresh(&app, &state, account_uid, blocked_stickers, blocked_packs, picker_opened).await
 }
 
 const STICKER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
@@ -6431,14 +6459,17 @@ async fn load_personalized_ids_cached(
     app: &AppHandle,
     state: &AppState,
     sess_snapshot: &Session,
+    epoch: u64,
     force_refresh: bool,
 ) -> Result<(i64, Vec<i64>), String> {
-    let epoch = state.account.current_epoch();
-    if !force_refresh {
+    let requested_at = std::time::Instant::now();
+    let _gate = state.account.sticker_library.personalized.lock().await;
+    {
         let mut cache = state.account.sticker_cache.lock().await;
+        check_sticker_epoch(state, epoch)?;
         cache.ensure_epoch(epoch);
         if let Some((cached_at, ver, ref cates)) = cache.personalized {
-            if cached_at.elapsed() < STICKER_CACHE_TTL {
+            if cached_at >= requested_at || (!force_refresh && cached_at.elapsed() < STICKER_CACHE_TTL) {
                 return Ok((ver, cates.clone()));
             }
         }
@@ -6449,10 +6480,21 @@ async fn load_personalized_ids_cached(
             Ok((ver, cates)) => {
                 {
                     let store = state.store.lock().await;
+                    check_sticker_epoch(state, epoch)?;
+                    let current = store.get_sticker_personalized_meta().unwrap_or_default();
+                    if current.0 > ver {
+                        return Ok(current);
+                    }
                     let _ = store.set_sticker_personalized_meta(ver, &cates);
                 }
                 let mut cache = state.account.sticker_cache.lock().await;
+                check_sticker_epoch(state, epoch)?;
                 cache.ensure_epoch(epoch);
+                if let Some((_, newer, ids)) = &cache.personalized {
+                    if *newer > ver {
+                        return Ok((*newer, ids.clone()));
+                    }
+                }
                 cache.personalized = Some((std::time::Instant::now(), ver, cates.clone()));
                 cache.update_installed_flags(&cates);
                 return Ok((ver, cates));
@@ -6468,31 +6510,29 @@ async fn load_personalized_ids_cached(
         }
     }
 
-    let (ver, cates) = {
-        let store = state.store.lock().await;
-        store.get_sticker_personalized_meta().unwrap_or_default()
-    };
-    let mut cache = state.account.sticker_cache.lock().await;
-    cache.ensure_epoch(epoch);
-    cache.personalized = Some((std::time::Instant::now(), ver, cates.clone()));
-    cache.update_installed_flags(&cates);
-    Ok((ver, cates))
+    let store = state.store.lock().await;
+    check_sticker_epoch(state, epoch)?;
+    Ok(store.get_sticker_personalized_meta().unwrap_or_default())
 }
 
 async fn load_pack_detail_inner(
     app: &AppHandle,
     state: &AppState,
     sess_snapshot: &Session,
+    epoch: u64,
     cate_id: i64,
     installed_set: &HashSet<i64>,
 ) -> Result<StickerPackDetailDto, String> {
     if cate_id <= 0 {
         return Err("Mã bộ sticker không hợp lệ".into());
     }
-    let epoch = state.account.current_epoch();
+    let gates = &state.account.sticker_library.pack_gates;
+    let _gate = gates[cate_id as usize % gates.len()].lock().await;
+    check_sticker_epoch(state, epoch)?;
 
     let (cached_cat, cached_stickers) = {
         let mut cache = state.account.sticker_cache.lock().await;
+        check_sticker_epoch(state, epoch)?;
         cache.ensure_epoch(epoch);
         let cat = cache.category_by_id.get(&cate_id).cloned().or_else(|| {
             cache
@@ -6536,13 +6576,16 @@ async fn load_pack_detail_inner(
     let stickers_vec = if let Some(list) = cached_stickers {
         list
     } else if sess_snapshot.is_authenticated() {
+        check_sticker_epoch(state, epoch)?;
         match stickers::fetch_category_stickers(sess_snapshot, cate_id).await {
             Ok(list) => {
                 if !list.is_empty() {
                     let mut store = state.store.lock().await;
-                    let _ = store.upsert_cached_stickers_batch(&list);
+                    check_sticker_epoch(state, epoch)?;
+                    let _ = store.cache_sticker_pack(&category, &list);
                 }
                 let mut cache = state.account.sticker_cache.lock().await;
+                check_sticker_epoch(state, epoch)?;
                 cache.ensure_epoch(epoch);
                 cache.category_by_id.insert(cate_id, category.clone());
                 cache
@@ -6561,6 +6604,7 @@ async fn load_pack_detail_inner(
                 }
                 let fallback = {
                     let store = state.store.lock().await;
+                    check_sticker_epoch(state, epoch)?;
                     store.list_cached_stickers_by_cate(cate_id).unwrap_or_default()
                 };
                 if fallback.is_empty() {
@@ -6572,11 +6616,13 @@ async fn load_pack_detail_inner(
         }
     } else {
         let store = state.store.lock().await;
+        check_sticker_epoch(state, epoch)?;
         let list = store.list_cached_stickers_by_cate(cate_id).unwrap_or_default();
         messaging::seed_sticker_detail_mem_cache(&list);
         list
     };
 
+    check_sticker_epoch(state, epoch)?;
     if category.total_stickers == 0 && !stickers_vec.is_empty() {
         category.total_stickers = stickers_vec.len() as u32;
     }
@@ -6587,25 +6633,16 @@ async fn load_pack_detail_inner(
     })
 }
 
-async fn hydrate_personalized_state(
-    app: &AppHandle,
+async fn local_personalized_state(
     state: &AppState,
-    sess_snapshot: &Session,
+    epoch: u64,
     version: i64,
     sticker_cates: Vec<i64>,
 ) -> Result<StickerPersonalizedStateDto, String> {
-    let installed_set: HashSet<i64> = sticker_cates.iter().copied().collect();
-    let mut installed_packs = Vec::with_capacity(sticker_cates.len());
-    for &cid in &sticker_cates {
-        match load_pack_detail_inner(app, state, sess_snapshot, cid, &installed_set).await {
-            Ok(pack) => installed_packs.push(pack),
-            Err(err) => {
-                if err.contains("Phiên đăng nhập đã hết hạn") {
-                    return Err(err);
-                }
-            }
-        }
-    }
+    let store = state.store.lock().await;
+    check_sticker_epoch(state, epoch)?;
+    let (installed_packs, _) = store.local_sticker_packs(&sticker_cates, 0).map_err(|e| e.to_string())?;
+    check_sticker_epoch(state, epoch)?;
     Ok(StickerPersonalizedStateDto {
         version,
         sticker_cates,
@@ -6626,7 +6663,7 @@ pub(crate) async fn sticker_store_list(
         sess.clone_shallow()
     };
 
-    let installed_cates = match load_personalized_ids_cached(&app, &state, &sess_snapshot, false)
+    let installed_cates = match load_personalized_ids_cached(&app, &state, &sess_snapshot, epoch, false)
         .await
     {
         Ok((_, cates)) => cates,
@@ -6637,6 +6674,7 @@ pub(crate) async fn sticker_store_list(
 
     if !force {
         let mut cache = state.account.sticker_cache.lock().await;
+        check_sticker_epoch(&state, epoch)?;
         cache.ensure_epoch(epoch);
         if let Some((cached_at, ref list)) = cache.categories {
             if cached_at.elapsed() < STICKER_CACHE_TTL && !list.is_empty() {
@@ -6653,6 +6691,7 @@ pub(crate) async fn sticker_store_list(
         match stickers::fetch_sticker_category_list_v2(&sess_snapshot).await {
             Ok(list) => {
                 let store = state.store.lock().await;
+                check_sticker_epoch(&state, epoch)?;
                 let _ = store.set_cached_sticker_categories(&list);
                 list
             }
@@ -6684,6 +6723,7 @@ pub(crate) async fn sticker_store_list(
 
     {
         let mut cache = state.account.sticker_cache.lock().await;
+        check_sticker_epoch(&state, epoch)?;
         cache.ensure_epoch(epoch);
         for cat in &categories {
             cache.category_by_id.insert(cat.id, cat.clone());
@@ -6704,11 +6744,12 @@ pub(crate) async fn sticker_category_detail(
     if cate_id <= 0 {
         return Err("Mã bộ sticker không hợp lệ".into());
     }
+    let epoch = state.account.current_epoch();
     let sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
     };
-    let installed_cates = match load_personalized_ids_cached(&app, &state, &sess_snapshot, false)
+    let installed_cates = match load_personalized_ids_cached(&app, &state, &sess_snapshot, epoch, false)
         .await
     {
         Ok((_, cates)) => cates,
@@ -6716,7 +6757,7 @@ pub(crate) async fn sticker_category_detail(
         Err(_) => Vec::new(),
     };
     let installed_set: HashSet<i64> = installed_cates.into_iter().collect();
-    load_pack_detail_inner(&app, &state, &sess_snapshot, cate_id, &installed_set).await
+    load_pack_detail_inner(&app, &state, &sess_snapshot, epoch, cate_id, &installed_set).await
 }
 
 #[tauri::command]
@@ -6732,6 +6773,7 @@ pub(crate) async fn sticker_detail_get(
 
     {
         let mut cache = state.account.sticker_cache.lock().await;
+        check_sticker_epoch(&state, epoch)?;
         cache.ensure_epoch(epoch);
         if let Some(hit) = cache.sticker_details.get(&sticker_id) {
             return Ok(hit.clone());
@@ -6743,6 +6785,7 @@ pub(crate) async fn sticker_detail_get(
         if let Ok(Some(hit)) = reader.get_cached_sticker(sticker_id) {
             messaging::seed_sticker_detail_mem_cache(std::slice::from_ref(&hit));
             let mut cache = state.account.sticker_cache.lock().await;
+            check_sticker_epoch(&state, epoch)?;
             cache.ensure_epoch(epoch);
             cache.sticker_details.insert(sticker_id, hit.clone());
             cache.enforce_limits();
@@ -6760,9 +6803,11 @@ pub(crate) async fn sticker_detail_get(
                 messaging::seed_sticker_detail_mem_cache(std::slice::from_ref(&item));
                 {
                     let store = state.store.lock().await;
+                    check_sticker_epoch(&state, epoch)?;
                     let _ = store.upsert_cached_sticker(&item);
                 }
                 let mut cache = state.account.sticker_cache.lock().await;
+                check_sticker_epoch(&state, epoch)?;
                 cache.ensure_epoch(epoch);
                 cache.sticker_details.insert(sticker_id, item.clone());
                 cache.enforce_limits();
@@ -6793,15 +6838,19 @@ pub(crate) async fn sticker_personalized_list(
     app: AppHandle,
     state: State<'_, AppState>,
     force_refresh: Option<bool>,
+    local_only: Option<bool>,
 ) -> Result<StickerPersonalizedStateDto, String> {
+    let epoch = state.account.current_epoch();
     let force = force_refresh.unwrap_or(false);
-    let sess_snapshot = {
-        let sess = state.session.lock().await;
-        sess.clone_shallow()
+    let (version, sticker_cates) = if local_only.unwrap_or(true) && !force {
+        let store = state.store.lock().await;
+        check_sticker_epoch(&state, epoch)?;
+        store.get_sticker_personalized_meta().map_err(|e| e.to_string())?
+    } else {
+        let sess = state.session.lock().await.clone_shallow();
+        load_personalized_ids_cached(&app, &state, &sess, epoch, force).await?
     };
-    let (version, sticker_cates) =
-        load_personalized_ids_cached(&app, &state, &sess_snapshot, force).await?;
-    hydrate_personalized_state(&app, &state, &sess_snapshot, version, sticker_cates).await
+    local_personalized_state(&state, epoch, version, sticker_cates).await
 }
 
 #[tauri::command]
@@ -6823,7 +6872,7 @@ pub(crate) async fn sticker_personalized_update(
     };
 
     let (new_version, confirmed_cates) = if sess_snapshot.is_authenticated() {
-        let cur_ver = match load_personalized_ids_cached(&app, &state, &sess_snapshot, false).await {
+        let cur_ver = match load_personalized_ids_cached(&app, &state, &sess_snapshot, epoch, false).await {
             Ok((v, _)) => v,
             Err(err) if err.contains("Phiên đăng nhập đã hết hạn") => return Err(err),
             Err(_) => 0,
@@ -6841,6 +6890,7 @@ pub(crate) async fn sticker_personalized_update(
                 }
             }
         };
+        check_sticker_epoch(&state, epoch)?;
         match stickers::update_personalized_sticker_list(&sess_snapshot, effective_ver, &clean_cates)
             .await
         {
@@ -6862,11 +6912,18 @@ pub(crate) async fn sticker_personalized_update(
 
     {
         let store = state.store.lock().await;
-        let _ = store.set_sticker_personalized_meta(new_version, &confirmed_cates);
+        check_sticker_epoch(&state, epoch)?;
+        let (version, _) = store.get_sticker_personalized_meta().unwrap_or_default();
+        if version > new_version {
+            return Err("Danh sách sticker đã thay đổi. Hãy làm mới.".into());
+        }
+        store.set_sticker_personalized_meta(new_version, &confirmed_cates).map_err(|e| e.to_string())?;
     }
     {
         let mut cache = state.account.sticker_cache.lock().await;
+        check_sticker_epoch(&state, epoch)?;
         cache.ensure_epoch(epoch);
+        cache.library_attempt = None;
         cache.personalized = Some((
             std::time::Instant::now(),
             new_version,
@@ -6883,7 +6940,7 @@ pub(crate) async fn sticker_personalized_update(
         }),
     );
 
-    hydrate_personalized_state(&app, &state, &sess_snapshot, new_version, confirmed_cates).await
+    local_personalized_state(&state, epoch, new_version, confirmed_cates).await
 }
 
 #[tauri::command]
@@ -6899,6 +6956,7 @@ pub(crate) async fn stickers_search(
     };
     match messaging::search_stickers(&sess_snapshot, &keyword).await {
         Ok(items) => {
+            check_sticker_epoch(&state, epoch)?;
             if !items.is_empty() {
                 let mut entries: Vec<(String, Vec<messaging::StickerItem>)> = Vec::new();
                 let norm = messaging::normalize_sticker_suggest_key(&keyword);
@@ -6951,6 +7009,7 @@ pub(crate) async fn stickers_suggest(
     .await
     {
         Ok(bundle) => {
+            check_sticker_epoch(&state, epoch)?;
             if !bundle.stickers.is_empty() {
                 let mut entries: Vec<(String, Vec<messaging::StickerItem>)> = Vec::new();
                 let norm = messaging::normalize_sticker_suggest_key(&keyword);
@@ -7084,7 +7143,12 @@ pub(crate) async fn message_send_sticker(
         }
     };
 
-    persist_and_emit_sent_message(&app, &state, msg).await
+    check_sticker_epoch(&state, auth_epoch)?;
+    let sent = persist_and_emit_sent_message(&app, &state, msg).await?;
+    if state.account.current_epoch() == auth_epoch {
+        let _ = app.emit("core://sticker-library-updated", ());
+    }
+    Ok(sent)
 }
 
 #[tauri::command]
@@ -7827,6 +7891,274 @@ pub(crate) async fn schedule_send_now(
     Ok(updated)
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct BatchScheduleTargetInput {
+    pub thread_id: String,
+    #[serde(default)]
+    pub thread_title: String,
+    #[serde(default)]
+    pub thread_kind: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct CreateBatchScheduledMessageInput {
+    pub targets: Vec<BatchScheduleTargetInput>,
+    pub batch_label: String,
+    pub text: String,
+    #[serde(default)]
+    pub text_styles: Vec<TextStyleSpanDto>,
+    #[serde(default)]
+    pub attachment_path: String,
+    #[serde(default)]
+    pub snapshot_attachment: bool,
+    #[serde(default)]
+    pub attachment_source_name: String,
+    pub send_at_ts: i64,
+    #[serde(default)]
+    pub recurrence: String,
+    #[serde(default)]
+    pub misfire_policy: String,
+    #[serde(default)]
+    pub misfire_grace_secs: i64,
+    #[serde(default)]
+    pub stagger_min_secs: Option<u64>,
+    #[serde(default)]
+    pub stagger_max_secs: Option<u64>,
+}
+
+#[tauri::command]
+pub(crate) async fn schedule_create_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: CreateBatchScheduledMessageInput,
+) -> Result<Vec<ScheduledMessageDto>, String> {
+    if input.targets.is_empty() {
+        return Err("Vui lòng chọn ít nhất 1 cuộc hội thoại nhận tin".into());
+    }
+    if input.targets.len() > 50 {
+        return Err("Chỉ cho phép gửi tối đa 50 cuộc hội thoại mỗi lượt để bảo vệ tài khoản".into());
+    }
+    if input.text.trim().is_empty() && input.attachment_path.trim().is_empty() {
+        return Err("Cần nhập nội dung tin nhắn hoặc chọn tệp đính kèm".into());
+    }
+
+    let min_gap = input.stagger_min_secs.unwrap_or(3).clamp(2, 30);
+    let max_gap = input.stagger_max_secs.unwrap_or(6).clamp(min_gap, 60);
+    let span = max_gap.saturating_sub(min_gap).saturating_add(1);
+    let now_ms = chrono_now_ms();
+    let batch_id = format!("batch-{now_ms}-{}", input.targets.len());
+    let batch_label = if input.batch_label.trim().is_empty() {
+        format!("Gửi nhóm {} người", input.targets.len())
+    } else {
+        input.batch_label.trim().to_string()
+    };
+
+    let approved_canonical = if !input.attachment_path.trim().is_empty() {
+        let approved = state
+            .approved_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Some(validate_approved_attachment_path(&approved, Path::new(input.attachment_path.trim()))?)
+    } else {
+        None
+    };
+
+    let mut created_all = Vec::with_capacity(input.targets.len());
+    let mut created_snapshots: Vec<PathBuf> = Vec::new();
+    let mut cumulative_delay_ms = 0i64;
+    for (idx, target) in input.targets.iter().enumerate() {
+        let tid = target.thread_id.trim();
+        if tid.is_empty() {
+            continue;
+        }
+        if idx > 0 {
+            let jitter_hash = tid
+                .bytes()
+                .fold(idx as u64, |acc, b| acc.wrapping_mul(131).wrapping_add(u64::from(b)));
+            let step_secs = min_gap + (jitter_hash % span);
+            cumulative_delay_ms = cumulative_delay_ms.saturating_add((step_secs as i64) * 1000);
+        }
+
+        let (item_att_path, item_att_name, item_snap) = if let Some(ref canonical) = approved_canonical {
+            if input.snapshot_attachment {
+                let (snap_path, orig_name) =
+                    crate::scheduler::create_attachment_snapshot(&state.paths.root, canonical).await?;
+                created_snapshots.push(snap_path.clone());
+                (snap_path.to_string_lossy().into_owned(), orig_name, true)
+            } else {
+                let orig_name = if input.attachment_source_name.trim().is_empty() {
+                    canonical
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    input.attachment_source_name.trim().to_string()
+                };
+                (canonical.to_string_lossy().into_owned(), orig_name, false)
+            }
+        } else {
+            (String::new(), String::new(), false)
+        };
+
+        let recipient_name = if target.thread_title.trim().is_empty() {
+            tid
+        } else {
+            target.thread_title.trim()
+        };
+        let (expanded_text, expanded_styles) =
+            zalo_core::store::expand_schedule_recipient_template(
+                &input.text,
+                &input.text_styles,
+                recipient_name,
+            );
+        let item_input = NewScheduledMessageInput {
+            thread_id: tid.to_string(),
+            thread_title: target.thread_title.trim().to_string(),
+            thread_kind: target.thread_kind.trim().to_string(),
+            task_kind: "message".to_string(),
+            text: expanded_text,
+            text_styles: expanded_styles,
+            attachment_path: item_att_path,
+            snapshot_attachment: item_snap,
+            attachment_source_name: item_att_name,
+            send_at_ts: input.send_at_ts.saturating_add(cumulative_delay_ms),
+            recurrence: input.recurrence.clone(),
+            misfire_policy: input.misfire_policy.clone(),
+            misfire_grace_secs: input.misfire_grace_secs,
+            batch_id: batch_id.clone(),
+            batch_label: batch_label.clone(),
+        };
+        let created_res = {
+            let store = state.store.lock().await;
+            store
+                .create_scheduled_message(&item_input)
+                .map_err(|e| e.to_string())
+        };
+        match created_res {
+            Ok(dto) => created_all.push(dto),
+            Err(err) => {
+                for snap in created_snapshots {
+                    let _ = tokio::fs::remove_file(snap).await;
+                }
+                return Err(err);
+            }
+        }
+    }
+    state.scheduler.notify_changed();
+    let _ = app.emit("core://schedule-updated", serde_json::Value::Null);
+    Ok(created_all)
+}
+
+#[tauri::command]
+pub(crate) async fn schedule_cancel_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    batch_id: String,
+) -> Result<usize, String> {
+    let count = {
+        let store = state.store.lock().await;
+        store
+            .cancel_scheduled_batch(&batch_id)
+            .map_err(|e| e.to_string())?
+    };
+    if count > 0 {
+        state.scheduler.notify_changed();
+        let _ = app.emit("core://schedule-updated", serde_json::Value::Null);
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+pub(crate) async fn schedule_delete_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    batch_id: String,
+) -> Result<usize, String> {
+    let deleted = {
+        let store = state.store.lock().await;
+        store
+            .delete_scheduled_batch(&batch_id)
+            .map_err(|e| e.to_string())?
+    };
+    for dto in &deleted {
+        if dto.snapshot_attachment && !dto.attachment_path.trim().is_empty() {
+            crate::scheduler::remove_attachment_snapshot_if_managed(
+                &state.paths.root,
+                &dto.attachment_path,
+            )
+            .await;
+        }
+    }
+    let count = deleted.len();
+    if count > 0 {
+        state.scheduler.notify_changed();
+        let _ = app.emit("core://schedule-updated", serde_json::Value::Null);
+    }
+    Ok(count)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct SavedGeneratedMediaDto {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+}
+
+#[tauri::command]
+pub(crate) async fn schedule_save_generated_media(
+    state: State<'_, AppState>,
+    file_name: String,
+    base64_data: String,
+) -> Result<SavedGeneratedMediaDto, String> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let clean_name = Path::new(file_name.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("teza-card.png")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect::<String>();
+    let ext = Path::new(&clean_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "gif" | "webp") {
+        return Err("Chỉ hỗ trợ tệp ảnh PNG, GIF hoặc WebP".into());
+    }
+    let trimmed_b64 = base64_data
+        .trim()
+        .split_once(";base64,")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| base64_data.trim());
+    let bytes = B64
+        .decode(trimmed_b64)
+        .map_err(|e| format!("Dữ liệu ảnh không hợp lệ: {e}"))?;
+    if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
+        return Err("Kích thước ảnh không hợp lệ (tối đa 10 MB)".into());
+    }
+    let dir = state.paths.root.join("generated-cards");
+    zalo_core::data_dir::ensure_private_dir(&dir)
+        .map_err(|e| format!("Không tạo được thư mục lưu thiệp: {e}"))?;
+    let target = dir.join(format!("{}-{clean_name}", chrono_now_ms()));
+    zalo_core::data_dir::write_private_atomic(&target, &bytes)
+        .map_err(|e| format!("Không lưu được thiệp: {e}"))?;
+    let canonical = std::fs::canonicalize(&target).unwrap_or(target);
+    {
+        let mut approved = state
+            .approved_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::record_approved_attachment_path(&mut approved, &canonical);
+    }
+    Ok(SavedGeneratedMediaDto {
+        path: canonical.to_string_lossy().into_owned(),
+        name: clean_name,
+        size: bytes.len() as u64,
+    })
+}
+
 async fn ensure_quick_message_host(state: &State<'_, AppState>, sess_snapshot: &mut Session) {
     if !sess_snapshot.domains.candidates("quick_message").is_empty() {
         return;
@@ -8409,6 +8741,7 @@ pub(crate) async fn thread_set_ttl(
                 is_hidden: false,
                 is_low_priority: false,
                 ttl_ms: valid_ttl,
+                birthday_sdob: String::new(),
             })
     };
 
@@ -8742,6 +9075,7 @@ mod tests {
                 is_hidden: false,
                 is_low_priority: false,
                 ttl_ms: 0,
+                birthday_sdob: String::new(),
             })
             .unwrap();
         store

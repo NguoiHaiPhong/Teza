@@ -33,6 +33,15 @@ export function createStickerDetailCache(
   const hydratedStickerIds = new Set<number>();
   const inFlightRequests = new Map<number, Promise<StickerItem | null>>();
   const failedLookupTimestamps = new Map<number, number>();
+  let generation = 0;
+
+  function clearStickerDetailCache(): void {
+    generation += 1;
+    stickerDetailCache.clear();
+    hydratedStickerIds.clear();
+    inFlightRequests.clear();
+    failedLookupTimestamps.clear();
+  }
 
   function seedStickerDetailCache(
     items: ReadonlyArray<StickerItem>,
@@ -96,9 +105,11 @@ export function createStickerDetailCache(
     const pending = inFlightRequests.get(stickerId);
     if (pending) return pending;
 
+    const started = generation;
     const promise = Promise.resolve()
-      .then(() => fetchDetail(stickerId))
+      .then(() => started === generation ? fetchDetail(stickerId) : null)
       .then((detail) => {
+        if (started !== generation) return null;
         if (detail && detail.id > 0) {
           seedStickerDetailCache([detail], { hydrated: true });
           return getCachedStickerDetail(detail.id) ?? detail;
@@ -106,11 +117,12 @@ export function createStickerDetailCache(
         return cached;
       })
       .catch(() => {
+        if (started !== generation) return null;
         failedLookupTimestamps.set(stickerId, now());
         return cached;
       })
       .finally(() => {
-        inFlightRequests.delete(stickerId);
+        if (started === generation) inFlightRequests.delete(stickerId);
       });
 
     inFlightRequests.set(stickerId, promise);
@@ -119,6 +131,7 @@ export function createStickerDetailCache(
 
   return {
     seedStickerDetailCache,
+    clearStickerDetailCache,
     getCachedStickerDetail,
     isStickerDetailHydrated,
     fetchStickerDetailCached,

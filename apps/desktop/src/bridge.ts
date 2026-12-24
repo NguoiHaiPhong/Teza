@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { typingEnabled } from "./utils/typingPrefs.ts";
 import type { CoreDeltaEnvelope } from "./stores/chatStore";
 import {
@@ -125,6 +126,7 @@ import type {
   MiniAppOpenSessionInput,
   CaptureHotkeysStatusDto,
   CaptureOcrMode,
+  CaptureChatContext,
   CaptureOverlayCompletePayload,
   CaptureOverlayResultEvent,
   CaptureSavedFileDto,
@@ -254,6 +256,7 @@ export type {
   AiSummaryDto,
 } from "./utils/automationHelpers.ts";
 import { matchesContiguousSearchPhrase } from "./utils/searchNormalize.ts";
+import { loadedThreadHits, type ThreadSearchHit, type ThreadSearchRequest } from "./utils/inChatSearch.ts";
 import { validateZaloGroupInviteUrl } from "./utils/qrSvg.ts";
 import { filterDemoWebAppAccounts, upsertDemoWebAppAccount } from "./utils/webappAccounts.ts";
 
@@ -1253,6 +1256,34 @@ const DEMO_FOLDERS: ChatFolderDto[] = [
 ];
 
 function makeDemoPhotoDataUrl(title: string, subtitle: string, bg1: string, bg2: string): string {
+  if (!isTauri() && typeof document !== "undefined") {
+    const canvas = document.createElement("canvas");
+    canvas.width = 640;
+    canvas.height = 480;
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      const gradient = ctx.createLinearGradient(0, 0, 640, 480);
+      gradient.addColorStop(0, bg1);
+      gradient.addColorStop(1, bg2);
+      ctx.fillStyle = gradient;
+      ctx.fillRect(0, 0, 640, 480);
+      for (const [x, y, r, opacity] of [[520, 110, 88, 0.14], [130, 390, 120, 0.09]]) {
+        ctx.fillStyle = `rgba(255,255,255,${opacity})`;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, 2 * Math.PI);
+        ctx.fill();
+      }
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = "white";
+      ctx.font = "700 42px Segoe UI, sans-serif";
+      ctx.fillText(title, 320, 480 * 0.48);
+      ctx.fillStyle = "rgba(255,255,255,0.85)";
+      ctx.font = "22px Segoe UI, sans-serif";
+      ctx.fillText(subtitle, 320, 480 * 0.61);
+      return canvas.toDataURL("image/png");
+    }
+  }
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480" viewBox="0 0 640 480"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${bg1}"/><stop offset="100%" stop-color="${bg2}"/></linearGradient></defs><rect width="640" height="480" fill="url(#g)"/><circle cx="520" cy="110" r="88" fill="rgba(255,255,255,0.14)"/><circle cx="130" cy="390" r="120" fill="rgba(255,255,255,0.09)"/><text x="50%" y="48%" dominant-baseline="middle" text-anchor="middle" fill="#ffffff" font-family="Segoe UI,sans-serif" font-size="42" font-weight="700">${title}</text><text x="50%" y="61%" dominant-baseline="middle" text-anchor="middle" fill="rgba(255,255,255,0.85)" font-family="Segoe UI,sans-serif" font-size="22">${subtitle}</text></svg>`;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
@@ -1856,6 +1887,11 @@ const ZINSTANT_HYDRATE_CACHE = new Map<
   Promise<ZInstantHydratedContentDto | null>
 >();
 
+let captureWindowInstance: string | undefined;
+function getCaptureWindowInstance(): string {
+  return captureWindowInstance ??= crypto.randomUUID();
+}
+
 export const bridge = {
   async appBootstrapSnapshot(
     initialThreadsLimit = 60,
@@ -1890,6 +1926,7 @@ export const bridge = {
   },
   async logout(): Promise<void> {
     if (!isTauri()) return;
+    await emit("teza://signing-out").catch(() => undefined);
     await invoke<boolean>("presence_deactivate").catch(() => undefined);
     return invoke("auth_logout");
   },
@@ -2720,6 +2757,7 @@ export const bridge = {
     uploadId?: string,
     clientId?: number | null,
     album?: PhotoAlbumBundle | null,
+    expectedAccountEpoch?: number,
   ): Promise<MessageDto> {
     if (!isTauri()) {
       const fileName = filePath.split(/[\\/]/).pop() || "attachment.bin";
@@ -2754,6 +2792,7 @@ export const bridge = {
       threadId,
       filePath,
       caption,
+      expectedAccountEpoch: expectedAccountEpoch ?? null,
       attempt,
       uploadId: uploadId ?? null,
       clientId: clientId ?? null,
@@ -4130,32 +4169,22 @@ export const bridge = {
       labels: opts?.labels ?? null,
     });
   },
-  async captureSetActiveChat(opts: {
-    threadId?: string | null;
-    threadTitle?: string | null;
-    theme?: string | null;
-    authed?: boolean;
-  }): Promise<void> {
+  async captureSetActiveChat(context: CaptureChatContext): Promise<void> {
     if (!isTauri()) return;
     await invoke("capture_set_active_chat", {
-      threadId: opts.threadId ?? null,
-      threadTitle: opts.threadTitle ?? null,
-      theme: opts.theme ?? null,
-      authed: opts.authed ?? Boolean(opts.threadId),
+      context: { ...context, windowInstance: getCaptureWindowInstance() },
     });
   },
-  async captureOverlayStart(opts?: {
-    hideWindow?: boolean;
-    threadId?: string | null;
-    theme?: string | null;
-  }): Promise<DesktopCaptureSessionDto> {
+  async captureOverlayStart(
+    opts: CaptureChatContext & { hideWindow: boolean },
+  ): Promise<DesktopCaptureSessionDto | null> {
     if (!isTauri()) {
       throw new Error("Chức năng chụp ảnh màn hình chỉ khả dụng trên ứng dụng desktop");
     }
-    return invoke<DesktopCaptureSessionDto>("capture_overlay_start", {
-      hideWindow: opts?.hideWindow ?? true,
-      threadId: opts?.threadId ?? null,
-      theme: opts?.theme ?? null,
+    const { hideWindow, ...context } = opts;
+    return invoke<DesktopCaptureSessionDto | null>("capture_overlay_start", {
+      hideWindow,
+      context: { ...context, windowInstance: getCaptureWindowInstance() },
     });
   },
   async captureOverlayGetSession(): Promise<DesktopCaptureSessionDto | null> {
@@ -4171,12 +4200,26 @@ export const bridge = {
     await invoke("capture_overlay_complete", { payload });
   },
   async onCaptureOverlayResult(
+    signal: AbortSignal,
     cb: (event: CaptureOverlayResultEvent) => void,
-  ): Promise<() => void> {
-    if (!isTauri()) return () => {};
-    return listen<CaptureOverlayResultEvent>("teza://capture-result", (event) => {
-      cb(event.payload);
+  ): Promise<void> {
+    if (!isTauri() || signal.aborted) return;
+    const owner = getCurrentWebviewWindow();
+    type Notice = Pick<CaptureOverlayResultEvent, "session_id" | "target_window_label">;
+    const unlisten = await owner.listen<Notice>("teza://capture-result", ({ payload }) => {
+      if (signal.aborted || !payload?.session_id || payload.target_window_label !== owner.label) return;
+      void invoke<CaptureOverlayResultEvent | null>("capture_overlay_claim_result", {
+        sessionId: payload.session_id,
+        windowInstance: getCaptureWindowInstance(),
+      })
+        .then((result) => {
+          if (signal.aborted || result?.session_id !== payload.session_id) return;
+          if (result.target_window_label === owner.label) cb(result);
+        })
+        .catch(() => undefined);
     });
+    if (signal.aborted) unlisten();
+    else signal.addEventListener("abort", unlisten, { once: true });
   },
   async captureSaveRgbaTemp(
     width: number,
@@ -6710,6 +6753,197 @@ export const bridge = {
       throw new Error(clean || raw);
     }
   },
+  async cancelMemeRequest(requestId: string): Promise<void> {
+    if (isTauri()) await emit("teza://meme-cancel", requestId);
+  },
+  async aiGenerateMemeImage(params: import("./utils/memeStudio").MemeImageCommand): Promise<ArrayBuffer> {
+    if (!isTauri()) throw new Error("MEME_IMAGE_UNAVAILABLE");
+    if (!params.memeRequestId || params.expectedBackend !== "antigravity" || typeof params.expectedModel !== "string" ||
+      !(params.mode === "create" && params.memePhoto === undefined || params.mode === "edit" && params.memePhoto?.consent === true)) {
+      throw new Error("MEME_IMAGE_INPUT");
+    }
+    const { instruction, mode, expectedBackend, expectedModel, memeRequestId, memePhoto } = params;
+    return invoke<ArrayBuffer>("ai_generate_meme_image", {
+      instruction, mode, expectedBackend, expectedModel, memeRequestId,
+      ...(memePhoto && { memePhoto: {
+        width: memePhoto.width, height: memePhoto.height, rgbaBase64: memePhoto.rgbaBase64, consent: true,
+      } }),
+    });
+  },
+  async aiComposeStyledMessage(params: {
+    instruction: string;
+    memeRequestId?: string;
+    preset?: string;
+    recipientName?: string;
+    tone?: string;
+    lang?: string;
+    expectedBackend?: "cloud_api" | "antigravity";
+    expectedApiBaseUrl?: string;
+    expectedModel?: string;
+    memePhoto?: { width: number; height: number; rgbaBase64: string; consent: true };
+  }): Promise<import("./utils/automationHelpers").AiComposedMessageDto> {
+    if (!isTauri()) {
+      const { demoComposedMessage } = await import("./utils/aiComposeDemo.ts");
+      return demoComposedMessage(params);
+    }
+    if (params.preset === "meme") {
+      const validProvider = params.expectedBackend === "antigravity"
+        ? typeof params.expectedModel === "string" && params.expectedApiBaseUrl === undefined
+        : params.expectedBackend === "cloud_api" && !!params.expectedApiBaseUrl && !!params.expectedModel;
+      if (!validProvider || !params.memeRequestId || (params.memePhoto && params.memePhoto.consent !== true)) {
+        throw new Error("meme-unavailable");
+      }
+    }
+    try {
+      return await invoke<import("./utils/automationHelpers").AiComposedMessageDto>(
+        "ai_compose_styled_message",
+        {
+          instruction: params.instruction,
+          preset: params.preset ?? "custom",
+          recipientName: params.preset === "meme" ? "" : params.recipientName ?? "",
+          tone: params.tone ?? "warm",
+          lang: params.lang ?? "vi",
+          ...(params.preset === "meme" && {
+            memeRequestId: params.memeRequestId,
+            expectedBackend: params.expectedBackend,
+            ...(params.expectedBackend === "cloud_api" && { expectedApiBaseUrl: params.expectedApiBaseUrl }),
+            expectedModel: params.expectedModel,
+            memePhoto: params.memePhoto && {
+              width: params.memePhoto.width,
+              height: params.memePhoto.height,
+              rgbaBase64: params.memePhoto.rgbaBase64,
+              consent: params.memePhoto.consent,
+            },
+          }),
+        },
+      );
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      throw new Error(stripAntigravityAuthMarker(raw) || raw);
+    }
+  },
+  async aiGenerateCardDesign(params: {
+    instruction: string;
+    preset?: string;
+    recipientName?: string;
+    tone?: string;
+    lang?: string;
+  }): Promise<import("./utils/automationHelpers").AiCardDesignDto> {
+    if (!isTauri()) {
+      const { demoCardDesign } = await import("./utils/aiComposeDemo.ts");
+      return demoCardDesign(params);
+    }
+    try {
+      return await invoke<import("./utils/automationHelpers").AiCardDesignDto>(
+        "ai_generate_card_design",
+        {
+          instruction: params.instruction,
+          preset: params.preset ?? "custom",
+          recipientName: params.recipientName ?? "",
+          tone: params.tone ?? "warm",
+          lang: params.lang ?? "vi",
+        },
+      );
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      throw new Error(stripAntigravityAuthMarker(raw) || raw);
+    }
+  },
+  async birthdayListNotes(): Promise<import("./types").ContactBirthdayNoteDto[]> {
+    if (!isTauri()) return [];
+    return invoke<import("./types").ContactBirthdayNoteDto[]>("birthday_list_notes");
+  },
+  async birthdaySetNote(
+    threadId: string,
+    birthdayMd: string,
+    note = "",
+  ): Promise<import("./types").ContactBirthdayNoteDto | null> {
+    if (!isTauri()) {
+      if (!birthdayMd.trim()) return null;
+      return { thread_id: threadId, birthday_md: birthdayMd, note, updated_ts: Date.now() };
+    }
+    return invoke<import("./types").ContactBirthdayNoteDto | null>("birthday_set_note", {
+      threadId,
+      birthdayMd,
+      note,
+    });
+  },
+  async scheduleCreateBatch(
+    input: import("./utils/automationHelpers").CreateBatchScheduledMessageInput,
+  ): Promise<ScheduledMessageDto[]> {
+    if (!isTauri()) {
+      const now = Date.now();
+      const batchId = `batch-${now}`;
+      const created = input.targets.map((target, idx) => {
+        const dto: ScheduledMessageDto = {
+          id: `demo-sched-${now}-${idx}`,
+          thread_id: target.thread_id,
+          thread_title: target.thread_title,
+          thread_kind: target.thread_kind,
+          task_kind: "message",
+          text: input.text.replace(/\{(?:tên|ten|name)\}/gi, target.thread_title),
+          text_styles: input.text_styles ?? [],
+          batch_id: batchId,
+          batch_label: input.batch_label,
+          attachment_path: input.attachment_path ?? "",
+          snapshot_attachment: Boolean(input.snapshot_attachment),
+          attachment_source_name: input.attachment_source_name ?? "",
+          send_at_ts: input.send_at_ts + idx * 4000,
+          recurrence: input.recurrence,
+          misfire_policy: input.misfire_policy,
+          misfire_grace_secs: input.misfire_grace_secs ?? 600,
+          status: "pending",
+          retry_count: 0,
+          last_error: "",
+          last_result: "",
+          created_at: now,
+          updated_at: now,
+          sent_at_ts: 0,
+        };
+        return dto;
+      });
+      DEMO_SCHEDULES = [...created, ...DEMO_SCHEDULES];
+      emitDemoScheduleUpdated(created[0] ?? null);
+      return created;
+    }
+    return invoke<ScheduledMessageDto[]>("schedule_create_batch", { input });
+  },
+  async scheduleCancelBatch(batchId: string): Promise<number> {
+    if (!isTauri()) {
+      let n = 0;
+      DEMO_SCHEDULES = DEMO_SCHEDULES.map((s) => {
+        if (s.batch_id === batchId && s.status === "pending") {
+          n += 1;
+          return { ...s, status: "cancelled", updated_at: Date.now() };
+        }
+        return s;
+      });
+      emitDemoScheduleUpdated(null);
+      return n;
+    }
+    return invoke<number>("schedule_cancel_batch", { batchId });
+  },
+  async scheduleDeleteBatch(batchId: string): Promise<number> {
+    if (!isTauri()) {
+      const before = DEMO_SCHEDULES.length;
+      DEMO_SCHEDULES = DEMO_SCHEDULES.filter((s) => s.batch_id !== batchId);
+      emitDemoScheduleUpdated(null);
+      return before - DEMO_SCHEDULES.length;
+    }
+    return invoke<number>("schedule_delete_batch", { batchId });
+  },
+  async scheduleSaveGeneratedMedia(
+    fileName: string,
+    base64Data: string,
+  ): Promise<{ path: string; name: string; size: number }> {
+    if (!isTauri()) {
+      return { path: `demo://generated/${fileName}`, name: fileName, size: base64Data.length };
+    }
+    return invoke<{ path: string; name: string; size: number }>("schedule_save_generated_media", {
+      fileName,
+      base64Data,
+    });
+  },
   async onAiStreamDelta(handler: (ev: AiStreamDeltaEvent) => void): Promise<() => void> {
     if (!isTauri()) {
       DEMO_AI_STREAM_LISTENERS.add(handler);
@@ -6954,6 +7188,7 @@ export const bridge = {
         ...(input.thread_kind !== undefined ? { thread_kind: input.thread_kind } : {}),
         ...(input.task_kind !== undefined ? { task_kind: input.task_kind } : {}),
         ...(input.text !== undefined ? { text: input.text } : {}),
+        ...(input.text_styles !== undefined ? { text_styles: input.text_styles } : {}),
         ...(input.attachment_path !== undefined ? { attachment_path: input.attachment_path } : {}),
         ...(input.snapshot_attachment !== undefined
           ? { snapshot_attachment: input.snapshot_attachment }
@@ -7302,44 +7537,9 @@ export const bridge = {
       handler();
     });
   },
-  async searchThreadMessages(
-    threadId: string,
-    query: string,
-    opts?: {
-      senderId?: string | null;
-      fromTs?: number | null;
-      toTs?: number | null;
-      minUrgency?: number | null;
-      limit?: number;
-    },
-  ): Promise<MessageDto[]> {
-    if (!isTauri()) {
-      const q = query.trim();
-      const rows = DEMO_MESSAGES[threadId] ?? [];
-      return rows.filter((m) => {
-        if (m.is_recalled) return false;
-        if (opts?.senderId && m.sender_id !== opts.senderId) return false;
-        if (opts?.fromTs && m.ts < opts.fromTs) return false;
-        if (opts?.toTs && m.ts > opts.toTs) return false;
-        if (opts?.minUrgency && (m.urgency ?? 0) < opts.minUrgency) return false;
-        if (
-          q &&
-          !matchesContiguousSearchPhrase(`${m.text}\n${m.sender_name}\n${m.attachment_name ?? ""}`, q)
-        ) {
-          return false;
-        }
-        return true;
-      });
-    }
-    return invoke<MessageDto[]>("messages_search_thread", {
-      threadId,
-      query,
-      senderId: opts?.senderId ?? null,
-      fromTs: opts?.fromTs ?? null,
-      toTs: opts?.toTs ?? null,
-      minUrgency: opts?.minUrgency ?? null,
-      limit: opts?.limit ?? 80,
-    });
+  async searchThreadMessages(request: ThreadSearchRequest): Promise<ThreadSearchHit[]> {
+    if (!isTauri()) return loadedThreadHits(DEMO_MESSAGES[request.threadId] ?? [], request);
+    return invoke<ThreadSearchHit[]>("messages_search_thread", { ...request });
   },
   async fetchMediaStore(
     threadId: string,
@@ -8956,12 +9156,23 @@ export const bridge = {
     return invoke<StickerItem>("sticker_detail_get", { stickerId });
   },
 
-  async stickerPersonalizedList(forceRefresh?: boolean): Promise<StickerPersonalizedStateDto> {
+  async refreshStickerLibrary(accountUid: string, blockedStickers: string[], blockedPacks: number[], pickerOpened: boolean): Promise<void> {
+    if (!isTauri() || !accountUid) return;
+    return invoke<void>("sticker_library_refresh", { accountUid, blockedStickers, blockedPacks, pickerOpened });
+  },
+
+  async onStickerLibraryUpdated(cb: () => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen("core://sticker-library-updated", cb);
+  },
+
+  async stickerPersonalizedList(forceRefresh = false, localOnly = true): Promise<StickerPersonalizedStateDto> {
     if (!isTauri()) {
       return buildDemoStickerPersonalizedState();
     }
     return invoke<StickerPersonalizedStateDto>("sticker_personalized_list", {
-      forceRefresh: forceRefresh ?? false,
+      forceRefresh,
+      localOnly,
     });
   },
 

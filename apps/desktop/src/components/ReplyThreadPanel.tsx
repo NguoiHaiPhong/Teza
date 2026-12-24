@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Info, LocateFixed, MessagesSquare } from "lucide-react";
 import { useI18n } from "../i18n";
+import type { MemeSelection } from "../utils/memeDraft";
 import type {
   GifItem,
   LinkPreviewDto,
@@ -156,6 +157,7 @@ interface Props {
   onShowNotice?: (message: string, tone?: "info" | "success" | "warn" | "error") => void;
   onForward: (msg: MessageDto) => void;
   onTranslate: (msg: MessageDto) => void;
+  onCreateMeme?: (selection: MemeSelection) => void;
   onHideTranslation: (msgId: string) => void;
   mentionMembers?: ThreadMemberDto[];
   displayMentionMembers?: MentionCandidate[];
@@ -267,6 +269,7 @@ export function ReplyThreadPanel({
   onOpenProfile,
   onForward,
   onTranslate,
+  onCreateMeme,
   onHideTranslation,
   mentionMembers,
   displayMentionMembers,
@@ -706,6 +709,7 @@ export function ReplyThreadPanel({
                   mentionMembers={displayMentionMembers ?? mentionMembers}
                   onForward={onForward}
                   onTranslate={onTranslate}
+                  onCreateMeme={onCreateMeme}
                   onHideTranslation={onHideTranslation}
                   onTogglePin={onTogglePin}
                   onSaveFile={onSaveFile}

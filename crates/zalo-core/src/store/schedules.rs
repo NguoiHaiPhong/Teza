@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{generate_prefixed_id, sanitize_allowed_thread_ids, sched_aad, thread_aad, MessageStore};
 use crate::chat::parser::normalize_ts_ms;
+use crate::chat::{sanitize_text_styles, TextStyleSpanDto};
 
 #[cfg(test)]
 pub(super) const DAY_MS: i64 = 86_400_000;
@@ -45,6 +46,12 @@ pub struct ScheduledMessageDto {
     pub last_error: String,
     #[serde(default)]
     pub last_result: String,
+    #[serde(default)]
+    pub text_styles: Vec<TextStyleSpanDto>,
+    #[serde(default)]
+    pub batch_id: String,
+    #[serde(default)]
+    pub batch_label: String,
     pub created_at: i64,
     pub updated_at: i64,
     pub sent_at_ts: i64,
@@ -94,6 +101,12 @@ pub struct NewScheduledMessageInput {
     pub misfire_policy: String,
     #[serde(default = "default_sched_misfire_grace_secs")]
     pub misfire_grace_secs: i64,
+    #[serde(default)]
+    pub text_styles: Vec<TextStyleSpanDto>,
+    #[serde(default)]
+    pub batch_id: String,
+    #[serde(default)]
+    pub batch_label: String,
 }
 
 impl Default for NewScheduledMessageInput {
@@ -111,6 +124,9 @@ impl Default for NewScheduledMessageInput {
             recurrence: default_sched_recurrence(),
             misfire_policy: default_sched_misfire_policy(),
             misfire_grace_secs: default_sched_misfire_grace_secs(),
+            text_styles: Vec::new(),
+            batch_id: String::new(),
+            batch_label: String::new(),
         }
     }
 }
@@ -125,6 +141,8 @@ pub struct UpdateScheduledMessageInput {
     pub task_kind: Option<String>,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub text_styles: Option<Vec<TextStyleSpanDto>>,
     #[serde(default)]
     pub attachment_path: Option<String>,
     #[serde(default)]
@@ -371,7 +389,8 @@ impl MessageStore {
                     send_at_ts, recurrence, misfire_policy, misfire_grace_secs,
                     status, retry_count, last_error, created_at, updated_at, sent_at_ts,
                     next_attempt_ts, bypass_misfire, anchor_day,
-                    task_kind, snapshot_attachment, attachment_source_name, last_result";
+                    task_kind, snapshot_attachment, attachment_source_name, last_result,
+                    text_styles_json, batch_id, batch_label";
 
     fn decode_scheduled_message_row(
         &self,
@@ -400,6 +419,9 @@ impl MessageStore {
         let snapshot_attachment: i64 = row.get(20)?;
         let enc_attachment_source_name: String = row.get(21)?;
         let enc_last_result: String = row.get(22)?;
+        let enc_text_styles: String = row.get::<_, String>(23).unwrap_or_default();
+        let batch_id: String = row.get::<_, String>(24).unwrap_or_default();
+        let enc_batch_label: String = row.get::<_, String>(25).unwrap_or_default();
         let anchor_day = raw_anchor_day
             .and_then(|d| u32::try_from(d).ok())
             .filter(|&d| (1..=31).contains(&d))
@@ -424,6 +446,24 @@ impl MessageStore {
         } else {
             self.cipher.decrypt_or_legacy(&aad, &enc_last_result)?
         };
+        let text_styles: Vec<TextStyleSpanDto> = if enc_text_styles.is_empty() {
+            Vec::new()
+        } else {
+            let plain = self
+                .cipher
+                .decrypt_or_legacy(&aad, &enc_text_styles)
+                .unwrap_or_default();
+            serde_json::from_str::<Vec<TextStyleSpanDto>>(&plain)
+                .map(|raw| sanitize_text_styles(&raw, text.encode_utf16().count()))
+                .unwrap_or_default()
+        };
+        let batch_label = if enc_batch_label.is_empty() {
+            String::new()
+        } else {
+            self.cipher
+                .decrypt_or_legacy(&aad, &enc_batch_label)
+                .unwrap_or_default()
+        };
 
         Ok(ScheduledMessageDto {
             id,
@@ -446,6 +486,9 @@ impl MessageStore {
             retry_count: retry_count.max(0) as u32,
             last_error,
             last_result,
+            text_styles,
+            batch_id,
+            batch_label,
             created_at,
             updated_at,
             sent_at_ts,
@@ -514,6 +557,13 @@ impl MessageStore {
         } else {
             input.attachment_source_name.trim().to_string()
         };
+        let text_styles = if task_kind == "message" && !input.text_styles.is_empty() {
+            sanitize_text_styles(&input.text_styles, input.text.encode_utf16().count())
+        } else {
+            Vec::new()
+        };
+        let batch_id = input.batch_id.trim().to_string();
+        let batch_label = input.batch_label.trim().to_string();
         let aad = sched_aad(&id);
         let enc_title = self.cipher.encrypt_str(&aad, &thread_title)?;
         let enc_text = self.cipher.encrypt_str(&aad, &input.text)?;
@@ -521,6 +571,17 @@ impl MessageStore {
         let enc_att_name = self.cipher.encrypt_str(&aad, &attachment_source_name)?;
         let enc_err = self.cipher.encrypt_str(&aad, "")?;
         let enc_res = self.cipher.encrypt_str(&aad, "")?;
+        let enc_styles = if text_styles.is_empty() {
+            String::new()
+        } else {
+            self.cipher
+                .encrypt_str(&aad, &serde_json::to_string(&text_styles)?)?
+        };
+        let enc_batch_label = if batch_label.is_empty() {
+            String::new()
+        } else {
+            self.cipher.encrypt_str(&aad, &batch_label)?
+        };
 
         self.conn.execute(
             "INSERT INTO scheduled_messages (
@@ -528,9 +589,10 @@ impl MessageStore {
                 send_at_ts, next_attempt_ts, bypass_misfire, anchor_day,
                 recurrence, misfire_policy, misfire_grace_secs,
                 status, retry_count, last_error, created_at, updated_at, sent_at_ts,
-                task_kind, snapshot_attachment, attachment_source_name, last_result
+                task_kind, snapshot_attachment, attachment_source_name, last_result,
+                text_styles_json, batch_id, batch_label
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, ?8, ?9, ?10, ?11, 'pending', 0, ?12, ?13, ?13, 0, ?14, ?15, ?16, ?17)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, ?8, ?9, ?10, ?11, 'pending', 0, ?12, ?13, ?13, 0, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 id,
                 thread_id,
@@ -549,6 +611,9 @@ impl MessageStore {
                 snapshot_attachment as i64,
                 enc_att_name,
                 enc_res,
+                enc_styles,
+                batch_id,
+                enc_batch_label,
             ],
         )?;
 
@@ -573,6 +638,9 @@ impl MessageStore {
             retry_count: 0,
             last_error: String::new(),
             last_result: String::new(),
+            text_styles,
+            batch_id,
+            batch_label,
             created_at: now_ms,
             updated_at: now_ms,
             sent_at_ts: 0,
@@ -608,6 +676,17 @@ impl MessageStore {
         }
         if let Some(ref text) = input.text {
             cur.text = text.clone();
+        }
+        if let Some(ref styles) = input.text_styles {
+            cur.text_styles = if cur.task_kind == "message" {
+                sanitize_text_styles(styles, cur.text.encode_utf16().count())
+            } else {
+                Vec::new()
+            };
+        } else if cur.task_kind != "message" {
+            cur.text_styles.clear();
+        } else if !cur.text_styles.is_empty() {
+            cur.text_styles = sanitize_text_styles(&cur.text_styles, cur.text.encode_utf16().count());
         }
         if let Some(ref att) = input.attachment_path {
             cur.attachment_path = att.trim().to_string();
@@ -685,6 +764,12 @@ impl MessageStore {
         let enc_att = self.cipher.encrypt_str(&aad, &cur.attachment_path)?;
         let enc_att_name = self.cipher.encrypt_str(&aad, &cur.attachment_source_name)?;
         let enc_err = self.cipher.encrypt_str(&aad, &cur.last_error)?;
+        let enc_styles = if cur.text_styles.is_empty() {
+            String::new()
+        } else {
+            self.cipher
+                .encrypt_str(&aad, &serde_json::to_string(&cur.text_styles)?)?
+        };
 
         let affected = self.conn.execute(
             "UPDATE scheduled_messages
@@ -705,7 +790,8 @@ impl MessageStore {
                  updated_at = ?16,
                  task_kind = ?17,
                  snapshot_attachment = ?18,
-                 attachment_source_name = ?19
+                 attachment_source_name = ?19,
+                 text_styles_json = ?20
              WHERE id = ?1 AND status NOT IN ('sending', 'sent')",
             params![
                 cur.id,
@@ -727,6 +813,7 @@ impl MessageStore {
                 cur.task_kind,
                 cur.snapshot_attachment as i64,
                 enc_att_name,
+                enc_styles,
             ],
         )?;
         if affected == 0 {
@@ -1274,4 +1361,167 @@ impl MessageStore {
         Ok(Some(cur))
     }
 
+    pub fn cancel_scheduled_batch(&self, batch_id: &str) -> Result<usize> {
+        let bid = batch_id.trim();
+        if bid.is_empty() {
+            return Ok(0);
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let affected = self.conn.execute(
+            "UPDATE scheduled_messages
+             SET status = 'cancelled',
+                 next_attempt_ts = NULL,
+                 bypass_misfire = 0,
+                 updated_at = ?2
+             WHERE batch_id = ?1 AND status IN ('pending', 'failed', 'missed')",
+            params![bid, now_ms],
+        )?;
+        Ok(affected)
+    }
+
+    pub fn delete_scheduled_batch(&self, batch_id: &str) -> Result<Vec<ScheduledMessageDto>> {
+        let bid = batch_id.trim();
+        if bid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {} FROM scheduled_messages WHERE batch_id = ?1 AND status != 'sending'",
+            Self::SCHEDULED_MSG_SELECT_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![bid], |r| {
+                self.decode_scheduled_message_row(r).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        )),
+                    )
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.conn.execute(
+            "DELETE FROM scheduled_messages WHERE batch_id = ?1 AND status != 'sending'",
+            params![bid],
+        )?;
+        Ok(rows)
+    }
+
+}
+
+pub fn expand_schedule_recipient_template(
+    text: &str,
+    styles: &[TextStyleSpanDto],
+    recipient_name: &str,
+) -> (String, Vec<TextStyleSpanDto>) {
+    let replacement = recipient_name.trim();
+    if text.is_empty() || !text.contains('{') {
+        return (
+            text.to_string(),
+            sanitize_text_styles(styles, text.encode_utf16().count()),
+        );
+    }
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut edits: Vec<(usize, usize, usize)> = Vec::new();
+    let mut utf16_pos = 0usize;
+    let mut byte_idx = 0usize;
+    let bytes = text.as_bytes();
+    while byte_idx < bytes.len() {
+        let rest = &text[byte_idx..];
+        let matched_token = if rest.starts_with('{') {
+            ["{tên}", "{Tên}", "{TÊN}", "{ten}", "{Ten}", "{TEN}", "{name}", "{Name}", "{NAME}"]
+                .iter()
+                .find(|tok| rest.starts_with(**tok))
+                .copied()
+        } else {
+            None
+        };
+        if let Some(tok) = matched_token {
+            let old_len_u16 = tok.encode_utf16().count();
+            let new_len_u16 = replacement.encode_utf16().count();
+            edits.push((utf16_pos, old_len_u16, new_len_u16));
+            out.push_str(replacement);
+            byte_idx += tok.len();
+            utf16_pos += old_len_u16;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            byte_idx += ch.len_utf8();
+            utf16_pos += ch.len_utf16();
+        } else {
+            break;
+        }
+    }
+    if edits.is_empty() {
+        return (
+            text.to_string(),
+            sanitize_text_styles(styles, text.encode_utf16().count()),
+        );
+    }
+    let mut adjusted: Vec<TextStyleSpanDto> = Vec::with_capacity(styles.len());
+    for sp in styles {
+        let old_start = sp.start;
+        let old_end = sp.start.saturating_add(sp.len);
+        let mut new_start = old_start as isize;
+        let mut new_end = old_end as isize;
+        for &(pos, old_len, new_len) in &edits {
+            let delta = new_len as isize - old_len as isize;
+            let edit_end = pos.saturating_add(old_len);
+            if pos < old_start {
+                if edit_end <= old_start {
+                    new_start += delta;
+                } else {
+                    new_start = pos as isize + (old_start - pos).min(new_len) as isize;
+                }
+            }
+            if pos < old_end {
+                if edit_end <= old_end {
+                    new_end += delta;
+                } else {
+                    new_end = pos as isize + (old_end - pos).min(new_len) as isize;
+                }
+            }
+        }
+        let s = new_start.max(0) as usize;
+        let e = new_end.max(s as isize) as usize;
+        if e > s {
+            adjusted.push(TextStyleSpanDto {
+                start: s,
+                len: e - s,
+                st: sp.st.clone(),
+            });
+        }
+    }
+    let final_styles = sanitize_text_styles(&adjusted, out.encode_utf16().count());
+    (out, final_styles)
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+
+    #[test]
+    fn expand_schedule_recipient_template_shifts_utf16_styles_with_vietnamese_and_emoji() {
+        let text = "🎉 Chúc {tên} sinh nhật vui vẻ!";
+        let word_start = text.find("sinh").unwrap();
+        let start_u16 = text[..word_start].encode_utf16().count();
+        let len_u16 = "sinh nhật".encode_utf16().count();
+        let styles = vec![TextStyleSpanDto {
+            start: start_u16,
+            len: len_u16,
+            st: "b,c_db342e".into(),
+        }];
+        let (expanded, shifted) =
+            expand_schedule_recipient_template(text, &styles, "Nguyễn Minh Anh");
+        assert_eq!(expanded, "🎉 Chúc Nguyễn Minh Anh sinh nhật vui vẻ!");
+        let expected_start = expanded[..expanded.find("sinh").unwrap()]
+            .encode_utf16()
+            .count();
+        assert_eq!(shifted.len(), 1);
+        assert_eq!(shifted[0].start, expected_start);
+        assert_eq!(shifted[0].len, len_u16);
+        assert_eq!(shifted[0].st, "b,c_db342e");
+    }
 }

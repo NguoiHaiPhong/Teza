@@ -9,6 +9,7 @@ import {
   Bookmark,
   Bot,
   Bug,
+  Cake,
   CheckCircle2,
   Cloud,
   Download,
@@ -107,6 +108,7 @@ import type {
   ZaloPrivacySettingsDto,
 } from "../types";
 import { MAX_QUICK_MESSAGES } from "../utils/quickMessages";
+import { THEME_MODES, THEMES } from "../utils/theme";
 import { DEFAULT_LOCAL_API_AUDIT_LIMIT } from "../utils/automationHelpers";
 import { resolveEffectiveCallDevices } from "../utils/callState";
 import type {
@@ -176,6 +178,8 @@ export interface SettingsModalProps {
   onDensityChange: (d: DensityMode) => void;
   standaloneMediaViewer?: boolean;
   onStandaloneMediaViewerChange?: (v: boolean) => void;
+  showBirthdayReminders?: boolean;
+  onShowBirthdayRemindersChange?: (v: boolean) => void;
   sendOnEnter: boolean;
   onSendOnEnterChange: (v: boolean) => void;
   stickerSuggestEnabled: boolean;
@@ -251,14 +255,6 @@ export interface SettingsModalProps {
   onToggleShareTezaPresence?: (enabled: boolean) => void;
   onClose: () => void;
 }
-
-const THEMES: { id: ThemeMode; labelKey: TranslationKey; dot: string }[] = [
-  { id: "zalo-light", labelKey: "themeZaloLight", dot: "#0091ff" },
-  { id: "light", labelKey: "themeLight", dot: "#2e6da4" },
-  { id: "triforce", labelKey: "themeObsidianGold", dot: "#cfa13a" },
-  { id: "night-blue", labelKey: "themeNightBlue", dot: "#4c82b8" },
-  { id: "dark", labelKey: "themeDarkViolet", dot: "#7c68cf" },
-];
 
 const NAV_GROUPS: {
   id: string;
@@ -503,6 +499,8 @@ export function SettingsModal({
   onDensityChange,
   standaloneMediaViewer = true,
   onStandaloneMediaViewerChange,
+  showBirthdayReminders = true,
+  onShowBirthdayRemindersChange,
   sendOnEnter,
   onSendOnEnterChange,
   stickerSuggestEnabled,
@@ -2271,13 +2269,15 @@ export function SettingsModal({
                     {t("themeHeading")}
                   </h4>
                   <div className="grid grid-cols-2 gap-2">
-                    {THEMES.map((item) => {
-                      const active = theme === item.id;
+                    {THEME_MODES.map((id) => {
+                      const item = THEMES[id];
+                      const active = theme === id;
                       return (
                         <button
-                          key={item.id}
+                          key={id}
                           type="button"
-                          onClick={() => onThemeChange(item.id)}
+                          aria-pressed={active}
+                          onClick={() => onThemeChange(id)}
                           className="flex items-center gap-2 rounded-xl px-3 py-2.5 text-left text-[13.5px] font-medium transition"
                           style={{
                             background: active ? "var(--accent-soft)" : "var(--bg-surface)",
@@ -2380,6 +2380,31 @@ export function SettingsModal({
                         desc={t("appearanceMediaViewerDesc")}
                         checked={standaloneMediaViewer}
                         onChange={onStandaloneMediaViewerChange}
+                      />
+                    </div>
+                  </section>
+                )}
+                {onShowBirthdayRemindersChange && (
+                  <section data-setting-id="appearance-birthday-reminders" className="space-y-2">
+                    <div className="rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
+                      <ToggleRow
+                        icon={<Cake className="h-4 w-4" />}
+                        label={
+                          lang === "en"
+                            ? "Friend birthday reminders"
+                            : lang === "ko"
+                              ? "친구 생일 알림"
+                              : "Nhắc sinh nhật bạn bè"
+                        }
+                        desc={
+                          lang === "en"
+                            ? "Show a subtle banner and cake icon on friends' birthdays with 1-click AI card & wish."
+                            : lang === "ko"
+                              ? "생일인 친구 배너와 케이크 아이콘을 표시하여 바로 AI 카드/메시지를 보냅니다."
+                              : "Hiển thị nhắc sinh nhật và biểu tượng bánh kem để gửi thiệp/lời chúc AI nhanh."
+                        }
+                        checked={showBirthdayReminders}
+                        onChange={onShowBirthdayRemindersChange}
                       />
                     </div>
                   </section>

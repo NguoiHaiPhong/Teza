@@ -108,7 +108,8 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
             is_archived INTEGER NOT NULL DEFAULT 0,
             is_hidden INTEGER NOT NULL DEFAULT 0,
             is_low_priority INTEGER NOT NULL DEFAULT 0,
-            ttl_ms INTEGER NOT NULL DEFAULT 0
+            ttl_ms INTEGER NOT NULL DEFAULT 0,
+            birthday_sdob TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS main.idx_threads_sort
             ON threads(is_pinned DESC, last_ts DESC);
@@ -196,7 +197,17 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
             task_kind TEXT NOT NULL DEFAULT 'message',
             snapshot_attachment INTEGER NOT NULL DEFAULT 0,
             attachment_source_name TEXT NOT NULL DEFAULT '',
-            last_result TEXT NOT NULL DEFAULT ''
+            last_result TEXT NOT NULL DEFAULT '',
+            text_styles_json TEXT NOT NULL DEFAULT '',
+            batch_id TEXT NOT NULL DEFAULT '',
+            batch_label TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS main.contact_birthday_notes (
+            thread_id TEXT PRIMARY KEY,
+            birthday_md TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            updated_ts INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS main.idx_scheduled_messages_status_send_at
             ON scheduled_messages(status, send_at_ts);
@@ -489,6 +500,44 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
     ensure_column_on_conn(conn, "main", "threads", "is_hidden", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column_on_conn(conn, "main", "threads", "is_low_priority", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column_on_conn(conn, "main", "threads", "ttl_ms", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column_on_conn(
+        conn,
+        "main",
+        "threads",
+        "birthday_sdob",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column_on_conn(
+        conn,
+        "main",
+        "scheduled_messages",
+        "text_styles_json",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column_on_conn(
+        conn,
+        "main",
+        "scheduled_messages",
+        "batch_id",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column_on_conn(
+        conn,
+        "main",
+        "scheduled_messages",
+        "batch_label",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS main.idx_scheduled_messages_batch
+            ON scheduled_messages(batch_id);
+         CREATE TABLE IF NOT EXISTS main.contact_birthday_notes (
+            thread_id TEXT PRIMARY KEY,
+            birthday_md TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            updated_ts INTEGER NOT NULL DEFAULT 0
+         );",
+    )?;
     ensure_column_on_conn(
         conn,
         "main",
@@ -1631,6 +1680,7 @@ impl MessageStore {
                 "is_hidden",
                 "is_low_priority",
                 "ttl_ms",
+                "birthday_sdob",
             ] {
                 if !tcols.contains(required) {
                     return Ok(false);
@@ -1653,6 +1703,9 @@ impl MessageStore {
                 "snapshot_attachment",
                 "attachment_source_name",
                 "last_result",
+                "text_styles_json",
+                "batch_id",
+                "batch_label",
             ] {
                 if !scols.contains(required) {
                     return Ok(false);
@@ -1723,6 +1776,7 @@ impl MessageStore {
                 "group_member_index",
                 "quick_messages",
                 "sticker_cache",
+                "contact_birthday_notes",
             ] {
                 if !tables.contains(required) {
                     return Ok(false);

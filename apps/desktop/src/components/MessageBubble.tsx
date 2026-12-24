@@ -34,7 +34,9 @@ import {
   FolderOpen,
   Forward,
   Image as ImageIcon,
+  Landmark,
   Languages,
+  Laugh,
   Loader2,
   Lock,
   MapPin,
@@ -95,6 +97,7 @@ import {
   type RecalledMessageDisplayMode,
 } from "../utils/recalledDisplay";
 import { isBuzzMessage } from "../utils/buzz";
+import { memeMenuLabel, selectMemeSource, type MemeSelection } from "../utils/memeDraft";
 import { formatCallDuration, type CallStartDisabledReason } from "../utils/callState";
 import { copyImageReliable, copyTextReliable } from "../utils/clipboard";
 import { useEmojiStyle } from "../utils/emojiStyleContext";
@@ -111,10 +114,13 @@ import { InternetP2pMessageCard } from "./InternetP2pMessageCard";
 import { parseInternetP2pCardMessage } from "../utils/internetP2pCard";
 import { isZaloE2eeCiphertext } from "../utils/e2eeDetect";
 import {
+  buildVietQrPayload,
   detectBankTransferInText,
+  formatBankAccountDisplay,
   formatVndNumber,
   type DetectedBankTransfer,
 } from "../utils/vietQr";
+import { generateQrMatrix } from "../utils/qrSvg";
 import { isXmlAttachment } from "../utils/excelTableXml";
 import {
   classifyNonMediaAttachment,
@@ -139,6 +145,7 @@ import {
   type ContactCardCandidateLike,
 } from "../utils/richMessage";
 import {
+  extractBankCardFromZInstant,
   formatLocationCoords,
   isDoodleMessageType,
   mergeZInstantHydratedContent,
@@ -276,6 +283,7 @@ interface Props {
     openComments?: boolean;
   }) => void;
   onTranslate?: (msg: MessageDto) => void;
+  onCreateMeme?: (selection: MemeSelection) => void;
   onHideTranslation?: (msgId: string) => void;
   onOpenThread?: (msg: MessageDto) => void;
   onRetrySend?: (msg: MessageDto) => void;
@@ -1405,6 +1413,7 @@ export const MessageBubble = memo(function MessageBubble({
   onSendToMiniApp,
   onOpenMiniAppCard,
   onTranslate,
+  onCreateMeme,
   onHideTranslation,
   onOpenThread,
   onRetrySend,
@@ -1514,6 +1523,8 @@ export const MessageBubble = memo(function MessageBubble({
   const [hydratedZInstant, setHydratedZInstant] = useState<ZInstantHydratedContentDto | null>(null);
   const [zInstantHydrating, setZInstantHydrating] = useState(false);
   const [zInstantExpanded, setZInstantExpanded] = useState(false);
+  const [bankCardAcctCopied, setBankCardAcctCopied] = useState(false);
+  const bankCardAcctCopiedTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -1711,6 +1722,27 @@ export const MessageBubble = memo(function MessageBubble({
         : null,
     [zInstantData, hydratedZInstant, t],
   );
+  const zInstantBankCard = useMemo(
+    () =>
+      zInstantData && mergedZInstantView
+        ? extractBankCardFromZInstant(zInstantData, mergedZInstantView, msg.text)
+        : null,
+    [zInstantData, mergedZInstantView, msg.text],
+  );
+  const zInstantBankQrMatrix = useMemo(() => {
+    if (!zInstantBankCard || !/^\d{6}$/.test(zInstantBankCard.bankBin)) return null;
+    try {
+      const payload = buildVietQrPayload({
+        bankBin: zInstantBankCard.bankBin,
+        accountNumber: zInstantBankCard.accountNumber,
+        amountVnd: zInstantBankCard.amountVnd,
+        description: zInstantBankCard.description,
+      });
+      return generateQrMatrix(payload);
+    } catch {
+      return null;
+    }
+  }, [zInstantBankCard]);
   const locationCardData =
     !isRecalledTombstoneOnly &&
     !reminderData &&
@@ -2054,6 +2086,13 @@ export const MessageBubble = memo(function MessageBubble({
     (isRemoteMediaUrl(normalizedAttachmentUrl) ||
       isDataImageUrl(normalizedAttachmentUrl) ||
       isBlobUrl(normalizedAttachmentUrl));
+  const memeSelection = menuPos && onCreateMeme && !selectMode && !isRichCard && !isBuzz && !isE2eeUnsupported
+    ? canCopyImage
+      ? selectMemeSource(msg, "photo")
+      : !isAnyMediaKind && !isFileAttachment && !isExternalLinkCard
+        ? selectMemeSource(msg, "text", renderedDisplayText)
+        : null
+    : null;
   const canSaveMedia = Boolean(
     onSaveFile &&
       !isRecalledTombstoneOnly &&
@@ -2370,6 +2409,14 @@ export const MessageBubble = memo(function MessageBubble({
       } else {
         textToCopy = formatTezaAppPreview(msg.text);
       }
+    } else if (zInstantBankCard) {
+      textToCopy = [
+        zInstantBankCard.bankName,
+        `STK: ${zInstantBankCard.accountNumber}`,
+        zInstantBankCard.accountHolder ? `Chủ TK: ${zInstantBankCard.accountHolder}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
     } else if (mergedZInstantView?.copyText) {
       textToCopy = mergedZInstantView.copyText;
     }
@@ -3396,7 +3443,7 @@ export const MessageBubble = memo(function MessageBubble({
           const menuW = hasBlockStickerActions || contextNumber ? 256 : 210;
           const maxMenuH = Math.max(120, window.innerHeight - 16);
           const menuH = Math.min(
-            (hasBlockStickerActions ? 470 : 390) + (contextNumber ? 44 : 0),
+            (hasBlockStickerActions ? 470 : 426) + (contextNumber ? 44 : 0),
             maxMenuH,
           );
           setMenuPos({
@@ -5131,6 +5178,186 @@ export const MessageBubble = memo(function MessageBubble({
               );
             })()}
           </div>
+        ) : zInstantData && mergedZInstantView && zInstantBankCard ? (
+          <div
+            data-testid="zinstant-bank-card"
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="my-0.5 w-[312px] max-w-full overflow-hidden rounded-xl shadow-xs"
+            style={{
+              background: msg.is_outgoing ? "var(--card-bg)" : "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div
+              className="flex items-center justify-between gap-2 px-3 py-2 text-white"
+              style={{ background: zInstantBankCard.accent }}
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <Landmark className="h-4 w-4 shrink-0" />
+                <div className="min-w-0">
+                  <div className="truncate text-[13px] font-bold leading-tight">
+                    {zInstantBankCard.bankShortName || zInstantBankCard.bankName}
+                  </div>
+                  {zInstantBankCard.bankBin && (
+                    <div className="font-mono text-[10.5px] opacity-90">
+                      BIN {zInstantBankCard.bankBin}
+                    </div>
+                  )}
+                </div>
+              </div>
+              {zInstantBankCard.bankCode && (
+                <span className="shrink-0 rounded-md bg-white/20 px-1.5 py-0.5 text-[10px] font-bold">
+                  {zInstantBankCard.bankCode}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-col items-center gap-2 px-3 py-3 text-center">
+              {zInstantBankQrMatrix && (
+                <div className="rounded-lg bg-white p-2 shadow-xs">
+                  <svg
+                    width={124}
+                    height={124}
+                    viewBox={`0 0 ${zInstantBankQrMatrix.length} ${zInstantBankQrMatrix.length}`}
+                    shapeRendering="crispEdges"
+                    aria-label="VietQR"
+                  >
+                    <rect
+                      width={zInstantBankQrMatrix.length}
+                      height={zInstantBankQrMatrix.length}
+                      fill="#ffffff"
+                    />
+                    {zInstantBankQrMatrix.map((row, rIdx) =>
+                      row.map((cell, cIdx) =>
+                        cell ? (
+                          <rect
+                            key={`${rIdx}-${cIdx}`}
+                            x={cIdx}
+                            y={rIdx}
+                            width={1}
+                            height={1}
+                            fill="#0f172a"
+                          />
+                        ) : null,
+                      ),
+                    )}
+                  </svg>
+                </div>
+              )}
+              <div className="w-full min-w-0">
+                <div
+                  className="text-[10.5px] font-medium uppercase tracking-wide"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {lang === "en" ? "Account number" : lang === "ko" ? "계좌번호" : "Số tài khoản"}
+                </div>
+                <div
+                  className="mt-0.5 select-all break-all font-mono text-[16px] font-bold tracking-wide"
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  {formatBankAccountDisplay(zInstantBankCard.accountNumber)}
+                </div>
+                {zInstantBankCard.accountHolder && (
+                  <div
+                    className="mt-0.5 truncate text-[12px] font-semibold uppercase"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {zInstantBankCard.accountHolder}
+                  </div>
+                )}
+                {zInstantBankCard.amountVnd && (
+                  <div
+                    className="mt-1 inline-flex rounded-full px-2 py-0.5 text-[11.5px] font-bold"
+                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                  >
+                    {formatVndNumber(zInstantBankCard.amountVnd)} VND
+                  </div>
+                )}
+                {zInstantBankCard.description && (
+                  <div
+                    className="mt-0.5 truncate text-[11.5px]"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {zInstantBankCard.description}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div
+              className="flex divide-x border-t text-[12px] font-semibold"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (selectMode) return;
+                  void copyTextReliable(zInstantBankCard.accountNumber)
+                    .then(() => {
+                      setBankCardAcctCopied(true);
+                      if (bankCardAcctCopiedTimerRef.current !== null) {
+                        window.clearTimeout(bankCardAcctCopiedTimerRef.current);
+                      }
+                      bankCardAcctCopiedTimerRef.current = window.setTimeout(() => {
+                        bankCardAcctCopiedTimerRef.current = null;
+                        setBankCardAcctCopied(false);
+                      }, 1800);
+                    })
+                    .catch((err) => onCopyError?.(err));
+                }}
+                className="flex flex-1 items-center justify-center gap-1.5 px-2.5 py-2 transition hover:brightness-95"
+                style={{
+                  color: bankCardAcctCopied
+                    ? "var(--status-success-text)"
+                    : msg.is_outgoing
+                      ? "var(--link-out)"
+                      : "var(--accent)",
+                }}
+              >
+                {bankCardAcctCopied ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {bankCardAcctCopied
+                    ? lang === "en"
+                      ? "Copied"
+                      : lang === "ko"
+                        ? "복사됨"
+                        : "Đã sao chép"
+                    : lang === "en"
+                      ? "Copy number"
+                      : lang === "ko"
+                        ? "계좌 복사"
+                        : "Sao chép STK"}
+                </span>
+              </button>
+              {zInstantBankCard.bank && onOpenQuickVietQr && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (selectMode || !zInstantBankCard.bank) return;
+                    onOpenQuickVietQr({
+                      bank: zInstantBankCard.bank,
+                      accountNumber: zInstantBankCard.accountNumber,
+                      accountHolder: zInstantBankCard.accountHolder,
+                      amountVnd: zInstantBankCard.amountVnd,
+                      description: zInstantBankCard.description,
+                    });
+                  }}
+                  className="flex flex-1 items-center justify-center gap-1.5 px-2.5 py-2 transition hover:brightness-95"
+                  style={{
+                    borderColor: "var(--border-subtle)",
+                    color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
+                  }}
+                >
+                  <QrCode className="h-3.5 w-3.5" />
+                  <span>{lang === "en" ? "VietQR" : lang === "ko" ? "VietQR" : "Tạo VietQR"}</span>
+                </button>
+              )}
+            </div>
+          </div>
         ) : zInstantData && mergedZInstantView ? (
           (() => {
             const fullBody = mergedZInstantView.paragraphs.join("\n\n");
@@ -6779,6 +7006,7 @@ export const MessageBubble = memo(function MessageBubble({
               style={{
                 left: `${menuPos.x}px`,
                 top: `${menuPos.y}px`,
+                maxHeight: `calc(100vh - ${menuPos.y + 8}px)`,
                 background: "var(--bg-panel-solid)",
                 border: "1px solid var(--border-subtle)",
               }}
@@ -6862,6 +7090,19 @@ export const MessageBubble = memo(function MessageBubble({
                       : t("translateMessage")}
                 </button>
               )}
+            {memeSelection && onCreateMeme && (
+              <button
+                type="button"
+                data-testid="msg-create-meme"
+                onClick={() => {
+                  setMenuPos(null);
+                  onCreateMeme(memeSelection);
+                }}
+                className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+              >
+                <Laugh className="h-3.5 w-3.5" /> {memeMenuLabel[lang]}
+              </button>
+            )}
             {!msg.is_recalled && !msg.send_status && onTogglePin && (
               <button
                 onClick={() => {

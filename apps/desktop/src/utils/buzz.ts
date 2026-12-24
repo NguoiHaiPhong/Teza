@@ -5,6 +5,23 @@ export const BUZZ_COOLDOWN_MS = 5_000;
 export const BUZZ_STREAK_WINDOW_MS = 120_000;
 export const BUZZ_FULL_SCREEN_THRESHOLD = 3;
 
+export type BuzzTarget = Readonly<{
+  accountUid: string;
+  threadId: string;
+  rootMsgId: string | null;
+}>;
+
+export async function sendConfirmedBuzz(
+  target: BuzzTarget,
+  current: () => BuzzTarget | null,
+  locked: () => Promise<boolean>,
+  send: (threadId: string, text: string) => Promise<MessageDto>,
+): Promise<MessageDto | null> {
+  if (!target.accountUid || !target.threadId || current() !== target) return null;
+  if (await locked() || current() !== target) return null;
+  return send(target.threadId, BUZZ_TEXT);
+}
+
 export function computeBuzzCooldownSec(
   untilMs: number,
   stateNowMs: number,

@@ -2508,7 +2508,16 @@ pub(crate) async fn message_send_attachment_path(
     upload_id: Option<String>,
     client_id: Option<u64>,
     album: Option<zalo_core::chat::PhotoAlbumBundle>,
+    expected_account_epoch: Option<u64>,
 ) -> Result<MessageDto, String> {
+    let capture_invalidated = || {
+        expected_account_epoch.is_some_and(|epoch| {
+            state.account.current_epoch() != epoch || state.passcode_locked.load(Ordering::SeqCst)
+        })
+    };
+    if capture_invalidated() {
+        return Err(messaging::UPLOAD_CANCELLED_ERR.to_string());
+    }
     if file_path.trim().is_empty() {
         return Err("Đường dẫn tệp trống".into());
     }
@@ -2570,7 +2579,11 @@ pub(crate) async fn message_send_attachment_path(
         meta.file_name.clone(),
     );
 
-    let send_result = if sess_snapshot.is_authenticated() {
+    let send_result = if capture_invalidated()
+        || (expected_account_epoch.is_some() && !sess_snapshot.is_authenticated())
+    {
+        Err(anyhow::anyhow!(messaging::UPLOAD_CANCELLED_ERR))
+    } else if sess_snapshot.is_authenticated() {
         messaging::send_attachment_file_with_progress_and_ttl(
             &sess_snapshot,
             &thread_id,
@@ -6259,6 +6272,8 @@ pub(crate) async fn media_save_config(
     old_vault.flush_access_touches(&state.store).await;
 
     let active_vault = if dir_changed {
+        state.account.sticker_library.cancel.send_replace(());
+        let _thumbnails = state.account.sticker_library.thumbnails.lock().await;
         let rebound = MediaVault::open(&state.paths, uid_opt.as_deref(), next_cfg.clone())
             .map_err(|e| format!("Không khởi tạo được thư mục kho media: {e}"))?;
         next_cfg
@@ -6308,6 +6323,13 @@ pub(crate) async fn media_clear_cache(
     state: State<'_, AppState>,
     include_pinned: Option<bool>,
 ) -> Result<MediaVaultStatsDto, String> {
+    {
+        let mut cache = state.account.sticker_cache.lock().await;
+        cache.ensure_epoch(state.account.current_epoch());
+        cache.library_cleared = true;
+    }
+    state.account.sticker_library.cancel.send_replace(());
+    let _thumbnails = state.account.sticker_library.thumbnails.lock().await;
     let vault = state.media_vault.read().await.clone();
     vault
         .clear_cache(&state.store, include_pinned.unwrap_or(false))

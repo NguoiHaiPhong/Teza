@@ -3,15 +3,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Listener, State};
 use tokio::sync::Mutex;
 use zalo_core::ai::{
-    ai_chat_stream_session_with_backends, ai_config_file, ai_summarize_unread_with_relay,
+    ai_chat_stream_session_with_backends, ai_compose_meme_with_relay,
+    ai_compose_styled_message_with_relay, ai_config_file,
+    ai_generate_card_design_with_relay, ai_generate_meme_image_with_relay,
+    ai_summarize_unread_with_relay,
     ai_translate_text_with_tone_and_relay, check_ai_relay_policy, clear_zeroclaw_session_memory,
     delete_zeroclaw_session_dir, fetch_cloud_models_with_relay, install_zeroclaw_latest,
     is_same_cloud_api_host, probe_zeroclaw_in_dir, run_zeroclaw_command,
-    validate_strict_ai_session_id, AiBackend, AiCancelToken, AiChatTurn, AiCliProbeDto,
-    AiCommandResultDto, AiConfig, AiConfigPublic, AiConfigUpdate, AiModelInfoDto, AiOperation,
+    validate_cloud_api_base_url, validate_strict_ai_session_id, AiBackend, AiCancelToken,
+    AiCardDesignDto, AiChatTurn, AiMemeImage, AiMemePhotoDto,
+    AiCliProbeDto, AiComposedMessageDto, AiCommandResultDto, AiConfig, AiConfigPublic,
+    AiConfigUpdate, AiModelInfoDto, AiOperation,
     AiStreamEvent, AiSummaryDto, AiSummaryInputMsg, ZeroClawInstallResultDto,
     MAX_CHAT_HISTORY_TURNS,
 };
@@ -23,6 +28,7 @@ use zalo_core::antigravity_acp::{
 use zalo_core::chat::{FolderFilter, ThreadKind};
 use zalo_core::store::{AiSessionDto, AiStoredMessageDto, MessageStore};
 
+use crate::commands::chat::ensure_not_passcode_locked;
 use crate::commands::settings::validate_draft_translate_len;
 use crate::file_dialog;
 use crate::mcp_bridge;
@@ -961,6 +967,323 @@ pub(crate) async fn ai_translate_text(
     .map_err(|e| e.to_string())
 }
 
+fn valid_meme_request_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, ch)| match i {
+            8 | 13 | 18 | 23 => ch == b'-',
+            14 => ch == b'4',
+            19 => matches!(ch, b'8' | b'9' | b'a' | b'b'),
+            _ => ch.is_ascii_hexdigit(),
+        })
+}
+
+struct MemeCancellation<'a> {
+    app: &'a AppHandle,
+    listeners: [tauri::EventId; 3],
+    token: AiCancelToken,
+}
+
+impl<'a> MemeCancellation<'a> {
+    fn listen(app: &'a AppHandle, request_id: String) -> Result<Self, String> {
+        if !valid_meme_request_id(&request_id) {
+            return Err("Mã yêu cầu gợi ý meme không hợp lệ.".into());
+        }
+        let token = AiCancelToken::new();
+        let on_cancel = token.clone();
+        let on_lock = token.clone();
+        let on_logout = token.clone();
+        let listeners = [
+            app.listen("teza://meme-cancel", move |event| {
+                if serde_json::from_str::<&str>(event.payload()).ok() == Some(request_id.as_str()) {
+                    on_cancel.cancel();
+                }
+            }),
+            app.listen("teza://passcode-locked", move |_| on_lock.cancel()),
+            app.listen("teza://signing-out", move |_| on_logout.cancel()),
+        ];
+        Ok(Self { app, listeners, token })
+    }
+}
+
+impl Drop for MemeCancellation<'_> {
+    fn drop(&mut self) {
+        for listener in self.listeners {
+            self.app.unlisten(listener);
+        }
+    }
+}
+
+fn validate_meme_provider(
+    cfg: &AiConfig,
+    backend: Option<AiBackend>,
+    base_url: Option<&str>,
+    model: Option<&str>,
+) -> Result<(), String> {
+    if cfg.backend == AiBackend::Antigravity {
+        if backend != Some(AiBackend::Antigravity) || base_url.is_some()
+            || model != Some(cfg.to_public().model.as_str())
+        {
+            return Err("MEME_CLI_MODEL".into());
+        }
+        return Ok(());
+    }
+    if cfg.backend != AiBackend::CloudApi || cfg.api_key.trim().is_empty() {
+        return Err("Gợi ý meme cần Cloud API có khóa hoặc Antigravity CLI.".into());
+    }
+    let endpoint = validate_cloud_api_base_url(&cfg.api_base_url).map_err(|e| e.to_string())?;
+    if backend != Some(cfg.backend)
+        || base_url != Some(endpoint.as_str())
+        || model != Some(cfg.effective_model().as_str())
+    {
+        return Err("Nhà cung cấp hoặc mẫu AI đã thay đổi. Vui lòng kiểm tra lại.".into());
+    }
+    Ok(())
+}
+
+async fn meme_account_uid(state: &AppState, epoch: u64, cfg: &AiConfig) -> Result<String, String> {
+    if *state.ai_config.lock().await != *cfg {
+        return Err("Cấu hình AI đã thay đổi. Vui lòng kiểm tra lại.".into());
+    }
+    let relay = state.relay_cfg.lock().await.clone();
+    check_ai_relay_policy(cfg, &relay, AiOperation::Translate).map_err(|e| e.to_string())?;
+    let session = state.session.lock().await;
+    ensure_not_passcode_locked(&state.passcode_locked)?;
+    if !session.is_authenticated()
+        || session.profile.uid.trim().is_empty()
+        || state.account.current_epoch() != epoch
+    {
+        return Err("Phiên đăng nhập không còn hợp lệ. Hãy mở lại trình tạo meme.".into());
+    }
+    Ok(session.profile.uid.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub(crate) async fn ai_compose_styled_message(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    instruction: String,
+    preset: Option<String>,
+    recipient_name: Option<String>,
+    tone: Option<String>,
+    lang: Option<String>,
+    expected_backend: Option<AiBackend>,
+    expected_api_base_url: Option<String>,
+    expected_model: Option<String>,
+    meme_photo: Option<AiMemePhotoDto>,
+    meme_request_id: Option<String>,
+) -> Result<AiComposedMessageDto, String> {
+    let preset = preset.as_deref().unwrap_or("custom");
+    let meme = if preset.trim() == "meme" {
+        let epoch = state.account.current_epoch();
+        let cancel = MemeCancellation::listen(&app, meme_request_id.unwrap_or_default())?;
+        Some((epoch, cancel))
+    } else if meme_request_id.is_some() {
+        return Err("Mã yêu cầu chỉ dành cho gợi ý meme.".into());
+    } else {
+        None
+    };
+    let cfg = state.ai_config.lock().await.clone();
+    if !cfg.enabled {
+        return Err(
+            "Trợ lý AI đang tắt. Hãy bật Trợ lý AI trong Cài đặt trước khi sử dụng.".into(),
+        );
+    }
+    if cfg.backend == AiBackend::Antigravity
+        && state.antigravity_installing.load(Ordering::SeqCst)
+    {
+        return Err(
+            "Đang tải và cài đặt Antigravity CLI, vui lòng đợi hoàn tất trước khi tiếp tục.".into(),
+        );
+    }
+    let relay = state.relay_cfg.lock().await.clone();
+    check_ai_relay_policy(&cfg, &relay, AiOperation::Translate).map_err(|e| e.to_string())?;
+    let tone = tone.as_deref().unwrap_or("warm");
+    let lang = lang.as_deref().unwrap_or("vi");
+    let recipient = recipient_name.as_deref().unwrap_or("");
+    let Some((epoch, cancel)) = meme else {
+        if meme_photo.is_some() || expected_backend.is_some() || expected_api_base_url.is_some()
+            || expected_model.is_some()
+        {
+            return Err("Dữ liệu meme không hợp lệ cho tin nhắn này.".into());
+        }
+        return ai_compose_styled_message_with_relay(
+            &cfg, &relay, Some(&state.paths.root), &instruction, preset, recipient, tone, lang,
+        )
+        .await
+        .map_err(|e| e.to_string());
+    };
+    if !recipient.trim().is_empty() {
+        return Err("Gợi ý meme không sử dụng tên người nhận.".into());
+    }
+    validate_meme_provider(
+        &cfg,
+        expected_backend,
+        expected_api_base_url.as_deref(),
+        expected_model.as_deref(),
+    )?;
+    let request = ai_compose_meme_with_relay(
+        &cfg, &relay, Some(&state.paths.root), &instruction, tone, lang, meme_photo, &cancel.token,
+    );
+    guarded_meme_request(&state, epoch, &cfg, &cancel.token, request).await
+}
+
+async fn guarded_meme_request<T>(
+    state: &AppState,
+    epoch: u64,
+    cfg: &AiConfig,
+    token: &AiCancelToken,
+    request: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> Result<T, String> {
+    let id = format!("meme:{}", AI_MSG_SEQ.fetch_add(1, Ordering::Relaxed));
+    state.ai_cancel_tokens.lock().await.insert(id.clone(), token.clone());
+    let result = async {
+        let uid = meme_account_uid(state, epoch, cfg).await?;
+        let result = request.await;
+        if meme_account_uid(state, epoch, cfg).await? != uid {
+            return Err("Tài khoản đã thay đổi. Hãy mở lại trình tạo meme.".to_string());
+        }
+        result.map_err(|e| e.to_string())
+    }
+    .await;
+    state.ai_cancel_tokens.lock().await.remove(&id);
+    if token.is_cancelled() {
+        return Err("MEME_CLI_CANCELLED".into());
+    }
+    result
+}
+
+fn validate_meme_image_caller(label: &str, backend: AiBackend) -> Result<(), String> {
+    if backend != AiBackend::Antigravity
+        || !(label == "main" || crate::commands::popout::is_chat_popout_label(label))
+    {
+        return Err("MEME_IMAGE_UNAVAILABLE".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn decode_meme_jpeg(bytes: &[u8], width: u32, height: u32) -> anyhow::Result<Vec<u8>> {
+    use windows::Graphics::Imaging::{
+        BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, BitmapTransform, ColorManagementMode,
+        ExifOrientationMode,
+    };
+    use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
+
+    anyhow::ensure!(bytes.len() <= 8 * 1024 * 1024 && (1..=4096).contains(&width)
+        && (1..=4096).contains(&height), "MEME_IMAGE_OUTPUT");
+    let writer = DataWriter::new()?;
+    writer.WriteBytes(bytes)?;
+    let stream = InMemoryRandomAccessStream::new()?;
+    let written = stream.WriteAsync(&writer.DetachBuffer()?)?.join()?;
+    anyhow::ensure!(written as usize == bytes.len(), "MEME_IMAGE_OUTPUT");
+    stream.Seek(0)?;
+    let decoder = BitmapDecoder::CreateWithIdAsync(BitmapDecoder::JpegDecoderId()?, &stream)?.join()?;
+    anyhow::ensure!(decoder.FrameCount()? == 1 && decoder.PixelWidth()? == width
+        && decoder.PixelHeight()? == height, "MEME_IMAGE_OUTPUT");
+    let transform = BitmapTransform::new()?;
+    let side = width.max(height).max(2048);
+    let w = (width * 2048 / side).max(1);
+    let h = (height * 2048 / side).max(1);
+    transform.SetScaledWidth(w)?;
+    transform.SetScaledHeight(h)?;
+    let pixels = decoder.GetPixelDataTransformedAsync(
+        BitmapPixelFormat::Rgba8, BitmapAlphaMode::Ignore, &transform,
+        ExifOrientationMode::IgnoreExifOrientation, ColorManagementMode::DoNotColorManage,
+    )?.join()?.DetachPixelData()?;
+    let png = crate::screenshot::encode_rgba_png_bytes(w, h, &pixels)
+        .map_err(|_| anyhow::anyhow!("MEME_IMAGE_OUTPUT"))?;
+    anyhow::ensure!(png.len() <= 8 * 1024 * 1024, "MEME_IMAGE_OUTPUT");
+    Ok(png)
+}
+
+async fn meme_image_png(image: AiMemeImage) -> anyhow::Result<Vec<u8>> {
+    match image {
+        AiMemeImage::Png(bytes) => Ok(bytes),
+        #[cfg(windows)]
+        AiMemeImage::JpegForDecode { bytes, width, height } => {
+            tokio::task::spawn_blocking(move || decode_meme_jpeg(&bytes, width, height))
+                .await.ok().and_then(Result::ok).ok_or_else(|| anyhow::anyhow!("MEME_IMAGE_OUTPUT"))
+        }
+        #[cfg(not(windows))]
+        AiMemeImage::JpegForDecode { .. } => anyhow::bail!("MEME_IMAGE_OUTPUT"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub(crate) async fn ai_generate_meme_image(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    meme_request_id: String,
+    expected_backend: AiBackend,
+    expected_model: String,
+    mode: String,
+    instruction: String,
+    meme_photo: Option<AiMemePhotoDto>,
+) -> Result<tauri::ipc::Response, String> {
+    validate_meme_image_caller(window.label(), expected_backend)?;
+    ensure_not_passcode_locked(&state.passcode_locked)?;
+    let epoch = state.account.current_epoch();
+    let cancel = MemeCancellation::listen(&app, meme_request_id)?;
+    let cfg = state.ai_config.lock().await.clone();
+    if !cfg.enabled || cfg.backend != AiBackend::Antigravity
+        || state.antigravity_installing.load(Ordering::SeqCst)
+    {
+        return Err("MEME_IMAGE_UNAVAILABLE".into());
+    }
+    validate_meme_provider(&cfg, Some(expected_backend), None, Some(&expected_model))?;
+    let relay = state.relay_cfg.lock().await.clone();
+    check_ai_relay_policy(&cfg, &relay, AiOperation::Translate).map_err(|e| e.to_string())?;
+    let request = async {
+        let image = ai_generate_meme_image_with_relay(
+            &cfg, &relay, Some(&state.paths.root), &mode, &instruction, meme_photo, &cancel.token,
+        ).await?;
+        meme_image_png(image).await
+    };
+    let png = guarded_meme_request(&state, epoch, &cfg, &cancel.token, request).await?;
+    Ok(tauri::ipc::Response::new(png))
+}
+
+#[tauri::command]
+pub(crate) async fn ai_generate_card_design(
+    state: State<'_, AppState>,
+    instruction: String,
+    preset: Option<String>,
+    recipient_name: Option<String>,
+    tone: Option<String>,
+    lang: Option<String>,
+) -> Result<AiCardDesignDto, String> {
+    let cfg = state.ai_config.lock().await.clone();
+    if !cfg.enabled {
+        return Err(
+            "Trợ lý AI đang tắt. Hãy bật Trợ lý AI trong Cài đặt trước khi sử dụng.".into(),
+        );
+    }
+    if cfg.backend == AiBackend::Antigravity
+        && state.antigravity_installing.load(Ordering::SeqCst)
+    {
+        return Err(
+            "Đang tải và cài đặt Antigravity CLI, vui lòng đợi hoàn tất trước khi tiếp tục.".into(),
+        );
+    }
+    let relay = state.relay_cfg.lock().await.clone();
+    check_ai_relay_policy(&cfg, &relay, AiOperation::Translate).map_err(|e| e.to_string())?;
+    ai_generate_card_design_with_relay(
+        &cfg,
+        &relay,
+        Some(&state.paths.root),
+        &instruction,
+        preset.as_deref().unwrap_or("custom"),
+        recipient_name.as_deref().unwrap_or(""),
+        tone.as_deref().unwrap_or("warm"),
+        lang.as_deref().unwrap_or("vi"),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub(crate) async fn ai_resolve_tool_approval(
     state: State<'_, AppState>,
@@ -1027,6 +1350,147 @@ pub(crate) async fn ai_pick_allowed_root_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meme_image_command_only_accepts_chat_windows_and_antigravity() {
+        for allowed in ["main", "chat-popout-123"] {
+            assert!(validate_meme_image_caller(allowed, AiBackend::Antigravity).is_ok());
+            assert!(validate_meme_image_caller(allowed, AiBackend::CloudApi).is_err());
+            assert!(validate_meme_image_caller(allowed, AiBackend::Zeroclaw).is_err());
+        }
+        for denied in ["", "media-viewer", "capture", "main-other", "teza-notify"] {
+            assert!(validate_meme_image_caller(denied, AiBackend::Antigravity).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn meme_image_jpeg_decodes_only_verified_dimensions_and_strips_metadata() {
+        let mut jpeg = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 90);
+        encoder.add_app_segment(1, b"private metadata").unwrap();
+        encoder.encode(&[20, 60, 170].repeat(32 * 16), 32, 16, jpeg_encoder::ColorType::Rgb).unwrap();
+        let image = |width| AiMemeImage::JpegForDecode { bytes: jpeg.clone(), width, height: 16 };
+        let png = meme_image_png(image(32)).await.unwrap();
+        assert!(!png.windows(7).any(|w| w == b"private"));
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+        let mut rgba = [0; 32 * 16 * 4];
+        let frame = reader.next_frame(&mut rgba).unwrap();
+        assert_eq!((frame.width, frame.height), (32, 16));
+        assert!(rgba[0] < 40 && rgba[2] > 150 && rgba[3] == 255);
+        assert!(meme_image_png(image(31)).await.is_err());
+        assert!(meme_image_png(image(4097)).await.is_err());
+        let invalid = AiMemeImage::JpegForDecode { bytes: vec![0xff, 0xd8, 0xff, 0xd9], width: 1, height: 1 };
+        assert_eq!(meme_image_png(invalid).await.unwrap_err().to_string(), "MEME_IMAGE_OUTPUT");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "Requires explicit opt-in to generate a synthetic image through the signed-in CLI"]
+    async fn meme_image_antigravity_synthetic_smoke() {
+        use base64::Engine as _;
+        use std::io::Write as _;
+
+        let mode = std::env::var("TEZA_MEME_IMAGE_SMOKE").unwrap_or_default();
+        let (instruction, photo) = match mode.as_str() {
+            "create" => ("An original sleepy capybara in a lilac scarf at a desk, bright cartoon, no text.", None),
+            "edit" => {
+                let mut rgba = [240, 246, 248, 255u8].repeat(256 * 256);
+                for y in 96..208 {
+                    for x in 52..204 {
+                        let offset = (y * 256 + x) * 4;
+                        let rgb = match (x, y) {
+                            (80..=99 | 156..=175, 124..=145) => [255, 216, 42],
+                            (98..=157, 172..=179) => [255, 255, 255],
+                            _ => [43, 96, 222],
+                        };
+                        rgba[offset..offset + 3].copy_from_slice(&rgb);
+                    }
+                }
+                let photo = serde_json::from_value(serde_json::json!({
+                    "width": 256, "height": 256, "consent": true,
+                    "rgbaBase64": base64::engine::general_purpose::STANDARD.encode(rgba),
+                })).unwrap();
+                ("Add a red triangular party hat above the figure. Keep every other shape, color, and position unchanged. No text.", Some(photo))
+            }
+            _ => panic!("Explicit TEZA_MEME_IMAGE_SMOKE opt-in required"),
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap()
+            .join("build/local/teza-meme-image-smoke");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = AiConfig {
+            enabled: true, backend: AiBackend::Antigravity, model: String::new(), ..AiConfig::default()
+        };
+        let image = ai_generate_meme_image_with_relay(
+            &cfg, &zalo_core::relay::RelayConfig::default(), None, &mode, instruction, photo, &AiCancelToken::new(),
+        ).await.unwrap_or_else(|err| panic!("Image smoke failed: {err}"));
+        let png = meme_image_png(image).await.unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() <= 8 * 1024 * 1024);
+        let output = dir.join(format!("{mode}-{}.png", chrono_now_ms()));
+        let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(output).unwrap();
+        file.write_all(&png).unwrap();
+    }
+
+    #[test]
+    fn meme_request_ids_require_a_scoped_uuid() {
+        let id = "0a7dd581-3c0a-4ec6-b411-92e1fb8cd9ca";
+        assert!(valid_meme_request_id(id));
+        assert!(!valid_meme_request_id(""));
+        assert!(!valid_meme_request_id(&id.replace('-', ":")));
+        assert!(!valid_meme_request_id(&id.replace("4ec6", "0ec6")));
+        assert!(!valid_meme_request_id(&id.replace("b411", "3411")));
+    }
+
+    #[test]
+    fn meme_antigravity_pins_default_or_selected_model_without_cloud_credentials() {
+        let backend = Some(AiBackend::Antigravity);
+        let mut cfg = AiConfig {
+            enabled: true,
+            backend: AiBackend::Antigravity,
+            model: String::new(),
+            api_base_url: String::new(),
+            ..AiConfig::default()
+        };
+        assert!(cfg.api_key.is_empty());
+        assert!(validate_meme_provider(&cfg, backend, None, Some("")).is_ok());
+        assert!(validate_meme_provider(&cfg, backend, None, None).is_err());
+        assert!(validate_meme_provider(&cfg, backend, Some(""), Some("")).is_err());
+        assert!(validate_meme_provider(&cfg, Some(AiBackend::CloudApi), None, Some("")).is_err());
+        cfg.model = "selected-model".into();
+        assert!(validate_meme_provider(&cfg, backend, None, Some("selected-model")).is_ok());
+        assert!(validate_meme_provider(&cfg, backend, None, Some("")).is_err());
+        assert!(validate_meme_provider(&cfg, backend, None, Some("other")).is_err());
+    }
+
+    #[test]
+    fn meme_provider_requires_the_reviewed_cloud_endpoint_and_model() {
+        let mut cfg = AiConfig {
+            enabled: true,
+            backend: AiBackend::CloudApi,
+            api_base_url: "https://example.org/v1/".into(),
+            api_key: "test".into(),
+            model: "vision-model".into(),
+            ..AiConfig::default()
+        };
+        let backend = Some(AiBackend::CloudApi);
+        let url = Some("https://example.org/v1");
+        let model = Some("vision-model");
+        assert!(validate_meme_provider(&cfg, backend, url, model).is_ok());
+        assert!(validate_meme_provider(&cfg, None, url, model).is_err());
+        assert!(validate_meme_provider(&cfg, backend, None, model).is_err());
+        assert!(validate_meme_provider(&cfg, backend, url, None).is_err());
+        assert!(validate_meme_provider(&cfg, backend, url, Some("other")).is_err());
+        for other in ["https://example.org/other", "https://elsewhere.org/v1"] {
+            assert!(validate_meme_provider(&cfg, backend, Some(other), model).is_err());
+        }
+        for other in [AiBackend::Antigravity, AiBackend::Zeroclaw] {
+            cfg.backend = other;
+            assert!(validate_meme_provider(&cfg, Some(other), url, model).is_err());
+        }
+        cfg.backend = AiBackend::CloudApi;
+        cfg.api_key.clear();
+        assert!(validate_meme_provider(&cfg, backend, url, model).is_err());
+    }
 
     #[test]
     fn antigravity_permission_risk_classification() {

@@ -8,6 +8,7 @@ import {
   Download,
   Forward,
   Image as ImageIcon,
+  Laugh,
   Pin,
   Plus,
   RotateCcw,
@@ -21,6 +22,7 @@ import {
   computeAlbumMosaicLayout,
 } from "../utils/albumLayout";
 import { copyImageReliable } from "../utils/clipboard";
+import { memeMenuLabel, selectMemeSource, type MemeSelection } from "../utils/memeDraft";
 import type { ContactCardCandidateLike } from "../utils/richMessage";
 import {
   isBlobUrl,
@@ -89,6 +91,7 @@ interface Props {
   onOpenImage: (url: string, title: string, opts?: { threadId?: string; msgId?: string }) => void;
   onOpenProfile?: (userId: string) => void;
   onForward?: (msg: MessageDto) => void;
+  onCreateMeme?: (selection: MemeSelection) => void;
   onSaveFile?: (url: string, name: string, opts?: { threadId?: string; msgId?: string }) => void;
   onCopyError?: (err: unknown) => void;
 }
@@ -131,10 +134,11 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
   onOpenImage,
   onOpenProfile,
   onForward,
+  onCreateMeme,
   onSaveFile,
   onCopyError,
 }: Props) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [contextTarget, setContextTarget] = useState<{
     msg: MessageDto;
     url: string;
@@ -438,6 +442,9 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
           ? "rounded-2xl rounded-tl-[4px] rounded-bl-[6px]"
           : "rounded-2xl rounded-tl-[4px]";
 
+  const memeSelection = contextTarget && onCreateMeme && !selectMode
+    ? selectMemeSource(contextTarget.msg, "photo")
+    : null;
   const canInteractReactions = !selectMode;
   const canShowHoverReactions = canShowHoverReactionTrigger({
     isOutgoing,
@@ -1221,10 +1228,11 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
             <div
               data-teza-floating-popup="true"
               onClick={(e) => e.stopPropagation()}
-              className="teza-anim-pop fixed z-[80] w-52 overflow-hidden rounded-xl py-1 shadow-2xl"
+              className="teza-anim-pop fixed z-[80] w-52 overflow-y-auto rounded-xl py-1 shadow-2xl"
               style={{
                 left: `${contextTarget.x}px`,
                 top: `${contextTarget.y}px`,
+                maxHeight: `calc(100vh - ${contextTarget.y + 8}px)`,
                 background: "var(--bg-panel-solid)",
                 border: "1px solid var(--border-subtle)",
               }}
@@ -1239,6 +1247,19 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
               >
                 <CornerUpLeft className="h-3.5 w-3.5" /> {t("replyTitle")}
               </button>
+              {memeSelection && onCreateMeme && (
+                <button
+                  type="button"
+                  data-testid="album-create-meme"
+                  onClick={() => {
+                    setContextTarget(null);
+                    onCreateMeme(memeSelection);
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+                >
+                  <Laugh className="h-3.5 w-3.5" /> {memeMenuLabel[lang]}
+                </button>
+              )}
               {onTogglePin && (
                 <button
                   type="button"

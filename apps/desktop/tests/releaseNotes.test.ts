@@ -64,6 +64,7 @@ test("parseReleaseNotes parses headings, bullets, bold, italic, inline code, and
   assert.equal(blocks.length, 3);
   assert.equal(blocks[0].kind, "heading");
   assert.equal(blocks[1].kind, "bullet");
+  assert.equal(blocks[1].badge, null);
   assert.deepEqual(parseReleaseNoteInlines("**Đậm** `code` *nghiêng*"), [
     { kind: "bold", text: "Đậm" },
     { kind: "text", text: " " },
@@ -80,6 +81,22 @@ test("parseReleaseNotes parses headings, bullets, bold, italic, inline code, and
     text: "tài liệu",
     url: "https://example.com/guide",
   });
+});
+
+test("parseReleaseNotes detects [Mới], [Cải tiến], and [Sửa lỗi] category badges", () => {
+  const blocks = parseReleaseNotes(
+    [
+      "- [Mới] Gửi tệp nhanh chỉ 1 lần bấm",
+      "- [Cải tiến] Tự chọn đường truyền tốt nhất",
+      "- [Sửa lỗi] Hiển thị gọn tin nhắn mã hóa",
+      "- [New] English badge",
+    ].join("\n"),
+  );
+  assert.equal(blocks.length, 4);
+  assert.equal(blocks[0].kind === "bullet" ? blocks[0].badge : null, "new");
+  assert.equal(blocks[1].kind === "bullet" ? blocks[1].badge : null, "improved");
+  assert.equal(blocks[2].kind === "bullet" ? blocks[2].badge : null, "fixed");
+  assert.equal(blocks[3].kind === "bullet" ? blocks[3].badge : null, "new");
 });
 
 test("formatReleaseDate handles ISO dates and rejects invalid strings", () => {
@@ -142,10 +159,14 @@ test("parseChangelogVersions parses real CHANGELOG.md and filters accent-insensi
   const pkgVersion = (JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version: string }).version;
   const raw = fs.readFileSync(changelogPath, "utf8");
   const entries = parseChangelogVersions(raw);
-  assert.ok(entries.length >= 20, `expected >= 20 releases, got ${entries.length}`);
+  assert.ok(entries.length >= 21, `expected >= 21 releases, got ${entries.length}`);
   assert.equal(entries[0].version, pkgVersion);
   assert.match(entries[0].date ?? "", /^\d{4}-\d{2}-\d{2}$/);
-  assert.ok(entries[0].body.includes("Thẻ hội thoại"));
+  assert.ok(entries[0].body.includes("Meme Studio"));
+
+  const v45 = findChangelogVersion(entries, "0.14.45");
+  assert.ok(v45);
+  assert.ok(v45.body.includes("Thẻ hội thoại"));
 
   const v44 = findChangelogVersion(entries, "0.14.44");
   assert.ok(v44);
@@ -153,7 +174,7 @@ test("parseChangelogVersions parses real CHANGELOG.md and filters accent-insensi
 
   const v43 = findChangelogVersion(entries, "0.14.43");
   assert.ok(v43);
-  assert.ok(v43.body.includes("30 phút"));
+  assert.ok(v43.body.includes("Kiểm tra") || v43.body.includes("kiểm tra"));
 
   const v42 = findChangelogVersion(entries, "0.14.42");
   assert.ok(v42);

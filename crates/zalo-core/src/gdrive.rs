@@ -4375,6 +4375,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+            birthday_sdob: String::new(),
         })
         .unwrap();
         src.save_chat_folder(&ChatFolderDto {
@@ -5410,6 +5411,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             })
             .unwrap();
             a.upsert_thread(&ThreadDto {
@@ -5431,6 +5433,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             })
             .unwrap();
             for (tid, mid, text, ts) in [
@@ -5870,6 +5873,7 @@ mod tests {
             ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
+                birthday_sdob: String::new(),
             }],
             messages: Vec::new(),
             folders: Vec::new(),

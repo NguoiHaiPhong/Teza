@@ -716,23 +716,51 @@ async fn process_claimed_schedule(
                     return ScheduleStepOutcome::AccountSwitched;
                 }
                 if !display_att_name.is_empty() {
+                    let use_split_styled_text =
+                        !text_trimmed.is_empty() && !item.text_styles.is_empty();
+                    if use_split_styled_text {
+                        let _ = messaging::send_text_with_styles(
+                            &sess_snapshot,
+                            &item.thread_id,
+                            kind,
+                            text_trimmed,
+                            &[],
+                            0,
+                            Some(&item.text_styles),
+                        )
+                        .await;
+                    }
                     messaging::send_attachment_file_named(
                         &sess_snapshot,
                         &item.thread_id,
                         kind,
                         att_path,
                         display_att_name,
-                        text_trimmed,
+                        if use_split_styled_text { "" } else { text_trimmed },
                         None,
                     )
                     .await
                 } else {
+                    let use_split_styled_text =
+                        !text_trimmed.is_empty() && !item.text_styles.is_empty();
+                    if use_split_styled_text {
+                        let _ = messaging::send_text_with_styles(
+                            &sess_snapshot,
+                            &item.thread_id,
+                            kind,
+                            text_trimmed,
+                            &[],
+                            0,
+                            Some(&item.text_styles),
+                        )
+                        .await;
+                    }
                     messaging::send_attachment_file(
                         &sess_snapshot,
                         &item.thread_id,
                         kind,
                         att_path,
-                        text_trimmed,
+                        if use_split_styled_text { "" } else { text_trimmed },
                     )
                     .await
                 }
@@ -795,7 +823,20 @@ async fn process_claimed_schedule(
         if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await {
             return ScheduleStepOutcome::AccountSwitched;
         }
-        messaging::send_text(&sess_snapshot, &item.thread_id, kind, text_trimmed).await
+        messaging::send_text_with_styles(
+            &sess_snapshot,
+            &item.thread_id,
+            kind,
+            text_trimmed,
+            &[],
+            0,
+            if item.text_styles.is_empty() {
+                None
+            } else {
+                Some(&item.text_styles)
+            },
+        )
+        .await
     };
 
     if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await {
@@ -1712,6 +1753,9 @@ mod tests {
             retry_count: 1,
             last_error: String::new(),
             last_result: String::new(),
+            text_styles: Vec::new(),
+            batch_id: String::new(),
+            batch_label: String::new(),
             created_at: send_at - 60_000,
             updated_at: send_at,
             sent_at_ts: 0,
@@ -1820,6 +1864,9 @@ mod tests {
             retry_count: 0,
             last_error: String::new(),
             last_result: String::new(),
+            text_styles: Vec::new(),
+            batch_id: String::new(),
+            batch_label: String::new(),
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,
             sent_at_ts: 0,

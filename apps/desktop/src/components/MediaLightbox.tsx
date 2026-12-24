@@ -8,6 +8,7 @@ import {
   CornerUpLeft,
   Download,
   FileText,
+  Languages,
   Loader2,
   PictureInPicture2,
   Pin,
@@ -20,9 +21,11 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { bridge, isTauri } from "../bridge";
+import { useOcrTranslation } from "../hooks/useOcrTranslation";
 import { useI18n, type UiLanguage } from "../i18n";
 import type { LocalOcrDownloadProgressDto, OcrResultDto } from "../types";
 import { copyImageReliable, copyTextReliable } from "../utils/clipboard";
+import { createLightboxBackdropGesture, LIGHTBOX_DRAG_THRESHOLD } from "../utils/lightboxBackdrop";
 import {
   LIGHTBOX_OCR_AUTO_SCAN_DEBOUNCE_MS,
   extractImageElementRgba,
@@ -47,6 +50,7 @@ import {
   normalizeMediaRequestUrl,
 } from "../utils/mediaCache";
 import { isImeComposingEvent } from "../utils/searchNormalize";
+import { OcrTranslationPanel } from "./OcrTranslationPanel";
 import { RelayImage, RelayVideo } from "./RelayImage";
 
 const BLOB_CONVERT_ERRORS: Record<
@@ -170,6 +174,8 @@ export function MediaLightbox({
   const [rotation, setRotation] = useState(0);
   const [copied, setCopied] = useState(false);
   const [textCopied, setTextCopied] = useState(false);
+  const [selectedText, setSelectedText] = useState("");
+  const [backdrop] = useState(createLightboxBackdropGesture);
   const [saving, setSaving] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; selectedText: string } | null>(null);
   const [localViInstalled, setLocalViInstalled] = useState(false);
@@ -186,6 +192,7 @@ export function MediaLightbox({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const ocrOverlayRef = useRef<SVGSVGElement | null>(null);
   const ocrReqSeqRef = useRef(0);
+  const ocrStartedRef = useRef(false);
   const selectingTextRef = useRef(false);
   const textCopiedTimerRef = useRef<number | null>(null);
   const filmstripRef = useRef<HTMLDivElement | null>(null);
@@ -212,7 +219,9 @@ export function MediaLightbox({
   const current = valid ? items[activeIndex] : null;
   const isVideoItem = current?.kind === "video";
   const normalizedUrl = current ? normalizeMediaRequestUrl(current.url) : "";
-  const activeImageKey = current && !isVideoItem ? `${current.msgId ?? ""}|${normalizedUrl}` : "";
+  const activeImageKey = current && !isVideoItem ? `${current.threadId ?? ""}|${current.msgId ?? ""}|${normalizedUrl}` : "";
+  const translation = useOcrTranslation(`${activeIndex}|${activeImageKey}`, isLocked || !valid || isVideoItem);
+  const { isOpen: translationOpen, close: closeTranslation } = translation;
   const hasPrev = valid && activeIndex > 0;
   const hasNext = valid && activeIndex < items.length - 1;
   const ocrBoxes = useMemo(() => sanitizeOcrOverlayBoxes(ocrResult?.boxes), [ocrResult]);
@@ -243,17 +252,20 @@ export function MediaLightbox({
   );
 
   const runLightboxOcr = useCallback(
-    async (forceRun: boolean) => {
-      if (!activeImageKey || isVideoItem) return;
+    async (forceRun: boolean, onReady?: (result: OcrResultDto) => void) => {
+      if (!activeImageKey || isVideoItem || isLocked) return;
       const cached = sharedLightboxOcrCache.get(activeImageKey);
       if (cached) {
         setOcrResult(cached);
         setOcrScanning(false);
+        onReady?.(cached);
         return;
       }
       const imgEl = stageRef.current?.querySelector("img");
       if (!imgEl || !imgEl.complete || imgEl.naturalWidth === 0) return;
       const reqSeq = ++ocrReqSeqRef.current;
+      ocrStartedRef.current = true;
+      setOcrScanning(true);
       let extracted: { width: number; height: number; rgba: Uint8Array } | null = null;
       try {
         extracted = extractImageElementRgba(imgEl);
@@ -272,9 +284,13 @@ export function MediaLightbox({
           extracted = null;
         }
       }
-      if (!extracted || ocrReqSeqRef.current !== reqSeq) return;
+      if (ocrReqSeqRef.current !== reqSeq) return;
+      if (!extracted) {
+        setOcrScanning(false);
+        if (forceRun) onNotify?.(t("captureOcrEmpty"));
+        return;
+      }
 
-      setOcrScanning(true);
       try {
         const res = await bridge.captureOcrRgba(
           extracted.width,
@@ -289,6 +305,7 @@ export function MediaLightbox({
         if (res.local_vi_installed) {
           setLocalViInstalled(true);
         }
+        onReady?.(res);
       } catch (err) {
         if (ocrReqSeqRef.current !== reqSeq) return;
         if (forceRun) {
@@ -300,7 +317,7 @@ export function MediaLightbox({
         }
       }
     },
-    [activeImageKey, isVideoItem, lang, onNotify],
+    [activeImageKey, isVideoItem, isLocked, lang, onNotify, t],
   );
 
   const getMetrics = useCallback(() => {
@@ -358,12 +375,15 @@ export function MediaLightbox({
   useLayoutEffect(() => {
     videoRef.current = null;
     ocrReqSeqRef.current += 1;
+    ocrStartedRef.current = false;
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setDragging(false);
     dragRef.current.active = false;
     suppressClickRef.current = false;
     selectingTextRef.current = false;
+    backdrop.cancel();
+    setSelectedText("");
     setRotation(0);
     setCopied(false);
     setTextCopied(false);
@@ -380,18 +400,22 @@ export function MediaLightbox({
       ocrReqSeqRef.current += 1;
       videoRef.current = null;
     };
-  }, [activeIndex, current?.url, activeImageKey]);
+  }, [activeIndex, current?.url, activeImageKey, backdrop]);
 
   useLayoutEffect(() => {
     if (!isLocked) return;
+    setSelectedText("");
+    setContextMenu(null);
+    backdrop.cancel();
     ocrReqSeqRef.current += 1;
+    ocrStartedRef.current = false;
     setOcrScanning(false);
     if (videoRef.current && !videoRef.current.paused) {
       try {
         videoRef.current.pause();
       } catch {}
     }
-  }, [isLocked]);
+  }, [isLocked, backdrop]);
 
   useEffect(() => {
     if (!valid || isLocked || isVideoItem || !isTauri()) return;
@@ -438,6 +462,7 @@ export function MediaLightbox({
       !shouldAutoScanLightboxImage({
         isVideo: isVideoItem,
         imageLoaded: imageReadyKey === activeImageKey,
+        scanStarted: ocrStartedRef.current,
         localViInstalled,
         textLayerEnabled,
       })
@@ -469,18 +494,33 @@ export function MediaLightbox({
   ]);
 
   useEffect(() => {
-    if (!valid) return;
-    const onPointerUpGlobal = () => {
+    if (!valid || isVideoItem || isLocked) return;
+    const updateSelection = () => {
+      if (!selectingTextRef.current) {
+        setSelectedText(extractSelectedTextInsideContainer(ocrOverlayRef.current));
+      }
+    };
+    const finishSelection = () => {
       if (!selectingTextRef.current) return;
       selectingTextRef.current = false;
       suppressClickRef.current = true;
-      window.setTimeout(() => {
-        suppressClickRef.current = false;
-      }, 90);
+      updateSelection();
     };
-    window.addEventListener("pointerup", onPointerUpGlobal, true);
-    return () => window.removeEventListener("pointerup", onPointerUpGlobal, true);
-  }, [valid]);
+    const cancel = () => {
+      backdrop.cancel();
+      finishSelection();
+    };
+    document.addEventListener("selectionchange", updateSelection);
+    window.addEventListener("pointerup", finishSelection, true);
+    window.addEventListener("pointercancel", cancel, true);
+    window.addEventListener("blur", cancel);
+    return () => {
+      document.removeEventListener("selectionchange", updateSelection);
+      window.removeEventListener("pointerup", finishSelection, true);
+      window.removeEventListener("pointercancel", cancel, true);
+      window.removeEventListener("blur", cancel);
+    };
+  }, [valid, isVideoItem, isLocked, backdrop]);
 
   useEffect(() => {
     return () => {
@@ -518,7 +558,7 @@ export function MediaLightbox({
       if (!drag.active || e.pointerId !== drag.pointerId) return;
       const dx = e.clientX - drag.startX;
       const dy = e.clientY - drag.startY;
-      if (!drag.moved && Math.hypot(dx, dy) > 4) {
+      if (!drag.moved && Math.hypot(dx, dy) > LIGHTBOX_DRAG_THRESHOLD) {
         drag.moved = true;
       }
       const { stageW, stageH, imgW, imgH } = getMetrics();
@@ -539,12 +579,7 @@ export function MediaLightbox({
       const drag = dragRef.current;
       if (!drag.active) return;
       if (typeof pointerId === "number" && pointerId !== drag.pointerId) return;
-      if (drag.moved) {
-        suppressClickRef.current = true;
-        window.setTimeout(() => {
-          suppressClickRef.current = false;
-        }, 50);
-      }
+      if (drag.moved) suppressClickRef.current = true;
       drag.active = false;
       setDragging(false);
     };
@@ -585,11 +620,32 @@ export function MediaLightbox({
     }
   }, [canCopyImage, copied, normalizedUrl, onNotify]);
 
+  const clearSelection = useCallback(() => {
+    if (extractSelectedTextInsideContainer(ocrOverlayRef.current)) {
+      window.getSelection()?.removeAllRanges();
+    }
+    setSelectedText("");
+  }, []);
+
+  const dismissLayer = useCallback((hadSelection = false) => {
+    if (translationOpen) closeTranslation();
+    else if (contextMenu) setContextMenu(null);
+    else if (hadSelection || extractSelectedTextInsideContainer(ocrOverlayRef.current)) clearSelection();
+    else onClose();
+  }, [translationOpen, closeTranslation, contextMenu, clearSelection, onClose]);
+
   useEffect(() => {
     if (!valid || isLocked) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isImeComposingEvent(e)) return;
       if (document.querySelector("[data-teza-download-dialog]")) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) dismissLayer();
+        return;
+      }
+      if (translationOpen) return;
       const videoActive = isVideoItem || document.activeElement?.tagName === "VIDEO";
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "c" && !videoActive) {
         const selected = extractSelectedTextInsideContainer(ocrOverlayRef.current);
@@ -606,18 +662,7 @@ export function MediaLightbox({
           return;
         }
       }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        const selected = extractSelectedTextInsideContainer(ocrOverlayRef.current);
-        if (selected) {
-          window.getSelection?.()?.removeAllRanges();
-        } else if (contextMenu) {
-          setContextMenu(null);
-        } else {
-          onClose();
-        }
-      } else if (e.key === "ArrowLeft") {
+      if (e.key === "ArrowLeft") {
         if (videoActive && !e.shiftKey) return;
         e.preventDefault();
         e.stopPropagation();
@@ -635,7 +680,7 @@ export function MediaLightbox({
           void runLightboxOcr(true);
         } else {
           setTextLayerEnabled((prev) => !prev);
-          window.getSelection?.()?.removeAllRanges();
+          clearSelection();
         }
       } else if (!videoActive && (e.key === "+" || e.key === "=")) {
         e.preventDefault();
@@ -657,11 +702,12 @@ export function MediaLightbox({
     valid,
     isLocked,
     isVideoItem,
-    contextMenu,
+    translationOpen,
+    dismissLayer,
+    clearSelection,
     canCopyImage,
     ocrResult,
     ocrScanning,
-    onClose,
     goPrev,
     goNext,
     applyZoom,
@@ -685,6 +731,25 @@ export function MediaLightbox({
   }, [valid, activeIndex, items.length]);
 
   if (!current) return null;
+
+  const canTranslateAll = !isLocked && !imageFailed && !ocrScanning && imageReadyKey === activeImageKey;
+  const translateSelection = (text: string) => {
+    setContextMenu(null);
+    if (!isLocked && text.trim()) translation.open("selection", text);
+  };
+  const translateAll = () => {
+    setContextMenu(null);
+    if (!canTranslateAll) return;
+    const open = (result: OcrResultDto) => {
+      if (result.text.trim()) translation.open("all", result.text);
+      else onNotify?.(translation.labels.empty);
+    };
+    if (ocrResult) open(ocrResult);
+    else {
+      setTextLayerEnabled(true);
+      void runLightboxOcr(true, open);
+    }
+  };
 
   const handleSaveAs = async () => {
     if (!canExport || saving) return;
@@ -732,22 +797,20 @@ export function MediaLightbox({
           ? "flex h-screen w-screen flex-col bg-[#0b0e14]"
           : "fixed inset-0 z-[65] flex flex-col bg-black/90 backdrop-blur-sm"
       }
-      onClick={() => {
-        if (contextMenu) {
-          setContextMenu(null);
+      onClick={(e) => {
+        if (isLocked || translationOpen || document.querySelector("[data-teza-download-dialog]")) return;
+        if (isVideoItem) {
+          if (!standaloneWindow) onClose();
           return;
         }
-        if (suppressClickRef.current) {
-          suppressClickRef.current = false;
-          return;
-        }
-        if (!standaloneWindow) {
-          onClose();
+        const click = backdrop.consume();
+        if (click && e.target === stageRef.current && !suppressClickRef.current) {
+          dismissLayer(click.hadSelection);
         }
       }}
     >
       <div
-        className="flex h-14 shrink-0 items-center justify-between gap-3 px-5 text-white"
+        className="flex h-14 shrink-0 items-center justify-between gap-1 px-2 text-white md:gap-3 md:px-5"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex min-w-0 items-center gap-2.5">
@@ -759,7 +822,7 @@ export function MediaLightbox({
           <span className="truncate text-sm font-medium">{current.title}</span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1 lg:gap-1.5">
           {isVideoItem ? (
             onOpenVideoPip && (
               <button
@@ -824,7 +887,7 @@ export function MediaLightbox({
                   } else {
                     setTextLayerEnabled((prev) => !prev);
                     setHighlightOcrBoxes(false);
-                    window.getSelection?.()?.removeAllRanges();
+                    clearSelection();
                   }
                 }}
                 title={
@@ -848,10 +911,22 @@ export function MediaLightbox({
                   <ScanText className="h-4 w-4" />
                 )}
                 {ocrBoxes.length > 0 && textLayerEnabled && (
-                  <span className="hidden md:inline">
+                  <span className="hidden xl:inline">
                     {t("lightboxLiveTextFoundCount", { count: ocrBoxes.length })}
                   </span>
                 )}
+              </button>
+              <button
+                type="button"
+                data-testid="lightbox-translate-all-btn"
+                title={translation.labels.all}
+                aria-label={translation.labels.all}
+                disabled={!canTranslateAll}
+                onClick={translateAll}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-white/12 px-2 py-1.5 text-xs font-medium transition hover:bg-white/20 disabled:opacity-50"
+              >
+                <Languages className="h-4 w-4" />
+                <span className="hidden md:inline">{translation.labels.all}</span>
               </button>
               {ocrResult?.text && textLayerEnabled && (
                 <button
@@ -866,7 +941,7 @@ export function MediaLightbox({
                   ) : (
                     <FileText className="h-3.5 w-3.5" />
                   )}
-                  <span className="hidden sm:inline">{t("lightboxLiveTextCopyAllBtn")}</span>
+                  <span className="hidden lg:inline">{t("lightboxLiveTextCopyAllBtn")}</span>
                 </button>
               )}
             </>
@@ -884,7 +959,7 @@ export function MediaLightbox({
               className="inline-flex items-center gap-1.5 rounded-lg bg-white/12 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-white/20"
             >
               <CornerUpLeft className="h-4 w-4" />
-              <span className="hidden sm:inline">{t("drawerCtxJumpToMsg")}</span>
+              <span className="hidden lg:inline">{t("drawerCtxJumpToMsg")}</span>
             </button>
           )}
           {standaloneWindow && onToggleAlwaysOnTop && (
@@ -937,22 +1012,39 @@ export function MediaLightbox({
 
       <div
         ref={stageRef}
-        className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-6 select-none"
+        className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-6 select-none ${
+          translationOpen ? "lg:mr-[25rem]" : ""
+        }`}
+        onPointerMove={backdrop.move}
+        onPointerUp={backdrop.end}
+        onPointerLeave={backdrop.cancel}
         onWheel={(e) => {
-          if (isVideoItem) return;
+          if (isVideoItem || (e.target as Element).closest("[data-teza-floating-popup]")) return;
+          backdrop.cancel();
           e.stopPropagation();
           applyZoom(e.deltaY < 0 ? zoom + 0.2 : zoom - 0.2, e.clientX, e.clientY);
         }}
         onPointerDown={(e) => {
-          if (isVideoItem || e.button !== 0) return;
-          if ((e.target as HTMLElement | null)?.closest("button")) return;
-          if ((e.target as Element | null)?.closest('[data-ocr-text-box="true"]')) {
-            selectingTextRef.current = true;
+          if (isVideoItem || isLocked || translationOpen) return;
+          const target = e.target as Element;
+          const hadSelection = !!extractSelectedTextInsideContainer(ocrOverlayRef.current);
+          backdrop.begin(e, hadSelection);
+          if (e.button === 2 && hadSelection) e.preventDefault();
+          if (!e.isPrimary || e.button !== 0) return;
+          suppressClickRef.current = false;
+          if (target.closest("button, [data-teza-floating-popup]")) return;
+          if (contextMenu) {
+            e.preventDefault();
             return;
           }
+          if (target.closest('[data-ocr-text-box="true"]')) {
+            selectingTextRef.current = true;
+            setSelectedText("");
+            return;
+          }
+          if (hadSelection) e.preventDefault();
           if (zoom <= 1) return;
           e.preventDefault();
-          suppressClickRef.current = false;
           dragRef.current = {
             active: true,
             pointerId: e.pointerId,
@@ -1015,20 +1107,23 @@ export function MediaLightbox({
           </div>
         ) : (
           <div
+            key={`${activeIndex}|${activeImageKey}`}
             style={{
-              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom}) rotate(${rotation}deg)`,
+              transform: translationOpen
+                ? `rotate(${rotation}deg)`
+                : `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom}) rotate(${rotation}deg)`,
             }}
             className={`relative inline-block leading-none ${
-              dragging ? "" : "transition-transform duration-150"
+              dragging || translationOpen ? "" : "transition-transform duration-150"
             }`}
             onContextMenu={(e) => {
-              if (!canExport) return;
+              if (isLocked || translationOpen || imageFailed) return;
               e.preventDefault();
               e.stopPropagation();
               const sel = extractSelectedTextInsideContainer(ocrOverlayRef.current);
               setContextMenu({
-                x: Math.max(8, Math.min(e.clientX, window.innerWidth - 224)),
-                y: Math.max(8, Math.min(e.clientY, window.innerHeight - 176)),
+                x: Math.max(8, Math.min(e.clientX, window.innerWidth - 256)),
+                y: Math.max(8, Math.min(e.clientY, window.innerHeight - 288)),
                 selectedText: sel,
               });
             }}
@@ -1038,14 +1133,9 @@ export function MediaLightbox({
                 setContextMenu(null);
                 return;
               }
-              if (
-                (e.target as Element | null)?.closest('[data-ocr-text-box="true"]') ||
-                extractSelectedTextInsideContainer(ocrOverlayRef.current)
-              ) {
-                return;
-              }
-              if (suppressClickRef.current) {
-                suppressClickRef.current = false;
+              if ((e.target as Element).closest('[data-ocr-text-box="true"]') || suppressClickRef.current) return;
+              if (extractSelectedTextInsideContainer(ocrOverlayRef.current)) {
+                clearSelection();
                 return;
               }
               if (zoom > 1) {
@@ -1092,7 +1182,9 @@ export function MediaLightbox({
                 }}
                 className={`block max-h-[calc(100vh-11rem)] max-w-[calc(100vw-4rem)] h-auto w-auto rounded-lg shadow-2xl select-none ${
                   zoom > 1 ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"
-                }`}
+                } ${translationOpen ? (rotation % 180 === 0
+                  ? "lg:max-w-[calc(100vw-29rem)]"
+                  : "lg:max-h-[calc(100vw-29rem)] lg:max-w-[calc(100vh-11rem)]") : ""}`}
               />
             )}
             {textLayerEnabled &&
@@ -1145,6 +1237,38 @@ export function MediaLightbox({
           </div>
         )}
 
+        {selectedText && textLayerEnabled && !isLocked && !contextMenu && !translationOpen && (
+          <div
+            data-teza-floating-popup="true"
+            data-testid="lightbox-selection-actions"
+            className="absolute bottom-4 z-20 flex items-center gap-1 rounded-xl border p-1 text-[13px] shadow-xl"
+            style={{ background: "var(--bg-panel-solid)", color: "var(--text-primary)", borderColor: "var(--border-subtle)" }}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 font-medium hover:brightness-110"
+              style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+              onClick={() => translateSelection(selectedText)}
+            >
+              <Languages className="h-4 w-4" />
+              {translation.labels.selection}
+            </button>
+            <button
+              type="button"
+              className="hover-menu rounded-lg p-2"
+              title={t("lightboxLiveTextCopySelectedMenu")}
+              onClick={() => void copyOcrText(selectedText)}
+            >
+              {textCopied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+            </button>
+            <button type="button" className="hover-menu rounded-lg p-2" title={t("close")} onClick={clearSelection}>
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
         {textCopied && (
           <div
             role="status"
@@ -1155,20 +1279,40 @@ export function MediaLightbox({
           </div>
         )}
 
-        {contextMenu && canExport && !isVideoItem && (
+        {contextMenu && !isVideoItem && (
           <div
             data-teza-floating-popup="true"
+            onMouseDown={(e) => e.preventDefault()}
             onClick={(e) => e.stopPropagation()}
             onContextMenu={(e) => e.preventDefault()}
-            className="fixed z-[70] w-56 rounded-xl py-1 shadow-2xl"
+            className="fixed z-[70] max-h-[calc(100vh-1rem)] w-60 overflow-y-auto rounded-xl py-1 shadow-2xl"
             style={{
               left: `${contextMenu.x}px`,
               top: `${contextMenu.y}px`,
-              background: "var(--bg-sidebar)",
+              background: "var(--bg-panel-solid)",
               border: "1px solid var(--border-subtle)",
               color: "var(--text-primary)",
             }}
           >
+            {contextMenu.selectedText && (
+              <button
+                type="button"
+                onClick={() => translateSelection(contextMenu.selectedText)}
+                className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px] font-medium"
+              >
+                <Languages className="h-3.5 w-3.5" />
+                {translation.labels.selection}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={!canTranslateAll}
+              onClick={translateAll}
+              className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px] disabled:opacity-50"
+            >
+              <Languages className="h-3.5 w-3.5" />
+              {translation.labels.all}
+            </button>
             {contextMenu.selectedText && (
               <button
                 type="button"
@@ -1198,18 +1342,20 @@ export function MediaLightbox({
                 <span>{t("lightboxLiveTextCopyAllBtn")}</span>
               </button>
             )}
-            <button
-              type="button"
-              disabled={saving}
-              onClick={() => {
-                setContextMenu(null);
-                void handleSaveAs();
-              }}
-              className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px] disabled:opacity-50"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>{t("saveImageMenu")}</span>
-            </button>
+            {canExport && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => {
+                  setContextMenu(null);
+                  void handleSaveAs();
+                }}
+                className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px] disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>{t("saveImageMenu")}</span>
+              </button>
+            )}
             {canCopyImage && (
               <button
                 type="button"
@@ -1256,6 +1402,8 @@ export function MediaLightbox({
           </button>
         )}
       </div>
+
+      {translationOpen && <OcrTranslationPanel translation={translation} placement="right" />}
 
       {items.length > 1 && (
         <div

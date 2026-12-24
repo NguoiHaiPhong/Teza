@@ -101,7 +101,7 @@ export function StickerStoreModal({
       try {
         const [storeRes, personalizedRes] = await Promise.allSettled([
           bridge.stickerStoreList(forceRefresh),
-          bridge.stickerPersonalizedList(forceRefresh),
+          bridge.stickerPersonalizedList(forceRefresh, false),
         ]);
         if (seq !== loadSeqRef.current) return;
 
@@ -142,6 +142,7 @@ export function StickerStoreModal({
 
         const detailSeeds: Record<number, StickerPackDetailDto> = {};
         for (const pack of installedPacks) {
+          if (pack.stickers.length === 0) continue;
           detailSeeds[pack.category.id] = pack;
           seedStickerDetailCache(pack.stickers, { hydrated: true });
         }
@@ -262,6 +263,7 @@ export function StickerStoreModal({
         })),
       );
       for (const pack of updated.installed_packs ?? []) {
+        if (pack.stickers.length === 0) continue;
         seedStickerDetailCache(pack.stickers, { hydrated: true });
         setPackDetailsById((prev) => ({ ...prev, [pack.category.id]: pack }));
       }

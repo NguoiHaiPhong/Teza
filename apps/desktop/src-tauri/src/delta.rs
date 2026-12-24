@@ -189,6 +189,7 @@ mod tests {
                         is_hidden: false,
                         is_low_priority: false,
                         ttl_ms: 0,
+                        birthday_sdob: String::new(),
                     }),
                 },
                 CoreDeltaOp::ThreadsInvalidate,

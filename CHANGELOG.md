@@ -2,105 +2,70 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.46] - 2026-12-24
+- [Mới] **Meme Studio**: chuột phải vào tin nhắn hoặc ảnh để chế meme, thêm chữ, emoji và hiệu ứng động (GIF).
+- [Mới] **AI gợi ý lời meme và tạo, chỉnh ảnh** bằng Antigravity đã đăng nhập, không cần khóa API riêng.
+- [Mới] **Dịch chữ trong ảnh**: bôi đen một đoạn hoặc dịch toàn bộ chữ trong ảnh, ảnh chụp màn hình.
+- [Mới] **Giao diện tối Xanh than** dịu mắt, tông màu quen thuộc.
+- [Cải tiến] **Bấm ra ngoài để đóng ảnh** nhanh như Zalo.
+- [Mới] **AI soạn tin nhắn đẹp**: câu đối, lời chúc, thiệp ảnh hoặc GIF chỉ từ một câu mô tả.
+- [Mới] **Tin nhắn hẹn giờ gửi theo thẻ hội thoại**, soạn sẵn định dạng và đính kèm tệp.
+- [Mới] **Nhắc sinh nhật** kèm gợi ý thiệp chúc mừng do AI tạo.
+- [Cải tiến] **Nhãn dán mở tức thì** nhờ kho tải sẵn; **tìm tin trong hội thoại nhanh hơn**.
+- [Sửa lỗi] **Không còn gửi BUZZ nhầm** khi bấm phím: BUZZ luôn hỏi xác nhận trước khi gửi.
+- [Sửa lỗi] **Thẻ tài khoản ngân hàng hiển thị gọn**; chụp ảnh không còn gửi lặp khi mở nhiều cửa sổ.
+
 ## [0.14.45] - 2026-12-24
-
-### Gửi tệp nhanh thông minh hơn & chọn chế độ chia sẻ cho nhóm
-- **Tự chọn đường truyền tốc độ cao nhất:** Đánh giá độ trễ (RTT) ngay sau khi bắt tay để tự chuyển thẳng sang kênh **Relay E2EE đa luồng** khi đường trực tiếp qua mạng ảo/VPN có độ trễ cao, đồng thời tự nâng cấp giữa chừng từ P2P trực tiếp sang Relay E2EE ngay tại vị trí byte đang tải nếu tốc độ thực tế xuống thấp.
-- **Chọn tệp ngay trong 1 lần bấm & 3 chế độ gửi cho nhóm:** Nhấn **Gửi tệp nhanh** ở thanh soạn tin sẽ mở thẳng hộp thoại chọn tệp (trong chat 1-1 tự tạo phiên LAN hoặc P2P Internet và gửi thẻ ngay; trong nhóm cho phép chọn **P2P trực tiếp + tự động Relay**, **Chỉ mạng LAN nội bộ**, hoặc **Ưu tiên qua Relay để ẩn IP**).
-
-### Xử lý gọn tin nhắn mã hóa đầu-cuối & cải thiện Thẻ hội thoại
-- **Nhận diện đầy đủ tin nhắn mã hóa đầu-cuối (E2EE):** Hiển thị thông báo khóa gọn gàng thay cho chuỗi ký tự mã hóa khó đọc ở cả lịch sử tin chữ, media/video và dòng xem trước ngoài danh sách hội thoại.
-- **Đổi tên `Thẻ hội thoại` & tối ưu hiển thị danh sách chat:** Đổi tên thống nhất *Thư mục hội thoại* thành **Thẻ hội thoại**; hàng tiêu đề hội thoại nay dành trọn không gian cho tên hiển thị + chấm màu thẻ, còn `(Tên gốc)` và các thẻ phân loại hiển thị ở hàng phụ gọn ngay bên dưới để không bị cắt mất nội dung khi tên hoặc thẻ dài.
+- [Cải tiến] **Gửi tệp nhanh tự chọn đường truyền tốt nhất**, ổn định hơn khi dùng VPN hoặc khác mạng.
+- [Mới] **Chọn tệp gửi nhanh chỉ 1 lần bấm**; trong nhóm có thể chọn gửi nội bộ hoặc ẩn địa chỉ mạng.
+- [Sửa lỗi] **Tin nhắn mã hóa hiển thị gọn gàng**, không còn hiện chuỗi ký tự lạ.
+- [Cải tiến] **Đổi tên thành "Thẻ hội thoại"** và tách hàng phụ để tên dài, thẻ dài không bị cắt mất chữ.
 
 ## [0.14.44] - 2026-12-23
-
-### Gửi tệp nhanh qua Internet (mã hóa đầu-cuối) & giao diện gọn hơn
-- **Gửi tệp dung lượng lớn xuyên mạng Internet:** Bổ sung truyền tệp trực tiếp giữa 2 máy khác mạng (mã hóa đầu-cuối, tự ưu tiên kết nối P2P trực tiếp và tự tăng tốc đa luồng qua relay khi bị NAT đối xứng chặn), kèm thẻ tải trực tiếp trong khung chat, hiển thị tốc độ/kênh truyền, hỗ trợ mã PIN, hủy và nối tiếp khi gián đoạn.
-- **Đơn giản hóa giao diện `Gửi tệp nhanh`:** Đổi tên thống nhất từ *Chia sẻ tệp qua mạng LAN* thành **Gửi tệp nhanh**, gộp còn 2 tab duy nhất (**Gửi** | **Nhận**), tự động chọn kênh phù hợp theo trạng thái cùng mạng, gửi thẻ vào chat trong 1 lần bấm, thu gọn tùy chọn nâng cao và chuyển phần cấu hình máy chủ Relay sang **Cài đặt → Mạng & Proxy**.
-
-### Tự động chia nhỏ tin nhắn dài
-- **Gửi tin nhắn dài không còn thất bại:** Tự động chia thông minh tin nhắn vượt quá ngưỡng ký tự thành nhiều đoạn an toàn theo đoạn văn/dòng, hiển thị bộ đếm khi soạn tin dài và thêm nút chuyển nhanh thành tệp `.txt` cho văn bản rất dài.
+- [Mới] **Gửi tệp nhanh qua Internet**, hỗ trợ tệp lớn, mã PIN và nối tiếp khi gián đoạn.
+- [Cải tiến] **Giao diện Gửi tệp nhanh gọn còn 2 mục** (*Gửi* | *Nhận*), gửi thẻ vào chat trong 1 lần bấm.
+- [Mới] **Tự chia nhỏ tin nhắn dài** để không còn lỗi gửi thất bại, kèm nút chuyển nhanh thành tệp `.txt`.
 
 ## [0.14.43] - 2026-12-23
-
-### Tự động kiểm tra & thông báo phiên bản mới ổn định hơn
-- **Kiểm tra cập nhật định kỳ & tự thử lại thông minh:** Bổ sung lịch kiểm tra tự động mỗi **30 phút** khi ứng dụng chạy nền/khay hệ thống, tự kiểm tra lại khi mở cửa sổ trở lại (sau 15 phút), khi mạng kết nối lại hoặc khi lưu cấu hình Relay, kèm cơ chế tự thử lại (`2 → 5 → 15 phút`) nếu lần kiểm tra đầu lúc khởi động gặp lỗi mạng.
-- **Hiển thị thanh cập nhật trên toàn màn hình & chống cache proxy:** Đưa thanh thông báo phiên bản mới lên đầu toàn khung ứng dụng (hiển thị cả khi đang mở WebApp, Mini App, Danh bạ hoặc chế độ 1 cột), tăng thời gian chờ lên 30 giây, gắn header `no-cache` chống bản tin cũ trên proxy và ghi nhận lỗi vào nhật ký chẩn đoán cục bộ khi tester bật log.
+- [Cải tiến] **Tự động kiểm tra bản mới định kỳ** khi chạy nền và tự thử lại nếu mạng chập chờn.
+- [Cải tiến] **Thanh thông báo cập nhật hiện rõ trên mọi màn hình** kể cả khi mở Danh bạ hay Mini App.
 
 ## [0.14.42] - 2026-12-23
-
-### Dịch mặc định bằng Trợ lý AI & Đăng nhập Google 1-chạm
-- **Đặt Trợ lý AI làm công cụ dịch mặc định:** Gỡ bỏ endpoint dịch công khai không ổn định và chuyển mặc định cả dịch hội thoại lẫn dịch trước khi gửi (`Ctrl+Shift+T`) sang **Trợ lý AI** (tài khoản đã cấu hình sẵn DeepL API key vẫn được giữ nguyên).
-- **Lần đầu bấm Dịch tự nhảy sang bước đăng nhập tài khoản Google:** Khi người dùng bấm dịch hội thoại, dịch từng tin hoặc dịch trước khi gửi mà chưa bật AI hay chưa đăng nhập Google, Teza mở thẳng hộp thoại **Đăng nhập bằng Google** (tự tải Antigravity CLI nếu máy chưa có), đăng nhập xong tự bật Trợ lý AI và chạy tiếp ngay lệnh dịch mà không cần tạo tài khoản hay nhập API key DeepL.
+- [Mới] **Dịch mặc định bằng Trợ lý AI** cho cả đọc tin nhắn lẫn dịch trước khi gửi (`Ctrl+Shift+T`).
+- [Cải tiến] **Đăng nhập Google 1 chạm** ngay lần đầu bấm Dịch, không cần tạo tài khoản hay nhập khóa riêng.
 
 ## [0.14.41] - 2026-12-23
-
-### Dịch mặc định bằng Google Translate (không cần API key)
-- **Sẵn sàng dịch ngay khi cài:** Đặt **Google Translate** làm công cụ dịch mặc định cho cả dịch tin nhắn trong hội thoại lẫn khung dịch trước khi gửi (`Ctrl+Shift+T`), không cần nhập API key, hỗ trợ gom nhiều tin và hoạt động qua Corporate Relay.
-- **Tương thích cấu hình cũ & linh hoạt chuyển đổi:** Tài khoản đã cấu hình sẵn DeepL API key hoặc Trợ lý AI vẫn được giữ nguyên; người dùng vẫn có thể chọn giữa **Google**, **DeepL** và **AI** ngay trong cài đặt dịch hoặc trên thanh dịch bản nháp.
-
-### Mở thẳng "Cloud của tôi" & Sửa lỗi xóa tin nhắn
-- **Thẻ `Cloud` trên thanh điều hướng mở thẳng hội thoại Cloud của tôi:** Nhấn biểu tượng **Cloud** ở cột trái sẽ chuyển ngay vào hội thoại **Cloud của tôi** mà không làm trống hay thay đổi danh sách hội thoại đang xem.
-- **Sửa lỗi xóa tin nhắn sau khi nâng cấp:** Tự động bổ sung cột dữ liệu bị thiếu cho các cơ sở dữ liệu lịch sử cũ (từ bản `v0.14.38` trở về trước), khắc phục triệt để lỗi khi xóa tin nhắn trên phiên bản mới.
+- [Cải tiến] **Mở thẳng "Cloud của tôi"** khi bấm biểu tượng Cloud ở cột trái.
+- [Sửa lỗi] **Khắc phục lỗi xóa tin nhắn** trên lịch sử cũ sau khi nâng cấp phiên bản.
 
 ## [0.14.40] - 2026-12-23
-
-### Sửa lỗi màn hình đen trên `Teza Media Viewer`
-- **Cấp đầy đủ phân quyền cửa sổ cho `Teza Media Viewer`:** Khắc phục lỗi cửa sổ xem ảnh độc lập chỉ hiện nền đen khi đóng và mở lại ảnh tiếp theo.
-- **Tự phục hồi trạng thái & báo lỗi ảnh rõ ràng:** Tự đồng bộ lại dữ liệu khi cửa sổ hiện lại, ghi nhận lỗi vào nhật ký chẩn đoán thay vì bỏ qua im lặng, bổ sung khung phục hồi lỗi giao diện và nút **Thử lại** khi ảnh không tải được.
+- [Sửa lỗi] **Sửa lỗi màn hình đen trên `Teza Media Viewer`** khi đóng rồi mở lại ảnh khác.
+- [Cải tiến] **Thêm nút Thử lại** rõ ràng nếu ảnh tạm thời chưa tải được.
 
 ## [0.14.39] - 2026-12-22
-
-### Bảo mật & toàn vẹn dữ liệu
-- **Gia cố truyền tệp mạng LAN:** Chặn ghi tệp ngoài thư mục hợp lệ, tắt chuyển hướng tự động, ràng buộc đúng tệp/thư mục đã chọn và khóa thao tác khi ứng dụng đang khóa PIN.
-- **Bảo vệ tệp Excel chứa macro & khóa ứng dụng chặt hơn:** Giữ cảnh báo an toàn cho mọi tệp Excel có thể chứa macro (`.xls`, `.xlsm`, `.xlsb`, `.xltm`, `.xlam`), tắt lưu đệm đĩa cho luồng xem media cục bộ, ẩn Mini App nhúng & đóng popup thông báo khi khóa PIN và dừng sạch dịch vụ LAN khi đăng xuất.
-- **An toàn nhật ký & dữ liệu lịch sử:** Siết chặt lọc dữ liệu nhạy cảm trong nhật ký lỗi, đảm bảo xóa tin cũ không làm sai lệch tin xem trước hay số chưa đọc mới hơn và bảo vệ chống xung đột khi chuyển tài khoản.
-
-### Cải thiện giao diện Chat 1-1, Nhóm & Độ ổn định
-- **Thực thi quyền nhóm trên khung chat:** Hiển thị thanh khóa khi nhóm bật chế độ chỉ trưởng/phó nhóm gửi tin, ẩn nút tạo bình chọn và ghim tin theo đúng quyền.
-- **Đồng nhất Tên gợi nhớ & thao tác nhóm:** Áp dụng tên gợi nhớ xuyên suốt Album ảnh, Luồng trả lời, bộ lọc tin ghim và trích dẫn; thêm quyền xóa với mọi người trên Album ảnh cho quản trị nhóm, tự lật thanh cảm xúc khi sát mép trên, nhấn avatar nhóm để mở thông tin, bật chỉ báo cùng LAN cho nhóm và cập nhật trạng thái online theo phút.
-- **Ổn định `Teza Media Viewer`, đồng bộ ADB & CI:** Chống phát tiếng video ẩn khi đóng/mở nhanh, đồng bộ theme/cỡ chữ cho cửa sổ xem ảnh, dừng sạch luồng ADB tức thì với fallback từng tệp, hỗ trợ tên nhóm thuần số và tối ưu tốc độ build phát hành.
+- [Cải tiến] **Tăng cường bảo mật** khi gửi tệp nội bộ, mở tệp Excel và khóa ứng dụng bằng mã PIN.
+- [Cải tiến] **Đồng nhất tên gợi nhớ và quyền nhóm** trên thanh chat, Album ảnh và luồng trả lời.
+- [Sửa lỗi] **Ổn định trình xem ảnh và đồng bộ điện thoại**, hạn chế lỗi giật hoặc treo nền.
 
 ## [0.14.38] - 2026-12-22
-
-### Cửa sổ xem ảnh & video độc lập (`Teza Media Viewer`)
-- **Mở ảnh/video ở cửa sổ riêng không che khung chat:** Nhấn ảnh hoặc video sẽ mở trên cửa sổ độc lập có phóng to, xoay, bôi đen chữ trên ảnh, lưu, chuyển tiếp, duyệt album và nút **Ghim luôn trên cùng**.
-- **An toàn phiên & tùy chọn linh hoạt:** Tự động đóng sạch khi khóa PIN, đăng xuất hoặc thoát ứng dụng; hỗ trợ **Đi tới tin nhắn** mà vẫn giữ cửa sổ ảnh mở; cho phép bật/tắt trong **Cài đặt → Giao diện**.
-
-### Giao diện tin nhắn chưa đọc & sửa lỗi nhảy cuộn
-- **Tin mới chưa đọc nổi bật trên cả 5 chủ đề màu:** Nâng cấp thanh phân cách tin chưa đọc toàn chiều rộng, nút cuộn xuống hiện số tin mới và làm rõ dòng hội thoại chưa đọc ở thanh bên.
-- **Sửa triệt để lỗi nhảy cuộn khi chuyển hội thoại:** Chốt chính xác trạng thái đã đọc khi cuộn tới tin cuối, chống ghi đè ngược số chưa đọc từ các lượt đồng bộ nền và giữ ổn định vị trí cuộn khi ảnh tải xong.
+- [Mới] **Cửa sổ xem ảnh/video riêng (`Teza Media Viewer`)** có phóng to, xoay, chọn chữ trên ảnh và ghim nổi.
+- [Cải tiến] **Tin nhắn chưa đọc dễ nhận biết hơn** trên tất cả chủ đề màu.
+- [Sửa lỗi] **Sửa lỗi nhảy ngược lên trên** sau khi đã đọc tin rồi chuyển qua hội thoại khác.
 
 ## [0.14.37] - 2026-12-22
-
-### Giao diện Cài đặt gọn gàng & Lịch sử phiên bản ngoại tuyến
-- **Tái bố cục Cài đặt theo 4 nhóm & thanh `SubTabBar`:** Tách riêng *Bảo mật & Khóa*, *Phím tắt* và *Đồng bộ & Sao lưu*; chia gọn các mục dài bằng thanh sub-tab ngang cố định và tự nhảy đúng mục khi tìm kiếm (`Ctrl+F`).
-- **Trình xem Lịch sử phiên bản ngoại tuyến:** Cho phép xem và lọc nhanh ghi chú mọi phiên bản ngay trong **Cài đặt → Hệ thống → Lịch sử phiên bản** không cần Internet; tự hiện bảng **Có gì mới** 1 lần kể cả khi nâng cấp thủ công.
-
-### Tăng tốc đồng bộ ADB USB & hiển thị hồ sơ cá nhân
-- **Tăng tốc đồng bộ Android qua USB (8 luồng) & bỏ giới hạn quét lịch sử:** Tận dụng băng thông USB tốc độ cao (4 luồng qua Wi-Fi ADB) và hỗ trợ quét lịch sử media không giới hạn.
-- **Hiển thị ngay thông tin tại "Hồ sơ cá nhân":** Cập nhật lập tức tên và ảnh đại diện sau khi đăng nhập QR hoặc mở lại ứng dụng.
+- [Cải tiến] **Sắp xếp lại Cài đặt gọn gàng theo nhóm** kèm thanh chuyển mục ngang (`SubTabBar`) dễ tìm hơn.
+- [Mới] **Xem Lịch sử phiên bản ngoại tuyến** ngay trong Cài đặt và bảng **Có gì mới** sau khi cập nhật.
+- [Cải tiến] **Tăng tốc đồng bộ từ điện thoại qua USB** và hiển thị đúng thông tin trong **Hồ sơ cá nhân**.
 
 ## [0.14.36] - 2026-12-21
-
-### Tăng tốc đồng bộ ảnh/tệp Android qua ADB
-- **Lưu nguyên bản ảnh `.jxl` vào kho mã hóa:** Không còn phải chuyển đổi hàng loạt trong lúc đồng bộ giúp tiết kiệm thời gian và ổ cứng; ảnh vẫn xem mượt trong ứng dụng và tự chuyển sang JPEG/PNG khi lưu hoặc chuyển tiếp.
-- **Gộp ghi dữ liệu hàng loạt & chế độ kéo nhanh qua thư mục tạm (`tar`):** Giảm nghẽn ổ đĩa khi nhập hàng chục nghìn ảnh, cho phép rút cáp điện thoại sớm hơn và tự chuyển chế độ dự phòng trên thiết bị cũ.
-
-### Hộp thoại Cập nhật & Nhật ký lỗi ẩn danh (Tester)
-- **Hộp thoại Cập nhật & "Có gì mới" trực quan hơn:** Trình bày rõ ghi chú phát hành trong hộp thoại Auto-Update và tự hiện tóm tắt tính năng mới 1 lần sau khi nâng cấp.
-- **Nhật ký lỗi ẩn danh cục bộ (tắt mặc định):** Tùy chọn nâng cao trong **Cài đặt → Hệ thống** giúp tester ghi nhận sự cố cục bộ đã lọc sạch dữ liệu cá nhân, sao chép hoặc gửi báo lỗi nhanh.
+- [Cải tiến] **Đồng bộ ảnh từ điện thoại nhanh hơn nhiều lần**, giữ nguyên ảnh gốc `.jxl` tiết kiệm dung lượng.
+- [Mới] **Tự hiện tóm tắt tính năng mới** 1 lần sau khi nâng cấp ứng dụng.
+- [Mới] **Nhật ký lỗi ẩn danh cục bộ** (tắt mặc định) giúp tester gửi báo lỗi an toàn hơn.
 
 ## [0.14.35] - 2026-12-21
-
-### Chia sẻ tệp trực tiếp qua mạng nội bộ (LAN)
-- **Truyền nhận tệp tốc độ LAN không giới hạn dung lượng:** Hỗ trợ chọn nhiều tệp hoặc cả thư mục, **tải 1 chạm** giữa hai máy dùng Teza ngay trong khung chat và mã QR cho điện thoại/trình duyệt cùng Wi-Fi.
-- **Menu đính kèm đồng cấp thông minh:** Nút kẹp giấy cho phép chọn nhanh giữa đính kèm thông thường và chia sẻ qua mạng LAN (có nhãn nhận diện khi đối phương cùng mạng nội bộ).
-
-### Tự nhận diện STK, VietQR Offline & Quản lý nhóm
-- **Thẻ VietQR tức thì dưới tin nhắn chuyển khoản:** Tự nhận diện offline số tài khoản, ngân hàng, số tiền và nội dung chuyển khoản trong tin nhắn đến để dựng mã VietQR quét ngay, cho phép sửa số tiền, copy ảnh hoặc lưu PNG.
-- **Đổi tên nhóm & ảnh nhóm nhanh:** Cho phép sửa tên nhóm ngay cạnh avatar trên thanh tiêu đề hoặc đổi tên/ảnh nhóm trực tiếp tại đầu bảng thông tin hội thoại.
-- **Đồng bộ tên gợi nhớ, trả lời kèm tệp & trạng thái online:** Giữ bền tên gợi nhớ sau khi làm mới và hiển thị đồng nhất trong nhóm chung; giữ đúng trích dẫn khi trả lời kèm tệp và cập nhật trạng thái hoạt động hai chiều chính xác hơn.
+- [Mới] **Chia sẻ tệp trực tiếp trong mạng nội bộ**, gửi nhanh nhiều tệp/thư mục không giới hạn dung lượng.
+- [Mới] **Tự hiện mã VietQR** ngay dưới tin nhắn chuyển khoản để quét hoặc lưu ảnh nhanh.
+- [Cải tiến] **Đổi tên và ảnh nhóm ngay tại thanh tiêu đề**, đồng bộ tên gợi nhớ ổn định hơn.
 
 ## [0.14.34] - 2026-12-21
 

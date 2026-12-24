@@ -11,6 +11,7 @@ const defaultStickerCache = createStickerDetailCache((stickerId) =>
 
 export { hasStickerAnimMeta, type SeedStickerCacheOptions };
 
+export const clearStickerDetailCache = defaultStickerCache.clearStickerDetailCache;
 export const seedStickerDetailCache = defaultStickerCache.seedStickerDetailCache;
 export const getCachedStickerDetail = defaultStickerCache.getCachedStickerDetail;
 export const isStickerDetailHydrated = defaultStickerCache.isStickerDetailHydrated;

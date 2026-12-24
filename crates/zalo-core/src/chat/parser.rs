@@ -331,6 +331,41 @@ pub fn format_thread_preview(
     }
 }
 
+fn extract_clean_birthday_sdob(v: &Value) -> String {
+    let profile = v.get("profile");
+    let raw_sdob = pick_str(v, &["sdob", "dobStr"])
+        .or_else(|| profile.and_then(|p| pick_str(p, &["sdob", "dobStr"])))
+        .unwrap_or_default();
+    let trimmed = raw_sdob.trim();
+    let has_mask = trimmed.contains('*') || trimmed.contains('•');
+    if !trimmed.is_empty() && !has_mask {
+        if crate::chat::threads::is_valid_full_calendar_sdob(trimmed) {
+            return trimmed.to_string();
+        }
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        if parts.len() == 2 {
+            if let (Ok(d), Ok(m)) = (parts[0].trim().parse::<u32>(), parts[1].trim().parse::<u32>()) {
+                if (1..=31).contains(&d) && (1..=12).contains(&m) {
+                    return format!("{d:02}/{m:02}");
+                }
+            }
+        }
+    }
+    let dob_num = v
+        .get("dob")
+        .or_else(|| profile.and_then(|p| p.get("dob")))
+        .and_then(|dv| {
+            dv.as_i64()
+                .or_else(|| dv.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        });
+    if let Some(secs) = dob_num {
+        if let Some(formatted) = crate::chat::threads::format_dob_unix_secs_to_sdob(secs) {
+            return formatted;
+        }
+    }
+    String::new()
+}
+
 pub fn parse_friend_thread(v: &Value) -> Option<ThreadDto> {
     let id = pick_str(v, &["userId", "uid", "id", "friendId", "globalId"])?;
     let profile = v.get("profile");
@@ -352,6 +387,7 @@ pub fn parse_friend_thread(v: &Value) -> Option<ThreadDto> {
     let avatar = pick_str(v, &["avatar", "avt", "profile_avatar"])
         .map(|u| normalize_avatar_url(&u))
         .unwrap_or_default();
+    let birthday_sdob = extract_clean_birthday_sdob(v);
 
     Some(ThreadDto {
         id,
@@ -372,6 +408,7 @@ pub fn parse_friend_thread(v: &Value) -> Option<ThreadDto> {
         is_hidden: false,
         is_low_priority: false,
         ttl_ms: 0,
+        birthday_sdob,
     })
 }
 
@@ -1954,7 +1991,38 @@ fn extract_zinstant_meta(
     let summary_text = if !title.is_empty() {
         title.clone()
     } else if !message.is_empty() {
-        truncate_chars(&message, 320)
+        let lower_msg = message.to_lowercase();
+        if lower_msg.contains("tài khoản ngân hàng")
+            || lower_msg.contains("quét để chuyển khoản nhanh")
+            || lower_msg.contains("scan to transfer money")
+        {
+            let mut bank_label = String::new();
+            let mut acct_label = String::new();
+            for line in message.lines() {
+                let t = line.trim();
+                let tl = t.to_lowercase();
+                if bank_label.is_empty()
+                    && (tl.starts_with("ngân hàng ") || tl.starts_with("bank:"))
+                {
+                    bank_label = t.to_string();
+                } else if acct_label.is_empty() {
+                    let digits: String = t.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+                    if digits.len() >= 7
+                        && digits.len() <= 20
+                        && digits.chars().all(|c| c.is_ascii_digit())
+                    {
+                        acct_label = digits;
+                    }
+                }
+            }
+            if !bank_label.is_empty() && !acct_label.is_empty() {
+                format!("{bank_label} • {acct_label}")
+            } else {
+                "[Tài khoản ngân hàng]".to_string()
+            }
+        } else {
+            truncate_chars(&message, 320)
+        }
     } else {
         "[Tin nhắn OA]".to_string()
     };
@@ -2247,10 +2315,31 @@ pub fn parse_zinstant_remote_document(
 
     let plain_full = strip_html_to_plain_text(&html_clean);
     let mut blocks: Vec<String> = Vec::new();
+    let plain_lower = plain_full.to_lowercase();
+    let is_bank_card_doc = plain_lower.contains("quét để chuyển khoản nhanh")
+        || plain_lower.contains("scan to transfer money")
+        || plain_lower.contains("lưu tài khoản")
+        || plain_lower.contains("save bank account");
     for line in plain_full.lines() {
         let trimmed_line = line.trim();
         if trimmed_line.is_empty() {
             continue;
+        }
+        if is_bank_card_doc {
+            let ll = trimmed_line.to_lowercase();
+            if matches!(
+                ll.as_str(),
+                "scan to transfer money"
+                    | "press to transfer money quickly"
+                    | "transfer money"
+                    | "save bank account"
+                    | "bấm để chuyển khoản nhanh"
+                    | "quét để chuyển khoản nhanh"
+                    | "lưu tài khoản"
+                    | "chuyển khoản"
+            ) {
+                continue;
+            }
         }
         if buttons.iter().any(|b| b.title == trimmed_line) {
             continue;

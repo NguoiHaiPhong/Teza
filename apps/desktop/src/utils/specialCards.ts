@@ -7,6 +7,14 @@ import type {
   ZInstantPayload,
   ZInstantRowPayload,
 } from "../types.ts";
+import {
+  findBankByBin,
+  parseVndAmountInput,
+  sanitizeBankAccountNumber,
+  searchVietnamBanks,
+  stripViDiacriticsAscii,
+  type BankDirectoryItem,
+} from "./vietQr.ts";
 
 export const OA_LIST_PREFIX = "teza-oa:";
 export const ZINSTANT_PREFIX = "teza-zinstant:";
@@ -333,4 +341,377 @@ export function parseLocationCardPayload(
 
 export function formatLocationCoords(latitude: number, longitude: number): string {
   return `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`;
+}
+
+export interface ZInstantBankCardData {
+  bank: BankDirectoryItem | null;
+  bankBin: string;
+  bankName: string;
+  bankShortName: string;
+  bankCode: string;
+  accent: string;
+  accountNumber: string;
+  accountHolder: string;
+  amountVnd: number | null;
+  description: string;
+}
+
+const BANK_CARD_MARKER_LINES = [
+  "[tai khoan ngan hang]",
+  "tai khoan ngan hang",
+  "bank account",
+  "quet de chuyen khoan nhanh",
+  "scan to transfer money",
+  "bam de chuyen khoan nhanh",
+  "press to transfer money quickly",
+  "luu tai khoan",
+  "save bank account",
+];
+
+const BANK_CARD_BOILERPLATE_EXACT = new Set([
+  "[tai khoan ngan hang]",
+  "tai khoan ngan hang",
+  "bank account",
+  "thong tin tai khoan",
+  "quet de chuyen khoan nhanh",
+  "scan to transfer money",
+  "bam de chuyen khoan nhanh",
+  "press to transfer money quickly",
+  "chuyen khoan",
+  "transfer money",
+  "luu tai khoan",
+  "save bank account",
+  "sao chep",
+  "sao chep stk",
+  "copy",
+  "vietqr",
+  "thong bao",
+]);
+
+function foldBankCardText(raw: string): string {
+  return stripViDiacriticsAscii(raw)
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isBankCardBoilerplateLine(raw: string): boolean {
+  const folded = foldBankCardText(raw);
+  if (!folded) return true;
+  if (BANK_CARD_BOILERPLATE_EXACT.has(folded)) return true;
+  if (
+    folded.includes("quet de chuyen khoan") ||
+    folded.includes("scan to transfer money") ||
+    folded.includes("bam de chuyen khoan") ||
+    folded.includes("press to transfer money") ||
+    folded === "save bank account" ||
+    folded === "transfer money"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function readBundleString(obj: Record<string, unknown>, keys: readonly string[]): string {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string") {
+      const cleaned = cleanString(val);
+      if (cleaned) return cleaned;
+    } else if (typeof val === "number" && Number.isFinite(val)) {
+      return String(val);
+    }
+  }
+  return "";
+}
+
+function collectBundleObjects(
+  root: Record<string, unknown> | null | undefined,
+  depth = 3,
+): Record<string, unknown>[] {
+  if (!root || depth <= 0) return [];
+  const out: Record<string, unknown>[] = [root];
+  for (const key of ["data", "bank", "bankInfo", "bank_info", "account", "payload", "info"]) {
+    const child = root[key];
+    if (child && typeof child === "object" && !Array.isArray(child)) {
+      out.push(...collectBundleObjects(child as Record<string, unknown>, depth - 1));
+    } else if (typeof child === "string") {
+      const trimmed = child.trim();
+      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        try {
+          const parsed = JSON.parse(trimmed) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            out.push(...collectBundleObjects(parsed as Record<string, unknown>, depth - 1));
+          }
+        } catch {
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function pickBankFromLine(line: string): BankDirectoryItem | null {
+  const clean = cleanString(line);
+  if (!clean) return null;
+  const binExact = clean.match(/^\d{6}$/);
+  if (binExact) {
+    return findBankByBin(binExact[0]) ?? null;
+  }
+  const stripped = clean
+    .replace(/^(?:ngan\s*hang|ngân\s*hàng|bank)\s*[:\-]?\s*/i, "")
+    .trim();
+  if (!stripped) return null;
+  const direct = searchVietnamBanks(stripped);
+  if (direct.length === 1) return direct[0];
+  const folded = foldBankCardText(stripped);
+  const exact = direct.find(
+    (b) =>
+      foldBankCardText(b.shortName) === folded ||
+      foldBankCardText(b.code) === folded ||
+      foldBankCardText(b.name) === folded ||
+      (b.aliases ?? []).some((a) => foldBankCardText(a) === folded),
+  );
+  if (exact) return exact;
+  const byContainment = direct.find((b) => {
+    const sn = foldBankCardText(b.shortName);
+    return sn.length >= 4 && folded.includes(sn);
+  });
+  return byContainment ?? null;
+}
+
+function isLikelyAccountHolderLine(raw: string): boolean {
+  const trimmed = cleanString(raw);
+  if (!trimmed || trimmed.length < 3 || trimmed.length > 64) return false;
+  if (/^\d+$/.test(trimmed.replace(/\s+/g, ""))) return false;
+  if (/^https?:\/\//i.test(trimmed)) return false;
+  const folded = foldBankCardText(trimmed);
+  if (
+    folded.includes("ngan hang") ||
+    folded.includes("bank") ||
+    folded.includes("so tai khoan") ||
+    folded.includes("stk") ||
+    folded.includes("chuyen khoan") ||
+    folded.includes("transfer") ||
+    folded.includes("ma bin") ||
+    folded.includes("bin:")
+  ) {
+    return false;
+  }
+  if (!/^[A-Za-zÀ-ỹ\s'.-]+$/.test(trimmed)) return false;
+  return trimmed.includes(" ") || trimmed === trimmed.toUpperCase();
+}
+
+export function extractBankCardFromZInstant(
+  payload: ZInstantPayload | null | undefined,
+  view: MergedZInstantView | null | undefined,
+  fallbackText = "",
+): ZInstantBankCardData | null {
+  if (!payload && !view && !fallbackText.trim()) return null;
+
+  let bankBin = "";
+  let bankName = "";
+  let bankCode = "";
+  let bankShortName = "";
+  let accountNumber = "";
+  let accountHolder = "";
+  let amountVnd: number | null = null;
+  let description = "";
+  let hasStructuredBankSignal = false;
+
+  const bundleObjs = collectBundleObjects(payload?.bundle_data ?? null);
+  for (const obj of bundleObjs) {
+    const b = readBundleString(obj, ["bin", "bankBin", "bank_bin", "binCode", "napasBin"]);
+    const bn = readBundleString(obj, ["bankName", "bank_name", "bankFullName"]);
+    const bs = readBundleString(obj, ["shortName", "bankShortName", "bank_short_name"]);
+    const bc = readBundleString(obj, ["bankCode", "bank_code"]);
+    const acct = readBundleString(obj, [
+      "accountNumber",
+      "account_number",
+      "bankAccount",
+      "bank_account",
+      "acctNo",
+      "stk",
+    ]);
+    const holder = readBundleString(obj, [
+      "accountName",
+      "account_name",
+      "accountHolder",
+      "account_holder",
+      "holderName",
+    ]);
+    const amtRaw = readBundleString(obj, ["amount", "amountVnd", "amount_vnd"]);
+    const desc = readBundleString(obj, ["description", "memo", "note", "content"]);
+
+    if (b || bn || bs || acct) {
+      hasStructuredBankSignal = true;
+    }
+    if (!bankBin && /^\d{6}$/.test(b)) bankBin = b;
+    if (!bankName && bn) bankName = bn;
+    if (!bankShortName && bs) bankShortName = bs;
+    if (!bankCode && bc) bankCode = bc;
+    if (!accountNumber && acct) {
+      const sanitized = sanitizeBankAccountNumber(acct);
+      if (sanitized.length >= 6 && sanitized.replace(/\D/g, "").length >= 6) {
+        accountNumber = sanitized;
+      }
+    }
+    if (!accountHolder && holder) accountHolder = holder;
+    if (amountVnd === null && amtRaw) amountVnd = parseVndAmountInput(amtRaw);
+    if (!description && desc) description = desc;
+  }
+
+  const rawLines: string[] = [];
+  const pushTextLines = (raw: string | undefined) => {
+    if (!raw) return;
+    for (const part of raw.split(/\r?\n+/)) {
+      const c = cleanString(part);
+      if (c && !rawLines.includes(c)) rawLines.push(c);
+    }
+  };
+  pushTextLines(view?.title);
+  for (const p of view?.paragraphs ?? []) pushTextLines(p);
+  for (const r of view?.rows ?? []) {
+    pushTextLines(`${r.label}: ${r.value}`);
+    const lf = foldBankCardText(r.label);
+    if (!bankBin && (lf.includes("bin") || lf.includes("ma ngan hang"))) {
+      const m = r.value.match(/\b(\d{6})\b/);
+      if (m) bankBin = m[1];
+    }
+    if (!bankName && (lf.includes("ngan hang") || lf === "bank")) {
+      bankName = cleanString(r.value);
+    }
+    if (!accountNumber && (lf.includes("stk") || lf.includes("tai khoan") || lf.includes("account"))) {
+      const sanitized = sanitizeBankAccountNumber(r.value);
+      if (sanitized.length >= 6 && sanitized.replace(/\D/g, "").length >= 6) {
+        accountNumber = sanitized;
+      }
+    }
+    if (!accountHolder && (lf.includes("chu tk") || lf.includes("chu tai khoan") || lf.includes("holder"))) {
+      accountHolder = cleanString(r.value);
+    }
+  }
+  for (const blk of payload?.blocks ?? []) pushTextLines(blk);
+  pushTextLines(payload?.message);
+  pushTextLines(fallbackText);
+
+  const templateIdLower = (payload?.template_id || "").toLowerCase();
+  const hasLineSignal = rawLines.some((line) => {
+    const folded = foldBankCardText(line);
+    return BANK_CARD_MARKER_LINES.some((marker) => folded.includes(marker));
+  });
+  const hasTemplateSignal = templateIdLower.includes("bank") || templateIdLower.includes("vietqr");
+
+  if (!hasStructuredBankSignal && !hasLineSignal && !hasTemplateSignal) {
+    return null;
+  }
+
+  let matchedBank: BankDirectoryItem | null = bankBin ? (findBankByBin(bankBin) ?? null) : null;
+  const candidateHolders: string[] = [];
+
+  for (const line of rawLines) {
+    if (isBankCardBoilerplateLine(line)) continue;
+    const strippedLine = line.replace(/^[•\-*]\s*/, "").trim();
+    const folded = foldBankCardText(strippedLine);
+
+    if (/^\d{6}$/.test(strippedLine)) {
+      const byBin = findBankByBin(strippedLine);
+      if (byBin) {
+        if (!bankBin) bankBin = strippedLine;
+        if (!matchedBank) matchedBank = byBin;
+        continue;
+      }
+    }
+
+    if (
+      folded.startsWith("ngan hang ") ||
+      folded.startsWith("ngan hang:") ||
+      folded.startsWith("bank:")
+    ) {
+      const after = strippedLine
+        .replace(/^(?:ngan\s*hang|ngân\s*hàng|bank)\s*[:\-]?\s*/i, "")
+        .trim();
+      if (after && !bankName) bankName = after;
+      const found = pickBankFromLine(after);
+      if (found && !matchedBank) matchedBank = found;
+      continue;
+    }
+
+    const pureDigits = strippedLine.replace(/[\s\-_.]+/g, "");
+    if (/^\d{7,20}$/.test(pureDigits) && pureDigits !== bankBin) {
+      if (!accountNumber) accountNumber = pureDigits;
+      continue;
+    }
+
+    const labelAcct = strippedLine.match(
+      /^(?:stk|so\s*tk|so\s*tai\s*khoan|số\s*tài\s*khoản|account(?:\s*no|\s*number)?|acct)\s*[:=\-#]?\s*([A-Za-z0-9\s\-_.]{6,28})$/i,
+    );
+    if (labelAcct) {
+      const cleaned = sanitizeBankAccountNumber(labelAcct[1]);
+      if (cleaned.length >= 6 && cleaned.replace(/\D/g, "").length >= 6 && cleaned !== bankBin) {
+        if (!accountNumber) accountNumber = cleaned;
+        continue;
+      }
+    }
+
+    const labelHolder = strippedLine.match(
+      /^(?:chu\s*tk|chủ\s*tk|chu\s*tai\s*khoan|chủ\s*tài\s*khoản|account\s*holder|holder)\s*[:=\-]?\s*(.+)$/i,
+    );
+    if (labelHolder) {
+      const h = cleanString(labelHolder[1]);
+      if (h && !accountHolder) accountHolder = h;
+      continue;
+    }
+
+    const maybeBank = pickBankFromLine(strippedLine);
+    if (maybeBank) {
+      if (!matchedBank) matchedBank = maybeBank;
+      if (!bankName) bankName = maybeBank.shortName;
+      continue;
+    }
+
+    if (isLikelyAccountHolderLine(strippedLine)) {
+      candidateHolders.push(strippedLine);
+    }
+  }
+
+  if (!accountHolder && candidateHolders.length > 0) {
+    const first = candidateHolders[0];
+    if (first.length <= 42) {
+      accountHolder = first;
+    }
+  }
+
+  if (!matchedBank && bankName) {
+    matchedBank = pickBankFromLine(bankName);
+  }
+  if (!bankBin && matchedBank) {
+    bankBin = matchedBank.bin;
+  }
+  if (!bankName && matchedBank) {
+    bankName = `Ngân hàng ${matchedBank.shortName}`;
+  }
+  if (!bankShortName) {
+    bankShortName = matchedBank?.shortName || bankName;
+  }
+  if (!bankCode) {
+    bankCode = matchedBank?.code || "";
+  }
+
+  if ((!bankBin && !bankName) || !accountNumber) {
+    return null;
+  }
+
+  return {
+    bank: matchedBank,
+    bankBin,
+    bankName: bankName || bankShortName,
+    bankShortName,
+    bankCode,
+    accent: matchedBank?.accent || "#0068ff",
+    accountNumber,
+    accountHolder,
+    amountVnd,
+    description,
+  };
 }

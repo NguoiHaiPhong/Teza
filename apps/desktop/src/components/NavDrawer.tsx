@@ -25,6 +25,7 @@ import {
 import { useI18n } from "../i18n";
 import type { AccountProfile, AppUpdateInfo, ConnectionStatus, ThemeMode } from "../types";
 import { isImeComposingEvent } from "../utils/searchNormalize";
+import { THEMES } from "../utils/theme";
 import type { SettingsTab } from "./SettingsModal";
 import { ThreadAvatar } from "./ThreadAvatar";
 
@@ -201,14 +202,6 @@ export function NavDrawer({
   }, [open, isLocked, confirmLogout, onClose]);
 
   if (!open) return null;
-
-  const themeLabels: Record<ThemeMode, string> = {
-    triforce: t("themeObsidianGold"),
-    "night-blue": t("themeNightBlue"),
-    dark: t("themeDarkViolet"),
-    light: t("themeLight"),
-    "zalo-light": t("themeZaloLight"),
-  };
 
   const statusText =
     connStatus === "connected"
@@ -617,7 +610,7 @@ export function NavDrawer({
             className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
           >
             <span className="flex min-w-0 items-center gap-3">
-              {theme === "light" ? (
+              {THEMES[theme].mode === "light" ? (
                 <Sun className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               ) : (
                 <Moon className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
@@ -628,7 +621,7 @@ export function NavDrawer({
               className="shrink-0 whitespace-nowrap rounded-lg px-2 py-0.5 text-[11px]"
               style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
             >
-              {themeLabels[theme]}
+              {t(THEMES[theme].labelKey)}
             </span>
           </button>
 
