@@ -2,6 +2,16 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.45] - 2026-12-24
+
+### Gửi tệp nhanh thông minh hơn & chọn chế độ chia sẻ cho nhóm
+- **Tự chọn đường truyền tốc độ cao nhất:** Đánh giá độ trễ (RTT) ngay sau khi bắt tay để tự chuyển thẳng sang kênh **Relay E2EE đa luồng** khi đường trực tiếp qua mạng ảo/VPN có độ trễ cao, đồng thời tự nâng cấp giữa chừng từ P2P trực tiếp sang Relay E2EE ngay tại vị trí byte đang tải nếu tốc độ thực tế xuống thấp.
+- **Chọn tệp ngay trong 1 lần bấm & 3 chế độ gửi cho nhóm:** Nhấn **Gửi tệp nhanh** ở thanh soạn tin sẽ mở thẳng hộp thoại chọn tệp (trong chat 1-1 tự tạo phiên LAN hoặc P2P Internet và gửi thẻ ngay; trong nhóm cho phép chọn **P2P trực tiếp + tự động Relay**, **Chỉ mạng LAN nội bộ**, hoặc **Ưu tiên qua Relay để ẩn IP**).
+
+### Xử lý gọn tin nhắn mã hóa đầu-cuối & cải thiện Thẻ hội thoại
+- **Nhận diện đầy đủ tin nhắn mã hóa đầu-cuối (E2EE):** Hiển thị thông báo khóa gọn gàng thay cho chuỗi ký tự mã hóa khó đọc ở cả lịch sử tin chữ, media/video và dòng xem trước ngoài danh sách hội thoại.
+- **Đổi tên `Thẻ hội thoại` & tối ưu hiển thị danh sách chat:** Đổi tên thống nhất *Thư mục hội thoại* thành **Thẻ hội thoại**; hàng tiêu đề hội thoại nay dành trọn không gian cho tên hiển thị + chấm màu thẻ, còn `(Tên gốc)` và các thẻ phân loại hiển thị ở hàng phụ gọn ngay bên dưới để không bị cắt mất nội dung khi tên hoặc thẻ dài.
+
 ## [0.14.44] - 2026-12-23
 
 ### Gửi tệp nhanh qua Internet (mã hóa đầu-cuối) & giao diện gọn hơn

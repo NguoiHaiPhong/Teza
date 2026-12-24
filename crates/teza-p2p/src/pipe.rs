@@ -34,6 +34,8 @@ pub struct PipeRelayEndpoint {
 pub struct PipeFileSpec {
     pub file_id: u32,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub start_offset: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,10 +214,10 @@ fn build_work_chunks(files: &[PipeFileSpec], chunk_bytes: u64) -> Vec<WorkChunk>
     let step = chunk_bytes.clamp(256 * 1024, 16 * 1024 * 1024);
     let mut out = Vec::new();
     for f in files {
-        if f.size_bytes == 0 {
+        let mut offset = f.start_offset.min(f.size_bytes);
+        if offset >= f.size_bytes {
             continue;
         }
-        let mut offset = 0u64;
         while offset < f.size_bytes {
             let len = step.min(f.size_bytes - offset);
             out.push(WorkChunk {
@@ -389,18 +391,30 @@ where
     let mut sizes_map: HashMap<u32, u64> = HashMap::new();
     let mut expected_total = 0u64;
     let mut created_parts: Vec<PathBuf> = Vec::with_capacity(spec.files.len());
+    let mut preexisting_offsets: Vec<(PathBuf, u64)> = Vec::new();
     for f in &spec.files {
+        let start = f.start_offset.min(f.size_bytes);
         sizes_map.insert(f.file_id, f.size_bytes);
-        expected_total = expected_total.saturating_add(f.size_bytes);
+        expected_total = expected_total.saturating_add(f.size_bytes.saturating_sub(start));
         let p = part_paths
             .get(&f.file_id)
             .ok_or_else(|| anyhow!("Missing output part path for file_id {}", f.file_id))?;
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let pre = std::fs::File::create(p)?;
-        pre.set_len(f.size_bytes)?;
-        created_parts.push(p.clone());
+        if start == 0 {
+            let pre = std::fs::File::create(p)?;
+            pre.set_len(f.size_bytes)?;
+            created_parts.push(p.clone());
+        } else {
+            let pre = std::fs::OpenOptions::new().read(true).write(true).open(p)?;
+            let cur_len = pre.metadata()?.len();
+            if cur_len < start {
+                bail!("Existing partial file shorter than start_offset {start} ({cur_len})");
+            }
+            pre.set_len(f.size_bytes)?;
+            preexisting_offsets.push((p.clone(), start));
+        }
     }
     if expected_total == 0 {
         return Ok(0);
@@ -540,6 +554,11 @@ where
         for p in &created_parts {
             let _ = std::fs::remove_file(p);
         }
+        for (p, orig_len) in &preexisting_offsets {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(p) {
+                let _ = f.set_len(*orig_len);
+            }
+        }
         return Err(err);
     }
     let final_done = bytes_done.load(Ordering::Acquire);
@@ -549,7 +568,42 @@ where
         for p in &created_parts {
             let _ = std::fs::remove_file(p);
         }
+        for (p, orig_len) in &preexisting_offsets {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(p) {
+                let _ = f.set_len(*orig_len);
+            }
+        }
         bail!("Pipe transfer incomplete: expected {expected_total} bytes, got {final_done}");
     }
     Ok(final_done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_work_chunks_respects_start_offset() {
+        let files = vec![
+            PipeFileSpec {
+                file_id: 1,
+                size_bytes: 10 * 1024 * 1024,
+                start_offset: 3 * 1024 * 1024,
+            },
+            PipeFileSpec {
+                file_id: 2,
+                size_bytes: 1024,
+                start_offset: 1024,
+            },
+        ];
+        let chunks = build_work_chunks(&files, 2 * 1024 * 1024);
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(chunks[0].file_id, 1);
+        assert_eq!(chunks[0].offset, 3 * 1024 * 1024);
+        assert_eq!(chunks[0].len, 2 * 1024 * 1024);
+        assert_eq!(chunks[3].offset, 9 * 1024 * 1024);
+        assert_eq!(chunks[3].len, 1024 * 1024);
+        let covered: u64 = chunks.iter().map(|c| c.len).sum();
+        assert_eq!(covered, 7 * 1024 * 1024);
+    }
 }

@@ -176,6 +176,8 @@ pub struct P2pCreateSendInput {
     pub ttl_secs: Option<u64>,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub force_relay_pipe: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,12 +378,13 @@ impl InternetP2pManager {
                 ttl_secs,
                 network: EndpointNetworkConfig {
                     relay: RelayPreference::Custom(relay_cfg.relay_url.clone()),
-                    force_relay: false,
+                    force_relay: input.force_relay_pipe,
                     bind_ip: None,
                     online_timeout: Duration::from_secs(12),
                 },
                 pipe_relay,
                 pipe_auth_token: pipe_token,
+                force_relay_pipe: input.force_relay_pipe,
             },
         )
         .await

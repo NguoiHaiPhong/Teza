@@ -111,6 +111,8 @@ import {
   trimBoundedMap,
 } from "./utils/memoryCaps";
 import { extFromMime } from "./utils/clipboardParse";
+import { buildInternetP2pChatMessage } from "./utils/internetP2pCard";
+import { buildLanShareChatMessage } from "./utils/lanShareCard";
 import { buildOptimisticQuoteRef } from "./utils/quoteDisplay";
 import { getQuickMessageImageUrl } from "./utils/quickMessages";
 import { formatTtlLabel } from "./utils/ttl";
@@ -982,6 +984,7 @@ export default function App({
   const [sendBankAccountOpen, setSendBankAccountOpen] = useState(false);
   const [lanShareModalOpen, setLanShareModalOpen] = useState(false);
   const [lanShareInitialMode, setLanShareInitialMode] = useState<"send" | "receive">("send");
+  const [lanShareInitialPaths, setLanShareInitialPaths] = useState<string[]>([]);
   const [lanShareActiveCount, setLanShareActiveCount] = useState(0);
   const [quickVietQrTransfer, setQuickVietQrTransfer] = useState<DetectedBankTransfer | null>(null);
   const [createPollOpen, setCreatePollOpen] = useState(false);
@@ -3486,6 +3489,7 @@ export default function App({
     setLocalBackupModalState({ open: false, tab: "export" });
     setPhoneSyncModalOpen(false);
     setLanShareModalOpen(false);
+    setLanShareInitialPaths([]);
     setQuickVietQrTransfer(null);
     setPhoneSyncPostLoginBanner(false);
     setPhoneSyncStatus(null);
@@ -13730,6 +13734,66 @@ export default function App({
     return false;
   }, [activeThread, activeThreadDetails?.members, groupMembersCache, getTezaPeerStatus]);
 
+  const handleQuickShareFromComposer = useCallback(async () => {
+    if (effectiveLocked || !activeThread) return;
+    const targetThread = activeThread;
+    const targetHasLanPeer = activeThreadHasLanPeer;
+    let picked: string[] = [];
+    try {
+      picked = await bridge.lanSharePickFiles();
+    } catch (err) {
+      setToastError(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    if (!picked.length) return;
+    if (targetThread.kind === "direct") {
+      try {
+        if (targetHasLanPeer) {
+          const sess = await bridge.lanShareCreateSend({
+            paths: picked,
+            ttl_secs: 1800,
+          });
+          const cardText = buildLanShareChatMessage({
+            title: sess.title,
+            totalFiles: sess.total_files,
+            totalBytes: sess.total_bytes,
+            url: sess.url,
+            hasPin: sess.has_pin,
+          });
+          const sent = await sendTextInternal(targetThread.id, cardText, null);
+          if (sent === false) {
+            throw new Error(t("sendFailedPrefix"));
+          }
+        } else {
+          const sess = await bridge.p2pCreateSend({
+            paths: picked,
+            ttl_secs: 1800,
+          });
+          const cardText = buildInternetP2pChatMessage({
+            title: sess.title,
+            totalFiles: sess.total_files,
+            totalBytes: sess.total_bytes,
+            ticket: sess.ticket,
+            hasPin: sess.has_pin,
+          });
+          const sent = await sendTextInternal(targetThread.id, cardText, null);
+          if (sent === false) {
+            throw new Error(t("sendFailedPrefix"));
+          }
+        }
+      } catch (err) {
+        setToastError(err instanceof Error ? err.message : String(err));
+        setLanShareInitialPaths(picked);
+        setLanShareInitialMode("send");
+        setLanShareModalOpen(true);
+      }
+      return;
+    }
+    setLanShareInitialPaths(picked);
+    setLanShareInitialMode("send");
+    setLanShareModalOpen(true);
+  }, [activeThread, activeThreadHasLanPeer, effectiveLocked, sendTextInternal, t]);
+
   const canQuickEditActiveGroupInfo = useMemo(() => {
     if (!activeThread || activeThread.kind !== "group" || !activeThreadDetails || effectiveLocked) {
       return false;
@@ -16969,6 +17033,7 @@ export default function App({
           )}
           phoneSyncHasFastKey={Boolean(phoneSyncStatus?.has_temp_key && !phoneSyncStatus?.active)}
           onOpenLanShare={() => {
+            setLanShareInitialPaths([]);
             setLanShareInitialMode("send");
             setLanShareModalOpen(true);
           }}
@@ -19222,8 +19287,7 @@ export default function App({
                 onOpenLanShare={
                   !effectiveLocked
                     ? () => {
-                        setLanShareInitialMode("send");
-                        setLanShareModalOpen(true);
+                        void handleQuickShareFromComposer();
                       }
                     : undefined
                 }
@@ -19719,9 +19783,14 @@ export default function App({
           <LanShareModal
             open={lanShareModalOpen}
             initialMode={lanShareInitialMode}
+            initialPaths={lanShareInitialPaths}
             activeThreadTitle={activeThread?.title ?? null}
+            activeThreadKind={activeThread?.kind ?? null}
             peerOnSameLan={activeThreadHasLanPeer}
-            onClose={() => setLanShareModalOpen(false)}
+            onClose={() => {
+              setLanShareModalOpen(false);
+              setLanShareInitialPaths([]);
+            }}
             onSendChatMessage={
               activeThread && !effectiveLocked
                 ? async (text) => {

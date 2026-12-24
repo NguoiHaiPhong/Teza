@@ -31,6 +31,20 @@ pub use protocol::{
 pub const DEFAULT_TEZA_RELAY_URL: &str = "https://relay.longvu.xyz/";
 pub const DEFAULT_PIPE_RELAY_HOST: &str = "relay.longvu.xyz";
 pub const DEFAULT_PIPE_RELAY_PORT: u16 = 443;
+pub const DIRECT_MAX_FAST_RTT_MS: u64 = 120;
+pub const DIRECT_SPEED_PROBE_WINDOW: Duration = Duration::from_secs(3);
+pub const DIRECT_MIN_SPEED_BPS: u64 = 5 * 1024 * 1024;
+pub const DIRECT_UPGRADE_MIN_REMAINING_BYTES: u64 = 8 * 1024 * 1024;
+
+pub fn is_direct_path_fast(
+    kind: P2pTransportKind,
+    rtt_ms: Option<u64>,
+    force_relay_pipe: bool,
+) -> bool {
+    !force_relay_pipe
+        && kind == P2pTransportKind::Direct
+        && rtt_ms.is_none_or(|rtt| rtt <= DIRECT_MAX_FAST_RTT_MS)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +82,7 @@ pub struct P2pShareOptions {
     pub network: EndpointNetworkConfig,
     pub pipe_relay: Option<PipeRelayEndpoint>,
     pub pipe_auth_token: Option<String>,
+    pub force_relay_pipe: bool,
 }
 
 impl Default for P2pShareOptions {
@@ -79,6 +94,7 @@ impl Default for P2pShareOptions {
             network: EndpointNetworkConfig::default(),
             pipe_relay: None,
             pipe_auth_token: None,
+            force_relay_pipe: false,
         }
     }
 }
@@ -430,6 +446,7 @@ async fn handle_client_stream(
             pin,
             file_ids,
             lanes,
+            file_offsets,
         } => {
             if let Err((code, msg)) = state.verify_access(&token, pin.as_deref()) {
                 let resp = OpenPipeResponse {
@@ -461,6 +478,7 @@ async fn handle_client_stream(
                 let _ = send.finish();
                 return Ok(());
             };
+            let offsets_map: HashMap<u32, u64> = file_offsets.into_iter().collect();
             let mut selected_specs = Vec::new();
             let mut path_map = HashMap::new();
             let mut hash_targets = Vec::new();
@@ -472,13 +490,15 @@ async fn handle_client_stream(
                         Err(_) => continue,
                     };
                     let sz = meta.len();
+                    let start_offset = offsets_map.get(&fid).copied().unwrap_or(0).min(sz);
                     selected_specs.push(PipeFileSpec {
                         file_id: fid,
                         size_bytes: sz,
+                        start_offset,
                     });
                     path_map.insert(fid, entry.disk_path.clone());
                     hash_targets.push((fid, entry.disk_path.clone()));
-                    total_sel = total_sel.saturating_add(sz);
+                    total_sel = total_sel.saturating_add(sz.saturating_sub(start_offset));
                 }
             }
             if selected_specs.is_empty() {
@@ -652,12 +672,16 @@ impl P2pShareServer {
             0
         };
 
-        let endpoint = build_endpoint(&options.network, true).await?;
-        if !matches!(options.network.relay, RelayPreference::Disabled) {
-            let _ = tokio::time::timeout(options.network.online_timeout, endpoint.online()).await;
+        let mut effective_network = options.network;
+        if options.force_relay_pipe {
+            effective_network.force_relay = true;
+        }
+        let endpoint = build_endpoint(&effective_network, true).await?;
+        if !matches!(effective_network.relay, RelayPreference::Disabled) {
+            let _ = tokio::time::timeout(effective_network.online_timeout, endpoint.online()).await;
         }
         let endpoint_addr = endpoint.addr();
-        if options.network.force_relay && endpoint_addr.relay_urls().next().is_none() {
+        if effective_network.force_relay && endpoint_addr.relay_urls().next().is_none() {
             endpoint.close().await;
             bail!("Force-relay enabled, but endpoint failed to connect to any relay server");
         }
@@ -675,7 +699,7 @@ impl P2pShareServer {
             total_bytes,
             pipe_relay: options.pipe_relay.clone(),
             pipe_auth_token: options.pipe_auth_token.clone(),
-            bind_ip: options.network.bind_ip,
+            bind_ip: effective_network.bind_ip,
             pipe_digests: Mutex::new(HashMap::new()),
             active_transfers: AtomicUsize::new(0),
             completed_files: AtomicU64::new(0),
@@ -698,6 +722,7 @@ impl P2pShareServer {
             total_bytes,
             expires_at_ms,
             pipe_relay: options.pipe_relay,
+            force_relay_pipe: options.force_relay_pipe,
         };
 
         Ok(Self {
@@ -808,7 +833,8 @@ where
         }
 
         let connect_ms = started.elapsed().as_millis() as u64;
-        let direct_upgrade_ms = if !options.network.force_relay
+        let direct_upgrade_ms = if !ticket.force_relay_pipe
+            && !options.network.force_relay
             && !options.wait_direct_timeout.is_zero()
         {
             wait_for_direct_path(&conn, options.wait_direct_timeout).await
@@ -830,10 +856,13 @@ where
         let mut last_rtt_ms: Option<u64> = None;
 
         let path_now = inspect_connection_paths(&conn);
+        let direct_fast =
+            is_direct_path_fast(path_now.kind, path_now.rtt_ms, ticket.force_relay_pipe);
         let should_try_pipe = options.prefer_pipe_relay
-            && path_now.kind != P2pTransportKind::Direct
             && ticket.pipe_relay.is_some()
-            && total_bytes >= PIPE_MIN_TOTAL_BYTES;
+            && total_bytes >= PIPE_MIN_TOTAL_BYTES
+            && (ticket.force_relay_pipe || !direct_fast);
+        let mut pipe_attempted = should_try_pipe;
 
         if should_try_pipe {
             let pipe_ep = ticket.pipe_relay.clone().expect("checked");
@@ -841,9 +870,15 @@ where
             let req_lanes = options
                 .pipe_lanes_override
                 .unwrap_or_else(|| adaptive_lane_count(total_bytes));
-            if let Ok(open_resp) =
-                request_open_pipe(&conn, &ticket.token, options.pin.clone(), file_ids, req_lanes)
-                    .await
+            if let Ok(open_resp) = request_open_pipe(
+                &conn,
+                &ticket.token,
+                options.pin.clone(),
+                file_ids,
+                req_lanes,
+                Vec::new(),
+            )
+            .await
             {
                 if open_resp.ok {
                     let mut part_paths = HashMap::new();
@@ -953,7 +988,11 @@ where
         }
 
         if !used_pipe_relay {
-        for (file_index, meta) in manifest.files.iter().enumerate() {
+        let mut file_index = 0usize;
+        let mut pending_offset_override: Option<u64> = None;
+        let mut already_counted_file_done = false;
+        while file_index < manifest.files.len() {
+            let meta = &manifest.files[file_index];
             let safe_rel = sanitize_relative_path(&meta.rel_path)?;
             let final_path = output_dir.join(&safe_rel);
             if let Some(parent) = final_path.parent() {
@@ -963,23 +1002,27 @@ where
 
             let mut resume_offset: u64 = 0;
             let mut hasher = Sha256::new();
-            if options.resume {
+            let override_offset = pending_offset_override.take();
+            if options.resume || override_offset.is_some() {
                 if let Ok(part_meta) = fs::metadata(&part_path).await {
-                    let existing_len = part_meta.len();
-                    if existing_len > 0 && existing_len <= meta.size_bytes {
+                    let target_len = override_offset
+                        .map(|o| o.min(part_meta.len()))
+                        .unwrap_or(part_meta.len());
+                    if target_len > 0 && target_len <= meta.size_bytes {
                         let mut existing = File::open(&part_path).await?;
                         let mut hash_buf = vec![0u8; STREAM_CHUNK_BYTES];
                         let mut hashed_bytes = 0u64;
-                        while hashed_bytes < existing_len {
-                            let n = existing.read(&mut hash_buf).await?;
+                        while hashed_bytes < target_len {
+                            let to_read = ((target_len - hashed_bytes) as usize).min(hash_buf.len());
+                            let n = existing.read(&mut hash_buf[..to_read]).await?;
                             if n == 0 {
                                 break;
                             }
                             hasher.update(&hash_buf[..n]);
                             hashed_bytes += n as u64;
                         }
-                        if hashed_bytes == existing_len {
-                            resume_offset = existing_len;
+                        if hashed_bytes == target_len {
+                            resume_offset = target_len;
                         } else {
                             hasher = Sha256::new();
                         }
@@ -1019,19 +1062,26 @@ where
             }
             let expected_size = resp.size_bytes;
 
-            let mut out_file = if resume_offset > 0 {
+            let mut out_file = Some(if resume_offset > 0 {
                 let mut f = OpenOptions::new().write(true).open(&part_path).await?;
                 f.seek(SeekFrom::Start(resume_offset)).await?;
                 f
             } else {
                 File::create(&part_path).await?
-            };
+            });
 
             let mut file_bytes_done = resume_offset;
-            total_bytes_done = total_bytes_done.saturating_add(resume_offset);
+            if !already_counted_file_done {
+                total_bytes_done = total_bytes_done.saturating_add(resume_offset);
+            }
+            already_counted_file_done = false;
             let mut remaining = expected_size.saturating_sub(resume_offset);
             let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
             let mut last_progress_emit = Instant::now();
+            let file_wire_started = Instant::now();
+            let mut file_wire_bytes: u64 = 0;
+            let mut upgraded_to_pipe = false;
+            let mut retry_with_fetch = false;
 
             while remaining > 0 {
                 let to_read = (remaining as usize).min(buf.len());
@@ -1049,12 +1099,198 @@ where
                 if n == 0 {
                     bail!("Zero-byte read before EOF on {}", meta.rel_path);
                 }
-                out_file.write_all(&buf[..n]).await?;
+                if let Some(f) = out_file.as_mut() {
+                    f.write_all(&buf[..n]).await?;
+                }
                 hasher.update(&buf[..n]);
                 file_bytes_done += n as u64;
+                file_wire_bytes += n as u64;
                 total_bytes_done += n as u64;
                 transferred_bytes += n as u64;
                 remaining -= n as u64;
+
+                if !pipe_attempted
+                    && options.prefer_pipe_relay
+                    && ticket.pipe_relay.is_some()
+                    && file_wire_started.elapsed() >= DIRECT_SPEED_PROBE_WINDOW
+                {
+                    let live_secs = file_wire_started.elapsed().as_secs_f64().max(0.001);
+                    let live_bps = (file_wire_bytes as f64 / live_secs) as u64;
+                    let tail_other_bytes: u64 = manifest.files[file_index + 1..]
+                        .iter()
+                        .map(|m| m.size_bytes)
+                        .sum();
+                    let total_rem = remaining.saturating_add(tail_other_bytes);
+                    if live_bps < DIRECT_MIN_SPEED_BPS
+                        && total_rem >= DIRECT_UPGRADE_MIN_REMAINING_BYTES
+                    {
+                        pipe_attempted = true;
+                        if let Some(mut f) = out_file.take() {
+                            f.flush().await?;
+                            drop(f);
+                        }
+                        let _ = recv.stop(0u32.into());
+
+                        let pipe_ep = ticket.pipe_relay.clone().expect("checked");
+                        let rem_metas = &manifest.files[file_index..];
+                        let file_ids: Vec<u32> = rem_metas.iter().map(|m| m.id).collect();
+                        let file_offsets = vec![(meta.id, file_bytes_done)];
+                        let req_lanes = options
+                            .pipe_lanes_override
+                            .unwrap_or_else(|| adaptive_lane_count(total_rem));
+                        let mut pipe_ok = false;
+
+                        if let Ok(open_resp) = request_open_pipe(
+                            &conn,
+                            &ticket.token,
+                            options.pin.clone(),
+                            file_ids,
+                            req_lanes,
+                            file_offsets,
+                        )
+                        .await
+                        {
+                            let sender_honored_offset = open_resp.ok
+                                && open_resp
+                                    .files
+                                    .iter()
+                                    .find(|f| f.file_id == meta.id)
+                                    .is_some_and(|f| f.start_offset == file_bytes_done);
+                            if sender_honored_offset {
+                                let mut part_paths = HashMap::new();
+                                let mut final_paths = HashMap::new();
+                                for rm in rem_metas {
+                                    let r_safe = sanitize_relative_path(&rm.rel_path)?;
+                                    let r_final = output_dir.join(&r_safe);
+                                    if let Some(parent) = r_final.parent() {
+                                        fs::create_dir_all(parent).await?;
+                                    }
+                                    part_paths.insert(rm.id, make_part_path(&r_final));
+                                    final_paths.insert(rm.id, r_final);
+                                }
+                                let spec = PipeTransferSpec {
+                                    session_id_hex: open_resp.session_id_hex.clone(),
+                                    key_hex: open_resp.key_hex.clone(),
+                                    chunk_bytes: open_resp.chunk_bytes,
+                                    lanes: open_resp.lanes,
+                                    files: open_resp.files.clone(),
+                                };
+                                let remote_label = format!(
+                                    "pipe://{}:{} ({}L)",
+                                    pipe_ep.host, pipe_ep.port, spec.lanes
+                                );
+                                let base_done = total_bytes_done;
+                                let pipe_res = pipe::recv_files_over_pipe(
+                                    spec,
+                                    pipe_ep.clone(),
+                                    options.pipe_auth_token.clone(),
+                                    part_paths.clone(),
+                                    options.network.bind_ip,
+                                    |done, speed_bps| {
+                                        on_progress(P2pTransferProgress {
+                                            file_index,
+                                            total_files,
+                                            rel_path: manifest.title.clone(),
+                                            file_bytes_done: file_bytes_done.saturating_add(done),
+                                            file_bytes_total: expected_size,
+                                            total_bytes_done: base_done.saturating_add(done),
+                                            total_bytes,
+                                            speed_bps,
+                                            transport: P2pTransportKind::PipeRelay,
+                                            remote_addr: remote_label.clone(),
+                                        });
+                                    },
+                                )
+                                .await;
+
+                                match pipe_res {
+                                    Ok(got_bytes) => {
+                                        let digests_resp = request_get_digests(
+                                            &conn,
+                                            &ticket.token,
+                                            options.pin.clone(),
+                                            &open_resp.session_id_hex,
+                                        )
+                                        .await?;
+                                        if !digests_resp.ok {
+                                            bail!(
+                                                "Failed to obtain SHA-256 digests: {}",
+                                                digests_resp.error.unwrap_or_default()
+                                            );
+                                        }
+                                        let digest_map: HashMap<u32, String> = digests_resp
+                                            .digests
+                                            .into_iter()
+                                            .map(|d| (d.file_id, d.sha256))
+                                            .collect();
+                                        for rm in rem_metas {
+                                            let p_path = part_paths.get(&rm.id).expect("part");
+                                            let f_path =
+                                                final_paths.get(&rm.id).expect("final").clone();
+                                            let exp_sha = digest_map
+                                                .get(&rm.id)
+                                                .ok_or_else(|| {
+                                                    anyhow!(
+                                                        "Missing SHA-256 digest for {}",
+                                                        rm.rel_path
+                                                    )
+                                                })?;
+                                            let act_sha = sha256_file_sync(p_path)?;
+                                            if !constant_time_eq(
+                                                act_sha.as_bytes(),
+                                                exp_sha.as_bytes(),
+                                            ) {
+                                                let _ = fs::remove_file(p_path).await;
+                                                bail!(
+                                                    "SHA-256 mismatch for {}: expected {exp_sha}, got {act_sha}",
+                                                    rm.rel_path
+                                                );
+                                            }
+                                            if fs::try_exists(&f_path).await.unwrap_or(false) {
+                                                let _ = fs::remove_file(&f_path).await;
+                                            }
+                                            fs::rename(p_path, &f_path).await?;
+                                            received_files.push(P2pReceivedFile {
+                                                rel_path: rm.rel_path.clone(),
+                                                saved_path: f_path,
+                                                size_bytes: rm.size_bytes,
+                                                resumed_from_bytes: if rm.id == meta.id {
+                                                    file_bytes_done
+                                                } else {
+                                                    0
+                                                },
+                                                sha256: act_sha,
+                                                verified: true,
+                                            });
+                                        }
+                                        transferred_bytes =
+                                            transferred_bytes.saturating_add(got_bytes);
+                                        total_bytes_done = base_done.saturating_add(got_bytes);
+                                        used_pipe_relay = true;
+                                        saw_direct = true;
+                                        last_selected_addr = remote_label.clone();
+                                        last_rtt_ms = path_now.rtt_ms;
+                                        observed_paths.push(remote_label);
+                                        pipe_ok = true;
+                                        upgraded_to_pipe = true;
+                                    }
+                                    Err(pipe_err) => {
+                                        eprintln!(
+                                            "[teza-p2p] mid-stream pipe upgrade failed, resuming direct: {pipe_err}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        if !pipe_ok {
+                            pending_offset_override = Some(file_bytes_done);
+                            already_counted_file_done = true;
+                            retry_with_fetch = true;
+                        }
+                        break;
+                    }
+                }
 
                 if last_progress_emit.elapsed() >= Duration::from_millis(120) || remaining == 0 {
                     last_progress_emit = Instant::now();
@@ -1083,12 +1319,21 @@ where
                 }
             }
 
+            if upgraded_to_pipe {
+                break;
+            }
+            if retry_with_fetch {
+                continue;
+            }
+
             let mut expected_digest = [0u8; 32];
             recv.read_exact(&mut expected_digest)
                 .await
                 .map_err(|e| anyhow!("Missing SHA-256 trailer for {}: {e}", meta.rel_path))?;
-            out_file.flush().await?;
-            drop(out_file);
+            if let Some(mut f) = out_file.take() {
+                f.flush().await?;
+                drop(f);
+            }
 
             let actual_digest = hasher.finalize();
             if !constant_time_eq(actual_digest.as_slice(), &expected_digest) {
@@ -1130,6 +1375,7 @@ where
                 sha256: hex::encode(actual_digest),
                 verified: true,
             });
+            file_index += 1;
         }
         }
 
@@ -1210,6 +1456,7 @@ async fn request_open_pipe(
     pin: Option<String>,
     file_ids: Vec<u32>,
     lanes: usize,
+    file_offsets: Vec<(u32, u64)>,
 ) -> Result<OpenPipeResponse> {
     let (mut send, mut recv) = conn
         .open_bi()
@@ -1220,6 +1467,7 @@ async fn request_open_pipe(
         pin,
         file_ids,
         lanes,
+        file_offsets,
     };
     write_json_frame(&mut send, &req).await?;
     send.finish()
@@ -1626,6 +1874,7 @@ mod tests {
             total_bytes: 123_456,
             expires_at_ms: 2_000,
             pipe_relay: None,
+            force_relay_pipe: true,
         };
         let encoded = ticket.encode().expect("encode");
         assert!(encoded.starts_with(TICKET_PREFIX));
@@ -1635,8 +1884,40 @@ mod tests {
         assert_eq!(decoded.total_files, 3);
         assert_eq!(decoded.total_bytes, 123_456);
         assert!(decoded.has_pin);
+        assert!(decoded.force_relay_pipe);
         assert!(!decoded.is_expired(1_999));
         assert!(decoded.is_expired(2_000));
+
+        let legacy_json = serde_json::json!({
+            "v": 1,
+            "endpoint_addr": decoded.endpoint_addr,
+            "token": "0123456789abcdef0123456789abcdef",
+            "has_pin": false,
+            "title": "legacy.bin",
+            "total_files": 1,
+            "total_bytes": 100,
+            "expires_at_ms": 0
+        });
+        let legacy_raw = format!(
+            "{TICKET_PREFIX}{}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                serde_json::to_vec(&legacy_json).expect("json"),
+            )
+        );
+        let legacy_dec = TezaP2pTicket::decode(&legacy_raw).expect("legacy decode");
+        assert!(!legacy_dec.force_relay_pipe);
+    }
+
+    #[test]
+    fn direct_path_fast_filters_high_rtt_and_forced_relay() {
+        assert!(is_direct_path_fast(P2pTransportKind::Direct, Some(15), false));
+        assert!(is_direct_path_fast(P2pTransportKind::Direct, Some(120), false));
+        assert!(!is_direct_path_fast(P2pTransportKind::Direct, Some(121), false));
+        assert!(!is_direct_path_fast(P2pTransportKind::Direct, Some(719), false));
+        assert!(!is_direct_path_fast(P2pTransportKind::Relay, Some(20), false));
+        assert!(!is_direct_path_fast(P2pTransportKind::Direct, Some(10), true));
+        assert!(is_direct_path_fast(P2pTransportKind::Direct, None, false));
     }
 
     #[test]
@@ -1687,6 +1968,7 @@ mod tests {
                 },
                 pipe_relay: None,
                 pipe_auth_token: None,
+                force_relay_pipe: false,
             },
         )
         .await

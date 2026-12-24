@@ -2222,6 +2222,7 @@ export interface P2pCreateSendInput {
   pin?: string | null;
   ttl_secs?: number | null;
   title?: string | null;
+  force_relay_pipe?: boolean;
 }
 
 export interface P2pShareSessionDto {

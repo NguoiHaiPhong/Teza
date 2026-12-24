@@ -245,7 +245,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     tab: "folders",
     tabLabelKey: "tabFolders",
     titleKey: "foldersSectionHeading",
-    keywords: ["folder", "thu muc", "phan loai", "tag", "the", "label", "폴더"],
+    keywords: ["folder", "thu muc", "phan loai", "tag", "the", "the hoi thoai", "label", "폴더", "태그"],
   },
   {
     id: "folders-rail-display",

@@ -213,6 +213,7 @@ async fn cmd_self_test(args: &[String]) -> Result<()> {
             },
             pipe_relay: None,
             pipe_auth_token: None,
+            force_relay_pipe: false,
         },
     )
     .await?;
@@ -365,6 +366,7 @@ async fn cmd_self_test(args: &[String]) -> Result<()> {
                 },
                 pipe_relay: None,
                 pipe_auth_token: None,
+                force_relay_pipe: false,
             },
         )
         .await?;
@@ -476,6 +478,7 @@ async fn cmd_send(args: &[String]) -> Result<()> {
             network,
             pipe_relay,
             pipe_auth_token,
+            force_relay_pipe: false,
         },
     )
     .await?;

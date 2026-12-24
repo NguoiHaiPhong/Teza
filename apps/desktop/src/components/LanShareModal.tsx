@@ -49,6 +49,7 @@ export interface LanShareModalProps {
   initialMode?: "send" | "receive";
   initialPaths?: string[];
   activeThreadTitle?: string | null;
+  activeThreadKind?: "direct" | "group" | "cloud" | string | null;
   peerOnSameLan?: boolean;
   onClose: () => void;
   onSendChatMessage?: (text: string) => Promise<void>;
@@ -79,6 +80,7 @@ export function LanShareModal({
   initialMode = "send",
   initialPaths,
   activeThreadTitle = null,
+  activeThreadKind = null,
   peerOnSameLan = false,
   onClose,
   onSendChatMessage,
@@ -88,10 +90,14 @@ export function LanShareModal({
   const mountedRef = useRef(true);
   const p2pDlIdRef = useRef(`p2p-modal-${Date.now().toString(36)}`);
 
-  const defaultRoute: "lan" | "internet" =
-    activeThreadTitle && !peerOnSameLan ? "internet" : "lan";
+  const isGroupShare = activeThreadKind === "group";
+  const defaultRoute: "lan" | "internet" | "relay_only" = isGroupShare
+    ? "internet"
+    : activeThreadTitle && !peerOnSameLan
+      ? "internet"
+      : "lan";
   const [tab, setTab] = useState<"send" | "receive">(initialMode);
-  const [route, setRoute] = useState<"lan" | "internet">(defaultRoute);
+  const [route, setRoute] = useState<"lan" | "internet" | "relay_only">(defaultRoute);
   const [showOptions, setShowOptions] = useState(false);
 
   const [lanStatus, setLanStatus] = useState<LanShareStatusDto | null>(null);
@@ -145,21 +151,25 @@ export function LanShareModal({
     if (!open) return;
     mountedRef.current = true;
     setTab(initialMode);
-    setRoute(activeThreadTitle && !peerOnSameLan ? "internet" : "lan");
+    setRoute(
+      activeThreadKind === "group"
+        ? "internet"
+        : activeThreadTitle && !peerOnSameLan
+          ? "internet"
+          : "lan",
+    );
     setShowOptions(false);
     setErrorMsg(null);
     if (initialPaths && initialPaths.length > 0) {
-      setSelectedPaths((prev) => {
-        const seen = new Set(prev.map((p) => p.toLowerCase()));
-        const next = [...prev];
-        for (const p of initialPaths) {
-          if (p && !seen.has(p.toLowerCase())) {
-            seen.add(p.toLowerCase());
-            next.push(p);
-          }
+      const seen = new Set<string>();
+      const clean: string[] = [];
+      for (const p of initialPaths) {
+        if (p && !seen.has(p.toLowerCase())) {
+          seen.add(p.toLowerCase());
+          clean.push(p);
         }
-        return next;
-      });
+      }
+      setSelectedPaths(clean);
     }
     void refreshAll();
 
@@ -207,7 +217,7 @@ export function LanShareModal({
       unlistenP2p?.();
       unlistenDl?.();
     };
-  }, [open, initialMode, initialPaths, activeThreadTitle, peerOnSameLan, refreshAll]);
+  }, [open, initialMode, initialPaths, activeThreadTitle, activeThreadKind, peerOnSameLan, refreshAll]);
 
   useEffect(() => {
     if (!open) return;
@@ -305,6 +315,7 @@ export function LanShareModal({
           paths: selectedPaths,
           pin: pinDraft.trim() || null,
           ttl_secs: ttlSecs,
+          force_relay_pipe: route === "relay_only",
         });
         if (shouldAutoSend && onSendChatMessage) {
           const text = buildInternetP2pChatMessage({
@@ -494,7 +505,7 @@ export function LanShareModal({
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl"
               style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
             >
-              {route === "internet" ? <Globe className="h-4 w-4" /> : <Wifi className="h-4 w-4" />}
+              {route === "lan" ? <Wifi className="h-4 w-4" /> : <Globe className="h-4 w-4" />}
             </div>
             <div className="min-w-0">
               <h2 className="truncate text-sm font-semibold">{t("lanShareModalTitle")}</h2>
@@ -659,6 +670,75 @@ export function LanShareModal({
                   </div>
                 )}
 
+                {isGroupShare && (
+                  <div className="space-y-1.5 pt-0.5" data-testid="group-share-route-selector">
+                    <div className="text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
+                      {t("quickShareGroupRouteLabel")}
+                    </div>
+                    <div className="grid grid-cols-1 gap-1.5">
+                      {(
+                        [
+                          {
+                            id: "internet" as const,
+                            icon: Globe,
+                            title: t("quickShareRouteAutoTitle"),
+                            desc: t("quickShareRouteAutoDesc"),
+                          },
+                          {
+                            id: "lan" as const,
+                            icon: Wifi,
+                            title: t("quickShareRouteLanTitle"),
+                            desc: t("quickShareRouteLanDesc"),
+                          },
+                          {
+                            id: "relay_only" as const,
+                            icon: Shield,
+                            title: t("quickShareRouteRelayTitle"),
+                            desc: t("quickShareRouteRelayDesc"),
+                          },
+                        ] as const
+                      ).map((opt) => {
+                        const active = route === opt.id;
+                        const Icon = opt.icon;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            data-testid={`group-share-route-${opt.id}`}
+                            onClick={() => setRoute(opt.id)}
+                            className="flex items-start gap-2.5 rounded-xl px-3 py-2 text-left transition"
+                            style={{
+                              background: active ? "var(--accent-soft)" : "var(--bg-sidebar)",
+                              border: active
+                                ? "1px solid var(--accent)"
+                                : "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            <Icon
+                              className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                              style={{ color: active ? "var(--accent)" : "var(--text-secondary)" }}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div
+                                className="text-xs font-semibold"
+                                style={{ color: active ? "var(--accent)" : "var(--text-primary)" }}
+                              >
+                                {opt.title}
+                              </div>
+                              <div
+                                className="text-[11px]"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {opt.desc}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                   <div className="flex items-center gap-2">
                     <span
@@ -676,11 +756,17 @@ export function LanShareModal({
                     >
                       {route === "lan" ? (
                         <Wifi className="h-3 w-3" />
+                      ) : route === "relay_only" ? (
+                        <Shield className="h-3 w-3" />
                       ) : (
                         <Globe className="h-3 w-3" />
                       )}
                       <span>
-                        {route === "lan" ? t("p2pScopeLan") : t("p2pScopeInternet")}
+                        {route === "lan"
+                          ? t("p2pScopeLan")
+                          : route === "relay_only"
+                            ? t("p2pScopeRelayOnly")
+                            : t("p2pScopeInternet")}
                       </span>
                     </span>
                     <button
@@ -737,34 +823,47 @@ export function LanShareModal({
                         {t("quickShareModeLabel")}
                       </div>
                       <div
-                        className="grid grid-cols-2 gap-1 rounded-lg p-1"
+                        className="grid grid-cols-3 gap-1 rounded-lg p-1"
                         style={{ background: "var(--bg-sidebar)" }}
                       >
                         <button
                           type="button"
                           onClick={() => setRoute("lan")}
-                          className="flex items-center justify-center gap-1.5 rounded-md py-1.5 text-[11.5px] font-medium transition"
+                          className="flex items-center justify-center gap-1 rounded-md py-1.5 text-[11px] font-medium transition"
                           style={
                             route === "lan"
                               ? { background: "var(--bg-surface)", color: "var(--accent)" }
                               : { color: "var(--text-secondary)" }
                           }
                         >
-                          <Wifi className="h-3 w-3" />
-                          <span>{t("p2pScopeLan")}</span>
+                          <Wifi className="h-3 w-3 shrink-0" />
+                          <span className="truncate">{t("p2pScopeLan")}</span>
                         </button>
                         <button
                           type="button"
                           onClick={() => setRoute("internet")}
-                          className="flex items-center justify-center gap-1.5 rounded-md py-1.5 text-[11.5px] font-medium transition"
+                          className="flex items-center justify-center gap-1 rounded-md py-1.5 text-[11px] font-medium transition"
                           style={
                             route === "internet"
                               ? { background: "var(--bg-surface)", color: "var(--accent)" }
                               : { color: "var(--text-secondary)" }
                           }
                         >
-                          <Globe className="h-3 w-3" />
-                          <span>{t("p2pScopeInternet")}</span>
+                          <Globe className="h-3 w-3 shrink-0" />
+                          <span className="truncate">{t("p2pScopeInternet")}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRoute("relay_only")}
+                          className="flex items-center justify-center gap-1 rounded-md py-1.5 text-[11px] font-medium transition"
+                          style={
+                            route === "relay_only"
+                              ? { background: "var(--bg-surface)", color: "var(--accent)" }
+                              : { color: "var(--text-secondary)" }
+                          }
+                        >
+                          <Shield className="h-3 w-3 shrink-0" />
+                          <span className="truncate">{t("p2pScopeRelayOnly")}</span>
                         </button>
                       </div>
                     </div>

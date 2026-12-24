@@ -62,6 +62,7 @@ import {
   isImeComposingEvent,
 } from "../utils/searchNormalize";
 import { formatTezaAppPreview } from "../utils/tezaAppMessage";
+import { sanitizeE2eePreviewText } from "../utils/e2eeDetect";
 import {
   formatThreadTime,
   looksLikePhoneQuery,
@@ -1230,7 +1231,10 @@ export function ThreadSidebar({
                         : hasFailedOutbox
                           ? ` — ${t("sendFailedPrefix")} ${failedPreviewText}`
                           : thread.last_preview
-                            ? ` — ${formatTezaAppPreview(thread.last_preview)}`
+                            ? ` — ${sanitizeE2eePreviewText(
+                                formatTezaAppPreview(thread.last_preview),
+                                t("e2eeUnsupportedNotice"),
+                              )}`
                             : ""
                     }`}
                     onClick={openRowThread}
@@ -1295,6 +1299,15 @@ export function ThreadSidebar({
                   </button>
                 );
               }
+              const { primary: rowPrimaryTitle, secondary: rowOriginalTitle } =
+                formatDisplayNameWithOriginal(
+                  thread.title,
+                  thread.alias,
+                  thread.original_name,
+                );
+              const rowLabels = isLockedHiddenRow ? [] : (labelsByThreadId.get(thread.id) ?? []);
+              const showMetaRow =
+                !isLockedHiddenRow && (Boolean(rowOriginalTitle) || rowLabels.length > 0);
               return (
                 <div
                   key={thread.id}
@@ -1355,40 +1368,37 @@ export function ThreadSidebar({
                     className="min-w-0 flex-1 text-left focus:outline-none"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      {(() => {
-                        const { primary: rowPrimaryTitle, secondary: rowOriginalTitle } =
-                          formatDisplayNameWithOriginal(
-                            thread.title,
-                            thread.alias,
-                            thread.original_name,
-                          );
-                        return (
-                          <span className="flex min-w-0 items-center gap-1.5">
-                            <span
-                              className={`list-title-text truncate ${unread ? "font-bold" : "font-medium"}`}
-                              style={{
-                                color: active
-                                  ? "var(--text-on-active)"
-                                  : unread
-                                    ? "var(--unread-title)"
-                                    : "var(--list-title)",
-                              }}
-                            >
-                              {rowPrimaryTitle || thread.title}
-                            </span>
-                            {rowOriginalTitle && (
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className={`list-title-text truncate ${unread ? "font-bold" : "font-medium"}`}
+                          title={rowPrimaryTitle || thread.title}
+                          style={{
+                            color: active
+                              ? "var(--text-on-active)"
+                              : unread
+                                ? "var(--unread-title)"
+                                : "var(--list-title)",
+                          }}
+                        >
+                          {rowPrimaryTitle || thread.title}
+                        </span>
+                        {rowLabels.length > 0 && (
+                          <span className="inline-flex shrink-0 items-center gap-1">
+                            {rowLabels.slice(0, 3).map((lbl) => (
                               <span
-                                className="truncate text-[11.5px] font-normal"
+                                key={lbl.id}
+                                title={lbl.name}
+                                className="h-1.5 w-1.5 shrink-0 rounded-full"
                                 style={{
-                                  color: active
-                                    ? "var(--text-secondary-on-active)"
-                                    : "var(--text-secondary)",
+                                  background: active
+                                    ? "rgba(255,255,255,0.85)"
+                                    : lbl.color || "var(--accent)",
                                 }}
-                              >
-                                ({rowOriginalTitle})
-                              </span>
-                            )}
-                            {thread.is_hidden && (
+                              />
+                            ))}
+                          </span>
+                        )}
+                        {thread.is_hidden && (
                           <span
                             className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
                             style={{
@@ -1426,29 +1436,7 @@ export function ThreadSidebar({
                             {t("archivedBadge")}
                           </span>
                         )}
-                        {(labelsByThreadId.get(thread.id) ?? []).slice(0, 2).map((lbl) => (
-                          <span
-                            key={lbl.id}
-                            title={lbl.name}
-                            className="inline-flex max-w-[78px] shrink-0 items-center gap-0.5 truncate rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
-                            style={{
-                              background: active
-                                ? "rgba(255,255,255,0.2)"
-                                : lbl.color
-                                  ? `${lbl.color}22`
-                                  : "var(--accent-soft)",
-                              color: active
-                                ? "var(--text-on-active)"
-                                : lbl.color || "var(--accent)",
-                            }}
-                          >
-                            <Tag className="h-2.5 w-2.5 shrink-0" />
-                            <span className="truncate">{lbl.name}</span>
-                          </span>
-                        ))}
-                          </span>
-                        );
-                      })()}
+                      </span>
                       <div
                         className={`flex shrink-0 items-center gap-1 text-xs ${unread && !active ? "font-semibold" : ""}`}
                         style={{
@@ -1489,6 +1477,66 @@ export function ThreadSidebar({
                         )}
                       </div>
                     </div>
+                    {showMetaRow && (
+                      <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden">
+                        {rowOriginalTitle && (
+                          <span
+                            title={rowOriginalTitle}
+                            className="min-w-0 shrink truncate text-[10.5px] font-normal leading-tight"
+                            style={{
+                              color: active
+                                ? "var(--text-secondary-on-active)"
+                                : "var(--text-secondary)",
+                            }}
+                          >
+                            ({rowOriginalTitle})
+                          </span>
+                        )}
+                        {rowLabels.slice(0, 2).map((lbl) => (
+                          <span
+                            key={lbl.id}
+                            title={lbl.name}
+                            className={`inline-flex min-w-0 ${
+                              rowOriginalTitle || rowLabels.length > 1
+                                ? "max-w-[140px]"
+                                : "max-w-full"
+                            } items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none`}
+                            style={{
+                              background: active
+                                ? "rgba(255,255,255,0.2)"
+                                : lbl.color
+                                  ? `${lbl.color}22`
+                                  : "var(--accent-soft)",
+                              color: active
+                                ? "var(--text-on-active)"
+                                : lbl.color || "var(--accent)",
+                            }}
+                          >
+                            <Tag className="h-2.5 w-2.5 shrink-0" />
+                            <span className="truncate">{lbl.name}</span>
+                          </span>
+                        ))}
+                        {rowLabels.length > 2 && (
+                          <span
+                            title={rowLabels
+                              .slice(2)
+                              .map((l) => l.name)
+                              .join(", ")}
+                            className="inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+                            style={{
+                              background: active
+                                ? "rgba(255,255,255,0.2)"
+                                : "var(--bg-surface)",
+                              color: active
+                                ? "var(--text-on-active)"
+                                : "var(--text-secondary)",
+                            }}
+                          >
+                            +{rowLabels.length - 2}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     <div className="mt-0.5 flex items-center justify-between gap-2">
                       {(() => {
                         const typingLabel = isLockedHiddenRow ? "" : formatTypingForThread(thread);
@@ -1539,7 +1587,10 @@ export function ThreadSidebar({
                                 {draftText}
                               </>
                             ) : (
-                              formatTezaAppPreview(thread.last_preview) || fallbackPreview
+                              sanitizeE2eePreviewText(
+                                formatTezaAppPreview(thread.last_preview),
+                                t("e2eeUnsupportedNotice"),
+                              ) || fallbackPreview
                             )}
                           </span>
                         );

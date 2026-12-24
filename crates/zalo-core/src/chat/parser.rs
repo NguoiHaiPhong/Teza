@@ -302,21 +302,32 @@ pub fn format_thread_preview(
     if single_line.is_empty() {
         return String::new();
     }
+    let normalized_body = if is_zalo_e2ee_ciphertext(&single_line) {
+        E2EE_UNSUPPORTED_PLACEHOLDER.to_string()
+    } else if let Some(rest) = single_line.strip_prefix("Bạn: ") {
+        if is_zalo_e2ee_ciphertext(rest) {
+            format!("Bạn: {E2EE_UNSUPPORTED_PLACEHOLDER}")
+        } else {
+            single_line
+        }
+    } else {
+        single_line
+    };
     let clean_name = sender_name.trim();
     if is_outgoing {
-        if single_line.starts_with("Bạn:") {
-            single_line
+        if normalized_body.starts_with("Bạn:") {
+            normalized_body
         } else {
-            format!("Bạn: {single_line}")
+            format!("Bạn: {normalized_body}")
         }
     } else if is_group
         && !clean_name.is_empty()
         && clean_name != "Bạn"
         && !is_raw_numeric_id(clean_name)
     {
-        format!("{clean_name}: {single_line}")
+        format!("{clean_name}: {normalized_body}")
     } else {
-        single_line
+        normalized_body
     }
 }
 
@@ -4686,7 +4697,36 @@ pub fn extract_thread_id(
 }
 
 pub const E2EE_UNSUPPORTED_PLACEHOLDER: &str =
-    "🔒 Tin nhắn mã hóa đầu cuối chưa được hỗ trợ trên Teza";
+    "🔒 Tin nhắn mã hóa đầu cuối (Zalo E2EE) — mở trên điện thoại để xem";
+
+pub fn is_zalo_e2ee_ciphertext(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.len() < 48 || s.len() > 8192 {
+        return false;
+    }
+    if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("teza-p2p://") {
+        return false;
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return false;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(s)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(s.trim_end_matches('=')));
+    let Ok(bytes) = decoded else {
+        return false;
+    };
+    if bytes.len() < 36 || bytes[0] != 0x03 || bytes[1] != 0x33 {
+        return false;
+    }
+    let scan_end = bytes.len().min(64);
+    bytes[2..scan_end]
+        .windows(3)
+        .any(|w| w == [0x12, 0x21, 0x05])
+}
 
 fn parse_json_u64_positive(v: &Value) -> Option<u64> {
     match v {
@@ -5714,7 +5754,8 @@ pub fn parse_chat_message(
             text = "[Tin nhắn]".to_string();
         }
     }
-    if text.is_empty() && attachment_url.is_none() && !is_e2ee_message_payload(it, &msg_type) {
+    let is_e2ee = is_e2ee_message_payload(it, &msg_type) || is_zalo_e2ee_ciphertext(&text);
+    if text.is_empty() && attachment_url.is_none() && !is_e2ee {
         return None;
     }
 
@@ -5764,7 +5805,7 @@ pub fn parse_chat_message(
         .map(|n| n.max(0))
         .unwrap_or(0);
 
-    if !is_tombstone && is_e2ee_message_payload(it, &msg_type) {
+    if !is_tombstone && is_e2ee {
         let (reactions, reaction_actors) = extract_reactions_with_actors(it, my_uid);
         return Some(MessageDto {
             msg_id,
@@ -5905,6 +5946,7 @@ pub fn parse_ws_event(ev: &WsEvent, my_uid: &str, send2me_id: &str) -> Vec<WsPar
                                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-')));
                     if !msg.is_recalled
                         && (msg.msg_type == "chat.e2ee"
+                            || is_zalo_e2ee_ciphertext(trimmed)
                             || (msg.attachment_url.is_none() && looks_ciphertext))
                     {
                         msg.msg_type = "chat.e2ee".to_string();
@@ -14366,5 +14408,64 @@ mod tests {
         assert_eq!(map.get("c80001").copied(), Some(1_258_291));
         assert_eq!(map.get("80002").copied(), Some(31_457_280));
         assert_eq!(map.get("80003"), None);
+    }
+
+    #[test]
+    fn detects_zalo_signal_v3_e2ee_ciphertext_across_commands_and_media() {
+        let outgoing_ct = "AzMII1oSIQXUbqwc/OBKoIA6DXuKol393JAQ3isaB+lQSpm+kIFubxohBYIpxZzrRLTfni4t1kcohOXxux8A2OgAJN+hWOyZPH9NIkMzCiEFLQf8sw+RG664posoaiqdbzhZ/UQDCL0ZSwOyzjBfIW0Q0DwYACIQM5mDb3/GacFMjVaJCphj3ChOW/4HxVxHKNJGMIRa";
+        let video_ct = "AzMSIQVKRxhGODfwbUaxvHiNegm9S8dzhYhB1//8x21QeOIDGhohBf9/L+TAm6AO6qPec84g46m8CsfDlumef2ZLnw/z04ZcIpIBMwohBXDRe3e5kV16+3pqHPQdmg0tAnLWNXcAPwBR1+T3ihQDEAUYACJgiXEtXtl/z+XEyZD9Fc4GdfQBveg2U+dUoDbLpozg+m6oJSPzRUUTIZKskvp7SUS79gC9gVuTJKVWvyTtkBrKTojsWIOncbI2V7aDDNpsyQhrzX1KBYHbrStbadfWkAzehpI8imPRpL4o934whFo=";
+        assert!(is_zalo_e2ee_ciphertext(outgoing_ct));
+        assert!(is_zalo_e2ee_ciphertext(video_ct));
+        assert!(!is_zalo_e2ee_ciphertext("Xin chào mọi người nhé!"));
+        assert!(!is_zalo_e2ee_ciphertext("https://example.com/some/very/long/path/that/exceeds/48/bytes"));
+        assert!(!is_zalo_e2ee_ciphertext("teza-p2p://v1/eyJ2IjoxLCJ0b2tlbiI6ImFiY2RlZjAxMjM0NTY3ODkwMTIzNDU2Nzg5MCJ9"));
+        assert!(!is_zalo_e2ee_ciphertext("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+
+        let ev_pull = WsEvent {
+            cmd: CMD_PULL_MSG_1_1,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "msgs": [
+                    {
+                        "msgId": "sig-text-1",
+                        "uidFrom": "456",
+                        "idTo": "999",
+                        "msgType": "webchat",
+                        "content": outgoing_ct,
+                        "ts": "1770000100000"
+                    },
+                    {
+                        "msgId": "sig-vid-1",
+                        "uidFrom": "999",
+                        "idTo": "456",
+                        "msgType": "chat.video.msg",
+                        "content": {
+                            "title": video_ct,
+                            "href": "https://cdn.example.invalid/enc.mp4"
+                        },
+                        "ts": "1770000101000"
+                    }
+                ]
+            }),
+        };
+        let parsed = parse_ws_event(&ev_pull, "456", "");
+        let msgs: Vec<&MessageDto> = parsed
+            .iter()
+            .filter_map(|a| match a {
+                WsParsedAction::Message(m) => Some(m.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(msgs.len(), 2);
+        for m in msgs {
+            assert_eq!(m.msg_type, "chat.e2ee");
+            assert_eq!(m.text, E2EE_UNSUPPORTED_PLACEHOLDER);
+            assert!(m.attachment_url.is_none());
+        }
+        assert_eq!(
+            format_thread_preview(outgoing_ct, true, "Bạn", false),
+            format!("Bạn: {E2EE_UNSUPPORTED_PLACEHOLDER}")
+        );
     }
 }

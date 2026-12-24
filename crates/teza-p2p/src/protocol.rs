@@ -35,6 +35,8 @@ pub struct TezaP2pTicket {
     pub expires_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipe_relay: Option<PipeRelayEndpoint>,
+    #[serde(default)]
+    pub force_relay_pipe: bool,
 }
 
 impl TezaP2pTicket {
@@ -101,6 +103,8 @@ pub enum ClientRequest {
         file_ids: Vec<u32>,
         #[serde(default)]
         lanes: usize,
+        #[serde(default)]
+        file_offsets: Vec<(u32, u64)>,
     },
     GetDigests {
         token: String,

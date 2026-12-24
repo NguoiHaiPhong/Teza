@@ -109,6 +109,7 @@ import { LanShareMessageCard } from "./LanShareMessageCard";
 import { parseLanShareCardMessage } from "../utils/lanShareCard";
 import { InternetP2pMessageCard } from "./InternetP2pMessageCard";
 import { parseInternetP2pCardMessage } from "../utils/internetP2pCard";
+import { isZaloE2eeCiphertext } from "../utils/e2eeDetect";
 import {
   detectBankTransferInText,
   formatVndNumber,
@@ -1805,27 +1806,42 @@ export const MessageBubble = memo(function MessageBubble({
     lanShareCardData,
     msg.text,
   ]);
-  const isRichCard = Boolean(
-    reminderData ||
-      pollData ||
-      callData ||
-      contactCardData ||
-      oaListData ||
-      zInstantData ||
-      locationCardData ||
-      tezaAppData ||
-      lanShareCardData ||
-      internetP2pCardData,
-  );
-  const isBuzz = !isRichCard && isBuzzMessage(msg);
+  const isE2eeUnsupported =
+    !isRecalledTombstoneOnly &&
+    (msg.msg_type.trim().toLowerCase() === "chat.e2ee" || isZaloE2eeCiphertext(msg.text));
+  const isRichCard =
+    !isE2eeUnsupported &&
+    Boolean(
+      reminderData ||
+        pollData ||
+        callData ||
+        contactCardData ||
+        oaListData ||
+        zInstantData ||
+        locationCardData ||
+        tezaAppData ||
+        lanShareCardData ||
+        internetP2pCardData,
+    );
+  const isBuzz = !isE2eeUnsupported && !isRichCard && isBuzzMessage(msg);
   const isStickerKind =
-    !isRecalledTombstoneOnly && !isRichCard && isStickerMessage(msg, normalizedAttachmentUrl);
+    !isRecalledTombstoneOnly &&
+    !isE2eeUnsupported &&
+    !isRichCard &&
+    isStickerMessage(msg, normalizedAttachmentUrl);
   const isVoiceKind =
-    !isRecalledTombstoneOnly && !isRichCard && isVoiceAttachment(msg, normalizedAttachmentUrl);
+    !isRecalledTombstoneOnly &&
+    !isE2eeUnsupported &&
+    !isRichCard &&
+    isVoiceAttachment(msg, normalizedAttachmentUrl);
   const isVideoKind =
-    !isRecalledTombstoneOnly && !isRichCard && isVideoAttachment(msg, normalizedAttachmentUrl);
+    !isRecalledTombstoneOnly &&
+    !isE2eeUnsupported &&
+    !isRichCard &&
+    isVideoAttachment(msg, normalizedAttachmentUrl);
   const isImageKind =
     !isRecalledTombstoneOnly &&
+    !isE2eeUnsupported &&
     !isRichCard &&
     !isVoiceKind &&
     !isVideoKind &&
@@ -1900,7 +1916,7 @@ export const MessageBubble = memo(function MessageBubble({
       : stickerIds.cateId;
   const isMediaFailed = isAnyMediaKind && mediaError;
   const nonMediaAction =
-    !isRecalledTombstoneOnly && !isRichCard && !isAnyMediaKind
+    !isRecalledTombstoneOnly && !isE2eeUnsupported && !isRichCard && !isAnyMediaKind
       ? classifyNonMediaAttachment(msg)
       : "none";
   const isExternalLinkType = isExternalLinkMessage(msg);
@@ -1942,8 +1958,6 @@ export const MessageBubble = memo(function MessageBubble({
       ? normalizedAttachmentUrl
       : "");
   const normalizedThumbUrl = normalizeMediaRequestUrl(msg.thumb_url);
-  const isE2eeUnsupported =
-    !isRecalledTombstoneOnly && msg.msg_type.trim().toLowerCase() === "chat.e2ee";
   const urgencyLevel = !msg.is_recalled && (msg.urgency === 1 || msg.urgency === 2) ? msg.urgency : 0;
   const externalLinkThumbUrl =
     isExternalLinkType && Boolean(externalLinkTargetUrl) && !mediaError
@@ -1956,12 +1970,14 @@ export const MessageBubble = memo(function MessageBubble({
       : "";
   const isExternalLinkCard =
     !isRecalledTombstoneOnly &&
+    !isE2eeUnsupported &&
     !isRichCard &&
     !isAnyMediaKind &&
     Boolean(externalLinkTargetUrl) &&
     (nonMediaAction === "open_external" || Boolean(externalLinkThumbUrl));
   const isPlainEcardBanner =
     !isRecalledTombstoneOnly &&
+    !isE2eeUnsupported &&
     !isRichCard &&
     !isAnyMediaKind &&
     !isExternalLinkCard &&
