@@ -6754,7 +6754,11 @@ export const bridge = {
     }
   },
   async cancelMemeRequest(requestId: string): Promise<void> {
-    if (isTauri()) await emit("teza://meme-cancel", requestId);
+    if (!isTauri()) return;
+    await Promise.allSettled([
+      invoke("ai_cancel_meme_request", { requestId }),
+      emit("teza://meme-cancel", requestId),
+    ]);
   },
   async aiGenerateMemeImage(params: import("./utils/memeStudio").MemeImageCommand): Promise<ArrayBuffer> {
     if (!isTauri()) throw new Error("MEME_IMAGE_UNAVAILABLE");

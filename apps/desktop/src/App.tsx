@@ -2582,6 +2582,8 @@ export default function App({
   }, [availableUpdate]);
 
   const activeBuzzUntil = selectedId ? buzzCooldownUntil[selectedId] ?? 0 : 0;
+  const activeBuzzUntilRef = useRef(activeBuzzUntil);
+  activeBuzzUntilRef.current = activeBuzzUntil;
   const buzzCooldownSec = computeBuzzCooldownSec(activeBuzzUntil, buzzNow);
 
   useEffect(() => {
@@ -15863,9 +15865,9 @@ export default function App({
   const buzzSession = buzzSendingThreadRef.current;
   const buzzAvailable = Boolean(composerTarget.accountUid) && chatStageVisible &&
     !selectMode && !hasBlockingOverlay && !isGroupSendLocked &&
+    !composerTarget.rootMsgId &&
     activeThread?.kind !== "cloud" && activeThread?.id === composerTarget.threadId &&
-    (!popoutThreadId || popoutThreadId === composerTarget.threadId) &&
-    (!composerTarget.rootMsgId || activeThreadRootMsg?.msg_id === composerTarget.rootMsgId);
+    (!popoutThreadId || popoutThreadId === composerTarget.threadId);
   const buzzTarget = useMemo(() => buzzAvailable ? { ...composerTarget } : null,
     [buzzAvailable, composerTarget, buzzSession]);
   useLayoutEffect(() => {
@@ -15876,7 +15878,7 @@ export default function App({
   const handleSendBuzz = useCallback(async () => {
     if (!buzzTarget || buzzSession !== buzzSendingThreadRef.current) return;
     const targetTid = buzzTarget.threadId;
-    if (buzzSession.has(targetTid) || activeBuzzUntil > Date.now()) return;
+    if (buzzSession.has(targetTid) || activeBuzzUntilRef.current > Date.now()) return;
     const current = () => authedRef.current && !effectiveLockedRef.current && !groupSendLockedRef.current &&
       !hasBlockingOverlayRef.current && chatStageVisibleRef.current && selectedIdRef.current === targetTid &&
       composerTargetRef.current === composerTarget && document.visibilityState === "visible" && document.hasFocus()
@@ -15916,7 +15918,7 @@ export default function App({
         });
       }
     }
-  }, [buzzTarget, buzzSession, activeBuzzUntil, composerTarget, showError]);
+  }, [buzzTarget, buzzSession, composerTarget, showError]);
 
   const cycleTheme = () => {
     setTheme(nextTheme);
@@ -17829,7 +17831,7 @@ export default function App({
               onSendVoice={handleSendVoice}
               quickMessages={quickMessages}
               onSendLink={handleSendLink}
-              onBuzz={buzzTarget ? handleSendBuzz : undefined}
+              onBuzz={undefined}
               buzzCooldownSec={buzzCooldownSec}
               sendOnEnter={sendOnEnter}
               stickerSuggestEnabled={stickerSuggestEnabled}

@@ -136,6 +136,16 @@ export const RichTextWysiwygEditor = forwardRef<RichTextEditorHandle, RichTextWy
     const stylesRef = useRef(styles);
     const typingFormatRef = useRef(typingFormat);
     const isComposingRef = useRef(false);
+    const onCompositionStateChangeRef = useRef(onCompositionStateChange);
+    onCompositionStateChangeRef.current = onCompositionStateChange;
+    useEffect(() => {
+      return () => {
+        if (isComposingRef.current) {
+          isComposingRef.current = false;
+          onCompositionStateChangeRef.current?.(false);
+        }
+      };
+    }, []);
     const focusedRef = useRef(false);
     const lastSelectionRef = useRef<{ start: number; end: number }>({
       start: value.length,

@@ -12127,13 +12127,43 @@ async fn compose_cloud_meme(
 
 fn meme_image_has_reference(instruction: &str) -> bool {
     let lower = instruction.to_ascii_lowercase();
-    lower.contains(['/', '\\', '@', '`', '$'])
-        || ["file:", "data:", "http:", "https:", "www.", ".jpg", ".jpeg", ".png", ".webp"]
-            .iter().any(|s| lower.contains(s))
-        || lower.char_indices().any(|(i, ch)| {
-            ch.is_ascii_alphabetic() && lower.as_bytes().get(i + 1) == Some(&b':')
-                && !lower[..i].ends_with(char::is_alphanumeric)
-        })
+    if lower.contains(['\\', '@', '`'])
+        || ["file:", "data:", "http:", "https:", "www.", ".jpg", ".jpeg", ".png", ".webp", "../", "./", "~/"]
+            .iter()
+            .any(|s| lower.contains(s))
+    {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    if bytes.iter().enumerate().any(|(i, &b)| {
+        b == b'$'
+            && bytes
+                .get(i + 1)
+                .is_some_and(|&n| matches!(n, b'(' | b'{' | b'_') || n.is_ascii_alphabetic())
+    }) {
+        return true;
+    }
+    if lower.char_indices().any(|(i, ch)| {
+        ch.is_ascii_alphabetic()
+            && bytes.get(i + 1) == Some(&b':')
+            && bytes.get(i + 2).is_some_and(|&b| !b.is_ascii_whitespace())
+            && !lower[..i].ends_with(char::is_alphanumeric)
+    }) {
+        return true;
+    }
+    if bytes.iter().enumerate().any(|(i, &b)| {
+        b == b'/'
+            && bytes.get(i + 1).is_some_and(|&n| !n.is_ascii_whitespace())
+            && lower[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c.is_whitespace() || "\"'([".contains(c))
+    }) {
+        return true;
+    }
+    lower
+        .split_whitespace()
+        .any(|tok| tok.bytes().filter(|&b| b == b'/').count() >= 2)
 }
 
 fn meme_image_prompt(mode: &str, instruction: &str, has_photo: bool) -> Result<String> {
@@ -12222,6 +12252,7 @@ fn sanitize_meme_output_png(raw: &[u8]) -> Result<Vec<u8>> {
         let mut encoder = png::Encoder::new(&mut clean, frame.width, frame.height);
         encoder.set_color(frame.color_type);
         encoder.set_depth(frame.bit_depth);
+        encoder.set_compression(png::Compression::default());
         let mut writer = encoder.write_header()?;
         writer.write_image_data(&pixels)?;
         writer.finish()?;
@@ -12529,12 +12560,22 @@ mod compose_tests {
             assert_eq!(serde_json::from_str::<Value>(line).unwrap(), json!({"brief":source}));
             assert!(prompt.contains("final full file URI issued by image-generator"));
             assert_eq!(prompt.contains("sole ImagePaths reference"), has_photo);
-            for bad in [
-                "@file", "`command`", "$x", "C:secret", r"use C:\image", r"\\host\share",
-                "../private", "/private", "FILE:foo", "data:image", "HTTPS:foo", "www.test",
-                "look at x.Jpeg", "file.PNG", "image.webp", "https://example.org",
+            for good in [
+                "Nền: bãi biển hoàng hôn",
+                "Nhân vật: chú mèo ngủ gật 24/7",
+                "Màu: xanh, phong cách ngày/đêm, giá $100",
+                "A: cat, B: dog",
+                "타입A: 고양이",
             ] {
-                assert!(meme_image_prompt(mode, bad, has_photo).is_err());
+                assert!(meme_image_prompt(mode, good, has_photo).is_ok(), "{good:?}");
+            }
+            for bad in [
+                "@file", "`command`", "$HOME", "$(cmd)", "${VAR}", "C:secret", r"use C:\image",
+                r"\\host\share", "../private", "./private", "~/private", "/private", "a/b/c",
+                "FILE:foo", "data:image", "HTTPS:foo", "www.test", "look at x.Jpeg", "file.PNG",
+                "image.webp", "https://example.org",
+            ] {
+                assert!(meme_image_prompt(mode, bad, has_photo).is_err(), "{bad:?}");
             }
         }
     }

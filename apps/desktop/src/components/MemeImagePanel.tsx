@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ImagePlus, Sparkles } from "lucide-react";
 import { useI18n } from "../i18n";
-import { MEME_PROMPT_LIMIT, paintMemePreview, validImageBrief, visibleMemeText } from "../utils/memeStudio";
+import { MEME_PROMPT_LIMIT, paintMemePreview, validImageBrief } from "../utils/memeStudio";
 
 export type ImageIntent = { mode: "create"; instruction: string }
   | { mode: "edit"; instruction: string; preview: HTMLCanvasElement }
@@ -83,7 +83,7 @@ export function MemeImagePanel({ model, remaining, photo, sourceLabel, captions,
     {invalid && <p role="alert" className="text-xs text-[var(--danger-text)]">{instruction.length > MEME_PROMPT_LIMIT
       ? tr("Mô tả quá dài. Hãy viết ngắn hơn.", "Shorten the brief.", "설명을 줄이세요.")
       : tr("Mô tả bằng lời, không dùng liên kết, tên tệp, ký tự ẩn hay ký hiệu lệnh.", "Use plain words without links, filenames, hidden characters or command symbols.", "링크, 파일 이름, 숨은 문자나 명령 기호 없이 일반 텍스트로 설명하세요.")}</p>}
-    {!instruction && visibleMemeText(captions) && <button type="button" className="text-xs font-medium text-[var(--accent)] hover:underline"
+    {!instruction && validImageBrief(captions) && <button type="button" className="text-xs font-medium text-[var(--accent)] hover:underline"
       onClick={() => setInstruction(captions)}>{tr("Dùng lời hiện tại làm mô tả", "Use captions as the brief", "현재 문구를 설명으로 사용")}</button>}
     {editing && (photo ? <label className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--border-subtle)] p-2 text-xs">
       <canvas ref={preview} role="img" aria-label={sourceLabel} className="max-h-28 max-w-28 rounded-lg" />

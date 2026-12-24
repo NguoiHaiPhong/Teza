@@ -977,9 +977,37 @@ fn valid_meme_request_id(id: &str) -> bool {
         })
 }
 
+const MEME_CANCELLED_CAP: usize = 64;
+
+fn meme_cancelled_ids() -> &'static std::sync::Mutex<std::collections::VecDeque<String>> {
+    static IDS: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<String>>> =
+        std::sync::OnceLock::new();
+    IDS.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn record_meme_cancel_id(id: &str) {
+    let mut guard = meme_cancelled_ids().lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.iter().any(|existing| existing == id) {
+        if guard.len() >= MEME_CANCELLED_CAP {
+            guard.pop_front();
+        }
+        guard.push_back(id.to_owned());
+    }
+}
+
+fn consume_meme_cancel_id(id: &str) -> bool {
+    let mut guard = meme_cancelled_ids().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|existing| existing == id) {
+        guard.remove(pos);
+        return true;
+    }
+    false
+}
+
 struct MemeCancellation<'a> {
     app: &'a AppHandle,
     listeners: [tauri::EventId; 3],
+    request_id: String,
     token: AiCancelToken,
 }
 
@@ -992,17 +1020,37 @@ impl<'a> MemeCancellation<'a> {
         let on_cancel = token.clone();
         let on_lock = token.clone();
         let on_logout = token.clone();
+        let match_id = request_id.clone();
         let listeners = [
             app.listen("teza://meme-cancel", move |event| {
-                if serde_json::from_str::<&str>(event.payload()).ok() == Some(request_id.as_str()) {
+                if serde_json::from_str::<&str>(event.payload()).ok() == Some(match_id.as_str()) {
                     on_cancel.cancel();
                 }
             }),
             app.listen("teza://passcode-locked", move |_| on_lock.cancel()),
             app.listen("teza://signing-out", move |_| on_logout.cancel()),
         ];
-        Ok(Self { app, listeners, token })
+        if consume_meme_cancel_id(&request_id) {
+            token.cancel();
+        }
+        Ok(Self { app, listeners, request_id, token })
     }
+}
+
+#[tauri::command]
+pub(crate) async fn ai_cancel_meme_request(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), String> {
+    if !valid_meme_request_id(&request_id) {
+        return Ok(());
+    }
+    record_meme_cancel_id(&request_id);
+    let key = format!("meme-req:{request_id}");
+    if let Some(token) = state.ai_cancel_tokens.lock().await.get(&key).cloned() {
+        token.cancel();
+    }
+    Ok(())
 }
 
 impl Drop for MemeCancellation<'_> {
@@ -1125,17 +1173,18 @@ pub(crate) async fn ai_compose_styled_message(
     let request = ai_compose_meme_with_relay(
         &cfg, &relay, Some(&state.paths.root), &instruction, tone, lang, meme_photo, &cancel.token,
     );
-    guarded_meme_request(&state, epoch, &cfg, &cancel.token, request).await
+    guarded_meme_request(&state, epoch, &cfg, &cancel.request_id, &cancel.token, request).await
 }
 
 async fn guarded_meme_request<T>(
     state: &AppState,
     epoch: u64,
     cfg: &AiConfig,
+    request_id: &str,
     token: &AiCancelToken,
     request: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> Result<T, String> {
-    let id = format!("meme:{}", AI_MSG_SEQ.fetch_add(1, Ordering::Relaxed));
+    let id = format!("meme-req:{request_id}");
     state.ai_cancel_tokens.lock().await.insert(id.clone(), token.clone());
     let result = async {
         let uid = meme_account_uid(state, epoch, cfg).await?;
@@ -1181,20 +1230,38 @@ fn decode_meme_jpeg(bytes: &[u8], width: u32, height: u32) -> anyhow::Result<Vec
     let decoder = BitmapDecoder::CreateWithIdAsync(BitmapDecoder::JpegDecoderId()?, &stream)?.join()?;
     anyhow::ensure!(decoder.FrameCount()? == 1 && decoder.PixelWidth()? == width
         && decoder.PixelHeight()? == height, "MEME_IMAGE_OUTPUT");
-    let transform = BitmapTransform::new()?;
-    let side = width.max(height).max(2048);
-    let w = (width * 2048 / side).max(1);
-    let h = (height * 2048 / side).max(1);
-    transform.SetScaledWidth(w)?;
-    transform.SetScaledHeight(h)?;
-    let pixels = decoder.GetPixelDataTransformedAsync(
-        BitmapPixelFormat::Rgba8, BitmapAlphaMode::Ignore, &transform,
-        ExifOrientationMode::IgnoreExifOrientation, ColorManagementMode::DoNotColorManage,
-    )?.join()?.DetachPixelData()?;
-    let png = crate::screenshot::encode_rgba_png_bytes(w, h, &pixels)
-        .map_err(|_| anyhow::anyhow!("MEME_IMAGE_OUTPUT"))?;
-    anyhow::ensure!(png.len() <= 8 * 1024 * 1024, "MEME_IMAGE_OUTPUT");
-    Ok(png)
+    for max_side in [2048u32, 1440, 1024] {
+        let transform = BitmapTransform::new()?;
+        let side = width.max(height).max(max_side);
+        let w = (width * max_side / side).max(1);
+        let h = (height * max_side / side).max(1);
+        transform.SetScaledWidth(w)?;
+        transform.SetScaledHeight(h)?;
+        let rgba = decoder.GetPixelDataTransformedAsync(
+            BitmapPixelFormat::Rgba8, BitmapAlphaMode::Ignore, &transform,
+            ExifOrientationMode::IgnoreExifOrientation, ColorManagementMode::DoNotColorManage,
+        )?.join()?.DetachPixelData()?;
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        let pixel_bytes = rgba.len() - (rgba.len() % 4);
+        for i in (0..pixel_bytes).step_by(4) {
+            rgb.extend_from_slice(&rgba[i..i + 3]);
+        }
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, w, h);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::default());
+            let mut writer = encoder.write_header()
+                .map_err(|_| anyhow::anyhow!("MEME_IMAGE_OUTPUT"))?;
+            writer.write_image_data(&rgb)
+                .map_err(|_| anyhow::anyhow!("MEME_IMAGE_OUTPUT"))?;
+        }
+        if png_bytes.len() <= 8 * 1024 * 1024 {
+            return Ok(png_bytes);
+        }
+    }
+    anyhow::bail!("MEME_IMAGE_OUTPUT")
 }
 
 async fn meme_image_png(image: AiMemeImage) -> anyhow::Result<Vec<u8>> {
@@ -1242,7 +1309,7 @@ pub(crate) async fn ai_generate_meme_image(
         ).await?;
         meme_image_png(image).await
     };
-    let png = guarded_meme_request(&state, epoch, &cfg, &cancel.token, request).await?;
+    let png = guarded_meme_request(&state, epoch, &cfg, &cancel.request_id, &cancel.token, request).await?;
     Ok(tauri::ipc::Response::new(png))
 }
 
@@ -1374,10 +1441,10 @@ mod tests {
         let png = meme_image_png(image(32)).await.unwrap();
         assert!(!png.windows(7).any(|w| w == b"private"));
         let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
-        let mut rgba = [0; 32 * 16 * 4];
-        let frame = reader.next_frame(&mut rgba).unwrap();
-        assert_eq!((frame.width, frame.height), (32, 16));
-        assert!(rgba[0] < 40 && rgba[2] > 150 && rgba[3] == 255);
+        let mut rgb = [0; 32 * 16 * 3];
+        let frame = reader.next_frame(&mut rgb).unwrap();
+        assert_eq!((frame.width, frame.height, frame.color_type), (32, 16, png::ColorType::Rgb));
+        assert!(rgb[0] < 40 && rgb[2] > 150);
         assert!(meme_image_png(image(31)).await.is_err());
         assert!(meme_image_png(image(4097)).await.is_err());
         let invalid = AiMemeImage::JpegForDecode { bytes: vec![0xff, 0xd8, 0xff, 0xd9], width: 1, height: 1 };
@@ -1439,6 +1506,17 @@ mod tests {
         assert!(!valid_meme_request_id(&id.replace('-', ":")));
         assert!(!valid_meme_request_id(&id.replace("4ec6", "0ec6")));
         assert!(!valid_meme_request_id(&id.replace("b411", "3411")));
+    }
+
+    #[test]
+    fn meme_early_cancel_id_is_recorded_and_consumed_once() {
+        let id = "f47ac10b-58cc-4372-a567-0e02b2c3d479";
+        let _ = consume_meme_cancel_id(id);
+        assert!(!consume_meme_cancel_id(id));
+        record_meme_cancel_id(id);
+        record_meme_cancel_id(id);
+        assert!(consume_meme_cancel_id(id));
+        assert!(!consume_meme_cancel_id(id));
     }
 
     #[test]

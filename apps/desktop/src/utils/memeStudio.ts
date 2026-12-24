@@ -199,8 +199,12 @@ export function memeImageIssue(error: unknown) {
 }
 
 export function validImageBrief(text: string) {
-  const reference = /[\\/@`$]|(?:file|data|https?):|www\.|\.(?:jpe?g|png|webp)|\b[a-z]:/iu;
-  return text.length <= MEME_PROMPT_LIMIT && visibleMemeText(text) && !reference.test(text);
+  if (text.length > MEME_PROMPT_LIMIT || !visibleMemeText(text)) return false;
+  if (/[\\@`]|(?:file|data|https?):|www\.|\.(?:jpe?g|png|webp)/iu.test(text)) return false;
+  if (/(?<![\p{L}\p{N}])[a-z]:\S/iu.test(text)) return false;
+  if (/(?:^|[\s(["'])\/(?=\S)|\.\.\/|\.\/|~\/|\S+\/\S+\/\S+/u.test(text)) return false;
+  if (/\$(?:\(|\{|[a-z_])/iu.test(text)) return false;
+  return true;
 }
 
 export async function generateMemeImage(

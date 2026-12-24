@@ -4101,10 +4101,26 @@ fn is_meme_session_uuid(id: &str) -> bool {
 }
 
 fn create_meme_reference(cwd: &Path, png: &[u8]) -> Result<(String, std::fs::File)> {
-    let path = cwd.join("reviewed_input.png");
+    let resolved_dir = {
+        #[cfg(windows)]
+        {
+            std::fs::canonicalize(cwd)
+                .ok()
+                .and_then(|p| {
+                    let s = p.to_str()?;
+                    Some(std::path::PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(s)))
+                })
+                .unwrap_or_else(|| cwd.to_path_buf())
+        }
+        #[cfg(not(windows))]
+        {
+            cwd.to_path_buf()
+        }
+    };
+    let path = resolved_dir.join("reviewed_input.png");
     let name = path.to_str().filter(|s| {
         path.is_absolute() && !s.starts_with("\\\\") && !s.starts_with("//")
-            && !s.contains(['@', '`', '$', '"', '<', '>']) && !s.chars().any(char::is_control)
+            && !s.contains(['`', '$', '"', '<', '>']) && !s.chars().any(char::is_control)
     }).ok_or_else(|| anyhow!("MEME_IMAGE_INPUT"))?;
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
@@ -4126,49 +4142,229 @@ fn create_meme_reference(cwd: &Path, png: &[u8]) -> Result<(String, std::fs::Fil
 impl MemeGeneration {
     fn permits_description(description: &str) -> bool {
         let lower = description.to_ascii_lowercase();
-        !lower.contains(['@', '$', '\\', '/'])
-            && !["file:", "data:", "http:", "https:", "www.", ".jpg", ".jpeg", ".png", ".webp"]
-                .iter().any(|s| lower.contains(*s))
+        if lower.contains(['@', '\\', '`'])
+            || ["file:", "data:", "http:", "https:", "www.", "../", "./", "~/"]
+                .iter()
+                .any(|s| lower.contains(*s))
+        {
+            return false;
+        }
+        let bytes = lower.as_bytes();
+        // Shell expansions: $(, ${, $env:, $letter, $_
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'$' {
+                if let Some(&next) = bytes.get(i + 1) {
+                    if matches!(next, b'(' | b'{' | b'_') || next.is_ascii_alphabetic() {
+                        return false;
+                    }
+                }
+            }
+        }
+        // Windows drive paths: non-alnum boundary + ASCII letter + ':' + non-whitespace
+        for (i, ch) in lower.char_indices() {
+            if ch.is_ascii_alphabetic()
+                && bytes.get(i + 1) == Some(&b':')
+                && bytes
+                    .get(i + 2)
+                    .is_some_and(|&b| !b.is_ascii_whitespace())
+                && !lower[..i].ends_with(char::is_alphanumeric)
+            {
+                return false;
+            }
+        }
+        // UNIX absolute paths: start or whitespace/quote/open-bracket + '/' + non-whitespace
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'/'
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|&n| !n.is_ascii_whitespace())
+            {
+                let prev = lower[..i].chars().next_back();
+                if prev.is_none()
+                    || prev.is_some_and(|c| c.is_whitespace() || "\"'([".contains(c))
+                {
+                    return false;
+                }
+            }
+        }
+        // Multi-segment slash tokens (e.g. a/b/c)
+        if lower
+            .split_whitespace()
+            .any(|tok| tok.bytes().filter(|&b| b == b'/').count() >= 2)
+        {
+            return false;
+        }
+        // Path-prefixed image file extensions
+        for ext in [".jpg", ".jpeg", ".png", ".webp"] {
+            let mut search = 0;
+            while let Some(rel) = lower[search..].find(ext) {
+                let idx = search + rel;
+                let before = lower[..idx].rsplit(char::is_whitespace).next().unwrap_or("");
+                if before.contains('/') || before.contains('\\') || before.contains(':') {
+                    return false;
+                }
+                search = idx + ext.len();
+            }
+        }
+        true
+    }
+
+    fn strip_reference_occurrences(text: &str, reference: &str) -> Option<Vec<String>> {
+        let norm_text = text.replace('\\', "/");
+        let norm_ref = reference.replace('\\', "/");
+        let text_cmp = if cfg!(windows) {
+            norm_text.to_lowercase()
+        } else {
+            norm_text.clone()
+        };
+        let ref_cmp = if cfg!(windows) {
+            norm_ref.to_lowercase()
+        } else {
+            norm_ref.clone()
+        };
+        if ref_cmp.is_empty() {
+            return None;
+        }
+        let mut slices = Vec::new();
+        let mut cursor = 0usize;
+        let mut matched_any = false;
+        while let Some(rel) = text_cmp[cursor..].find(&ref_cmp) {
+            let mut match_start = cursor + rel;
+            let match_end = match_start + ref_cmp.len();
+            // Allow optional file:/// prefix immediately before the exact approved path.
+            if text_cmp[cursor..match_start].ends_with("file:///") {
+                match_start -= "file:///".len();
+            }
+            let before = &text_cmp[..match_start];
+            let after = &text_cmp[match_end..];
+            let before_ok = before
+                .chars()
+                .next_back()
+                .is_none_or(|c| c.is_whitespace() || "\"'`(:[".contains(c));
+            let after_ok = match after.chars().next() {
+                None => true,
+                Some(c) if c.is_whitespace() || "\"'`),;]".contains(c) => true,
+                Some('.') => after[1..]
+                    .chars()
+                    .next()
+                    .is_none_or(|n| n.is_whitespace() || "\"'`),;]".contains(n)),
+                _ => false,
+            };
+            if !before_ok || !after_ok {
+                return None;
+            }
+            slices.push(norm_text[cursor..match_start].to_owned());
+            cursor = match_end;
+            matched_any = true;
+        }
+        if !matched_any {
+            return None;
+        }
+        slices.push(norm_text[cursor..].to_owned());
+        Some(slices)
     }
 
     fn permits_prompt(&self, prompt: &str) -> bool {
         let Some(reference) = &self.reference else {
             return Self::permits_description(prompt);
         };
-        let text = prompt.replace('\\', "/");
-        let path = reference.replace('\\', "/");
-        let Some((before, after)) = text.split_once(&path) else { return false; };
-        if before.ends_with(|c: char| !c.is_whitespace() && !"\"'`(:[".contains(c))
-            || after.starts_with(|c: char| !c.is_whitespace() && !"\"'`).,;]".contains(c))
-            || after.strip_prefix('.').is_some_and(|s| s.starts_with(|c: char| !c.is_whitespace()))
+        let Some(slices) = Self::strip_reference_occurrences(prompt, reference) else {
+            return false;
+        };
+        slices.iter().all(|s| Self::permits_description(s))
+    }
+
+    fn permits_raw_input(&self, raw: &Value) -> bool {
+        let Some(map) = raw.as_object() else {
+            return false;
+        };
+        if raw["TypeName"] != "image-generator"
+            || !raw["Role"].as_str().is_some_and(|r| !r.trim().is_empty() && Self::permits_description(r))
+            || !raw["Prompt"].as_str().is_some_and(|p| !p.trim().is_empty() && self.permits_prompt(p))
         {
             return false;
         }
-        Self::permits_description(before) && Self::permits_description(after)
+        for (key, value) in map {
+            match key.as_str() {
+                "TypeName" | "Role" | "Prompt" => {}
+                "Model" | "Workspace" => {
+                    if !value.as_str().is_some_and(Self::permits_description) {
+                        return false;
+                    }
+                }
+                "ImagePaths" => {
+                    let Some(reference) = self.reference.as_deref() else {
+                        return false;
+                    };
+                    let Some(arr) = value.as_array() else {
+                        return false;
+                    };
+                    if arr.len() != 1 {
+                        return false;
+                    }
+                    let Some(item) = arr[0].as_str() else {
+                        return false;
+                    };
+                    let norm_item = item.replace('\\', "/");
+                    let norm_ref = reference.replace('\\', "/");
+                    let ok = if cfg!(windows) {
+                        norm_item.eq_ignore_ascii_case(&norm_ref)
+                            || norm_item.to_lowercase() == norm_ref.to_lowercase()
+                    } else {
+                        norm_item == norm_ref
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     fn tool(&mut self, update: &Value) -> Result<()> {
-        let raw = &update["rawInput"];
-        let call = update["toolCallId"].as_str().filter(|s| !s.trim().is_empty() && s.len() <= 256)
+        let call = update["toolCallId"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && s.len() <= 256)
             .ok_or_else(|| anyhow!("MEME_CLI_PERMISSION"))?;
-        if self.completed || update["name"] != "invoke_subagent" || raw["TypeName"] != "image-generator"
-            || raw.as_object().map(|m| m.len()) != Some(3)
-            || !raw["Role"].as_str().is_some_and(Self::permits_description)
-            || (!update["args"].is_null() && update["args"] != *raw)
-            || !raw["Prompt"].as_str().is_some_and(|p| !p.trim().is_empty() && self.permits_prompt(p))
-        {
+        let kind = update["sessionUpdate"].as_str();
+        let status = update["status"].as_str();
+        if self.completed {
             bail!("MEME_CLI_PERMISSION");
         }
-        let same_call = self.call.as_ref().is_some_and(|(id, input)| id == call && input == raw);
-        match (update["sessionUpdate"].as_str(), update["status"].as_str()) {
-            (Some("tool_call"), Some("in_progress")) if self.call.is_none() => {
+        match (kind, status) {
+            (Some("tool_call"), Some("pending" | "in_progress")) if self.call.is_none() => {
+                let raw = &update["rawInput"];
+                if update["name"] != "invoke_subagent"
+                    || (!update["args"].is_null() && update["args"] != *raw)
+                    || !self.permits_raw_input(raw)
+                {
+                    bail!("MEME_CLI_PERMISSION");
+                }
                 self.call = Some((call.to_owned(), raw.clone()));
             }
-            (Some("tool_call_update"), Some("completed")) if same_call => {
-                self.completed = true;
-            }
-            (Some("tool_call_update"), Some("failed")) if same_call => {
-                bail!("MEME_IMAGE_UNAVAILABLE");
+            (Some("tool_call_update"), Some("in_progress" | "completed" | "failed")) => {
+                let Some((saved_id, saved_raw)) = self.call.as_ref() else {
+                    bail!("MEME_CLI_PERMISSION");
+                };
+                if saved_id != call {
+                    bail!("MEME_CLI_PERMISSION");
+                }
+                if !update["name"].is_null() && update["name"] != "invoke_subagent" {
+                    bail!("MEME_CLI_PERMISSION");
+                }
+                if !update["rawInput"].is_null() && update["rawInput"] != *saved_raw {
+                    bail!("MEME_CLI_PERMISSION");
+                }
+                if !update["args"].is_null() && update["args"] != *saved_raw {
+                    bail!("MEME_CLI_PERMISSION");
+                }
+                if status == Some("completed") {
+                    self.completed = true;
+                } else if status == Some("failed") {
+                    bail!("MEME_IMAGE_UNAVAILABLE");
+                }
             }
             _ => bail!("MEME_CLI_PERMISSION"),
         }
@@ -6052,6 +6248,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn meme_image_acp_allows_pending_sparse_updates_and_optional_keys() {
+        let raw = json!({
+            "TypeName":"image-generator",
+            "Role":"illustrator/artist",
+            "Prompt":"Create a 2D/comic capybara, warm/cool lighting, PNG or JPEG.",
+            "Model":"default",
+            "Workspace":"inherit"
+        });
+        let start = json!({"method":"session/update","params":{"sessionId":IMAGE_SESSION,"update":{
+            "sessionUpdate":"tool_call","toolCallId":"one","status":"pending","name":"invoke_subagent",
+            "rawInput":raw
+        }}});
+        let mid = json!({"method":"session/update","params":{"sessionId":IMAGE_SESSION,"update":{
+            "sessionUpdate":"tool_call_update","toolCallId":"one","status":"in_progress"
+        }}});
+        let end = json!({"method":"session/update","params":{"sessionId":IMAGE_SESSION,"update":{
+            "sessionUpdate":"tool_call_update","toolCallId":"one","status":"completed"
+        }}});
+        let (result, _) = image_script(vec![
+            start, mid, end, meme_update(IMAGE_SESSION, "agent_message_chunk", "done.png"),
+        ], false).await;
+        assert_eq!(result.unwrap(), "done.png");
+        let mut bad_key = raw.clone();
+        bad_key["Extra"] = json!("nope");
+        let bad_start = json!({"method":"session/update","params":{"sessionId":IMAGE_SESSION,"update":{
+            "sessionUpdate":"tool_call","toolCallId":"one","status":"in_progress","name":"invoke_subagent",
+            "rawInput":bad_key
+        }}});
+        let (result, _) = image_script(vec![bad_start], false).await;
+        assert_eq!(result.unwrap_err().to_string(), "MEME_CLI_PERMISSION");
+    }
+
     #[test]
     fn meme_image_edit_requires_exactly_the_reviewed_reference_and_a_session_uuid() {
         assert!(is_meme_session_uuid(IMAGE_SESSION));
@@ -6060,12 +6289,15 @@ mod tests {
         }
         let edit = MemeGeneration { reference: Some(IMAGE_REF.to_owned()), ..Default::default() };
         assert!(edit.permits_prompt("Use L:/mock/reviewed_input.png to draw a robot"));
+        assert!(edit.permits_prompt(r#"Edit "L:/mock/reviewed_input.png.""#));
+        assert!(edit.permits_prompt("Edit file:///l:/mock/reviewed_input.png and L:/mock/reviewed_input.png (warm/cool)."));
         for bad in ["No file".to_owned(), format!("{IMAGE_REF}.bak"), format!("{IMAGE_REF}:other"),
             format!("{IMAGE_REF} and C:/private.jpg"), format!("{IMAGE_REF} and https://host/path"),
-            format!("{IMAGE_REF} and {IMAGE_REF}"), format!("../{IMAGE_REF}"),
-            format!("{IMAGE_REF} also use ~/secret"), format!("{IMAGE_REF} also use (relative/path)")]
+            format!("../{IMAGE_REF}"),
+            format!("{IMAGE_REF} also use ~/secret"), format!("{IMAGE_REF} also use (relative/sub/path)"),
+            format!("{IMAGE_REF} also use (./relative)"), format!("{IMAGE_REF} and $HOME")]
         {
-            assert!(!edit.permits_prompt(&bad));
+            assert!(!edit.permits_prompt(&bad), "{bad:?}");
         }
         assert!(!MemeGeneration::default().permits_prompt(IMAGE_REF));
     }

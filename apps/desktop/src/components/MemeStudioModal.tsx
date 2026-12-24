@@ -95,6 +95,7 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
   const [pickRequired, setPickRequired] = useState(false);
   const [imageRemaining, setImageRemaining] = useState(MEME_REQUEST_LIMIT);
   const imageResources = useRef(new Set<ImageBitmap>());
+  const activeImageMode = useRef<ImageIntent["mode"] | null>(null);
   const comparison = useRef<HTMLCanvasElement>(null);
   const [style, setStyle] = useState<MemeStyle>("classic");
   const [effect, setEffect] = useState<MemeEffect>("none");
@@ -240,6 +241,7 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
   const cancel = () => {
     operation.current?.abort();
     operation.current = null;
+    activeImageMode.current = null;
     setPending(null);
   };
   const leaveReview = () => {
@@ -268,7 +270,13 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
   useLayoutEffect(() => {
     if (pending === "image" || pending === "import") cancel();
     leaveReview();
-  }, [provider, aiConfig?.model, lang, source, settings.photo, view]);
+  }, [provider, aiConfig?.model, lang, source, view]);
+  useLayoutEffect(() => {
+    if (pending === "image" && activeImageMode.current === "edit") {
+      cancel();
+      leaveReview();
+    }
+  }, [settings.photo]);
 
   const runImage = async (intent: ImageIntent) => {
     const importing = intent.mode === "import";
@@ -277,6 +285,7 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
     const controller = new AbortController();
     const { signal } = controller;
     operation.current = controller;
+    activeImageMode.current = intent.mode;
     setPending(importing ? "import" : "image");
     setError(null);
     try {
@@ -303,6 +312,7 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
     } finally {
       if (!signal.aborted) {
         operation.current = null;
+        activeImageMode.current = null;
         setPending(null);
       }
     }
@@ -468,7 +478,7 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
           </div>
         </fieldset>
         <fieldset disabled={busy} className="min-w-0 space-y-4 p-4 sm:p-5">
-          <div className="grid grid-cols-2 gap-1 rounded-xl bg-[var(--bg-input)] p-1 min-[430px]:grid-cols-4">
+          <div className="grid grid-cols-2 gap-1 rounded-xl bg-[var(--bg-input)] p-1 lg:grid-cols-4">
             {(Object.keys(views) as View[]).map(id => (
               <button key={id} type="button" aria-pressed={id === view} disabled={reviewing}
                 className={`${choice} !border-transparent aria-pressed:!bg-[var(--bg-elevated)] aria-pressed:shadow-sm`}

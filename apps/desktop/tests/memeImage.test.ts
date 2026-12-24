@@ -66,12 +66,25 @@ test("images fail closed on wrong provider, profile, missing consent, wrong mode
   assert.equal(calls, 0);
 });
 
-test("image-only preflight refuses file references, shell markers and URLs before invoking Antigravity", async () => {
+test("image-only preflight accepts natural VI/EN/KO labels, prose slashes and prices while refusing paths, shell markers and URLs", async () => {
   let calls = 0;
+  for (const instruction of [
+    "Nền: bãi biển hoàng hôn",
+    "Nhân vật: chú mèo ngủ gật 24/7",
+    "Màu: xanh, phong cách ngày/đêm, giá $100",
+    "A: cat, B: dog",
+    "타입A: 고양이",
+  ]) {
+    await generateMemeImage({ ...request, instruction }, new AbortController().signal,
+      async () => { calls++; return output; });
+  }
+  assert.equal(calls, 5);
+  calls = 0;
   for (const instruction of ["@img", "C:users", "C:\\image", "FILE:test", "data:text", "https:example", "www.example",
-    "a/b", "`echo`", "$HOME", "abc.JPEG", "test.JPG", "local.png", "photo.WEBP"]) {
+    "/etc/passwd", "../a", "./a", "~/a", "a/b/c", "`echo`", "$HOME", "$(cmd)", "${VAR}",
+    "abc.JPEG", "test.JPG", "local.png", "photo.WEBP"]) {
     await assert.rejects(generateMemeImage({ ...request, instruction }, new AbortController().signal,
-      async () => { calls++; return output; }), /MEME_IMAGE_INPUT/);
+      async () => { calls++; return output; }), /MEME_IMAGE_INPUT/, instruction);
   }
   assert.equal(calls, 0);
 });
@@ -138,6 +151,20 @@ test("native and manually selected images are re-rasterized to clean bounded PNG
     assert.equal(closed, 1);
     assert.equal(canvas.width, 0);
   }
+});
+
+test("manual portrait JPEG with EXIF-swapped bitmap dimensions is accepted and re-rasterized", async () => {
+  const source = { width: 180, height: 320, close: () => {} } as ImageBitmap;
+  const clean = { width: 180, height: 320 } as ImageBitmap;
+  const encoded = new Blob([png(180, 320)], { type: "image/png" });
+  const canvas = {
+    width: 0, height: 0, getContext: () => ({ drawImage: () => {} }),
+    toBlob: (resolve: BlobCallback) => resolve(encoded),
+  } as unknown as HTMLCanvasElement;
+  const result = await readMemeImage(new File([jpeg(320, 180)], "portrait.jpg"), new AbortController().signal,
+    async blob => blob === encoded ? clean : source, () => canvas);
+  assert.equal(result.bitmap, clean);
+  assert.equal(result.png, encoded);
 });
 
 test("image decode failures and aborts close local bitmaps before they can become candidates", async () => {

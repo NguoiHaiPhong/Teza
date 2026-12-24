@@ -71,7 +71,9 @@ export async function readMemeImage(
   signal.throwIfAborted();
   const { width, height, format } = checkMemeImage(bytes, manual ? input.name : undefined);
   const bitmap = await decode(new Blob([bytes], { type: `image/${format}` }), signal);
-  if (signal.aborted || width !== bitmap.width || height !== bitmap.height) {
+  const dimsMatch = (width === bitmap.width && height === bitmap.height)
+    || (format === "jpeg" && width === bitmap.height && height === bitmap.width);
+  if (signal.aborted || !dimsMatch) {
     bitmap.close();
     signal.throwIfAborted();
     invalid();

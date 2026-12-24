@@ -1,10 +1,12 @@
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PICK: &str = "MEME_IMAGE_PICK_REQUIRED";
 const INVALID: &str = "MEME_IMAGE_OUTPUT";
 const UNAVAILABLE: &str = "MEME_IMAGE_UNAVAILABLE";
 #[cfg(windows)]
 const LIMIT: u64 = 8 * 1024 * 1024;
+#[cfg(windows)]
+const CLOCK_SLACK: Duration = Duration::from_secs(2);
 
 pub(super) fn read_meme_artifact(
     session_id: &str,
@@ -39,10 +41,12 @@ fn safe_component(name: &str) -> bool {
         .strip_prefix("COM")
         .or_else(|| stem.strip_prefix("LPT"));
     !name.is_empty()
+        && name != "."
+        && name != ".."
         && !name.ends_with(['.', ' '])
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || "-_. ".contains(c))
+        && !name.chars().any(|c| {
+            c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
         && !matches!(stem.as_str(), "AUX" | "CON" | "PRN" | "NUL")
         // Windows also treats superscript 1, 2 and 3 as device digits.
         && !device_number.is_some_and(|n| {
@@ -51,50 +55,185 @@ fn safe_component(name: &str) -> bool {
 }
 
 #[cfg(any(windows, test))]
-fn verified_path(home: &str, session: &str, output: &str) -> Option<String> {
-    if session.len() != 36
-        || !session.bytes().enumerate().all(|(i, b)| {
+fn valid_session_uuid(session: &str) -> bool {
+    session.len() == 36
+        && session.bytes().enumerate().all(|(i, b)| {
             if matches!(i, 8 | 13 | 18 | 23) {
                 b == b'-'
             } else {
                 b.is_ascii_hexdigit()
             }
         })
-        || !session.bytes().any(|b| b != b'0' && b != b'-')
-    {
+        && session.bytes().any(|b| b != b'0' && b != b'-')
+}
+
+#[cfg(any(windows, test))]
+fn extract_single_file_uri(output: &str) -> Option<&str> {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("http://") || lower.contains("https://") {
         return None;
     }
-    if !home.as_bytes().first()?.is_ascii_alphabetic()
-        || home.get(1..3)? != ":\\"
-        || !home[3..].split('\\').all(safe_component)
-    {
-        return None;
+    let mut found: Option<&str> = None;
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("file:///") {
+        let start = pos + rel;
+        let rest = &output[start..];
+        let end_rel = rest
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '`' | ')' | '>' | '"' | '\'' | ',' | ';' | ']')
+            })
+            .unwrap_or(rest.len());
+        let uri = rest[..end_rel].trim_end_matches('.');
+        if uri.len() <= "file:///".len() {
+            return None;
+        }
+        match found {
+            None => found = Some(uri),
+            Some(prev) if prev.to_lowercase() == uri.to_lowercase() => {}
+            Some(_) => return None,
+        }
+        pos = start + end_rel.max("file:///".len());
     }
-    let parent = format!("{home}\\.gemini\\antigravity-cli\\brain\\{session}\\");
-    // Encode the trusted directory, never decode or resolve the suggested path.
-    let mut prefix = String::from("file:///");
-    for b in parent.bytes() {
-        match b {
-            b'\\' => prefix.push('/'),
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b':' | b'-' | b'_' | b'.' => {
-                prefix.push(b as char)
+    found
+}
+
+#[cfg(any(windows, test))]
+fn decode_uri_segment(seg: &str) -> Option<String> {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = bytes.get(i + 1).copied()?;
+            let lo = bytes.get(i + 2).copied()?;
+            let hex = [hi, lo];
+            let s = std::str::from_utf8(&hex).ok()?;
+            let val = u8::from_str_radix(s, 16).ok()?;
+            if matches!(val, b'/' | b'\\' | 0) || val < 0x20 || val == 0x7f {
+                return None;
             }
-            _ => prefix.push_str(&format!("%{b:02X}")),
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
     }
-    let name = output.strip_prefix(&prefix)?;
-    let (stem, ext) = name.rsplit_once('.')?;
-    if name.len() > 160
-        || !stem.as_bytes().first()?.is_ascii_alphanumeric()
-        || !stem
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        || !matches!(ext, "png" | "jpg" | "jpeg")
-        || !safe_component(stem)
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.chars().any(char::is_control) {
+        return None;
+    }
+    Some(decoded)
+}
+
+#[cfg(any(windows, test))]
+fn validate_home(home: &str) -> Option<(&str, Vec<&str>)> {
+    let trimmed = home.trim_end_matches('\\');
+    let drive = trimmed.as_bytes().first().copied()?;
+    if !drive.is_ascii_alphabetic() || trimmed.get(1..3)? != ":\\" {
+        return None;
+    }
+    let rest = &trimmed[3..];
+    if rest.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = rest.split('\\').collect();
+    if !parts.iter().all(|p| safe_component(p)) {
+        return None;
+    }
+    Some((trimmed, parts))
+}
+
+#[cfg(any(windows, test))]
+fn verified_path_with_alt_home(
+    home: &str,
+    alt_home: Option<&str>,
+    session: &str,
+    output: &str,
+) -> Option<(usize, String)> {
+    if !valid_session_uuid(session) {
+        return None;
+    }
+    let (clean_home, home_parts) = validate_home(home)?;
+    let uri = extract_single_file_uri(output)?;
+    let rest = uri.get("file:///".len()..)?;
+    if rest.contains(['?', '#', '\\']) {
+        return None;
+    }
+    let segments: Vec<&str> = rest.split('/').collect();
+    // Minimum: <drive>/.gemini/antigravity-cli/brain/<session>/<name>
+    if segments.len() < 6 {
+        return None;
+    }
+    let drive_seg = decode_uri_segment(segments[0])?;
+    if drive_seg.len() != 2 || drive_seg.as_bytes()[1] != b':' {
+        return None;
+    }
+    let file_name = *segments.last()?;
+    if file_name.is_empty()
+        || file_name.len() > 160
+        || file_name.contains(['/', '\\', '%', '?', '#'])
+        || file_name.contains("..")
     {
         return None;
     }
-    Some(parent + name)
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if stem.is_empty()
+        || !stem.as_bytes()[0].is_ascii_alphanumeric()
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || !matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg")
+        || !safe_component(stem)
+        || !safe_component(file_name)
+    {
+        return None;
+    }
+
+    let uri_parent_raw = &segments[1..segments.len() - 1];
+    let mut uri_parent_decoded = Vec::with_capacity(uri_parent_raw.len());
+    for seg in uri_parent_raw {
+        let lower = seg.to_ascii_lowercase();
+        if lower.contains("%2f") || lower.contains("%5c") {
+            return None;
+        }
+        uri_parent_decoded.push(decode_uri_segment(seg)?);
+    }
+
+    let matches_home = |candidate: &str| -> bool {
+        let Some((cand_clean, cand_parts)) = validate_home(candidate) else {
+            return false;
+        };
+        if !cand_clean.as_bytes()[0].eq_ignore_ascii_case(&drive_seg.as_bytes()[0]) {
+            return false;
+        }
+        let expected_len = cand_parts.len() + 4;
+        if uri_parent_decoded.len() != expected_len {
+            return false;
+        }
+        for (i, part) in cand_parts.iter().enumerate() {
+            if uri_parent_decoded[i].to_lowercase() != part.to_lowercase() {
+                return false;
+            }
+        }
+        let tail = &uri_parent_decoded[cand_parts.len()..];
+        tail[0].eq_ignore_ascii_case(".gemini")
+            && tail[1].eq_ignore_ascii_case("antigravity-cli")
+            && tail[2].eq_ignore_ascii_case("brain")
+            && tail[3].eq_ignore_ascii_case(session)
+    };
+
+    if !matches_home(clean_home) && !alt_home.is_some_and(matches_home) {
+        return None;
+    }
+
+    let local_path = format!("{clean_home}\\.gemini\\antigravity-cli\\brain\\{session}\\{file_name}");
+    Some((home_parts.len(), local_path))
+}
+
+#[cfg(test)]
+fn verified_path(home: &str, session: &str, output: &str) -> Option<String> {
+    verified_path_with_alt_home(home, None, session, output).map(|(_, path)| path)
 }
 
 #[cfg(windows)]
@@ -104,9 +243,11 @@ fn verified_image(
     output: &str,
     started_at: SystemTime,
 ) -> Result<Vec<u8>, &'static str> {
-    let path = verified_path(home, session, output).ok_or(PICK)?;
-    let bytes = local::read(&path, started_at).ok_or(PICK)?;
-    let valid = if path.ends_with(".png") {
+    let long_home = local::long_path_name(home);
+    let (home_components, path) =
+        verified_path_with_alt_home(home, long_home.as_deref(), session, output).ok_or(PICK)?;
+    let bytes = local::read(&path, home_components, started_at).ok_or(PICK)?;
+    let valid = if path.to_ascii_lowercase().ends_with(".png") {
         bytes.starts_with(b"\x89PNG\r\n\x1a\n")
     } else {
         bytes.starts_with(&[0xff, 0xd8, 0xff])
@@ -119,7 +260,7 @@ fn verified_image(
 
 #[cfg(windows)]
 mod local {
-    use super::{SystemTime, LIMIT};
+    use super::{SystemTime, CLOCK_SLACK, LIMIT, UNIX_EPOCH};
     use std::ffi::c_void;
     use std::fs::{File, OpenOptions};
     use std::io::Read;
@@ -181,12 +322,25 @@ mod local {
     unsafe extern "system" {
         fn GetDriveTypeW(root: *const u16) -> u32;
         fn GetFinalPathNameByHandleW(file: RawHandle, out: *mut u16, size: u32, flags: u32) -> u32;
+        fn GetLongPathNameW(short: *const u16, long: *mut u16, size: u32) -> u32;
         fn GetFileInformationByHandleEx(
             file: RawHandle,
             class: i32,
             info: *mut FileStandardInfo,
             size: u32,
         ) -> i32;
+    }
+
+    pub(super) fn long_path_name(path: &str) -> Option<String> {
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let mut out = [0u16; 512];
+        // SAFETY: wide is NUL-terminated and out is writable for out.len() UTF-16 units.
+        let n = unsafe { GetLongPathNameW(wide.as_ptr(), out.as_mut_ptr(), out.len() as u32) }
+            as usize;
+        if n == 0 || n >= out.len() {
+            return None;
+        }
+        String::from_utf16(&out[..n]).ok()
     }
 
     // NtOpenFile opens a single name relative to an already pinned directory. A full
@@ -229,7 +383,7 @@ mod local {
         Some(unsafe { File::from_raw_handle(handle) })
     }
 
-    fn matches(file: &File, expected: &str, dir: bool) -> Option<()> {
+    fn final_path(file: &File, dir: bool) -> Option<String> {
         let meta = file.metadata().ok()?;
         if meta.file_attributes() & UNSAFE_ATTRIBUTES != 0
             || meta.is_dir() != dir
@@ -242,16 +396,55 @@ mod local {
         let n = unsafe {
             GetFinalPathNameByHandleW(file.as_raw_handle(), out.as_mut_ptr(), out.len() as u32, 0)
         } as usize;
-        (n > 0 && n < out.len() && out[..n].iter().copied().eq(expected.encode_utf16()))
-            .then_some(())
+        if n == 0 || n >= out.len() {
+            return None;
+        }
+        String::from_utf16(&out[..n]).ok()
+    }
+
+    fn eq_path_ci(a: &str, b: &str) -> bool {
+        if a.is_ascii() && b.is_ascii() {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a.to_lowercase() == b.to_lowercase()
+        }
+    }
+
+    fn strip_prefix_ci<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+        if path.is_ascii() && prefix.is_ascii() {
+            if path.len() >= prefix.len() && path[..prefix.len()].eq_ignore_ascii_case(prefix) {
+                Some(&path[prefix.len()..])
+            } else {
+                None
+            }
+        } else {
+            let p_lower = path.to_lowercase();
+            let pref_lower = prefix.to_lowercase();
+            if !p_lower.starts_with(&pref_lower) {
+                return None;
+            }
+            let pref_chars = prefix.chars().count();
+            let mut indices = path.char_indices();
+            if let Some((byte_idx, _)) = indices.nth(pref_chars) {
+                Some(&path[byte_idx..])
+            } else if path.chars().count() == pref_chars {
+                Some("")
+            } else {
+                None
+            }
+        }
     }
 
     fn stamp(
         file: &File,
         expected: &str,
-        start: SystemTime,
+        earliest: SystemTime,
+        latest: SystemTime,
     ) -> Option<(u64, SystemTime, SystemTime)> {
-        matches(file, expected, false)?;
+        let actual = final_path(file, false)?;
+        if !eq_path_ci(&actual, expected) {
+            return None;
+        }
         let mut info = FileStandardInfo::default();
         // SAFETY: FileStandardInfo (class 1) uses the C layout defined above.
         let ok = unsafe {
@@ -273,26 +466,25 @@ mod local {
         let meta = file.metadata().ok()?;
         let created = meta.created().ok()?;
         let written = meta.modified().ok()?;
-        let now = SystemTime::now();
         if meta.len() != info.length as u64
-            || created < start
-            || written < start
-            || created > now
-            || written > now
+            || created < earliest
+            || written < earliest
+            || created > latest
+            || written > latest
         {
             return None;
         }
         Some((meta.len(), created, written))
     }
 
-    pub(super) fn read(path: &str, start: SystemTime) -> Option<Vec<u8>> {
+    pub(super) fn read(path: &str, home_components: usize, start: SystemTime) -> Option<Vec<u8>> {
         let root = &path[..3];
         let drive: Vec<_> = root.encode_utf16().chain([0]).collect();
         // SAFETY: drive contains exactly a DOS drive root and a NUL terminator.
         if unsafe { GetDriveTypeW(drive.as_ptr()) } != 3 {
             return None;
         }
-        let mut expected = format!(r"\\?\{root}");
+        let expected_root = format!(r"\\?\{root}");
         let volume = OpenOptions::new()
             .read(true)
             .access_mode(READ_ATTRIBUTES_SYNC | TRAVERSE)
@@ -300,28 +492,43 @@ mod local {
             .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
             .open(root)
             .ok()?;
-        matches(&volume, &expected, true)?;
+        let mut actual_prefix = final_path(&volume, true)?;
+        if !eq_path_ci(&actual_prefix, &expected_root) {
+            return None;
+        }
         let mut pinned = vec![volume];
         let mut components = path[3..].split('\\');
         let basename = components.next_back()?;
-        for part in components {
+        for (idx, part) in components.enumerate() {
             let dir = child(pinned.last()?, part, true)?;
-            expected.push_str(part);
-            matches(&dir, &expected, true)?;
+            let dir_path = final_path(&dir, true)?;
+            if idx < home_components {
+                let remainder = strip_prefix_ci(&dir_path, &actual_prefix)?;
+                if remainder.is_empty() || remainder.contains('\\') {
+                    return None;
+                }
+            } else {
+                let expected = format!("{actual_prefix}{part}");
+                if !eq_path_ci(&dir_path, &expected) {
+                    return None;
+                }
+            }
+            actual_prefix = format!("{dir_path}\\");
             pinned.push(dir);
-            expected.push('\\');
         }
+        let earliest = start.checked_sub(CLOCK_SLACK).unwrap_or(UNIX_EPOCH);
+        let latest = SystemTime::now() + CLOCK_SLACK;
         let session = pinned.last()?;
         let created = session.metadata().ok()?.created().ok()?;
-        if created < start || created > SystemTime::now() {
+        if created < earliest || created > latest {
             return None;
         }
         let file = child(session, basename, false)?;
-        expected.push_str(basename);
-        let before = stamp(&file, &expected, start)?;
+        let expected_file = format!("{actual_prefix}{basename}");
+        let before = stamp(&file, &expected_file, earliest, latest)?;
         let mut bytes = vec![0; before.0 as usize];
         (&file).read_exact(&mut bytes).ok()?;
-        if before != stamp(&file, &expected, start)? {
+        if before != stamp(&file, &expected_file, earliest, SystemTime::now() + CLOCK_SLACK)? {
             return None;
         }
         Some(bytes)
@@ -341,7 +548,13 @@ mod tests {
     #[test]
     fn binds_only_one_exact_name_to_the_trusted_session() {
         let prefix = prefix();
-        for image in ["generated_result-123.jpg", "abc_2.jpeg", "img.png"] {
+        for image in [
+            "generated_result-123.jpg",
+            "abc_2.jpeg",
+            "img.png",
+            "CAPY.PNG",
+            "capy.v2.png",
+        ] {
             assert_eq!(
                 verified_path(HOME, ID, &format!("{prefix}{image}")),
                 Some(format!(
@@ -349,6 +562,55 @@ mod tests {
                 ))
             );
         }
+        // Markdown links, backticks, prose wrappers, lowercase drive, and encoded colon
+        let img = format!("{prefix}capybara.png");
+        for wrapped in [
+            format!("[capybara.png]({img})"),
+            format!("`{img}`"),
+            format!("Result: {img}."),
+            format!("[{img}]({img})"),
+            img.replace("file:///C:/", "file:///c:/"),
+            img.replace("file:///C:/", "file:///C%3A/"),
+        ] {
+            assert_eq!(
+                verified_path(HOME, ID, &wrapped),
+                Some(format!(
+                    "{HOME}\\.gemini\\antigravity-cli\\brain\\{ID}\\capybara.png"
+                )),
+                "{wrapped:?}"
+            );
+        }
+        // Unicode (Vietnamese) profile path: literal UTF-8, lowercase & uppercase hex
+        let vn_home = r"C:\Users\Phượng";
+        let expected_vn = format!("{vn_home}\\.gemini\\antigravity-cli\\brain\\{ID}\\meo.png");
+        for vn_uri in [
+            format!("file:///C:/Users/Phượng/.gemini/antigravity-cli/brain/{ID}/meo.png"),
+            format!(
+                "file:///C:/Users/Ph%C6%B0%E1%BB%A3ng/.gemini/antigravity-cli/brain/{ID}/meo.png"
+            ),
+            format!(
+                "file:///C:/Users/Ph%c6%b0%e1%bb%a3ng/.gemini/antigravity-cli/brain/{ID}/meo.png"
+            ),
+        ] {
+            assert_eq!(
+                verified_path(vn_home, ID, &vn_uri),
+                Some(expected_vn.clone()),
+                "{vn_uri:?}"
+            );
+        }
+        // Short 8.3 vs long path alt_home matching
+        assert_eq!(
+            verified_path_with_alt_home(
+                r"C:\Users\RUNNER~1",
+                Some(r"C:\Users\runneradmin"),
+                ID,
+                &format!("file:///C:/Users/runneradmin/.gemini/antigravity-cli/brain/{ID}/a.png")
+            )
+            .map(|(_, p)| p),
+            Some(format!(
+                r"C:\Users\RUNNER~1\.gemini\antigravity-cli\brain\{ID}\a.png"
+            ))
+        );
         let uri = format!("{prefix}x.png");
         for other in [
             uri.replace(ID, "2e13857b-d36c-471c-8c51-791252829bc7"),
@@ -358,11 +620,10 @@ mod tests {
             uri.replace("/brain/", "/brain%2f"),
             uri.replace("file:", "https:"),
             uri.replace("file:///", ""),
-            format!("{uri}\n{uri}"),
-            format!("[file]({uri})"),
-            format!("Result: {uri}"),
+            format!("{uri}\n{}", uri.replace("x.png", "y.png")),
+            format!("{uri} https://example.com/a.png"),
         ] {
-            assert!(verified_path(HOME, ID, &other).is_none());
+            assert!(verified_path(HOME, ID, &other).is_none(), "{other:?}");
         }
     }
 
@@ -383,10 +644,8 @@ mod tests {
             "NUL.jpg",
             "CONOUT$.jpg",
             "image.png.exe",
-            "file.jpg.png",
             "x.png?y",
             "x.png#y",
-            "x.jpg.",
             "x\0.jpg",
             "x\r\nx.png",
             ".png",
@@ -397,6 +656,7 @@ mod tests {
             "x.webp",
             "x.svg",
             "x.gif",
+            "a..b.png",
         ] {
             assert!(
                 verified_path(HOME, ID, &format!("{}{name}", prefix())).is_none(),
@@ -408,7 +668,7 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_roots_and_invalid_session_ids_even_when_hint_matches() {
-        for alias in ["com¹", "LPT².test", "Com³"] {
+        for alias in ["com¹", "LPT².test", "Com³", "x.jpg."] {
             assert!(!safe_component(alias));
         }
         for root in [
@@ -458,7 +718,6 @@ mod tests {
         use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
         use std::path::PathBuf;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::{Duration, UNIX_EPOCH};
 
         struct Fixture {
             home: PathBuf,
@@ -470,11 +729,9 @@ mod tests {
         impl Fixture {
             fn new() -> Self {
                 static SEQ: AtomicUsize = AtomicUsize::new(0);
-                // NTFS creation times can be rounded back before the precise wall clock.
-                // Simulate an ACP call that began before fixture creation, not in the same tick.
-                let start = SystemTime::now() - Duration::from_secs(2);
+                let start = SystemTime::now();
                 let home = std::env::temp_dir().join(format!(
-                    "teza-artifact-{}-{}-{}",
+                    "teza-art~{}-{}-{}",
                     std::process::id(),
                     SEQ.fetch_add(1, Ordering::Relaxed),
                     start.duration_since(UNIX_EPOCH).unwrap().as_nanos()
@@ -518,9 +775,16 @@ mod tests {
             assert_eq!(f.read(), Err(PICK));
             fs::write(&f.file, JPEG).unwrap();
             assert_eq!(f.read().unwrap(), JPEG);
+            // Case-mismatched home string must still resolve cleanly on Windows.
+            let lower_home = f.home.to_str().unwrap().to_lowercase();
+            let uri = format!(
+                "file:///{}",
+                f.file.to_str().unwrap().replace('\\', "/").to_lowercase()
+            );
+            assert_eq!(verified_image(&lower_home, ID, &uri, f.start).unwrap(), JPEG);
             fs::write(&f.file, b"not-jpeg").unwrap();
             assert_eq!(f.read(), Err(INVALID));
-            f.file = f.session.join("sample.png");
+            f.file = f.session.join("sample.PNG");
             let png = b"\x89PNG\r\n\x1a\ndummy";
             fs::write(&f.file, png).unwrap();
             assert_eq!(f.read().unwrap(), png);

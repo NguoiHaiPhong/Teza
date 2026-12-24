@@ -565,6 +565,7 @@ pub fn run() {
             commands::ai::ai_translate_text,
             commands::ai::ai_compose_styled_message,
             commands::ai::ai_generate_meme_image,
+            commands::ai::ai_cancel_meme_request,
             commands::ai::ai_generate_card_design,
             commands::ai::ai_resolve_tool_approval,
             commands::ai::ai_emergency_stop,

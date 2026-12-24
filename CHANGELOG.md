@@ -2,6 +2,12 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.47] - 2026-12-24
+- [Sửa lỗi] **Tạo và chỉnh ảnh AI trong Meme Studio ổn định hơn trên Windows**: nhận kết quả mượt với tên thư mục tiếng Việt, tên ngắn và đường dẫn có định dạng khác nhau.
+- [Sửa lỗi] **Hỗ trợ nhập mô tả ảnh tự nhiên bằng tiếng Việt** có dấu hai chấm, dấu gạch chéo hoặc giá tiền (như *Nền: bãi biển*, *24/7*, *$100*) mà không bị chặn nhầm.
+- [Cải tiến] **Ảnh AI xuất ra nhẹ hơn và hỗ trợ ảnh chụp dọc** xoay tự động khi chọn tệp thủ công; hủy yêu cầu tạo ảnh phản hồi nhanh hơn.
+- [Sửa lỗi] **Cải thiện xác nhận BUZZ**: không hiện nhầm trong khung trả lời nhánh, không bị kẹt nút khi gõ bộ gõ tiếng Việt/Hàn và bấm vùng trống trong hộp thoại không làm đóng nhầm.
+
 ## [0.14.46] - 2026-12-24
 - [Mới] **Meme Studio**: chuột phải vào tin nhắn hoặc ảnh để chế meme, thêm chữ, emoji và hiệu ứng động (GIF).
 - [Mới] **AI gợi ý lời meme và tạo, chỉnh ảnh** bằng Antigravity đã đăng nhập, không cần khóa API riêng.

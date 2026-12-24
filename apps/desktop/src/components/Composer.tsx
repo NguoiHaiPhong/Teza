@@ -526,6 +526,7 @@ export function Composer({
   const [buzzRequest, setBuzzRequest] = useState<BuzzRequest | null>(null);
   const buzzDialogRef = useRef<HTMLDialogElement>(null);
   const buzzCancelRef = useRef<HTMLButtonElement>(null);
+  const buzzButtonRef = useRef<HTMLButtonElement>(null);
   const buzzTitleId = useId();
   const buzzDescriptionId = useId();
   const actionsMenuRef = useRef<HTMLDivElement | null>(null);
@@ -3931,6 +3932,22 @@ export function Composer({
     return () => dialog.close();
   }, [buzzRequest, showBuzzConfirmation]);
 
+  useEffect(() => {
+    isComposingRef.current = false;
+    setIsComposing(false);
+  }, [rtfModalVisible, voiceRecorderOpen, threadKey]);
+
+  const closeBuzzConfirm = () => {
+    setBuzzRequest(null);
+    requestAnimationFrame(() => {
+      if (buzzButtonRef.current && !buzzButtonRef.current.disabled) {
+        buzzButtonRef.current.focus();
+      } else {
+        textareaRef.current?.focus();
+      }
+    });
+  };
+
   const guardBuzzKey = (e: React.KeyboardEvent) => {
     if (blockBuzzKey(e.nativeEvent)) e.preventDefault();
   };
@@ -3973,6 +3990,7 @@ export function Composer({
               e.preventDefault();
               if (isComposingRef.current) {
                 isComposingRef.current = false;
+                setIsComposing(false);
                 getActiveTextareaEl()?.blur();
               }
               insertMention(m);
@@ -4078,6 +4096,7 @@ export function Composer({
                     e.preventDefault();
                     if (isComposingRef.current) {
                       isComposingRef.current = false;
+                      setIsComposing(false);
                       getActiveTextareaEl()?.blur();
                     }
                     insertQuickMessage(item);
@@ -4138,6 +4157,7 @@ export function Composer({
                   e.preventDefault();
                   if (isComposingRef.current) {
                     isComposingRef.current = false;
+                    setIsComposing(false);
                     getActiveTextareaEl()?.blur();
                   }
                   triggerBankSlashCommand();
@@ -7169,6 +7189,7 @@ export function Composer({
             </button>
           ) : onBuzz ? (
             <button
+              ref={buzzButtonRef}
               key={`buzz:${threadKey}`}
               type="button"
               data-testid="composer-buzz"
@@ -7212,9 +7233,9 @@ export function Composer({
           data-teza-floating-popup="true"
           aria-labelledby={buzzTitleId}
           aria-describedby={buzzDescriptionId}
-          className="fixed inset-0 m-auto w-[calc(100%-1.5rem)] max-w-sm rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-panel-solid)] p-5 text-[var(--text-primary)] shadow-2xl backdrop:bg-black/40 [&_button:focus-visible]:outline-2 [&_button:focus-visible]:outline-offset-2 [&_button:focus-visible]:outline-[var(--accent)]"
-          onCancel={(e) => { e.preventDefault(); setBuzzRequest(null); }}
-          onClick={(e) => { if (e.target === e.currentTarget) setBuzzRequest(null); }}
+          className="fixed inset-0 m-auto w-[calc(100%-1.5rem)] max-w-sm rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-panel-solid)] p-0 text-[var(--text-primary)] shadow-2xl backdrop:bg-black/40 [&_button:focus-visible]:outline-2 [&_button:focus-visible]:outline-offset-2 [&_button:focus-visible]:outline-[var(--accent)]"
+          onCancel={(e) => { e.preventDefault(); closeBuzzConfirm(); }}
+          onClick={(e) => { if (e.target === e.currentTarget) closeBuzzConfirm(); }}
           onPaste={(e) => e.stopPropagation()}
           onKeyDown={(e) => {
             if ((e.ctrlKey || e.metaKey) && (e.code === "KeyL" || e.key.toLowerCase() === "l")) return;
@@ -7223,37 +7244,39 @@ export function Composer({
           }}
           onKeyUp={guardBuzzKey}
         >
-          <h2 id={buzzTitleId} className="flex items-center gap-2 text-base font-semibold">
-            <Zap className="size-5 shrink-0 text-[var(--status-warn-text)]" />
-            {t("composerBuzzConfirmTitle")}
-          </h2>
-          <p id={buzzDescriptionId} className="mt-2 text-sm text-[var(--text-secondary)]">
-            {t("composerBuzzConfirmDescription")}
-          </p>
-          <div className="mt-5 flex flex-wrap justify-end gap-2 text-sm font-semibold">
-            <button
-              ref={buzzCancelRef}
-              type="button"
-              className="hover-surface rounded-xl border border-[var(--border-subtle)] px-4 py-2"
-              onClick={() => setBuzzRequest(null)}
-            >
-              {t("cancel")}
-            </button>
-            <button
-              type="button"
-              data-testid="composer-buzz-send"
-              className="tf-btn rounded-xl px-4 py-2"
-              onClick={(e) => {
-                const dialog = buzzDialogRef.current;
-                if (!dialog?.open || !allowBuzzClick(e)) return;
-                dialog.close();
-                setBuzzRequest(null);
-                textareaRef.current?.focus();
-                void buzzRequest.send();
-              }}
-            >
-              {t("composerBuzzConfirmSend")}
-            </button>
+          <div className="p-5">
+            <h2 id={buzzTitleId} className="flex items-center gap-2 text-base font-semibold">
+              <Zap className="size-5 shrink-0 text-[var(--status-warn-text)]" />
+              {t("composerBuzzConfirmTitle")}
+            </h2>
+            <p id={buzzDescriptionId} className="mt-2 text-sm text-[var(--text-secondary)]">
+              {t("composerBuzzConfirmDescription")}
+            </p>
+            <div className="mt-5 flex flex-wrap justify-end gap-2 text-sm font-semibold">
+              <button
+                ref={buzzCancelRef}
+                type="button"
+                className="hover-surface rounded-xl border border-[var(--border-subtle)] px-4 py-2"
+                onClick={closeBuzzConfirm}
+              >
+                {t("cancel")}
+              </button>
+              <button
+                type="button"
+                data-testid="composer-buzz-send"
+                className="tf-btn rounded-xl px-4 py-2"
+                onClick={(e) => {
+                  const dialog = buzzDialogRef.current;
+                  if (!dialog?.open || !allowBuzzClick(e)) return;
+                  dialog.close();
+                  setBuzzRequest(null);
+                  textareaRef.current?.focus();
+                  void buzzRequest.send();
+                }}
+              >
+                {t("composerBuzzConfirmSend")}
+              </button>
+            </div>
           </div>
         </dialog>
       )}
