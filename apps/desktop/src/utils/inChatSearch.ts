@@ -61,6 +61,12 @@ export function loadedThreadHits(
         const initials = extractKoreanChoseong(folded);
         if (!tokens.every((token) => folded.includes(token) ||
           (isKoreanChoseongQuery(token) && initials.includes(token)))) continue;
+      } else if (tokens.length > 1) {
+        const combined = fields.map(normalizeForSearch).join(" ");
+        const combinedSep = combined.replace(/[^\p{L}\p{N}]+/gu, " ");
+        if (!tokens.every((token) => combined.includes(token) || combinedSep.includes(token))) {
+          continue;
+        }
       } else if (!fields.some((field) => {
         const folded = normalizeForSearch(field);
         return folded.includes(phrase) ||

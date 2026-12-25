@@ -1,7 +1,10 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, Download, Loader2, Send, Sparkles, X } from "lucide-react";
-import { bridge } from "../bridge";
+import { bridge, isTauri } from "../bridge";
 import { useI18n } from "../i18n";
+import type { AiConfigDto } from "../types";
+import { readMemeImage } from "../utils/memeImage";
+import { generateMemeImage, memeProvider } from "../utils/memeStudio";
 import {
   CARD_GIF_FRAME_MS,
   CARD_GIF_FRAMES,
@@ -27,6 +30,8 @@ export interface AiCardStudioModalProps {
   initialRecipientName?: string;
   initialPrompt?: string;
   initialComposedText?: string;
+  initialAiBackground?: ImageBitmap | null;
+  initialArtOnly?: boolean;
   submitLabel?: string;
   isLocked?: boolean;
   onClose: () => void;
@@ -72,6 +77,8 @@ function CardStudio({
   initialRecipientName = "",
   initialPrompt = "",
   initialComposedText,
+  initialAiBackground = null,
+  initialArtOnly = false,
   submitLabel,
   isLocked = false,
   onClose,
@@ -89,15 +96,24 @@ function CardStudio({
   const [preset, setPreset] = useState(initialPreset);
   const [tone, setTone] = useState("warm");
   const [prompt, setPrompt] = useState(initialPrompt);
-  const [spec, setSpec] = useState(() => createCardSpec(initialPreset, initialRecipientName, initialComposedText, lang));
-  const [edited, setEdited] = useState(false);
-  const [confirm, setConfirm] = useState<"discard" | "rewrite" | null>(null);
+  const [spec, setSpec] = useState<CardRenderSpec>(() => ({
+    ...createCardSpec(initialPreset, initialRecipientName, initialComposedText, lang),
+    backgroundImage: initialAiBackground,
+    artOnly: initialArtOnly,
+  }));
+  const [aiConfig, setAiConfig] = useState<AiConfigDto | null>(null);
+  const [relayEnabled, setRelayEnabled] = useState(false);
+  const [aiStyle, setAiStyle] = useState<string>("card_watercolor");
+  const [artBusy, setArtBusy] = useState(false);
+  const ownBitmapRef = useRef<ImageBitmap | null>(null);
+  const artAbortRef = useRef<AbortController | null>(null);
   const [format, setFormat] = useState<"gif" | "png">("png");
   const [pending, setPending] = useState<"ai" | "download" | "submit" | null>(null);
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState("");
+  const [interacted, setInteracted] = useState(false);
   const [issue, setIssue] = useState<CardIssue | null>(() => getCardIssue(spec));
-  const busy = pending !== null;
+  const busy = pending !== null || artBusy;
   const couplet = spec.templateId === "tet_couplet";
   const recipient = spec.recipientName ?? "";
   const preview = getCardDimensions(spec.templateId, "preview");
@@ -106,11 +122,27 @@ function CardStudio({
   const back = onBackToMessage && (() => onBackToMessage({
     preset, recipientName: recipient, instruction: prompt, composedText: cardMessageText(spec),
   }));
+  const canUseNanoBanana =
+    memeProvider({ aiConfig, relayEnabled, demo: !isTauri() }) === "antigravity";
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    void Promise.all([bridge.aiGetConfig(), bridge.getRelayConfig()])
+      .then(([cfg, relay]) => {
+        setAiConfig(cfg);
+        setRelayEnabled(Boolean(relay.enabled));
+      })
+      .catch(() => {});
+    return () => {
+      artAbortRef.current?.abort();
+      ownBitmapRef.current?.close();
+    };
+  }, []);
+
   const discard = () => {
     if (busy) return;
-    if (confirm) setConfirm(null);
-    else if (edited || prompt !== initialPrompt) setConfirm("discard");
-    else onDiscard();
+    artAbortRef.current?.abort();
+    onDiscard();
   };
 
   useLayoutEffect(() => {
@@ -165,29 +197,63 @@ function CardStudio({
   if (isLocked) return null;
 
   const change = (patch: Partial<CardRenderSpec>) => {
+    setInteracted(true);
     setSpec((previous) => ({ ...previous, ...patch }));
-    setEdited(true);
-    setConfirm(null);
     setError("");
   };
 
   const choosePreset = (next: string) => {
     if (next === preset) return;
-    const keepContent = edited || initialComposedText !== undefined;
-    setSpec(createCardSpec(next, recipient, keepContent ? cardMessageText(spec) : undefined, lang));
+    setSpec((prev) => ({
+      ...createCardSpec(next, recipient, cardMessageText(prev) || undefined, lang),
+      backgroundImage: prev.backgroundImage,
+      artOnly: prev.artOnly,
+    }));
     setPreset(next);
     setError("");
-    setConfirm(null);
   };
 
-  const generate = async (approved = false) => {
-    if (busy) return;
-    if (!approved && (edited || initialComposedText !== undefined)) {
-      setConfirm("rewrite");
-      return;
+  const paintAiBackground = async () => {
+    if (busy || !canUseNanoBanana || !aiConfig) return;
+    const brief = (prompt.trim() || `${preset} artistic greeting card${recipient ? ` for ${recipient}` : ""}`).slice(0, 580);
+    const controller = new AbortController();
+    artAbortRef.current = controller;
+    setArtBusy(true);
+    setError("");
+    try {
+      const buf = await generateMemeImage(
+        {
+          aiConfig,
+          relayEnabled,
+          demo: false,
+          mode: "create",
+          instruction: brief,
+          aspectRatio: couplet ? "3:4" : "4:3",
+          stylePreset: aiStyle,
+          purpose: spec.artOnly ? "card_full" : "card_bg",
+          cancelRequest: bridge.cancelMemeRequest,
+        },
+        controller.signal,
+        bridge.aiGenerateMemeImage,
+      );
+      const parsed = await readMemeImage(buf, controller.signal);
+      if (controller.signal.aborted) {
+        parsed.bitmap.close();
+        return;
+      }
+      ownBitmapRef.current?.close();
+      ownBitmapRef.current = parsed.bitmap;
+      change({ backgroundImage: parsed.bitmap });
+    } catch (err) {
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!controller.signal.aborted) setArtBusy(false);
     }
+  };
+
+  const generate = async () => {
+    if (busy) return;
     const token = ++requestId.current;
-    setConfirm(null);
     setPending("ai");
     setError("");
     try {
@@ -217,7 +283,7 @@ function CardStudio({
   };
 
   const exportCard = async (action: "download" | "submit") => {
-    if (busy || issue || confirm) return;
+    if (busy || (issue && !spec.artOnly)) return;
     const token = ++requestId.current;
     setPending(action);
     setError("");
@@ -284,19 +350,8 @@ function CardStudio({
             <X className="h-4 w-4" />
           </button>
         </header>
-        {confirm && (
-          <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2 text-xs">
-            <span className="flex-1">{confirm === "rewrite"
-              ? tr("Thay lời hiện tại bằng lời AI viết lại?", "Replace the current text with a new AI draft?", "현재 내용을 AI가 새로 작성한 내용으로 바꿀까요?")
-              : tr("Bỏ các chỉnh sửa trên thiệp?", "Discard your card edits?", "카드 수정 내용을 버릴까요?")}</span>
-            <button type="button" className={button} onClick={() => setConfirm(null)}>{tr("Sửa tiếp", "Keep editing", "계속 편집")}</button>
-            <button type="button" className={button} disabled={busy} onClick={confirm === "discard" ? onDiscard : () => void generate(true)}>
-              {confirm === "discard" ? tr("Bỏ chỉnh sửa", "Discard", "버리기") : tr("Viết lại", "Rewrite", "다시 쓰기")}
-            </button>
-          </div>
-        )}
         <div className="grid min-h-0 gap-4 overflow-y-auto p-4 sm:gap-5 sm:p-5 md:grid-cols-[1fr_1.08fr]">
-          <fieldset disabled={busy || !!confirm} className="min-w-0 space-y-3.5">
+          <fieldset disabled={busy} className="min-w-0 space-y-3.5">
             <div className="flex flex-wrap gap-1.5" role="group" aria-label={tr("Loại thiệp", "Occasion", "카드 종류")}>
               {presets.map((p) => (
                 <button key={p.id} type="button" aria-pressed={preset === p.id} onClick={() => choosePreset(p.id)}
@@ -356,11 +411,67 @@ function CardStudio({
                   <input className={field} value={spec.footer} onChange={(e) => change({ footer: e.target.value })} />
                 </label>
                 <div className={label}>
-                  {tr("Mẫu nền thiệp", "Card style", "카드 디자인")}
-                  <div className="grid grid-cols-3 gap-2">
+                  {tr("Nền thiệp AI (Nano Banana) & mẫu có sẵn", "AI Art Background (Nano Banana) & styles", "AI 배경 (Nano Banana) 및 스타일")}
+                  <div className="flex flex-wrap gap-1">
+                    {[
+                      { id: "card_calligraphy", vi: "Thư pháp", en: "Calligraphy", ko: "서예" },
+                      { id: "card_watercolor", vi: "Màu nước", en: "Watercolor", ko: "수채화" },
+                      { id: "card_luxury", vi: "Ép kim", en: "Luxury foil", ko: "럭셔리" },
+                      { id: "card_3d_birthday", vi: "3D sinh nhật", en: "3D party", ko: "3D 생일" },
+                      { id: "card_fireworks", vi: "Pháo hoa", en: "Fireworks", ko: "불꽃" },
+                    ].map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        aria-pressed={aiStyle === st.id}
+                        onClick={() => setAiStyle(st.id)}
+                        className="rounded-full border px-2 py-1 text-[11px] font-medium"
+                        style={selection(aiStyle === st.id)}
+                      >
+                        {st[lang]}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(spec.artOnly)}
+                        onChange={(e) => change({ artOnly: e.target.checked })}
+                      />
+                      {tr("Chỉ ảnh AI (không phủ chữ)", "AI artwork only", "AI 이미지 전체")}
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      {spec.backgroundImage && (
+                        <button
+                          type="button"
+                          onClick={() => change({ backgroundImage: null, artOnly: false })}
+                          className={button}
+                        >
+                          {tr("Bỏ nền AI", "Clear AI bg", "배경 제거")}
+                        </button>
+                      )}
+                      {canUseNanoBanana ? (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void paintAiBackground()}
+                          className="tf-btn inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                        >
+                          {artBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                          {tr("Vẽ nền AI", "Paint AI bg", "AI 배경 그리기")}
+                        </button>
+                      ) : onOpenAiSetup ? (
+                        <button type="button" onClick={onOpenAiSetup} className="text-xs font-semibold text-[var(--accent)] underline">
+                          {tr("Bật Antigravity AI", "Enable Antigravity AI", "Antigravity 설정")}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="mt-1 grid grid-cols-3 gap-2">
                     {CARD_TEMPLATES.filter((tpl) => tpl.id !== "tet_couplet").map((tpl) => (
-                      <button key={tpl.id} type="button" aria-pressed={spec.templateId === tpl.id} onClick={() => change({ templateId: tpl.id })}
-                        className="overflow-hidden rounded-lg border text-left text-[11px]" style={selection(spec.templateId === tpl.id)}>
+                      <button key={tpl.id} type="button" aria-pressed={!spec.backgroundImage && spec.templateId === tpl.id} onClick={() => change({ templateId: tpl.id, backgroundImage: null, artOnly: false })}
+                        className="overflow-hidden rounded-lg border text-left text-[11px]" style={selection(!spec.backgroundImage && spec.templateId === tpl.id)}>
                         <span className="block h-6" style={{ background: tpl.swatch }} />
                         <span className="block px-2 py-1">{tr(tpl.labelVi, tpl.labelEn, tpl.labelKo)}</span>
                       </button>
@@ -401,7 +512,7 @@ function CardStudio({
           </div>
         </div>
         <footer className="grid gap-2 border-t border-[var(--border-subtle)] px-4 py-3">
-          {(issue || error) && (
+          {(error || (issue && (interacted || issue !== "empty"))) && (
             <p role="status" className="max-h-20 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-[var(--danger-bg)] px-3 py-2 text-xs text-[var(--danger-text)]">
               {issue ? cardIssueMessage(issue, lang) : error}
             </p>
@@ -416,10 +527,10 @@ function CardStudio({
               ))}
             </div>
             <div className="flex min-w-0 flex-wrap gap-2">
-              <button type="button" className={button} disabled={busy || !!issue || !!confirm} onClick={() => void exportCard("download")}>
+              <button type="button" className={button} disabled={busy || (!!issue && !spec.artOnly)} onClick={() => void exportCard("download")}>
                 <Download className="h-4 w-4" /> {tr("Tải về", "Save", "저장")}
               </button>
-              <button type="button" disabled={busy || !!issue || !!confirm} onClick={() => void exportCard("submit")}
+              <button type="button" disabled={busy || (!!issue && !spec.artOnly)} onClick={() => void exportCard("submit")}
                 className="tf-btn inline-flex min-w-0 items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50">
                 {pending === "submit" ? <Loader2 className="h-4 w-4 motion-safe:animate-spin" /> : <Send className="h-4 w-4" />}
                 <span className="break-words">{submitLabel || tr("Gửi thiệp", "Send card", "카드 보내기")}</span>

@@ -1526,6 +1526,54 @@ test("getDisplayBodyText strips Zalo CDN graphic URLs from birthday chat.ecard r
   );
 });
 
+test("getDisplayBodyText suppresses synthetic GIF placeholders when media is attached", () => {
+  assert.equal(
+    getDisplayBodyText({
+      msg_type: "chat.gif",
+      text: "[Ảnh GIF]",
+      attachment_url: "https://f48-zpg-r.zdn.vn/123456789/sample.gif",
+      attachment_name: "sample.gif",
+    }),
+    "",
+  );
+  assert.equal(
+    getDisplayBodyText({
+      msg_type: "chat.gif",
+      text: "[GIF]",
+      attachment_url: "https://f48-zpg-r.zdn.vn/123456789/sample.gif",
+      attachment_name: "sample.gif",
+    }),
+    "",
+  );
+  assert.equal(
+    getDisplayBodyText({
+      msg_type: "chat.photo",
+      text: "[Ảnh GIF]",
+      attachment_url: "https://f48-zpg-r.zdn.vn/123456789/sample.gif",
+      attachment_name: "sample.gif",
+    }),
+    "",
+  );
+  assert.equal(
+    getDisplayBodyText({
+      msg_type: "chat.gif",
+      text: "Cười xỉu",
+      attachment_url: "https://f48-zpg-r.zdn.vn/123456789/sample.gif",
+      attachment_name: "sample.gif",
+    }),
+    "Cười xỉu",
+  );
+  assert.equal(
+    getDisplayBodyText({
+      msg_type: "chat.gif",
+      text: "[Ảnh GIF]",
+      attachment_url: null,
+      attachment_name: null,
+    }),
+    "[Ảnh GIF]",
+  );
+});
+
 test("upsertMsg and reconcileUpdatedMessage preserve text_styles on sparse echoes with identical text and clear on recall or text change", () => {
   const styles = [{ start: 0, len: 5, st: "b" }];
   const styled = makeMsg({

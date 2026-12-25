@@ -173,9 +173,11 @@ fn host_matches_suffix(normalized_host: &str, suffix: &str) -> bool {
 
 const ALLOWED_GIF_CDN_HOST_SUFFIXES: &[&str] = &[
     "tenor.com",
+    "tenor.co",
     "giphy.com",
     "guggy.com",
     "klipy.com",
+    "klipy.co",
 ];
 
 pub fn is_allowed_media_host(host: &str) -> bool {
@@ -2597,6 +2599,43 @@ impl Session {
             anyhow::bail!("Tệp tải về không phải ảnh động GIF/WebP hợp lệ");
         };
         Ok((buf, ext))
+    }
+
+    pub async fn download_library_media_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        let mut resp = self
+            .send_media_get_with_validator(url, normalize_allowed_gif_url)
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            anyhow::bail!("Không tải được tệp (HTTP {})", status.as_u16());
+        }
+        let ct = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ct.contains("svg") || ct.contains("html") {
+            anyhow::bail!("Không hỗ trợ định dạng SVG/HTML trong kho GIF/Meme");
+        }
+        if let Some(cl) = resp.content_length() {
+            if cl > max_bytes as u64 {
+                anyhow::bail!("Tệp vượt quá giới hạn kích thước cho phép");
+            }
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            SessionError::Network(format_media_network_error(resp.url(), &self.relay, &e))
+        })? {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                anyhow::bail!("Tệp vượt quá giới hạn kích thước cho phép");
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if crate::store::sniff_allowed_media_mime(&buf).is_none() {
+            anyhow::bail!("Tệp tải về không phải định dạng GIF/PNG/JPEG/WebP/MP4 hợp lệ");
+        }
+        Ok(buf)
     }
 }
 

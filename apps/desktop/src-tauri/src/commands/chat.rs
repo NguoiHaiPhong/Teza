@@ -3911,11 +3911,20 @@ pub(crate) async fn message_get_by_id(
     state: State<'_, AppState>,
     thread_id: String,
     msg_id: String,
+    cli_msg_id: Option<String>,
+    thumb_url: Option<String>,
+    before_ts: Option<i64>,
 ) -> Result<Option<MessageDto>, String> {
     let reader = state.store_reader.read().await.clone();
     tokio::task::spawn_blocking(move || {
         reader
-            .get_message(&thread_id, &msg_id)
+            .find_quoted_message(
+                &thread_id,
+                &msg_id,
+                cli_msg_id.as_deref(),
+                thumb_url.as_deref(),
+                before_ts,
+            )
             .map_err(|e| e.to_string())
     })
     .await
@@ -5044,7 +5053,7 @@ pub(crate) async fn message_recall(
             return Err(format!("Thu hồi tin nhắn thất bại: {e}"));
         }
     }
-    let (updated, orphaned_paths, refresh_threads) = {
+    let (updated, orphaned_paths) = {
         let mut store = state.store.lock().await;
         let keep_rec = store.get_keep_recalled_messages();
         let orphans = if !keep_rec {
@@ -5058,16 +5067,14 @@ pub(crate) async fn message_recall(
             .mark_recalled(&thread_id, &msg_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Không cập nhật được trạng thái thu hồi".to_string())?;
-        (updated, orphans, !keep_rec)
+        (updated, orphans)
     };
     if !orphaned_paths.is_empty() {
         let vault = state.media_vault.read().await.clone();
         vault.unlink_rel_paths(&orphaned_paths).await;
     }
     let _ = app.emit("core://message-updated", &updated);
-    if refresh_threads {
-        let _ = app.emit("core://threads-updated", ());
-    }
+    let _ = app.emit("core://threads-updated", ());
     state.gdrive.notify_sync();
     Ok(updated)
 }
@@ -7223,6 +7230,9 @@ pub(crate) async fn message_send_gif(
     caption: Option<String>,
     attempt: Option<usize>,
     client_id: Option<u64>,
+    width: Option<u32>,
+    height: Option<u32>,
+    preview_url: Option<String>,
 ) -> Result<MessageDto, String> {
     let tid_trimmed = thread_id.trim().to_string();
     if tid_trimmed.is_empty() {
@@ -7287,11 +7297,14 @@ pub(crate) async fn message_send_gif(
         album: None,
     };
 
-    let sent = match messaging::send_gif_from_url_with_ttl(
+    let sent = match messaging::send_gif_from_url_with_dims_and_ttl(
         &sess_snapshot,
         &tid_trimmed,
         kind,
         &clean_url,
+        preview_url.as_deref().unwrap_or(""),
+        width.unwrap_or(0),
+        height.unwrap_or(0),
         &clean_title,
         &clean_caption,
         send_opts,
@@ -7347,6 +7360,49 @@ pub(crate) async fn message_send_gif(
         {
             if obj.cloud_file_id.is_none() {
                 state.gdrive.notify_sync();
+            }
+        }
+        // Smart auto-save sent GIF into local GIF/Meme library (skip TTL / hidden chats).
+        let is_hidden = {
+            let store = state.store.lock().await;
+            store
+                .list_threads(zalo_core::chat::FolderFilter::All)
+                .ok()
+                .and_then(|ths| ths.into_iter().find(|t| t.id == tid_trimmed).map(|t| t.is_hidden))
+                .unwrap_or(false)
+        };
+        if !is_hidden && thread_ttl_ms <= 0 {
+            let uid = sess_snapshot.profile.uid.clone();
+            let lib_dir = state
+                .paths
+                .gif_meme_library_dir((!uid.trim().is_empty()).then_some(uid.as_str()));
+            let (dw, dh) = messaging::detect_image_dimensions(&sent.bytes).unwrap_or((0, 0));
+            let lib_input = zalo_core::store::SaveMediaLibraryInput {
+                kind: "gif".into(),
+                title: clean_title.clone(),
+                tags: String::new(),
+                width: width.filter(|&w| w > 0).unwrap_or(dw),
+                height: height.filter(|&h| h > 0).unwrap_or(dh),
+                source: if clean_url.to_ascii_lowercase().contains("klipy.") {
+                    "klipy".into()
+                } else {
+                    "chat".into()
+                },
+                source_url: clean_url.clone(),
+                pinned: false,
+            };
+            let store = state.store.lock().await;
+            if store
+                .save_media_library_bytes(
+                    &lib_dir,
+                    &sent.bytes,
+                    &lib_input,
+                    zalo_core::store::MEDIA_LIBRARY_DEFAULT_QUOTA_BYTES,
+                    zalo_core::store::MEDIA_LIBRARY_DEFAULT_QUOTA_ITEMS,
+                )
+                .is_ok()
+            {
+                let _ = app.emit("core://media-library-updated", ());
             }
         }
     }
@@ -7801,8 +7857,14 @@ pub(crate) async fn schedule_update(
             let _ = tokio::fs::remove_file(snap).await;
         }
     } else if let Some(old_snap) = old_snapshot_to_cleanup {
-        crate::scheduler::remove_attachment_snapshot_if_managed(&state.paths.root, &old_snap)
-            .await;
+        let still_referenced = {
+            let store = state.store.lock().await;
+            store.is_scheduled_attachment_path_referenced(&old_snap).unwrap_or(true)
+        };
+        if !still_referenced {
+            crate::scheduler::remove_attachment_snapshot_if_managed(&state.paths.root, &old_snap)
+                .await;
+        }
     }
     if let Some(ref dto) = updated {
         state.scheduler.notify_changed();
@@ -7859,11 +7921,19 @@ pub(crate) async fn schedule_delete(
     if deleted {
         if let Some(ref dto) = existing {
             if dto.snapshot_attachment && !dto.attachment_path.trim().is_empty() {
-                crate::scheduler::remove_attachment_snapshot_if_managed(
-                    &state.paths.root,
-                    &dto.attachment_path,
-                )
-                .await;
+                let still_referenced = {
+                    let store = state.store.lock().await;
+                    store
+                        .is_scheduled_attachment_path_referenced(&dto.attachment_path)
+                        .unwrap_or(true)
+                };
+                if !still_referenced {
+                    crate::scheduler::remove_attachment_snapshot_if_managed(
+                        &state.paths.root,
+                        &dto.attachment_path,
+                    )
+                    .await;
+                }
             }
         }
         state.scheduler.notify_changed();
@@ -7963,8 +8033,34 @@ pub(crate) async fn schedule_create_batch(
         None
     };
 
+    let (shared_att_path, shared_att_name, shared_snap, shared_snap_path) =
+        if let Some(ref canonical) = approved_canonical {
+            if input.snapshot_attachment {
+                let (snap_path, orig_name) =
+                    crate::scheduler::create_attachment_snapshot(&state.paths.root, canonical).await?;
+                (
+                    snap_path.to_string_lossy().into_owned(),
+                    orig_name,
+                    true,
+                    Some(snap_path),
+                )
+            } else {
+                let orig_name = if input.attachment_source_name.trim().is_empty() {
+                    canonical
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    input.attachment_source_name.trim().to_string()
+                };
+                (canonical.to_string_lossy().into_owned(), orig_name, false, None)
+            }
+        } else {
+            (String::new(), String::new(), false, None)
+        };
+
     let mut created_all = Vec::with_capacity(input.targets.len());
-    let mut created_snapshots: Vec<PathBuf> = Vec::new();
     let mut cumulative_delay_ms = 0i64;
     for (idx, target) in input.targets.iter().enumerate() {
         let tid = target.thread_id.trim();
@@ -7978,28 +8074,6 @@ pub(crate) async fn schedule_create_batch(
             let step_secs = min_gap + (jitter_hash % span);
             cumulative_delay_ms = cumulative_delay_ms.saturating_add((step_secs as i64) * 1000);
         }
-
-        let (item_att_path, item_att_name, item_snap) = if let Some(ref canonical) = approved_canonical {
-            if input.snapshot_attachment {
-                let (snap_path, orig_name) =
-                    crate::scheduler::create_attachment_snapshot(&state.paths.root, canonical).await?;
-                created_snapshots.push(snap_path.clone());
-                (snap_path.to_string_lossy().into_owned(), orig_name, true)
-            } else {
-                let orig_name = if input.attachment_source_name.trim().is_empty() {
-                    canonical
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string()
-                } else {
-                    input.attachment_source_name.trim().to_string()
-                };
-                (canonical.to_string_lossy().into_owned(), orig_name, false)
-            }
-        } else {
-            (String::new(), String::new(), false)
-        };
 
         let recipient_name = if target.thread_title.trim().is_empty() {
             tid
@@ -8019,9 +8093,9 @@ pub(crate) async fn schedule_create_batch(
             task_kind: "message".to_string(),
             text: expanded_text,
             text_styles: expanded_styles,
-            attachment_path: item_att_path,
-            snapshot_attachment: item_snap,
-            attachment_source_name: item_att_name,
+            attachment_path: shared_att_path.clone(),
+            snapshot_attachment: shared_snap,
+            attachment_source_name: shared_att_name.clone(),
             send_at_ts: input.send_at_ts.saturating_add(cumulative_delay_ms),
             recurrence: input.recurrence.clone(),
             misfire_policy: input.misfire_policy.clone(),
@@ -8038,11 +8112,20 @@ pub(crate) async fn schedule_create_batch(
         match created_res {
             Ok(dto) => created_all.push(dto),
             Err(err) => {
-                for snap in created_snapshots {
+                if !created_all.is_empty() {
+                    let store = state.store.lock().await;
+                    let _ = store.delete_scheduled_batch(&batch_id);
+                }
+                if let Some(ref snap) = shared_snap_path {
                     let _ = tokio::fs::remove_file(snap).await;
                 }
                 return Err(err);
             }
+        }
+    }
+    if created_all.is_empty() {
+        if let Some(ref snap) = shared_snap_path {
+            let _ = tokio::fs::remove_file(snap).await;
         }
     }
     state.scheduler.notify_changed();
@@ -8081,14 +8164,25 @@ pub(crate) async fn schedule_delete_batch(
             .delete_scheduled_batch(&batch_id)
             .map_err(|e| e.to_string())?
     };
-    for dto in &deleted {
-        if dto.snapshot_attachment && !dto.attachment_path.trim().is_empty() {
-            crate::scheduler::remove_attachment_snapshot_if_managed(
-                &state.paths.root,
-                &dto.attachment_path,
-            )
-            .await;
+    let mut unreferenced_snaps = std::collections::HashSet::new();
+    {
+        let store = state.store.lock().await;
+        for dto in &deleted {
+            let p = dto.attachment_path.trim();
+            if dto.snapshot_attachment
+                && !p.is_empty()
+                && !store.is_scheduled_attachment_path_referenced(p).unwrap_or(true)
+            {
+                unreferenced_snaps.insert(p.to_string());
+            }
         }
+    }
+    for snap_path in unreferenced_snaps {
+        crate::scheduler::remove_attachment_snapshot_if_managed(
+            &state.paths.root,
+            &snap_path,
+        )
+        .await;
     }
     let count = deleted.len();
     if count > 0 {

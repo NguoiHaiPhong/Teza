@@ -1,23 +1,28 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Check, Download, Laugh, Loader2, Paperclip, Pause, Play, RefreshCw, Sparkles, X } from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Check, Download, ImagePlus, Laugh, Loader2, Paperclip, Pause, Play, RefreshCw, Sparkles, X } from "lucide-react";
 import { bridge, isTauri } from "../bridge";
 import { useI18n } from "../i18n";
+import type { KlipyMediaItem, SavedMediaItemDto } from "../types";
 import { uint8ArrayToBase64 } from "../utils/clipboard";
+import { getCachedMediaProtocolToken, getMediaProtocolToken } from "../utils/mediaCache";
 import { decodeMemePhoto } from "../utils/memePhoto";
 import { readMemeImage, type MemeImage } from "../utils/memeImage";
 import { MemeImagePanel, type ImageIntent } from "./MemeImagePanel";
 import {
-  drawMemeFrame, MEME_CAPTION_LIMIT, MEME_DURATION_MS, MemeRenderError, renderMeme,
-  type MemeEffect, type MemeSettings, type MemeStyle, type MemeTemplate,
+  drawMemeFrame, getMemeCanvasSize, MEME_CAPTION_LIMIT, MEME_DURATION_MS, MemeRenderError, renderMeme,
+  type MemeEffect, type MemePlacement, type MemeSettings, type MemeStyle, type MemeTemplate,
 } from "../utils/memeRenderer";
 import {
-  MEME_PROMPT_LIMIT, MEME_REQUEST_LIMIT, MEME_TONES, approveMemePhoto, memeCaptionSamples, memeCliIssue,
+  MEME_PROMPT_LIMIT, MEME_TONES, approveMemePhoto, memeCaptionSamples, memeCliIssue,
   generateMemeImage, memeImageIssue, memeProvider, paintMemePreview, seedMemeStudio, suggestMemeCaptions, visibleMemeText,
   type MemeConfig, type MemePair, type MemeTone,
 } from "../utils/memeStudio";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 
-export type MemeSource = { kind: "text"; text: string } | { kind: "photo"; loadImage: (signal: AbortSignal) => Promise<Blob> };
+export type MemeSource =
+  | { kind: "blank" }
+  | { kind: "text"; text: string }
+  | { kind: "photo"; loadImage: (signal: AbortSignal) => Promise<Blob> };
 
 export interface MemeStudioModalProps {
   source: MemeSource;
@@ -25,15 +30,18 @@ export interface MemeStudioModalProps {
   aiConfig: MemeConfig | null;
   relayEnabled: boolean;
   canAttach?: boolean;
+  onOpenAiSettings?: () => void;
   onAttach: (file: File, signal: AbortSignal) => Promise<void> | void;
   onClose: () => void;
 }
 
 type Action = "ai" | "attach" | "save";
-type View = "edit" | "samples" | "ai" | "image";
+type View = "edit" | "templates" | "ai" | "image";
 type Background = MemeTemplate | "generated";
 type Issue = MemeRenderError["code"] | Exclude<ReturnType<typeof memeImageIssue>, "MEME_IMAGE_PICK_REQUIRED">
   | "attach" | "ai" | "aiPhoto" | "photoSize" | "import";
+
+const MAX_IMAGE_HISTORY = 8;
 const button = "inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-[13px] font-semibold disabled:opacity-50";
 const choice = "hover-menu inline-flex min-w-0 flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] px-1.5 py-2 text-xs font-medium aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--accent-soft)] disabled:opacity-50";
 const field = "block w-full resize-none rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-sm font-normal text-[var(--text-primary)]";
@@ -51,7 +59,7 @@ function Thumbnail({ template, photo }: Pick<MemeSettings, "template" | "photo">
       ref.current.width = 0;
     }
   }, [template, photo]);
-  return <canvas ref={ref} aria-hidden="true" width={480} height={480} className="size-10 shrink-0 rounded-lg" />;
+  return <canvas ref={ref} aria-hidden="true" width={96} height={96} className="size-10 shrink-0 rounded-lg object-cover" />;
 }
 
 function renderIssue(error: unknown): Issue {
@@ -70,13 +78,32 @@ function download(file: File) {
   }
 }
 
-export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, canAttach = true, onAttach, onClose }: MemeStudioModalProps) {
+async function autosaveMemeToLibrary(file: File, title: string) {
+  try {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const b64 = uint8ArrayToBase64(buf);
+    await bridge.mediaLibrarySaveFromBytes({
+      base64Data: b64,
+      kind: file.type === "image/gif" ? "gif" : "meme",
+      title: title.slice(0, 80) || "Meme",
+      source: "meme_studio",
+      pinned: false,
+    });
+  } catch {
+    // best-effort only
+  }
+}
+
+export function MemeStudioModal({
+  source, destination, aiConfig, relayEnabled, canAttach = true, onOpenAiSettings, onAttach, onClose,
+}: MemeStudioModalProps) {
   const { lang } = useI18n();
   const tr = (vi: string, en: string, ko: string) => ({ vi, en, ko })[lang];
   const titleId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const stopButton = useRef<HTMLButtonElement>(null);
+  const localPhotoPicker = useRef<HTMLInputElement>(null);
   const inputs = useRef<Record<keyof MemePair, HTMLTextAreaElement | null>>({ top: null, bottom: null });
   const activeField = useRef<keyof MemePair>("top");
   const operation = useRef<AbortController | null>(null);
@@ -91,13 +118,15 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
   const [pair, setPair] = useState<MemePair>({ top: seed.top, bottom: seed.bottom });
   const [template, setTemplate] = useState<Background>(source.kind === "photo" ? "photo" : "panic");
   const [generated, setGenerated] = useState<MemeImage | null>(null);
+  const [history, setHistory] = useState<MemeImage[]>([]);
   const [candidate, setCandidate] = useState<MemeImage | null>(null);
   const [pickRequired, setPickRequired] = useState(false);
-  const [imageRemaining, setImageRemaining] = useState(MEME_REQUEST_LIMIT);
   const imageResources = useRef(new Set<ImageBitmap>());
   const activeImageMode = useRef<ImageIntent["mode"] | null>(null);
   const comparison = useRef<HTMLCanvasElement>(null);
   const [style, setStyle] = useState<MemeStyle>("classic");
+  const [fontScale, setFontScale] = useState<number>(1);
+  const [placement, setPlacement] = useState<MemePlacement>("both");
   const [effect, setEffect] = useState<MemeEffect>("none");
   const [paused, setPaused] = useState(() => window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const [view, setView] = useState<View>("edit");
@@ -107,23 +136,33 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
   const [instruction, setInstruction] = useState(seed.instruction);
   const [tone, setTone] = useState<MemeTone>("funny");
   const [suggestions, setSuggestions] = useState<MemePair[]>([]);
-  const [remaining, setRemaining] = useState(MEME_REQUEST_LIMIT);
+  const [klipyMemes, setKlipyMemes] = useState<KlipyMediaItem[]>([]);
+  const [localMemes, setLocalMemes] = useState<SavedMediaItemDto[]>([]);
+  const [tplLoading, setTplLoading] = useState(false);
+  const [tplQuery, setTplQuery] = useState("");
+  const [mediaToken, setMediaToken] = useState<string>(() => getCachedMediaProtocolToken() ?? "");
+
   const settings = useMemo<MemeSettings>(() => ({
-    ...pair, template: template === "generated" ? "photo" : template, effect, style,
+    ...pair,
+    template: template === "generated" ? "photo" : template,
+    effect,
+    style,
+    fontScale,
+    placement,
     photo: template === "generated" ? generated?.bitmap : template === "photo" ? photo : null,
-  }), [pair, template, effect, style, photo, generated]);
+  }), [pair, template, effect, style, fontScale, placement, photo, generated]);
+  const outSize = getMemeCanvasSize(settings, effect === "none" ? 960 : 480);
+
   const access = { aiConfig, relayEnabled, demo: !isTauri() };
   const provider = memeProvider(access);
   const cloud = provider === "cloud";
   const cli = provider === "antigravity";
   const remote = cloud || cli;
-  const host = cloud && aiConfig ? new URL(aiConfig.api_base_url).host : "";
   const model = aiConfig?.model || tr("Mặc định của CLI", "CLI default", "CLI 기본값");
-  const options = view === "samples" ? memeCaptionSamples(lang, tone) : suggestions;
   const shareablePhoto = view === "ai" && remote && settings.photo;
   const withPhoto = !!shareablePhoto && previewReady && photoConsent;
   const overLimit = instruction.length > MEME_PROMPT_LIMIT;
-  const canRequest = (remote || provider === "demo") && remaining > 0 && !overLimit &&
+  const canRequest = (remote || provider === "demo") && !overLimit &&
     (instruction.trim() ? visibleMemeText(instruction) : withPhoto);
   const busy = !!pending;
   const format = effect === "none" ? "png" : "gif";
@@ -149,14 +188,38 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
     };
   }, []);
 
+  useEffect(() => {
+    if (view !== "templates" || !isTauri()) return;
+    let cancelled = false;
+    setTplLoading(true);
+    void Promise.allSettled([
+      bridge.mediaLibraryList({ kind: "meme", query: tplQuery, limit: 24 }),
+      bridge.klipyBrowse({ kind: "meme", query: tplQuery, locale: lang === "ko" ? "kr" : lang === "en" ? "us" : "vn", perPage: 16 }),
+      getMediaProtocolToken(),
+    ]).then(([libRes, klipyRes, tokenRes]) => {
+      if (cancelled) return;
+      if (tokenRes.status === "fulfilled" && tokenRes.value) {
+        setMediaToken(tokenRes.value);
+      }
+      setLocalMemes(libRes.status === "fulfilled" ? libRes.value : []);
+      setKlipyMemes(klipyRes.status === "fulfilled" ? klipyRes.value : []);
+      setTplLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [view, tplQuery, lang]);
+
   useLayoutEffect(() => {
     const focus = busy ? stopButton.current : dialog.current?.querySelector<HTMLElement>(candidate ? "[data-meme-review]" : pickRequired ? "[data-meme-pick]" : "textarea");
     focus?.focus({ preventScroll: !reviewing && view !== "image" });
   }, [busy, view, reviewing, candidate, pickRequired]);
 
   useLayoutEffect(() => {
+    const keep = new Set<ImageBitmap>();
+    if (generated?.bitmap) keep.add(generated.bitmap);
+    if (candidate?.bitmap) keep.add(candidate.bitmap);
+    for (const h of history) keep.add(h.bitmap);
     for (const bitmap of imageResources.current) {
-      if (bitmap !== generated?.bitmap && bitmap !== candidate?.bitmap) {
+      if (!keep.has(bitmap)) {
         imageResources.current.delete(bitmap);
         bitmap.close();
       }
@@ -168,7 +231,7 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
       setCandidate(null);
       setError("MEME_IMAGE_OUTPUT");
     }
-  }, [candidate, generated]);
+  }, [candidate, generated, history]);
 
   useLayoutEffect(() => {
     const target = previewCanvas.current;
@@ -263,9 +326,10 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
     setSuggestions([]);
     setError(null);
   }, [provider, aiConfig?.api_base_url, aiConfig?.model, lang, tone, instruction]);
+  // Only reset photoConsent when the photo/provider changes (NOT while typing!).
   useLayoutEffect(() => {
     setPhotoConsent(false);
-  }, [shareablePhoto, provider, aiConfig?.api_base_url, aiConfig?.model, lang, tone, instruction]);
+  }, [shareablePhoto, provider, aiConfig?.api_base_url, aiConfig?.model]);
 
   useLayoutEffect(() => {
     if (pending === "image" || pending === "import") cancel();
@@ -278,10 +342,38 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
     }
   }, [settings.photo]);
 
+  const handleImportLocalPhoto = async (file: File) => {
+    const controller = new AbortController();
+    try {
+      const bitmap = await decodeMemePhoto(file, controller.signal);
+      imageResources.current.add(bitmap);
+      setPhoto(bitmap);
+      setTemplate("photo");
+      setError(null);
+    } catch {
+      setError("import");
+    }
+  };
+
+  const handleUseRemoteTemplate = async (url: string) => {
+    try {
+      const resp = await fetch(url);
+      const blob = await resp.blob();
+      const bitmap = await decodeMemePhoto(blob, new AbortController().signal);
+      imageResources.current.add(bitmap);
+      setPhoto(bitmap);
+      setTemplate("photo");
+      setView("edit");
+      setError(null);
+    } catch {
+      setError("photo");
+    }
+  };
+
   const runImage = async (intent: ImageIntent) => {
     const importing = intent.mode === "import";
     if (operation.current || !cli || view !== "image" || candidate || importing !== pickRequired ||
-        (!importing && imageRemaining < 1) || (intent.mode === "edit" && !settings.photo)) return;
+        (intent.mode === "edit" && !settings.photo)) return;
     const controller = new AbortController();
     const { signal } = controller;
     operation.current = controller;
@@ -293,9 +385,14 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
       if (importing) input = intent.file;
       else {
         const approved = intent.mode === "edit" ? approveMemePhoto(intent.preview, uint8ArrayToBase64) : undefined;
-        setImageRemaining(n => n - 1);
         input = await generateMemeImage({
-          ...access, mode: intent.mode, instruction: intent.instruction, cancelRequest: bridge.cancelMemeRequest,
+          ...access,
+          mode: intent.mode,
+          instruction: intent.instruction,
+          aspectRatio: intent.aspectRatio,
+          stylePreset: intent.stylePreset,
+          purpose: "meme",
+          cancelRequest: bridge.cancelMemeRequest,
         }, signal, bridge.aiGenerateMemeImage, approved);
       }
       const result = await readMemeImage(input, signal);
@@ -332,7 +429,6 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
     try {
       if (action === "ai") {
         const approved = withPhoto ? approveMemePhoto(previewCanvas.current!, uint8ArrayToBase64) : undefined;
-        setRemaining(n => n - 1);
         setSuggestions([]);
         const pairs = await suggestMemeCaptions(
           { instruction, tone, lang, ...access, cancelRequest: bridge.cancelMemeRequest },
@@ -343,6 +439,7 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
         const file = rawImage ? new File([rawImage.png], `teza-meme-${Date.now()}.png`, { type: "image/png" })
           : await renderMeme(settings, format, signal, pct => { if (!signal.aborted) setProgress(pct); });
         if (signal.aborted) return;
+        void autosaveMemeToLibrary(file, [pair.top, pair.bottom].filter(Boolean).join(" "));
         if (action === "save") download(file);
         else {
           attaching = true;
@@ -389,16 +486,16 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
     MEME_IMAGE_INPUT: tr("Kiểm tra mô tả và ảnh được chọn.", "Check the brief and selected image.", "설명과 선택한 이미지를 확인하세요."),
     MEME_IMAGE_OUTPUT: tr("Không nhận được ảnh hợp lệ từ Antigravity.", "Antigravity didn't return a valid image.", "Antigravity에서 유효한 이미지를 받지 못했습니다."),
     MEME_IMAGE_UNAVAILABLE: tr("Antigravity chưa tạo được ảnh. Bạn vẫn có thể dùng nền có sẵn.", "Antigravity couldn't generate an image. You can still use a local background.", "Antigravity에서 이미지를 만들지 못했습니다. 기본 배경은 계속 사용할 수 있습니다."),
-    MEME_CLI_IMAGE: view === "image" ? tr("Antigravity không đọc được ảnh này.", "Antigravity couldn't read this image.", "Antigravity에서 이 이미지를 읽지 못했습니다.") : tr("Antigravity không đọc được ảnh này. Hãy mô tả bằng chữ và bỏ chọn ảnh.", "Antigravity can't read this image. Describe it in words and uncheck the image.", "Antigravity에서 이 사진을 읽을 수 없습니다. 사진 선택을 해제하고 글로 설명하세요."),
+    MEME_CLI_IMAGE: tr("Antigravity không đọc được ảnh này.", "Antigravity couldn't read this image.", "Antigravity에서 이 이미지를 읽지 못했습니다."),
     MEME_CLI_MODEL: tr("Không dùng được mô hình đã chọn. Kiểm tra mô hình Antigravity trong Cài đặt AI.", "Selected model unavailable. Check the Antigravity model in AI settings.", "선택한 모델을 사용할 수 없습니다. AI 설정에서 Antigravity 모델을 확인하세요."),
-    MEME_CLI_TIMEOUT: view === "image" ? tr("Antigravity tạo ảnh quá lâu. Hãy thử lại sau.", "Image generation timed out. Try later.", "이미지 생성 시간이 초과되었습니다. 나중에 다시 시도하세요.") : tr("Antigravity phản hồi quá lâu. Thử lại sau hoặc chọn Mẫu lời.", "Antigravity timed out. Try later or use Examples.", "Antigravity 응답 시간이 초과되었습니다. 나중에 다시 시도하거나 예시를 선택하세요."),
-    MEME_CLI_PERMISSION: view === "image" ? tr("Đã dừng vì yêu cầu công cụ hoặc quyền ngoài phạm vi tạo ảnh.", "Stopped because a different tool or extra permission was requested.", "이미지 생성 외의 도구나 권한이 요청되어 중지했습니다.") : tr("Đã dừng vì Antigravity yêu cầu dùng công cụ. Hãy thử chủ đề khác hoặc chọn Mẫu lời.", "Stopped because Antigravity requested a tool. Try a different topic or use Examples.", "Antigravity에서 도구 사용을 요청해 중지했습니다. 다른 주제나 예시를 사용하세요."),
-    MEME_CLI_REPLY: view === "image" ? tr("Không có ảnh hợp lệ.", "No valid image was returned.", "유효한 이미지가 없습니다.") : tr("Không nhận được 3 cặp lời từ Antigravity. Thử đổi chủ đề hoặc chọn Mẫu lời.", "Couldn't get three pairs from Antigravity. Change the topic or use Examples.", "Antigravity에서 문구 세 쌍을 받지 못했습니다. 주제를 바꾸거나 예시를 사용하세요."),
+    MEME_CLI_TIMEOUT: tr("Antigravity phản hồi quá lâu. Hãy thử lại.", "Antigravity timed out. Try again.", "Antigravity 응답 시간이 초과되었습니다."),
+    MEME_CLI_PERMISSION: tr("Đã dừng vì yêu cầu công cụ hoặc quyền ngoài phạm vi.", "Stopped because an extra tool or permission was requested.", "추가 도구나 권한이 요청되어 중지했습니다."),
+    MEME_CLI_REPLY: tr("Không nhận được phản hồi hợp lệ từ Antigravity.", "No valid response received from Antigravity.", "유효한 응답이 없습니다."),
     MEME_CLI_CANCELLED: tr("Đã hủy yêu cầu Antigravity.", "Antigravity request cancelled.", "Antigravity 요청이 취소되었습니다."),
   };
   const templates: Record<Background, string> = {
     generated: tr("Nền AI", "AI image", "AI 배경"),
-    photo: tr("Ảnh gốc", "My photo", "원본"), panic: tr("Hoảng hốt", "Panic", "멘붕"),
+    photo: tr("Ảnh", "Photo", "사진"), panic: tr("Hoảng hốt", "Panic", "멘붕"),
     chill: tr("Thảnh thơi", "Chill", "여유"), wow: tr("Bất ngờ", "Wow", "깜짝"),
   };
   const styles: Record<MemeStyle, string> = {
@@ -410,7 +507,7 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
   };
   const views = {
     edit: tr("Chỉnh chữ", "Captions", "문구 편집"),
-    samples: tr("Mẫu lời", "Examples", "예시"),
+    templates: tr("Mẫu Meme", "Templates", "템플릿"),
     ai: tr("Gợi ý AI", "AI ideas", "AI 추천"),
     image: tr("Ảnh AI", "AI image", "AI 이미지"),
   };
@@ -421,16 +518,15 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
   const blocked = {
     relay: tr("Đang dùng relay. Bạn có thể chỉnh chữ hoặc chọn mẫu ngay trên máy.", "Relay mode: edit locally or choose an example.", "릴레이 모드에서는 직접 편집하거나 예시를 사용하세요."),
     disabled: tr("AI chưa bật. Dùng mẫu lời ngay trên máy hoặc bật AI trong Cài đặt.", "AI isn't enabled. Use local examples or enable AI in Settings.", "AI가 꺼져 있습니다. 예시를 사용하거나 설정에서 AI를 켜세요."),
-    unsupported: tr("Chưa hỗ trợ ZeroClaw cho meme. Không tự đổi nhà cung cấp.", "Meme ideas don't support ZeroClaw. Providers won't switch automatically.", "밈 추천은 ZeroClaw를 지원하지 않습니다. 다른 서비스로 자동 전환하지 않습니다."),
-    incomplete: tr("Kiểm tra địa chỉ HTTPS, khóa và mô hình Cloud API trong Cài đặt AI.", "Check the HTTPS endpoint, key and model in Cloud API settings.", "Cloud API 설정에서 HTTPS 주소, 키, 모델을 확인하세요."),
+    unsupported: tr("Chưa hỗ trợ ZeroClaw cho meme. Không tự đổi nhà cung cấp.", "Meme ideas don't support ZeroClaw.", "밈 추천은 ZeroClaw를 지원하지 않습니다."),
+    incomplete: tr("Kiểm tra địa chỉ HTTPS, khóa và mô hình Cloud API trong Cài đặt AI.", "Check Cloud API settings.", "Cloud API 설정을 확인하세요."),
   };
   const close = tr("Đóng", "Close", "닫기");
   const tooLong = tr("Nội dung quá dài. Hãy rút ngắn rồi thử lại.", "Text too long. Shorten it and try again.", "내용이 너무 깁니다. 줄여서 다시 시도하세요.");
-  const preview = tr("Xem trước", "Preview", "미리보기");
   const animationLabel = paused ? tr("Phát", "Play", "재생") : tr("Tạm dừng", "Pause", "일시 정지");
   return (
     <dialog ref={dialog} aria-labelledby={titleId}
-      className="fixed inset-0 m-auto max-h-[94dvh] w-[calc(100%-1.5rem)] max-w-[920px] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-panel-solid)] text-[var(--text-primary)] shadow-2xl backdrop:bg-black/55 open:flex open:flex-col [&_:focus-visible]:outline-2 [&_:focus-visible]:outline-offset-2 [&_:focus-visible]:outline-[var(--accent)]"
+      className="fixed inset-0 m-auto max-h-[94dvh] w-[calc(100%-1.5rem)] max-w-[960px] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-panel-solid)] text-[var(--text-primary)] shadow-2xl backdrop:bg-black/55 open:flex open:flex-col [&_:focus-visible]:outline-2 [&_:focus-visible]:outline-offset-2 [&_:focus-visible]:outline-[var(--accent)]"
       onCancel={event => { event.preventDefault(); escape(); }} onPaste={event => event.stopPropagation()}
       onKeyDown={event => {
         if ((event.ctrlKey || event.metaKey) && (event.code === "KeyL" || event.key.toLowerCase() === "l")) return;
@@ -439,24 +535,35 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
         event.preventDefault();
         escape();
       }}>
+      <input
+        ref={localPhotoPicker}
+        type="file"
+        hidden
+        accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+        onChange={e => {
+          const f = e.target.files?.[0];
+          e.target.value = "";
+          if (f) void handleImportLocalPhoto(f);
+        }}
+      />
       <header className="flex items-center gap-3 border-b border-[var(--border-subtle)] px-4 py-3">
         <span className="rounded-xl bg-[var(--accent-soft)] p-2 text-[var(--accent)]"><Laugh className="size-5" /></span>
         <div className="min-w-0 flex-1">
-          <h2 id={titleId} className="text-base font-semibold">{tr("Tạo meme", "Meme studio", "밈 만들기")}</h2>
+          <h2 id={titleId} className="text-base font-semibold">{tr("Meme Studio", "Meme studio", "밈 스튜디오")}</h2>
           <p className={`truncate ${muted}`}>{tr("Bản nháp", "Draft", "초안")} · <bdi>{destination}</bdi></p>
         </div>
         <button type="button" aria-label={close} onClick={onClose} className="hover-menu rounded-lg p-2"><X className="size-5" /></button>
       </header>
-      <div className="grid min-h-0 overflow-y-auto md:grid-cols-[1fr_1.06fr]" onChange={() => setError(null)}>
+      <div className="grid min-h-0 overflow-y-auto md:grid-cols-[1fr_1.08fr]" onChange={() => setError(null)}>
         <fieldset disabled={busy || reviewing} className="min-w-0 space-y-3 bg-[var(--bg-surface)] p-4 sm:p-5">
           <div className="flex items-center justify-between gap-2">
-            <strong className="text-xs font-semibold">{candidate ? tr("Trước", "Before", "이전") : preview}</strong>
+            <strong className="text-xs font-semibold">{candidate ? tr("Trước", "Before", "이전") : tr("Xem trước", "Preview", "미리보기")}</strong>
             <span className={muted}>{rawImage ? `PNG · ${rawImage.bitmap.width} × ${rawImage.bitmap.height}`
-              : format === "png" ? "PNG · 960 × 960" : `GIF · 480 × 480 · ${MEME_DURATION_MS / 1000} s`}</span>
+              : `${format.toUpperCase()} · ${outSize.width} × ${outSize.height}`}</span>
           </div>
-          <div className="relative mx-auto aspect-square w-full max-w-[min(100%,42dvh)] overflow-hidden rounded-2xl bg-[var(--accent-soft)] shadow-sm">
+          <div className="relative mx-auto flex min-h-[200px] max-h-[42dvh] w-full items-center justify-center overflow-hidden rounded-2xl bg-[var(--accent-soft)] shadow-sm">
             <canvas ref={canvas} role="img" aria-label={[templates[template], pair.top, pair.bottom].join(". ")}
-              width={480} height={480} className={`size-full object-contain ${needsPhoto || drawError ? "invisible" : ""}`} />
+              width={480} height={480} className={`max-h-[42dvh] w-auto max-w-full object-contain ${needsPhoto || drawError ? "invisible" : ""}`} />
             {(needsPhoto || drawError) && <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-5 text-center text-sm">
               {needsPhoto && photoError ? messages[photoError] : drawError ? messages[drawError] : <Loader2 className="size-6 motion-safe:animate-spin" />}
               {needsPhoto && photoError === "photo" && <button type="button" className={`${button} bg-[var(--bg-panel-solid)]`} onClick={() => setRetry(n => n + 1)}>
@@ -469,13 +576,39 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
             </button>}
           </div>
           <div className="flex flex-wrap gap-1.5" role="group" aria-label={tr("Chọn nền", "Background", "배경")}>
-            {(Object.keys(templates) as Background[]).filter(id => id === "generated" ? generated : id !== "photo" || loadImage).map(id => (
+            {(Object.keys(templates) as Background[]).filter(id => id === "generated" ? generated : id !== "photo" || !!photo || !!loadImage).map(id => (
               <button key={id} type="button" aria-pressed={id === template} className={`${choice} !min-w-[60px] flex-col !py-1.5`}
                 onClick={() => { setTemplate(id); setError(null); }}>
                 <Thumbnail template={id === "generated" ? "photo" : id} photo={id === "generated" ? generated?.bitmap : id === "photo" ? photo : null} />{templates[id]}
               </button>
             ))}
+            <button
+              type="button"
+              onClick={() => localPhotoPicker.current?.click()}
+              className={`${choice} !min-w-[64px] flex-col !py-1.5`}
+              title={tr("Chọn ảnh từ máy", "Upload photo", "사진 업로드")}
+            >
+              <ImagePlus className="size-5 text-[var(--accent)]" />
+              <span>{tr("Từ máy", "Upload", "업로드")}</span>
+            </button>
           </div>
+          {history.length > 1 && (
+            <div className="space-y-1">
+              <span className={muted}>{tr("Lịch sử ảnh AI phiên này", "AI image history", "AI 이미지 기록")}</span>
+              <div className="flex gap-1.5 overflow-x-auto pb-1">
+                {history.map((item, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => { setGenerated(item); setTemplate("generated"); }}
+                    className={`size-12 shrink-0 overflow-hidden rounded-lg border-2 ${generated === item ? "border-[var(--accent)]" : "border-transparent"}`}
+                  >
+                    <Thumbnail template="photo" photo={item.bitmap} />
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </fieldset>
         <fieldset disabled={busy} className="min-w-0 space-y-4 p-4 sm:p-5">
           <div className="grid grid-cols-2 gap-1 rounded-xl bg-[var(--bg-input)] p-1 lg:grid-cols-4">
@@ -487,21 +620,30 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
               </button>
             ))}
           </div>
-          {view === "image" ? !cli ? <p className={muted}>
-            {tr("Ảnh AI cần ứng dụng máy tính và Antigravity CLI đã đăng nhập trong Cài đặt AI. Không hỗ trợ relay.", "AI images require the desktop app and a signed-in Antigravity CLI in AI settings. Relay isn't supported.", "AI 이미지에는 데스크톱 앱과 AI 설정에서 로그인한 Antigravity CLI가 필요합니다. 릴레이는 지원하지 않습니다.")}
-          </p> : <>
+          {view === "image" ? !cli ? (
+            <div className="space-y-2">
+              <p className={muted}>
+                {tr("Ảnh AI (Nano Banana) cần ứng dụng máy tính và Antigravity CLI đã đăng nhập trong Cài đặt AI.", "AI images (Nano Banana) require the desktop app and a signed-in Antigravity CLI.", "AI 이미지는 Antigravity CLI 로그인이 필요합니다.")}
+              </p>
+              {onOpenAiSettings && (
+                <button type="button" onClick={onOpenAiSettings} className={`${button} bg-[var(--accent-soft)] text-[var(--accent)]`}>
+                  {tr("Mở Cài đặt AI", "Open AI Settings", "AI 설정 열기")}
+                </button>
+              )}
+            </div>
+          ) : <>
             <div hidden={!!candidate} className="space-y-3">
-              <MemeImagePanel model={model} remaining={imageRemaining} photo={settings.photo ?? null}
+              <MemeImagePanel model={model} photo={settings.photo ?? null}
                 sourceLabel={templates[template]} captions={[pair.top, pair.bottom].filter(Boolean).join("\n")}
                 pickRequired={pickRequired} onBack={leaveReview} onRequest={intent => void runImage(intent)} />
             </div>
             {candidate && <div className="space-y-3">
               <p data-meme-review tabIndex={-1} className="text-sm font-semibold">{tr("Ảnh mới · Chưa áp dụng", "New image · Not applied", "새 이미지 · 적용 전")}</p>
               <canvas ref={comparison} role="img" aria-label={views.image} className="mx-auto max-h-[42dvh] max-w-full rounded-2xl" />
-              <p className={muted}>{tr("Chỉ thay nền. Ảnh gốc, lời và hiệu ứng được giữ nguyên.", "Only the background changes. Your original photo, captions and effects stay intact.", "배경만 변경됩니다. 원본 사진, 문구, 효과는 유지됩니다.")}</p>
+              <p className={muted}>{tr("Ảnh cũ vẫn được giữ trong Lịch sử ảnh AI.", "Previous versions remain in AI image history.", "이전 버전은 기록에 유지됩니다.")}</p>
             </div>}
           </> : view === "edit" ? <>
-            {(["top", "bottom"] as const).map(key => (
+            {(["top", "bottom"] as const).filter(key => placement === "both" || placement === key).map(key => (
               <label className="block" key={key}>
                 <span className={label}>
                   {key === "top" ? tr("Chữ trên", "Top caption", "위 문구") : tr("Chữ dưới", "Bottom caption", "아래 문구")}
@@ -513,12 +655,43 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
                   value={pair[key]} onChange={event => setPair({ ...pair, [key]: event.target.value })} />
               </label>
             ))}
-            {seed.shortened && pair.top === seed.top && pair.bottom === seed.bottom && <p className={muted}>
-              {tr("Tin dài đã được rút gọn. Bạn có thể chỉnh lại lời.", "A long message was shortened. Edit either caption.", "긴 메시지를 줄였습니다. 문구를 수정할 수 있습니다.")}
-            </p>}
             <div className="flex flex-wrap justify-between gap-1">
               {emoji.map(symbol => <button key={symbol} type="button" className="hover-menu rounded-lg p-1 text-lg leading-none"
                 onMouseDown={event => event.preventDefault()} onClick={() => { setError(null); insert(symbol); }}>{symbol}</button>)}
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <div className={label}>{tr("Vị trí chữ", "Placement", "위치")}</div>
+                <div className="flex gap-1">
+                  {(
+                    [
+                      { id: "both", label: tr("Trên+Dưới", "Both", "위+아래") },
+                      { id: "bottom", label: tr("Dưới", "Bottom", "아래") },
+                      { id: "top", label: tr("Trên", "Top", "위") },
+                    ] as const
+                  ).map(p => (
+                    <button key={p.id} type="button" aria-pressed={placement === p.id} className={choice} onClick={() => setPlacement(p.id)}>
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <div className={label}>{tr("Cỡ chữ", "Size", "크기")}</div>
+                <div className="flex gap-1">
+                  {(
+                    [
+                      { scale: 0.8, label: tr("Nhỏ", "S", "작게") },
+                      { scale: 1, label: tr("Vừa", "M", "보통") },
+                      { scale: 1.2, label: tr("Lớn", "L", "크게") },
+                    ] as const
+                  ).map(s => (
+                    <button key={s.scale} type="button" aria-pressed={fontScale === s.scale} className={choice} onClick={() => setFontScale(s.scale)}>
+                      {s.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
             <div>
               <div className={label}>{tr("Kiểu chữ", "Text style", "글자 스타일")}</div>
@@ -539,17 +712,84 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
                 </button>)}
               </div>
             </div>
-          </> : view === "ai" && provider in blocked ? <>
+          </> : view === "templates" ? (
+            <div className="space-y-3">
+              <input
+                type="text"
+                className={field}
+                value={tplQuery}
+                onChange={e => setTplQuery(e.target.value)}
+                placeholder="Search KLIPY"
+              />
+              {tplLoading ? (
+                <div className="flex h-36 items-center justify-center"><Loader2 className="size-5 animate-spin" /></div>
+              ) : (
+                <div className="space-y-3 max-h-60 overflow-y-auto pr-1">
+                  {localMemes.length > 0 && (
+                    <div className="space-y-1">
+                      <div className={muted}>{tr("Kho của tôi", "My library", "내 보관함")}</div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {localMemes.map(item => {
+                          const url = mediaToken ? bridge.buildMediaLibraryUrl(item.id, mediaToken) : "";
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              disabled={!url}
+                              onClick={() => { if (url) void handleUseRemoteTemplate(url); }}
+                              className="flex aspect-square items-center justify-center overflow-hidden rounded-lg border border-[var(--border-subtle)] hover:border-[var(--accent)] disabled:opacity-60"
+                            >
+                              {url ? (
+                                <img src={url} alt={item.title} className="size-full object-cover" />
+                              ) : (
+                                <Loader2 className="size-4 animate-spin text-[var(--text-secondary)]" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                  {klipyMemes.length > 0 && (
+                    <div className="space-y-1">
+                      <div className={muted}>KLIPY Memes</div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {klipyMemes.map(item => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => void handleUseRemoteTemplate(item.url)}
+                            className="aspect-square overflow-hidden rounded-lg border border-[var(--border-subtle)] hover:border-[var(--accent)]"
+                          >
+                            <img src={item.preview_url || item.url} alt={item.title} referrerPolicy="no-referrer" className="size-full object-cover" />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  <div className="space-y-1">
+                    <div className={muted}>{tr("Mẫu lời nhanh", "Caption examples", "문구 예시")}</div>
+                    <div className="grid gap-1.5">
+                      {memeCaptionSamples(lang, tone).map((s, i) => (
+                        <button key={i} type="button" className="hover-menu flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] p-2 text-left text-xs"
+                          onClick={() => { setPair(s); setView("edit"); }}>
+                          <span className="min-w-0 flex-1"><strong>{s.top}</strong> · {s.bottom}</span>
+                          <Check className="size-3.5 shrink-0 text-[var(--accent)]" />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : view === "ai" && provider in blocked ? <>
             <p className={muted}>{blocked[provider as keyof typeof blocked]}</p>
-            <button type="button" className={`${button} bg-[var(--accent-soft)]`} onClick={() => setView("samples")}>{views.samples}</button>
+            <button type="button" className={`${button} bg-[var(--accent-soft)]`} onClick={() => setView("templates")}>{views.templates}</button>
           </> : <>
             <div className="flex gap-1.5" role="group" aria-label={tr("Giọng điệu", "Tone", "말투")}>
               {MEME_TONES.map(id => <button key={id} type="button" className={choice} aria-pressed={tone === id}
                 onClick={() => { setTone(id); setError(null); }}>{tones[id]}</button>)}
             </div>
-            {view === "samples" ? <p className={muted}>
-              {tr("Chọn một cặp để thay lời rồi chỉnh lại. Mẫu có sẵn, không gọi AI.", "Pick a pair to replace your captions, then edit it. Local examples, no AI calls.", "예시를 선택해 문구를 바꾼 뒤 편집하세요. AI를 호출하지 않습니다.")}
-            </p> : <>
             <label className="block">
               <span className={label}>{tr("Chủ đề", "Topic", "주제")}<span className={muted}>{instruction.length}/{MEME_PROMPT_LIMIT}</span></span>
               <textarea rows={2} className={field} autoComplete="off" spellCheck={false}
@@ -557,38 +797,23 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
                 value={instruction} onChange={event => setInstruction(event.target.value)} />
             </label>
             {(invalidPrompt || overLimit) && <p role="alert" className="text-xs text-[var(--danger-text)]">{overLimit ? tooLong : hiddenNotice}</p>}
-            {seed.promptShortened && instruction === seed.instruction && <p className={muted}>{tr("Chỉ lấy phần đầu tin dài.", "Only the beginning of the message is included.", "긴 메시지의 앞부분만 포함됩니다.")}</p>}
-              {remote ? <div className={muted}>
-                <strong className="block break-all text-[var(--text-primary)]">
-                  {cli ? "Antigravity CLI" : <>Cloud API · <bdi>{host}</bdi></>} · <bdi>{model}</bdi>
-                </strong>
-                {tr("Khi bấm gợi ý, Teza gửi chủ đề, giọng điệu và ngôn ngữ, không gửi lịch sử chat. Chỉ kèm ảnh khi bạn chọn.", "Requesting ideas shares the topic, tone and language, not chat history. Images are opt-in.", "추천을 누르면 주제, 말투, 언어만 보내고 대화 기록은 보내지 않습니다. 사진은 선택 시에만 포함됩니다.")}
-                {" "}{cli
-                  ? tr("Dùng tài khoản đã đăng nhập, theo cài đặt và quyền của CLI. Có thể tốn lượt dù hủy.", "Uses your signed-in account and CLI settings and permissions. Cancelling may still use quota.", "로그인된 계정과 CLI 설정 및 권한을 사용합니다. 취소해도 할당량이 차감될 수 있습니다.")
-                  : tr("Có thể tính phí cả khi hủy.", "Charges may apply even if cancelled.", "취소해도 요금이 발생할 수 있습니다.")}
-              </div> : <p className={muted}>{tr("Demo: dùng mẫu tại máy, không gọi AI.", "Demo: local examples only, no AI request.", "데모: AI 호출 없이 로컬 예시를 사용합니다.")}</p>}
-              {shareablePhoto && <label className="flex items-center gap-3 rounded-xl border border-[var(--border-subtle)] p-2 text-xs">
-                <canvas ref={previewCanvas} aria-label={tr("Ảnh sẽ chia sẻ nếu chọn", "Photo to share if selected", "선택 시 공유할 사진")} className="max-h-24 max-w-24 rounded-lg" />
-                <span className="flex-1 space-y-1">
-                  <span className="flex items-start gap-2 font-semibold">
-                    <input type="checkbox" checked={withPhoto} disabled={!previewReady} onChange={event => setPhotoConsent(event.target.checked)} />
-                    {tr("Gửi thêm ảnh này một lần", "Include this image once", "이번만 이 사진도 전송")}
-                  </span>
-                  <span className={muted}>{previewReady ? tr("Ảnh thu nhỏ, tối đa 512 px. Chỉ dùng nếu AI đọc được ảnh.", "Resized to at most 512 px. Requires a model that can read images.", "최대 512px로 줄입니다. 사진을 읽을 수 있는 모델이 필요합니다.") : tr("Không tạo được ảnh xem trước. Chỉ dùng chữ.", "Preview unavailable. Text only.", "미리보기 불가. 텍스트만 사용하세요.")}</span>
+            {shareablePhoto && <label className="flex items-center gap-3 rounded-xl border border-[var(--border-subtle)] p-2 text-xs">
+              <canvas ref={previewCanvas} aria-label={tr("Ảnh sẽ chia sẻ nếu chọn", "Photo to share if selected", "선택 시 공유할 사진")} className="max-h-24 max-w-24 rounded-lg" />
+              <span className="flex-1 space-y-1">
+                <span className="flex items-start gap-2 font-semibold">
+                  <input type="checkbox" checked={withPhoto} disabled={!previewReady} onChange={event => setPhotoConsent(event.target.checked)} />
+                  {tr("Gửi thêm ảnh này một lần", "Include this image once", "이번만 이 사진도 전송")}
                 </span>
-              </label>}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className={muted}>{tr(`Còn ${remaining} lượt trong lần mở này`, `${remaining} requests left this session`, `남은 요청 횟수: ${remaining}회`)}</span>
-                <button type="button" className={`${button} bg-[var(--accent-soft)]`} disabled={!canRequest} onClick={() => void run("ai")}>
-                  <Sparkles className="size-4" />{cli ? (withPhoto
-                    ? tr("Hỏi Antigravity kèm ảnh", "Ask Antigravity with image", "사진과 함께 Antigravity에 요청")
-                    : tr("Hỏi Antigravity · 3 cặp", "Ask Antigravity · 3 pairs", "Antigravity에 3쌍 요청"))
-                    : withPhoto ? tr("Gửi kèm ảnh · 3 cặp", "Include image · 3 pairs", "사진 포함 · 3쌍") : tr("Gợi ý 3 cặp", "Get 3 pairs", "3쌍 추천")}
-                </button>
-              </div>
-            </>}
-            {!!options.length && <div className="grid gap-1.5">
-              {options.map((suggestion, i) => <button type="button" key={i} className="hover-menu flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] p-2.5 text-left text-[13px]"
+                <span className={muted}>{tr("Ảnh thu nhỏ ≤512 px.", "Resized to ≤512 px.", "최대 512px.")}</span>
+              </span>
+            </label>}
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button type="button" className={`${button} bg-[var(--accent-soft)]`} disabled={!canRequest} onClick={() => void run("ai")}>
+                <Sparkles className="size-4" />{tr("Gợi ý 3 cặp lời", "Suggest 3 pairs", "3쌍 추천")}
+              </button>
+            </div>
+            {!!suggestions.length && <div className="grid gap-1.5">
+              {suggestions.map((suggestion, i) => <button type="button" key={i} className="hover-menu flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] p-2.5 text-left text-[13px]"
                 onClick={() => { setPair(suggestion); setView("edit"); setError(null); }}>
                 <span className="min-w-0 flex-1 break-words"><strong className="block">{suggestion.top}</strong>{suggestion.bottom}</span>
                 <Check className="size-4 shrink-0 text-[var(--accent)]" />
@@ -609,6 +834,7 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
           <button type="button" className={`${button} hover-menu`} onClick={leaveReview}>{tr("Bỏ ảnh mới", "Discard", "버리기")}</button>
           <button type="button" className={`${button} tf-btn`} onClick={() => {
             setGenerated(candidate);
+            setHistory(prev => [candidate, ...prev.filter(h => h !== candidate)].slice(0, MAX_IMAGE_HISTORY));
             setTemplate("generated");
             setView("edit");
             leaveReview();
@@ -617,8 +843,8 @@ export function MemeStudioModal({ source, destination, aiConfig, relayEnabled, c
           {issue ? messages[issue] : tr("Chọn ảnh không gọi AI thêm.", "Selecting a file makes no further AI requests.", "파일을 선택해도 AI를 다시 호출하지 않습니다.")}
         </span> : <>
           <span role="status" className={`min-w-[160px] flex-1 text-xs ${issue ? "text-[var(--danger-text)]" : "text-[var(--text-secondary)]"}`}>
-            {issue ? messages[issue] : !canAttach ? tr("Hội thoại chỉ đọc. Bạn có thể lưu meme.", "Read-only conversation. You can still save your meme.", "읽기 전용 대화입니다. 밈은 저장할 수 있습니다.")
-              : canExport ? tr("Chỉ thêm vào nháp, không tự gửi.", "Adds to your draft without sending.", "초안에만 추가하며 자동 전송하지 않습니다.")
+            {issue ? messages[issue] : !canAttach ? tr("Hội thoại chỉ đọc. Bạn có thể lưu meme.", "Read-only conversation. You can still save your meme.", "읽기 전용 대화입니다.")
+              : canExport ? tr("Tự động lưu vào Kho cục bộ khi xuất.", "Auto-saved to local library on export.", "내보낼 때 로컬 보관함에 자동 저장됩니다.")
               : needsPhoto ? tr("Đang mở ảnh…", "Loading photo…", "사진 여는 중…") : captions.trim() ? hiddenNotice
               : tr("Thêm chữ hoặc emoji để tạo meme.", "Add a caption or emoji to continue.", "문구나 이모지를 추가하세요.")}
           </span>

@@ -20,6 +20,7 @@ const MIGRATED_V5_PHASE3_QM_TTL_KEY: &str = "migrated_v5_phase3_qm_ttl_v1";
 const MIGRATED_V5_PHASE4_STICKER_CACHE_KEY: &str = "migrated_v5_phase4_sticker_cache_v1";
 const MIGRATED_V5_GLOBAL_MEDIA_INDEX_KEY: &str = "migrated_v5_global_media_index_v1";
 const MIGRATED_V5_GDRIVE_DELETED_MSG_TS_KEY: &str = "migrated_v5_gdrive_deleted_msg_ts_v1";
+const MIGRATED_V5_MEDIA_LIBRARY_KEY: &str = "migrated_v5_media_library_v1";
 const HIDDEN_CHAT_PIN_META_KEY: &str = "hidden_chat_pin_v1";
 const HIDDEN_CHAT_PIN_AAD: &[u8] = b"meta:hidden_chat_pin_v1";
 
@@ -342,6 +343,27 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS main.idx_sticker_cache_cate
             ON sticker_cache(cate_id, sticker_id);
+
+        CREATE TABLE IF NOT EXISTS main.saved_media_library (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL DEFAULT 'gif',
+            title TEXT NOT NULL DEFAULT '',
+            tags TEXT NOT NULL DEFAULT '',
+            mime TEXT NOT NULL DEFAULT 'image/gif',
+            ext TEXT NOT NULL DEFAULT 'gif',
+            file_name TEXT NOT NULL,
+            byte_size INTEGER NOT NULL DEFAULT 0,
+            width INTEGER NOT NULL DEFAULT 0,
+            height INTEGER NOT NULL DEFAULT 0,
+            source TEXT NOT NULL DEFAULT 'chat',
+            source_url TEXT NOT NULL DEFAULT '',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            use_count INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            last_used_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS main.idx_saved_media_library_pinned_used
+            ON saved_media_library(pinned DESC, last_used_at DESC);
         "#,
     )?;
 
@@ -536,7 +558,27 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
             birthday_md TEXT NOT NULL,
             note TEXT NOT NULL DEFAULT '',
             updated_ts INTEGER NOT NULL DEFAULT 0
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS main.saved_media_library (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL DEFAULT 'gif',
+            title TEXT NOT NULL DEFAULT '',
+            tags TEXT NOT NULL DEFAULT '',
+            mime TEXT NOT NULL DEFAULT 'image/gif',
+            ext TEXT NOT NULL DEFAULT 'gif',
+            file_name TEXT NOT NULL,
+            byte_size INTEGER NOT NULL DEFAULT 0,
+            width INTEGER NOT NULL DEFAULT 0,
+            height INTEGER NOT NULL DEFAULT 0,
+            source TEXT NOT NULL DEFAULT 'chat',
+            source_url TEXT NOT NULL DEFAULT '',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            use_count INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            last_used_at INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE INDEX IF NOT EXISTS main.idx_saved_media_library_pinned_used
+            ON saved_media_library(pinned DESC, last_used_at DESC);",
     )?;
     ensure_column_on_conn(
         conn,
@@ -721,7 +763,8 @@ impl MessageStore {
                         | "migrated_v5_phase3_qm_ttl_v1"
                         | "migrated_v5_phase4_sticker_cache_v1"
                         | "migrated_v5_global_media_index_v1"
-                        | "migrated_v5_gdrive_deleted_msg_ts_v1" => continue,
+                        | "migrated_v5_gdrive_deleted_msg_ts_v1"
+                        | "migrated_v5_media_library_v1" => continue,
                         "keep_recalled_messages" => {
                             keep_recalled = !matches!(
                                 v.trim().to_ascii_lowercase().as_str(),
@@ -1454,6 +1497,7 @@ impl MessageStore {
                 (MIGRATED_V5_PHASE4_STICKER_CACHE_KEY, "1"),
                 (MIGRATED_V5_GLOBAL_MEDIA_INDEX_KEY, "1"),
                 (MIGRATED_V5_GDRIVE_DELETED_MSG_TS_KEY, "1"),
+                (MIGRATED_V5_MEDIA_LIBRARY_KEY, "1"),
             ] {
                 tx.execute(
                     "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES (?1, ?2)",
@@ -1581,7 +1625,8 @@ impl MessageStore {
                  'migrated_v5_phase3_qm_ttl_v1',
                  'migrated_v5_phase4_sticker_cache_v1',
                  'migrated_v5_global_media_index_v1',
-                 'migrated_v5_gdrive_deleted_msg_ts_v1'
+                 'migrated_v5_gdrive_deleted_msg_ts_v1',
+                 'migrated_v5_media_library_v1'
              )",
         ) {
             Ok(s) => s,
@@ -1606,6 +1651,7 @@ impl MessageStore {
         let mut has_phase4_sticker_cache = false;
         let mut has_global_media_index = false;
         let mut has_gdrive_deleted_msg_ts = false;
+        let mut has_media_library = false;
 
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
@@ -1625,6 +1671,7 @@ impl MessageStore {
                 MIGRATED_V5_PHASE4_STICKER_CACHE_KEY => has_phase4_sticker_cache = v == "1",
                 MIGRATED_V5_GLOBAL_MEDIA_INDEX_KEY => has_global_media_index = v == "1",
                 MIGRATED_V5_GDRIVE_DELETED_MSG_TS_KEY => has_gdrive_deleted_msg_ts = v == "1",
+                MIGRATED_V5_MEDIA_LIBRARY_KEY => has_media_library = v == "1",
                 _ => {}
             }
         }
@@ -1643,6 +1690,7 @@ impl MessageStore {
             || !has_phase4_sticker_cache
             || !has_global_media_index
             || !has_gdrive_deleted_msg_ts
+            || !has_media_library
         {
             return Ok(false);
         }
@@ -2014,6 +2062,7 @@ impl MessageStore {
             (MIGRATED_V5_PHASE4_STICKER_CACHE_KEY, "1"),
             (MIGRATED_V5_GLOBAL_MEDIA_INDEX_KEY, "1"),
             (MIGRATED_V5_GDRIVE_DELETED_MSG_TS_KEY, "1"),
+            (MIGRATED_V5_MEDIA_LIBRARY_KEY, "1"),
         ] {
             self.conn.execute(
                 "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES (?1, ?2)",

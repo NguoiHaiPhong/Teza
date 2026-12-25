@@ -2272,6 +2272,26 @@ pub async fn send_gif_from_url_with_ttl(
     opts: AttachmentSendOptions,
     ttl_ms: i64,
 ) -> Result<SentGifResult> {
+    send_gif_from_url_with_dims_and_ttl(
+        session, thread_id, kind, gif_url, "", 0, 0, title, caption, opts, ttl_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_gif_from_url_with_dims_and_ttl(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    gif_url: &str,
+    thumb_url: &str,
+    width: u32,
+    height: u32,
+    title: &str,
+    caption: &str,
+    opts: AttachmentSendOptions,
+    ttl_ms: i64,
+) -> Result<SentGifResult> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
@@ -2279,6 +2299,15 @@ pub async fn send_gif_from_url_with_ttl(
     let normalized_gif_url = crate::session::normalize_allowed_gif_url(gif_url)
         .map_err(|origin| anyhow::anyhow!("URL ảnh GIF không hợp lệ ({origin})"))?
         .to_string();
+    let normalized_thumb = if !thumb_url.trim().is_empty() {
+        crate::session::normalize_allowed_gif_url(thumb_url)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| normalized_gif_url.clone())
+    } else {
+        normalized_gif_url.clone()
+    };
+    let eff_w = if width > 0 { width } else { 320 };
+    let eff_h = if height > 0 { height } else { 240 };
     let slug: String = title
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -2295,9 +2324,9 @@ pub async fn send_gif_from_url_with_ttl(
         thread_id,
         kind,
         &normalized_gif_url,
-        &normalized_gif_url,
-        320,
-        240,
+        &normalized_thumb,
+        eff_w,
+        eff_h,
         caption,
         client_id,
     );
@@ -8871,7 +8900,7 @@ pub async fn send_typing(
     Ok(())
 }
 
-pub(crate) fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+pub fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);

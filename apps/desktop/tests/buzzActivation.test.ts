@@ -31,7 +31,8 @@ test("BUZZ controls allow native Enter and Space but suppress repeats, modifiers
 
 test("BUZZ requires a single primary click or a focused keyboard/assistive activation", () => {
   assert.equal(isBuzzActivation(click, false), true);
-  assert.equal(isBuzzActivation({ ...click, detail: 0 }, true), true);
+  assert.equal(isBuzzActivation(click, true), true);
+  assert.equal(isBuzzActivation({ ...click, detail: 0 }, true), false);
   assert.equal(isBuzzActivation({ ...click, detail: 0 }, false), false);
   for (const override of [...modified, { button: 1 }, { button: 2 }, { detail: 2 }, { defaultPrevented: true }]) {
     assert.equal(isBuzzActivation({ ...click, ...override }, true), false);
@@ -53,14 +54,12 @@ test("BUZZ approval belongs to one chat, reply root and account-bound callback, 
   }
 });
 
-test("Composer replaces Send with a distinct BUZZ button; only the separate confirmation dispatches", () => {
+test("Composer replaces Send with a distinct non-tabbable BUZZ button that sends on single primary click", () => {
   const source = readFileSync(new URL("../src/components/Composer.tsx", import.meta.url), "utf8");
   assert.ok(source.includes('key={`send:${threadKey}`}'));
   assert.ok(source.includes('key={`buzz:${threadKey}`}'));
-  assert.ok(source.includes("buzzCancelRef.current?.focus()"));
-  assert.doesNotMatch(source, /\bonBuzz\??\.?\(/);
-  const confirm = source.indexOf('data-testid="composer-buzz-send"');
-  const dispatch = source.indexOf("buzzRequest.send()");
-  assert.ok(confirm > 0 && dispatch > confirm);
-  assert.ok(source.slice(confirm, dispatch).includes("dialog.close()"));
+  assert.ok(source.includes("tabIndex={-1}"));
+  assert.ok(!source.includes('data-testid="composer-buzz-confirm"'));
+  assert.ok(source.includes("allowBuzzClick(e)"));
+  assert.ok(source.includes("void onBuzz()"));
 });

@@ -237,6 +237,7 @@ export interface QuoteRef {
   msg_type?: string | null;
   attachment_name?: string | null;
   thumb_url?: string | null;
+  cli_msg_id?: string | null;
 }
 
 export interface ReactionSummary {
@@ -432,6 +433,54 @@ export interface GifItem {
   height?: number;
   category?: string;
   source?: string;
+}
+
+export interface SavedMediaItemDto {
+  id: string;
+  kind: "gif" | "meme" | "sticker" | "clip" | string;
+  title: string;
+  tags: string;
+  mime: string;
+  ext: string;
+  file_name: string;
+  byte_size: number;
+  width: number;
+  height: number;
+  source: string;
+  source_url: string;
+  pinned: boolean;
+  use_count: number;
+  created_at: number;
+  last_used_at: number;
+}
+
+export interface MediaLibraryStatsDto {
+  total_count: number;
+  pinned_count: number;
+  total_bytes: number;
+  quota_bytes: number;
+  quota_items: number;
+  folder_path: string;
+}
+
+export interface KlipyMediaItem {
+  id: string;
+  slug: string;
+  title: string;
+  kind: "gif" | "meme" | "sticker" | "clip" | string;
+  url: string;
+  preview_url: string;
+  video_url?: string;
+  width: number;
+  height: number;
+  byte_size: number;
+  tags?: string[];
+}
+
+export interface KlipyStatusDto {
+  configured: boolean;
+  has_custom_key: boolean;
+  source: "custom" | "env" | "builtin" | "none" | string;
 }
 
 export type RelayMode = "socks5" | "http";

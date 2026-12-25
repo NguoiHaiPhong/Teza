@@ -185,11 +185,17 @@ async function runMemeRequest<Input extends { memeRequestId: string }, Output>(
   }
 }
 
+export type StudioAspectRatio = "1:1" | "4:3" | "16:9" | "9:16" | "3:4";
+export type StudioPurpose = "meme" | "card_bg" | "card_full";
+
 export type MemeImageCommand = {
   instruction: string;
   memeRequestId: string;
   expectedBackend: "antigravity";
   expectedModel: string;
+  aspectRatio?: StudioAspectRatio;
+  stylePreset?: string;
+  purpose?: StudioPurpose;
 } & ({ mode: "create"; memePhoto?: never } | { mode: "edit"; memePhoto: ApprovedPhoto });
 
 export function memeImageIssue(error: unknown) {
@@ -208,7 +214,14 @@ export function validImageBrief(text: string) {
 }
 
 export async function generateMemeImage(
-  request: MemeAccess & { mode: MemeImageCommand["mode"]; instruction: string; cancelRequest: (id: string) => Promise<void> },
+  request: MemeAccess & {
+    mode: MemeImageCommand["mode"];
+    instruction: string;
+    aspectRatio?: StudioAspectRatio;
+    stylePreset?: string;
+    purpose?: StudioPurpose;
+    cancelRequest: (id: string) => Promise<void>;
+  },
   signal: AbortSignal,
   generate: (input: MemeImageCommand) => Promise<ArrayBuffer>,
   approved?: ApprovedPhoto,
@@ -217,8 +230,13 @@ export async function generateMemeImage(
   if (!request.aiConfig || memeProvider(request) !== "antigravity") throw new Error("MEME_IMAGE_UNAVAILABLE");
   if (!validImageBrief(request.instruction)) throw new Error("MEME_IMAGE_INPUT");
   const base = {
-    instruction: request.instruction.trim(), memeRequestId: crypto.randomUUID(),
-    expectedBackend: "antigravity" as const, expectedModel: request.aiConfig.model,
+    instruction: request.instruction.trim(),
+    memeRequestId: crypto.randomUUID(),
+    expectedBackend: "antigravity" as const,
+    expectedModel: request.aiConfig.model,
+    ...(request.aspectRatio ? { aspectRatio: request.aspectRatio } : {}),
+    ...(request.stylePreset ? { stylePreset: request.stylePreset } : {}),
+    ...(request.purpose ? { purpose: request.purpose } : {}),
   };
   if (request.mode === "create" && approved === undefined) {
     return runMemeRequest<MemeImageCommand, ArrayBuffer>({ ...base, mode: "create" }, signal, generate, request.cancelRequest);

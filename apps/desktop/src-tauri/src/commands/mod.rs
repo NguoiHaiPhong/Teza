@@ -4,6 +4,7 @@ pub(crate) mod chat;
 pub(crate) mod internet_p2p;
 pub(crate) mod lan_share;
 pub(crate) mod media;
+pub(crate) mod media_library;
 pub(crate) mod miniapps;
 pub(crate) mod phone_sync;
 pub(crate) mod popout;

@@ -13,9 +13,8 @@ export function blockBuzzKey(event: BuzzKey): boolean {
     (event.repeat || modified(event) || isImeComposingEvent(event));
 }
 
-export function isBuzzActivation(event: BuzzClick, focused: boolean): boolean {
-  return !event.defaultPrevented && !modified(event) && event.button === 0 &&
-    (event.detail === 1 || (event.detail === 0 && focused));
+export function isBuzzActivation(event: BuzzClick, _focused: boolean): boolean {
+  return !event.defaultPrevented && !modified(event) && event.button === 0 && event.detail === 1;
 }
 
 export interface BuzzRequest {

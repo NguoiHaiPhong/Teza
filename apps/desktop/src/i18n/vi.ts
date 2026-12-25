@@ -1889,7 +1889,7 @@ export const vi = {
   urgencyNormal: "Bình thường",
   urgencyImportant: "Quan trọng",
   urgencyUrgent: "Khẩn cấp",
-  urgencyPickerTitle: "Gắn mức độ ưu tiên tin nhắn",
+  urgencyPickerTitle: "Mức ưu tiên",
   linkPreviewLoading: "Đang tải xem trước liên kết...",
   linkPreviewDismiss: "Ẩn xem trước liên kết",
   typingSingle: "{name} đang nhập...",

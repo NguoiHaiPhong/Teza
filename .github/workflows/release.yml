@@ -185,6 +185,7 @@ jobs:
           TEZA_GDRIVE_CLIENT_SECRET: ${{ secrets.TEZA_GDRIVE_CLIENT_SECRET }}
           TEZA_GDRIVE_TOKEN_BROKER_URL: ${{ secrets.TEZA_GDRIVE_TOKEN_BROKER_URL }}
           TEZA_PIPE_TOKEN: ${{ secrets.TEZA_PIPE_TOKEN }}
+          TEZA_KLIPY_API_KEY: ${{ secrets.TEZA_KLIPY_API_KEY }}
         with:
           projectPath: apps/desktop
           tagName: v__VERSION__

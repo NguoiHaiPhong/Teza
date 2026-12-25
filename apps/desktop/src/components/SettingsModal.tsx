@@ -134,6 +134,7 @@ import { RelayImage } from "./RelayImage";
 import { ThreadAvatar } from "./ThreadAvatar";
 import { WEBAPP_ICON_OPTIONS, renderWebAppIcon } from "./WebAppWorkspace";
 
+import { KlipyMediaLibraryCard } from "./KlipyMediaLibraryCard";
 const CloudStoragePanel = lazy(() => import("./CloudStoragePanel"));
 const PhoneHistorySyncPanel = lazy(() => import("./PhoneHistorySyncPanel"));
 const AiSettingsSection = lazy(() => import("./AiSettingsSection"));
@@ -3515,17 +3516,17 @@ export function SettingsModal({
                       icon={<Sparkles className="h-4 w-4" />}
                       label={
                         lang === "en"
-                          ? "Show Teza AI card in main list"
+                          ? "Show Teza AI shortcut on sidebar rail"
                           : lang === "ko"
-                            ? "기본 목록에 Teza AI 카드 표시"
-                            : "Hiển thị thẻ Teza AI trên danh sách chính"
+                            ? "왼쪽 탐색 바에 Teza AI 바로가기 표시"
+                            : "Hiển thị lối tắt Teza AI trên thanh điều hướng"
                       }
                       desc={
                         lang === "en"
-                          ? "Keep the Teza AI shortcut visible for quick access anytime."
+                          ? "Keep the Teza AI button visible on the left navigation rail for quick access anytime."
                           : lang === "ko"
-                            ? "언제든 빠르게 열 수 있도록 Teza AI 바로가기를 표시합니다."
-                            : "Ghim lối tắt Trợ lý AI Teza để mở trò chuyện nhanh bất cứ lúc nào."
+                            ? "언제든 빠르게 열 수 있도록 왼쪽 탐색 바에 Teza AI 버튼을 표시합니다."
+                            : "Ghim nút Trợ lý AI Teza ở thanh bên trái để mở trò chuyện nhanh bất cứ lúc nào."
                       }
                       checked={showTezaAiCard ?? true}
                       onChange={onToggleShowTezaAiCard}
@@ -4638,6 +4639,7 @@ export function SettingsModal({
 
                       {getSubTab("storage") === "vault" && (
                         <section className="space-y-2">
+                          <KlipyMediaLibraryCard />
                           <div
                             className="space-y-1 rounded-xl p-2"
                             style={{ background: "var(--bg-surface)" }}

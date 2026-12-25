@@ -564,6 +564,32 @@ pub fn spawn_scheduler(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachmentTextFollowup {
+    None,
+    StyledText,
+    PlainCaption,
+}
+
+fn decide_attachment_text_followup(
+    has_attachment: bool,
+    has_text: bool,
+    has_styles: bool,
+    msg_type: &str,
+) -> AttachmentTextFollowup {
+    if !has_attachment || !has_text {
+        return AttachmentTextFollowup::None;
+    }
+    if has_styles {
+        AttachmentTextFollowup::StyledText
+    } else if msg_type == "chat.file" {
+        AttachmentTextFollowup::PlainCaption
+    } else {
+        AttachmentTextFollowup::None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn process_claimed_schedule(
     app: &AppHandle,
     sess_arc: &Arc<Mutex<Session>>,
@@ -705,6 +731,8 @@ async fn process_claimed_schedule(
     let att_trimmed = item.attachment_path.trim();
     let text_trimmed = item.text.trim();
     let display_att_name = item.attachment_source_name.trim();
+    let use_split_styled_text =
+        !att_trimmed.is_empty() && !text_trimmed.is_empty() && !item.text_styles.is_empty();
 
     let send_result = if !att_trimmed.is_empty() {
         let att_path = Path::new(att_trimmed);
@@ -715,52 +743,25 @@ async fn process_claimed_schedule(
                 {
                     return ScheduleStepOutcome::AccountSwitched;
                 }
+                let caption_for_att = if use_split_styled_text { "" } else { text_trimmed };
                 if !display_att_name.is_empty() {
-                    let use_split_styled_text =
-                        !text_trimmed.is_empty() && !item.text_styles.is_empty();
-                    if use_split_styled_text {
-                        let _ = messaging::send_text_with_styles(
-                            &sess_snapshot,
-                            &item.thread_id,
-                            kind,
-                            text_trimmed,
-                            &[],
-                            0,
-                            Some(&item.text_styles),
-                        )
-                        .await;
-                    }
                     messaging::send_attachment_file_named(
                         &sess_snapshot,
                         &item.thread_id,
                         kind,
                         att_path,
                         display_att_name,
-                        if use_split_styled_text { "" } else { text_trimmed },
+                        caption_for_att,
                         None,
                     )
                     .await
                 } else {
-                    let use_split_styled_text =
-                        !text_trimmed.is_empty() && !item.text_styles.is_empty();
-                    if use_split_styled_text {
-                        let _ = messaging::send_text_with_styles(
-                            &sess_snapshot,
-                            &item.thread_id,
-                            kind,
-                            text_trimmed,
-                            &[],
-                            0,
-                            Some(&item.text_styles),
-                        )
-                        .await;
-                    }
                     messaging::send_attachment_file(
                         &sess_snapshot,
                         &item.thread_id,
                         kind,
                         att_path,
-                        if use_split_styled_text { "" } else { text_trimmed },
+                        caption_for_att,
                     )
                     .await
                 }
@@ -880,49 +881,80 @@ async fn process_claimed_schedule(
             let _ = app.emit("core://threads-updated", ());
             emit_schedule_updated(app, updated_sched.as_ref());
 
-            if !att_trimmed.is_empty() && msg.msg_type == "chat.file" && !text_trimmed.is_empty() {
+            let followup = decide_attachment_text_followup(
+                !att_trimmed.is_empty(),
+                !text_trimmed.is_empty(),
+                !item.text_styles.is_empty(),
+                &msg.msg_type,
+            );
+            if followup != AttachmentTextFollowup::None {
                 if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch)
                     .await
                 {
                     return ScheduleStepOutcome::AccountSwitched;
                 }
-                if let Ok(caption_msg) =
-                    messaging::send_text(&sess_snapshot, &item.thread_id, kind, text_trimmed).await
-                {
-                    if !check_claimed_account_still_active(
-                        app,
-                        sess_arc,
-                        claimed_uid,
-                        claimed_epoch,
-                    )
-                    .await
-                    {
-                        return ScheduleStepOutcome::AccountSwitched;
+                let followup_res = match followup {
+                    AttachmentTextFollowup::StyledText => {
+                        messaging::send_text_with_styles(
+                            &sess_snapshot,
+                            &item.thread_id,
+                            kind,
+                            text_trimmed,
+                            &[],
+                            0,
+                            Some(&item.text_styles),
+                        )
+                        .await
                     }
-                    {
-                        let mut store = store_arc.lock().await;
+                    AttachmentTextFollowup::PlainCaption => {
+                        messaging::send_text(&sess_snapshot, &item.thread_id, kind, text_trimmed)
+                            .await
+                    }
+                    AttachmentTextFollowup::None => unreachable!(),
+                };
+                match followup_res {
+                    Ok(caption_msg) => {
+                        if !check_claimed_account_still_active(
+                            app,
+                            sess_arc,
+                            claimed_uid,
+                            claimed_epoch,
+                        )
+                        .await
+                        {
+                            return ScheduleStepOutcome::AccountSwitched;
+                        }
+                        {
+                            let mut store = store_arc.lock().await;
+                            if !is_claimed_epoch_active(app, claimed_epoch) {
+                                return ScheduleStepOutcome::AccountSwitched;
+                            }
+                            let _ = store.upsert_message(&caption_msg);
+                            let cap_preview =
+                                format_thread_preview(&caption_msg.text, true, "", false);
+                            let _ = store.update_thread_preview_with_fallback_kind_and_meta(
+                                &caption_msg.thread_id,
+                                &cap_preview,
+                                caption_msg.ts,
+                                false,
+                                true,
+                                Some(kind),
+                                fallback_title,
+                                None,
+                            );
+                        }
                         if !is_claimed_epoch_active(app, claimed_epoch) {
                             return ScheduleStepOutcome::AccountSwitched;
                         }
-                        let _ = store.upsert_message(&caption_msg);
-                        let cap_preview =
-                            format_thread_preview(&caption_msg.text, true, "", false);
-                        let _ = store.update_thread_preview_with_fallback_kind_and_meta(
-                            &caption_msg.thread_id,
-                            &cap_preview,
-                            caption_msg.ts,
-                            false,
-                            true,
-                            Some(kind),
-                            fallback_title,
-                            None,
+                        let _ = app.emit("core://message-new", &caption_msg);
+                        let _ = app.emit("core://threads-updated", ());
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[teza][scheduler] failed to send follow-up text for schedule {}: {err}",
+                            item.id
                         );
                     }
-                    if !is_claimed_epoch_active(app, claimed_epoch) {
-                        return ScheduleStepOutcome::AccountSwitched;
-                    }
-                    let _ = app.emit("core://message-new", &caption_msg);
-                    let _ = app.emit("core://threads-updated", ());
                 }
             }
 
@@ -1895,5 +1927,33 @@ mod tests {
 
         assert!(is_same_claimed_account(true, "uid_a", None, "uid_a", None));
         assert!(!is_same_claimed_account(true, "uid_b", None, "uid_a", None));
+    }
+
+    #[test]
+    fn attachment_text_followup_avoids_double_send_for_styled_and_plain() {
+        assert_eq!(
+            decide_attachment_text_followup(true, true, true, "chat.file"),
+            AttachmentTextFollowup::StyledText
+        );
+        assert_eq!(
+            decide_attachment_text_followup(true, true, true, "chat.photo"),
+            AttachmentTextFollowup::StyledText
+        );
+        assert_eq!(
+            decide_attachment_text_followup(true, true, false, "chat.file"),
+            AttachmentTextFollowup::PlainCaption
+        );
+        assert_eq!(
+            decide_attachment_text_followup(true, true, false, "chat.photo"),
+            AttachmentTextFollowup::None
+        );
+        assert_eq!(
+            decide_attachment_text_followup(false, true, true, "chat.text"),
+            AttachmentTextFollowup::None
+        );
+        assert_eq!(
+            decide_attachment_text_followup(true, false, true, "chat.file"),
+            AttachmentTextFollowup::None
+        );
     }
 }

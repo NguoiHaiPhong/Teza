@@ -1893,7 +1893,7 @@ export const en: Record<TranslationKey, string> = {
   urgencyNormal: "Normal",
   urgencyImportant: "Important",
   urgencyUrgent: "Urgent",
-  urgencyPickerTitle: "Mark message urgency",
+  urgencyPickerTitle: "Priority",
   linkPreviewLoading: "Loading link preview...",
   linkPreviewDismiss: "Dismiss link preview",
   typingSingle: "{name} is typing...",

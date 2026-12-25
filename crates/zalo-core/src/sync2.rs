@@ -1302,14 +1302,21 @@ pub fn sync2_message_to_dto(
                     } else {
                         known_names.get(&q_owner_uid).cloned().unwrap_or_default()
                     };
-                    quote = Some(crate::chat::parser::build_quote_ref_from_raw(
+                    let mut qref = crate::chat::parser::build_quote_ref_from_raw(
                         q_mid,
                         q_sender_name,
                         q_raw_msg.as_ref(),
                         q_raw_attach.as_ref(),
                         q_cli_type,
                         None,
-                    ));
+                    );
+                    if q.cli_msg_id > 0 {
+                        let cid = q.cli_msg_id.to_string();
+                        if cid != qref.msg_id {
+                            qref.cli_msg_id = Some(cid);
+                        }
+                    }
+                    quote = Some(qref);
                 }
             }
 

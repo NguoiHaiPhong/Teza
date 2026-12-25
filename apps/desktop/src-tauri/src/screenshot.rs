@@ -984,6 +984,32 @@ pub fn force_focus_window(hwnd: Option<usize>) {
     }
 }
 
+pub fn set_window_dwm_transitions_disabled(hwnd: Option<usize>, disabled: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(raw) = hwnd {
+            if raw != 0 {
+                win32::set_window_dwm_transitions_disabled(raw as *mut std::ffi::c_void, disabled);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd, disabled);
+    }
+}
+
+pub fn wait_for_windows_hidden(hwnds: &[usize], timeout_ms: u64) {
+    #[cfg(target_os = "windows")]
+    {
+        win32::wait_for_windows_hidden(hwnds, timeout_ms);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnds, timeout_ms);
+    }
+}
+
 pub fn capture_screen_region(
     labels: RegionOverlayLabels,
     capture_dir: Option<std::path::PathBuf>,
@@ -1511,10 +1537,14 @@ mod win32 {
         );
     }
 
+    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
     type DwmGetWindowAttributeFn =
         extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32;
+    type DwmSetWindowAttributeFn =
+        extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
+    type DwmFlushFn = extern "system" fn() -> i32;
 
-    fn load_dwm_get_window_attribute() -> Option<DwmGetWindowAttributeFn> {
+    fn load_dwm_proc(proc_name: &std::ffi::CStr) -> Option<*mut c_void> {
         unsafe {
             let name = to_wide_nul("dwmapi.dll");
             let mut hmod = GetModuleHandleW(name.as_ptr());
@@ -1524,14 +1554,65 @@ mod win32 {
             if hmod.is_null() {
                 return None;
             }
-            let proc = GetProcAddress(hmod, c"DwmGetWindowAttribute".as_ptr().cast::<u8>());
+            let proc = GetProcAddress(hmod, proc_name.as_ptr().cast::<u8>());
             if proc.is_null() {
                 None
             } else {
-                Some(std::mem::transmute::<*mut c_void, DwmGetWindowAttributeFn>(
-                    proc,
-                ))
+                Some(proc)
             }
+        }
+    }
+
+    fn load_dwm_get_window_attribute() -> Option<DwmGetWindowAttributeFn> {
+        let proc = load_dwm_proc(c"DwmGetWindowAttribute")?;
+        Some(unsafe { std::mem::transmute::<*mut c_void, DwmGetWindowAttributeFn>(proc) })
+    }
+
+    fn load_dwm_set_window_attribute() -> Option<DwmSetWindowAttributeFn> {
+        let proc = load_dwm_proc(c"DwmSetWindowAttribute")?;
+        Some(unsafe { std::mem::transmute::<*mut c_void, DwmSetWindowAttributeFn>(proc) })
+    }
+
+    fn load_dwm_flush() -> Option<DwmFlushFn> {
+        let proc = load_dwm_proc(c"DwmFlush")?;
+        Some(unsafe { std::mem::transmute::<*mut c_void, DwmFlushFn>(proc) })
+    }
+
+    pub(super) fn set_window_dwm_transitions_disabled(hwnd: *mut c_void, disabled: bool) {
+        if let Some(dwm_set_attr) = load_dwm_set_window_attribute() {
+            let val: i32 = i32::from(disabled);
+            let _ = dwm_set_attr(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&val as *const i32).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            );
+        }
+    }
+
+    pub(super) fn wait_for_windows_hidden(hwnds: &[usize], timeout_ms: u64) {
+        let active: Vec<usize> = hwnds.iter().copied().filter(|&h| h != 0).collect();
+        if active.is_empty() {
+            return;
+        }
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            let all_hidden = active
+                .iter()
+                .all(|&h| unsafe { IsWindowVisible(h as *mut c_void) } == 0);
+            if all_hidden || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if let Some(dwm_flush) = load_dwm_flush() {
+            for _ in 0..3 {
+                let _ = dwm_flush();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(120));
         }
     }
 

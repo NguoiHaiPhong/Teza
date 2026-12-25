@@ -9,7 +9,7 @@ use super::{
 };
 use crate::chat::parser::{
     canonicalize_reaction_emoji, clean_group_id, enrich_quote_from_original, format_thread_preview,
-    normalize_ts_ms, quote_needs_enrichment,
+    normalize_media_url, normalize_ts_ms, quote_needs_enrichment,
 };
 use crate::chat::{
     sanitize_text_styles, strip_vi_accents, MessageDto, MessageMention, PollDto, QuoteRef,
@@ -18,6 +18,82 @@ use crate::chat::{
 use crate::translate::TranslationResult;
 
 type ReactionActorsMap = BTreeMap<String, BTreeMap<String, u32>>;
+
+struct MediaUrlMatchKeys {
+    full: String,
+    path: String,
+    unique_stem: Option<String>,
+}
+
+fn is_generic_media_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "photo.jpg"
+            | "photo.jpeg"
+            | "photo.png"
+            | "photo.webp"
+            | "image.jpg"
+            | "image.jpeg"
+            | "image.png"
+            | "image.webp"
+            | "thumb.jpg"
+            | "thumb.jpeg"
+            | "thumb.png"
+            | "thumbnail.jpg"
+            | "thumbnail.jpeg"
+            | "thumbnail.png"
+            | "media.jpg"
+            | "media.png"
+            | "default.jpg"
+            | "default.png"
+    )
+}
+
+fn media_url_match_keys(raw: &str) -> Option<MediaUrlMatchKeys> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let norm = normalize_media_url(trimmed).to_ascii_lowercase();
+    if norm.is_empty() {
+        return None;
+    }
+    let without_frag = norm.split('#').next().unwrap_or(&norm);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let path = if let Some(idx) = without_query.find("://") {
+        let rest = &without_query[idx + 3..];
+        rest.find('/').map(|s| rest[s..].to_string()).unwrap_or_default()
+    } else if without_query.starts_with('/') {
+        without_query.to_string()
+    } else {
+        String::new()
+    };
+    let unique_stem = path
+        .split('/')
+        .rfind(|seg| !seg.is_empty())
+        .filter(|seg| seg.len() >= 14 && !is_generic_media_stem(seg))
+        .map(str::to_string);
+    Some(MediaUrlMatchKeys {
+        full: norm,
+        path,
+        unique_stem,
+    })
+}
+
+fn score_media_url_keys(target: &MediaUrlMatchKeys, candidate: &MediaUrlMatchKeys) -> u8 {
+    if !target.full.is_empty() && target.full == candidate.full {
+        return 3;
+    }
+    if target.path.len() >= 8 && target.path == candidate.path {
+        return 2;
+    }
+    if let (Some(a), Some(b)) = (target.unique_stem.as_deref(), candidate.unique_stem.as_deref()) {
+        if a == b {
+            return 1;
+        }
+    }
+    0
+}
 
 fn parse_reaction_actors_json(plain: &str) -> ReactionActorsMap {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(plain) else {
@@ -2312,8 +2388,9 @@ impl MessageStore {
         })
     }
 
-    pub fn get_message_by_ids(
-        &self,
+    pub(super) fn get_message_by_ids_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
         thread_id: &str,
         msg_id: &str,
         cli_msg_id: Option<&str>,
@@ -2335,10 +2412,12 @@ impl MessageStore {
         let now_ms = super::current_store_now_ms();
         for tid in &tid_candidates {
             if !clean_mid.is_empty() && clean_mid != "0" {
-                if let Some(m) = self.get_message(tid, clean_mid)? {
+                if let Some(m) = Self::get_message_with_conn(conn, cipher, tid, clean_mid)? {
                     return Ok(Some(m));
                 }
-                let mut by_cli = self.query_messages(
+                let mut by_cli = Self::query_messages_with_conn(
+                    conn,
+                    cipher,
                     "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                      FROM messages
                      WHERE thread_id = ?1
@@ -2352,7 +2431,9 @@ impl MessageStore {
                 }
             }
             if let Some(cid) = clean_cid {
-                let mut by_cli = self.query_messages(
+                let mut by_cli = Self::query_messages_with_conn(
+                    conn,
+                    cipher,
                     "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                      FROM messages
                      WHERE thread_id = ?1
@@ -2365,7 +2446,7 @@ impl MessageStore {
                     return Ok(Some(m));
                 }
                 if cid != clean_mid {
-                    if let Some(m) = self.get_message(tid, cid)? {
+                    if let Some(m) = Self::get_message_with_conn(conn, cipher, tid, cid)? {
                         return Ok(Some(m));
                     }
                 }
@@ -2378,7 +2459,9 @@ impl MessageStore {
             .filter(|&n| n >= 1_000_000_000_000);
         if let Some(ts_val) = ts_probe {
             for tid in &tid_candidates {
-                let mut by_ts = self.query_messages(
+                let mut by_ts = Self::query_messages_with_conn(
+                    conn,
+                    cipher,
                     "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                      FROM messages
                      WHERE thread_id = ?1
@@ -2395,6 +2478,109 @@ impl MessageStore {
         }
 
         Ok(None)
+    }
+
+    pub fn get_message_by_ids(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: Option<&str>,
+    ) -> Result<Option<MessageDto>> {
+        Self::get_message_by_ids_with_conn(&self.conn, &self.cipher, thread_id, msg_id, cli_msg_id)
+    }
+
+    pub(super) fn find_quoted_message_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: Option<&str>,
+        thumb_url: Option<&str>,
+        before_ts: Option<i64>,
+    ) -> Result<Option<MessageDto>> {
+        if let Some(m) = Self::get_message_by_ids_with_conn(conn, cipher, thread_id, msg_id, cli_msg_id)? {
+            return Ok(Some(m));
+        }
+        let Some(target_keys) = thumb_url.and_then(media_url_match_keys) else {
+            return Ok(None);
+        };
+        let mut tid_candidates: Vec<&str> = Vec::with_capacity(2);
+        let raw_tid = thread_id.trim();
+        if !raw_tid.is_empty() {
+            tid_candidates.push(raw_tid);
+            let bare_tid = clean_group_id(raw_tid);
+            if !bare_tid.is_empty() && bare_tid != raw_tid {
+                tid_candidates.push(bare_tid);
+            }
+        }
+        if tid_candidates.is_empty() {
+            return Ok(None);
+        }
+        let now_ms = super::current_store_now_ms();
+        let cutoff = before_ts.unwrap_or(0).max(0);
+        let passes: &[i64] = if cutoff > 0 { &[cutoff, 0] } else { &[0] };
+        for &ts_limit in passes {
+            let mut best: Option<(u8, i64, MessageDto)> = None;
+            for tid in &tid_candidates {
+                let candidates = Self::query_messages_with_conn(
+                    conn,
+                    cipher,
+                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
+                     FROM messages
+                     WHERE thread_id = ?1
+                       AND (index_mask & 3) != 0
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
+                       AND (?3 <= 0 OR ts <= ?3)
+                     ORDER BY ts DESC
+                     LIMIT 600",
+                    params![*tid, now_ms, ts_limit],
+                )?;
+                for candidate in candidates {
+                    let score = [candidate.thumb_url.as_deref(), candidate.attachment_url.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(media_url_match_keys)
+                        .map(|keys| score_media_url_keys(&target_keys, &keys))
+                        .max()
+                        .unwrap_or(0);
+                    if score == 0 {
+                        continue;
+                    }
+                    let replace = match &best {
+                        None => true,
+                        Some((best_score, best_ts, _)) => {
+                            score > *best_score || (score == *best_score && candidate.ts > *best_ts)
+                        }
+                    };
+                    if replace {
+                        best = Some((score, candidate.ts, candidate));
+                    }
+                }
+            }
+            if let Some((_, _, matched)) = best {
+                return Ok(Some(matched));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn find_quoted_message(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: Option<&str>,
+        thumb_url: Option<&str>,
+        before_ts: Option<i64>,
+    ) -> Result<Option<MessageDto>> {
+        Self::find_quoted_message_with_conn(
+            &self.conn,
+            &self.cipher,
+            thread_id,
+            msg_id,
+            cli_msg_id,
+            thumb_url,
+            before_ts,
+        )
     }
 
     pub(super) fn get_keep_recalled_in_tx(tx: &Transaction<'_>) -> bool {
@@ -2461,38 +2647,36 @@ impl MessageStore {
             msg.text_styles = None;
         }
         let orphan_paths = self.upsert_message_inner(&msg, true)?;
-        if !keep_recalled {
-            let max_msg_ts: i64 = self
-                .conn
-                .query_row(
-                    "SELECT COALESCE(MAX(ts), 0) FROM messages WHERE thread_id = ?1",
-                    params![thread_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let thread_last_ts: i64 = self
-                .conn
-                .query_row(
-                    "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
-                    params![thread_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or(0);
-            let msg_ts = normalize_ts_ms(msg.ts);
-            if msg_ts >= max_msg_ts.max(thread_last_ts) && msg_ts > 0 {
-                let preview = if msg.is_outgoing {
-                    "Bạn: [Tin nhắn đã thu hồi]"
-                } else {
-                    "[Tin nhắn đã thu hồi]"
-                };
-                let aad = thread_aad(thread_id);
-                let enc_preview = self.cipher.encrypt_str(&aad, preview)?;
-                self.conn.execute(
-                    "UPDATE threads SET last_preview = ?2 WHERE id = ?1",
-                    params![thread_id, enc_preview],
-                )?;
-            }
+        let max_msg_ts: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(ts), 0) FROM messages WHERE thread_id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let thread_last_ts: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let msg_ts = normalize_ts_ms(msg.ts);
+        if msg_ts >= max_msg_ts.max(thread_last_ts) && msg_ts > 0 {
+            let preview = if msg.is_outgoing {
+                "Bạn: [Tin nhắn đã thu hồi]"
+            } else {
+                "[Tin nhắn đã thu hồi]"
+            };
+            let aad = thread_aad(thread_id);
+            let enc_preview = self.cipher.encrypt_str(&aad, preview)?;
+            self.conn.execute(
+                "UPDATE threads SET last_preview = ?2 WHERE id = ?1",
+                params![thread_id, enc_preview],
+            )?;
         }
         Ok((Some(msg), orphan_paths))
     }
@@ -2540,36 +2724,34 @@ impl MessageStore {
         let orphan_paths = Self::upsert_message_row_in_tx(&self.cipher, &tx, &msg, true)?
             .map(|(_, _, _, paths)| paths)
             .unwrap_or_default();
-        if !keep_recalled {
-            let max_msg_ts: i64 = tx
-                .query_row(
-                    "SELECT COALESCE(MAX(ts), 0) FROM messages WHERE thread_id = ?1",
-                    params![&canonical_tid],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let thread_last_ts: i64 = tx
-                .query_row(
-                    "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
-                    params![&canonical_tid],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or(0);
-            let msg_ts = normalize_ts_ms(msg.ts);
-            if msg_ts >= max_msg_ts.max(thread_last_ts) && msg_ts > 0 {
-                let preview = if msg.is_outgoing {
-                    "Bạn: [Tin nhắn đã thu hồi]"
-                } else {
-                    "[Tin nhắn đã thu hồi]"
-                };
-                let aad = thread_aad(&canonical_tid);
-                let enc_preview = self.cipher.encrypt_str(&aad, preview)?;
-                tx.execute(
-                    "UPDATE threads SET last_preview = ?2 WHERE id = ?1",
-                    params![&canonical_tid, enc_preview],
-                )?;
-            }
+        let max_msg_ts: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(ts), 0) FROM messages WHERE thread_id = ?1",
+                params![&canonical_tid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let thread_last_ts: i64 = tx
+            .query_row(
+                "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
+                params![&canonical_tid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let msg_ts = normalize_ts_ms(msg.ts);
+        if msg_ts >= max_msg_ts.max(thread_last_ts) && msg_ts > 0 {
+            let preview = if msg.is_outgoing {
+                "Bạn: [Tin nhắn đã thu hồi]"
+            } else {
+                "[Tin nhắn đã thu hồi]"
+            };
+            let aad = thread_aad(&canonical_tid);
+            let enc_preview = self.cipher.encrypt_str(&aad, preview)?;
+            tx.execute(
+                "UPDATE threads SET last_preview = ?2 WHERE id = ?1",
+                params![&canonical_tid, enc_preview],
+            )?;
         }
         tx.commit()?;
         Ok((Some(canonical_mid), orphan_paths))

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { computeUpcomingBirthdays, parseBirthdayMonthDay } from "../src/utils/birthdays.ts";
+import { computeUpcomingBirthdays, formatBirthdayDayMonth, parseBirthdayMonthDay } from "../src/utils/birthdays.ts";
 import type { ThreadDto } from "../src/types.ts";
 
 function makeDirect(id: string, title: string, birthday_sdob = ""): ThreadDto {
@@ -18,12 +18,18 @@ function makeDirect(id: string, title: string, birthday_sdob = ""): ThreadDto {
   };
 }
 
-test("parseBirthdayMonthDay parses full, short, and ISO dates while rejecting masked values", () => {
+test("parseBirthdayMonthDay parses full, short, DD-MM, and ISO dates while rejecting masked and invalid dates", () => {
   assert.deepEqual(parseBirthdayMonthDay("24/12/1995"), { month: 12, day: 24, year: 1995 });
   assert.deepEqual(parseBirthdayMonthDay("05/01"), { month: 1, day: 5, year: null });
+  assert.deepEqual(parseBirthdayMonthDay("15-05"), { month: 5, day: 15, year: null });
+  assert.deepEqual(parseBirthdayMonthDay("05-08"), { month: 8, day: 5, year: null });
+  assert.deepEqual(parseBirthdayMonthDay("05-24"), { month: 5, day: 24, year: null });
   assert.deepEqual(parseBirthdayMonthDay("1992-02-29"), { month: 2, day: 29, year: 1992 });
+  assert.equal(parseBirthdayMonthDay("31/02"), null);
+  assert.equal(parseBirthdayMonthDay("29/02/2025"), null);
   assert.equal(parseBirthdayMonthDay("**/**/****"), null);
   assert.equal(parseBirthdayMonthDay("••/••/••••"), null);
+  assert.equal(formatBirthdayDayMonth({ month: 5, day: 8, year: null }), "08/05");
 });
 
 test("computeUpcomingBirthdays handles today, year boundary, leap day, and custom note override", () => {

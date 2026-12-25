@@ -152,6 +152,7 @@ interface Props {
   onNotify?: (msg: string) => void;
   onOpenVideoPip?: (item: LightboxItem, currentTime: number, autoPlay: boolean) => void;
   onJumpToMessage?: (item: LightboxItem) => void;
+  onOpenAiSetup?: () => void;
 }
 
 export function MediaLightbox({
@@ -166,6 +167,7 @@ export function MediaLightbox({
   onNotify,
   onOpenVideoPip,
   onJumpToMessage,
+  onOpenAiSetup,
 }: Props) {
   const { t, lang } = useI18n();
   const [zoom, setZoom] = useState(1);
@@ -1403,7 +1405,9 @@ export function MediaLightbox({
         )}
       </div>
 
-      {translationOpen && <OcrTranslationPanel translation={translation} placement="right" />}
+      {translationOpen && (
+        <OcrTranslationPanel translation={translation} onOpenAiSetup={onOpenAiSetup} placement="right" />
+      )}
 
       {items.length > 1 && (
         <div

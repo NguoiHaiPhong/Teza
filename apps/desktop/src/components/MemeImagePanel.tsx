@@ -1,15 +1,19 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ImagePlus, Sparkles } from "lucide-react";
 import { useI18n } from "../i18n";
-import { MEME_PROMPT_LIMIT, paintMemePreview, validImageBrief } from "../utils/memeStudio";
+import {
+  MEME_PROMPT_LIMIT,
+  paintMemePreview,
+  validImageBrief,
+  type StudioAspectRatio,
+} from "../utils/memeStudio";
 
-export type ImageIntent = { mode: "create"; instruction: string }
-  | { mode: "edit"; instruction: string; preview: HTMLCanvasElement }
+export type ImageIntent = { mode: "create"; instruction: string; aspectRatio: StudioAspectRatio; stylePreset: string }
+  | { mode: "edit"; instruction: string; preview: HTMLCanvasElement; aspectRatio: StudioAspectRatio; stylePreset: string }
   | { mode: "import"; file: File };
 
 interface Props {
   model: string;
-  remaining: number;
   photo: ImageBitmap | null;
   sourceLabel: string;
   captions: string;
@@ -18,14 +22,26 @@ interface Props {
   onBack: () => void;
 }
 
+const ASPECT_OPTIONS: StudioAspectRatio[] = ["1:1", "4:3", "16:9", "9:16"];
+const STYLE_OPTIONS = [
+  { id: "natural", vi: "Tự nhiên", en: "Natural", ko: "자연스럽게" },
+  { id: "chibi", vi: "Chibi", en: "Chibi", ko: "치비" },
+  { id: "3d_pixar", vi: "3D Pixar", en: "3D Pixar", ko: "3D 픽사" },
+  { id: "comic", vi: "Truyện tranh", en: "Comic", ko: "만화" },
+  { id: "classic_meme", vi: "Meme cổ điển", en: "Classic meme", ko: "클래식 밈" },
+  { id: "sticker", vi: "Sticker", en: "Sticker", ko: "스티커" },
+] as const;
+
 const button = "hover-menu inline-flex min-w-0 items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-[13px] font-semibold disabled:opacity-50";
 const muted = "text-xs leading-relaxed text-[var(--text-secondary)]";
 
-export function MemeImagePanel({ model, remaining, photo, sourceLabel, captions, pickRequired, onRequest, onBack }: Props) {
+export function MemeImagePanel({ model, photo, sourceLabel, captions, pickRequired, onRequest, onBack }: Props) {
   const { lang } = useI18n();
   const tr = (vi: string, en: string, ko: string) => ({ vi, en, ko })[lang];
   const [editing, setEditing] = useState(false);
   const [instruction, setInstruction] = useState("");
+  const [aspectRatio, setAspectRatio] = useState<StudioAspectRatio>("1:1");
+  const [stylePreset, setStylePreset] = useState<string>("natural");
   const [consent, setConsent] = useState(false);
   const [ready, setReady] = useState(false);
   const preview = useRef<HTMLCanvasElement>(null);
@@ -40,9 +56,10 @@ export function MemeImagePanel({ model, remaining, photo, sourceLabel, captions,
       preview.current.width = 0;
     }
   }, [editing, photo, pickRequired]);
+  // Only reset consent when the underlying image or mode changes (NOT on every keystroke!).
   useLayoutEffect(() => {
     setConsent(false);
-  }, [editing, photo, instruction, model, lang, pickRequired]);
+  }, [editing, photo, model, pickRequired]);
   if (pickRequired) return <>
     <p className="text-sm" role="status">{tr(
       "Antigravity đã hoàn tất tác vụ nhưng Teza không nhận được ảnh trực tiếp. Nếu có ảnh kết quả trong Antigravity, hãy chọn để xem trước.",
@@ -63,13 +80,46 @@ export function MemeImagePanel({ model, remaining, photo, sourceLabel, captions,
     </div>
   </>;
   const invalid = instruction.length > MEME_PROMPT_LIMIT || !!instruction.trim() && !validImageBrief(instruction);
-  const canRequest = remaining > 0 && !invalid && !!instruction.trim() && (!editing || !!photo && consent && ready);
+  const canRequest = !invalid && !!instruction.trim() && (!editing || !!photo && consent && ready);
   return <>
     <div className="grid grid-cols-2 gap-2" role="group" aria-label={tr("Thao tác ảnh", "Image action", "이미지 작업")}>
       {[false, true].map(edit => <button type="button" key={String(edit)} aria-pressed={editing === edit}
         className={`${button} border border-[var(--border-subtle)] aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--accent-soft)]`}
-        onClick={() => setEditing(edit)}>{edit ? tr("Chỉnh ảnh", "Edit image", "이미지 편집") : tr("Tạo mới", "Create new", "새로 만들기")}</button>)}
+        onClick={() => setEditing(edit)}>{edit ? tr("Chỉnh tiếp ảnh này", "Edit image", "이미지 편집") : tr("Tạo ảnh mới", "Create new", "새로 만들기")}</button>)}
     </div>
+    {!editing && (
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between text-xs font-semibold">
+          <span>{tr("Tỷ lệ", "Aspect ratio", "비율")}</span>
+          <div className="flex gap-1">
+            {ASPECT_OPTIONS.map(r => (
+              <button
+                key={r}
+                type="button"
+                aria-pressed={aspectRatio === r}
+                onClick={() => setAspectRatio(r)}
+                className="rounded-lg border border-[var(--border-subtle)] px-2 py-0.5 text-[11px] font-semibold aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]"
+              >
+                {r}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-1">
+          {STYLE_OPTIONS.map(s => (
+            <button
+              key={s.id}
+              type="button"
+              aria-pressed={stylePreset === s.id}
+              onClick={() => setStylePreset(s.id)}
+              className="rounded-full border border-[var(--border-subtle)] px-2.5 py-0.5 text-[11px] font-medium aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]"
+            >
+              {s[lang]}
+            </button>
+          ))}
+        </div>
+      </div>
+    )}
     <label className="block text-xs font-semibold">
       <span className="mb-1.5 flex items-center justify-between gap-2">
         {editing ? tr("Bạn muốn thay đổi gì?", "What should change?", "무엇을 바꿀까요?") : tr("Mô tả ảnh mới", "Describe the new image", "새 이미지 설명")}
@@ -94,22 +144,20 @@ export function MemeImagePanel({ model, remaining, photo, sourceLabel, captions,
           {ready ? tr("Gửi ảnh xem trước này một lần", "Share this preview once", "이번만 이 미리보기 전송") : tr("Không xem trước được ảnh.", "Preview unavailable.", "미리보기가 불가능합니다.")}
         </span>
       </span>
-    </label> : <p className={muted}>{tr("Hãy chọn ảnh gốc hoặc nền AI trước khi chỉnh.", "Select the original photo or an AI background to edit.", "편집할 원본 사진 또는 AI 배경을 선택하세요.")}</p>)}
+    </label> : <p className={muted}>{tr("Hãy chọn ảnh gốc, ảnh từ máy hoặc nền AI trước khi chỉnh.", "Select a photo or AI background to edit.", "편집할 사진이나 AI 배경을 선택하세요.")}</p>)}
     <div className={muted}>
-      <strong className="block break-all text-[var(--text-primary)]">Antigravity CLI · <bdi>{model}</bdi></strong>
-      {editing ? tr("Gửi mô tả, ảnh xem trước và đường dẫn tệp tạm của ảnh, không gửi lịch sử chat.", "Shares the brief, preview and its temporary file path, not chat history.", "설명, 미리보기 및 임시 파일 경로를 보내며 대화 기록은 보내지 않습니다.")
-        : tr("Chỉ gửi mô tả, không gửi ảnh hay lịch sử chat.", "Only the brief is shared, not the photo or chat history.", "설명만 보내고 사진이나 대화 기록은 보내지 않습니다.")}
-      {" "}{tr("CLI dùng tài khoản, cài đặt và quyền hiện có. Có thể lưu tệp và tốn nhiều lượt dù hủy.", "Uses your CLI account, settings and permissions. It may save files and use multiple credits even if cancelled.", "기존 CLI 계정, 설정, 권한을 사용합니다. 취소해도 파일이 저장되고 크레딧이 여러 번 차감될 수 있습니다.")}
+      <strong className="block break-all text-[var(--text-primary)]">Antigravity CLI (Nano Banana) · <bdi>{model}</bdi></strong>
+      {editing ? tr("Gửi mô tả và ảnh xem trước một lần, không gửi lịch sử chat.", "Shares the brief and preview once, not chat history.", "설명과 미리보기만 보내며 대화 기록은 보내지 않습니다.")
+        : tr("Chỉ gửi mô tả, không gửi lịch sử chat.", "Only the brief is shared, not chat history.", "설명만 보냅니다.")}
     </div>
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <span className={muted}>{tr(`Còn ${remaining} yêu cầu ảnh`, `${remaining} image requests left`, `이미지 요청 ${remaining}회 남음`)}</span>
+    <div className="flex flex-wrap items-center justify-end gap-2">
       <button type="button" className={`${button} bg-[var(--accent-soft)]`} disabled={!canRequest} onClick={() => {
         if (!canRequest) return;
         setConsent(false);
-        if (!editing) onRequest({ mode: "create", instruction });
-        else if (preview.current) onRequest({ mode: "edit", instruction, preview: preview.current });
-      }}><Sparkles className="size-4 shrink-0" />{editing ? tr("Chỉnh ảnh với Antigravity", "Edit with Antigravity", "Antigravity로 편집")
-        : tr("Tạo ảnh với Antigravity", "Create with Antigravity", "Antigravity로 만들기")}</button>
+        if (!editing) onRequest({ mode: "create", instruction, aspectRatio, stylePreset });
+        else if (preview.current) onRequest({ mode: "edit", instruction, preview: preview.current, aspectRatio, stylePreset });
+      }}><Sparkles className="size-4 shrink-0" />{editing ? tr("Chỉnh ảnh với AI", "Edit with AI", "AI로 편집")
+        : tr("Tạo ảnh với AI", "Create with AI", "AI로 만들기")}</button>
     </div>
   </>;
 }

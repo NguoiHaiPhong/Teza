@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 use zalo_core::ai::{
     ai_chat_stream_session_with_backends, ai_compose_meme_with_relay,
     ai_compose_styled_message_with_relay, ai_config_file,
-    ai_generate_card_design_with_relay, ai_generate_meme_image_with_relay,
+    ai_generate_card_design_with_relay, ai_generate_studio_image_with_relay,
     ai_summarize_unread_with_relay,
     ai_translate_text_with_tone_and_relay, check_ai_relay_policy, clear_zeroclaw_session_memory,
     delete_zeroclaw_session_dir, fetch_cloud_models_with_relay, install_zeroclaw_latest,
@@ -1289,6 +1289,9 @@ pub(crate) async fn ai_generate_meme_image(
     mode: String,
     instruction: String,
     meme_photo: Option<AiMemePhotoDto>,
+    aspect_ratio: Option<String>,
+    style_preset: Option<String>,
+    purpose: Option<String>,
 ) -> Result<tauri::ipc::Response, String> {
     validate_meme_image_caller(window.label(), expected_backend)?;
     ensure_not_passcode_locked(&state.passcode_locked)?;
@@ -1304,8 +1307,17 @@ pub(crate) async fn ai_generate_meme_image(
     let relay = state.relay_cfg.lock().await.clone();
     check_ai_relay_policy(&cfg, &relay, AiOperation::Translate).map_err(|e| e.to_string())?;
     let request = async {
-        let image = ai_generate_meme_image_with_relay(
-            &cfg, &relay, Some(&state.paths.root), &mode, &instruction, meme_photo, &cancel.token,
+        let image = ai_generate_studio_image_with_relay(
+            &cfg,
+            &relay,
+            Some(&state.paths.root),
+            &mode,
+            &instruction,
+            meme_photo,
+            aspect_ratio.as_deref(),
+            style_preset.as_deref(),
+            purpose.as_deref(),
+            &cancel.token,
         ).await?;
         meme_image_png(image).await
     };
@@ -1488,7 +1500,7 @@ mod tests {
         let cfg = AiConfig {
             enabled: true, backend: AiBackend::Antigravity, model: String::new(), ..AiConfig::default()
         };
-        let image = ai_generate_meme_image_with_relay(
+        let image = zalo_core::ai::ai_generate_meme_image_with_relay(
             &cfg, &zalo_core::relay::RelayConfig::default(), None, &mode, instruction, photo, &AiCancelToken::new(),
         ).await.unwrap_or_else(|err| panic!("Image smoke failed: {err}"));
         let png = meme_image_png(image).await.unwrap();

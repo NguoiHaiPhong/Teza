@@ -4644,6 +4644,7 @@ async fn tool_recall_or_delete_message(
             vault.unlink_rel_paths(&orphans).await;
         }
         ctx.sink.emit_json("core://message-updated", &updated);
+        ctx.sink.emit_json("core://threads-updated", &Value::Null);
         ctx.sink.notify_gdrive_sync();
         Ok((
             decision,

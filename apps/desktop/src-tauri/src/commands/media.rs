@@ -5507,6 +5507,92 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
         return;
     }
 
+    if request.uri().path() == "/library" {
+        let mut item_id = String::new();
+        let mut token = String::new();
+        if let Some(q) = request.uri().query() {
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    match k {
+                        "id" => item_id = decode_query_component(v),
+                        "t" => token = decode_query_component(v),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let state = ctx.app_handle().state::<AppState>();
+        if token.is_empty()
+            || !constant_time_eq(token.as_bytes(), state.media_protocol_token.as_bytes())
+        {
+            responder.respond(build_media_error_response(
+                403,
+                "Forbidden",
+                cors_origin.as_deref(),
+                None,
+            ));
+            return;
+        }
+        if !zalo_core::store::is_valid_media_library_id(&item_id) {
+            responder.respond(build_media_error_response(
+                400,
+                "Invalid library id",
+                cors_origin.as_deref(),
+                None,
+            ));
+            return;
+        }
+        let app_handle = ctx.app_handle().clone();
+        tauri::async_runtime::spawn(async move {
+            let state = app_handle.state::<AppState>();
+            let uid = {
+                let sess = state.session.lock().await;
+                sess.profile.uid.clone()
+            };
+            let lib_dir = state
+                .paths
+                .gif_meme_library_dir((!uid.trim().is_empty()).then_some(uid.as_str()));
+            let resolved = {
+                let store = state.store.lock().await;
+                store.resolve_media_library_file_path(&lib_dir, &item_id)
+            };
+            let Ok(Some((path, mime))) = resolved else {
+                responder.respond(build_media_error_response(
+                    404,
+                    "Library item not found",
+                    cors_origin.as_deref(),
+                    None,
+                ));
+                return;
+            };
+            let Ok(bytes) = tokio::fs::read(&path).await else {
+                responder.respond(build_media_error_response(
+                    404,
+                    "File missing",
+                    cors_origin.as_deref(),
+                    None,
+                ));
+                return;
+            };
+            let mut builder = tauri::http::Response::builder()
+                .status(200)
+                .header("content-type", mime.as_str())
+                .header("cache-control", "private, max-age=31536000, immutable")
+                .header("x-content-type-options", "nosniff");
+            if let Some(ref origin) = cors_origin {
+                builder = builder
+                    .header("access-control-allow-origin", origin.as_str())
+                    .header("vary", "Origin");
+            }
+            let body = if is_head { Vec::new() } else { bytes };
+            let resp = builder.body(body).unwrap_or_else(|_| {
+                build_media_error_response(500, "Response error", cors_origin.as_deref(), None)
+            });
+            responder.respond(resp);
+        });
+        return;
+    }
+
     if request.uri().path() == "/local-attachment" {
         let mut raw_path = String::new();
         let mut token = String::new();

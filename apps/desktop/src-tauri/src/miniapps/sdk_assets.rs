@@ -512,6 +512,29 @@ pub const TEZA_UI_CSS: &str = r#"/* Teza Mini Apps Offline UI Kit (teza-ui.css) 
   --danger-text: #f87171;
 }
 
+[data-theme="blue-slate"] {
+  color-scheme: dark;
+  --bg-stage: #161b22;
+  --bg-panel: #1f252e;
+  --bg-panel-solid: #1f252e;
+  --bg-surface: #2a323d;
+  --bg-elevated: #303a47;
+  --bg-input: #11161d;
+  --bg-hover: rgba(182, 198, 217, 0.09);
+  --border-subtle: rgba(182, 198, 217, 0.14);
+  --text-primary: #edf2f8;
+  --text-secondary: #93a4b8;
+  --text-muted: #7f92a8;
+  --accent: #63adff;
+  --accent-soft: rgba(99, 173, 255, 0.12);
+  --text-on-accent: #161b22;
+  --status-success-text: #4ade80;
+  --status-warn-text: #fbbf24;
+  --status-info-text: #63adff;
+  --danger-bg: rgba(239, 68, 68, 0.15);
+  --danger-text: #ff9999;
+}
+
 [data-theme="dark"] {
   color-scheme: dark;
   --bg-stage: #0d0d0f;
@@ -1177,7 +1200,7 @@ mod tests {
 
     #[test]
     fn ui_css_contains_all_required_component_classes_and_themes() {
-        for theme in ["triforce", "night-blue", "dark", "light"] {
+        for theme in ["triforce", "night-blue", "blue-slate", "dark", "light"] {
             assert!(TEZA_UI_CSS.contains(&format!("[data-theme=\"{theme}\"]")));
         }
         assert!(TEZA_UI_CSS.contains("[data-color-mode=\"light\"]"));

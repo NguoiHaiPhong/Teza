@@ -43,9 +43,13 @@ test("loaded hit ranking, code substrings, Korean initials and phrases", () => {
   assert.deepEqual(hits({ query: "abc123" }), hits());
   assert.deepEqual(hits({ query: "ㅎㄱ abc123" }), [{ msg_id: "exact", ts: 10 }]);
   assert.deepEqual(hits({ query: "국" }), [{ msg_id: "exact", ts: 10 }]);
-  assert.deepEqual(hits({ query: "lich 한국" }), []);
-  assert.deepEqual(hits({ query: "abc123 Linh" }), []);
-  assert.deepEqual(hits({ query: "lich abc" }), [{ msg_id: "plain", ts: 20 }]);
+  assert.deepEqual(hits({ query: "lich 한국" }), [{ msg_id: "exact", ts: 10 }]);
+  assert.deepEqual(hits({ query: "abc123 Linh" }), [{ msg_id: "plain", ts: 20 }, { msg_id: "exact", ts: 10 }]);
+  assert.deepEqual(hits({ query: "lich abc" }), [{ msg_id: "plain", ts: 20 }, { msg_id: "exact", ts: 10 }]);
+  assert.deepEqual(hits({ query: "lich xyz" }), []);
+  const gapRows = [message("gap", 30, "Họp đầu tuần lúc 9h", { sender_name: "Nam" })];
+  assert.deepEqual(loadedThreadHits(gapRows, { ...request, query: "họp tuần" }, 100), [{ msg_id: "gap", ts: 30 }]);
+  assert.deepEqual(loadedThreadHits(gapRows, { ...request, query: "nam tuan" }, 100), [{ msg_id: "gap", ts: 30 }]);
 });
 
 test("local fallback preserves filenames and polls without indexing reserved metadata", () => {

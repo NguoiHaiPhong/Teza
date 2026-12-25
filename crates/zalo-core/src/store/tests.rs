@@ -647,6 +647,116 @@ fn keep_recalled_messages_default_preserves_original_content_media_and_fts() {
 }
 
 #[test]
+fn recall_updates_thread_last_preview_even_when_keep_recalled_enabled() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-keep-recalled-preview-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("keep_recalled_preview.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+    assert!(store.get_keep_recalled_messages());
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t-out".into(),
+            title: "Phong".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "Bạn: Bí mật".into(),
+            last_ts: 1_700_000_060_000,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+            ttl_ms: 0,
+            original_name: String::new(),
+            alias: String::new(),
+            birthday_sdob: String::new(),
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-out".into(),
+            cli_msg_id: Some("cli-out".into()),
+            thread_id: "t-out".into(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: "Bí mật".into(),
+            msg_type: "webchat".into(),
+            ts: 1_700_000_060_000,
+            is_outgoing: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let recalled_out = store.mark_recalled("t-out", "m-out").unwrap().unwrap();
+    assert!(recalled_out.is_recalled);
+    assert_eq!(recalled_out.text, "Bí mật");
+    let t_out = store.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(
+        t_out.iter().find(|t| t.id == "t-out").unwrap().last_preview,
+        "Bạn: [Tin nhắn đã thu hồi]"
+    );
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t-in".into(),
+            title: "An".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "Nội dung nhạy cảm".into(),
+            last_ts: 1_700_000_070_000,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+            ttl_ms: 0,
+            original_name: String::new(),
+            alias: String::new(),
+            birthday_sdob: String::new(),
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-in".into(),
+            cli_msg_id: Some("cli-in".into()),
+            thread_id: "t-in".into(),
+            sender_id: "u-an".into(),
+            sender_name: "An".into(),
+            text: "Nội dung nhạy cảm".into(),
+            msg_type: "webchat".into(),
+            ts: 1_700_000_070_000,
+            is_outgoing: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let matched = store
+        .mark_recalled_by_any_id("t-in", "cli-in", Some("cli-in"))
+        .unwrap();
+    assert_eq!(matched.as_deref(), Some("m-in"));
+    let kept_in = store.get_message("t-in", "m-in").unwrap().unwrap();
+    assert!(kept_in.is_recalled);
+    assert_eq!(kept_in.text, "Nội dung nhạy cảm");
+    let t_in = store.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(
+        t_in.iter().find(|t| t.id == "t-in").unwrap().last_preview,
+        "[Tin nhắn đã thu hồi]"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn upsert_thread_synced_updates_remote_unpin_while_preserves_on_non_synced() {
     let dir = std::env::temp_dir().join(format!("litechat-store-sync-pin-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -15883,6 +15993,124 @@ fn upgrade_existing_v5_db_without_gdrive_deleted_msg_ts_allows_message_deletion(
         )
         .unwrap();
     assert_eq!(stored_msg_ts, 1_796_500_000_000);
+
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn find_quoted_message_resolves_photo_by_cli_msg_id_group_prefix_and_thumb_url() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-find-quote-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("find_quote.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    let photo = MessageDto {
+        msg_id: "790011223344".into(),
+        cli_msg_id: Some("1782286269667".into()),
+        thread_id: "7560225984834507848".into(),
+        sender_id: "u1".into(),
+        sender_name: "An".into(),
+        text: "[Hình ảnh]".into(),
+        msg_type: "chat.photo".into(),
+        ts: 1_782_286_269_667,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: Some(
+            "https://f48-zpg-r.zdn.vn/abc/123/6e9b4f1a2c3d4e5f6a7b8c9d.jpg".into(),
+        ),
+        attachment_name: Some("photo.jpg".into()),
+        thumb_url: Some(
+            "https://t-f48-zpg-r.zdn.vn/abc/123/6e9b4f1a2c3d4e5f6a7b8c9d.jpg".into(),
+        ),
+        ..Default::default()
+    };
+    store.upsert_message(&photo).unwrap();
+
+    let by_cli = store
+        .find_quoted_message(
+            "group_7560225984834507848",
+            "0",
+            Some("1782286269667"),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(by_cli.as_ref().map(|m| m.msg_id.as_str()), Some("790011223344"));
+
+    let by_cli_as_mid = store
+        .find_quoted_message("group_7560225984834507848", "1782286269667", None, None, None)
+        .unwrap();
+    assert_eq!(
+        by_cli_as_mid.as_ref().map(|m| m.msg_id.as_str()),
+        Some("790011223344")
+    );
+
+    let by_thumb = store
+        .find_quoted_message(
+            "group_7560225984834507848",
+            "999888777",
+            None,
+            Some("http://t-f99-zpg-r.zdn.vn/xyz/999/6e9b4f1a2c3d4e5f6a7b8c9d.jpg?sig=1"),
+            Some(1_782_286_279_000),
+        )
+        .unwrap();
+    assert_eq!(
+        by_thumb.as_ref().map(|m| m.msg_id.as_str()),
+        Some("790011223344")
+    );
+
+    let no_match = store
+        .find_quoted_message(
+            "group_7560225984834507848",
+            "0",
+            None,
+            Some("https://other.invalid/different/photo.jpg"),
+            Some(1_782_286_279_000),
+        )
+        .unwrap();
+    assert!(no_match.is_none());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn upgrade_existing_v5_db_creates_saved_media_library_and_birthday_notes() {
+    let temp = std::env::temp_dir().join(format!(
+        "teza-store-upgrade-media-lib-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    let db_path = temp.join("messages.db");
+
+    {
+        let store = MessageStore::open(&db_path).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE IF EXISTS main.saved_media_library;
+                 DROP TABLE IF EXISTS main.contact_birthday_notes;
+                 DELETE FROM main.store_meta WHERE k = 'migrated_v5_media_library_v1';",
+            )
+            .unwrap();
+    }
+
+    let reopened = MessageStore::open(&db_path).unwrap();
+    let stats = reopened.get_media_library_stats(&temp).unwrap();
+    assert_eq!(stats.total_count, 0);
+    let note_count: i64 = reopened
+        .conn
+        .query_row("SELECT COUNT(1) FROM main.contact_birthday_notes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(note_count, 0);
 
     drop(reopened);
     let _ = std::fs::remove_dir_all(&temp);

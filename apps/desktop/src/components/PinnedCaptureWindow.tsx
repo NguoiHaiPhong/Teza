@@ -86,8 +86,8 @@ export function PinnedCaptureWindow() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.style.background = "#0b101b";
-    document.body.style.background = "#0b101b";
+    document.documentElement.style.background = "var(--bg-stage, #0b101b)";
+    document.body.style.background = "var(--bg-stage, #0b101b)";
     document.body.style.overflow = "hidden";
     return () => {
       if (toastTimerRef.current !== null) {
@@ -332,10 +332,11 @@ export function PinnedCaptureWindow() {
 
   return (
     <div
-      className="relative h-screen w-screen overflow-hidden select-none bg-slate-950"
+      className="relative h-screen w-screen overflow-hidden select-none"
       style={{
+        background: "var(--bg-stage, #0b101b)",
         opacity: dimmed ? 0.65 : 1,
-        border: "1.5px solid rgba(0, 104, 255, 0.7)",
+        border: "1.5px solid var(--accent, rgba(0, 104, 255, 0.7))",
         boxSizing: "border-box",
       }}
       onMouseEnter={() => setHovered(true)}
@@ -370,9 +371,14 @@ export function PinnedCaptureWindow() {
       </div>
 
       <div
-        className={`absolute right-1.5 top-1.5 z-20 flex items-center gap-0.5 rounded-lg border border-white/15 bg-slate-900/90 px-1 py-0.5 text-slate-100 shadow-lg backdrop-blur-md transition-opacity duration-150 ${
+        className={`absolute right-1.5 top-1.5 z-20 flex items-center gap-0.5 rounded-lg border px-1 py-0.5 shadow-lg backdrop-blur-md transition-opacity duration-150 ${
           showControls ? "opacity-100" : "pointer-events-none opacity-0"
         }`}
+        style={{
+          background: "var(--bg-panel-solid, rgba(15, 23, 42, 0.92))",
+          borderColor: "var(--border-subtle, rgba(255, 255, 255, 0.15))",
+          color: "var(--text-primary, #f1f5f9)",
+        }}
         onMouseDown={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
       >
@@ -436,7 +442,12 @@ export function PinnedCaptureWindow() {
 
       {ocrOpen && (
         <div
-          className="absolute inset-x-1.5 bottom-1.5 top-9 z-30 flex flex-col overflow-auto rounded-xl border border-white/15 bg-slate-900/95 text-slate-100 shadow-2xl backdrop-blur-md"
+          className="absolute inset-x-1.5 bottom-1.5 top-9 z-30 flex flex-col overflow-auto rounded-xl border shadow-2xl backdrop-blur-md"
+          style={{
+            background: "var(--bg-panel-solid, rgba(15, 23, 42, 0.95))",
+            borderColor: "var(--border-subtle, rgba(255, 255, 255, 0.15))",
+            color: "var(--text-primary, #f1f5f9)",
+          }}
           onContextMenu={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}

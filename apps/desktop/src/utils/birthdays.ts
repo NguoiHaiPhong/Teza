@@ -25,6 +25,30 @@ export interface BirthdaySummary {
 
 const DISMISS_KEY_PREFIX = "teza.birthdayBanner.dismissed.";
 
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function isValidDayForMonth(month: number, day: number, year: number | null): boolean {
+  if (!Number.isInteger(month) || !Number.isInteger(day) || month < 1 || month > 12 || day < 1) {
+    return false;
+  }
+  const refYear = year ?? 2000;
+  const maxDay =
+    month === 2
+      ? isLeapYear(refYear)
+        ? 29
+        : 28
+      : [4, 6, 9, 11].includes(month)
+        ? 30
+        : 31;
+  return day <= maxDay;
+}
+
+export function formatBirthdayDayMonth(parsed: ParsedBirthday): string {
+  return `${String(parsed.day).padStart(2, "0")}/${String(parsed.month).padStart(2, "0")}`;
+}
+
 export function parseBirthdayMonthDay(raw: string | null | undefined): ParsedBirthday | null {
   if (!raw) return null;
   const trimmed = raw.trim();
@@ -35,7 +59,7 @@ export function parseBirthdayMonthDay(raw: string | null | undefined): ParsedBir
     const year = Number(isoMatch[1]);
     const month = Number(isoMatch[2]);
     const day = Number(isoMatch[3]);
-    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+    if (isValidDayForMonth(month, day, year)) {
       return { month, day, year };
     }
     return null;
@@ -46,18 +70,12 @@ export function parseBirthdayMonthDay(raw: string | null | undefined): ParsedBir
     const day = Number(slashParts[0]);
     const month = Number(slashParts[1]);
     const year = Number(slashParts[2]);
-    if (
-      Number.isInteger(day) &&
-      Number.isInteger(month) &&
-      day >= 1 &&
-      day <= 31 &&
-      month >= 1 &&
-      month <= 12
-    ) {
+    const validYear = Number.isInteger(year) && year >= 1900 && year <= 2100 ? year : null;
+    if (isValidDayForMonth(month, day, validYear)) {
       return {
         month,
         day,
-        year: Number.isInteger(year) && year >= 1900 && year <= 2100 ? year : null,
+        year: validYear,
       };
     }
     return null;
@@ -65,14 +83,7 @@ export function parseBirthdayMonthDay(raw: string | null | undefined): ParsedBir
   if (slashParts.length === 2) {
     const day = Number(slashParts[0]);
     const month = Number(slashParts[1]);
-    if (
-      Number.isInteger(day) &&
-      Number.isInteger(month) &&
-      day >= 1 &&
-      day <= 31 &&
-      month >= 1 &&
-      month <= 12
-    ) {
+    if (isValidDayForMonth(month, day, null)) {
       return { month, day, year: null };
     }
     return null;
@@ -80,17 +91,16 @@ export function parseBirthdayMonthDay(raw: string | null | undefined): ParsedBir
 
   const dashMd = /^(\d{1,2})-(\d{1,2})$/.exec(trimmed);
   if (dashMd) {
-    const month = Number(dashMd[1]);
-    const day = Number(dashMd[2]);
-    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+    const first = Number(dashMd[1]);
+    const second = Number(dashMd[2]);
+    const isMmDdFallback = first >= 1 && first <= 12 && second > 12 && second <= 31;
+    const day = isMmDdFallback ? second : first;
+    const month = isMmDdFallback ? first : second;
+    if (isValidDayForMonth(month, day, null)) {
       return { month, day, year: null };
     }
   }
   return null;
-}
-
-function isLeapYear(year: number): boolean {
-  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
 }
 
 function nextOccurrenceDate(month: number, day: number, todayStart: Date): Date {

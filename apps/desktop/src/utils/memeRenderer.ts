@@ -5,13 +5,31 @@ import { drawMemeArt } from "./memeArt.ts";
 export type MemeTemplate = "panic" | "chill" | "wow" | "photo";
 export type MemeEffect = "none" | "zoom" | "shake" | "reveal";
 export type MemeStyle = "classic" | "pop" | "label";
+export type MemePlacement = "both" | "bottom" | "top";
 export interface MemeSettings {
   template: MemeTemplate;
   effect: MemeEffect;
   style?: MemeStyle;
+  fontScale?: number;
+  placement?: MemePlacement;
   top: string;
   bottom: string;
   photo?: ImageBitmap | null;
+}
+
+export function getMemeCanvasSize(
+  settings: Pick<MemeSettings, "template" | "photo">,
+  maxSide: number,
+): { width: number; height: number } {
+  const img = settings.template === "photo" ? settings.photo : null;
+  if (!img || img.width <= 0 || img.height <= 0) {
+    return { width: maxSide, height: maxSide };
+  }
+  const aspect = img.width / img.height;
+  if (aspect >= 1) {
+    return { width: maxSide, height: Math.max(Math.round(maxSide * 0.45), Math.round(maxSide / aspect)) };
+  }
+  return { width: Math.max(Math.round(maxSide * 0.45), Math.round(maxSide * aspect)), height: maxSide };
 }
 
 export class MemeRenderError extends Error {
@@ -37,8 +55,8 @@ function textWidth(m: TextMetrics) {
   return Math.max(m.width, 2 * (m.actualBoundingBoxLeft || 0), 2 * (m.actualBoundingBoxRight || 0));
 }
 
-function wrap(ctx: CanvasRenderingContext2D, text: string) {
-  const fits = (value: string) => textWidth(ctx.measureText(value)) <= 436;
+function wrap(ctx: CanvasRenderingContext2D, text: string, maxWidth = 436) {
+  const fits = (value: string) => textWidth(ctx.measureText(value)) <= maxWidth;
   const lines: string[] = [];
   for (const paragraph of text.split(/\r\n?|[\n\u2028\u2029]/u)) {
     let line = "";
@@ -65,14 +83,15 @@ function wrap(ctx: CanvasRenderingContext2D, text: string) {
   return lines;
 }
 
-function fitCaption(ctx: CanvasRenderingContext2D, source: string) {
+function fitCaption(ctx: CanvasRenderingContext2D, source: string, fontScale = 1, maxWidth = 436, maxHeight = 128) {
   if (source.length > MEME_CAPTION_LIMIT) throw new MemeRenderError("overflow");
   const text = source.trim().normalize("NFC");
   if (!text) return null;
-  for (let size = 46; size >= 18; size -= 2) {
+  const maxStart = Math.min(60, Math.max(22, Math.round(46 * fontScale)));
+  for (let size = maxStart; size >= 16; size -= 2) {
     ctx.font = `900 ${size}px ${fonts}`;
     let height = 0;
-    const rows = wrap(ctx, text).map((line) => {
+    const rows = wrap(ctx, text, maxWidth).map((line) => {
       const m = ctx.measureText(line);
       const above = Math.max(size * .75, m.actualBoundingBoxAscent ?? size);
       const below = Math.max(size * .14, m.actualBoundingBoxDescent ?? size * .25);
@@ -82,18 +101,18 @@ function fitCaption(ctx: CanvasRenderingContext2D, source: string) {
       height += step;
       return { line, width: textWidth(m), baseline, offset, step };
     });
-    if (height <= 116 && rows.every((row) => row.width <= 436)) return { font: ctx.font, size, height, rows };
+    if (height <= maxHeight && rows.every((row) => row.width <= maxWidth)) return { font: ctx.font, size, height, rows };
   }
   throw new MemeRenderError("overflow");
 }
 
 type Caption = ReturnType<typeof fitCaption>;
-const layouts = new WeakMap<CanvasRenderingContext2D, { top: string; bottom: string; upper: Caption; lower: Caption }>();
+const layouts = new WeakMap<CanvasRenderingContext2D, { top: string; bottom: string; fontScale: number; cw: number; ch: number; upper: Caption; lower: Caption }>();
 
-function drawCaption(ctx: CanvasRenderingContext2D, caption: Caption, y: number, style: MemeStyle, visible: number) {
+function drawCaption(ctx: CanvasRenderingContext2D, caption: Caption, cx: number, y: number, style: MemeStyle, visible: number) {
   if (!caption || visible <= 0) return;
   ctx.save();
-  ctx.translate(240, y);
+  ctx.translate(cx, y);
   ctx.globalAlpha = visible;
   const scale = .65 + .35 * visible;
   ctx.scale(scale, scale);
@@ -119,35 +138,58 @@ function drawCaption(ctx: CanvasRenderingContext2D, caption: Caption, y: number,
   ctx.restore();
 }
 
-function drawPhoto(ctx: CanvasRenderingContext2D, image: ImageBitmap | null | undefined, dx: number, dy: number, scale: number) {
+function drawPhoto(
+  ctx: CanvasRenderingContext2D,
+  image: ImageBitmap | null | undefined,
+  cw: number,
+  ch: number,
+  dx: number,
+  dy: number,
+  scale: number,
+) {
   const validSide = (n: number) => Number.isInteger(n) && n > 0 && n <= MEME_PHOTO_MAX_SIDE;
   if (!image || !validSide(image.width) || !validSide(image.height) || image.width * image.height > MEME_PHOTO_MAX_PIXELS) {
     throw new MemeRenderError("photo");
   }
   const { width, height } = image;
-  const fit = 480 * scale / Math.max(width, height);
+  const fit = Math.min(cw / width, ch / height);
+  const maxScaleX = Math.max(0.1, (cw - 2 * Math.abs(dx)) / (width * fit));
+  const maxScaleY = Math.max(0.1, (ch - 2 * Math.abs(dy)) / (height * fit));
+  const drawScale = fit * Math.min(scale, maxScaleX, maxScaleY);
+  const drawW = width * drawScale;
+  const drawH = height * drawScale;
   ctx.imageSmoothingQuality = "high";
-  const matte = ctx.createLinearGradient(0, 0, 480, 480);
-  matte.addColorStop(0, "#171627");
-  matte.addColorStop(.5, "#35425e");
-  matte.addColorStop(1, "#151426");
-  ctx.fillStyle = matte;
-  ctx.fillRect(0, 0, 480, 480);
-  ctx.drawImage(image, 240 + dx - width * fit / 2, 240 + dy - height * fit / 2, width * fit, height * fit);
+  ctx.fillStyle = "#171627";
+  ctx.fillRect(0, 0, cw, ch);
+  ctx.drawImage(image, cw / 2 + dx - drawW / 2, ch / 2 + dy - drawH / 2, drawW, drawH);
 }
 
 function paint(ctx: CanvasRenderingContext2D, settings: MemeSettings, phase = 0) {
-  const { template, top, bottom, effect, style = "classic" } = settings;
+  const { template, top, bottom, effect, style = "classic", fontScale = 1, placement = "both" } = settings;
+  const effTop = placement === "bottom" ? "" : top;
+  const effBottom = placement === "top" ? "" : bottom;
   ctx.save();
   try {
-    const ratio = ctx.canvas.width / 480;
-    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    ctx.clearRect(0, 0, 480, 480);
+    const logical = getMemeCanvasSize(settings, 480);
+    const sx = ctx.canvas.width / logical.width;
+    const sy = ctx.canvas.height / logical.height;
+    ctx.setTransform(sx, 0, 0, sy, 0, 0);
+    ctx.clearRect(0, 0, logical.width, logical.height);
     ctx.textAlign = "center";
     ctx.textBaseline = "alphabetic";
     let layout = layouts.get(ctx);
-    if (!layout || layout.top !== top || layout.bottom !== bottom) {
-      layout = { top, bottom, upper: fitCaption(ctx, top), lower: fitCaption(ctx, bottom) };
+    const maxW = Math.max(200, logical.width - 36);
+    const maxH = Math.min(128, Math.max(72, Math.round(logical.height * 0.34)));
+    if (!layout || layout.top !== effTop || layout.bottom !== effBottom || layout.fontScale !== fontScale || layout.cw !== logical.width || layout.ch !== logical.height) {
+      layout = {
+        top: effTop,
+        bottom: effBottom,
+        fontScale,
+        cw: logical.width,
+        ch: logical.height,
+        upper: fitCaption(ctx, effTop, fontScale, maxW, maxH),
+        lower: fitCaption(ctx, effBottom, fontScale, maxW, maxH),
+      };
       layouts.set(ctx, layout);
     }
     const t = phase - Math.floor(phase);
@@ -156,13 +198,15 @@ function paint(ctx: CanvasRenderingContext2D, settings: MemeSettings, phase = 0)
     const dx = effect === "shake" ? 7 * Math.sin(angle * 5) : 0;
     const dy = effect === "shake" ? 5 * Math.sin(angle * 7) : 0;
     if (template === "photo") {
-      drawPhoto(ctx, settings.photo, dx, dy, 1 - .16 * pulse - Math.max(Math.abs(dx), Math.abs(dy)) / 240);
+      drawPhoto(ctx, settings.photo, logical.width, logical.height, dx, dy, 1 - 0.14 * pulse);
     } else {
       drawMemeArt(ctx, template, dx, dy, 1 + .13 * pulse);
     }
     const reveal = effect === "reveal" ? Math.min(1, Math.max(0, (Math.abs(t - .55) - .1) * 8)) : 1;
-    drawCaption(ctx, layout.upper, 66, style, layout.lower ? 1 : reveal);
-    drawCaption(ctx, layout.lower, 414, style, reveal);
+    const topY = Math.max(46, Math.round(logical.height * 0.14));
+    const botY = Math.min(logical.height - 46, Math.round(logical.height * 0.86));
+    drawCaption(ctx, layout.upper, logical.width / 2, topY, style, layout.lower ? 1 : reveal);
+    drawCaption(ctx, layout.lower, logical.width / 2, botY, style, reveal);
   } catch (error) {
     throw error instanceof MemeRenderError ? error : new MemeRenderError("render");
   } finally {
@@ -170,16 +214,17 @@ function paint(ctx: CanvasRenderingContext2D, settings: MemeSettings, phase = 0)
   }
 }
 
-function context(canvas: HTMLCanvasElement, side: number, read = false) {
-  if (canvas.width !== side) canvas.width = side;
-  if (canvas.height !== side) canvas.height = side;
+function context(canvas: HTMLCanvasElement, w: number, h: number, read = false) {
+  if (canvas.width !== w) canvas.width = w;
+  if (canvas.height !== h) canvas.height = h;
   const ctx = canvas.getContext("2d", { willReadFrequently: read });
   if (!ctx) throw new MemeRenderError("render");
   return ctx;
 }
 
 export function drawMemeFrame(canvas: HTMLCanvasElement, settings: MemeSettings, phase?: number) {
-  paint(context(canvas, 480), settings, phase);
+  const { width, height } = getMemeCanvasSize(settings, 480);
+  paint(context(canvas, width, height), settings, phase);
 }
 
 function encodeGif(frames: GifFrameInput[], signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
@@ -206,7 +251,8 @@ export async function renderMeme(
   const animated = format === "gif";
   if ((!spec.top.trim() && !spec.bottom.trim()) || (animated && spec.effect === "none")) throw new MemeRenderError("render");
   const canvas = document.createElement("canvas");
-  const ctx = context(canvas, animated ? 480 : 960, animated);
+  const outSize = getMemeCanvasSize(spec, animated ? 480 : 960);
+  const ctx = context(canvas, outSize.width, outSize.height, animated);
   try {
     let data: Blob | Uint8Array<ArrayBuffer>;
     if (animated) {

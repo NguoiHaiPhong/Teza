@@ -2,6 +2,14 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.48] - 2026-12-25
+- [Mới] **Kho GIF, Meme, Sticker & Clip KLIPY** tích hợp sẵn trong ô chọn biểu cảm, kèm **Kho cục bộ tự động lưu** chống trùng để dùng lại ngoại tuyến.
+- [Cải tiến] **Meme Studio nâng cấp**: mở chế độ tạo trống trực tiếp, bỏ giới hạn 3 lượt, thêm tab **Mẫu Meme** từ KLIPY & kho cá nhân, tùy chỉnh vị trí và cỡ chữ.
+- [Cải tiến] **Soạn & Tạo thiệp AI** gộp gọn 2 tab (*Tin nhắn đẹp* | *Thiệp / GIF AI*), hỗ trợ 5 phong cách vẽ AI và tùy chọn xuất ảnh không phủ chữ.
+- [Cải tiến] **Giao diện gọn thoáng hơn**: giãn khoảng cách danh sách hội thoại, bỏ thẻ trùng lặp, gom **Mức ưu tiên** thành 1 hàng 3 nút, gửi **BUZZ** 1 chạm mượt mà, thêm nút bỏ lưu trữ nhanh 1 chạm (kể cả Cloud của tôi).
+- [Sửa lỗi] **Nhảy đúng về ảnh gốc** khi bấm vào tin nhắn trả lời ảnh; ẩn dòng chữ `[Ảnh GIF]` thừa dưới GIF đã tải; cập nhật ngay preview sidebar sau khi thu hồi tin nhắn.
+- [Sửa lỗi] **Chụp màn hình (`Ctrl+Shift+S`)** ẩn hoàn toàn mọi cửa sổ Teza không còn bóng mờ; sửa lỗi hiển thị thumbnail Kho cục bộ và menu chuột phải không bị cắt ở cuối màn hình.
+
 ## [0.14.47] - 2026-12-24
 - [Sửa lỗi] **Tạo và chỉnh ảnh AI trong Meme Studio ổn định hơn trên Windows**: nhận kết quả mượt với tên thư mục tiếng Việt, tên ngắn và đường dẫn có định dạng khác nhau.
 - [Sửa lỗi] **Hỗ trợ nhập mô tả ảnh tự nhiên bằng tiếng Việt** có dấu hai chấm, dấu gạch chéo hoặc giá tiền (như *Nền: bãi biển*, *24/7*, *$100*) mà không bị chặn nhầm.

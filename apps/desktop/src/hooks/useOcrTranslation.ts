@@ -40,6 +40,13 @@ interface TranslationState {
   copied?: boolean;
 }
 
+function cleanErrorText(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const singleLine = raw.replace(/\s+/g, " ").trim();
+  if (!singleLine || singleLine === "Error") return fallback;
+  return singleLine.length > 220 ? `${singleLine.slice(0, 217)}...` : singleLine;
+}
+
 export function useOcrTranslation(scopeKey: string, disabled: boolean) {
   const { lang, translateCode } = useI18n();
   const labels = ocrTranslationLabels[lang];
@@ -83,6 +90,45 @@ export function useOcrTranslation(scopeKey: string, disabled: boolean) {
     };
   }, [scopeKey, disabled, reset]);
 
+  const runTranslate = useCallback((
+    controller: AbortController,
+    kind: Scope,
+    source: string,
+    parts: ReturnType<typeof splitOcrText>,
+    settings: Awaited<ReturnType<typeof readSettings>>,
+  ) => {
+    const { signal } = controller;
+    const baseState: TranslationState = { kind, source, parts, settings };
+    setState({ ...baseState, busy: "translating", progress: 1 });
+    const check = async () => {
+      const [locked, latest] = await Promise.all([bridge.appGetPasscodeLocked(), readSettings()]);
+      signal.throwIfAborted();
+      if (locked) {
+        reset();
+      } else if (latest.blocked || latest.identity !== settings.identity) {
+        controller.abort();
+        setState({ kind, source: "", parts: [], error: labels.changed });
+      }
+      signal.throwIfAborted();
+    };
+    void (async () => {
+      try {
+        const translated = await translateOcrParts(parts, signal, check, async (text, index) => {
+          setState({ ...baseState, busy: "translating", progress: index + 1 });
+          const response = await bridge.translateDraftText(text, settings.target, settings.provider);
+          return response.translated_text;
+        });
+        if (signal.aborted) return;
+        cache.current.put(settings.identity, settings.target, source, translated);
+        setState({ ...baseState, result: translated });
+      } catch (err) {
+        if (!signal.aborted) {
+          setState({ ...baseState, error: cleanErrorText(err, labels.failure) });
+        }
+      }
+    })();
+  }, [labels, reset]);
+
   const open = useCallback((kind: Scope, raw: string) => {
     const source = raw.trim();
     if (!source || !scopeKey || disabled || activeScope.current !== scopeKey) return;
@@ -108,17 +154,28 @@ export function useOcrTranslation(scopeKey: string, disabled: boolean) {
         settings.target = translateCode;
       }
       const result = cache.current.get(settings.identity, settings.target, source);
-      setState({ kind, source, parts, settings, result });
-    })().catch(() => {
-      if (!controller.signal.aborted) setState({ ...empty, error: labels.failure });
+      if (result || settings.blocked) {
+        setState({ kind, source, parts, settings, result });
+      } else {
+        runTranslate(controller, kind, source, parts, settings);
+      }
+    })().catch((err) => {
+      if (!controller.signal.aborted) setState({ ...empty, error: cleanErrorText(err, labels.failure) });
     });
-  }, [disabled, scopeKey, labels, translateCode]);
+  }, [disabled, scopeKey, labels, translateCode, runTranslate]);
 
   const setTarget = (target: string) => {
     if (!state?.settings || state.busy) return;
     const settings = { ...state.settings, target };
     const result = cache.current.get(settings.identity, target, state.source);
-    setState({ ...state, settings, result, copied: false, error: undefined });
+    if (result || settings.blocked || !current.current) {
+      setState({ ...state, settings, result, copied: false, error: undefined });
+      return;
+    }
+    current.current.abort();
+    const controller = new AbortController();
+    current.current = controller;
+    runTranslate(controller, state.kind, state.source, state.parts, settings);
   };
 
   const act = async (action: "translate" | "copy" | ((text: string) => Promise<void>)) => {
@@ -126,40 +183,28 @@ export function useOcrTranslation(scopeKey: string, disabled: boolean) {
     const { settings, source, parts, result } = state;
     const translating = action === "translate";
     if (translating ? settings.blocked || result : !result) return;
+    if (translating) {
+      runTranslate(current.current, state.kind, source, parts, settings);
+      return;
+    }
     const { signal } = current.current;
-    const busy = translating ? "translating" : action === "copy" ? "copying" : "inserting";
+    const busy = action === "copy" ? "copying" : "inserting";
     const next = { ...state, error: undefined, copied: false };
     setState({ ...next, busy });
-    const check = async () => {
-      const [locked, latest] = await Promise.all([bridge.appGetPasscodeLocked(), translating ? readSettings() : null]);
+    try {
+      const locked = await bridge.appGetPasscodeLocked();
       signal.throwIfAborted();
       if (locked) {
         reset();
-      } else if (latest && (latest.blocked || latest.identity !== settings.identity)) {
-        current.current?.abort();
-        setState({ kind: state.kind, source: "", parts: [], error: labels.changed });
+        return;
       }
-      signal.throwIfAborted();
-    };
-    try {
-      if (translating) {
-        const translated = await translateOcrParts(parts, signal, check, async (text, index) => {
-          setState({ ...next, busy, progress: index + 1 });
-          const response = await bridge.translateDraftText(text, settings.target, settings.provider);
-          return response.translated_text;
-        });
-        if (signal.aborted) return;
-        cache.current.put(settings.identity, settings.target, source, translated);
-        setState({ ...next, result: translated });
-      } else if (result) {
-        await check();
-        if (signal.aborted) return;
+      if (result) {
         if (action === "copy") await copyTextReliable(result);
         else await action(result);
         if (!signal.aborted) setState({ ...next, copied: action === "copy" });
       }
-    } catch {
-      if (!signal.aborted) setState({ ...next, error: translating ? labels.failure : labels.actionFailed });
+    } catch (err) {
+      if (!signal.aborted) setState({ ...next, error: cleanErrorText(err, labels.actionFailed) });
     }
   };
 

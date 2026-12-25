@@ -5,6 +5,7 @@ mod gdrive;
 mod local_api;
 mod local_backup;
 mod media;
+mod media_library;
 mod messages;
 mod miniapps;
 mod quick_messages;
@@ -58,6 +59,11 @@ pub use media::{
     MediaVaultStatsDto, MessageMediaRecord, ThreadMediaCleanupResultDto, MEDIA_CDN_STATUS_EXPIRED,
     MEDIA_CDN_STATUS_OK, MEDIA_CDN_STATUS_UNKNOWN, MEDIA_LOCAL_STATE_LOCAL,
     MEDIA_LOCAL_STATE_MISSING,
+};
+pub use media_library::{
+    is_valid_media_library_id, sniff_allowed_media_mime, MediaLibraryStatsDto,
+    SaveMediaLibraryInput, SavedMediaItemDto, MEDIA_LIBRARY_DEFAULT_QUOTA_BYTES,
+    MEDIA_LIBRARY_DEFAULT_QUOTA_ITEMS, MEDIA_LIBRARY_MAX_FILE_BYTES,
 };
 pub use messages::{
     compute_message_index_mask, is_permanent_cloud_media_url, PhotoSyncCoverageSummary,
@@ -448,6 +454,27 @@ impl MessageStoreReader {
     pub fn get_message(&self, thread_id: &str, msg_id: &str) -> Result<Option<MessageDto>> {
         self.with_chat_conn(|conn| {
             MessageStore::get_message_with_conn(conn, &self.cipher, thread_id, msg_id)
+        })
+    }
+
+    pub fn find_quoted_message(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: Option<&str>,
+        thumb_url: Option<&str>,
+        before_ts: Option<i64>,
+    ) -> Result<Option<MessageDto>> {
+        self.with_chat_conn(|conn| {
+            MessageStore::find_quoted_message_with_conn(
+                conn,
+                &self.cipher,
+                thread_id,
+                msg_id,
+                cli_msg_id,
+                thumb_url,
+                before_ts,
+            )
         })
     }
 

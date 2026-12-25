@@ -1220,7 +1220,7 @@ export function ChatInfoDrawer({
                     </>
                   )}
                 </button>
-                {activeThread.kind !== "cloud" && (
+                {(activeThread.kind !== "cloud" || activeThread.is_archived) && (
                   <button
                     type="button"
                     onClick={() => void handleToggleArchive(activeThread, !activeThread.is_archived)}

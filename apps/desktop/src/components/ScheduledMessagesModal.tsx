@@ -212,6 +212,12 @@ export function ScheduledMessagesModal({
   const [textStyles, setTextStyles] = useState<TextStyleSpanDto[]>([]);
   const [composeView, setComposeView] = useState<"text" | "card" | null>(null);
   const [expandedBatchIds, setExpandedBatchIds] = useState<Record<string, boolean>>({});
+  const [confirmBatchAction, setConfirmBatchAction] = useState<{
+    batchId: string;
+    kind: "cancel" | "delete";
+  } | null>(null);
+  const [busyBatchId, setBusyBatchId] = useState<string | null>(null);
+  const lastInitializedTagKeyRef = useRef<string>("");
   const [attachmentPath, setAttachmentPath] = useState("");
   const [snapshotAttachment, setSnapshotAttachment] = useState(false);
   const [attachmentSizeBytes, setAttachmentSizeBytes] = useState<number | null>(null);
@@ -362,8 +368,20 @@ export function ScheduledMessagesModal({
   }, [threads, selectedTagId, selectedTagFolder, customFolders]);
 
   useEffect(() => {
-    if (!open || recipientMode !== "tag") return;
-    setSelectedTagThreadIds(tagMatchingThreads.slice(0, 50).map((th) => th.id));
+    if (!open || recipientMode !== "tag") {
+      lastInitializedTagKeyRef.current = "";
+      return;
+    }
+    const validIds = new Set(tagMatchingThreads.map((th) => th.id));
+    if (lastInitializedTagKeyRef.current !== selectedTagId) {
+      lastInitializedTagKeyRef.current = selectedTagId;
+      setSelectedTagThreadIds(tagMatchingThreads.slice(0, 50).map((th) => th.id));
+      return;
+    }
+    setSelectedTagThreadIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
   }, [open, recipientMode, selectedTagId, tagMatchingThreads]);
 
   const tabCounts = useMemo(() => {
@@ -1919,25 +1937,75 @@ export function ScheduledMessagesModal({
                                 </span>
                               </button>
                               <div className="flex items-center gap-1.5">
-                                {onCancelBatch && camp.pendingCount > 0 && (
-                                  <button
-                                    type="button"
-                                    onClick={() => void onCancelBatch(camp.batchId)}
-                                    className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
-                                    style={{ border: "1px solid var(--border-subtle)", color: "var(--status-warn-text)" }}
-                                  >
-                                    {lang === "en" ? "Cancel all" : lang === "ko" ? "전체 취소" : "Hủy lô"}
-                                  </button>
-                                )}
-                                {onDeleteBatch && (
-                                  <button
-                                    type="button"
-                                    onClick={() => void onDeleteBatch(camp.batchId)}
-                                    className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
-                                    style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
-                                  >
-                                    {lang === "en" ? "Delete all" : lang === "ko" ? "전체 삭제" : "Xóa lô"}
-                                  </button>
+                                {confirmBatchAction?.batchId === camp.batchId ? (
+                                  <>
+                                    <span className="text-[10.5px] font-medium" style={{ color: "var(--text-secondary)" }}>
+                                      {confirmBatchAction.kind === "delete"
+                                        ? lang === "en" ? "Delete all?" : lang === "ko" ? "전체 삭제할까요?" : "Xác nhận xóa lô?"
+                                        : lang === "en" ? "Cancel all?" : lang === "ko" ? "전체 취소할까요?" : "Xác nhận hủy lô?"}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      disabled={busyBatchId === camp.batchId}
+                                      onClick={() => setConfirmBatchAction(null)}
+                                      className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
+                                      style={{ border: "1px solid var(--border-subtle)" }}
+                                    >
+                                      {t("cancel")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={busyBatchId === camp.batchId}
+                                      onClick={() => {
+                                        const act = confirmBatchAction.kind;
+                                        setBusyBatchId(camp.batchId);
+                                        setConfirmBatchAction(null);
+                                        const fn = act === "delete" ? onDeleteBatch : onCancelBatch;
+                                        void Promise.resolve(fn?.(camp.batchId))
+                                          .then(() => {
+                                            setFeedback({
+                                              tone: "ok",
+                                              text: act === "delete"
+                                                ? (lang === "en" ? "Deleted batch." : lang === "ko" ? "예약 묶음을 삭제했습니다." : "Đã xóa lô tin hẹn giờ.")
+                                                : (lang === "en" ? "Cancelled batch." : lang === "ko" ? "예약 묶음을 취소했습니다." : "Đã hủy lô tin hẹn giờ."),
+                                            });
+                                          })
+                                          .catch((err) => setFeedback({ tone: "error", text: String(err) }))
+                                          .finally(() => setBusyBatchId(null));
+                                      }}
+                                      className="rounded-lg px-2 py-1 text-[11px] font-semibold disabled:opacity-50"
+                                      style={confirmBatchAction.kind === "delete"
+                                        ? { background: "var(--danger-bg)", color: "var(--danger-text)" }
+                                        : { background: "rgba(245, 158, 11, 0.16)", color: "var(--status-warn-text)" }}
+                                    >
+                                      {busyBatchId === camp.batchId ? <Loader2 className="h-3 w-3 animate-spin" /> : (confirmBatchAction.kind === "delete" ? t("delete") : t("cancel"))}
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    {onCancelBatch && camp.pendingCount > 0 && (
+                                      <button
+                                        type="button"
+                                        disabled={busyBatchId === camp.batchId}
+                                        onClick={() => setConfirmBatchAction({ batchId: camp.batchId, kind: "cancel" })}
+                                        className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium disabled:opacity-50"
+                                        style={{ border: "1px solid var(--border-subtle)", color: "var(--status-warn-text)" }}
+                                      >
+                                        {lang === "en" ? "Cancel all" : lang === "ko" ? "전체 취소" : "Hủy lô"}
+                                      </button>
+                                    )}
+                                    {onDeleteBatch && (
+                                      <button
+                                        type="button"
+                                        disabled={busyBatchId === camp.batchId}
+                                        onClick={() => setConfirmBatchAction({ batchId: camp.batchId, kind: "delete" })}
+                                        className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium disabled:opacity-50"
+                                        style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                                      >
+                                        {lang === "en" ? "Delete all" : lang === "ko" ? "전체 삭제" : "Xóa lô"}
+                                      </button>
+                                    )}
+                                  </>
                                 )}
                               </div>
                             </div>
@@ -1945,18 +2013,78 @@ export function ScheduledMessagesModal({
                               <div className="h-full transition-all" style={{ width: `${pct}%`, background: "var(--accent)" }} />
                             </div>
                             {expanded && (
-                              <div className="divide-y px-3 py-1 text-[11px]" style={{ borderColor: "var(--border-subtle)" }}>
-                                {camp.items.map((sub) => (
-                                  <div key={sub.id} className="flex items-center justify-between gap-2 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
-                                    <span className="min-w-0 flex-1 truncate font-medium">{sub.thread_title || sub.thread_id}</span>
-                                    <span className="shrink-0 font-mono text-[10px]" style={{ color: "var(--text-secondary)" }}>
-                                      {formatLocalDateTime(sub.send_at_ts, false, locale)}
-                                    </span>
-                                    <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold" style={badgeStyle(getScheduleStatusTone(sub.status))}>
-                                      {getStatusLabel(sub.status)}
-                                    </span>
+                              <div className="space-y-1.5 px-3 py-2 text-[11px]" style={{ borderTop: "1px solid var(--border-subtle)" }}>
+                                {camp.items[0] && (camp.items[0].text.trim() || camp.items[0].attachment_path.trim()) && (
+                                  <div
+                                    className="rounded-lg px-2.5 py-1.5 text-[11px]"
+                                    style={{ background: "var(--bg-input)", color: "var(--text-secondary)" }}
+                                  >
+                                    {camp.items[0].text.trim() && (
+                                      <p className="line-clamp-2 whitespace-pre-wrap" style={{ color: "var(--text-primary)" }}>
+                                        {camp.items[0].text.trim()}
+                                      </p>
+                                    )}
+                                    {camp.items[0].attachment_path.trim() && (
+                                      <p className="mt-0.5 flex items-center gap-1 truncate">
+                                        <Paperclip className="h-3 w-3 shrink-0" />
+                                        <span className="truncate">
+                                          {camp.items[0].attachment_source_name || extractAttachmentBasename(camp.items[0].attachment_path)}
+                                        </span>
+                                      </p>
+                                    )}
                                   </div>
-                                ))}
+                                )}
+                                <div className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
+                                  {camp.items.map((sub) => {
+                                    const canSubSend = sub.status === "pending" || sub.status === "failed" || sub.status === "missed";
+                                    const canSubDel = sub.status !== "sending";
+                                    const isSubBusy = busyRowId === sub.id;
+                                    return (
+                                      <div key={sub.id} className="space-y-0.5 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="min-w-0 flex-1 truncate font-medium">{sub.thread_title || sub.thread_id}</span>
+                                          <span className="shrink-0 font-mono text-[10px]" style={{ color: "var(--text-secondary)" }}>
+                                            {formatLocalDateTime(sub.send_at_ts, false, locale)}
+                                          </span>
+                                          <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold" style={badgeStyle(getScheduleStatusTone(sub.status))}>
+                                            {getStatusLabel(sub.status)}
+                                          </span>
+                                          {canSubSend && (
+                                            <button
+                                              type="button"
+                                              disabled={isSubBusy}
+                                              onClick={() => void runRowAction(sub.id, () => onSendNow(sub.id), t("schedQueuedSendNowToast"), { expectTruthy: true })}
+                                              title={t("schedSendNowBtn")}
+                                              aria-label={t("schedSendNowBtn")}
+                                              className="hover-menu rounded p-1 disabled:opacity-45"
+                                              style={{ color: "var(--accent)" }}
+                                            >
+                                              <Send className="h-3 w-3" />
+                                            </button>
+                                          )}
+                                          {canSubDel && (
+                                            <button
+                                              type="button"
+                                              disabled={isSubBusy}
+                                              onClick={() => void runRowAction(sub.id, () => onDelete(sub.id), t("schedDeletedToast"), { expectTruthy: true })}
+                                              title={t("delete")}
+                                              aria-label={t("delete")}
+                                              className="hover-menu rounded p-1 disabled:opacity-45"
+                                              style={{ color: "var(--danger-text)" }}
+                                            >
+                                              <Trash2 className="h-3 w-3" />
+                                            </button>
+                                          )}
+                                        </div>
+                                        {sub.last_error && (
+                                          <p className="truncate text-[10.5px]" style={{ color: "var(--danger-text)" }} title={sub.last_error}>
+                                            {sub.last_error}
+                                          </p>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
                               </div>
                             )}
                           </div>

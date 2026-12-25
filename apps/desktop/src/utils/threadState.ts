@@ -741,7 +741,13 @@ export function getDisplayBodyText(
     t === "chat.ecard" ||
     t === "ecard";
 
-  if (hasAtt && isPhoto && raw === "[Hình ảnh]") return "";
+  if (
+    hasAtt &&
+    isPhoto &&
+    (raw === "[Hình ảnh]" || raw === "[Ảnh GIF]" || raw.toLowerCase() === "[gif]")
+  ) {
+    return "";
+  }
   if (hasAtt && isVideo && raw === "[Video]") return "";
   if (hasAtt && isVoice && raw === "[Tin nhắn thoại]") return "";
 

@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  BookmarkPlus,
   Check,
   CheckCheck,
   CheckSquare,
@@ -15,6 +16,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
 import type { MessageDto, ReactionActorSummary, ThreadKind } from "../types";
 import {
@@ -1258,6 +1260,33 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
                   className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
                 >
                   <Laugh className="h-3.5 w-3.5" /> {memeMenuLabel[lang]}
+                </button>
+              )}
+              {contextTarget.msg.attachment_url && (
+                <button
+                  type="button"
+                  data-testid="album-save-to-meme-library"
+                  onClick={() => {
+                    const m = contextTarget.msg;
+                    setContextTarget(null);
+                    void bridge
+                      .mediaLibrarySaveFromUrl({
+                        url: m.attachment_url!,
+                        kind: "meme",
+                        title: m.attachment_name || "",
+                        source: "chat",
+                        pinned: true,
+                      })
+                      .catch(() => {});
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+                >
+                  <BookmarkPlus className="h-3.5 w-3.5" />{" "}
+                  {lang === "en"
+                    ? "Save to Meme library"
+                    : lang === "ko"
+                      ? "밈 보관함에 저장"
+                      : "Lưu vào kho Meme"}
                 </button>
               )}
               {onTogglePin && (

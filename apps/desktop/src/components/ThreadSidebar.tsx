@@ -12,6 +12,7 @@ import {
 import {
   AlertCircle,
   Archive,
+  ArchiveRestore,
   ArrowLeft,
   BellOff,
   Cake,
@@ -26,7 +27,6 @@ import {
   Pin,
   RefreshCw,
   Search,
-  Sparkles,
   Tag,
   UserCheck,
   UserPlus,
@@ -38,8 +38,6 @@ import { bridge } from "../bridge";
 import { createSearchQueue } from "../utils/searchQueue";
 import { useI18n } from "../i18n";
 import type {
-  AiConfigDto,
-  AiToolApprovalRequest,
   BuiltInRailFolderId,
   ChatFolderDto,
   FolderFilter,
@@ -48,7 +46,6 @@ import type {
   PhoneSyncStatusDto,
   ThreadDto,
 } from "../types";
-import { getAiBackendBadgeLabel } from "../utils/automationHelpers";
 import { formatDisplayNameWithOriginal } from "../utils/contactsHelpers";
 import { resolveClearCategoryTarget } from "../utils/folderCategoryBar";
 import { isThreadCurrentlyMuted } from "../utils/notifyPrefs";
@@ -135,14 +132,9 @@ export interface ThreadSidebarProps {
   setHiddenPinModal: Dispatch<
     SetStateAction<{ mode: HiddenChatPinModalMode; targetThread?: ThreadDto | null } | null>
   >;
-  showTezaAiCard: boolean;
   aiChatOpen: boolean;
   contactsOpen: boolean;
-  aiConfig: AiConfigDto | null;
-  aiIsStreaming: boolean;
-  pendingAiApprovals: AiToolApprovalRequest[];
-  aiUnreadCompletedCount: number;
-  handleOpenAiChat: () => void;
+  onToggleArchive?: (thread: ThreadDto, archived: boolean) => Promise<void> | void;
   selectedId: string | null;
   outboxByThread: OutboxByThread;
   draftsByThread: Record<string, string>;
@@ -228,14 +220,9 @@ export function ThreadSidebar({
   handleLockHiddenChatsAgain,
   setHiddenListUnlocked,
   setHiddenPinModal,
-  showTezaAiCard,
   aiChatOpen,
   contactsOpen,
-  aiConfig,
-  aiIsStreaming,
-  pendingAiApprovals,
-  aiUnreadCompletedCount,
-  handleOpenAiChat,
+  onToggleArchive,
   selectedId,
   outboxByThread,
   draftsByThread,
@@ -265,6 +252,19 @@ export function ThreadSidebar({
 }: ThreadSidebarProps) {
   const [birthdayDismissed, setBirthdayDismissed] = useState(() => isBirthdayBannerDismissedToday());
   const [birthdayExpanded, setBirthdayExpanded] = useState(false);
+  useEffect(() => {
+    const syncMidnight = () => {
+      setBirthdayDismissed(isBirthdayBannerDismissedToday());
+    };
+    const timer = window.setInterval(syncMidnight, 60_000);
+    window.addEventListener("focus", syncMidnight);
+    document.addEventListener("visibilitychange", syncMidnight);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", syncMidnight);
+      document.removeEventListener("visibilitychange", syncMidnight);
+    };
+  }, []);
   const { lang, t } = useI18n();
   const [sidebarMsgHits, setSidebarMsgHits] = useState<SearchPreview[]>([]);
   const [sidebarMsgHitsQuery, setSidebarMsgHitsQuery] = useState("");
@@ -405,6 +405,30 @@ export function ThreadSidebar({
             >
               <Search className="h-4 w-4" />
             </button>
+            {(archivedThreads.length > 0 || folder === "archived") && (
+              <button
+                type="button"
+                data-testid="archived-chats-open-btn-compact"
+                onClick={() => setFolder(folder === "archived" ? "priority" : "archived")}
+                title={`${t("archiveRowTitle")} (${archivedThreads.length})`}
+                aria-label={`${t("archiveRowTitle")} (${archivedThreads.length})`}
+                className="hover-menu relative flex h-9 w-9 items-center justify-center rounded-xl transition"
+                style={{
+                  background: folder === "archived" ? "var(--accent-soft)" : "var(--bg-surface)",
+                  color: folder === "archived" ? "var(--accent)" : "var(--text-secondary)",
+                }}
+              >
+                <Archive className="h-4 w-4" />
+                {folder !== "archived" && archivedUnread > 0 && (
+                  <span
+                    className="absolute right-1 top-1 min-w-[14px] rounded-full px-1 py-0.5 text-center text-[9px] font-bold leading-none"
+                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                  >
+                    {archivedUnread > 99 ? "99+" : archivedUnread}
+                  </span>
+                )}
+              </button>
+            )}
             {!isHiddenListVisible && folder !== "archived" && (
               <ConversationCategoryBar
                 compact
@@ -502,6 +526,28 @@ export function ThreadSidebar({
                     : t("railMessagesLabel")}
               </span>
               <div className="flex shrink-0 items-center gap-1">
+                {(archivedThreads.length > 0 || folder === "archived") && !isHiddenListVisible && (
+                  <button
+                    type="button"
+                    data-testid="archived-chats-open-btn"
+                    onClick={() => setFolder(folder === "archived" ? "priority" : "archived")}
+                    title={`${t("archiveRowTitle")} (${archivedThreads.length})`}
+                    aria-label={`${t("archiveRowTitle")} (${archivedThreads.length})`}
+                    className="hover-menu relative shrink-0 rounded-lg p-1.5 transition"
+                    style={{
+                      background: folder === "archived" ? "var(--accent-soft)" : "var(--bg-surface)",
+                      color: folder === "archived" ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                  >
+                    <Archive className="h-3.5 w-3.5" />
+                    {folder !== "archived" && archivedUnread > 0 && (
+                      <span
+                        className="absolute right-0.5 top-0.5 h-2 w-2 rounded-full"
+                        style={{ background: "var(--accent)" }}
+                      />
+                    )}
+                  </button>
+                )}
                 {hiddenThreads.length > 0 && (
                   <button
                     type="button"
@@ -896,181 +942,6 @@ export function ThreadSidebar({
               </div>
             )}
 
-          {(showTezaAiCard ||
-            pendingAiApprovals.length > 0 ||
-            aiIsStreaming ||
-            aiUnreadCompletedCount > 0) &&
-            (folder === "priority" || folder === "all") &&
-            !filterText.trim() &&
-            (!folderUnreadOnly ||
-              pendingAiApprovals.length > 0 ||
-              aiUnreadCompletedCount > 0) && (
-            layout.mode === "compact" ? (
-              <button
-                type="button"
-                onClick={handleOpenAiChat}
-                title={
-                  pendingAiApprovals.length > 0
-                    ? t("aiRailPendingApprovalTooltip", { count: pendingAiApprovals.length })
-                    : aiIsStreaming && !aiChatOpen
-                      ? t("aiRailBackgroundRunningTooltip")
-                      : aiUnreadCompletedCount > 0 && !aiChatOpen
-                        ? t("aiRailBackgroundDoneTooltip", { count: aiUnreadCompletedCount })
-                        : `Teza AI${
-                            aiConfig?.enabled
-                              ? ` · ${
-                                  aiConfig.backend === "antigravity"
-                                    ? t("aiAgyBackendShortLabel")
-                                    : getAiBackendBadgeLabel({
-                                        backend: aiConfig.backend,
-                                        api_base_url: aiConfig.api_base_url,
-                                      })
-                                }`
-                              : ""
-                          }`
-                }
-                className={`relative mb-1.5 flex w-full items-center justify-center rounded-xl py-2 transition ${
-                  aiChatOpen ? "" : "hover-surface"
-                }`}
-                style={{
-                  background: aiChatOpen ? "var(--bg-active)" : undefined,
-                  color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
-                }}
-              >
-                <div
-                  className="relative flex h-10 w-10 items-center justify-center rounded-full"
-                  style={{
-                    background: aiChatOpen ? "rgba(255,255,255,0.18)" : "var(--accent-soft)",
-                    color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
-                  }}
-                >
-                  {aiIsStreaming && !aiChatOpen && pendingAiApprovals.length === 0 ? (
-                    <Loader2 className="h-5 w-5 animate-spin" />
-                  ) : (
-                    <Sparkles className="h-5 w-5" />
-                  )}
-                  {pendingAiApprovals.length > 0 ? (
-                    <span
-                      className="animate-pulse absolute -right-1 -top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
-                      style={{ background: "#f59e0b", color: "#1c1917" }}
-                    >
-                      {pendingAiApprovals.length > 9 ? "9+" : pendingAiApprovals.length}
-                    </span>
-                  ) : aiUnreadCompletedCount > 0 && !aiChatOpen ? (
-                    <span className="absolute -right-1 -top-1 min-w-[16px] rounded-full bg-emerald-500 px-1 py-0.5 text-center text-[10px] font-bold leading-none text-white">
-                      {aiUnreadCompletedCount > 9 ? "9+" : aiUnreadCompletedCount}
-                    </span>
-                  ) : null}
-                </div>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleOpenAiChat}
-                className={`tf-row mb-1 flex w-full items-center gap-3 rounded-xl px-2.5 text-left transition ${
-                  aiChatOpen ? "" : "hover-surface"
-                }`}
-                style={{
-                  paddingBlock: "var(--row-py)",
-                  background: aiChatOpen ? "var(--bg-active)" : undefined,
-                  color: aiChatOpen ? "var(--text-on-active)" : "var(--text-primary)",
-                }}
-              >
-                <div
-                  className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full"
-                  style={{
-                    background: aiChatOpen ? "rgba(255,255,255,0.18)" : "var(--accent-soft)",
-                    color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
-                  }}
-                >
-                  {aiIsStreaming && !aiChatOpen && pendingAiApprovals.length === 0 ? (
-                    <Loader2 className="h-5 w-5 animate-spin" />
-                  ) : (
-                    <Sparkles className="h-5 w-5" />
-                  )}
-                  {pendingAiApprovals.length > 0 ? (
-                    <span
-                      className="animate-pulse absolute -right-1 -top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
-                      style={{ background: "#f59e0b", color: "#1c1917" }}
-                    >
-                      {pendingAiApprovals.length > 9 ? "9+" : pendingAiApprovals.length}
-                    </span>
-                  ) : aiUnreadCompletedCount > 0 && !aiChatOpen ? (
-                    <span className="absolute -right-1 -top-1 min-w-[16px] rounded-full bg-emerald-500 px-1 py-0.5 text-center text-[10px] font-bold leading-none text-white">
-                      {aiUnreadCompletedCount > 9 ? "9+" : aiUnreadCompletedCount}
-                    </span>
-                  ) : null}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className="list-title-text truncate font-semibold"
-                      style={{
-                        color: aiChatOpen ? "var(--text-on-active)" : "var(--list-title)",
-                      }}
-                    >
-                      Teza AI
-                    </span>
-                    <span
-                      className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
-                        pendingAiApprovals.length > 0 || (aiIsStreaming && !aiChatOpen)
-                          ? "animate-pulse"
-                          : ""
-                      }`}
-                      style={
-                        pendingAiApprovals.length > 0
-                          ? { background: "#f59e0b", color: "#1c1917" }
-                          : aiIsStreaming && !aiChatOpen
-                            ? { background: "var(--accent)", color: "var(--text-on-accent)" }
-                            : aiUnreadCompletedCount > 0 && !aiChatOpen
-                              ? { background: "#10b981", color: "#ffffff" }
-                              : {
-                                  background: aiChatOpen ? "rgba(255,255,255,0.2)" : "var(--accent-soft)",
-                                  color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
-                                }
-                      }
-                    >
-                      {pendingAiApprovals.length > 0
-                        ? t("aiMcpPendingApprovalsBadge", { count: pendingAiApprovals.length })
-                        : aiIsStreaming && !aiChatOpen
-                          ? t("aiBackgroundRunningShort")
-                          : aiUnreadCompletedCount > 0 && !aiChatOpen
-                            ? t("aiBackgroundDoneShort")
-                            : aiConfig?.enabled
-                              ? aiConfig.backend === "antigravity"
-                                ? t("aiAgyBackendShortLabel")
-                                : getAiBackendBadgeLabel({
-                                    backend: aiConfig.backend,
-                                    api_base_url: aiConfig.api_base_url,
-                                  })
-                              : "AI"}
-                    </span>
-                  </div>
-                  <div
-                    className="mt-0.5 truncate text-[12.5px]"
-                    style={{
-                      color: aiChatOpen
-                        ? "var(--text-secondary-on-active)"
-                        : "var(--text-secondary)",
-                    }}
-                  >
-                    {aiIsStreaming && !aiChatOpen
-                      ? t("aiRailBackgroundRunningTooltip")
-                      : aiUnreadCompletedCount > 0 && !aiChatOpen
-                        ? t("aiRailBackgroundDoneTooltip", { count: aiUnreadCompletedCount })
-                        : aiConfig?.enabled
-                          ? aiConfig.model && aiConfig.model !== "default"
-                            ? aiConfig.model.includes("/")
-                              ? aiConfig.model.slice(aiConfig.model.lastIndexOf("/") + 1)
-                              : aiConfig.model
-                            : t("navAiAssistantMenu")
-                          : "Antigravity · ZeroClaw · Groq · Grok"}
-                  </div>
-                </div>
-              </button>
-            )
-          )}
-
           {showBirthdayReminders &&
             !birthdayDismissed &&
             birthdaySummary &&
@@ -1119,38 +990,56 @@ export function ThreadSidebar({
                 </div>
                 {birthdaySummary.today.length > 0 && (onGreetBirthday || onScheduleBirthday) && (
                   <div className="mt-1.5 flex flex-wrap gap-1.5">
-                    {birthdaySummary.today.slice(0, 2).map((item) => (
-                      <div key={item.thread.id} className="flex items-center gap-1">
-                        {onGreetBirthday && (
-                          <button
-                            type="button"
-                            onClick={() => onGreetBirthday(item.thread, "card")}
-                            className="rounded-lg px-2 py-0.5 text-[11px] font-semibold"
-                            style={{ background: "var(--accent)", color: "var(--text-on-accent-strong)" }}
-                          >
-                            {lang === "en"
-                              ? `Send card`
-                              : lang === "ko"
-                                ? `카드 보내기`
-                                : `Gửi thiệp (${item.thread.title.split(" ").slice(-1)[0]})`}
-                          </button>
-                        )}
-                        {onGreetBirthday && (
-                          <button
-                            type="button"
-                            onClick={() => onGreetBirthday(item.thread, "message")}
-                            className="rounded-lg px-2 py-0.5 text-[11px] font-medium"
-                            style={{
-                              background: "var(--bg-surface)",
-                              color: "var(--accent)",
-                              border: "1px solid var(--border-subtle)",
-                            }}
-                          >
-                            {lang === "en" ? "AI wish" : lang === "ko" ? "AI 축하" : "Lời chúc AI"}
-                          </button>
-                        )}
-                      </div>
-                    ))}
+                    {(birthdayExpanded ? birthdaySummary.today : birthdaySummary.today.slice(0, 2)).map((item) => {
+                      const shortName = item.thread.title.trim().split(/\s+/).slice(-1)[0] || item.thread.title;
+                      const showName = birthdaySummary.today.length > 1;
+                      return (
+                        <div key={item.thread.id} className="flex items-center gap-1">
+                          {onGreetBirthday && (
+                            <button
+                              type="button"
+                              onClick={() => onGreetBirthday(item.thread, "card")}
+                              className="rounded-lg px-2 py-0.5 text-[11px] font-semibold"
+                              style={{ background: "var(--accent)", color: "var(--text-on-accent-strong)" }}
+                            >
+                              {lang === "en"
+                                ? showName ? `Card (${shortName})` : "Send card"
+                                : lang === "ko"
+                                  ? showName ? `카드 (${shortName})` : "카드 보내기"
+                                  : `Gửi thiệp (${shortName})`}
+                            </button>
+                          )}
+                          {onGreetBirthday && (
+                            <button
+                              type="button"
+                              onClick={() => onGreetBirthday(item.thread, "message")}
+                              className="rounded-lg px-2 py-0.5 text-[11px] font-medium"
+                              style={{
+                                background: "var(--bg-surface)",
+                                color: "var(--accent)",
+                                border: "1px solid var(--border-subtle)",
+                              }}
+                            >
+                              {lang === "en"
+                                ? showName ? `AI (${shortName})` : "AI wish"
+                                : lang === "ko"
+                                  ? showName ? `AI (${shortName})` : "AI 축하"
+                                  : "Lời chúc AI"}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {!birthdayExpanded && birthdaySummary.today.length > 2 && (
+                      <button
+                        type="button"
+                        onClick={() => setBirthdayExpanded(true)}
+                        className="rounded-lg px-2 py-0.5 text-[11px] font-semibold hover:underline"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        +{birthdaySummary.today.length - 2}
+                      </button>
+                    )}
                   </div>
                 )}
                 {birthdayExpanded && birthdaySummary.upcoming.length > 0 && (
@@ -1185,77 +1074,6 @@ export function ThreadSidebar({
                 )}
               </div>
             )}
-
-          {(folder === "priority" || folder === "all") &&
-            !filterText.trim() &&
-            !folderUnreadOnly &&
-            archivedThreads.length > 0 && (
-            layout.mode === "compact" ? (
-              <button
-                type="button"
-                onClick={() => setFolder("archived")}
-                title={`${t("archiveRowTitle")} (${archivedThreads.length})`}
-                className="hover-surface relative mb-1.5 flex w-full items-center justify-center rounded-xl py-2.5 transition"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                <Archive className="h-5 w-5" />
-                {archivedUnread > 0 && (
-                  <span
-                    className="absolute right-2 top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
-                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                  >
-                    {archivedUnread > 99 ? "99+" : archivedUnread}
-                  </span>
-                )}
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setFolder("archived")}
-                className="hover-surface mb-1 flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition"
-              >
-                <div
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full"
-                  style={{
-                    background: "var(--bg-surface)",
-                    color: "var(--accent)",
-                    border: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <Archive className="h-5 w-5" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[14.5px] font-semibold">
-                      {t("archiveRowTitle")}
-                    </span>
-                    <span className="shrink-0 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                      {archivedThreads.length}
-                    </span>
-                  </div>
-                  <div className="mt-0.5 flex items-center justify-between gap-2">
-                    <span
-                      className="truncate text-[12.5px]"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      {archivedThreads
-                        .slice(0, 3)
-                        .map((t) => t.title)
-                        .join(", ")}
-                    </span>
-                    {archivedUnread > 0 && (
-                      <span
-                        className="shrink-0 rounded-full px-1.5 py-0.5 text-[10.5px] font-bold leading-none"
-                        style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                      >
-                        {archivedUnread > 99 ? "99+" : archivedUnread}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </button>
-            )
-          )}
 
           {visibleThreads.length === 0 && sidebarMutualGroups.length === 0 ? (
             isSidebarMessageSearchActive &&
@@ -1376,8 +1194,8 @@ export function ThreadSidebar({
                       setFolderMenu(null);
                       setThreadMenu({ thread, x: e.clientX, y: e.clientY });
                     }}
-                    className={`mb-1 flex w-full items-center justify-center rounded-xl py-2 transition ${
-                      active ? "" : unread ? "unread-thread-row" : "hover-surface"
+                    className={`mb-1.5 flex w-full items-center justify-center rounded-xl py-2 transition ${
+                      active ? "" : "hover-surface"
                     }`}
                     style={{
                       background: active ? "var(--bg-active)" : undefined,
@@ -1451,8 +1269,8 @@ export function ThreadSidebar({
                     setFolderMenu(null);
                     setThreadMenu({ thread, x: e.clientX, y: e.clientY });
                   }}
-                  className={`tf-row thread-row-perf relative mb-0.5 flex w-full cursor-pointer items-center gap-3 rounded-xl px-2.5 text-left ${
-                    active ? "" : unread ? "unread-thread-row" : "hover-surface"
+                  className={`thread-row-perf relative mb-1.5 flex w-full cursor-pointer items-center gap-3 rounded-xl px-2.5 text-left transition-colors ${
+                    active ? "" : "hover-surface"
                   }`}
                   style={{
                     paddingBlock: "var(--row-py)",
@@ -1460,15 +1278,6 @@ export function ThreadSidebar({
                     color: active ? "var(--text-on-active)" : "var(--text-primary)",
                   }}
                 >
-                  {unread && !active && (
-                    <span
-                      aria-hidden="true"
-                      className="pointer-events-none absolute bottom-2 left-0.5 top-2 w-[3px] rounded-full"
-                      style={{
-                        background: threadMuted ? "var(--text-secondary)" : "var(--unread-row-bar)",
-                      }}
-                    />
-                  )}
                   {thread.kind === "direct" && !isLockedHiddenRow ? (
                     <button
                       type="button"
@@ -1688,7 +1497,7 @@ export function ThreadSidebar({
                                 : typingLabel
                                   ? "font-medium italic"
                                   : unread
-                                    ? "font-semibold"
+                                    ? "font-medium"
                                     : ""
                             }`}
                             style={{
@@ -1699,7 +1508,7 @@ export function ThreadSidebar({
                                 : active
                                   ? "var(--text-secondary-on-active)"
                                   : unread
-                                    ? "var(--unread-title)"
+                                    ? "var(--text-primary)"
                                     : "var(--text-secondary)",
                             }}
                           >
@@ -1767,6 +1576,25 @@ export function ThreadSidebar({
                       </div>
                     </div>
                   </button>
+                  {folder === "archived" && thread.is_archived && onToggleArchive && (
+                    <button
+                      type="button"
+                      data-testid={`unarchive-row-${thread.id}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onToggleArchive(thread, false);
+                      }}
+                      title={t("unarchiveThread")}
+                      aria-label={t("unarchiveThread")}
+                      className="hover-menu shrink-0 rounded-lg p-1.5 transition"
+                      style={{
+                        background: active ? "rgba(255,255,255,0.16)" : "var(--bg-surface)",
+                        color: active ? "var(--text-on-active)" : "var(--accent)",
+                      }}
+                    >
+                      <ArchiveRestore className="h-4 w-4" />
+                    </button>
+                  )}
                 </div>
               );
             })}

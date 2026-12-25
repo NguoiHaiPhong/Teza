@@ -1250,7 +1250,7 @@ pub(crate) fn apply_ws_recalled_action(
         .unwrap_or_else(|| msg_id.to_string());
     let (updated_msg, threads_touched, gdrive_touched) = if let Some(ref mid) = matched_id {
         let updated = store.get_message(&canonical_tid, mid).ok().flatten();
-        (updated, !keep_rec, true)
+        (updated, true, true)
     } else {
         (None, false, false)
     };
@@ -2393,10 +2393,7 @@ pub(crate) async fn restart_ws_worker(
                             }
                             if already_in_store {
                                 let emitted = if msg.is_recalled && transitioned_to_recalled {
-                                    let keep_rec = store.get_keep_recalled_messages();
-                                    if !keep_rec {
-                                        threads_touched = true;
-                                    }
+                                    threads_touched = true;
                                     store
                                         .mark_recalled(&msg.thread_id, &msg.msg_id)
                                         .ok()
@@ -2574,6 +2571,27 @@ pub(crate) async fn restart_ws_worker(
                                 let _ = app.emit("core://message-new", emitted);
                             } else {
                                 let _ = app.emit("core://message-new", &msg);
+                            }
+                            if is_live_flag.unwrap_or(false)
+                                && !already_in_store
+                                && !msg.is_recalled
+                                && msg.ttl_ms <= 0
+                                && crate::commands::media_library::is_gif_message(&msg)
+                            {
+                                let is_hidden = store
+                                    .list_threads(zalo_core::chat::FolderFilter::All)
+                                    .ok()
+                                    .and_then(|ths| {
+                                        ths.into_iter()
+                                            .find(|t| t.id == msg.thread_id)
+                                            .map(|t| t.is_hidden)
+                                    })
+                                    .unwrap_or(false);
+                                crate::commands::media_library::spawn_autosave_chat_gif(
+                                    &app,
+                                    &msg,
+                                    is_hidden,
+                                );
                             }
                             if !missing_uids.is_empty()
                                 && missing_uids.iter().any(|u| u == &msg.sender_id)
@@ -4043,6 +4061,28 @@ mod tests {
         assert_eq!(missing.canonical_mid, "srv-unknown");
         assert!(missing.updated_msg.is_none());
         assert!(!missing.gdrive_touched);
+
+        store.set_keep_recalled_messages(true).unwrap();
+        store
+            .upsert_message(&make_msg(
+                "t-rec",
+                "srv-9002",
+                Some("1796000020001"),
+                "Tin giữ lại",
+                1_796_000_020_000,
+            ))
+            .unwrap();
+        let kept_res = apply_ws_recalled_action(
+            &store,
+            "t-rec",
+            "1796000020001",
+            Some("1796000020001"),
+        );
+        assert!(kept_res.threads_touched);
+        assert!(kept_res.gdrive_touched);
+        let kept_updated = kept_res.updated_msg.expect("recalled row should be returned");
+        assert!(kept_updated.is_recalled);
+        assert_eq!(kept_updated.text, "Tin giữ lại");
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

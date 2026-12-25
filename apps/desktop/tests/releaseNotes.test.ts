@@ -159,10 +159,14 @@ test("parseChangelogVersions parses real CHANGELOG.md and filters accent-insensi
   const pkgVersion = (JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version: string }).version;
   const raw = fs.readFileSync(changelogPath, "utf8");
   const entries = parseChangelogVersions(raw);
-  assert.ok(entries.length >= 22, `expected >= 22 releases, got ${entries.length}`);
+  assert.ok(entries.length >= 23, `expected >= 23 releases, got ${entries.length}`);
   assert.equal(entries[0].version, pkgVersion);
   assert.match(entries[0].date ?? "", /^\d{4}-\d{2}-\d{2}$/);
   assert.ok(entries[0].body.includes("Meme Studio"));
+
+  const v47 = findChangelogVersion(entries, "0.14.47");
+  assert.ok(v47);
+  assert.ok(v47.body.includes("Meme Studio"));
 
   const v46 = findChangelogVersion(entries, "0.14.46");
   assert.ok(v46);

@@ -1894,7 +1894,7 @@ export const ko: Record<TranslationKey, string> = {
   urgencyNormal: "보통",
   urgencyImportant: "중요",
   urgencyUrgent: "긴급",
-  urgencyPickerTitle: "메시지 중요도 표시",
+  urgencyPickerTitle: "우선순위",
   linkPreviewLoading: "링크 미리보기 불러오는 중...",
   linkPreviewDismiss: "링크 미리보기 숨기기",
   typingSingle: "{name}님이 입력 중...",

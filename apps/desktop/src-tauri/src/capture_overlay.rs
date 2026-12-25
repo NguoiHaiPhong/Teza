@@ -517,8 +517,16 @@ impl CaptureOverlayController {
     }
 }
 
-fn is_capture_hideable_window(label: &str) -> bool {
+fn is_capture_origin_window(label: &str) -> bool {
     label == "main" || label.starts_with("chat-popout-")
+}
+
+fn is_capture_hideable_window(label: &str) -> bool {
+    label != CAPTURE_OVERLAY_LABEL
+}
+
+fn is_capture_restorable_window(label: &str) -> bool {
+    is_capture_hideable_window(label) && label != crate::notify_popup::NOTIFY_WINDOW_LABEL
 }
 
 fn build_overlay_webview_window(app: &AppHandle) -> Result<WebviewWindow, String> {
@@ -574,6 +582,18 @@ fn build_overlay_webview_window(app: &AppHandle) -> Result<WebviewWindow, String
 }
 
 fn collect_window_hwnd_usize(win: &WebviewWindow) -> Option<usize> {
+    #[cfg(target_os = "windows")]
+    {
+        win.hwnd().ok().map(|h| h.0 as usize)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+        None
+    }
+}
+
+fn collect_raw_window_hwnd_usize(win: &tauri::Window) -> Option<usize> {
     #[cfg(target_os = "windows")]
     {
         win.hwnd().ok().map(|h| h.0 as usize)
@@ -692,9 +712,19 @@ async fn start_capture_session_inner(
         .unwrap_or(false);
 
     let mut hidden_window_labels: Vec<String> = Vec::new();
+    let mut hidden_hwnds: Vec<usize> = Vec::new();
     let mut exclude_hwnds: Vec<usize> = Vec::new();
-    if let Some(ov_hwnd) = collect_window_hwnd_usize(&overlay_win) {
-        exclude_hwnds.push(ov_hwnd);
+    let ov_hwnd = collect_window_hwnd_usize(&overlay_win);
+    if let Some(h) = ov_hwnd {
+        exclude_hwnds.push(h);
+    }
+    if overlay_win.is_visible().unwrap_or(false) {
+        screenshot::set_window_dwm_transitions_disabled(ov_hwnd, true);
+        if overlay_win.hide().is_ok() {
+            if let Some(h) = ov_hwnd {
+                hidden_hwnds.push(h);
+            }
+        }
     }
 
     if hide_window {
@@ -703,16 +733,45 @@ async fn start_capture_session_inner(
             if is_capture_hideable_window(&label)
                 && win.is_visible().unwrap_or(false)
                 && !win.is_minimized().unwrap_or(false)
-                && win.hide().is_ok()
             {
-                hidden_window_labels.push(label);
+                let hwnd = collect_raw_window_hwnd_usize(&win);
+                screenshot::set_window_dwm_transitions_disabled(hwnd, true);
+                if win.hide().is_ok() {
+                    if let Some(h) = hwnd {
+                        exclude_hwnds.push(h);
+                        hidden_hwnds.push(h);
+                    }
+                    if is_capture_restorable_window(&label) {
+                        hidden_window_labels.push(label);
+                    }
+                } else {
+                    screenshot::set_window_dwm_transitions_disabled(hwnd, false);
+                }
             }
         }
-        if !hidden_window_labels.is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if !hidden_hwnds.is_empty() {
+            let wait_hwnds = hidden_hwnds.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                screenshot::wait_for_windows_hidden(&wait_hwnds, 400);
+            })
+            .await;
+            for h in &hidden_hwnds {
+                screenshot::set_window_dwm_transitions_disabled(Some(*h), false);
+            }
         }
     } else {
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        if !hidden_hwnds.is_empty() {
+            let wait_hwnds = hidden_hwnds.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                screenshot::wait_for_windows_hidden(&wait_hwnds, 400);
+            })
+            .await;
+            for h in &hidden_hwnds {
+                screenshot::set_window_dwm_transitions_disabled(Some(*h), false);
+            }
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        }
     }
 
     let capture_dir = state.paths.root.join("tmp_captures");
@@ -857,7 +916,7 @@ pub(crate) async fn capture_set_active_chat(
     state: State<'_, AppState>,
     context: CaptureChatContext,
 ) -> Result<(), String> {
-    if !is_capture_hideable_window(window.label()) || !window.is_focused().unwrap_or(false) {
+    if !is_capture_origin_window(window.label()) || !window.is_focused().unwrap_or(false) {
         return Ok(());
     }
     let mut active = state
@@ -881,7 +940,7 @@ pub(crate) async fn capture_overlay_start(
     hide_window: Option<bool>,
     context: CaptureChatContext,
 ) -> Result<Option<DesktopCaptureSessionDto>, String> {
-    if !is_capture_hideable_window(window.label()) {
+    if !is_capture_origin_window(window.label()) {
         return Err("Cửa sổ chụp không hợp lệ".into());
     }
     let origin = CaptureOrigin {
@@ -1700,5 +1759,29 @@ mod capture_routing_tests {
             .claim("cap_1", "main", "main-instance", 7, Some("me"))
             .unwrap();
         assert!(event.target.target_thread_id.is_none() && event.target.root_msg_id.is_none());
+    }
+
+    #[test]
+    fn capture_window_predicates_hide_all_teza_windows_and_skip_notify_restore() {
+        assert!(is_capture_origin_window("main"));
+        assert!(is_capture_origin_window("chat-popout-1"));
+        assert!(!is_capture_origin_window("media-viewer"));
+        assert!(!is_capture_origin_window("teza-pin-1"));
+        assert!(!is_capture_origin_window(crate::notify_popup::NOTIFY_WINDOW_LABEL));
+        assert!(!is_capture_origin_window(CAPTURE_OVERLAY_LABEL));
+
+        assert!(is_capture_hideable_window("main"));
+        assert!(is_capture_hideable_window("chat-popout-1"));
+        assert!(is_capture_hideable_window("media-viewer"));
+        assert!(is_capture_hideable_window("teza-pin-1"));
+        assert!(is_capture_hideable_window(crate::notify_popup::NOTIFY_WINDOW_LABEL));
+        assert!(!is_capture_hideable_window(CAPTURE_OVERLAY_LABEL));
+
+        assert!(is_capture_restorable_window("main"));
+        assert!(is_capture_restorable_window("chat-popout-1"));
+        assert!(is_capture_restorable_window("media-viewer"));
+        assert!(is_capture_restorable_window("teza-pin-1"));
+        assert!(!is_capture_restorable_window(crate::notify_popup::NOTIFY_WINDOW_LABEL));
+        assert!(!is_capture_restorable_window(CAPTURE_OVERLAY_LABEL));
     }
 }

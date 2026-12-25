@@ -139,43 +139,74 @@ export function drawCardFrame(
     return;
   }
   const scale = width / 960;
-  const grad = ctx.createLinearGradient(0, 0, width, height);
-  if (tpl === "birthday_gold") {
-    grad.addColorStop(0, "#171c3a");
-    grad.addColorStop(0.5, "#3a1f4a");
-    grad.addColorStop(1, "#6b3e19");
-  } else if (tpl === "birthday_pastel") {
-    grad.addColorStop(0, "#fff1f5");
-    grad.addColorStop(0.52, "#fce7f3");
-    grad.addColorStop(1, "#e0f2fe");
-  } else if (tpl === "celebration_fireworks") {
-    grad.addColorStop(0, "#0b1120");
-    grad.addColorStop(0.5, "#1e1b4b");
-    grad.addColorStop(1, "#0f172a");
-  } else if (tpl === "minimal_elegant") {
-    grad.addColorStop(0, "#fdfcfb");
-    grad.addColorStop(1, "#e7e5e4");
+  const hasAiBg = Boolean(spec.backgroundImage);
+  if (spec.backgroundImage) {
+    const img = spec.backgroundImage;
+    const imgRatio = img.width / Math.max(1, img.height);
+    const canvasRatio = width / Math.max(1, height);
+    let drawW = width;
+    let drawH = height;
+    let drawX = 0;
+    let drawY = 0;
+    if (imgRatio > canvasRatio) {
+      drawW = height * imgRatio;
+      drawX = (width - drawW) / 2;
+    } else {
+      drawH = width / imgRatio;
+      drawY = (height - drawH) / 2;
+    }
+    ctx.drawImage(img, drawX, drawY, drawW, drawH);
+    if (!spec.artOnly) {
+      const scrim = ctx.createRadialGradient(
+        width * 0.5, height * 0.5, Math.min(width, height) * 0.1,
+        width * 0.5, height * 0.5, Math.max(width, height) * 0.65,
+      );
+      scrim.addColorStop(0, "rgba(10, 14, 24, 0.58)");
+      scrim.addColorStop(1, "rgba(10, 14, 24, 0.34)");
+      ctx.fillStyle = scrim;
+      ctx.fillRect(0, 0, width, height);
+    }
   } else {
-    grad.addColorStop(0, "#ecfdf5");
-    grad.addColorStop(0.55, "#d1fae5");
-    grad.addColorStop(1, "#e0f2fe");
+    const grad = ctx.createLinearGradient(0, 0, width, height);
+    if (tpl === "birthday_gold") {
+      grad.addColorStop(0, "#171c3a");
+      grad.addColorStop(0.5, "#3a1f4a");
+      grad.addColorStop(1, "#6b3e19");
+    } else if (tpl === "birthday_pastel") {
+      grad.addColorStop(0, "#fff1f5");
+      grad.addColorStop(0.52, "#fce7f3");
+      grad.addColorStop(1, "#e0f2fe");
+    } else if (tpl === "celebration_fireworks") {
+      grad.addColorStop(0, "#0b1120");
+      grad.addColorStop(0.5, "#1e1b4b");
+      grad.addColorStop(1, "#0f172a");
+    } else if (tpl === "minimal_elegant") {
+      grad.addColorStop(0, "#fdfcfb");
+      grad.addColorStop(1, "#e7e5e4");
+    } else {
+      grad.addColorStop(0, "#ecfdf5");
+      grad.addColorStop(0.55, "#d1fae5");
+      grad.addColorStop(1, "#e0f2fe");
+    }
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, width, height);
   }
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, width, height);
 
-  const isDark = tpl === "birthday_gold" || tpl === "celebration_fireworks";
+  const isDark = hasAiBg || tpl === "birthday_gold" || tpl === "celebration_fireworks";
   const primaryText = isDark ? "#fffbeb" : "#0f172a";
-  const secondaryText = isDark ? "rgba(255,251,235,0.84)" : "#334155";
+  const secondaryText = isDark ? "rgba(255,251,235,0.88)" : "#334155";
   const accentColor =
-    tpl === "birthday_gold"
-      ? "#facc15"
-      : tpl === "celebration_fireworks"
-        ? "#38bdf8"
-        : tpl === "birthday_pastel"
-          ? "#be185d"
-          : tpl === "nature_fresh"
-            ? "#047857"
-            : "#0f766e";
+    hasAiBg
+      ? "#fde047"
+      : tpl === "birthday_gold"
+        ? "#facc15"
+        : tpl === "celebration_fireworks"
+          ? "#38bdf8"
+          : tpl === "birthday_pastel"
+            ? "#be185d"
+            : tpl === "nature_fresh"
+              ? "#047857"
+              : "#0f766e";
 
   if (tpl === "birthday_gold" || tpl === "birthday_pastel") {
     const confettiColors = isDark
@@ -241,9 +272,18 @@ export function drawCardFrame(
     }
   }
 
+  if (hasAiBg && spec.artOnly) {
+    ctx.restore();
+    return;
+  }
+
   const pad = 42 * scale;
   drawRoundedBorder(ctx, pad, pad, width - pad * 2, height - pad * 2, 26 * scale);
-  ctx.fillStyle = isDark ? "rgba(15, 23, 42, 0.24)" : "rgba(255, 255, 255, 0.76)";
+  ctx.fillStyle = hasAiBg
+    ? "rgba(10, 14, 24, 0.32)"
+    : isDark
+      ? "rgba(15, 23, 42, 0.24)"
+      : "rgba(255, 255, 255, 0.76)";
   ctx.fill();
   ctx.lineWidth = 2.5 * scale;
   ctx.strokeStyle = isDark ? "rgba(253, 224, 71, 0.65)" : accentColor;
@@ -259,11 +299,17 @@ export function drawCardFrame(
     ctx.scale(scale, height / 640);
     ctx.textAlign = "center";
     ctx.textBaseline = "alphabetic";
+    if (hasAiBg) {
+      ctx.shadowColor = "rgba(0, 0, 0, 0.65)";
+      ctx.shadowBlur = 10;
+      ctx.shadowOffsetY = 2;
+    }
     for (const row of layout.rows) {
       ctx.fillStyle = row.role === "headline" ? accentColor : row.role === "footer" ? secondaryText : primaryText;
       ctx.font = row.font;
       ctx.fillText(row.text, 480, row.baseline);
     }
+    ctx.shadowColor = "transparent";
   }
   ctx.restore();
 }

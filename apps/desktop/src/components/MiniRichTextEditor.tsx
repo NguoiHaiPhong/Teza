@@ -15,6 +15,7 @@ import type { TextStyleSpanDto } from "../types";
 import {
   RICH_TEXT_COLORS,
   RICH_TEXT_FONT_SIZES,
+  adjustStyleSpansForEdit,
   sanitizeTextStyleSpans,
   setColorOnRange,
   setFontSizeOnRange,
@@ -110,8 +111,8 @@ export function MiniRichTextEditor({
       onChange(nextText, []);
       return;
     }
-    const clamped = sanitizeTextStyleSpans(nextText, safeStyles);
-    onChange(nextText, clamped);
+    const adjusted = adjustStyleSpansForEdit(value, nextText, safeStyles);
+    onChange(nextText, sanitizeTextStyleSpans(nextText, adjusted));
   };
 
   const handleInsertRecipientToken = () => {
@@ -120,7 +121,8 @@ export function MiniRichTextEditor({
     const start = el?.selectionStart ?? value.length;
     const end = el?.selectionEnd ?? start;
     const nextText = `${value.slice(0, start)}${token}${value.slice(end)}`;
-    onChange(nextText, sanitizeTextStyleSpans(nextText, safeStyles));
+    const adjusted = adjustStyleSpansForEdit(value, nextText, safeStyles);
+    onChange(nextText, sanitizeTextStyleSpans(nextText, adjusted));
     requestAnimationFrame(() => {
       if (el) {
         el.focus();

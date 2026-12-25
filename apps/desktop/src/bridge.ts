@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { getCachedMediaProtocolToken } from "./utils/mediaCache.ts";
+import { resolveLocalQuoteTarget, type QuoteJumpHint } from "./utils/quoteJump.ts";
 import { typingEnabled } from "./utils/typingPrefs.ts";
 import type { CoreDeltaEnvelope } from "./stores/chatStore";
 import {
@@ -77,6 +79,10 @@ import type {
   GDriveStorageOverviewDto,
   GDriveThreadUsageDto,
   GifItem,
+  KlipyMediaItem,
+  KlipyStatusDto,
+  MediaLibraryStatsDto,
+  SavedMediaItemDto,
   GroupActionResultDto,
   GroupBlockedMemberDto,
   GroupBlockedMembersListDto,
@@ -2368,11 +2374,21 @@ export const bridge = {
       has_newer: Boolean(res.has_newer),
     };
   },
-  async getMessageById(threadId: string, msgId: string): Promise<MessageDto | null> {
+  async getMessageById(
+    threadId: string,
+    msgId: string,
+    hint?: QuoteJumpHint,
+  ): Promise<MessageDto | null> {
     if (!isTauri()) {
-      return (DEMO_MESSAGES[threadId] ?? []).find((m) => m.msg_id === msgId) ?? null;
+      return resolveLocalQuoteTarget(DEMO_MESSAGES[threadId] ?? [], msgId, hint);
     }
-    return invoke<MessageDto | null>("message_get_by_id", { threadId, msgId });
+    return invoke<MessageDto | null>("message_get_by_id", {
+      threadId,
+      msgId,
+      cliMsgId: hint?.cliMsgId ?? null,
+      thumbUrl: hint?.thumbUrl ?? null,
+      beforeTs: hint?.replyTs ?? null,
+    });
   },
   async sendText(
     threadId: string,
@@ -3408,6 +3424,9 @@ export const bridge = {
       caption,
       attempt,
       clientId: clientId ?? null,
+      width: gif.width ?? 0,
+      height: gif.height ?? 0,
+      previewUrl: gif.preview_url ?? "",
     });
   },
   async sendContactCard(
@@ -6766,9 +6785,12 @@ export const bridge = {
       !(params.mode === "create" && params.memePhoto === undefined || params.mode === "edit" && params.memePhoto?.consent === true)) {
       throw new Error("MEME_IMAGE_INPUT");
     }
-    const { instruction, mode, expectedBackend, expectedModel, memeRequestId, memePhoto } = params;
+    const { instruction, mode, expectedBackend, expectedModel, memeRequestId, memePhoto, aspectRatio, stylePreset, purpose } = params;
     return invoke<ArrayBuffer>("ai_generate_meme_image", {
       instruction, mode, expectedBackend, expectedModel, memeRequestId,
+      aspectRatio: aspectRatio ?? null,
+      stylePreset: stylePreset ?? null,
+      purpose: purpose ?? null,
       ...(memePhoto && { memePhoto: {
         width: memePhoto.width, height: memePhoto.height, rgbaBase64: memePhoto.rgbaBase64, consent: true,
       } }),
@@ -9880,5 +9902,149 @@ export const bridge = {
     return listen<P2pDownloadProgressDto>("core://p2p-download-progress", (event) => {
       cb(event.payload);
     });
+  },
+
+  buildMediaLibraryUrl(id: string, tokenOverride?: string): string {
+    const token = (tokenOverride ?? getCachedMediaProtocolToken() ?? "").trim();
+    if (!token) return "";
+    const host =
+      typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent)
+        ? "http://teza-media.localhost"
+        : "teza-media://localhost";
+    return `${host}/library?id=${encodeURIComponent(id)}&t=${encodeURIComponent(token)}`;
+  },
+
+  async mediaLibraryList(opts?: {
+    kind?: string;
+    pinnedOnly?: boolean;
+    query?: string;
+    limit?: number;
+  }): Promise<SavedMediaItemDto[]> {
+    if (!isTauri()) return [];
+    return invoke<SavedMediaItemDto[]>("media_library_list", {
+      kind: opts?.kind ?? null,
+      pinnedOnly: opts?.pinnedOnly ?? false,
+      query: opts?.query ?? "",
+      limit: opts?.limit ?? 200,
+    });
+  },
+
+  async mediaLibraryStats(): Promise<MediaLibraryStatsDto | null> {
+    if (!isTauri()) return null;
+    return invoke<MediaLibraryStatsDto>("media_library_stats");
+  },
+
+  async mediaLibrarySaveFromUrl(input: {
+    url: string;
+    kind?: string;
+    title?: string;
+    tags?: string;
+    source?: string;
+    pinned?: boolean;
+    width?: number;
+    height?: number;
+  }): Promise<SavedMediaItemDto> {
+    return invoke<SavedMediaItemDto>("media_library_save_from_url", {
+      url: input.url,
+      kind: input.kind ?? "gif",
+      title: input.title ?? "",
+      tags: input.tags ?? "",
+      source: input.source ?? "klipy",
+      pinned: input.pinned ?? false,
+      width: input.width ?? 0,
+      height: input.height ?? 0,
+    });
+  },
+
+  async mediaLibrarySaveFromBytes(input: {
+    base64Data: string;
+    kind?: string;
+    title?: string;
+    tags?: string;
+    source?: string;
+    pinned?: boolean;
+    width?: number;
+    height?: number;
+  }): Promise<SavedMediaItemDto> {
+    return invoke<SavedMediaItemDto>("media_library_save_from_bytes", {
+      base64Data: input.base64Data,
+      kind: input.kind ?? "meme",
+      title: input.title ?? "",
+      tags: input.tags ?? "",
+      source: input.source ?? "upload",
+      pinned: input.pinned ?? false,
+      width: input.width ?? 0,
+      height: input.height ?? 0,
+    });
+  },
+
+  async mediaLibraryTogglePin(id: string, pinned: boolean): Promise<boolean> {
+    if (!isTauri()) return false;
+    return invoke<boolean>("media_library_toggle_pin", { id, pinned });
+  },
+
+  async mediaLibraryUpdateMeta(id: string, title: string, tags: string): Promise<boolean> {
+    if (!isTauri()) return false;
+    return invoke<boolean>("media_library_update_meta", { id, title, tags });
+  },
+
+  async mediaLibraryDelete(id: string): Promise<boolean> {
+    if (!isTauri()) return false;
+    return invoke<boolean>("media_library_delete", { id });
+  },
+
+  async mediaLibraryClearUnpinned(): Promise<number> {
+    if (!isTauri()) return 0;
+    return invoke<number>("media_library_clear_unpinned");
+  },
+
+  async mediaLibraryOpenFolder(): Promise<void> {
+    if (!isTauri()) return;
+    await invoke<void>("media_library_open_folder");
+  },
+
+  async mediaLibrarySendItem(
+    threadId: string,
+    id: string,
+    caption = "",
+  ): Promise<MessageDto> {
+    return invoke<MessageDto>("media_library_send_item", {
+      threadId,
+      id,
+      caption,
+    });
+  },
+
+  async klipyGetStatus(): Promise<KlipyStatusDto> {
+    if (!isTauri()) {
+      return { configured: false, has_custom_key: false, source: "none" };
+    }
+    return invoke<KlipyStatusDto>("klipy_get_status");
+  },
+
+  async klipySetApiKey(apiKey: string): Promise<KlipyStatusDto> {
+    return invoke<KlipyStatusDto>("klipy_set_api_key", { apiKey });
+  },
+
+  async klipyBrowse(opts: {
+    kind?: "gif" | "meme" | "sticker" | "clip";
+    query?: string;
+    locale?: string;
+    page?: number;
+    perPage?: number;
+  }): Promise<KlipyMediaItem[]> {
+    if (!isTauri()) return [];
+    return invoke<KlipyMediaItem[]>("klipy_browse", {
+      kind: opts.kind ?? "gif",
+      query: opts.query ?? "",
+      locale: opts.locale ?? "vn",
+      page: opts.page ?? 1,
+      perPage: opts.perPage ?? 24,
+    });
+  },
+
+  async onMediaLibraryUpdated(cb: () => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen("core://media-library-updated", () => cb());
   },
 };

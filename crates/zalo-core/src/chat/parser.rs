@@ -816,6 +816,7 @@ pub fn build_quote_ref_from_raw(
         msg_type: stored_mt,
         attachment_name,
         thumb_url,
+        cli_msg_id: None,
     }
 }
 
@@ -900,6 +901,12 @@ pub fn build_quote_ref_from_message(quoted: &MessageDto) -> QuoteRef {
         msg_type: stored_mt,
         attachment_name,
         thumb_url,
+        cli_msg_id: quoted
+            .cli_msg_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "0" && *s != quoted.msg_id.trim())
+            .map(str::to_string),
     }
 }
 
@@ -937,6 +944,9 @@ pub fn enrich_quote_from_original(quote: &mut QuoteRef, original: &MessageDto) {
     if quote.thumb_url.is_none() {
         quote.thumb_url = derived.thumb_url;
     }
+    if quote.cli_msg_id.is_none() {
+        quote.cli_msg_id = derived.cli_msg_id;
+    }
     let should_upgrade_snippet = is_generic_quote_placeholder(&quote.snippet)
         || (quote.msg_type.as_deref() == Some("share.file")
             && quote.attachment_name.is_some()
@@ -962,16 +972,23 @@ fn parse_quote_object(q: &Value) -> QuoteRef {
         })
         .and_then(|n| i32::try_from(n).ok())
         .filter(|&n| n > 0);
-    let q_msg_id = pick_str(q, &["globalMsgId", "msgId", "cliMsgId"]).unwrap_or_default();
+    let q_msg_id = pick_valid_msg_id(q, &["globalMsgId", "msgId", "cliMsgId"]).unwrap_or_default();
+    let q_cli_msg_id = pick_valid_msg_id(
+        q,
+        &["cliMsgId", "clientMsgId", "cMsgID", "cMsgId", "qmsgCliId"],
+    )
+    .filter(|cid| cid != &q_msg_id);
     let q_sender_name = pick_str(q, &["fromD", "dName", "ownerId", "fromUid"]).unwrap_or_default();
-    build_quote_ref_from_raw(
+    let mut qref = build_quote_ref_from_raw(
         q_msg_id,
         q_sender_name,
         q_raw_msg,
         q_raw_attach,
         q_cli_type,
         Some(q),
-    )
+    );
+    qref.cli_msg_id = q_cli_msg_id;
+    qref
 }
 
 fn unwrap_json_array(v: &Value) -> Option<Vec<Value>> {
@@ -14556,5 +14573,30 @@ mod tests {
             format_thread_preview(outgoing_ct, true, "Bạn", false),
             format!("Bạn: {E2EE_UNSUPPORTED_PLACEHOLDER}")
         );
+    }
+
+    #[test]
+    fn parse_quote_object_falls_back_to_cli_msg_id_and_preserves_both() {
+        let zero_global = serde_json::json!({
+            "globalMsgId": 0,
+            "cliMsgId": "1782286269667",
+            "fromD": "An",
+            "cliMsgType": 32,
+            "msg": ""
+        });
+        let q1 = parse_quote_object(&zero_global);
+        assert_eq!(q1.msg_id, "1782286269667");
+        assert_eq!(q1.cli_msg_id, None);
+
+        let both = serde_json::json!({
+            "globalMsgId": "790011223344",
+            "cliMsgId": "1782286269667",
+            "fromD": "An",
+            "cliMsgType": 32,
+            "msg": ""
+        });
+        let q2 = parse_quote_object(&both);
+        assert_eq!(q2.msg_id, "790011223344");
+        assert_eq!(q2.cli_msg_id.as_deref(), Some("1782286269667"));
     }
 }

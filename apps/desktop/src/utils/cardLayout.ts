@@ -13,6 +13,8 @@ export interface CardRenderSpec {
   bodyLines: string[];
   footer: string;
   recipientName?: string;
+  backgroundImage?: ImageBitmap | null;
+  artOnly?: boolean;
 }
 
 export function getCardDimensions(templateId: CardTemplateId, mode: "preview" | "png" | "gif") {

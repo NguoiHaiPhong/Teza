@@ -952,7 +952,23 @@ pub(crate) async fn clipboard_copy_rgba_image_b64(
 }
 
 fn is_capture_hideable_window(label: &str) -> bool {
-    label == "main" || label.starts_with("chat-popout-")
+    label != crate::capture_overlay::CAPTURE_OVERLAY_LABEL
+}
+
+fn is_capture_restorable_window(label: &str) -> bool {
+    is_capture_hideable_window(label) && label != crate::notify_popup::NOTIFY_WINDOW_LABEL
+}
+
+fn raw_window_hwnd(win: &tauri::Window) -> Option<usize> {
+    #[cfg(target_os = "windows")]
+    {
+        win.hwnd().ok().map(|h| h.0 as usize)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+        None
+    }
 }
 
 #[tauri::command]
@@ -965,19 +981,35 @@ pub(crate) async fn capture_screen(
 ) -> Result<screenshot::ScreenCaptureDto, String> {
     let owner_hwnd = webview_window_hwnd(&window, &app);
     let mut hidden_windows: Vec<tauri::Window> = Vec::new();
+    let mut hidden_hwnds: Vec<usize> = Vec::new();
 
     if hide_window.unwrap_or(true) {
         hide_all_webapp_children(&app);
         for (label, win) in app.windows() {
-            if is_capture_hideable_window(&label)
-                && win.is_visible().unwrap_or(false)
-                && win.hide().is_ok()
-            {
-                hidden_windows.push(win);
+            if is_capture_hideable_window(&label) && win.is_visible().unwrap_or(false) {
+                let hwnd = raw_window_hwnd(&win);
+                screenshot::set_window_dwm_transitions_disabled(hwnd, true);
+                if win.hide().is_ok() {
+                    if let Some(h) = hwnd {
+                        hidden_hwnds.push(h);
+                    }
+                    if is_capture_restorable_window(&label) {
+                        hidden_windows.push(win);
+                    }
+                } else {
+                    screenshot::set_window_dwm_transitions_disabled(hwnd, false);
+                }
             }
         }
-        if !hidden_windows.is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+        if !hidden_hwnds.is_empty() {
+            let wait_hwnds = hidden_hwnds.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                screenshot::wait_for_windows_hidden(&wait_hwnds, 400);
+            })
+            .await;
+            for h in &hidden_hwnds {
+                screenshot::set_window_dwm_transitions_disabled(Some(*h), false);
+            }
         }
     }
 
@@ -1010,21 +1042,37 @@ pub(crate) async fn capture_screen_region(
 ) -> Result<screenshot::RegionCaptureDto, String> {
     let owner_hwnd = webview_window_hwnd(&window, &app);
     let mut hidden_windows: Vec<tauri::Window> = Vec::new();
+    let mut hidden_hwnds: Vec<usize> = Vec::new();
     let should_hide = hide_window.unwrap_or(true);
     let capture_dir = state.paths.root.join("tmp_captures");
 
     if should_hide {
         hide_all_webapp_children(&app);
         for (label, win) in app.windows() {
-            if is_capture_hideable_window(&label)
-                && win.is_visible().unwrap_or(false)
-                && win.hide().is_ok()
-            {
-                hidden_windows.push(win);
+            if is_capture_hideable_window(&label) && win.is_visible().unwrap_or(false) {
+                let hwnd = raw_window_hwnd(&win);
+                screenshot::set_window_dwm_transitions_disabled(hwnd, true);
+                if win.hide().is_ok() {
+                    if let Some(h) = hwnd {
+                        hidden_hwnds.push(h);
+                    }
+                    if is_capture_restorable_window(&label) {
+                        hidden_windows.push(win);
+                    }
+                } else {
+                    screenshot::set_window_dwm_transitions_disabled(hwnd, false);
+                }
             }
         }
-        if !hidden_windows.is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+        if !hidden_hwnds.is_empty() {
+            let wait_hwnds = hidden_hwnds.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                screenshot::wait_for_windows_hidden(&wait_hwnds, 400);
+            })
+            .await;
+            for h in &hidden_hwnds {
+                screenshot::set_window_dwm_transitions_disabled(Some(*h), false);
+            }
         }
     } else {
         tokio::time::sleep(std::time::Duration::from_millis(70)).await;

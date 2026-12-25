@@ -27,6 +27,7 @@ import {
 import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
 import type { MutualGroupDto, UserProfileDto } from "../types";
+import { formatBirthdayDayMonth, parseBirthdayMonthDay } from "../utils/birthdays";
 import { copyTextReliable } from "../utils/clipboard";
 import { isValidIsoDate, parseSdobToIsoDate } from "../utils/profileDate";
 import { isImeComposingEvent } from "../utils/searchNormalize";
@@ -1264,16 +1265,32 @@ export function UserProfileModal({
                               type="button"
                               disabled={birthdayNoteSaving}
                               onClick={() => {
-                                setBirthdayNoteSaving(true);
                                 const clean = birthdayNoteDraft.trim();
+                                let normalized = "";
+                                if (clean) {
+                                  const parsed = parseBirthdayMonthDay(clean);
+                                  if (!parsed) {
+                                    setActionError(
+                                      lang === "en"
+                                        ? "Please enter a valid date (DD/MM, e.g. 15/05)."
+                                        : lang === "ko"
+                                          ? "올바른 날짜 형식으로 입력하세요 (DD/MM, 예: 15/05)."
+                                          : "Nhập đúng định dạng DD/MM (ví dụ 15/05).",
+                                    );
+                                    return;
+                                  }
+                                  normalized = formatBirthdayDayMonth(parsed);
+                                }
+                                setActionError("");
+                                setBirthdayNoteSaving(true);
                                 void bridge
-                                  .birthdaySetNote(profile.uid, clean, "")
+                                  .birthdaySetNote(profile.uid, normalized, "")
                                   .then(() => {
-                                    setBirthdayNoteSaved(clean);
+                                    setBirthdayNoteSaved(normalized);
                                     setBirthdayNoteEditing(false);
                                     window.dispatchEvent(new Event("teza:birthdays-changed"));
                                     setActionNotice(
-                                      clean
+                                      normalized
                                         ? lang === "en"
                                           ? "Saved birthday reminder."
                                           : lang === "ko"

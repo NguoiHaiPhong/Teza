@@ -118,6 +118,13 @@ impl StoragePaths {
         self.root.join("stickers_cache")
     }
 
+    pub fn gif_meme_library_dir(&self, uid: Option<&str>) -> PathBuf {
+        match clean_uid_segment(uid) {
+            Some(clean) => self.root.join("accounts").join(clean).join("gif-meme-library"),
+            None => self.root.join("gif-meme-library"),
+        }
+    }
+
     pub fn gdrive_config_file(&self) -> PathBuf {
         self.root.join("gdrive_config.json")
     }

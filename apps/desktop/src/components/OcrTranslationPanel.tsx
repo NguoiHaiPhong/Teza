@@ -8,11 +8,12 @@ import { DRAFT_TRANSLATE_LANG_OPTIONS } from "../utils/draftTranslate";
 interface PanelProps {
   translation: ReturnType<typeof useOcrTranslation>;
   onInsert?: (text: string) => Promise<void>;
+  onOpenAiSetup?: () => void;
   monitor?: { x: number; y: number; w: number; h: number };
   placement?: "right" | "center";
 }
 
-export function OcrTranslationPanel({ translation, onInsert, monitor, placement }: PanelProps) {
+export function OcrTranslationPanel({ translation, onInsert, onOpenAiSetup, monitor, placement }: PanelProps) {
   const { t } = useI18n();
   const { state, labels, isOpen, close, setTarget, act } = translation;
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -54,21 +55,21 @@ export function OcrTranslationPanel({ translation, onInsert, monitor, placement 
       }}
     >
       <div
-        className={`absolute flex h-full w-full items-center justify-center p-2 ${side ? "lg:justify-end" : ""}`}
+        className={`absolute flex h-full w-full items-center justify-center p-1.5 sm:p-2 ${side ? "lg:justify-end" : ""}`}
         style={monitor && { left: monitor.x, top: monitor.y, width: monitor.w, height: monitor.h }}
       >
         <section
           data-ocr-translation-content="true"
-          className={`max-h-full w-full max-w-lg overflow-auto overscroll-contain rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-panel-solid)] text-[13px] shadow-2xl ${side ? "lg:max-w-sm" : ""}`}
+          className={`flex max-h-full min-h-0 w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-panel-solid)] text-[13px] shadow-2xl ${side ? "lg:max-w-sm" : ""}`}
         >
-          <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] px-3 py-2">
+          <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] px-3 py-1.5 sm:py-2">
             <Languages className="h-4 w-4 shrink-0 text-[var(--accent)]" />
-            <h2 className="flex-1 text-sm font-semibold">{labels[kind]}</h2>
-            <button type="button" onClick={close} aria-label={t("draftTranslateClose")} className="rounded-lg p-1.5 hover:bg-[var(--bg-hover)]">
+            <h2 className="flex-1 truncate text-sm font-semibold">{labels[kind]}</h2>
+            <button type="button" onClick={close} aria-label={t("draftTranslateClose")} className="rounded-lg p-1 hover:bg-[var(--bg-hover)] sm:p-1.5">
               <X className="h-4 w-4" />
             </button>
           </div>
-          <div className="space-y-3 p-3">
+          <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto overscroll-contain p-2.5 sm:space-y-3 sm:p-3">
             {busy === "loading" && <div role="status">{t("loading")}</div>}
             {settings && (
               <>
@@ -102,7 +103,16 @@ export function OcrTranslationPanel({ translation, onInsert, monitor, placement 
                 {translating && <p role="status" className="text-xs">{labels.cancel}</p>}
               </>
             )}
-            {error && <p role="alert" className="text-[var(--danger-text)]">{error}</p>}
+            {error && (
+              <div role="alert" className="space-y-1 text-[var(--danger-text)] [overflow-wrap:anywhere]">
+                <p>{error}</p>
+                {onOpenAiSetup && /login|đăng nhập|sign in|api|key|đang tắt|로그인|disabled/i.test(error) && (
+                  <button type="button" onClick={onOpenAiSetup} className="text-xs font-semibold text-[var(--accent)] underline">
+                    {t("aiSummarySettingsBtn")}
+                  </button>
+                )}
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-end gap-2">
               <button type="button" className={secondary} onClick={close}>{translating ? t("cancel") : t("close")}</button>
               {settings && !result && !settings.blocked && (

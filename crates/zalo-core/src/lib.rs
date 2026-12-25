@@ -7,6 +7,7 @@ pub mod dpapi;
 pub mod endpoints;
 pub mod gdrive;
 pub mod history_backup;
+pub mod klipy;
 pub mod login;
 pub mod media_vault;
 pub mod param_cipher;

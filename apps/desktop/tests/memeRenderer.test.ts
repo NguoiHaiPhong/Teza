@@ -1,7 +1,7 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import {
-  drawMemeFrame, renderMeme, type MemeSettings,
+  drawMemeFrame, getMemeCanvasSize, renderMeme, type MemeSettings,
   MEME_CAPTION_LIMIT, MEME_DURATION_MS, MEME_PHOTO_MAX_SIDE,
 } from "../src/utils/memeRenderer.ts";
 
@@ -127,6 +127,18 @@ test("photo aspect ratio and the full image survive every zoom and shake frame",
   }
 });
 
+test("getMemeCanvasSize preserves aspect ratios and placement toggles captions", (t) => {
+  assert.deepEqual(getMemeCanvasSize({ template: "photo", photo: bitmap(1600, 900) }, 480), { width: 480, height: 270 });
+  assert.deepEqual(getMemeCanvasSize({ template: "photo", photo: bitmap(900, 1600) }, 480), { width: 270, height: 480 });
+  assert.deepEqual(getMemeCanvasSize({ template: "photo", photo: bitmap(640, 640) }, 480), { width: 480, height: 480 });
+  const { canvas, glyphs } = drawing(t);
+  drawMemeFrame(canvas, { ...settings, placement: "bottom" });
+  assert.deepEqual(glyphs.map((g) => g.text), [settings.bottom]);
+  glyphs.length = 0;
+  drawMemeFrame(canvas, { ...settings, placement: "top" });
+  assert.deepEqual(glyphs.map((g) => g.text), [settings.top]);
+});
+
 test("preview and both exports reject missing, detached, oversized or unfittable input before drawing", async (t) => {
   const { canvas, glyphs, images, ctx } = drawing(t);
   async function rejected(spec: MemeSettings, code: string) {
@@ -173,7 +185,7 @@ test("GIF encoder writes 18 changing 480px frames, each 100ms, with a loop exten
   assert.deepEqual(progress, [...progress].sort((a, b) => a - b));
   const bytes = Buffer.from(await file.arrayBuffer());
   assert.equal(bytes.toString("ascii", 0, 6), "GIF89a");
-  assert.deepEqual([bytes.readUInt16LE(6), bytes.readUInt16LE(8)], [480, 480]);
+  assert.deepEqual([bytes.readUInt16LE(6), bytes.readUInt16LE(8)], [480, 240]);
   let at = 13 + 3 * 256;
   assert.equal(bytes.toString("ascii", at + 3, at + 14), "NETSCAPE2.0");
   at += 19;
@@ -182,7 +194,7 @@ test("GIF encoder writes 18 changing 480px frames, each 100ms, with a loop exten
     assert.equal(bytes.readUInt16BE(at), 0x21f9);
     assert.equal(bytes.readUInt16LE(at + 4), 10);
     assert.equal(bytes[at + 8], 0x2c);
-    assert.deepEqual([bytes.readUInt16LE(at + 13), bytes.readUInt16LE(at + 15)], [480, 480]);
+    assert.deepEqual([bytes.readUInt16LE(at + 13), bytes.readUInt16LE(at + 15)], [480, 240]);
     at += 19;
     const start = at;
     while (bytes[at]) at += 1 + bytes[at];

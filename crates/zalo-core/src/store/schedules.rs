@@ -1410,6 +1410,19 @@ impl MessageStore {
         Ok(rows)
     }
 
+    pub fn is_scheduled_attachment_path_referenced(&self, attachment_path: &str) -> Result<bool> {
+        let p = attachment_path.trim();
+        if p.is_empty() {
+            return Ok(false);
+        }
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(1) FROM scheduled_messages WHERE attachment_path = ?1",
+            params![p],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
 }
 
 pub fn expand_schedule_recipient_template(

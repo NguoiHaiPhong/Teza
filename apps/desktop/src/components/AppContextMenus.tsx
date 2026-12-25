@@ -380,25 +380,27 @@ export function AppContextMenus({
                       </>
                     )}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void onToggleArchive(threadMenu.thread, !threadMenu.thread.is_archived);
-                      onCloseThreadMenu();
-                    }}
-                    className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-                  >
-                    {threadMenu.thread.is_archived ? (
-                      <>
-                        <ArchiveRestore className="h-3.5 w-3.5" /> {t("unarchiveThread")}
-                      </>
-                    ) : (
-                      <>
-                        <Archive className="h-3.5 w-3.5" /> {t("archiveThread")}
-                      </>
-                    )}
-                  </button>
                 </>
+              )}
+              {(threadMenu.thread.kind !== "cloud" || threadMenu.thread.is_archived) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void onToggleArchive(threadMenu.thread, !threadMenu.thread.is_archived);
+                    onCloseThreadMenu();
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
+                >
+                  {threadMenu.thread.is_archived ? (
+                    <>
+                      <ArchiveRestore className="h-3.5 w-3.5" /> {t("unarchiveThread")}
+                    </>
+                  ) : (
+                    <>
+                      <Archive className="h-3.5 w-3.5" /> {t("archiveThread")}
+                    </>
+                  )}
+                </button>
               )}
               {threadMenu.thread.kind !== "cloud" && (
                 <div>

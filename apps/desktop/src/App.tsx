@@ -10,6 +10,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { setTypingEnabled, subscribeTypingPrefs, typingEnabled } from "./utils/typingPrefs.ts";
+import { resolveLocalQuoteTarget, type QuoteJumpHint } from "./utils/quoteJump.ts";
 import { getVersion } from "@tauri-apps/api/app";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -8041,7 +8042,7 @@ export default function App({
   }, [pinnedListOpen, effectiveLocked]);
 
   const jumpToMsg = useCallback(
-    async (msgId: string, fromSearch = false) => {
+    async (msgId: string, fromSearch = false, hint?: QuoteJumpHint) => {
       const seq = ++jumpSeqRef.current;
       if (fromSearch) inChatJumpSeq.current = seq;
       if (jumpRetryTimerRef.current !== null) {
@@ -8080,7 +8081,22 @@ export default function App({
         }
         return false;
       };
-      if (highlightEl(msgId)) return;
+      const localMatch = resolveLocalQuoteTarget(messagesRef.current, msgId, hint);
+      if (localMatch) {
+        if (localMatch.is_recalled && recalledDisplayModeRef.current === "hide") {
+          showSocialNotice(tRef.current("recalledHiddenJumpNotice"), "info", {
+            label: tRef.current("recalledShowAgainBtn"),
+            onClick: () => {
+              handleRecalledDisplayModeChange("show");
+              window.setTimeout(() => void jumpToMsg(localMatch.msg_id), 60);
+            },
+          });
+          return;
+        }
+        if (highlightEl(localMatch.msg_id)) return;
+      } else if (msgId && msgId !== "0" && highlightEl(msgId)) {
+        return;
+      }
       if (recalledDisplayModeRef.current === "hide") {
         const localRecalled = messagesRef.current.find(
           (m) => m.msg_id === msgId && m.is_recalled,
@@ -8099,15 +8115,16 @@ export default function App({
       const tid = selectedIdRef.current;
       if (!tid) return;
       try {
-        const found = await bridge.getMessageById(tid, msgId);
+        const found = await bridge.getMessageById(tid, msgId, hint);
         if (jumpSeqRef.current !== seq || selectedIdRef.current !== tid) return;
         if (found) {
+          const resolvedId = found.msg_id || msgId;
           if (found.is_recalled && recalledDisplayModeRef.current === "hide") {
             showSocialNotice(tRef.current("recalledHiddenJumpNotice"), "info", {
               label: tRef.current("recalledShowAgainBtn"),
               onClick: () => {
                 handleRecalledDisplayModeChange("show");
-                window.setTimeout(() => void jumpToMsg(msgId), 60);
+                window.setTimeout(() => void jumpToMsg(resolvedId), 60);
               },
             });
             return;
@@ -8132,7 +8149,7 @@ export default function App({
           jumpRetryTimerRef.current = window.setTimeout(() => {
             jumpRetryTimerRef.current = null;
             if (jumpSeqRef.current !== seq || selectedIdRef.current !== tid) return;
-            highlightEl(msgId);
+            highlightEl(resolvedId);
           }, 60);
         } else {
           showError(tRef.current("jumpToMsgNotFound"));
@@ -11357,8 +11374,8 @@ export default function App({
   }, []);
 
   const handleJumpToMsgVoid = useCallback(
-    (msgId: string) => {
-      void jumpToMsg(msgId);
+    (msgId: string, hint?: QuoteJumpHint) => {
+      void jumpToMsg(msgId, false, hint);
     },
     [jumpToMsg],
   );
@@ -14024,18 +14041,23 @@ export default function App({
     const byId = new Map<string, MessageDto>();
     for (const m of messages) {
       byId.set(m.msg_id, m);
+      if (m.cli_msg_id && !byId.has(m.cli_msg_id)) {
+        byId.set(m.cli_msg_id, m);
+      }
     }
     const resolveRoot = (msgId: string): string => {
-      let cur = msgId;
+      let cur = byId.get(msgId)?.msg_id ?? msgId;
       const visited = new Set<string>([cur]);
       while (true) {
         const node = byId.get(cur);
         const parentId = node?.quote?.msg_id || localThreadLinks[cur];
-        if (!parentId || !byId.has(parentId) || visited.has(parentId)) {
+        const parentNode = parentId ? byId.get(parentId) : undefined;
+        const nextId = parentNode?.msg_id;
+        if (!nextId || visited.has(nextId)) {
           return cur;
         }
-        visited.add(parentId);
-        cur = parentId;
+        visited.add(nextId);
+        cur = nextId;
       }
     };
     const repliesByRoot: Record<string, MessageDto[]> = {};
@@ -14225,12 +14247,22 @@ export default function App({
   replyGraphRef.current = replyGraph;
 
   const isCurrentMemeStudio = useCallback((studio: MemeStudioSession) => {
-    const { selection, target } = studio;
+    const { selection, target, source } = studio;
     const graph = replyGraphRef.current;
-    return memeStudioRef.current === studio && authedRef.current && !effectiveLockedRef.current &&
-      chatStageVisibleRef.current && selectedIdRef.current === target.threadId &&
-      composerTargetRef.current === target && matchesMemeSource(selection, graph?.byId.get(selection.msgId)) &&
-      (!target.rootMsgId || Boolean(graph?.repliesByRoot[target.rootMsgId]?.some((m) => m.msg_id === selection.msgId)));
+    const baseValid =
+      memeStudioRef.current === studio &&
+      authedRef.current &&
+      !effectiveLockedRef.current &&
+      chatStageVisibleRef.current &&
+      selectedIdRef.current === target.threadId &&
+      composerTargetRef.current === target;
+    if (!baseValid) return false;
+    if (source.kind === "blank") return true;
+    return (
+      matchesMemeSource(selection, graph?.byId.get(selection.msgId)) &&
+      (!target.rootMsgId ||
+        Boolean(graph?.repliesByRoot[target.rootMsgId]?.some((m) => m.msg_id === selection.msgId)))
+    );
   }, []);
 
   const validateMemeStudio = useCallback(async (studio: MemeStudioSession) => {
@@ -17141,7 +17173,11 @@ export default function App({
               await refreshSchedules();
               return updated;
             }}
-            onOpenAiSetup={handleOpenDraftAiTranslateSetup}
+            onOpenAiSetup={() => {
+              setAiComposeModalState(null);
+              setSettingsInitialTab("ai");
+              setSettingsOpen(true);
+            }}
           />
         </Suspense>
       )}
@@ -17584,14 +17620,9 @@ export default function App({
         handleLockHiddenChatsAgain={handleLockHiddenChatsAgain}
         setHiddenListUnlocked={setHiddenListUnlocked}
         setHiddenPinModal={setHiddenPinModal}
-        showTezaAiCard={showTezaAiCard}
         aiChatOpen={aiChatOpen}
         contactsOpen={contactsOpen}
-        aiConfig={aiConfig}
-        aiIsStreaming={aiIsStreaming}
-        pendingAiApprovals={pendingAiApprovals}
-        aiUnreadCompletedCount={aiUnreadCompletedCount}
-        handleOpenAiChat={handleOpenAiChat}
+        onToggleArchive={handleToggleArchive}
         selectedId={selectedId}
         outboxByThread={outboxByThread}
         draftsByThread={draftsByThread}
@@ -19575,6 +19606,45 @@ export default function App({
                 draftTranslateResumeSeq={draftTranslateResumeSeq}
                 onOpenTranslateSettings={() => setTranslateModalOpen(true)}
                 onOpenAiTranslateSetup={handleOpenDraftAiTranslateSetup}
+                onOpenStorageSettings={() => {
+                  setSettingsInitialTab("storage");
+                  setSettingsOpen(true);
+                }}
+                onSendLibraryItem={async (libItem) => {
+                  if (!activeThread?.id || effectiveLocked) return;
+                  try {
+                    await bridge.mediaLibrarySendItem(activeThread.id, libItem.id, "");
+                  } catch (err) {
+                    showError(err);
+                  }
+                }}
+                onOpenMemeStudio={
+                  !effectiveLocked && composerTarget.accountUid
+                    ? () => {
+                        const title = activeThread?.title || composerTarget.threadId;
+                        const rootId = composerTarget.rootMsgId;
+                        const session: MemeStudioSession = {
+                          target: composerTarget,
+                          selection: {
+                            kind: "text",
+                            threadId: composerTarget.threadId,
+                            msgId: "blank",
+                            text: "",
+                            rawText: "",
+                          },
+                          destination: rootId
+                            ? tRef.current("replyThreadTitle", {
+                                title,
+                                count: replyGraphRef.current?.repliesByRoot[rootId]?.length ?? 0,
+                              })
+                            : title,
+                          source: { kind: "blank" },
+                        };
+                        memeStudioRef.current = session;
+                        setMemeStudio(session);
+                      }
+                    : undefined
+                }
                 onOpenAiSettings={() => {
                   setSettingsInitialTab("ai");
                   setSettingsOpen(true);
@@ -20056,6 +20126,11 @@ export default function App({
             canAttach={!isGroupSendLocked}
             aiConfig={memeAiConfig}
             relayEnabled={Boolean(relayCfg?.enabled)}
+            onOpenAiSettings={() => {
+              closeMemeStudio();
+              setSettingsInitialTab("ai");
+              setSettingsOpen(true);
+            }}
             onClose={() => {
               if (memeStudioRef.current === activeMemeStudio) closeMemeStudio();
             }}
@@ -20085,7 +20160,11 @@ export default function App({
             destination={aiComposeModalState.targetName}
             isLocked={effectiveLocked || aiTranslateSetupOpen || translateModalOpen || settingsOpen}
             onClose={() => setAiComposeModalState(null)}
-            onOpenAiSetup={handleOpenDraftAiTranslateSetup}
+            onOpenAiSetup={() => {
+              setAiComposeModalState(null);
+              setSettingsInitialTab("ai");
+              setSettingsOpen(true);
+            }}
             onApply={async (res) => {
               const { action, accountUid, targetThreadId, apply } = aiComposeModalState;
               if (!targetThreadId || effectiveLockedRef.current || !authedRef.current || myProfileRef.current?.uid !== accountUid) {
@@ -20512,6 +20591,11 @@ export default function App({
             }
             onClose={() => setLightboxState(null)}
             onNotify={showError}
+            onOpenAiSetup={() => {
+              setLightboxState(null);
+              setSettingsInitialTab("ai");
+              setSettingsOpen(true);
+            }}
             onJumpToMessage={(item) => {
               if (!item.msgId) return;
               setMediaHubOpen(false);

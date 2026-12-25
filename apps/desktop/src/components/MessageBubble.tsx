@@ -65,6 +65,7 @@ import {
   Zap,
 } from "lucide-react";
 import { bridge } from "../bridge";
+import { type QuoteJumpHint } from "../utils/quoteJump";
 import type {
   ConnectionStatus,
   MessageDto,
@@ -254,7 +255,7 @@ interface Props {
   onDeleteForEveryone?: (msg: MessageDto) => void;
   canDeleteForEveryone?: boolean;
   timeUndoMsgSecs?: number;
-  onJumpToMsg: (msgId: string) => void;
+  onJumpToMsg: (msgId: string, hint?: QuoteJumpHint) => void;
   onOpenImage: (url: string, title: string, opts?: { threadId?: string; msgId?: string }) => void;
   onOpenVideoPip?: (opts: {
     url: string;
@@ -3442,10 +3443,9 @@ export const MessageBubble = memo(function MessageBubble({
               : null;
           const menuW = hasBlockStickerActions || contextNumber ? 256 : 210;
           const maxMenuH = Math.max(120, window.innerHeight - 16);
-          const menuH = Math.min(
-            (hasBlockStickerActions ? 470 : 426) + (contextNumber ? 44 : 0),
-            maxMenuH,
-          );
+          const estimatedMenuH =
+            (hasBlockStickerActions ? 620 : 580) + (contextNumber ? 44 : 0);
+          const menuH = Math.min(estimatedMenuH, maxMenuH);
           setMenuPos({
             x: Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8)),
             y: Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8)),
@@ -3580,7 +3580,18 @@ export const MessageBubble = memo(function MessageBubble({
               type="button"
               data-no-copy="true"
               data-testid="msg-quote-box"
-              onClick={() => msg.quote?.msg_id && onJumpToMsg(msg.quote.msg_id)}
+              onClick={() => {
+                const q = msg.quote;
+                if (!q) return;
+                const targetId = quotedMessage?.msg_id || q.msg_id || "";
+                const thumbHint = q.thumb_url || quoteDisplay.thumbUrl || null;
+                if (!targetId && !q.cli_msg_id && !thumbHint) return;
+                onJumpToMsg(targetId, {
+                  cliMsgId: q.cli_msg_id ?? null,
+                  thumbUrl: thumbHint,
+                  replyTs: msg.ts > 0 ? msg.ts : null,
+                });
+              }}
               className="mb-1 flex w-full select-none items-center gap-2 rounded-lg border-l-2 px-2.5 py-1 text-left text-[12.5px] transition hover:opacity-85"
               style={{
                 borderColor: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
@@ -7103,6 +7114,49 @@ export const MessageBubble = memo(function MessageBubble({
                 <Laugh className="h-3.5 w-3.5" /> {memeMenuLabel[lang]}
               </button>
             )}
+            {!msg.is_recalled &&
+              !msg.send_status &&
+              msg.attachment_url &&
+              (msg.msg_type === "chat.photo" ||
+                msg.msg_type === "chat.gif" ||
+                msg.msg_type === "gif" ||
+                msg.attachment_url.toLowerCase().includes(".gif")) && (
+                <button
+                  type="button"
+                  data-testid="msg-save-to-media-library"
+                  onClick={() => {
+                    const url = msg.attachment_url!;
+                    const isGif =
+                      msg.msg_type === "chat.gif" ||
+                      msg.msg_type === "gif" ||
+                      url.split(/[?#]/)[0].toLowerCase().endsWith(".gif");
+                    setMenuPos(null);
+                    void bridge
+                      .mediaLibrarySaveFromUrl({
+                        url,
+                        kind: isGif ? "gif" : "meme",
+                        title: msg.attachment_name || "",
+                        source: "chat",
+                        pinned: true,
+                      })
+                      .catch(() => {});
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+                >
+                  <BookmarkPlus className="h-3.5 w-3.5" />{" "}
+                  {msg.msg_type === "chat.gif" || msg.msg_type === "gif"
+                    ? lang === "en"
+                      ? "Pin to GIF library"
+                      : lang === "ko"
+                        ? "GIF 보관함에 고정"
+                        : "Ghim vào kho GIF"
+                    : lang === "en"
+                      ? "Save to Meme library"
+                      : lang === "ko"
+                        ? "밈 보관함에 저장"
+                        : "Lưu vào kho Meme"}
+                </button>
+              )}
             {!msg.is_recalled && !msg.send_status && onTogglePin && (
               <button
                 onClick={() => {

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { bridge } from "../src/bridge.ts";
 import {
   buildMediaAttemptKey,
   buildTezaMediaUrl,
@@ -503,4 +504,13 @@ test("resolveMediaAttemptState allows protocol fallback for thumb and image, blo
   assert.equal(resolveMediaAttemptState({ ...base, kind: "video" }).canRequestFallback, false);
   assert.equal(resolveMediaAttemptState({ ...base, kind: "audio" }).canRequestFallback, false);
   assert.equal(resolveMediaAttemptState({ ...base, kind: "file" }).canRequestFallback, false);
+});
+
+test("bridge.buildMediaLibraryUrl omits broken URLs when token is missing and embeds tokenOverride", () => {
+  const id = "a".repeat(64);
+  assert.equal(bridge.buildMediaLibraryUrl(id), "");
+  assert.equal(bridge.buildMediaLibraryUrl(id, "   "), "");
+  const built = bridge.buildMediaLibraryUrl(id, "tok123");
+  assert.match(built, /\/library\?id=[a]{64}&t=tok123$/);
+  assert.equal(isTezaMediaUrl(built), true);
 });
