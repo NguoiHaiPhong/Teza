@@ -21,7 +21,7 @@ use crate::dpapi;
 use crate::relay::RelayConfig;
 use crate::session::{
     format_media_network_error, infer_streamed_media_mime, is_forbidden_svg_mime,
-    normalize_allowed_media_url, parse_content_disposition_filename, MediaDownloadError, Session,
+    normalize_allowed_gif_url, parse_content_disposition_filename, MediaDownloadError, Session,
     SessionError, StreamedMediaMeta,
 };
 use crate::store::{
@@ -2566,7 +2566,7 @@ impl MediaVault {
     }
 
     pub fn sha256_url(url: &str) -> String {
-        let canonical = normalize_allowed_media_url(url)
+        let canonical = normalize_allowed_gif_url(url)
             .map(|u| u.to_string())
             .unwrap_or_else(|_| url.trim().to_string());
         let digest = Sha256::digest(canonical.as_bytes());
@@ -3761,9 +3761,15 @@ impl MediaVault {
                 &session.relay,
                 download_opts,
                 |range, if_range| async move {
-                    session
-                        .send_media_get_with_range(url, range, if_range.as_deref())
-                        .await
+                    if requires_raster_image {
+                        session
+                            .send_image_media_get_with_range(url, range, if_range.as_deref())
+                            .await
+                    } else {
+                        session
+                            .send_media_get_with_range(url, range, if_range.as_deref())
+                            .await
+                    }
                 },
                 &mut on_progress,
             )
@@ -4432,6 +4438,22 @@ mod tests {
         let _bg2 = bg.try_acquire().expect("bg slot 2");
         assert!(bg.try_acquire().is_err(), "background lane should cap at 2");
         assert_eq!(fg.capacity, FOREGROUND_DOWNLOAD_CONCURRENCY_LIMIT);
+    }
+
+    #[test]
+    fn sha256_url_canonicalizes_http_gif_cdn_urls_to_https() {
+        assert_eq!(
+            MediaVault::sha256_url("http://media.tenor.com/demo/cat.gif"),
+            MediaVault::sha256_url("https://media.tenor.com/demo/cat.gif")
+        );
+        assert_eq!(
+            MediaVault::sha256_url("http://static.klipy.com/demo/cat.gif"),
+            MediaVault::sha256_url("https://static.klipy.com/demo/cat.gif")
+        );
+        assert_eq!(
+            MediaVault::sha256_url("http://media0.giphy.com/media/abc/giphy.gif"),
+            MediaVault::sha256_url("https://media0.giphy.com/media/abc/giphy.gif")
+        );
     }
 
     fn test_temp_dir(label: &str) -> PathBuf {

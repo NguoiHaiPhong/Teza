@@ -254,7 +254,7 @@ pub fn normalize_media_url(raw: &str) -> String {
                 url.to_string()
             }
         }
-        "http" => crate::session::normalize_allowed_media_url(&candidate)
+        "http" => crate::session::normalize_allowed_gif_url(&candidate)
             .map(|u| u.to_string())
             .unwrap_or_default(),
         _ => String::new(),
@@ -4119,7 +4119,7 @@ fn content_looks_like_external_web_link(
     let Some(link_url) = extract_link_href(raw_content, outer_item) else {
         return false;
     };
-    if crate::session::normalize_allowed_media_url(&link_url).is_ok()
+    if crate::session::normalize_allowed_gif_url(&link_url).is_ok()
         || is_zalo_qr_or_contact_url(&link_url)
     {
         return false;
@@ -4194,7 +4194,7 @@ fn pick_link_url_from_obj(obj: &Value) -> Option<String> {
 }
 
 fn is_zalo_cdn_or_direct_media_asset(url: &str) -> bool {
-    crate::session::normalize_allowed_media_url(url).is_ok() || has_direct_media_extension(url)
+    crate::session::normalize_allowed_gif_url(url).is_ok() || has_direct_media_extension(url)
 }
 
 fn extract_link_href(raw: Option<&Value>, outer_item: Option<&Value>) -> Option<String> {
@@ -4360,6 +4360,8 @@ fn extract_attachment(
         const URL_PRIORITY: &[&str] = &[
             "oriUrl",
             "hdUrl",
+            "gifUrl",
+            "gif_url",
             "fileUrl",
             "file_url",
             "downloadUrl",

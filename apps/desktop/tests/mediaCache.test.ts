@@ -19,6 +19,7 @@ import {
   isRemoteMediaUrl,
   isTezaMediaUrl,
   normalizeMediaRequestUrl,
+  parseFolderTooLargeError,
   resolveMediaAttemptState,
   sanitizeUrlForLog,
 } from "../src/utils/mediaCache.ts";
@@ -384,6 +385,25 @@ test("isExternalWebPageUrl and isExternalLinkMessage prevent Zalo links from ren
     ),
     false,
   );
+  // Trusted GIF CDNs (Tenor / GIPHY / Guggy / KLIPY) must never be misclassified as web links,
+  // even when the asset URL has no `.gif` suffix in its pathname.
+  for (const gifUrl of [
+    "https://media.tenor.com/images/abc123/tenor",
+    "https://media0.giphy.com/media/xyz/200w",
+    "https://media.giphyusercontent.com/media/xyz/giphy",
+    "https://cdn.guggy.com/media/abc/animated",
+    "https://static.klipy.com/gifs/abc123",
+  ]) {
+    assert.equal(isExternalWebPageUrl(gifUrl), false, `expected GIF CDN allowed: ${gifUrl}`);
+    assert.equal(
+      isExternalLinkMessage({
+        msg_type: "chat.gif",
+        attachment_url: gifUrl,
+        attachment_name: "teza-gif.gif",
+      }),
+      false,
+    );
+  }
 });
 
 test("buildTezaMediaUrl supports thumb kind and retryKey cache-buster without clobbering primary video", () => {
@@ -513,4 +533,19 @@ test("bridge.buildMediaLibraryUrl omits broken URLs when token is missing and em
   const built = bridge.buildMediaLibraryUrl(id, "tok123");
   assert.match(built, /\/library\?id=[a]{64}&t=tok123$/);
   assert.equal(isTezaMediaUrl(built), true);
+});
+
+test("parseFolderTooLargeError extracts folder path, name, actual bytes, and limit bytes", () => {
+  assert.equal(parseFolderTooLargeError(new Error("generic error")), null);
+  assert.equal(parseFolderTooLargeError("FOLDER_TOO_LARGE|incomplete"), null);
+
+  const parsed = parseFolderTooLargeError(
+    "FOLDER_TOO_LARGE|D:\\Projects\\BaoCao|BaoCao|1500000000|1073741824",
+  );
+  assert.deepEqual(parsed, {
+    folderPath: "D:\\Projects\\BaoCao",
+    folderName: "BaoCao",
+    actualBytes: 1500000000,
+    limitBytes: 1073741824,
+  });
 });

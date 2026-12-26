@@ -528,6 +528,409 @@ pub(crate) async fn pick_attachment_files(
     Ok(out)
 }
 
+const MAX_FOLDER_ZIP_FILES: usize = 10_000;
+const MAX_FOLDER_ZIP_DEPTH: usize = 32;
+const STAGED_FOLDER_ZIP_TTL_SECS: u64 = 24 * 60 * 60;
+pub(crate) const FOLDER_TOO_LARGE_ERR_PREFIX: &str = "FOLDER_TOO_LARGE|";
+
+static NEXT_FOLDER_ZIP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderAttachmentResultDto {
+    pub status: String,
+    pub folder_path: String,
+    pub folder_name: String,
+    pub file_count: usize,
+    pub attachment: Option<AttachmentMetaDto>,
+    pub limit_bytes: u64,
+    pub actual_bytes: u64,
+}
+
+fn should_skip_folder_zip_entry(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "thumbs.db"
+        || lower == "desktop.ini"
+        || lower == ".ds_store"
+        || lower.starts_with("~$")
+}
+
+fn should_store_without_deflate(name: &str) -> bool {
+    let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg"
+            | "jpeg"
+            | "jfif"
+            | "png"
+            | "webp"
+            | "gif"
+            | "avif"
+            | "heic"
+            | "heif"
+            | "jxl"
+            | "mp4"
+            | "m4v"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "mp3"
+            | "m4a"
+            | "aac"
+            | "ogg"
+            | "opus"
+            | "zip"
+            | "rar"
+            | "7z"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "zst"
+            | "pdf"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+    )
+}
+
+pub(crate) fn sanitize_folder_zip_stem(folder_path: &Path) -> String {
+    let raw = folder_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("folder");
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).trim();
+    if trimmed.is_empty() {
+        return "folder".to_string();
+    }
+    trimmed.chars().take(96).collect()
+}
+
+fn cleanup_stale_staged_folder_zips(staged_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(staged_root) else {
+        return;
+    };
+    let cutoff = Duration::from_secs(STAGED_FOLDER_ZIP_TTL_SECS);
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let is_old = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mt| now.duration_since(mt).ok())
+            .is_some_and(|age| age >= cutoff);
+        if is_old {
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+struct FolderZipEntry {
+    abs_path: PathBuf,
+    zip_rel_path: String,
+    size_bytes: u64,
+    is_dir: bool,
+}
+
+fn collect_folder_entries_recursive(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    out: &mut Vec<FolderZipEntry>,
+    file_count: &mut usize,
+) -> Result<(), String> {
+    if depth > MAX_FOLDER_ZIP_DEPTH {
+        return Err(format!(
+            "Thư mục có quá nhiều cấp thư mục con (tối đa {MAX_FOLDER_ZIP_DEPTH} cấp)"
+        ));
+    }
+    let read_dir = std::fs::read_dir(dir)
+        .map_err(|e| format!("Không đọc được thư mục {}: {e}", dir.display()))?;
+    let mut children: Vec<PathBuf> = Vec::new();
+    for item in read_dir {
+        let entry = item.map_err(|e| format!("Không đọc được mục trong thư mục: {e}"))?;
+        children.push(entry.path());
+    }
+    children.sort();
+    for child in children {
+        let Some(name_os) = child.file_name() else {
+            continue;
+        };
+        let name = name_os.to_string_lossy();
+        if should_skip_folder_zip_entry(&name) {
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(&child) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let ftype = meta.file_type();
+        if ftype.is_symlink() {
+            continue;
+        }
+        let rel = format!("{prefix}/{name}");
+        if ftype.is_dir() {
+            let before_len = out.len();
+            collect_folder_entries_recursive(&child, &rel, depth + 1, out, file_count)?;
+            if out.len() == before_len {
+                out.push(FolderZipEntry {
+                    abs_path: child,
+                    zip_rel_path: format!("{rel}/"),
+                    size_bytes: 0,
+                    is_dir: true,
+                });
+            }
+        } else if ftype.is_file() {
+            *file_count += 1;
+            if *file_count > MAX_FOLDER_ZIP_FILES {
+                return Err(format!(
+                    "Thư mục chứa quá nhiều tệp (tối đa {MAX_FOLDER_ZIP_FILES} tệp). Hãy dùng Gửi tệp nhanh LAN / P2P."
+                ));
+            }
+            out.push(FolderZipEntry {
+                abs_path: child,
+                zip_rel_path: rel,
+                size_bytes: meta.len(),
+                is_dir: false,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn pack_folder_to_staged_zip(
+    folder_path: &Path,
+    staged_root: &Path,
+    limits: &ShareFileLimits,
+) -> Result<FolderAttachmentResultDto, String> {
+    let dir_meta =
+        std::fs::metadata(folder_path).map_err(|e| format!("Không đọc được thư mục: {e}"))?;
+    if !dir_meta.is_dir() {
+        return Err("Đường dẫn đã chọn không phải thư mục hợp lệ".into());
+    }
+    let display_folder = file_dialog::normalize_os_display_path(folder_path)
+        .to_string_lossy()
+        .into_owned();
+    let stem = sanitize_folder_zip_stem(folder_path);
+    let max_bytes = limits.normalized().max_bytes();
+
+    cleanup_stale_staged_folder_zips(staged_root);
+
+    let mut entries: Vec<FolderZipEntry> = Vec::new();
+    let mut file_count = 0usize;
+    collect_folder_entries_recursive(folder_path, &stem, 0, &mut entries, &mut file_count)?;
+    if file_count == 0 {
+        return Err("Thư mục trống, không có tệp nào để gửi".into());
+    }
+
+    let mut total_raw_bytes: u64 = 0;
+    let mut incompressible_bytes: u64 = 0;
+    for entry in &entries {
+        if !entry.is_dir {
+            total_raw_bytes = total_raw_bytes.saturating_add(entry.size_bytes);
+            if should_store_without_deflate(&entry.zip_rel_path) {
+                incompressible_bytes = incompressible_bytes.saturating_add(entry.size_bytes);
+            }
+        }
+    }
+    if incompressible_bytes > max_bytes {
+        return Ok(FolderAttachmentResultDto {
+            status: "too_large".into(),
+            folder_path: display_folder,
+            folder_name: stem,
+            file_count,
+            attachment: None,
+            limit_bytes: max_bytes,
+            actual_bytes: total_raw_bytes,
+        });
+    }
+
+    let seq = NEXT_FOLDER_ZIP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let batch_dir = staged_root.join(format!(
+        "f-{}-{}-{seq}",
+        std::process::id(),
+        chrono_now_ms()
+    ));
+    zalo_core::data_dir::ensure_private_dir(&batch_dir)
+        .map_err(|e| format!("Không tạo được thư mục tạm để nén: {e}"))?;
+    let zip_path = batch_dir.join(format!("{stem}.zip"));
+
+    let write_res: Result<bool, String> = (|| {
+        use std::io::{Read, Write};
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let file = std::fs::File::create(&zip_path)
+            .map_err(|e| format!("Không tạo được tệp nén .zip: {e}"))?;
+        let mut zip = ZipWriter::new(std::io::BufWriter::with_capacity(256 * 1024, file));
+        let mut copy_buf = vec![0u8; 256 * 1024];
+
+        for entry in &entries {
+            if entry.is_dir {
+                let dir_opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored);
+                zip.add_directory(&entry.zip_rel_path, dir_opts)
+                    .map_err(|e| format!("Không thêm được thư mục vào tệp nén: {e}"))?;
+                continue;
+            }
+            let method = if should_store_without_deflate(&entry.zip_rel_path) {
+                CompressionMethod::Stored
+            } else {
+                CompressionMethod::Deflated
+            };
+            let opts = SimpleFileOptions::default()
+                .compression_method(method)
+                .large_file(entry.size_bytes >= (u32::MAX as u64).saturating_sub(1024));
+            zip.start_file(&entry.zip_rel_path, opts)
+                .map_err(|e| format!("Không ghi được mục {} vào tệp nén: {e}", entry.zip_rel_path))?;
+
+            let mut src = std::fs::File::open(&entry.abs_path).map_err(|e| {
+                format!("Không mở được tệp {} để nén: {e}", entry.abs_path.display())
+            })?;
+            let mut since_check: u64 = 0;
+            loop {
+                let n = src
+                    .read(&mut copy_buf)
+                    .map_err(|e| format!("Lỗi đọc tệp khi nén thư mục: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                zip.write_all(&copy_buf[..n])
+                    .map_err(|e| format!("Lỗi ghi dữ liệu nén .zip: {e}"))?;
+                since_check = since_check.saturating_add(n as u64);
+                if since_check >= 4 * 1024 * 1024 {
+                    since_check = 0;
+                    if std::fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0) > max_bytes {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        let mut inner = zip
+            .finish()
+            .map_err(|e| format!("Không hoàn tất được tệp nén .zip: {e}"))?;
+        inner
+            .flush()
+            .map_err(|e| format!("Không đồng bộ được tệp nén .zip: {e}"))?;
+        Ok(true)
+    })();
+
+    match write_res {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = std::fs::remove_dir_all(&batch_dir);
+            return Ok(FolderAttachmentResultDto {
+                status: "too_large".into(),
+                folder_path: display_folder,
+                folder_name: stem,
+                file_count,
+                attachment: None,
+                limit_bytes: max_bytes,
+                actual_bytes: total_raw_bytes.max(max_bytes.saturating_add(1)),
+            });
+        }
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&batch_dir);
+            return Err(err);
+        }
+    }
+
+    let zip_size = std::fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
+    if zip_size == 0 {
+        let _ = std::fs::remove_dir_all(&batch_dir);
+        return Err("Tệp nén .zip tạo ra bị rỗng".into());
+    }
+    if zip_size > max_bytes {
+        let _ = std::fs::remove_dir_all(&batch_dir);
+        return Ok(FolderAttachmentResultDto {
+            status: "too_large".into(),
+            folder_path: display_folder,
+            folder_name: stem,
+            file_count,
+            attachment: None,
+            limit_bytes: max_bytes,
+            actual_bytes: zip_size,
+        });
+    }
+
+    let mut meta = attachment_meta_from_path_with_limits_no_preview(&zip_path, limits)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&batch_dir);
+        })?;
+    let display_zip = file_dialog::normalize_os_display_path(&zip_path);
+    if display_zip.to_string_lossy().len() < 240 {
+        meta.path = display_zip.to_string_lossy().into_owned();
+    }
+    Ok(FolderAttachmentResultDto {
+        status: "ready".into(),
+        folder_path: display_folder,
+        folder_name: stem,
+        file_count,
+        attachment: Some(meta),
+        limit_bytes: max_bytes,
+        actual_bytes: zip_size,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn pick_attachment_folder(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Option<FolderAttachmentResultDto>, String> {
+    let owner_hwnd = webview_window_hwnd(&window, &app);
+    let picked = tokio::task::spawn_blocking(move || {
+        file_dialog::pick_directory_with_title(owner_hwnd, "Chọn thư mục để gửi (tự nén .zip)")
+    })
+    .await
+    .map_err(|e| format!("Lỗi hộp thoại chọn thư mục: {e}"))??;
+    let Some(folder_path) = picked else {
+        return Ok(None);
+    };
+    {
+        let mut approved = state
+            .approved_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        record_approved_attachment_path(&mut approved, &folder_path);
+    }
+    let limits = {
+        let sess = state.session.lock().await;
+        sess.sharefile_limits()
+    };
+    let staged_root = state.paths.root.join("staged_folder_zips");
+    let res = tokio::task::spawn_blocking(move || {
+        pack_folder_to_staged_zip(&folder_path, &staged_root, &limits)
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ nén thư mục: {e}"))??;
+    if let Some(ref att) = res.attachment {
+        let mut approved = state
+            .approved_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        record_approved_attachment_path(&mut approved, Path::new(&att.path));
+    }
+    Ok(Some(res))
+}
+
 pub(crate) const MAX_RECENT_SAVED_FILES: usize = 200;
 pub(crate) const MAX_APPROVED_ATTACHMENT_PATHS: usize = 200;
 
@@ -2212,6 +2615,32 @@ pub(crate) async fn inspect_attachment_path(
         let sess = state.session.lock().await;
         sess.sharefile_limits()
     };
+    if canonical.is_dir() {
+        let staged_root = state.paths.root.join("staged_folder_zips");
+        let dir_for_pack = canonical.clone();
+        let packed = tokio::task::spawn_blocking(move || {
+            pack_folder_to_staged_zip(&dir_for_pack, &staged_root, &limits)
+        })
+        .await
+        .map_err(|e| format!("Lỗi tác vụ nén thư mục: {e}"))??;
+        if packed.status == "too_large" {
+            return Err(format!(
+                "{FOLDER_TOO_LARGE_ERR_PREFIX}{}|{}|{}|{}",
+                packed.folder_path, packed.folder_name, packed.actual_bytes, packed.limit_bytes
+            ));
+        }
+        let meta = packed
+            .attachment
+            .ok_or_else(|| "Không tạo được tệp nén .zip từ thư mục".to_string())?;
+        {
+            let mut approved = state
+                .approved_attachment_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            record_approved_attachment_path(&mut approved, Path::new(&meta.path));
+        }
+        return Ok(meta);
+    }
     let canonical_for_meta = canonical.clone();
     let mut meta = tokio::task::spawn_blocking(move || {
         attachment_meta_from_path_with_limits(&canonical_for_meta, &limits)
@@ -5029,6 +5458,15 @@ pub(crate) fn infer_media_kind_for_download(suggested_name: &str, url: &str) -> 
         .or_else(|| file_dialog::extract_extension_from_url(url))
     {
         return infer_media_kind_from_ext(&ext);
+    }
+    if let Ok(parsed) = tauri::Url::parse(url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            if !zalo_core::session::is_allowed_media_host(host)
+                && zalo_core::session::is_allowed_gif_host(host)
+            {
+                return "image";
+            }
+        }
     }
     "file"
 }

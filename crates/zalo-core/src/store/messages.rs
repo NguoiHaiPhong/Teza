@@ -206,7 +206,7 @@ fn is_external_web_page_url(candidate: &str) -> bool {
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
         return false;
     }
-    if crate::session::normalize_allowed_media_url(trimmed).is_ok() {
+    if crate::session::normalize_allowed_gif_url(trimmed).is_ok() {
         return false;
     }
     let path = lower.split(['?', '#']).next().unwrap_or(&lower);
@@ -292,17 +292,20 @@ pub fn compute_message_index_mask(
 
     if !excluded_media_type {
         if let Some(raw_url) = attachment_url.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(normalized_url) = crate::session::normalize_allowed_media_url(raw_url) {
+            let is_zalo_media = crate::session::normalize_allowed_media_url(raw_url).is_ok();
+            if let Ok(normalized_url) = crate::session::normalize_allowed_gif_url(raw_url) {
                 let url_lower = normalized_url.as_str().to_lowercase();
                 if !url_lower.contains("/reminder_") && !url_lower.contains("/reminder-") {
-                    let is_video = mt_lower.contains("video")
-                        || mt_trimmed == "18"
-                        || mt_trimmed == "44"
-                        || [".mp4", ".mov", ".webm"]
-                            .iter()
-                            .any(|ext| url_lower.contains(ext));
+                    let is_video = is_zalo_media
+                        && (mt_lower.contains("video")
+                            || mt_trimmed == "18"
+                            || mt_trimmed == "44"
+                            || [".mp4", ".mov", ".webm"]
+                                .iter()
+                                .any(|ext| url_lower.contains(ext)));
                     let is_photo = !is_video
-                        && (mt_lower.contains("photo")
+                        && (!is_zalo_media
+                            || mt_lower.contains("photo")
                             || mt_lower.contains("doodle")
                             || mt_trimmed == "2"
                             || mt_trimmed == "5"
@@ -315,7 +318,8 @@ pub fn compute_message_index_mask(
                             || [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".jxl"]
                                 .iter()
                                 .any(|ext| url_lower.contains(ext)));
-                    let is_voice = !is_video
+                    let is_voice = is_zalo_media
+                        && !is_video
                         && !is_photo
                         && (mt_lower.contains("voice")
                             || mt_trimmed == "3"
@@ -329,7 +333,7 @@ pub fn compute_message_index_mask(
                         mask |= MSG_INDEX_PHOTO;
                     } else if is_voice {
                         mask |= MSG_INDEX_VOICE;
-                    } else {
+                    } else if is_zalo_media {
                         mask |= MSG_INDEX_FILE;
                     }
                 }
@@ -4422,13 +4426,18 @@ impl MessageStore {
              LIMIT ?3",
             params![thread_id, now_ms, limit_i64],
         )?;
-        let normalize_rows = |rows: Vec<MessageDto>| -> Vec<MessageDto> {
+        let normalize_rows = |rows: Vec<MessageDto>, allow_gif_cdns: bool| -> Vec<MessageDto> {
             let mut out = Vec::with_capacity(rows.len());
             for mut m in rows {
                 let Some(raw_url) = m.attachment_url.as_deref() else {
                     continue;
                 };
-                let Ok(normalized_url) = crate::session::normalize_allowed_media_url(raw_url) else {
+                let normalized = if allow_gif_cdns {
+                    crate::session::normalize_allowed_gif_url(raw_url)
+                } else {
+                    crate::session::normalize_allowed_media_url(raw_url)
+                };
+                let Ok(normalized_url) = normalized else {
                     continue;
                 };
                 let url_str = normalized_url.to_string();
@@ -4441,9 +4450,9 @@ impl MessageStore {
             }
             out
         };
-        let mut out_files = normalize_rows(file_rows);
+        let mut out_files = normalize_rows(file_rows, false);
         Self::enrich_messages_saved_paths_with_conn(conn, cipher, &mut out_files)?;
-        Ok((normalize_rows(media_rows), out_files))
+        Ok((normalize_rows(media_rows, true), out_files))
     }
 
     pub fn list_thread_media(

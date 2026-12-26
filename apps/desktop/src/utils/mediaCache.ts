@@ -89,6 +89,36 @@ export interface ResolvedMediaOptions {
   priority?: TezaMediaPriority;
 }
 
+export interface FolderTooLargeInfo {
+  folderPath: string;
+  folderName: string;
+  actualBytes: number;
+  limitBytes: number;
+}
+
+export function parseFolderTooLargeError(err: unknown): FolderTooLargeInfo | null {
+  const msg =
+    err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
+  const marker = "FOLDER_TOO_LARGE|";
+  const idx = msg.indexOf(marker);
+  if (idx < 0) return null;
+  const parts = msg.slice(idx + marker.length).split("|");
+  if (parts.length < 4) return null;
+  const folderPath = parts[0]?.trim() ?? "";
+  const folderName = parts[1]?.trim() ?? "";
+  const actualBytes = Number(parts[2]);
+  const limitBytes = Number(parts[3]);
+  if (!folderPath || !Number.isFinite(actualBytes) || !Number.isFinite(limitBytes)) {
+    return null;
+  }
+  return {
+    folderPath,
+    folderName: folderName || folderPath.split(/[\\/]/).pop() || "folder",
+    actualBytes,
+    limitBytes,
+  };
+}
+
 export function isDataUrl(raw?: string | null): boolean {
   return /^data:/i.test((raw ?? "").trim());
 }
@@ -322,6 +352,8 @@ export function isExternalLinkMessageType(msgType?: string | null): boolean {
 
 const ZALO_MEDIA_CDN_HOST_RE =
   /(?:^|\.)(?:zalo\.me|zaloapp\.com|zdn\.vn|zadn\.vn|zalo\.vn|zalo\.com|zalo\.cloud|zbox\.vn|zalo\.video|zapps\.me|zaloplatforms\.com|zing\.vn|dlfl\.vn|dlfl\.me|flchat\.vn|flchat\.me|dlmd\.vn|dlmd\.me|mdchat\.vn|mdchat\.me)$/i;
+const TRUSTED_GIF_CDN_HOST_RE =
+  /(?:^|\.)(?:tenor\.com|tenor\.co|giphy\.com|giphyusercontent\.com|guggy\.com|klipy\.com|klipy\.co)$/i;
 const DIRECT_MEDIA_EXT_RE =
   /\.(?:png|jpe?g|webp|gif|bmp|avif|mp4|mov|webm|mkv|aac|m4a|mp3|ogg|opus|wav|amr)$/i;
 
@@ -334,7 +366,7 @@ export function isExternalWebPageUrl(raw?: string | null): boolean {
     const parsed = new URL(normalized);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
     const host = parsed.hostname.toLowerCase();
-    if (!host.includes(".") || ZALO_MEDIA_CDN_HOST_RE.test(host)) {
+    if (!host.includes(".") || ZALO_MEDIA_CDN_HOST_RE.test(host) || TRUSTED_GIF_CDN_HOST_RE.test(host)) {
       return false;
     }
     return !DIRECT_MEDIA_EXT_RE.test(parsed.pathname);

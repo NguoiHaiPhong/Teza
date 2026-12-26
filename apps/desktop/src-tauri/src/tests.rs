@@ -3241,3 +3241,87 @@ fn phase5_a6_1_ipc_dtos_serialize_exact_snake_case_and_default_filename() {
     assert!(scoped_name.starts_with("teza_history_Nhom_Ke_Toan_"));
     assert!(scoped_name.ends_with(".tezabak"));
 }
+
+#[test]
+fn pack_folder_to_staged_zip_packs_nested_files_skips_os_junk_and_enforces_limits() {
+    use std::io::Read;
+    use zalo_core::session::ShareFileLimits;
+
+    let base = std::env::temp_dir().join(format!(
+        "teza-folder-zip-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let src_dir = base.join("Báo cáo Q4");
+    let nested = src_dir.join("Chi tiết");
+    let empty_sub = src_dir.join("Trống");
+    let staged_root = base.join("staged");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(&empty_sub).unwrap();
+
+    std::fs::write(src_dir.join("tong_hop.txt"), b"Doanh thu quy 4 tang 25%").unwrap();
+    std::fs::write(nested.join("so_lieu.csv"), b"a,b,c\n1,2,3\n").unwrap();
+    // OS & Office temp junk must be skipped
+    std::fs::write(src_dir.join("Thumbs.db"), b"junk").unwrap();
+    std::fs::write(src_dir.join("desktop.ini"), b"junk").unwrap();
+    std::fs::write(nested.join("~$so_lieu.xlsx"), b"lock").unwrap();
+
+    let limits = ShareFileLimits::default();
+    let res = crate::commands::media::pack_folder_to_staged_zip(&src_dir, &staged_root, &limits)
+        .expect("folder zip should succeed");
+    assert_eq!(res.status, "ready");
+    assert_eq!(res.folder_name, "Báo cáo Q4");
+    assert_eq!(res.file_count, 2);
+    let att = res.attachment.expect("attachment meta expected");
+    assert_eq!(att.file_name, "Báo cáo Q4.zip");
+    assert!(!att.is_image);
+    assert!(att.size_bytes > 0);
+
+    // Verify ZIP contents can be extracted cleanly with UTF-8 paths and no junk files.
+    let f = std::fs::File::open(&att.path).unwrap();
+    let mut archive = zip::ZipArchive::new(f).unwrap();
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let entry_name = entry.name().unwrap().into_owned();
+        names.push(entry_name.clone());
+        if entry_name.ends_with("tong_hop.txt") {
+            let mut txt = String::new();
+            entry.read_to_string(&mut txt).unwrap();
+            assert_eq!(txt, "Doanh thu quy 4 tang 25%");
+        }
+    }
+    assert!(names.iter().any(|n| n == "Báo cáo Q4/tong_hop.txt"));
+    assert!(names.iter().any(|n| n == "Báo cáo Q4/Chi tiết/so_lieu.csv"));
+    assert!(names.iter().any(|n| n == "Báo cáo Q4/Trống/"));
+    assert!(!names.iter().any(|n| n.contains("Thumbs.db")));
+    assert!(!names.iter().any(|n| n.contains("~$so_lieu.xlsx")));
+
+    // Empty folder must fail clearly
+    let empty_dir = base.join("ThuMucTrong");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    let empty_err =
+        crate::commands::media::pack_folder_to_staged_zip(&empty_dir, &staged_root, &limits)
+            .unwrap_err();
+    assert!(empty_err.contains("trống"));
+
+    // Exceeding max_bytes returns status = "too_large" and leaves no zip behind
+    let big_dir = base.join("ThuMucLon");
+    std::fs::create_dir_all(&big_dir).unwrap();
+    // Create an already-compressed .jpg file > 1 MB with 1 MB limit
+    let payload = vec![0xABu8; 1_200_000];
+    std::fs::write(big_dir.join("big.jpg"), &payload).unwrap();
+    let tiny_limits = ShareFileLimits {
+        max_size_mb: 1,
+        ..ShareFileLimits::default()
+    };
+    let big_res =
+        crate::commands::media::pack_folder_to_staged_zip(&big_dir, &staged_root, &tiny_limits)
+            .expect("too_large should return structured result");
+    assert_eq!(big_res.status, "too_large");
+    assert!(big_res.attachment.is_none());
+    assert!(big_res.actual_bytes >= 1_200_000);
+    assert_eq!(big_res.limit_bytes, 1024 * 1024);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -43,6 +43,7 @@ import type {
   ApiClientDto,
   AppUpdateInfo,
   AttachmentMeta,
+  FolderAttachmentResultDto,
   AutoStartStatusDto,
   BankAccountItemDto,
   BatchSaveFileItemInput,
@@ -2719,6 +2720,10 @@ export const bridge = {
   async pickAttachmentFiles(): Promise<AttachmentMeta[]> {
     if (!isTauri()) return [];
     return invoke<AttachmentMeta[]>("pick_attachment_files");
+  },
+  async pickAttachmentFolder(): Promise<FolderAttachmentResultDto | null> {
+    if (!isTauri()) return null;
+    return invoke<FolderAttachmentResultDto | null>("pick_attachment_folder");
   },
   async inspectAttachmentPath(filePath: string): Promise<AttachmentMeta> {
     if (!isTauri()) {

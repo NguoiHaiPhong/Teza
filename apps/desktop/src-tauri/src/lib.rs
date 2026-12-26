@@ -384,6 +384,7 @@ pub fn run() {
             commands::chat::message_send_contact_card,
             commands::media::pick_attachment_file,
             commands::media::pick_attachment_files,
+            commands::media::pick_attachment_folder,
             commands::media::attachment_get_limits,
             commands::media::attachment_cancel_upload,
             commands::media::save_remote_file,

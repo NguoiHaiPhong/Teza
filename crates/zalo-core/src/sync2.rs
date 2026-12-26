@@ -15,7 +15,8 @@ use std::time::Duration;
 use crate::chat::parser::{clean_group_id, normalize_ts_ms};
 use crate::chat::{MessageDto, MessageMention, QuoteRef, ThreadKind};
 use crate::session::{
-    is_session_expired_code, normalize_allowed_media_url, Session, SessionError,
+    is_session_expired_code, normalize_allowed_gif_url, normalize_allowed_media_url, Session,
+    SessionError,
 };
 use crate::socket::{
     encode_frame, CMD_SYNC2_ACK_DELETE, CMD_SYNC2_REQUEST, CMD_SYNC2_WAKE_UP,
@@ -992,7 +993,7 @@ fn clean_media_url(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    normalize_allowed_media_url(trimmed).ok().map(|u| u.to_string())
+    normalize_allowed_gif_url(trimmed).ok().map(|u| u.to_string())
 }
 
 fn parse_attach_params_json(raw: &str) -> Option<Value> {

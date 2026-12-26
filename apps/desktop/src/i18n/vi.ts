@@ -1587,6 +1587,10 @@ export const vi = {
   hiddenChatPinResetConfirmPrompt: "Bỏ ẩn mọi cuộc trò chuyện và xóa mã PIN?",
 
   composerAttachMenuLabel: "Đính kèm tệp / hình ảnh",
+  composerAttachFolderLabel: "Gửi thư mục",
+  composerAttachFolderPacking: "Đang nén thư mục...",
+  composerAttachFolderTooLargeLan:
+    "Thư mục \"{name}\" vượt giới hạn Zalo ({size} / tối đa {limit}). Đã chuyển sang Gửi tệp nhanh để truyền trực tiếp.",
   composerAttachTitleDynamic: "Đính kèm tệp hoặc hình ảnh (tối đa {limit})",
   composerAttachmentTooLargeDynamicError: "Tệp \"{name}\" quá lớn ({size}, tối đa {limit})",
   composerAttachmentRestrictedExtError:

@@ -1589,6 +1589,10 @@ export const en: Record<TranslationKey, string> = {
   hiddenChatPinResetConfirmPrompt: "Unhide all conversations and clear the PIN?",
 
   composerAttachMenuLabel: "Attach files or images",
+  composerAttachFolderLabel: "Send folder",
+  composerAttachFolderPacking: "Zipping folder...",
+  composerAttachFolderTooLargeLan:
+    "Folder \"{name}\" exceeds Zalo's limit ({size} / max {limit}). Opened Quick File Transfer for direct sharing.",
   composerAttachTitleDynamic: "Attach files or images (up to {limit})",
   composerAttachmentTooLargeDynamicError: "File \"{name}\" is too large ({size}, max {limit})",
   composerAttachmentRestrictedExtError:

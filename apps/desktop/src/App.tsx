@@ -112,6 +112,7 @@ import {
   isDataImageUrl,
   isDataUrl,
   normalizeMediaRequestUrl,
+  parseFolderTooLargeError,
   setRelayMediaRouting,
   TRAY_TRIM_MEDIA_CACHE_BYTES,
   trimResolvedMediaCache,
@@ -8230,6 +8231,12 @@ export default function App({
         const dropThreadId = selectedIdRef.current;
         if (!dropThreadId || isLockedRef.current || aiChatOpenRef.current) return;
         const staged: PendingAttachment[] = [];
+        const oversizedFolders: Array<{
+          folderPath: string;
+          folderName: string;
+          actualBytes: number;
+          limitBytes: number;
+        }> = [];
         let firstErr: unknown = null;
         for (const p of paths) {
           try {
@@ -8244,7 +8251,10 @@ export default function App({
               isImage: meta.is_image,
             });
           } catch (err) {
-            if (firstErr === null) {
+            const tooLarge = parseFolderTooLargeError(err);
+            if (tooLarge) {
+              oversizedFolders.push(tooLarge);
+            } else if (firstErr === null) {
               firstErr = err;
             }
           }
@@ -8253,7 +8263,25 @@ export default function App({
         if (staged.length > 0) {
           addPendingAttachments(staged);
         }
-        if (firstErr !== null) {
+        if (oversizedFolders.length > 0) {
+          const first = oversizedFolders[0];
+          const fmtBytes = (b: number) =>
+            b >= 1024 * 1024 * 1024
+              ? `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`
+              : `${(b / (1024 * 1024)).toFixed(1)} MB`;
+          showError(
+            new Error(
+              tRef.current("composerAttachFolderTooLargeLan", {
+                name: first.folderName,
+                size: fmtBytes(first.actualBytes),
+                limit: fmtBytes(first.limitBytes),
+              }),
+            ),
+          );
+          setLanShareInitialPaths(oversizedFolders.map((f) => f.folderPath));
+          setLanShareInitialMode("send");
+          setLanShareModalOpen(true);
+        } else if (firstErr !== null) {
           showError(firstErr);
         }
       })
@@ -19956,7 +19984,13 @@ export default function App({
                 }
                 onOpenLanShare={
                   !effectiveLocked
-                    ? () => {
+                    ? (initialPaths?: string[]) => {
+                        if (initialPaths && initialPaths.length > 0) {
+                          setLanShareInitialPaths(initialPaths);
+                          setLanShareInitialMode("send");
+                          setLanShareModalOpen(true);
+                          return;
+                        }
                         void handleQuickShareFromComposer();
                       }
                     : undefined

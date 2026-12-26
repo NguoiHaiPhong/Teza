@@ -537,6 +537,16 @@ export interface AttachmentMeta {
   preview_data_url?: string;
 }
 
+export interface FolderAttachmentResultDto {
+  status: "ready" | "too_large";
+  folder_path: string;
+  folder_name: string;
+  file_count: number;
+  attachment?: AttachmentMeta | null;
+  limit_bytes: number;
+  actual_bytes: number;
+}
+
 export type PendingAttachment =
   | {
       id?: string;

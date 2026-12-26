@@ -2,6 +2,10 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.50] - 2026-12-26
+- [Mới] **Gửi thư mục trực tiếp trong khung chat**: chọn **Gửi thư mục (`.zip`)** trong menu kẹp giấy `📎` hoặc kéo-thả thẳng thư mục vào khung chat để tự động nén giữ nguyên cấu trúc thư mục con; nếu thư mục vượt giới hạn dung lượng, Teza tự mở **Gửi tệp nhanh (LAN / P2P)** với đúng thư mục đó.
+- [Sửa lỗi] **Xem mượt ảnh GIF do người khác gửi** (từ các kho GIF phổ biến như Tenor, GIPHY, Guggy và KLIPY): khắc phục triệt để lỗi báo *"Không tải được nội dung media"* trên cả kết nối trực tiếp lẫn qua máy chủ Relay, đồng thời lưu đầy đủ trong mục Ảnh/Video của hội thoại và khi đồng bộ lịch sử.
+
 ## [0.14.49] - 2026-12-26
 - [Mới] **Bản đồ hướng dẫn tương tác (6 màn hình · 21 điểm nổi bật)** với giao diện tương phản cao, khoanh sáng nhiều vùng cùng lúc kèm chú thích gạch đầu dòng dễ hiểu; bấm biểu tượng **la bàn** ở cột trái hoặc nhấn `F1` để mở lại bất cứ lúc nào.
 - [Mới] **Trung tâm Khám phá tính năng (`F1`)** cho phép tìm nhanh không dấu 19 tính năng nổi bật, chỉ thẳng vị trí trên giao diện hoặc bấm **Mở thử** ngay lập tức.

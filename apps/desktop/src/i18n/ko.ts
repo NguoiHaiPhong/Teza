@@ -1589,6 +1589,10 @@ export const ko: Record<TranslationKey, string> = {
   hiddenChatPinResetConfirmPrompt: "모든 대화의 숨김을 해제하고 PIN을 삭제할까요?",
 
   composerAttachMenuLabel: "파일 또는 이미지 첨부",
+  composerAttachFolderLabel: "폴더 보내기",
+  composerAttachFolderPacking: "폴더 압축 중...",
+  composerAttachFolderTooLargeLan:
+    "폴더 \"{name}\"이(가) Zalo 제한({size} / 최대 {limit})을 초과했습니다. 직접 전송을 위해 빠른 파일 전송을 열었습니다.",
   composerAttachTitleDynamic: "파일 또는 이미지 첨부 (최대 {limit})",
   composerAttachmentTooLargeDynamicError: "파일 \"{name}\"이(가) 너무 큽니다 ({size}, 최대 {limit})",
   composerAttachmentRestrictedExtError:

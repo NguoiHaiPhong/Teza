@@ -175,6 +175,7 @@ const ALLOWED_GIF_CDN_HOST_SUFFIXES: &[&str] = &[
     "tenor.com",
     "tenor.co",
     "giphy.com",
+    "giphyusercontent.com",
     "guggy.com",
     "klipy.com",
     "klipy.co",
@@ -2300,6 +2301,21 @@ impl Session {
         .await
     }
 
+    pub(crate) async fn send_image_media_get_with_range(
+        &self,
+        url: &str,
+        range: Option<(u64, Option<u64>)>,
+        if_range: Option<&str>,
+    ) -> Result<reqwest::Response> {
+        self.send_media_get_with_validator_and_range(
+            url,
+            normalize_allowed_gif_url,
+            range,
+            if_range,
+        )
+        .await
+    }
+
     async fn send_media_get_with_validator<F>(
         &self,
         url: &str,
@@ -2341,12 +2357,18 @@ impl Session {
         loop {
             let mut retried = false;
             let r = loop {
+                let is_third_party_gif_cdn = current_url
+                    .host_str()
+                    .is_some_and(|h| !is_allowed_media_host(h) && is_allowed_gif_host(h));
                 let mut req = self
                     .media_http
                     .get(current_url.clone())
-                    .header(REFERER, "https://chat.zalo.me/")
-                    .header(ORIGIN, "https://chat.zalo.me")
                     .header(reqwest::header::ACCEPT, "*/*");
+                if !is_third_party_gif_cdn {
+                    req = req
+                        .header(REFERER, "https://chat.zalo.me/")
+                        .header(ORIGIN, "https://chat.zalo.me");
+                }
                 if Self::is_first_party_zalo_cookie_host(&current_url) {
                     if let Some(sek) = self.effective_zpw_sek() {
                         req = req.header(COOKIE, format!("zpw_sek={sek}; _zlang=vi"));
@@ -2453,12 +2475,32 @@ impl Session {
         &self,
         url: &str,
         max_bytes: usize,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<DownloadedMedia>
     where
         F: FnMut(u64, Option<u64>),
     {
-        let mut resp = self.send_media_get(url).await?;
+        self.download_media_with_validator_and_progress(
+            url,
+            max_bytes,
+            normalize_allowed_media_url,
+            on_progress,
+        )
+        .await
+    }
+
+    async fn download_media_with_validator_and_progress<F, V>(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        validate_url: V,
+        mut on_progress: F,
+    ) -> Result<DownloadedMedia>
+    where
+        F: FnMut(u64, Option<u64>),
+        V: Fn(&str) -> std::result::Result<reqwest::Url, String>,
+    {
+        let mut resp = self.send_media_get_with_validator(url, validate_url).await?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -2529,7 +2571,15 @@ impl Session {
     pub async fn download_media_data_url(&self, url: &str, max_bytes: usize) -> Result<String> {
         let mut attempt = 0u8;
         let (bytes, mime) = loop {
-            let (b, m) = self.download_media_bytes(url, max_bytes).await?;
+            let media = self
+                .download_media_with_validator_and_progress(
+                    url,
+                    max_bytes,
+                    normalize_allowed_gif_url,
+                    |_, _| {},
+                )
+                .await?;
+            let (b, m) = (media.bytes, media.mime);
             if b.is_empty() && attempt == 0 {
                 attempt = 1;
                 tokio::time::sleep(std::time::Duration::from_millis(350)).await;
@@ -3394,6 +3444,7 @@ mod tests {
             "c.tenor.com",
             "media0.giphy.com",
             "i.giphy.com",
+            "media.giphyusercontent.com",
             "cdn.guggy.com",
             "static.klipy.com",
         ] {
@@ -3594,6 +3645,28 @@ mod tests {
         assert!(err.contains("(https://untrusted.example)"));
         assert!(!err.contains("doc.pdf"));
         assert!(!err.contains("secret_token"));
+    }
+
+    #[tokio::test]
+    async fn image_media_download_still_blocks_untrusted_hosts_while_file_download_blocks_gif_cdns() {
+        let s = Session::new().unwrap();
+        let img_err = s
+            .download_media_data_url("https://untrusted.example/cat.gif?k=secret", 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            img_err.downcast_ref::<MediaDownloadError>(),
+            Some(MediaDownloadError::UntrustedUrl { .. })
+        ));
+
+        let file_gif_cdn_err = s
+            .send_media_get_with_range("https://static.klipy.com/demo/cat.gif", None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            file_gif_cdn_err.downcast_ref::<MediaDownloadError>(),
+            Some(MediaDownloadError::UntrustedUrl { .. })
+        ));
     }
 
     #[test]

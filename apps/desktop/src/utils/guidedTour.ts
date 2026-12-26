@@ -269,11 +269,11 @@ export const TOUR_SCENES: readonly TourSceneDef[] = [
       {
         id: "attach-lan",
         anchor: "composer-attach",
-        label: { vi: "Đính kèm & LAN / P2P", en: "Attach & LAN / P2P", ko: "첨부 및 LAN / P2P" },
+        label: { vi: "Đính kèm, Thư mục & LAN / P2P", en: "Files, Folders & LAN / P2P", ko: "파일·폴더 및 LAN / P2P" },
         summary: {
-          vi: "Gửi tệp thường hoặc gửi tệp lớn trực tiếp qua LAN/Internet có mã PIN, tự nối tiếp khi đứt mạng.",
-          en: "Send regular files or PIN-protected LAN/P2P transfers for huge files with auto-resume.",
-          ko: "일반 첨부 외에 PIN 보호 LAN/P2P로 대용량 파일을 끊김 시 이어서 전송합니다.",
+          vi: "Gửi tệp, gửi cả thư mục (tự nén .zip) hoặc truyền tệp/thư mục lớn qua LAN/Internet có mã PIN, tự nối tiếp khi đứt mạng.",
+          en: "Send files, whole folders (auto-zipped), or PIN-protected LAN/P2P transfers for huge folders with auto-resume.",
+          ko: "파일·폴더(.zip 자동 압축) 전송은 물론 PIN 보호 LAN/P2P로 대용량 폴더도 이어서 전송합니다.",
         },
       },
       {

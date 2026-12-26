@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Landmark, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Table2, Underline, Undo2, Upload, Users, Video, Wand2, Wifi, X, Zap } from "lucide-react";
+import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, FolderUp, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Landmark, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Table2, Underline, Undo2, Upload, Users, Video, Wand2, Wifi, X, Zap } from "lucide-react";
 import { bridge, isTauri } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
 import type {
@@ -278,7 +278,7 @@ interface Props {
   onOpenBankAccount?: () => void;
   onOpenAiCompose?: (apply: (text: string, styles: TextStyleSpanDto[]) => void) => void;
   onOpenAiCardStudio?: () => void;
-  onOpenLanShare?: () => void;
+  onOpenLanShare?: (initialPaths?: string[]) => void;
   peerOnSameLan?: boolean;
   onOpenPoll?: () => void;
   onOpenSchedule?: () => void;
@@ -522,6 +522,7 @@ export function Composer({
   const [excelPasteBanner, setExcelPasteBanner] = useState<ExcelPasteMode | null>(null);
   const excelPasteBannerTimerRef = useRef<number | null>(null);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [packingFolder, setPackingFolder] = useState(false);
   const [screenshotMenuOpen, setScreenshotMenuOpen] = useState(false);
   const [composerWidth, setComposerWidth] = useState<number>(0);
   const [toolbarWrapped, setToolbarWrapped] = useState<boolean>(false);
@@ -3472,6 +3473,46 @@ export function Composer({
     fileInputRef.current?.click();
   };
 
+  const handleAttachFolderClick = async () => {
+    if (!onAddPendingAttachments || !onSendAttachment || !isTauri() || packingFolder) return;
+    setPackingFolder(true);
+    try {
+      const res = await bridge.pickAttachmentFolder();
+      if (!res) return;
+      if (res.status === "too_large") {
+        onError(
+          new Error(
+            t("composerAttachFolderTooLargeLan", {
+              name: res.folder_name,
+              size: formatBytes(res.actual_bytes),
+              limit: formatFileSizeLimit(res.limit_bytes),
+            }),
+          ),
+        );
+        onOpenLanShare?.([res.folder_path]);
+        return;
+      }
+      if (res.attachment) {
+        const meta = res.attachment;
+        onAddPendingAttachments([
+          {
+            id: `folder-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            kind: "path",
+            path: meta.path,
+            fileName: meta.file_name,
+            sizeBytes: meta.size_bytes,
+            isImage: false,
+            previewUrl: null,
+          },
+        ]);
+      }
+    } catch (err) {
+      onError(err);
+    } finally {
+      setPackingFolder(false);
+    }
+  };
+
   const [urgency, setUrgency] = useState<0 | 1 | 2>(0);
   const [linkPreview, setLinkPreview] = useState<LinkPreviewDto | null>(null);
   const [linkPreviewLoading, setLinkPreviewLoading] = useState(false);
@@ -3856,7 +3897,7 @@ export function Composer({
   };
   const hasAttachButton = Boolean(onSendAttachment && onAddPendingAttachments);
   const hasLanShareButton = Boolean(onOpenLanShare && !isLocked);
-  const hasAttachDropdown = hasAttachButton && hasLanShareButton;
+  const hasAttachDropdown = hasAttachButton && (hasLanShareButton || isTauri());
   const hasScreenshotButton = Boolean(onCaptureScreen);
   const hasDraftTranslateButton = Boolean(draftTranslateConfig);
   const hasExcelPasteMenu = Boolean(onAddPendingAttachments && onSendAttachment);
@@ -6545,22 +6586,30 @@ export function Composer({
                 data-tour="composer-attach"
                 aria-haspopup="menu"
                 aria-expanded={attachMenuOpen}
-                disabled={isLocked || voiceRecorderOpen}
+                disabled={isLocked || voiceRecorderOpen || packingFolder}
                 onClick={() => {
                   setActionsMenuOpen(false);
                   setScreenshotMenuOpen(false);
                   closeEmojiPicker();
                   setAttachMenuOpen((v) => !v);
                 }}
-                title={`${t("composerAttachMenuLabel")} / ${t("composerLanShareTitle")}`}
+                title={
+                  packingFolder
+                    ? t("composerAttachFolderPacking")
+                    : `${t("composerAttachMenuLabel")} / ${t("composerLanShareTitle")}`
+                }
                 aria-label={`${t("composerAttachMenuLabel")} / ${t("composerLanShareTitle")}`}
                 className="hover-surface relative inline-flex items-center gap-0.5 rounded-lg px-2 py-2 transition disabled:cursor-not-allowed disabled:opacity-45"
                 style={{
-                  color: attachMenuOpen ? "var(--accent)" : "var(--text-secondary)",
+                  color: attachMenuOpen || packingFolder ? "var(--accent)" : "var(--text-secondary)",
                   background: attachMenuOpen ? "var(--accent-soft)" : undefined,
                 }}
               >
-                <Paperclip className="h-[19px] w-[19px]" />
+                {packingFolder ? (
+                  <Loader2 className="h-[19px] w-[19px] animate-spin" />
+                ) : (
+                  <Paperclip className="h-[19px] w-[19px]" />
+                )}
                 <ChevronDown
                   className={`h-3 w-3 opacity-75 transition-transform duration-150 ${
                     attachMenuOpen ? "rotate-180" : ""
@@ -6611,30 +6660,60 @@ export function Composer({
                       ≤ {formatFileSizeLimit(effectiveLimits.max_bytes)}
                     </span>
                   </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid="composer-attach-menu-lan"
-                    onClick={() => {
-                      setAttachMenuOpen(false);
-                      onOpenLanShare?.();
-                    }}
-                    className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition"
-                  >
-                    <Wifi className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                    <span className="min-w-0 flex-1 truncate">{t("composerLanShareTitle")}</span>
-                    {peerOnSameLan && (
+                  {isTauri() && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="composer-attach-menu-folder"
+                      disabled={packingFolder}
+                      onClick={() => {
+                        setAttachMenuOpen(false);
+                        void handleAttachFolderClick();
+                      }}
+                      className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition disabled:opacity-50"
+                    >
+                      <FolderUp className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                      <span className="min-w-0 flex-1 truncate">
+                        {t("composerAttachFolderLabel")}
+                      </span>
                       <span
-                        className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                        className="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-medium"
                         style={{
-                          background: "rgba(16, 185, 129, 0.14)",
-                          color: "var(--status-success-text, #34d399)",
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-secondary)",
                         }}
                       >
-                        {t("lanSharePeerSameLanBadge")}
+                        .zip
                       </span>
-                    )}
-                  </button>
+                    </button>
+                  )}
+                  {hasLanShareButton && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="composer-attach-menu-lan"
+                      onClick={() => {
+                        setAttachMenuOpen(false);
+                        onOpenLanShare?.();
+                      }}
+                      className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition"
+                    >
+                      <Wifi className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                      <span className="min-w-0 flex-1 truncate">{t("composerLanShareTitle")}</span>
+                      {peerOnSameLan && (
+                        <span
+                          className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                          style={{
+                            background: "rgba(16, 185, 129, 0.14)",
+                            color: "var(--status-success-text, #34d399)",
+                          }}
+                        >
+                          {t("lanSharePeerSameLanBadge")}
+                        </span>
+                      )}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
