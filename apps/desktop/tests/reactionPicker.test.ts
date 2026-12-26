@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   DEFAULT_DIRECT_HOVER_REACTIONS,
+  DEFAULT_QUICK_REACT_SHORTCUT_PREF,
   EXTENDED_REACTION_EMOJIS,
   HOVER_REACTION_HIDE_DELAY_MS,
   HOVER_REACTION_MOVE_RESET_PX,
@@ -10,6 +11,8 @@ import {
   MAX_RECENT_REACTIONS,
   PINNED_POPOVER_REACTIONS,
   PRIMARY_HOVER_REACTIONS,
+  QUICK_REACT_SHORTCUT_EMOJIS,
+  QUICK_REACT_SHORTCUT_STORAGE_KEY,
   REACTION_DETAIL_POPOVER_HEIGHT,
   REACTION_DETAIL_POPOVER_WIDTH,
   REACTION_POPOVER_CLICK_GUARD_MS,
@@ -25,14 +28,20 @@ import {
   formatReactionQuickTooltip,
   getDirectHoverReactions,
   groupReactionActorsByPerson,
+  loadQuickReactShortcutPref,
   loadRecentReactions,
+  normalizeQuickReactShortcutPref,
   normalizeReactionActors,
   recordRecentReaction,
+  saveQuickReactShortcutPref,
   shouldToggleCloseReactionPopoverOnClick,
   shouldTriggerBubbleCtrlClickReply,
   shouldTriggerBubbleDoubleClickReply,
+  shouldTriggerBubbleQuickReactClick,
+  subscribeQuickReactShortcutPref,
   subscribeRecentReactions,
   summarizeBubbleReactions,
+  type QuickReactShortcutPref,
   type ReactionStorageLike,
 } from "../src/utils/reactionPicker.ts";
 
@@ -626,4 +635,98 @@ test("normalizeReactionActors, groupReactionActorsByPerson, and formatReactionQu
     ),
     summary.breakdownLabel,
   );
+});
+
+test("quick-react shortcut pref persists, normalizes corrupt storage, and broadcasts live updates", () => {
+  assert.deepEqual(DEFAULT_QUICK_REACT_SHORTCUT_PREF, { modifier: "shift", emoji: "❤️" });
+  assert.deepEqual([...QUICK_REACT_SHORTCUT_EMOJIS], ["❤️", "👍", "😆", "😮", "😢", "😠"]);
+
+  const storage = makeMemoryStorage();
+  assert.deepEqual(loadQuickReactShortcutPref(storage), { modifier: "shift", emoji: "❤️" });
+
+  const saved = saveQuickReactShortcutPref({ modifier: "alt", emoji: "/-strong" }, storage);
+  assert.deepEqual(saved, { modifier: "alt", emoji: "👍" });
+  assert.deepEqual(loadQuickReactShortcutPref(storage), { modifier: "alt", emoji: "👍" });
+  assert.equal(storage.store.get(QUICK_REACT_SHORTCUT_STORAGE_KEY), '{"modifier":"alt","emoji":"👍"}');
+
+  storage.store.set(QUICK_REACT_SHORTCUT_STORAGE_KEY, "{not-valid-json");
+  assert.deepEqual(loadQuickReactShortcutPref(storage), { modifier: "shift", emoji: "❤️" });
+
+  assert.deepEqual(normalizeQuickReactShortcutPref({ modifier: "weird", emoji: "   " }), {
+    modifier: "shift",
+    emoji: "❤️",
+  });
+  assert.deepEqual(normalizeQuickReactShortcutPref(null), { modifier: "shift", emoji: "❤️" });
+
+  const prevLocalStorage = (globalThis as { localStorage?: unknown }).localStorage;
+  const mockLocal = makeMemoryStorage();
+  (globalThis as { localStorage?: unknown }).localStorage = mockLocal;
+  const received: QuickReactShortcutPref[] = [];
+  const unsubGood = subscribeQuickReactShortcutPref((p) => received.push(p));
+  const unsubThrow = subscribeQuickReactShortcutPref(() => {
+    throw new Error("boom");
+  });
+  try {
+    saveQuickReactShortcutPref({ modifier: "off", emoji: "😆" });
+    assert.deepEqual(received, [{ modifier: "off", emoji: "😆" }]);
+
+    // Isolated custom storage does not emit to global listeners
+    saveQuickReactShortcutPref({ modifier: "shift", emoji: "😮" }, storage);
+    assert.deepEqual(received, [{ modifier: "off", emoji: "😆" }]);
+  } finally {
+    unsubGood();
+    unsubThrow();
+    if (prevLocalStorage === undefined) {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    } else {
+      (globalThis as { localStorage?: unknown }).localStorage = prevLocalStorage;
+    }
+  }
+});
+
+test("shouldTriggerBubbleQuickReactClick respects modifier mode, selectMode, interactive targets, and text selection", () => {
+  const baseShift = {
+    modifier: "shift" as const,
+    selectMode: false,
+    isRecalled: false,
+    hasSendStatus: false,
+    isInteractiveTarget: false,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: true,
+    button: 0,
+    selectedText: "",
+  };
+  assert.equal(shouldTriggerBubbleQuickReactClick(baseShift), true);
+  assert.equal(shouldTriggerBubbleQuickReactClick({ ...baseShift, selectedText: "   " }), true);
+
+  assert.equal(
+    shouldTriggerBubbleQuickReactClick({
+      ...baseShift,
+      modifier: "alt",
+      shiftKey: false,
+      altKey: true,
+    }),
+    true,
+  );
+
+  const blockedCases = [
+    { modifier: "off" as const },
+    { modifier: "alt" as const, shiftKey: true, altKey: false },
+    { modifier: "shift" as const, shiftKey: false, altKey: true },
+    { shiftKey: false },
+    { altKey: true },
+    { ctrlKey: true },
+    { metaKey: true },
+    { button: 2 },
+    { selectMode: true },
+    { isRecalled: true },
+    { hasSendStatus: true },
+    { isInteractiveTarget: true },
+    { selectedText: "highlighted text" },
+  ];
+  for (const override of blockedCases) {
+    assert.equal(shouldTriggerBubbleQuickReactClick({ ...baseShift, ...override }), false);
+  }
 });

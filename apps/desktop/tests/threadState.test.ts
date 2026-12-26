@@ -22,6 +22,7 @@ import {
   extractFirstUrl,
   filterThreadsByFolder,
   findFirstUnreadMsgId,
+  findNextUnreadThreadId,
   getDisplayBodyText,
   isPollVoteActivityQuestion,
   isValidHiddenPin,
@@ -1863,4 +1864,52 @@ test("reconcileRecentlyMarkedReadThreads prevents stale sync unread resurrection
     reconcileRecentlyMarkedReadThreads(alreadyClean, recent, now + 1_000, 15_000),
     alreadyClean,
   );
+});
+
+test("findNextUnreadThreadId cycles forward and backward across unread threads and skips current", () => {
+  const list = [
+    { id: "t1", unread_count: 0 },
+    { id: "t2", unread_count: 3 },
+    { id: "t3", unread_count: 0 },
+    { id: "t4", unread_count: 1 },
+  ];
+
+  // Forward traversal + wrap-around
+  assert.equal(findNextUnreadThreadId(list, null, 1), "t2");
+  assert.equal(findNextUnreadThreadId(list, "t1", 1), "t2");
+  assert.equal(findNextUnreadThreadId(list, "t2", 1), "t4");
+  assert.equal(findNextUnreadThreadId(list, "t4", 1), "t2");
+
+  // Backward traversal + wrap-around
+  assert.equal(findNextUnreadThreadId(list, null, -1), "t4");
+  assert.equal(findNextUnreadThreadId(list, "t4", -1), "t2");
+  assert.equal(findNextUnreadThreadId(list, "t2", -1), "t4");
+  assert.equal(findNextUnreadThreadId(list, "t1", -1), "t4");
+
+  // Only current thread is unread -> returns null
+  assert.equal(
+    findNextUnreadThreadId(
+      [
+        { id: "t1", unread_count: 5 },
+        { id: "t2", unread_count: 0 },
+      ],
+      "t1",
+      1,
+    ),
+    null,
+  );
+
+  // No unread threads or empty list -> returns null
+  assert.equal(
+    findNextUnreadThreadId(
+      [
+        { id: "t1", unread_count: 0 },
+        { id: "t2", unread_count: 0 },
+      ],
+      "t1",
+      1,
+    ),
+    null,
+  );
+  assert.equal(findNextUnreadThreadId([], "t1", 1), null);
 });

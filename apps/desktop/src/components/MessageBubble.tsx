@@ -190,17 +190,21 @@ import {
   formatReactionQuickTooltip,
   getDirectHoverReactions,
   groupReactionActorsByPerson,
+  loadQuickReactShortcutPref,
   loadRecentReactions,
   normalizeReactionActors,
   recordRecentReaction,
   shouldToggleCloseReactionPopoverOnClick,
   shouldTriggerBubbleCtrlClickReply,
   shouldTriggerBubbleDoubleClickReply,
+  shouldTriggerBubbleQuickReactClick,
+  subscribeQuickReactShortcutPref,
   subscribeRecentReactions,
   summarizeBubbleReactions,
   type HoverReactionBarPlacement,
   type PointLike,
   type PopoverLayout,
+  type QuickReactShortcutPref,
 } from "../utils/reactionPicker";
 import { RelayImage, RelayVideo } from "./RelayImage";
 import { AnimatedSticker } from "./AnimatedSticker";
@@ -1527,6 +1531,13 @@ export const MessageBubble = memo(function MessageBubble({
   const [zInstantExpanded, setZInstantExpanded] = useState(false);
   const [bankCardAcctCopied, setBankCardAcctCopied] = useState(false);
   const bankCardAcctCopiedTimerRef = useRef<number | null>(null);
+  const [quickReactPref, setQuickReactPref] = useState<QuickReactShortcutPref>(() =>
+    loadQuickReactShortcutPref(),
+  );
+  const [quickReactBurst, setQuickReactBurst] = useState<{ emoji: string; seq: number } | null>(
+    null,
+  );
+  const quickReactBurstTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -1543,12 +1554,20 @@ export const MessageBubble = memo(function MessageBubble({
   }, []);
 
   useEffect(() => {
+    setQuickReactPref(loadQuickReactShortcutPref());
+    return subscribeQuickReactShortcutPref((next) => {
+      setQuickReactPref(next);
+    });
+  }, []);
+
+  useEffect(() => {
     pollHydrateSeqRef.current += 1;
     setPollBusy(false);
     setPhoneCopied(false);
     setCoordsCopied(false);
     setCopiedCodeIdx(null);
     setReactionDetailPos(null);
+    setQuickReactBurst(null);
     setRsvpState({
       acceptMembers: [],
       rejectMembers: [],
@@ -1568,6 +1587,10 @@ export const MessageBubble = memo(function MessageBubble({
       if (codeCopiedTimerRef.current !== null) {
         window.clearTimeout(codeCopiedTimerRef.current);
         codeCopiedTimerRef.current = null;
+      }
+      if (quickReactBurstTimerRef.current !== null) {
+        window.clearTimeout(quickReactBurstTimerRef.current);
+        quickReactBurstTimerRef.current = null;
       }
     };
   }, [msg.msg_id]);
@@ -2841,6 +2864,54 @@ export const MessageBubble = memo(function MessageBubble({
     );
   }
 
+  const isQuickReactClickMatch = (e: ReactMouseEvent<HTMLDivElement>): boolean => {
+    if (quickReactPref.modifier === "off") return false;
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target || !rowRef.current?.contains(target)) return false;
+    const interactiveEl = target.closest(
+      'a, button, input, textarea, select, audio, video, [contenteditable="true"], [data-no-dblclick-reply="true"]',
+    );
+    const isInteractiveTarget =
+      Boolean(interactiveEl) && !interactiveEl?.hasAttribute("data-quick-react-target");
+    const selectedText = window.getSelection()?.toString() ?? "";
+    return shouldTriggerBubbleQuickReactClick({
+      modifier: quickReactPref.modifier,
+      selectMode,
+      isRecalled: msg.is_recalled,
+      hasSendStatus: Boolean(msg.send_status),
+      isInteractiveTarget,
+      ctrlKey: e.ctrlKey,
+      metaKey: e.metaKey,
+      altKey: e.altKey,
+      shiftKey: e.shiftKey,
+      button: e.button,
+      selectedText,
+    });
+  };
+
+  const handleRowMouseDownCapture = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (isQuickReactClickMatch(e)) {
+      e.preventDefault();
+    }
+  };
+
+  const handleRowClickCapture = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (!isQuickReactClickMatch(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    window.getSelection()?.removeAllRanges();
+    const emoji = quickReactPref.emoji;
+    handlePickReaction(emoji, { keepHoverOpen: false });
+    setQuickReactBurst((prev) => ({ emoji, seq: (prev?.seq ?? 0) + 1 }));
+    if (quickReactBurstTimerRef.current !== null) {
+      window.clearTimeout(quickReactBurstTimerRef.current);
+    }
+    quickReactBurstTimerRef.current = window.setTimeout(() => {
+      quickReactBurstTimerRef.current = null;
+      setQuickReactBurst(null);
+    }, 550);
+  };
+
   const handleRowClick = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (selectMode && !msg.send_status) {
       onToggleSelect?.(msg.msg_id, e.shiftKey);
@@ -2923,6 +2994,8 @@ export const MessageBubble = memo(function MessageBubble({
       ref={rowRef}
       id={`msg-${msg.msg_id}`}
       data-msg-row-id={msg.msg_id}
+      onMouseDownCapture={handleRowMouseDownCapture}
+      onClickCapture={handleRowClickCapture}
       onClick={handleRowClick}
       onDoubleClick={handleRowDoubleClick}
       onWheel={canShowHoverReactions ? () => scheduleHoverHide(true) : undefined}
@@ -3509,6 +3582,23 @@ export const MessageBubble = memo(function MessageBubble({
                 : undefined,
         }}
       >
+        {quickReactBurst && (
+          <div
+            key={quickReactBurst.seq}
+            aria-hidden="true"
+            data-no-copy="true"
+            data-testid="msg-quick-react-burst"
+            className={`teza-anim-pop pointer-events-none absolute -top-3.5 z-40 inline-flex select-none items-center justify-center rounded-full px-1.5 py-0.5 shadow-md ${
+              msg.is_outgoing ? "left-2" : "right-2"
+            }`}
+            style={{
+              background: "var(--bg-panel-solid)",
+              border: "1px solid var(--accent)",
+            }}
+          >
+            <EmojiGlyph emoji={quickReactBurst.emoji} size={16} animated={false} />
+          </div>
+        )}
         {urgencyLevel > 0 && (
           <div
             data-no-copy="true"
@@ -3794,6 +3884,7 @@ export const MessageBubble = memo(function MessageBubble({
         {isImage && normalizedAttachmentUrl && (
           <button
             type="button"
+            data-quick-react-target="true"
             data-doodle={isDoodleImage ? "true" : undefined}
             data-tour={!isGifImage && !isDoodleImage ? "photo-bubble" : undefined}
             onClick={() =>

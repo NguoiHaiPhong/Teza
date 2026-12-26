@@ -2,6 +2,11 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.51] - 2026-12-26
+- [Mới] **Thả cảm xúc nhanh bằng chuột**: giữ `Shift + Chuột trái` (có thể đổi sang `Alt + Chuột trái` hoặc tắt trong *Cài đặt → Phím tắt*) vào bất kỳ tin nhắn, ảnh, GIF hay nhãn dán nào để thả cảm xúc ngay — bấm lặp lại để tăng `+1`, tùy chọn 6 biểu cảm mặc định (`❤️ 👍 😆 😮 😢 😠`).
+- [Mới] **Thêm phím tắt điều hướng nhanh**: nhấn `Alt + Shift + ↓` / `Alt + Shift + ↑` để nhảy thẳng tới hội thoại chưa đọc tiếp theo, và `Ctrl + ,` để mở nhanh cửa sổ Cài đặt.
+- [Cải tiến] **Bảng tra cứu Phím tắt đầy đủ hơn** trong *Cài đặt → Phím tắt*, liệt kê rõ mọi phím tắt chuột & bàn phím đang hoạt động để dễ nhớ và tra cứu.
+
 ## [0.14.50] - 2026-12-26
 - [Mới] **Gửi thư mục trực tiếp trong khung chat**: chọn **Gửi thư mục (`.zip`)** trong menu kẹp giấy `📎` hoặc kéo-thả thẳng thư mục vào khung chat để tự động nén giữ nguyên cấu trúc thư mục con; nếu thư mục vượt giới hạn dung lượng, Teza tự mở **Gửi tệp nhanh (LAN / P2P)** với đúng thư mục đó.
 - [Sửa lỗi] **Xem mượt ảnh GIF do người khác gửi** (từ các kho GIF phổ biến như Tenor, GIPHY, Guggy và KLIPY): khắc phục triệt để lỗi báo *"Không tải được nội dung media"* trên cả kết nối trực tiếp lẫn qua máy chủ Relay, đồng thời lưu đầy đủ trong mục Ảnh/Video của hội thoại và khi đồng bộ lịch sử.

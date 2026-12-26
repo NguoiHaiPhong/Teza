@@ -23,6 +23,7 @@ import {
   Globe,
   HardDrive,
   Headphones,
+  Heart,
   History,
   Image,
   Keyboard,
@@ -69,7 +70,15 @@ import {
   recordCaptureHotkeyFromEvent,
 } from "../utils/captureHotkeys";
 import { useEmojiStyle } from "../utils/emojiStyleContext";
-import { RetroEmoticon } from "./RetroEmoticon";
+import { EmojiGlyph, RetroEmoticon } from "./RetroEmoticon";
+import {
+  QUICK_REACT_SHORTCUT_EMOJIS,
+  loadQuickReactShortcutPref,
+  saveQuickReactShortcutPref,
+  subscribeQuickReactShortcutPref,
+  type QuickReactModifier,
+  type QuickReactShortcutPref,
+} from "../utils/reactionPicker";
 import type {
   AccountProfile,
   AiConfigDto,
@@ -598,6 +607,10 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const { lang, setLang, translateCode, t } = useI18n();
   const { emojiStyle, setEmojiStyle } = useEmojiStyle();
+  const [quickReactPref, setQuickReactPref] = useState<QuickReactShortcutPref>(() =>
+    loadQuickReactShortcutPref(),
+  );
+  useEffect(() => subscribeQuickReactShortcutPref(setQuickReactPref), []);
   const [activeTab, setActiveTab] = useState<CanonicalSettingsTab>(
     () => resolveCanonicalSettingsTarget(initialTab).tab,
   );
@@ -6563,25 +6576,141 @@ export function SettingsModal({
                   </div>
 
                   <div
+                    data-setting-id="quick-react-shortcut"
+                    className="space-y-2.5 rounded-xl p-3 text-xs"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-1.5 font-semibold" style={{ color: "var(--text-primary)" }}>
+                        <Heart className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                        <span>{t("shortcutQuickReactHeading")}</span>
+                      </div>
+                      <p className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                        {t("shortcutQuickReactDesc")}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { id: "shift" as QuickReactModifier, label: "Shift + Click" },
+                          { id: "alt" as QuickReactModifier, label: "Alt + Click" },
+                          { id: "off" as QuickReactModifier, label: t("shortcutQuickReactOff") },
+                        ] as const
+                      ).map((opt) => {
+                        const active = quickReactPref.modifier === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            data-testid={`quick-react-modifier-${opt.id}`}
+                            aria-pressed={active}
+                            onClick={() =>
+                              setQuickReactPref(
+                                saveQuickReactShortcutPref({
+                                  ...quickReactPref,
+                                  modifier: opt.id,
+                                }),
+                              )
+                            }
+                            className="rounded-lg px-2.5 py-1 font-mono text-[11px] font-semibold transition"
+                            style={{
+                              background: active ? "var(--accent-soft)" : "var(--bg-sidebar)",
+                              color: active ? "var(--accent)" : "var(--text-secondary)",
+                              border: active
+                                ? "1px solid var(--accent)"
+                                : "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {quickReactPref.modifier !== "off" && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                          {t("shortcutQuickReactEmojiLabel")}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          {QUICK_REACT_SHORTCUT_EMOJIS.map((emoji) => {
+                            const active = quickReactPref.emoji === emoji;
+                            return (
+                              <button
+                                key={emoji}
+                                type="button"
+                                data-testid="quick-react-emoji-btn"
+                                data-emoji={emoji}
+                                aria-pressed={active}
+                                onClick={() =>
+                                  setQuickReactPref(
+                                    saveQuickReactShortcutPref({
+                                      ...quickReactPref,
+                                      emoji,
+                                    }),
+                                  )
+                                }
+                                className="inline-flex h-7 w-7 items-center justify-center rounded-lg transition-transform hover:scale-110 active:scale-95"
+                                style={{
+                                  background: active ? "var(--accent-soft)" : "var(--bg-sidebar)",
+                                  border: active
+                                    ? "1px solid var(--accent)"
+                                    : "1px solid var(--border-subtle)",
+                                }}
+                              >
+                                <EmojiGlyph emoji={emoji} size={16} animated={false} />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div
                     className="space-y-1.5 rounded-xl p-3 text-xs"
-                    style={{ background: "var(--bg-surface)" }}
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
                   >
                     {[
                       { key: "Ctrl + K", desc: t("shortcutGlobalSearch") },
                       { key: "Ctrl + F", desc: t("shortcutInChatSearch") },
                       { key: "Ctrl + 1..9", desc: t("shortcutSwitchFolder") },
+                      { key: "Alt + ↑ / ↓", desc: t("shortcutSwitchThread") },
+                      { key: "Alt + Shift + ↓", desc: t("shortcutNextUnread") },
+                      { key: "Ctrl + ,", desc: t("shortcutOpenSettings") },
                       { key: "Ctrl + L", desc: t("shortcutLockApp") },
+                      { key: "Ctrl + Shift + T", desc: t("shortcutDraftTranslate") },
+                      { key: "F1", desc: t("shortcutFeatureGuide") },
                       {
                         key: sendOnEnter ? "Shift + Enter" : "Enter",
                         desc: t("shortcutNewline"),
                       },
-                      { key: "Double-click", desc: t("shortcutQuickReply") },
+                      ...(quickReactPref.modifier !== "off"
+                        ? [
+                            {
+                              key:
+                                quickReactPref.modifier === "alt"
+                                  ? "Alt + Click"
+                                  : "Shift + Click",
+                              desc: t("shortcutQuickReact", { emoji: quickReactPref.emoji }),
+                            },
+                          ]
+                        : []),
+                      { key: "Double-click / Ctrl + Click", desc: t("shortcutQuickReply") },
+                      { key: "Ctrl + Right-click", desc: t("shortcutCopyNumber") },
                       { key: "Esc", desc: t("shortcutEsc") },
                     ].map((item) => (
                       <div key={item.key} className="flex items-center justify-between gap-2 py-0.5">
                         <span style={{ color: "var(--text-secondary)" }}>{item.desc}</span>
                         <kbd
-                          className="rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold"
+                          className="shrink-0 rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold"
                           style={{
                             background: "var(--bg-sidebar)",
                             border: "1px solid var(--border-subtle)",

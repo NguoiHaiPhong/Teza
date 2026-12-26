@@ -1534,3 +1534,26 @@ export function getSenderNameColor(senderId?: string | null, fallbackName?: stri
   const idx = hash % SENDER_NAME_COLOR_COUNT;
   return `var(--sender-color-${idx})`;
 }
+
+export function findNextUnreadThreadId(
+  threads: readonly { id: string; unread_count: number }[],
+  currentId: string | null | undefined,
+  direction: 1 | -1 = 1,
+): string | null {
+  if (threads.length === 0) return null;
+  const curIdx = currentId ? threads.findIndex((t) => t.id === currentId) : -1;
+  const len = threads.length;
+  for (let step = 1; step <= len; step += 1) {
+    const idx =
+      curIdx < 0
+        ? direction === 1
+          ? (step - 1) % len
+          : (len - step) % len
+        : (curIdx + direction * step + len * 2) % len;
+    const cand = threads[idx];
+    if (cand && cand.unread_count > 0 && cand.id !== currentId) {
+      return cand.id;
+    }
+  }
+  return null;
+}

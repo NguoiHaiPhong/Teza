@@ -202,6 +202,7 @@ import {
   extractFirstUrl,
   filterThreadsByFolder,
   findFirstUnreadMsgId,
+  findNextUnreadThreadId,
   formatDayLabel,
   formatThreadTime,
   getDisplayBodyText,
@@ -2766,6 +2767,19 @@ export default function App({
         setFeatureGuideOpen((v) => !v);
         return;
       }
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        (e.key === "," || e.code === "Comma")
+      ) {
+        if (!authedRef.current || isPopoutMode || hasBlockingOverlayRef.current) return;
+        e.preventDefault();
+        setFocusRelaySettings(false);
+        setFocusPasscodeSettings(false);
+        setSettingsOpen(true);
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && isCodeOrKey("KeyL", "l")) {
         e.preventDefault();
         if (passcodeEnabledRef.current) {
@@ -2841,13 +2855,29 @@ export default function App({
           setContactsOpen(false);
           setFolder(targetFolder);
         }
-      } else if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      } else if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        (e.key === "ArrowUp" || e.key === "ArrowDown")
+      ) {
         if (hasBlockingOverlayRef.current || aiChatOpenRef.current || contactsOpenRef.current) return;
+        const delta: 1 | -1 = e.key === "ArrowDown" ? 1 : -1;
+        if (e.shiftKey) {
+          if (!authedRef.current) return;
+          const nextUnreadId =
+            findNextUnreadThreadId(visibleThreadsRef.current, selectedIdRef.current, delta) ??
+            findNextUnreadThreadId(threadsRef.current, selectedIdRef.current, delta);
+          if (nextUnreadId) {
+            e.preventDefault();
+            openThreadByIdRef.current(nextUnreadId);
+          }
+          return;
+        }
         const list = visibleThreadsRef.current;
         if (list.length === 0) return;
         e.preventDefault();
         const curIdx = list.findIndex((t) => t.id === selectedIdRef.current);
-        const delta = e.key === "ArrowDown" ? 1 : -1;
         const nextIdx =
           curIdx < 0 ? 0 : (curIdx + delta + list.length) % list.length;
         setSelectedId(list[nextIdx].id);

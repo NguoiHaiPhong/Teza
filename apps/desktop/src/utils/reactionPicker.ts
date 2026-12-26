@@ -716,3 +716,138 @@ export function shouldTriggerBubbleCtrlClickReply(
   }
   return params.selectedText.trim().length === 0;
 }
+
+export type QuickReactModifier = "shift" | "alt" | "off";
+
+export const QUICK_REACT_SHORTCUT_STORAGE_KEY = "teza.quickReactShortcut.v1";
+
+export const QUICK_REACT_SHORTCUT_EMOJIS = ["❤️", "👍", "😆", "😮", "😢", "😠"] as const;
+
+export interface QuickReactShortcutPref {
+  modifier: QuickReactModifier;
+  emoji: string;
+}
+
+export const DEFAULT_QUICK_REACT_SHORTCUT_PREF: QuickReactShortcutPref = {
+  modifier: "shift",
+  emoji: "❤️",
+};
+
+export interface SimpleShortcutStorage {
+  getItem: (key: string) => string | null;
+  setItem: (key: string, value: string) => void;
+}
+
+const quickReactShortcutListeners = new Set<(pref: QuickReactShortcutPref) => void>();
+
+function getDefaultQuickReactStorage(): SimpleShortcutStorage | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeQuickReactShortcutPref(raw: unknown): QuickReactShortcutPref {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_QUICK_REACT_SHORTCUT_PREF };
+  }
+  const obj = raw as Record<string, unknown>;
+  const modifier: QuickReactModifier =
+    obj.modifier === "alt" || obj.modifier === "off" || obj.modifier === "shift"
+      ? obj.modifier
+      : DEFAULT_QUICK_REACT_SHORTCUT_PREF.modifier;
+  const emoji =
+    typeof obj.emoji === "string"
+      ? normalizeReactionEmoji(obj.emoji) || DEFAULT_QUICK_REACT_SHORTCUT_PREF.emoji
+      : DEFAULT_QUICK_REACT_SHORTCUT_PREF.emoji;
+  return { modifier, emoji };
+}
+
+export function loadQuickReactShortcutPref(
+  storage?: SimpleShortcutStorage | null,
+): QuickReactShortcutPref {
+  const s = storage === undefined ? getDefaultQuickReactStorage() : storage;
+  if (!s) return { ...DEFAULT_QUICK_REACT_SHORTCUT_PREF };
+  try {
+    const raw = s.getItem(QUICK_REACT_SHORTCUT_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_QUICK_REACT_SHORTCUT_PREF };
+    return normalizeQuickReactShortcutPref(JSON.parse(raw));
+  } catch {
+    return { ...DEFAULT_QUICK_REACT_SHORTCUT_PREF };
+  }
+}
+
+export function saveQuickReactShortcutPref(
+  pref: QuickReactShortcutPref,
+  storage?: SimpleShortcutStorage | null,
+): QuickReactShortcutPref {
+  const normalized = normalizeQuickReactShortcutPref(pref);
+  const defaultStorage = getDefaultQuickReactStorage();
+  const usingDefaultStorage =
+    storage === undefined || (defaultStorage !== null && storage === defaultStorage);
+  const s = storage === undefined ? defaultStorage : storage;
+  if (s) {
+    try {
+      s.setItem(QUICK_REACT_SHORTCUT_STORAGE_KEY, JSON.stringify(normalized));
+    } catch {
+    }
+  }
+  if (usingDefaultStorage) {
+    for (const listener of quickReactShortcutListeners) {
+      try {
+        listener(normalized);
+      } catch {
+      }
+    }
+  }
+  return normalized;
+}
+
+export function subscribeQuickReactShortcutPref(
+  listener: (pref: QuickReactShortcutPref) => void,
+): () => void {
+  quickReactShortcutListeners.add(listener);
+  return () => {
+    quickReactShortcutListeners.delete(listener);
+  };
+}
+
+export interface BubbleQuickReactClickParams {
+  modifier: QuickReactModifier;
+  selectMode: boolean;
+  isRecalled: boolean;
+  hasSendStatus: boolean;
+  isInteractiveTarget: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  button: number;
+  selectedText: string;
+}
+
+export function shouldTriggerBubbleQuickReactClick(
+  params: BubbleQuickReactClickParams,
+): boolean {
+  if (params.modifier === "off") {
+    return false;
+  }
+  if (params.selectMode || params.isRecalled || params.hasSendStatus) {
+    return false;
+  }
+  if (params.isInteractiveTarget) {
+    return false;
+  }
+  if (params.button !== 0 || params.ctrlKey || params.metaKey) {
+    return false;
+  }
+  const modifierMatched =
+    params.modifier === "shift"
+      ? params.shiftKey && !params.altKey
+      : params.altKey && !params.shiftKey;
+  if (!modifierMatched) {
+    return false;
+  }
+  return params.selectedText.trim().length === 0;
+}
