@@ -1084,6 +1084,7 @@ export function MediaLightbox({
               autoPlay
               playsInline
               preload="metadata"
+              priority="urgent"
               src={normalizedUrl}
               poster={current.thumbUrl ? normalizeMediaRequestUrl(current.thumbUrl) || undefined : undefined}
               threadId={current.threadId}
@@ -1167,6 +1168,7 @@ export function MediaLightbox({
             ) : (
               <RelayImage
                 src={normalizedUrl}
+                priority="urgent"
                 threadId={current.threadId}
                 msgId={current.msgId}
                 retryKey={imageRetryKey}

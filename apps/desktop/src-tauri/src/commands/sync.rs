@@ -1581,6 +1581,41 @@ pub(crate) async fn resolve_media_with_tier2_gdrive<R: tauri::Runtime, F>(
 where
     F: FnMut(u64, Option<u64>),
 {
+    resolve_media_with_tier2_gdrive_priority(
+        app,
+        vault,
+        session,
+        store,
+        gdrive,
+        relay_cfg,
+        url,
+        kind,
+        msg_ref,
+        msg_ref.map(|(t, _)| t),
+        zalo_core::media_vault::DownloadPriority::Urgent,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_media_with_tier2_gdrive_priority<R: tauri::Runtime, F>(
+    app: Option<&AppHandle<R>>,
+    vault: &Arc<MediaVault>,
+    session: &Session,
+    store: &Arc<Mutex<MessageStore>>,
+    gdrive: &Arc<GDriveRuntime>,
+    relay_cfg: &Arc<Mutex<RelayConfig>>,
+    url: &str,
+    kind: &str,
+    msg_ref: Option<(&str, &str)>,
+    priority_tid: Option<&str>,
+    priority: zalo_core::media_vault::DownloadPriority,
+    on_progress: F,
+) -> Result<MediaObjectRecord, anyhow::Error>
+where
+    F: FnMut(u64, Option<u64>),
+{
     let expected_epoch = app
         .and_then(|a| a.try_state::<AppState>())
         .map(|st| st.account.current_epoch());
@@ -1616,7 +1651,17 @@ where
         return Err(anyhow::anyhow!("Phiên tài khoản đã thay đổi"));
     }
     match vault
-        .ensure_cached_url(session, store, url, kind, msg_ref, on_progress)
+        .ensure_cached_url_routed(
+            session,
+            store,
+            url,
+            kind,
+            msg_ref,
+            priority_tid,
+            None,
+            priority,
+            on_progress,
+        )
         .await
     {
         Ok(obj) => {

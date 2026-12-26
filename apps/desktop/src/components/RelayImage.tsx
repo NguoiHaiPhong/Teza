@@ -12,7 +12,13 @@ import {
   normalizeMediaRequestUrl,
   useResolvedMediaUrl,
   type TezaMediaKind,
+  type TezaMediaPriority,
 } from "../utils/mediaCache";
+import {
+  isFullPhotoLoaded,
+  markFullPhotoLoaded,
+  resolvePhotoBubbleStrategy,
+} from "../utils/networkHealth";
 
 const IMAGE_LOAD_AUTO_RETRY_DELAYS_MS = [600, 1500] as const;
 
@@ -24,6 +30,7 @@ function useRelayElement(
   msgId?: string,
   onFallbackFail?: () => void,
   externalRetryKey = 0,
+  priority?: TezaMediaPriority,
 ) {
   const normalizedSrc = normalizeMediaRequestUrl(src);
   const sourceKey = `${normalizedSrc}|${externalRetryKey}`;
@@ -59,7 +66,7 @@ function useRelayElement(
   const { src: resolvedSrc, loading, failed, requestFallback } = useResolvedMediaUrl(
     normalizedSrc,
     forceRelay,
-    { kind, threadId, msgId, retryKey: effectiveRetryKey },
+    { kind, threadId, msgId, retryKey: effectiveRetryKey, priority },
   );
   const onFallbackFailRef = useRef(onFallbackFail);
   onFallbackFailRef.current = onFallbackFail;
@@ -121,6 +128,9 @@ function useRelayElement(
 
 interface Props extends Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> {
   src: string;
+  thumbSrc?: string | null;
+  preferThumbOnly?: boolean;
+  priority?: TezaMediaPriority;
   mediaKind?: "image" | "thumb";
   forceRelay?: boolean;
   threadId?: string;
@@ -131,6 +141,9 @@ interface Props extends Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> {
 
 export function RelayImage({
   src,
+  thumbSrc,
+  preferThumbOnly = false,
+  priority,
   mediaKind = "image",
   forceRelay = false,
   threadId,
@@ -138,18 +151,84 @@ export function RelayImage({
   retryKey = 0,
   onFallbackFail,
   onError,
+  onLoad,
   className,
   ...rest
 }: Props) {
+  const normalizedFullSrc = normalizeMediaRequestUrl(src);
+  const normalizedThumbSrc = normalizeMediaRequestUrl(thumbSrc);
+  const baseKey = `${normalizedFullSrc}|${retryKey}`;
+  const [upgradedForKey, setUpgradedForKey] = useState<string | null>(null);
+  const [thumbBypassedForKey, setThumbBypassedForKey] = useState<string | null>(null);
+  const [thumbLoadedForKey, setThumbLoadedForKey] = useState<string | null>(null);
+
+  const fullAlreadyCached =
+    isFullPhotoLoaded(normalizedFullSrc) ||
+    upgradedForKey === baseKey ||
+    thumbBypassedForKey === baseKey;
+
+  const strategy = resolvePhotoBubbleStrategy({
+    fullUrl: normalizedFullSrc,
+    thumbUrl: normalizedThumbSrc,
+    isSlowNetwork: preferThumbOnly,
+    fullAlreadyCached,
+  });
+
+  const usingThumbStage =
+    strategy.initialKind === "thumb" &&
+    Boolean(normalizedFullSrc) &&
+    strategy.initialUrl !== normalizedFullSrc;
+
+  const handlePrimaryFail = () => {
+    if (usingThumbStage) {
+      setThumbBypassedForKey(baseKey);
+      return;
+    }
+    onFallbackFail?.();
+  };
+
   const { resolvedSrc, loading, retryWaiting, triggerErrorFallback, autoRetry } = useRelayElement(
-    src,
-    mediaKind,
+    strategy.initialUrl,
+    usingThumbStage ? "thumb" : mediaKind,
     forceRelay,
     threadId,
     msgId,
-    onFallbackFail,
+    handlePrimaryFail,
     retryKey,
+    priority,
   );
+
+  const shouldPreloadFull = Boolean(strategy.upgradeUrl) && thumbLoadedForKey === baseKey;
+  const { src: upgradeResolvedSrc } = useResolvedMediaUrl(
+    shouldPreloadFull && strategy.upgradeUrl ? strategy.upgradeUrl : "",
+    forceRelay,
+    {
+      kind: mediaKind,
+      threadId,
+      msgId,
+      retryKey,
+      priority,
+    },
+  );
+
+  useEffect(() => {
+    if (!shouldPreloadFull || !upgradeResolvedSrc) return;
+    let cancelled = false;
+    const preloader = new Image();
+    preloader.referrerPolicy = "no-referrer";
+    preloader.onload = () => {
+      if (cancelled) return;
+      markFullPhotoLoaded(normalizedFullSrc);
+      setUpgradedForKey(baseKey);
+    };
+    preloader.src = upgradeResolvedSrc;
+    return () => {
+      cancelled = true;
+      preloader.onload = null;
+      preloader.onerror = null;
+    };
+  }, [shouldPreloadFull, upgradeResolvedSrc, normalizedFullSrc, baseKey]);
+
   if (retryWaiting || loading || !resolvedSrc) {
     if (retryWaiting || loading) {
       return (
@@ -165,10 +244,18 @@ export function RelayImage({
 
   return (
     <img
-      key={`${autoRetry}:${resolvedSrc.slice(0, 48)}`}
+      key={autoRetry}
       {...rest}
       className={className}
       src={resolvedSrc}
+      onLoad={(e) => {
+        if (usingThumbStage) {
+          setThumbLoadedForKey(baseKey);
+        } else if (normalizedFullSrc) {
+          markFullPhotoLoaded(normalizedFullSrc);
+        }
+        onLoad?.(e);
+      }}
       onError={(e) => {
         if (!triggerErrorFallback()) onError?.(e);
       }}
@@ -216,6 +303,7 @@ export function RelayAudio({
 
 interface VideoProps extends Omit<VideoHTMLAttributes<HTMLVideoElement>, "src"> {
   src: string;
+  priority?: TezaMediaPriority;
   forceRelay?: boolean;
   threadId?: string;
   msgId?: string;
@@ -225,6 +313,7 @@ interface VideoProps extends Omit<VideoHTMLAttributes<HTMLVideoElement>, "src"> 
 export function RelayVideo({
   src,
   poster,
+  priority,
   forceRelay = false,
   threadId,
   msgId,
@@ -239,11 +328,14 @@ export function RelayVideo({
     threadId,
     msgId,
     onFallbackFail,
+    0,
+    priority,
   );
   const { src: resolvedPosterSrc } = useResolvedMediaUrl(poster || "", forceRelay, {
     kind: "thumb",
     threadId,
     msgId,
+    priority,
   });
   if (!resolvedSrc) return null;
 

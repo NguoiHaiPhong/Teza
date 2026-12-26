@@ -110,6 +110,7 @@ import type {
   MediaVaultStatsDto,
   ThreadMediaCleanupResultDto,
   MessageDto,
+  NetworkHealthDto,
   SearchPreview,
   MessagesAroundResult,
   MiniAppChatPostSummaryEvent,
@@ -3475,6 +3476,19 @@ export const bridge = {
       avatar: contact.avatar ?? null,
       phoneNumber: contact.phoneNumber?.trim() || null,
     });
+  },
+  async getNetworkHealth(): Promise<NetworkHealthDto> {
+    if (!isTauri()) {
+      return {
+        tier: "normal",
+        is_slow: false,
+        ewma_bytes_per_sec: null,
+        recent_timeouts: 0,
+        reason: null,
+        updated_at_ms: 0,
+      };
+    }
+    return invoke<NetworkHealthDto>("get_network_health");
   },
   async getRelayConfig(): Promise<RelayConfigSummary> {
     if (!isTauri()) {

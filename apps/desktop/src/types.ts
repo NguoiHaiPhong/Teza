@@ -485,6 +485,17 @@ export interface KlipyStatusDto {
 
 export type RelayMode = "socks5" | "http";
 
+export type NetworkSpeedTier = "normal" | "slow";
+
+export interface NetworkHealthDto {
+  tier: NetworkSpeedTier;
+  is_slow: boolean;
+  ewma_bytes_per_sec: number | null;
+  recent_timeouts: number;
+  reason: string | null;
+  updated_at_ms: number;
+}
+
 export interface RelayConfigSummary {
   enabled: boolean;
   mode: RelayMode;

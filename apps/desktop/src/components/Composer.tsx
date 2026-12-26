@@ -301,6 +301,7 @@ interface Props {
   globalPasteFallback?: boolean;
   hasBlockingOverlay?: boolean;
   isLocked?: boolean;
+  tourShowcase?: "actions" | "gif" | "screenshot" | "attach" | null;
   onRtfExpandedChange?: (open: boolean) => void;
   onError: (err: unknown) => void;
 }
@@ -378,6 +379,7 @@ export function Composer({
   globalPasteFallback = false,
   hasBlockingOverlay = false,
   isLocked = false,
+  tourShowcase = null,
   onRtfExpandedChange,
   onError,
 }: Props) {
@@ -1438,7 +1440,7 @@ export function Composer({
   }, [replyTo?.msg_id, focusSignal, isLocked, hasBlockingOverlay]);
 
   useEffect(() => {
-    if (!emojiOpen || isLocked) return;
+    if (!emojiOpen || isLocked || tourShowcase) return;
     const onOutsidePointer = (event: MouseEvent | PointerEvent) => {
       const target = event.target instanceof Node ? event.target : null;
       if (!target) return;
@@ -1465,10 +1467,10 @@ export function Composer({
       window.removeEventListener("mousedown", onOutsidePointer, true);
       window.removeEventListener("keydown", onWindowKeyDown, true);
     };
-  }, [emojiOpen, isLocked]);
+  }, [emojiOpen, isLocked, tourShowcase]);
 
   useEffect(() => {
-    if (!actionsMenuOpen || isLocked) return;
+    if (!actionsMenuOpen || isLocked || tourShowcase) return;
     const onOutsidePointer = (event: MouseEvent | PointerEvent) => {
       const target = event.target instanceof Node ? event.target : null;
       if (!target) return;
@@ -1492,7 +1494,7 @@ export function Composer({
       window.removeEventListener("mousedown", onOutsidePointer, true);
       window.removeEventListener("keydown", onWindowKeyDown, true);
     };
-  }, [actionsMenuOpen, isLocked]);
+  }, [actionsMenuOpen, isLocked, tourShowcase]);
 
   useEffect(() => {
     if (!pendingExcelPaste || isLocked) return;
@@ -1540,7 +1542,7 @@ export function Composer({
   }, [toolbarWrapped]);
 
   useEffect(() => {
-    if (!attachMenuOpen || isLocked) return;
+    if (!attachMenuOpen || isLocked || tourShowcase) return;
     const onOutsidePointer = (event: MouseEvent | PointerEvent) => {
       const target = event.target instanceof Node ? event.target : null;
       if (!target) return;
@@ -1567,10 +1569,10 @@ export function Composer({
       window.removeEventListener("mousedown", onOutsidePointer, true);
       window.removeEventListener("keydown", onWindowKeyDown, true);
     };
-  }, [attachMenuOpen, isLocked]);
+  }, [attachMenuOpen, isLocked, tourShowcase]);
 
   useEffect(() => {
-    if (!screenshotMenuOpen || isLocked) return;
+    if (!screenshotMenuOpen || isLocked || tourShowcase) return;
     const onOutsidePointer = (event: MouseEvent | PointerEvent) => {
       const target = event.target instanceof Node ? event.target : null;
       if (!target) return;
@@ -1597,7 +1599,41 @@ export function Composer({
       window.removeEventListener("mousedown", onOutsidePointer, true);
       window.removeEventListener("keydown", onWindowKeyDown, true);
     };
-  }, [screenshotMenuOpen, isLocked]);
+  }, [screenshotMenuOpen, isLocked, tourShowcase]);
+
+  const prevTourShowcaseRef = useRef<"actions" | "gif" | "screenshot" | "attach" | null>(null);
+  useEffect(() => {
+    const prev = prevTourShowcaseRef.current;
+    prevTourShowcaseRef.current = tourShowcase ?? null;
+    if (isLocked) return;
+    if (tourShowcase === "actions") {
+      setAttachMenuOpen(false);
+      setScreenshotMenuOpen(false);
+      closeEmojiPicker();
+      setActionsMenuOpen(true);
+    } else if (tourShowcase === "gif") {
+      setActionsMenuOpen(false);
+      setAttachMenuOpen(false);
+      setScreenshotMenuOpen(false);
+      setPickerMode("gif");
+      setEmojiOpen(true);
+    } else if (tourShowcase === "screenshot") {
+      setActionsMenuOpen(false);
+      setAttachMenuOpen(false);
+      closeEmojiPicker();
+      setScreenshotMenuOpen(true);
+    } else if (tourShowcase === "attach") {
+      setActionsMenuOpen(false);
+      setScreenshotMenuOpen(false);
+      closeEmojiPicker();
+      setAttachMenuOpen(true);
+    } else if (prev) {
+      if (prev === "actions") setActionsMenuOpen(false);
+      else if (prev === "gif") closeEmojiPicker();
+      else if (prev === "screenshot") setScreenshotMenuOpen(false);
+      else if (prev === "attach") setAttachMenuOpen(false);
+    }
+  }, [tourShowcase, isLocked]);
 
   useEffect(() => {
     if (!rtfColorOpen && !rtfSizeOpen && !rtfMiniColorOpen) return;
@@ -5641,6 +5677,7 @@ export function Composer({
           <div
             ref={emojiPickerRef}
             data-teza-floating-popup="true"
+            data-tour="composer-gif-panel"
             className="teza-anim-pop absolute bottom-full right-3 z-30 mb-2 max-h-[min(430px,calc(100vh-140px))] w-[360px] max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-2xl p-3 shadow-2xl @[540px]:right-4"
             style={{ background: "var(--bg-panel-solid)", border: "1px solid var(--border-subtle)" }}
           >
@@ -6281,7 +6318,12 @@ export function Composer({
                     ref={actionsMenuRef}
                     role="menu"
                     data-teza-floating-popup="true"
-                    className={`teza-anim-pop absolute bottom-full z-30 mb-2 max-h-[min(420px,calc(100vh-140px))] w-72 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-2xl p-1.5 shadow-2xl ${
+                    data-tour="composer-actions-menu"
+                    className={`teza-anim-pop absolute bottom-full z-30 mb-2 ${
+                      tourShowcase === "actions"
+                        ? "max-h-[min(560px,calc(100vh-100px))]"
+                        : "max-h-[min(420px,calc(100vh-140px))]"
+                    } w-72 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-2xl p-1.5 shadow-2xl ${
                       toolbarWrapped ? "left-3" : "left-4"
                     }`}
                     style={{
@@ -6315,6 +6357,15 @@ export function Composer({
                           disabled={item.disabled}
                           title={item.title ?? item.label}
                           data-testid={`composer-utility-${item.key}`}
+                          data-tour={
+                            item.key === "aiCompose"
+                              ? "composer-menu-ai-compose"
+                              : item.key === "schedule"
+                                ? "composer-menu-schedule"
+                                : item.key === "bankAccount"
+                                  ? "composer-menu-bank"
+                                  : undefined
+                          }
                           onMouseDown={item.preserveSelection ? (e) => e.preventDefault() : undefined}
                           onClick={() => {
                             setPendingExcelPaste(null);
@@ -6341,6 +6392,7 @@ export function Composer({
                     {!isLocked && (
                       <div
                         data-testid="composer-utility-urgency"
+                        data-tour="composer-menu-urgency"
                         className="mb-1 rounded-xl p-2"
                         style={{
                           background: "var(--bg-surface)",
@@ -6490,6 +6542,7 @@ export function Composer({
                 ref={attachButtonRef}
                 type="button"
                 data-testid="composer-attach-btn"
+                data-tour="composer-attach"
                 aria-haspopup="menu"
                 aria-expanded={attachMenuOpen}
                 disabled={isLocked || voiceRecorderOpen}
@@ -6527,6 +6580,7 @@ export function Composer({
                   role="menu"
                   data-teza-floating-popup="true"
                   data-testid="composer-attach-menu"
+                  data-tour="composer-attach-menu"
                   className="teza-anim-pop absolute bottom-full left-0 z-30 mb-2 w-72 max-w-[calc(100vw-2rem)] rounded-2xl p-1.5 shadow-2xl"
                   style={{
                     background: "var(--bg-panel-solid)",
@@ -6590,6 +6644,7 @@ export function Composer({
                 <button
                   type="button"
                   data-testid="composer-attach-btn"
+                  data-tour="composer-attach"
                   disabled={isLocked || voiceRecorderOpen}
                   onClick={() => {
                     setActionsMenuOpen(false);
@@ -6647,6 +6702,7 @@ export function Composer({
                 ref={screenshotButtonRef}
                 type="button"
                 data-testid="composer-screenshot-btn"
+                data-tour="composer-power"
                 aria-haspopup="menu"
                 aria-expanded={screenshotMenuOpen}
                 disabled={capturingScreen || sending || isLocked}
@@ -6684,6 +6740,7 @@ export function Composer({
                   role="menu"
                   data-teza-floating-popup="true"
                   data-testid="composer-screenshot-menu"
+                  data-tour="composer-screenshot-menu"
                   className="teza-anim-pop absolute bottom-full left-0 z-30 mb-2 w-80 max-w-[calc(100vw-2rem)] rounded-2xl p-1.5 shadow-2xl"
                   style={{
                     background: "var(--bg-panel-solid)",
@@ -6754,6 +6811,7 @@ export function Composer({
             <button
               type="button"
               data-testid="composer-draft-translate-btn"
+              data-tour="composer-translate"
               aria-pressed={draftTranslateOpen}
               disabled={isLocked || voiceRecorderOpen}
               onClick={handleToggleDraftTranslate}
@@ -6789,6 +6847,15 @@ export function Composer({
                 type="button"
                 disabled={item.disabled}
                 data-testid={item.dataTestId ?? `composer-utility-${item.key}`}
+                data-tour={
+                  item.key === "aiCompose"
+                    ? "composer-menu-ai-compose"
+                    : item.key === "schedule"
+                      ? "composer-menu-schedule"
+                      : item.key === "bankAccount"
+                        ? "composer-menu-bank"
+                        : undefined
+                }
                 aria-haspopup={item.ariaHasPopup}
                 aria-expanded={item.ariaExpanded}
                 onMouseDown={item.preserveSelection ? (e) => e.preventDefault() : undefined}
@@ -6820,6 +6887,15 @@ export function Composer({
                 overflowUtilityItems[0].dataTestId ??
                 `composer-utility-${overflowUtilityItems[0].key}`
               }
+              data-tour={
+                overflowUtilityItems[0].key === "aiCompose"
+                  ? "composer-menu-ai-compose"
+                  : overflowUtilityItems[0].key === "schedule"
+                    ? "composer-menu-schedule"
+                    : overflowUtilityItems[0].key === "bankAccount"
+                      ? "composer-menu-bank"
+                      : undefined
+              }
               aria-haspopup={overflowUtilityItems[0].ariaHasPopup}
               aria-expanded={overflowUtilityItems[0].ariaExpanded}
               onMouseDown={
@@ -6848,6 +6924,7 @@ export function Composer({
               ref={actionsButtonRef}
               type="button"
               data-testid="composer-utilities-btn"
+              data-tour="composer-creative"
               aria-haspopup="menu"
               aria-expanded={actionsMenuOpen}
               onMouseDown={(e) => e.preventDefault()}
@@ -6895,7 +6972,8 @@ export function Composer({
           )}
         </div>
 
-        <div className="flex min-w-0 flex-1 items-end gap-1.5">
+        <div data-tour="composer-input-bar" className="flex min-w-0 flex-1 items-end gap-1.5">
+          <div data-tour="composer-editor" className="min-w-0 flex-1">
           <RichTextWysiwygEditor
             ref={textareaRef}
             dataTestId="composer-inline-editor"
@@ -6962,11 +7040,13 @@ export function Composer({
               } as React.CSSProperties
             }
           />
+          </div>
 
           <div className="flex shrink-0 flex-col justify-end self-stretch">
             <button
               ref={emojiButtonRef}
               type="button"
+              data-tour="composer-emoji"
               onClick={() => {
                 setActionsMenuOpen(false);
                 setScreenshotMenuOpen(false);

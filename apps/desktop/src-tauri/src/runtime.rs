@@ -902,6 +902,7 @@ pub(crate) async fn clear_expired_session(
             .clear_for_logout(prev_ws_cmd.as_ref(), Some(app))
             .await;
         *st.active_thread_id.lock().await = None;
+        st.media_vault.read().await.set_active_thread(None);
         st.account.bump_epoch();
         st.gdrive.cancel_active_operations();
         bump_all_ai_session_epochs(&st.ai_session_epochs).await;
@@ -3211,79 +3212,91 @@ pub(crate) async fn restart_ws_worker(
                         }
                     }
                     if !auto_download_file_jobs.is_empty() || !auto_cache_jobs.is_empty() {
-                        let expected_epoch = ws_epoch.or_else(|| {
-                            app.try_state::<AppState>()
-                                .map(|st| st.account.current_epoch())
-                        });
-                        let vault = media_vault_arc.read().await.clone();
-                        let cfg = vault.config();
-                        let mut auto_downloaded_msg_keys: std::collections::HashSet<(String, String)> =
-                            std::collections::HashSet::new();
-                        for job in auto_download_file_jobs {
-                            if !should_auto_download_incoming_file(
-                                &cfg,
-                                job.file_name.as_deref(),
-                                &job.url,
-                                job.known_size_bytes,
-                            ) {
-                                continue;
-                            }
-                            auto_downloaded_msg_keys
-                                .insert((job.thread_id.clone(), job.msg_id.clone()));
-                            let vault_bg = vault.clone();
-                            let sess_bg = sess_clone.clone_shallow();
-                            let store_bg = store_arc.clone();
-                            let app_bg = app.clone();
-                            tokio::spawn(async move {
-                                auto_download_incoming_file(
-                                    app_bg,
-                                    vault_bg,
-                                    sess_bg,
-                                    store_bg,
-                                    expected_epoch,
-                                    job,
-                                )
-                                .await;
+                        let is_slow_network =
+                            zalo_core::network_health::global_network_health().is_slow();
+                        if !is_slow_network {
+                            let expected_epoch = ws_epoch.or_else(|| {
+                                app.try_state::<AppState>()
+                                    .map(|st| st.account.current_epoch())
                             });
-                        }
-                        for (url, kind, tid, mid) in auto_cache_jobs {
-                            if kind == "file"
-                                && auto_downloaded_msg_keys.contains(&(tid.clone(), mid.clone()))
-                            {
-                                continue;
-                            }
-                            if !should_auto_cache_kind(&cfg, kind) {
-                                continue;
-                            }
-                            let vault_bg = vault.clone();
-                            let sess_bg = sess_clone.clone_shallow();
-                            let store_bg = store_arc.clone();
-                            let app_bg = app.clone();
-                            tokio::spawn(async move {
-                                if !is_matching_account_epoch(&app_bg, expected_epoch) {
-                                    return;
+                            let vault = media_vault_arc.read().await.clone();
+                            let cfg = vault.config();
+                            let mut auto_downloaded_msg_keys: std::collections::HashSet<(
+                                String,
+                                String,
+                            )> = std::collections::HashSet::new();
+                            for job in auto_download_file_jobs {
+                                if !should_auto_download_incoming_file(
+                                    &cfg,
+                                    job.file_name.as_deref(),
+                                    &job.url,
+                                    job.known_size_bytes,
+                                ) {
+                                    continue;
                                 }
-                                if let Ok(obj) = vault_bg
-                                    .ensure_cached_url(
-                                        &sess_bg,
-                                        &store_bg,
-                                        &url,
-                                        kind,
-                                        Some((tid.as_str(), mid.as_str())),
-                                        |_, _| {},
+                                auto_downloaded_msg_keys
+                                    .insert((job.thread_id.clone(), job.msg_id.clone()));
+                                let vault_bg = vault.clone();
+                                let sess_bg = sess_clone.clone_shallow();
+                                let store_bg = store_arc.clone();
+                                let app_bg = app.clone();
+                                tokio::spawn(async move {
+                                    auto_download_incoming_file(
+                                        app_bg,
+                                        vault_bg,
+                                        sess_bg,
+                                        store_bg,
+                                        expected_epoch,
+                                        job,
                                     )
-                                    .await
+                                    .await;
+                                });
+                            }
+                            for (url, kind, tid, mid) in auto_cache_jobs {
+                                if kind == "file"
+                                    && auto_downloaded_msg_keys
+                                        .contains(&(tid.clone(), mid.clone()))
                                 {
-                                    if !is_matching_account_epoch(&app_bg, expected_epoch) {
+                                    continue;
+                                }
+                                if !should_auto_cache_kind(&cfg, kind) {
+                                    continue;
+                                }
+                                let vault_bg = vault.clone();
+                                let sess_bg = sess_clone.clone_shallow();
+                                let store_bg = store_arc.clone();
+                                let app_bg = app.clone();
+                                tokio::spawn(async move {
+                                    if !is_matching_account_epoch(&app_bg, expected_epoch)
+                                        || zalo_core::network_health::global_network_health()
+                                            .is_slow()
+                                    {
                                         return;
                                     }
-                                    if obj.cloud_file_id.is_none() {
-                                        if let Some(st) = app_bg.try_state::<AppState>() {
-                                            st.gdrive.notify_sync();
+                                    if let Ok(obj) = vault_bg
+                                        .ensure_cached_url_with_priority(
+                                            &sess_bg,
+                                            &store_bg,
+                                            &url,
+                                            kind,
+                                            Some((tid.as_str(), mid.as_str())),
+                                            None,
+                                            zalo_core::media_vault::DownloadPriority::Background,
+                                            |_, _| {},
+                                        )
+                                        .await
+                                    {
+                                        if !is_matching_account_epoch(&app_bg, expected_epoch) {
+                                            return;
+                                        }
+                                        if obj.cloud_file_id.is_none() {
+                                            if let Some(st) = app_bg.try_state::<AppState>() {
+                                                st.gdrive.notify_sync();
+                                            }
                                         }
                                     }
-                                }
-                            });
+                                });
+                            }
                         }
                     }
                     for v in voip_events {

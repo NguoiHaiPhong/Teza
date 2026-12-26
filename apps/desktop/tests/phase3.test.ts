@@ -286,9 +286,9 @@ test("chatStore patchThread updates ttl_ms in place and settingsSearch indexes P
   const tKo = (k: TranslationKey) => ko[k];
 
   const privacyHitsVi = searchSettingsEntries("quyen rieng tu", tVi);
-  assert.equal(privacyHitsVi[0]?.entry.tab, "zalo-privacy");
+  assert.equal(privacyHitsVi[0]?.entry.tab, "security");
   const privacyHitsEn = searchSettingsEntries("zalo privacy", tEn);
-  assert.equal(privacyHitsEn[0]?.entry.tab, "zalo-privacy");
+  assert.equal(privacyHitsEn[0]?.entry.tab, "security");
   const qmHitsVi = searchSettingsEntries("tin nhan nhanh", tVi);
   assert.equal(qmHitsVi[0]?.entry.id, "appearance-quick-messages");
   const qmHitsKo = searchSettingsEntries("빠른 메시지", tKo);

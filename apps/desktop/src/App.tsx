@@ -116,6 +116,7 @@ import {
   TRAY_TRIM_MEDIA_CACHE_BYTES,
   trimResolvedMediaCache,
 } from "./utils/mediaCache";
+import { markFullPhotoLoaded, setNetworkHealthState } from "./utils/networkHealth";
 import {
   enforceRecordCap,
   MAX_GROUP_MEMBERS_CACHE_THREADS,
@@ -517,6 +518,7 @@ import type {
   QuickMessageItemDto,
   RailDisplayMode,
   RelayConfigSummary,
+  NetworkHealthDto,
   SavedFileResultDto,
   ScheduledMessageDto,
   ShareFileLimitsDto,
@@ -719,6 +721,26 @@ const UpdateModal = lazy(() =>
 const WhatsNewModal = lazy(() =>
   import("./components/WhatsNewModal").then((m) => ({ default: m.WhatsNewModal })),
 );
+const FeatureGuideModal = lazy(() =>
+  import("./components/FeatureGuideModal").then((m) => ({ default: m.FeatureGuideModal })),
+);
+const GuidedTourOverlay = lazy(() =>
+  import("./components/GuidedTourOverlay").then((m) => ({ default: m.GuidedTourOverlay })),
+);
+import type { ActiveGuidedTour } from "./components/GuidedTourOverlay";
+import {
+  getTourSceneById,
+  loadCompletedTourScenes,
+  markGuidedTourSeen,
+  markTourSceneCompleted,
+  shouldAutoStartGuidedTour,
+  tourSceneRequiresChatPane,
+  tourStepRequiresChatPane,
+  type FeatureGuideActionId,
+  type FeatureGuideItem,
+  type TourSceneId,
+  type TourStage,
+} from "./utils/guidedTour";
 const UserProfileModal = lazy(() =>
   import("./components/UserProfileModal").then((m) => ({ default: m.UserProfileModal })),
 );
@@ -1159,6 +1181,11 @@ export default function App({
     tab: LocalHistoryBackupTab;
   }>({ open: false, tab: "export" });
   const [navDrawerOpen, setNavDrawerOpen] = useState(false);
+  const [featureGuideOpen, setFeatureGuideOpen] = useState(false);
+  const [activeTour, setActiveTour] = useState<ActiveGuidedTour | null>(null);
+  const [completedTourScenes, setCompletedTourScenes] = useState<TourSceneId[]>(() =>
+    loadCompletedTourScenes(),
+  );
   const [aiConfig, setAiConfig] = useState<AiConfigDto | null>(null);
   const [aiChatOpen, setAiChatOpen] = useState(false);
   const [showTezaAiCard, setShowTezaAiCard] = useState<boolean>(
@@ -1745,6 +1772,8 @@ export default function App({
       phoneSyncModalOpen ||
       localBackupModalState.open ||
       navDrawerOpen ||
+      featureGuideOpen ||
+      Boolean(activeTour) ||
       folderModalOpen ||
       quickMessagesModalOpen ||
       stickerStoreOpen ||
@@ -2368,6 +2397,10 @@ export default function App({
       .then(applyRelaySummary)
       .catch(() => undefined)
       .finally(() => setRelayCfgLoaded(true));
+    void bridge
+      .getNetworkHealth()
+      .then(setNetworkHealthState)
+      .catch(() => undefined);
   }, [applyRelaySummary]);
 
   const checkForUpdates = useCallback(async (silent = false) => {
@@ -2725,6 +2758,13 @@ export default function App({
         return;
       }
       if (isLockedRef.current) return;
+      if (e.key === "F1" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (!authedRef.current || isPopoutMode) return;
+        e.preventDefault();
+        setActiveTour(null);
+        setFeatureGuideOpen((v) => !v);
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && isCodeOrKey("KeyL", "l")) {
         e.preventDefault();
         if (passcodeEnabledRef.current) {
@@ -3630,6 +3670,8 @@ export default function App({
 
   const resetSessionUi = useCallback(() => {
     closeMemeStudio();
+    setFeatureGuideOpen(false);
+    setActiveTour(null);
     setMyProfile(null);
     setProfileUid(null);
     setFriendRequestsOpen(false);
@@ -6934,6 +6976,9 @@ export default function App({
         listen<RelayConfigSummary>("core://relay-updated", (ev) => {
           applyRelaySummary(ev.payload);
         }),
+        listen<NetworkHealthDto>("core://network-health", (ev) => {
+          setNetworkHealthState(ev.payload);
+        }),
         listen<CallStateDto>("core://call-availability", (ev) => {
           setCallState(ev.payload);
           if (ev.payload.phase !== "connected") {
@@ -9864,6 +9909,8 @@ export default function App({
     effectiveLocked ||
       rtfComposerModalOpen ||
       navDrawerOpen ||
+      featureGuideOpen ||
+      Boolean(activeTour) ||
       Boolean(miniAppPermModal) ||
       Boolean(miniAppPostSummaryReq) ||
       Boolean(pendingAiMiniAppBuild) ||
@@ -9910,6 +9957,320 @@ export default function App({
       showVideoOverlay ||
       activeCallDevicesOpen ||
       incomingCallModalOpen,
+  );
+
+  useEffect(() => {
+    if (
+      !shouldAutoStartGuidedTour({
+        authed,
+        locked: effectiveLocked,
+        isPopout: isPopoutMode,
+        hasBlockingOverlay: hasBlockingOverlay || Boolean(whatsNewEntry),
+      })
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (
+        shouldAutoStartGuidedTour({
+          authed: authedRef.current,
+          locked: isLockedRef.current,
+          isPopout: isPopoutMode,
+          hasBlockingOverlay: hasBlockingOverlayRef.current,
+        })
+      ) {
+        setActiveTour({ mode: "scene", sceneId: "workspace" });
+      }
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [authed, effectiveLocked, isPopoutMode, hasBlockingOverlay, whatsNewEntry]);
+
+  const ensureTourVisible = useCallback(
+    (needsChatPane: boolean, anchor?: string) => {
+      if (needsChatPane) {
+        leaveWebApps();
+        setContactsOpen(false);
+        setAiChatOpen(false);
+        if (!selectedIdRef.current) {
+          const fallbackThread = visibleThreadsRef.current[0] ?? threads[0];
+          if (fallbackThread) {
+            openThreadById(fallbackThread.id);
+          }
+        }
+        if (layout.mode === "single") setMobilePane("chat");
+      } else if (anchor === "sidebar-tools" && layout.mode === "single") {
+        setMobilePane("list");
+      }
+    },
+    [layout.mode, leaveWebApps, openThreadById, threads],
+  );
+
+  const activeTourStage: TourStage = useMemo(() => {
+    if (!activeTour || !authed || effectiveLocked) return "none";
+    if (activeTour.mode === "scene") {
+      const scene = getTourSceneById(activeTour.sceneId);
+      return scene.stage ?? "none";
+    }
+    return activeTour.stage ?? "none";
+  }, [activeTour, authed, effectiveLocked]);
+
+  const activeTourNeedsChatPane = useMemo(() => {
+    if (!activeTour || !authed || effectiveLocked) return false;
+    if (activeTour.mode === "scene") {
+      return tourSceneRequiresChatPane(getTourSceneById(activeTour.sceneId));
+    }
+    return tourStepRequiresChatPane(activeTour.anchor, activeTour.stage);
+  }, [activeTour, authed, effectiveLocked]);
+
+  const activeTourSingleAnchor =
+    activeTour && authed && !effectiveLocked && activeTour.mode === "single"
+      ? activeTour.anchor
+      : undefined;
+
+  const tourNavDrawerOpen = activeTourStage === "nav-drawer";
+  const composerTourShowcase: "actions" | "gif" | "screenshot" | "attach" | null =
+    activeTourStage === "composer-actions"
+      ? "actions"
+      : activeTourStage === "composer-gif"
+        ? "gif"
+        : activeTourStage === "composer-screenshot"
+          ? "screenshot"
+          : activeTourStage === "composer-attach"
+            ? "attach"
+            : null;
+
+  useEffect(() => {
+    if (!activeTour || !authed || effectiveLocked) return;
+    ensureTourVisible(activeTourNeedsChatPane, activeTourSingleAnchor);
+  }, [
+    activeTour,
+    authed,
+    effectiveLocked,
+    activeTourNeedsChatPane,
+    activeTourSingleAnchor,
+    ensureTourVisible,
+  ]);
+
+  useEffect(() => {
+    if (activeTourStage !== "message-context") return;
+    const timer = window.setTimeout(() => {
+      const container = document.querySelector<HTMLElement>('[data-tour="chat-timeline"]');
+      if (!container) return;
+      const tlRect = container.getBoundingClientRect();
+      const visTop = Math.max(40, tlRect.top + 8);
+      const visBottom = Math.min(window.innerHeight - 60, tlRect.bottom - 8);
+      const candidates = Array.from(
+        container.querySelectorAll<HTMLElement>('[data-tour-meme-bubble="true"]'),
+      );
+      let pickedPhoto: { el: HTMLElement; rect: DOMRect } | null = null;
+      let pickedAny: { el: HTMLElement; rect: DOMRect } | null = null;
+      for (const el of candidates) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 4 || rect.height <= 4) continue;
+        const interTop = Math.max(rect.top, visTop);
+        const interBottom = Math.min(rect.bottom, visBottom);
+        const visH = interBottom - interTop;
+        if (visH < Math.min(28, rect.height * 0.5)) continue;
+        pickedAny = { el, rect };
+        if (el.dataset.tourHasPhoto === "true") {
+          pickedPhoto = { el, rect };
+        }
+      }
+      const target = pickedPhoto ?? pickedAny;
+      if (!target) return;
+      const clampedY = Math.max(
+        visTop + 12,
+        Math.min(target.rect.top + Math.min(32, target.rect.height / 2), visBottom - 12),
+      );
+      const clientX = Math.max(
+        24,
+        Math.min(target.rect.left + target.rect.width / 2, window.innerWidth - 260),
+      );
+      const clientY = Math.max(60, Math.min(clampedY, window.innerHeight - 360));
+      target.el.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          clientX,
+          clientY,
+        }),
+      );
+    }, 150);
+    return () => {
+      window.clearTimeout(timer);
+      window.dispatchEvent(new CustomEvent("teza:close-msg-popups", { detail: "__tour_close__" }));
+    };
+  }, [activeTourStage, activeTour]);
+
+  const handleCloseGuidedTour = useCallback(() => {
+    setActiveTour((prev) => {
+      if (prev?.mode === "scene") {
+        markGuidedTourSeen();
+      }
+      return null;
+    });
+  }, []);
+
+  const handleCompleteTourScene = useCallback((sceneId: TourSceneId) => {
+    markGuidedTourSeen();
+    setCompletedTourScenes(markTourSceneCompleted(sceneId));
+  }, []);
+
+  const handleChangeGuidedTour = useCallback(
+    (next: ActiveGuidedTour) => {
+      if (next.mode === "scene") {
+        const scene = getTourSceneById(next.sceneId);
+        ensureTourVisible(tourSceneRequiresChatPane(scene));
+      } else {
+        ensureTourVisible(tourStepRequiresChatPane(next.anchor, next.stage), next.anchor);
+      }
+      setActiveTour(next);
+    },
+    [ensureTourVisible],
+  );
+
+  const handleStartTourScene = useCallback(
+    (sceneId: TourSceneId) => {
+      setFeatureGuideOpen(false);
+      const scene = getTourSceneById(sceneId);
+      ensureTourVisible(tourSceneRequiresChatPane(scene));
+      setActiveTour({ mode: "scene", sceneId });
+    },
+    [ensureTourVisible],
+  );
+
+  const handleSpotlightFeatureGuide = useCallback(
+    (item: FeatureGuideItem) => {
+      if (!item.spotlightAnchor) return;
+      setFeatureGuideOpen(false);
+      ensureTourVisible(
+        tourStepRequiresChatPane(item.spotlightAnchor, item.spotlightStage),
+        item.spotlightAnchor,
+      );
+      setActiveTour({
+        mode: "single",
+        anchor: item.spotlightAnchor,
+        stage: item.spotlightStage,
+        title: item.title[lang],
+        desc: item.desc[lang],
+        tip: item.spotlightTip?.[lang],
+      });
+    },
+    [ensureTourVisible, lang],
+  );
+
+  const handleFeatureGuideAction = useCallback(
+    (actionId: FeatureGuideActionId) => {
+      setFeatureGuideOpen(false);
+      setActiveTour(null);
+      switch (actionId) {
+        case "open-ai-compose": {
+          const targetThread = activeThread ?? threads.find((th) => th.kind === "cloud");
+          const targetThreadId = targetThread?.id || "cloud-me";
+          setAiComposeModalState({
+            view: "text",
+            action: "send",
+            preset: "custom",
+            recipientName: targetThread?.kind === "direct" ? targetThread.title : "",
+            targetName: targetThread?.title || t("savedMessages"),
+            targetThreadId,
+            accountUid: myProfile?.uid,
+          });
+          break;
+        }
+        case "open-meme-studio": {
+          const cloudId = threads.find((th) => th.kind === "cloud")?.id || "cloud-me";
+          const targetThreadId = composerTarget.threadId || cloudId;
+          const targetThreadObj = threads.find((th) => th.id === targetThreadId) ?? activeThread;
+          const accountUid = composerTarget.accountUid || myProfile?.uid || (isTauri() ? "" : "demo");
+          if (!accountUid) break;
+          const target: MemeDestination = {
+            accountUid,
+            threadId: targetThreadId,
+            rootMsgId: composerTarget.threadId ? (composerTarget.rootMsgId ?? null) : null,
+          };
+          const title = targetThreadObj?.title || t("savedMessages");
+          const session: MemeStudioSession = {
+            target,
+            selection: {
+              kind: "text",
+              threadId: target.threadId,
+              msgId: "blank",
+              text: "",
+              rawText: "",
+            },
+            destination: target.rootMsgId
+              ? tRef.current("replyThreadTitle", {
+                  title,
+                  count: replyGraphRef.current?.repliesByRoot[target.rootMsgId]?.length ?? 0,
+                })
+              : title,
+            source: { kind: "blank" },
+          };
+          memeStudioRef.current = session;
+          setMemeStudio(session);
+          break;
+        }
+        case "open-scheduled":
+          setScheduledInitialThreadId(selectedId);
+          setScheduledModalOpen(true);
+          break;
+        case "open-lan-share":
+          setLanShareInitialPaths([]);
+          setLanShareInitialMode("send");
+          setLanShareModalOpen(true);
+          break;
+        case "open-phone-sync":
+          setPhoneSyncPostLoginBanner(false);
+          setPhoneSyncModalOpen(true);
+          break;
+        case "open-media-hub":
+          setMediaHubInitialThreadId(null);
+          setMediaHubOpen(true);
+          break;
+        case "open-folders":
+          setEditingFolder(null);
+          setFolderModalOpen(true);
+          break;
+        case "open-ai-chat":
+          handleOpenAiChat();
+          break;
+        case "open-quick-search":
+          setQuickSearchOpen(true);
+          break;
+        case "open-settings-shortcuts":
+          setSettingsInitialTab("shortcuts");
+          setSettingsOpen(true);
+          break;
+        case "open-settings-security":
+          setFocusRelaySettings(false);
+          setFocusPasscodeSettings(false);
+          setSettingsInitialTab("security");
+          setSettingsOpen(true);
+          break;
+        case "open-settings-ai":
+          setSettingsInitialTab("ai");
+          setSettingsOpen(true);
+          break;
+        case "open-settings-sync":
+          setSettingsInitialTab("sync-backup");
+          setSettingsOpen(true);
+          break;
+        case "open-settings-appearance":
+          setSettingsInitialTab("appearance");
+          setSettingsOpen(true);
+          break;
+      }
+    },
+    [
+      activeThread,
+      composerTarget,
+      handleOpenAiChat,
+      myProfile?.uid,
+      selectedId,
+      t,
+      threads,
+    ],
   );
 
   useEffect(() => {
@@ -12100,6 +12461,9 @@ export default function App({
   const openLightboxForUrl = useCallback(
     (url: string, title: string, opts?: { threadId?: string; msgId?: string }) => {
       const targetUrl = normalizeMediaRequestUrl(url) || url;
+      if (targetUrl) {
+        markFullPhotoLoaded(targetUrl);
+      }
       const gallery = buildThreadLightboxGallery();
       const foundIdx = opts?.msgId
         ? gallery.findIndex((item) => item.msgId === opts.msgId)
@@ -17251,9 +17615,12 @@ export default function App({
       <div className="relative flex min-h-0 w-full flex-1 overflow-hidden">
       <Suspense fallback={null}>
         <NavDrawer
-          open={navDrawerOpen}
+          open={navDrawerOpen || tourNavDrawerOpen}
+          tourShowcase={tourNavDrawerOpen}
           isLocked={effectiveLocked}
+          isNarrowMode={layout.mode === "single"}
           onClose={() => setNavDrawerOpen(false)}
+          onOpenFeatureGuide={() => setFeatureGuideOpen(true)}
           myProfile={myProfile}
           connStatus={connStatus}
           theme={theme}
@@ -17383,6 +17750,7 @@ export default function App({
             if (layout.mode === "single") setMobilePane("chat");
           }}
           onLockApp={handleLockAppOrSetup}
+          onOpenFeatureGuide={() => setFeatureGuideOpen(true)}
           onOpenUpdateModal={() => setUpdateModalOpen(true)}
           onOpenSettings={() => {
             setSettingsInitialTab("notifications");
@@ -18192,7 +18560,7 @@ export default function App({
                   );
                 })()}
               </div>
-              <div className="flex shrink-0 items-center gap-0.5 @[560px]:gap-1 @[700px]:gap-1.5">
+              <div data-tour="chat-header-actions" className="flex shrink-0 items-center gap-0.5 @[560px]:gap-1 @[700px]:gap-1.5">
                 {pinnedMessages.length > 0 && isPinBannerDismissed && (
                   <button
                     type="button"
@@ -19053,6 +19421,7 @@ export default function App({
 
               <div
                 ref={scrollContainerRef}
+                data-tour="chat-timeline"
                 style={{ overflowAnchor: "none" }}
                 onMouseDown={handleTimelineMouseDown}
                 onClickCapture={handleTimelineClickCapture}
@@ -19654,6 +20023,7 @@ export default function App({
                 stickerSuggestEnabled={stickerSuggestEnabled}
                 hasBlockingOverlay={hasBlockingOverlay}
                 isLocked={effectiveLocked}
+                tourShowcase={composerTourShowcase}
                 onRtfExpandedChange={setMainRtfModalOpen}
                 globalPasteFallback={!activeThreadRootId && !effectiveLocked && !hasBlockingOverlay}
                 onCaptureScreen={(opts) => void handleCaptureScreenRegion(opts)}
@@ -20988,6 +21358,31 @@ export default function App({
             </div>
           </div>
         </div>
+      )}
+
+      {featureGuideOpen && authed && !effectiveLocked && (
+        <Suspense fallback={null}>
+          <FeatureGuideModal
+            open={featureGuideOpen}
+            completedScenes={completedTourScenes}
+            onClose={() => setFeatureGuideOpen(false)}
+            onStartTourScene={handleStartTourScene}
+            onSpotlightAnchor={handleSpotlightFeatureGuide}
+            onRunAction={handleFeatureGuideAction}
+          />
+        </Suspense>
+      )}
+
+      {activeTour && authed && !effectiveLocked && (
+        <Suspense fallback={null}>
+          <GuidedTourOverlay
+            tour={activeTour}
+            completedScenes={completedTourScenes}
+            onChangeTour={handleChangeGuidedTour}
+            onCompleteScene={handleCompleteTourScene}
+            onClose={handleCloseGuidedTour}
+          />
+        </Suspense>
       )}
 
       <PasscodeLockScreen

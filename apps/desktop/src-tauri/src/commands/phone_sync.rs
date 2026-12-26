@@ -2604,7 +2604,10 @@ async fn start_recent_photo_catchup_inner(
         };
     }
     let vault = state.media_vault.read().await.clone();
-    if !force && !vault.config().auto_cache_images {
+    if !force
+        && (!vault.config().auto_cache_images
+            || zalo_core::network_health::global_network_health().is_slow())
+    {
         return Ok(state.account.phone_sync.recent_cache_status_snapshot().await);
     }
 
@@ -2752,13 +2755,14 @@ async fn start_recent_photo_catchup_inner(
 
                         let (kind, max_bytes) = catchup_kind_and_limit(&cand);
                         let res = vault_i
-                            .ensure_cached_url_with_max_bytes(
+                            .ensure_cached_url_with_priority(
                                 &sess_i,
                                 &store_i,
                                 &cand.attachment_url,
                                 kind,
                                 Some((cand.thread_id.as_str(), cand.msg_id.as_str())),
                                 max_bytes,
+                                zalo_core::media_vault::DownloadPriority::Background,
                                 |_, _| {},
                             )
                             .await;
@@ -2789,7 +2793,7 @@ async fn start_recent_photo_catchup_inner(
                                                 .await;
                                         } else if kind == "video" {
                                             let _ = vault_i
-                                                .ensure_cached_url_with_max_bytes(
+                                                .ensure_cached_url_with_priority(
                                                     &sess_i,
                                                     &store_i,
                                                     turl_clean,
@@ -2799,6 +2803,7 @@ async fn start_recent_photo_catchup_inner(
                                                         cand.msg_id.as_str(),
                                                     )),
                                                     Some(CATCHUP_VIDEO_THUMB_MAX_BYTES),
+                                                    zalo_core::media_vault::DownloadPriority::Background,
                                                     |_, _| {},
                                                 )
                                                 .await;

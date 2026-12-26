@@ -416,6 +416,7 @@ pub fn run() {
             commands::settings::relay_get_config,
             commands::settings::relay_save_config,
             commands::settings::relay_test_connection,
+            commands::settings::get_network_health,
             commands::call::call_get_state,
             commands::call::call_list_devices,
             commands::call::call_set_devices,
@@ -686,6 +687,14 @@ pub fn run() {
                         }
                     }
                 });
+            }
+            {
+                let app_net = app.handle().clone();
+                zalo_core::network_health::global_network_health().set_change_listener(Arc::new(
+                    move |dto| {
+                        let _ = app_net.emit("core://network-health", &dto);
+                    },
+                ));
             }
             {
                 let app_sweeper = app.handle().clone();

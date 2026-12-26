@@ -21,7 +21,9 @@ use zalo_core::store::{
 };
 
 use crate::commands::chat::{merge_refreshed_server_info, persist_and_emit_sent_message};
-use crate::commands::sync::resolve_media_with_tier2_gdrive;
+use crate::commands::sync::{
+    resolve_media_with_tier2_gdrive, resolve_media_with_tier2_gdrive_priority,
+};
 use crate::delta::{emit_core_delta, CoreDeltaOp};
 use crate::file_dialog;
 use crate::runtime::{
@@ -4784,7 +4786,9 @@ pub(crate) async fn auto_download_incoming_file(
             .map(|st| expected_epoch.is_none_or(|exp| st.account.current_epoch() == exp))
             .unwrap_or(false)
     };
-    if !epoch_matches(&app) {
+    if !epoch_matches(&app)
+        || zalo_core::network_health::global_network_health().is_slow()
+    {
         return;
     }
 
@@ -4809,13 +4813,14 @@ pub(crate) async fn auto_download_incoming_file(
     }
 
     let obj = match vault
-        .ensure_cached_url_with_max_bytes(
+        .ensure_cached_url_with_priority(
             &sess,
             &store_arc,
             &job.url,
             "file",
             Some((job.thread_id.as_str(), job.msg_id.as_str())),
             Some(max_bytes),
+            zalo_core::media_vault::DownloadPriority::Background,
             |_, _| {},
         )
         .await
@@ -5169,6 +5174,31 @@ pub(crate) struct TezaMediaQueryParams {
     pub(crate) token: String,
     pub(crate) tid: Option<String>,
     pub(crate) mid: Option<String>,
+    pub(crate) urgent: bool,
+}
+
+pub(crate) fn classify_media_protocol_priority(
+    urgent: bool,
+    kind: &str,
+    tid: Option<&str>,
+    active_tid: Option<&str>,
+) -> zalo_core::media_vault::DownloadPriority {
+    if urgent {
+        return zalo_core::media_vault::DownloadPriority::Urgent;
+    }
+    let matches_active = match (tid, active_tid) {
+        (Some(t), Some(a)) => !a.is_empty() && t == a,
+        _ => false,
+    };
+    if matches_active {
+        if kind.eq_ignore_ascii_case("thumb") {
+            zalo_core::media_vault::DownloadPriority::Urgent
+        } else {
+            zalo_core::media_vault::DownloadPriority::ActiveThread
+        }
+    } else {
+        zalo_core::media_vault::DownloadPriority::Normal
+    }
 }
 
 pub(crate) fn parse_teza_media_query(
@@ -5182,6 +5212,7 @@ pub(crate) fn parse_teza_media_query(
     let mut raw_token: Option<String> = None;
     let mut raw_tid: Option<String> = None;
     let mut raw_mid: Option<String> = None;
+    let mut urgent = false;
 
     if let Some(query) = uri.query() {
         for pair in query.split('&') {
@@ -5197,6 +5228,10 @@ pub(crate) fn parse_teza_media_query(
                 "t" => raw_token = Some(val),
                 "tid" => raw_tid = Some(val),
                 "mid" => raw_mid = Some(val),
+                "p" => {
+                    let v = val.trim();
+                    urgent = v.eq_ignore_ascii_case("urgent") || v == "1";
+                }
                 _ => {}
             }
         }
@@ -5228,6 +5263,7 @@ pub(crate) fn parse_teza_media_query(
         token,
         tid,
         mid,
+        urgent,
     })
 }
 
@@ -5921,6 +5957,7 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
     let kind = params.kind;
     let tid = params.tid;
     let mid = params.mid;
+    let urgent = params.urgent;
 
     tauri::async_runtime::spawn(async move {
         let is_same_epoch = || {
@@ -5963,7 +6000,11 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
             _ => None,
         };
 
-        let obj = match resolve_media_with_tier2_gdrive(
+        let active_tid = vault.active_thread();
+        let priority =
+            classify_media_protocol_priority(urgent, &kind, tid.as_deref(), active_tid.as_deref());
+
+        let obj = match resolve_media_with_tier2_gdrive_priority(
             Some(&app_handle),
             &vault,
             &sess_snap,
@@ -5973,6 +6014,8 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
             &remote_url,
             &kind,
             msg_ref,
+            tid.as_deref(),
+            priority,
             |_, _| {},
         )
         .await

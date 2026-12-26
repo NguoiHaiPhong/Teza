@@ -142,9 +142,8 @@ const LocalApiPanel = lazy(() => import("./LocalApiPanel"));
 
 export type FontSizeScale = "sm" | "md" | "lg";
 export type DensityMode = "comfortable" | "compact";
-export type SettingsTab =
+export type CanonicalSettingsTab =
   | "account"
-  | "zalo-privacy"
   | "security"
   | "appearance"
   | "notifications"
@@ -153,12 +152,35 @@ export type SettingsTab =
   | "storage"
   | "sync-backup"
   | "calls"
-  | "translate"
   | "ai"
+  | "system";
+export type SettingsTab =
+  | CanonicalSettingsTab
+  | "zalo-privacy"
+  | "translate"
   | "webapps"
   | "network"
-  | "local-api"
-  | "system";
+  | "local-api";
+
+function resolveCanonicalSettingsTarget(tab: SettingsTab): {
+  tab: CanonicalSettingsTab;
+  subTab?: string;
+} {
+  switch (tab) {
+    case "zalo-privacy":
+      return { tab: "security", subTab: "teza" };
+    case "translate":
+      return { tab: "ai", subTab: "translate" };
+    case "webapps":
+      return { tab: "system", subTab: "webapps" };
+    case "network":
+      return { tab: "system", subTab: "network" };
+    case "local-api":
+      return { tab: "system", subTab: "local-api" };
+    default:
+      return { tab };
+  }
+}
 
 export interface SettingsModalProps {
   open: boolean;
@@ -260,15 +282,14 @@ export interface SettingsModalProps {
 const NAV_GROUPS: {
   id: string;
   labelKey: TranslationKey;
-  tabs: { id: SettingsTab; labelKey: TranslationKey; icon: typeof Bell }[];
+  tabs: { id: CanonicalSettingsTab; labelKey: TranslationKey; icon: typeof Bell }[];
 }[] = [
   {
     id: "account-security",
     labelKey: "settingsGroupAccountSecurity",
     tabs: [
       { id: "account", labelKey: "tabAccount", icon: User },
-      { id: "zalo-privacy", labelKey: "tabZaloPrivacy", icon: Shield },
-      { id: "security", labelKey: "tabSecurity", icon: Lock },
+      { id: "security", labelKey: "tabSecurity", icon: Shield },
     ],
   },
   {
@@ -293,12 +314,8 @@ const NAV_GROUPS: {
     id: "tools-system",
     labelKey: "settingsGroupToolsSystem",
     tabs: [
-      { id: "calls", labelKey: "tabCalls", icon: Phone },
-      { id: "translate", labelKey: "tabTranslate", icon: Languages },
       { id: "ai", labelKey: "tabAiAssistant", icon: Bot },
-      { id: "webapps", labelKey: "tabWebApps", icon: Globe },
-      { id: "network", labelKey: "tabNetwork", icon: Network },
-      { id: "local-api", labelKey: "tabLocalApi", icon: Terminal },
+      { id: "calls", labelKey: "tabCalls", icon: Phone },
       { id: "system", labelKey: "tabSystem", icon: SlidersHorizontal },
     ],
   },
@@ -309,14 +326,14 @@ const NAV_TABS = NAV_GROUPS.flatMap((group) => group.tabs);
 const DEFAULT_SUB_TABS: Record<string, string> = {
   notifications: "general",
   appearance: "display",
-  "zalo-privacy": "teza",
   security: "passcode",
   storage: "vault",
   "sync-backup": "gdrive",
+  ai: "assistant",
   system: "general",
 };
 
-const SETTING_SUBTAB_MAP: Record<string, { tab: SettingsTab; subTab: string }> = {
+const SETTING_SUBTAB_MAP: Record<string, { tab: CanonicalSettingsTab; subTab: string }> = {
   "notify-general": { tab: "notifications", subTab: "general" },
   "notify-rules": { tab: "notifications", subTab: "general" },
   "notify-position": { tab: "notifications", subTab: "display" },
@@ -326,24 +343,31 @@ const SETTING_SUBTAB_MAP: Record<string, { tab: SettingsTab; subTab: string }> =
   "appearance-theme": { tab: "appearance", subTab: "display" },
   "appearance-font-density": { tab: "appearance", subTab: "display" },
   "appearance-media-viewer": { tab: "appearance", subTab: "display" },
+  "appearance-birthday-reminders": { tab: "appearance", subTab: "display" },
   "appearance-composer": { tab: "appearance", subTab: "composer" },
   "appearance-quick-messages": { tab: "appearance", subTab: "composer" },
   "appearance-blocked-stickers": { tab: "appearance", subTab: "stickers" },
-  "privacy-passcode-shortcut": { tab: "zalo-privacy", subTab: "teza" },
-  "typing-send": { tab: "zalo-privacy", subTab: "teza" },
-  "typing-show": { tab: "zalo-privacy", subTab: "teza" },
-  "teza-presence-share": { tab: "zalo-privacy", subTab: "teza" },
-  "zalo-privacy-settings": { tab: "zalo-privacy", subTab: "zalo" },
+  "privacy-passcode-shortcut": { tab: "security", subTab: "teza" },
+  "typing-send": { tab: "security", subTab: "teza" },
+  "typing-show": { tab: "security", subTab: "teza" },
+  "teza-presence-share": { tab: "security", subTab: "teza" },
+  "zalo-privacy-settings": { tab: "security", subTab: "zalo" },
   "system-passcode": { tab: "security", subTab: "passcode" },
   "system-hidden-chat-pin": { tab: "security", subTab: "hidden-pin" },
   "storage-vault": { tab: "storage", subTab: "vault" },
+  "storage-klipy": { tab: "storage", subTab: "vault" },
   "storage-keep-recalled": { tab: "storage", subTab: "vault" },
   "storage-auto-download": { tab: "storage", subTab: "auto-download" },
   "storage-by-thread": { tab: "storage", subTab: "by-thread" },
   "storage-gdrive": { tab: "sync-backup", subTab: "gdrive" },
   "storage-phone-sync": { tab: "sync-backup", subTab: "phone-sync" },
   "storage-local-backup": { tab: "sync-backup", subTab: "local-backup" },
+  "ai-assistant": { tab: "ai", subTab: "assistant" },
+  "translate-config": { tab: "ai", subTab: "translate" },
   "system-tray-update": { tab: "system", subTab: "general" },
+  "webapps-hub": { tab: "system", subTab: "webapps" },
+  "network-relay": { tab: "system", subTab: "network" },
+  "local-api-server": { tab: "system", subTab: "local-api" },
   "system-changelog": { tab: "system", subTab: "history" },
   "system-diagnostics": { tab: "system", subTab: "diagnostics" },
 };
@@ -574,10 +598,12 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const { lang, setLang, translateCode, t } = useI18n();
   const { emojiStyle, setEmojiStyle } = useEmojiStyle();
-  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [activeTab, setActiveTab] = useState<CanonicalSettingsTab>(
+    () => resolveCanonicalSettingsTarget(initialTab).tab,
+  );
   const [subTabs, setSubTabs] = useState<Record<string, string>>(DEFAULT_SUB_TABS);
-  const getSubTab = (tab: SettingsTab): string => subTabs[tab] ?? DEFAULT_SUB_TABS[tab] ?? "";
-  const selectSubTab = (tab: SettingsTab, subTab: string) => {
+  const getSubTab = (tab: CanonicalSettingsTab): string => subTabs[tab] ?? DEFAULT_SUB_TABS[tab] ?? "";
+  const selectSubTab = (tab: CanonicalSettingsTab, subTab: string) => {
     setSubTabs((prev) => (prev[tab] === subTab ? prev : { ...prev, [tab]: subTab }));
     rightPanelRef.current?.scrollTo({ top: 0 });
   };
@@ -671,7 +697,8 @@ export function SettingsModal({
   const [pendingLeaveAction, setPendingLeaveAction] = useState<
     | { kind: "close"; reason?: "dirty" | "unsaved_local_api_token" }
     | { kind: "open-ai-chat"; reason?: "dirty" | "unsaved_local_api_token" }
-    | { kind: "tab"; tab: SettingsTab; settingId?: string; reason?: "dirty" | "unsaved_local_api_token" }
+    | { kind: "tab"; tab: CanonicalSettingsTab; settingId?: string; reason?: "dirty" | "unsaved_local_api_token" }
+    | { kind: "subtab"; tab: CanonicalSettingsTab; subTab: string; reason?: "dirty" | "unsaved_local_api_token" }
     | null
   >(null);
   const [confirmAction, setConfirmAction] = useState<
@@ -773,8 +800,17 @@ export function SettingsModal({
       return;
     }
     setConfirmAction(null);
-    setSubTabs(DEFAULT_SUB_TABS);
-    setActiveTab(focusRelay ? "network" : focusPasscode ? "security" : initialTab);
+    const resolved = focusRelay
+      ? { tab: "system" as CanonicalSettingsTab, subTab: "network" }
+      : focusPasscode
+        ? { tab: "security" as CanonicalSettingsTab, subTab: "passcode" }
+        : resolveCanonicalSettingsTarget(initialTab);
+    setSubTabs(
+      resolved.subTab
+        ? { ...DEFAULT_SUB_TABS, [resolved.tab]: resolved.subTab }
+        : DEFAULT_SUB_TABS,
+    );
+    setActiveTab(resolved.tab);
     setCallDevicesSaved(false);
     setCallAudioTesting(false);
     setCallAudioTestResult(null);
@@ -793,6 +829,7 @@ export function SettingsModal({
     setRecordingCaptureKey(null);
     setCaptureHotkeyError(null);
     if (focusRelay) {
+      setHighlightedSettingId("network-relay");
       const timer = window.setTimeout(() => {
         relaySectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }, 40);
@@ -976,8 +1013,12 @@ export function SettingsModal({
     }
   };
 
+  const aiSubTabActive = activeTab === "ai" && (subTabs.ai ?? DEFAULT_SUB_TABS.ai) === "assistant";
+  const localApiSubTabActive = activeTab === "system" && (subTabs.system ?? DEFAULT_SUB_TABS.system) === "local-api";
+  const zaloPrivacySubTabActive = activeTab === "security" && (subTabs.security ?? DEFAULT_SUB_TABS.security) === "zalo";
+
   useEffect(() => {
-    if (!open || activeTab !== "ai") return;
+    if (!open || !aiSubTabActive) return;
     let cancelled = false;
     const seq = ++aiMcpReqSeqRef.current;
     setAiLoading(true);
@@ -1006,10 +1047,10 @@ export function SettingsModal({
       cancelled = true;
       setAiLoading(false);
     };
-  }, [open, activeTab]);
+  }, [open, aiSubTabActive]);
 
   useEffect(() => {
-    if (!open || activeTab !== "local-api") {
+    if (!open || !localApiSubTabActive) {
       localApiHasUnsavedSecretRef.current = false;
       return;
     }
@@ -1065,7 +1106,7 @@ export function SettingsModal({
       setLocalApiLoading(false);
       unlistenAudit?.();
     };
-  }, [open, activeTab, authed]);
+  }, [open, localApiSubTabActive, authed]);
 
   const [zaloPrivacy, setZaloPrivacy] = useState<ZaloPrivacySettingsDto | null>(null);
   const [zaloPrivacyLoading, setZaloPrivacyLoading] = useState(false);
@@ -1108,7 +1149,7 @@ export function SettingsModal({
   };
 
   useEffect(() => {
-    if (!open || activeTab !== "zalo-privacy" || !authed) {
+    if (!open || !zaloPrivacySubTabActive || !authed) {
       if (!open) {
         setZaloPrivacyError(null);
         setZaloPrivacySavingKeys({});
@@ -1156,7 +1197,7 @@ export function SettingsModal({
       cancelled = true;
       unlistenPrivacy?.();
     };
-  }, [open, activeTab, authed, t]);
+  }, [open, zaloPrivacySubTabActive, authed, t]);
 
   const handleUpdateZaloPrivacy = async (
     key: Exclude<keyof ZaloPrivacySettingsDto, "raw">,
@@ -1235,10 +1276,37 @@ export function SettingsModal({
   );
 
   const isActiveTabDirty = (): boolean => {
-    if (activeTab === "ai") return aiDirtyRef.current;
-    if (activeTab === "local-api") return localApiDirtyRef.current;
-    if (activeTab === "network") return isRelayDirty;
+    if (activeTab === "ai" && getSubTab("ai") === "assistant") return aiDirtyRef.current;
+    if (activeTab === "system" && getSubTab("system") === "local-api") return localApiDirtyRef.current;
+    if (activeTab === "system" && getSubTab("system") === "network") return isRelayDirty;
     return false;
+  };
+
+  const requestSubTabChange = (tab: CanonicalSettingsTab, nextSubTab: string) => {
+    const curSub = getSubTab(tab);
+    if (curSub === nextSubTab) return;
+    if (tab === "system" && curSub === "local-api" && localApiHasUnsavedSecretRef.current) {
+      setPendingLeaveAction({
+        kind: "subtab",
+        tab,
+        subTab: nextSubTab,
+        reason: "unsaved_local_api_token",
+      });
+      return;
+    }
+    if (isActiveTabDirty()) {
+      setPendingLeaveAction({
+        kind: "subtab",
+        tab,
+        subTab: nextSubTab,
+        reason: "dirty",
+      });
+      return;
+    }
+    setPendingLeaveAction(null);
+    setConfirmAction(null);
+    selectSubTab(tab, nextSubTab);
+    rightPanelRef.current?.scrollTo({ top: 0 });
   };
 
   const requestClose = () => {
@@ -1271,18 +1339,26 @@ export function SettingsModal({
     onOpenAiChat();
   };
 
-  const requestTabChange = (nextTab: SettingsTab, targetSettingId?: string) => {
+  const requestTabChange = (nextTabRaw: SettingsTab, targetSettingId?: string) => {
+    const resolved = resolveCanonicalSettingsTarget(nextTabRaw);
+    const nextTab = resolved.tab;
     if (nextTab === activeTab) {
       if (targetSettingId) {
         applySubTabForSetting(targetSettingId);
         setHighlightedSettingId(null);
         window.requestAnimationFrame(() => setHighlightedSettingId(targetSettingId));
+      } else if (resolved.subTab) {
+        requestSubTabChange(nextTab, resolved.subTab);
       } else {
         rightPanelRef.current?.scrollTo({ top: 0 });
       }
       return;
     }
-    if (activeTab === "local-api" && localApiHasUnsavedSecretRef.current) {
+    if (
+      activeTab === "system" &&
+      getSubTab("system") === "local-api" &&
+      localApiHasUnsavedSecretRef.current
+    ) {
       setPendingLeaveAction({
         kind: "tab",
         tab: nextTab,
@@ -1306,6 +1382,9 @@ export function SettingsModal({
     if (targetSettingId) {
       applySubTabForSetting(targetSettingId);
       setHighlightedSettingId(targetSettingId);
+    } else if (resolved.subTab) {
+      selectSubTab(nextTab, resolved.subTab);
+      rightPanelRef.current?.scrollTo({ top: 0 });
     } else {
       rightPanelRef.current?.scrollTo({ top: 0 });
     }
@@ -1348,9 +1427,9 @@ export function SettingsModal({
         return;
       }
       if (
-        (activeTab === "ai" && aiDirtyRef.current) ||
-        (activeTab === "local-api" && localApiDirtyRef.current) ||
-        (activeTab === "network" && isRelayDirty)
+        (activeTab === "ai" && getSubTab("ai") === "assistant" && aiDirtyRef.current) ||
+        (activeTab === "system" && getSubTab("system") === "local-api" && localApiDirtyRef.current) ||
+        (activeTab === "system" && getSubTab("system") === "network" && isRelayDirty)
       ) {
         setPendingLeaveAction({ kind: "close", reason: "dirty" });
         return;
@@ -1363,6 +1442,7 @@ export function SettingsModal({
     open,
     isLocked,
     activeTab,
+    subTabs,
     isRelayDirty,
     confirmAction,
     pendingLeaveAction,
@@ -1850,6 +1930,9 @@ export function SettingsModal({
                   } else if (action.kind === "open-ai-chat") {
                     onClose();
                     onOpenAiChat?.();
+                  } else if (action.kind === "subtab") {
+                    selectSubTab(action.tab, action.subTab);
+                    rightPanelRef.current?.scrollTo({ top: 0 });
                   } else {
                     setActiveTab(action.tab);
                     if (action.settingId) {
@@ -2881,294 +2964,6 @@ export function SettingsModal({
               </section>
             )}
 
-            {activeTab === "webapps" && (
-              <section data-setting-id="webapps-hub" className="space-y-3 p-5">
-                <h4
-                  className="text-xs font-semibold uppercase tracking-wider"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  {t("webappSectionHeading")}
-                </h4>
-                <div className="rounded-xl p-2" style={{ background: "var(--bg-surface)" }}>
-                  <ToggleRow
-                    icon={<Globe className="h-4 w-4" />}
-                    label={t("webappEnableLabel")}
-                    desc={t("webappEnableDesc")}
-                    checked={webAppsCfg.enabled}
-                    onChange={(enabled) => onWebAppsCfgChange({ ...webAppsCfg, enabled })}
-                  />
-                </div>
-
-                <div
-                  className="space-y-2.5 rounded-xl p-3.5"
-                  style={{ background: "var(--bg-surface)" }}
-                >
-                  <div className="text-xs font-semibold">
-                    {waEditingId ? t("webappEditTitle") : t("webappAddTitle")}
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <input
-                      value={waName}
-                      onChange={(e) => {
-                        setWaName(e.target.value);
-                        if (waError) setWaError(null);
-                      }}
-                      placeholder={t("webappNamePlaceholder")}
-                      className="rounded-lg px-3 py-1.5 text-xs outline-none"
-                      style={{
-                        background: "var(--bg-sidebar)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    />
-                    <input
-                      value={waUrl}
-                      onChange={(e) => {
-                        setWaUrl(e.target.value);
-                        if (waError) setWaError(null);
-                      }}
-                      placeholder={t("webappUrlPlaceholder")}
-                      className="rounded-lg px-3 py-1.5 text-xs outline-none"
-                      style={{
-                        background: "var(--bg-sidebar)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    />
-                  </div>
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1">
-                      {WEBAPP_ICON_OPTIONS.map((opt) => {
-                        const Icon = opt.icon;
-                        const picked = waIcon === opt.id;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            title={opt.label}
-                            onClick={() => setWaIcon(opt.id)}
-                            className="rounded-lg p-1.5 transition"
-                            style={{
-                              background: picked ? "var(--bg-active)" : "var(--bg-sidebar)",
-                              color: picked ? "var(--text-on-active)" : "var(--text-secondary)",
-                            }}
-                          >
-                            <Icon className="h-3.5 w-3.5" />
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <select
-                      value={waMode}
-                      onChange={(e) =>
-                        setWaMode(e.target.value === "external" ? "external" : "embedded")
-                      }
-                      className="rounded-lg px-2.5 py-1.5 text-xs outline-none"
-                      style={{
-                        background: "var(--bg-sidebar)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      <option value="embedded">{t("webappModeEmbedded")}</option>
-                      <option value="external">{t("webappModeExternal")}</option>
-                    </select>
-                  </div>
-                  {waError && (
-                    <div
-                      className="rounded-lg px-3 py-1.5 text-xs"
-                      style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
-                    >
-                      {waError}
-                    </div>
-                  )}
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const cleanName = waName.trim();
-                        const normUrl = normalizeWebUrl(waUrl);
-                        if (!cleanName) {
-                          setWaError(t("webappErrNoName"));
-                          return;
-                        }
-                        if (!normUrl) {
-                          setWaError(t("webappErrBadUrl"));
-                          return;
-                        }
-                        if (waEditingId) {
-                          onWebAppsCfgChange({
-                            ...webAppsCfg,
-                            items: webAppsCfg.items.map((it) =>
-                              it.id === waEditingId
-                                ? { ...it, name: cleanName, url: normUrl, icon: waIcon, openMode: waMode }
-                                : it,
-                            ),
-                          });
-                          setWaEditingId(null);
-                        } else {
-                          const nextItem: WebAppItem = {
-                            id: `wa-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-                            name: cleanName,
-                            url: normUrl,
-                            icon: waIcon,
-                            openMode: waMode,
-                          };
-                          onWebAppsCfgChange({
-                            ...webAppsCfg,
-                            enabled: true,
-                            items: [...webAppsCfg.items, nextItem],
-                          });
-                        }
-                        setWaName("");
-                        setWaUrl("");
-                        setWaIcon("globe");
-                        setWaMode("embedded");
-                        setWaError(null);
-                      }}
-                      className="tf-btn inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>{waEditingId ? t("webappBtnUpdate") : t("webappBtnAdd")}</span>
-                    </button>
-                    {waEditingId && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setWaEditingId(null);
-                          setWaName("");
-                          setWaUrl("");
-                          setWaIcon("globe");
-                          setWaMode("embedded");
-                          setWaError(null);
-                        }}
-                        className="rounded-lg px-3 py-1.5 text-xs font-medium opacity-80 hover:opacity-100"
-                        style={{ background: "var(--bg-sidebar)" }}
-                      >
-                        {t("cancel")}
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  {webAppsCfg.items.length === 0 ? (
-                    <div
-                      className="rounded-xl p-4 text-center text-xs"
-                      style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-                    >
-                      {t("webappEmpty")}
-                    </div>
-                  ) : (
-                    webAppsCfg.items.map((item) => (
-                      <div
-                        key={item.id}
-                        className="flex items-center justify-between gap-2 rounded-xl px-3 py-2"
-                        style={{ background: "var(--bg-surface)" }}
-                      >
-                        <div className="flex min-w-0 items-center gap-2.5">
-                          <span style={{ color: "var(--accent)" }}>
-                            {renderWebAppIcon(item.icon, "h-4 w-4")}
-                          </span>
-                          <div className="min-w-0">
-                            <div className="truncate text-[13px] font-semibold">{item.name}</div>
-                            <div
-                              className="truncate text-[11px]"
-                              style={{ color: "var(--text-secondary)" }}
-                            >
-                              {extractWebAppDomain(item.url)} ·{" "}
-                              {item.openMode === "external"
-                                ? t("webappModeExternalShort")
-                                : t("webappModeEmbeddedShort")}
-                            </div>
-                          </div>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-1">
-                          {confirmAction?.kind === "delete_webapp" &&
-                          confirmAction.id === item.id ? (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setConfirmAction(null);
-                                  onWebAppsCfgChange({
-                                    ...webAppsCfg,
-                                    items: webAppsCfg.items.filter((x) => x.id !== item.id),
-                                  });
-                                  if (waEditingId === item.id) {
-                                    setWaEditingId(null);
-                                    setWaName("");
-                                    setWaUrl("");
-                                  }
-                                }}
-                                className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-rose-500"
-                              >
-                                {t("webappAccountsConfirmDelete")}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmAction(null)}
-                                title={t("cancel")}
-                                className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
-                                style={{
-                                  background: "var(--bg-sidebar)",
-                                  color: "var(--text-primary)",
-                                }}
-                              >
-                                {t("cancel")}
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              {onOpenWebApp && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    onClose();
-                                    onOpenWebApp(item);
-                                  }}
-                                  title={t("webappOpenNowTitle")}
-                                  className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
-                                  style={{ background: "var(--bg-sidebar)", color: "var(--accent)" }}
-                                >
-                                  <ExternalLink className="h-3.5 w-3.5" />
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setConfirmAction(null);
-                                  setWaEditingId(item.id);
-                                  setWaName(item.name);
-                                  setWaUrl(item.url);
-                                  setWaIcon(item.icon);
-                                  setWaMode(item.openMode);
-                                  setWaError(null);
-                                }}
-                                className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
-                                style={{ background: "var(--bg-sidebar)" }}
-                              >
-                                {t("edit")}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setConfirmAction({ kind: "delete_webapp", id: item.id })
-                                }
-                                title={t("delete")}
-                                aria-label={t("delete")}
-                                className="hover-menu rounded-lg p-1.5"
-                                style={{ color: "var(--danger-text)" }}
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </section>
-            )}
-
             {activeTab === "calls" && (
               <section data-setting-id="calls-audio" className="space-y-4 p-5">
                 <h4
@@ -3190,7 +2985,11 @@ export function SettingsModal({
                     <span className="font-medium">{t("callRelayUnsupportedBanner")}</span>
                     <button
                       type="button"
-                      onClick={() => setActiveTab("network")}
+                      onClick={() => {
+                        setActiveTab("system");
+                        selectSubTab("system", "network");
+                        rightPanelRef.current?.scrollTo({ top: 0 });
+                      }}
                       className="rounded-lg px-2.5 py-1 font-semibold underline hover:opacity-85"
                     >
                       {t("callOpenNetworkSettings")}
@@ -3461,52 +3260,20 @@ export function SettingsModal({
               </section>
             )}
 
-            {activeTab === "translate" && (
-              <section data-setting-id="translate-config" className="space-y-3 p-5">
-                <h4
-                  className="text-xs font-semibold uppercase tracking-wider"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  {t("translateConfigHeading")}
-                </h4>
-                <div
-                  className="flex items-center justify-between gap-3 rounded-xl p-4"
-                  style={{ background: "var(--bg-surface)" }}
-                >
-                  <div className="flex items-center gap-3">
-                    <Languages className="h-5 w-5 shrink-0" style={{ color: "var(--accent)" }} />
-                    <div>
-                      <div className="text-[14px] font-semibold">{t("translateConfigTitle")}</div>
-                      <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                        {t("translateConfigSummary", {
-                          provider: formatTranslateProviderLabel(translateCfg?.provider, aiConfig),
-                          lang: translateCfg?.target_lang || "VI",
-                          uiLang: translateCode,
-                        })}
-                      </div>
-                      <div className="mt-1.5 inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold" style={{ background: "var(--accent-soft)", color: "var(--accent)" }}>
-                        {translateCfg?.detect_mode === "local_smart_skip"
-                          ? t("translateModeBadgeLocal")
-                          : t("translateModeBadgeApi")}
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onOpenTranslateModal();
-                    }}
-                    className="tf-btn shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold"
-                  >
-                    {t("translateApiBtn")}
-                  </button>
-                </div>
-              </section>
-            )}
-
             {activeTab === "ai" && (
-              <div data-setting-id="ai-assistant" className="space-y-4 p-5">
+              <>
+                <SubTabBar
+                  activeId={getSubTab("ai")}
+                  onSelect={(id) => requestSubTabChange("ai", id)}
+                  items={[
+                    { id: "assistant", label: lang === "en" ? "AI Assistant" : lang === "ko" ? "AI 어시스턴트" : "Trợ lý AI", icon: Bot },
+                    { id: "translate", label: t("tabTranslate"), icon: Languages },
+                  ]}
+                />
+                <div className="space-y-5 p-5">
+                  {getSubTab("ai") === "assistant" && (
+
+              <div data-setting-id="ai-assistant" className="space-y-4">
                 {onToggleShowTezaAiCard && (
                   <div
                     className="rounded-xl px-4 py-1"
@@ -3617,123 +3384,54 @@ export function SettingsModal({
                   />
                 </Suspense>
               </div>
-            )}
+                  )}
 
-            {activeTab === "local-api" && (
-              <div data-setting-id="local-api-server" className="p-5">
-              <Suspense
-                fallback={
-                  <div
-                    className="flex items-center justify-center gap-2 rounded-xl p-6 text-xs"
-                    style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-                  >
-                    <Loader2 className="h-4 w-4 animate-spin" style={{ color: "var(--accent)" }} />
-                    <span>{t("loadingPanelLabel")}</span>
+                  {getSubTab("ai") === "translate" && (
+
+              <section data-setting-id="translate-config" className="space-y-3">
+                <h4
+                  className="text-xs font-semibold uppercase tracking-wider"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {t("translateConfigHeading")}
+                </h4>
+                <div
+                  className="flex items-center justify-between gap-3 rounded-xl p-4"
+                  style={{ background: "var(--bg-surface)" }}
+                >
+                  <div className="flex items-center gap-3">
+                    <Languages className="h-5 w-5 shrink-0" style={{ color: "var(--accent)" }} />
+                    <div>
+                      <div className="text-[14px] font-semibold">{t("translateConfigTitle")}</div>
+                      <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                        {t("translateConfigSummary", {
+                          provider: formatTranslateProviderLabel(translateCfg?.provider, aiConfig),
+                          lang: translateCfg?.target_lang || "VI",
+                          uiLang: translateCode,
+                        })}
+                      </div>
+                      <div className="mt-1.5 inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold" style={{ background: "var(--accent-soft)", color: "var(--accent)" }}>
+                        {translateCfg?.detect_mode === "local_smart_skip"
+                          ? t("translateModeBadgeLocal")
+                          : t("translateModeBadgeApi")}
+                      </div>
+                    </div>
                   </div>
-                }
-              >
-                <LocalApiPanel
-                  config={localApiConfig}
-                  status={localApiStatus}
-                  clients={localApiClients}
-                  auditLogs={localApiAuditLogs}
-                  threads={threads}
-                  loading={localApiLoading}
-                  unauthenticated={!authed}
-                  auditLimit={localApiAuditLimit}
-                  onAuditLimitChange={async (nextLimit) => {
-                    localApiAuditLimitRef.current = nextLimit;
-                    setLocalApiAuditLimit(nextLimit);
-                    const logs = await bridge.localApiListAuditLogs(nextLimit);
-                    if (mountedRef.current) setLocalApiAuditLogs(logs);
-                  }}
-                  onHasUnsavedSecretChange={(hasSecret) => {
-                    localApiHasUnsavedSecretRef.current = hasSecret;
-                  }}
-                  onDirtyChange={(dirty) => {
-                    localApiDirtyRef.current = dirty;
-                  }}
-                  onKillSwitch={async () => {
-                    const st = await bridge.localApiKillSwitch();
-                    if (mountedRef.current) {
-                      setLocalApiStatus(st);
-                      setLocalApiConfig((prev) => (prev ? { ...prev, enabled: false } : prev));
-                    }
-                    return st;
-                  }}
-                  onSaveConfig={async (nextCfg) => {
-                    try {
-                      const st = await bridge.localApiUpdateConfig(nextCfg);
-                      if (mountedRef.current) {
-                        setLocalApiConfig(nextCfg);
-                        setLocalApiStatus(st);
-                      }
-                      return st;
-                    } catch (err) {
-                      void bridge
-                        .localApiGetStatus()
-                        .then((st) => {
-                          if (mountedRef.current) setLocalApiStatus(st);
-                        })
-                        .catch(() => undefined);
-                      throw err;
-                    }
-                  }}
-                  onCreateClient={async (input) => {
-                    const created = await bridge.localApiCreateClient(input);
-                    setLocalApiClients((prev) => [created.client, ...prev]);
-                    void bridge
-                      .localApiGetStatus()
-                      .then((st) => {
-                        if (mountedRef.current) setLocalApiStatus(st);
-                      })
-                      .catch(() => undefined);
-                    return created;
-                  }}
-                  onUpdateClient={async (id, input) => {
-                    const updated = await bridge.localApiUpdateClient(id, input);
-                    if (updated) {
-                      setLocalApiClients((prev) =>
-                        prev.map((c) => (c.id === id ? updated : c)),
-                      );
-                    }
-                    void bridge
-                      .localApiGetStatus()
-                      .then((st) => {
-                        if (mountedRef.current) setLocalApiStatus(st);
-                      })
-                      .catch(() => undefined);
-                    return updated ?? undefined;
-                  }}
-                  onDeleteClient={async (id) => {
-                    await bridge.localApiDeleteClient(id);
-                    setLocalApiClients((prev) => prev.filter((c) => c.id !== id));
-                    void bridge
-                      .localApiGetStatus()
-                      .then((st) => {
-                        if (mountedRef.current) setLocalApiStatus(st);
-                      })
-                      .catch(() => undefined);
-                  }}
-                  onRefreshAudit={async () => {
-                    const [logs, st, clients] = await Promise.all([
-                      bridge.localApiListAuditLogs(localApiAuditLimitRef.current),
-                      bridge.localApiGetStatus(),
-                      authed ? bridge.localApiListClients() : Promise.resolve([] as ApiClientDto[]),
-                    ]);
-                    if (mountedRef.current) {
-                      setLocalApiAuditLogs(logs);
-                      setLocalApiStatus(st);
-                      setLocalApiClients(clients);
-                    }
-                  }}
-                  onClearAudit={async () => {
-                    await bridge.localApiClearAuditLogs();
-                    setLocalApiAuditLogs([]);
-                  }}
-                />
-              </Suspense>
-              </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenTranslateModal();
+                    }}
+                    className="tf-btn shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold"
+                  >
+                    {t("translateApiBtn")}
+                  </button>
+                </div>
+              </section>
+                  )}
+                </div>
+              </>
             )}
 
             {activeTab === "storage" && (
@@ -4639,7 +4337,9 @@ export function SettingsModal({
 
                       {getSubTab("storage") === "vault" && (
                         <section className="space-y-2">
-                          <KlipyMediaLibraryCard />
+                          <div data-setting-id="storage-klipy">
+                            <KlipyMediaLibraryCard />
+                          </div>
                           <div
                             className="space-y-1 rounded-xl p-2"
                             style={{ background: "var(--bg-surface)" }}
@@ -4872,211 +4572,6 @@ export function SettingsModal({
               </>
             )}
 
-            {activeTab === "network" && (
-              <div ref={relaySectionRef} data-setting-id="network-relay" className="space-y-2.5 p-5">
-                <h4
-                  className="text-xs font-semibold uppercase tracking-wider"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  {t("networkHeading")}
-                </h4>
-                <div className="space-y-3 rounded-xl p-3" style={{ background: "var(--bg-surface)" }}>
-                  <ToggleRow
-                    icon={<Network className="h-4 w-4" />}
-                    label={t("relayEnableLabel")}
-                    desc={t("relayEnableDesc")}
-                    checked={relayEnabled}
-                    onChange={(v) => {
-                      setRelayEnabled(v);
-                      setRelayFeedback(null);
-                    }}
-                  />
-
-                  <div className="space-y-2.5 border-t pt-2.5" style={{ borderColor: "var(--border-subtle)" }}>
-                    <div>
-                      <div className="mb-1 text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-                        {t("relayProtocolLabel")}
-                      </div>
-                      <div
-                        className="grid grid-cols-2 gap-1 rounded-xl p-1"
-                        style={{ background: "var(--bg-sidebar)" }}
-                      >
-                        {(
-                          [
-                            { id: "socks5", label: t("relaySocks5Label") },
-                            { id: "http", label: t("relayHttpLabel") },
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() => setRelayMode(opt.id)}
-                            className="rounded-lg py-1.5 text-xs font-medium transition"
-                            style={{
-                              background: relayMode === opt.id ? "var(--accent)" : "transparent",
-                              color:
-                                relayMode === opt.id
-                                  ? "var(--text-on-accent)"
-                                  : "var(--text-secondary)",
-                            }}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-2">
-                      <div className="col-span-2">
-                        <label className="mb-1 block text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-                          {t("relayHostLabel")}
-                        </label>
-                        <input
-                          value={relayHost}
-                          onChange={(e) => setRelayHost(e.target.value)}
-                          placeholder="10.7.12.233"
-                          className="w-full rounded-lg px-2.5 py-1.5 text-[13.5px] outline-none"
-                          style={{
-                            background: "var(--bg-sidebar)",
-                            border: "1px solid var(--border-subtle)",
-                          }}
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-                          {t("relayPortLabel")}
-                        </label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={65535}
-                          value={relayPort}
-                          onChange={(e) => setRelayPort(e.target.value)}
-                          placeholder="1088"
-                          className="w-full rounded-lg px-2.5 py-1.5 text-[13.5px] outline-none"
-                          style={{
-                            background: "var(--bg-sidebar)",
-                            border: "1px solid var(--border-subtle)",
-                          }}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="mb-1 block text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-                          {t("relayUserLabel")}
-                        </label>
-                        <input
-                          value={relayUser}
-                          onChange={(e) => setRelayUser(e.target.value)}
-                          placeholder="teza"
-                          className="w-full rounded-lg px-2.5 py-1.5 text-[13.5px] outline-none"
-                          style={{
-                            background: "var(--bg-sidebar)",
-                            border: "1px solid var(--border-subtle)",
-                          }}
-                        />
-                      </div>
-                      <div>
-                        <div className="mb-1 flex items-center justify-between">
-                          <label className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-                            {t("relayPasswordLabel")}
-                          </label>
-                          {relayCfg?.has_password && !clearRelayPw && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setClearRelayPw(true);
-                                setRelayPassword("");
-                              }}
-                              className="text-[11px] underline hover:opacity-80"
-                              style={{ color: "var(--danger-text)" }}
-                            >
-                              {t("relayClearPwBtn")}
-                            </button>
-                          )}
-                        </div>
-                        <input
-                          type="password"
-                          value={relayPassword}
-                          onChange={(e) => {
-                            setRelayPassword(e.target.value);
-                            if (e.target.value) setClearRelayPw(false);
-                          }}
-                          placeholder={
-                            relayCfg?.has_password && !clearRelayPw
-                              ? t("relayPwSavedPlaceholder")
-                              : t("relayPwPlaceholder")
-                          }
-                          className="w-full rounded-lg px-2.5 py-1.5 text-[13.5px] outline-none"
-                          style={{
-                            background: "var(--bg-sidebar)",
-                            border: "1px solid var(--border-subtle)",
-                          }}
-                        />
-                      </div>
-                    </div>
-
-                    <label className="flex cursor-pointer items-center justify-between gap-2 pt-0.5 text-[13px]">
-                      <span style={{ color: "var(--text-secondary)" }}>
-                        {t("relayRouteMediaLabel")}
-                      </span>
-                      <input
-                        type="checkbox"
-                        checked={routeMedia}
-                        onChange={(e) => setRouteMedia(e.target.checked)}
-                        className="h-4 w-4 cursor-pointer accent-[var(--accent)]"
-                      />
-                    </label>
-
-                    {relayFeedback && (
-                      <div
-                        className="flex items-start gap-2 rounded-lg px-3 py-2 text-xs"
-                        style={{
-                          background: relayFeedback.ok ? "rgba(16,185,129,0.12)" : "var(--danger-bg)",
-                          color: relayFeedback.ok ? "var(--status-success-text)" : "var(--danger-text)",
-                        }}
-                      >
-                        {relayFeedback.ok && <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
-                        <span>{relayFeedback.text}</span>
-                      </div>
-                    )}
-
-                    <div className="flex items-center justify-end gap-2 pt-1">
-                      <button
-                        type="button"
-                        disabled={relayTesting || relaySaving || !relayHost.trim()}
-                        onClick={() => void handleTestRelay()}
-                        className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50"
-                        style={{
-                          background: "var(--bg-sidebar)",
-                          border: "1px solid var(--border-subtle)",
-                        }}
-                      >
-                        {relayTesting ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <RefreshCw className="h-3.5 w-3.5" />
-                        )}
-                        <span>{t("relayTestBtn")}</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={relaySaving || relayTesting}
-                        onClick={() => void handleSaveRelay()}
-                        className="tf-btn flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50"
-                      >
-                        {relaySaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                        <span>{t("relaySaveBtn")}</span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-                <P2pRelaySettingsSection />
-              </div>
-            )}
-
             {activeTab === "account" && (
               <section data-setting-id="account-current" className="space-y-3 p-5">
                 <h4
@@ -5158,543 +4653,16 @@ export function SettingsModal({
               </section>
             )}
 
-            {activeTab === "zalo-privacy" && (
-              <>
-                <SubTabBar
-                  activeId={getSubTab("zalo-privacy")}
-                  onSelect={(id) => selectSubTab("zalo-privacy", id)}
-                  items={[
-                    { id: "teza", label: t("subTabPrivacyTeza"), icon: Eye },
-                    { id: "zalo", label: t("subTabPrivacyZalo"), icon: Shield },
-                  ]}
-                />
-                <div className="space-y-5 p-5">
-                  {getSubTab("zalo-privacy") === "teza" && (
-                    <>
-                      <section data-setting-id="privacy-passcode-shortcut" className="space-y-2">
-                  <div
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl p-3.5"
-                    style={{ background: "var(--bg-surface)" }}
-                  >
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <Lock className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                        <span className="text-[13px] font-semibold">{t("passcodeHeading")}</span>
-                        <span
-                          className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
-                          style={{
-                            background: passcodeCfg.enabled
-                              ? "rgba(16,185,129,0.16)"
-                              : "var(--bg-sidebar)",
-                            color: passcodeCfg.enabled
-                              ? "var(--status-success-text)"
-                              : "var(--text-secondary)",
-                          }}
-                        >
-                          {passcodeCfg.enabled ? t("passcodeOn") : t("passcodeOff")}
-                        </span>
-                      </div>
-                      <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                        {t("passcodeDesc")}
-                      </p>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      {passcodeCfg.enabled && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            requestClose();
-                            onLockNow();
-                          }}
-                          className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition"
-                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                        >
-                          <Lock className="h-3.5 w-3.5" />
-                          <span>{t("passcodeLockNowBtn")}</span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => requestTabChange("security", "system-passcode")}
-                        className="tf-btn rounded-lg px-3 py-1.5 text-xs font-semibold"
-                      >
-                        {passcodeCfg.enabled ? t("passcodeManageBtn") : t("passcodeEnableBtn")}
-                      </button>
-                    </div>
-                  </div>
-                </section>
-                {onToggleTyping && (
-                  <section data-setting-id="typing-send" className="space-y-2">
-                    <div className="rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
-                      <ToggleRow
-                        icon={<Keyboard className="h-4 w-4" />}
-                        label={t("sendTypingLabel")}
-                        desc={t("sendTypingDesc")}
-                        checked={sendTyping}
-                        onChange={(enabled) => onToggleTyping("send", enabled)}
-                      />
-                    </div>
-                  </section>
-                )}
-                {onToggleTyping && (
-                  <section data-setting-id="typing-show" className="space-y-2">
-                    <div className="rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
-                      <ToggleRow
-                        icon={<Eye className="h-4 w-4" />}
-                        label={t("showTypingLabel")}
-                        desc={t("showTypingDesc")}
-                        checked={showTyping}
-                        onChange={(enabled) => onToggleTyping("show", enabled)}
-                      />
-                    </div>
-                  </section>
-                )}
-                {onToggleShareTezaPresence && (
-                  <section data-setting-id="teza-presence-share" className="space-y-2">
-                    <div className="rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
-                      <ToggleRow
-                        icon={<Zap className="h-4 w-4" />}
-                        label={t("tezaPresenceShareLabel")}
-                        desc={t("tezaPresenceShareDesc")}
-                        checked={shareTezaPresence}
-                        onChange={onToggleShareTezaPresence}
-                      />
-                    </div>
-                  </section>
-                )}
-                    </>
-                  )}
-                  {getSubTab("zalo-privacy") === "zalo" && (
-                    <section data-setting-id="zalo-privacy-settings" className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <h4
-                      className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      <Shield className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
-                      <span>{t("zaloPrivacyHeading")}</span>
-                    </h4>
-                    {zaloPrivacySavedKey && (
-                      <span
-                        className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold"
-                        style={{ color: "var(--status-success-text)" }}
-                      >
-                        <CheckCircle2 className="h-3 w-3" />
-                        <span>{t("zaloPrivacySavedBadge")}</span>
-                      </span>
-                    )}
-                  </div>
-                  {authed && (
-                    <button
-                      type="button"
-                      data-testid="zalo-privacy-refresh-btn"
-                      disabled={zaloPrivacyLoading}
-                      onClick={loadZaloPrivacy}
-                      className="hover-menu inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition disabled:opacity-45"
-                      style={{
-                        background: "var(--bg-surface)",
-                        border: "1px solid var(--border-subtle)",
-                        color: "var(--text-secondary)",
-                      }}
-                    >
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${zaloPrivacyLoading ? "animate-spin" : ""}`}
-                      />
-                      <span>{t("zaloPrivacyRefreshBtn")}</span>
-                    </button>
-                  )}
-                </div>
-
-                <div
-                  className="flex items-start gap-2.5 rounded-xl px-3.5 py-2.5 text-xs leading-relaxed"
-                  style={{
-                    background: "var(--accent-soft)",
-                    border: "1px solid var(--border-subtle)",
-                    color: "var(--text-primary)",
-                  }}
-                >
-                  <Cloud className="mt-0.5 h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                  <span>{t("zaloPrivacySyncBanner")}</span>
-                </div>
-
-                {!authed ? (
-                  <div
-                    className="rounded-xl p-5 text-center text-xs"
-                    style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-                  >
-                    {t("zaloPrivacyNotSignedIn")}
-                  </div>
-                ) : zaloPrivacyLoading && !zaloPrivacy ? (
-                  <div
-                    className="flex items-center justify-center gap-2 rounded-xl py-10 text-xs"
-                    style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-                  >
-                    <Loader2 className="h-4 w-4 animate-spin" style={{ color: "var(--accent)" }} />
-                    <span>{t("zaloPrivacyLoading")}</span>
-                  </div>
-                ) : zaloPrivacyError && !zaloPrivacy ? (
-                  <div
-                    role="alert"
-                    className="space-y-3 rounded-xl p-4 text-xs"
-                    style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
-                  >
-                    <div className="font-semibold">{t("zaloPrivacyLoadError")}</div>
-                    <div className="opacity-90">{zaloPrivacyError}</div>
-                    <button
-                      type="button"
-                      onClick={loadZaloPrivacy}
-                      className="tf-btn inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      <span>{t("zaloPrivacyRetryBtn")}</span>
-                    </button>
-                  </div>
-                ) : zaloPrivacy ? (
-                  <div className="space-y-4">
-                    {zaloPrivacyError && (
-                      <div
-                        role="alert"
-                        className="rounded-xl px-3.5 py-2 text-xs"
-                        style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
-                      >
-                        {zaloPrivacyError}
-                      </div>
-                    )}
-
-                    <div className="space-y-1.5">
-                      <h5
-                        className="text-[11px] font-semibold uppercase tracking-wider"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        {t("zaloPrivacyGroupPersonal")}
-                      </h5>
-                      <div
-                        className="divide-y rounded-xl p-2"
-                        style={{
-                          background: "var(--bg-surface)",
-                          borderColor: "var(--border-subtle)",
-                        }}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-3 py-2.5">
-                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                            <span className="shrink-0" style={{ color: "var(--accent)" }}>
-                              <User className="h-4 w-4" />
-                            </span>
-                            <div className="min-w-0 flex-1">
-                              <div className="text-[13.5px] font-medium">
-                                {t("zaloPrivacyViewBirthdayLabel")}
-                              </div>
-                              <div
-                                className="text-xs"
-                                style={{ color: "var(--text-secondary)" }}
-                              >
-                                {t("zaloPrivacyViewBirthdayDesc")}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {zaloPrivacySavingKeys.view_birthday && (
-                              <Loader2
-                                className="h-3.5 w-3.5 animate-spin"
-                                style={{ color: "var(--accent)" }}
-                              />
-                            )}
-                            <select
-                              data-testid="zalo-privacy-view-birthday"
-                              value={zaloPrivacy.view_birthday}
-                              disabled={Boolean(zaloPrivacySavingKeys.view_birthday)}
-                              onChange={(e) =>
-                                void handleUpdateZaloPrivacy(
-                                  "view_birthday",
-                                  Number(e.target.value),
-                                )
-                              }
-                              className="rounded-lg px-2.5 py-1.5 text-xs font-medium outline-none disabled:opacity-50"
-                              style={{
-                                background: "var(--bg-sidebar)",
-                                border: "1px solid var(--border-subtle)",
-                                color: "var(--text-primary)",
-                              }}
-                            >
-                              <option value={0}>{t("zaloPrivacyBirthdayHide")}</option>
-                              <option value={1}>{t("zaloPrivacyBirthdayFull")}</option>
-                              <option value={2}>{t("zaloPrivacyBirthdayDayMonth")}</option>
-                            </select>
-                          </div>
-                        </div>
-
-                        <div style={{ borderColor: "var(--border-subtle)" }}>
-                          <ToggleRow
-                            icon={<Eye className="h-4 w-4" />}
-                            label={t("zaloPrivacyShowOnlineLabel")}
-                            desc={t("zaloPrivacyShowOnlineDesc")}
-                            checked={zaloPrivacy.show_online_status === 1}
-                            disabled={Boolean(zaloPrivacySavingKeys.show_online_status)}
-                            onChange={(checked) =>
-                              void handleUpdateZaloPrivacy("show_online_status", checked ? 1 : 0)
-                            }
-                            action={
-                              zaloPrivacySavingKeys.show_online_status ? (
-                                <Loader2
-                                  className="h-3.5 w-3.5 shrink-0 animate-spin"
-                                  style={{ color: "var(--accent)" }}
-                                />
-                              ) : undefined
-                            }
-                          />
-                        </div>
-
-                        <div style={{ borderColor: "var(--border-subtle)" }}>
-                          <ToggleRow
-                            icon={<CheckCircle2 className="h-4 w-4" />}
-                            label={t("zaloPrivacyDisplaySeenLabel")}
-                            desc={t("zaloPrivacyDisplaySeenDesc")}
-                            checked={zaloPrivacy.display_seen_status === 1}
-                            disabled={Boolean(zaloPrivacySavingKeys.display_seen_status)}
-                            onChange={(checked) =>
-                              void handleUpdateZaloPrivacy("display_seen_status", checked ? 1 : 0)
-                            }
-                            action={
-                              zaloPrivacySavingKeys.display_seen_status ? (
-                                <Loader2
-                                  className="h-3.5 w-3.5 shrink-0 animate-spin"
-                                  style={{ color: "var(--accent)" }}
-                                />
-                              ) : undefined
-                            }
-                          />
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <h5
-                        className="text-[11px] font-semibold uppercase tracking-wider"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        {t("zaloPrivacyGroupMessaging")}
-                      </h5>
-                      <div
-                        className="divide-y rounded-xl p-2"
-                        style={{
-                          background: "var(--bg-surface)",
-                          borderColor: "var(--border-subtle)",
-                        }}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-3 py-2.5">
-                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                            <span className="shrink-0" style={{ color: "var(--accent)" }}>
-                              <MessageSquare className="h-4 w-4" />
-                            </span>
-                            <div className="min-w-0 flex-1">
-                              <div className="text-[13.5px] font-medium">
-                                {t("zaloPrivacyReceiveMsgLabel")}
-                              </div>
-                              <div
-                                className="text-xs"
-                                style={{ color: "var(--text-secondary)" }}
-                              >
-                                {t("zaloPrivacyReceiveMsgDesc")}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {zaloPrivacySavingKeys.receive_message && (
-                              <Loader2
-                                className="h-3.5 w-3.5 animate-spin"
-                                style={{ color: "var(--accent)" }}
-                              />
-                            )}
-                            <select
-                              data-testid="zalo-privacy-receive-message"
-                              value={zaloPrivacy.receive_message}
-                              disabled={Boolean(zaloPrivacySavingKeys.receive_message)}
-                              onChange={(e) =>
-                                void handleUpdateZaloPrivacy(
-                                  "receive_message",
-                                  Number(e.target.value),
-                                )
-                              }
-                              className="rounded-lg px-2.5 py-1.5 text-xs font-medium outline-none disabled:opacity-50"
-                              style={{
-                                background: "var(--bg-sidebar)",
-                                border: "1px solid var(--border-subtle)",
-                                color: "var(--text-primary)",
-                              }}
-                            >
-                              <option value={1}>{t("zaloPrivacyEveryone")}</option>
-                              <option value={2}>{t("zaloPrivacyFriendsOnly")}</option>
-                            </select>
-                          </div>
-                        </div>
-
-                        <div
-                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-3 py-2.5"
-                          style={{ borderColor: "var(--border-subtle)" }}
-                        >
-                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                            <span className="shrink-0" style={{ color: "var(--accent)" }}>
-                              <Phone className="h-4 w-4" />
-                            </span>
-                            <div className="min-w-0 flex-1">
-                              <div className="text-[13.5px] font-medium">
-                                {t("zaloPrivacyAcceptCallLabel")}
-                              </div>
-                              <div
-                                className="text-xs"
-                                style={{ color: "var(--text-secondary)" }}
-                              >
-                                {t("zaloPrivacyAcceptCallDesc")}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {zaloPrivacySavingKeys.accept_stranger_call && (
-                              <Loader2
-                                className="h-3.5 w-3.5 animate-spin"
-                                style={{ color: "var(--accent)" }}
-                              />
-                            )}
-                            <select
-                              data-testid="zalo-privacy-accept-call"
-                              value={zaloPrivacy.accept_stranger_call}
-                              disabled={Boolean(zaloPrivacySavingKeys.accept_stranger_call)}
-                              onChange={(e) =>
-                                void handleUpdateZaloPrivacy(
-                                  "accept_stranger_call",
-                                  Number(e.target.value),
-                                )
-                              }
-                              className="rounded-lg px-2.5 py-1.5 text-xs font-medium outline-none disabled:opacity-50"
-                              style={{
-                                background: "var(--bg-sidebar)",
-                                border: "1px solid var(--border-subtle)",
-                                color: "var(--text-primary)",
-                              }}
-                            >
-                              <option value={2}>{t("zaloPrivacyFriendsOnly")}</option>
-                              <option value={4}>{t("zaloPrivacyFriendsAndContacted")}</option>
-                              <option value={3}>{t("zaloPrivacyEveryone")}</option>
-                            </select>
-                          </div>
-                        </div>
-
-                        <div style={{ borderColor: "var(--border-subtle)" }}>
-                          <ToggleRow
-                            icon={<MessagesSquare className="h-4 w-4" />}
-                            label={t("zaloPrivacyShowStrangerDirectLabel")}
-                            desc={t("zaloPrivacyShowStrangerDirectDesc")}
-                            checked={zaloPrivacy.setting_show_stranger_msg_directly === 1}
-                            disabled={Boolean(
-                              zaloPrivacySavingKeys.setting_show_stranger_msg_directly,
-                            )}
-                            onChange={(checked) =>
-                              void handleUpdateZaloPrivacy(
-                                "setting_show_stranger_msg_directly",
-                                checked ? 1 : 0,
-                              )
-                            }
-                            action={
-                              zaloPrivacySavingKeys.setting_show_stranger_msg_directly ? (
-                                <Loader2
-                                  className="h-3.5 w-3.5 shrink-0 animate-spin"
-                                  style={{ color: "var(--accent)" }}
-                                />
-                              ) : undefined
-                            }
-                          />
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <h5
-                        className="text-[11px] font-semibold uppercase tracking-wider"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        {t("zaloPrivacyGroupFriendSources")}
-                      </h5>
-                      <div
-                        className="divide-y rounded-xl p-2"
-                        style={{
-                          background: "var(--bg-surface)",
-                          borderColor: "var(--border-subtle)",
-                        }}
-                      >
-                        {(
-                          [
-                            {
-                              key: "add_friend_via_phone" as const,
-                              icon: <Phone className="h-4 w-4" />,
-                              label: t("zaloPrivacyAddViaPhoneLabel"),
-                              desc: t("zaloPrivacyAddViaPhoneDesc"),
-                            },
-                            {
-                              key: "add_friend_via_qr" as const,
-                              icon: <QrCode className="h-4 w-4" />,
-                              label: t("zaloPrivacyAddViaQrLabel"),
-                              desc: t("zaloPrivacyAddViaQrDesc"),
-                            },
-                            {
-                              key: "add_friend_via_group" as const,
-                              icon: <Users className="h-4 w-4" />,
-                              label: t("zaloPrivacyAddViaGroupLabel"),
-                              desc: t("zaloPrivacyAddViaGroupDesc"),
-                            },
-                            {
-                              key: "add_friend_via_contact" as const,
-                              icon: <UserCheck className="h-4 w-4" />,
-                              label: t("zaloPrivacyAddViaContactLabel"),
-                              desc: t("zaloPrivacyAddViaContactDesc"),
-                            },
-                            {
-                              key: "display_on_recommend_friend" as const,
-                              icon: <Sparkles className="h-4 w-4" />,
-                              label: t("zaloPrivacyRecommendFriendLabel"),
-                              desc: t("zaloPrivacyRecommendFriendDesc"),
-                            },
-                          ] as const
-                        ).map((row) => (
-                          <div key={row.key} style={{ borderColor: "var(--border-subtle)" }}>
-                            <ToggleRow
-                              icon={row.icon}
-                              label={row.label}
-                              desc={row.desc}
-                              checked={zaloPrivacy[row.key] === 1}
-                              disabled={Boolean(zaloPrivacySavingKeys[row.key])}
-                              onChange={(checked) =>
-                                void handleUpdateZaloPrivacy(row.key, checked ? 1 : 0)
-                              }
-                              action={
-                                zaloPrivacySavingKeys[row.key] ? (
-                                  <Loader2
-                                    className="h-3.5 w-3.5 shrink-0 animate-spin"
-                                    style={{ color: "var(--accent)" }}
-                                  />
-                                ) : undefined
-                              }
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                ) : null}
-              </section>
-                  )}
-                </div>
-              </>
-            )}
-
             {activeTab === "security" && (
               <>
                 <SubTabBar
                   activeId={getSubTab("security")}
-                  onSelect={(id) => selectSubTab("security", id)}
+                  onSelect={(id) => requestSubTabChange("security", id)}
                   items={[
                     { id: "passcode", label: t("subTabSecurityAppPin"), icon: Lock },
                     { id: "hidden-pin", label: t("subTabSecurityHiddenPin"), icon: EyeOff },
+                    { id: "teza", label: t("subTabPrivacyTeza"), icon: Eye },
+                    { id: "zalo", label: t("subTabPrivacyZalo"), icon: Shield },
                   ]}
                 />
                 <div className="space-y-5 p-5">
@@ -6120,6 +5088,521 @@ export function SettingsModal({
                   </div>
                 </section>
                   )}
+
+                  {getSubTab("security") === "teza" && (
+                    <>
+                      <section data-setting-id="privacy-passcode-shortcut" className="space-y-2">
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl p-3.5"
+                    style={{ background: "var(--bg-surface)" }}
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <Lock className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                        <span className="text-[13px] font-semibold">{t("passcodeHeading")}</span>
+                        <span
+                          className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                          style={{
+                            background: passcodeCfg.enabled
+                              ? "rgba(16,185,129,0.16)"
+                              : "var(--bg-sidebar)",
+                            color: passcodeCfg.enabled
+                              ? "var(--status-success-text)"
+                              : "var(--text-secondary)",
+                          }}
+                        >
+                          {passcodeCfg.enabled ? t("passcodeOn") : t("passcodeOff")}
+                        </span>
+                      </div>
+                      <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                        {t("passcodeDesc")}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {passcodeCfg.enabled && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            requestClose();
+                            onLockNow();
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        >
+                          <Lock className="h-3.5 w-3.5" />
+                          <span>{t("passcodeLockNowBtn")}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => requestTabChange("security", "system-passcode")}
+                        className="tf-btn rounded-lg px-3 py-1.5 text-xs font-semibold"
+                      >
+                        {passcodeCfg.enabled ? t("passcodeManageBtn") : t("passcodeEnableBtn")}
+                      </button>
+                    </div>
+                  </div>
+                </section>
+                {onToggleTyping && (
+                  <section data-setting-id="typing-send" className="space-y-2">
+                    <div className="rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
+                      <ToggleRow
+                        icon={<Keyboard className="h-4 w-4" />}
+                        label={t("sendTypingLabel")}
+                        desc={t("sendTypingDesc")}
+                        checked={sendTyping}
+                        onChange={(enabled) => onToggleTyping("send", enabled)}
+                      />
+                    </div>
+                  </section>
+                )}
+                {onToggleTyping && (
+                  <section data-setting-id="typing-show" className="space-y-2">
+                    <div className="rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
+                      <ToggleRow
+                        icon={<Eye className="h-4 w-4" />}
+                        label={t("showTypingLabel")}
+                        desc={t("showTypingDesc")}
+                        checked={showTyping}
+                        onChange={(enabled) => onToggleTyping("show", enabled)}
+                      />
+                    </div>
+                  </section>
+                )}
+                {onToggleShareTezaPresence && (
+                  <section data-setting-id="teza-presence-share" className="space-y-2">
+                    <div className="rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
+                      <ToggleRow
+                        icon={<Zap className="h-4 w-4" />}
+                        label={t("tezaPresenceShareLabel")}
+                        desc={t("tezaPresenceShareDesc")}
+                        checked={shareTezaPresence}
+                        onChange={onToggleShareTezaPresence}
+                      />
+                    </div>
+                  </section>
+                )}
+                    </>
+                  )}
+                  {getSubTab("security") === "zalo" && (
+                    <section data-setting-id="zalo-privacy-settings" className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h4
+                      className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <Shield className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                      <span>{t("zaloPrivacyHeading")}</span>
+                    </h4>
+                    {zaloPrivacySavedKey && (
+                      <span
+                        className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold"
+                        style={{ color: "var(--status-success-text)" }}
+                      >
+                        <CheckCircle2 className="h-3 w-3" />
+                        <span>{t("zaloPrivacySavedBadge")}</span>
+                      </span>
+                    )}
+                  </div>
+                  {authed && (
+                    <button
+                      type="button"
+                      data-testid="zalo-privacy-refresh-btn"
+                      disabled={zaloPrivacyLoading}
+                      onClick={loadZaloPrivacy}
+                      className="hover-menu inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition disabled:opacity-45"
+                      style={{
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--border-subtle)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${zaloPrivacyLoading ? "animate-spin" : ""}`}
+                      />
+                      <span>{t("zaloPrivacyRefreshBtn")}</span>
+                    </button>
+                  )}
+                </div>
+
+                <div
+                  className="flex items-start gap-2.5 rounded-xl px-3.5 py-2.5 text-xs leading-relaxed"
+                  style={{
+                    background: "var(--accent-soft)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <Cloud className="mt-0.5 h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                  <span>{t("zaloPrivacySyncBanner")}</span>
+                </div>
+
+                {!authed ? (
+                  <div
+                    className="rounded-xl p-5 text-center text-xs"
+                    style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                  >
+                    {t("zaloPrivacyNotSignedIn")}
+                  </div>
+                ) : zaloPrivacyLoading && !zaloPrivacy ? (
+                  <div
+                    className="flex items-center justify-center gap-2 rounded-xl py-10 text-xs"
+                    style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                  >
+                    <Loader2 className="h-4 w-4 animate-spin" style={{ color: "var(--accent)" }} />
+                    <span>{t("zaloPrivacyLoading")}</span>
+                  </div>
+                ) : zaloPrivacyError && !zaloPrivacy ? (
+                  <div
+                    role="alert"
+                    className="space-y-3 rounded-xl p-4 text-xs"
+                    style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                  >
+                    <div className="font-semibold">{t("zaloPrivacyLoadError")}</div>
+                    <div className="opacity-90">{zaloPrivacyError}</div>
+                    <button
+                      type="button"
+                      onClick={loadZaloPrivacy}
+                      className="tf-btn inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>{t("zaloPrivacyRetryBtn")}</span>
+                    </button>
+                  </div>
+                ) : zaloPrivacy ? (
+                  <div className="space-y-4">
+                    {zaloPrivacyError && (
+                      <div
+                        role="alert"
+                        className="rounded-xl px-3.5 py-2 text-xs"
+                        style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                      >
+                        {zaloPrivacyError}
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <h5
+                        className="text-[11px] font-semibold uppercase tracking-wider"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {t("zaloPrivacyGroupPersonal")}
+                      </h5>
+                      <div
+                        className="divide-y rounded-xl p-2"
+                        style={{
+                          background: "var(--bg-surface)",
+                          borderColor: "var(--border-subtle)",
+                        }}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-3 py-2.5">
+                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                            <span className="shrink-0" style={{ color: "var(--accent)" }}>
+                              <User className="h-4 w-4" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[13.5px] font-medium">
+                                {t("zaloPrivacyViewBirthdayLabel")}
+                              </div>
+                              <div
+                                className="text-xs"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {t("zaloPrivacyViewBirthdayDesc")}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {zaloPrivacySavingKeys.view_birthday && (
+                              <Loader2
+                                className="h-3.5 w-3.5 animate-spin"
+                                style={{ color: "var(--accent)" }}
+                              />
+                            )}
+                            <select
+                              data-testid="zalo-privacy-view-birthday"
+                              value={zaloPrivacy.view_birthday}
+                              disabled={Boolean(zaloPrivacySavingKeys.view_birthday)}
+                              onChange={(e) =>
+                                void handleUpdateZaloPrivacy(
+                                  "view_birthday",
+                                  Number(e.target.value),
+                                )
+                              }
+                              className="rounded-lg px-2.5 py-1.5 text-xs font-medium outline-none disabled:opacity-50"
+                              style={{
+                                background: "var(--bg-sidebar)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              <option value={0}>{t("zaloPrivacyBirthdayHide")}</option>
+                              <option value={1}>{t("zaloPrivacyBirthdayFull")}</option>
+                              <option value={2}>{t("zaloPrivacyBirthdayDayMonth")}</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div style={{ borderColor: "var(--border-subtle)" }}>
+                          <ToggleRow
+                            icon={<Eye className="h-4 w-4" />}
+                            label={t("zaloPrivacyShowOnlineLabel")}
+                            desc={t("zaloPrivacyShowOnlineDesc")}
+                            checked={zaloPrivacy.show_online_status === 1}
+                            disabled={Boolean(zaloPrivacySavingKeys.show_online_status)}
+                            onChange={(checked) =>
+                              void handleUpdateZaloPrivacy("show_online_status", checked ? 1 : 0)
+                            }
+                            action={
+                              zaloPrivacySavingKeys.show_online_status ? (
+                                <Loader2
+                                  className="h-3.5 w-3.5 shrink-0 animate-spin"
+                                  style={{ color: "var(--accent)" }}
+                                />
+                              ) : undefined
+                            }
+                          />
+                        </div>
+
+                        <div style={{ borderColor: "var(--border-subtle)" }}>
+                          <ToggleRow
+                            icon={<CheckCircle2 className="h-4 w-4" />}
+                            label={t("zaloPrivacyDisplaySeenLabel")}
+                            desc={t("zaloPrivacyDisplaySeenDesc")}
+                            checked={zaloPrivacy.display_seen_status === 1}
+                            disabled={Boolean(zaloPrivacySavingKeys.display_seen_status)}
+                            onChange={(checked) =>
+                              void handleUpdateZaloPrivacy("display_seen_status", checked ? 1 : 0)
+                            }
+                            action={
+                              zaloPrivacySavingKeys.display_seen_status ? (
+                                <Loader2
+                                  className="h-3.5 w-3.5 shrink-0 animate-spin"
+                                  style={{ color: "var(--accent)" }}
+                                />
+                              ) : undefined
+                            }
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <h5
+                        className="text-[11px] font-semibold uppercase tracking-wider"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {t("zaloPrivacyGroupMessaging")}
+                      </h5>
+                      <div
+                        className="divide-y rounded-xl p-2"
+                        style={{
+                          background: "var(--bg-surface)",
+                          borderColor: "var(--border-subtle)",
+                        }}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-3 py-2.5">
+                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                            <span className="shrink-0" style={{ color: "var(--accent)" }}>
+                              <MessageSquare className="h-4 w-4" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[13.5px] font-medium">
+                                {t("zaloPrivacyReceiveMsgLabel")}
+                              </div>
+                              <div
+                                className="text-xs"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {t("zaloPrivacyReceiveMsgDesc")}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {zaloPrivacySavingKeys.receive_message && (
+                              <Loader2
+                                className="h-3.5 w-3.5 animate-spin"
+                                style={{ color: "var(--accent)" }}
+                              />
+                            )}
+                            <select
+                              data-testid="zalo-privacy-receive-message"
+                              value={zaloPrivacy.receive_message}
+                              disabled={Boolean(zaloPrivacySavingKeys.receive_message)}
+                              onChange={(e) =>
+                                void handleUpdateZaloPrivacy(
+                                  "receive_message",
+                                  Number(e.target.value),
+                                )
+                              }
+                              className="rounded-lg px-2.5 py-1.5 text-xs font-medium outline-none disabled:opacity-50"
+                              style={{
+                                background: "var(--bg-sidebar)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              <option value={1}>{t("zaloPrivacyEveryone")}</option>
+                              <option value={2}>{t("zaloPrivacyFriendsOnly")}</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-3 py-2.5"
+                          style={{ borderColor: "var(--border-subtle)" }}
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                            <span className="shrink-0" style={{ color: "var(--accent)" }}>
+                              <Phone className="h-4 w-4" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[13.5px] font-medium">
+                                {t("zaloPrivacyAcceptCallLabel")}
+                              </div>
+                              <div
+                                className="text-xs"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {t("zaloPrivacyAcceptCallDesc")}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {zaloPrivacySavingKeys.accept_stranger_call && (
+                              <Loader2
+                                className="h-3.5 w-3.5 animate-spin"
+                                style={{ color: "var(--accent)" }}
+                              />
+                            )}
+                            <select
+                              data-testid="zalo-privacy-accept-call"
+                              value={zaloPrivacy.accept_stranger_call}
+                              disabled={Boolean(zaloPrivacySavingKeys.accept_stranger_call)}
+                              onChange={(e) =>
+                                void handleUpdateZaloPrivacy(
+                                  "accept_stranger_call",
+                                  Number(e.target.value),
+                                )
+                              }
+                              className="rounded-lg px-2.5 py-1.5 text-xs font-medium outline-none disabled:opacity-50"
+                              style={{
+                                background: "var(--bg-sidebar)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              <option value={2}>{t("zaloPrivacyFriendsOnly")}</option>
+                              <option value={4}>{t("zaloPrivacyFriendsAndContacted")}</option>
+                              <option value={3}>{t("zaloPrivacyEveryone")}</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div style={{ borderColor: "var(--border-subtle)" }}>
+                          <ToggleRow
+                            icon={<MessagesSquare className="h-4 w-4" />}
+                            label={t("zaloPrivacyShowStrangerDirectLabel")}
+                            desc={t("zaloPrivacyShowStrangerDirectDesc")}
+                            checked={zaloPrivacy.setting_show_stranger_msg_directly === 1}
+                            disabled={Boolean(
+                              zaloPrivacySavingKeys.setting_show_stranger_msg_directly,
+                            )}
+                            onChange={(checked) =>
+                              void handleUpdateZaloPrivacy(
+                                "setting_show_stranger_msg_directly",
+                                checked ? 1 : 0,
+                              )
+                            }
+                            action={
+                              zaloPrivacySavingKeys.setting_show_stranger_msg_directly ? (
+                                <Loader2
+                                  className="h-3.5 w-3.5 shrink-0 animate-spin"
+                                  style={{ color: "var(--accent)" }}
+                                />
+                              ) : undefined
+                            }
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <h5
+                        className="text-[11px] font-semibold uppercase tracking-wider"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {t("zaloPrivacyGroupFriendSources")}
+                      </h5>
+                      <div
+                        className="divide-y rounded-xl p-2"
+                        style={{
+                          background: "var(--bg-surface)",
+                          borderColor: "var(--border-subtle)",
+                        }}
+                      >
+                        {(
+                          [
+                            {
+                              key: "add_friend_via_phone" as const,
+                              icon: <Phone className="h-4 w-4" />,
+                              label: t("zaloPrivacyAddViaPhoneLabel"),
+                              desc: t("zaloPrivacyAddViaPhoneDesc"),
+                            },
+                            {
+                              key: "add_friend_via_qr" as const,
+                              icon: <QrCode className="h-4 w-4" />,
+                              label: t("zaloPrivacyAddViaQrLabel"),
+                              desc: t("zaloPrivacyAddViaQrDesc"),
+                            },
+                            {
+                              key: "add_friend_via_group" as const,
+                              icon: <Users className="h-4 w-4" />,
+                              label: t("zaloPrivacyAddViaGroupLabel"),
+                              desc: t("zaloPrivacyAddViaGroupDesc"),
+                            },
+                            {
+                              key: "add_friend_via_contact" as const,
+                              icon: <UserCheck className="h-4 w-4" />,
+                              label: t("zaloPrivacyAddViaContactLabel"),
+                              desc: t("zaloPrivacyAddViaContactDesc"),
+                            },
+                            {
+                              key: "display_on_recommend_friend" as const,
+                              icon: <Sparkles className="h-4 w-4" />,
+                              label: t("zaloPrivacyRecommendFriendLabel"),
+                              desc: t("zaloPrivacyRecommendFriendDesc"),
+                            },
+                          ] as const
+                        ).map((row) => (
+                          <div key={row.key} style={{ borderColor: "var(--border-subtle)" }}>
+                            <ToggleRow
+                              icon={row.icon}
+                              label={row.label}
+                              desc={row.desc}
+                              checked={zaloPrivacy[row.key] === 1}
+                              disabled={Boolean(zaloPrivacySavingKeys[row.key])}
+                              onChange={(checked) =>
+                                void handleUpdateZaloPrivacy(row.key, checked ? 1 : 0)
+                              }
+                              action={
+                                zaloPrivacySavingKeys[row.key] ? (
+                                  <Loader2
+                                    className="h-3.5 w-3.5 shrink-0 animate-spin"
+                                    style={{ color: "var(--accent)" }}
+                                  />
+                                ) : undefined
+                              }
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+              </section>
+                  )}
                 </div>
               </>
             )}
@@ -6128,7 +5611,7 @@ export function SettingsModal({
               <>
                 <SubTabBar
                   activeId={getSubTab("system")}
-                  onSelect={(id) => selectSubTab("system", id)}
+                  onSelect={(id) => requestSubTabChange("system", id)}
                   items={[
                     {
                       id: "general",
@@ -6136,6 +5619,9 @@ export function SettingsModal({
                       icon: SlidersHorizontal,
                       dot: Boolean(availableUpdate),
                     },
+                    { id: "webapps", label: t("tabWebApps"), icon: Globe },
+                    { id: "network", label: t("tabNetwork"), icon: Network },
+                    { id: "local-api", label: t("tabLocalApi"), icon: Terminal },
                     { id: "history", label: t("subTabSystemHistory"), icon: History },
                     { id: "diagnostics", label: t("subTabSystemDiagnostics"), icon: Bug },
                   ]}
@@ -6243,7 +5729,7 @@ export function SettingsModal({
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => selectSubTab("system", "history")}
+                          onClick={() => requestSubTabChange("system", "history")}
                           className="hover-menu inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium"
                           style={{
                             background: "var(--bg-sidebar)",
@@ -6276,6 +5762,619 @@ export function SettingsModal({
 
                   {getSubTab("system") === "diagnostics" && (
                     <ErrorDiagnosticsCard standalone appVersion={appVersion || "0.6.1"} />
+                  )}
+
+                  {getSubTab("system") === "webapps" && (
+
+              <section data-setting-id="webapps-hub" className="space-y-3">
+                <h4
+                  className="text-xs font-semibold uppercase tracking-wider"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {t("webappSectionHeading")}
+                </h4>
+                <div className="rounded-xl p-2" style={{ background: "var(--bg-surface)" }}>
+                  <ToggleRow
+                    icon={<Globe className="h-4 w-4" />}
+                    label={t("webappEnableLabel")}
+                    desc={t("webappEnableDesc")}
+                    checked={webAppsCfg.enabled}
+                    onChange={(enabled) => onWebAppsCfgChange({ ...webAppsCfg, enabled })}
+                  />
+                </div>
+
+                <div
+                  className="space-y-2.5 rounded-xl p-3.5"
+                  style={{ background: "var(--bg-surface)" }}
+                >
+                  <div className="text-xs font-semibold">
+                    {waEditingId ? t("webappEditTitle") : t("webappAddTitle")}
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <input
+                      value={waName}
+                      onChange={(e) => {
+                        setWaName(e.target.value);
+                        if (waError) setWaError(null);
+                      }}
+                      placeholder={t("webappNamePlaceholder")}
+                      className="rounded-lg px-3 py-1.5 text-xs outline-none"
+                      style={{
+                        background: "var(--bg-sidebar)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    />
+                    <input
+                      value={waUrl}
+                      onChange={(e) => {
+                        setWaUrl(e.target.value);
+                        if (waError) setWaError(null);
+                      }}
+                      placeholder={t("webappUrlPlaceholder")}
+                      className="rounded-lg px-3 py-1.5 text-xs outline-none"
+                      style={{
+                        background: "var(--bg-sidebar)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1">
+                      {WEBAPP_ICON_OPTIONS.map((opt) => {
+                        const Icon = opt.icon;
+                        const picked = waIcon === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            title={opt.label}
+                            onClick={() => setWaIcon(opt.id)}
+                            className="rounded-lg p-1.5 transition"
+                            style={{
+                              background: picked ? "var(--bg-active)" : "var(--bg-sidebar)",
+                              color: picked ? "var(--text-on-active)" : "var(--text-secondary)",
+                            }}
+                          >
+                            <Icon className="h-3.5 w-3.5" />
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <select
+                      value={waMode}
+                      onChange={(e) =>
+                        setWaMode(e.target.value === "external" ? "external" : "embedded")
+                      }
+                      className="rounded-lg px-2.5 py-1.5 text-xs outline-none"
+                      style={{
+                        background: "var(--bg-sidebar)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <option value="embedded">{t("webappModeEmbedded")}</option>
+                      <option value="external">{t("webappModeExternal")}</option>
+                    </select>
+                  </div>
+                  {waError && (
+                    <div
+                      className="rounded-lg px-3 py-1.5 text-xs"
+                      style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                    >
+                      {waError}
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cleanName = waName.trim();
+                        const normUrl = normalizeWebUrl(waUrl);
+                        if (!cleanName) {
+                          setWaError(t("webappErrNoName"));
+                          return;
+                        }
+                        if (!normUrl) {
+                          setWaError(t("webappErrBadUrl"));
+                          return;
+                        }
+                        if (waEditingId) {
+                          onWebAppsCfgChange({
+                            ...webAppsCfg,
+                            items: webAppsCfg.items.map((it) =>
+                              it.id === waEditingId
+                                ? { ...it, name: cleanName, url: normUrl, icon: waIcon, openMode: waMode }
+                                : it,
+                            ),
+                          });
+                          setWaEditingId(null);
+                        } else {
+                          const nextItem: WebAppItem = {
+                            id: `wa-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                            name: cleanName,
+                            url: normUrl,
+                            icon: waIcon,
+                            openMode: waMode,
+                          };
+                          onWebAppsCfgChange({
+                            ...webAppsCfg,
+                            enabled: true,
+                            items: [...webAppsCfg.items, nextItem],
+                          });
+                        }
+                        setWaName("");
+                        setWaUrl("");
+                        setWaIcon("globe");
+                        setWaMode("embedded");
+                        setWaError(null);
+                      }}
+                      className="tf-btn inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>{waEditingId ? t("webappBtnUpdate") : t("webappBtnAdd")}</span>
+                    </button>
+                    {waEditingId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWaEditingId(null);
+                          setWaName("");
+                          setWaUrl("");
+                          setWaIcon("globe");
+                          setWaMode("embedded");
+                          setWaError(null);
+                        }}
+                        className="rounded-lg px-3 py-1.5 text-xs font-medium opacity-80 hover:opacity-100"
+                        style={{ background: "var(--bg-sidebar)" }}
+                      >
+                        {t("cancel")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  {webAppsCfg.items.length === 0 ? (
+                    <div
+                      className="rounded-xl p-4 text-center text-xs"
+                      style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                    >
+                      {t("webappEmpty")}
+                    </div>
+                  ) : (
+                    webAppsCfg.items.map((item) => (
+                      <div
+                        key={item.id}
+                        className="flex items-center justify-between gap-2 rounded-xl px-3 py-2"
+                        style={{ background: "var(--bg-surface)" }}
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <span style={{ color: "var(--accent)" }}>
+                            {renderWebAppIcon(item.icon, "h-4 w-4")}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="truncate text-[13px] font-semibold">{item.name}</div>
+                            <div
+                              className="truncate text-[11px]"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {extractWebAppDomain(item.url)} ·{" "}
+                              {item.openMode === "external"
+                                ? t("webappModeExternalShort")
+                                : t("webappModeEmbeddedShort")}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {confirmAction?.kind === "delete_webapp" &&
+                          confirmAction.id === item.id ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmAction(null);
+                                  onWebAppsCfgChange({
+                                    ...webAppsCfg,
+                                    items: webAppsCfg.items.filter((x) => x.id !== item.id),
+                                  });
+                                  if (waEditingId === item.id) {
+                                    setWaEditingId(null);
+                                    setWaName("");
+                                    setWaUrl("");
+                                  }
+                                }}
+                                className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-rose-500"
+                              >
+                                {t("webappAccountsConfirmDelete")}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmAction(null)}
+                                title={t("cancel")}
+                                className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
+                                style={{
+                                  background: "var(--bg-sidebar)",
+                                  color: "var(--text-primary)",
+                                }}
+                              >
+                                {t("cancel")}
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              {onOpenWebApp && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onClose();
+                                    onOpenWebApp(item);
+                                  }}
+                                  title={t("webappOpenNowTitle")}
+                                  className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
+                                  style={{ background: "var(--bg-sidebar)", color: "var(--accent)" }}
+                                >
+                                  <ExternalLink className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmAction(null);
+                                  setWaEditingId(item.id);
+                                  setWaName(item.name);
+                                  setWaUrl(item.url);
+                                  setWaIcon(item.icon);
+                                  setWaMode(item.openMode);
+                                  setWaError(null);
+                                }}
+                                className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
+                                style={{ background: "var(--bg-sidebar)" }}
+                              >
+                                {t("edit")}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setConfirmAction({ kind: "delete_webapp", id: item.id })
+                                }
+                                title={t("delete")}
+                                aria-label={t("delete")}
+                                className="hover-menu rounded-lg p-1.5"
+                                style={{ color: "var(--danger-text)" }}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+                  )}
+
+                  {getSubTab("system") === "network" && (
+
+              <div ref={relaySectionRef} data-setting-id="network-relay" className="space-y-2.5">
+                <h4
+                  className="text-xs font-semibold uppercase tracking-wider"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {t("networkHeading")}
+                </h4>
+                <div className="space-y-3 rounded-xl p-3" style={{ background: "var(--bg-surface)" }}>
+                  <ToggleRow
+                    icon={<Network className="h-4 w-4" />}
+                    label={t("relayEnableLabel")}
+                    desc={t("relayEnableDesc")}
+                    checked={relayEnabled}
+                    onChange={(v) => {
+                      setRelayEnabled(v);
+                      setRelayFeedback(null);
+                    }}
+                  />
+
+                  <div className="space-y-2.5 border-t pt-2.5" style={{ borderColor: "var(--border-subtle)" }}>
+                    <div>
+                      <div className="mb-1 text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                        {t("relayProtocolLabel")}
+                      </div>
+                      <div
+                        className="grid grid-cols-2 gap-1 rounded-xl p-1"
+                        style={{ background: "var(--bg-sidebar)" }}
+                      >
+                        {(
+                          [
+                            { id: "socks5", label: t("relaySocks5Label") },
+                            { id: "http", label: t("relayHttpLabel") },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setRelayMode(opt.id)}
+                            className="rounded-lg py-1.5 text-xs font-medium transition"
+                            style={{
+                              background: relayMode === opt.id ? "var(--accent)" : "transparent",
+                              color:
+                                relayMode === opt.id
+                                  ? "var(--text-on-accent)"
+                                  : "var(--text-secondary)",
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2">
+                      <div className="col-span-2">
+                        <label className="mb-1 block text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                          {t("relayHostLabel")}
+                        </label>
+                        <input
+                          value={relayHost}
+                          onChange={(e) => setRelayHost(e.target.value)}
+                          placeholder="10.7.12.233"
+                          className="w-full rounded-lg px-2.5 py-1.5 text-[13.5px] outline-none"
+                          style={{
+                            background: "var(--bg-sidebar)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                          {t("relayPortLabel")}
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={65535}
+                          value={relayPort}
+                          onChange={(e) => setRelayPort(e.target.value)}
+                          placeholder="1088"
+                          className="w-full rounded-lg px-2.5 py-1.5 text-[13.5px] outline-none"
+                          style={{
+                            background: "var(--bg-sidebar)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="mb-1 block text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                          {t("relayUserLabel")}
+                        </label>
+                        <input
+                          value={relayUser}
+                          onChange={(e) => setRelayUser(e.target.value)}
+                          placeholder="teza"
+                          className="w-full rounded-lg px-2.5 py-1.5 text-[13.5px] outline-none"
+                          style={{
+                            background: "var(--bg-sidebar)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        />
+                      </div>
+                      <div>
+                        <div className="mb-1 flex items-center justify-between">
+                          <label className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                            {t("relayPasswordLabel")}
+                          </label>
+                          {relayCfg?.has_password && !clearRelayPw && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setClearRelayPw(true);
+                                setRelayPassword("");
+                              }}
+                              className="text-[11px] underline hover:opacity-80"
+                              style={{ color: "var(--danger-text)" }}
+                            >
+                              {t("relayClearPwBtn")}
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="password"
+                          value={relayPassword}
+                          onChange={(e) => {
+                            setRelayPassword(e.target.value);
+                            if (e.target.value) setClearRelayPw(false);
+                          }}
+                          placeholder={
+                            relayCfg?.has_password && !clearRelayPw
+                              ? t("relayPwSavedPlaceholder")
+                              : t("relayPwPlaceholder")
+                          }
+                          className="w-full rounded-lg px-2.5 py-1.5 text-[13.5px] outline-none"
+                          style={{
+                            background: "var(--bg-sidebar)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <label className="flex cursor-pointer items-center justify-between gap-2 pt-0.5 text-[13px]">
+                      <span style={{ color: "var(--text-secondary)" }}>
+                        {t("relayRouteMediaLabel")}
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={routeMedia}
+                        onChange={(e) => setRouteMedia(e.target.checked)}
+                        className="h-4 w-4 cursor-pointer accent-[var(--accent)]"
+                      />
+                    </label>
+
+                    {relayFeedback && (
+                      <div
+                        className="flex items-start gap-2 rounded-lg px-3 py-2 text-xs"
+                        style={{
+                          background: relayFeedback.ok ? "rgba(16,185,129,0.12)" : "var(--danger-bg)",
+                          color: relayFeedback.ok ? "var(--status-success-text)" : "var(--danger-text)",
+                        }}
+                      >
+                        {relayFeedback.ok && <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
+                        <span>{relayFeedback.text}</span>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={relayTesting || relaySaving || !relayHost.trim()}
+                        onClick={() => void handleTestRelay()}
+                        className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+                        style={{
+                          background: "var(--bg-sidebar)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        {relayTesting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        )}
+                        <span>{t("relayTestBtn")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={relaySaving || relayTesting}
+                        onClick={() => void handleSaveRelay()}
+                        className="tf-btn flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50"
+                      >
+                        {relaySaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        <span>{t("relaySaveBtn")}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <P2pRelaySettingsSection />
+              </div>
+                  )}
+
+                  {getSubTab("system") === "local-api" && (
+
+              <div data-setting-id="local-api-server">
+              <Suspense
+                fallback={
+                  <div
+                    className="flex items-center justify-center gap-2 rounded-xl p-6 text-xs"
+                    style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                  >
+                    <Loader2 className="h-4 w-4 animate-spin" style={{ color: "var(--accent)" }} />
+                    <span>{t("loadingPanelLabel")}</span>
+                  </div>
+                }
+              >
+                <LocalApiPanel
+                  config={localApiConfig}
+                  status={localApiStatus}
+                  clients={localApiClients}
+                  auditLogs={localApiAuditLogs}
+                  threads={threads}
+                  loading={localApiLoading}
+                  unauthenticated={!authed}
+                  auditLimit={localApiAuditLimit}
+                  onAuditLimitChange={async (nextLimit) => {
+                    localApiAuditLimitRef.current = nextLimit;
+                    setLocalApiAuditLimit(nextLimit);
+                    const logs = await bridge.localApiListAuditLogs(nextLimit);
+                    if (mountedRef.current) setLocalApiAuditLogs(logs);
+                  }}
+                  onHasUnsavedSecretChange={(hasSecret) => {
+                    localApiHasUnsavedSecretRef.current = hasSecret;
+                  }}
+                  onDirtyChange={(dirty) => {
+                    localApiDirtyRef.current = dirty;
+                  }}
+                  onKillSwitch={async () => {
+                    const st = await bridge.localApiKillSwitch();
+                    if (mountedRef.current) {
+                      setLocalApiStatus(st);
+                      setLocalApiConfig((prev) => (prev ? { ...prev, enabled: false } : prev));
+                    }
+                    return st;
+                  }}
+                  onSaveConfig={async (nextCfg) => {
+                    try {
+                      const st = await bridge.localApiUpdateConfig(nextCfg);
+                      if (mountedRef.current) {
+                        setLocalApiConfig(nextCfg);
+                        setLocalApiStatus(st);
+                      }
+                      return st;
+                    } catch (err) {
+                      void bridge
+                        .localApiGetStatus()
+                        .then((st) => {
+                          if (mountedRef.current) setLocalApiStatus(st);
+                        })
+                        .catch(() => undefined);
+                      throw err;
+                    }
+                  }}
+                  onCreateClient={async (input) => {
+                    const created = await bridge.localApiCreateClient(input);
+                    setLocalApiClients((prev) => [created.client, ...prev]);
+                    void bridge
+                      .localApiGetStatus()
+                      .then((st) => {
+                        if (mountedRef.current) setLocalApiStatus(st);
+                      })
+                      .catch(() => undefined);
+                    return created;
+                  }}
+                  onUpdateClient={async (id, input) => {
+                    const updated = await bridge.localApiUpdateClient(id, input);
+                    if (updated) {
+                      setLocalApiClients((prev) =>
+                        prev.map((c) => (c.id === id ? updated : c)),
+                      );
+                    }
+                    void bridge
+                      .localApiGetStatus()
+                      .then((st) => {
+                        if (mountedRef.current) setLocalApiStatus(st);
+                      })
+                      .catch(() => undefined);
+                    return updated ?? undefined;
+                  }}
+                  onDeleteClient={async (id) => {
+                    await bridge.localApiDeleteClient(id);
+                    setLocalApiClients((prev) => prev.filter((c) => c.id !== id));
+                    void bridge
+                      .localApiGetStatus()
+                      .then((st) => {
+                        if (mountedRef.current) setLocalApiStatus(st);
+                      })
+                      .catch(() => undefined);
+                  }}
+                  onRefreshAudit={async () => {
+                    const [logs, st, clients] = await Promise.all([
+                      bridge.localApiListAuditLogs(localApiAuditLimitRef.current),
+                      bridge.localApiGetStatus(),
+                      authed ? bridge.localApiListClients() : Promise.resolve([] as ApiClientDto[]),
+                    ]);
+                    if (mountedRef.current) {
+                      setLocalApiAuditLogs(logs);
+                      setLocalApiStatus(st);
+                      setLocalApiClients(clients);
+                    }
+                  }}
+                  onClearAudit={async () => {
+                    await bridge.localApiClearAuditLogs();
+                    setLocalApiAuditLogs([]);
+                  }}
+                />
+              </Suspense>
+              </div>
                   )}
                 </div>
               </>

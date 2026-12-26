@@ -395,7 +395,7 @@ export function ThreadSidebar({
       >
         {layout.mode === "single" && mobilePane === "list" && aiBackgroundBanner}
         {layout.mode === "compact" ? (
-          <div className="flex flex-col items-center gap-1.5 px-2 py-2.5">
+          <div data-tour="sidebar-tools" className="flex flex-col items-center gap-1.5 px-2 py-2.5">
             <button
               type="button"
               onClick={() => setQuickSearchOpen(true)}
@@ -513,7 +513,7 @@ export function ThreadSidebar({
             </button>
           </div>
         ) : (
-          <div className="p-3 pb-2">
+          <div data-tour="sidebar-tools" className="p-3 pb-2">
             <div className="mb-2 flex items-center justify-between gap-1">
               <span
                 className="min-w-0 truncate pl-1 text-[12px] font-semibold tracking-wide"

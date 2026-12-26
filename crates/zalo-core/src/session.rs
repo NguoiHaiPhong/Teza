@@ -1772,6 +1772,8 @@ impl Session {
                         }
                     }
                     return Err(if e.is_timeout() {
+                        crate::network_health::global_network_health()
+                            .record_timeout("http_timeout");
                         SessionError::Network(format!("timeout: {e}")).into()
                     } else {
                         SessionError::Network(e.to_string()).into()
@@ -1885,6 +1887,8 @@ impl Session {
                         }
                     }
                     return Err(if e.is_timeout() {
+                        crate::network_health::global_network_health()
+                            .record_timeout("http_timeout");
                         SessionError::Network(format!("timeout: {e}")).into()
                     } else {
                         SessionError::Network(e.to_string()).into()
@@ -1971,6 +1975,7 @@ impl Session {
         }
         let resp = req.send().await.map_err(|e| {
             if e.is_timeout() {
+                crate::network_health::global_network_health().record_timeout("http_timeout");
                 SessionError::Network(format!("timeout: {e}"))
             } else {
                 SessionError::Network(e.to_string())

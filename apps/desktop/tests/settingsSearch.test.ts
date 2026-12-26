@@ -14,7 +14,7 @@ const tVi = (k: TranslationKey) => vi[k];
 const tEn = (k: TranslationKey) => en[k];
 const tKo = (k: TranslationKey) => ko[k];
 
-test("SETTINGS_SEARCH_INDEX covers all 16 SettingsModal tabs with unique IDs and valid i18n keys", () => {
+test("SETTINGS_SEARCH_INDEX covers all 11 consolidated SettingsModal tabs with unique IDs and valid i18n keys", () => {
   const tabs = new Set<SettingsSearchTabId>();
   const ids = new Set<string>();
   for (const item of SETTINGS_SEARCH_INDEX) {
@@ -31,7 +31,6 @@ test("SETTINGS_SEARCH_INDEX covers all 16 SettingsModal tabs with unique IDs and
   }
   const expectedTabs: SettingsSearchTabId[] = [
     "account",
-    "zalo-privacy",
     "security",
     "appearance",
     "notifications",
@@ -40,16 +39,13 @@ test("SETTINGS_SEARCH_INDEX covers all 16 SettingsModal tabs with unique IDs and
     "storage",
     "sync-backup",
     "calls",
-    "translate",
     "ai",
-    "webapps",
-    "network",
-    "local-api",
     "system",
   ];
   for (const tab of expectedTabs) {
     assert.ok(tabs.has(tab), `missing tab coverage: ${tab}`);
   }
+  assert.equal(tabs.size, expectedTabs.length);
 });
 
 test("searchSettingsEntries finds settings across vi accent-free, en, ko, and technical keywords", () => {
@@ -59,12 +55,28 @@ test("searchSettingsEntries finds settings across vi accent-free, en, ko, and te
   assert.equal(recallHits[0]?.entry.id, "storage-keep-recalled");
   assert.equal(recallHits[0]?.entry.tab, "storage");
 
+  const klipyHits = searchSettingsEntries("klipy", tVi);
+  assert.equal(klipyHits[0]?.entry.id, "storage-klipy");
+  assert.equal(klipyHits[0]?.entry.tab, "storage");
+
+  const bdayHits = searchSettingsEntries("sinh nhat", tVi);
+  assert.equal(bdayHits[0]?.entry.id, "appearance-birthday-reminders");
+  assert.equal(bdayHits[0]?.entry.tab, "appearance");
+
   const obsidianHits = searchSettingsEntries("obsidian", tVi);
   assert.equal(obsidianHits[0]?.entry.tab, "ai");
 
+  const translateHits = searchSettingsEntries("dich thuat", tVi);
+  assert.equal(translateHits[0]?.entry.id, "translate-config");
+  assert.equal(translateHits[0]?.entry.tab, "ai");
+
   const proxyHits = searchSettingsEntries("socks5", tEn);
   assert.equal(proxyHits[0]?.entry.id, "network-relay");
-  assert.equal(proxyHits[0]?.entry.tab, "network");
+  assert.equal(proxyHits[0]?.entry.tab, "system");
+
+  const localApiHits = searchSettingsEntries("local api", tVi);
+  assert.equal(localApiHits[0]?.entry.id, "local-api-server");
+  assert.equal(localApiHits[0]?.entry.tab, "system");
 
   const pinHits = searchSettingsEntries("잠금", tKo);
   assert.equal(pinHits[0]?.entry.id, "system-passcode");

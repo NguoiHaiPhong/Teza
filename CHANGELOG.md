@@ -2,6 +2,12 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.49] - 2026-12-26
+- [Mới] **Bản đồ hướng dẫn tương tác (6 màn hình · 21 điểm nổi bật)** với giao diện tương phản cao, khoanh sáng nhiều vùng cùng lúc kèm chú thích gạch đầu dòng dễ hiểu; bấm biểu tượng **la bàn** ở cột trái hoặc nhấn `F1` để mở lại bất cứ lúc nào.
+- [Mới] **Trung tâm Khám phá tính năng (`F1`)** cho phép tìm nhanh không dấu 19 tính năng nổi bật, chỉ thẳng vị trí trên giao diện hoặc bấm **Mở thử** ngay lập tức.
+- [Cải tiến] **Mượt mà hơn trên đường truyền mạng chậm**: ưu tiên tải ảnh của cuộc hội thoại đang mở và ảnh bạn bấm phóng to; hiển thị bản xem trước tức thì rồi tự nâng lên ảnh nét, đồng thời tự tạm hoãn tải tệp chạy nền khi mạng yếu để không gây giật lag.
+- [Cải tiến] **Gọn gàng hơn trong Menu `≡` và Cài đặt**: sắp xếp lại Menu `≡` thành 3 nhóm trực quan (*Tiện ích nhanh*, *Hội thoại & Bạn bè*, *Hệ thống*) và tinh gọn Cài đặt từ 16 xuống còn **11 mục** (gộp *Trợ lý AI & Dịch thuật*, *Quyền riêng tư & Bảo mật*, *Hệ thống*) kèm ô tìm cài đặt nhanh.
+
 ## [0.14.48] - 2026-12-25
 - [Mới] **Kho GIF, Meme, Sticker & Clip KLIPY** tích hợp sẵn trong ô chọn biểu cảm, kèm **Kho cục bộ tự động lưu** chống trùng để dùng lại ngoại tuyến.
 - [Cải tiến] **Meme Studio nâng cấp**: mở chế độ tạo trống trực tiếp, bỏ giới hạn 3 lượt, thêm tab **Mẫu Meme** từ KLIPY & kho cá nhân, tùy chỉnh vị trí và cỡ chữ.

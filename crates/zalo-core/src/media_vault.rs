@@ -3,9 +3,9 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -33,7 +33,245 @@ use crate::store::{
 const DEFAULT_QUOTA_MB: u64 = 4096;
 pub const DEFAULT_AUTO_DOWNLOAD_MAX_MB: u64 = 20;
 pub const MAX_AUTO_DOWNLOAD_MAX_MB: u64 = 500;
-const DOWNLOAD_CONCURRENCY_LIMIT: usize = 8;
+const FOREGROUND_DOWNLOAD_CONCURRENCY_LIMIT: usize = 6;
+const BACKGROUND_DOWNLOAD_CONCURRENCY_LIMIT: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DownloadPriority {
+    /// Highest: Lightbox viewer, manual click-to-download, or active-chat thumbnail.
+    Urgent = 0,
+    /// Active conversation full-res images, videos, audio, stickers.
+    ActiveThread = 1,
+    /// Non-active threads, sidebar avatars, pop-out windows.
+    Normal = 2,
+    /// Separate 2-slot background lane: auto-cache, auto-download, startup catchup.
+    Background = 3,
+}
+
+#[derive(Debug)]
+struct PendingForegroundWaiter {
+    seq: u64,
+    base_priority: DownloadPriority,
+    thread_id: Option<String>,
+    is_thumb: bool,
+    granted: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+#[derive(Debug)]
+struct ForegroundGateState {
+    in_flight: usize,
+    next_seq: u64,
+    waiters: Vec<PendingForegroundWaiter>,
+}
+
+#[derive(Debug)]
+struct ForegroundPriorityGate {
+    capacity: usize,
+    state: StdMutex<ForegroundGateState>,
+}
+
+fn effective_foreground_rank(
+    base: DownloadPriority,
+    req_tid: Option<&str>,
+    is_thumb: bool,
+    active_tid: Option<&str>,
+) -> u8 {
+    match base {
+        DownloadPriority::Urgent => 0,
+        DownloadPriority::ActiveThread | DownloadPriority::Normal => {
+            let matches_active = match (req_tid, active_tid) {
+                (Some(r), Some(a)) => !a.is_empty() && r == a,
+                _ => false,
+            };
+            if matches_active {
+                if is_thumb {
+                    0
+                } else {
+                    1
+                }
+            } else if is_thumb {
+                2
+            } else {
+                3
+            }
+        }
+        DownloadPriority::Background => 4,
+    }
+}
+
+impl ForegroundPriorityGate {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            state: StdMutex::new(ForegroundGateState {
+                in_flight: 0,
+                next_seq: 1,
+                waiters: Vec::new(),
+            }),
+        }
+    }
+
+    fn release_slot_locked(state: &mut ForegroundGateState, active_tid: Option<&str>) -> Option<Arc<Notify>> {
+        if state.waiters.is_empty() {
+            state.in_flight = state.in_flight.saturating_sub(1);
+            return None;
+        }
+        let mut best_idx = 0usize;
+        let mut best_key = (
+            effective_foreground_rank(
+                state.waiters[0].base_priority,
+                state.waiters[0].thread_id.as_deref(),
+                state.waiters[0].is_thumb,
+                active_tid,
+            ),
+            std::cmp::Reverse(state.waiters[0].seq),
+        );
+        for (idx, w) in state.waiters.iter().enumerate().skip(1) {
+            let key = (
+                effective_foreground_rank(
+                    w.base_priority,
+                    w.thread_id.as_deref(),
+                    w.is_thumb,
+                    active_tid,
+                ),
+                std::cmp::Reverse(w.seq),
+            );
+            if key < best_key {
+                best_key = key;
+                best_idx = idx;
+            }
+        }
+        let chosen = state.waiters.swap_remove(best_idx);
+        chosen.granted.store(true, Ordering::Release);
+        Some(chosen.notify)
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        base_priority: DownloadPriority,
+        req_tid: Option<&str>,
+        is_thumb: bool,
+        active_thread_id: &Arc<StdRwLock<Option<String>>>,
+    ) -> ForegroundPermit {
+        let waiter_info = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.in_flight < self.capacity {
+                st.in_flight += 1;
+                None
+            } else {
+                let seq = st.next_seq;
+                st.next_seq = st.next_seq.wrapping_add(1);
+                let granted = Arc::new(AtomicBool::new(false));
+                let notify = Arc::new(Notify::new());
+                st.waiters.push(PendingForegroundWaiter {
+                    seq,
+                    base_priority,
+                    thread_id: req_tid
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    is_thumb,
+                    granted: Arc::clone(&granted),
+                    notify: Arc::clone(&notify),
+                });
+                Some((seq, granted, notify))
+            }
+        };
+
+        let Some((seq, granted, notify)) = waiter_info else {
+            return ForegroundPermit {
+                gate: Arc::clone(self),
+                active_thread_id: Arc::clone(active_thread_id),
+            };
+        };
+
+        struct WaiterCleanupGuard {
+            gate: Arc<ForegroundPriorityGate>,
+            active_thread_id: Arc<StdRwLock<Option<String>>>,
+            seq: u64,
+            granted: Arc<AtomicBool>,
+            armed: bool,
+        }
+
+        impl Drop for WaiterCleanupGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let next_notify = {
+                    let active_tid = self
+                        .active_thread_id
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pos) = st.waiters.iter().position(|w| w.seq == self.seq) {
+                        st.waiters.swap_remove(pos);
+                        None
+                    } else if self.granted.load(Ordering::Acquire) {
+                        ForegroundPriorityGate::release_slot_locked(&mut st, active_tid.as_deref())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(n) = next_notify {
+                    n.notify_one();
+                }
+            }
+        }
+
+        let mut guard = WaiterCleanupGuard {
+            gate: Arc::clone(self),
+            active_thread_id: Arc::clone(active_thread_id),
+            seq,
+            granted: Arc::clone(&granted),
+            armed: true,
+        };
+
+        loop {
+            let fut = notify.notified();
+            tokio::pin!(fut);
+            fut.as_mut().enable();
+            if granted.load(Ordering::Acquire) {
+                guard.armed = false;
+                return ForegroundPermit {
+                    gate: Arc::clone(self),
+                    active_thread_id: Arc::clone(active_thread_id),
+                };
+            }
+            fut.await;
+        }
+    }
+}
+
+struct ForegroundPermit {
+    gate: Arc<ForegroundPriorityGate>,
+    active_thread_id: Arc<StdRwLock<Option<String>>>,
+}
+
+impl Drop for ForegroundPermit {
+    fn drop(&mut self) {
+        let next_notify = {
+            let active_tid = self
+                .active_thread_id
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            ForegroundPriorityGate::release_slot_locked(&mut st, active_tid.as_deref())
+        };
+        if let Some(n) = next_notify {
+            n.notify_one();
+        }
+    }
+}
+
+#[allow(dead_code)]
+enum DownloadLanePermit {
+    Foreground(ForegroundPermit),
+    Background(tokio::sync::OwnedSemaphorePermit),
+}
 const TOUCH_FLUSH_THRESHOLD: usize = 32;
 const IO_BUF_LEN: usize = 64 * 1024;
 const MIME_PROBE_WINDOW_BYTES: usize = 64 * 1024;
@@ -2115,7 +2353,9 @@ pub struct MediaVault {
     config: StdRwLock<MediaVaultConfig>,
     key: Arc<VaultKey>,
     inflight: StdMutex<HashMap<String, Arc<Notify>>>,
-    download_sem: Arc<Semaphore>,
+    foreground_gate: Arc<ForegroundPriorityGate>,
+    background_sem: Arc<Semaphore>,
+    active_thread_id: Arc<StdRwLock<Option<String>>>,
     pending_touches: StdMutex<HashMap<String, i64>>,
 }
 
@@ -2297,9 +2537,32 @@ impl MediaVault {
             config: StdRwLock::new(config),
             key,
             inflight: StdMutex::new(HashMap::new()),
-            download_sem: Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY_LIMIT)),
+            foreground_gate: Arc::new(ForegroundPriorityGate::new(
+                FOREGROUND_DOWNLOAD_CONCURRENCY_LIMIT,
+            )),
+            background_sem: Arc::new(Semaphore::new(BACKGROUND_DOWNLOAD_CONCURRENCY_LIMIT)),
+            active_thread_id: Arc::new(StdRwLock::new(None)),
             pending_touches: StdMutex::new(HashMap::new()),
         })
+    }
+
+    pub fn set_active_thread(&self, thread_id: Option<&str>) {
+        let normalized = thread_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let mut guard = self
+            .active_thread_id
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = normalized;
+    }
+
+    pub fn active_thread(&self) -> Option<String> {
+        self.active_thread_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn sha256_url(url: &str) -> String {
@@ -3338,6 +3601,64 @@ impl MediaVault {
         kind: &str,
         msg_ref: Option<(&str, &str)>,
         max_bytes: Option<u64>,
+        on_progress: F,
+    ) -> Result<MediaObjectRecord>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        self.ensure_cached_url_with_priority(
+            session,
+            store,
+            url,
+            kind,
+            msg_ref,
+            max_bytes,
+            DownloadPriority::Urgent,
+            on_progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_cached_url_with_priority<F>(
+        &self,
+        session: &Session,
+        store: &Arc<AsyncMutex<MessageStore>>,
+        url: &str,
+        kind: &str,
+        msg_ref: Option<(&str, &str)>,
+        max_bytes: Option<u64>,
+        priority: DownloadPriority,
+        on_progress: F,
+    ) -> Result<MediaObjectRecord>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        self.ensure_cached_url_routed(
+            session,
+            store,
+            url,
+            kind,
+            msg_ref,
+            msg_ref.map(|(t, _)| t),
+            max_bytes,
+            priority,
+            on_progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_cached_url_routed<F>(
+        &self,
+        session: &Session,
+        store: &Arc<AsyncMutex<MessageStore>>,
+        url: &str,
+        kind: &str,
+        msg_ref: Option<(&str, &str)>,
+        priority_tid: Option<&str>,
+        max_bytes: Option<u64>,
+        priority: DownloadPriority,
         mut on_progress: F,
     ) -> Result<MediaObjectRecord>
     where
@@ -3396,11 +3717,21 @@ impl MediaVault {
             }
         };
 
-        let _permit = self
-            .download_sem
-            .acquire()
-            .await
-            .context("Hàng đợi tải media đã đóng")?;
+        let _permit = if priority == DownloadPriority::Background {
+            let permit = Arc::clone(&self.background_sem)
+                .acquire_owned()
+                .await
+                .context("Hàng đợi tải media nền đã đóng")?;
+            DownloadLanePermit::Background(permit)
+        } else {
+            let effective_tid = priority_tid.or_else(|| msg_ref.map(|(t, _)| t));
+            let is_thumb = kind.eq_ignore_ascii_case("thumb");
+            let permit = self
+                .foreground_gate
+                .acquire(priority, effective_tid, is_thumb, &self.active_thread_id)
+                .await;
+            DownloadLanePermit::Foreground(permit)
+        };
 
         if let Some(hit) = self.try_hit_cache(store, &url_hash, kind, msg_ref).await? {
             drop(leader_guard);
@@ -3422,6 +3753,7 @@ impl MediaVault {
 
         let mut transient_attempt = 0u8;
         let mut meta = loop {
+            let dl_started = Instant::now();
             let downloaded = match download_resumable_with_fetcher(
                 &url_hash,
                 &part_path,
@@ -3437,7 +3769,11 @@ impl MediaVault {
             )
             .await
             {
-                Ok(meta) => meta,
+                Ok(meta) => {
+                    crate::network_health::global_network_health()
+                        .record_download(meta.size_bytes, dl_started.elapsed());
+                    meta
+                }
                 Err(err) => {
                     let is_forbidden_svg = matches!(
                         err.downcast_ref::<MediaDownloadError>(),
@@ -3446,10 +3782,20 @@ impl MediaVault {
                     let is_size_limit = err
                         .downcast_ref::<MediaDownloadError>()
                         .is_some_and(MediaDownloadError::is_size_limit_exceeded);
-                    if err
+                    let is_cdn_expired = err
                         .downcast_ref::<MediaDownloadError>()
-                        .is_some_and(MediaDownloadError::is_cdn_expired)
-                    {
+                        .is_some_and(MediaDownloadError::is_cdn_expired);
+                    if !is_forbidden_svg && !is_size_limit && !is_cdn_expired {
+                        let is_timeout_err = err
+                            .downcast_ref::<reqwest::Error>()
+                            .is_some_and(reqwest::Error::is_timeout)
+                            || err.to_string().to_ascii_lowercase().contains("timeout");
+                        if is_timeout_err {
+                            crate::network_health::global_network_health()
+                                .record_timeout("media_download");
+                        }
+                    }
+                    if is_cdn_expired {
                         cleanup_partial_files(&part_path, &meta_path).await;
                         let guard = store.lock().await;
                         let updated = guard
@@ -3994,6 +4340,99 @@ impl MediaVault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn foreground_priority_gate_reprioritizes_active_thread_thumbs_and_urgent() {
+        let gate = Arc::new(ForegroundPriorityGate::new(1));
+        let active_tid = Arc::new(StdRwLock::new(Some("thread-a".to_string())));
+
+        // Hold the sole slot so all subsequent acquires queue up.
+        let holder = gate
+            .acquire(DownloadPriority::Normal, None, false, &active_tid)
+            .await;
+
+        let order = Arc::new(StdMutex::new(Vec::<&'static str>::new()));
+
+        let spawn_waiter = |label: &'static str,
+                            prio: DownloadPriority,
+                            tid: Option<&'static str>,
+                            is_thumb: bool| {
+            let gate_c = Arc::clone(&gate);
+            let active_c = Arc::clone(&active_tid);
+            let order_c = Arc::clone(&order);
+            tokio::spawn(async move {
+                let _p = gate_c.acquire(prio, tid, is_thumb, &active_c).await;
+                order_c.lock().unwrap().push(label);
+                tokio::task::yield_now().await;
+            })
+        };
+
+        // Enqueue old thread-a full image first, then sidebar avatar, then switch active -> thread-b
+        let t_a_full = spawn_waiter("a_full", DownloadPriority::ActiveThread, Some("thread-a"), false);
+        tokio::task::yield_now().await;
+        let t_avatar = spawn_waiter("avatar", DownloadPriority::Normal, None, false);
+        tokio::task::yield_now().await;
+
+        // User switches from thread-a to thread-b!
+        *active_tid.write().unwrap() = Some("thread-b".to_string());
+
+        let t_b_full = spawn_waiter("b_full", DownloadPriority::ActiveThread, Some("thread-b"), false);
+        tokio::task::yield_now().await;
+        let t_b_thumb = spawn_waiter("b_thumb", DownloadPriority::ActiveThread, Some("thread-b"), true);
+        tokio::task::yield_now().await;
+        let t_lightbox = spawn_waiter("lightbox", DownloadPriority::Urgent, Some("thread-a"), false);
+        tokio::task::yield_now().await;
+
+        drop(holder);
+        let _ = tokio::join!(t_a_full, t_avatar, t_b_full, t_b_thumb, t_lightbox);
+
+        let got = order.lock().unwrap().clone();
+        // Both lightbox and b_thumb have rank 0 (newest seq first -> lightbox then b_thumb),
+        // followed by b_full (rank 1), then non-active full items (avatar, a_full at rank 3).
+        assert_eq!(got[0], "lightbox");
+        assert_eq!(got[1], "b_thumb");
+        assert_eq!(got[2], "b_full");
+        assert_eq!(got.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn foreground_priority_gate_cancelled_waiter_never_leaks_permit() {
+        let gate = Arc::new(ForegroundPriorityGate::new(1));
+        let active_tid = Arc::new(StdRwLock::new(None));
+        let holder = gate
+            .acquire(DownloadPriority::Urgent, None, false, &active_tid)
+            .await;
+
+        let g1 = Arc::clone(&gate);
+        let a1 = Arc::clone(&active_tid);
+        let cancelled = tokio::spawn(async move {
+            let _p = g1.acquire(DownloadPriority::Normal, None, false, &a1).await;
+        });
+        tokio::task::yield_now().await;
+        cancelled.abort();
+        let _ = cancelled.await;
+
+        drop(holder);
+
+        // Must immediately acquire without deadlock.
+        let p2 = tokio::time::timeout(
+            Duration::from_secs(1),
+            gate.acquire(DownloadPriority::Urgent, None, false, &active_tid),
+        )
+        .await
+        .expect("permit must not leak after waiter abort");
+        drop(p2);
+    }
+
+    #[test]
+    fn foreground_and_background_lanes_are_independent() {
+        let fg = ForegroundPriorityGate::new(FOREGROUND_DOWNLOAD_CONCURRENCY_LIMIT);
+        let bg = Semaphore::new(BACKGROUND_DOWNLOAD_CONCURRENCY_LIMIT);
+        let _bg1 = bg.try_acquire().expect("bg slot 1");
+        let _bg2 = bg.try_acquire().expect("bg slot 2");
+        assert!(bg.try_acquire().is_err(), "background lane should cap at 2");
+        assert_eq!(fg.capacity, FOREGROUND_DOWNLOAD_CONCURRENCY_LIMIT);
+    }
 
     fn test_temp_dir(label: &str) -> PathBuf {
         let id = NEXT_VAULT_TMP_ID.fetch_add(1, Ordering::Relaxed);

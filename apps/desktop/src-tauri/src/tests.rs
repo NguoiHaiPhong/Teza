@@ -645,6 +645,34 @@ fn teza_media_query_and_remote_url_validation_enforce_security_boundaries() {
     assert_eq!(parsed.token, "deadbeef");
     assert_eq!(parsed.tid.as_deref(), Some("t1"));
     assert_eq!(parsed.mid.as_deref(), Some("m2"));
+    assert!(!parsed.urgent);
+
+    let uri_urgent: tauri::http::Uri =
+        "http://teza-media.localhost/resolve?url=https%3A%2F%2Fphoto.zdn.vn%2Fhi.jpg&kind=image&t=tok&tid=t1&p=urgent"
+            .parse()
+            .unwrap();
+    let parsed_urgent = super::parse_teza_media_query(&uri_urgent).unwrap();
+    assert!(parsed_urgent.urgent);
+    assert_eq!(
+        super::classify_media_protocol_priority(true, "image", Some("t2"), Some("t1")),
+        zalo_core::media_vault::DownloadPriority::Urgent
+    );
+    assert_eq!(
+        super::classify_media_protocol_priority(false, "thumb", Some("t1"), Some("t1")),
+        zalo_core::media_vault::DownloadPriority::Urgent
+    );
+    assert_eq!(
+        super::classify_media_protocol_priority(false, "image", Some("t1"), Some("t1")),
+        zalo_core::media_vault::DownloadPriority::ActiveThread
+    );
+    assert_eq!(
+        super::classify_media_protocol_priority(false, "image", Some("t2"), Some("t1")),
+        zalo_core::media_vault::DownloadPriority::Normal
+    );
+    assert_eq!(
+        super::classify_media_protocol_priority(false, "image", None, Some("t1")),
+        zalo_core::media_vault::DownloadPriority::Normal
+    );
 
     let uri_default: tauri::http::Uri =
         "teza-media://localhost/resolve?url=https%3A%2F%2Fphoto.zdn.vn%2Fx.png&kind=weird&t=tok"

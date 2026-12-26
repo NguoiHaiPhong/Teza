@@ -7,9 +7,9 @@ import {
   Bookmark,
   Bot,
   CalendarClock,
+  Compass,
   FolderKanban,
   HardDrive,
-  Languages,
   Lock,
   LogOut,
   Moon,
@@ -42,6 +42,8 @@ function getVisibleFocusables(root: HTMLElement | null): HTMLElement[] {
 export interface NavDrawerProps {
   open: boolean;
   isLocked?: boolean;
+  isNarrowMode?: boolean;
+  tourShowcase?: boolean;
   onClose: () => void;
   myProfile: AccountProfile | null;
   connStatus: ConnectionStatus;
@@ -74,6 +76,7 @@ export interface NavDrawerProps {
   lanShareActiveCount?: number;
   onLockApp: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
+  onOpenFeatureGuide?: () => void;
   onCycleTheme: () => void;
   onOpenUpdateModal: () => void;
   onLogout: () => void;
@@ -82,6 +85,8 @@ export interface NavDrawerProps {
 export function NavDrawer({
   open,
   isLocked = false,
+  isNarrowMode = false,
+  tourShowcase = false,
   onClose,
   myProfile,
   connStatus,
@@ -114,6 +119,7 @@ export function NavDrawer({
   lanShareActiveCount = 0,
   onLockApp,
   onOpenSettings,
+  onOpenFeatureGuide,
   onCycleTheme,
   onOpenUpdateModal,
   onLogout,
@@ -156,7 +162,7 @@ export function NavDrawer({
   }, [confirmLogout]);
 
   useEffect(() => {
-    if (!open || isLocked) return;
+    if (!open || isLocked || tourShowcase) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (isLocked) return;
       if (e.key === "Tab") {
@@ -199,7 +205,7 @@ export function NavDrawer({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, isLocked, confirmLogout, onClose]);
+  }, [open, isLocked, tourShowcase, confirmLogout, onClose]);
 
   if (!open) return null;
 
@@ -218,11 +224,14 @@ export function NavDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex bg-black/50 backdrop-blur-[1px]"
-      onClick={onClose}
+      className={`fixed inset-0 z-50 flex ${
+        tourShowcase ? "pointer-events-none bg-transparent" : "bg-black/50 backdrop-blur-[1px]"
+      }`}
+      onClick={tourShowcase ? undefined : onClose}
     >
       <aside
         ref={drawerRef}
+        data-tour="nav-drawer-panel"
         role="dialog"
         aria-modal="true"
         aria-label={t("menuMainSettings")}
@@ -287,85 +296,14 @@ export function NavDrawer({
           </button>
         </div>
 
-        <nav className="flex-1 space-y-1 overflow-y-auto px-2.5 py-3 text-[13.5px]">
-          <button
-            type="button"
-            onClick={() => {
-              onOpenSavedMessages();
-              onClose();
-            }}
-            className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left font-medium transition"
+        <nav className="flex-1 space-y-0.5 overflow-y-auto px-2.5 py-2.5 text-[13.5px]">
+          <div data-tour="nav-group-quick" className="space-y-0.5">
+          <div
+            className="px-3 pb-1 pt-1 text-[10.5px] font-semibold uppercase tracking-wider"
+            style={{ color: "var(--text-secondary)" }}
           >
-            <Bookmark className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-            <span>{t("savedMessages")}</span>
-          </button>
-
-          {onOpenMediaHub && (
-            <button
-              type="button"
-              onClick={() => {
-                onOpenMediaHub();
-                onClose();
-              }}
-              className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left font-medium transition"
-            >
-              <HardDrive className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-              <span>{t("navMediaHubMenu")}</span>
-            </button>
-          )}
-
-          {onOpenContacts && (
-            <button
-              type="button"
-              onClick={() => {
-                onOpenContacts();
-                onClose();
-              }}
-              className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
-            >
-              <span className="flex items-center gap-3">
-                <BookUser className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                <span>{contactsLabel}</span>
-              </span>
-              {contactsBadgeCount > 0 && (
-                <span
-                  className="rounded-full px-2 py-0.5 text-[11px] font-bold"
-                  style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                >
-                  {contactsBadgeCount > 99 ? "99+" : contactsBadgeCount}
-                </span>
-              )}
-            </button>
-          )}
-
-          {onOpenAiChat && (
-            <button
-              type="button"
-              onClick={() => {
-                onOpenAiChat();
-                onClose();
-              }}
-              className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
-            >
-              <span className="flex items-center gap-3">
-                <Bot className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                <span>{t("navAiAssistantMenu")}</span>
-              </span>
-              {aiEnabled ? (
-                <span
-                  className="h-2 w-2 shrink-0 rounded-full bg-emerald-400"
-                  title="AI"
-                />
-              ) : (
-                <span
-                  className="rounded-lg px-2 py-0.5 text-[10.5px]"
-                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-                >
-                  {t("navAiOptionalBadge")}
-                </span>
-              )}
-            </button>
-          )}
+            {lang === "en" ? "Quick tools" : lang === "ko" ? "빠른 도구" : "Tiện ích nhanh"}
+          </div>
 
           {onOpenScheduledMessages && (
             <button
@@ -374,7 +312,7 @@ export function NavDrawer({
                 onOpenScheduledMessages();
                 onClose();
               }}
-              className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
+              className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left font-medium transition"
             >
               <span className="flex items-center gap-3">
                 <CalendarClock className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
@@ -408,89 +346,43 @@ export function NavDrawer({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => {
-              onOpenFindUser();
-              onClose();
-            }}
-            className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left font-medium transition"
-          >
-            <UserPlus className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-            <span>{t("findNewFriendMenu")}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              onOpenFriendRequests?.();
-              onClose();
-            }}
-            className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
-          >
-            <span className="flex items-center gap-3">
-              <UserCheck className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-              <span>{t("friendRequestsMenu")}</span>
-            </span>
-            {pendingFriendRequestsCount > 0 && (
-              <span
-                className="rounded-full px-2 py-0.5 text-[11px] font-bold"
-                style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-              >
-                {pendingFriendRequestsCount > 99 ? "99+" : pendingFriendRequestsCount}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              onOpenFolders();
-              onClose();
-            }}
-            className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left font-medium transition"
-          >
-            <FolderKanban className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-            <span>{t("manageFoldersMenu")}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              onOpenArchived();
-              onClose();
-            }}
-            className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
-          >
-            <span className="flex items-center gap-3">
-              <Archive className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-              <span>{t("archivedChatsMenu")}</span>
-            </span>
-            {archivedCount > 0 && (
-              <span
-                className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
-                style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-              >
-                {archivedCount}
-              </span>
-            )}
-          </button>
-
-          {onSyncThreads && (
+          {onOpenLanShare && !isLocked && (
             <button
               type="button"
-              disabled={syncing}
+              data-testid="drawer-lan-share-btn"
               onClick={() => {
-                onSyncThreads();
+                onOpenLanShare();
                 onClose();
               }}
-              className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left font-medium transition disabled:opacity-60"
+              className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left font-medium transition"
             >
-              <RefreshCw
-                className={`h-4 w-4 shrink-0 ${syncing ? "animate-spin" : ""}`}
-                style={{ color: "var(--accent)" }}
-              />
-              <span>{t("syncThreadsTitle")}</span>
+              <span className="flex min-w-0 items-center gap-3">
+                <Wifi className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                <span className="truncate">{t("navLanShareMenu")}</span>
+              </span>
+              {lanShareActiveCount > 0 && (
+                <span
+                  className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                >
+                  {t("navLanShareActiveBadge", { count: lanShareActiveCount })}
+                </span>
+              )}
+            </button>
+          )}
+
+          <div data-tour="nav-drawer-media-sync" className="space-y-0.5">
+          {onOpenMediaHub && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenMediaHub();
+                onClose();
+              }}
+              className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left font-medium transition"
+            >
+              <HardDrive className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              <span>{t("navMediaHubMenu")}</span>
             </button>
           )}
 
@@ -501,7 +393,7 @@ export function NavDrawer({
                 onOpenPhoneSync();
                 onClose();
               }}
-              className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
+              className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left font-medium transition"
             >
               <span className="flex min-w-0 items-center gap-3">
                 <Smartphone
@@ -529,27 +421,77 @@ export function NavDrawer({
               )}
             </button>
           )}
+          </div>
+          </div>
 
-          {onOpenLanShare && !isLocked && (
+          <div className="my-2 h-px" style={{ background: "var(--border-subtle)" }} />
+          <div data-tour="nav-group-chats" className="space-y-0.5">
+          <div
+            className="px-3 pb-1 pt-0.5 text-[10.5px] font-semibold uppercase tracking-wider"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            {lang === "en" ? "Conversations" : lang === "ko" ? "대화 관리" : "Quản lý hội thoại"}
+          </div>
+
+          {isNarrowMode && (
             <button
               type="button"
-              data-testid="drawer-lan-share-btn"
               onClick={() => {
-                onOpenLanShare();
+                onOpenSavedMessages();
                 onClose();
               }}
-              className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
+              className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left font-medium transition"
             >
-              <span className="flex min-w-0 items-center gap-3">
-                <Wifi className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                <span className="truncate">{t("navLanShareMenu")}</span>
+              <Bookmark className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              <span>{t("savedMessages")}</span>
+            </button>
+          )}
+
+          {isNarrowMode && onOpenContacts && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenContacts();
+                onClose();
+              }}
+              className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left font-medium transition"
+            >
+              <span className="flex items-center gap-3">
+                <BookUser className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                <span>{contactsLabel}</span>
               </span>
-              {lanShareActiveCount > 0 && (
+              {contactsBadgeCount > 0 && (
                 <span
-                  className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
-                  style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                  className="rounded-full px-2 py-0.5 text-[11px] font-bold"
+                  style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
                 >
-                  {t("navLanShareActiveBadge", { count: lanShareActiveCount })}
+                  {contactsBadgeCount > 99 ? "99+" : contactsBadgeCount}
+                </span>
+              )}
+            </button>
+          )}
+
+          {isNarrowMode && onOpenAiChat && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenAiChat();
+                onClose();
+              }}
+              className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left font-medium transition"
+            >
+              <span className="flex items-center gap-3">
+                <Bot className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                <span>{t("navAiAssistantMenu")}</span>
+              </span>
+              {aiEnabled ? (
+                <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" title="AI" />
+              ) : (
+                <span
+                  className="rounded-lg px-2 py-0.5 text-[10.5px]"
+                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                >
+                  {t("navAiOptionalBadge")}
                 </span>
               )}
             </button>
@@ -557,25 +499,34 @@ export function NavDrawer({
 
           <button
             type="button"
-            data-testid="drawer-lock-app-btn"
             onClick={() => {
-              onLockApp();
+              onOpenFolders();
               onClose();
             }}
-            className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
+            className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left font-medium transition"
+          >
+            <FolderKanban className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+            <span>{t("manageFoldersMenu")}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onOpenArchived();
+              onClose();
+            }}
+            className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left font-medium transition"
           >
             <span className="flex items-center gap-3">
-              <Lock className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-              <span>{t("lockApp")}</span>
+              <Archive className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              <span>{t("archivedChatsMenu")}</span>
             </span>
-            {hasPasscode ? (
-              <span className="text-[11px] opacity-65">Ctrl+L</span>
-            ) : (
+            {archivedCount > 0 && (
               <span
-                className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
-                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
+                style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
               >
-                {t("lockAppSetupShort")}
+                {archivedCount}
               </span>
             )}
           </button>
@@ -583,10 +534,73 @@ export function NavDrawer({
           <button
             type="button"
             onClick={() => {
-              onOpenSettings("notifications");
+              onOpenFindUser();
               onClose();
             }}
-            className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left font-medium transition"
+            className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left font-medium transition"
+          >
+            <UserPlus className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+            <span>{t("findNewFriendMenu")}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onOpenFriendRequests?.();
+              onClose();
+            }}
+            className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left font-medium transition"
+          >
+            <span className="flex items-center gap-3">
+              <UserCheck className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              <span>{t("friendRequestsMenu")}</span>
+            </span>
+            {pendingFriendRequestsCount > 0 && (
+              <span
+                className="rounded-full px-2 py-0.5 text-[11px] font-bold"
+                style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+              >
+                {pendingFriendRequestsCount > 99 ? "99+" : pendingFriendRequestsCount}
+              </span>
+            )}
+          </button>
+
+          {isNarrowMode && onSyncThreads && (
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => {
+                onSyncThreads();
+                onClose();
+              }}
+              className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left font-medium transition disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`h-4 w-4 shrink-0 ${syncing ? "animate-spin" : ""}`}
+                style={{ color: "var(--accent)" }}
+              />
+              <span>{t("syncThreadsTitle")}</span>
+            </button>
+          )}
+
+          </div>
+
+          <div className="my-2 h-px" style={{ background: "var(--border-subtle)" }} />
+          <div data-tour="nav-group-system" className="space-y-0.5">
+          <div
+            className="px-3 pb-1 pt-0.5 text-[10.5px] font-semibold uppercase tracking-wider"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            {lang === "en" ? "System & Help" : lang === "ko" ? "시스템 및 도움말" : "Hệ thống & Hỗ trợ"}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              onOpenSettings("appearance");
+              onClose();
+            }}
+            className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left font-medium transition"
           >
             <Settings className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
             <span>{t("settingsMenu")}</span>
@@ -594,20 +608,8 @@ export function NavDrawer({
 
           <button
             type="button"
-            onClick={() => {
-              onOpenSettings("translate");
-              onClose();
-            }}
-            className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left font-medium transition"
-          >
-            <Languages className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-            <span>{t("translateMenu")}</span>
-          </button>
-
-          <button
-            type="button"
             onClick={onCycleTheme}
-            className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
+            className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left font-medium transition"
           >
             <span className="flex min-w-0 items-center gap-3">
               {THEMES[theme].mode === "light" ? (
@@ -625,13 +627,37 @@ export function NavDrawer({
             </span>
           </button>
 
+          {onOpenFeatureGuide && (
+            <button
+              type="button"
+              data-testid="drawer-feature-guide-btn"
+              onClick={() => {
+                onOpenFeatureGuide();
+                onClose();
+              }}
+              className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left font-medium transition"
+            >
+              <span className="flex items-center gap-3">
+                <Compass className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                <span>
+                  {lang === "en"
+                    ? "Feature Guide"
+                    : lang === "ko"
+                      ? "기능 가이드"
+                      : "Hướng dẫn & Khám phá"}
+                </span>
+              </span>
+              <span className="text-[11px] opacity-65">F1</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => {
               onOpenUpdateModal();
               onClose();
             }}
-            className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
+            className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left font-medium transition"
           >
             <span className="flex items-center gap-3">
               <ArrowDownToLine className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
@@ -646,6 +672,32 @@ export function NavDrawer({
               </span>
             )}
           </button>
+
+          <button
+            type="button"
+            data-testid="drawer-lock-app-btn"
+            onClick={() => {
+              onLockApp();
+              onClose();
+            }}
+            className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left font-medium transition"
+          >
+            <span className="flex items-center gap-3">
+              <Lock className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              <span>{t("lockApp")}</span>
+            </span>
+            {hasPasscode ? (
+              <span className="text-[11px] opacity-65">Ctrl+L</span>
+            ) : (
+              <span
+                className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+              >
+                {t("lockAppSetupShort")}
+              </span>
+            )}
+          </button>
+          </div>
 
           <div className="my-2 h-px" style={{ background: "var(--border-subtle)" }} />
 

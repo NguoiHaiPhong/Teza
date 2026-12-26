@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { useNetworkHealth } from "../utils/networkHealth";
 import {
   AlertTriangle,
   Ban,
@@ -1915,6 +1916,12 @@ export const MessageBubble = memo(function MessageBubble({
   const isVideo = isVideoKind && !mediaError;
   const isImage = isImageKind && !mediaError;
   const isDoodleImage = isImage && isDoodleMessageType(msg.msg_type);
+  const networkHealth = useNetworkHealth();
+  const isGifImage =
+    isImage &&
+    (msg.msg_type === "chat.gif" ||
+      msg.msg_type === "gif" ||
+      /\.gif(?:[?#]|$)/i.test(normalizedAttachmentUrl));
   const stickerIds = useMemo(
     () => (isStickerKind ? extractStickerIdsFromMessage(msg) : { stickerId: null, cateId: null }),
     [isStickerKind, msg.msg_type, msg.attachment_name, msg.attachment_url],
@@ -2087,6 +2094,19 @@ export const MessageBubble = memo(function MessageBubble({
     (isRemoteMediaUrl(normalizedAttachmentUrl) ||
       isDataImageUrl(normalizedAttachmentUrl) ||
       isBlobUrl(normalizedAttachmentUrl));
+  const canTourMeme = Boolean(
+    onCreateMeme &&
+      !selectMode &&
+      !isRichCard &&
+      !isBuzz &&
+      !isE2eeUnsupported &&
+      !msg.is_recalled &&
+      (canCopyImage ||
+        (!isAnyMediaKind &&
+          !isFileAttachment &&
+          !isExternalLinkCard &&
+          Boolean(renderedDisplayText.trim()))),
+  );
   const memeSelection = menuPos && onCreateMeme && !selectMode && !isRichCard && !isBuzz && !isE2eeUnsupported
     ? canCopyImage
       ? selectMemeSource(msg, "photo")
@@ -3374,6 +3394,9 @@ export const MessageBubble = memo(function MessageBubble({
 
       <div
         ref={bubbleRef}
+        data-tour-msg-bubble={!msg.is_recalled ? "true" : undefined}
+        data-tour-meme-bubble={canTourMeme ? "true" : undefined}
+        data-tour-has-photo={canCopyImage && isImage && !isGifImage ? "true" : undefined}
         onMouseEnter={
           canShowHoverReactions
             ? (e) => {
@@ -3772,6 +3795,7 @@ export const MessageBubble = memo(function MessageBubble({
           <button
             type="button"
             data-doodle={isDoodleImage ? "true" : undefined}
+            data-tour={!isGifImage && !isDoodleImage ? "photo-bubble" : undefined}
             onClick={() =>
               onOpenImage(normalizedAttachmentUrl, msg.attachment_name || t("photoAlt"), {
                 threadId: msg.thread_id,
@@ -3792,6 +3816,8 @@ export const MessageBubble = memo(function MessageBubble({
               key={mediaRetryKey}
               retryKey={mediaRetryKey}
               src={normalizedAttachmentUrl}
+              thumbSrc={!isGifImage && !isDoodleImage ? normalizedThumbUrl : undefined}
+              preferThumbOnly={networkHealth.is_slow && !isGifImage && !isDoodleImage}
               threadId={msg.thread_id}
               msgId={msg.msg_id}
               alt={msg.attachment_name || t("photoAlt")}
@@ -4051,7 +4077,9 @@ export const MessageBubble = memo(function MessageBubble({
                     {msg.attachment_name || t("attachedFileTitle")}
                   </div>
                   <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                    {t("attachedFileHint")}
+                    {networkHealth.is_slow
+                      ? t("attachedFileSlowNetworkHint")
+                      : t("attachedFileHint")}
                   </div>
                 </div>
                 <span
@@ -7010,6 +7038,7 @@ export const MessageBubble = memo(function MessageBubble({
           createPortal(
             <div
               data-teza-floating-popup="true"
+              data-tour="msg-context-menu"
               onClick={(e) => e.stopPropagation()}
               className={`fixed z-[80] max-h-[calc(100vh-16px)] overflow-y-auto rounded-xl py-1 shadow-2xl ${
                 hasBlockStickerActions || menuPos.contextNumber ? "w-60" : "w-52"
@@ -7053,6 +7082,7 @@ export const MessageBubble = memo(function MessageBubble({
             )}
             {!msg.is_recalled && !msg.send_status && (
               <button
+                data-tour="msg-context-reply"
                 onClick={() => {
                   onReply(msg);
                   setMenuPos(null);
@@ -7105,6 +7135,7 @@ export const MessageBubble = memo(function MessageBubble({
               <button
                 type="button"
                 data-testid="msg-create-meme"
+                data-tour="msg-context-meme"
                 onClick={() => {
                   setMenuPos(null);
                   onCreateMeme(memeSelection);
@@ -7124,6 +7155,7 @@ export const MessageBubble = memo(function MessageBubble({
                 <button
                   type="button"
                   data-testid="msg-save-to-media-library"
+                  data-tour="msg-context-save-lib"
                   onClick={() => {
                     const url = msg.attachment_url!;
                     const isGif =

@@ -10,6 +10,7 @@ pub mod history_backup;
 pub mod klipy;
 pub mod login;
 pub mod media_vault;
+pub mod network_health;
 pub mod param_cipher;
 pub mod qr;
 pub mod relay;

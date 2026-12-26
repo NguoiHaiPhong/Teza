@@ -162,7 +162,11 @@ test("parseChangelogVersions parses real CHANGELOG.md and filters accent-insensi
   assert.ok(entries.length >= 23, `expected >= 23 releases, got ${entries.length}`);
   assert.equal(entries[0].version, pkgVersion);
   assert.match(entries[0].date ?? "", /^\d{4}-\d{2}-\d{2}$/);
-  assert.ok(entries[0].body.includes("Meme Studio"));
+  assert.ok(entries[0].body.includes("Bản đồ hướng dẫn"));
+
+  const v48 = findChangelogVersion(entries, "0.14.48");
+  assert.ok(v48);
+  assert.ok(v48.body.includes("Meme Studio"));
 
   const v47 = findChangelogVersion(entries, "0.14.47");
   assert.ok(v47);

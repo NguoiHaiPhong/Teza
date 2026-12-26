@@ -71,12 +71,14 @@ export function getResolvedMediaCacheStats(): { count: number; bytes: number } {
 }
 
 export type TezaMediaKind = "image" | "thumb" | "video" | "audio" | "file";
+export type TezaMediaPriority = "normal" | "urgent";
 
 export interface BuildTezaMediaUrlOptions {
   threadId?: string;
   msgId?: string;
   platform?: string;
   retryKey?: number;
+  priority?: TezaMediaPriority;
 }
 
 export interface ResolvedMediaOptions {
@@ -84,6 +86,7 @@ export interface ResolvedMediaOptions {
   threadId?: string;
   msgId?: string;
   retryKey?: number;
+  priority?: TezaMediaPriority;
 }
 
 export function isDataUrl(raw?: string | null): boolean {
@@ -238,6 +241,9 @@ export function buildTezaMediaUrl(
   }
   if (opts?.retryKey && opts.retryKey > 0) {
     params.push(`r=${encodeURIComponent(String(opts.retryKey))}`);
+  }
+  if (opts?.priority === "urgent") {
+    params.push("p=urgent");
   }
   const base = isWindowsPlatform(opts?.platform)
     ? "http://teza-media.localhost/resolve"
@@ -479,6 +485,7 @@ export interface MediaResolutionStateInput {
   threadId?: string;
   msgId?: string;
   platform?: string;
+  priority?: TezaMediaPriority;
 }
 
 export interface MediaResolutionState {
@@ -505,6 +512,7 @@ export function resolveMediaAttemptState(
           msgId: input.msgId,
           retryKey: input.retryKey,
           platform: input.platform,
+          priority: input.priority,
         })
       : "";
   const shouldFetchViaRust =
@@ -564,6 +572,7 @@ export function useResolvedMediaUrl(
   const threadId = opts?.threadId;
   const msgId = opts?.msgId;
   const retryKey = opts?.retryKey ?? 0;
+  const priority = opts?.priority;
   const attemptKey = buildMediaAttemptKey(clean, retryKey);
   const isRemoteHttp = isTauri() && isRemoteMediaUrl(clean) && !isTezaMediaUrl(clean);
   const isPlainHttp = isTauri() && /^http:\/\//i.test(clean) && !isTezaMediaUrl(clean);
@@ -600,6 +609,7 @@ export function useResolvedMediaUrl(
     cachedDataUrl,
     threadId,
     msgId,
+    priority,
   });
 
   useEffect(() => {

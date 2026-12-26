@@ -1350,6 +1350,11 @@ pub(crate) async fn app_set_autostart_config(
 }
 
 #[tauri::command]
+pub(crate) fn get_network_health() -> zalo_core::network_health::NetworkHealthDto {
+    zalo_core::network_health::global_network_health().snapshot()
+}
+
+#[tauri::command]
 pub(crate) fn error_log_list() -> Vec<crate::error_log::ErrorLogEntryDto> {
     crate::error_log::list_global()
 }

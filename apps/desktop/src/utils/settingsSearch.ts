@@ -7,16 +7,11 @@ export type SettingsSearchTabId =
   | "appearance"
   | "folders"
   | "shortcuts"
-  | "webapps"
   | "calls"
-  | "translate"
   | "ai"
-  | "local-api"
   | "storage"
   | "sync-backup"
-  | "network"
   | "account"
-  | "zalo-privacy"
   | "security"
   | "system";
 
@@ -269,9 +264,26 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   },
 
   {
+    id: "appearance-birthday-reminders",
+    tab: "appearance",
+    tabLabelKey: "tabAppearance",
+    titleKey: "settingsBirthdayRemindersTitle",
+    descKey: "settingsBirthdayRemindersDesc",
+    keywords: [
+      "birthday",
+      "sinh nhat",
+      "nhac sinh nhat",
+      "thiep sinh nhat",
+      "cake",
+      "banh kem",
+      "생일",
+    ],
+  },
+
+  {
     id: "webapps-hub",
-    tab: "webapps",
-    tabLabelKey: "tabWebApps",
+    tab: "system",
+    tabLabelKey: "tabSystem",
     titleKey: "webappSectionHeading",
     descKey: "webappEnableLabel",
     keywords: [
@@ -318,8 +330,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
 
   {
     id: "translate-config",
-    tab: "translate",
-    tabLabelKey: "tabTranslate",
+    tab: "ai",
+    tabLabelKey: "tabAiAssistant",
     titleKey: "translateConfigHeading",
     keywords: [
       "translate",
@@ -337,7 +349,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     id: "ai-assistant",
     tab: "ai",
     tabLabelKey: "tabAiAssistant",
-    titleKey: "tabAiAssistant",
+    titleKey: "navAiAssistantMenu",
     keywords: [
       "ai",
       "tro ly",
@@ -366,8 +378,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
 
   {
     id: "local-api-server",
-    tab: "local-api",
-    tabLabelKey: "tabLocalApi",
+    tab: "system",
+    tabLabelKey: "tabSystem",
     titleKey: "tabLocalApi",
     keywords: [
       "local api",
@@ -408,6 +420,27 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
       "auto cache",
       "저장소",
       "캐시",
+    ],
+  },
+  {
+    id: "storage-klipy",
+    tab: "storage",
+    tabLabelKey: "settingsTabStorage",
+    titleKey: "settingsKlipyLibraryTitle",
+    descKey: "settingsKlipyLibraryDesc",
+    keywords: [
+      "klipy",
+      "gif",
+      "meme",
+      "sticker",
+      "clip",
+      "kho gif",
+      "kho meme",
+      "kho cuc bo",
+      "ngoai tuyen",
+      "offline library",
+      "api key",
+      "밈",
     ],
   },
   {
@@ -529,8 +562,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
 
   {
     id: "network-relay",
-    tab: "network",
-    tabLabelKey: "tabNetwork",
+    tab: "system",
+    tabLabelKey: "tabSystem",
     titleKey: "networkHeading",
     descKey: "relayEnableLabel",
     keywords: [
@@ -587,24 +620,24 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
 
   {
     id: "typing-send",
-    tab: "zalo-privacy",
-    tabLabelKey: "tabZaloPrivacy",
+    tab: "security",
+    tabLabelKey: "tabSecurity",
     titleKey: "sendTypingLabel",
     descKey: "sendTypingDesc",
     keywords: ["typing", "send", "đang soạn tin", "dang soan tin", "đang nhập", "입력 중"],
   },
   {
     id: "typing-show",
-    tab: "zalo-privacy",
-    tabLabelKey: "tabZaloPrivacy",
+    tab: "security",
+    tabLabelKey: "tabSecurity",
     titleKey: "showTypingLabel",
     descKey: "showTypingDesc",
     keywords: ["typing", "show", "đang soạn tin", "dang soan tin", "đang nhập", "입력 중"],
   },
   {
     id: "teza-presence-share",
-    tab: "zalo-privacy",
-    tabLabelKey: "tabZaloPrivacy",
+    tab: "security",
+    tabLabelKey: "tabSecurity",
     titleKey: "tezaPresenceShareLabel",
     descKey: "tezaPresenceShareDesc",
     keywords: [
@@ -623,8 +656,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   },
   {
     id: "zalo-privacy-settings",
-    tab: "zalo-privacy",
-    tabLabelKey: "tabZaloPrivacy",
+    tab: "security",
+    tabLabelKey: "tabSecurity",
     titleKey: "zaloPrivacyHeading",
     descKey: "zaloPrivacySyncBanner",
     keywords: [

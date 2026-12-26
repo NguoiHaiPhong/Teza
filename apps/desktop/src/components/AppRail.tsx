@@ -3,6 +3,7 @@ import {
   ArrowDownToLine,
   Blocks,
   BookUser,
+  Compass,
   Filter,
   Loader2,
   Lock,
@@ -58,6 +59,7 @@ export interface AppRailProps {
   onOpenAiChat: () => void;
   onOpenAppsHub: () => void;
   onLockApp: () => void;
+  onOpenFeatureGuide?: () => void;
   onOpenUpdateModal: () => void;
   onOpenSettings: () => void;
 }
@@ -99,6 +101,7 @@ export function AppRail({
   onOpenAiChat,
   onOpenAppsHub,
   onLockApp,
+  onOpenFeatureGuide,
   onOpenUpdateModal,
   onOpenSettings,
 }: AppRailProps) {
@@ -116,6 +119,7 @@ export function AppRail({
 
   return (
     <aside
+      data-tour="app-rail"
       className={`tf-rail relative z-10 shrink-0 flex-col overflow-hidden ${
         layoutMode === "single"
           ? mobilePane === "chat" && !contactsOpen
@@ -136,6 +140,7 @@ export function AppRail({
       <div className="flex w-full shrink-0 flex-col items-center px-1.5 pb-1 pt-2.5">
         <button
           type="button"
+          data-tour="nav-menu"
           onClick={onOpenNavDrawer}
           title={
             attentionScheduleCount > 0
@@ -157,7 +162,10 @@ export function AppRail({
         <div className="mt-1.5 h-px w-8" style={{ background: "var(--border-subtle)" }} />
       </div>
 
-      <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto px-1.5 py-1.5">
+      <div
+        data-tour="rail-main-nav"
+        className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto px-1.5 py-1.5"
+      >
         {visibleBuiltInFolders.map((item) => {
           const Icon = item.icon;
           const isCloudItem = item.id === "cloud";
@@ -297,6 +305,7 @@ export function AppRail({
             <div className="my-1 h-px w-8 shrink-0" style={{ background: "var(--border-subtle)" }} />
             <button
               type="button"
+              data-tour="rail-ai"
               title={
                 pendingAiApprovalsCount > 0
                   ? t("aiRailPendingApprovalTooltip", { count: pendingAiApprovalsCount })
@@ -394,6 +403,7 @@ export function AppRail({
         <button
           type="button"
           data-testid="rail-miniapps-btn"
+          data-tour="rail-miniapps"
           title={t("miniAppsHubTitle")}
           onClick={onOpenAppsHub}
           className={`tf-rail-btn ${appsActive ? "tf-rail-btn-active" : ""} relative flex w-full shrink-0 rounded-xl ${
@@ -439,12 +449,14 @@ export function AppRail({
       </div>
 
       <div
+        data-tour="rail-bottom-tools"
         className="flex w-full shrink-0 flex-col items-center gap-1.5 px-1.5 py-2.5"
         style={{ borderTop: "1px solid var(--border-subtle)" }}
       >
         <button
           type="button"
           data-testid="rail-lock-app-btn"
+          data-tour="rail-lock"
           onClick={onLockApp}
           title={passcodeEnabled ? t("lockAppShortcut") : t("lockAppSetupTitle")}
           aria-label={passcodeEnabled ? t("lockAppShortcut") : t("lockAppSetupTitle")}
@@ -504,8 +516,35 @@ export function AppRail({
             )}
           </button>
         )}
+        {onOpenFeatureGuide && (
+          <button
+            type="button"
+            data-testid="rail-feature-guide-btn"
+            data-tour="rail-guide"
+            onClick={onOpenFeatureGuide}
+            title={
+              lang === "en"
+                ? "Feature Guide & Discovery (F1)"
+                : lang === "ko"
+                  ? "기능 가이드 및 탐색 (F1)"
+                  : "Hướng dẫn & Khám phá (F1)"
+            }
+            aria-label={
+              lang === "en"
+                ? "Feature Guide & Discovery (F1)"
+                : lang === "ko"
+                  ? "기능 가이드 및 탐색 (F1)"
+                  : "Hướng dẫn & Khám phá (F1)"
+            }
+            className="tf-rail-btn relative flex w-full items-center justify-center rounded-lg py-2"
+            style={{ color: "var(--rail-text)" }}
+          >
+            <Compass className="h-5 w-5" />
+          </button>
+        )}
         <button
           type="button"
+          data-tour="rail-settings"
           onClick={onOpenSettings}
           title={t("settingsTeza")}
           className="tf-rail-btn relative flex w-full items-center justify-center rounded-lg py-2"

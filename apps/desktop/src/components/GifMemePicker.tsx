@@ -241,6 +241,7 @@ export function GifMemePicker({
           <button
             type="button"
             data-testid="gif-section-klipy"
+            data-tour="gif-section-klipy"
             onClick={() => setSection("klipy")}
             className="rounded-lg px-2.5 py-1 transition"
             style={{
@@ -253,6 +254,7 @@ export function GifMemePicker({
           <button
             type="button"
             data-testid="gif-section-library"
+            data-tour="gif-section-library"
             onClick={() => setSection("library")}
             className="rounded-lg px-2.5 py-1 transition"
             style={{
@@ -269,6 +271,7 @@ export function GifMemePicker({
             <button
               type="button"
               data-testid="gif-picker-open-meme-studio"
+              data-tour="gif-open-meme-studio"
               onClick={() => {
                 onClosePicker();
                 onOpenMemeStudio();

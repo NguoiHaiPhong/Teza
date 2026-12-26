@@ -931,7 +931,10 @@ async fn run_once(
             tokio_tungstenite::client_async(req, tls_stream),
         )
         .await
-        .map_err(|_| anyhow!("ws relay upgrade timeout"))??;
+        .map_err(|_| {
+            crate::network_health::global_network_health().record_timeout("ws_timeout");
+            anyhow!("ws relay upgrade timeout")
+        })??;
         ws_loop_with_cursors(ws, tx, cmd_rx, reached_authed, queue_cursors).await
     } else {
         let (ws, _resp) = tokio::time::timeout(
@@ -939,7 +942,10 @@ async fn run_once(
             connect_async(req),
         )
         .await
-        .map_err(|_| anyhow!("ws connect timeout"))??;
+        .map_err(|_| {
+            crate::network_health::global_network_health().record_timeout("ws_timeout");
+            anyhow!("ws connect timeout")
+        })??;
         ws_loop_with_cursors(ws, tx, cmd_rx, reached_authed, queue_cursors).await
     }
 }
@@ -1187,6 +1193,7 @@ where
             }
             _ = liveness_tick.tick() => {
                 if pending_ping_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(WS_PONG_TIMEOUT_SECS)) {
+                    crate::network_health::global_network_health().record_timeout("ws_pong_timeout");
                     bail!("ws ping pong timeout (zombie connection)");
                 }
                 if let Some(reason) = is_ws_liveness_expired(
@@ -1194,6 +1201,7 @@ where
                     connected_at.elapsed(),
                     last_rx_at.elapsed(),
                 ) {
+                    crate::network_health::global_network_health().record_timeout("ws_liveness_timeout");
                     bail!("{reason}");
                 }
                 let wall_gap_ms = now_ms().saturating_sub(last_rx_wall_ms);

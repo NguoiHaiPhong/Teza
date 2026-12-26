@@ -557,6 +557,7 @@ pub(crate) async fn auth_logout(app: AppHandle, state: State<'_, AppState>) -> R
         handle.abort();
     }
     *state.active_thread_id.lock().await = None;
+    state.media_vault.read().await.set_active_thread(None);
     let prev_sess_opt = {
         let mut sess = state.session.lock().await;
         let prev = if sess.is_authenticated() {
@@ -907,7 +908,15 @@ pub(crate) async fn thread_set_active(
     state: State<'_, AppState>,
     thread_id: Option<String>,
 ) -> Result<(), String> {
-    *state.active_thread_id.lock().await = thread_id;
+    let normalized = thread_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    *state.active_thread_id.lock().await = normalized.clone();
+    state
+        .media_vault
+        .read()
+        .await
+        .set_active_thread(normalized.as_deref());
     Ok(())
 }
 
@@ -998,6 +1007,7 @@ pub(crate) async fn thread_mark_unread(
         let mut active = state.active_thread_id.lock().await;
         if active.as_deref() == Some(thread_id.as_str()) {
             *active = None;
+            state.media_vault.read().await.set_active_thread(None);
         }
     }
     let kind = {
@@ -1359,6 +1369,7 @@ pub(crate) async fn thread_delete_history(
         let mut active = state.active_thread_id.lock().await;
         if active.as_deref() == Some(tid.as_str()) {
             *active = None;
+            state.media_vault.read().await.set_active_thread(None);
         }
     }
     let _ = app.emit(
