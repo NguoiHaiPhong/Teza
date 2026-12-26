@@ -23,6 +23,7 @@ mod scheduler;
 mod screen_shake;
 mod screenshot;
 mod taskbar_badge;
+mod tts;
 mod webapp_accounts;
 mod webview_memory;
 #[cfg(test)]
@@ -191,6 +192,7 @@ pub fn run() {
         recent_local_mark_read: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
     let internet_p2p = Arc::new(internet_p2p::InternetP2pManager::new(&paths.root));
+    let tts_mgr = Arc::new(tts::TtsManager::new(paths.root.clone()));
     let state = AppState {
         paths,
         account,
@@ -205,6 +207,7 @@ pub fn run() {
         capture_overlay: capture_overlay::CaptureOverlayController::new(),
         media_viewer: media_viewer::MediaViewerController::new(),
         local_ocr: Arc::new(local_ocr::LocalOcrManager::new()),
+        tts: tts_mgr,
         webapp_op_lock: Arc::new(Mutex::new(())),
         webapp_epoch: Arc::new(AtomicU64::new(0)),
         webapp_base_urls: Arc::new(Mutex::new(HashMap::new())),
@@ -421,6 +424,7 @@ pub fn run() {
             commands::call::call_get_state,
             commands::call::call_list_devices,
             commands::call::call_set_devices,
+            commands::call::call_reconnect_audio,
             commands::call::call_test_audio,
             commands::call::call_start_voice,
             commands::call::call_start_video,
@@ -587,6 +591,17 @@ pub fn run() {
             commands::ai::ai_list_tool_audit_logs,
             commands::ai::ai_mcp_status,
             commands::ai::ai_pick_allowed_root_dir,
+            commands::tts::tts_get_config,
+            commands::tts::tts_update_config,
+            commands::tts::tts_get_status,
+            commands::tts::tts_list_voices,
+            commands::tts::tts_download_runtime,
+            commands::tts::tts_cancel_download,
+            commands::tts::tts_delete_runtime,
+            commands::tts::tts_pick_local_dir,
+            commands::tts::tts_test_server,
+            commands::tts::tts_speak_stream,
+            commands::tts::tts_cancel_speak,
             commands::chat::schedule_list,
             commands::chat::schedule_create,
             commands::chat::schedule_create_batch,
@@ -743,6 +758,61 @@ pub fn run() {
                             let _ = app_emit.emit("teza://local-ocr-progress", &progress);
                         })
                         .await;
+                });
+            }
+            {
+                // Smart Idle Prefetch for VieNeu Q8 TTS runtime pack:
+                // Waits 65s after boot, verifies healthy unmetered network, no active call,
+                // >= 2.5 GB free disk space, and auto-throttles background transfer.
+                let app_tts = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(65)).await;
+                    let Some(st) = app_tts.try_state::<AppState>() else {
+                        return;
+                    };
+                    let cfg = st.tts.get_config().await;
+                    let managed_installed = tts::is_managed_vieneu_installed(&st.paths.root);
+                    let net = zalo_core::network_health::global_network_health().snapshot();
+                    let in_call = st
+                        .call_mgr
+                        .get_state(true, false, &st.store)
+                        .await
+                        .phase
+                        != teza_call::CallPhase::Idle;
+                    let managed_dir = tts::managed_vieneu_dir(&st.paths.root);
+                    let eligible = tts::evaluate_prefetch_eligibility(
+                        &tts::PrefetchEligibilityInput {
+                            config: &cfg,
+                            managed_installed,
+                            network: &net,
+                            metered_network: tts::is_metered_network(),
+                            in_active_call: in_call,
+                            disk_free_bytes: tts::disk_free_bytes(&managed_dir),
+                        },
+                    );
+                    if eligible.is_ok() {
+                        let relay_cfg = st.relay_cfg.lock().await.clone();
+                        let app_emit = app_tts.clone();
+                        let _ = st
+                            .tts
+                            .ensure_downloaded(&relay_cfg, true, move |progress| {
+                                let _ = app_emit.emit("teza://tts-download-progress", &progress);
+                            })
+                            .await;
+                    }
+                });
+            }
+            {
+                let app_tts_sweep = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(45));
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        if let Some(st) = app_tts_sweep.try_state::<AppState>() {
+                            st.tts.sweep_idle_worker().await;
+                        }
+                    }
                 });
             }
             tauri::async_runtime::spawn(async move {

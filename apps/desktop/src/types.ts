@@ -2361,3 +2361,101 @@ export interface P2pDownloadProgressDto {
   cancelled: boolean;
   error_message: string | null;
 }
+
+export type TtsSource = "vieneu_auto" | "vieneu_local" | "openai_server" | "system";
+export type TtsNotifyScope = "all" | "direct_only" | "mentions_and_urgent" | "selected_folders";
+export type TtsProsody = "auto" | "expressive" | "off";
+
+export interface TtsConfigDto {
+  source: TtsSource;
+  auto_prefetch: boolean;
+  prefetch_opted_out: boolean;
+  local_dir: string;
+  server_url: string;
+  has_server_api_key: boolean;
+  voice: string;
+  speed: number;
+  prosody: TtsProsody;
+  volume: number;
+  fallback_to_system: boolean;
+  notify_read_enabled: boolean;
+  notify_read_scope: TtsNotifyScope;
+  notify_read_folder_ids: string[];
+  notify_read_max_chars: number;
+  ai_auto_read_replies: boolean;
+  ai_allow_speak_tool: boolean;
+}
+
+export interface TtsConfigUpdateDto {
+  source?: TtsSource;
+  auto_prefetch?: boolean;
+  prefetch_opted_out?: boolean;
+  local_dir?: string;
+  server_url?: string;
+  server_api_key?: string;
+  clear_server_api_key?: boolean;
+  voice?: string;
+  speed?: number;
+  prosody?: TtsProsody;
+  volume?: number;
+  fallback_to_system?: boolean;
+  notify_read_enabled?: boolean;
+  notify_read_scope?: TtsNotifyScope;
+  notify_read_folder_ids?: string[];
+  notify_read_max_chars?: number;
+  ai_auto_read_replies?: boolean;
+  ai_allow_speak_tool?: boolean;
+}
+
+export interface TtsVoiceInfoDto {
+  id: string;
+  name: string;
+  gender: string;
+  region: string;
+  style: string;
+  featured: number | null;
+  description: string;
+}
+
+export interface TtsStatusDto {
+  managed_installed: boolean;
+  managed_dir: string;
+  managed_bytes: number;
+  total_pack_bytes: number;
+  partial_bytes: number;
+  downloading: boolean;
+  download_throttled: boolean;
+  local_dir_ready: boolean;
+  local_dir_error: string | null;
+  effective_engine: "vieneu_managed" | "vieneu_local" | "openai_server" | "system" | "unavailable" | string;
+  worker_running: boolean;
+  metered_network: boolean;
+  disk_free_bytes: number | null;
+  last_error: string | null;
+}
+
+export interface TtsDownloadProgressDto {
+  stage: "downloading" | "verifying" | "extracting" | "ready" | "paused" | "error" | string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  bytes_per_sec: number;
+  throttled: boolean;
+  error: string | null;
+}
+
+export interface TtsStreamEventDto {
+  request_id: string;
+  kind: "loading" | "audio" | "done" | "error" | string;
+  sample_rate: number;
+  pcm_b64: string | null;
+  engine: string;
+  error: string | null;
+}
+
+export interface TtsServerTestResultDto {
+  ok: boolean;
+  message: string;
+  voices_count: number | null;
+  latency_ms: number;
+}

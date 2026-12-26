@@ -322,6 +322,11 @@ const TOOL_LABELS: Readonly<Record<string, Record<UiLanguage, string>>> = {
     en: "Draft message",
     ko: "메시지 초안 작성",
   },
+  speak_aloud: {
+    vi: "Đọc thông báo bằng giọng nói",
+    en: "Read aloud with voice",
+    ko: "음성으로 읽어주기",
+  },
 
   send_message: {
     vi: "Gửi tin nhắn",

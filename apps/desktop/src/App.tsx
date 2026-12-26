@@ -136,6 +136,15 @@ import { buildOptimisticQuoteRef } from "./utils/quoteDisplay";
 import { getQuickMessageImageUrl } from "./utils/quickMessages";
 import { formatTtlLabel } from "./utils/ttl";
 import { playMessageSound, showDesktopNotification } from "./utils/notify";
+import { ttsPlayer } from "./utils/ttsPlayer";
+import {
+  evaluateNotificationBurst,
+  formatNotificationForSpeech,
+  sanitizeTextForSpeech,
+  shouldSpeakIncomingNotification,
+  type BurstTrackerEntry,
+} from "./utils/ttsText";
+import { TtsSpeakingPill } from "./components/TtsSpeakingPill";
 import {
   isExplicitPointerClick,
   isPrimaryMouseDown,
@@ -276,6 +285,7 @@ import {
   shouldCaptureLocalVideo,
   shouldPlayIncomingRingtone,
   shouldPlayOutgoingRingback,
+  shouldPreviewLocalVideo,
   shouldShowVideoOverlay,
   type IncomingCallDismissState,
 } from "./utils/callState";
@@ -534,6 +544,7 @@ import type {
   ThreadDto,
   ThreadMemberDto,
   TranslateConfigSummary,
+  TtsConfigDto,
   TypingEventDto,
   UploadProgressEntry,
   UserProfileDto,
@@ -1427,7 +1438,11 @@ export default function App({
   const [callDevices, setCallDevices] = useState<CallDevicesDto | null>(null);
   const [callDevicesLoading, setCallDevicesLoading] = useState(false);
   const [callActionBusy, setCallActionBusy] = useState(false);
+  const [callMuteBusy, setCallMuteBusy] = useState(false);
+  const [callCameraBusy, setCallCameraBusy] = useState(false);
   const [callHangupBusy, setCallHangupBusy] = useState(false);
+  const [videoSystemPipActive, setVideoSystemPipActive] = useState(false);
+  const endedCallIdsRef = useRef<Set<number>>(new Set());
   const [activeCallDevicesOpen, setActiveCallDevicesOpen] = useState(false);
   const [incomingCallDismiss, setIncomingCallDismiss] =
     useState<IncomingCallDismissState | null>(null);
@@ -1620,6 +1635,11 @@ export default function App({
   const recentThreadPagesRef = useRef<Map<string, CachedThreadPage>>(new Map());
   const translationsRef = useRef(translationsByMsg);
   const translateCfgRef = useRef<TranslateConfigSummary | null>(translateCfg);
+  const ttsConfigRef = useRef<TtsConfigDto | null>(null);
+  const ttsBurstTrackerRef = useRef<Map<string, BurstTrackerEntry>>(new Map());
+  const uiLangRef = useRef(lang);
+  uiLangRef.current = lang;
+  const isInActiveCallRef = useRef(false);
   const threadAutoTranslateRef = useRef<Record<string, string>>(threadAutoTranslate);
   const translationCacheRef = useRef<Map<string, MessageTranslationState>>(new Map());
   const inFlightTranslateRef = useRef<Set<string>>(new Set());
@@ -2922,6 +2942,45 @@ export default function App({
   }, [leaveWebApps]);
 
   const isInActiveCall = callState.phase !== "idle";
+  isInActiveCallRef.current = isInActiveCall;
+  useEffect(() => {
+    ttsPlayer.setInActiveCall(isInActiveCall);
+  }, [isInActiveCall]);
+
+  useEffect(() => {
+    if (isPopoutMode) return;
+    let alive = true;
+    void bridge
+      .ttsGetConfig()
+      .then((cfg) => {
+        if (!alive) return;
+        ttsConfigRef.current = cfg;
+        ttsPlayer.setCachedConfig(cfg);
+      })
+      .catch(() => undefined);
+    let unlistenAiSpeak: (() => void) | null = null;
+    void bridge
+      .onTtsAiSpeak((payload) => {
+        if (!alive || isLockedRef.current) return;
+        const clean = sanitizeTextForSpeech(payload.text || "", 1200, uiLangRef.current);
+        if (!clean) return;
+        ttsPlayer.enqueue({
+          text: clean,
+          label: "Teza AI",
+          voice: payload.voice || undefined,
+          speed: payload.speed ?? undefined,
+          priority: "high",
+        });
+      })
+      .then((fn) => {
+        if (!alive) fn();
+        else unlistenAiSpeak = fn;
+      });
+    return () => {
+      alive = false;
+      unlistenAiSpeak?.();
+    };
+  }, [isPopoutMode]);
   useEffect(() => {
     if (
       isPopoutMode ||
@@ -3250,6 +3309,55 @@ export default function App({
     setLocalVideoStream(null);
   }, []);
 
+  const exitDocumentPictureInPictureSafely = useCallback(() => {
+    setVideoSystemPipActive(false);
+    if (typeof document !== "undefined" && document.pictureInPictureElement) {
+      void document.exitPictureInPicture().catch(() => undefined);
+    }
+  }, []);
+
+  const recordEndedCallId = useCallback((callId: number | null | undefined) => {
+    if (!callId || callId <= 0) return;
+    const set = endedCallIdsRef.current;
+    set.add(callId);
+    if (set.size > 64) {
+      const first = set.values().next().value;
+      if (typeof first === "number") {
+        set.delete(first);
+      }
+    }
+  }, []);
+
+  const applyCallStateFromInvoke = useCallback((next: CallStateDto) => {
+    if (next.active && endedCallIdsRef.current.has(next.active.call_id)) {
+      return;
+    }
+    setCallState(next);
+  }, []);
+
+  const handleExpandVideoFromCard = useCallback(() => {
+    setVideoOverlayMode((prev) => (prev === "floating" ? "expanded" : "floating"));
+    const renderer = remoteVideoRendererRef.current;
+    if (renderer) {
+      const repainted = renderer.repaintCachedFrame();
+      if (!repainted && !renderer.hasRenderedFrame()) {
+        renderer.requestKeyframe();
+      }
+    }
+  }, []);
+
+  const handleReconnectCallAudio = useCallback(async () => {
+    setCallDevicesLoading(true);
+    try {
+      const next = await bridge.callReconnectAudio();
+      setCallDevices(next);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setCallDevicesLoading(false);
+    }
+  }, [showError]);
+
   const startLocalCameraForCall = useCallback(
     async (callId: number, deviceId: string | null) => {
       const seq = ++cameraStartSeqRef.current;
@@ -3267,10 +3375,8 @@ export default function App({
           const cur = activeCallRef.current;
           if (
             !cur ||
-            cur.call_type !== "DirectVideo" ||
-            cur.phase !== "connected" ||
             cur.call_id !== callId ||
-            !cur.cam_enabled
+            !shouldCaptureLocalVideo(cur, effectiveLockedRef.current)
           ) {
             return;
           }
@@ -3316,7 +3422,7 @@ export default function App({
             ) {
               void bridge
                 .callSetCamera(false)
-                .then(setCallState)
+                .then(applyCallStateFromInvoke)
                 .catch(() => undefined)
                 .finally(() => {
                   if (
@@ -3401,7 +3507,7 @@ export default function App({
         ) {
           void bridge
             .callSetCamera(false)
-            .then(setCallState)
+            .then(applyCallStateFromInvoke)
             .catch(() => undefined)
             .finally(() => {
               if (
@@ -3419,7 +3525,7 @@ export default function App({
       }
       return status;
     },
-    [showCallNotice],
+    [applyCallStateFromInvoke, showCallNotice],
   );
 
   const handleSelectCallDevices = useCallback(
@@ -3446,14 +3552,14 @@ export default function App({
       setCallNotice(null);
       try {
         const next = await bridge.callStartVoice(partnerId, partnerName);
-        setCallState(next);
+        applyCallStateFromInvoke(next);
       } catch (err) {
         showError(err);
       } finally {
         setCallActionBusy(false);
       }
     },
-    [callActionBusy, showError],
+    [applyCallStateFromInvoke, callActionBusy, showError],
   );
 
   const handleStartVideoCall = useCallback(
@@ -3464,14 +3570,14 @@ export default function App({
       setVideoOverlayMode("expanded");
       try {
         const next = await bridge.callStartVideo(partnerId, partnerName);
-        setCallState(next);
+        applyCallStateFromInvoke(next);
       } catch (err) {
         showError(err);
       } finally {
         setCallActionBusy(false);
       }
     },
-    [callActionBusy, showError],
+    [applyCallStateFromInvoke, callActionBusy, showError],
   );
 
   const handleAnswerCall = useCallback(
@@ -3481,20 +3587,22 @@ export default function App({
       setVideoOverlayMode("expanded");
       try {
         const next = await bridge.callAnswer(callId);
-        setCallState(next);
+        applyCallStateFromInvoke(next);
       } catch (err) {
         showError(err);
       } finally {
         setCallActionBusy(false);
       }
     },
-    [callActionBusy, showError],
+    [applyCallStateFromInvoke, callActionBusy, showError],
   );
 
   const handleDeclineCall = useCallback(
     async (callId: number) => {
       if (callActionBusy) return;
       setCallActionBusy(true);
+      recordEndedCallId(callId);
+      exitDocumentPictureInPictureSafely();
       try {
         const next = await bridge.callDecline(callId);
         setCallState(next);
@@ -3509,47 +3617,69 @@ export default function App({
         setCallActionBusy(false);
       }
     },
-    [callActionBusy, showError, stopLocalCameraEncoder],
+    [
+      callActionBusy,
+      exitDocumentPictureInPictureSafely,
+      recordEndedCallId,
+      showError,
+      stopLocalCameraEncoder,
+    ],
   );
 
   const handleHangupCall = useCallback(async () => {
     if (callHangupBusy) return;
     setCallHangupBusy(true);
+    const activeId = activeCallRef.current?.call_id ?? null;
+    recordEndedCallId(activeId);
+    exitDocumentPictureInPictureSafely();
     stopLocalCameraEncoder(true);
+    remoteVideoRendererRef.current?.reset();
+    setCallTelemetry(null);
+    setHasRemoteVideoFrame(false);
+    setRemoteVideoDims(null);
+    setCallState((prev) => ({
+      ...prev,
+      phase: "idle",
+      active: null,
+    }));
     try {
       const next = await bridge.callHangup();
-      setCallState(next);
-      if (next.phase === "idle") {
-        setCallTelemetry(null);
-        remoteVideoRendererRef.current?.reset();
+      if (next.phase === "idle" || !next.active || next.active.call_id !== activeId) {
+        setCallState(next);
       }
     } catch (err) {
       showError(err);
     } finally {
       setCallHangupBusy(false);
     }
-  }, [callHangupBusy, showError, stopLocalCameraEncoder]);
+  }, [
+    callHangupBusy,
+    exitDocumentPictureInPictureSafely,
+    recordEndedCallId,
+    showError,
+    stopLocalCameraEncoder,
+  ]);
 
   const handleToggleCallMute = useCallback(
     async (nextMuted: boolean) => {
-      if (callActionBusy) return;
-      setCallActionBusy(true);
+      if (callMuteBusy) return;
+      setCallMuteBusy(true);
       try {
         const next = await bridge.callSetMute(nextMuted);
-        setCallState(next);
+        applyCallStateFromInvoke(next);
       } catch (err) {
         showError(err);
       } finally {
-        setCallActionBusy(false);
+        setCallMuteBusy(false);
       }
     },
-    [callActionBusy, showError],
+    [applyCallStateFromInvoke, callMuteBusy, showError],
   );
 
   const handleToggleCallCamera = useCallback(
     async (nextEnabled: boolean) => {
-      if (callActionBusy) return;
-      setCallActionBusy(true);
+      if (callCameraBusy) return;
+      setCallCameraBusy(true);
       try {
         const next = await bridge.callSetCamera(nextEnabled);
         if (!nextEnabled && (!next.active || !next.active.cam_enabled)) {
@@ -3557,11 +3687,12 @@ export default function App({
           setLocalCameraStatus("off");
           setLocalCameraError(null);
         }
-        setCallState(next);
+        applyCallStateFromInvoke(next);
         if (
           nextEnabled &&
           next.active &&
-          shouldCaptureLocalVideo(next.active) &&
+          !endedCallIdsRef.current.has(next.active.call_id) &&
+          shouldPreviewLocalVideo(next.active, effectiveLockedRef.current) &&
           encoderRunningCallIdRef.current !== next.active.call_id
         ) {
           void startLocalCameraForCall(next.active.call_id, selectedCameraIdRef.current);
@@ -3569,10 +3700,16 @@ export default function App({
       } catch (err) {
         showError(err);
       } finally {
-        setCallActionBusy(false);
+        setCallCameraBusy(false);
       }
     },
-    [callActionBusy, showError, startLocalCameraForCall, stopLocalCameraEncoder],
+    [
+      applyCallStateFromInvoke,
+      callCameraBusy,
+      showError,
+      startLocalCameraForCall,
+      stopLocalCameraEncoder,
+    ],
   );
 
   const snapScrollToBottom = useCallback(() => {
@@ -4093,6 +4230,17 @@ export default function App({
         if (aiSendSeqRef.current !== turnSeq) return;
         void refreshAiSessions().catch(() => undefined);
         aiStreamStore.setStreamingText("");
+        if (ttsConfigRef.current?.ai_auto_read_replies && !isLockedRef.current) {
+          const spoken = sanitizeTextForSpeech(reply.content || "", 2400, uiLangRef.current);
+          if (spoken) {
+            ttsPlayer.enqueue({
+              text: spoken,
+              label: "Teza AI",
+              sourceKey: `ai-msg:${reply.id}`,
+              priority: "high",
+            });
+          }
+        }
         const isAiHidden =
           !aiChatOpenRef.current || hasActiveWebAppRef.current || webAppHubOpenRef.current;
         if (isAiHidden) {
@@ -4842,13 +4990,26 @@ export default function App({
     setRemoteVideoDims(null);
     setVideoOverlayMode("expanded");
     if (activeVideoCallId === null) {
+      exitDocumentPictureInPictureSafely();
       stopLocalCameraEncoder(true);
       setLocalCameraStatus("idle");
       setLocalCameraError(null);
     } else {
       refreshCameraDevices();
     }
-  }, [activeVideoCallId, refreshCameraDevices, stopLocalCameraEncoder]);
+  }, [
+    activeVideoCallId,
+    exitDocumentPictureInPictureSafely,
+    refreshCameraDevices,
+    stopLocalCameraEncoder,
+  ]);
+
+  useEffect(() => {
+    const paused = Boolean(
+      hasActiveVideoCall && videoOverlayMode === "minimized" && !videoSystemPipActive,
+    );
+    remoteVideoRendererRef.current?.setPaused(paused);
+  }, [hasActiveVideoCall, videoOverlayMode, videoSystemPipActive]);
 
   useEffect(() => {
     const active = callState.active;
@@ -4860,7 +5021,7 @@ export default function App({
 
   useEffect(() => {
     const active = callState.active;
-    if (shouldCaptureLocalVideo(active, effectiveLocked) && active) {
+    if (shouldPreviewLocalVideo(active, effectiveLocked) && active) {
       if (
         encoderRunningCallIdRef.current !== active.call_id ||
         encoderRunningDeviceIdRef.current !== selectedCameraId
@@ -5164,6 +5325,15 @@ export default function App({
     },
     [threadAutoTranslate, translateCode, translateBatchMessages, showError, t],
   );
+
+  const handleSpeakMessage = useCallback((msg: MessageDto) => {
+    const clean = sanitizeTextForSpeech(msg.text || "", 2400, uiLangRef.current);
+    if (!clean) return;
+    ttsPlayer.toggleSource(`msg:${msg.msg_id}`, {
+      text: clean,
+      label: msg.sender_name || "Teza",
+    });
+  }, []);
 
   const handleToggleThreadTranslate = useCallback(() => {
     if (!selectedId) return;
@@ -6673,6 +6843,54 @@ export default function App({
                 duration_ms: prefs.durationSec * 1000,
               });
             }
+            const ttsCfg = ttsConfigRef.current;
+            if (
+              ttsCfg &&
+              shouldSpeakIncomingNotification({
+                ttsConfig: ttsCfg,
+                msg,
+                thread: matchedThread,
+                folders: customFoldersRef.current,
+                isActiveThread: !aiChatOpenRef.current && msg.thread_id === selectedIdRef.current,
+                windowFocused: document.hasFocus() && document.visibilityState === "visible",
+                isInActiveCall: isInActiveCallRef.current,
+                locked,
+                myUid: myProfileRef.current?.uid ?? "",
+                myName: myProfileRef.current?.display_name ?? "",
+              })
+            ) {
+              const burst = evaluateNotificationBurst(
+                ttsBurstTrackerRef.current,
+                msg.thread_id,
+                matchedThread?.title || msg.sender_name || "",
+                Date.now(),
+                4500,
+                uiLangRef.current,
+              );
+              if (burst.mode === "speak_summary") {
+                ttsPlayer.enqueue({
+                  text: burst.text,
+                  label: matchedThread?.title || "Teza",
+                  priority: "normal",
+                });
+              } else if (burst.mode === "speak_single") {
+                const spoken = formatNotificationForSpeech({
+                  msg,
+                  thread: matchedThread,
+                  previewMode: prefs.previewMode,
+                  locked,
+                  maxChars: ttsCfg.notify_read_max_chars,
+                  lang: uiLangRef.current,
+                });
+                if (spoken) {
+                  ttsPlayer.enqueue({
+                    text: spoken,
+                    label: matchedThread?.title || msg.sender_name || "Teza",
+                    priority: "normal",
+                  });
+                }
+              }
+            }
           }
         }),
         listen<MessageDto>("core://message-updated", (ev) => {
@@ -7011,6 +7229,12 @@ export default function App({
           setNetworkHealthState(ev.payload);
         }),
         listen<CallStateDto>("core://call-availability", (ev) => {
+          if (ev.payload.active && endedCallIdsRef.current.has(ev.payload.active.call_id)) {
+            return;
+          }
+          if (ev.payload.phase === "idle") {
+            exitDocumentPictureInPictureSafely();
+          }
           setCallState(ev.payload);
           if (ev.payload.phase !== "connected") {
             setCallTelemetry(null);
@@ -7018,18 +7242,29 @@ export default function App({
         }),
         listen<CallEventEnvelopeDto>("core://call-event", (ev) => {
           const { event, state } = ev.payload;
+          if (event.type === "call_ended") {
+            recordEndedCallId(event.call_id);
+            exitDocumentPictureInPictureSafely();
+          } else if (state.phase === "idle") {
+            exitDocumentPictureInPictureSafely();
+          } else if (state.active && endedCallIdsRef.current.has(state.active.call_id)) {
+            return;
+          }
           setCallState(state);
           if (state.phase !== "connected") {
             setCallTelemetry(null);
           }
           if (event.type === "connected") {
             playCallCueTone("connect", notifyPrefsRef.current.sound);
+            localCameraEncoderRef.current?.requestKeyframe();
           } else if (event.type === "media_warning") {
             showCallNotice(event.message, "warn");
           } else if (event.type === "signaling_warning") {
             showCallNotice(event.message, "error");
           } else if (event.type === "call_ended") {
             setCallTelemetry(null);
+            setHasRemoteVideoFrame(false);
+            setRemoteVideoDims(null);
             stopLocalCameraEncoder(true);
             remoteVideoRendererRef.current?.reset();
             playCallCueTone("end", notifyPrefsRef.current.sound);
@@ -16575,15 +16810,275 @@ export default function App({
 
   const webAppInlineTopActive = Boolean(activeWebApp && !webappSuspended);
 
+  const threadSidebarVisibleForCall = Boolean(
+    !isPopoutMode &&
+      !activeWebApp &&
+      !miniAppFullVisible &&
+      !webAppHubOpen &&
+      !contactsOpen &&
+      (layout.mode !== "single" || mobilePane !== "chat"),
+  );
+
+  const hasNonIncomingActiveCall = Boolean(
+    authed &&
+      !isLocked &&
+      callState.active &&
+      callState.phase !== "idle" &&
+      callState.phase !== "incoming_ringing",
+  );
+
+  const isVideoOverlayCurrentlyVisible = Boolean(
+    showVideoOverlay && videoOverlayMode !== "minimized",
+  );
+
+  const activeCallThread = useMemo(() => {
+    const partnerId = callState.active?.partner_id;
+    if (!partnerId) return null;
+    return threads.find((th) => th.id === partnerId) ?? null;
+  }, [callState.active?.partner_id, threads]);
+
+  const sidebarPinnedCallCard = useMemo(() => {
+    if (!threadSidebarVisibleForCall || !callState.active) return null;
+    const sidebarVariant = layout.mode === "compact" ? "sidebar-compact" : "sidebar";
+    const resolvedDisplayTitle = activeCallThread
+      ? formatDisplayNameWithOriginal(
+          activeCallThread.title,
+          activeCallThread.alias,
+          activeCallThread.original_name,
+        ).primary || activeCallThread.title
+      : undefined;
+    const resolvedAvatarUrl = activeCallThread?.avatar || undefined;
+    const isSelectedThread = Boolean(
+      !aiChatOpen &&
+        !contactsOpen &&
+        selectedId === callState.active.partner_id,
+    );
+    const unreadCount = activeCallThread?.is_hidden
+      ? 0
+      : (activeCallThread?.unread_count ?? 0);
+    const threadMuted = activeCallThread
+      ? isThreadCurrentlyMuted(activeCallThread, muteTickNow)
+      : false;
+    const handleCardContextMenu =
+      activeCallThread && !activeCallThread.is_hidden
+        ? (e: React.MouseEvent) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setFolderMenu(null);
+            setThreadMenu({ thread: activeCallThread, x: e.clientX, y: e.clientY });
+          }
+        : undefined;
+    if (incomingCallBarVisible) {
+      return (
+        <Suspense fallback={null}>
+          <IncomingCallModal
+            mode="minimized"
+            variant={sidebarVariant}
+            active={callState.active}
+            devices={callDevices}
+            devicesLoading={callDevicesLoading}
+            busy={callActionBusy}
+            ringMuted
+            displayTitle={resolvedDisplayTitle}
+            avatarUrl={resolvedAvatarUrl}
+            isSelectedThread={isSelectedThread}
+            unreadCount={unreadCount}
+            threadMuted={threadMuted}
+            onContextMenu={handleCardContextMenu}
+            onAnswer={(cid) => void handleAnswerCall(cid)}
+            onDecline={(cid) => void handleDeclineCall(cid)}
+            onMinimize={handleMinimizeIncomingCall}
+            onExpand={handleExpandIncomingCall}
+            onHideBar={handleHideIncomingCallBar}
+            onMuteRingtone={handleMuteIncomingRingtone}
+            onSelectThread={(partnerId) => openThreadById(partnerId)}
+            onRefreshDevices={refreshCallDevices}
+            onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
+          />
+        </Suspense>
+      );
+    }
+    if (hasNonIncomingActiveCall) {
+      return (
+        <Suspense fallback={null}>
+          <ActiveCallBar
+            variant={sidebarVariant}
+            videoOverlayVisible={isVideoOverlayCurrentlyVisible}
+            active={callState.active}
+            telemetry={callTelemetry}
+            devices={callDevices}
+            devicesLoading={callDevicesLoading}
+            cameraDevices={cameraDevices}
+            selectedCameraId={selectedCameraId}
+            busy={callActionBusy}
+            muteBusy={callMuteBusy}
+            cameraBusy={callCameraBusy}
+            hangupBusy={callHangupBusy}
+            localCameraStatus={localCameraStatus}
+            displayTitle={resolvedDisplayTitle}
+            avatarUrl={resolvedAvatarUrl}
+            isSelectedThread={isSelectedThread}
+            unreadCount={unreadCount}
+            threadMuted={threadMuted}
+            onContextMenu={handleCardContextMenu}
+            onToggleMute={(nextMuted) => void handleToggleCallMute(nextMuted)}
+            onToggleCamera={(nextEnabled) => void handleToggleCallCamera(nextEnabled)}
+            onExpandVideo={handleExpandVideoFromCard}
+            onCollapseVideo={() => setVideoOverlayMode("minimized")}
+            onReconnectAudio={() => void handleReconnectCallAudio()}
+            onHangup={() => void handleHangupCall()}
+            onSelectThread={(partnerId) => openThreadById(partnerId)}
+            onRefreshDevices={refreshCallDevices}
+            onRefreshCameras={refreshCameraDevices}
+            onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
+            onSelectCamera={handleSelectCameraDevice}
+            onDevicesPopoverChange={setActiveCallDevicesOpen}
+          />
+        </Suspense>
+      );
+    }
+    return null;
+  }, [
+    threadSidebarVisibleForCall,
+    layout.mode,
+    callState.active,
+    activeCallThread,
+    aiChatOpen,
+    contactsOpen,
+    selectedId,
+    muteTickNow,
+    incomingCallBarVisible,
+    hasNonIncomingActiveCall,
+    isVideoOverlayCurrentlyVisible,
+    callTelemetry,
+    callDevices,
+    callDevicesLoading,
+    cameraDevices,
+    selectedCameraId,
+    callActionBusy,
+    callMuteBusy,
+    callCameraBusy,
+    callHangupBusy,
+    localCameraStatus,
+    handleAnswerCall,
+    handleDeclineCall,
+    handleMinimizeIncomingCall,
+    handleExpandIncomingCall,
+    handleHideIncomingCallBar,
+    handleMuteIncomingRingtone,
+    handleToggleCallMute,
+    handleToggleCallCamera,
+    handleExpandVideoFromCard,
+    handleReconnectCallAudio,
+    handleHangupCall,
+    openThreadById,
+    refreshCallDevices,
+    refreshCameraDevices,
+    handleSelectCallDevices,
+    handleSelectCameraDevice,
+  ]);
+
+  const fallbackInlineCallBar = useMemo(() => {
+    if (threadSidebarVisibleForCall || webAppInlineTopActive || !callState.active) return null;
+    if (incomingCallBarVisible) {
+      return (
+        <Suspense fallback={null}>
+          <IncomingCallModal
+            inline
+            variant="inline"
+            mode="minimized"
+            active={callState.active}
+            devices={callDevices}
+            devicesLoading={callDevicesLoading}
+            busy={callActionBusy}
+            ringMuted
+            onAnswer={(cid) => void handleAnswerCall(cid)}
+            onDecline={(cid) => void handleDeclineCall(cid)}
+            onMinimize={handleMinimizeIncomingCall}
+            onExpand={handleExpandIncomingCall}
+            onHideBar={handleHideIncomingCallBar}
+            onMuteRingtone={handleMuteIncomingRingtone}
+            onSelectThread={(partnerId) => openThreadById(partnerId)}
+            onRefreshDevices={refreshCallDevices}
+            onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
+          />
+        </Suspense>
+      );
+    }
+    if (hasNonIncomingActiveCall && !isVideoOverlayCurrentlyVisible) {
+      return (
+        <Suspense fallback={null}>
+          <ActiveCallBar
+            inline
+            variant="inline"
+            videoOverlayVisible={isVideoOverlayCurrentlyVisible}
+            active={callState.active}
+            telemetry={callTelemetry}
+            devices={callDevices}
+            devicesLoading={callDevicesLoading}
+            cameraDevices={cameraDevices}
+            selectedCameraId={selectedCameraId}
+            busy={callActionBusy}
+            muteBusy={callMuteBusy}
+            cameraBusy={callCameraBusy}
+            hangupBusy={callHangupBusy}
+            localCameraStatus={localCameraStatus}
+            onToggleMute={(nextMuted) => void handleToggleCallMute(nextMuted)}
+            onToggleCamera={(nextEnabled) => void handleToggleCallCamera(nextEnabled)}
+            onExpandVideo={handleExpandVideoFromCard}
+            onCollapseVideo={() => setVideoOverlayMode("minimized")}
+            onReconnectAudio={() => void handleReconnectCallAudio()}
+            onHangup={() => void handleHangupCall()}
+            onSelectThread={(partnerId) => openThreadById(partnerId)}
+            onRefreshDevices={refreshCallDevices}
+            onRefreshCameras={refreshCameraDevices}
+            onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
+            onSelectCamera={handleSelectCameraDevice}
+            onDevicesPopoverChange={setActiveCallDevicesOpen}
+          />
+        </Suspense>
+      );
+    }
+    return null;
+  }, [
+    threadSidebarVisibleForCall,
+    webAppInlineTopActive,
+    callState.active,
+    incomingCallBarVisible,
+    hasNonIncomingActiveCall,
+    isVideoOverlayCurrentlyVisible,
+    callTelemetry,
+    callDevices,
+    callDevicesLoading,
+    cameraDevices,
+    selectedCameraId,
+    callActionBusy,
+    callMuteBusy,
+    callCameraBusy,
+    callHangupBusy,
+    localCameraStatus,
+    handleAnswerCall,
+    handleDeclineCall,
+    handleMinimizeIncomingCall,
+    handleExpandIncomingCall,
+    handleHideIncomingCallBar,
+    handleMuteIncomingRingtone,
+    handleToggleCallMute,
+    handleToggleCallCamera,
+    handleExpandVideoFromCard,
+    handleReconnectCallAudio,
+    handleHangupCall,
+    openThreadById,
+    refreshCallDevices,
+    refreshCameraDevices,
+    handleSelectCallDevices,
+    handleSelectCameraDevice,
+  ]);
+
   const webAppTopSlot = useMemo(() => {
     if (!webAppInlineTopActive) return null;
     const showInlineCallBar = Boolean(
-      authed &&
-        !isLocked &&
-        callState.active &&
-        callState.phase !== "idle" &&
-        callState.phase !== "incoming_ringing" &&
-        !(showVideoOverlay && videoOverlayMode !== "minimized"),
+      hasNonIncomingActiveCall && !isVideoOverlayCurrentlyVisible,
     );
     const showInlineIncomingBar = Boolean(incomingCallBarVisible && callState.active);
     const hasInlineToast = Boolean(
@@ -16607,6 +17102,7 @@ export default function App({
           <Suspense fallback={null}>
             <IncomingCallModal
               inline
+              variant="inline"
               mode="minimized"
               active={callState.active}
               devices={callDevices}
@@ -16629,20 +17125,20 @@ export default function App({
           <Suspense fallback={null}>
             <ActiveCallBar
               inline
+              variant="inline"
               active={callState.active}
               telemetry={callTelemetry}
               devices={callDevices}
               devicesLoading={callDevicesLoading}
               busy={callActionBusy}
+              muteBusy={callMuteBusy}
+              cameraBusy={callCameraBusy}
               hangupBusy={callHangupBusy}
               localCameraStatus={localCameraStatus}
               onToggleMute={(nextMuted) => void handleToggleCallMute(nextMuted)}
               onToggleCamera={(nextEnabled) => void handleToggleCallCamera(nextEnabled)}
-              onExpandVideo={() => {
-                setVideoOverlayMode("floating");
-                remoteVideoRendererRef.current?.repaintCachedFrame();
-                remoteVideoRendererRef.current?.requestKeyframe();
-              }}
+              onExpandVideo={handleExpandVideoFromCard}
+              onReconnectAudio={() => void handleReconnectCallAudio()}
               onHangup={() => void handleHangupCall()}
               onSelectThread={(partnerId) => openThreadById(partnerId)}
               onRefreshDevices={refreshCallDevices}
@@ -16768,17 +17264,19 @@ export default function App({
     );
   }, [
     webAppInlineTopActive,
-    authed,
     isLocked,
     callState.active,
-    callState.phase,
+    hasNonIncomingActiveCall,
+    isVideoOverlayCurrentlyVisible,
     incomingCallBarVisible,
-    showVideoOverlay,
-    videoOverlayMode,
     callTelemetry,
     callDevices,
     callDevicesLoading,
+    cameraDevices,
+    selectedCameraId,
     callActionBusy,
+    callMuteBusy,
+    callCameraBusy,
     callHangupBusy,
     localCameraStatus,
     handleAnswerCall,
@@ -16789,10 +17287,14 @@ export default function App({
     handleMuteIncomingRingtone,
     handleToggleCallMute,
     handleToggleCallCamera,
+    handleExpandVideoFromCard,
+    handleReconnectCallAudio,
     handleHangupCall,
     openThreadById,
     refreshCallDevices,
+    refreshCameraDevices,
     handleSelectCallDevices,
+    handleSelectCameraDevice,
     toastError,
     dismissToastError,
     callNotice,
@@ -17009,6 +17511,7 @@ export default function App({
             onOpenMiniAppCard={handleOpenMiniAppFromCard}
             onCreateMeme={handleOpenMeme}
             onTranslate={handleTranslateSingle}
+            onSpeak={handleSpeakMessage}
             onHideTranslation={handleHideTranslation}
             onOpenThread={handleOpenReplyThread}
             onRetrySend={handleRetryFailedMessage}
@@ -17308,6 +17811,11 @@ export default function App({
             closeToTray={closeToTray}
             onCloseToTrayChange={setCloseToTray}
             customFoldersCount={customFolders.length}
+            customFolders={customFolders}
+            onTtsConfigChange={(cfg) => {
+              ttsConfigRef.current = cfg;
+              ttsPlayer.setCachedConfig(cfg);
+            }}
             hiddenBuiltInFolders={hiddenBuiltInFolders}
             onToggleBuiltInFolder={handleToggleBuiltInFolder}
             railDisplayMode={railDisplayMode}
@@ -17836,8 +18344,10 @@ export default function App({
           />
         </Suspense>
       ) : miniAppFullVisible ? (
-        <Suspense fallback={webAppStageFallback}>
-          <MiniAppSidePanel
+        <div className="flex min-w-0 flex-1 flex-col">
+          {fallbackInlineCallBar}
+          <Suspense fallback={webAppStageFallback}>
+            <MiniAppSidePanel
             open
             fullMode
             isLocked={effectiveLocked}
@@ -17878,13 +18388,19 @@ export default function App({
             onPermissionRequired={handleMiniAppPermissionRequired}
             onRpcError={showError}
           />
-        </Suspense>
+          </Suspense>
+        </div>
       ) : webAppHubOpen ? (
         <Suspense fallback={webAppStageFallback}>
           <WebAppHub
             config={webAppsCfg}
             lastActiveId={lastOpenedWebAppId}
-            topSlot={aiBackgroundBanner}
+            topSlot={
+              <>
+                {fallbackInlineCallBar}
+                {aiBackgroundBanner}
+              </>
+            }
             miniApps={miniApps}
             miniAppsLoading={miniAppsLoading}
             activeMiniAppId={activeMiniAppSession?.app_id ?? null}
@@ -17956,8 +18472,10 @@ export default function App({
           />
         </Suspense>
       ) : contactsOpen ? (
-        <Suspense fallback={webAppStageFallback}>
-          <ContactsView
+        <div className="flex min-w-0 flex-1 flex-col">
+          {fallbackInlineCallBar}
+          <Suspense fallback={webAppStageFallback}>
+            <ContactsView
             threads={threads}
             onlineByUid={effectiveOnlineByUid}
             pendingFriendRequestsCount={pendingFriendRequestsCount}
@@ -17987,7 +18505,8 @@ export default function App({
             onRefreshThreads={refreshThreadsSilently}
             onInvitesCountChanged={(count) => setPendingGroupInvitesCount(count)}
           />
-        </Suspense>
+          </Suspense>
+        </div>
       ) : (
         <>
       <ThreadSidebar
@@ -17999,6 +18518,10 @@ export default function App({
         sidebarDragCleanupRef={sidebarDragCleanupRef}
         sidebarListRef={sidebarListRef}
         aiBackgroundBanner={aiBackgroundBanner}
+        pinnedCallCard={sidebarPinnedCallCard}
+        pinnedCallPartnerId={
+          sidebarPinnedCallCard && callState.active ? callState.active.partner_id : null
+        }
         isHiddenListVisible={isHiddenListVisible}
         folder={folder}
         setFolder={setFolder}
@@ -18098,6 +18621,7 @@ export default function App({
           !isPopoutMode && layout.mode === "single" && mobilePane === "list" ? "hidden" : "flex"
         }`}
       >
+        {fallbackInlineCallBar}
         {buzzToast && (
           <div
             className="absolute left-1/2 top-16 z-40 -translate-x-1/2"
@@ -18324,6 +18848,7 @@ export default function App({
               onForward={(target) => setForwardMessages([target])}
               onCreateMeme={handleOpenMeme}
               onTranslate={handleTranslateSingle}
+              onSpeak={handleSpeakMessage}
               onHideTranslation={(msgId) =>
                 setTranslationsByMsg((prev) => {
                   const next = { ...prev };
@@ -21188,14 +21713,18 @@ export default function App({
             hasRemoteVideoFrame={hasRemoteVideoFrame}
             remoteVideoDims={remoteVideoDims}
             busy={callActionBusy}
+            muteBusy={callMuteBusy}
+            cameraBusy={callCameraBusy}
             hangupBusy={callHangupBusy}
             minimized={videoOverlayMode === "minimized"}
             viewMode={videoOverlayMode === "minimized" ? "floating" : videoOverlayMode}
             onViewModeChange={(mode) => setVideoOverlayMode(mode)}
             onCollapseToBar={() => setVideoOverlayMode("minimized")}
+            onSystemPipChange={setVideoSystemPipActive}
             onRemoteCanvasChange={handleRemoteCanvasChange}
             onToggleMute={(nextMuted) => void handleToggleCallMute(nextMuted)}
             onToggleCamera={(nextEnabled) => void handleToggleCallCamera(nextEnabled)}
+            onReconnectAudio={() => void handleReconnectCallAudio()}
             onHangup={() => void handleHangupCall()}
             onMinimize={() => setVideoOverlayMode("floating")}
             onSelectThread={(partnerId) => openThreadById(partnerId)}
@@ -21207,60 +21736,27 @@ export default function App({
         </Suspense>
       )}
 
-      {authed &&
-        !isLocked &&
-        !webAppInlineTopActive &&
-        callState.active &&
-        callState.phase !== "idle" &&
-        callState.phase !== "incoming_ringing" &&
-        !(showVideoOverlay && videoOverlayMode !== "minimized") && (
-          <Suspense fallback={null}>
-            <ActiveCallBar
-              active={callState.active}
-              telemetry={callTelemetry}
-              devices={callDevices}
-              devicesLoading={callDevicesLoading}
-              busy={callActionBusy}
-              hangupBusy={callHangupBusy}
-              localCameraStatus={localCameraStatus}
-              onToggleMute={(nextMuted) => void handleToggleCallMute(nextMuted)}
-              onToggleCamera={(nextEnabled) => void handleToggleCallCamera(nextEnabled)}
-              onExpandVideo={() => {
-                setVideoOverlayMode("floating");
-                remoteVideoRendererRef.current?.repaintCachedFrame();
-                remoteVideoRendererRef.current?.requestKeyframe();
-              }}
-              onHangup={() => void handleHangupCall()}
-              onSelectThread={(partnerId) => openThreadById(partnerId)}
-              onRefreshDevices={refreshCallDevices}
-              onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
-              onDevicesPopoverChange={setActiveCallDevicesOpen}
-            />
-          </Suspense>
-        )}
-
-      {(incomingCallModalOpen || (incomingCallBarVisible && !webAppInlineTopActive)) &&
-        callState.active && (
-          <Suspense fallback={null}>
-            <IncomingCallModal
-              mode={incomingCallModalOpen ? "modal" : "minimized"}
-              active={callState.active}
-              devices={callDevices}
-              devicesLoading={callDevicesLoading}
-              busy={callActionBusy}
-              ringMuted={!incomingRingtoneActive}
-              onAnswer={(cid) => void handleAnswerCall(cid)}
-              onDecline={(cid) => void handleDeclineCall(cid)}
-              onMinimize={handleMinimizeIncomingCall}
-              onExpand={handleExpandIncomingCall}
-              onHideBar={handleHideIncomingCallBar}
-              onMuteRingtone={handleMuteIncomingRingtone}
-              onSelectThread={(partnerId) => openThreadById(partnerId)}
-              onRefreshDevices={refreshCallDevices}
-              onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
-            />
-          </Suspense>
-        )}
+      {incomingCallModalOpen && callState.active && (
+        <Suspense fallback={null}>
+          <IncomingCallModal
+            mode="modal"
+            active={callState.active}
+            devices={callDevices}
+            devicesLoading={callDevicesLoading}
+            busy={callActionBusy}
+            ringMuted={!incomingRingtoneActive}
+            onAnswer={(cid) => void handleAnswerCall(cid)}
+            onDecline={(cid) => void handleDeclineCall(cid)}
+            onMinimize={handleMinimizeIncomingCall}
+            onExpand={handleExpandIncomingCall}
+            onHideBar={handleHideIncomingCallBar}
+            onMuteRingtone={handleMuteIncomingRingtone}
+            onSelectThread={(partnerId) => openThreadById(partnerId)}
+            onRefreshDevices={refreshCallDevices}
+            onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
+          />
+        </Suspense>
+      )}
 
       <AppToastBanners
         isLocked={isLocked}
@@ -21448,6 +21944,8 @@ export default function App({
           />
         </Suspense>
       )}
+
+      <TtsSpeakingPill />
 
       <PasscodeLockScreen
         open={effectiveLocked}

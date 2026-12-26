@@ -235,6 +235,21 @@ export function shouldCaptureLocalVideo(
   );
 }
 
+export function shouldPreviewLocalVideo(
+  active: CallSnapshotDto | null,
+  isLocked = false,
+): boolean {
+  if (!active || isLocked) return false;
+  return (
+    active.call_type === "DirectVideo" &&
+    active.cam_enabled &&
+    (active.phase === "dialing" ||
+      active.phase === "ringing_outgoing" ||
+      active.phase === "connecting" ||
+      active.phase === "connected")
+  );
+}
+
 export function isCameraFailureStatus(status: string): boolean {
   return (
     status === "unavailable" ||

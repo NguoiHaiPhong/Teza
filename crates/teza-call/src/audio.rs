@@ -16,9 +16,9 @@ use crate::rtp::{
     RtpRxStats, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, OPUS_AUDIO_PT,
 };
 use crate::zrtp::{
-    parse_zrtp_init_response, unwrap_relay_media, wrap_relay_audio_rtcp, wrap_relay_audio_rtp,
-    RELAY_INCOMING_VIDEO_RTP, RELAY_WRAP_AUDIO_RTCP, RELAY_WRAP_AUDIO_RTP, RELAY_WRAP_VIDEO_RTCP,
-    RELAY_WRAP_VIDEO_RTP,
+    parse_zrtp_end_packet, parse_zrtp_init_response, unwrap_relay_media, wrap_relay_audio_rtcp,
+    wrap_relay_audio_rtp, RELAY_INCOMING_VIDEO_RTP, RELAY_WRAP_AUDIO_RTCP, RELAY_WRAP_AUDIO_RTP,
+    RELAY_WRAP_VIDEO_RTCP, RELAY_WRAP_VIDEO_RTP,
 };
 
 pub const DEFAULT_OPUS_BITRATE_BPS: i32 = 24_000;
@@ -354,10 +354,70 @@ pub fn list_output_devices() -> CallResult<Vec<AudioDeviceInfo>> {
     })
 }
 
+pub fn resolve_preferred_device_names(
+    devices: &AudioDeviceSelection,
+) -> (Option<String>, Option<String>) {
+    let pref_in = devices.input_device_name.clone();
+    let pref_out = devices.output_device_name.clone();
+    run_on_audio_host_thread(move || {
+        let host = cpal::default_host();
+        let default_in = host
+            .default_input_device()
+            .and_then(|d| d.name().ok())
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
+        let in_candidates: Vec<String> = host
+            .input_devices()
+            .ok()
+            .map(|devs| {
+                devs.filter_map(|d| d.name().ok())
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let chosen_in = pick_preferred_device_name(
+            pref_in.as_deref(),
+            default_in.as_deref(),
+            &in_candidates,
+            false,
+        );
+
+        let default_out = host
+            .default_output_device()
+            .and_then(|d| d.name().ok())
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
+        let out_candidates: Vec<String> = host
+            .output_devices()
+            .ok()
+            .map(|devs| {
+                devs.filter_map(|d| d.name().ok())
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let chosen_out = pick_preferred_device_name(
+            pref_out.as_deref(),
+            default_out.as_deref(),
+            &out_candidates,
+            true,
+        );
+        Ok((chosen_in, chosen_out))
+    })
+    .unwrap_or((None, None))
+}
+
 #[derive(Debug)]
 pub struct AudioControls {
     mic_muted: AtomicBool,
     has_input_device: AtomicBool,
+    pump_only: AtomicBool,
+    input_stream_failed: AtomicBool,
+    input_reopen_requested: AtomicBool,
+    output_stream_failed: AtomicBool,
+    peer_zrtp_ended: AtomicBool,
     mic_gain_percent: AtomicU32,
     mic_level_permille: AtomicU32,
     remote_level_permille: AtomicU32,
@@ -376,6 +436,11 @@ impl Default for AudioControls {
         Self {
             mic_muted: AtomicBool::new(false),
             has_input_device: AtomicBool::new(false),
+            pump_only: AtomicBool::new(false),
+            input_stream_failed: AtomicBool::new(false),
+            input_reopen_requested: AtomicBool::new(false),
+            output_stream_failed: AtomicBool::new(false),
+            peer_zrtp_ended: AtomicBool::new(false),
             mic_gain_percent: AtomicU32::new(100),
             mic_level_permille: AtomicU32::new(0),
             remote_level_permille: AtomicU32::new(0),
@@ -465,6 +530,30 @@ impl AudioControls {
 
     pub fn is_remote_speaking(&self) -> bool {
         self.remote_speaking.load(Ordering::Relaxed)
+    }
+
+    pub fn is_pump_only(&self) -> bool {
+        self.pump_only.load(Ordering::Relaxed)
+    }
+
+    pub fn is_output_stream_failed(&self) -> bool {
+        self.output_stream_failed.load(Ordering::Acquire)
+    }
+
+    pub fn peer_zrtp_ended(&self) -> bool {
+        self.peer_zrtp_ended.load(Ordering::Acquire)
+    }
+
+    fn take_input_stream_failed(&self) -> bool {
+        self.input_stream_failed.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn request_input_reopen(&self) {
+        self.input_reopen_requested.store(true, Ordering::Release);
+    }
+
+    fn take_input_reopen_requested(&self) -> bool {
+        self.input_reopen_requested.swap(false, Ordering::AcqRel)
     }
 
     pub fn snapshot(&self) -> AudioTelemetry {
@@ -621,6 +710,7 @@ impl AudioMediaSession {
         let stop = Arc::new(AtomicBool::new(false));
         let controls = Arc::new(AudioControls::default());
         controls.set_mic_muted(cfg.initial_mic_muted);
+        controls.pump_only.store(true, Ordering::Relaxed);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<CallResult<()>>(1);
 
         let stop_t = stop.clone();
@@ -711,6 +801,22 @@ impl AudioMediaSession {
         self.controls.snapshot()
     }
 
+    pub fn is_pump_only(&self) -> bool {
+        self.controls.is_pump_only()
+    }
+
+    pub fn needs_output_recovery(&self) -> bool {
+        self.controls.is_output_stream_failed()
+    }
+
+    pub fn peer_zrtp_ended(&self) -> bool {
+        self.controls.peer_zrtp_ended()
+    }
+
+    pub fn request_input_reopen(&self) {
+        self.controls.request_input_reopen();
+    }
+
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
@@ -786,6 +892,22 @@ impl AudioLoopbackSession {
 
     pub fn telemetry(&self) -> AudioTelemetry {
         self.controls.snapshot()
+    }
+
+    pub fn is_pump_only(&self) -> bool {
+        self.controls.is_pump_only()
+    }
+
+    pub fn needs_output_recovery(&self) -> bool {
+        self.controls.is_output_stream_failed()
+    }
+
+    pub fn peer_zrtp_ended(&self) -> bool {
+        self.controls.peer_zrtp_ended()
+    }
+
+    pub fn request_input_reopen(&self) {
+        self.controls.request_input_reopen();
     }
 
     pub fn stop(mut self) {
@@ -1061,6 +1183,7 @@ fn f32_to_u16(v: f32) -> u16 {
 fn try_open_input_stream(
     devices: &AudioDeviceSelection,
     capture_16k: &Arc<Mutex<VecDeque<f32>>>,
+    controls: &Arc<AudioControls>,
 ) -> CallResult<(cpal::Stream, String)> {
     let (input_dev, input_name, in_cfg) =
         select_input_device(devices.input_device_name.as_deref())?;
@@ -1072,13 +1195,18 @@ fn try_open_input_stream(
 
     let in_resampler = Arc::new(Mutex::new(LinearResampler::new(in_rate, AUDIO_SAMPLE_RATE)));
     let in_ring = capture_16k.clone();
+    let err_ctrl = controls.clone();
+    let on_in_err = move |e: cpal::StreamError| {
+        eprintln!("[teza-call][audio] input stream error: {e}");
+        err_ctrl.input_stream_failed.store(true, Ordering::Release);
+    };
     let input_stream = match in_fmt {
         cpal::SampleFormat::F32 => input_dev.build_input_stream(
             &in_stream_cfg,
             move |data: &[f32], _| {
                 push_captured_samples(data, in_channels, &in_resampler, &in_ring, |v| v);
             },
-            |e| eprintln!("[teza-call][audio] input stream error: {e}"),
+            on_in_err,
             None,
         ),
         cpal::SampleFormat::I16 => input_dev.build_input_stream(
@@ -1088,7 +1216,7 @@ fn try_open_input_stream(
                     f32::from(v) / 32768.0
                 });
             },
-            |e| eprintln!("[teza-call][audio] input stream error: {e}"),
+            on_in_err,
             None,
         ),
         cpal::SampleFormat::I32 => input_dev.build_input_stream(
@@ -1098,7 +1226,7 @@ fn try_open_input_stream(
                     (f64::from(v) / f64::from(i32::MAX)) as f32
                 });
             },
-            |e| eprintln!("[teza-call][audio] input stream error: {e}"),
+            on_in_err,
             None,
         ),
         cpal::SampleFormat::U16 => input_dev.build_input_stream(
@@ -1108,7 +1236,7 @@ fn try_open_input_stream(
                     (f32::from(v) - 32768.0) / 32768.0
                 });
             },
-            |e| eprintln!("[teza-call][audio] input stream error: {e}"),
+            on_in_err,
             None,
         ),
         other => {
@@ -1122,25 +1250,29 @@ fn try_open_input_stream(
     input_stream
         .play()
         .map_err(|e| CallError::Audio(format!("Không chạy được micro: {e}")))?;
+    controls.input_stream_failed.store(false, Ordering::Release);
     Ok((input_stream, input_name))
 }
 
 fn open_audio_streams(
     devices: &AudioDeviceSelection,
     allow_missing_input: bool,
+    controls: &Arc<AudioControls>,
 ) -> CallResult<AudioStreams> {
-    open_audio_streams_with(devices, allow_missing_input, try_open_input_stream)
+    open_audio_streams_with(devices, allow_missing_input, controls, try_open_input_stream)
 }
 
 fn open_audio_streams_with<F>(
     devices: &AudioDeviceSelection,
     allow_missing_input: bool,
+    controls: &Arc<AudioControls>,
     open_input: F,
 ) -> CallResult<AudioStreams>
 where
     F: FnOnce(
         &AudioDeviceSelection,
         &Arc<Mutex<VecDeque<f32>>>,
+        &Arc<AudioControls>,
     ) -> CallResult<(cpal::Stream, String)>,
 {
     let (output_dev, output_device_name, out_cfg) =
@@ -1156,7 +1288,7 @@ where
     let playback_16k: Arc<Mutex<VecDeque<f32>>> =
         Arc::new(Mutex::new(VecDeque::with_capacity(AUDIO_FRAME_SAMPLES * 8)));
 
-    let (input_stream, input_device_name) = match open_input(devices, &capture_16k) {
+    let (input_stream, input_device_name) = match open_input(devices, &capture_16k, controls) {
         Ok((stream, name)) => (Some(stream), Some(name)),
         Err(err) if allow_missing_input => {
             eprintln!(
@@ -1171,6 +1303,13 @@ where
     let out_staging: Arc<Mutex<VecDeque<f32>>> =
         Arc::new(Mutex::new(VecDeque::with_capacity(AUDIO_FRAME_SAMPLES * 12)));
     let out_ring = playback_16k.clone();
+    let out_err_ctrl = controls.clone();
+    let on_out_err = move |e: cpal::StreamError| {
+        eprintln!("[teza-call][audio] output stream error: {e}");
+        out_err_ctrl
+            .output_stream_failed
+            .store(true, Ordering::Release);
+    };
     let output_stream = match out_fmt {
         cpal::SampleFormat::F32 => output_dev.build_output_stream(
             &out_stream_cfg,
@@ -1185,7 +1324,7 @@ where
                     |v| v,
                 );
             },
-            |e| eprintln!("[teza-call][audio] output stream error: {e}"),
+            on_out_err,
             None,
         ),
         cpal::SampleFormat::I16 => output_dev.build_output_stream(
@@ -1201,7 +1340,7 @@ where
                     f32_to_i16,
                 );
             },
-            |e| eprintln!("[teza-call][audio] output stream error: {e}"),
+            on_out_err,
             None,
         ),
         cpal::SampleFormat::I32 => output_dev.build_output_stream(
@@ -1217,7 +1356,7 @@ where
                     f32_to_i32,
                 );
             },
-            |e| eprintln!("[teza-call][audio] output stream error: {e}"),
+            on_out_err,
             None,
         ),
         cpal::SampleFormat::U16 => output_dev.build_output_stream(
@@ -1233,7 +1372,7 @@ where
                     f32_to_u16,
                 );
             },
-            |e| eprintln!("[teza-call][audio] output stream error: {e}"),
+            on_out_err,
             None,
         ),
         other => {
@@ -1247,6 +1386,9 @@ where
     output_stream
         .play()
         .map_err(|e| CallError::Audio(format!("Không chạy được loa: {e}")))?;
+    controls
+        .output_stream_failed
+        .store(false, Ordering::Release);
 
     Ok(AudioStreams {
         _input: input_stream,
@@ -1422,6 +1564,8 @@ fn ingest_udp_datagram(
                     }
                 }
             }
+        } else if parse_zrtp_end_packet(raw).is_some() {
+            controls.peer_zrtp_ended.store(true, Ordering::Release);
         }
         return;
     };
@@ -1544,8 +1688,8 @@ fn run_udp_audio_loop(
 
     #[cfg(test)]
     let streams_res = match fault {
-        TestAudioFault::None => open_audio_streams(&cfg.devices, true),
-        TestAudioFault::MissingInput => open_audio_streams_with(&cfg.devices, true, |_, _| {
+        TestAudioFault::None => open_audio_streams(&cfg.devices, true, &controls),
+        TestAudioFault::MissingInput => open_audio_streams_with(&cfg.devices, true, &controls, |_, _, _| {
             Err(CallError::Audio(
                 "Không tìm thấy micro mặc định trên máy (injected test fault)".to_string(),
             ))
@@ -1555,9 +1699,9 @@ fn run_udp_audio_loop(
         )),
     };
     #[cfg(not(test))]
-    let streams_res = open_audio_streams(&cfg.devices, true);
+    let streams_res = open_audio_streams(&cfg.devices, true, &controls);
 
-    let streams = match streams_res {
+    let mut streams = match streams_res {
         Ok(s) => s,
         Err(e) => {
             let _ = ready_tx.send(Err(e));
@@ -1592,11 +1736,57 @@ fn run_udp_audio_loop(
 
     let mut last_real_capture = Instant::now();
     let mut last_tx = Instant::now();
+    let mut last_input_retry = Instant::now();
     let mut next_playout = Instant::now() + FRAME_STEP;
     let mut last_rtcp: Option<Instant> = None;
     let mut rx_buf = [0u8; 4096];
 
+    #[cfg(test)]
+    let allow_input_hotplug = fault == TestAudioFault::None;
+    #[cfg(not(test))]
+    let allow_input_hotplug = true;
+
     while !stop.load(Ordering::Relaxed) {
+        if allow_input_hotplug {
+            let input_failed = controls.take_input_stream_failed();
+            let input_reopen = controls.take_input_reopen_requested();
+            let input_stalled = streams._input.is_some()
+                && last_real_capture.elapsed() >= Duration::from_secs(4)
+                && last_input_retry.elapsed() >= Duration::from_secs(4);
+            let missing_input_due =
+                streams._input.is_none() && last_input_retry.elapsed() >= Duration::from_secs(2);
+
+            if input_failed || input_reopen || input_stalled || missing_input_due {
+                last_input_retry = Instant::now();
+                if input_failed || input_stalled {
+                    streams._input = None;
+                    if let Ok(mut q) = streams.capture_16k.lock() {
+                        q.clear();
+                    }
+                }
+                match try_open_input_stream(&cfg.devices, &streams.capture_16k, &controls) {
+                    Ok((new_in, new_name)) => {
+                        eprintln!(
+                            "[teza-call][audio] tự động kết nối micro thành công: {new_name}"
+                        );
+                        streams._input = Some(new_in);
+                        streams.input_device_name = Some(new_name.clone());
+                        last_real_capture = Instant::now();
+                        controls.set_has_input_device(true);
+                        controls.set_active_devices(
+                            Some(new_name),
+                            Some(streams.output_device_name.clone()),
+                        );
+                    }
+                    Err(_) if input_failed || input_stalled => {
+                        streams.input_device_name = None;
+                        controls.set_has_input_device(false);
+                        controls.set_active_devices(None, Some(streams.output_device_name.clone()));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
         for _ in 0..3 {
             let Some(frame) = prepare_capture_frame(
                 &streams.capture_16k,
@@ -1715,7 +1905,7 @@ fn run_loopback_audio_loop(
     ready_tx: std::sync::mpsc::SyncSender<CallResult<()>>,
 ) {
     let allow_missing_input = inject_tone_hz.is_some();
-    let streams = match open_audio_streams(&devices, allow_missing_input) {
+    let streams = match open_audio_streams(&devices, allow_missing_input, &controls) {
         Ok(s) => s,
         Err(e) => {
             let _ = ready_tx.send(Err(e));
@@ -2243,13 +2433,14 @@ mod tests {
             return;
         }
         let devices = AudioDeviceSelection::default();
+        let controls = Arc::new(AudioControls::default());
 
-        let err = open_audio_streams_with(&devices, false, |_, _| {
+        let err = open_audio_streams_with(&devices, false, &controls, |_, _, _| {
             Err(CallError::Audio("no mic".to_string()))
         });
         assert!(err.is_err(), "allow_missing_input=false must fail without a mic");
 
-        let streams = open_audio_streams_with(&devices, true, |_, _| {
+        let streams = open_audio_streams_with(&devices, true, &controls, |_, _, _| {
             Err(CallError::Audio("no mic".to_string()))
         })
         .expect("allow_missing_input=true must fall back to receive-only");

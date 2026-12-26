@@ -335,7 +335,21 @@ impl CallManager {
 
     pub async fn feed_ws_voip(&self, ev: &VoipControlEvent) {
         if let Some(eng) = self.active_engine().await {
+            if eng.phase().await != CallPhase::Idle || ev.act == "request" {
+                eprintln!(
+                    "[teza][call][ws-voip] act={} call_id={} status={:?}",
+                    ev.act,
+                    ev.call_id(),
+                    ev.status()
+                );
+            }
             let _ = eng.handle_voip_event(ev).await;
+        }
+    }
+
+    pub async fn on_call_summary_message(&self, thread_id: &str, msg_ts_raw: i64) {
+        if let Some(eng) = self.active_engine().await {
+            eng.on_call_summary_message(thread_id, msg_ts_raw).await;
         }
     }
 
@@ -499,8 +513,10 @@ impl CallManager {
         }
 
         let app_vf = app.clone();
+        let eng_vf = eng.clone();
         let vf_handle = tokio::spawn(async move {
             while let Some(frame) = video_frame_rx.recv().await {
+                eng_vf.mark_peer_video_active(frame.call_id).await;
                 let data_b64 = base64::engine::general_purpose::STANDARD.encode(&frame.annexb_au);
                 let _ = app_vf.emit(
                     "core://call-video-frame",
@@ -603,18 +619,39 @@ impl CallManager {
         let eng_tel = eng.clone();
         let video_tel = video_hook.clone();
         let tel_handle = tokio::spawn(async move {
+            const DEAD_MEDIA_TIMEOUT: Duration = Duration::from_secs(18);
+            let mut health_tick: u32 = 0;
+            let mut tracked_call_id: i64 = 0;
+            let mut ever_received_media = false;
+            let mut last_rx_total: u64 = 0;
+            let mut last_rx_progress_at = std::time::Instant::now();
+
             loop {
                 if let Some(snap) = eng_tel.snapshot().await {
                     if snap.phase == CallPhase::Connected {
+                        if tracked_call_id != snap.call_id {
+                            tracked_call_id = snap.call_id;
+                            ever_received_media = false;
+                            last_rx_total = 0;
+                            last_rx_progress_at = std::time::Instant::now();
+                            health_tick = 0;
+                        }
                         let audio_t = eng_tel.audio_telemetry().await;
                         let video_t = if snap.call_type == CallType::DirectVideo {
                             video_tel.telemetry_for_call(snap.call_id)
                         } else {
                             None
                         };
+                        let t = audio_t.clone().unwrap_or_default();
+                        let vt = video_t.clone().unwrap_or_default();
+                        let rx_total = t.rx_packets.saturating_add(vt.rx_frames);
+                        if rx_total > last_rx_total {
+                            last_rx_total = rx_total;
+                            ever_received_media = true;
+                            last_rx_progress_at = std::time::Instant::now();
+                        }
+
                         if audio_t.is_some() || video_t.is_some() {
-                            let t = audio_t.unwrap_or_default();
-                            let vt = video_t.unwrap_or_default();
                             let _ = app_tel.emit(
                                 "core://call-telemetry",
                                 CallTelemetryDto {
@@ -641,10 +678,29 @@ impl CallManager {
                                 },
                             );
                         }
+
+                        health_tick = health_tick.wrapping_add(1);
+                        if health_tick.is_multiple_of(10) {
+                            eng_tel.check_media_health().await;
+                            if ever_received_media
+                                && last_rx_progress_at.elapsed() >= DEAD_MEDIA_TIMEOUT
+                            {
+                                eprintln!(
+                                    "[teza][call] call_id={}: mất toàn bộ luồng media từ đối phương quá {}s — tự động kết thúc cuộc gọi",
+                                    snap.call_id,
+                                    DEAD_MEDIA_TIMEOUT.as_secs()
+                                );
+                                eng_tel.handle_remote_media_ended(snap.call_id).await;
+                            }
+                        }
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         continue;
                     }
                 }
+                tracked_call_id = 0;
+                ever_received_media = false;
+                last_rx_total = 0;
+                health_tick = 0;
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         });
@@ -665,6 +721,14 @@ impl CallManager {
                     Ok(events) => {
                         err_backoff_secs = 2;
                         for ev in events {
+                            if eng_poll.phase().await != CallPhase::Idle || ev.act == "request" {
+                                eprintln!(
+                                    "[teza][call][lp-voip] act={} call_id={} status={:?}",
+                                    ev.act,
+                                    ev.call_id(),
+                                    ev.status()
+                                );
+                            }
                             let _ = eng_poll.handle_voip_event(&ev).await;
                         }
                         let pause_ms = if poll_state.last_more { 50 } else { 200 };
@@ -803,30 +867,31 @@ impl CallManager {
         partner_name: Option<String>,
         video: bool,
     ) -> Result<CallStateDto, String> {
-        let guard = self.lifecycle.lock().await;
-        let sess_snap = {
-            let sess = session_arc.lock().await;
-            let authed = sess.is_authenticated();
-            let relay_enabled = sess.relay.enabled;
-            if !authed || relay_enabled {
-                drop(sess);
-                self.teardown_locked(&guard, Some(app), authed, relay_enabled)
-                    .await;
-                return Err(if !authed {
-                    "Chưa đăng nhập".into()
-                } else {
-                    CallError::RelayUnsupported.to_string()
-                });
-            }
-            sess.clone_shallow()
-        };
+        let eng = {
+            let guard = self.lifecycle.lock().await;
+            let sess_snap = {
+                let sess = session_arc.lock().await;
+                let authed = sess.is_authenticated();
+                let relay_enabled = sess.relay.enabled;
+                if !authed || relay_enabled {
+                    drop(sess);
+                    self.teardown_locked(&guard, Some(app), authed, relay_enabled)
+                        .await;
+                    return Err(if !authed {
+                        "Chưa đăng nhập".into()
+                    } else {
+                        CallError::RelayUnsupported.to_string()
+                    });
+                }
+                sess.clone_shallow()
+            };
 
-        self.ensure_started_locked(&guard, app, &sess_snap, store_arc)
-            .await?;
-        let eng = self
-            .active_engine()
-            .await
-            .ok_or_else(|| "Engine gọi thoại chưa sẵn sàng".to_string())?;
+            self.ensure_started_locked(&guard, app, &sess_snap, store_arc)
+                .await?;
+            self.active_engine()
+                .await
+                .ok_or_else(|| "Engine gọi thoại chưa sẵn sàng".to_string())?
+        };
         let call_type = CallType::from_video_flag(video);
         let display_name = partner_name
             .map(|s| s.trim().to_string())
@@ -841,6 +906,7 @@ impl CallManager {
             (sess.is_authenticated(), sess.relay.enabled)
         };
         if !authed_after || relay_after {
+            let guard = self.lifecycle.lock().await;
             self.teardown_locked(&guard, Some(app), authed_after, relay_after)
                 .await;
             return Err(if !authed_after {
@@ -883,6 +949,13 @@ impl CallManager {
         *self.devices.lock().await = next.clone();
         if let Some(eng) = self.active_engine().await {
             eng.set_devices(next).await;
+        }
+        self.list_devices().await
+    }
+
+    pub async fn reconnect_audio(&self) -> Result<CallDevicesDto, String> {
+        if let Some(eng) = self.active_engine().await {
+            let _ = eng.reconnect_audio().await;
         }
         self.list_devices().await
     }

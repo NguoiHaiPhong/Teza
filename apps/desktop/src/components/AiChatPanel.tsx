@@ -29,6 +29,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  Volume2,
   X,
 } from "lucide-react";
 import { useI18n, type TranslationKey } from "../i18n";
@@ -43,6 +44,8 @@ import type {
 } from "../types";
 import { useAiStreamingText, useAiToolActivities } from "../stores/aiStreamStore";
 import { copyTextReliable } from "../utils/clipboard";
+import { ttsPlayer, useTtsPlayer } from "../utils/ttsPlayer";
+import { sanitizeTextForSpeech } from "../utils/ttsText";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import {
   deriveAntigravityReadiness,
@@ -477,6 +480,7 @@ export function AiChatPanel({
   const streamingText = streamingTextProp !== undefined ? streamingTextProp : storeStreamingText;
   const toolActivities = toolActivitiesProp !== undefined ? toolActivitiesProp : storeToolActivities;
   const { t, lang } = useI18n();
+  const ttsSnap = useTtsPlayer();
   const tr = useCallback(
     (key: string, fallback: string, vars?: Record<string, string | number>): string => {
       const translated = t(key as TranslationKey, vars);
@@ -3093,20 +3097,58 @@ export function AiChatPanel({
                         </span>
 
                         {!isUser && (
-                          <button
-                            type="button"
-                            onClick={() => handleCopyBubble(msg.id, msg.content)}
-                            className="hover-menu inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition"
-                            style={{ color: isCopied ? "var(--status-success-text)" : "var(--text-secondary)" }}
-                            title={t("aiCopyBtn")}
-                          >
-                            {isCopied ? (
-                              <Check className="h-3 w-3" />
-                            ) : (
-                              <Copy className="h-3 w-3" />
-                            )}
-                            <span>{isCopied ? t("aiCopiedBtn") : t("aiCopyBtn")}</span>
-                          </button>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {(() => {
+                              const ttsKey = `ai-msg:${msg.id}`;
+                              const isReadingThis =
+                                (ttsSnap.speaking || ttsSnap.loading) &&
+                                ttsSnap.currentSourceKey === ttsKey;
+                              return (
+                                <button
+                                  type="button"
+                                  data-testid="ai-msg-speak-btn"
+                                  onClick={() => {
+                                    const clean = sanitizeTextForSpeech(msg.content, 2400, lang);
+                                    if (!clean) return;
+                                    ttsPlayer.toggleSource(ttsKey, {
+                                      text: clean,
+                                      label: "Teza AI",
+                                    });
+                                  }}
+                                  className="hover-menu inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition"
+                                  style={{
+                                    color: isReadingThis
+                                      ? "var(--accent)"
+                                      : "var(--text-secondary)",
+                                  }}
+                                  title={isReadingThis ? t("ttsStopBtn") : t("ttsReadReplyBtn")}
+                                >
+                                  {isReadingThis ? (
+                                    <Square className="h-3 w-3 fill-current" />
+                                  ) : (
+                                    <Volume2 className="h-3 w-3" />
+                                  )}
+                                  <span>
+                                    {isReadingThis ? t("ttsStopBtn") : t("ttsReadReplyBtn")}
+                                  </span>
+                                </button>
+                              );
+                            })()}
+                            <button
+                              type="button"
+                              onClick={() => handleCopyBubble(msg.id, msg.content)}
+                              className="hover-menu inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition"
+                              style={{ color: isCopied ? "var(--status-success-text)" : "var(--text-secondary)" }}
+                              title={t("aiCopyBtn")}
+                            >
+                              {isCopied ? (
+                                <Check className="h-3 w-3" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                              <span>{isCopied ? t("aiCopiedBtn") : t("aiCopyBtn")}</span>
+                            </button>
+                          </div>
                         )}
                       </div>
                     </div>

@@ -1,7 +1,7 @@
 {
   "name": "litechat-desktop",
   "private": true,
-  "version": "0.14.51",
+  "version": "0.14.52",
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "scripts": {

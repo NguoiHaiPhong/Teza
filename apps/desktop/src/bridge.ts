@@ -153,6 +153,13 @@ import type {
   P2pSaveRelayConfigInput,
   P2pShareSessionDto,
   P2pStatusDto,
+  TtsConfigDto,
+  TtsConfigUpdateDto,
+  TtsDownloadProgressDto,
+  TtsServerTestResultDto,
+  TtsStatusDto,
+  TtsStreamEventDto,
+  TtsVoiceInfoDto,
   PinnedCaptureDto,
   MiniAppPermissionDto,
   MiniAppPreviewDraftEvent,
@@ -4474,6 +4481,17 @@ export const bridge = {
       inputDevice: inputDevice ?? null,
       outputDevice: outputDevice ?? null,
     });
+  },
+  async callReconnectAudio(): Promise<CallDevicesDto> {
+    if (!isTauri()) {
+      return {
+        inputs: [{ name: "Default Microphone", is_default: true, is_virtual: false }],
+        outputs: [{ name: "Default Speakers", is_default: true, is_virtual: false }],
+        selected_input: null,
+        selected_output: null,
+      };
+    }
+    return invoke<CallDevicesDto>("call_reconnect_audio");
   },
   async callTestAudio(): Promise<CallAudioTestResultDto> {
     if (!isTauri()) {
@@ -10065,5 +10083,159 @@ export const bridge = {
   async onMediaLibraryUpdated(cb: () => void): Promise<() => void> {
     if (!isTauri()) return () => {};
     return listen("core://media-library-updated", () => cb());
+  },
+
+  async ttsGetConfig(): Promise<TtsConfigDto> {
+    if (!isTauri()) {
+      return {
+        source: "system",
+        auto_prefetch: true,
+        prefetch_opted_out: false,
+        local_dir: "",
+        server_url: "",
+        has_server_api_key: false,
+        voice: "hai_dang",
+        speed: 1.0,
+        prosody: "auto",
+        volume: 0.95,
+        fallback_to_system: true,
+        notify_read_enabled: false,
+        notify_read_scope: "mentions_and_urgent",
+        notify_read_folder_ids: [],
+        notify_read_max_chars: 150,
+        ai_auto_read_replies: false,
+        ai_allow_speak_tool: true,
+      };
+    }
+    return invoke<TtsConfigDto>("tts_get_config");
+  },
+
+  async ttsUpdateConfig(update: TtsConfigUpdateDto): Promise<TtsConfigDto> {
+    if (!isTauri()) {
+      return {
+        ...(await this.ttsGetConfig()),
+        ...update,
+        has_server_api_key: Boolean(update.server_api_key),
+      };
+    }
+    return invoke<TtsConfigDto>("tts_update_config", { update });
+  },
+
+  async ttsGetStatus(): Promise<TtsStatusDto> {
+    if (!isTauri()) {
+      return {
+        managed_installed: false,
+        managed_dir: "",
+        managed_bytes: 0,
+        total_pack_bytes: 171_003_073,
+        partial_bytes: 0,
+        downloading: false,
+        download_throttled: false,
+        local_dir_ready: false,
+        local_dir_error: null,
+        effective_engine: "system",
+        worker_running: false,
+        metered_network: false,
+        disk_free_bytes: null,
+        last_error: null,
+      };
+    }
+    return invoke<TtsStatusDto>("tts_get_status");
+  },
+
+  async ttsListVoices(): Promise<TtsVoiceInfoDto[]> {
+    if (!isTauri()) {
+      return [
+        {
+          id: "hai_dang",
+          name: "Hải Đăng",
+          gender: "male",
+          region: "Bắc",
+          style: "tu_nhien",
+          featured: 1,
+          description: "Nam · Bắc · Tự nhiên",
+        },
+        {
+          id: "mai_anh",
+          name: "Mai Anh",
+          gender: "female",
+          region: "Bắc",
+          style: "tin_tuc",
+          featured: 2,
+          description: "Nữ · Bắc · Tin tức",
+        },
+      ];
+    }
+    return invoke<TtsVoiceInfoDto[]>("tts_list_voices");
+  },
+
+  async ttsDownloadRuntime(priority = true): Promise<TtsStatusDto> {
+    if (!isTauri()) return this.ttsGetStatus();
+    return invoke<TtsStatusDto>("tts_download_runtime", { priority });
+  },
+
+  async ttsCancelDownload(): Promise<void> {
+    if (!isTauri()) return;
+    await invoke<void>("tts_cancel_download");
+  },
+
+  async ttsDeleteRuntime(): Promise<TtsStatusDto> {
+    if (!isTauri()) return this.ttsGetStatus();
+    return invoke<TtsStatusDto>("tts_delete_runtime");
+  },
+
+  async ttsPickLocalDir(): Promise<string | null> {
+    if (!isTauri()) return null;
+    return invoke<string | null>("tts_pick_local_dir");
+  },
+
+  async ttsTestServer(url: string, apiKey?: string): Promise<TtsServerTestResultDto> {
+    if (!isTauri()) {
+      return { ok: false, message: "Chỉ hỗ trợ trên ứng dụng Teza Desktop.", voices_count: null, latency_ms: 0 };
+    }
+    return invoke<TtsServerTestResultDto>("tts_test_server", {
+      url,
+      apiKey: apiKey?.trim() || null,
+    });
+  },
+
+  async ttsSpeakStream(params: {
+    requestId: string;
+    text: string;
+    voice?: string;
+    speed?: number;
+  }): Promise<string> {
+    if (!isTauri()) return "system";
+    return invoke<string>("tts_speak_stream", {
+      requestId: params.requestId,
+      text: params.text,
+      voice: params.voice ?? null,
+      speed: params.speed ?? null,
+    });
+  },
+
+  async ttsCancelSpeak(requestId?: string): Promise<void> {
+    if (!isTauri()) return;
+    await invoke<void>("tts_cancel_speak", { requestId: requestId ?? null });
+  },
+
+  async onTtsDownloadProgress(cb: (ev: TtsDownloadProgressDto) => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<TtsDownloadProgressDto>("teza://tts-download-progress", (e) => cb(e.payload));
+  },
+
+  async onTtsStream(cb: (ev: TtsStreamEventDto) => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<TtsStreamEventDto>("teza://tts-stream", (e) => cb(e.payload));
+  },
+
+  async onTtsAiSpeak(
+    cb: (ev: { text: string; voice?: string | null; speed?: number | null }) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<{ text: string; voice?: string | null; speed?: number | null }>(
+      "teza://tts-ai-speak",
+      (e) => cb(e.payload),
+    );
   },
 };

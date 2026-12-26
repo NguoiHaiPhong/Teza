@@ -85,6 +85,8 @@ export interface ThreadSidebarProps {
   sidebarDragCleanupRef: MutableRefObject<(() => void) | null>;
   sidebarListRef: RefObject<HTMLDivElement | null>;
   aiBackgroundBanner: ReactNode;
+  pinnedCallCard?: ReactNode;
+  pinnedCallPartnerId?: string | null;
   isHiddenListVisible: boolean;
   folder: string;
   setFolder: Dispatch<SetStateAction<string>>;
@@ -175,6 +177,8 @@ export function ThreadSidebar({
   sidebarDragCleanupRef,
   sidebarListRef,
   aiBackgroundBanner,
+  pinnedCallCard,
+  pinnedCallPartnerId,
   isHiddenListVisible,
   folder,
   setFolder,
@@ -366,10 +370,25 @@ export function ThreadSidebar({
       ? Math.min(8, threadRenderLimit)
       : threadRenderLimit;
 
+  const pinnedCallMatchesVisible = useMemo(
+    () =>
+      Boolean(
+        pinnedCallCard &&
+          pinnedCallPartnerId &&
+          visibleThreads.some((th) => th.id === pinnedCallPartnerId),
+      ),
+    [pinnedCallCard, pinnedCallPartnerId, visibleThreads],
+  );
+
+  const displayThreads = useMemo(() => {
+    if (!pinnedCallCard || !pinnedCallPartnerId) return visibleThreads;
+    return visibleThreads.filter((th) => th.id !== pinnedCallPartnerId);
+  }, [pinnedCallCard, pinnedCallPartnerId, visibleThreads]);
+
   const hasCollapsedSearchThreads =
     isSidebarMessageSearchActive &&
     !sidebarThreadsExpanded &&
-    visibleThreads.length > 8;
+    displayThreads.length > 8;
 
   return (
     <>
@@ -809,7 +828,7 @@ export function ThreadSidebar({
           onScroll={(e) => {
             const el = e.currentTarget;
             if (
-              visibleThreads.length > threadRenderLimit &&
+              displayThreads.length > threadRenderLimit &&
               el.scrollHeight - el.scrollTop - el.clientHeight < 240
             ) {
               setThreadRenderLimit((prev) => prev + 100);
@@ -1075,7 +1094,18 @@ export function ThreadSidebar({
               </div>
             )}
 
-          {visibleThreads.length === 0 && sidebarMutualGroups.length === 0 ? (
+          {pinnedCallCard && (
+            <div
+              className="sticky top-0 z-10 pb-1.5"
+              style={{ background: "var(--bg-sidebar)" }}
+            >
+              {pinnedCallCard}
+            </div>
+          )}
+
+          {displayThreads.length === 0 &&
+          !pinnedCallMatchesVisible &&
+          sidebarMutualGroups.length === 0 ? (
             isSidebarMessageSearchActive &&
             (sidebarMsgResultsPending || freshSidebarMsgHits.length > 0) ? null : folderUnreadOnly &&
             canFilterCurrentFolderUnread &&
@@ -1126,16 +1156,16 @@ export function ThreadSidebar({
             )
           ) : (
             <>
-              {isSidebarMessageSearchActive && visibleThreads.length > 0 && (
+              {isSidebarMessageSearchActive && displayThreads.length > 0 && (
                 <div
                   className="mb-1 mt-0.5 flex items-center justify-between gap-2 px-2.5 text-[11px] font-semibold uppercase tracking-wider"
                   style={{ color: "var(--text-secondary)" }}
                 >
                   <span>{t("sidebarSearchThreadsSection")}</span>
-                  <span>{visibleThreads.length}</span>
+                  <span>{displayThreads.length}</span>
                 </div>
               )}
-              {visibleThreads.slice(0, effectiveThreadLimit).map((thread) => {
+              {displayThreads.slice(0, effectiveThreadLimit).map((thread) => {
               const isLockedHiddenRow = Boolean(thread.is_hidden && !isHiddenListVisible);
               const active = !aiChatOpen && !isLockedHiddenRow && thread.id === selectedId;
               const unread = !isLockedHiddenRow && thread.unread_count > 0;
@@ -1607,16 +1637,16 @@ export function ThreadSidebar({
               className="hover-surface mt-1 w-full rounded-xl py-2 text-center text-xs font-medium transition"
               style={{ color: "var(--accent)" }}
             >
-              {t("sidebarSearchShowMoreThreads", { count: visibleThreads.length - 8 })}
+              {t("sidebarSearchShowMoreThreads", { count: displayThreads.length - 8 })}
             </button>
-          ) : visibleThreads.length > threadRenderLimit && layout.mode !== "compact" ? (
+          ) : displayThreads.length > threadRenderLimit && layout.mode !== "compact" ? (
             <button
               type="button"
               onClick={() => setThreadRenderLimit((prev) => prev + 100)}
               className="hover-surface mt-1 w-full rounded-xl py-2 text-center text-xs font-medium transition"
               style={{ color: "var(--accent)" }}
             >
-              {t("loadMoreThreads", { count: visibleThreads.length - threadRenderLimit })}
+              {t("loadMoreThreads", { count: displayThreads.length - threadRenderLimit })}
             </button>
           ) : null}
           {sidebarMutualGroups.length > 0 && layout.mode !== "compact" && (

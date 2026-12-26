@@ -549,6 +549,8 @@ fn run_video_tx_loop(
     let mut synth = SyntheticH264Generator::new();
     let mut seq: u16 = 0;
     let mut ts: u32 = 0;
+    let stream_start = Instant::now();
+    let mut last_tx_ts: Option<u32> = None;
     let mut tx_pkts_u32: u32 = 0;
     let mut tx_octets_u32: u32 = 0;
     let mut nego_seq: u32 = 1;
@@ -585,6 +587,17 @@ fn run_video_tx_loop(
                 };
 
                 if let Some(au) = au_opt {
+                    let wall_us = now.saturating_duration_since(stream_start).as_micros() as u64;
+                    let mut frame_ts = ((wall_us.saturating_mul(u64::from(VIDEO_CLOCK_HZ)))
+                        / 1_000_000) as u32;
+                    if let Some(prev) = last_tx_ts {
+                        let diff = frame_ts.wrapping_sub(prev);
+                        if diff == 0 || diff > 0x8000_0000 {
+                            frame_ts = prev.wrapping_add(ts_step);
+                        }
+                    }
+                    ts = frame_ts;
+
                     let is_kf = au_has_idr(&au);
                     let chunks = packetize_zalo_au(&au, cfg.max_payload_bytes);
                     let last = chunks.len().saturating_sub(1);
@@ -626,7 +639,7 @@ fn run_video_tx_loop(
                         if is_kf {
                             state.tx_keyframes.fetch_add(1, Ordering::Relaxed);
                         }
-                        ts = ts.wrapping_add(ts_step);
+                        last_tx_ts = Some(ts);
                     }
                 }
             }

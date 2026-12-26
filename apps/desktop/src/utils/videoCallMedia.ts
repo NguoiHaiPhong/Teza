@@ -547,6 +547,7 @@ export class RemoteH264Renderer {
   private reportedUnsupported = false;
   private lastRtpTimestamp: number | null = null;
   private unwrappedRtpTicks = 0;
+  private paused = false;
   private frameCacheCanvas: HTMLCanvasElement | OffscreenCanvas | null = null;
   private frameCacheCtx:
     | CanvasRenderingContext2D
@@ -615,8 +616,26 @@ export class RemoteH264Renderer {
     this.options.onKeyframeNeeded?.("reattach");
   }
 
+  hasRenderedFrame(): boolean {
+    return this.hasCachedFrame;
+  }
+
+  setPaused(paused: boolean): void {
+    if (this.destroyed || this.paused === paused) return;
+    this.paused = paused;
+    if (paused) {
+      this.waitingForKeyframe = true;
+      this.resetDecoderForResync();
+    } else {
+      const repainted = this.repaintCachedFrame();
+      if (!repainted || this.waitingForKeyframe) {
+        this.options.onKeyframeNeeded?.("reattach");
+      }
+    }
+  }
+
   pushFrame(frame: RemoteH264FrameInput): void {
-    if (this.destroyed) {
+    if (this.destroyed || this.paused) {
       return;
     }
 
@@ -906,6 +925,8 @@ export class RemoteH264Renderer {
 
   private resetDecoderForResync(): void {
     this.currentCodec = null;
+    this.lastRtpTimestamp = null;
+    this.unwrappedRtpTicks = 0;
     if (!this.decoder) {
       return;
     }
@@ -1326,7 +1347,10 @@ export class LocalCameraEncoder {
   ): OffscreenVideoLike {
     const g = globalThis as Record<string, unknown>;
     const doc = g.document as
-      | { createElement?: (tag: string) => HTMLVideoElement }
+      | {
+          createElement?: (tag: string) => HTMLVideoElement;
+          body?: { appendChild?: (node: Node) => Node } | null;
+        }
       | undefined;
     if (doc && typeof doc.createElement === "function") {
       const el = doc.createElement("video");
@@ -1334,6 +1358,21 @@ export class LocalCameraEncoder {
       el.playsInline = true;
       el.autoplay = true;
       el.srcObject = stream;
+      if (el.style) {
+        el.style.position = "fixed";
+        el.style.left = "-9999px";
+        el.style.top = "0px";
+        el.style.width = "2px";
+        el.style.height = "2px";
+        el.style.opacity = "0";
+        el.style.pointerEvents = "none";
+      }
+      try {
+        if (doc.body && typeof doc.body.appendChild === "function") {
+          doc.body.appendChild(el);
+        }
+      } catch {
+      }
       return el;
     }
     return {
@@ -1622,6 +1661,11 @@ export class LocalCameraEncoder {
       }
       try {
         this.videoEl.srcObject = null;
+      } catch {
+      }
+      try {
+        const node = this.videoEl as unknown as { remove?: () => void };
+        node.remove?.();
       } catch {
       }
       this.videoEl = null;

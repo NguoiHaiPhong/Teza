@@ -1488,3 +1488,93 @@ test("RemoteH264Renderer caches last decoded frame and repaints immediately on c
     },
   );
 });
+
+test("RemoteH264Renderer resets RTP timestamp unwrap on resync and skips decoding while paused", async () => {
+  const decodedTimestamps: number[] = [];
+  class TimestampTrackingDecoder {
+    state: "unconfigured" | "configured" | "closed" = "unconfigured";
+    decodeQueueSize = 0;
+    private readonly onOutput: (frame: VideoFrame) => void;
+
+    constructor(init: { output: (frame: VideoFrame) => void }) {
+      this.onOutput = init.output;
+    }
+
+    configure(): void {
+      this.state = "configured";
+    }
+
+    decode(chunk: { timestamp: number }): void {
+      decodedTimestamps.push(chunk.timestamp);
+      this.onOutput({
+        displayWidth: 640,
+        displayHeight: 360,
+        codedWidth: 640,
+        codedHeight: 360,
+        close: () => undefined,
+      } as unknown as VideoFrame);
+    }
+
+    reset(): void {
+      this.state = "unconfigured";
+    }
+
+    close(): void {
+      this.state = "closed";
+    }
+  }
+
+  class TrackingChunk {
+    readonly type: string;
+    readonly timestamp: number;
+    readonly data: Uint8Array;
+    constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+      this.type = init.type;
+      this.timestamp = init.timestamp;
+      this.data = init.data;
+    }
+  }
+
+  await withMockedGlobals(
+    {
+      VideoDecoder: TimestampTrackingDecoder,
+      EncodedVideoChunk: TrackingChunk,
+    },
+    () => {
+      const renderer = new RemoteH264Renderer();
+      const keyB64 = encodeBytesToBase64(
+        annexB4(SAMPLE_SPS_BASELINE, SAMPLE_PPS, SAMPLE_IDR),
+      );
+      const pB64 = encodeBytesToBase64(annexB4(SAMPLE_PSLICE));
+
+      renderer.pushFrame({ timestamp: 1_000_000, is_keyframe: true, data_b64: keyB64 });
+      renderer.pushFrame({ timestamp: 1_006_000, is_keyframe: false, data_b64: pB64 });
+      assert.equal(decodedTimestamps.length, 2);
+      assert.equal(decodedTimestamps[0], 0);
+      assert.ok(decodedTimestamps[1] > 0);
+
+      // Simulate peer SSRC / camera restart with a completely lower RTP timestamp + just_synced
+      renderer.pushFrame({
+        timestamp: 500,
+        is_keyframe: true,
+        just_synced: true,
+        data_b64: keyB64,
+      });
+      renderer.pushFrame({ timestamp: 6_500, is_keyframe: false, data_b64: pB64 });
+      assert.equal(decodedTimestamps.length, 4);
+      assert.equal(decodedTimestamps[2], 0);
+      assert.ok(decodedTimestamps[3] > 0, "post-resync delta timestamp must advance cleanly");
+
+      // Pausing stops decoding until resumed
+      renderer.setPaused(true);
+      renderer.pushFrame({ timestamp: 12_500, is_keyframe: true, data_b64: keyB64 });
+      assert.equal(decodedTimestamps.length, 4);
+
+      renderer.setPaused(false);
+      renderer.pushFrame({ timestamp: 18_500, is_keyframe: true, data_b64: keyB64 });
+      assert.equal(decodedTimestamps.length, 5);
+
+      renderer.destroy();
+    },
+  );
+});

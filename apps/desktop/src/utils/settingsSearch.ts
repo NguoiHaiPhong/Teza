@@ -377,6 +377,31 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   },
 
   {
+    id: "ai-tts",
+    tab: "ai",
+    tabLabelKey: "tabAiAssistant",
+    titleKey: "ttsHeading",
+    descKey: "ttsDesc",
+    keywords: [
+      "tts",
+      "text to speech",
+      "voice",
+      "giong noi",
+      "doc thong bao",
+      "doc tin nhan",
+      "vieneu",
+      "speech",
+      "audio",
+      "loa",
+      "am thanh",
+      "hai dang",
+      "mai anh",
+      "음성",
+      "읽기",
+    ],
+  },
+
+  {
     id: "local-api-server",
     tab: "system",
     tabLabelKey: "tabSystem",

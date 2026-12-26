@@ -30,14 +30,30 @@ pub struct VoipControlEvent {
 
 impl VoipControlEvent {
     pub fn call_id(&self) -> i64 {
-        self.data
+        let parse_id = |v: &Value| {
+            v.as_i64()
+                .or_else(|| v.as_u64().and_then(|n| i64::try_from(n).ok()))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        };
+        if let Some(id) = self
+            .data
             .get("callId")
-            .or_else(|| self.data.get("id"))
-            .and_then(|v| {
-                v.as_i64()
-                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-            })
-            .unwrap_or(0)
+            .or_else(|| self.data.get("call_id"))
+            .and_then(parse_id)
+            .filter(|&n| n != 0)
+        {
+            return id;
+        }
+        let mp = self.media_params();
+        if let Some(id) = mp
+            .get("callId")
+            .or_else(|| mp.get("call_id"))
+            .and_then(parse_id)
+            .filter(|&n| n != 0)
+        {
+            return id;
+        }
+        self.data.get("id").and_then(parse_id).unwrap_or(0)
     }
 
     pub fn status(&self) -> Option<i64> {
@@ -7311,16 +7327,20 @@ fn unwrap_control_container(mut node: &Value) -> &Value {
 }
 
 pub fn parse_voip_control_item(item: &Value) -> Option<VoipControlEvent> {
+    let is_voip = |node: &Value| {
+        pick_str(node, &["act_type", "type"])
+            .is_some_and(|s| s.eq_ignore_ascii_case("voip"))
+    };
     let content_obj = item.get("content").and_then(unwrap_json_object);
     let (src, fallback) = if let Some(ref c) = content_obj {
-        if pick_str(c, &["act_type", "type"]).as_deref() == Some("voip") {
+        if is_voip(c) {
             (c, Some(item))
-        } else if pick_str(item, &["act_type", "type"]).as_deref() == Some("voip") {
+        } else if is_voip(item) {
             (item, Some(c))
         } else {
             return None;
         }
-    } else if pick_str(item, &["act_type", "type"]).as_deref() == Some("voip") {
+    } else if is_voip(item) {
         (item, None)
     } else {
         return None;
@@ -7350,12 +7370,37 @@ pub fn parse_voip_control_item(item: &Value) -> Option<VoipControlEvent> {
 pub fn extract_voip_controls(node: &Value) -> Vec<VoipControlEvent> {
     let mut items: Vec<&Value> = Vec::new();
     let inner = unwrap_control_container(node);
-    if let Some(arr) = inner.get("controls").and_then(Value::as_array) {
+    let controls_owned = inner
+        .get("controls")
+        .filter(|v| v.is_string())
+        .map(unwrap_json_value);
+    let actions_owned = inner
+        .get("actions")
+        .filter(|v| v.is_string())
+        .map(unwrap_json_value);
+    let mut matched_bucket = false;
+    if let Some(arr) = inner
+        .get("controls")
+        .and_then(Value::as_array)
+        .or_else(|| controls_owned.as_ref().and_then(Value::as_array))
+    {
+        matched_bucket = true;
         items.extend(arr.iter());
-    } else if let Some(arr) = inner.as_array() {
+    }
+    if let Some(arr) = inner
+        .get("actions")
+        .and_then(Value::as_array)
+        .or_else(|| actions_owned.as_ref().and_then(Value::as_array))
+    {
+        matched_bucket = true;
         items.extend(arr.iter());
-    } else if inner.is_object() {
-        items.push(inner);
+    }
+    if !matched_bucket {
+        if let Some(arr) = inner.as_array() {
+            items.extend(arr.iter());
+        } else if inner.is_object() {
+            items.push(inner);
+        }
     }
     items
         .into_iter()
@@ -14600,5 +14645,42 @@ mod tests {
         let q2 = parse_quote_object(&both);
         assert_eq!(q2.msg_id, "790011223344");
         assert_eq!(q2.cli_msg_id.as_deref(), Some("1782286269667"));
+    }
+
+    #[test]
+    fn extract_voip_controls_reads_actions_bucket_and_case_insensitive_voip() {
+        let payload = serde_json::json!({
+            "data": {
+                "actions": [
+                    {
+                        "act_type": "VOIP",
+                        "act": "end_call",
+                        "data": { "callId": 888_123 }
+                    }
+                ]
+            }
+        });
+        let events = extract_voip_controls(&payload);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].act, "end_call");
+        assert_eq!(events[0].call_id(), 888_123);
+
+        let snake_ev = VoipControlEvent {
+            act: "end_call".into(),
+            data: serde_json::json!({
+                "id": 9_999_999,
+                "call_id": "777456"
+            }),
+        };
+        assert_eq!(snake_ev.call_id(), 777_456);
+
+        let params_ev = VoipControlEvent {
+            act: "end_call".into(),
+            data: serde_json::json!({
+                "id": 9_999_999,
+                "params": r#"{"callId": 666789}"#
+            }),
+        };
+        assert_eq!(params_ev.call_id(), 666_789);
     }
 }

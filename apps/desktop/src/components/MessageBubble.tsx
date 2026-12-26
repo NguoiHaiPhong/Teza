@@ -62,6 +62,7 @@ import {
   Trash2,
   User,
   Video,
+  Volume2,
   X,
   Zap,
 } from "lucide-react";
@@ -289,6 +290,7 @@ interface Props {
     openComments?: boolean;
   }) => void;
   onTranslate?: (msg: MessageDto) => void;
+  onSpeak?: (msg: MessageDto) => void;
   onCreateMeme?: (selection: MemeSelection) => void;
   onHideTranslation?: (msgId: string) => void;
   onOpenThread?: (msg: MessageDto) => void;
@@ -1419,6 +1421,7 @@ export const MessageBubble = memo(function MessageBubble({
   onSendToMiniApp,
   onOpenMiniAppCard,
   onTranslate,
+  onSpeak,
   onCreateMeme,
   onHideTranslation,
   onOpenThread,
@@ -7220,6 +7223,22 @@ export const MessageBubble = memo(function MessageBubble({
                     : hasVisibleTranslation
                       ? t("hideTranslation")
                       : t("translateMessage")}
+                </button>
+              )}
+            {!msg.is_recalled &&
+              !msg.send_status &&
+              onSpeak &&
+              hasTranslatableBody && (
+                <button
+                  type="button"
+                  data-testid="msg-speak-aloud"
+                  onClick={() => {
+                    onSpeak(msg);
+                    setMenuPos(null);
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+                >
+                  <Volume2 className="h-3.5 w-3.5" /> {t("ttsReadMessageMenu")}
                 </button>
               )}
             {memeSelection && onCreateMeme && (

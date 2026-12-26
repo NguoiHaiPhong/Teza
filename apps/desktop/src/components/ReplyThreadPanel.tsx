@@ -157,6 +157,7 @@ interface Props {
   onShowNotice?: (message: string, tone?: "info" | "success" | "warn" | "error") => void;
   onForward: (msg: MessageDto) => void;
   onTranslate: (msg: MessageDto) => void;
+  onSpeak?: (msg: MessageDto) => void;
   onCreateMeme?: (selection: MemeSelection) => void;
   onHideTranslation: (msgId: string) => void;
   mentionMembers?: ThreadMemberDto[];
@@ -269,6 +270,7 @@ export function ReplyThreadPanel({
   onOpenProfile,
   onForward,
   onTranslate,
+  onSpeak,
   onCreateMeme,
   onHideTranslation,
   mentionMembers,
@@ -709,6 +711,7 @@ export function ReplyThreadPanel({
                   mentionMembers={displayMentionMembers ?? mentionMembers}
                   onForward={onForward}
                   onTranslate={onTranslate}
+                  onSpeak={onSpeak}
                   onCreateMeme={onCreateMeme}
                   onHideTranslation={onHideTranslation}
                   onTogglePin={onTogglePin}

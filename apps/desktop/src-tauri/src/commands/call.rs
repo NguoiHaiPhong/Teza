@@ -1,6 +1,7 @@
 use tauri::{AppHandle, State};
 
 use crate::call;
+use crate::commands::chat::ensure_not_passcode_locked;
 use crate::runtime::AppState;
 
 #[tauri::command]
@@ -26,6 +27,7 @@ pub(crate) async fn call_set_devices(
     input_device: Option<String>,
     output_device: Option<String>,
 ) -> Result<call::CallDevicesDto, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     state
         .call_mgr
         .set_devices(input_device, output_device)
@@ -33,7 +35,16 @@ pub(crate) async fn call_set_devices(
 }
 
 #[tauri::command]
+pub(crate) async fn call_reconnect_audio(
+    state: State<'_, AppState>,
+) -> Result<call::CallDevicesDto, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
+    state.call_mgr.reconnect_audio().await
+}
+
+#[tauri::command]
 pub(crate) async fn call_test_audio(state: State<'_, AppState>) -> Result<call::CallAudioTestResultDto, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     state.call_mgr.test_audio().await
 }
 
@@ -44,6 +55,7 @@ pub(crate) async fn call_start_voice(
     partner_id: String,
     partner_name: Option<String>,
 ) -> Result<call::CallStateDto, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     state
         .call_mgr
         .start_outgoing_call_for_session(
@@ -64,6 +76,7 @@ pub(crate) async fn call_start_video(
     partner_id: String,
     partner_name: Option<String>,
 ) -> Result<call::CallStateDto, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     state
         .call_mgr
         .start_outgoing_call_for_session(
@@ -82,6 +95,7 @@ pub(crate) async fn call_answer(
     state: State<'_, AppState>,
     call_id: Option<i64>,
 ) -> Result<call::CallStateDto, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     {
         let sess = state.session.lock().await;
         if !sess.is_authenticated() {
@@ -110,6 +124,7 @@ pub(crate) async fn call_decline(
     state: State<'_, AppState>,
     call_id: Option<i64>,
 ) -> Result<call::CallStateDto, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     {
         let sess = state.session.lock().await;
         if !sess.is_authenticated() {
@@ -151,7 +166,7 @@ pub(crate) async fn call_hangup(app: AppHandle, state: State<'_, AppState>) -> R
             .await);
     }
     if let Some(eng) = state.call_mgr.active_engine().await {
-        eng.end_call().await.map_err(|e| e.to_string())?;
+        let _ = eng.end_call().await;
     }
     Ok(state
         .call_mgr
@@ -164,6 +179,7 @@ pub(crate) async fn call_set_mute(
     state: State<'_, AppState>,
     muted: bool,
 ) -> Result<call::CallStateDto, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     {
         let sess = state.session.lock().await;
         if !sess.is_authenticated() {
@@ -190,6 +206,7 @@ pub(crate) async fn call_set_camera(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<call::CallStateDto, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     {
         let sess = state.session.lock().await;
         if !sess.is_authenticated() {

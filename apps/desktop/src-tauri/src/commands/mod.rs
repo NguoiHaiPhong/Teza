@@ -11,4 +11,5 @@ pub(crate) mod popout;
 pub(crate) mod settings;
 pub(crate) mod social;
 pub(crate) mod sync;
+pub(crate) mod tts;
 pub(crate) mod webapp;

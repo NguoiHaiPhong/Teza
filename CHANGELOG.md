@@ -2,6 +2,11 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.52] - 2026-12-26
+- [Mới] **Đọc thông báo & tin nhắn bằng giọng tiếng Việt (VieNeu TTS)**: đọc to tin nhắn mới, tóm tắt hội thoại hoặc câu trả lời của Trợ lý AI ngay trên máy — tùy chọn nhiều giọng đọc, tốc độ, âm lượng và phạm vi thông báo trong *Cài đặt → Trợ lý AI & Dịch thuật*; tự động tải ngầm bộ giọng nói khi mạng ổn định và hỗ trợ tạm dừng/nối tiếp.
+- [Cải tiến] **Gộp thanh điều khiển cuộc gọi ngay trong thẻ hội thoại**: khi gọi thoại hoặc gọi video, thẻ cuộc hội thoại được ghim đầu danh sách, ẩn dòng xem trước tin nhắn mới và hiện thẳng các nút điều khiển gọn nhẹ (*Mic, Camera, Phóng to/Thu nhỏ video, Chọn thiết bị, Cúp máy*) ngay trong thẻ — không còn hộp cuộc gọi tách rời hay hiển thị trùng tên.
+- [Sửa lỗi] **Gọi video & gọi thoại ổn định hơn**: khắc phục tình trạng tự ngắt cuộc gọi video sau vài giây; tự động nhận lại micro/loa khi bật hoặc cắm tai nghe sau lúc đã bắt máy; đóng sạch khung video khi kết thúc cuộc gọi và cho phép chọn nhanh camera ngay trong lúc gọi.
+
 ## [0.14.51] - 2026-12-26
 - [Mới] **Thả cảm xúc nhanh bằng chuột**: giữ `Shift + Chuột trái` (có thể đổi sang `Alt + Chuột trái` hoặc tắt trong *Cài đặt → Phím tắt*) vào bất kỳ tin nhắn, ảnh, GIF hay nhãn dán nào để thả cảm xúc ngay — bấm lặp lại để tăng `+1`, tùy chọn 6 biểu cảm mặc định (`❤️ 👍 😆 😮 😢 😠`).
 - [Mới] **Thêm phím tắt điều hướng nhanh**: nhấn `Alt + Shift + ↓` / `Alt + Shift + ↑` để nhảy thẳng tới hội thoại chưa đọc tiếp theo, và `Ctrl + ,` để mở nhanh cửa sổ Cài đặt.

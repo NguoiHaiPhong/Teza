@@ -388,6 +388,7 @@ pub struct AppState {
     pub capture_overlay: capture_overlay::CaptureOverlayController,
     pub media_viewer: crate::media_viewer::MediaViewerController,
     pub local_ocr: Arc<crate::local_ocr::LocalOcrManager>,
+    pub tts: Arc<crate::tts::TtsManager>,
     pub webapp_op_lock: Arc<Mutex<()>>,
     pub webapp_epoch: Arc<AtomicU64>,
     pub webapp_base_urls: Arc<Mutex<HashMap<String, String>>>,
@@ -2548,6 +2549,15 @@ pub(crate) async fn restart_ws_worker(
                                     }
                                 }
                             }
+                            if is_live_flag == Some(true)
+                                && !already_in_store
+                                && !msg.is_recalled
+                                && msg.msg_type == "chat.call"
+                            {
+                                call_mgr
+                                    .on_call_summary_message(&msg.thread_id, msg.ts)
+                                    .await;
+                            }
                             if is_live_flag == Some(true) && msg.ts > 1_000_000_000_000 {
                                 if let Some(next_offset) =
                                     zalo_core::session::observe_live_server_ts_ms(msg.ts)
@@ -3669,6 +3679,8 @@ pub(crate) async fn graceful_shutdown_services(state: &AppState) {
     state.mcp_bridge.stop().await;
     state.miniapps.stop_all_hub_realtime();
     state.local_ocr.unload_engine();
+    state.tts.cancel_download();
+    state.tts.shutdown_worker().await;
     state.zeroclaw_acp.shutdown_all().await;
     state.antigravity_acp.shutdown_all().await;
     let _ = state.local_api.stop().await;

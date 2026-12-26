@@ -95,6 +95,7 @@ import type {
   CallAudioTestResultDto,
   CallDevicesDto,
   CaptureHotkeysStatusDto,
+  ChatFolderDto,
   ConnectionStatus,
   LocalApiConfigDto,
   LocalApiStatusDto,
@@ -114,6 +115,7 @@ import type {
   ThemeMode,
   ThreadDto,
   TranslateConfigSummary,
+  TtsConfigDto,
   ZaloPrivacySettingsDto,
 } from "../types";
 import { MAX_QUICK_MESSAGES } from "../utils/quickMessages";
@@ -147,6 +149,9 @@ import { KlipyMediaLibraryCard } from "./KlipyMediaLibraryCard";
 const CloudStoragePanel = lazy(() => import("./CloudStoragePanel"));
 const PhoneHistorySyncPanel = lazy(() => import("./PhoneHistorySyncPanel"));
 const AiSettingsSection = lazy(() => import("./AiSettingsSection"));
+const TtsSettingsSection = lazy(() =>
+  import("./TtsSettingsSection").then((m) => ({ default: m.TtsSettingsSection })),
+);
 const LocalApiPanel = lazy(() => import("./LocalApiPanel"));
 
 export type FontSizeScale = "sm" | "md" | "lg";
@@ -229,6 +234,8 @@ export interface SettingsModalProps {
   closeToTray: boolean;
   onCloseToTrayChange: (v: boolean) => void;
   customFoldersCount: number;
+  customFolders?: ChatFolderDto[];
+  onTtsConfigChange?: (cfg: TtsConfigDto) => void;
   hiddenBuiltInFolders: BuiltInRailFolderId[];
   onToggleBuiltInFolder: (id: BuiltInRailFolderId) => void;
   railDisplayMode: RailDisplayMode;
@@ -373,6 +380,7 @@ const SETTING_SUBTAB_MAP: Record<string, { tab: CanonicalSettingsTab; subTab: st
   "storage-local-backup": { tab: "sync-backup", subTab: "local-backup" },
   "ai-assistant": { tab: "ai", subTab: "assistant" },
   "translate-config": { tab: "ai", subTab: "translate" },
+  "ai-tts": { tab: "ai", subTab: "tts" },
   "system-tray-update": { tab: "system", subTab: "general" },
   "webapps-hub": { tab: "system", subTab: "webapps" },
   "network-relay": { tab: "system", subTab: "network" },
@@ -552,6 +560,8 @@ export function SettingsModal({
   closeToTray,
   onCloseToTrayChange,
   customFoldersCount,
+  customFolders = [],
+  onTtsConfigChange,
   hiddenBuiltInFolders,
   onToggleBuiltInFolder,
   railDisplayMode,
@@ -2082,6 +2092,33 @@ export function SettingsModal({
                       checked={notifyPrefs.buzz}
                       onChange={(buzz) => patchNotify({ buzz })}
                     />
+                    <div className="hover-menu flex items-center justify-between gap-3 rounded-xl px-3 py-2.5 transition">
+                      <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                        <span className="shrink-0" style={{ color: "var(--accent)" }}>
+                          <Volume2 className="h-4 w-4" />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[13.5px] font-medium">{t("ttsNotifyHeading")}</div>
+                          <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                            {t("ttsNotifyShortcutDesc")}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTab("ai");
+                          selectSubTab("ai", "tts");
+                        }}
+                        className="hover-menu shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold"
+                        style={{
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--accent)",
+                        }}
+                      >
+                        {t("tabTtsVoice")}
+                      </button>
+                    </div>
                   </div>
                 </section>
 
@@ -3281,6 +3318,7 @@ export function SettingsModal({
                   items={[
                     { id: "assistant", label: lang === "en" ? "AI Assistant" : lang === "ko" ? "AI 어시스턴트" : "Trợ lý AI", icon: Bot },
                     { id: "translate", label: t("tabTranslate"), icon: Languages },
+                    { id: "tts", label: t("tabTtsVoice"), icon: Volume2 },
                   ]}
                 />
                 <div className="space-y-5 p-5">
@@ -3442,6 +3480,25 @@ export function SettingsModal({
                   </button>
                 </div>
               </section>
+                  )}
+
+                  {getSubTab("ai") === "tts" && (
+                    <Suspense
+                      fallback={
+                        <div
+                          className="flex items-center justify-center gap-2 rounded-xl p-6 text-xs"
+                          style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                        >
+                          <Loader2 className="h-4 w-4 animate-spin" style={{ color: "var(--accent)" }} />
+                          <span>{t("loadingPanelLabel")}</span>
+                        </div>
+                      }
+                    >
+                      <TtsSettingsSection
+                        customFolders={customFolders}
+                        onConfigUpdated={onTtsConfigChange}
+                      />
+                    </Suspense>
                   )}
                 </div>
               </>

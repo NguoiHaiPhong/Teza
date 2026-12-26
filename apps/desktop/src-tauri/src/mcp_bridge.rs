@@ -83,7 +83,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static MCP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const TEZA_READ_TOOLS: [&str; 10] = [
+const TEZA_READ_TOOLS: [&str; 11] = [
     "get_account_info",
     "list_threads",
     "get_thread_details",
@@ -94,6 +94,7 @@ const TEZA_READ_TOOLS: [&str; 10] = [
     "list_schedules",
     "export_attachment",
     "draft_message",
+    "speak_aloud",
 ];
 
 const TEZA_CONTROL_TOOLS: [&str; 11] = [
@@ -1407,6 +1408,18 @@ fn build_tool_schema(name: &str) -> Value {
                     "open_thread": { "type": "boolean" }
                 },
                 "required": ["thread_id", "text"]
+            }),
+        ),
+        "speak_aloud" => (
+            "Read a short Vietnamese/English notification, reminder, or summary aloud on the user's computer using Teza's Text-to-Speech voice engine.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Short natural spoken text (plain sentences without markdown or raw URLs)." },
+                    "voice": { "type": "string", "description": "Optional VieNeu voice slug (e.g. hai_dang, mai_anh, thuy_dung)." },
+                    "speed": { "type": "number", "minimum": 0.6, "maximum": 1.8 }
+                },
+                "required": ["text"]
             }),
         ),
 
@@ -3232,6 +3245,7 @@ async fn execute_mcp_tool_call(
             wrap_auto(tool_export_attachment(&args, ctx).await, "Xuất tệp đính kèm")
         }
         "draft_message" => wrap_auto(tool_draft_message(&args, ctx).await, "Soạn bản nháp tin nhắn"),
+        "speak_aloud" => wrap_auto(tool_speak_aloud(&args, ctx).await, "Đọc thông báo bằng giọng nói"),
 
         "send_message" => tool_send_message(&args, &cfg, session_id, ctx).await,
         "send_attachment" => tool_send_attachment(&args, &cfg, session_id, ctx).await,
@@ -4185,6 +4199,51 @@ async fn tool_draft_message(
             "thread_id": thread_id,
             "open_thread": open_thread,
             "text_len": text.chars().count(),
+        }),
+    ))
+}
+
+async fn tool_speak_aloud(
+    args: &Value,
+    ctx: &McpServerContext,
+) -> Result<(String, Value), String> {
+    let tts_cfg = crate::tts::TtsConfig::load_from_file(&crate::tts::tts_config_file(&ctx.paths.root));
+    if !tts_cfg.ai_allow_speak_tool {
+        return Err(
+            "Người dùng đã tắt quyền đọc giọng nói tự động của Trợ lý AI trong Cài đặt → Trợ lý AI → Giọng nói (TTS)."
+                .into(),
+        );
+    }
+    let text = req_str(args, "text")?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Nội dung cần đọc không được trống.".into());
+    }
+    let clipped: String = trimmed.chars().take(1200).collect();
+    let voice = opt_str(args, "voice")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let speed = args
+        .get("speed")
+        .and_then(Value::as_f64)
+        .map(|s| (s as f32).clamp(0.6, 1.8));
+
+    ctx.sink.emit_json(
+        "teza://tts-ai-speak",
+        &json!({
+            "text": clipped,
+            "voice": voice,
+            "speed": speed,
+        }),
+    );
+
+    Ok((
+        "Đọc nội dung bằng giọng nói".into(),
+        json!({
+            "ok": true,
+            "text_len": clipped.chars().count(),
+            "voice": voice.unwrap_or(tts_cfg.voice),
         }),
     ))
 }
@@ -8229,12 +8288,12 @@ mod tests {
 
         let cases = [
             (TezaAccessLevel::Isolated, SystemAccessLevel::Safe, 0usize),
-            (TezaAccessLevel::ReadOnly, SystemAccessLevel::Safe, 10),
-            (TezaAccessLevel::Supervised, SystemAccessLevel::Safe, 21),
-            (TezaAccessLevel::Autonomous, SystemAccessLevel::Safe, 21),
+            (TezaAccessLevel::ReadOnly, SystemAccessLevel::Safe, 11),
+            (TezaAccessLevel::Supervised, SystemAccessLevel::Safe, 22),
+            (TezaAccessLevel::Autonomous, SystemAccessLevel::Safe, 22),
             (TezaAccessLevel::Isolated, SystemAccessLevel::Supervised, 6),
-            (TezaAccessLevel::Supervised, SystemAccessLevel::Supervised, 27),
-            (TezaAccessLevel::Autonomous, SystemAccessLevel::Full, 27),
+            (TezaAccessLevel::Supervised, SystemAccessLevel::Supervised, 28),
+            (TezaAccessLevel::Autonomous, SystemAccessLevel::Full, 28),
         ];
 
         for (teza, sys, expected) in cases {

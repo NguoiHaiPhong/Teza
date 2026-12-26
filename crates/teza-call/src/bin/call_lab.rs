@@ -647,6 +647,7 @@ async fn cmd_watch(args: &[String]) -> Result<()> {
                             }
                         }
                     }
+                    Some(_) => {}
                     None => break,
                 }
             }
@@ -683,6 +684,7 @@ async fn wait_for_ws_connected(
                         bail!("WebSocket session expired ({code}): {message}");
                     }
                     Some(WsSignal::Event(_)) => {}
+                    Some(_) => {}
                     None => bail!("WebSocket worker stopped before connecting"),
                 }
             }
@@ -907,6 +909,7 @@ async fn cmd_call(args: &[String]) -> Result<()> {
                             }
                         }
                     }
+                    Some(_) => {}
                     None => {
                         eprintln!("[WS] connection stream closed");
                         break;
@@ -1158,6 +1161,7 @@ async fn cmd_serve(args: &[String]) -> Result<()> {
                             }
                         }
                     }
+                    Some(_) => {}
                     None => break,
                 }
             }

@@ -259,6 +259,20 @@ pub fn parse_zrtp_echo_response(buf: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes([buf[6], buf[7], buf[8], buf[9]]))
 }
 
+pub fn parse_zrtp_end_packet(buf: &[u8]) -> Option<u32> {
+    if buf.len() < ZRTP_HEADER_LEN
+        || !matches!(buf[0], ZRTP_MAGIC_REQ | ZRTP_MAGIC_RESP)
+        || buf[1] != ZRTP_PT_CONTROL
+    {
+        return None;
+    }
+    let cmd = u16::from_le_bytes([buf[18], buf[19]]);
+    if cmd != ZRTP_CMD_END || buf[20] != ZRTP_SUB_END {
+        return None;
+    }
+    Some(u32::from_le_bytes([buf[14], buf[15], buf[16], buf[17]]))
+}
+
 pub fn wrap_relay_media(type_byte: u8, token: u32, inner: &[u8]) -> Vec<u8> {
     let mut wire = Vec::with_capacity(5 + inner.len());
     wire.push(type_byte);
@@ -2172,5 +2186,28 @@ mod tests {
         assert_eq!(drained[0], valid_rtcp);
 
         session.shutdown().await;
+    }
+
+    #[test]
+    fn parse_zrtp_end_packet_matches_built_end_and_rejects_non_end() {
+        let end_pkt = build_zrtp_end_packet(111, 987_654, "sess_xyz");
+        assert_eq!(parse_zrtp_end_packet(&end_pkt), Some(987_654));
+
+        let mut resp_end = end_pkt.clone();
+        resp_end[0] = ZRTP_MAGIC_RESP;
+        assert_eq!(parse_zrtp_end_packet(&resp_end), Some(987_654));
+
+        assert_eq!(parse_zrtp_end_packet(&build_zrtp_echo_packet(1, "123")), None);
+        assert_eq!(
+            parse_zrtp_end_packet(&build_zrtp_ping_packet(111, 222, "sess")),
+            None
+        );
+        // Video in-call negotiate uses cmd=0x0020 with sub_cmd=0x14 and must NEVER be mistaken for END (0x09).
+        let mut incall_nego = end_pkt.clone();
+        incall_nego[20] = 0x14;
+        assert_eq!(parse_zrtp_end_packet(&incall_nego), None);
+        incall_nego[0] = ZRTP_MAGIC_RESP;
+        assert_eq!(parse_zrtp_end_packet(&incall_nego), None);
+        assert_eq!(parse_zrtp_end_packet(&[0x01, 0x01, 0x00]), None);
     }
 }

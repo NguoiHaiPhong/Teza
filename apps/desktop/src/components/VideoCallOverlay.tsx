@@ -60,14 +60,18 @@ export interface VideoCallOverlayProps {
   hasRemoteVideoFrame: boolean;
   remoteVideoDims: { width: number; height: number } | null;
   busy: boolean;
+  muteBusy?: boolean;
+  cameraBusy?: boolean;
   hangupBusy?: boolean;
   minimized?: boolean;
   viewMode?: VideoCallViewMode;
   onViewModeChange?: (mode: VideoCallViewMode) => void;
   onCollapseToBar?: () => void;
+  onSystemPipChange?: (active: boolean) => void;
   onRemoteCanvasChange: (canvas: HTMLCanvasElement | null) => void;
   onToggleMute: (nextMuted: boolean) => void;
   onToggleCamera: (nextEnabled: boolean) => void;
+  onReconnectAudio?: () => void;
   onHangup: () => void;
   onMinimize: () => void;
   onSelectThread: (partnerId: string) => void;
@@ -285,14 +289,18 @@ export function VideoCallOverlay({
   hasRemoteVideoFrame,
   remoteVideoDims,
   busy,
+  muteBusy,
+  cameraBusy,
   hangupBusy,
   minimized = false,
   viewMode,
   onViewModeChange,
   onCollapseToBar,
+  onSystemPipChange,
   onRemoteCanvasChange,
   onToggleMute,
   onToggleCamera,
+  onReconnectAudio,
   onHangup,
   onMinimize,
   onSelectThread,
@@ -397,6 +405,8 @@ export function VideoCallOverlay({
   const effectiveDevices = resolveEffectiveCallDevices(devices);
   const cameraHasIssue = isCameraFailureStatus(localCameraStatus);
   const cameraStarting = localCameraStatus === "starting";
+  const effectiveMuteBusy = muteBusy ?? busy;
+  const effectiveCameraBusy = cameraBusy ?? busy;
   const effectiveHangupBusy = hangupBusy ?? busy;
 
   useEffect(() => {
@@ -487,10 +497,12 @@ export function VideoCallOverlay({
     if (!bridge) return;
     const onEnterPip = () => {
       setSystemPipActive(true);
+      onSystemPipChange?.(true);
       setSystemPipNotice(null);
     };
     const onLeavePip = () => {
       setSystemPipActive(false);
+      onSystemPipChange?.(false);
       stopPipStream();
     };
     bridge.addEventListener("enterpictureinpicture", onEnterPip);
@@ -499,39 +511,42 @@ export function VideoCallOverlay({
       bridge.removeEventListener("enterpictureinpicture", onEnterPip);
       bridge.removeEventListener("leavepictureinpicture", onLeavePip);
     };
-  }, [stopPipStream]);
+  }, [stopPipStream, onSystemPipChange]);
 
   useEffect(() => {
     const phase = active.phase as string;
     if (phase !== "idle" && phase !== "ended") return;
     stopPipStream();
     setSystemPipActive(false);
+    onSystemPipChange?.(false);
     if (
       typeof document !== "undefined" &&
-      pipBridgeVideoRef.current &&
-      document.pictureInPictureElement === pipBridgeVideoRef.current
+      document.pictureInPictureElement &&
+      (!pipBridgeVideoRef.current ||
+        document.pictureInPictureElement === pipBridgeVideoRef.current)
     ) {
       void document.exitPictureInPicture().catch(() => undefined);
     }
-  }, [active.phase, stopPipStream]);
+  }, [active.phase, stopPipStream, onSystemPipChange]);
 
   useEffect(() => {
+    const capturedBridge = pipBridgeVideoRef.current;
     return () => {
       if (pipNoticeTimerRef.current !== null) {
         window.clearTimeout(pipNoticeTimerRef.current);
         pipNoticeTimerRef.current = null;
       }
-      const bridge = pipBridgeVideoRef.current;
       stopPipStream();
+      onSystemPipChange?.(false);
       if (
         typeof document !== "undefined" &&
-        bridge &&
-        document.pictureInPictureElement === bridge
+        document.pictureInPictureElement &&
+        (!capturedBridge || document.pictureInPictureElement === capturedBridge)
       ) {
         void document.exitPictureInPicture().catch(() => undefined);
       }
     };
-  }, [stopPipStream]);
+  }, [stopPipStream, onSystemPipChange]);
 
   const effectiveDuration = Math.max(
     active.duration_secs,
@@ -834,23 +849,38 @@ export function VideoCallOverlay({
         color: "var(--text-primary)",
       }}
     >
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <span className="font-semibold" style={{ color: "var(--text-secondary)" }}>
           {t("callVideoDevicesBtn")}
         </span>
-        <button
-          type="button"
-          disabled={devicesLoading}
-          onClick={() => {
-            onRefreshDevices();
-            onRefreshCameras();
-          }}
-          className="hover-menu inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px]"
-          style={{ color: "var(--accent)" }}
-        >
-          <RefreshCw className={`h-3 w-3 ${devicesLoading ? "animate-spin" : ""}`} />
-          <span>{t("callRefreshDevicesBtn")}</span>
-        </button>
+        <div className="flex items-center gap-1">
+          {isConnected && onReconnectAudio && (
+            <button
+              type="button"
+              disabled={devicesLoading}
+              onClick={onReconnectAudio}
+              title={t("callReconnectAudioTooltip")}
+              className="hover-menu inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium"
+              style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+            >
+              <RefreshCw className={`h-3 w-3 ${devicesLoading ? "animate-spin" : ""}`} />
+              <span>{t("callReconnectAudioBtn")}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={devicesLoading}
+            onClick={() => {
+              onRefreshDevices();
+              onRefreshCameras();
+            }}
+            className="hover-menu inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px]"
+            style={{ color: "var(--accent)" }}
+          >
+            <RefreshCw className={`h-3 w-3 ${devicesLoading ? "animate-spin" : ""}`} />
+            <span>{t("callRefreshDevicesBtn")}</span>
+          </button>
+        </div>
       </div>
 
       {isConnected && matchedTelemetry && (
@@ -1471,10 +1501,22 @@ export function VideoCallOverlay({
             >
               <button
                 type="button"
-                disabled={busy || missingMic}
-                onClick={() => onToggleMute(!effectiveMuted)}
-                title={effectiveMuted ? t("callUnmuteBtn") : t("callMuteBtn")}
-                className={`inline-flex items-center justify-center rounded-xl text-xs font-semibold transition disabled:opacity-45 ${
+                disabled={missingMic ? devicesLoading || !onReconnectAudio : effectiveMuteBusy}
+                onClick={() => {
+                  if (missingMic && onReconnectAudio) {
+                    onReconnectAudio();
+                    return;
+                  }
+                  onToggleMute(!effectiveMuted);
+                }}
+                title={
+                  missingMic
+                    ? t("callReconnectAudioTooltip")
+                    : effectiveMuted
+                      ? t("callUnmuteBtn")
+                      : t("callMuteBtn")
+                }
+                className={`relative inline-flex items-center justify-center rounded-xl text-xs font-semibold transition disabled:opacity-45 ${
                   isExpanded
                     ? "gap-1.5 px-3 py-2"
                     : isCompactFloating
@@ -1482,25 +1524,43 @@ export function VideoCallOverlay({
                       : "h-8 w-8"
                 }`}
                 style={{
-                  background: effectiveMuted ? "var(--danger-bg)" : "rgba(255, 255, 255, 0.1)",
-                  color: effectiveMuted ? "var(--danger-text)" : "#f8fafc",
+                  background: missingMic
+                    ? "rgba(245, 158, 11, 0.2)"
+                    : effectiveMuted
+                      ? "var(--danger-bg)"
+                      : "rgba(255, 255, 255, 0.1)",
+                  color: missingMic
+                    ? "#fbbf24"
+                    : effectiveMuted
+                      ? "var(--danger-text)"
+                      : "#f8fafc",
                 }}
               >
-                {effectiveMuted ? (
+                {missingMic || effectiveMuted ? (
                   <MicOff className={isExpanded ? "h-4 w-4" : "h-3.5 w-3.5"} />
                 ) : (
                   <Mic className={isExpanded ? "h-4 w-4" : "h-3.5 w-3.5"} />
                 )}
                 {isExpanded && (
                   <span className="hidden sm:inline">
-                    {effectiveMuted ? t("callUnmuteBtn") : t("callMuteBtn")}
+                    {missingMic
+                      ? t("callReconnectAudioBtn")
+                      : effectiveMuted
+                        ? t("callUnmuteBtn")
+                        : t("callMuteBtn")}
                   </span>
+                )}
+                {missingMic && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-amber-400 ring-2 ring-[#0f172a]"
+                  />
                 )}
               </button>
 
               <button
                 type="button"
-                disabled={busy || cameraStarting}
+                disabled={effectiveCameraBusy || cameraStarting}
                 onClick={() => onToggleCamera(!effectiveCamEnabled)}
                 title={
                   effectiveCamEnabled

@@ -11,6 +11,7 @@ import {
   shouldCaptureLocalVideo,
   shouldPlayIncomingRingtone,
   shouldPlayOutgoingRingback,
+  shouldPreviewLocalVideo,
   shouldShowVideoOverlay,
 } from "../src/utils/callState.ts";
 import type { CallSnapshotDto } from "../src/types.ts";
@@ -333,4 +334,38 @@ test("shouldPlayOutgoingRingback plays only for caller during dialing or ringing
       assert.equal(shouldPlayOutgoingRingback({ ...active, is_caller: false }), false);
     }
   }
+});
+
+test("shouldPreviewLocalVideo allows camera preview during pre-connect and connected phases unless locked or disabled", () => {
+  assert.equal(shouldPreviewLocalVideo(null, false), false);
+  for (const phase of [
+    "dialing",
+    "ringing_outgoing",
+    "connecting",
+    "connected",
+  ] as const) {
+    const snap = {
+      call_type: "DirectVideo",
+      phase,
+      cam_enabled: true,
+    } as CallSnapshotDto;
+    assert.equal(shouldPreviewLocalVideo(snap, false), true);
+    assert.equal(shouldPreviewLocalVideo(snap, true), false);
+    assert.equal(shouldPreviewLocalVideo({ ...snap, cam_enabled: false }, false), false);
+    assert.equal(shouldPreviewLocalVideo({ ...snap, call_type: "DirectVoice" }, false), false);
+  }
+  assert.equal(
+    shouldPreviewLocalVideo(
+      { call_type: "DirectVideo", phase: "incoming_ringing", cam_enabled: true } as CallSnapshotDto,
+      false,
+    ),
+    false,
+  );
+  assert.equal(
+    shouldPreviewLocalVideo(
+      { call_type: "DirectVideo", phase: "idle", cam_enabled: true } as CallSnapshotDto,
+      false,
+    ),
+    false,
+  );
 });

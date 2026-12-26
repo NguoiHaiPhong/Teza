@@ -1,6 +1,8 @@
-import { Check, Loader2, Sparkles, X } from "lucide-react";
+import { Check, Loader2, Sparkles, Square, Volume2, X } from "lucide-react";
 import { useI18n } from "../i18n";
 import { useAiSummaryForThread } from "../stores/aiStreamStore";
+import { ttsPlayer, useTtsPlayer } from "../utils/ttsPlayer";
+import { sanitizeTextForSpeech } from "../utils/ttsText";
 
 interface AiSummaryHeaderButtonProps {
   threadId: string;
@@ -85,9 +87,31 @@ export function AiSummaryBanner({
   onDismiss,
   onOpenAiSettings,
 }: AiSummaryBannerProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const summaryEntry = useAiSummaryForThread(threadId);
+  const ttsSnap = useTtsPlayer();
   if (!summaryEntry) return null;
+
+  const summaryTtsKey = `ai-summary:${threadId}`;
+  const isReadingSummary =
+    (ttsSnap.speaking || ttsSnap.loading) && ttsSnap.currentSourceKey === summaryTtsKey;
+  const handleToggleSpeakSummary = () => {
+    const res = summaryEntry.result;
+    if (!res) return;
+    const parts = [
+      res.summary,
+      ...res.bullet_points,
+      ...res.action_items,
+    ]
+      .map((s) => (s || "").trim())
+      .filter(Boolean);
+    const clean = sanitizeTextForSpeech(parts.join(". "), 2600, lang);
+    if (!clean) return;
+    ttsPlayer.toggleSource(summaryTtsKey, {
+      text: clean,
+      label: t("aiSummaryCardTitle"),
+    });
+  };
 
   return (
     <div
@@ -140,6 +164,25 @@ export function AiSummaryBanner({
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">
+          {!summaryEntry.loading && summaryEntry.result && (
+            <button
+              type="button"
+              data-testid="ai-summary-speak-btn"
+              onClick={handleToggleSpeakSummary}
+              className="hover-menu inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition"
+              style={{
+                color: isReadingSummary ? "var(--danger-text)" : "var(--accent)",
+                background: isReadingSummary ? "var(--danger-bg)" : "transparent",
+              }}
+            >
+              {isReadingSummary ? (
+                <Square className="h-3 w-3 fill-current" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5" />
+              )}
+              <span>{isReadingSummary ? t("ttsStopBtn") : t("ttsReadSummaryBtn")}</span>
+            </button>
+          )}
           {!summaryEntry.loading && (
             <button
               type="button"

@@ -2,7 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,6 +27,10 @@ const MAX_DISMISSED_HISTORY: usize = 256;
 const STALE_INVITE_MAX_AGE_MS: i64 = 90_000;
 const EARLY_STATUS5_GRACE_MS: i64 = 8_000;
 const INCOMING_RING_TIMEOUT_SECS: u64 = 60;
+const OUTGOING_RING_TIMEOUT_SECS: u64 = 60;
+const PEER_CAM_OFF_RESYNC_GRACE_MS: i64 = 2_500;
+const HANGUP_MEDIA_STOP_TIMEOUT_SECS: u64 = 2;
+const HANGUP_SIGNALING_TIMEOUT_SECS: u64 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -152,6 +156,7 @@ pub struct ActiveCallRecord {
     pub peer_mic_muted: bool,
     pub cam_enabled: bool,
     pub peer_cam_enabled: bool,
+    pub peer_cam_off_at_ms: Option<i64>,
     pub started_at_ms: i64,
     pub connected_at_ms: Option<i64>,
     pub invite_payload: Value,
@@ -231,6 +236,10 @@ pub enum CallEffect {
         call_id: i64,
     },
     ScheduleIncomingTimeout {
+        call_id: i64,
+        secs: u64,
+    },
+    ScheduleOutgoingTimeout {
         call_id: i64,
         secs: u64,
     },
@@ -344,6 +353,7 @@ impl CallStateMachine {
             peer_mic_muted: false,
             cam_enabled: call_type.is_video(),
             peer_cam_enabled: call_type.is_video(),
+            peer_cam_off_at_ms: None,
             started_at_ms: now_ms,
             connected_at_ms: None,
             invite_payload: Value::Null,
@@ -407,7 +417,144 @@ impl CallStateMachine {
                     phase: CallPhase::RingingOutgoing,
                     call_id: Some(real_call_id),
                 });
+                out.effects.push(CallEffect::ScheduleOutgoingTimeout {
+                    call_id: real_call_id,
+                    secs: OUTGOING_RING_TIMEOUT_SECS,
+                });
             }
+        }
+        out
+    }
+
+    pub fn handle_outgoing_ring_timeout(&mut self, call_id: i64) -> TransitionOutput {
+        let mut out = TransitionOutput::default();
+        let should_timeout = self.active.as_ref().is_some_and(|st| {
+            st.call_id == call_id
+                && st.is_caller
+                && matches!(st.phase, CallPhase::Dialing | CallPhase::RingingOutgoing)
+        });
+        if should_timeout {
+            if let Some(st) = self.active.take() {
+                self.mark_dismissed(st.call_id);
+                out.effects.push(CallEffect::StopMediaAndZrtp);
+                out.effects.push(CallEffect::SendCancel405 {
+                    to_id: st.partner_id.clone(),
+                    call_id: st.call_id,
+                    call_type: st.call_type,
+                });
+                out.events.push(CallEvent::CallEnded {
+                    call_id: st.call_id,
+                    partner_id: st.partner_id,
+                    duration_secs: 0,
+                    reason: CallEndReason::RingTimeout,
+                });
+                out.events.push(CallEvent::StateChanged {
+                    phase: CallPhase::Idle,
+                    call_id: Some(st.call_id),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn on_peer_video_frame_received(
+        &mut self,
+        call_id: i64,
+        now_ms: i64,
+    ) -> TransitionOutput {
+        let mut out = TransitionOutput::default();
+        if let Some(st) = self.active.as_mut() {
+            if st.call_id == call_id
+                && st.call_type.is_video()
+                && st.phase == CallPhase::Connected
+                && !st.peer_cam_enabled
+            {
+                let in_grace = st
+                    .peer_cam_off_at_ms
+                    .is_some_and(|off_at| now_ms.saturating_sub(off_at) < PEER_CAM_OFF_RESYNC_GRACE_MS);
+                if !in_grace {
+                    st.peer_cam_enabled = true;
+                    st.peer_cam_off_at_ms = None;
+                    out.events.push(CallEvent::PeerCameraChanged {
+                        call_id: st.call_id,
+                        cam_enabled: true,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn on_remote_media_ended(&mut self, call_id: i64, now_ms: i64) -> TransitionOutput {
+        let mut out = TransitionOutput::default();
+        let matches = self.active.as_ref().is_some_and(|st| {
+            st.call_id == call_id && st.phase == CallPhase::Connected
+        });
+        if !matches {
+            return out;
+        }
+        if let Some(st) = self.active.take() {
+            self.mark_dismissed(st.call_id);
+            let duration_secs = match st.connected_at_ms {
+                Some(ts) => now_ms.saturating_sub(ts).max(0) as u64 / 1000,
+                None => 0,
+            };
+            out.effects.push(CallEffect::StopMediaAndZrtp);
+            out.events.push(CallEvent::CallEnded {
+                call_id: st.call_id,
+                partner_id: st.partner_id,
+                duration_secs,
+                reason: CallEndReason::RemoteEnded,
+            });
+            out.events.push(CallEvent::StateChanged {
+                phase: CallPhase::Idle,
+                call_id: Some(st.call_id),
+            });
+        }
+        out
+    }
+
+    pub fn on_call_summary_message(
+        &mut self,
+        thread_id: &str,
+        msg_ts_raw: i64,
+        now_ms: i64,
+    ) -> TransitionOutput {
+        let mut out = TransitionOutput::default();
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return out;
+        }
+        let msg_ts_ms = if (1_000_000_000..10_000_000_000).contains(&msg_ts_raw) {
+            msg_ts_raw.saturating_mul(1_000)
+        } else {
+            msg_ts_raw
+        };
+        let matches = self.active.as_ref().is_some_and(|st| {
+            st.partner_id == tid
+                && now_ms.saturating_sub(st.started_at_ms) >= 1_500
+                && (msg_ts_ms <= 0 || msg_ts_ms >= st.started_at_ms.saturating_sub(5_000))
+        });
+        if !matches {
+            return out;
+        }
+        if let Some(st) = self.active.take() {
+            self.mark_dismissed(st.call_id);
+            let duration_secs = match st.connected_at_ms {
+                Some(ts) => now_ms.saturating_sub(ts).max(0) as u64 / 1000,
+                None => 0,
+            };
+            out.effects.push(CallEffect::StopMediaAndZrtp);
+            out.events.push(CallEvent::CallEnded {
+                call_id: st.call_id,
+                partner_id: st.partner_id,
+                duration_secs,
+                reason: CallEndReason::RemoteEnded,
+            });
+            out.events.push(CallEvent::StateChanged {
+                phase: CallPhase::Idle,
+                call_id: Some(st.call_id),
+            });
         }
         out
     }
@@ -722,15 +869,22 @@ impl CallStateMachine {
         match act {
             "ring_ring" => self.on_ring_ring(ev_call_id),
             "answer" => self.on_answer(ev, ev_call_id, now_ms),
-            "end_call" | "cancel" => self.on_remote_end(act, ev_call_id, now_ms),
+            "end_call" | "endcall" | "end" | "bye" | "hangup" | "cancel" => {
+                self.on_remote_end(act, ev_call_id, now_ms)
+            }
             "request" => self.on_incoming_request(ev, ev_call_id, data, now_ms),
             "mute_audio" => self.on_peer_mute_audio(ev, ev_call_id),
-            "onoff_camera" | "onoff_cam" => self.on_peer_cam_state(ev, ev_call_id),
+            "onoff_camera" | "onoff_cam" => self.on_peer_cam_state(ev, ev_call_id, now_ms),
             _ => TransitionOutput::default(),
         }
     }
 
-    fn on_peer_cam_state(&mut self, ev: &VoipControlEvent, ev_call_id: i64) -> TransitionOutput {
+    fn on_peer_cam_state(
+        &mut self,
+        ev: &VoipControlEvent,
+        ev_call_id: i64,
+        now_ms: i64,
+    ) -> TransitionOutput {
         let mut out = TransitionOutput::default();
         let uid_n = value_as_string(ev.data.get("uidN"));
         let uid_from = value_as_string(ev.data.get("uidFrom"));
@@ -775,6 +929,7 @@ impl CallStateMachine {
         if st.peer_cam_enabled != cam_enabled {
             let resumed = !st.peer_cam_enabled && cam_enabled;
             st.peer_cam_enabled = cam_enabled;
+            st.peer_cam_off_at_ms = (!cam_enabled).then_some(now_ms);
             if resumed {
                 out.effects.push(CallEffect::RequestRemoteKeyframe {
                     call_id: st.call_id,
@@ -784,6 +939,8 @@ impl CallStateMachine {
                 call_id: st.call_id,
                 cam_enabled,
             });
+        } else if !cam_enabled {
+            st.peer_cam_off_at_ms = Some(now_ms);
         }
         out
     }
@@ -1278,6 +1435,7 @@ impl CallStateMachine {
             peer_mic_muted: false,
             cam_enabled: call_type.is_video(),
             peer_cam_enabled: call_type.is_video(),
+            peer_cam_off_at_ms: None,
             started_at_ms: now_ms,
             connected_at_ms: None,
             invite_payload: relay_source,
@@ -1352,11 +1510,19 @@ fn value_as_i64(v: &Value) -> Option<i64> {
 }
 
 async fn stop_audio_session_blocking(session: AudioMediaSession) {
-    let _ = tokio::task::spawn_blocking(move || session.stop()).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(HANGUP_MEDIA_STOP_TIMEOUT_SECS),
+        tokio::task::spawn_blocking(move || session.stop()),
+    )
+    .await;
 }
 
 async fn stop_aux_session_blocking(aux: Arc<dyn AuxiliaryMediaSession>) {
-    let _ = tokio::task::spawn_blocking(move || aux.stop()).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(HANGUP_MEDIA_STOP_TIMEOUT_SECS),
+        tokio::task::spawn_blocking(move || aux.stop()),
+    )
+    .await;
 }
 
 struct PendingMediaAttachGuard {
@@ -1452,11 +1618,13 @@ pub(crate) fn format_virtual_audio_warning(telem: &AudioTelemetry) -> Option<Str
 }
 
 type AuxMediaSlot = Arc<Mutex<Option<(i64, Arc<dyn AuxiliaryMediaSession>)>>>;
+type AutoReconnectState = Option<(Option<String>, Option<String>, Instant)>;
 
 pub struct CallEngine {
     transport: Arc<dyn SignalingTransport>,
     config: CallEngineConfig,
     devices: Arc<Mutex<AudioDeviceSelection>>,
+    last_auto_reconnect: Arc<Mutex<AutoReconnectState>>,
     sm: Arc<Mutex<CallStateMachine>>,
     zrtp: Arc<Mutex<Option<(i64, ZrtpRelaySession)>>>,
     media: Arc<Mutex<Option<(i64, AudioMediaSession)>>>,
@@ -1494,6 +1662,7 @@ impl CallEngine {
             transport,
             config,
             devices,
+            last_auto_reconnect: Arc::new(Mutex::new(None)),
             sm: Arc::new(Mutex::new(CallStateMachine::new(uid_str, uid_u32))),
             zrtp: Arc::new(Mutex::new(None)),
             media: Arc::new(Mutex::new(None)),
@@ -1679,8 +1848,24 @@ impl CallEngine {
                     call_id,
                     call_type,
                 } => {
-                    if let Err(err) = self.transport.cancel_405(&to_id, call_id, call_type).await {
-                        self.report_signaling_error(call_id, 405, "cancel(405)", err);
+                    match tokio::time::timeout(
+                        Duration::from_secs(HANGUP_SIGNALING_TIMEOUT_SECS),
+                        self.transport.cancel_405(&to_id, call_id, call_type),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            self.report_signaling_error(call_id, 405, "cancel(405)", err);
+                        }
+                        Err(_) => {
+                            self.report_signaling_error(
+                                call_id,
+                                405,
+                                "cancel(405)",
+                                CallError::Network("Hết thời gian chờ gửi cancel(405)".to_string()),
+                            );
+                        }
                     }
                 }
                 CallEffect::SendAnswerDecline402 {
@@ -1697,13 +1882,45 @@ impl CallEngine {
                         Some(rtcp_address),
                         Some(session_id),
                     );
-                    if let Err(err) = self.transport.answer_402(&params).await {
-                        self.report_signaling_error(call_id, 402, "decline(402)", err);
+                    match tokio::time::timeout(
+                        Duration::from_secs(HANGUP_SIGNALING_TIMEOUT_SECS),
+                        self.transport.answer_402(&params),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            self.report_signaling_error(call_id, 402, "decline(402)", err);
+                        }
+                        Err(_) => {
+                            self.report_signaling_error(
+                                call_id,
+                                402,
+                                "decline(402)",
+                                CallError::Network("Hết thời gian chờ gửi decline(402)".to_string()),
+                            );
+                        }
                     }
                 }
                 CallEffect::SendEndCall409 { uid_to, call_id } => {
-                    if let Err(err) = self.transport.end_call_409(&uid_to, call_id).await {
-                        self.report_signaling_error(call_id, 409, "endcall(409)", err);
+                    match tokio::time::timeout(
+                        Duration::from_secs(HANGUP_SIGNALING_TIMEOUT_SECS),
+                        self.transport.end_call_409(&uid_to, call_id),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            self.report_signaling_error(call_id, 409, "endcall(409)", err);
+                        }
+                        Err(_) => {
+                            self.report_signaling_error(
+                                call_id,
+                                409,
+                                "endcall(409)",
+                                CallError::Network("Hết thời gian chờ gửi endcall(409)".to_string()),
+                            );
+                        }
                     }
                 }
                 CallEffect::SendLogEndCall406 {
@@ -1712,19 +1929,33 @@ impl CallEngine {
                     duration_secs,
                     role,
                 } => {
-                    if let Err(err) = self
-                        .transport
-                        .log_end_call_406(&LogEndCallParams {
+                    match tokio::time::timeout(
+                        Duration::from_secs(HANGUP_SIGNALING_TIMEOUT_SECS),
+                        self.transport.log_end_call_406(&LogEndCallParams {
                             call_id,
                             partner_id,
                             status: 0,
                             log_data: "{}".to_string(),
                             duration_secs,
                             role,
-                        })
-                        .await
+                        }),
+                    )
+                    .await
                     {
-                        self.report_signaling_error(call_id, 406, "logendcall(406)", err);
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            self.report_signaling_error(call_id, 406, "logendcall(406)", err);
+                        }
+                        Err(_) => {
+                            self.report_signaling_error(
+                                call_id,
+                                406,
+                                "logendcall(406)",
+                                CallError::Network(
+                                    "Hết thời gian chờ gửi logendcall(406)".to_string(),
+                                ),
+                            );
+                        }
                     }
                 }
                 CallEffect::SendMediaConf12006 {
@@ -1790,6 +2021,75 @@ impl CallEngine {
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_secs(secs)).await;
                         let out = sm_c.lock().await.handle_incoming_ring_timeout(call_id);
+                        for ev in out.events {
+                            let _ = tx_c.send(ev);
+                        }
+                    });
+                }
+                CallEffect::ScheduleOutgoingTimeout { call_id, secs } => {
+                    let sm_c = self.sm.clone();
+                    let tx_c = self.events_tx.clone();
+                    let media_c = self.media.clone();
+                    let aux_c = self.aux_media.clone();
+                    let zrtp_c = self.zrtp.clone();
+                    let transport_c = self.transport.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(secs)).await;
+                        let out = sm_c.lock().await.handle_outgoing_ring_timeout(call_id);
+                        if out.events.is_empty() && out.effects.is_empty() {
+                            return;
+                        }
+                        for eff in out.effects {
+                            match eff {
+                                CallEffect::StopMediaAndZrtp => {
+                                    let old_m = {
+                                        let mut g = media_c.lock().await;
+                                        if g.as_ref().is_some_and(|(cid, _)| *cid == call_id) {
+                                            g.take()
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some((_, m)) = old_m {
+                                        stop_audio_session_blocking(m).await;
+                                    }
+                                    let old_a = {
+                                        let mut g = aux_c.lock().await;
+                                        if g.as_ref().is_some_and(|(cid, _)| *cid == call_id) {
+                                            g.take()
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some((_, a)) = old_a {
+                                        stop_aux_session_blocking(a).await;
+                                    }
+                                    let old_z = {
+                                        let mut g = zrtp_c.lock().await;
+                                        if g.as_ref().is_some_and(|(cid, _)| *cid == call_id) {
+                                            g.take()
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some((_, z)) = old_z {
+                                        z.shutdown().await;
+                                    }
+                                }
+                                CallEffect::SendCancel405 {
+                                    to_id,
+                                    call_id,
+                                    call_type,
+                                } => {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(HANGUP_SIGNALING_TIMEOUT_SECS),
+                                        transport_c.cancel_405(&to_id, call_id, call_type),
+                                    )
+                                    .await;
+                                }
+                                _ => {}
+                            }
+                        }
                         for ev in out.events {
                             let _ = tx_c.send(ev);
                         }
@@ -2151,7 +2451,9 @@ impl CallEngine {
 
         let real_call_id = resp_401
             .get("id")
-            .and_then(Value::as_i64)
+            .or_else(|| resp_401.get("callId"))
+            .and_then(value_as_i64)
+            .filter(|&id| id != 0)
             .unwrap_or(req_call_id);
         let from_uid_u32 = resp_401
             .get("fromId")
@@ -2357,15 +2659,15 @@ impl CallEngine {
                         invite.rtcp_ip,
                         actual_token,
                     );
-                    Ok(Some(ring_out.events))
+                    Ok(Some(ring_out))
                 }
                 Some(CallPhase::RingingOutgoing | CallPhase::Connected) => Ok(None),
                 _ => Err(()),
             }
         };
         match post_result {
-            Ok(Some(events)) => {
-                self.emit_events(events);
+            Ok(Some(ring_out)) => {
+                self.apply_transition(ring_out).await;
                 Ok(real_call_id)
             }
             Ok(None) => Ok(real_call_id),
@@ -2596,8 +2898,12 @@ impl CallEngine {
     }
 
     pub async fn end_call(&self) -> CallResult<()> {
-        self.transport.check_callable()?;
-        let out = self.sm.lock().await.end_call(now_ms());
+        let callable = self.transport.check_callable().is_ok();
+        let mut out = self.sm.lock().await.end_call(now_ms());
+        if !callable {
+            out.effects
+                .retain(|eff| matches!(eff, CallEffect::StopMediaAndZrtp));
+        }
         self.apply_transition(out).await;
         Ok(())
     }
@@ -2608,6 +2914,10 @@ impl CallEngine {
 
     pub async fn set_devices(&self, devices: AudioDeviceSelection) {
         *self.devices.lock().await = devices;
+        let _ = self.reconnect_audio().await;
+    }
+
+    pub async fn reconnect_audio(&self) -> bool {
         let restart_params = {
             let sm_g = self.sm.lock().await;
             sm_g.active().and_then(|st| {
@@ -2622,21 +2932,155 @@ impl CallEngine {
                 })
             })
         };
-        if let Some((call_id, rtp_ip, rtcp_ip, from_uid_u32, sess_id)) = restart_params {
-            let old_media = {
-                let mut g = self.media.lock().await;
-                if g.as_ref().is_some_and(|(cid, _)| *cid == call_id) {
-                    g.take()
-                } else {
-                    None
-                }
-            };
-            if let Some((_, m)) = old_media {
-                stop_audio_session_blocking(m).await;
-                self.start_audio_on_active_zrtp(call_id, &rtp_ip, &rtcp_ip, from_uid_u32, &sess_id)
-                    .await;
+        let Some((call_id, rtp_ip, rtcp_ip, from_uid_u32, sess_id)) = restart_params else {
+            return false;
+        };
+        let old_media = {
+            let mut g = self.media.lock().await;
+            if g.as_ref().is_some_and(|(cid, _)| *cid == call_id) {
+                g.take()
+            } else {
+                None
             }
+        };
+        if let Some((_, m)) = old_media {
+            stop_audio_session_blocking(m).await;
         }
+        self.start_audio_on_active_zrtp(call_id, &rtp_ip, &rtcp_ip, from_uid_u32, &sess_id)
+            .await;
+        true
+    }
+
+    pub async fn mark_peer_video_active(&self, call_id: i64) {
+        let out = self
+            .sm
+            .lock()
+            .await
+            .on_peer_video_frame_received(call_id, now_ms());
+        if !out.events.is_empty() || !out.effects.is_empty() {
+            self.apply_transition(out).await;
+        }
+    }
+
+    pub async fn handle_remote_media_ended(&self, call_id: i64) {
+        let out = self.sm.lock().await.on_remote_media_ended(call_id, now_ms());
+        if !out.events.is_empty() || !out.effects.is_empty() {
+            self.apply_transition(out).await;
+        }
+    }
+
+    pub async fn on_call_summary_message(&self, thread_id: &str, msg_ts_raw: i64) {
+        let out = self
+            .sm
+            .lock()
+            .await
+            .on_call_summary_message(thread_id, msg_ts_raw, now_ms());
+        if !out.events.is_empty() || !out.effects.is_empty() {
+            eprintln!(
+                "[teza-call][engine] nhận tin nhắn tổng kết chat.call cho partner={thread_id} — tự đóng cuộc gọi đang mở"
+            );
+            self.apply_transition(out).await;
+        }
+    }
+
+    pub async fn check_media_health(&self) {
+        let active_connected = {
+            let sm_g = self.sm.lock().await;
+            sm_g.active().and_then(|st| {
+                (st.phase == CallPhase::Connected && !st.rtp_ip.is_empty()).then_some(st.call_id)
+            })
+        };
+        let Some(call_id) = active_connected else {
+            return;
+        };
+
+        let (peer_ended, needs_audio_restart, active_in, active_out) = {
+            let g = self.media.lock().await;
+            match g.as_ref() {
+                Some((cid, m)) if *cid == call_id => {
+                    let telem = m.telemetry();
+                    (
+                        m.peer_zrtp_ended(),
+                        self.config.enable_audio && (m.is_pump_only() || m.needs_output_recovery()),
+                        telem.active_input_device,
+                        telem.active_output_device,
+                    )
+                }
+                _ => (false, self.config.enable_audio, None, None),
+            }
+        };
+
+        if peer_ended {
+            eprintln!(
+                "[teza-call][engine] call_id={call_id}: nhận gói ZRTP END từ relay — tự kết thúc cuộc gọi"
+            );
+            self.handle_remote_media_ended(call_id).await;
+            return;
+        }
+
+        if !self.config.enable_audio {
+            return;
+        }
+
+        #[cfg(test)]
+        if self.audio_fault != TestAudioFault::None {
+            return;
+        }
+
+        let selected = self.devices.lock().await.clone();
+        let (desired_in, desired_out) = tokio::task::spawn_blocking(move || {
+            crate::audio::resolve_preferred_device_names(&selected)
+        })
+        .await
+        .unwrap_or((None, None));
+
+        let same_name = |a: &Option<String>, b: &Option<String>| match (a, b) {
+            (Some(x), Some(y)) => x.trim().eq_ignore_ascii_case(y.trim()),
+            (None, None) => true,
+            _ => false,
+        };
+        let output_target_changed =
+            desired_out.is_some() && !same_name(&desired_out, &active_out);
+        let input_target_changed =
+            desired_in.is_some() && !same_name(&desired_in, &active_in);
+
+        if !(needs_audio_restart || output_target_changed || input_target_changed) {
+            return;
+        }
+        if (needs_audio_restart || output_target_changed) && desired_out.is_none() {
+            return;
+        }
+
+        {
+            let mut last_g = self.last_auto_reconnect.lock().await;
+            if let Some((ref prev_in, ref prev_out, at)) = *last_g {
+                if same_name(prev_in, &desired_in)
+                    && same_name(prev_out, &desired_out)
+                    && at.elapsed() < Duration::from_secs(8)
+                {
+                    return;
+                }
+            }
+            *last_g = Some((desired_in.clone(), desired_out.clone(), Instant::now()));
+        }
+
+        if !needs_audio_restart && !output_target_changed && input_target_changed {
+            eprintln!(
+                "[teza-call][engine] call_id={call_id}: phát hiện micro mới ({active_in:?} -> {desired_in:?}) — chuyển micro không ngắt loa"
+            );
+            let g = self.media.lock().await;
+            if let Some((cid, m)) = g.as_ref() {
+                if *cid == call_id {
+                    m.request_input_reopen();
+                }
+            }
+            return;
+        }
+
+        eprintln!(
+            "[teza-call][engine] call_id={call_id}: phát hiện thay đổi loa/tai nghe (in: {active_in:?} -> {desired_in:?}, out: {active_out:?} -> {desired_out:?}) — tự kết nối lại audio"
+        );
+        let _ = self.reconnect_audio().await;
     }
 
     pub async fn force_stop(&self, reason: Option<CallEndReason>) {
@@ -5765,5 +6209,152 @@ mod tests {
         );
         let _ = sm5.handle_voip_event(&ev5, t0);
         assert_eq!(sm5.snapshot(t0).unwrap().call_type, CallType::DirectVoice);
+    }
+
+    #[test]
+    fn outgoing_ring_timeout_cancels_ringing_call_and_ignores_connected() {
+        let mut sm = CallStateMachine::new("1000", 1000);
+        let t0 = 1_700_000_000_000_i64;
+        sm.begin_outgoing(800_001, "2000".into(), "Bob".into(), CallType::DirectVideo, t0)
+            .unwrap();
+        let ring_out = sm.mark_outgoing_ringing(
+            800_001,
+            1000,
+            2000,
+            "s1".into(),
+            "127.0.0.1:4000".into(),
+            "127.0.0.1:4001".into(),
+            99,
+        );
+        assert!(ring_out.effects.iter().any(|e| matches!(
+            e,
+            CallEffect::ScheduleOutgoingTimeout {
+                call_id: 800_001,
+                secs
+            } if *secs == OUTGOING_RING_TIMEOUT_SECS
+        )));
+
+        let to_out = sm.handle_outgoing_ring_timeout(800_001);
+        assert_eq!(sm.phase(), CallPhase::Idle);
+        assert!(to_out
+            .effects
+            .iter()
+            .any(|e| matches!(e, CallEffect::SendCancel405 { call_id: 800_001, .. })));
+        assert!(to_out.events.iter().any(|e| matches!(
+            e,
+            CallEvent::CallEnded {
+                call_id: 800_001,
+                reason: CallEndReason::RingTimeout,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn peer_video_frame_auto_recovers_peer_cam_enabled_after_grace_and_remote_media_ends_call() {
+        let mut sm = CallStateMachine::new("1000", 1000);
+        let t0 = 1_700_000_000_000_i64;
+        sm.begin_outgoing(810_001, "2000".into(), "Bob".into(), CallType::DirectVideo, t0)
+            .unwrap();
+        let _ = sm.mark_outgoing_ringing(
+            810_001,
+            1000,
+            2000,
+            "s2".into(),
+            "127.0.0.1:4000".into(),
+            "127.0.0.1:4001".into(),
+            12,
+        );
+        let ans_ev = voip_event_from_parts("answer", json!({ "callId": 810_001, "status": 0 }));
+        let _ = sm.handle_voip_event(&ans_ev, t0 + 1_000);
+        assert_eq!(sm.phase(), CallPhase::Connected);
+        assert!(sm.snapshot(t0 + 1_000).unwrap().peer_cam_enabled);
+
+        let cam_off = voip_event_from_parts(
+            "onoff_camera",
+            json!({ "callId": 810_001, "uidFrom": "2000", "type": 0 }),
+        );
+        let _ = sm.handle_voip_event(&cam_off, t0 + 2_000);
+        assert!(!sm.snapshot(t0 + 2_000).unwrap().peer_cam_enabled);
+
+        // Within grace window: in-flight packet does not flip camera back on.
+        let early = sm.on_peer_video_frame_received(810_001, t0 + 3_000);
+        assert!(early.events.is_empty());
+        assert!(!sm.snapshot(t0 + 3_000).unwrap().peer_cam_enabled);
+
+        // After grace window: live video frames auto-recover peer_cam_enabled.
+        let recovered = sm.on_peer_video_frame_received(810_001, t0 + 5_000);
+        assert!(recovered.events.iter().any(|e| matches!(
+            e,
+            CallEvent::PeerCameraChanged {
+                call_id: 810_001,
+                cam_enabled: true
+            }
+        )));
+        assert!(sm.snapshot(t0 + 5_000).unwrap().peer_cam_enabled);
+
+        // Remote media ended cleanly transitions Connected -> Idle.
+        let ended = sm.on_remote_media_ended(810_001, t0 + 12_000);
+        assert_eq!(sm.phase(), CallPhase::Idle);
+        assert!(ended.events.iter().any(|e| matches!(
+            e,
+            CallEvent::CallEnded {
+                call_id: 810_001,
+                reason: CallEndReason::RemoteEnded,
+                duration_secs: 11,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn handle_voip_event_accepts_remote_end_variants() {
+        let t0 = 1_700_000_000_000_i64;
+        for act in ["end_call", "endcall", "end", "bye", "hangup"] {
+            let mut sm = CallStateMachine::new("1000", 1000);
+            sm.begin_outgoing(820_001, "2000".into(), "Bob".into(), CallType::DirectVideo, t0)
+                .unwrap();
+            let ev = voip_event_from_parts(act, json!({ "callId": 820_001 }));
+            let out = sm.handle_voip_event(&ev, t0 + 500);
+            assert_eq!(sm.phase(), CallPhase::Idle, "variant `{act}` must end active call");
+            assert!(out.events.iter().any(|e| matches!(
+                e,
+                CallEvent::CallEnded {
+                    call_id: 820_001,
+                    reason: CallEndReason::RemoteEnded,
+                    ..
+                }
+            )));
+        }
+    }
+
+    #[test]
+    fn call_summary_message_ends_matching_active_call_and_ignores_stale_or_other_thread() {
+        let mut sm = CallStateMachine::new("1000", 1000);
+        let t0 = 1_700_000_000_000_i64;
+        sm.begin_outgoing(830_001, "2000".into(), "Bob".into(), CallType::DirectVideo, t0)
+            .unwrap();
+
+        // Different thread must be ignored.
+        let other = sm.on_call_summary_message("3000", t0 + 3_000, t0 + 3_000);
+        assert!(other.events.is_empty());
+        assert_eq!(sm.phase(), CallPhase::Dialing);
+
+        // Old history message before call started must be ignored.
+        let stale = sm.on_call_summary_message("2000", t0 - 30_000, t0 + 3_000);
+        assert!(stale.events.is_empty());
+        assert_eq!(sm.phase(), CallPhase::Dialing);
+
+        // Live chat.call summary for this partner ends the active call immediately.
+        let live = sm.on_call_summary_message("2000", t0 + 3_000, t0 + 3_000);
+        assert_eq!(sm.phase(), CallPhase::Idle);
+        assert!(live.events.iter().any(|e| matches!(
+            e,
+            CallEvent::CallEnded {
+                call_id: 830_001,
+                reason: CallEndReason::RemoteEnded,
+                ..
+            }
+        )));
     }
 }
