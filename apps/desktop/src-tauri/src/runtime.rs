@@ -169,12 +169,58 @@ impl StickerRuntimeCache {
 }
 
 pub const RECENT_LOCAL_MARK_READ_GUARD: std::time::Duration = std::time::Duration::from_secs(15);
+pub const RECENT_LOCAL_ARCHIVE_GUARD: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug)]
 pub struct RecentLocalMarkRead {
     pub epoch: u64,
     pub marked_at: std::time::Instant,
     pub read_up_to_ts: i64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RecentLocalArchive {
+    pub epoch: u64,
+    pub updated_at: std::time::Instant,
+    pub archived: bool,
+}
+
+pub(crate) fn clamp_recently_archived_threads_in_map(
+    map: &mut HashMap<String, RecentLocalArchive>,
+    threads: &mut [zalo_core::chat::ThreadDto],
+    epoch: u64,
+    sync_started_at: std::time::Instant,
+    now: std::time::Instant,
+    guard_window: std::time::Duration,
+) -> std::collections::HashSet<String> {
+    map.retain(|_, entry| {
+        entry.epoch == epoch
+            && (entry.updated_at >= sync_started_at
+                || now.saturating_duration_since(entry.updated_at) <= guard_window)
+    });
+    let mut protected = std::collections::HashSet::new();
+    for (tid, entry) in map.iter() {
+        let updated_during_sync = entry.updated_at >= sync_started_at;
+        let within_guard = now.saturating_duration_since(entry.updated_at) <= guard_window;
+        if updated_during_sync || within_guard {
+            protected.insert(tid.clone());
+        }
+    }
+    if protected.is_empty() {
+        return protected;
+    }
+    for t in threads.iter_mut() {
+        let Some(entry) = map.get(&t.id).copied() else {
+            continue;
+        };
+        if protected.contains(&t.id) {
+            t.is_archived = entry.archived;
+            if entry.archived {
+                t.is_low_priority = false;
+            }
+        }
+    }
+    protected
 }
 
 pub(crate) fn clamp_recently_marked_read_threads_in_map(
@@ -237,6 +283,8 @@ pub struct AccountRuntime {
     pub threads_sync_lock: Arc<Mutex<()>>,
     pub threads_sync_last_ok: Arc<std::sync::Mutex<Option<(u64, std::time::Instant)>>>,
     pub recent_local_mark_read: Arc<std::sync::Mutex<HashMap<String, RecentLocalMarkRead>>>,
+    pub archived_sync_lock: Arc<Mutex<()>>,
+    pub recent_local_archive: Arc<std::sync::Mutex<HashMap<String, RecentLocalArchive>>>,
 }
 
 impl AccountRuntime {
@@ -253,7 +301,91 @@ impl AccountRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.clear();
+        drop(guard);
+        let mut arch_guard = self
+            .recent_local_archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        arch_guard.clear();
         next
+    }
+
+    pub fn record_local_archive(&self, thread_ids: &[String], archived: bool) {
+        let epoch = self.current_epoch();
+        let now = std::time::Instant::now();
+        let mut guard = self
+            .recent_local_archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| {
+            entry.epoch == epoch
+                && now.saturating_duration_since(entry.updated_at) <= RECENT_LOCAL_ARCHIVE_GUARD
+        });
+        for tid in thread_ids {
+            let clean = tid.trim();
+            if !clean.is_empty() {
+                guard.insert(
+                    clean.to_string(),
+                    RecentLocalArchive {
+                        epoch,
+                        updated_at: now,
+                        archived,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn clear_local_archive(&self, thread_ids: &[String]) {
+        let mut guard = self
+            .recent_local_archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for tid in thread_ids {
+            guard.remove(tid.trim());
+        }
+    }
+
+    pub fn clamp_recently_archived_threads(
+        &self,
+        threads: &mut [zalo_core::chat::ThreadDto],
+        epoch: u64,
+        sync_started_at: std::time::Instant,
+    ) -> std::collections::HashSet<String> {
+        let now = std::time::Instant::now();
+        let mut guard = self
+            .recent_local_archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clamp_recently_archived_threads_in_map(
+            &mut guard,
+            threads,
+            epoch,
+            sync_started_at,
+            now,
+            RECENT_LOCAL_ARCHIVE_GUARD,
+        )
+    }
+
+    pub fn protected_recent_archive_ids(
+        &self,
+        epoch: u64,
+        sync_started_at: std::time::Instant,
+    ) -> std::collections::HashSet<String> {
+        let now = std::time::Instant::now();
+        let mut guard = self
+            .recent_local_archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut empty: Vec<zalo_core::chat::ThreadDto> = Vec::new();
+        clamp_recently_archived_threads_in_map(
+            &mut guard,
+            &mut empty,
+            epoch,
+            sync_started_at,
+            now,
+            RECENT_LOCAL_ARCHIVE_GUARD,
+        )
     }
 
     pub fn record_local_mark_read(&self, thread_id: &str, read_up_to_ts: i64) {
@@ -1628,14 +1760,24 @@ pub(crate) fn apply_ws_thread_sync_action(
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            let action = payload.get("action").and_then(parse_sync_i64);
-            let archived_opt = if sub == "add" || action == Some(1) {
+            let action_type = payload
+                .get("actionType")
+                .or_else(|| payload.get("action_type"))
+                .and_then(parse_sync_i64);
+            let archived_opt = if sub == "add" || action_type == Some(0) {
                 Some(true)
-            } else if matches!(sub.as_str(), "remove" | "delete") || action == Some(2) {
+            } else if matches!(sub.as_str(), "remove" | "delete") || action_type == Some(1) {
                 Some(false)
             } else {
                 None
             };
+            if let Some(ver) = payload
+                .get("version")
+                .and_then(parse_sync_i64)
+                .filter(|&v| v > 0)
+            {
+                let _ = store.update_remote_archived_version_monotonic(ver);
+            }
             if let Some(archived) = archived_opt {
                 for tid in thread_ids {
                     let resolved = resolve_stored_thread_id(store, tid);
@@ -1643,7 +1785,12 @@ pub(crate) fn apply_ws_thread_sync_action(
                         let _ = store.set_thread_archived(&resolved, archived);
                     }
                 }
-            } else if sub == "update" || payload.get("items").is_some() {
+            }
+            if archived_opt.is_none()
+                || sub == "update"
+                || payload.get("items").is_some()
+                || payload.get("action").is_some()
+            {
                 out.resync_archived = true;
             }
         }
@@ -3412,6 +3559,7 @@ pub(crate) async fn restart_ws_worker(
                             app.try_state::<AppState>()
                                 .map(|st| st.account.current_epoch())
                         });
+                        let resync_started_at = std::time::Instant::now();
                         let sess_bg_opt = {
                             let sess = sess_arc_for_ws.lock().await;
                             if sess.is_authenticated() {
@@ -3423,41 +3571,44 @@ pub(crate) async fn restart_ws_worker(
                         if let Some(sess_bg) = sess_bg_opt {
                             let app_bg = app.clone();
                             let store_bg = store_arc.clone();
+                            let archive_lock_bg = app
+                                .try_state::<AppState>()
+                                .map(|st| st.account.archived_sync_lock.clone());
                             tokio::spawn(async move {
-                                if let Ok(archived_ids) =
-                                    threads::fetch_archived_thread_ids(&sess_bg).await
+                                let _archive_guard = match archive_lock_bg {
+                                    Some(ref lock) => Some(lock.lock().await),
+                                    None => None,
+                                };
+                                if let Ok(sync) =
+                                    threads::fetch_archived_chats_full(&sess_bg).await
                                 {
                                     if !is_matching_account_epoch(&app_bg, expected_epoch) {
                                         return;
                                     }
-                                    let archived_set: std::collections::HashSet<String> =
-                                        archived_ids.into_iter().collect();
+                                    let protected_ids = app_bg
+                                        .try_state::<AppState>()
+                                        .map(|st| {
+                                            let ep = expected_epoch
+                                                .unwrap_or_else(|| st.account.current_epoch());
+                                            st.account
+                                                .protected_recent_archive_ids(ep, resync_started_at)
+                                        })
+                                        .unwrap_or_default();
                                     let changed = {
-                                        let store = store_bg.lock().await;
+                                        let mut store = store_bg.lock().await;
                                         if !is_matching_account_epoch(&app_bg, expected_epoch) {
                                             return;
                                         }
-                                        let mut any_changed = false;
-                                        if let Ok(all_threads) =
-                                            store.list_threads(zalo_core::chat::FolderFilter::All)
-                                        {
-                                            for t in all_threads {
-                                                let should_archive = archived_set.contains(&t.id)
-                                                    || t.id
-                                                        .strip_prefix('g')
-                                                        .is_some_and(|bare| {
-                                                            archived_set.contains(bare)
-                                                        });
-                                                if t.is_archived != should_archive {
-                                                    let _ = store.set_thread_archived(
-                                                        &t.id,
-                                                        should_archive,
-                                                    );
-                                                    any_changed = true;
-                                                }
-                                            }
+                                        if sync.version > 0 {
+                                            let _ = store
+                                                .update_remote_archived_version_monotonic(sync.version);
                                         }
-                                        any_changed
+                                        store
+                                            .reconcile_archived_threads_excluding(
+                                                &sync.all_ids,
+                                                &protected_ids,
+                                            )
+                                            .unwrap_or(false)
                                     };
                                     if changed && is_matching_account_epoch(&app_bg, expected_epoch)
                                     {
@@ -4283,6 +4434,53 @@ mod tests {
         );
         assert!(arch_update.resync_archived);
         assert!(arch_update.threads_touched);
+        assert_eq!(
+            store.get_meta_string("remote_archived_version").unwrap().as_deref(),
+            Some("42")
+        );
+
+        let mut local_archive_map = HashMap::new();
+        let t_start = std::time::Instant::now();
+        local_archive_map.insert(
+            "1001".to_string(),
+            RecentLocalArchive {
+                epoch: 1,
+                updated_at: t_start,
+                archived: true,
+            },
+        );
+        let mut synced_threads = vec![ThreadDto {
+            id: "1001".into(),
+            title: "Peer".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: String::new(),
+            last_ts: now,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: true,
+            ttl_ms: 0,
+            original_name: String::new(),
+            alias: String::new(),
+            birthday_sdob: String::new(),
+        }];
+        let protected = clamp_recently_archived_threads_in_map(
+            &mut local_archive_map,
+            &mut synced_threads,
+            1,
+            t_start,
+            t_start + std::time::Duration::from_secs(2),
+            RECENT_LOCAL_ARCHIVE_GUARD,
+        );
+        assert!(protected.contains("1001"));
+        assert!(synced_threads[0].is_archived);
+        assert!(!synced_threads[0].is_low_priority);
 
         let msg_fe = MessageDto {
             msg_id: "srv-fe-1".into(),

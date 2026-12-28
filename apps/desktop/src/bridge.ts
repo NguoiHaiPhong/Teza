@@ -2052,10 +2052,31 @@ export const bridge = {
   async toggleArchive(threadId: string, archived: boolean): Promise<void> {
     if (!isTauri()) {
       const thread = DEMO_THREADS.find((t) => t.id === threadId);
-      if (thread) thread.is_archived = archived;
+      if (thread) {
+        thread.is_archived = archived;
+        thread.is_low_priority = false;
+      }
       return;
     }
     return invoke("thread_toggle_archive", { threadId, archived });
+  },
+  async setThreadsArchivedBatch(threadIds: string[], archived: boolean): Promise<string[]> {
+    if (!isTauri()) {
+      const affected: string[] = [];
+      const seen = new Set<string>();
+      for (const id of threadIds) {
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const thread = DEMO_THREADS.find((t) => t.id === id);
+        if (!thread) continue;
+        if (archived && (thread.kind === "cloud" || thread.is_hidden)) continue;
+        thread.is_archived = archived;
+        thread.is_low_priority = false;
+        affected.push(thread.id);
+      }
+      return affected;
+    }
+    return invoke<string[]>("threads_set_archived_batch", { threadIds, archived });
   },
   async toggleHidden(threadId: string, hidden: boolean): Promise<void> {
     if (!isTauri()) {
@@ -2071,7 +2092,10 @@ export const bridge = {
   async toggleLowPriority(threadId: string, lowPriority: boolean): Promise<void> {
     if (!isTauri()) {
       const thread = DEMO_THREADS.find((t) => t.id === threadId);
-      if (thread) thread.is_low_priority = lowPriority;
+      if (thread) {
+        thread.is_low_priority = lowPriority;
+        if (lowPriority) thread.is_archived = false;
+      }
       return;
     }
     return invoke("thread_toggle_low_priority", { threadId, lowPriority });

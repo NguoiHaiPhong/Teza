@@ -8,6 +8,7 @@ import {
   BellOff,
   Check,
   CheckCheck,
+  CheckSquare,
   ChevronDown,
   ChevronUp,
   CornerUpLeft,
@@ -78,6 +79,7 @@ export interface AppContextMenusProps {
   onToggleLowPriority: (thread: ThreadDto, lowPriority: boolean) => Promise<void> | void;
   onRequestHideThread: (thread: ThreadDto) => void;
   onToggleArchive: (thread: ThreadDto, archive: boolean) => Promise<void> | void;
+  onStartThreadBatchSelect?: (thread: ThreadDto) => void;
   onSetThreadTtl: (threadId: string, ttlMs: number) => Promise<void> | void;
   onToggleThreadInFolder: (cf: ChatFolderDto, threadId: string) => Promise<void> | void;
   onOpenManageFolders: () => void;
@@ -149,6 +151,7 @@ export function AppContextMenus({
   onToggleLowPriority,
   onRequestHideThread,
   onToggleArchive,
+  onStartThreadBatchSelect,
   onSetThreadTtl,
   onToggleThreadInFolder,
   onOpenManageFolders,
@@ -402,6 +405,22 @@ export function AppContextMenus({
                   )}
                 </button>
               )}
+              {onStartThreadBatchSelect &&
+                !threadMenu.thread.is_hidden &&
+                (threadMenu.thread.kind !== "cloud" || threadMenu.thread.is_archived) && (
+                  <button
+                    type="button"
+                    data-testid="thread-menu-batch-select"
+                    onClick={() => {
+                      const target = threadMenu.thread;
+                      onCloseThreadMenu();
+                      onStartThreadBatchSelect(target);
+                    }}
+                    className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
+                  >
+                    <CheckSquare className="h-3.5 w-3.5" /> {t("selectMultipleThreads")}
+                  </button>
+                )}
               {threadMenu.thread.kind !== "cloud" && (
                 <div>
                   <button

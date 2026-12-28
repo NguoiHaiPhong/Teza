@@ -9798,6 +9798,61 @@ fn phase_a_b_reconcile_hidden_archive_mute_pin_multitap_and_scoped_fts() {
     assert!(!by_id["u300"].is_hidden);
     assert!(!by_id["u300"].is_muted);
 
+    // 2A mutual exclusivity: archiving clears low_priority, low_priority clears archive,
+    // batch archive skips cloud/hidden & supports atomic rollback, monotonic version never regresses.
+    store.set_thread_low_priority("u300", true).unwrap();
+    let u300_low = store.get_thread_row("u300").unwrap().unwrap();
+    assert!(u300_low.is_low_priority);
+    assert!(!u300_low.is_archived);
+
+    let batch_res = store
+        .set_threads_archived_batch(
+            &[
+                "u300".to_string(),
+                "g200".to_string(), // hidden -> skipped when archiving
+                "u300".to_string(), // duplicate -> deduped
+            ],
+            true,
+        )
+        .unwrap();
+    assert_eq!(batch_res.len(), 1);
+    assert_eq!(batch_res[0].0, "u300");
+    assert!(!batch_res[0].2); // prev_archived
+    assert!(batch_res[0].3); // prev_low_priority
+
+    let u300_arch = store.get_thread_row("u300").unwrap().unwrap();
+    assert!(u300_arch.is_archived);
+    assert!(!u300_arch.is_low_priority);
+
+    // Protected IDs are skipped during reconcile_archived_threads_excluding
+    let mut protected = HashSet::new();
+    protected.insert("u300".to_string());
+    let empty_arch = HashSet::new();
+    store
+        .reconcile_archived_threads_excluding(&empty_arch, &protected)
+        .unwrap();
+    assert!(store.get_thread_row("u300").unwrap().unwrap().is_archived);
+
+    // Rollback restores exact previous (is_archived, is_low_priority)
+    store.restore_threads_archive_state_batch(&batch_res).unwrap();
+    let u300_restored = store.get_thread_row("u300").unwrap().unwrap();
+    assert!(!u300_restored.is_archived);
+    assert!(u300_restored.is_low_priority);
+
+    // Unarchiving clears low_priority too, returning cleanly to Priority
+    store.set_thread_archived("u300", false).unwrap();
+    let u300_pri = store.get_thread_row("u300").unwrap().unwrap();
+    assert!(!u300_pri.is_archived);
+    assert!(!u300_pri.is_low_priority);
+
+    // Monotonic remote_archived_version never rolls backwards
+    assert_eq!(store.update_remote_archived_version_monotonic(100).unwrap(), 100);
+    assert_eq!(store.update_remote_archived_version_monotonic(80).unwrap(), 100);
+    assert_eq!(store.update_remote_archived_version_monotonic(105).unwrap(), 105);
+
+    // Reconcile back to original test expectations for downstream assertions
+    store.reconcile_archived_threads(&archived).unwrap();
+
     store
         .sync_remote_hidden_pin_md5(Some("81dc9bdb52d04dc20036dbd8313ed055"))
         .unwrap();

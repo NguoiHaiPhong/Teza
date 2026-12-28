@@ -2,6 +2,11 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.53] - 2026-12-28
+- [Mới] **Chọn hàng loạt hội thoại để Lưu trữ / Bỏ lưu trữ**: bật nhanh qua nút ô tích ở đầu danh sách, chuột phải → *Chọn nhiều hội thoại*, hoặc giữ `Ctrl + Click` / `Shift + Click` chọn theo dải — hỗ trợ **Chọn tất cả**, thao tác 1 lượt và nút **Hoàn tác** ngay lập tức.
+- [Cải tiến] **Phân tách rạch ròi giữa Ưu tiên, Ưu tiên thấp và Lưu trữ**: mỗi cuộc hội thoại chỉ nằm ở đúng một nơi (không còn tình trạng vừa lưu trữ vừa ở ưu tiên thấp); khi bỏ lưu trữ sẽ luôn quay thẳng về mục **Ưu tiên**.
+- [Sửa lỗi] **Lưu trữ hội thoại ổn định, hết tình trạng lúc được lúc không**: khắc phục xung đột đồng bộ phiên bản khi bấm lưu trữ liên tiếp hoặc đồng bộ cùng thiết bị khác; tự động thử lại khi lệch phiên bản và báo lỗi rõ ràng kèm hoàn tác nếu mất mạng.
+
 ## [0.14.52] - 2026-12-26
 - [Mới] **Đọc thông báo & tin nhắn bằng giọng tiếng Việt (VieNeu TTS)**: đọc to tin nhắn mới, tóm tắt hội thoại hoặc câu trả lời của Trợ lý AI ngay trên máy — tùy chọn nhiều giọng đọc, tốc độ, âm lượng và phạm vi thông báo trong *Cài đặt → Trợ lý AI & Dịch thuật*; tự động tải ngầm bộ giọng nói khi mạng ổn định và hỗ trợ tạm dừng/nối tiếp.
 - [Cải tiến] **Gộp thanh điều khiển cuộc gọi ngay trong thẻ hội thoại**: khi gọi thoại hoặc gọi video, thẻ cuộc hội thoại được ghim đầu danh sách, ẩn dòng xem trước tin nhắn mới và hiện thẳng các nút điều khiển gọn nhẹ (*Mic, Camera, Phóng to/Thu nhỏ video, Chọn thiết bị, Cúp máy*) ngay trong thẻ — không còn hộp cuộc gọi tách rời hay hiển thị trùng tên.

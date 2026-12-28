@@ -18,6 +18,7 @@ import {
   Cake,
   Check,
   CheckCheck,
+  CheckSquare,
   EyeOff,
   Filter,
   Link2,
@@ -71,6 +72,10 @@ import {
   looksLikePhoneQuery,
   type LayoutMode,
 } from "../utils/threadState";
+import {
+  isThreadBatchSelectable,
+  toggleThreadSelectionWithRange,
+} from "../utils/threadBatchSelect";
 import ConversationCategoryBar from "./ConversationCategoryBar";
 import type { HiddenChatPinModalMode } from "./HiddenChatPinModal";
 import { PhoneSyncSidebarPill } from "./PhoneSyncSidebarPill";
@@ -137,6 +142,9 @@ export interface ThreadSidebarProps {
   aiChatOpen: boolean;
   contactsOpen: boolean;
   onToggleArchive?: (thread: ThreadDto, archived: boolean) => Promise<void> | void;
+  onBatchToggleArchive?: (threadIds: string[], archived: boolean) => Promise<boolean> | boolean;
+  batchSelectSeed?: { threadId: string; seq: number } | null;
+  onBatchSelectModeChange?: (active: boolean) => void;
   selectedId: string | null;
   outboxByThread: OutboxByThread;
   draftsByThread: Record<string, string>;
@@ -227,6 +235,9 @@ export function ThreadSidebar({
   aiChatOpen,
   contactsOpen,
   onToggleArchive,
+  onBatchToggleArchive,
+  batchSelectSeed,
+  onBatchSelectModeChange,
   selectedId,
   outboxByThread,
   draftsByThread,
@@ -276,6 +287,11 @@ export function ThreadSidebar({
   const [sidebarThreadsExpanded, setSidebarThreadsExpanded] = useState(false);
   const [sidebarMessagesLimit, setSidebarMessagesLimit] = useState(12);
   const [activeSearchMsgKey, setActiveSearchMsgKey] = useState<string | null>(null);
+  const [threadSelectMode, setThreadSelectMode] = useState(false);
+  const [selectedThreadIds, setSelectedThreadIds] = useState<Set<string>>(() => new Set());
+  const [batchArchiveBusy, setBatchArchiveBusy] = useState(false);
+  const lastSelectAnchorRef = useRef<string | null>(null);
+  const lastAppliedSeedSeqRef = useRef<number>(0);
   const msgSearchSeqRef = useRef(0);
   const [messageSearch] = useState(() => createSearchQueue());
 
@@ -384,6 +400,109 @@ export function ThreadSidebar({
     if (!pinnedCallCard || !pinnedCallPartnerId) return visibleThreads;
     return visibleThreads.filter((th) => th.id !== pinnedCallPartnerId);
   }, [pinnedCallCard, pinnedCallPartnerId, visibleThreads]);
+
+  const inArchivedView = folder === "archived" && !isHiddenListVisible;
+  const canUseBatchSelect = Boolean(
+    onBatchToggleArchive && !isHiddenListVisible && layout.mode !== "compact",
+  );
+
+  const visibleSelectableThreadIds = useMemo(() => {
+    if (!canUseBatchSelect) return [];
+    const ids: string[] = [];
+    for (const th of displayThreads) {
+      const isLockedHiddenRow = Boolean(th.is_hidden && !isHiddenListVisible);
+      if (isThreadBatchSelectable(th, isLockedHiddenRow, inArchivedView)) {
+        ids.push(th.id);
+      }
+    }
+    return ids;
+  }, [canUseBatchSelect, displayThreads, isHiddenListVisible, inArchivedView]);
+
+  const visibleSelectableIdSet = useMemo(
+    () => new Set(visibleSelectableThreadIds),
+    [visibleSelectableThreadIds],
+  );
+
+  const effectiveSelectedThreadIds = useMemo(() => {
+    if (!threadSelectMode || selectedThreadIds.size === 0) return [];
+    const valid: string[] = [];
+    for (const id of selectedThreadIds) {
+      if (visibleSelectableIdSet.has(id)) {
+        valid.push(id);
+      }
+    }
+    return valid;
+  }, [threadSelectMode, selectedThreadIds, visibleSelectableIdSet]);
+
+  const exitThreadSelectMode = () => {
+    setThreadSelectMode(false);
+    setSelectedThreadIds(new Set());
+    lastSelectAnchorRef.current = null;
+  };
+
+  useEffect(() => {
+    onBatchSelectModeChange?.(threadSelectMode);
+  }, [threadSelectMode, onBatchSelectModeChange]);
+
+  useEffect(() => {
+    return () => {
+      onBatchSelectModeChange?.(false);
+    };
+  }, [onBatchSelectModeChange]);
+
+  useEffect(() => {
+    exitThreadSelectMode();
+  }, [folder, isHiddenListVisible, layout.mode]);
+
+  useEffect(() => {
+    if (!batchSelectSeed || batchSelectSeed.seq <= lastAppliedSeedSeqRef.current) return;
+    if (!canUseBatchSelect) return;
+    lastAppliedSeedSeqRef.current = batchSelectSeed.seq;
+    setThreadSelectMode(true);
+    setSelectedThreadIds(new Set([batchSelectSeed.threadId]));
+    lastSelectAnchorRef.current = batchSelectSeed.threadId;
+  }, [batchSelectSeed, canUseBatchSelect]);
+
+  useEffect(() => {
+    if (!threadSelectMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isImeComposingEvent(e)) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        exitThreadSelectMode();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [threadSelectMode]);
+
+  const handleToggleThreadSelect = (threadId: string, shiftKey: boolean) => {
+    const { nextIds, nextAnchor } = toggleThreadSelectionWithRange(
+      selectedThreadIds,
+      visibleSelectableThreadIds,
+      threadId,
+      lastSelectAnchorRef.current,
+      shiftKey,
+    );
+    setSelectedThreadIds(nextIds);
+    lastSelectAnchorRef.current = nextAnchor;
+  };
+
+  const handleExecuteBatchArchive = async () => {
+    if (!onBatchToggleArchive || batchArchiveBusy || effectiveSelectedThreadIds.length === 0) {
+      return;
+    }
+    setBatchArchiveBusy(true);
+    try {
+      const ok = await onBatchToggleArchive(effectiveSelectedThreadIds, !inArchivedView);
+      if (ok) {
+        exitThreadSelectMode();
+      }
+    } finally {
+      setBatchArchiveBusy(false);
+    }
+  };
 
   const hasCollapsedSearchThreads =
     isSidebarMessageSearchActive &&
@@ -684,6 +803,30 @@ export function ThreadSidebar({
                     </span>
                   )}
                 </button>
+                {canUseBatchSelect && (
+                  <button
+                    type="button"
+                    data-testid="sidebar-batch-select-toggle"
+                    onClick={() => {
+                      if (threadSelectMode) {
+                        exitThreadSelectMode();
+                      } else {
+                        setThreadSelectMode(true);
+                        setSelectedThreadIds(new Set());
+                        lastSelectAnchorRef.current = null;
+                      }
+                    }}
+                    title={t("batchSelectThreadsTooltip")}
+                    aria-label={t("batchSelectThreadsTooltip")}
+                    className="hover-menu shrink-0 rounded-lg p-1.5 transition"
+                    style={{
+                      background: threadSelectMode ? "var(--accent-soft)" : "var(--bg-surface)",
+                      color: threadSelectMode ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                  >
+                    <CheckSquare className="h-3.5 w-3.5" />
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={syncing}
@@ -901,14 +1044,39 @@ export function ThreadSidebar({
                       {t("archiveBannerTitle", { count: archivedThreads.length })}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setFolder("priority")}
-                    className="shrink-0 rounded-lg px-2 py-1 font-medium transition hover:opacity-85"
-                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                  >
-                    {t("back")}
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {canUseBatchSelect && archivedThreads.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="archive-banner-batch-select"
+                        onClick={() => {
+                          if (threadSelectMode) {
+                            exitThreadSelectMode();
+                          } else {
+                            setThreadSelectMode(true);
+                            setSelectedThreadIds(new Set());
+                            lastSelectAnchorRef.current = null;
+                          }
+                        }}
+                        title={t("batchSelectThreadsTooltip")}
+                        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition hover:opacity-85"
+                        style={{
+                          background: threadSelectMode ? "var(--accent)" : "var(--bg-panel-solid)",
+                          color: threadSelectMode ? "var(--text-on-accent)" : "var(--text-primary)",
+                        }}
+                      >
+                        <CheckSquare className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setFolder("priority")}
+                      className="shrink-0 rounded-lg px-2 py-1 font-medium transition hover:opacity-85"
+                      style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                    >
+                      {t("back")}
+                    </button>
+                  </div>
                 </>
               )}
             </div>
@@ -1093,6 +1261,94 @@ export function ThreadSidebar({
                 )}
               </div>
             )}
+
+          {threadSelectMode && canUseBatchSelect && (
+            <div
+              data-testid="sidebar-batch-archive-bar"
+              className="sticky top-0 z-20 mb-2 rounded-xl px-2.5 py-2 text-xs shadow-sm"
+              style={{
+                background: "var(--bg-sidebar)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5 font-semibold" style={{ color: "var(--text-primary)" }}>
+                  <CheckSquare className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                  <span className="truncate">
+                    {t("batchSelectedThreadsCount", { count: effectiveSelectedThreadIds.length })}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {visibleSelectableThreadIds.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="sidebar-batch-select-all"
+                      disabled={batchArchiveBusy}
+                      onClick={() => {
+                        const allSelected =
+                          effectiveSelectedThreadIds.length === visibleSelectableThreadIds.length;
+                        if (allSelected) {
+                          setSelectedThreadIds(new Set());
+                          lastSelectAnchorRef.current = null;
+                        } else {
+                          setSelectedThreadIds(new Set(visibleSelectableThreadIds));
+                          lastSelectAnchorRef.current =
+                            visibleSelectableThreadIds[visibleSelectableThreadIds.length - 1] ?? null;
+                        }
+                      }}
+                      className="rounded-md px-1.5 py-0.5 text-[11px] font-medium transition hover:opacity-85 disabled:opacity-50"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      {effectiveSelectedThreadIds.length === visibleSelectableThreadIds.length
+                        ? t("batchClearSelection")
+                        : t("batchSelectAllVisible")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="sidebar-batch-select-cancel"
+                    disabled={batchArchiveBusy}
+                    onClick={exitThreadSelectMode}
+                    title={t("close")}
+                    aria-label={t("close")}
+                    className="hover-menu rounded-md p-1 transition disabled:opacity-50"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <span className="truncate text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  {t("batchArchiveHint")}
+                </span>
+                <button
+                  type="button"
+                  data-testid="sidebar-batch-archive-confirm"
+                  disabled={batchArchiveBusy || effectiveSelectedThreadIds.length === 0}
+                  onClick={() => void handleExecuteBatchArchive()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+                  style={{
+                    background: "var(--accent)",
+                    color: "var(--text-on-accent)",
+                  }}
+                >
+                  {batchArchiveBusy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : inArchivedView ? (
+                    <ArchiveRestore className="h-3.5 w-3.5" />
+                  ) : (
+                    <Archive className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {t(inArchivedView ? "batchUnarchiveBtn" : "batchArchiveBtn", {
+                      count: effectiveSelectedThreadIds.length,
+                    })}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {pinnedCallCard && (
             <div
@@ -1287,11 +1543,35 @@ export function ThreadSidebar({
               const rowLabels = isLockedHiddenRow ? [] : (labelsByThreadId.get(thread.id) ?? []);
               const showMetaRow =
                 !isLockedHiddenRow && (Boolean(rowOriginalTitle) || rowLabels.length > 0);
+              const rowBatchSelectable =
+                canUseBatchSelect &&
+                isThreadBatchSelectable(thread, isLockedHiddenRow, inArchivedView);
+              const rowBatchChecked =
+                threadSelectMode && rowBatchSelectable && selectedThreadIds.has(thread.id);
+              const handleRowClick = (e: React.MouseEvent) => {
+                if (threadSelectMode && canUseBatchSelect) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (rowBatchSelectable) {
+                    handleToggleThreadSelect(thread.id, e.shiftKey);
+                  }
+                  return;
+                }
+                if ((e.ctrlKey || e.metaKey) && rowBatchSelectable) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setThreadSelectMode(true);
+                  setSelectedThreadIds(new Set([thread.id]));
+                  lastSelectAnchorRef.current = thread.id;
+                  return;
+                }
+                openRowThread();
+              };
               return (
                 <div
                   key={thread.id}
                   data-thread-row={thread.id}
-                  onClick={openRowThread}
+                  onClick={handleRowClick}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
@@ -1300,18 +1580,49 @@ export function ThreadSidebar({
                     setThreadMenu({ thread, x: e.clientX, y: e.clientY });
                   }}
                   className={`thread-row-perf relative mb-1.5 flex w-full cursor-pointer items-center gap-3 rounded-xl px-2.5 text-left transition-colors ${
-                    active ? "" : "hover-surface"
-                  }`}
+                    active || rowBatchChecked ? "" : "hover-surface"
+                  } ${threadSelectMode && !rowBatchSelectable ? "opacity-55" : ""}`}
                   style={{
                     paddingBlock: "var(--row-py)",
-                    background: active ? "var(--bg-active)" : undefined,
-                    color: active ? "var(--text-on-active)" : "var(--text-primary)",
+                    background: rowBatchChecked
+                      ? "var(--accent-soft)"
+                      : active
+                        ? "var(--bg-active)"
+                        : undefined,
+                    boxShadow: rowBatchChecked
+                      ? "inset 0 0 0 1px var(--accent)"
+                      : undefined,
+                    color:
+                      active && !rowBatchChecked
+                        ? "var(--text-on-active)"
+                        : "var(--text-primary)",
                   }}
                 >
+                  {threadSelectMode && canUseBatchSelect && (
+                    <span
+                      aria-hidden="true"
+                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded border transition"
+                      style={{
+                        borderColor: rowBatchChecked
+                          ? "var(--accent)"
+                          : active
+                            ? "rgba(255,255,255,0.55)"
+                            : "var(--border-subtle)",
+                        background: rowBatchChecked ? "var(--accent)" : "transparent",
+                        color: rowBatchChecked ? "var(--text-on-accent)" : "transparent",
+                      }}
+                    >
+                      {rowBatchChecked && <Check className="h-3 w-3 stroke-[3]" />}
+                    </span>
+                  )}
                   {thread.kind === "direct" && !isLockedHiddenRow ? (
                     <button
                       type="button"
                       onClick={(e) => {
+                        if (threadSelectMode || e.ctrlKey || e.metaKey) {
+                          handleRowClick(e);
+                          return;
+                        }
                         e.stopPropagation();
                         setProfileUid(thread.id);
                       }}
@@ -1333,7 +1644,7 @@ export function ThreadSidebar({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      openRowThread();
+                      handleRowClick(e);
                     }}
                     className="min-w-0 flex-1 text-left focus:outline-none"
                   >
@@ -1606,7 +1917,7 @@ export function ThreadSidebar({
                       </div>
                     </div>
                   </button>
-                  {folder === "archived" && thread.is_archived && onToggleArchive && (
+                  {folder === "archived" && thread.is_archived && onToggleArchive && !threadSelectMode && (
                     <button
                       type="button"
                       data-testid={`unarchive-row-${thread.id}`}

@@ -325,7 +325,10 @@ impl MessageStore {
                 muted_until_ts = MAX(threads.muted_until_ts, excluded.muted_until_ts),
                 is_archived = MAX(threads.is_archived, excluded.is_archived),
                 is_hidden = MAX(threads.is_hidden, excluded.is_hidden),
-                is_low_priority = MAX(threads.is_low_priority, excluded.is_low_priority),
+                is_low_priority = CASE
+                    WHEN MAX(threads.is_archived, excluded.is_archived) != 0 THEN 0
+                    ELSE MAX(threads.is_low_priority, excluded.is_low_priority)
+                END,
                 ttl_ms = CASE
                     WHEN excluded.ttl_ms > 0 THEN excluded.ttl_ms
                     ELSE threads.ttl_ms
@@ -357,7 +360,7 @@ impl MessageStore {
             t.is_archived as i64,
             explicit_read_in_ts,
             t.is_hidden as i64,
-            t.is_low_priority as i64,
+            (t.is_low_priority && !t.is_archived) as i64,
             enc_original_name,
             enc_alias,
             orig_fallback,
@@ -1514,10 +1517,94 @@ impl MessageStore {
 
     pub fn set_thread_archived(&self, thread_id: &str, archived: bool) -> Result<()> {
         self.conn.execute(
-            "UPDATE threads SET is_archived = ?2 WHERE id = ?1",
+            "UPDATE threads SET is_archived = ?2, is_low_priority = 0 WHERE id = ?1",
             params![thread_id, archived as i64],
         )?;
         Ok(())
+    }
+
+    pub fn set_threads_archived_batch(
+        &mut self,
+        thread_ids: &[String],
+        archived: bool,
+    ) -> Result<Vec<(String, ThreadKind, bool, bool)>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut updated = Vec::new();
+        let tx = self.conn.transaction()?;
+        {
+            let mut sel = tx.prepare(
+                "SELECT kind, is_archived, is_low_priority, is_hidden FROM threads WHERE id = ?1",
+            )?;
+            let mut upd = tx.prepare(
+                "UPDATE threads SET is_archived = ?2, is_low_priority = 0 WHERE id = ?1",
+            )?;
+            for raw_id in thread_ids {
+                let tid = raw_id.trim();
+                if tid.is_empty() || !seen.insert(tid.to_string()) {
+                    continue;
+                }
+                let row = sel
+                    .query_row(params![tid], |r| {
+                        let kind_s: String = r.get(0)?;
+                        let prev_archived: i64 = r.get(1)?;
+                        let prev_low_priority: i64 = r.get(2)?;
+                        let is_hidden: i64 = r.get(3)?;
+                        Ok((kind_s, prev_archived != 0, prev_low_priority != 0, is_hidden != 0))
+                    })
+                    .optional()?;
+                let Some((kind_s, prev_archived, prev_low_priority, is_hidden)) = row else {
+                    continue;
+                };
+                let kind = match kind_s.as_str() {
+                    "group" => ThreadKind::Group,
+                    "cloud" => ThreadKind::Cloud,
+                    _ => ThreadKind::Direct,
+                };
+                if archived && (kind == ThreadKind::Cloud || is_hidden) {
+                    continue;
+                }
+                upd.execute(params![tid, archived as i64])?;
+                updated.push((tid.to_string(), kind, prev_archived, prev_low_priority));
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn restore_threads_archive_state_batch(
+        &mut self,
+        entries: &[(String, ThreadKind, bool, bool)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut upd = tx.prepare(
+                "UPDATE threads SET is_archived = ?2, is_low_priority = ?3 WHERE id = ?1",
+            )?;
+            for (tid, _, prev_archived, prev_low_priority) in entries {
+                let eff_low = *prev_low_priority && !*prev_archived;
+                upd.execute(params![tid, *prev_archived as i64, eff_low as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_remote_archived_version_monotonic(&self, version: i64) -> Result<i64> {
+        let cur = self
+            .get_meta_string("remote_archived_version")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if version > cur {
+            self.set_meta_string("remote_archived_version", &version.to_string())?;
+            Ok(version)
+        } else {
+            Ok(cur)
+        }
     }
 
     pub fn set_thread_hidden(&self, thread_id: &str, hidden: bool) -> Result<()> {
@@ -1543,10 +1630,17 @@ impl MessageStore {
     }
 
     pub fn set_thread_low_priority(&self, thread_id: &str, low_priority: bool) -> Result<()> {
-        self.conn.execute(
-            "UPDATE threads SET is_low_priority = ?2 WHERE id = ?1",
-            params![thread_id, low_priority as i64],
-        )?;
+        if low_priority {
+            self.conn.execute(
+                "UPDATE threads SET is_low_priority = 1, is_archived = 0 WHERE id = ?1",
+                params![thread_id],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE threads SET is_low_priority = 0 WHERE id = ?1",
+                params![thread_id],
+            )?;
+        }
         Ok(())
     }
 
@@ -1779,28 +1873,46 @@ impl MessageStore {
         &mut self,
         archived_ids: &std::collections::HashSet<String>,
     ) -> Result<()> {
+        let empty = std::collections::HashSet::new();
+        self.reconcile_archived_threads_excluding(archived_ids, &empty)
+            .map(|_| ())
+    }
+
+    pub fn reconcile_archived_threads_excluding(
+        &mut self,
+        archived_ids: &std::collections::HashSet<String>,
+        protected_ids: &std::collections::HashSet<String>,
+    ) -> Result<bool> {
+        let mut any_changed = false;
         let tx = self.conn.transaction()?;
         {
-            let mut stmt = tx.prepare("SELECT id, is_archived FROM threads")?;
-            let rows: Vec<(String, i64)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            let mut stmt = tx.prepare("SELECT id, is_archived, is_low_priority FROM threads")?;
+            let rows: Vec<(String, i64, i64)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .filter_map(std::result::Result::ok)
                 .collect();
             drop(stmt);
-            let mut upd = tx.prepare("UPDATE threads SET is_archived = ?2 WHERE id = ?1")?;
-            for (tid, cur_archived) in rows {
+            let mut upd = tx.prepare(
+                "UPDATE threads SET is_archived = ?2, is_low_priority = ?3 WHERE id = ?1",
+            )?;
+            for (tid, cur_archived, cur_low) in rows {
+                if protected_ids.contains(&tid) {
+                    continue;
+                }
                 let raw = tid.strip_prefix('g').unwrap_or(&tid);
                 let g_alt = format!("g{raw}");
                 let want = (archived_ids.contains(&tid)
                     || archived_ids.contains(raw)
                     || archived_ids.contains(&g_alt)) as i64;
-                if cur_archived != want {
-                    upd.execute(params![tid, want])?;
+                let want_low = if want != 0 { 0 } else { cur_low };
+                if cur_archived != want || cur_low != want_low {
+                    upd.execute(params![tid, want, want_low])?;
+                    any_changed = true;
                 }
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(any_changed)
     }
 
     pub fn reconcile_hidden_threads(

@@ -700,6 +700,11 @@ pub(crate) async fn threads_sync(
             auth_epoch,
             sync_started_at,
         );
+        let protected_archive_ids = state.account.clamp_recently_archived_threads(
+            &mut remote.threads,
+            auth_epoch,
+            sync_started_at,
+        );
         let batch: Vec<(&ThreadDto, bool, bool)> = remote
             .threads
             .iter()
@@ -710,12 +715,12 @@ pub(crate) async fn threads_sync(
             let _ = store.replace_group_member_index_batch(&remote.group_member_uids);
         }
         if remote.archived_synced {
-            let _ = store.reconcile_archived_threads(&remote.archived_ids);
+            let _ = store.reconcile_archived_threads_excluding(
+                &remote.archived_ids,
+                &protected_archive_ids,
+            );
             if remote.archived_version > 0 {
-                let _ = store.set_meta_string(
-                    "remote_archived_version",
-                    &remote.archived_version.to_string(),
-                );
+                let _ = store.update_remote_archived_version_monotonic(remote.archived_version);
             }
         }
         let mut pin_changed: Option<bool> = None;
@@ -1126,6 +1131,121 @@ pub(crate) async fn thread_toggle_mute(
     Ok(muted_until_ts)
 }
 
+async fn apply_threads_archived_batch(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    thread_ids: Vec<String>,
+    archived: bool,
+) -> Result<Vec<String>, String> {
+    let _archive_guard = state.archived_sync_lock.lock().await;
+    let auth_epoch = state.account.current_epoch();
+    let (updated, archived_ver) = {
+        let mut store = state.store.lock().await;
+        if state.account.current_epoch() != auth_epoch {
+            return Err("Phiên tài khoản đã thay đổi".to_string());
+        }
+        let updated = store
+            .set_threads_archived_batch(&thread_ids, archived)
+            .map_err(|e| e.to_string())?;
+        let ver = store
+            .get_meta_string("remote_archived_version")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        (updated, ver)
+    };
+    if updated.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let affected_ids: Vec<String> = updated.iter().map(|(tid, _, _, _)| tid.clone()).collect();
+    state.account.record_local_archive(&affected_ids, archived);
+
+    let delta_ops: Vec<CoreDeltaOp> = affected_ids
+        .iter()
+        .map(|tid| CoreDeltaOp::ThreadPatch {
+            thread_id: tid.clone(),
+            patch: ThreadDeltaPatch {
+                is_archived: Some(archived),
+                is_low_priority: Some(false),
+                ..Default::default()
+            },
+        })
+        .collect();
+    emit_core_delta(app, &state.account, delta_ops);
+
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if !sess_snapshot.is_authenticated() {
+        return Ok(affected_ids);
+    }
+
+    let targets: Vec<(String, ThreadKind)> = updated
+        .iter()
+        .map(|(tid, kind, _, _)| (tid.clone(), *kind))
+        .collect();
+    match threads::update_archived_chats_batch_with_retry(
+        &sess_snapshot,
+        &targets,
+        archived,
+        archived_ver,
+    )
+    .await
+    {
+        Ok(new_ver) => {
+            if state.account.current_epoch() == auth_epoch {
+                if new_ver > 0 {
+                    let store = state.store.lock().await;
+                    let _ = store.update_remote_archived_version_monotonic(new_ver);
+                }
+                state.account.record_local_archive(&affected_ids, archived);
+            }
+            Ok(affected_ids)
+        }
+        Err(e) => {
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    Some(auth_epoch),
+                    reason,
+                    true,
+                )
+                .await;
+                return Err(e.to_string());
+            }
+            if state.account.current_epoch() == auth_epoch {
+                {
+                    let mut store = state.store.lock().await;
+                    let _ = store.restore_threads_archive_state_batch(&updated);
+                }
+                state.account.clear_local_archive(&affected_ids);
+                let rollback_ops: Vec<CoreDeltaOp> = updated
+                    .iter()
+                    .map(|(tid, _, prev_archived, prev_low)| CoreDeltaOp::ThreadPatch {
+                        thread_id: tid.clone(),
+                        patch: ThreadDeltaPatch {
+                            is_archived: Some(*prev_archived),
+                            is_low_priority: Some(*prev_low && !*prev_archived),
+                            ..Default::default()
+                        },
+                    })
+                    .collect();
+                emit_core_delta(app, &state.account, rollback_ops);
+            }
+            Err(format!("Không thể đồng bộ trạng thái lưu trữ: {e}"))
+        }
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn thread_toggle_archive(
     app: AppHandle,
@@ -1133,49 +1253,18 @@ pub(crate) async fn thread_toggle_archive(
     thread_id: String,
     archived: bool,
 ) -> Result<(), String> {
-    let (kind, archived_ver) = {
-        let store = state.store.lock().await;
-        store
-            .set_thread_archived(&thread_id, archived)
-            .map_err(|e| e.to_string())?;
-        let kind = store
-            .get_thread_kind(&thread_id)
-            .ok()
-            .flatten()
-            .unwrap_or(ThreadKind::Direct);
-        let ver = store
-            .get_meta_string("remote_archived_version")
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-        (kind, ver)
-    };
-    emit_core_delta(
-        &app,
-        &state.account,
-        vec![CoreDeltaOp::ThreadPatch {
-            thread_id: thread_id.clone(),
-            patch: ThreadDeltaPatch {
-                is_archived: Some(archived),
-                ..Default::default()
-            },
-        }],
-    );
-    let store_arc = state.store.clone();
-    let tid = thread_id.clone();
-    spawn_best_effort_thread_sync(app, &state, move |sess| async move {
-        match threads::update_archived_chat(&sess, &tid, kind, archived, archived_ver).await {
-            Ok(new_ver) if new_ver > 0 => {
-                let store = store_arc.lock().await;
-                let _ = store.set_meta_string("remote_archived_version", &new_ver.to_string());
-                Ok(())
-            }
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
-    });
+    let _ = apply_threads_archived_batch(&app, &state, vec![thread_id], archived).await?;
     Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn threads_set_archived_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_ids: Vec<String>,
+    archived: bool,
+) -> Result<Vec<String>, String> {
+    apply_threads_archived_batch(&app, &state, thread_ids, archived).await
 }
 
 #[tauri::command]
@@ -1229,23 +1318,126 @@ pub(crate) async fn thread_toggle_low_priority(
     thread_id: String,
     low_priority: bool,
 ) -> Result<(), String> {
-    {
+    let _archive_guard = if low_priority {
+        Some(state.archived_sync_lock.lock().await)
+    } else {
+        None
+    };
+    let auth_epoch = state.account.current_epoch();
+    let (was_archived, prev_low, kind, archived_ver) = {
         let store = state.store.lock().await;
+        let existing = store.get_thread_by_id(&thread_id).ok().flatten();
+        let was_archived = existing.as_ref().map(|t| t.is_archived).unwrap_or(false);
+        let prev_low = existing.as_ref().map(|t| t.is_low_priority).unwrap_or(false);
+        let kind = existing
+            .as_ref()
+            .map(|t| t.kind)
+            .unwrap_or(ThreadKind::Direct);
+        let ver = store
+            .get_meta_string("remote_archived_version")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
         store
             .set_thread_low_priority(&thread_id, low_priority)
             .map_err(|e| e.to_string())?;
+        (was_archived, prev_low, kind, ver)
+    };
+    if low_priority && was_archived {
+        state
+            .account
+            .record_local_archive(std::slice::from_ref(&thread_id), false);
     }
     emit_core_delta(
         &app,
         &state.account,
         vec![CoreDeltaOp::ThreadPatch {
-            thread_id,
+            thread_id: thread_id.clone(),
             patch: ThreadDeltaPatch {
                 is_low_priority: Some(low_priority),
+                is_archived: if low_priority && was_archived {
+                    Some(false)
+                } else {
+                    None
+                },
                 ..Default::default()
             },
         }],
     );
+    if low_priority && was_archived {
+        let sess_snapshot = {
+            let sess = state.session.lock().await;
+            sess.clone_shallow()
+        };
+        if sess_snapshot.is_authenticated() {
+            match threads::update_archived_chats_batch_with_retry(
+                &sess_snapshot,
+                &[(thread_id.clone(), kind)],
+                false,
+                archived_ver,
+            )
+            .await
+            {
+                Ok(new_ver) => {
+                    if state.account.current_epoch() == auth_epoch {
+                        if new_ver > 0 {
+                            let store = state.store.lock().await;
+                            let _ = store.update_remote_archived_version_monotonic(new_ver);
+                        }
+                        state
+                            .account
+                            .record_local_archive(std::slice::from_ref(&thread_id), false);
+                    }
+                }
+                Err(e) => {
+                    if let Some(code) = expired_code(&e) {
+                        let reason = format!(
+                            "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                        );
+                        clear_expired_session(
+                            &app,
+                            &state.session,
+                            Some(&state.ws_task),
+                            &state.paths,
+                            Some(auth_epoch),
+                            reason,
+                            true,
+                        )
+                        .await;
+                        return Err(e.to_string());
+                    }
+                    if state.account.current_epoch() == auth_epoch {
+                        {
+                            let mut store = state.store.lock().await;
+                            let _ = store.restore_threads_archive_state_batch(&[(
+                                thread_id.clone(),
+                                kind,
+                                was_archived,
+                                prev_low,
+                            )]);
+                        }
+                        state
+                            .account
+                            .clear_local_archive(std::slice::from_ref(&thread_id));
+                        emit_core_delta(
+                            &app,
+                            &state.account,
+                            vec![CoreDeltaOp::ThreadPatch {
+                                thread_id,
+                                patch: ThreadDeltaPatch {
+                                    is_archived: Some(was_archived),
+                                    is_low_priority: Some(prev_low && !was_archived),
+                                    ..Default::default()
+                                },
+                            }],
+                        );
+                    }
+                    return Err(format!("Không thể đồng bộ trạng thái lưu trữ: {e}"));
+                }
+            }
+        }
+    }
     Ok(())
 }
 

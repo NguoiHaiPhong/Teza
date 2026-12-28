@@ -2935,7 +2935,7 @@ fn parse_archived_chats_full(resp: &Value) -> Result<ArchivedChatsSync> {
     })
 }
 
-async fn fetch_archived_chats_full(session: &Session) -> Result<ArchivedChatsSync> {
+pub async fn fetch_archived_chats_full(session: &Session) -> Result<ArchivedChatsSync> {
     if !session.is_authenticated() {
         return Ok(ArchivedChatsSync::default());
     }
@@ -2950,27 +2950,108 @@ async fn fetch_archived_chats_full(session: &Session) -> Result<ArchivedChatsSyn
     parse_archived_chats_full(&resp)
 }
 
-pub async fn update_archived_chat(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchivedChatUpdateOutcome {
+    pub version: i64,
+    pub need_resync: bool,
+}
+
+const MAX_ARCHIVED_BATCH_IDS: usize = 50;
+
+fn normalize_archived_targets(targets: &[(String, ThreadKind)]) -> Vec<(String, bool)> {
+    let mut out = Vec::with_capacity(targets.len());
+    let mut seen = HashSet::new();
+    for (thread_id, kind) in targets {
+        let is_group = *kind == ThreadKind::Group;
+        let clean_id = if is_group {
+            clean_group_id(thread_id).trim().to_string()
+        } else {
+            clean_uid(thread_id)
+        };
+        if clean_id.is_empty() || clean_id == "0" {
+            continue;
+        }
+        let dedupe_key = (clean_id.clone(), is_group);
+        if seen.insert(dedupe_key) {
+            out.push((clean_id, is_group));
+        }
+    }
+    out
+}
+
+fn parse_archived_update_response(
+    resp: &Value,
+    sent_version: i64,
+) -> Result<ArchivedChatUpdateOutcome> {
+    let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
+    if code != 0 {
+        let msg = pick_str(resp, &["error_message", "message"])
+            .unwrap_or_else(|| format!("archivedchat/update lỗi {code}"));
+        anyhow::bail!("{msg}");
+    }
+    let data_owned = resp.get("data").and_then(unwrap_json_field);
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let inner_owned = data.get("data").and_then(unwrap_json_field);
+    let effective = inner_owned.as_ref().unwrap_or(data);
+    let need_resync = effective
+        .get("needResync")
+        .or_else(|| effective.get("need_resync"))
+        .or_else(|| effective.get("needSync"))
+        .or_else(|| effective.get("need_sync"))
+        .or_else(|| data.get("needResync"))
+        .or_else(|| data.get("needSync"))
+        .and_then(value_as_bool)
+        .unwrap_or(false);
+    let version = effective
+        .get("version")
+        .or_else(|| effective.get("lastUpdateTime"))
+        .or_else(|| effective.get("ver"))
+        .or_else(|| data.get("version"))
+        .and_then(value_as_i64)
+        .filter(|&v| v > 0)
+        .unwrap_or(sent_version);
+    Ok(ArchivedChatUpdateOutcome {
+        version,
+        need_resync,
+    })
+}
+
+fn archived_sync_matches_chunk(
+    sync: &ArchivedChatsSync,
+    chunk: &[(String, bool)],
+    archived: bool,
+) -> bool {
+    chunk.iter().all(|(clean_id, is_group)| {
+        let present = if *is_group {
+            sync.all_ids.contains(clean_id)
+                || sync.all_ids.contains(&format!("g{clean_id}"))
+        } else {
+            sync.all_ids.contains(clean_id)
+        };
+        present == archived
+    })
+}
+
+async fn post_archived_chat_update_chunk(
     session: &Session,
-    thread_id: &str,
-    kind: ThreadKind,
+    chunk: &[(String, bool)],
     archived: bool,
     version: i64,
-) -> Result<i64> {
-    if !session.is_authenticated() {
-        anyhow::bail!("Chưa đăng nhập");
+) -> Result<ArchivedChatUpdateOutcome> {
+    if chunk.is_empty() {
+        return Ok(ArchivedChatUpdateOutcome {
+            version,
+            need_resync: false,
+        });
     }
-    let is_group = kind == ThreadKind::Group;
-    let clean_id = if is_group {
-        clean_group_id(thread_id).trim().to_string()
-    } else {
-        clean_uid(thread_id)
-    };
-    if clean_id.is_empty() {
-        anyhow::bail!("Mã cuộc trò chuyện không hợp lệ");
-    }
+    let ids_json: Vec<Value> = chunk
+        .iter()
+        .map(|(clean_id, is_group)| {
+            json!({ "id": clean_id, "type": if *is_group { 1 } else { 0 } })
+        })
+        .collect();
     let body = obj(&[
-        ("ids", json!([{ "id": clean_id, "type": if is_group { 1 } else { 0 } }])),
+        ("ids", Value::Array(ids_json)),
         ("version", json!(version)),
         ("actionType", json!(if archived { 0 } else { 1 })),
         ("imei", json!(session.imei)),
@@ -2986,26 +3067,113 @@ pub async fn update_archived_chat(
         );
         match session.post_form(&url, format!("params={params}")).await {
             Ok(raw) => {
-                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                let decrypted = session.maybe_decrypt_strict(raw, Some(session.session_key_bytes()))?;
+                let resp = unwrap_data_str(decrypted);
                 ensure_not_expired(&resp)?;
-                let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
-                if code == 0 {
-                    let data = resp.get("data").unwrap_or(&resp);
-                    let new_ver = data
-                        .get("version")
-                        .and_then(value_as_i64)
-                        .unwrap_or(version);
-                    return Ok(new_ver);
+                match parse_archived_update_response(&resp, version) {
+                    Ok(outcome) => return Ok(outcome),
+                    Err(e) => last_err = Some(e),
                 }
-                let msg = pick_str(&resp, &["error_message", "message"])
-                    .unwrap_or_else(|| format!("archivedchat/update lỗi {code}"));
-                last_err = Some(anyhow::anyhow!("{msg}"));
             }
             Err(e) if is_expired_err(&e) => return Err(e),
             Err(e) => last_err = Some(e),
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("archivedchat/update thất bại")))
+}
+
+pub async fn update_archived_chats_batch_with_retry(
+    session: &Session,
+    targets: &[(String, ThreadKind)],
+    archived: bool,
+    initial_version: i64,
+) -> Result<i64> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let normalized = normalize_archived_targets(targets);
+    if normalized.is_empty() {
+        anyhow::bail!("Mã cuộc trò chuyện không hợp lệ");
+    }
+
+    let mut current_version = initial_version;
+    if current_version <= 0 {
+        if let Ok(fresh) = fetch_archived_chats_full(session).await {
+            if fresh.version > 0 {
+                current_version = fresh.version;
+            }
+        }
+    }
+
+    for chunk in normalized.chunks(MAX_ARCHIVED_BATCH_IDS) {
+        let first_attempt =
+            post_archived_chat_update_chunk(session, chunk, archived, current_version).await;
+        match first_attempt {
+            Ok(outcome) if !outcome.need_resync => {
+                if outcome.version > 0 {
+                    current_version = current_version.max(outcome.version);
+                }
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            other => {
+                let outcome_ver = match &other {
+                    Ok(o) => o.version,
+                    Err(_) => 0,
+                };
+                let fresh = fetch_archived_chats_full(session).await;
+                let mut retry_version = match &fresh {
+                    Ok(sync) if sync.version > 0 => sync.version,
+                    _ if outcome_ver > 0 && outcome_ver != current_version => outcome_ver,
+                    _ => chrono::Utc::now().timestamp_millis(),
+                };
+                if let Ok(ref sync) = fresh {
+                    if archived_sync_matches_chunk(sync, chunk, archived) {
+                        if sync.version > 0 {
+                            current_version = current_version.max(sync.version);
+                        }
+                        continue;
+                    }
+                    if retry_version == current_version && outcome_ver > 0 {
+                        retry_version = outcome_ver;
+                    }
+                }
+                let retry =
+                    post_archived_chat_update_chunk(session, chunk, archived, retry_version).await?;
+                if retry.version > 0 {
+                    current_version = current_version.max(retry.version);
+                }
+                if retry.need_resync {
+                    let verify = fetch_archived_chats_full(session).await?;
+                    if verify.version > 0 {
+                        current_version = current_version.max(verify.version);
+                    }
+                    if !archived_sync_matches_chunk(&verify, chunk, archived) {
+                        anyhow::bail!(
+                            "Máy chủ Zalo yêu cầu đồng bộ lại danh sách lưu trữ, vui lòng thử lại"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(current_version)
+}
+
+pub async fn update_archived_chat(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    archived: bool,
+    version: i64,
+) -> Result<i64> {
+    update_archived_chats_batch_with_retry(
+        session,
+        &[(thread_id.to_string(), kind)],
+        archived,
+        version,
+    )
+    .await
 }
 
 fn parse_hidden_chats_full(resp: &Value) -> Result<HiddenChatsSync> {
@@ -10484,6 +10652,40 @@ mod tests {
             "stranger_1",
             t0 + STRANGER_HISTORY_MISS_TTL + Duration::from_secs(1)
         ));
+
+        let ok_nested = parse_archived_update_response(
+            &json!({
+                "error_code": 0,
+                "data": "{\"needResync\":true,\"version\":1735200000123}"
+            }),
+            99,
+        )
+        .unwrap();
+        assert_eq!(ok_nested.version, 1735200000123);
+        assert!(ok_nested.need_resync);
+
+        let ok_sync_alias = parse_archived_update_response(
+            &json!({
+                "error_code": 0,
+                "data": { "data": { "needSync": true, "version": 456 } }
+            }),
+            100,
+        )
+        .unwrap();
+        assert_eq!(ok_sync_alias.version, 456);
+        assert!(ok_sync_alias.need_resync);
+
+        let normalized = normalize_archived_targets(&[
+            ("1001".into(), ThreadKind::Direct),
+            ("1001".into(), ThreadKind::Direct),
+            ("g2002".into(), ThreadKind::Group),
+            ("2002".into(), ThreadKind::Group),
+            ("".into(), ThreadKind::Direct),
+        ]);
+        assert_eq!(
+            normalized,
+            vec![("1001".to_string(), false), ("2002".to_string(), true)]
+        );
     }
 
     #[test]

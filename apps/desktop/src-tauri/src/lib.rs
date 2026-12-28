@@ -190,6 +190,8 @@ pub fn run() {
         threads_sync_lock: Arc::new(Mutex::new(())),
         threads_sync_last_ok: Arc::new(std::sync::Mutex::new(None)),
         recent_local_mark_read: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        archived_sync_lock: Arc::new(Mutex::new(())),
+        recent_local_archive: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
     let internet_p2p = Arc::new(internet_p2p::InternetP2pManager::new(&paths.root));
     let tts_mgr = Arc::new(tts::TtsManager::new(paths.root.clone()));
@@ -270,6 +272,7 @@ pub fn run() {
             commands::chat::thread_toggle_pin,
             commands::chat::thread_toggle_mute,
             commands::chat::thread_toggle_archive,
+            commands::chat::threads_set_archived_batch,
             commands::chat::thread_toggle_hidden,
             commands::chat::thread_toggle_low_priority,
             commands::chat::hidden_pin_has,

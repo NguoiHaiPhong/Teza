@@ -521,6 +521,10 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
     ensure_column_on_conn(conn, "main", "threads", "is_archived", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column_on_conn(conn, "main", "threads", "is_hidden", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column_on_conn(conn, "main", "threads", "is_low_priority", "INTEGER NOT NULL DEFAULT 0")?;
+    conn.execute(
+        "UPDATE main.threads SET is_low_priority = 0 WHERE is_archived != 0 AND is_low_priority != 0",
+        [],
+    )?;
     ensure_column_on_conn(conn, "main", "threads", "ttl_ms", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column_on_conn(
         conn,
