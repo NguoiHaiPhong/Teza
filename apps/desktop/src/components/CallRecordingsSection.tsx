@@ -93,7 +93,7 @@ export function CallRecordingsSection({ onNotify, onOpenSttSettings }: Props) {
       setLoadingAudioId(entry.id);
       try {
         const url = await bridge.callRecordingReadAudio(entry.id);
-        setAudioUrls((prev) => ({ ...prev, [entry.id]: url }));
+        setAudioUrls({ [entry.id]: url });
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
         setLoadingAudioId(null);
@@ -137,7 +137,17 @@ export function CallRecordingsSection({ onNotify, onOpenSttSettings }: Props) {
   const handleDelete = async (entry: CallRecordingEntryDto) => {
     setErrorMsg(null);
     try {
-      await bridge.callRecordingDelete(entry.id);
+      const deleted = await bridge.callRecordingDelete(entry.id);
+      if (!deleted) {
+        await loadAll();
+        setErrorMsg("Không tìm thấy bản ghi trong tài khoản này.");
+        return;
+      }
+      setAudioUrls((prev) => {
+        const next = { ...prev };
+        delete next[entry.id];
+        return next;
+      });
       if (playingId === entry.id) setPlayingId(null);
       setEntries((prev) => prev.filter((e) => e.id !== entry.id));
       onNotify?.("Đã xóa bản ghi âm");
@@ -211,6 +221,10 @@ export function CallRecordingsSection({ onNotify, onOpenSttSettings }: Props) {
         </div>
       </div>
 
+      <p className="text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+        Mỗi tài khoản có thư mục riêng. Tệp WAV và bản chép lời không được mã hóa.
+        Khi chọn Tóm tắt AI, tên người gọi và nội dung chép lời có thể được gửi tới nhà cung cấp AI đã chọn.
+      </p>
       <label
         className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2"
         style={{

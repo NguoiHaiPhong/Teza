@@ -1,3 +1,4 @@
+use super::call::{check_voice_epoch, voice_store};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::chat::ensure_not_passcode_locked;
@@ -137,18 +138,29 @@ pub(crate) async fn stt_transcribe_pcm(
     msg_id: Option<String>,
 ) -> Result<SttTranscribeResultDto, String> {
     ensure_not_passcode_locked(&state.passcode_locked)?;
+    let epoch = state.account.current_epoch();
+    let store = voice_store(&state).await?;
     let res = state
         .stt
         .transcribe_pcm(&pcm_i16_b64, sample_rate, language)
         .await?;
+    check_voice_epoch(&state, epoch)?;
     if let (Some(tid), Some(mid)) = (thread_id.as_deref(), msg_id.as_deref()) {
         if !tid.trim().is_empty() && !mid.trim().is_empty() && !res.text.trim().is_empty() {
             state
                 .stt
-                .save_cached_voice_transcript(tid, mid, &res.text, &res.language, res.duration_secs)
+                .save_cached_voice_transcript(
+                    &store,
+                    tid,
+                    mid,
+                    &res.text,
+                    &res.language,
+                    res.duration_secs,
+                )
                 .await;
         }
     }
+    check_voice_epoch(&state, epoch)?;
     Ok(res)
 }
 
@@ -159,8 +171,12 @@ pub(crate) async fn stt_get_cached_voice_transcript(
     msg_id: String,
 ) -> Result<Option<CachedVoiceTranscript>, String> {
     ensure_not_passcode_locked(&state.passcode_locked)?;
-    Ok(state
+    let epoch = state.account.current_epoch();
+    let store = voice_store(&state).await?;
+    let transcript = state
         .stt
-        .get_cached_voice_transcript(&thread_id, &msg_id)
-        .await)
+        .get_cached_voice_transcript(&store, &thread_id, &msg_id)
+        .await;
+    check_voice_epoch(&state, epoch)?;
+    Ok(transcript)
 }

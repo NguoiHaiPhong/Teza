@@ -1,10 +1,12 @@
 use std::path::Path;
+use std::sync::Arc;
 use tauri::{AppHandle, State};
 
 use crate::call;
 use crate::call_captions::{CallCaptionStateDto, CallCaptionUpdate, CallCaptionsContext};
 use crate::call_recordings::{
     CallRecordingEntry, CallRecordingPrefs, CallRecordingSegmentDto, CallRecordingStateDto,
+    CallRecordingsStore,
 };
 use crate::commands::chat::ensure_not_passcode_locked;
 use crate::runtime::AppState;
@@ -265,12 +267,33 @@ pub(crate) async fn call_request_video_keyframe(
         .await)
 }
 
+pub(crate) async fn voice_store(state: &AppState) -> Result<Arc<CallRecordingsStore>, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
+    let session = state.session.lock().await;
+    if !session.is_authenticated() {
+        return Err("Cần đăng nhập.".into());
+    }
+    state.call_mgr.recordings_store(&session.profile.uid)
+}
+
+pub(crate) fn check_voice_epoch(state: &AppState, epoch: u64) -> Result<(), String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
+    if state.account.current_epoch() != epoch {
+        return Err("Phiên tài khoản đã thay đổi.".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn call_recording_get_state(
     state: State<'_, AppState>,
 ) -> Result<CallRecordingStateDto, String> {
     ensure_not_passcode_locked(&state.passcode_locked)?;
-    Ok(state.call_mgr.recording_state().await)
+    let epoch = state.account.current_epoch();
+    let store = voice_store(&state).await?;
+    let status = state.call_mgr.recording_state(&store).await;
+    check_voice_epoch(&state, epoch)?;
+    Ok(status)
 }
 
 #[tauri::command]
@@ -279,7 +302,10 @@ pub(crate) async fn call_recording_start(
     state: State<'_, AppState>,
 ) -> Result<CallRecordingStateDto, String> {
     ensure_not_passcode_locked(&state.passcode_locked)?;
-    state.call_mgr.start_recording(&app, &state.store).await
+    state
+        .call_mgr
+        .start_recording(&app, &voice_store(&state).await?, &state.store)
+        .await
 }
 
 #[tauri::command]
@@ -288,7 +314,13 @@ pub(crate) async fn call_recording_stop(
     state: State<'_, AppState>,
 ) -> Result<Option<CallRecordingEntry>, String> {
     ensure_not_passcode_locked(&state.passcode_locked)?;
-    state.call_mgr.stop_recording(&app).await
+    let epoch = state.account.current_epoch();
+    let entry = state
+        .call_mgr
+        .stop_recording(&app, &voice_store(&state).await?)
+        .await?;
+    check_voice_epoch(&state, epoch)?;
+    Ok(entry)
 }
 
 #[tauri::command]
@@ -296,7 +328,7 @@ pub(crate) async fn call_recording_get_prefs(
     state: State<'_, AppState>,
 ) -> Result<CallRecordingPrefs, String> {
     ensure_not_passcode_locked(&state.passcode_locked)?;
-    Ok(state.call_mgr.get_recording_prefs().await)
+    Ok(voice_store(&state).await?.prefs())
 }
 
 #[tauri::command]
@@ -305,10 +337,9 @@ pub(crate) async fn call_recording_set_prefs(
     auto_record: bool,
 ) -> Result<CallRecordingPrefs, String> {
     ensure_not_passcode_locked(&state.passcode_locked)?;
-    state
-        .call_mgr
-        .set_recording_prefs(CallRecordingPrefs { auto_record })
-        .await
+    voice_store(&state)
+        .await?
+        .set_prefs(CallRecordingPrefs { auto_record })
 }
 
 #[tauri::command]
@@ -316,7 +347,10 @@ pub(crate) async fn call_recordings_list(
     state: State<'_, AppState>,
 ) -> Result<Vec<CallRecordingEntry>, String> {
     ensure_not_passcode_locked(&state.passcode_locked)?;
-    Ok(state.call_mgr.recordings_store().list().await)
+    let epoch = state.account.current_epoch();
+    let result = voice_store(&state).await?.list().await?;
+    check_voice_epoch(&state, epoch)?;
+    Ok(result)
 }
 
 #[tauri::command]
@@ -325,7 +359,7 @@ pub(crate) async fn call_recording_delete(
     id: String,
 ) -> Result<bool, String> {
     ensure_not_passcode_locked(&state.passcode_locked)?;
-    state.call_mgr.recordings_store().delete(&id).await
+    voice_store(&state).await?.delete(&id).await
 }
 
 #[tauri::command]
@@ -334,11 +368,10 @@ pub(crate) async fn call_recording_read_audio(
     id: String,
 ) -> Result<String, String> {
     ensure_not_passcode_locked(&state.passcode_locked)?;
-    state
-        .call_mgr
-        .recordings_store()
-        .read_audio_data_url(&id)
-        .await
+    let epoch = state.account.current_epoch();
+    let audio = voice_store(&state).await?.read_audio_data_url(&id).await?;
+    check_voice_epoch(&state, epoch)?;
+    Ok(audio)
 }
 
 #[tauri::command]
@@ -347,13 +380,15 @@ pub(crate) async fn call_recording_open_folder(
     id: Option<String>,
 ) -> Result<(), String> {
     ensure_not_passcode_locked(&state.passcode_locked)?;
-    let store = state.call_mgr.recordings_store();
+    let epoch = state.account.current_epoch();
+    let store = voice_store(&state).await?;
     let target_file = match id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(rec_id) => store.get(rec_id).await.map(|e| e.file_path),
+        Some(rec_id) => store.get(rec_id).await?.map(|e| e.file_path),
         None => None,
     };
+    check_voice_epoch(&state, epoch)?;
     let dir = store.dir();
-    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(target_os = "windows")]
     {
         if let Some(ref fp) = target_file {
@@ -384,16 +419,18 @@ pub(crate) async fn call_recording_transcribe(
     language: Option<String>,
 ) -> Result<CallRecordingEntry, String> {
     ensure_not_passcode_locked(&state.passcode_locked)?;
-    let store = state.call_mgr.recordings_store();
+    let epoch = state.account.current_epoch();
+    let store = voice_store(&state).await?;
     let entry = store
         .get(&id)
-        .await
+        .await?
         .ok_or_else(|| "Không tìm thấy bản ghi âm cuộc gọi.".to_string())?;
     let partner_label = if entry.partner_name.trim().is_empty() {
         "Đối phương"
     } else {
         entry.partner_name.as_str()
     };
+    check_voice_epoch(&state, epoch)?;
     let result = state
         .stt
         .transcribe_wav(
@@ -404,6 +441,7 @@ pub(crate) async fn call_recording_transcribe(
             Some(partner_label),
         )
         .await?;
+    check_voice_epoch(&state, epoch)?;
     let segments: Vec<CallRecordingSegmentDto> = result
         .segments
         .into_iter()
@@ -414,9 +452,9 @@ pub(crate) async fn call_recording_transcribe(
             text: s.text,
         })
         .collect();
-    store
-        .update_transcript(&id, result.text, segments)
-        .await
+    let entry = store.update_transcript(&id, result.text, segments).await?;
+    check_voice_epoch(&state, epoch)?;
+    Ok(entry)
 }
 
 #[tauri::command]
@@ -425,10 +463,11 @@ pub(crate) async fn call_recording_summarize(
     id: String,
 ) -> Result<CallRecordingEntry, String> {
     ensure_not_passcode_locked(&state.passcode_locked)?;
-    let store = state.call_mgr.recordings_store();
+    let epoch = state.account.current_epoch();
+    let store = voice_store(&state).await?;
     let entry = store
         .get(&id)
-        .await
+        .await?
         .ok_or_else(|| "Không tìm thấy bản ghi âm cuộc gọi.".to_string())?;
     let transcript = entry
         .transcript
@@ -471,6 +510,7 @@ pub(crate) async fn call_recording_summarize(
         entry.partner_name,
         transcript
     );
+    check_voice_epoch(&state, epoch)?;
     let reply = ai_chat_stream_with_relay(
         &cfg,
         &relay,
@@ -486,7 +526,10 @@ pub(crate) async fn call_recording_summarize(
     if summary_text.is_empty() {
         return Err("AI trả về nội dung tóm tắt trống.".to_string());
     }
-    store.update_ai_summary(&id, summary_text).await
+    check_voice_epoch(&state, epoch)?;
+    let entry = store.update_ai_summary(&id, summary_text).await?;
+    check_voice_epoch(&state, epoch)?;
+    Ok(entry)
 }
 
 fn build_captions_context(state: &State<'_, AppState>) -> CallCaptionsContext {

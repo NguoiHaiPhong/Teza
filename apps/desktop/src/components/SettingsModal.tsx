@@ -3333,6 +3333,7 @@ export function SettingsModal({
 
                 <Suspense fallback={null}>
                   <CallRecordingsSection
+                    key={myProfile?.uid || "signed-out"}
                     onOpenSttSettings={() => {
                       setActiveTab("ai");
                       requestSubTabChange("ai", "tts");

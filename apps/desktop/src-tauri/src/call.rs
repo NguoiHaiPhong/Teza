@@ -10,10 +10,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, Mutex, MutexGuard};
 use tokio::task::JoinHandle;
 
-use crate::call_recordings::{
-    build_recording_file_path, load_call_recording_prefs, save_call_recording_prefs,
-    CallRecordingEntry, CallRecordingPrefs, CallRecordingStateDto, CallRecordingsStore,
-};
+use crate::call_recordings::{CallRecordingEntry, CallRecordingStateDto, CallRecordingsStore};
 use teza_call::{
     list_input_devices, list_output_devices, poll_voip_controls, AudioDeviceInfo,
     AudioDeviceSelection, AudioLoopbackSession, CallEndReason, CallEngine, CallEngineConfig,
@@ -305,10 +302,14 @@ struct ActiveCallRecordingMeta {
 
 async fn finalize_call_recording_entry(
     active_meta_slot: &Arc<Mutex<Option<ActiveCallRecordingMeta>>>,
-    recordings: &Arc<CallRecordingsStore>,
+    recordings: Option<&Arc<CallRecordingsStore>>,
     finished: (i64, CallRecordingFinished),
 ) -> Option<CallRecordingEntry> {
+    let recordings = recordings?;
     let (call_id, summary) = finished;
+    if summary.path.parent() != Some(recordings.dir().as_path()) {
+        return None;
+    }
     let meta = active_meta_slot.lock().await.take();
     if summary.duration_ms == 0 && summary.size_bytes <= 44 {
         let _ = tokio::fs::remove_file(&summary.path).await;
@@ -333,7 +334,7 @@ async fn finalize_call_recording_entry(
             m.started_at_ms,
         ),
         _ => (
-            format!("rec_{ended_at_ms}_{}", call_id.unsigned_abs()),
+            summary.path.file_stem()?.to_str()?.to_owned(),
             String::new(),
             "Cuộc gọi".to_string(),
             "DirectVoice".to_string(),
@@ -372,9 +373,9 @@ pub struct CallManager {
     telemetry_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     lp_poll_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     devices: Arc<Mutex<AudioDeviceSelection>>,
-    recording_prefs: Arc<Mutex<CallRecordingPrefs>>,
+    recording_stores: std::sync::Mutex<HashMap<String, Weak<CallRecordingsStore>>>,
     active_recording: Arc<Mutex<Option<ActiveCallRecordingMeta>>>,
-    recordings: Arc<CallRecordingsStore>,
+    recording_owner: Mutex<Option<Arc<CallRecordingsStore>>>,
     passcode_locked: Arc<AtomicBool>,
     paths: StoragePaths,
 }
@@ -387,8 +388,6 @@ impl CallManager {
 
     pub fn new_with_passcode_lock(paths: StoragePaths, passcode_locked: Arc<AtomicBool>) -> Self {
         let initial_devices = load_saved_devices(&paths.call_audio_file());
-        let initial_rec_prefs = load_call_recording_prefs(&paths.root);
-        let recordings = Arc::new(CallRecordingsStore::new(paths.root.clone()));
         Self {
             lifecycle: Arc::new(Mutex::new(())),
             engine: Arc::new(Mutex::new(None)),
@@ -398,34 +397,42 @@ impl CallManager {
             telemetry_task: Arc::new(Mutex::new(None)),
             lp_poll_task: Arc::new(Mutex::new(None)),
             devices: Arc::new(Mutex::new(initial_devices)),
-            recording_prefs: Arc::new(Mutex::new(initial_rec_prefs)),
+            recording_stores: std::sync::Mutex::new(HashMap::new()),
             active_recording: Arc::new(Mutex::new(None)),
-            recordings,
+            recording_owner: Mutex::new(None),
             passcode_locked,
             paths,
         }
     }
 
-    pub fn recordings_store(&self) -> Arc<CallRecordingsStore> {
-        self.recordings.clone()
+    pub fn recordings_store(&self, uid: &str) -> Result<Arc<CallRecordingsStore>, String> {
+        let mut stores = self.recording_stores.lock().map_err(|e| e.to_string())?;
+        if let Some(existing) = stores.get(uid).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        let store = Arc::new(CallRecordingsStore::open(&self.paths.root, uid)?);
+        stores.retain(|_, entry| entry.strong_count() > 0);
+        stores.insert(uid.to_owned(), Arc::downgrade(&store));
+        Ok(store)
     }
 
-    pub async fn get_recording_prefs(&self) -> CallRecordingPrefs {
-        self.recording_prefs.lock().await.clone()
+    async fn owns_recording_session(&self, store: &Arc<CallRecordingsStore>) -> bool {
+        self.recording_owner
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, store))
     }
 
-    pub async fn set_recording_prefs(
-        &self,
-        prefs: CallRecordingPrefs,
-    ) -> Result<CallRecordingPrefs, String> {
-        save_call_recording_prefs(&self.paths.root, &prefs)?;
-        *self.recording_prefs.lock().await = prefs.clone();
-        Ok(prefs)
-    }
-
-    pub async fn recording_state(&self) -> CallRecordingStateDto {
-        let auto_record = self.recording_prefs.lock().await.auto_record;
-        if let Some(eng) = self.active_engine().await {
+    pub async fn recording_state(&self, store: &Arc<CallRecordingsStore>) -> CallRecordingStateDto {
+        let _guard = self.lifecycle.lock().await;
+        let auto_record = store.prefs().auto_record;
+        let engine = if self.owns_recording_session(store).await {
+            self.active_engine().await
+        } else {
+            None
+        };
+        if let Some(eng) = engine {
             let snap = eng.recording_snapshot().await;
             CallRecordingStateDto {
                 active: snap.active,
@@ -448,8 +455,13 @@ impl CallManager {
     pub async fn start_recording(
         &self,
         app: &AppHandle,
+        recordings: &Arc<CallRecordingsStore>,
         store_arc: &Arc<Mutex<MessageStore>>,
     ) -> Result<CallRecordingStateDto, String> {
+        let _guard = self.lifecycle.lock().await;
+        if !self.owns_recording_session(recordings).await {
+            return Err("Phiên ghi âm đã thay đổi.".into());
+        }
         let eng = self
             .active_engine()
             .await
@@ -463,7 +475,7 @@ impl CallManager {
         }
         let existing = eng.recording_snapshot().await;
         if existing.active && existing.call_id == Some(snap.call_id) {
-            let auto_record = self.recording_prefs.lock().await.auto_record;
+            let auto_record = recordings.prefs().auto_record;
             return Ok(CallRecordingStateDto {
                 active: true,
                 call_id: Some(snap.call_id),
@@ -476,7 +488,7 @@ impl CallManager {
         let (partner_name, _) =
             pick_partner_display(&snap.partner_id, &snap.partner_name, &profiles);
         let (id, path) =
-            build_recording_file_path(&self.paths.root, snap.call_id, &partner_name)?;
+            recordings.new_recording(snap.call_id, &partner_name)?;
         let rec_snap = eng
             .start_recording(path)
             .await
@@ -493,7 +505,7 @@ impl CallManager {
             is_caller: snap.is_caller,
             started_at_ms: rec_snap.started_at_ms,
         });
-        let auto_record = self.recording_prefs.lock().await.auto_record;
+        let auto_record = recordings.prefs().auto_record;
         let dto = CallRecordingStateDto {
             active: rec_snap.active,
             call_id: rec_snap.call_id,
@@ -508,19 +520,24 @@ impl CallManager {
     pub async fn stop_recording(
         &self,
         app: &AppHandle,
+        recordings: &Arc<CallRecordingsStore>,
     ) -> Result<Option<CallRecordingEntry>, String> {
+        let _guard = self.lifecycle.lock().await;
+        if !self.owns_recording_session(recordings).await {
+            return Err("Phiên ghi âm đã thay đổi.".into());
+        }
         let finished = if let Some(eng) = self.active_engine().await {
             eng.stop_recording().await
         } else {
             None
         };
         let saved = if let Some(fin) = finished {
-            finalize_call_recording_entry(&self.active_recording, &self.recordings, fin).await
+            finalize_call_recording_entry(&self.active_recording, Some(recordings), fin).await
         } else {
             let _ = self.active_recording.lock().await.take();
             None
         };
-        let auto_record = self.recording_prefs.lock().await.auto_record;
+        let auto_record = recordings.prefs().auto_record;
         let _ = app.emit(
             "core://call-recording-state",
             CallRecordingStateDto {
@@ -592,6 +609,7 @@ impl CallManager {
         }
 
         let old_engine = self.engine.lock().await.take();
+        let recording_owner = self.recording_owner.lock().await.take();
         let mut ended_envelope_info: Option<(i64, String, u64, CallEndReason)> = None;
         if let Some(eng) = old_engine {
             let prior_snap = eng.snapshot().await;
@@ -611,9 +629,12 @@ impl CallManager {
                 ));
             }
             if let Some(fin) = eng.stop_recording().await {
-                if let Some(saved) =
-                    finalize_call_recording_entry(&self.active_recording, &self.recordings, fin)
-                        .await
+                if let Some(saved) = finalize_call_recording_entry(
+                    &self.active_recording,
+                    recording_owner.as_ref(),
+                    fin,
+                )
+                .await
                 {
                     if let Some(app_handle) = app {
                         let _ = app_handle.emit("core://call-recording-saved", &saved);
@@ -770,10 +791,10 @@ impl CallManager {
         let eng_ev = eng.clone();
         let store_ev = store_arc.clone();
         let passcode_locked_ev = self.passcode_locked.clone();
-        let rec_prefs_ev = self.recording_prefs.clone();
         let active_rec_ev = self.active_recording.clone();
-        let recordings_ev = self.recordings.clone();
-        let paths_root_ev = self.paths.root.clone();
+        // Pin the owner to the engine, including the final flush during logout.
+        let recordings_ev = self.recordings_store(&session.profile.uid).ok();
+        *self.recording_owner.lock().await = recordings_ev.clone();
         let fwd_handle = tokio::spawn(async move {
             loop {
                 match rx.recv().await {
@@ -821,13 +842,12 @@ impl CallManager {
                                 eprintln!(
                                     "[teza][call] connected call_id={call_id} rtp={rtp_ip}"
                                 );
-                                let auto_record = rec_prefs_ev.lock().await.auto_record;
-                                if auto_record {
+                                if let Some(store) = recordings_ev.as_ref().filter(|s| s.prefs().auto_record) {
                                     let p_name = partner_name
                                         .clone()
                                         .unwrap_or_else(|| partner_id.clone());
                                     if let Ok((rec_id, rec_path)) =
-                                        build_recording_file_path(&paths_root_ev, *call_id, &p_name)
+                                        store.new_recording(*call_id, &p_name)
                                     {
                                         if let Ok(rec_snap) = eng_ev.start_recording(rec_path).await
                                         {
@@ -877,7 +897,7 @@ impl CallManager {
                                 let saved = if let Some(f) = fin {
                                     finalize_call_recording_entry(
                                         &active_rec_ev,
-                                        &recordings_ev,
+                                        recordings_ev.as_ref(),
                                         f,
                                     )
                                     .await
@@ -885,7 +905,9 @@ impl CallManager {
                                     let _ = active_rec_ev.lock().await.take();
                                     None
                                 };
-                                let auto_record = rec_prefs_ev.lock().await.auto_record;
+                                let auto_record = recordings_ev
+                                    .as_ref()
+                                    .is_some_and(|s| s.prefs().auto_record);
                                 let _ = app_ev.emit(
                                     "core://call-recording-state",
                                     CallRecordingStateDto {
