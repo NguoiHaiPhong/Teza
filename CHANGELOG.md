@@ -9,6 +9,7 @@ Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo t�
 - [Sửa lỗi] **Đồng bộ Android** phân biệt ảnh thu nhỏ và ảnh gốc để hiển thị rõ tỷ lệ khớp và cho phép lần đồng bộ sau tự bổ sung bản đầy đủ.
 - [Sửa lỗi] **Thông tin hội thoại** giữ đúng thứ tự ảnh khi làm mới thư viện có nhiều ảnh mới. Nếu mất mạng, bạn có thể tải lại từ trang bị gián đoạn.
 - [Sửa lỗi] **Lưu ảnh xem trước** giữ nguyên liên kết tới ảnh gốc. Khi máy chủ từ chối truy cập, Teza vẫn cho phép thử tải lại.
+- [Sửa lỗi] **Thông báo khi rời máy**. Teza ngừng báo đang hoạt động và ngừng tự đánh dấu tin đã đọc khi bạn chuyển sang ứng dụng khác, ẩn hoặc khóa Teza, hay không thao tác trong 60 giây.
 - [Sửa lỗi] Hiển thị nội dung thông báo chỉnh sửa danh sách ghim trong nhóm khi phần mô tả chỉ có tên người thực hiện.
 - [Bảo mật] Kiểm tra SHA-256 của gói nhận dạng giọng nói, chương trình và các mô hình do Teza tải.
 
