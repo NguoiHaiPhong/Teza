@@ -1264,7 +1264,9 @@ pub fn sync2_message_to_dto(
                 } else if text.is_empty() && !att.title.trim().is_empty() {
                     text = att.title.trim().to_string();
                 }
-                if matches!(msg_type.as_str(), "chat.list.action" | "chat.info") {
+                if matches!(msg_type.as_str(), "chat.list.action" | "chat.info")
+                    || (msg.msg_type == 0 && att.action.eq_ignore_ascii_case("msginfo.actionlist"))
+                {
                     let fields = serde_json::json!({
                         "content": msg.content, "title": att.title,
                         "description": att.description, "action": att.action
@@ -2006,6 +2008,17 @@ mod tests {
         assert_eq!(body(&msg), "Minh đã chỉnh sửa danh sách ghim");
         msg.msg_type = 0;
         assert_eq!(body(&msg), "Minh");
+        let att = &mut msg.meta.as_mut().unwrap().attachs[0];
+        att.description = "Minh".to_owned();
+        att.action = "msginfo.actionlist".to_owned();
+        att.params = serde_json::json!({
+            "msg": {"vi": "%1$s đã chỉnh sửa danh sách ghim"},
+            "simpleInfos": [{"dpn": "Minh"}],
+        }).to_string();
+        for code in [0, 15, 20] {
+            msg.msg_type = code;
+            assert_eq!(body(&msg), "Minh đã chỉnh sửa danh sách ghim");
+        }
     }
 
     #[test]
