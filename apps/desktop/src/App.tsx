@@ -215,6 +215,7 @@ import {
   formatDayLabel,
   formatThreadTime,
   getDisplayBodyText,
+  withPinActivityPreview,
   isValidHiddenPin,
   normalizeReactionEmoji,
   normalizeReactions,
@@ -17790,7 +17791,7 @@ export default function App({
         );
       }
 
-      const m = entry.msg;
+      const m = withPinActivityPreview(entry.msg, activeThread);
       return (
         <>
           {dateDividerEl}
