@@ -25,7 +25,7 @@ export type ReleaseNoteInline =
   | { kind: "code"; text: string }
   | { kind: "link"; text: string; url: string };
 
-export type ReleaseNoteBadgeKind = "new" | "improved" | "fixed";
+export type ReleaseNoteBadgeKind = "new" | "improved" | "fixed" | "notice" | "security";
 
 export type ReleaseNoteBlock =
   | { kind: "heading"; level: 2 | 3 | 4; inlines: ReleaseNoteInline[] }
@@ -111,9 +111,10 @@ export function parseReleaseNoteInlines(text: string): ReleaseNoteInline[] {
 function extractBulletBadge(
   rawText: string,
 ): { badge: ReleaseNoteBadgeKind | null; text: string } {
-  const match = /^\[(Mới|Moi|New|신규|Cải tiến|Cai tien|Improved|개선|Sửa lỗi|Sua loi|Fixed|수정)\]\s+(.+)$/i.exec(
-    rawText.trim(),
-  );
+  const match =
+    /^\[(Mới|Moi|New|신규|Cải tiến|Cai tien|Improved|개선|Sửa lỗi|Sua loi|Fixed|수정|Lưu ý|Luu y|Notice|Note|안내|Bảo mật|Bao mat|Security|보안)\]\s+(.+)$/i.exec(
+      rawText.trim(),
+    );
   if (!match) return { badge: null, text: rawText.trim() };
   const token = match[1].toLowerCase();
   if (token === "mới" || token === "moi" || token === "new" || token === "신규") {
@@ -126,6 +127,23 @@ function extractBulletBadge(
     token === "개선"
   ) {
     return { badge: "improved", text: match[2].trim() };
+  }
+  if (
+    token === "lưu ý" ||
+    token === "luu y" ||
+    token === "notice" ||
+    token === "note" ||
+    token === "안내"
+  ) {
+    return { badge: "notice", text: match[2].trim() };
+  }
+  if (
+    token === "bảo mật" ||
+    token === "bao mat" ||
+    token === "security" ||
+    token === "보안"
+  ) {
+    return { badge: "security", text: match[2].trim() };
   }
   return { badge: "fixed", text: match[2].trim() };
 }

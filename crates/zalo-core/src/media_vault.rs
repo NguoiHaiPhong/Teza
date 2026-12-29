@@ -1859,17 +1859,6 @@ fn extract_response_media_headers(resp: &reqwest::Response) -> Result<ResponseMe
     })
 }
 
-fn check_http_download_status(status: reqwest::StatusCode) -> Result<()> {
-    let code = status.as_u16();
-    if matches!(code, 403 | 404 | 410) {
-        return Err(MediaDownloadError::CdnExpired { status: code }.into());
-    }
-    if !status.is_success() {
-        return Err(MediaDownloadError::HttpStatus { status: code }.into());
-    }
-    Ok(())
-}
-
 async fn cleanup_partial_files(part_path: &Path, meta_path: &Path) {
     let _ = tokio::fs::remove_file(part_path).await;
     let _ = tokio::fs::remove_file(meta_path).await;
@@ -2088,7 +2077,7 @@ where
     loop {
         if active_state.is_none() {
             let resp = fetch(None, None).await?;
-            if let Err(err) = check_http_download_status(resp.status()) {
+            if let Err(err) = MediaDownloadError::check_http_status(resp.status()) {
                 cleanup_partial_files(part_path, meta_path).await;
                 return Err(err);
             }
@@ -2221,10 +2210,6 @@ where
 
                 let status = resp.status();
                 let code = status.as_u16();
-                if matches!(code, 403 | 404 | 410) {
-                    cleanup_partial_files(part_path, meta_path).await;
-                    return Err(MediaDownloadError::CdnExpired { status: code }.into());
-                }
                 if code == 416 {
                     cleanup_partial_files(part_path, meta_path).await;
                     restart_fresh = true;
@@ -2241,6 +2226,7 @@ where
                 }
                 if code != 206 {
                     cleanup_partial_files(part_path, meta_path).await;
+                    MediaDownloadError::check_http_status(status)?;
                     return Err(MediaDownloadError::HttpStatus { status: code }.into());
                 }
 

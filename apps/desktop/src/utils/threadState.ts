@@ -693,6 +693,40 @@ export function compareThreads(a: ThreadDto, b: ThreadDto): number {
   return a.id.localeCompare(b.id);
 }
 
+const pinAction = /^đã (?:(?:chỉnh sửa|cập nhật) danh sách ghim|(?:bỏ )?ghim tin nhắn)[.!]?$/iu;
+const activityTypes = new Set(["group.action", "chat.info", "chat.list.action", "msginfo.actionlist", "15", "26"]);
+
+// Older cached activity rows may contain just the actor. Only the latest
+// matching group event can safely use the preview. Never modify the cache.
+export function withPinActivityPreview(msg: MessageDto, thread: ThreadDto): MessageDto {
+  if (
+    thread.kind !== "group" ||
+    thread.id !== msg.thread_id ||
+    msg.ts <= 0 ||
+    thread.last_ts !== msg.ts ||
+    msg.is_recalled ||
+    msg.attachment_name ||
+    msg.attachment_url ||
+    msg.quote ||
+    !activityTypes.has(msg.msg_type.toLowerCase())
+  ) {
+    return msg;
+  }
+
+  const text = (msg.text || "").trim();
+  const name = (msg.sender_name || "").trim();
+  const placeholder = !text || ["[Thông báo nhóm]", "[Tin nhắn]", "[Tin nhắn OA]"].includes(text);
+  const actor = name && !/^\d+$/.test(name) ? name : placeholder ? "" : text;
+  if (!actor || (!placeholder && text !== actor)) return msg;
+
+  const preview = thread.last_preview.trim();
+  const prefix = actor + ": ";
+  const body = preview.startsWith(prefix) ? preview.slice(prefix.length) : preview;
+  const action = body.startsWith(actor + " ") ? body.slice(actor.length + 1) : body;
+  if (body === preview && action === body) return msg;
+  return pinAction.test(action) ? { ...msg, text: actor + " " + action } : msg;
+}
+
 export function getDisplayBodyText(
   msg: Pick<MessageDto, "msg_type" | "text" | "attachment_url" | "attachment_name">,
 ): string {
@@ -956,7 +990,14 @@ export function bumpThreadList(list: ThreadDto[], msg: MessageDto, incUnread: bo
   if (idx < 0) return list;
   const target = list[idx];
   let preview = rawPreview;
-  if (rawPreview) {
+  const actor = msg.sender_name?.trim();
+  const fullPinNotice =
+    target.kind === "group" &&
+    actor &&
+    activityTypes.has(msg.msg_type.toLowerCase()) &&
+    rawPreview.startsWith(actor + " ") &&
+    pinAction.test(rawPreview.slice(actor.length + 1));
+  if (rawPreview && !fullPinNotice) {
     if (msg.is_outgoing) {
       preview = rawPreview.startsWith("Bạn:") ? rawPreview : `Bạn: ${rawPreview}`;
     } else if (

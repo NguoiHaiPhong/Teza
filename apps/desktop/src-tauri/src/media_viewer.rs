@@ -24,6 +24,8 @@ pub(crate) struct MediaViewerItemDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumb_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msg_id: Option<String>,
@@ -452,6 +454,7 @@ mod tests {
             title: format!("photo-{i}.jpg"),
             kind: Some("image".into()),
             thumb_url: None,
+            preview_only: None,
             thread_id: Some("t1".into()),
             msg_id: Some(format!("m{i}")),
             initial_time: None,
@@ -518,6 +521,7 @@ mod tests {
                 title: "Img".into(),
                 kind: Some("image".into()),
                 thumb_url: Some("https://zdn.vn/t.jpg".into()),
+                preview_only: Some(true),
                 thread_id: Some("t1".into()),
                 msg_id: Some("m1".into()),
                 initial_time: Some(12.5),
@@ -529,6 +533,7 @@ mod tests {
         assert_eq!(v["activeIndex"], 0);
         assert_eq!(v["alwaysOnTop"], true);
         assert_eq!(v["items"][0]["thumbUrl"], "https://zdn.vn/t.jpg");
+        assert_eq!(v["items"][0]["previewOnly"], true);
         assert_eq!(v["items"][0]["threadId"], "t1");
         assert_eq!(v["items"][0]["msgId"], "m1");
         assert_eq!(v["items"][0]["initialTime"], 12.5);

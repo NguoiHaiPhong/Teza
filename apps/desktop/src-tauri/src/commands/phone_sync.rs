@@ -2995,9 +2995,12 @@ pub(crate) async fn phone_sync_adb_scan(
     let idx = get_or_scan_android_remote_index(&state, &serial, auth_epoch, options.force_rescan)
         .await?;
 
-    let local_url_map = {
+    let (local_url_map, local_thumb_msg_map) = {
         let guard = state.store.lock().await;
-        guard.load_local_media_url_map().unwrap_or_default()
+        (
+            guard.load_local_media_url_map().unwrap_or_default(),
+            guard.load_local_thumb_msg_map().unwrap_or_default(),
+        )
     };
     if state.account.current_epoch() != auth_epoch {
         return Err("Tài khoản đã thay đổi.".into());
@@ -3026,6 +3029,7 @@ pub(crate) async fn phone_sync_adb_scan(
         let mut builder = AdbMatchPlanBuilder::new(
             &idx_clone,
             &local_url_map,
+            &local_thumb_msg_map,
             &vault,
             &thread_titles,
             scope_days,
@@ -3054,6 +3058,8 @@ pub(crate) async fn phone_sync_adb_scan(
         remote_files: idx.remote_files,
         remote_cache_files: idx.remote_cache_files,
         matched_photos: plan.matched_photos,
+        matched_thumbnails: plan.matched_thumbnails,
+        missing_photos: plan.missing_photos,
         matched_videos: plan.matched_videos,
         matched_files: plan.matched_files,
         matched_total: plan.jobs.len(),
@@ -3102,9 +3108,12 @@ pub(crate) async fn phone_sync_adb_start(
     let auth_epoch = state.account.current_epoch();
     let idx = get_or_scan_android_remote_index(&state, &serial, auth_epoch, false).await?;
 
-    let local_url_map = {
+    let (local_url_map, local_thumb_msg_map) = {
         let guard = state.store.lock().await;
-        guard.load_local_media_url_map().unwrap_or_default()
+        (
+            guard.load_local_media_url_map().unwrap_or_default(),
+            guard.load_local_thumb_msg_map().unwrap_or_default(),
+        )
     };
     if state.account.current_epoch() != auth_epoch {
         return Err("Tài khoản đã thay đổi.".into());
@@ -3128,6 +3137,7 @@ pub(crate) async fn phone_sync_adb_start(
         let mut builder = AdbMatchPlanBuilder::new(
             &idx,
             &local_url_map,
+            &local_thumb_msg_map,
             &vault_for_plan,
             &empty_titles,
             scope_days,

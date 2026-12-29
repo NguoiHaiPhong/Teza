@@ -75,3 +75,12 @@ test("media viewer i18n keys and settings search entry exist across vi, en, and 
   assert.equal(hits[0]?.entry.id, "appearance-media-viewer");
   assert.equal(hits[0]?.entry.tab, "appearance");
 });
+
+test("standalone viewer keeps the preview flag with the message reference", async () => {
+  const result = await prepareItemsForStandaloneViewer([{
+    url: "https://example.com/thumb.jpg", title: "preview", kind: "image",
+    threadId: "t", msgId: "m", previewOnly: true,
+  }], 0);
+  assert.equal(result?.items[0].previewOnly, true);
+  assert.equal(result?.items[0].msgId, "m");
+});

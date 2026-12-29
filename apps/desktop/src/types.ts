@@ -2124,6 +2124,8 @@ export interface AdbScanSummaryDto {
   remote_files: number;
   remote_cache_files: number;
   matched_photos: number;
+  matched_thumbnails: number;
+  missing_photos: number;
   matched_videos: number;
   matched_files: number;
   matched_total: number;

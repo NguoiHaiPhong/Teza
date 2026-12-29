@@ -24,6 +24,7 @@ import {
   findFirstUnreadMsgId,
   findNextUnreadThreadId,
   getDisplayBodyText,
+  withPinActivityPreview,
   isPollVoteActivityQuestion,
   isValidHiddenPin,
   looksLikePhoneQuery,
@@ -105,6 +106,28 @@ test("compareThreads orders pinned first, then newest timestamp regardless of un
     sorted.map((t) => t.id),
     ["c", "p", "b", "a", "d"],
   );
+});
+
+test("pin activity uses a complete matching preview for a cached name-only notice", () => {
+  const text = "An đã chỉnh sửa danh sách ghim";
+  const msg = makeMsg({ msg_type: "group.action", text: "An" });
+  const thread = makeThread({ kind: "group", last_preview: text });
+  for (const last_preview of [text, "An: " + text, "An: đã chỉnh sửa danh sách ghim"]) {
+    const repaired = withPinActivityPreview(msg, { ...thread, last_preview });
+    assert.equal(getDisplayBodyText(repaired), text);
+    assert.equal(bumpThreadList([thread], repaired, false)[0].last_preview, text);
+  }
+  assert.equal(msg.text, "An");
+  for (const patch of [
+    { ts: msg.ts - 1 }, { thread_id: "other" }, { sender_name: "Bình" }, { text: "Khác" },
+    { msg_type: "chat.text" }, { msg_type: "chat.poll" }, { is_recalled: true },
+    { attachment_url: "https://example.com/file" },
+  ]) {
+    const other = { ...msg, ...patch };
+    assert.equal(withPinActivityPreview(other, thread), other);
+  }
+  assert.equal(withPinActivityPreview(msg, { ...thread, kind: "direct" }), msg);
+  assert.equal(withPinActivityPreview(msg, { ...thread, last_preview: "Bình đã chỉnh sửa danh sách ghim" }), msg);
 });
 
 test("bumpThreadList formats group/outgoing previews, increments/clears unread, and preserves newer preview", () => {

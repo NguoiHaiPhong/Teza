@@ -1569,8 +1569,12 @@ pub(crate) async fn contacts_get_online_statuses(
 pub(crate) async fn presence_ping_active(
     app: AppHandle,
     state: State<'_, AppState>,
+    expected_uid: Option<String>,
 ) -> Result<bool, String> {
     let (sess_snapshot, auth_epoch) = require_authenticated_session(&state).await?;
+    if expected_uid.as_deref().is_some_and(|uid| uid != sess_snapshot.profile.uid) {
+        return Ok(false);
+    }
     match zalo_core::chat::profile_settings::ping_active_status(&sess_snapshot).await {
         Ok(status) => Ok(status),
         Err(e) => Err(map_social_call_error_for_epoch(&app, &state, auth_epoch, e).await),
@@ -1580,6 +1584,7 @@ pub(crate) async fn presence_ping_active(
 #[tauri::command]
 pub(crate) async fn presence_deactivate(
     state: State<'_, AppState>,
+    expected_uid: Option<String>,
 ) -> Result<bool, String> {
     let sess_snapshot = {
         let sess = state.session.lock().await;
@@ -1588,10 +1593,12 @@ pub(crate) async fn presence_deactivate(
         }
         sess.clone_shallow()
     };
-    match zalo_core::chat::profile_settings::deactivate_active_status(&sess_snapshot).await {
-        Ok(status) => Ok(status),
-        Err(_) => Ok(false),
+    if expected_uid.as_deref().is_some_and(|uid| uid != sess_snapshot.profile.uid) {
+        return Ok(false);
     }
+    zalo_core::chat::profile_settings::deactivate_active_status(&sess_snapshot)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

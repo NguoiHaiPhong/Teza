@@ -79,6 +79,24 @@ function badgePresentation(badge: ReleaseNoteBadgeKind, lang: string) {
       },
     };
   }
+  if (badge === "security") {
+    return {
+      label: lang === "en" ? "Security" : lang === "ko" ? "보안" : "Bảo mật",
+      style: {
+        background: "rgba(14, 165, 233, 0.15)",
+        color: "var(--accent)",
+      },
+    };
+  }
+  if (badge === "notice") {
+    return {
+      label: lang === "en" ? "Notice" : lang === "ko" ? "안내" : "Lưu ý",
+      style: {
+        background: "rgba(148, 163, 184, 0.18)",
+        color: "var(--text-secondary)",
+      },
+    };
+  }
   return {
     label: lang === "en" ? "Fixed" : lang === "ko" ? "수정" : "Sửa lỗi",
     style: {

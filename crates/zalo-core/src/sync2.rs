@@ -1264,6 +1264,20 @@ pub fn sync2_message_to_dto(
                 } else if text.is_empty() && !att.title.trim().is_empty() {
                     text = att.title.trim().to_string();
                 }
+                if matches!(msg_type.as_str(), "chat.list.action" | "chat.info")
+                    || (msg.msg_type == 0 && att.action.eq_ignore_ascii_case("msginfo.actionlist"))
+                {
+                    let fields = serde_json::json!({
+                        "content": msg.content, "title": att.title,
+                        "description": att.description, "action": att.action
+                    });
+                    if let Some(notice) = crate::chat::parser::pin_activity_text(
+                        &sender_name,
+                        &[&fields, params_val.as_ref().unwrap_or(&Value::Null)],
+                    ) {
+                        text = notice;
+                    }
+                }
             } else if msg.msg_type == 26 {
                 if crate::chat::parser::is_poll_update_activity_text(&text) {
                     return None;
@@ -1965,6 +1979,46 @@ mod tests {
         let hints = extract_sync2_attach_match_hints(&msg).unwrap();
         assert_eq!(hints.0, Some(4096));
         assert_eq!(hints.1.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn sync2_pin_notice_does_not_stop_at_the_actor_name() {
+        let mut msg = Sync2Message {
+            sender_id: "1001".to_string(),
+            global_id: 8_580_151_920_914,
+            timestamp: 1_796_824_717_600,
+            msg_type: 20,
+            content: "Minh".to_string(),
+            meta: Some(Sync2MetaData {
+                attachs: vec![Sync2Attach {
+                    title: "Minh".to_string(),
+                    description: "đã chỉnh sửa danh sách ghim".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let names = HashMap::from([("1001".to_string(), "Minh".to_string())]);
+        let body = |m: &Sync2Message| {
+            sync2_message_to_dto(m, "8888", "9999", None, &HashMap::new(), &names)
+                .unwrap()
+                .text
+        };
+        assert_eq!(body(&msg), "Minh đã chỉnh sửa danh sách ghim");
+        msg.msg_type = 0;
+        assert_eq!(body(&msg), "Minh");
+        let att = &mut msg.meta.as_mut().unwrap().attachs[0];
+        att.description = "Minh".to_owned();
+        att.action = "msginfo.actionlist".to_owned();
+        att.params = serde_json::json!({
+            "msg": {"vi": "%1$s đã chỉnh sửa danh sách ghim"},
+            "simpleInfos": [{"dpn": "Minh"}],
+        }).to_string();
+        for code in [0, 15, 20] {
+            msg.msg_type = code;
+            assert_eq!(body(&msg), "Minh đã chỉnh sửa danh sách ghim");
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::call_recordings::CallRecordingsStore;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -10,6 +11,7 @@ use base64::Engine as _;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
@@ -25,7 +27,7 @@ pub const STT_WORKER_EXE_NAME: &str = if cfg!(target_os = "windows") {
 pub const STT_WORKER_ZIP_URL: &str =
     "https://github.com/NguoiHaiPhong/Teza/releases/download/stt-runtime-v1/Teza-STT-Worker-x64.zip";
 pub const STT_HF_MODELS_BASE: &str =
-    "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models";
+    "https://huggingface.co/TelegramMessenger/TinyASR/resolve/fd84d0d9d53869464859e521b7e783ddae89f056/models";
 
 pub const STT_VAD_FILE: &str = "silero_vad.onnx.gz";
 pub const STT_VAD_EST_BYTES: u64 = 1_250_000;
@@ -313,10 +315,6 @@ pub fn managed_stt_dir(data_root: &Path) -> PathBuf {
     data_root.join("stt").join(STT_RUNTIME_PACK_VERSION)
 }
 
-fn voice_transcripts_cache_file(data_root: &Path) -> PathBuf {
-    data_root.join("stt").join("voice_transcripts.json")
-}
-
 fn candidate_model_paths(dir: &Path, filename: &str) -> [PathBuf; 4] {
     let uncompressed = filename.strip_suffix(".gz").unwrap_or(filename);
     [
@@ -338,6 +336,45 @@ fn find_model_file(dirs: &[PathBuf], filename: &str) -> Option<PathBuf> {
     None
 }
 
+// Pin the official worker release and the TinyASR revision above.
+fn expected_stt_hash(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Teza-STT-Worker-x64.zip" => {
+            "3b637673bab63ec1de455c86bd962de118009381f15f44aea3d8e1dfa46845f5"
+        }
+        "teza-stt-worker.exe" => "ddea2eee36288d4c4d0a42a1bee4aba5b6eb475ecae78a5a9e4ff983b0013687",
+        "vi.tzf.gz" => "57435cb0ccc03aabd571b15fe550dcb5474f7abc75d4e7f541aaa7d5cf6d25fe",
+        "en-es-it-pt.tzf.gz" => "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20",
+        "ko.tzf.gz" => "90628502ceb88b0d06f7d47a0d01f2a2c5be7ff5df940050c8a58837396a24f0",
+        "silero_vad.onnx.gz" => "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+        "tinypar.tpar.gz" => "cc84c450dd4e4fd84932e09f1e4154cced22ce2026a2e949d26ceeca072a4d50",
+        "vi.tzf" => "6c4f2ad58ad6444bae8c636c98d0ed6ef8305f266bac5769d948dcb366ade31f",
+        "en-es-it-pt.tzf" => "93d31b5893148bc52012611ad0075fd84d1b51eee5b32bac8fca39fa1c8afdf3",
+        "ko.tzf" => "e35c44fd5da9f41daed7a7a2f18ef5cf3c00946a828de698258a28dce367dc4b",
+        "silero_vad.onnx" => "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+        "tinypar.tpar" => "0a1d94dd4580a67ba3a38946ff66681e2640bf02e411604410a12b6103896ac9",
+        _ => return None,
+    })
+}
+
+fn verify_stt_file(path: &Path) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let expected =
+        expected_stt_hash(name).ok_or_else(|| format!("Gói STT không xác định: {name}"))?;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+    if format!("{:x}", hash.finalize()) != expected {
+        return Err(format!(
+            "Sai SHA-256 của {name}. Hãy xóa và tải lại gói STT."
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_worker_exe(data_root: &Path, local_dir: &str) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let trimmed = local_dir.trim();
@@ -354,6 +391,7 @@ fn resolve_worker_exe(data_root: &Path, local_dir: &str) -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join(STT_WORKER_EXE_NAME));
+            #[cfg(debug_assertions)]
             // Dev workspace fallback: target/debug/teza.exe -> ../../tools/teza-stt-worker/target/release/
             for ancestor in dir.ancestors().take(5) {
                 let dev_bin = ancestor
@@ -366,6 +404,7 @@ fn resolve_worker_exe(data_root: &Path, local_dir: &str) -> Option<PathBuf> {
             }
         }
     }
+    #[cfg(debug_assertions)]
     if let Ok(cwd) = std::env::current_dir() {
         for ancestor in cwd.ancestors().take(4) {
             candidates.push(
@@ -379,9 +418,16 @@ fn resolve_worker_exe(data_root: &Path, local_dir: &str) -> Option<PathBuf> {
         }
     }
 
-    candidates
-        .into_iter()
-        .find(|p| p.is_file() && std::fs::metadata(p).is_ok_and(|m| m.len() > 0))
+    candidates.into_iter().find(|p| {
+        p.is_file()
+            && if p.starts_with(&managed)
+                || (!cfg!(debug_assertions) && (trimmed.is_empty() || !p.starts_with(trimmed)))
+            {
+                verify_stt_file(p).is_ok()
+            } else {
+                std::fs::metadata(p).is_ok_and(|m| m.len() > 0)
+            }
+    })
 }
 
 fn search_model_dirs(data_root: &Path, local_dir: &str) -> Vec<PathBuf> {
@@ -473,6 +519,12 @@ where
         ensure_private_dir(parent)
             .map_err(|e| format!("Không tạo được thư mục tải STT: {e}"))?;
     }
+    let expected = dst_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(expected_stt_hash)
+        .ok_or_else(|| format!("Gói STT không xác định: {item_label}"))?;
+    let mut hash = Sha256::new();
     let part_path = dst_path.with_extension(format!(
         "{}.part",
         dst_path
@@ -512,6 +564,12 @@ where
         }
         let chunk = chunk_res
             .map_err(|e| format!("Lỗi mạng khi tải {item_label}: {e}"))?;
+        if written.saturating_add(chunk.len() as u64) > 64 * 1024 * 1024 {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(format!("Gói {item_label} vượt giới hạn kích thước."));
+        }
+        hash.update(&chunk);
         file.write_all(&chunk)
             .await
             .map_err(|e| format!("Lỗi ghi tệp {item_label}: {e}"))?;
@@ -553,8 +611,11 @@ where
         .map_err(|e| format!("Không flush tệp {item_label}: {e}"))?;
     drop(file);
 
-    if dst_path.exists() {
-        let _ = tokio::fs::remove_file(dst_path).await;
+    if format!("{:x}", hash.finalize()) != expected {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(format!(
+            "Gói {item_label} không khớp SHA-256. Đã hủy cài đặt."
+        ));
     }
     tokio::fs::rename(&part_path, dst_path).await.map_err(|e| {
         format!("Không hoàn tất lưu {item_label}: {e}")
@@ -563,6 +624,7 @@ where
 }
 
 fn extract_worker_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    verify_stt_file(zip_path)?;
     let file = std::fs::File::open(zip_path)
         .map_err(|e| format!("Không mở được gói ZIP worker STT: {e}"))?;
     let mut archive = zip::ZipArchive::new(file)
@@ -595,10 +657,16 @@ fn extract_worker_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Không tạo được thư mục con STT: {e}"))?;
         }
-        let mut out_file = std::fs::File::create(&out_path)
-            .map_err(|e| format!("Không tạo được tệp {}: {e}", rel.display()))?;
-        std::io::copy(&mut entry, &mut out_file)
+        let mut data = Vec::new();
+        std::io::copy(&mut entry, &mut data)
             .map_err(|e| format!("Lỗi giải nén {}: {e}", rel.display()))?;
+        if rel == Path::new(STT_WORKER_EXE_NAME)
+            && Some(format!("{:x}", Sha256::digest(&data)).as_str())
+                != expected_stt_hash(STT_WORKER_EXE_NAME)
+        {
+            return Err("Gói chương trình STT không khớp SHA-256.".into());
+        }
+        write_private_atomic(&out_path, &data).map_err(|e| e.to_string())?;
     }
     if !found_exe {
         return Err(format!("Gói ZIP không chứa `{STT_WORKER_EXE_NAME}`."));
@@ -1195,6 +1263,21 @@ impl SttManager {
         let proc = wg.as_mut().expect("worker spawned");
         let needs_load = proc.loaded_asr_path.as_deref() != Some(asr_path.as_path());
         if needs_load {
+            let managed = managed_stt_dir(&self.data_root);
+            let files: Vec<_> = [Some(&asr_path), Some(&vad_path), par_path.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter(|p| p.starts_with(&managed))
+                .cloned()
+                .collect();
+            tokio::task::spawn_blocking(move || {
+                for path in files {
+                    verify_stt_file(&path)?;
+                }
+                Ok::<_, String>(())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
             let cmd = json!({
                 "cmd": "load",
                 "asr_path": asr_path.to_string_lossy(),
@@ -1420,17 +1503,19 @@ impl SttManager {
 
     pub async fn get_cached_voice_transcript(
         &self,
+        store: &CallRecordingsStore,
         thread_id: &str,
         msg_id: &str,
     ) -> Option<CachedVoiceTranscript> {
         let _g = self.voice_cache_lock.lock().await;
         let key = format!("{}:{}", thread_id.trim(), msg_id.trim());
-        let map = read_voice_cache(&self.data_root);
+        let map = read_voice_cache(store).ok()?;
         map.get(&key).cloned()
     }
 
     pub async fn save_cached_voice_transcript(
         &self,
+        store: &CallRecordingsStore,
         thread_id: &str,
         msg_id: &str,
         text: &str,
@@ -1439,7 +1524,9 @@ impl SttManager {
     ) {
         let _g = self.voice_cache_lock.lock().await;
         let key = format!("{}:{}", thread_id.trim(), msg_id.trim());
-        let mut map = read_voice_cache(&self.data_root);
+        let Ok(mut map) = read_voice_cache(store) else {
+            return;
+        };
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -1465,20 +1552,19 @@ impl SttManager {
                 map.remove(&k);
             }
         }
-        let dir = self.data_root.join("stt");
-        let _ = ensure_private_dir(&dir);
-        if let Ok(bytes) = serde_json::to_vec_pretty(&map) {
-            let _ = write_private_atomic(&voice_transcripts_cache_file(&self.data_root), &bytes);
+        if let Ok(bytes) = serde_json::to_vec(&map) {
+            let _ = store.write_voice_cache(&bytes);
         }
     }
 }
 
-fn read_voice_cache(data_root: &Path) -> HashMap<String, CachedVoiceTranscript> {
-    let path = voice_transcripts_cache_file(data_root);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+fn read_voice_cache(
+    store: &CallRecordingsStore,
+) -> Result<HashMap<String, CachedVoiceTranscript>, String> {
+    match store.read_voice_cache()? {
+        Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+        None => Ok(HashMap::new()),
+    }
 }
 
 fn parse_transcribe_response(resp: &Value, lang_id: &str) -> SttTranscribeResultDto {
@@ -1512,6 +1598,31 @@ fn parse_transcribe_response(resp: &Value, lang_id: &str) -> SttTranscribeResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stt_manifest_covers_packages_and_rejects_modified_worker() {
+        for name in STT_LANGUAGES
+            .iter()
+            .map(|l| l.model_file)
+            .chain([STT_PARA_FILE, STT_VAD_FILE])
+        {
+            assert!(expected_stt_hash(name).is_some());
+            assert!(expected_stt_hash(name.strip_suffix(".gz").unwrap()).is_some());
+        }
+        let root = std::env::temp_dir().join(format!("teza-bad-stt-{}", std::process::id()));
+        let managed = managed_stt_dir(&root);
+        std::fs::create_dir_all(&managed).unwrap();
+        let worker = managed.join(STT_WORKER_EXE_NAME);
+        std::fs::write(&worker, b"invalid").unwrap();
+        assert!(verify_stt_file(&worker).is_err());
+        let zip = managed.join("Teza-STT-Worker-x64.zip");
+        std::fs::write(&zip, b"broken archive").unwrap();
+        assert!(extract_worker_zip(&zip, &managed)
+            .unwrap_err()
+            .contains("SHA-256"));
+        assert_eq!(std::fs::read(&worker).unwrap(), b"invalid");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn stt_config_normalizes_language_and_beam() {

@@ -1,3 +1,11 @@
+import { createDesktopPresence, type PresenceEvent } from "./utils/desktopPresence";
+import {
+  canFetchDrawerPage,
+  mergeDrawerMedia,
+  requestDrawerPage,
+  receiveDrawerPage,
+  type DrawerMediaStoreTabEntry,
+} from "./utils/drawerMedia";
 import {
   Suspense,
   lazy,
@@ -215,6 +223,7 @@ import {
   formatDayLabel,
   formatThreadTime,
   getDisplayBodyText,
+  withPinActivityPreview,
   isValidHiddenPin,
   normalizeReactionEmoji,
   normalizeReactions,
@@ -516,7 +525,6 @@ import type {
   LinkPreviewDto,
   LocalThreadStorageUsageDto,
   MediaHubItemDto,
-  MediaStoreItemDto,
   MessageDto,
   SearchPreview,
   MiniAppChatPostSummaryEvent,
@@ -1003,13 +1011,7 @@ export default function App({
       Partial<
         Record<
           "media" | "files" | "links",
-          {
-            items: MediaStoreItemDto[];
-            hasMore: boolean;
-            lastId: string | null;
-            loading: boolean;
-            fetched: boolean;
-          }
+          DrawerMediaStoreTabEntry
         >
       >
     >
@@ -1036,8 +1038,8 @@ export default function App({
   const [contactsOpen, setContactsOpen] = useState(false);
   const [onlineByUid, setOnlineByUid] = useState<Record<string, FriendOnlineStatusDto>>({});
   const [presenceTickNow, setPresenceTickNow] = useState<number>(() => Date.now());
-  const lastUserActivityAtRef = useRef<number>(Date.now());
-  const lastPresencePingAtRef = useRef<number>(0);
+  const desktopPresenceRef = useRef<ReturnType<typeof createDesktopPresence> | null>(null);
+  const nativeWindowFocusedRef = useRef<boolean | null>(null);
   const lastOnlineStatusesFetchAtRef = useRef<number>(0);
   const [sidebarMutualGroupsByUid, setSidebarMutualGroupsByUid] = useState<
     Record<string, string[]>
@@ -5819,29 +5821,25 @@ export default function App({
     setOnlineByUid((prev) => recordLivePeerActivity(prev, uid, tsMs));
   }, []);
 
-  const pingPresenceIfActive = useCallback(
-    (force = false) => {
-      if (!authedRef.current || isLockedRef.current || isPopoutMode) return;
-      const now = Date.now();
-      if (!force) {
-        const recentlyInteracted = now - lastUserActivityAtRef.current <= 180_000;
-        const visible =
-          typeof document === "undefined" || document.visibilityState === "visible";
-        if (!visible && !recentlyInteracted) return;
-        if (now - lastPresencePingAtRef.current < 45_000) return;
-      }
-      lastPresencePingAtRef.current = now;
-      void bridge.presencePingActive().catch(() => undefined);
-    },
-    [isPopoutMode],
+  const desktopInForeground = useCallback(
+    () => authedRef.current && !effectiveLockedRef.current && nativeWindowFocusedRef.current !== false &&
+      document.visibilityState === "visible" && document.hasFocus(),
+    [],
   );
+
+  const canReadHere = useCallback(
+    () => desktopInForeground() && desktopPresenceRef.current?.canRead(Date.now()) === true,
+    [desktopInForeground],
+  );
+
+  const updateDesktopPresence = useCallback((event: PresenceEvent) => {
+    desktopPresenceRef.current?.update(event, desktopInForeground(), Date.now());
+  }, [desktopInForeground]);
 
   const refreshOnlineStatusesRef = useRef(refreshOnlineStatuses);
   refreshOnlineStatusesRef.current = refreshOnlineStatuses;
   const touchLivePeerActivityRef = useRef(touchLivePeerActivity);
   touchLivePeerActivityRef.current = touchLivePeerActivity;
-  const pingPresenceIfActiveRef = useRef(pingPresenceIfActive);
-  pingPresenceIfActiveRef.current = pingPresenceIfActive;
 
   const handleRelationshipChanged = useCallback(() => {
     void refreshFriendRequestsCount();
@@ -6202,6 +6200,7 @@ export default function App({
 
   const completeMarkReadForThread = useCallback(
     (tid: string) => {
+      if (!canReadHere()) return;
       if (pendingMarkReadRef.current === tid) {
         pendingMarkReadRef.current = null;
       }
@@ -6249,13 +6248,13 @@ export default function App({
       }
       setThreads(applyReadWithTs);
     },
-    [isPopoutMode],
+    [isPopoutMode, canReadHere],
   );
 
   const tryAutoMarkReadActiveThread = useCallback(
     (opts?: { fromUserScroll?: boolean }) => {
       const tid = selectedIdRef.current;
-      if (!tid || aiChatOpenRef.current || hasNewerHistoryRef.current) return;
+      if (!tid || aiChatOpenRef.current || hasNewerHistoryRef.current || !canReadHere()) return;
       const activeThreadUnread =
         threadsRef.current.find((t) => t.id === tid)?.unread_count ?? 0;
       const el = scrollContainerRef.current;
@@ -6295,7 +6294,7 @@ export default function App({
         completeMarkReadForThread(tid);
       }
     },
-    [completeMarkReadForThread, isLatestMessageVisibleInViewport],
+    [completeMarkReadForThread, isLatestMessageVisibleInViewport, canReadHere],
   );
 
   useEffect(() => {
@@ -6593,7 +6592,7 @@ export default function App({
           prevConnStatusRef.current = ev.payload;
           setConnStatus(ev.payload);
           if (prev !== "connected" && ev.payload === "connected") {
-            pingPresenceIfActiveRef.current(true);
+            updateDesktopPresence("reconnect");
             void refreshOnlineStatusesRef.current();
             const curTid = selectedIdRef.current;
             if (curTid) {
@@ -6717,8 +6716,7 @@ export default function App({
           const readingLive =
             !msg.is_outgoing &&
             nearBottom &&
-            document.hasFocus() &&
-            document.visibilityState === "visible" &&
+            canReadHere() &&
             !wasPendingMarkRead;
           const alreadyReadByWatermark =
             msg.is_live === false &&
@@ -6783,7 +6781,7 @@ export default function App({
                 }
               } else if (wasPendingMarkRead) {
                 pendingMarkReadRef.current = null;
-                if (!isPopoutMode && authedRef.current && chatVisible) {
+                if (!isPopoutMode && canReadHere() && chatVisible) {
                   void bridge.setActiveThread(msg.thread_id);
                 }
               }
@@ -7284,6 +7282,7 @@ export default function App({
                 !webAppHubOpenRef.current &&
                 !aiChatOpenRef.current &&
                 chatPaneVisibleRef.current &&
+                canReadHere() &&
                 nearBottomOrFlat
               ) {
                 void bridge.setActiveThread(thread_id);
@@ -7355,8 +7354,7 @@ export default function App({
               });
               if (
                 pendingMarkReadRef.current !== ev.payload.thread_id &&
-                document.hasFocus() &&
-                document.visibilityState === "visible" &&
+                canReadHere() &&
                 !isLockedRef.current &&
                 !hasActiveWebAppRef.current &&
                 !webAppHubOpenRef.current &&
@@ -7646,6 +7644,8 @@ export default function App({
     applyRelaySummary,
     refreshPinnedMessages,
     completeMarkReadForThread,
+    canReadHere,
+    updateDesktopPresence,
     openThreadById,
     triggerNotifyPopup,
     snapScrollToBottom,
@@ -7943,45 +7943,107 @@ export default function App({
   }, [authed]);
 
   useEffect(() => {
-    if (!authed || effectiveLocked || isPopoutMode) return;
-    lastUserActivityAtRef.current = Date.now();
-    pingPresenceIfActive(true);
-
-    const recordUserActivity = () => {
-      const now = Date.now();
-      if (now - lastUserActivityAtRef.current >= 5_000) {
-        lastUserActivityAtRef.current = now;
-      }
+    if (!authed) return;
+    const uid = myProfile?.uid;
+    if (isTauri() && !uid) return;
+    const presence = createDesktopPresence(
+      async (active) => {
+        if (isPopoutMode || !authedRef.current || myProfileRef.current?.uid !== uid) return;
+        await (active ? bridge.presencePingActive(uid) : bridge.presenceDeactivate(uid));
+      },
+      (active) => {
+        if (!active) {
+          latestMsgSeenForThreadRef.current = null;
+          if (!isPopoutMode) void bridge.setActiveThread(null);
+          return;
+        }
+        const tid = selectedIdRef.current;
+        if (tid) {
+          const unread = threadsRef.current.find((t) => t.id === tid)?.unread_count ?? 0;
+          if (pendingMarkReadRef.current === tid || unread > 0) {
+            tryAutoMarkReadActiveThread();
+          } else if (!isPopoutMode && chatPaneVisibleRef.current && !aiChatOpenRef.current &&
+                     !webAppHubOpenRef.current && !hasActiveWebAppRef.current && !hasNewerHistoryRef.current) {
+            void bridge.setActiveThread(tid);
+          }
+        }
+        if (!isPopoutMode && Date.now() - lastOnlineStatusesFetchAtRef.current >= 45_000) {
+          void refreshOnlineStatusesRef.current();
+        }
+      },
+    );
+    desktopPresenceRef.current = presence;
+    const input = () => updateDesktopPresence("input");
+    const blur = () => updateDesktopPresence("blur");
+    const visibility = () => updateDesktopPresence(document.visibilityState === "visible" ? "tick" : "blur");
+    // Native tray/minimize events can precede WebView visibility changes.
+    let disposed = false;
+    let unlistenFocus: (() => void) | undefined;
+    if (isTauri()) {
+      const win = getCurrentWindow();
+      const setNativeFocus = (focused: boolean) => {
+        if (disposed) return;
+        nativeWindowFocusedRef.current = focused;
+        if (focused) input();
+        else blur();
+      };
+      void win.onFocusChanged(({ payload }) => setNativeFocus(payload))
+        .then((unlisten) => {
+          if (disposed) unlisten();
+          else unlistenFocus = unlisten;
+        })
+        .catch(() => undefined);
+      void win.isFocused().then((focused) => {
+        if (nativeWindowFocusedRef.current !== null || disposed) return;
+        nativeWindowFocusedRef.current = focused;
+        if (focused) input();
+        else blur();
+      }).catch(() => { if (!disposed) input(); });
+    } else {
+      input();
+    }
+    window.addEventListener("pointerdown", input, true);
+    window.addEventListener("keydown", input, true);
+    window.addEventListener("wheel", input, { capture: true, passive: true });
+    window.addEventListener("focus", input);
+    window.addEventListener("blur", blur);
+    window.addEventListener("pagehide", blur);
+    document.addEventListener("visibilitychange", visibility);
+    let timer: number;
+    const tick = () => {
+      updateDesktopPresence("tick");
+      const remaining = presence.remainingActiveMs(Date.now());
+      timer = window.setTimeout(tick, Math.min(15_000, remaining ?? 15_000));
     };
-    const handleForeground = () => {
-      if (document.visibilityState !== "visible") return;
-      lastUserActivityAtRef.current = Date.now();
-      pingPresenceIfActive(false);
-      if (Date.now() - lastOnlineStatusesFetchAtRef.current >= 45_000) {
-        void refreshOnlineStatuses();
-      }
-    };
-
-    window.addEventListener("pointerdown", recordUserActivity, { passive: true });
-    window.addEventListener("keydown", recordUserActivity, { passive: true });
-    window.addEventListener("focus", handleForeground);
-    document.addEventListener("visibilitychange", handleForeground);
-
-    const intervalId = window.setInterval(() => {
-      pingPresenceIfActive(false);
-      if (document.visibilityState === "visible") {
-        void refreshOnlineStatuses();
-      }
+    timer = window.setTimeout(tick, 15_000);
+    const refresh = window.setInterval(() => {
+      if (!isPopoutMode && canReadHere()) void refreshOnlineStatusesRef.current();
     }, 75_000);
 
     return () => {
-      window.clearInterval(intervalId);
-      window.removeEventListener("pointerdown", recordUserActivity);
-      window.removeEventListener("keydown", recordUserActivity);
-      window.removeEventListener("focus", handleForeground);
-      document.removeEventListener("visibilitychange", handleForeground);
+      disposed = true;
+      unlistenFocus?.();
+      nativeWindowFocusedRef.current = null;
+      presence.dispose();
+      desktopPresenceRef.current = null;
+      window.clearTimeout(timer);
+      window.clearInterval(refresh);
+      window.removeEventListener("pointerdown", input, true);
+      window.removeEventListener("keydown", input, true);
+      window.removeEventListener("wheel", input, true);
+      window.removeEventListener("focus", input);
+      window.removeEventListener("blur", blur);
+      window.removeEventListener("pagehide", blur);
+      document.removeEventListener("visibilitychange", visibility);
     };
-  }, [authed, effectiveLocked, isPopoutMode, pingPresenceIfActive, refreshOnlineStatuses]);
+  }, [authed, myProfile?.uid, isPopoutMode, canReadHere, updateDesktopPresence, tryAutoMarkReadActiveThread]);
+
+  const presenceLockedRef = useRef(effectiveLocked);
+  useEffect(() => {
+    if (presenceLockedRef.current === effectiveLocked) return;
+    presenceLockedRef.current = effectiveLocked;
+    updateDesktopPresence(effectiveLocked ? "blur" : "input");
+  }, [effectiveLocked, updateDesktopPresence]);
 
   useEffect(() => {
     const q = filterText.trim();
@@ -10848,7 +10910,7 @@ export default function App({
     const activeThreadUnread =
       threadsRef.current.find((t) => t.id === selectedId)?.unread_count ?? 0;
     if (pendingMarkReadRef.current !== selectedId && activeThreadUnread === 0) {
-      if (!isPopoutMode) void bridge.setActiveThread(selectedId);
+      if (!isPopoutMode && canReadHere()) void bridge.setActiveThread(selectedId);
       return;
     }
 
@@ -12199,7 +12261,7 @@ export default function App({
             !aiChatOpenRef.current &&
             chatPaneVisibleRef.current
           ) {
-            void bridge.setActiveThread(target.id);
+            if (canReadHere()) void bridge.setActiveThread(target.id);
           }
         }
         threadsRef.current = applyThreadReadSync(threadsRef.current, target.id, false);
@@ -12274,7 +12336,7 @@ export default function App({
             !aiChatOpenRef.current &&
             chatPaneVisibleRef.current
           ) {
-            void bridge.setActiveThread(curTid);
+            if (canReadHere()) void bridge.setActiveThread(curTid);
           }
         }
         const applyAll = (list: ThreadDto[]) =>
@@ -12598,8 +12660,7 @@ export default function App({
     textStyles?: TextStyleSpanDto[],
   ): Promise<boolean> => {
     if (!selectedId) return false;
-    lastUserActivityAtRef.current = Date.now();
-    pingPresenceIfActiveRef.current(false);
+    updateDesktopPresence("input");
     const q = replyTo;
     setReplyTo(null);
     setUnreadDividerCount(0);
@@ -12803,7 +12864,7 @@ export default function App({
   }, [threads, selectedId, groupMembersCache, threadDetails]);
 
   const handleSaveRemoteFile = useCallback(
-    (url: string, suggestedName: string, opts?: { threadId?: string; msgId?: string }) => {
+    (url: string, suggestedName: string, opts?: { threadId?: string; msgId?: string; previewOnly?: boolean }) => {
       const downloadId = `dl-${Date.now()}-${++downloadSeqRef.current}`;
       if (isTauri()) {
         setActiveDownloads((prev) =>
@@ -12830,7 +12891,7 @@ export default function App({
             handledDoneDownloadIdsRef.current.add(downloadId);
             setCompletedDownload(res);
           }
-          if (res?.path && opts?.msgId) {
+          if (res?.path && opts?.msgId && !opts.previewOnly) {
             const savedPath = res.path;
             const targetMsgId = opts.msgId;
             setMessages((prev) =>
@@ -13045,9 +13106,9 @@ export default function App({
   }, []);
 
   const openLightboxForUrl = useCallback(
-    (url: string, title: string, opts?: { threadId?: string; msgId?: string }) => {
+    (url: string, title: string, opts?: { threadId?: string; msgId?: string; previewOnly?: boolean }) => {
       const targetUrl = normalizeMediaRequestUrl(url) || url;
-      if (targetUrl) {
+      if (targetUrl && !opts?.previewOnly) {
         markFullPhotoLoaded(targetUrl);
       }
       const gallery = buildThreadLightboxGallery();
@@ -13065,6 +13126,7 @@ export default function App({
               url: targetUrl,
               title,
               kind: "image",
+              previewOnly: opts?.previewOnly,
               threadId: opts?.threadId,
               msgId: opts?.msgId,
             },
@@ -14027,63 +14089,41 @@ export default function App({
     const tid = activeThread.id;
     const tab = detailsTab;
     const existing = serverMediaStoreCacheRef.current[tid]?.[tab];
-    if (existing?.fetched) {
+    if (!canFetchDrawerPage(existing)) {
       return;
     }
     const apiType = tab === "files" ? "file" : tab === "links" ? "link" : "media";
+    const cursor = existing?.requestCursor ?? null;
     let cancelled = false;
     setServerMediaStoreCache((prev) => {
-      const prevThread = prev[tid] ?? {};
-      const prevTab = prevThread[tab];
+      const thread = prev[tid] ?? {};
       return setBoundedRecordEntry(
-        prev,
-        tid,
-        {
-          ...prevThread,
-          [tab]: {
-            items: prevTab?.items ?? [],
-            hasMore: prevTab?.hasMore ?? false,
-            lastId: prevTab?.lastId ?? null,
-            loading: true,
-            fetched: prevTab?.fetched ?? false,
-          },
-        },
+        prev, tid, { ...thread, [tab]: requestDrawerPage(thread[tab], cursor) },
         MAX_SERVER_MEDIA_STORE_THREADS,
       );
     });
     void bridge
-      .fetchMediaStore(tid, apiType, 50, null)
+      .fetchMediaStore(tid, apiType, 50, cursor)
       .then((page) => {
         if (cancelled) return;
-        setServerMediaStoreCache((prev) =>
-          setBoundedRecordEntry(
-            prev,
-            tid,
-            {
-              ...(prev[tid] ?? {}),
-              [tab]: {
-                items: page.items ?? [],
-                hasMore: Boolean(page.has_more && page.last_id),
-                lastId: page.last_id ?? null,
-                loading: false,
-                fetched: true,
-              },
-            },
-            MAX_SERVER_MEDIA_STORE_THREADS,
-          ),
-        );
+        setServerMediaStoreCache((prev) => {
+          const thread = prev[tid];
+          const pending = thread?.[tab];
+          if (!pending || pending.requestCursor !== cursor) return prev;
+          return { ...prev, [tid]: { ...thread, [tab]: receiveDrawerPage(pending, page) } };
+        });
       })
       .catch(() => {
         if (!cancelled) {
           setServerMediaStoreCache((prev) => {
             const prevThread = prev[tid];
             const prevTab = prevThread?.[tab];
-            if (!prevTab) return prev;
+            if (!prevTab || prevTab.requestCursor !== cursor) return prev;
             return {
               ...prev,
               [tid]: {
                 ...prevThread,
-                [tab]: { ...prevTab, loading: false, fetched: true },
+                [tab]: { ...prevTab, loading: false, fetched: false },
               },
             };
           });
@@ -14097,76 +14137,41 @@ export default function App({
     authed,
     activeThread?.id,
     activeThread?.kind,
+    myProfile?.uid,
     detailsTab,
     serverMediaStoreRefreshTick,
   ]);
+
+  useEffect(() => {
+    if (!drawerOpen || !activeThread?.id) return;
+    const retry = () => {
+      const page = serverMediaStoreCacheRef.current[activeThread.id]?.[detailsTab];
+      if (page && !page.loading && !page.fetched) setServerMediaStoreRefreshTick((n) => n + 1);
+    };
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, [drawerOpen, activeThread?.id, detailsTab]);
 
   const handleLoadMoreMediaStore = useCallback(() => {
     if (!activeThread) return;
     const tid = activeThread.id;
     const tab = detailsTab;
     const cur = serverMediaStoreCacheRef.current[tid]?.[tab];
+    if (cur && !cur.loading && !cur.fetched) {
+      setServerMediaStoreRefreshTick((tick) => tick + 1);
+      return;
+    }
     if (!cur || cur.loading || !cur.hasMore || !cur.lastId) {
       return;
     }
-    const apiType = tab === "files" ? "file" : tab === "links" ? "link" : "media";
     const cursor = cur.lastId;
     setServerMediaStoreCache((prev) => {
-      const prevThread = prev[tid];
-      const prevTab = prevThread?.[tab];
-      if (!prevTab) return prev;
-      return {
-        ...prev,
-        [tid]: {
-          ...prevThread,
-          [tab]: { ...prevTab, loading: true },
-        },
-      };
+      const thread = prev[tid];
+      const entry = thread?.[tab];
+      if (!entry || entry.loading || entry.lastId !== cursor) return prev;
+      return { ...prev, [tid]: { ...thread, [tab]: requestDrawerPage(entry, cursor) } };
     });
-    void bridge
-      .fetchMediaStore(tid, apiType, 50, cursor)
-      .then((page) => {
-        setServerMediaStoreCache((prev) => {
-          const prevThread = prev[tid];
-          const prevTab = prevThread?.[tab];
-          if (!prevTab) return prev;
-          const seen = new Set(prevTab.items.map((x) => x.global_msg_id || x.id || x.src_url));
-          const appended = (page.items ?? []).filter((x) => {
-            const k = x.global_msg_id || x.id || x.src_url;
-            if (!k || seen.has(k)) return false;
-            seen.add(k);
-            return true;
-          });
-          return {
-            ...prev,
-            [tid]: {
-              ...prevThread,
-              [tab]: {
-                ...prevTab,
-                items: [...prevTab.items, ...appended],
-                hasMore: Boolean(page.has_more && page.last_id && page.last_id !== cursor),
-                lastId: page.last_id ?? null,
-                loading: false,
-                fetched: true,
-              },
-            },
-          };
-        });
-      })
-      .catch(() => {
-        setServerMediaStoreCache((prev) => {
-          const prevThread = prev[tid];
-          const prevTab = prevThread?.[tab];
-          if (!prevTab) return prev;
-          return {
-            ...prev,
-            [tid]: {
-              ...prevThread,
-              [tab]: { ...prevTab, loading: false },
-            },
-          };
-        });
-      });
+    setServerMediaStoreRefreshTick((tick) => tick + 1);
   }, [activeThread, detailsTab]);
 
   const formatLocalBytes = useCallback((bytes: number): string => {
@@ -14463,18 +14468,10 @@ export default function App({
   const drawerAllMediaItems = useMemo(() => {
     const local = activeThreadDetails?.media_items ?? [];
     const srv = activeMediaStoreMediaEntry?.items ?? [];
-    const seen = new Set<string>();
     const out: MessageDto[] = [];
-    for (const item of local) {
-      const k = item.msg_id || item.attachment_url || "";
-      if (k) seen.add(k);
-      out.push(item);
-    }
     for (const s of srv) {
       const msgKey = s.global_msg_id || s.id;
-      const k = msgKey || s.src_url || "";
-      if (!k || seen.has(k) || !s.src_url) continue;
-      seen.add(k);
+      if (!s.src_url && !s.thumb_url) continue;
       const ownerId = (s.owner_id || "").trim();
       out.push({
         msg_id: msgKey || `srv-media-${s.ts}-${out.length}`,
@@ -14499,7 +14496,7 @@ export default function App({
         duration_ms: s.duration_ms || null,
       });
     }
-    return out;
+    return mergeDrawerMedia(local, out);
   }, [
     activeThread?.id,
     activeThreadDetails?.media_items,
@@ -17790,7 +17787,7 @@ export default function App({
         );
       }
 
-      const m = entry.msg;
+      const m = withPinActivityPreview(entry.msg, activeThread);
       return (
         <>
           {dateDividerEl}
@@ -21134,6 +21131,17 @@ export default function App({
         activeMediaStoreLinksEntry={activeMediaStoreLinksEntry}
         currentMediaStoreEntry={currentMediaStoreEntry}
         handleLoadMoreMediaStore={handleLoadMoreMediaStore}
+        refreshDrawerMedia={() => {
+          if (!activeThread || activeThread.kind === "direct" || currentMediaStoreEntry?.loading) return;
+          const tid = activeThread.id;
+          setServerMediaStoreCache((prev) => {
+            const page = prev[tid]?.media;
+            return page
+              ? { ...prev, [tid]: { ...prev[tid], media: requestDrawerPage(page, null) } }
+              : prev;
+          });
+          setServerMediaStoreRefreshTick((n) => n + 1);
+        }}
         setDrawerContextMenu={setDrawerContextMenu}
         jumpToActiveThreadMsg={jumpToActiveThreadMsg}
         handleOpenExternalUrl={handleOpenExternalUrl}

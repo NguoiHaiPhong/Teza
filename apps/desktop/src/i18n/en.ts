@@ -2617,6 +2617,7 @@ export const en: Record<TranslationKey, string> = {
   drawerFileFilterDoc: "Documents",
   drawerFileFilterArchive: "Archives",
   drawerCtxJumpToMsg: "Go to original message",
+  drawerSavePreview: "Save preview image",
   drawerCtxSaveFile: "Save to PC",
   drawerCtxOpenLink: "Open link",
   drawerCtxForward: "Forward",
@@ -2978,6 +2979,7 @@ export const en: Record<TranslationKey, string> = {
   adbSyncStopBtn: "Stop",
   adbSyncScanSummary:
     "Found {remoteTotal} Zalo files on phone • Matched {matched} missing item(s) ({photos} photos, {videos} videos, {files} files • est. ~{estMb} MB). Already local: {cached}.",
+  adbPhotoCoverage: "Originals matched: {originals} · Previews only: {thumbnails} · Not found: {missing}",
   adbSyncScanNoneMatched:
     "No missing media matched in the selected scope (already cached locally: {cached}).",
   adbSyncStagingProgress:

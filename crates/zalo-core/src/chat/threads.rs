@@ -7744,7 +7744,7 @@ pub async fn fetch_media_store(
     };
     let hosts = session.domains.candidates(service_key);
     if hosts.is_empty() {
-        return Ok(MediaStorePageDto::default());
+        return Err(anyhow::anyhow!("Chưa có máy chủ thư viện hội thoại"));
     }
     let params = session.encoded_params(&Value::Object(body))?;
     let mut saw_missing_endpoint = false;
@@ -7776,8 +7776,10 @@ pub async fn fetch_media_store(
     }
     if is_cloud && saw_missing_endpoint && !saw_transient_err {
         CLOUD_MEDIA_STORE_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        return Ok(MediaStorePageDto::default());
     }
-    Ok(MediaStorePageDto::default())
+    // A failed request is not an authoritative empty page. Keep the caller's cursor.
+    Err(anyhow::anyhow!("Chưa tải được thư viện hội thoại"))
 }
 
 fn format_pin_conv_id(thread_id: &str, kind: ThreadKind) -> String {

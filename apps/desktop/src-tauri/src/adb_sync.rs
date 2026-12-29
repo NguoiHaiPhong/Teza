@@ -90,6 +90,8 @@ pub struct AdbScanSummaryDto {
     pub remote_files: usize,
     pub remote_cache_files: usize,
     pub matched_photos: usize,
+    pub matched_thumbnails: usize,
+    pub missing_photos: usize,
     pub matched_videos: usize,
     pub matched_files: usize,
     pub matched_total: usize,
@@ -301,24 +303,30 @@ impl AndroidRemoteIndex {
     ) -> Option<(AdbMediaCategory, String)> {
         let cat = classify_candidate_category(&cand.msg_type)?;
         match cat {
-            AdbMediaCategory::Photo => {
+            AdbMediaCategory::Photo | AdbMediaCategory::Thumbnail => {
                 if !include_photos {
                     return None;
                 }
                 let keys = android_candidate_hash_keys(cand);
+                let mut preview = None;
                 for st in &keys.picture_stems {
                     if let Some(paths) = self.pic_by_stem.get(st) {
                         if let Some(best) = pick_best_photo_path(paths) {
-                            return Some((AdbMediaCategory::Photo, best.to_string()));
+                            if keys.thumbnail_stems.contains(st) || best.contains("/thumb/") {
+                                preview = Some(best);
+                            } else {
+                                return Some((AdbMediaCategory::Photo, best.to_string()));
+                            }
                         }
                     }
                 }
-                for ck in &keys.cache_b36_keys {
-                    if let Some(path) = self.cache_by_key.get(ck) {
-                        return Some((AdbMediaCategory::Photo, path.clone()));
-                    }
-                }
-                None
+                // Disk cache entries are previews unless an original is positively identified.
+                let path = preview.or_else(|| {
+                    keys.cache_b36_keys
+                        .iter()
+                        .find_map(|k| self.cache_by_key.get(k).map(String::as_str))
+                })?;
+                Some((AdbMediaCategory::Thumbnail, path.to_owned()))
             }
             AdbMediaCategory::Video => {
                 if !include_videos {
@@ -375,6 +383,7 @@ impl AndroidRemoteIndex {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdbMediaCategory {
     Photo,
+    Thumbnail,
     Video,
     File,
 }
@@ -411,6 +420,7 @@ fn pick_best_photo_path(paths: &[String]) -> Option<&str> {
         .iter()
         .max_by_key(|p| {
             let lower = p.to_ascii_lowercase();
+            let is_original = !lower.contains("/thumb/");
             let ext_score = if lower.ends_with(".jpg")
                 || lower.ends_with(".jpeg")
                 || lower.ends_with(".png")
@@ -427,7 +437,7 @@ fn pick_best_photo_path(paths: &[String]) -> Option<&str> {
             } else {
                 3
             };
-            ext_score + dir_score
+            (is_original, ext_score + dir_score)
         })
         .map(String::as_str)
 }
@@ -971,6 +981,8 @@ pub(crate) async fn scan_remote_android_index(serial: &str) -> Result<AndroidRem
 pub(crate) struct AdbMatchPlan {
     pub jobs: Vec<AdbPullJob>,
     pub matched_photos: usize,
+    pub matched_thumbnails: usize,
+    pub missing_photos: usize,
     pub matched_videos: usize,
     pub matched_files: usize,
     pub already_cached: usize,
@@ -995,6 +1007,7 @@ pub(crate) fn adb_scope_min_ts_ms(scope_days: Option<u32>, now_ms: i64) -> Optio
 pub(crate) struct AdbMatchPlanBuilder<'a> {
     index: &'a AndroidRemoteIndex,
     local_url_map: &'a HashMap<String, zalo_core::store::MediaObjectRecord>,
+    local_thumb_msg_map: &'a HashMap<(String, String), (String, String)>,
     vault: &'a MediaVault,
     thread_titles: &'a HashMap<String, String>,
     min_ts_ms: Option<i64>,
@@ -1006,6 +1019,8 @@ pub(crate) struct AdbMatchPlanBuilder<'a> {
     blob_exists_cache: HashMap<String, bool>,
     jobs: Vec<AdbPullJob>,
     matched_photos: usize,
+    matched_thumbnails: usize,
+    missing_photos: usize,
     matched_videos: usize,
     matched_files: usize,
     already_cached: usize,
@@ -1017,6 +1032,7 @@ impl<'a> AdbMatchPlanBuilder<'a> {
     pub(crate) fn new(
         index: &'a AndroidRemoteIndex,
         local_url_map: &'a HashMap<String, zalo_core::store::MediaObjectRecord>,
+        local_thumb_msg_map: &'a HashMap<(String, String), (String, String)>,
         vault: &'a MediaVault,
         thread_titles: &'a HashMap<String, String>,
         scope_days: Option<u32>,
@@ -1034,6 +1050,7 @@ impl<'a> AdbMatchPlanBuilder<'a> {
         Self {
             index,
             local_url_map,
+            local_thumb_msg_map,
             vault,
             thread_titles,
             min_ts_ms,
@@ -1045,6 +1062,8 @@ impl<'a> AdbMatchPlanBuilder<'a> {
             blob_exists_cache: HashMap::new(),
             jobs: Vec::new(),
             matched_photos: 0,
+            matched_thumbnails: 0,
+            missing_photos: 0,
             matched_videos: 0,
             matched_files: 0,
             already_cached: 0,
@@ -1052,11 +1071,14 @@ impl<'a> AdbMatchPlanBuilder<'a> {
         }
     }
 
-    fn is_cached_locally(&mut self, url: &str) -> bool {
+    fn is_cached_locally(&mut self, url: &str, allow_thumbnail: bool) -> bool {
         let h = MediaVault::sha256_url(url);
         let Some(obj) = self.local_url_map.get(&h) else {
             return false;
         };
+        if !allow_thumbnail && obj.kind == "thumb" {
+            return false;
+        }
         let Some(rel) = obj.local_rel_path.as_deref() else {
             return false;
         };
@@ -1064,6 +1086,20 @@ impl<'a> AdbMatchPlanBuilder<'a> {
         *self
             .blob_exists_cache
             .entry(obj.sha256.clone())
+            .or_insert_with(|| vault.resolve_blob_path(rel).is_ok_and(|p| p.exists()))
+    }
+
+    fn is_thumb_cached_for_msg(&mut self, thread_id: &str, msg_id: &str) -> bool {
+        let Some((sha256, rel)) = self
+            .local_thumb_msg_map
+            .get(&(thread_id.to_string(), msg_id.to_string()))
+        else {
+            return false;
+        };
+        let vault = self.vault;
+        *self
+            .blob_exists_cache
+            .entry(sha256.clone())
             .or_insert_with(|| vault.resolve_blob_path(rel).is_ok_and(|p| p.exists()))
     }
 
@@ -1082,7 +1118,7 @@ impl<'a> AdbMatchPlanBuilder<'a> {
         if url.is_empty() {
             return;
         }
-        if self.is_cached_locally(url) {
+        if self.is_cached_locally(url, false) {
             self.already_cached += 1;
             return;
         }
@@ -1092,11 +1128,25 @@ impl<'a> AdbMatchPlanBuilder<'a> {
             self.include_videos,
             self.include_files,
         ) {
+            if cat == AdbMediaCategory::Thumbnail
+                && (cand
+                    .thumb_url
+                    .as_deref()
+                    .is_some_and(|thumb| self.is_cached_locally(thumb.trim(), true))
+                    || self.is_thumb_cached_for_msg(&cand.thread_id, &cand.msg_id))
+            {
+                self.already_cached += 1;
+                return;
+            }
             let entry = self
                 .by_thread
                 .entry(cand.thread_id.clone())
                 .or_insert((0, 0, 0));
             match cat {
+                AdbMediaCategory::Thumbnail => {
+                    self.matched_thumbnails += 1;
+                    entry.0 += 1;
+                }
                 AdbMediaCategory::Photo => {
                     self.matched_photos += 1;
                     entry.0 += 1;
@@ -1118,12 +1168,17 @@ impl<'a> AdbMatchPlanBuilder<'a> {
                 remote_path,
                 cdn_expired,
             });
+        } else if self.include_photos
+            && classify_candidate_category(&cand.msg_type) == Some(AdbMediaCategory::Photo)
+        {
+            self.missing_photos += 1;
         }
     }
 
     pub(crate) fn finish(self) -> AdbMatchPlan {
         let est_kb = (self.matched_photos as u64)
             .saturating_mul(135)
+            .saturating_add((self.matched_thumbnails as u64).saturating_mul(32))
             .saturating_add((self.matched_videos as u64).saturating_mul(2_600))
             .saturating_add((self.matched_files as u64).saturating_mul(1_500));
         let estimated_vault_mb = if est_kb == 0 {
@@ -1158,6 +1213,8 @@ impl<'a> AdbMatchPlanBuilder<'a> {
         AdbMatchPlan {
             jobs: self.jobs,
             matched_photos: self.matched_photos,
+            matched_thumbnails: self.matched_thumbnails,
+            missing_photos: self.missing_photos,
             matched_videos: self.matched_videos,
             matched_files: self.matched_files,
             already_cached: self.already_cached,
@@ -1173,6 +1230,7 @@ pub(crate) fn build_adb_match_plan(
     index: &AndroidRemoteIndex,
     candidates: Vec<MediaRelinkCandidate>,
     local_url_map: &HashMap<String, zalo_core::store::MediaObjectRecord>,
+    local_thumb_msg_map: &HashMap<(String, String), (String, String)>,
     vault: &MediaVault,
     thread_titles: &HashMap<String, String>,
     scope_days: Option<u32>,
@@ -1185,6 +1243,7 @@ pub(crate) fn build_adb_match_plan(
     let mut builder = AdbMatchPlanBuilder::new(
         index,
         local_url_map,
+        local_thumb_msg_map,
         vault,
         thread_titles,
         scope_days,
@@ -2068,7 +2127,7 @@ where
                 };
 
                 let max_bytes = match job.category {
-                    AdbMediaCategory::Photo => ADB_MAX_PHOTO_PULL_BYTES,
+                    AdbMediaCategory::Photo | AdbMediaCategory::Thumbnail => ADB_MAX_PHOTO_PULL_BYTES,
                     AdbMediaCategory::Video | AdbMediaCategory::File => ADB_MAX_MEDIA_PULL_BYTES,
                 };
 
@@ -2310,7 +2369,13 @@ async fn stage_pulled_android_bytes(
     let remote_file_name = job.remote_path.rsplit('/').next();
     let head_len = raw_bytes.len().min(64);
     let mime = detect_mime_for_bytes(remote_file_name, &raw_bytes[..head_len]);
-    let kind = if mime == "image/jxl" {
+    let preview = job.category == AdbMediaCategory::Thumbnail;
+    let kind = if preview {
+        if !mime.starts_with("image/") {
+            bail!("Không nhận dạng được định dạng ảnh thu nhỏ");
+        }
+        "thumb"
+    } else if mime == "image/jxl" {
         "photo"
     } else {
         infer_media_kind_for_bytes(&job.cand.msg_type, remote_file_name, &mime)
@@ -2320,15 +2385,15 @@ async fn stage_pulled_android_bytes(
         .attachment_name
         .as_deref()
         .or(remote_file_name);
-    let is_video_cand = job.category == AdbMediaCategory::Video;
-    let photo_thumb_alias = if is_video_cand { None } else { thumb_url_opt };
+    let photo_thumb_alias = if job.category == AdbMediaCategory::Photo { thumb_url_opt } else { None };
+    let source_url = if preview { thumb_url_opt } else { Some(url) };
 
     vault
         .stage_bulk_relinked_bytes(
             raw_bytes,
             kind,
             &mime,
-            Some(url),
+            source_url,
             orig_name_raw,
             Some((job.cand.thread_id.as_str(), job.cand.msg_id.as_str())),
             job.cdn_expired,
@@ -2441,7 +2506,7 @@ ABC12345               unauthorized transport_id:4\n";
         };
         assert_eq!(
             idx.match_candidate(&cache_cand, true, true, true),
-            Some((AdbMediaCategory::Photo, cache_paths[0].clone()))
+            Some((AdbMediaCategory::Thumbnail, cache_paths[0].clone()))
         );
 
         let file_cand = MediaRelinkCandidate {
@@ -2455,9 +2520,37 @@ ABC12345               unauthorized transport_id:4\n";
             thumb_url: None,
             ts: 1_700_000_000_000,
         };
+        // Keep high-recall matching: thread-scoped match preferred, unique downloads fallback preserved.
         assert_eq!(
             idx.match_candidate(&file_cand, true, true, true),
             Some((AdbMediaCategory::File, media_paths[3].clone()))
+        );
+        let mut doc = file_cand;
+        doc.attachment_name = Some("KeHoach_2026.pdf".into());
+        doc.thread_id = "g97134852".into();
+        assert_eq!(
+            idx.match_candidate(&doc, true, true, true),
+            Some((AdbMediaCategory::File, media_paths[2].clone()))
+        );
+        let mut only_thumb = pic_cand.clone();
+        only_thumb.thumb_url = Some(pic_url.to_string());
+        only_thumb.attachment_url = "https://example.org/full".into();
+        assert_eq!(
+            idx.match_candidate(&only_thumb, true, true, true)
+                .unwrap()
+                .0,
+            AdbMediaCategory::Thumbnail
+        );
+
+        // An original .jxl photo must always outrank a /thumb/*.jpg sharing the same stem.
+        let dual_paths = vec![
+            format!("/sdcard/Android/data/com.zing.zalo/files/zalo/picture/thumb/{pic_hash}.jpg"),
+            format!("/sdcard/Android/data/com.zing.zalo/files/zalo/picture/group/group_97134852/{pic_hash}.jxl"),
+        ];
+        let dual_idx = AndroidRemoteIndex::from_remote_paths("DUAL".into(), &dual_paths, &[]);
+        assert_eq!(
+            dual_idx.match_candidate(&pic_cand, true, true, true),
+            Some((AdbMediaCategory::Photo, dual_paths[1].clone()))
         );
     }
 
@@ -2664,6 +2757,30 @@ ABC12345               unauthorized transport_id:4\n";
             .expect("read raw jxl");
         assert_eq!(roundtrip, fake_jxl);
 
+        let mut thumb_job = job;
+        thumb_job.category = AdbMediaCategory::Thumbnail;
+        thumb_job.cand.msg_id = "preview".into();
+        let preview = stage_pulled_android_bytes(&vault, &thumb_job, fake_jxl, false)
+            .await
+            .unwrap();
+        assert_eq!(preview.msg_ref.as_ref().unwrap().2, "thumb");
+        assert_eq!(
+            preview.url_hash,
+            MediaVault::sha256_url("https://cdn.example/a_thumb.jpg")
+        );
+        assert!(preview.thumb_url_hash.is_none());
+        let guard = store.lock().await;
+        guard.commit_media_objects_batch(&[preview]).unwrap();
+        assert!(guard
+            .get_message_media_record("t1", "preview", "primary")
+            .unwrap()
+            .is_none());
+        assert!(guard
+            .get_message_media_record("t1", "preview", "thumb")
+            .unwrap()
+            .is_some());
+        drop(guard);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -2710,11 +2827,13 @@ ABC12345               unauthorized transport_id:4\n";
             ts: 1_700_000_000_000,
         };
         let local_map = HashMap::new();
+        let local_thumb_msgs = HashMap::new();
         let titles = HashMap::from([("g1".to_string(), "Group One".to_string())]);
         let batch = build_adb_match_plan(
             &idx,
             vec![cand.clone()],
             &local_map,
+            &local_thumb_msgs,
             &vault,
             &titles,
             None,
@@ -2727,6 +2846,7 @@ ABC12345               unauthorized transport_id:4\n";
         let mut builder = AdbMatchPlanBuilder::new(
             &idx,
             &local_map,
+            &local_thumb_msgs,
             &vault,
             &titles,
             None,
@@ -2743,6 +2863,113 @@ ABC12345               unauthorized transport_id:4\n";
         assert_eq!(batch.estimated_vault_mb, streamed.estimated_vault_mb);
         assert_eq!(batch.top_threads.len(), streamed.top_threads.len());
         assert_eq!(batch.top_threads[0].thread_title, "Group One");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cached_thumbnail_without_thumb_url_is_not_repulled_but_still_upgrades_to_original() {
+        let tmp = std::env::temp_dir().join(format!(
+            "teza_adb_thumb_dedup_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = zalo_core::data_dir::StoragePaths::from_dir(&tmp).expect("paths");
+        let store = Arc::new(AsyncMutex::new(
+            MessageStore::open(&paths.history_db(Some("10003"))).expect("open store"),
+        ));
+        let vault = Arc::new(
+            MediaVault::open(
+                &paths,
+                Some("10003"),
+                zalo_core::media_vault::MediaVaultConfig::default(),
+            )
+            .expect("vault"),
+        );
+
+        let url = "https://photo-stal-12.zdn.vn/no/111/cacheonly.jpg";
+        let cli = "1797816425999";
+        let cache_b36 = md5_base36_str(url);
+        let orig_hash = md5_hex_str(&format!("{url}{cli}"));
+        let cache_path = format!("/sdcard/Android/data/com.zing.zalo/cache/zalo/cacheimg/{cache_b36}");
+        let orig_path = format!("/sdcard/Android/data/com.zing.zalo/files/zalo/picture/group/group_1/{orig_hash}.jxl");
+
+        let cand = MediaRelinkCandidate {
+            thread_id: "g1".to_string(),
+            msg_id: "200".to_string(),
+            cli_msg_id: Some(cli.to_string()),
+            sender_id: "u1".to_string(),
+            msg_type: "chat.photo".to_string(),
+            attachment_url: url.to_string(),
+            attachment_name: None,
+            thumb_url: None,
+            ts: 1_700_000_000_000,
+        };
+
+        let job = AdbPullJob {
+            cand: cand.clone(),
+            category: AdbMediaCategory::Thumbnail,
+            remote_path: cache_path.clone(),
+            cdn_expired: true,
+        };
+        let fake_jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01];
+        let item = stage_pulled_android_bytes(&vault, &job, fake_jpg, false)
+            .await
+            .expect("stage thumbnail");
+        assert!(item.url_hash.is_empty());
+        let (local_url_map, local_thumb_msgs) = {
+            let guard = store.lock().await;
+            guard.commit_media_objects_batch(&[item]).unwrap();
+            (
+                guard.load_local_media_url_map().unwrap(),
+                guard.load_local_thumb_msg_map().unwrap(),
+            )
+        };
+        assert!(local_thumb_msgs.contains_key(&("g1".to_string(), "200".to_string())));
+
+        let titles = HashMap::new();
+        // Next scan with only cacheimg on phone: must be skipped as already_cached.
+        let thumb_only_idx = AndroidRemoteIndex::from_remote_paths("USB".into(), &[], &[cache_path]);
+        let plan_thumb = build_adb_match_plan(
+            &thumb_only_idx,
+            vec![cand.clone()],
+            &local_url_map,
+            &local_thumb_msgs,
+            &vault,
+            &titles,
+            None,
+            None,
+            true,
+            true,
+            true,
+            1_700_000_100_000,
+        );
+        assert_eq!(plan_thumb.jobs.len(), 0);
+        assert_eq!(plan_thumb.matched_thumbnails, 0);
+        assert_eq!(plan_thumb.already_cached, 1);
+
+        // Next scan when full original becomes available on phone: must upgrade to Photo.
+        let with_orig_idx = AndroidRemoteIndex::from_remote_paths("USB".into(), &[orig_path], &[]);
+        let plan_upgrade = build_adb_match_plan(
+            &with_orig_idx,
+            vec![cand],
+            &local_url_map,
+            &local_thumb_msgs,
+            &vault,
+            &titles,
+            None,
+            None,
+            true,
+            true,
+            true,
+            1_700_000_100_000,
+        );
+        assert_eq!(plan_upgrade.jobs.len(), 1);
+        assert_eq!(plan_upgrade.matched_photos, 1);
+        assert_eq!(plan_upgrade.jobs[0].category, AdbMediaCategory::Photo);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

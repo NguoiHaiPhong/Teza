@@ -93,9 +93,16 @@ Bộ cài gọn nhẹ (~10–15 MB), đăng nhập nhanh bằng quét mã QR t�
 
 ---
 
+### Bản ghi và chép lời cuộc gọi
+
+- Từ v0.14.55, Teza lưu WAV, bản chép lời, tóm tắt và cache chép lời tin nhắn thoại trong thư mục riêng theo tài khoản ở `%LOCALAPPDATA%\Teza\accounts\UID\voice`. Các tệp này ở dạng thường và có thể đọc trực tiếp bằng tài khoản Windows hiện tại. Ghi âm tự động mặc định tắt. Hãy thông báo cho người tham gia trước khi ghi âm.
+- Bản ghi cũ ở `%LOCALAPPDATA%\Teza\call_recordings` và cache cũ ở `%LOCALAPPDATA%\Teza\stt\voice_transcripts.json` chưa có UID. Teza giữ nguyên các tệp này, không mã hóa hồi tố hay tự gán cho tài khoản mới. Mở thư mục cũ bằng File Explorer để tự quản lý các bản WAV trước đây.
+- Chép lời dùng TinyASR trên máy. Tính năng tóm tắt AI có thể gửi tên người tham gia và nội dung chép lời tới nhà cung cấp đã cấu hình.
+- Khi khôi phục bằng ADB, Teza phân biệt ảnh gốc và ảnh xem trước để hiển thị rõ số ảnh chỉ có bản thu nhỏ và cho phép lần đồng bộ sau bổ sung bản đầy đủ.
+
 ## Minh bạch trước khi dùng
 
-- **Đăng nhập an toàn:** Quét mã QR từ điện thoại giống phiên bản web (không yêu cầu mật khẩu); dữ liệu lịch sử & media lưu cục bộ nằm hoàn toàn trên máy của bạn và được mã hóa.
+- **Đăng nhập an toàn** bằng mã QR từ điện thoại như trên bản web. Cơ sở dữ liệu tin nhắn và kho media sử dụng mã hóa riêng. Bản ghi cuộc gọi và bản chép lời được lưu dưới dạng tệp thông thường như mô tả ở trên.
 - **Tập trung cho công việc (Chat 1-1 & Nhóm):** Teza không tích hợp mạng xã hội (Nhật ký/Khoảnh khắc) và hiện tập trung vào gọi thoại/video 1-1 (chưa hỗ trợ gọi nhóm nhiều người).
 - **100% mã nguồn mở:** Không thu thập dữ liệu người dùng, không quảng cáo và không có máy chủ trung gian lưu tin nhắn.
 

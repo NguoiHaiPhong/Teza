@@ -1,3 +1,4 @@
+import { drawerMediaSource, type DrawerMediaStoreTabEntry } from "../utils/drawerMedia";
 import {
   Suspense,
   lazy,
@@ -57,7 +58,6 @@ import type {
   AccountProfile,
   FriendOnlineStatusDto,
   LocalThreadStorageUsageDto,
-  MediaStoreItemDto,
   MessageDto,
   MiniAppGroupBindingDto,
   MiniAppGroupDriverKind,
@@ -114,14 +114,6 @@ const UserProfileModal = lazy(() =>
   import("./UserProfileModal").then((m) => ({ default: m.UserProfileModal })),
 );
 
-export interface DrawerMediaStoreTabEntry {
-  items: MediaStoreItemDto[];
-  hasMore: boolean;
-  lastId: string | null;
-  loading: boolean;
-  fetched: boolean;
-}
-
 export interface ChatInfoDrawerProps {
   drawerOpen: boolean;
   activeThread: ThreadDto | null;
@@ -141,7 +133,7 @@ export interface ChatInfoDrawerProps {
   openLightboxForUrl: (
     url: string,
     title: string,
-    opts?: { threadId?: string; msgId?: string },
+    opts?: { threadId?: string; msgId?: string; previewOnly?: boolean },
   ) => void;
   openLightboxForVideo: (
     url: string,
@@ -215,6 +207,7 @@ export interface ChatInfoDrawerProps {
   activeMediaStoreLinksEntry: DrawerMediaStoreTabEntry | undefined;
   currentMediaStoreEntry: DrawerMediaStoreTabEntry | undefined;
   handleLoadMoreMediaStore: () => void;
+  refreshDrawerMedia: () => void;
   setDrawerContextMenu: Dispatch<
     SetStateAction<{
       x: number;
@@ -327,6 +320,45 @@ export interface ChatInfoDrawerProps {
   showError: (err: unknown) => void;
 }
 
+function DrawerPhoto({ item, onRetry }: { item: MessageDto; onRetry: () => void }) {
+  const { t } = useI18n();
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const { url: src, previewOnly } = drawerMediaSource(item);
+  if (!src || failed) {
+    return (
+      <span
+        className="flex h-full w-full flex-col items-center justify-center gap-1 text-xs"
+        title={t("mediaViewerImageLoadFailed")}
+        onClick={(event) => {
+          event.stopPropagation();
+          setFailed(false);
+          setRetry((n) => n + 1);
+          onRetry();
+        }}
+      >
+        <ImageIcon className="h-5 w-5" />{t("retryShort")}
+      </span>
+    );
+  }
+  return (
+    <RelayImage
+      src={src}
+      thumbSrc={item.thumb_url}
+      preferThumbOnly
+      mediaKind={previewOnly ? "thumb" : "image"}
+      threadId={item.thread_id}
+      msgId={item.msg_id}
+      alt={item.attachment_name || "Media"}
+      referrerPolicy="no-referrer"
+      className="h-full w-full object-cover"
+      loading="lazy"
+      retryKey={retry}
+      onFallbackFail={() => setFailed(true)}
+    />
+  );
+}
+
 export function ChatInfoDrawer({
   drawerOpen,
   activeThread,
@@ -410,6 +442,7 @@ export function ChatInfoDrawer({
   activeMediaStoreLinksEntry,
   currentMediaStoreEntry,
   handleLoadMoreMediaStore,
+  refreshDrawerMedia,
   setDrawerContextMenu,
   jumpToActiveThreadMsg,
   handleOpenExternalUrl,
@@ -1669,12 +1702,11 @@ export function ChatInfoDrawer({
                               );
                             } else if (isVid) {
                               jumpToActiveThreadMsg(item.msg_id, buildJumpHintFromMessage(item));
-                            } else if (item.attachment_url) {
-                              openLightboxForUrl(
-                                item.attachment_url,
-                                item.attachment_name || "Hình ảnh",
-                                { threadId: item.thread_id, msgId: item.msg_id },
-                              );
+                            } else if (item.attachment_url || item.thumb_url) {
+                              const { url, previewOnly } = drawerMediaSource(item);
+                              openLightboxForUrl(url, item.attachment_name || "Hình ảnh", {
+                                threadId: item.thread_id, msgId: item.msg_id, previewOnly,
+                              });
                             }
                           }}
                           title={isVid ? `Video: ${item.attachment_name || "Xem video"}` : item.attachment_name || "Hình ảnh"}
@@ -1685,6 +1717,7 @@ export function ChatInfoDrawer({
                               {item.thumb_url && (
                                 <RelayImage
                                   src={item.thumb_url}
+                                  mediaKind="thumb"
                                   threadId={item.thread_id}
                                   msgId={item.msg_id}
                                   alt={item.attachment_name || "Video"}
@@ -1707,17 +1740,11 @@ export function ChatInfoDrawer({
                               )}
                             </div>
                           ) : (
-                            item.attachment_url && (
-                              <RelayImage
-                                src={item.attachment_url}
-                                threadId={item.thread_id}
-                                msgId={item.msg_id}
-                                alt={item.attachment_name || "Media"}
-                                referrerPolicy="no-referrer"
-                                className="h-full w-full object-cover"
-                                loading="lazy"
-                              />
-                            )
+                            <DrawerPhoto
+                              key={JSON.stringify([item.thread_id, item.msg_id, item.attachment_url, item.thumb_url])}
+                              item={item}
+                              onRetry={refreshDrawerMedia}
+                            />
                           )}
                         </button>
                       );
@@ -1898,7 +1925,7 @@ export function ChatInfoDrawer({
 
               {(activeThread.kind === "group" || activeThread.kind === "cloud") &&
                 currentMediaStoreEntry &&
-                (currentMediaStoreEntry.loading || currentMediaStoreEntry.hasMore) && (
+                (!currentMediaStoreEntry.fetched || currentMediaStoreEntry.loading || currentMediaStoreEntry.hasMore) && (
                   <button
                     type="button"
                     disabled={currentMediaStoreEntry.loading}
@@ -1912,7 +1939,7 @@ export function ChatInfoDrawer({
                         <span>{t("mediaStoreLoading")}</span>
                       </>
                     ) : (
-                      <span>{t("mediaStoreLoadMore")}</span>
+                      <span>{t(currentMediaStoreEntry.fetched ? "mediaStoreLoadMore" : "retryShort")}</span>
                     )}
                   </button>
                 )}

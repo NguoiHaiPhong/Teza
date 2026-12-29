@@ -1213,11 +1213,17 @@ fn gdrive_tier2_rehydration_gating_respects_relay_lock_and_expiry() {
         cloud_synced_ts: Some(10),
     };
 
-    let expired_err = anyhow::Error::new(MediaDownloadError::CdnExpired { status: 403 });
+    let expired_err = anyhow::Error::new(MediaDownloadError::CdnExpired { status: 404 });
+    let denied = anyhow::Error::new(MediaDownloadError::HttpStatus { status: 403 });
+    assert_eq!(super::map_media_protocol_error(&denied), 403);
+    assert_eq!(super::map_media_protocol_error(&expired_err), 404);
     let transient_err = anyhow::anyhow!("network timeout");
     let evicted_cloud = make_obj(MEDIA_LOCAL_STATE_MISSING, Some("gd-file-1"));
     let local_cloud = make_obj(MEDIA_LOCAL_STATE_LOCAL, Some("gd-file-1"));
     let no_cloud = make_obj(MEDIA_LOCAL_STATE_MISSING, None);
+    assert!(super::should_trigger_gdrive_rehydration(
+        false, true, &denied, Some(&local_cloud)
+    ));
 
     assert!(!super::should_trigger_gdrive_rehydration(
         true,

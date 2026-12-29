@@ -330,6 +330,18 @@ pub fn format_thread_preview(
         single_line
     };
     let clean_name = sender_name.trim();
+    if is_group
+        && !clean_name.is_empty()
+        && normalized_body
+            .strip_prefix(clean_name)
+            .and_then(|s| s.strip_prefix(' '))
+            .is_some_and(|rest| {
+                PIN_ACTIVITY_PHRASES
+                    .contains(&rest.trim_end_matches(['.', '!']).to_lowercase().as_str())
+            })
+    {
+        return normalized_body;
+    }
     if is_outgoing {
         if normalized_body.starts_with("Bạn:") {
             normalized_body
@@ -5340,6 +5352,118 @@ fn compute_is_outgoing(
     }
 }
 
+const PIN_ACTIVITY_PHRASES: &[&str] = &[
+    "đã chỉnh sửa danh sách ghim",
+    "đã cập nhật danh sách ghim",
+    "đã bỏ ghim tin nhắn",
+    "đã ghim tin nhắn",
+];
+
+// Some action lists carry a localized format and an indexed list of names.
+// Accept only pin notifications. Do not interpret a name as another format.
+fn pin_template_text(params: &Value, actor: &str) -> Option<String> {
+    let template = params.get("msg")?.get("vi")?.as_str()?.trim();
+    let lower = template.to_lowercase();
+    if !PIN_ACTIVITY_PHRASES.iter().any(|phrase| {
+        lower.starts_with(phrase)
+            || lower.split_once(phrase).is_some_and(|(prefix, _)| prefix.ends_with(' '))
+    }) {
+        return None;
+    }
+    if !template.contains('%') {
+        return Some(if !actor.is_empty() && lower.starts_with("đã ") {
+            format!("{actor} {template}")
+        } else {
+            template.to_owned()
+        });
+    }
+
+    let mut result = String::new();
+    let mut rest = template;
+    while let Some((prefix, slot)) = rest.split_once('%') {
+        let (index, tail) = slot.split_once("$s")?;
+        if !index.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let index = index.parse::<usize>().ok()?.checked_sub(1)?;
+        let name = ["simpleInfos", "highLightsV2"]
+            .into_iter()
+            .find_map(|key| {
+                params.get(key)?.as_array()?.get(index)?.get("dpn")?
+                    .as_str().map(str::trim).filter(|s| !s.is_empty())
+            })
+            .or_else(|| (index == 0 && !actor.is_empty()).then_some(actor))?;
+        // Bound expansion of a repeated placeholder in untrusted event data.
+        if result.len() + prefix.len() + name.len() > 4096 {
+            return None;
+        }
+        result.push_str(prefix);
+        result.push_str(name);
+        rest = tail;
+    }
+    result.push_str(rest);
+    Some(result)
+}
+
+/// Group activity can split the actor and the action across different fields.
+/// Only call this for activity envelopes, never the body of a regular chat.
+pub(crate) fn pin_activity_text(actor: &str, fields: &[&Value]) -> Option<String> {
+    let actor = actor.trim();
+    let mut action = None;
+    for node in fields {
+        for key in ["title", "description", "msg", "text", "message", "content"] {
+            let Some(line) = node.get(key).and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if line.starts_with(['{', '[']) || line.contains("$s") {
+                continue;
+            }
+            let lower = line.to_lowercase();
+            for &phrase in PIN_ACTIVITY_PHRASES {
+                if lower.starts_with(phrase) {
+                    action = Some(line);
+                } else if lower
+                    .split_once(phrase)
+                    .is_some_and(|(name, _)| name.ends_with(' '))
+                {
+                    // A full notification takes precedence over a bare action or name.
+                    return Some(line.to_string());
+                }
+            }
+        }
+    }
+    if let Some(line) = fields.iter().find_map(|node| pin_template_text(node, actor)) {
+        return Some(line);
+    }
+    let action = action.or_else(|| {
+        fields.iter().find_map(|node| {
+            ["act", "action", "msgAction", "subType"]
+                .iter()
+                .find_map(|key| {
+                    match node
+                        .get(*key)?
+                        .as_str()?
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "update_pin_topic" | "edit_pin_topic" | "update_pin_list"
+                        | "reorder_pin_topic" => Some("đã chỉnh sửa danh sách ghim"),
+                        "new_pin_topic" => Some("đã ghim tin nhắn"),
+                        "unpin_topic" => Some("đã bỏ ghim tin nhắn"),
+                        // update_topic can also refer to a note.
+                        _ => None,
+                    }
+                })
+        })
+    })?;
+    Some(if actor.is_empty() {
+        action.to_owned()
+    } else {
+        format!("{actor} {action}")
+    })
+}
+
 pub fn parse_chat_message(
     it: &Value,
     thread_id_override: Option<&str>,
@@ -5669,6 +5793,33 @@ pub fn parse_chat_message(
     }
 
     let is_file_type = is_explicit_file_msg_type(&msg_type);
+    let pin_notice = if in_group_bucket
+        && matches!(
+            mt_trimmed_lower.as_str(),
+            "group.action" | "chat.info" | "chat.list.action" | "msginfo.actionlist"
+                | "15" | "26" | "webchat"
+        )
+        && !is_rtf_content
+    {
+        let content = raw_content.and_then(unwrap_json_object).unwrap_or_default();
+        if mt_trimmed_lower == "webchat"
+            && !content.get("action").and_then(Value::as_str)
+                .is_some_and(|a| a.eq_ignore_ascii_case("msginfo.actionlist"))
+        {
+            None
+        } else {
+            let params = content
+                .get("params")
+                .or_else(|| it.get("params"))
+                .and_then(unwrap_json_object)
+                .unwrap_or_default();
+            let actor =
+                pick_str(it, &["dName", "displayName", "fromName", "senderName"]).unwrap_or_default();
+            pin_activity_text(&actor, &[&content, &params, it])
+        }
+    } else {
+        None
+    };
     let mut text = if is_undo {
         "[Tin nhắn đã thu hồi]".to_string()
     } else if is_delete_everyone {
@@ -5720,6 +5871,8 @@ pub fn parse_chat_message(
         zi_summary.clone()
     } else if let Some((_, ref loc_summary, _)) = location_card_meta {
         loc_summary.clone()
+    } else if let Some(notice) = pin_notice {
+        notice
     } else if sticker_meta.is_some() {
         "[Nhãn dán]".to_string()
     } else if is_file_type {
@@ -11760,6 +11913,70 @@ mod tests {
             WsParsedAction::Read { thread_id, is_unread, last_msg_id }
                 if thread_id == "999" && !*is_unread && last_msg_id.as_deref() == Some("7001")
         ));
+    }
+
+    #[test]
+    fn pin_notice_prefers_full_action_to_actor_and_respects_other_messages() {
+        let mut event = json!({
+            "msgId": "88004", "uidFrom": "100", "dName": "Minh", "grid": "g888111",
+            "msgType": "group.action", "ts": 1_750_000_000_000_i64,
+            "content": {
+                "description": "Minh", "action": "msginfo.actionlist",
+                "title": "Minh đã chỉnh sửa danh sách ghim"
+            }
+        });
+        let body = |v: &Value| parse_chat_message(v, None, "999", "", true).unwrap().text;
+        let expected = "Minh đã chỉnh sửa danh sách ghim";
+        assert_eq!(
+            format_thread_preview(expected, false, "Minh", true),
+            expected
+        );
+        assert_eq!(body(&event), expected);
+        event["msgType"] = json!("chat.text");
+        assert_eq!(body(&event), "Minh");
+        event["msgType"] = json!("chat.info");
+        event["content"]["title"] = json!("Minh");
+        event["content"]["params"] = json!(r#"{"act":"update_pin_list"}"#);
+        assert_eq!(body(&event), expected);
+        event["content"]["params"] = json!({"act": "update_topic"});
+        assert_eq!(body(&event), "Minh");
+        event["content"]["params"] = json!({"text": "đã chỉnh sửa danh sách ghim"});
+        assert_eq!(body(&event), expected);
+    }
+
+    #[test]
+    fn webchat_pin_templates_need_an_action_envelope_and_valid_names() {
+        let mut event = json!({
+            "msgId": "88005", "uidFrom": "100", "dName": "Minh", "grid": "g888111",
+            "msgType": "webchat", "ts": 1_750_000_000_000_i64,
+            "content": {
+                "description": "Minh", "action": "msginfo.actionlist", "title": "Minh",
+                "params": json!({
+                    "msg": {"vi":"%1$s đã chỉnh sửa danh sách ghim"},
+                    "simpleInfos": [{"dpn":"Minh"}]
+                }).to_string()
+            }
+        });
+        let body = |v: &Value| parse_chat_message(v, None, "999", "", true).unwrap().text;
+        let expected = "Minh đã chỉnh sửa danh sách ghim";
+        assert_eq!(body(&event), expected);
+        event["content"]["params"] = json!({
+            "msg": {"vi":"%2$s đã cập nhật danh sách ghim"},
+            "highLightsV2": [{"dpn":"Lan"}, {"dpn":"Bình"}]
+        });
+        assert_eq!(body(&event), "Bình đã cập nhật danh sách ghim");
+        event["content"]["title"] = json!(expected);
+        assert_eq!(body(&event), expected);
+        event["content"]["title"] = json!("Minh");
+        event["content"]["action"] = json!("other");
+        assert_eq!(body(&event), "Minh");
+        event["content"]["action"] = json!("msginfo.actionlist");
+        for template in ["%0$s đã ghim tin nhắn", "%3$s đã ghim tin nhắn", "%1$s đã đổi tên nhóm"] {
+            event["content"]["params"]["msg"]["vi"] = json!(template);
+            assert_eq!(body(&event), "Minh");
+        }
+        event["content"] = json!("Minh");
+        assert_eq!(body(&event), "Minh");
     }
 
     #[test]

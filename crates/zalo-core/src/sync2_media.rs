@@ -879,6 +879,7 @@ pub fn parse_android_download_prefixed_filename(lower_name: &str) -> Option<(Str
 #[derive(Debug, Clone, Default)]
 pub struct AndroidHashKeys {
     pub picture_stems: Vec<String>,
+    pub thumbnail_stems: Vec<String>,
     pub video_stems: Vec<String>,
     pub cache_b36_keys: Vec<String>,
 }
@@ -920,6 +921,7 @@ pub fn android_candidate_hash_keys(cand: &MediaRelinkCandidate) -> AndroidHashKe
     if !mid.is_empty() && mid != "0" {
         push_uniq(&mut out.picture_stems, md5_hex_str(&format!("{url}{mid}")));
     }
+    let original_count = out.picture_stems.len();
     if let (Some(thumb), Some(cli)) = (thumb_opt, cli_opt) {
         push_uniq(&mut out.picture_stems, md5_hex_str(&format!("{thumb}{cli}")));
         let thumb_noq = url_without_query(thumb);
@@ -931,6 +933,8 @@ pub fn android_candidate_hash_keys(cand: &MediaRelinkCandidate) -> AndroidHashKe
         }
     }
 
+    out.thumbnail_stems
+        .extend_from_slice(&out.picture_stems[original_count..]);
     if let Some(cli) = cli_opt {
         push_uniq(&mut out.video_stems, md5_hex_str(&format!("{url}{cli}")));
         if url_noq != url {

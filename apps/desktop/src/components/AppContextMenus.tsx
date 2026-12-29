@@ -1,3 +1,4 @@
+import { drawerMediaSource } from "../utils/drawerMedia";
 import type { ReactNode, RefObject } from "react";
 import {
   Archive,
@@ -103,7 +104,7 @@ export interface AppContextMenusProps {
   onSaveRemoteFile: (
     url: string,
     fileName: string,
-    meta?: { threadId?: string; msgId?: string },
+    meta?: { threadId?: string; msgId?: string; previewOnly?: boolean },
   ) => void;
   onForwardSingleMessage: (msg: MessageDto) => void;
   onEvictDrawerItemLocal: (msg: MessageDto) => Promise<void> | void;
@@ -709,7 +710,10 @@ export function AppContextMenus({
               })()
             : (() => {
                 const it = drawerContextMenu.item;
-                const normalizedUrl = normalizeMediaRequestUrl(it.attachment_url);
+                const { url, previewOnly } = drawerContextMenu.tab === "media"
+                  ? drawerMediaSource(it)
+                  : { url: it.attachment_url, previewOnly: false };
+                const normalizedUrl = normalizeMediaRequestUrl(url);
                 const isExt =
                   drawerContextMenu.tab === "files" &&
                   classifyDrawerFileAction(it) === "open_external";
@@ -722,9 +726,11 @@ export function AppContextMenus({
                       if (isExt) {
                         onOpenExternalUrl(normalizedUrl);
                       } else {
-                        onSaveRemoteFile(normalizedUrl, it.attachment_name || "attachment", {
+                        const name = previewOnly ? "teza-preview" : it.attachment_name || "attachment";
+                        onSaveRemoteFile(normalizedUrl, name, {
                           threadId: it.thread_id,
                           msgId: it.msg_id,
+                          previewOnly,
                         });
                       }
                     }}
@@ -735,7 +741,7 @@ export function AppContextMenus({
                     ) : (
                       <Download className="h-3.5 w-3.5" />
                     )}
-                    <span>{isExt ? t("drawerCtxOpenLink") : t("drawerCtxSaveFile")}</span>
+                    <span>{isExt ? t("drawerCtxOpenLink") : t(previewOnly ? "drawerSavePreview" : "drawerCtxSaveFile")}</span>
                   </button>
                 );
               })()}

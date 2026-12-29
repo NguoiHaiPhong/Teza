@@ -10,6 +10,7 @@ export interface StandaloneLightboxItem {
   title: string;
   kind?: "image" | "video";
   thumbUrl?: string;
+  previewOnly?: boolean;
   threadId?: string;
   msgId?: string;
   initialTime?: number;
@@ -111,6 +112,7 @@ export async function prepareItemsForStandaloneViewer(
       title: item.title,
       kind: item.kind,
       thumbUrl,
+      ...(item.previewOnly ? { previewOnly: true } : {}),
       threadId: item.threadId,
       msgId: item.msgId,
       initialTime: item.initialTime,

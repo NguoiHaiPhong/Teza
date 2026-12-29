@@ -760,7 +760,7 @@ export default function AndroidAdbMediaSyncCard({ onSyncCompleted }: Props) {
                     ? t("adbSyncScanSummary", {
                         remoteTotal: scanSummary.remote_total_files.toLocaleString(),
                         matched: scanSummary.matched_total.toLocaleString(),
-                        photos: scanSummary.matched_photos.toLocaleString(),
+                        photos: (scanSummary.matched_photos + scanSummary.matched_thumbnails).toLocaleString(),
                         videos: scanSummary.matched_videos.toLocaleString(),
                         files: scanSummary.matched_files.toLocaleString(),
                         estMb: scanSummary.estimated_vault_mb.toLocaleString(),
@@ -769,6 +769,15 @@ export default function AndroidAdbMediaSyncCard({ onSyncCompleted }: Props) {
                     : t("adbSyncScanNoneMatched", {
                         cached: scanSummary.already_cached.toLocaleString(),
                       })}
+                  {includePhotos && (
+                    <div className="mt-1">
+                      {t("adbPhotoCoverage", {
+                        originals: scanSummary.matched_photos.toLocaleString(),
+                        thumbnails: scanSummary.matched_thumbnails.toLocaleString(),
+                        missing: scanSummary.missing_photos.toLocaleString(),
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </>

@@ -3203,7 +3203,7 @@ export const bridge = {
     url: string,
     suggestedName: string,
     downloadId?: string,
-    opts?: { threadId?: string; msgId?: string },
+    opts?: { threadId?: string; msgId?: string; previewOnly?: boolean },
   ): Promise<SavedFileResultDto | null> {
     const trimmed = url.trim();
     const targetUrl =
@@ -3224,6 +3224,7 @@ export const bridge = {
     return invoke<SavedFileResultDto | null>("save_remote_file", {
       url: targetUrl,
       suggestedName,
+      previewOnly: Boolean(opts?.previewOnly),
       downloadId: downloadId ?? null,
       ...(opts?.threadId ? { threadId: opts.threadId } : {}),
       ...(opts?.msgId ? { msgId: opts.msgId } : {}),
@@ -3711,6 +3712,7 @@ export const bridge = {
       title: string;
       kind?: "image" | "video";
       thumbUrl?: string;
+      previewOnly?: boolean;
       threadId?: string;
       msgId?: string;
       initialTime?: number;
@@ -3728,6 +3730,7 @@ export const bridge = {
       title: string;
       kind?: "image" | "video";
       thumbUrl?: string;
+      previewOnly?: boolean;
       threadId?: string;
       msgId?: string;
       initialTime?: number;
@@ -3772,6 +3775,7 @@ export const bridge = {
         title: string;
         kind?: "image" | "video";
         thumbUrl?: string;
+        previewOnly?: boolean;
         threadId?: string;
         msgId?: string;
         initialTime?: number;
@@ -3789,6 +3793,7 @@ export const bridge = {
             title: string;
             kind?: "image" | "video";
             thumbUrl?: string;
+            previewOnly?: boolean;
             threadId?: string;
             msgId?: string;
             initialTime?: number;
@@ -5814,17 +5819,17 @@ export const bridge = {
     }
     return invoke<FriendOnlineStatusDto[]>("contacts_get_online_statuses");
   },
-  async presencePingActive(): Promise<boolean> {
+  async presencePingActive(expectedUid?: string): Promise<boolean> {
     if (!isTauri()) {
       return true;
     }
-    return invoke<boolean>("presence_ping_active");
+    return invoke<boolean>("presence_ping_active", { expectedUid });
   },
-  async presenceDeactivate(): Promise<boolean> {
+  async presenceDeactivate(expectedUid?: string): Promise<boolean> {
     if (!isTauri()) {
       return true;
     }
-    return invoke<boolean>("presence_deactivate");
+    return invoke<boolean>("presence_deactivate", { expectedUid });
   },
   async groupInvitesList(
     page?: number,
@@ -9828,6 +9833,8 @@ export const bridge = {
         remote_files: 0,
         remote_cache_files: 0,
         matched_photos: 0,
+        matched_thumbnails: 0,
+        missing_photos: 0,
         matched_videos: 0,
         matched_files: 0,
         matched_total: 0,
