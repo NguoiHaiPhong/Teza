@@ -1,7 +1,28 @@
-import type { MessageDto } from "../types";
+import type { MediaStoreItemDto, MessageDto } from "../types";
 
 export function canFetchDrawerPage(page?: { fetched: boolean }) {
   return !page?.fetched;
+}
+
+export function mergeServerMediaStoreFirstPage<
+  T extends Pick<MediaStoreItemDto, "global_msg_id" | "id" | "src_url" | "thumb_url">,
+>(existing: T[], freshFirstPage: T[]): T[] {
+  if (existing.length === 0) return freshFirstPage;
+  const out = freshFirstPage.slice();
+  const seen = new Set<string>();
+  const keyOf = (item: T) =>
+    item.global_msg_id || item.id || item.src_url || item.thumb_url || "";
+  for (const item of out) {
+    const k = keyOf(item);
+    if (k) seen.add(k);
+  }
+  for (const old of existing) {
+    const k = keyOf(old);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    out.push(old);
+  }
+  return out;
 }
 
 // Reconcile within one conversation. Preserve SQLite IDs for opening the

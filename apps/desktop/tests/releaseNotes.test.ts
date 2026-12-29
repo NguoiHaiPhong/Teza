@@ -83,20 +83,24 @@ test("parseReleaseNotes parses headings, bullets, bold, italic, inline code, and
   });
 });
 
-test("parseReleaseNotes detects [Mới], [Cải tiến], and [Sửa lỗi] category badges", () => {
+test("parseReleaseNotes detects [Mới], [Cải tiến], [Sửa lỗi], [Lưu ý], and [Bảo mật] category badges", () => {
   const blocks = parseReleaseNotes(
     [
       "- [Mới] Gửi tệp nhanh chỉ 1 lần bấm",
       "- [Cải tiến] Tự chọn đường truyền tốt nhất",
       "- [Sửa lỗi] Hiển thị gọn tin nhắn mã hóa",
       "- [New] English badge",
+      "- [Lưu ý] Giữ nguyên thư mục bản ghi cũ",
+      "- [Bảo mật] Kiểm tra SHA-256 gói tải về",
     ].join("\n"),
   );
-  assert.equal(blocks.length, 4);
+  assert.equal(blocks.length, 6);
   assert.equal(blocks[0].kind === "bullet" ? blocks[0].badge : null, "new");
   assert.equal(blocks[1].kind === "bullet" ? blocks[1].badge : null, "improved");
   assert.equal(blocks[2].kind === "bullet" ? blocks[2].badge : null, "fixed");
   assert.equal(blocks[3].kind === "bullet" ? blocks[3].badge : null, "new");
+  assert.equal(blocks[4].kind === "bullet" ? blocks[4].badge : null, "notice");
+  assert.equal(blocks[5].kind === "bullet" ? blocks[5].badge : null, "security");
 });
 
 test("formatReleaseDate handles ISO dates and rejects invalid strings", () => {

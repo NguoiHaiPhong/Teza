@@ -1073,6 +1073,30 @@ impl MessageStore {
         Ok(map)
     }
 
+    pub fn load_local_thumb_msg_map(&self) -> Result<HashMap<(String, String), (String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT mm.thread_id, mm.msg_id, o.sha256, o.local_rel_path
+             FROM message_media mm
+             INNER JOIN media_objects o ON o.sha256 = mm.sha256
+             WHERE mm.variant = 'thumb'
+               AND mm.thread_id != '__url__'
+               AND o.local_state = 1
+               AND o.local_rel_path IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                (r.get::<_, String>(2)?, r.get::<_, String>(3)?),
+            ))
+        })?;
+        let mut map = HashMap::new();
+        for row_res in rows {
+            let (key, val) = row_res?;
+            map.entry(key).or_insert(val);
+        }
+        Ok(map)
+    }
+
     pub(super) fn lookup_media_by_msg_with_conn(
         conn: &rusqlite::Connection,
         thread_id: &str,

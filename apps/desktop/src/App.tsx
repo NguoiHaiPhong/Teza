@@ -1,4 +1,8 @@
-import { canFetchDrawerPage, mergeDrawerMedia } from "./utils/drawerMedia";
+import {
+  canFetchDrawerPage,
+  mergeDrawerMedia,
+  mergeServerMediaStoreFirstPage,
+} from "./utils/drawerMedia";
 import {
   Suspense,
   lazy,
@@ -14057,23 +14061,30 @@ export default function App({
       .fetchMediaStore(tid, apiType, 50, null)
       .then((page) => {
         if (cancelled) return;
-        setServerMediaStoreCache((prev) =>
-          setBoundedRecordEntry(
+        setServerMediaStoreCache((prev) => {
+          const prevThread = prev[tid] ?? {};
+          const prevTab = prevThread[tab];
+          const freshItems = page.items ?? [];
+          const merged = mergeServerMediaStoreFirstPage(prevTab?.items ?? [], freshItems);
+          const preserveTail = merged.length > freshItems.length && Boolean(prevTab?.lastId);
+          return setBoundedRecordEntry(
             prev,
             tid,
             {
-              ...(prev[tid] ?? {}),
+              ...prevThread,
               [tab]: {
-                items: page.items ?? [],
-                hasMore: Boolean(page.has_more && page.last_id),
-                lastId: page.last_id ?? null,
+                items: merged,
+                hasMore: preserveTail
+                  ? Boolean(prevTab?.hasMore)
+                  : Boolean(page.has_more && page.last_id),
+                lastId: preserveTail ? (prevTab?.lastId ?? null) : (page.last_id ?? null),
                 loading: false,
                 fetched: true,
               },
             },
             MAX_SERVER_MEDIA_STORE_THREADS,
-          ),
-        );
+          );
+        });
       })
       .catch(() => {
         if (!cancelled) {

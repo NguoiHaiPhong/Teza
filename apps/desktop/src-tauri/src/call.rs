@@ -636,8 +636,10 @@ impl CallManager {
                 )
                 .await
                 {
-                    if let Some(app_handle) = app {
-                        let _ = app_handle.emit("core://call-recording-saved", &saved);
+                    if authed {
+                        if let Some(app_handle) = app {
+                            let _ = app_handle.emit("core://call-recording-saved", &saved);
+                        }
                     }
                 }
             } else {

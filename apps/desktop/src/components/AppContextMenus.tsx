@@ -709,7 +709,11 @@ export function AppContextMenus({
               })()
             : (() => {
                 const it = drawerContextMenu.item;
-                const normalizedUrl = normalizeMediaRequestUrl(it.attachment_url);
+                const normalizedUrl = normalizeMediaRequestUrl(
+                  drawerContextMenu.tab === "media"
+                    ? it.attachment_url || it.thumb_url
+                    : it.attachment_url,
+                );
                 const isExt =
                   drawerContextMenu.tab === "files" &&
                   classifyDrawerFileAction(it) === "open_external";
