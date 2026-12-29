@@ -162,8 +162,13 @@ test("parseChangelogVersions parses real CHANGELOG.md and filters accent-insensi
   assert.ok(entries.length >= 25, `expected >= 25 releases, got ${entries.length}`);
   assert.equal(entries[0].version, pkgVersion);
   assert.match(entries[0].date ?? "", /^\d{4}-\d{2}-\d{2}$/);
-  assert.ok(entries[0].body.includes("Chọn hàng loạt hội thoại"));
-  assert.ok(entries[0].body.includes("Ưu tiên thấp"));
+  assert.ok(entries[0].body.includes("Ghi âm cuộc gọi"));
+  assert.ok(entries[0].body.includes("Phụ đề cuộc gọi trực tiếp"));
+
+  const v53 = findChangelogVersion(entries, "0.14.53");
+  assert.ok(v53);
+  assert.ok(v53.body.includes("Chọn hàng loạt hội thoại"));
+  assert.ok(v53.body.includes("Ưu tiên thấp"));
 
   const v52 = findChangelogVersion(entries, "0.14.52");
   assert.ok(v52);
