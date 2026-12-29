@@ -7995,6 +7995,7 @@ export default function App({
         .catch(() => undefined);
       void win.isFocused().then((focused) => {
         if (nativeWindowFocusedRef.current !== null || disposed) return;
+        nativeWindowFocusedRef.current = focused;
         if (focused) input();
         else blur();
       }).catch(() => { if (!disposed) input(); });
@@ -12890,7 +12891,7 @@ export default function App({
             handledDoneDownloadIdsRef.current.add(downloadId);
             setCompletedDownload(res);
           }
-          if (res?.path && opts?.msgId) {
+          if (res?.path && opts?.msgId && !opts.previewOnly) {
             const savedPath = res.path;
             const targetMsgId = opts.msgId;
             setMessages((prev) =>
