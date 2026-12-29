@@ -2,6 +2,15 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.55] - 2026-12-29
+- [Cải tiến] **Ghi âm cuộc gọi theo tài khoản**. Mỗi tài khoản có thư mục WAV, bản chép lời, tóm tắt và tùy chọn tự động ghi âm riêng. Bạn có thể mở tệp trực tiếp trên máy.
+- [Lưu ý] Bản ghi cũ của v0.14.54 không có thông tin chủ sở hữu. Teza giữ nguyên các tệp cũ tại `%LOCALAPPDATA%\Teza\call_recordings` và không tự đưa vào tài khoản nào.
+- [Sửa lỗi] Hiển thị đủ danh sách khi vượt 200 bản ghi. Nếu Windows đang khóa tệp, Teza báo lỗi để bạn có thể thử xóa lại.
+- [Sửa lỗi] **Đồng bộ Android** bỏ qua tệp không xác minh được hội thoại, phân biệt ảnh thu nhỏ và ảnh gốc để lần đồng bộ sau có thể bổ sung bản đầy đủ.
+- [Sửa lỗi] **Thông tin hội thoại** hiển thị ảnh thu nhỏ, cập nhật liên kết ảnh đã cũ và hỗ trợ tải lại sau lỗi mạng.
+- [Sửa lỗi] Hiển thị nội dung thông báo chỉnh sửa danh sách ghim trong nhóm khi phần mô tả chỉ có tên người thực hiện.
+- [Bảo mật] Kiểm tra SHA-256 của gói nhận dạng giọng nói, chương trình và các mô hình do Teza tải.
+
 ## [0.14.54] - 2026-12-29
 - [Mới] **Ghi âm cuộc gọi & Chép lời cuộc gọi**: ghi âm trực tiếp ngay trên thanh cuộc gọi (hoặc bật tự động ghi âm trong *Cài đặt → Cuộc gọi*), nghe lại, mở tệp ghi âm, chép lời tách riêng hai bên (*Bạn* / *Đối phương*) và tóm tắt nhanh bằng AI.
 - [Mới] **Phụ đề cuộc gọi trực tiếp (`CC`)**: hiện lời nói hai chiều theo thời gian thực ngay trong lúc gọi, hỗ trợ dịch song ngữ trực tiếp, sao chép biên bản và tóm tắt sau cuộc gọi.
