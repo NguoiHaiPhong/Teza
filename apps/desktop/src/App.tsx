@@ -1,3 +1,4 @@
+import { canFetchDrawerPage, mergeDrawerMedia } from "./utils/drawerMedia";
 import {
   Suspense,
   lazy,
@@ -14028,7 +14029,7 @@ export default function App({
     const tid = activeThread.id;
     const tab = detailsTab;
     const existing = serverMediaStoreCacheRef.current[tid]?.[tab];
-    if (existing?.fetched) {
+    if (!canFetchDrawerPage(existing)) {
       return;
     }
     const apiType = tab === "files" ? "file" : tab === "links" ? "link" : "media";
@@ -14084,7 +14085,7 @@ export default function App({
               ...prev,
               [tid]: {
                 ...prevThread,
-                [tab]: { ...prevTab, loading: false, fetched: true },
+                [tab]: { ...prevTab, loading: false, fetched: false },
               },
             };
           });
@@ -14102,11 +14103,25 @@ export default function App({
     serverMediaStoreRefreshTick,
   ]);
 
+  useEffect(() => {
+    if (!drawerOpen || !activeThread?.id) return;
+    const retry = () => {
+      const page = serverMediaStoreCacheRef.current[activeThread.id]?.[detailsTab];
+      if (page && !page.loading && !page.fetched) setServerMediaStoreRefreshTick((n) => n + 1);
+    };
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, [drawerOpen, activeThread?.id, detailsTab]);
+
   const handleLoadMoreMediaStore = useCallback(() => {
     if (!activeThread) return;
     const tid = activeThread.id;
     const tab = detailsTab;
     const cur = serverMediaStoreCacheRef.current[tid]?.[tab];
+    if (cur && !cur.loading && !cur.fetched) {
+      setServerMediaStoreRefreshTick((tick) => tick + 1);
+      return;
+    }
     if (!cur || cur.loading || !cur.hasMore || !cur.lastId) {
       return;
     }
@@ -14464,18 +14479,10 @@ export default function App({
   const drawerAllMediaItems = useMemo(() => {
     const local = activeThreadDetails?.media_items ?? [];
     const srv = activeMediaStoreMediaEntry?.items ?? [];
-    const seen = new Set<string>();
     const out: MessageDto[] = [];
-    for (const item of local) {
-      const k = item.msg_id || item.attachment_url || "";
-      if (k) seen.add(k);
-      out.push(item);
-    }
     for (const s of srv) {
       const msgKey = s.global_msg_id || s.id;
-      const k = msgKey || s.src_url || "";
-      if (!k || seen.has(k) || !s.src_url) continue;
-      seen.add(k);
+      if (!s.src_url && !s.thumb_url) continue;
       const ownerId = (s.owner_id || "").trim();
       out.push({
         msg_id: msgKey || `srv-media-${s.ts}-${out.length}`,
@@ -14500,7 +14507,7 @@ export default function App({
         duration_ms: s.duration_ms || null,
       });
     }
-    return out;
+    return mergeDrawerMedia(local, out);
   }, [
     activeThread?.id,
     activeThreadDetails?.media_items,
@@ -21135,6 +21142,17 @@ export default function App({
         activeMediaStoreLinksEntry={activeMediaStoreLinksEntry}
         currentMediaStoreEntry={currentMediaStoreEntry}
         handleLoadMoreMediaStore={handleLoadMoreMediaStore}
+        refreshDrawerMedia={() => {
+          if (!activeThread || activeThread.kind === "direct" || currentMediaStoreEntry?.loading) return;
+          const tid = activeThread.id;
+          setServerMediaStoreCache((prev) => {
+            const page = prev[tid]?.media;
+            return page
+              ? { ...prev, [tid]: { ...prev[tid], media: { ...page, fetched: false } } }
+              : prev;
+          });
+          setServerMediaStoreRefreshTick((n) => n + 1);
+        }}
         setDrawerContextMenu={setDrawerContextMenu}
         jumpToActiveThreadMsg={jumpToActiveThreadMsg}
         handleOpenExternalUrl={handleOpenExternalUrl}
