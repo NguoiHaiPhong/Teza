@@ -3203,7 +3203,7 @@ export const bridge = {
     url: string,
     suggestedName: string,
     downloadId?: string,
-    opts?: { threadId?: string; msgId?: string },
+    opts?: { threadId?: string; msgId?: string; previewOnly?: boolean },
   ): Promise<SavedFileResultDto | null> {
     const trimmed = url.trim();
     const targetUrl =
@@ -3224,6 +3224,7 @@ export const bridge = {
     return invoke<SavedFileResultDto | null>("save_remote_file", {
       url: targetUrl,
       suggestedName,
+      previewOnly: Boolean(opts?.previewOnly),
       downloadId: downloadId ?? null,
       ...(opts?.threadId ? { threadId: opts.threadId } : {}),
       ...(opts?.msgId ? { msgId: opts.msgId } : {}),
@@ -3711,6 +3712,7 @@ export const bridge = {
       title: string;
       kind?: "image" | "video";
       thumbUrl?: string;
+      previewOnly?: boolean;
       threadId?: string;
       msgId?: string;
       initialTime?: number;
@@ -3728,6 +3730,7 @@ export const bridge = {
       title: string;
       kind?: "image" | "video";
       thumbUrl?: string;
+      previewOnly?: boolean;
       threadId?: string;
       msgId?: string;
       initialTime?: number;
@@ -3772,6 +3775,7 @@ export const bridge = {
         title: string;
         kind?: "image" | "video";
         thumbUrl?: string;
+        previewOnly?: boolean;
         threadId?: string;
         msgId?: string;
         initialTime?: number;
@@ -3789,6 +3793,7 @@ export const bridge = {
             title: string;
             kind?: "image" | "video";
             thumbUrl?: string;
+            previewOnly?: boolean;
             threadId?: string;
             msgId?: string;
             initialTime?: number;

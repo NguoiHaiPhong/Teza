@@ -1,7 +1,9 @@
 import {
   canFetchDrawerPage,
   mergeDrawerMedia,
-  mergeServerMediaStoreFirstPage,
+  requestDrawerPage,
+  receiveDrawerPage,
+  type DrawerMediaStoreTabEntry,
 } from "./utils/drawerMedia";
 import {
   Suspense,
@@ -522,7 +524,6 @@ import type {
   LinkPreviewDto,
   LocalThreadStorageUsageDto,
   MediaHubItemDto,
-  MediaStoreItemDto,
   MessageDto,
   SearchPreview,
   MiniAppChatPostSummaryEvent,
@@ -1009,13 +1010,7 @@ export default function App({
       Partial<
         Record<
           "media" | "files" | "links",
-          {
-            items: MediaStoreItemDto[];
-            hasMore: boolean;
-            lastId: string | null;
-            loading: boolean;
-            fetched: boolean;
-          }
+          DrawerMediaStoreTabEntry
         >
       >
     >
@@ -12809,7 +12804,7 @@ export default function App({
   }, [threads, selectedId, groupMembersCache, threadDetails]);
 
   const handleSaveRemoteFile = useCallback(
-    (url: string, suggestedName: string, opts?: { threadId?: string; msgId?: string }) => {
+    (url: string, suggestedName: string, opts?: { threadId?: string; msgId?: string; previewOnly?: boolean }) => {
       const downloadId = `dl-${Date.now()}-${++downloadSeqRef.current}`;
       if (isTauri()) {
         setActiveDownloads((prev) =>
@@ -13051,9 +13046,9 @@ export default function App({
   }, []);
 
   const openLightboxForUrl = useCallback(
-    (url: string, title: string, opts?: { threadId?: string; msgId?: string }) => {
+    (url: string, title: string, opts?: { threadId?: string; msgId?: string; previewOnly?: boolean }) => {
       const targetUrl = normalizeMediaRequestUrl(url) || url;
-      if (targetUrl) {
+      if (targetUrl && !opts?.previewOnly) {
         markFullPhotoLoaded(targetUrl);
       }
       const gallery = buildThreadLightboxGallery();
@@ -13071,6 +13066,7 @@ export default function App({
               url: targetUrl,
               title,
               kind: "image",
+              previewOnly: opts?.previewOnly,
               threadId: opts?.threadId,
               msgId: opts?.msgId,
             },
@@ -14037,53 +14033,24 @@ export default function App({
       return;
     }
     const apiType = tab === "files" ? "file" : tab === "links" ? "link" : "media";
+    const cursor = existing?.requestCursor ?? null;
     let cancelled = false;
     setServerMediaStoreCache((prev) => {
-      const prevThread = prev[tid] ?? {};
-      const prevTab = prevThread[tab];
+      const thread = prev[tid] ?? {};
       return setBoundedRecordEntry(
-        prev,
-        tid,
-        {
-          ...prevThread,
-          [tab]: {
-            items: prevTab?.items ?? [],
-            hasMore: prevTab?.hasMore ?? false,
-            lastId: prevTab?.lastId ?? null,
-            loading: true,
-            fetched: prevTab?.fetched ?? false,
-          },
-        },
+        prev, tid, { ...thread, [tab]: requestDrawerPage(thread[tab], cursor) },
         MAX_SERVER_MEDIA_STORE_THREADS,
       );
     });
     void bridge
-      .fetchMediaStore(tid, apiType, 50, null)
+      .fetchMediaStore(tid, apiType, 50, cursor)
       .then((page) => {
         if (cancelled) return;
         setServerMediaStoreCache((prev) => {
-          const prevThread = prev[tid] ?? {};
-          const prevTab = prevThread[tab];
-          const freshItems = page.items ?? [];
-          const merged = mergeServerMediaStoreFirstPage(prevTab?.items ?? [], freshItems);
-          const preserveTail = merged.length > freshItems.length && Boolean(prevTab?.lastId);
-          return setBoundedRecordEntry(
-            prev,
-            tid,
-            {
-              ...prevThread,
-              [tab]: {
-                items: merged,
-                hasMore: preserveTail
-                  ? Boolean(prevTab?.hasMore)
-                  : Boolean(page.has_more && page.last_id),
-                lastId: preserveTail ? (prevTab?.lastId ?? null) : (page.last_id ?? null),
-                loading: false,
-                fetched: true,
-              },
-            },
-            MAX_SERVER_MEDIA_STORE_THREADS,
-          );
+          const thread = prev[tid];
+          const pending = thread?.[tab];
+          if (!pending || pending.requestCursor !== cursor) return prev;
+          return { ...prev, [tid]: { ...thread, [tab]: receiveDrawerPage(pending, page) } };
         });
       })
       .catch(() => {
@@ -14091,7 +14058,7 @@ export default function App({
           setServerMediaStoreCache((prev) => {
             const prevThread = prev[tid];
             const prevTab = prevThread?.[tab];
-            if (!prevTab) return prev;
+            if (!prevTab || prevTab.requestCursor !== cursor) return prev;
             return {
               ...prev,
               [tid]: {
@@ -14110,6 +14077,7 @@ export default function App({
     authed,
     activeThread?.id,
     activeThread?.kind,
+    myProfile?.uid,
     detailsTab,
     serverMediaStoreRefreshTick,
   ]);
@@ -14136,64 +14104,14 @@ export default function App({
     if (!cur || cur.loading || !cur.hasMore || !cur.lastId) {
       return;
     }
-    const apiType = tab === "files" ? "file" : tab === "links" ? "link" : "media";
     const cursor = cur.lastId;
     setServerMediaStoreCache((prev) => {
-      const prevThread = prev[tid];
-      const prevTab = prevThread?.[tab];
-      if (!prevTab) return prev;
-      return {
-        ...prev,
-        [tid]: {
-          ...prevThread,
-          [tab]: { ...prevTab, loading: true },
-        },
-      };
+      const thread = prev[tid];
+      const entry = thread?.[tab];
+      if (!entry || entry.loading || entry.lastId !== cursor) return prev;
+      return { ...prev, [tid]: { ...thread, [tab]: requestDrawerPage(entry, cursor) } };
     });
-    void bridge
-      .fetchMediaStore(tid, apiType, 50, cursor)
-      .then((page) => {
-        setServerMediaStoreCache((prev) => {
-          const prevThread = prev[tid];
-          const prevTab = prevThread?.[tab];
-          if (!prevTab) return prev;
-          const seen = new Set(prevTab.items.map((x) => x.global_msg_id || x.id || x.src_url));
-          const appended = (page.items ?? []).filter((x) => {
-            const k = x.global_msg_id || x.id || x.src_url;
-            if (!k || seen.has(k)) return false;
-            seen.add(k);
-            return true;
-          });
-          return {
-            ...prev,
-            [tid]: {
-              ...prevThread,
-              [tab]: {
-                ...prevTab,
-                items: [...prevTab.items, ...appended],
-                hasMore: Boolean(page.has_more && page.last_id && page.last_id !== cursor),
-                lastId: page.last_id ?? null,
-                loading: false,
-                fetched: true,
-              },
-            },
-          };
-        });
-      })
-      .catch(() => {
-        setServerMediaStoreCache((prev) => {
-          const prevThread = prev[tid];
-          const prevTab = prevThread?.[tab];
-          if (!prevTab) return prev;
-          return {
-            ...prev,
-            [tid]: {
-              ...prevThread,
-              [tab]: { ...prevTab, loading: false },
-            },
-          };
-        });
-      });
+    setServerMediaStoreRefreshTick((tick) => tick + 1);
   }, [activeThread, detailsTab]);
 
   const formatLocalBytes = useCallback((bytes: number): string => {
@@ -21159,7 +21077,7 @@ export default function App({
           setServerMediaStoreCache((prev) => {
             const page = prev[tid]?.media;
             return page
-              ? { ...prev, [tid]: { ...prev[tid], media: { ...page, fetched: false } } }
+              ? { ...prev, [tid]: { ...prev[tid], media: requestDrawerPage(page, null) } }
               : prev;
           });
           setServerMediaStoreRefreshTick((n) => n + 1);

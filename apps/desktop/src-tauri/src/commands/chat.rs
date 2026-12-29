@@ -6164,7 +6164,7 @@ pub(crate) async fn thread_fetch_media_store(
         sess.clone_shallow()
     };
     if !sess_snapshot.is_authenticated() {
-        return Ok(zalo_core::chat::MediaStorePageDto::default());
+        return Err("Chưa đăng nhập".to_owned());
     }
     let is_cloud = kind == ThreadKind::Cloud
         || (!sess_snapshot.profile.send2me_id.is_empty() && tid == sess_snapshot.profile.send2me_id);
@@ -6176,7 +6176,7 @@ pub(crate) async fn thread_fetch_media_store(
     let lim = limit.unwrap_or(50).clamp(10, 200);
     let clean_last_id = last_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    let remote_res = threads::fetch_media_store(
+    let page = threads::fetch_media_store(
         &sess_snapshot,
         &tid,
         kind,
@@ -6184,21 +6184,8 @@ pub(crate) async fn thread_fetch_media_store(
         lim,
         clean_last_id,
     )
-    .await;
-
-    let page = match remote_res {
-        Ok(page) => page,
-        Err(e) if is_cloud && expired_code(&e).is_none() => {
-            if crate::diag::enabled() {
-                crate::diag::log_line(
-                    "media-store",
-                    &format!("cloud remote media store non-fatal error (falling back to local): {e}"),
-                );
-            }
-            zalo_core::chat::MediaStorePageDto::default()
-        }
-        Err(e) => return Err(e.to_string()),
-    };
+    .await
+    .map_err(|e| e.to_string())?;
 
     if is_cloud && page.items.is_empty() && clean_last_id.is_none() {
         let reader = state.store_reader.read().await.clone();

@@ -569,6 +569,17 @@ pub enum MediaDownloadError {
 }
 
 impl MediaDownloadError {
+    /// A denied request can be temporary. Only a missing or gone resource
+    /// should suppress future downloads for this URL in the local store.
+    pub(crate) fn check_http_status(status: reqwest::StatusCode) -> Result<()> {
+        let code = status.as_u16();
+        match code {
+            404 | 410 => Err(Self::CdnExpired { status: code }.into()),
+            _ if status.is_success() => Ok(()),
+            _ => Err(Self::HttpStatus { status: code }.into()),
+        }
+    }
+
     pub fn is_cdn_expired(&self) -> bool {
         matches!(self, Self::CdnExpired { .. })
     }
@@ -2977,18 +2988,7 @@ where
     F: FnMut(u64, Option<u64>),
 {
     let status_code = resp.status().as_u16();
-    if matches!(status_code, 403 | 404 | 410) {
-        return Err(MediaDownloadError::CdnExpired {
-            status: status_code,
-        }
-        .into());
-    }
-    if !resp.status().is_success() {
-        return Err(MediaDownloadError::HttpStatus {
-            status: status_code,
-        }
-        .into());
-    }
+    MediaDownloadError::check_http_status(resp.status())?;
 
     let raw_ct = resp
         .headers()
@@ -4137,11 +4137,12 @@ mod tests {
                     .await
                     .unwrap_err();
             let dl_err = err.downcast_ref::<MediaDownloadError>().unwrap();
-            assert!(dl_err.is_cdn_expired());
-            assert!(matches!(
-                dl_err,
-                MediaDownloadError::CdnExpired { status } if *status == expected_code
-            ));
+            assert_eq!(dl_err.is_cdn_expired(), expected_code == 410);
+            match expected_code {
+                403 => assert!(matches!(dl_err, MediaDownloadError::HttpStatus { status: 403 })),
+                410 => assert!(matches!(dl_err, MediaDownloadError::CdnExpired { status: 410 })),
+                _ => unreachable!(),
+            }
             assert!(!p.exists());
         }
 

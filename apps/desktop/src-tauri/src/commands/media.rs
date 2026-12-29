@@ -1257,7 +1257,9 @@ pub(crate) async fn save_remote_file(
     download_id: Option<String>,
     thread_id: Option<String>,
     msg_id: Option<String>,
+    preview_only: Option<bool>,
 ) -> Result<Option<SavedFileResult>, String> {
+    let preview_only = preview_only.unwrap_or(false);
     let auth_epoch = state.account.current_epoch();
     let dl_id = download_id
         .map(|s| s.trim().to_string())
@@ -1446,7 +1448,7 @@ pub(crate) async fn save_remote_file(
             );
             return Err(msg);
         }
-        let kind_hint = infer_media_kind_for_download(&suggested_name, &effective_url);
+        let kind_hint = export_media_kind(preview_only, &suggested_name, &effective_url);
         let app_prog = app.clone();
         let caller_label_prog = caller_label.clone();
         let dl_id_prog = dl_id.clone();
@@ -1540,7 +1542,9 @@ pub(crate) async fn save_remote_file(
             },
         );
 
-        let (cd_name, img_ctx_owned) = {
+        let (cd_name, img_ctx_owned) = if preview_only {
+            (None, zalo_core::store::ImageDownloadContext::default())
+        } else {
             let store = state.store.lock().await;
             if state.account.current_epoch() != auth_epoch {
                 drop(store);
@@ -1829,7 +1833,8 @@ pub(crate) async fn save_remote_file(
         .to_string();
     let can_open_directly = !file_dialog::is_dangerous_executable_ext(&display_path);
 
-    if let Some((tid, mid)) = msg_ref_owned {
+    // saved_user_path belongs to the primary attachment, never its poster or preview.
+    if let Some((tid, mid)) = msg_ref_owned.filter(|_| !preview_only) {
         if state.account.current_epoch() == auth_epoch {
             let store = state.store.lock().await;
             if state.account.current_epoch() == auth_epoch {
@@ -5453,6 +5458,14 @@ pub(crate) fn infer_media_kind_from_ext(ext: &str) -> &'static str {
     }
 }
 
+fn export_media_kind(preview_only: bool, name: &str, url: &str) -> &'static str {
+    if preview_only {
+        "thumb"
+    } else {
+        infer_media_kind_for_download(name, url)
+    }
+}
+
 pub(crate) fn infer_media_kind_for_download(suggested_name: &str, url: &str) -> &'static str {
     if let Some(ext) = file_dialog::extract_extension_from_name(suggested_name)
         .or_else(|| file_dialog::extract_extension_from_url(url))
@@ -5835,7 +5848,8 @@ pub(crate) fn map_media_protocol_error(err: &anyhow::Error) -> u16 {
     if let Some(dl_err) = err.downcast_ref::<MediaDownloadError>() {
         return match dl_err {
             MediaDownloadError::ForbiddenSvg => 415,
-            MediaDownloadError::UntrustedUrl { .. } => 403,
+            MediaDownloadError::UntrustedUrl { .. }
+            | MediaDownloadError::HttpStatus { status: 403 } => 403,
             MediaDownloadError::CdnExpired { .. } => 404,
             MediaDownloadError::SizeLimitExceeded { .. } => 413,
             MediaDownloadError::UnreachableHost { .. } => 504,
@@ -7090,6 +7104,58 @@ pub(crate) async fn media_hub_list_senders(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_export_never_uses_the_primary_variant() {
+        let url = "https://photo-stal-12.zdn.vn/image.jpg";
+        assert_eq!(export_media_kind(true, "photo.jpg", url), "thumb");
+        assert_eq!(export_media_kind(true, "clip.mp4", url), "thumb");
+        assert_eq!(export_media_kind(false, "photo.jpg", url), "image");
+    }
+
+    #[tokio::test]
+    async fn exporting_cached_preview_preserves_existing_or_missing_original() {
+        use zalo_core::store::MessageStore;
+        let dir = std::env::temp_dir().join(format!(
+            "teza-preview-export-{}-{}", std::process::id(), chrono_now_ms()
+        ));
+        let paths = StoragePaths::from_dir(&dir).unwrap();
+        let store = Arc::new(tokio::sync::Mutex::new(
+            MessageStore::open(&paths.history_db(Some("10003"))).unwrap(),
+        ));
+        let vault = MediaVault::open(&paths, Some("10003"), MediaVaultConfig::default()).unwrap();
+        let reader = Arc::new(store.lock().await.create_reader().unwrap());
+        let thumb = "https://photo-stal-12.zdn.vn/preview_200.jpg";
+        let full = "https://photo-stal-12.zdn.vn/source_200.jpg";
+        let msg = Some(("g1", "201"));
+        let preview = vault.ingest_bytes(
+            &store, b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\xff\xd9",
+            "thumb", "image/jpeg", Some(thumb), msg, None,
+        ).await.unwrap();
+        for has_original in [false, true] {
+            let expected = if has_original {
+                Some(vault.ingest_bytes(
+                    &store, b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x02\x03\xff\xd9",
+                    "image", "image/jpeg", Some(full), msg, None,
+                ).await.unwrap().sha256)
+            } else {
+                None
+            };
+            let kind = export_media_kind(true, "teza-preview", thumb);
+            let hit = vault.try_hit_cache_fast(Some(&reader), &store, thumb, kind, msg)
+                .await.unwrap().unwrap();
+            assert_eq!(hit.sha256, preview.sha256);
+            let primary = store.lock().await.get_message_media_record("g1", "201", "primary")
+                .unwrap().and_then(|record| record.sha256);
+            assert_eq!(primary, expected);
+            let next = vault.try_hit_cache_fast(
+                Some(&reader), &store, "https://photo-stal-12.zdn.vn/refreshed.jpg", "image", msg,
+            ).await.unwrap();
+            assert_eq!(next.map(|obj| obj.sha256), expected);
+        }
+        drop((reader, store, vault));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn sharefile_limits_dto_normalizes_and_media_vault_ingest_guard_caps_at_100_mib() {

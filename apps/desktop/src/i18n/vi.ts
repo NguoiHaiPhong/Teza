@@ -2613,6 +2613,7 @@ export const vi = {
   drawerFileFilterDoc: "Tài liệu",
   drawerFileFilterArchive: "Tệp nén",
   drawerCtxJumpToMsg: "Đi tới tin nhắn gốc",
+  drawerSavePreview: "Lưu ảnh xem trước",
   drawerCtxSaveFile: "Lưu về máy",
   drawerCtxOpenLink: "Mở liên kết",
   drawerCtxForward: "Chuyển tiếp",

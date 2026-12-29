@@ -1,3 +1,4 @@
+import { drawerMediaSource, type DrawerMediaStoreTabEntry } from "../utils/drawerMedia";
 import {
   Suspense,
   lazy,
@@ -57,7 +58,6 @@ import type {
   AccountProfile,
   FriendOnlineStatusDto,
   LocalThreadStorageUsageDto,
-  MediaStoreItemDto,
   MessageDto,
   MiniAppGroupBindingDto,
   MiniAppGroupDriverKind,
@@ -114,14 +114,6 @@ const UserProfileModal = lazy(() =>
   import("./UserProfileModal").then((m) => ({ default: m.UserProfileModal })),
 );
 
-export interface DrawerMediaStoreTabEntry {
-  items: MediaStoreItemDto[];
-  hasMore: boolean;
-  lastId: string | null;
-  loading: boolean;
-  fetched: boolean;
-}
-
 export interface ChatInfoDrawerProps {
   drawerOpen: boolean;
   activeThread: ThreadDto | null;
@@ -141,7 +133,7 @@ export interface ChatInfoDrawerProps {
   openLightboxForUrl: (
     url: string,
     title: string,
-    opts?: { threadId?: string; msgId?: string },
+    opts?: { threadId?: string; msgId?: string; previewOnly?: boolean },
   ) => void;
   openLightboxForVideo: (
     url: string,
@@ -332,7 +324,7 @@ function DrawerPhoto({ item, onRetry }: { item: MessageDto; onRetry: () => void 
   const { t } = useI18n();
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
-  const src = item.attachment_url || item.thumb_url;
+  const { url: src, previewOnly } = drawerMediaSource(item);
   if (!src || failed) {
     return (
       <span
@@ -354,7 +346,7 @@ function DrawerPhoto({ item, onRetry }: { item: MessageDto; onRetry: () => void 
       src={src}
       thumbSrc={item.thumb_url}
       preferThumbOnly
-      mediaKind={item.attachment_url ? "image" : "thumb"}
+      mediaKind={previewOnly ? "thumb" : "image"}
       threadId={item.thread_id}
       msgId={item.msg_id}
       alt={item.attachment_name || "Media"}
@@ -1711,11 +1703,10 @@ export function ChatInfoDrawer({
                             } else if (isVid) {
                               jumpToActiveThreadMsg(item.msg_id, buildJumpHintFromMessage(item));
                             } else if (item.attachment_url || item.thumb_url) {
-                              openLightboxForUrl(
-                                (item.attachment_url || item.thumb_url)!,
-                                item.attachment_name || "Hình ảnh",
-                                { threadId: item.thread_id, msgId: item.msg_id },
-                              );
+                              const { url, previewOnly } = drawerMediaSource(item);
+                              openLightboxForUrl(url, item.attachment_name || "Hình ảnh", {
+                                threadId: item.thread_id, msgId: item.msg_id, previewOnly,
+                              });
                             }
                           }}
                           title={isVid ? `Video: ${item.attachment_name || "Xem video"}` : item.attachment_name || "Hình ảnh"}
@@ -1726,6 +1717,7 @@ export function ChatInfoDrawer({
                               {item.thumb_url && (
                                 <RelayImage
                                   src={item.thumb_url}
+                                  mediaKind="thumb"
                                   threadId={item.thread_id}
                                   msgId={item.msg_id}
                                   alt={item.attachment_name || "Video"}

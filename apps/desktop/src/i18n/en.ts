@@ -2617,6 +2617,7 @@ export const en: Record<TranslationKey, string> = {
   drawerFileFilterDoc: "Documents",
   drawerFileFilterArchive: "Archives",
   drawerCtxJumpToMsg: "Go to original message",
+  drawerSavePreview: "Save preview image",
   drawerCtxSaveFile: "Save to PC",
   drawerCtxOpenLink: "Open link",
   drawerCtxForward: "Forward",

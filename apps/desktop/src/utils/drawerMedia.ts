@@ -1,28 +1,88 @@
-import type { MediaStoreItemDto, MessageDto } from "../types";
+import type { MediaStoreItemDto, MediaStorePageDto, MessageDto } from "../types";
+
+export function drawerMediaSource(item: Pick<MessageDto, "attachment_url" | "thumb_url">) {
+  const original = item.attachment_url?.trim();
+  const preview = item.thumb_url?.trim();
+  return { url: original || preview || "", previewOnly: !original && Boolean(preview) };
+}
 
 export function canFetchDrawerPage(page?: { fetched: boolean }) {
   return !page?.fetched;
 }
 
-export function mergeServerMediaStoreFirstPage<
-  T extends Pick<MediaStoreItemDto, "global_msg_id" | "id" | "src_url" | "thumb_url">,
->(existing: T[], freshFirstPage: T[]): T[] {
-  if (existing.length === 0) return freshFirstPage;
-  const out = freshFirstPage.slice();
-  const seen = new Set<string>();
-  const keyOf = (item: T) =>
-    item.global_msg_id || item.id || item.src_url || item.thumb_url || "";
-  for (const item of out) {
-    const k = keyOf(item);
-    if (k) seen.add(k);
+interface MediaSlice {
+  items: MediaStoreItemDto[];
+  hasMore: boolean;
+  lastId: string | null;
+}
+
+export interface DrawerMediaStoreTabEntry extends MediaSlice {
+  loading: boolean;
+  fetched: boolean;
+  // Survives a failed request, including when the drawer is closed and reopened.
+  requestCursor?: string | null;
+  // A disconnected slice is not displayed until the server confirms the join.
+  pendingTail?: MediaSlice;
+}
+
+function itemKey(item: MediaStoreItemDto) {
+  return item.global_msg_id || item.id || item.src_url || item.thumb_url || "";
+}
+
+function appendUnique(items: MediaStoreItemDto[], more: MediaStoreItemDto[]) {
+  const seen = new Set(items.map(itemKey));
+  return items.concat(more.filter((item) => {
+    const key = itemKey(item);
+    if (key && seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }));
+}
+
+export function requestDrawerPage(
+  prev: DrawerMediaStoreTabEntry | undefined,
+  cursor: string | null,
+): DrawerMediaStoreTabEntry {
+  return {
+    items: prev?.items ?? [],
+    hasMore: prev?.hasMore ?? false,
+    lastId: prev?.lastId ?? null,
+    pendingTail: prev?.pendingTail,
+    requestCursor: cursor,
+    loading: true,
+    fetched: false,
+  };
+}
+
+export function receiveDrawerPage(
+  prev: DrawerMediaStoreTabEntry,
+  page: MediaStorePageDto,
+): DrawerMediaStoreTabEntry {
+  const cursor = prev.requestCursor;
+  const fresh = page.items ?? [];
+  const items = appendUnique(cursor ? prev.items : [], fresh);
+  const lastId = page.last_id || null;
+  const hasMore = Boolean(page.has_more && lastId && lastId !== cursor);
+  const next = { items, lastId, hasMore, loading: false, fetched: true };
+  if (!hasMore) return next;
+
+  // Only reuse the old cursor when the end of the refreshed slice overlaps
+  // the cached slice. The new page is authoritative up to that boundary.
+  const tail = cursor ? prev.pendingTail : prev;
+  if (!tail?.items.length) return next;
+  const boundary = fresh.length ? itemKey(fresh[fresh.length - 1]) : "";
+  const index = boundary ? tail.items.findIndex((item) => itemKey(item) === boundary) : -1;
+  if (index < 0) {
+    const { items, lastId, hasMore } = tail;
+    return { ...next, pendingTail: { items, lastId, hasMore } };
   }
-  for (const old of existing) {
-    const k = keyOf(old);
-    if (!k || seen.has(k)) continue;
-    seen.add(k);
-    out.push(old);
-  }
-  return out;
+  if (index === tail.items.length - 1 || (tail.hasMore && !tail.lastId)) return next;
+  return {
+    ...next,
+    items: appendUnique(items, tail.items.slice(index + 1)),
+    lastId: tail.lastId,
+    hasMore: tail.hasMore,
+  };
 }
 
 // Reconcile within one conversation. Preserve SQLite IDs for opening the

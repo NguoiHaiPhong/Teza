@@ -135,6 +135,7 @@ export interface LightboxItem {
   title: string;
   kind?: "image" | "video";
   thumbUrl?: string;
+  previewOnly?: boolean;
   threadId?: string;
   msgId?: string;
   initialTime?: number;
@@ -767,11 +768,12 @@ export function MediaLightbox({
           : normalizedUrl;
       await bridge.saveRemoteFile(
         targetUrl,
-        current.title || (isVideoItem ? "teza-video" : "teza-image"),
+        current.previewOnly ? "teza-preview" : current.title || (isVideoItem ? "teza-video" : "teza-image"),
         undefined,
         {
           threadId: current.threadId,
           msgId: current.msgId,
+          previewOnly: current.previewOnly,
         },
       );
     } catch (err) {
@@ -1001,7 +1003,7 @@ export function MediaLightbox({
               type="button"
               disabled={saving}
               onClick={() => void handleSaveAs()}
-              title={isVideoItem ? t("saveVideoMenu") : t("saveImageLocalTitle")}
+              title={isVideoItem ? t("saveVideoMenu") : t(current.previewOnly ? "drawerSavePreview" : "saveImageLocalTitle")}
               className="rounded-lg p-2 hover:bg-white/10 disabled:opacity-50"
             >
               <Download className="h-5 w-5" />
@@ -1172,6 +1174,7 @@ export function MediaLightbox({
               <RelayImage
                 src={normalizedUrl}
                 priority="urgent"
+                mediaKind={current.previewOnly ? "thumb" : "image"}
                 threadId={current.threadId}
                 msgId={current.msgId}
                 retryKey={imageRetryKey}
@@ -1360,7 +1363,7 @@ export function MediaLightbox({
                 className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px] disabled:opacity-50"
               >
                 <Download className="h-3.5 w-3.5" />
-                <span>{t("saveImageMenu")}</span>
+                <span>{t(current.previewOnly ? "drawerSavePreview" : "saveImageMenu")}</span>
               </button>
             )}
             {canCopyImage && (
@@ -1479,6 +1482,7 @@ export function MediaLightbox({
                   ) : (
                     <RelayImage
                       src={thumbUrl}
+                      mediaKind={item.previewOnly ? "thumb" : "image"}
                       threadId={item.threadId}
                       msgId={item.msgId}
                       alt={item.title}

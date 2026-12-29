@@ -101,14 +101,14 @@ pub(crate) fn should_trigger_gdrive_rehydration(
     {
         return false;
     }
-    let is_cdn_expired_or_gone = primary_err
+    let can_try_cloud_copy = primary_err
         .downcast_ref::<MediaDownloadError>()
         .is_some_and(|dl| {
             dl.is_cdn_expired()
                 || dl.is_unreachable_host()
                 || matches!(dl, MediaDownloadError::HttpStatus { status } if *status == 403 || *status == 404 || *status == 410)
         });
-    is_cdn_expired_or_gone || obj.local_state == MEDIA_LOCAL_STATE_MISSING
+    can_try_cloud_copy || obj.local_state == MEDIA_LOCAL_STATE_MISSING
 }
 
 pub(crate) struct GDriveInner {

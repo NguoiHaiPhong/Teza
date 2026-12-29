@@ -7,7 +7,8 @@ Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo t�
 - [Lưu ý] Bản ghi cũ của v0.14.54 không có thông tin chủ sở hữu. Teza giữ nguyên các tệp cũ tại `%LOCALAPPDATA%\Teza\call_recordings` và không tự đưa vào tài khoản nào.
 - [Sửa lỗi] Hiển thị đủ danh sách khi vượt 200 bản ghi. Nếu Windows đang khóa tệp, Teza báo lỗi để bạn có thể thử xóa lại.
 - [Sửa lỗi] **Đồng bộ Android** phân biệt ảnh thu nhỏ và ảnh gốc để hiển thị rõ tỷ lệ khớp và cho phép lần đồng bộ sau tự bổ sung bản đầy đủ.
-- [Sửa lỗi] **Thông tin hội thoại** hiển thị ảnh thu nhỏ, cập nhật liên kết ảnh đã cũ và hỗ trợ tải lại sau lỗi mạng.
+- [Sửa lỗi] **Thông tin hội thoại** giữ đúng thứ tự ảnh khi làm mới thư viện có nhiều ảnh mới. Nếu mất mạng, bạn có thể tải lại từ trang bị gián đoạn.
+- [Sửa lỗi] **Lưu ảnh xem trước** giữ nguyên liên kết tới ảnh gốc. Khi máy chủ từ chối truy cập, Teza vẫn cho phép thử tải lại.
 - [Sửa lỗi] Hiển thị nội dung thông báo chỉnh sửa danh sách ghim trong nhóm khi phần mô tả chỉ có tên người thực hiện.
 - [Bảo mật] Kiểm tra SHA-256 của gói nhận dạng giọng nói, chương trình và các mô hình do Teza tải.
 

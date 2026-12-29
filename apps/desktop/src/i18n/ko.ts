@@ -2618,6 +2618,7 @@ export const ko: Record<TranslationKey, string> = {
   drawerFileFilterDoc: "문서",
   drawerFileFilterArchive: "압축 파일",
   drawerCtxJumpToMsg: "원본 메시지로 이동",
+  drawerSavePreview: "미리보기 이미지 저장",
   drawerCtxSaveFile: "PC에 저장",
   drawerCtxOpenLink: "링크 열기",
   drawerCtxForward: "전달",
