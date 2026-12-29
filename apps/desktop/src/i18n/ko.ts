@@ -2979,6 +2979,7 @@ export const ko: Record<TranslationKey, string> = {
   adbSyncStopBtn: "중지",
   adbSyncScanSummary:
     "휴대폰 Zalo 파일 {remoteTotal}개 • PC에 없는 {matched}개 매칭 (사진 {photos}, 동영상 {videos}, 파일 {files} • 예상 ~{estMb} MB). 이미 보관됨: {cached}.",
+  adbPhotoCoverage: "일치하는 원본: {originals} · 미리보기만 있음: {thumbnails} · 찾지 못함: {missing}",
   adbSyncScanNoneMatched:
     "선택한 범위에 새로 가져올 항목이 없습니다 (로컬 보관됨: {cached}).",
   adbSyncStagingProgress:

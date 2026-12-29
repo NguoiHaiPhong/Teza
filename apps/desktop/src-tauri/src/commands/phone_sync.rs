@@ -3054,6 +3054,8 @@ pub(crate) async fn phone_sync_adb_scan(
         remote_files: idx.remote_files,
         remote_cache_files: idx.remote_cache_files,
         matched_photos: plan.matched_photos,
+        matched_thumbnails: plan.matched_thumbnails,
+        missing_photos: plan.missing_photos,
         matched_videos: plan.matched_videos,
         matched_files: plan.matched_files,
         matched_total: plan.jobs.len(),

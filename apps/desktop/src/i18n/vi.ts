@@ -2974,6 +2974,7 @@ export const vi = {
   adbSyncStopBtn: "Dừng kéo",
   adbSyncScanSummary:
     "Trên điện thoại có {remoteTotal} tệp Zalo • Khớp {matched} mục chưa có trên PC ({photos} ảnh, {videos} video, {files} tệp • ước tính ~{estMb} MB). Đã có sẵn: {cached}.",
+  adbPhotoCoverage: "Ảnh gốc khớp: {originals} · Chỉ có ảnh thu nhỏ: {thumbnails} · Chưa tìm thấy: {missing}",
   adbSyncScanNoneMatched:
     "Không có mục nào mới cần kéo trong phạm vi đã chọn (đã có sẵn cục bộ: {cached}).",
   adbSyncStagingProgress:

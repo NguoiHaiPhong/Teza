@@ -9828,6 +9828,8 @@ export const bridge = {
         remote_files: 0,
         remote_cache_files: 0,
         matched_photos: 0,
+        matched_thumbnails: 0,
+        missing_photos: 0,
         matched_videos: 0,
         matched_files: 0,
         matched_total: 0,
