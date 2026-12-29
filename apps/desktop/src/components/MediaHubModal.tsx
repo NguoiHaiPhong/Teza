@@ -34,6 +34,7 @@ import type {
   ThreadDto,
 } from "../types";
 import { normalizeMediaRequestUrl } from "../utils/mediaCache";
+import { buildJumpHintFromMessage, type QuoteJumpHint } from "../utils/quoteJump";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import { RelayAudio, RelayImage } from "./RelayImage";
 
@@ -163,7 +164,7 @@ export interface MediaHubModalProps {
   initialCategory?: MediaHubCategory;
   threads: ThreadDto[];
   onClose: () => void;
-  onJumpToMessage: (threadId: string, msgId: string) => void;
+  onJumpToMessage: (threadId: string, msgId: string, hint?: QuoteJumpHint) => void;
   onOpenLightbox: (item: MediaHubItemDto, allVisualItems: MediaHubItemDto[]) => void;
   onSaveFile: (url: string, fileName: string, ref?: { threadId: string; msgId: string }) => void;
   onOpenExternalUrl: (url: string) => void;
@@ -590,7 +591,7 @@ export default function MediaHubModal({
           onOpenExternalUrl(url);
         } else {
           onClose();
-          onJumpToMessage(item.thread_id, item.msg_id);
+          onJumpToMessage(item.thread_id, item.msg_id, buildJumpHintFromMessage(item));
         }
         return;
       }
@@ -602,7 +603,7 @@ export default function MediaHubModal({
         });
       } else {
         onClose();
-        onJumpToMessage(item.thread_id, item.msg_id);
+        onJumpToMessage(item.thread_id, item.msg_id, buildJumpHintFromMessage(item));
       }
     },
     [
@@ -1065,7 +1066,7 @@ export default function MediaHubModal({
                         type="button"
                         onClick={() => {
                           onClose();
-                          onJumpToMessage(item.thread_id, item.msg_id);
+                          onJumpToMessage(item.thread_id, item.msg_id, buildJumpHintFromMessage(item));
                         }}
                         title={t("drawerCtxJumpToMsg")}
                         className="hover-menu shrink-0 rounded p-1 opacity-75 hover:opacity-100"
@@ -1232,7 +1233,7 @@ export default function MediaHubModal({
                         type="button"
                         onClick={() => {
                           onClose();
-                          onJumpToMessage(item.thread_id, item.msg_id);
+                          onJumpToMessage(item.thread_id, item.msg_id, buildJumpHintFromMessage(item));
                         }}
                         title={t("drawerCtxJumpToMsg")}
                         className="hover-menu rounded-lg p-1.5"
@@ -1473,7 +1474,7 @@ export default function MediaHubModal({
               const it = contextMenu.item;
               setContextMenu(null);
               onClose();
-              onJumpToMessage(it.thread_id, it.msg_id);
+              onJumpToMessage(it.thread_id, it.msg_id, buildJumpHintFromMessage(it));
             }}
             className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
           >

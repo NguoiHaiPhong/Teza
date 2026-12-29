@@ -79,7 +79,7 @@ jobs:
       matrix:
         include:
           - platform: "windows-latest"
-            args: ""
+            args: "--config src-tauri/tauri.windows-crt.conf.json"
 
     runs-on: ${{ matrix.platform }}
     outputs:
@@ -173,6 +173,11 @@ jobs:
           $payload = "body<<$eof`n$fullBody`n$eof`n"
           [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, $payload, $utf8NoBom)
           Write-Host "Prepared release notes for v$ver ($($section.Length) chars from changelog/tag)."
+
+      - name: Stage MSVC App-Local CRT DLLs (for Local OCR & C++ runtimes)
+        shell: pwsh
+        run: |
+          pwsh -File scripts/stage-vc-crt.ps1
 
       - name: Build and release Tauri app
         id: tauri_build

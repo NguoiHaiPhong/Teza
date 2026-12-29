@@ -54,8 +54,23 @@ import type {
   BoardTopicItemDto,
   BoardUpdatedEvent,
   CallAudioTestResultDto,
+  CallCaptionLineDto,
+  CallCaptionStateDto,
+  CallCaptionTranslatedDto,
+  CallCaptionUpdateDto,
   CallDevicesDto,
+  CallRecordingEntryDto,
+  CallRecordingPrefsDto,
+  CallRecordingStateDto,
   CallStateDto,
+  CachedVoiceTranscriptDto,
+  SttConfigDto,
+  SttConfigUpdateDto,
+  SttDownloadProgressDto,
+  SttStatusDto,
+  SttStreamDoneDto,
+  SttStreamUpdateDto,
+  SttTranscribeResultDto,
   ChatFolderDto,
   ContactFriendDto,
   CreateApiClientInput,
@@ -2421,6 +2436,9 @@ export const bridge = {
       cliMsgId: hint?.cliMsgId ?? null,
       thumbUrl: hint?.thumbUrl ?? null,
       beforeTs: hint?.replyTs ?? null,
+      attachmentUrl: hint?.attachmentUrl ?? null,
+      textHint: hint?.textHint ?? null,
+      targetTs: hint?.targetTs ?? null,
     });
   },
   async sendText(
@@ -4609,6 +4627,117 @@ export const bridge = {
     return invoke<boolean>("call_request_video_keyframe", {
       callId: callId ?? null,
     });
+  },
+  async callRecordingGetState(): Promise<CallRecordingStateDto> {
+    if (!isTauri()) {
+      return {
+        active: false,
+        call_id: null,
+        started_at_ms: 0,
+        elapsed_ms: 0,
+        auto_record: false,
+      };
+    }
+    return invoke<CallRecordingStateDto>("call_recording_get_state");
+  },
+  async callRecordingStart(): Promise<CallRecordingStateDto> {
+    if (!isTauri()) {
+      throw new Error("Tính năng ghi âm cuộc gọi chỉ khả dụng trên ứng dụng desktop");
+    }
+    return invoke<CallRecordingStateDto>("call_recording_start");
+  },
+  async callRecordingStop(): Promise<CallRecordingEntryDto | null> {
+    if (!isTauri()) return null;
+    return invoke<CallRecordingEntryDto | null>("call_recording_stop");
+  },
+  async callRecordingGetPrefs(): Promise<CallRecordingPrefsDto> {
+    if (!isTauri()) return { auto_record: false };
+    return invoke<CallRecordingPrefsDto>("call_recording_get_prefs");
+  },
+  async callRecordingSetPrefs(autoRecord: boolean): Promise<CallRecordingPrefsDto> {
+    if (!isTauri()) return { auto_record: autoRecord };
+    return invoke<CallRecordingPrefsDto>("call_recording_set_prefs", { autoRecord });
+  },
+  async callRecordingsList(): Promise<CallRecordingEntryDto[]> {
+    if (!isTauri()) return [];
+    return invoke<CallRecordingEntryDto[]>("call_recordings_list");
+  },
+  async callRecordingDelete(id: string): Promise<boolean> {
+    if (!isTauri()) return false;
+    return invoke<boolean>("call_recording_delete", { id });
+  },
+  async callRecordingReadAudio(id: string): Promise<string> {
+    if (!isTauri()) throw new Error("Chỉ hỗ trợ trên ứng dụng desktop");
+    return invoke<string>("call_recording_read_audio", { id });
+  },
+  async callRecordingOpenFolder(id?: string): Promise<void> {
+    if (!isTauri()) return;
+    await invoke<void>("call_recording_open_folder", { id: id ?? null });
+  },
+  async callRecordingTranscribe(id: string, language?: string): Promise<CallRecordingEntryDto> {
+    if (!isTauri()) throw new Error("Chỉ hỗ trợ trên ứng dụng desktop");
+    return invoke<CallRecordingEntryDto>("call_recording_transcribe", {
+      id,
+      language: language ?? null,
+    });
+  },
+  async callRecordingSummarize(id: string): Promise<CallRecordingEntryDto> {
+    if (!isTauri()) throw new Error("Chỉ hỗ trợ trên ứng dụng desktop");
+    return invoke<CallRecordingEntryDto>("call_recording_summarize", { id });
+  },
+  async onCallRecordingState(cb: (ev: CallRecordingStateDto) => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<CallRecordingStateDto>("core://call-recording-state", (e) => cb(e.payload));
+  },
+  async onCallRecordingSaved(cb: (ev: CallRecordingEntryDto) => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<CallRecordingEntryDto>("core://call-recording-saved", (e) => cb(e.payload));
+  },
+  async callCaptionGetState(): Promise<CallCaptionStateDto> {
+    if (!isTauri()) {
+      return {
+        active: false,
+        call_id: null,
+        mode: "both",
+        language: "vi",
+        translate_enabled: false,
+        translate_target: "vi",
+        error: null,
+      };
+    }
+    return invoke<CallCaptionStateDto>("call_caption_get_state");
+  },
+  async callCaptionStart(update?: CallCaptionUpdateDto): Promise<CallCaptionStateDto> {
+    if (!isTauri()) {
+      throw new Error("Phụ đề trực tiếp chỉ khả dụng trên ứng dụng desktop");
+    }
+    return invoke<CallCaptionStateDto>("call_caption_start", { update: update ?? null });
+  },
+  async callCaptionStop(): Promise<CallCaptionStateDto> {
+    if (!isTauri()) return this.callCaptionGetState();
+    return invoke<CallCaptionStateDto>("call_caption_stop");
+  },
+  async callCaptionUpdate(update: CallCaptionUpdateDto): Promise<CallCaptionStateDto> {
+    if (!isTauri()) return this.callCaptionGetState();
+    return invoke<CallCaptionStateDto>("call_caption_update", { update });
+  },
+  async callCaptionSummarize(partnerName: string, transcript: string): Promise<string> {
+    if (!isTauri()) throw new Error("Chỉ hỗ trợ trên ứng dụng desktop");
+    return invoke<string>("call_caption_summarize", { partnerName, transcript });
+  },
+  async onCallCaptionState(cb: (ev: CallCaptionStateDto) => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<CallCaptionStateDto>("core://call-caption-state", (e) => cb(e.payload));
+  },
+  async onCallCaptionLine(cb: (ev: CallCaptionLineDto) => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<CallCaptionLineDto>("core://call-caption-line", (e) => cb(e.payload));
+  },
+  async onCallCaptionTranslated(cb: (ev: CallCaptionTranslatedDto) => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<CallCaptionTranslatedDto>("core://call-caption-translated", (e) =>
+      cb(e.payload),
+    );
   },
   async mediaGetProtocolToken(): Promise<string> {
     if (!isTauri()) return "";
@@ -10261,5 +10390,160 @@ export const bridge = {
       "teza://tts-ai-speak",
       (e) => cb(e.payload),
     );
+  },
+
+  async sttGetConfig(): Promise<SttConfigDto> {
+    if (!isTauri()) {
+      return {
+        language: "vi",
+        local_dir: "",
+        low_cpu: false,
+        beam: 4,
+        auto_prefetch: true,
+        prefetch_opted_out: false,
+      };
+    }
+    return invoke<SttConfigDto>("stt_get_config");
+  },
+
+  async sttUpdateConfig(update: SttConfigUpdateDto): Promise<SttConfigDto> {
+    if (!isTauri()) {
+      return { ...(await this.sttGetConfig()), ...update };
+    }
+    return invoke<SttConfigDto>("stt_update_config", { update });
+  },
+
+  async sttGetStatus(): Promise<SttStatusDto> {
+    if (!isTauri()) {
+      return {
+        ready: false,
+        worker_installed: false,
+        worker_path: null,
+        vad_installed: false,
+        para_installed: false,
+        managed_dir: "",
+        managed_bytes: 0,
+        downloading: false,
+        worker_running: false,
+        loaded_language: null,
+        active_language: "vi",
+        languages: [
+          {
+            id: "vi",
+            label: "Tiếng Việt",
+            model_file: "vi.tzf.gz",
+            est_bytes: 36_800_000,
+            installed: false,
+            disk_bytes: 0,
+          },
+          {
+            id: "en",
+            label: "English",
+            model_file: "en-es-it-pt.tzf.gz",
+            est_bytes: 32_200_000,
+            installed: false,
+            disk_bytes: 0,
+          },
+          {
+            id: "ko",
+            label: "한국어 (Tiếng Hàn)",
+            model_file: "ko.tzf.gz",
+            est_bytes: 31_500_000,
+            installed: false,
+            disk_bytes: 0,
+          },
+        ],
+        last_error: null,
+      };
+    }
+    return invoke<SttStatusDto>("stt_get_status");
+  },
+
+  async sttDownloadPack(language?: string): Promise<SttStatusDto> {
+    if (!isTauri()) throw new Error("Chỉ hỗ trợ trên ứng dụng desktop");
+    return invoke<SttStatusDto>("stt_download_pack", { language: language ?? null });
+  },
+
+  async sttCancelDownload(): Promise<void> {
+    if (!isTauri()) return;
+    await invoke<void>("stt_cancel_download");
+  },
+
+  async sttDeleteRuntime(): Promise<SttStatusDto> {
+    if (!isTauri()) return this.sttGetStatus();
+    return invoke<SttStatusDto>("stt_delete_runtime");
+  },
+
+  async sttDeleteLanguagePack(language: string): Promise<SttStatusDto> {
+    if (!isTauri()) return this.sttGetStatus();
+    return invoke<SttStatusDto>("stt_delete_language_pack", { language });
+  },
+
+  async sttPickLocalDir(): Promise<string | null> {
+    if (!isTauri()) return null;
+    return invoke<string | null>("stt_pick_local_dir");
+  },
+
+  async sttStreamStart(language?: string): Promise<string> {
+    if (!isTauri()) throw new Error("Nhận dạng giọng nói chỉ khả dụng trên ứng dụng desktop");
+    return invoke<string>("stt_stream_start", { language: language ?? null });
+  },
+
+  async sttStreamPush(
+    sessionId: string,
+    pcmI16B64: string,
+    sampleRate = 16000,
+  ): Promise<SttStreamUpdateDto> {
+    if (!isTauri()) {
+      return { session_id: sessionId, committed: "", partial: "", full_text: "", changed: false };
+    }
+    return invoke<SttStreamUpdateDto>("stt_stream_push", {
+      sessionId,
+      pcmI16B64,
+      sampleRate,
+    });
+  },
+
+  async sttStreamFinish(sessionId: string): Promise<SttStreamDoneDto> {
+    if (!isTauri()) return { session_id: sessionId, text: "" };
+    return invoke<SttStreamDoneDto>("stt_stream_finish", { sessionId });
+  },
+
+  async sttStreamCancel(sessionId: string): Promise<void> {
+    if (!isTauri()) return;
+    await invoke<void>("stt_stream_cancel", { sessionId });
+  },
+
+  async sttTranscribePcm(params: {
+    pcmI16B64: string;
+    sampleRate?: number;
+    language?: string;
+    threadId?: string;
+    msgId?: string;
+  }): Promise<SttTranscribeResultDto> {
+    if (!isTauri()) throw new Error("Nhận dạng giọng nói chỉ khả dụng trên ứng dụng desktop");
+    return invoke<SttTranscribeResultDto>("stt_transcribe_pcm", {
+      pcmI16B64: params.pcmI16B64,
+      sampleRate: params.sampleRate ?? 16000,
+      language: params.language ?? null,
+      threadId: params.threadId ?? null,
+      msgId: params.msgId ?? null,
+    });
+  },
+
+  async sttGetCachedVoiceTranscript(
+    threadId: string,
+    msgId: string,
+  ): Promise<CachedVoiceTranscriptDto | null> {
+    if (!isTauri()) return null;
+    return invoke<CachedVoiceTranscriptDto | null>("stt_get_cached_voice_transcript", {
+      threadId,
+      msgId,
+    });
+  },
+
+  async onSttDownloadProgress(cb: (ev: SttDownloadProgressDto) => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<SttDownloadProgressDto>("teza://stt-download-progress", (e) => cb(e.payload));
   },
 };

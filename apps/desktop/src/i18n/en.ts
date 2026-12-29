@@ -259,6 +259,8 @@ export const en: Record<TranslationKey, string> = {
   fontSmall: "Small",
   fontMedium: "Medium",
   fontLarge: "Large",
+  fontExtraLarge: "X-Large",
+  fontSizePreviewSample: "Hello! This is how message text appears in your chats.",
   densityHeading: "Chat List Density",
   densityComfortable: "Comfortable",
   densityCompact: "Compact",

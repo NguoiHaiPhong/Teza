@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   Camera,
+  Circle,
   Headphones,
   Maximize2,
   Mic,
@@ -11,6 +12,8 @@ import {
   Phone,
   PhoneOff,
   RefreshCw,
+  Square,
+  Subtitles,
   Video,
   VideoOff,
   Volume2,
@@ -40,6 +43,12 @@ interface Props {
   muteBusy?: boolean;
   cameraBusy?: boolean;
   hangupBusy?: boolean;
+  recordingActive?: boolean;
+  recordingBusy?: boolean;
+  onToggleRecording?: () => void;
+  captionsActive?: boolean;
+  captionsBusy?: boolean;
+  onToggleCaptions?: () => void;
   inline?: boolean;
   variant?: ActiveCallBarVariant;
   videoOverlayVisible?: boolean;
@@ -75,6 +84,12 @@ export function ActiveCallBar({
   muteBusy,
   cameraBusy,
   hangupBusy,
+  recordingActive = false,
+  recordingBusy = false,
+  onToggleRecording,
+  captionsActive = false,
+  captionsBusy = false,
+  onToggleCaptions,
   inline = false,
   variant,
   videoOverlayVisible = false,
@@ -120,6 +135,12 @@ export function ActiveCallBar({
   const isCancellingStage = active.phase === "dialing" || active.phase === "ringing_outgoing";
   const effectiveMuted = matchedTelemetry?.mic_muted ?? active.mic_muted;
   const effectiveCamEnabled = active.cam_enabled;
+  const effectiveRecording = Boolean(
+    isConnected && (matchedTelemetry?.recording_active ?? recordingActive),
+  );
+  const effectiveRecordingSecs = Math.floor(
+    (matchedTelemetry?.recording_elapsed_ms ?? 0) / 1000,
+  );
   const cameraHasIssue = isCameraFailureStatus(localCameraStatus);
   const cameraStarting = localCameraStatus === "starting";
 
@@ -934,6 +955,66 @@ export function ActiveCallBar({
               )}
             </button>
 
+            {isConnected && onToggleRecording && (
+              <button
+                type="button"
+                disabled={recordingBusy}
+                onClick={onToggleRecording}
+                title={
+                  effectiveRecording
+                    ? `Đang ghi âm (${formatCallDuration(effectiveRecordingSecs)}) — bấm để dừng và lưu`
+                    : "Ghi âm cuộc gọi (2 kênh WAV)"
+                }
+                aria-label={effectiveRecording ? "Dừng ghi âm cuộc gọi" : "Ghi âm cuộc gọi"}
+                className={`hover-menu inline-flex h-[26px] items-center justify-center gap-1 rounded-lg transition disabled:opacity-45 ${
+                  effectiveRecording ? "px-1.5" : "w-[26px]"
+                }`}
+                style={
+                  effectiveRecording
+                    ? { background: "rgba(239, 68, 68, 0.22)", color: "#f87171" }
+                    : { background: neutralBtnBg, color: neutralBtnColor }
+                }
+              >
+                {effectiveRecording ? (
+                  <>
+                    <Square className="h-2.5 w-2.5 fill-current animate-pulse" />
+                    <span className="text-[10px] font-bold tabular-nums">
+                      {formatCallDuration(effectiveRecordingSecs)}
+                    </span>
+                  </>
+                ) : (
+                  <Circle className="h-3 w-3 text-rose-400" />
+                )}
+              </button>
+            )}
+
+            {isConnected && onToggleCaptions && (
+              <button
+                type="button"
+                disabled={captionsBusy}
+                onClick={onToggleCaptions}
+                title={
+                  captionsActive
+                    ? "Đang bật phụ đề trực tiếp (CC) — bấm để tắt"
+                    : "Bật phụ đề trực tiếp (chuyển lời nói thành chữ + dịch)"
+                }
+                aria-label="Phụ đề trực tiếp"
+                className="hover-menu inline-flex h-[26px] w-[26px] items-center justify-center rounded-lg transition disabled:opacity-45"
+                style={
+                  captionsActive
+                    ? {
+                        background: isSelectedThread
+                          ? "rgba(16, 185, 129, 0.35)"
+                          : "var(--accent-soft)",
+                        color: isSelectedThread ? "#a7f3d0" : "var(--accent)",
+                      }
+                    : { background: neutralBtnBg, color: neutralBtnColor }
+                }
+              >
+                <Subtitles className="h-3.5 w-3.5" />
+              </button>
+            )}
+
             {!isVideoCall && isConnected && (
               <div
                 className="mx-0.5 flex min-w-[24px] flex-1 items-center gap-1"
@@ -1131,6 +1212,55 @@ export function ActiveCallBar({
         >
           <Headphones className="h-3.5 w-3.5" />
         </button>
+
+        {isConnected && onToggleRecording && (
+          <button
+            type="button"
+            disabled={recordingBusy}
+            onClick={onToggleRecording}
+            title={
+              effectiveRecording
+                ? `Đang ghi âm (${formatCallDuration(effectiveRecordingSecs)}) — bấm để dừng`
+                : "Ghi âm cuộc gọi"
+            }
+            className={`hover-menu inline-flex h-7 items-center justify-center gap-1 rounded-lg transition disabled:opacity-45 ${
+              effectiveRecording ? "px-2" : "w-7"
+            }`}
+            style={
+              effectiveRecording
+                ? { background: "rgba(239, 68, 68, 0.2)", color: "#f87171" }
+                : { background: "var(--bg-surface)", color: "var(--text-secondary)" }
+            }
+          >
+            {effectiveRecording ? (
+              <>
+                <Square className="h-2.5 w-2.5 fill-current animate-pulse" />
+                <span className="text-[10.5px] font-bold tabular-nums">
+                  {formatCallDuration(effectiveRecordingSecs)}
+                </span>
+              </>
+            ) : (
+              <Circle className="h-3 w-3 text-rose-400" />
+            )}
+          </button>
+        )}
+
+        {isConnected && onToggleCaptions && (
+          <button
+            type="button"
+            disabled={captionsBusy}
+            onClick={onToggleCaptions}
+            title={captionsActive ? "Tắt phụ đề trực tiếp (CC)" : "Bật phụ đề trực tiếp (CC)"}
+            className="hover-menu inline-flex h-7 w-7 items-center justify-center rounded-lg transition disabled:opacity-45"
+            style={
+              captionsActive
+                ? { background: "var(--accent-soft)", color: "var(--accent)" }
+                : { background: "var(--bg-surface)", color: "var(--text-secondary)" }
+            }
+          >
+            <Subtitles className="h-3.5 w-3.5" />
+          </button>
+        )}
 
         <button
           type="button"

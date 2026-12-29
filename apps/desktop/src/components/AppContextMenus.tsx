@@ -36,6 +36,7 @@ import { classifyDrawerFileAction, normalizeMediaRequestUrl } from "../utils/med
 import { isThreadCurrentlyMuted } from "../utils/notifyPrefs";
 import { formatTtlLabel, TTL_PRESETS } from "../utils/ttl";
 import { extractFirstUrl } from "../utils/threadState";
+import { buildJumpHintFromMessage, type QuoteJumpHint } from "../utils/quoteJump";
 
 export interface ThreadContextMenuState {
   thread: ThreadDto;
@@ -97,7 +98,7 @@ export interface AppContextMenusProps {
 
   drawerContextMenu: DrawerItemContextMenuState | null;
   onCloseDrawerContextMenu: () => void;
-  onJumpToActiveThreadMsg: (msgId: string) => void;
+  onJumpToActiveThreadMsg: (msgId: string, hint?: QuoteJumpHint) => void;
   onOpenExternalUrl: (url: string) => void;
   onSaveRemoteFile: (
     url: string,
@@ -677,7 +678,7 @@ export function AppContextMenus({
             onClick={() => {
               const target = drawerContextMenu.item;
               onCloseDrawerContextMenu();
-              onJumpToActiveThreadMsg(target.msg_id);
+              onJumpToActiveThreadMsg(target.msg_id, buildJumpHintFromMessage(target));
             }}
             className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
           >

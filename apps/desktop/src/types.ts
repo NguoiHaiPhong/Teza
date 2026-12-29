@@ -881,6 +881,8 @@ export interface CallTelemetryDto {
   video_tx_frames?: number;
   video_rx_frames?: number;
   video_rx_dropped_incomplete?: number;
+  recording_active?: boolean;
+  recording_elapsed_ms?: number;
 }
 
 export interface CallVideoFrameDto {
@@ -2458,4 +2460,167 @@ export interface TtsServerTestResultDto {
   message: string;
   voices_count: number | null;
   latency_ms: number;
+}
+
+export interface CallRecordingPrefsDto {
+  auto_record: boolean;
+}
+
+export interface CallRecordingSegmentDto {
+  speaker?: string | null;
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface CallRecordingEntryDto {
+  id: string;
+  call_id: number;
+  partner_id: string;
+  partner_name: string;
+  call_type: string;
+  is_caller: boolean;
+  started_at_ms: number;
+  ended_at_ms: number;
+  duration_ms: number;
+  size_bytes: number;
+  sample_rate: number;
+  channels: number;
+  file_name: string;
+  file_path: string;
+  transcript?: string | null;
+  segments: CallRecordingSegmentDto[];
+  ai_summary?: string | null;
+}
+
+export interface CallRecordingStateDto {
+  active: boolean;
+  call_id: number | null;
+  started_at_ms: number;
+  elapsed_ms: number;
+  auto_record: boolean;
+}
+
+export type CallCaptionMode = "both" | "remote_only";
+
+export interface CallCaptionUpdateDto {
+  mode?: CallCaptionMode;
+  language?: string;
+  translate_enabled?: boolean;
+  translate_target?: string;
+}
+
+export interface CallCaptionStateDto {
+  active: boolean;
+  call_id: number | null;
+  mode: CallCaptionMode;
+  language: string;
+  translate_enabled: boolean;
+  translate_target: string;
+  error?: string | null;
+}
+
+export interface CallCaptionLineDto {
+  id: string;
+  call_id: number;
+  speaker_role: "self" | "peer" | string;
+  speaker_name: string;
+  text: string;
+  translated_text?: string | null;
+  is_final: boolean;
+  ts_ms: number;
+}
+
+export interface CallCaptionTranslatedDto {
+  call_id: number;
+  id: string;
+  translated_text: string;
+}
+
+export interface SttConfigDto {
+  language: string;
+  local_dir: string;
+  low_cpu: boolean;
+  beam: number;
+  auto_prefetch: boolean;
+  prefetch_opted_out: boolean;
+}
+
+export interface SttConfigUpdateDto {
+  language?: string;
+  local_dir?: string;
+  low_cpu?: boolean;
+  beam?: number;
+  auto_prefetch?: boolean;
+}
+
+export interface SttLanguagePackDto {
+  id: string;
+  label: string;
+  model_file: string;
+  est_bytes: number;
+  installed: boolean;
+  disk_bytes: number;
+}
+
+export interface SttStatusDto {
+  ready: boolean;
+  worker_installed: boolean;
+  worker_path: string | null;
+  vad_installed: boolean;
+  para_installed: boolean;
+  managed_dir: string;
+  managed_bytes: number;
+  downloading: boolean;
+  worker_running: boolean;
+  loaded_language: string | null;
+  active_language: string;
+  languages: SttLanguagePackDto[];
+  last_error: string | null;
+}
+
+export interface SttDownloadProgressDto {
+  stage: "downloading" | "extracting" | "done" | "error" | string;
+  item: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  bytes_per_sec: number;
+  error: string | null;
+}
+
+export interface SttSegmentDto {
+  speaker?: string | null;
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface SttStreamUpdateDto {
+  session_id: string;
+  committed: string;
+  partial: string;
+  full_text: string;
+  changed: boolean;
+}
+
+export interface SttStreamDoneDto {
+  session_id: string;
+  text: string;
+}
+
+export interface SttTranscribeResultDto {
+  text: string;
+  duration_secs: number;
+  segments: SttSegmentDto[];
+  language: string;
+  cached: boolean;
+}
+
+export interface CachedVoiceTranscriptDto {
+  key: string;
+  text: string;
+  language: string;
+  duration_secs: number;
+  updated_at_ms: number;
 }

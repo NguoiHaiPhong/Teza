@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Info, LocateFixed, MessagesSquare } from "lucide-react";
 import { useI18n } from "../i18n";
 import type { MemeSelection } from "../utils/memeDraft";
+import type { QuoteJumpHint } from "../utils/quoteJump";
 import type {
   GifItem,
   LinkPreviewDto,
@@ -76,7 +77,7 @@ interface Props {
   drawerOpen: boolean;
   onToggleDrawer: () => void;
   onClose: () => void;
-  onJumpToMsgInMainChat: (msgId: string) => void;
+  onJumpToMsgInMainChat: (msgId: string, hint?: QuoteJumpHint) => void;
   onSendThreadReply: (
     text: string,
     quoteTarget: MessageDto | null,
@@ -350,7 +351,7 @@ export function ReplyThreadPanel({
     };
   }, []);
 
-  const handleJumpSmart = (msgId: string) => {
+  const handleJumpSmart = (msgId: string, hint?: QuoteJumpHint) => {
     if (replies.some((r) => r.msg_id === msgId) && listContainerRef.current) {
       const el = listContainerRef.current.querySelector<HTMLElement>(`#msg-${CSS.escape(msgId)}`);
       if (el) {
@@ -366,7 +367,7 @@ export function ReplyThreadPanel({
         return;
       }
     }
-    onJumpToMsgInMainChat(msgId);
+    onJumpToMsgInMainChat(msgId, hint);
   };
 
   const rootMessageRef = useRef(rootMessage);

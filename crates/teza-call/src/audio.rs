@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CallError, CallResult};
 use crate::media_hook::AuxiliaryMediaSession;
+use crate::recorder::{CallAudioTap, CallRecorderTap};
 use crate::rtp::{
     build_rtcp_rr, build_rtp_packet, is_rtcp_packet, parse_rtp_packet, JitterBuffer, JitterPop,
     RtpRxStats, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, OPUS_AUDIO_PT,
@@ -429,6 +430,10 @@ pub struct AudioControls {
     tx_errors: AtomicU64,
     active_input_device: Mutex<Option<String>>,
     active_output_device: Mutex<Option<String>>,
+    recording_active: AtomicBool,
+    recorder_tap: Mutex<Option<CallRecorderTap>>,
+    caption_active: AtomicBool,
+    caption_tap: Mutex<Option<CallAudioTap>>,
 }
 
 impl Default for AudioControls {
@@ -452,6 +457,10 @@ impl Default for AudioControls {
             tx_errors: AtomicU64::new(0),
             active_input_device: Mutex::new(None),
             active_output_device: Mutex::new(None),
+            recording_active: AtomicBool::new(false),
+            recorder_tap: Mutex::new(None),
+            caption_active: AtomicBool::new(false),
+            caption_tap: Mutex::new(None),
         }
     }
 }
@@ -554,6 +563,56 @@ impl AudioControls {
 
     fn take_input_reopen_requested(&self) -> bool {
         self.input_reopen_requested.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn set_recorder_tap(&self, tap: Option<CallRecorderTap>) {
+        let active = tap.is_some();
+        if let Ok(mut g) = self.recorder_tap.lock() {
+            *g = tap;
+        }
+        self.recording_active.store(active, Ordering::Release);
+    }
+
+    pub fn set_caption_tap(&self, tap: Option<CallAudioTap>) {
+        let active = tap.is_some();
+        if let Ok(mut g) = self.caption_tap.lock() {
+            *g = tap;
+        }
+        self.caption_active.store(active, Ordering::Release);
+    }
+
+    fn tap_tx_pcm(&self, pcm_16k: &[f32]) {
+        if self.recording_active.load(Ordering::Relaxed) {
+            if let Ok(g) = self.recorder_tap.try_lock() {
+                if let Some(ref tap) = *g {
+                    tap.push_tx(pcm_16k);
+                }
+            }
+        }
+        if self.caption_active.load(Ordering::Relaxed) {
+            if let Ok(g) = self.caption_tap.try_lock() {
+                if let Some(ref tap) = *g {
+                    tap.push_tx(pcm_16k);
+                }
+            }
+        }
+    }
+
+    fn tap_rx_pcm(&self, pcm_16k: &[f32]) {
+        if self.recording_active.load(Ordering::Relaxed) {
+            if let Ok(g) = self.recorder_tap.try_lock() {
+                if let Some(ref tap) = *g {
+                    tap.push_rx(pcm_16k);
+                }
+            }
+        }
+        if self.caption_active.load(Ordering::Relaxed) {
+            if let Ok(g) = self.caption_tap.try_lock() {
+                if let Some(ref tap) = *g {
+                    tap.push_rx(pcm_16k);
+                }
+            }
+        }
     }
 
     pub fn snapshot(&self) -> AudioTelemetry {
@@ -817,6 +876,14 @@ impl AudioMediaSession {
         self.controls.request_input_reopen();
     }
 
+    pub fn set_recorder_tap(&self, tap: Option<CallRecorderTap>) {
+        self.controls.set_recorder_tap(tap);
+    }
+
+    pub fn set_caption_tap(&self, tap: Option<CallAudioTap>) {
+        self.controls.set_caption_tap(tap);
+    }
+
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
@@ -908,6 +975,14 @@ impl AudioLoopbackSession {
 
     pub fn request_input_reopen(&self) {
         self.controls.request_input_reopen();
+    }
+
+    pub fn set_recorder_tap(&self, tap: Option<CallRecorderTap>) {
+        self.controls.set_recorder_tap(tap);
+    }
+
+    pub fn set_caption_tap(&self, tap: Option<CallAudioTap>) {
+        self.controls.set_caption_tap(tap);
     }
 
     pub fn stop(mut self) {
@@ -1796,6 +1871,7 @@ fn run_udp_audio_loop(
             ) else {
                 break;
             };
+            controls.tap_tx_pcm(&frame);
             if let Ok(opus_pkt) = codec.encode_frame(&frame) {
                 let rtp = build_rtp_packet(OPUS_AUDIO_PT, false, seq, ts, ssrc, &opus_pkt);
                 let token = cfg.active_relay_token();
@@ -1847,22 +1923,26 @@ fn run_udp_audio_loop(
             match jitter.pop() {
                 JitterPop::Packet(opus_pkt) => {
                     if let Ok(pcm) = codec.decode_frame(&opus_pkt) {
+                        controls.tap_rx_pcm(&pcm);
                         push_playback_pcm(&streams.playback_16k, &pcm, &controls);
                     }
                 }
                 JitterPop::MissingWithNext(next_pkt) => {
                     controls.fec_frames.fetch_add(1, Ordering::Relaxed);
                     if let Ok(pcm) = codec.decode_fec_or_plc(&next_pkt) {
+                        controls.tap_rx_pcm(&pcm);
                         push_playback_pcm(&streams.playback_16k, &pcm, &controls);
                     }
                 }
                 JitterPop::Plc => {
                     controls.plc_frames.fetch_add(1, Ordering::Relaxed);
                     if let Ok(pcm) = codec.decode_plc() {
+                        controls.tap_rx_pcm(&pcm);
                         push_playback_pcm(&streams.playback_16k, &pcm, &controls);
                     }
                 }
                 JitterPop::Buffering | JitterPop::Silence => {
+                    controls.tap_rx_pcm(&[0.0_f32; AUDIO_FRAME_SAMPLES]);
                     controls.remote_speaking.store(false, Ordering::Relaxed);
                     controls.remote_level_permille.store(0, Ordering::Relaxed);
                 }

@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["tools/teza-stt-worker"]
 members = [
     "crates/teza-sqlite3mc",
     "crates/zalo-core",
@@ -13,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.14.53"
+version = "0.14.54"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 

@@ -7,6 +7,7 @@ build/
 *.msi
 *.dll
 *.pdb
+apps/desktop/src-tauri/vc_crt/
 
 # Frontend / Node
 node_modules/

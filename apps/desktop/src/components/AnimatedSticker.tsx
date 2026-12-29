@@ -63,6 +63,8 @@ function StickerContent({
   maxLoops = 5,
   className = "",
   alt = "Sticker",
+  threadId,
+  msgId,
   onClick,
   onFallbackFail,
 }: AnimatedStickerProps) {
@@ -106,6 +108,9 @@ function StickerContent({
     requestFallback: requestSpriteFallback,
   } = useResolvedMediaUrl(effectiveMode === "sprite" && playing ? spriteRawUrl : "", true, {
     kind: "image",
+    threadId,
+    msgId,
+    priority: priority ? "urgent" : undefined,
   });
 
   useEffect(() => {
@@ -246,6 +251,9 @@ function StickerContent({
         ) : staticRawUrl ? (
           <RelayImage
             src={staticRawUrl}
+            threadId={threadId}
+            msgId={msgId}
+            priority={priority ? "urgent" : undefined}
             alt={alt}
             referrerPolicy="no-referrer"
             loading={loading}
@@ -299,6 +307,9 @@ function StickerContent({
           <RelayImage
             key={playing ? `webp-play-${playNonce}` : "webp-static"}
             src={activeUrl}
+            threadId={threadId}
+            msgId={msgId}
+            priority={priority ? "urgent" : undefined}
             alt={alt}
             referrerPolicy="no-referrer"
             loading={loading}
@@ -321,6 +332,9 @@ function StickerContent({
       {staticRawUrl ? (
         <RelayImage
           src={staticRawUrl}
+          threadId={threadId}
+          msgId={msgId}
+          priority={priority ? "urgent" : undefined}
           alt={alt}
           referrerPolicy="no-referrer"
           loading={loading}

@@ -67,7 +67,7 @@ import {
   Zap,
 } from "lucide-react";
 import { bridge } from "../bridge";
-import { type QuoteJumpHint } from "../utils/quoteJump";
+import { extractHttpUrlsFromText, type QuoteJumpHint } from "../utils/quoteJump";
 import type {
   ConnectionStatus,
   MessageDto,
@@ -3672,7 +3672,7 @@ export const MessageBubble = memo(function MessageBubble({
             data-no-copy="true"
             disabled={!onOpenProfile || !msg.sender_id}
             onClick={() => msg.sender_id && onOpenProfile?.(msg.sender_id)}
-            className="mb-1 block select-none text-left text-[12.5px] font-semibold leading-tight hover:underline"
+            className="msg-meta-text mb-1 block select-none text-left font-semibold leading-tight hover:underline"
             style={{ color: getSenderNameColor(msg.sender_id, resolvedSenderName) }}
             title={t("viewProfileTitle")}
           >
@@ -3701,14 +3701,28 @@ export const MessageBubble = memo(function MessageBubble({
                 if (!q) return;
                 const targetId = quotedMessage?.msg_id || q.msg_id || "";
                 const thumbHint = q.thumb_url || quoteDisplay.thumbUrl || null;
-                if (!targetId && !q.cli_msg_id && !thumbHint) return;
+                const urlHint =
+                  quotedMessage?.attachment_url ||
+                  extractHttpUrlsFromText(q.snippet)[0] ||
+                  extractHttpUrlsFromText(q.attachment_name)[0] ||
+                  extractHttpUrlsFromText(quoteDisplay.tooltipText)[0] ||
+                  null;
+                const textHint =
+                  (q.snippet || "").trim() ||
+                  (q.attachment_name || "").trim() ||
+                  (quoteDisplay.primaryText || "").trim() ||
+                  null;
+                if (!targetId && !q.cli_msg_id && !thumbHint && !urlHint && !textHint) return;
                 onJumpToMsg(targetId, {
-                  cliMsgId: q.cli_msg_id ?? null,
+                  cliMsgId: q.cli_msg_id ?? quotedMessage?.cli_msg_id ?? null,
                   thumbUrl: thumbHint,
+                  attachmentUrl: urlHint,
+                  textHint,
+                  targetTs: quotedMessage && quotedMessage.ts > 0 ? quotedMessage.ts : null,
                   replyTs: msg.ts > 0 ? msg.ts : null,
                 });
               }}
-              className="mb-1 flex w-full select-none items-center gap-2 rounded-lg border-l-2 px-2.5 py-1 text-left text-[12.5px] transition hover:opacity-85"
+              className="msg-meta-text mb-1 flex w-full select-none items-center gap-2 rounded-lg border-l-2 px-2.5 py-1 text-left transition hover:opacity-85"
               style={{
                 borderColor: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
                 background: "var(--quote-bg)",
@@ -3790,6 +3804,9 @@ export const MessageBubble = memo(function MessageBubble({
               key={`${mediaRetryKey}-${hydratedSticker?.id ?? 0}`}
               sticker={hydratedSticker}
               fallbackUrl={normalizedAttachmentUrl}
+              threadId={msg.thread_id}
+              msgId={msg.msg_id}
+              priority={true}
               size={128}
               autoPlay={true}
               maxLoops={5}
@@ -3917,10 +3934,12 @@ export const MessageBubble = memo(function MessageBubble({
               alt={msg.attachment_name || t("photoAlt")}
               referrerPolicy="no-referrer"
               onFallbackFail={() => setMediaError(true)}
+              loadingPlaceholderClassName={isDoodleImage ? "h-[140px] w-[180px]" : "h-[168px] w-[224px]"}
               className={`max-h-72 w-auto rounded-lg transition hover:brightness-95 ${
                 isDoodleImage ? "object-contain" : "rounded-xl object-cover"
               }`}
-              loading="lazy"
+              loading="eager"
+              decoding="async"
             />
             {msg.send_status === "sending" && (
               <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/30">

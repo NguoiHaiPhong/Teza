@@ -366,17 +366,17 @@ fn cached_sticker_detail(sticker_id: u64) -> Option<StickerItem> {
 pub(crate) fn sticker_suggest_timeouts(relay_enabled: bool) -> (Duration, Duration, Duration, usize) {
     if relay_enabled {
         (
-            Duration::from_secs(10),
-            Duration::from_secs(7),
-            Duration::from_secs(5),
-            3,
+            Duration::from_secs(6),
+            Duration::from_secs(4),
+            Duration::from_secs(4),
+            4,
         )
     } else {
         (
-            Duration::from_secs(7),
-            Duration::from_secs(5),
             Duration::from_secs(4),
-            4,
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            6,
         )
     }
 }
@@ -554,6 +554,21 @@ fn merge_hydrated_sticker(slot: &mut StickerItem, hydrated: StickerItem) {
     if hydrated.ext > 0 {
         slot.ext = hydrated.ext;
     }
+}
+
+pub async fn resolve_single_sticker_detail(
+    session: &Session,
+    sticker_id: u64,
+) -> Option<StickerItem> {
+    fetch_sticker_detail(session, sticker_id, "Gợi ý").await
+}
+
+pub async fn hydrate_sticker_details_batch(
+    session: &Session,
+    items: Vec<StickerItem>,
+    max_hydrate: usize,
+) -> Vec<StickerItem> {
+    hydrate_missing_sticker_details(session, items, max_hydrate).await
 }
 
 async fn hydrate_missing_sticker_details(
@@ -1420,7 +1435,10 @@ pub async fn suggest_stickers_rich(
         Some(m) if word_count >= 3 || trimmed.chars().count() > 24 => m.to_string(),
         _ => trimmed.to_string(),
     };
-    let hydrate_limit = max_items.min(24);
+    // Do NOT block the interactive suggestion response on up to 24 remote sticker_detail calls.
+    // `hydrate_limit = 0` still merges all already-cached details from memory instantaneously;
+    // missing details are hydrated asynchronously in the background or on-demand when sent.
+    let hydrate_limit = 0usize;
 
     let mut stickers: Vec<StickerItem> = Vec::new();
     let mut seen_stickers: std::collections::HashSet<u64> = std::collections::HashSet::new();
@@ -1432,7 +1450,7 @@ pub async fn suggest_stickers_rich(
     merge_unique_stickers(&mut stickers, &mut seen_stickers, primary_stks, max_items);
     merge_unique_gifs(&mut gifs, &mut seen_gifs, primary_gifs, max_gifs);
 
-    if stickers.len() < max_items.min(12) {
+    if stickers.len() < max_items.min(8) {
         if let Some(ref m) = matched_kw {
             if !m.eq_ignore_ascii_case(&effective_kw) {
                 match fetch_sticker_suggest_bundle(session, m, "Gợi ý", hydrate_limit).await {
@@ -1447,16 +1465,14 @@ pub async fn suggest_stickers_rich(
         }
     }
 
-    let search_target = max_items.min(18);
-    if stickers.len() < search_target {
+    if stickers.len() < max_items.min(8) {
         let search_kw = matched_kw.as_deref().unwrap_or(&effective_kw);
-        let remaining_hydrate = hydrate_limit.saturating_sub(stickers.len()).max(8);
         match fetch_sticker_search_result(
             session,
             search_kw,
             max_items.clamp(24, 40),
             "Gợi ý",
-            remaining_hydrate,
+            hydrate_limit,
         )
         .await
         {
@@ -1466,18 +1482,13 @@ pub async fn suggest_stickers_rich(
         }
     }
 
-    if stickers.len() < max_items.min(10) {
+    if stickers.len() < max_items.min(4) && gifs.is_empty() {
         let fallback_source = matched_kw.as_deref().unwrap_or(&effective_kw);
-        for fallback in canonical_sticker_fallback_keywords(fallback_source)
+        if let Some(fallback) = canonical_sticker_fallback_keywords(fallback_source)
             .into_iter()
-            .take(2)
+            .find(|f| !f.eq_ignore_ascii_case(&effective_kw))
         {
-            if fallback.eq_ignore_ascii_case(&effective_kw) {
-                continue;
-            }
-            let remaining_hydrate = hydrate_limit.saturating_sub(stickers.len()).max(6);
-            match fetch_sticker_suggest_bundle(session, &fallback, "Gợi ý", remaining_hydrate).await
-            {
+            match fetch_sticker_suggest_bundle(session, &fallback, "Gợi ý", hydrate_limit).await {
                 Ok((stks, gf)) => {
                     merge_unique_stickers(&mut stickers, &mut seen_stickers, stks, max_items);
                     merge_unique_gifs(&mut gifs, &mut seen_gifs, gf, max_gifs);
@@ -1485,26 +1496,6 @@ pub async fn suggest_stickers_rich(
                 Err(e) if is_expired_err(&e) => return Err(e),
                 Err(e) if stickers.is_empty() && gifs.is_empty() => return Err(e),
                 Err(_) => {}
-            }
-            if stickers.len() < max_items.min(14) {
-                match fetch_sticker_search_result(
-                    session,
-                    &fallback,
-                    max_items.clamp(24, 40),
-                    "Gợi ý",
-                    8,
-                )
-                .await
-                {
-                    Ok(extra) => {
-                        merge_unique_stickers(&mut stickers, &mut seen_stickers, extra, max_items)
-                    }
-                    Err(e) if is_expired_err(&e) => return Err(e),
-                    Err(_) => {}
-                }
-            }
-            if stickers.len() >= max_items.min(16) {
-                break;
             }
         }
     }
@@ -9225,9 +9216,9 @@ mod tests {
     fn sticker_suggest_timeouts_and_retry_policies_handle_relay_and_errors() {
         let (d_pri, d_leg, d_det, d_conc) = sticker_suggest_timeouts(false);
         let (r_pri, r_leg, r_det, r_conc) = sticker_suggest_timeouts(true);
-        assert!(r_pri > d_pri && d_pri >= Duration::from_secs(7));
-        assert!(r_leg > d_leg && d_leg >= Duration::from_secs(5));
-        assert!(r_det > d_det && d_det >= Duration::from_secs(4));
+        assert!(r_pri > d_pri && d_pri >= Duration::from_secs(4));
+        assert!(r_leg > d_leg && d_leg >= Duration::from_secs(3));
+        assert!(r_det > d_det && d_det >= Duration::from_secs(3));
         assert!(r_conc <= d_conc && r_conc >= 2);
 
         let eof_err = anyhow::anyhow!("connection reset by peer");

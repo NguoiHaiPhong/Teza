@@ -13,6 +13,9 @@ use zalo_core::session::Session;
 #[cfg(test)]
 use crate::audio::TestAudioFault;
 use crate::audio::{AudioDeviceSelection, AudioMediaConfig, AudioMediaSession, AudioTelemetry};
+use crate::recorder::{
+    CallAudioChunk, CallAudioTap, CallRecorder, CallRecordingFinished, CallRecordingSnapshot,
+};
 use crate::error::{CallError, CallResult};
 use crate::media_hook::{AuxiliaryMediaHook, AuxiliaryMediaSession, MediaTransportContext};
 use crate::signaling::{
@@ -1628,6 +1631,9 @@ pub struct CallEngine {
     sm: Arc<Mutex<CallStateMachine>>,
     zrtp: Arc<Mutex<Option<(i64, ZrtpRelaySession)>>>,
     media: Arc<Mutex<Option<(i64, AudioMediaSession)>>>,
+    recorder: Arc<Mutex<Option<(i64, CallRecorder)>>>,
+    last_finished_recording: Arc<Mutex<Option<(i64, CallRecordingFinished)>>>,
+    caption_tap: Arc<Mutex<Option<(i64, CallAudioTap)>>>,
     aux_media_hook: Option<Arc<dyn AuxiliaryMediaHook>>,
     aux_media: AuxMediaSlot,
     events_tx: broadcast::Sender<CallEvent>,
@@ -1666,6 +1672,9 @@ impl CallEngine {
             sm: Arc::new(Mutex::new(CallStateMachine::new(uid_str, uid_u32))),
             zrtp: Arc::new(Mutex::new(None)),
             media: Arc::new(Mutex::new(None)),
+            recorder: Arc::new(Mutex::new(None)),
+            last_finished_recording: Arc::new(Mutex::new(None)),
+            caption_tap: Arc::new(Mutex::new(None)),
             aux_media_hook: None,
             aux_media: Arc::new(Mutex::new(None)),
             events_tx,
@@ -1757,7 +1766,176 @@ impl CallEngine {
         }]);
     }
 
+    async fn finalize_recorder_if_any(&self, only_call_id: Option<i64>) -> Option<(i64, CallRecordingFinished)> {
+        if let Some((_, ref media)) = *self.media.lock().await {
+            media.set_recorder_tap(None);
+        }
+        let taken = {
+            let mut g = self.recorder.lock().await;
+            match only_call_id {
+                Some(cid) => {
+                    if g.as_ref().is_some_and(|(rcid, _)| *rcid == cid) {
+                        g.take()
+                    } else {
+                        None
+                    }
+                }
+                None => g.take(),
+            }
+        };
+        let (cid, rec) = taken?;
+        match tokio::task::spawn_blocking(move || rec.stop()).await {
+            Ok(Ok(summary)) => {
+                *self.last_finished_recording.lock().await = Some((cid, summary.clone()));
+                Some((cid, summary))
+            }
+            Ok(Err(err)) => {
+                eprintln!("[teza-call][recorder] finalize failed for call_id={cid}: {err}");
+                None
+            }
+            Err(err) => {
+                eprintln!("[teza-call][recorder] join failed for call_id={cid}: {err}");
+                None
+            }
+        }
+    }
+
+    pub async fn start_recording(&self, path: std::path::PathBuf) -> CallResult<CallRecordingSnapshot> {
+        let active_call_id = {
+            let sm_g = self.sm.lock().await;
+            sm_g.active().and_then(|st| {
+                (st.phase == CallPhase::Connected).then_some(st.call_id)
+            })
+        };
+        let call_id = active_call_id.ok_or_else(|| {
+            CallError::InvalidState("Chỉ có thể ghi âm khi cuộc gọi đã kết nối.".to_string())
+        })?;
+
+        {
+            let g = self.recorder.lock().await;
+            if let Some((rcid, rec)) = g.as_ref() {
+                if *rcid == call_id {
+                    return Ok(CallRecordingSnapshot {
+                        active: true,
+                        call_id: Some(call_id),
+                        started_at_ms: rec.started_at_ms(),
+                        elapsed_ms: rec.elapsed_ms(),
+                        path: Some(rec.path().to_path_buf()),
+                    });
+                }
+            }
+        }
+
+        let _ = self.finalize_recorder_if_any(None).await;
+        let rec = tokio::task::spawn_blocking(move || CallRecorder::start(path))
+            .await
+            .map_err(|e| CallError::Audio(format!("Lỗi khởi tạo tác vụ ghi âm: {e}")))??;
+        let tap = rec.tap();
+        let snap = CallRecordingSnapshot {
+            active: true,
+            call_id: Some(call_id),
+            started_at_ms: rec.started_at_ms(),
+            elapsed_ms: 0,
+            path: Some(rec.path().to_path_buf()),
+        };
+        *self.recorder.lock().await = Some((call_id, rec));
+        if let Some((mcid, ref media)) = *self.media.lock().await {
+            if mcid == call_id {
+                media.set_recorder_tap(Some(tap));
+            }
+        }
+        Ok(snap)
+    }
+
+    pub async fn stop_recording(&self) -> Option<(i64, CallRecordingFinished)> {
+        if let Some(res) = self.finalize_recorder_if_any(None).await {
+            let _ = self.last_finished_recording.lock().await.take();
+            return Some(res);
+        }
+        self.last_finished_recording.lock().await.take()
+    }
+
+    pub async fn take_last_finished_recording(&self) -> Option<(i64, CallRecordingFinished)> {
+        self.last_finished_recording.lock().await.take()
+    }
+
+    pub async fn recording_snapshot(&self) -> CallRecordingSnapshot {
+        let g = self.recorder.lock().await;
+        if let Some((cid, rec)) = g.as_ref() {
+            CallRecordingSnapshot {
+                active: true,
+                call_id: Some(*cid),
+                started_at_ms: rec.started_at_ms(),
+                elapsed_ms: rec.elapsed_ms(),
+                path: Some(rec.path().to_path_buf()),
+            }
+        } else {
+            CallRecordingSnapshot {
+                active: false,
+                call_id: None,
+                started_at_ms: 0,
+                elapsed_ms: 0,
+                path: None,
+            }
+        }
+    }
+
+    pub async fn attach_caption_tap(
+        &self,
+        capacity: usize,
+    ) -> CallResult<(i64, std::sync::mpsc::Receiver<CallAudioChunk>)> {
+        let active_call_id = {
+            let sm_g = self.sm.lock().await;
+            sm_g.active()
+                .and_then(|st| (st.phase == CallPhase::Connected).then_some(st.call_id))
+        };
+        let call_id = active_call_id.ok_or_else(|| {
+            CallError::InvalidState(
+                "Chỉ có thể bật phụ đề trực tiếp khi cuộc gọi đã kết nối.".to_string(),
+            )
+        })?;
+        self.detach_caption_tap_inner(None).await;
+        let (tap, rx) = CallAudioTap::channel(capacity);
+        *self.caption_tap.lock().await = Some((call_id, tap.clone()));
+        if let Some((mcid, ref media)) = *self.media.lock().await {
+            if mcid == call_id {
+                media.set_caption_tap(Some(tap));
+            }
+        }
+        Ok((call_id, rx))
+    }
+
+    pub async fn detach_caption_tap(&self) {
+        self.detach_caption_tap_inner(None).await;
+    }
+
+    async fn detach_caption_tap_inner(&self, only_call_id: Option<i64>) {
+        if let Some((mcid, ref media)) = *self.media.lock().await {
+            if only_call_id.is_none_or(|cid| mcid == cid) {
+                media.set_caption_tap(None);
+            }
+        }
+        let old = {
+            let mut g = self.caption_tap.lock().await;
+            match only_call_id {
+                Some(cid) => {
+                    if g.as_ref().is_some_and(|(tcid, _)| *tcid == cid) {
+                        g.take()
+                    } else {
+                        None
+                    }
+                }
+                None => g.take(),
+            }
+        };
+        if let Some((_, tap)) = old {
+            tap.stop();
+        }
+    }
+
     async fn stop_media_and_zrtp(&self) {
+        self.detach_caption_tap_inner(None).await;
+        let _ = self.finalize_recorder_if_any(None).await;
         let old_media = self.media.lock().await.take();
         if let Some((_, m)) = old_media {
             stop_audio_session_blocking(m).await;
@@ -1773,6 +1951,8 @@ impl CallEngine {
     }
 
     async fn stop_media_and_zrtp_for_call(&self, call_id: i64) {
+        self.detach_caption_tap_inner(Some(call_id)).await;
+        let _ = self.finalize_recorder_if_any(Some(call_id)).await;
         let old_media = {
             let mut g = self.media.lock().await;
             if g.as_ref().is_some_and(|(cid, _)| *cid == call_id) {
@@ -2330,6 +2510,16 @@ impl CallEngine {
                         return;
                     };
                     session.set_mic_muted(cur_mic_muted);
+                    if let Some((rcid, ref rec)) = *self.recorder.lock().await {
+                        if rcid == call_id {
+                            session.set_recorder_tap(Some(rec.tap()));
+                        }
+                    }
+                    if let Some((ccid, ref tap)) = *self.caption_tap.lock().await {
+                        if ccid == call_id {
+                            session.set_caption_tap(Some(tap.clone()));
+                        }
+                    }
                     if let Some(ref aux) = aux_session {
                         aux.set_cam_enabled(cur_cam_enabled);
                     }

@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Pause, Play } from "lucide-react";
+import { Check, Copy, Download, FileText, Loader2, Pause, Play } from "lucide-react";
+import { bridge, isTauri } from "../bridge";
 import { isRemoteMediaUrl, normalizeMediaRequestUrl, useResolvedMediaUrl } from "../utils/mediaCache";
+import { decodeAudioUrlToPcm16Base64 } from "../utils/sttAudio";
 import { formatMediaDuration } from "../utils/videoMeta";
 
 interface Props {
@@ -69,8 +71,89 @@ export function VoiceWaveformPlayer({
     durationMs && durationMs > 0 ? durationMs / 1000 : 0,
   );
   const [speedIdx, setSpeedIdx] = useState(0);
+  const [transcript, setTranscript] = useState<string | null>(null);
+  const [transcriptOpen, setTranscriptOpen] = useState(true);
+  const [transcribing, setTranscribing] = useState(false);
+  const [downloadingStt, setDownloadingStt] = useState(false);
+  const [transcriptError, setTranscriptError] = useState<string | null>(null);
+  const [copiedTranscript, setCopiedTranscript] = useState(false);
   const bars = useMemo(() => buildDeterministicBars(`${msgId}:${normalizedSrc}`), [msgId, normalizedSrc]);
   const speed = SPEED_OPTIONS[speedIdx];
+
+  useEffect(() => {
+    setTranscript(null);
+    setTranscriptError(null);
+    setTranscriptOpen(true);
+    if (!isTauri() || !threadId || !msgId) return;
+    let active = true;
+    void bridge
+      .sttGetCachedVoiceTranscript(threadId, msgId)
+      .then((cached) => {
+        if (active && cached?.text) {
+          setTranscript(cached.text);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [threadId, msgId]);
+
+  const runTranscribe = async () => {
+    if (!resolvedSrc || transcribing) return;
+    if (transcript) {
+      setTranscriptOpen((v) => !v);
+      return;
+    }
+    setTranscribing(true);
+    setTranscriptError(null);
+    try {
+      const decoded = await decodeAudioUrlToPcm16Base64(resolvedSrc);
+      const res = await bridge.sttTranscribePcm({
+        pcmI16B64: decoded.pcmI16B64,
+        sampleRate: decoded.sampleRate,
+        threadId,
+        msgId,
+      });
+      const text = res.text.trim();
+      setTranscript(text || "(Không nghe rõ lời thoại trong tin nhắn này)");
+      setTranscriptOpen(true);
+    } catch (err) {
+      setTranscriptError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const handleDownloadAndTranscribe = async () => {
+    if (downloadingStt) return;
+    setDownloadingStt(true);
+    setTranscriptError(null);
+    try {
+      await bridge.sttDownloadPack();
+      setDownloadingStt(false);
+      await runTranscribe();
+    } catch (err) {
+      setTranscriptError(err instanceof Error ? err.message : String(err));
+      setDownloadingStt(false);
+    }
+  };
+
+  const handleCopyTranscript = async () => {
+    if (!transcript) return;
+    try {
+      await navigator.clipboard.writeText(transcript);
+      setCopiedTranscript(true);
+      window.setTimeout(() => setCopiedTranscript(false), 1500);
+    } catch {}
+  };
+
+  const needsSttSetup = Boolean(
+    transcriptError &&
+      (transcriptError.includes("tinyasr") ||
+        transcriptError.includes("Chưa tải gói ngôn ngữ") ||
+        transcriptError.includes("Silero VAD")),
+  );
 
   useEffect(() => {
     if (failed) {
@@ -159,12 +242,13 @@ export function VoiceWaveformPlayer({
 
   return (
     <div
-      className="mb-1 flex min-w-[215px] max-w-[300px] items-center gap-2.5 rounded-xl px-2.5 py-2"
+      className="mb-1 flex min-w-[220px] max-w-[320px] flex-col gap-1.5 rounded-xl px-2.5 py-2"
       style={{
         background: isOutgoing ? "rgba(255,255,255,0.12)" : "var(--card-bg)",
       }}
       onClick={(e) => e.stopPropagation()}
     >
+      <div className="flex items-center gap-2.5">
       {resolvedSrc && (
         <audio
           ref={audioRef}
@@ -269,21 +353,99 @@ export function VoiceWaveformPlayer({
           })}
         </div>
 
-        <div className="flex items-center justify-between text-[11px] tabular-nums opacity-80">
+        <div className="flex items-center justify-between gap-1 text-[11px] tabular-nums opacity-80">
           <span>{displayTime}</span>
-          <button
-            type="button"
-            title={speedTitle}
-            onClick={() => setSpeedIdx((prev) => (prev + 1) % SPEED_OPTIONS.length)}
-            className="rounded px-1.5 py-0.5 text-[10.5px] font-semibold transition hover:opacity-100"
-            style={{
-              background: isOutgoing ? "rgba(255,255,255,0.18)" : "var(--chip-bg)",
-            }}
-          >
-            {speed}x
-          </button>
+          <div className="flex items-center gap-1">
+            {isTauri() && resolvedSrc && (
+              <button
+                type="button"
+                disabled={transcribing || downloadingStt}
+                title={
+                  transcript
+                    ? transcriptOpen
+                      ? "Ẩn nội dung chép lời"
+                      : "Hiện nội dung chép lời"
+                    : "Chuyển tin nhắn thoại thành chữ (TinyASR)"
+                }
+                onClick={() => void runTranscribe()}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-semibold transition hover:opacity-100 disabled:opacity-50"
+                style={{
+                  background: isOutgoing ? "rgba(255,255,255,0.18)" : "var(--chip-bg)",
+                }}
+              >
+                {transcribing ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <FileText className="h-3 w-3" />
+                )}
+                <span>{transcribing ? "Đang chép..." : transcript ? (transcriptOpen ? "Ẩn chữ" : "Xem chữ") : "Chép lời"}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              title={speedTitle}
+              onClick={() => setSpeedIdx((prev) => (prev + 1) % SPEED_OPTIONS.length)}
+              className="rounded px-1.5 py-0.5 text-[10.5px] font-semibold transition hover:opacity-100"
+              style={{
+                background: isOutgoing ? "rgba(255,255,255,0.18)" : "var(--chip-bg)",
+              }}
+            >
+              {speed}x
+            </button>
+          </div>
         </div>
       </div>
+      </div>
+
+      {transcriptError && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-[11px]"
+          style={{
+            background: isOutgoing ? "rgba(0,0,0,0.22)" : "rgba(239, 68, 68, 0.1)",
+            color: isOutgoing ? "#fecaca" : "#f87171",
+          }}
+        >
+          <span className="min-w-0 flex-1 leading-snug">{transcriptError}</span>
+          {needsSttSetup && (
+            <button
+              type="button"
+              disabled={downloadingStt}
+              onClick={() => void handleDownloadAndTranscribe()}
+              className="inline-flex shrink-0 items-center gap-1 rounded px-2 py-0.5 text-[10.5px] font-semibold"
+              style={{
+                background: isOutgoing ? "rgba(255,255,255,0.22)" : "var(--accent)",
+                color: isOutgoing ? "#fff" : "var(--text-on-accent-strong)",
+              }}
+            >
+              {downloadingStt ? <Loader2 className="h-3 w-3 animate-spin" /> : <Download className="h-3 w-3" />}
+              <span>{downloadingStt ? "Đang tải..." : "Tải gói STT"}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {transcript && transcriptOpen && (
+        <div
+          className="rounded-lg px-2 py-1.5 text-xs leading-relaxed"
+          style={{
+            background: isOutgoing ? "rgba(0,0,0,0.18)" : "var(--bg-surface)",
+            color: isOutgoing ? "#ffffff" : "var(--text-primary)",
+          }}
+        >
+          <div className="mb-0.5 flex items-center justify-between gap-2 text-[10px] opacity-75">
+            <span>Chép lời</span>
+            <button
+              type="button"
+              onClick={() => void handleCopyTranscript()}
+              className="inline-flex items-center gap-0.5 hover:opacity-100"
+            >
+              {copiedTranscript ? <Check className="h-2.5 w-2.5" /> : <Copy className="h-2.5 w-2.5" />}
+              <span>{copiedTranscript ? "Đã chép" : "Chép"}</span>
+            </button>
+          </div>
+          <div className="whitespace-pre-wrap break-words">{transcript}</div>
+        </div>
+      )}
     </div>
   );
 }

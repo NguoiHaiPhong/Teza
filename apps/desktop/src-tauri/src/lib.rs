@@ -1,6 +1,8 @@
 mod adb_sync;
 mod autostart;
 mod call;
+mod call_captions;
+mod call_recordings;
 mod capture_overlay;
 mod clipboard;
 mod commands;
@@ -22,6 +24,7 @@ mod runtime;
 mod scheduler;
 mod screen_shake;
 mod screenshot;
+mod stt;
 mod taskbar_badge;
 mod tts;
 mod webapp_accounts;
@@ -195,6 +198,8 @@ pub fn run() {
     };
     let internet_p2p = Arc::new(internet_p2p::InternetP2pManager::new(&paths.root));
     let tts_mgr = Arc::new(tts::TtsManager::new(paths.root.clone()));
+    let stt_mgr = Arc::new(stt::SttManager::new(paths.root.clone()));
+    let call_captions_mgr = Arc::new(call_captions::CallCaptionsManager::new(paths.root.clone()));
     let state = AppState {
         paths,
         account,
@@ -210,6 +215,8 @@ pub fn run() {
         media_viewer: media_viewer::MediaViewerController::new(),
         local_ocr: Arc::new(local_ocr::LocalOcrManager::new()),
         tts: tts_mgr,
+        stt: stt_mgr,
+        call_captions: call_captions_mgr,
         webapp_op_lock: Arc::new(Mutex::new(())),
         webapp_epoch: Arc::new(AtomicU64::new(0)),
         webapp_base_urls: Arc::new(Mutex::new(HashMap::new())),
@@ -438,6 +445,22 @@ pub fn run() {
             commands::call::call_set_camera,
             commands::call::call_push_video_frame,
             commands::call::call_request_video_keyframe,
+            commands::call::call_recording_get_state,
+            commands::call::call_recording_start,
+            commands::call::call_recording_stop,
+            commands::call::call_recording_get_prefs,
+            commands::call::call_recording_set_prefs,
+            commands::call::call_recordings_list,
+            commands::call::call_recording_delete,
+            commands::call::call_recording_read_audio,
+            commands::call::call_recording_open_folder,
+            commands::call::call_recording_transcribe,
+            commands::call::call_recording_summarize,
+            commands::call::call_caption_get_state,
+            commands::call::call_caption_start,
+            commands::call::call_caption_stop,
+            commands::call::call_caption_update,
+            commands::call::call_caption_summarize,
             commands::settings::notify_show_popup,
             commands::settings::notify_get_current,
             commands::settings::notify_dismiss,
@@ -605,6 +628,20 @@ pub fn run() {
             commands::tts::tts_test_server,
             commands::tts::tts_speak_stream,
             commands::tts::tts_cancel_speak,
+            commands::stt::stt_get_config,
+            commands::stt::stt_update_config,
+            commands::stt::stt_get_status,
+            commands::stt::stt_download_pack,
+            commands::stt::stt_cancel_download,
+            commands::stt::stt_delete_runtime,
+            commands::stt::stt_delete_language_pack,
+            commands::stt::stt_pick_local_dir,
+            commands::stt::stt_stream_start,
+            commands::stt::stt_stream_push,
+            commands::stt::stt_stream_finish,
+            commands::stt::stt_stream_cancel,
+            commands::stt::stt_transcribe_pcm,
+            commands::stt::stt_get_cached_voice_transcript,
             commands::chat::schedule_list,
             commands::chat::schedule_create,
             commands::chat::schedule_create_batch,
@@ -803,6 +840,42 @@ pub fn run() {
                             })
                             .await;
                     }
+
+                    // Smart Idle Prefetch for TinyASR STT (Vietnamese + English):
+                    // Runs sequentially after TTS prefetch so they never compete for bandwidth.
+                    let Some(st_stt) = app_tts.try_state::<AppState>() else {
+                        return;
+                    };
+                    let stt_cfg = st_stt.stt.get_config().await;
+                    let stt_all_installed = st_stt.stt.are_prefetch_packs_installed(&stt_cfg);
+                    let stt_net = zalo_core::network_health::global_network_health().snapshot();
+                    let stt_in_call = st_stt
+                        .call_mgr
+                        .get_state(true, false, &st_stt.store)
+                        .await
+                        .phase
+                        != teza_call::CallPhase::Idle;
+                    let stt_dir = st_stt.stt.managed_dir();
+                    let stt_eligible = stt::evaluate_stt_prefetch_eligibility(
+                        &stt::SttPrefetchEligibilityInput {
+                            config: &stt_cfg,
+                            all_prefetch_installed: stt_all_installed,
+                            network: &stt_net,
+                            metered_network: tts::is_metered_network(),
+                            in_active_call: stt_in_call,
+                            disk_free_bytes: tts::disk_free_bytes(&stt_dir),
+                        },
+                    );
+                    if stt_eligible.is_ok() {
+                        let relay_cfg = st_stt.relay_cfg.lock().await.clone();
+                        let app_emit = app_tts.clone();
+                        let _ = st_stt
+                            .stt
+                            .prefetch_default_packs(&relay_cfg, move |progress| {
+                                let _ = app_emit.emit("teza://stt-download-progress", &progress);
+                            })
+                            .await;
+                    }
                 });
             }
             {
@@ -814,6 +887,7 @@ pub fn run() {
                         interval.tick().await;
                         if let Some(st) = app_tts_sweep.try_state::<AppState>() {
                             st.tts.sweep_idle_worker().await;
+                            st.stt.sweep_idle_worker().await;
                         }
                     }
                 });

@@ -105,6 +105,7 @@ pub(crate) fn should_trigger_gdrive_rehydration(
         .downcast_ref::<MediaDownloadError>()
         .is_some_and(|dl| {
             dl.is_cdn_expired()
+                || dl.is_unreachable_host()
                 || matches!(dl, MediaDownloadError::HttpStatus { status } if *status == 403 || *status == 404 || *status == 410)
         });
     is_cdn_expired_or_gone || obj.local_state == MEDIA_LOCAL_STATE_MISSING
@@ -1215,11 +1216,80 @@ pub(crate) async fn lookup_cloud_candidate(
     kind: &str,
     msg_ref: Option<(&str, &str)>,
 ) -> Option<CloudLookupResult> {
+    lookup_cloud_candidate_with_reader(None, store, url, kind, msg_ref).await
+}
+
+pub(crate) async fn lookup_cloud_candidate_with_reader(
+    store_reader: Option<&Arc<zalo_core::store::MessageStoreReader>>,
+    store: &Arc<Mutex<MessageStore>>,
+    url: &str,
+    kind: &str,
+    msg_ref: Option<(&str, &str)>,
+) -> Option<CloudLookupResult> {
     let variant = if kind.eq_ignore_ascii_case("thumb") {
         "thumb"
     } else {
         "primary"
     };
+    if let Some(reader) = store_reader {
+        let reader_c = Arc::clone(reader);
+        let url_owned = url.to_string();
+        let variant_owned = variant.to_string();
+        let msg_ref_owned = msg_ref.map(|(t, m)| (t.to_string(), m.to_string()));
+        return tokio::task::spawn_blocking(move || {
+            if let Some((ref tid, ref mid)) = msg_ref_owned {
+                if let Ok(Some(obj)) = reader_c.lookup_media_by_msg(tid, mid, &variant_owned) {
+                    if obj
+                        .cloud_file_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        let mm = reader_c
+                            .get_message_media_record(tid, mid, &variant_owned)
+                            .ok()
+                            .flatten();
+                        let original_name = mm.as_ref().and_then(|r| r.original_name.clone());
+                        let cdn_expired = mm
+                            .as_ref()
+                            .is_some_and(|r| r.cdn_status == MEDIA_CDN_STATUS_EXPIRED);
+                        return Some(CloudLookupResult {
+                            obj,
+                            original_name,
+                            cdn_expired,
+                        });
+                    }
+                }
+            }
+            if !url_owned.trim().is_empty() {
+                let url_hash = MediaVault::sha256_url(&url_owned);
+                if let Ok(Some(obj)) = reader_c.lookup_media_by_url_hash(&url_hash) {
+                    if obj
+                        .cloud_file_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        let mm = reader_c
+                            .get_message_media_record("__url__", &url_hash, &variant_owned)
+                            .ok()
+                            .flatten();
+                        let original_name = mm.as_ref().and_then(|r| r.original_name.clone());
+                        let cdn_expired = mm
+                            .as_ref()
+                            .is_some_and(|r| r.cdn_status == MEDIA_CDN_STATUS_EXPIRED);
+                        return Some(CloudLookupResult {
+                            obj,
+                            original_name,
+                            cdn_expired,
+                        });
+                    }
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+    }
     let guard = store.lock().await;
     if let Some((tid, mid)) = msg_ref {
         if let Ok(Some(obj)) = guard.lookup_media_by_msg(tid, mid, variant) {
@@ -1622,8 +1692,29 @@ where
     if !is_matching_account_epoch_opt(app, expected_epoch) {
         return Err(anyhow::anyhow!("Phiên tài khoản đã thay đổi"));
     }
+    let store_reader_opt: Option<Arc<zalo_core::store::MessageStoreReader>> =
+        if let Some(st) = app.and_then(|a| a.try_state::<AppState>()) {
+            Some(st.store_reader.read().await.clone())
+        } else {
+            None
+        };
 
-    if let Some(candidate) = lookup_cloud_candidate(store, url, kind, msg_ref).await {
+    // Fast path: if the media blob is already cached locally on disk, return immediately
+    // via the lock-free RAM cache / WAL reader pool without touching the writer mutex or GDrive.
+    if let Ok(Some(hit)) = vault
+        .try_hit_cache_fast(store_reader_opt.as_ref(), store, url, kind, msg_ref)
+        .await
+    {
+        if !is_matching_account_epoch_opt(app, expected_epoch) {
+            return Err(anyhow::anyhow!("Phiên tài khoản đã thay đổi"));
+        }
+        return Ok(hit);
+    }
+
+    if let Some(candidate) =
+        lookup_cloud_candidate_with_reader(store_reader_opt.as_ref(), store, url, kind, msg_ref)
+            .await
+    {
         if !is_matching_account_epoch_opt(app, expected_epoch) {
             return Err(anyhow::anyhow!("Phiên tài khoản đã thay đổi"));
         }
@@ -1651,9 +1742,10 @@ where
         return Err(anyhow::anyhow!("Phiên tài khoản đã thay đổi"));
     }
     match vault
-        .ensure_cached_url_routed(
+        .ensure_cached_url_routed_with_reader(
             session,
             store,
+            store_reader_opt.as_ref(),
             url,
             kind,
             msg_ref,
@@ -1677,7 +1769,14 @@ where
             if !is_matching_account_epoch_opt(app, expected_epoch) {
                 return Err(anyhow::anyhow!("Phiên tài khoản đã thay đổi"));
             }
-            let candidate = lookup_cloud_candidate(store, url, kind, msg_ref).await;
+            let candidate = lookup_cloud_candidate_with_reader(
+                store_reader_opt.as_ref(),
+                store,
+                url,
+                kind,
+                msg_ref,
+            )
+            .await;
             if !is_matching_account_epoch_opt(app, expected_epoch) {
                 return Err(anyhow::anyhow!("Phiên tài khoản đã thay đổi"));
             }

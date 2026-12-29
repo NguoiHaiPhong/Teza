@@ -5620,8 +5620,9 @@ pub(crate) fn classify_media_protocol_priority(
     kind: &str,
     tid: Option<&str>,
     active_tid: Option<&str>,
+    is_sticker: bool,
 ) -> zalo_core::media_vault::DownloadPriority {
-    if urgent {
+    if urgent || is_sticker {
         return zalo_core::media_vault::DownloadPriority::Urgent;
     }
     let matches_active = match (tid, active_tid) {
@@ -5837,6 +5838,7 @@ pub(crate) fn map_media_protocol_error(err: &anyhow::Error) -> u16 {
             MediaDownloadError::UntrustedUrl { .. } => 403,
             MediaDownloadError::CdnExpired { .. } => 404,
             MediaDownloadError::SizeLimitExceeded { .. } => 413,
+            MediaDownloadError::UnreachableHost { .. } => 504,
             MediaDownloadError::HttpStatus { status } if *status == 404 || *status == 410 => 404,
             MediaDownloadError::HttpStatus { .. } => 502,
         };
@@ -6429,18 +6431,20 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
             responder.respond(build_account_changed_resp());
             return;
         }
+        let is_sticker = zalo_core::media_vault::MediaVault::is_sticker_asset_url(&remote_url);
         let msg_ref = match (tid.as_deref(), mid.as_deref()) {
-            (Some(t), Some(m))
-                if !zalo_core::media_vault::MediaVault::is_sticker_asset_url(&remote_url) =>
-            {
-                Some((t, m))
-            }
+            (Some(t), Some(m)) if !is_sticker => Some((t, m)),
             _ => None,
         };
 
         let active_tid = vault.active_thread();
-        let priority =
-            classify_media_protocol_priority(urgent, &kind, tid.as_deref(), active_tid.as_deref());
+        let priority = classify_media_protocol_priority(
+            urgent,
+            &kind,
+            tid.as_deref(),
+            active_tid.as_deref(),
+            is_sticker,
+        );
 
         let obj = match resolve_media_with_tier2_gdrive_priority(
             Some(&app_handle),
@@ -6496,6 +6500,7 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
                     415 => "Unsupported Media Type",
                     403 => "Forbidden",
                     404 => "Media Not Found",
+                    504 => "Gateway Timeout",
                     _ => "Upstream Media Error",
                 };
                 responder.respond(build_media_error_response(
@@ -6528,23 +6533,31 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
             return;
         }
 
-        let (orig_name, img_ctx_owned) = if let Some((t, m)) = msg_ref {
-            let store = store_arc.lock().await;
-            if !is_same_epoch() {
-                drop(store);
-                responder.respond(build_account_changed_resp());
-                return;
+        let orig_name = if kind == "file" {
+            if let Some((t, m)) = msg_ref {
+                if let Some(st) = app_handle.try_state::<AppState>() {
+                    let reader = st.store_reader.read().await.clone();
+                    let t_s = t.to_string();
+                    let m_s = m.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        reader
+                            .get_message_media_record(&t_s, &m_s, "primary")
+                            .ok()
+                            .flatten()
+                            .and_then(|rec| rec.original_name)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-            let from_msg = store
-                .get_message_media_record(t, m, "primary")
-                .ok()
-                .flatten()
-                .and_then(|rec| rec.original_name)
-                .filter(|s| !s.trim().is_empty());
-            let img_ctx = store.get_image_download_context(t, m).ok();
-            (from_msg, img_ctx)
         } else {
-            (None, None)
+            None
         };
         let head_probe = if obj.size_bytes > 0
             && file_dialog::extension_from_mime(&effective_mime).is_none()
@@ -6553,32 +6566,14 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
         } else {
             Vec::new()
         };
-        let (resolved_name, _resolved_ext) = if let Some(ref img_ctx) = img_ctx_owned {
-            let naming_ctx = file_dialog::ImageDownloadNamingContext {
-                thread_title: img_ctx.thread_title.as_deref(),
-                msg_attachment_name: img_ctx.msg_attachment_name.as_deref(),
-                ts_ms: img_ctx.msg_ts_ms.or_else(|| Some(chrono_now_ms())),
-                same_second_index: img_ctx.same_second_index,
-            };
-            file_dialog::resolve_image_download_filename_and_ext(
-                orig_name.as_deref().unwrap_or(&kind),
-                orig_name.as_deref(),
-                &remote_url,
-                &remote_url,
-                &effective_mime,
-                &head_probe,
-                &naming_ctx,
-            )
-        } else {
-            file_dialog::resolve_download_filename_and_ext(
-                orig_name.as_deref().unwrap_or(&kind),
-                orig_name.as_deref(),
-                &remote_url,
-                &remote_url,
-                &effective_mime,
-                &head_probe,
-            )
-        };
+        let (resolved_name, _resolved_ext) = file_dialog::resolve_download_filename_and_ext(
+            orig_name.as_deref().unwrap_or(&kind),
+            orig_name.as_deref(),
+            &remote_url,
+            &remote_url,
+            &effective_mime,
+            &head_probe,
+        );
         let content_disposition = file_dialog::build_inline_content_disposition(&resolved_name);
 
         let total = obj.size_bytes;
@@ -7563,6 +7558,31 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'demo.mp4':
                 .get("cache-control")
                 .and_then(|v| v.to_str().ok()),
             Some("no-store")
+        );
+
+        assert_eq!(
+            classify_media_protocol_priority(false, "image", None, Some("t1"), true),
+            zalo_core::media_vault::DownloadPriority::Urgent
+        );
+        assert_eq!(
+            classify_media_protocol_priority(false, "image", Some("t1"), Some("t1"), false),
+            zalo_core::media_vault::DownloadPriority::ActiveThread
+        );
+        assert_eq!(
+            classify_media_protocol_priority(false, "thumb", Some("t1"), Some("t1"), false),
+            zalo_core::media_vault::DownloadPriority::Urgent
+        );
+        assert_eq!(
+            classify_media_protocol_priority(false, "image", Some("t2"), Some("t1"), false),
+            zalo_core::media_vault::DownloadPriority::Normal
+        );
+        assert_eq!(
+            map_media_protocol_error(&anyhow::Error::new(
+                zalo_core::session::MediaDownloadError::UnreachableHost {
+                    host: "f20-zpg.zdn.vn".to_string(),
+                }
+            )),
+            504
         );
 
         #[cfg(target_os = "windows")]

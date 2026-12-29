@@ -493,8 +493,14 @@ import type {
   AppUpdateInfo,
   BatchSaveFileItemInput,
   BuiltInRailFolderId,
+  CallCaptionLineDto,
+  CallCaptionStateDto,
+  CallCaptionTranslatedDto,
+  CallCaptionUpdateDto,
   CallDevicesDto,
   CallEventEnvelopeDto,
+  CallRecordingEntryDto,
+  CallRecordingStateDto,
   CallSnapshotDto,
   CallStateDto,
   CallTelemetryDto,
@@ -763,6 +769,9 @@ const UserProfileModal = lazy(() =>
 );
 const VideoCallOverlay = lazy(() =>
   import("./components/VideoCallOverlay").then((m) => ({ default: m.VideoCallOverlay })),
+);
+const CallCaptionsOverlay = lazy(() =>
+  import("./components/CallCaptionsOverlay").then((m) => ({ default: m.CallCaptionsOverlay })),
 );
 import {
   getMissingSensitivePermissions,
@@ -1187,7 +1196,7 @@ export default function App({
   const [dragHover, setDragHover] = useState(false);
   const [fontSize, setFontSize] = useState<FontSizeScale>(() => {
     const raw = localStorage.getItem("litechat.fontSize");
-    return raw === "sm" || raw === "lg" ? raw : "md";
+    return raw === "sm" || raw === "lg" || raw === "xl" ? raw : "md";
   });
   const [density, setDensity] = useState<DensityMode>(() =>
     localStorage.getItem("litechat.density") === "compact" ? "compact" : "comfortable",
@@ -1450,6 +1459,26 @@ export default function App({
   const [callMuteBusy, setCallMuteBusy] = useState(false);
   const [callCameraBusy, setCallCameraBusy] = useState(false);
   const [callHangupBusy, setCallHangupBusy] = useState(false);
+  const [callRecordingActive, setCallRecordingActive] = useState(false);
+  const [callRecordingBusy, setCallRecordingBusy] = useState(false);
+  const [callCaptionState, setCallCaptionState] = useState<CallCaptionStateDto>({
+    active: false,
+    call_id: null,
+    mode: "both",
+    language: "vi",
+    translate_enabled: false,
+    translate_target: "vi",
+    error: null,
+  });
+  const [callCaptionBusy, setCallCaptionBusy] = useState(false);
+  const [callCaptionsPanelOpen, setCallCaptionsPanelOpen] = useState(false);
+  const [callCaptionLines, setCallCaptionLines] = useState<CallCaptionLineDto[]>([]);
+  const [callCaptionPartials, setCallCaptionPartials] = useState<
+    Record<string, CallCaptionLineDto>
+  >({});
+  const [callCaptionPartnerName, setCallCaptionPartnerName] = useState("");
+  const [callCaptionError, setCallCaptionError] = useState<string | null>(null);
+  const callCaptionCallIdRef = useRef<number | null>(null);
   const [videoSystemPipActive, setVideoSystemPipActive] = useState(false);
   const endedCallIdsRef = useRef<Set<number>>(new Set());
   const [activeCallDevicesOpen, setActiveCallDevicesOpen] = useState(false);
@@ -1632,7 +1661,12 @@ export default function App({
   const savedThreadScrollRef = useRef<
     Map<string, { atBottom: boolean; distFromBottom: number }>
   >(new Map());
-  const pendingJumpRef = useRef<{ threadId: string; msgId: string; ts?: number } | null>(null);
+  const pendingJumpRef = useRef<{
+    threadId: string;
+    msgId: string;
+    ts?: number;
+    hint?: QuoteJumpHint;
+  } | null>(null);
   const bootedRef = useRef(false);
   const bootstrappedAuthRef = useRef(false);
   const bootstrappedMoreThreadsRef = useRef(false);
@@ -2114,7 +2148,7 @@ export default function App({
         if (isThemeMode(next)) setTheme(next);
       } else if (e.key === "litechat.fontSize") {
         const next = e.newValue;
-        if (next === "sm" || next === "md" || next === "lg") {
+        if (next === "sm" || next === "md" || next === "lg" || next === "xl") {
           setFontSize(next);
         }
       } else if (e.key === "litechat.density") {
@@ -3684,6 +3718,109 @@ export default function App({
     },
     [applyCallStateFromInvoke, callMuteBusy, showError],
   );
+
+  const handleToggleCallRecording = useCallback(async () => {
+    if (callRecordingBusy) return;
+    const isRec = Boolean(callTelemetry?.recording_active ?? callRecordingActive);
+    setCallRecordingBusy(true);
+    try {
+      if (isRec) {
+        const saved = await bridge.callRecordingStop();
+        setCallRecordingActive(false);
+        if (saved) {
+          showCallNotice(
+            `Đã lưu ghi âm cuộc gọi với ${saved.partner_name || "đối phương"} (${formatCallDuration(Math.floor(saved.duration_ms / 1000))})`,
+            "info",
+          );
+        }
+      } else {
+        const st = await bridge.callRecordingStart();
+        setCallRecordingActive(st.active);
+        showCallNotice("Đang ghi âm cuộc gọi (2 kênh WAV)", "info");
+      }
+    } catch (err) {
+      showError(err);
+    } finally {
+      setCallRecordingBusy(false);
+    }
+  }, [callRecordingActive, callRecordingBusy, callTelemetry?.recording_active, showCallNotice, showError]);
+
+  const handleStartCallCaptions = useCallback(
+    async (patch?: CallCaptionUpdateDto) => {
+      if (callCaptionBusy) return;
+      setCallCaptionBusy(true);
+      setCallCaptionError(null);
+      setCallCaptionsPanelOpen(true);
+      const cur = activeCallRef.current;
+      if (cur) {
+        setCallCaptionPartnerName(cur.partner_name || cur.partner_id || "Đối phương");
+        if (callCaptionCallIdRef.current !== cur.call_id) {
+          callCaptionCallIdRef.current = cur.call_id;
+          setCallCaptionLines([]);
+          setCallCaptionPartials({});
+        }
+      }
+      try {
+        const st = await bridge.callCaptionStart(patch);
+        setCallCaptionState(st);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setCallCaptionError(msg);
+      } finally {
+        setCallCaptionBusy(false);
+      }
+    },
+    [callCaptionBusy],
+  );
+
+  const handleToggleCallCaptions = useCallback(async () => {
+    if (callCaptionBusy) return;
+    if (callCaptionState.active) {
+      setCallCaptionBusy(true);
+      try {
+        const st = await bridge.callCaptionStop();
+        setCallCaptionState(st);
+        setCallCaptionPartials({});
+        if (callCaptionLines.length === 0) {
+          setCallCaptionsPanelOpen(false);
+        }
+      } catch (err) {
+        showError(err);
+      } finally {
+        setCallCaptionBusy(false);
+      }
+      return;
+    }
+    await handleStartCallCaptions();
+  }, [
+    callCaptionBusy,
+    callCaptionLines.length,
+    callCaptionState.active,
+    handleStartCallCaptions,
+    showError,
+  ]);
+
+  const handleUpdateCallCaptionConfig = useCallback(
+    async (patch: CallCaptionUpdateDto) => {
+      setCallCaptionBusy(true);
+      setCallCaptionError(null);
+      try {
+        const st = await bridge.callCaptionUpdate(patch);
+        setCallCaptionState(st);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setCallCaptionError(msg);
+      } finally {
+        setCallCaptionBusy(false);
+      }
+    },
+    [],
+  );
+
+  const latestVideoCaptions = useMemo(() => {
+    const partials = Object.values(callCaptionPartials).filter((p) => p.text.trim().length > 0);
+    return [...callCaptionLines.slice(-2), ...partials].slice(-2);
+  }, [callCaptionLines, callCaptionPartials]);
 
   const handleToggleCallCamera = useCallback(
     async (nextEnabled: boolean) => {
@@ -7316,6 +7453,67 @@ export default function App({
             return;
           }
           setCallTelemetry(ev.payload);
+          setCallRecordingActive(Boolean(ev.payload.recording_active));
+        }),
+        listen<CallRecordingStateDto>("core://call-recording-state", (ev) => {
+          setCallRecordingActive(Boolean(ev.payload.active));
+        }),
+        listen<CallRecordingEntryDto>("core://call-recording-saved", (ev) => {
+          setCallRecordingActive(false);
+          const rec = ev.payload;
+          if (rec && rec.duration_ms > 0) {
+            showCallNotice(
+              `Đã lưu ghi âm cuộc gọi với ${rec.partner_name || "đối phương"} (${formatCallDuration(Math.floor(rec.duration_ms / 1000))}) — xem trong Cài đặt → Cuộc gọi`,
+              "info",
+            );
+          }
+        }),
+        listen<CallCaptionStateDto>("core://call-caption-state", (ev) => {
+          setCallCaptionState(ev.payload);
+          if (ev.payload.error) {
+            setCallCaptionError(ev.payload.error);
+          }
+          if (!ev.payload.active) {
+            setCallCaptionPartials({});
+          }
+        }),
+        listen<CallCaptionLineDto>("core://call-caption-line", (ev) => {
+          const line = ev.payload;
+          if (callCaptionCallIdRef.current !== line.call_id) {
+            callCaptionCallIdRef.current = line.call_id;
+            setCallCaptionLines([]);
+            setCallCaptionPartials({});
+          }
+          if (line.speaker_role === "peer" && line.speaker_name) {
+            setCallCaptionPartnerName(line.speaker_name);
+          }
+          if (line.is_final) {
+            if (!line.text.trim()) return;
+            setCallCaptionLines((prev) => {
+              if (prev.some((x) => x.id === line.id)) return prev;
+              const next = [...prev, line];
+              return next.length > 500 ? next.slice(next.length - 500) : next;
+            });
+          } else {
+            setCallCaptionPartials((prev) => {
+              const next = { ...prev };
+              if (line.text.trim()) {
+                next[line.speaker_role] = line;
+              } else {
+                delete next[line.speaker_role];
+              }
+              return next;
+            });
+          }
+        }),
+        listen<CallCaptionTranslatedDto>("core://call-caption-translated", (ev) => {
+          const { id, translated_text } = ev.payload;
+          if (!translated_text.trim()) return;
+          setCallCaptionLines((prev) =>
+            prev.map((item) =>
+              item.id === id ? { ...item, translated_text } : item,
+            ),
+          );
         }),
         listen<CallVideoFrameDto>("core://call-video-frame", (ev) => {
           const payload = ev.payload;
@@ -8466,10 +8664,18 @@ export default function App({
           if (jumpRetryTimerRef.current !== null) {
             window.clearTimeout(jumpRetryTimerRef.current);
           }
-          jumpRetryTimerRef.current = window.setTimeout(() => {
+          const tryScrollAndHighlight = (attempt: number) => {
             jumpRetryTimerRef.current = null;
             if (jumpSeqRef.current !== seq || selectedIdRef.current !== tid) return;
-            highlightEl(resolvedId);
+            if (highlightEl(resolvedId)) return;
+            if (attempt < 4) {
+              jumpRetryTimerRef.current = window.setTimeout(() => {
+                tryScrollAndHighlight(attempt + 1);
+              }, 80);
+            }
+          };
+          jumpRetryTimerRef.current = window.setTimeout(() => {
+            tryScrollAndHighlight(0);
           }, 60);
         } else {
           showError(tRef.current("jumpToMsgNotFound"));
@@ -8762,15 +8968,22 @@ export default function App({
         if (pending && pending.threadId === selectedId) {
           pendingJumpRef.current = null;
           stickToBottomRef.current = false;
-          if (!page.messages.some((m) => m.msg_id === pending.msgId)) {
+          const localPendingMatch = resolveLocalQuoteTarget(
+            page.messages,
+            pending.msgId,
+            pending.hint,
+          );
+          let resolvedTargetId = localPendingMatch?.msg_id || pending.msgId;
+          if (!localPendingMatch) {
             let targetTs = pending.ts;
             if (targetTs === undefined) {
               const found = await bridge
-                .getMessageById(selectedId, pending.msgId)
+                .getMessageById(selectedId, pending.msgId, pending.hint)
                 .catch(() => null);
               if (cancelled) return;
               if (found) {
                 targetTs = found.ts;
+                resolvedTargetId = found.msg_id || resolvedTargetId;
               }
             }
             if (targetTs !== undefined) {
@@ -8813,7 +9026,7 @@ export default function App({
           timers.push(
             window.setTimeout(() => {
               if (cancelled) return;
-              void jumpToMsg(pending.msgId);
+              void jumpToMsg(resolvedTargetId, false, pending.hint);
               initialScrollReadyRef.current = true;
             }, 60),
           );
@@ -12930,8 +13143,10 @@ export default function App({
   );
 
   const jumpToActiveThreadMsg = useCallback(
-    (msgId: string) => {
-      if (!msgId) return;
+    (msgId: string, hint?: QuoteJumpHint) => {
+      if (!msgId && !hint?.cliMsgId && !hint?.attachmentUrl && !hint?.thumbUrl && !hint?.textHint) {
+        return;
+      }
       const hadBlockingPane = Boolean(
         activeThreadRootIdRef.current !== null ||
           aiChatOpenRef.current ||
@@ -12955,29 +13170,36 @@ export default function App({
         jumpRetryTimerRef.current = window.setTimeout(() => {
           jumpRetryTimerRef.current = null;
           if (selectedIdRef.current !== expectedTid) return;
-          void jumpToMsg(msgId);
+          void jumpToMsg(msgId, false, hint);
         }, 60);
       } else {
-        void jumpToMsg(msgId);
+        void jumpToMsg(msgId, false, hint);
       }
     },
     [jumpToMsg],
   );
 
   const handleJumpToPipMessage = useCallback(
-    (threadId: string, msgId: string) => {
-      if (!threadId || !msgId) return;
+    (threadId: string, msgId: string, hint?: QuoteJumpHint) => {
+      if (!threadId || (!msgId && !hint?.attachmentUrl && !hint?.thumbUrl && !hint?.textHint)) {
+        return;
+      }
       if (selectedIdRef.current !== threadId) {
         leaveWebApps();
         setAiChatOpen(false);
         setActiveThreadRootId(null);
         setContactsOpen(false);
         setMobilePane("chat");
-        pendingJumpRef.current = { threadId, msgId };
+        pendingJumpRef.current = {
+          threadId,
+          msgId,
+          ts: hint?.targetTs ?? undefined,
+          hint,
+        };
         selectAndRevealThread(threadId, { forceScroll: true });
       } else {
         setContactsOpen(false);
-        jumpToActiveThreadMsg(msgId);
+        jumpToActiveThreadMsg(msgId, hint);
       }
     },
     [jumpToActiveThreadMsg, leaveWebApps, selectAndRevealThread],
@@ -14256,6 +14478,7 @@ export default function App({
       const ownerId = (s.owner_id || "").trim();
       out.push({
         msg_id: msgKey || `srv-media-${s.ts}-${out.length}`,
+        cli_msg_id: s.client_msg_id || null,
         thread_id: activeThread?.id ?? "",
         sender_id: ownerId,
         sender_name: ownerId ? drawerSenderNameMap.get(ownerId) || "" : "",
@@ -14303,6 +14526,7 @@ export default function App({
       const ownerId = (s.owner_id || "").trim();
       out.push({
         msg_id: msgKey || `srv-file-${s.ts}-${out.length}`,
+        cli_msg_id: s.client_msg_id || null,
         thread_id: activeThread?.id ?? "",
         sender_id: ownerId,
         sender_name: ownerId ? drawerSenderNameMap.get(ownerId) || "" : "",
@@ -14345,6 +14569,7 @@ export default function App({
       const ownerId = (s.owner_id || "").trim();
       out.push({
         msg_id: msgKey || `srv-link-${s.ts}-${out.length}`,
+        cli_msg_id: s.client_msg_id || null,
         thread_id: activeThread?.id ?? "",
         sender_id: ownerId,
         sender_name: ownerId ? drawerSenderNameMap.get(ownerId) || "" : "",
@@ -16994,6 +17219,12 @@ export default function App({
             muteBusy={callMuteBusy}
             cameraBusy={callCameraBusy}
             hangupBusy={callHangupBusy}
+            recordingActive={callRecordingActive}
+            recordingBusy={callRecordingBusy}
+            onToggleRecording={() => void handleToggleCallRecording()}
+            captionsActive={callCaptionState.active}
+            captionsBusy={callCaptionBusy}
+            onToggleCaptions={() => void handleToggleCallCaptions()}
             localCameraStatus={localCameraStatus}
             displayTitle={resolvedDisplayTitle}
             avatarUrl={resolvedAvatarUrl}
@@ -17039,6 +17270,12 @@ export default function App({
     callMuteBusy,
     callCameraBusy,
     callHangupBusy,
+    callRecordingActive,
+    callRecordingBusy,
+    handleToggleCallRecording,
+    callCaptionState.active,
+    callCaptionBusy,
+    handleToggleCallCaptions,
     localCameraStatus,
     handleAnswerCall,
     handleDeclineCall,
@@ -17102,6 +17339,12 @@ export default function App({
             muteBusy={callMuteBusy}
             cameraBusy={callCameraBusy}
             hangupBusy={callHangupBusy}
+            recordingActive={callRecordingActive}
+            recordingBusy={callRecordingBusy}
+            onToggleRecording={() => void handleToggleCallRecording()}
+            captionsActive={callCaptionState.active}
+            captionsBusy={callCaptionBusy}
+            onToggleCaptions={() => void handleToggleCallCaptions()}
             localCameraStatus={localCameraStatus}
             onToggleMute={(nextMuted) => void handleToggleCallMute(nextMuted)}
             onToggleCamera={(nextEnabled) => void handleToggleCallCamera(nextEnabled)}
@@ -17136,6 +17379,12 @@ export default function App({
     callMuteBusy,
     callCameraBusy,
     callHangupBusy,
+    callRecordingActive,
+    callRecordingBusy,
+    handleToggleCallRecording,
+    callCaptionState.active,
+    callCaptionBusy,
+    handleToggleCallCaptions,
     localCameraStatus,
     handleAnswerCall,
     handleDeclineCall,
@@ -17214,6 +17463,12 @@ export default function App({
               muteBusy={callMuteBusy}
               cameraBusy={callCameraBusy}
               hangupBusy={callHangupBusy}
+              recordingActive={callRecordingActive}
+              recordingBusy={callRecordingBusy}
+              onToggleRecording={() => void handleToggleCallRecording()}
+              captionsActive={callCaptionState.active}
+              captionsBusy={callCaptionBusy}
+              onToggleCaptions={() => void handleToggleCallCaptions()}
               localCameraStatus={localCameraStatus}
               onToggleMute={(nextMuted) => void handleToggleCallMute(nextMuted)}
               onToggleCamera={(nextEnabled) => void handleToggleCallCamera(nextEnabled)}
@@ -17358,6 +17613,12 @@ export default function App({
     callMuteBusy,
     callCameraBusy,
     callHangupBusy,
+    callRecordingActive,
+    callRecordingBusy,
+    handleToggleCallRecording,
+    callCaptionState.active,
+    callCaptionBusy,
+    handleToggleCallCaptions,
     localCameraStatus,
     handleAnswerCall,
     handleDeclineCall,
@@ -18886,9 +19147,9 @@ export default function App({
               drawerOpen={drawerOpen}
               onToggleDrawer={() => setDrawerOpen((v) => !v)}
               onClose={() => setActiveThreadRootId(null)}
-              onJumpToMsgInMainChat={(msgId) => {
+              onJumpToMsgInMainChat={(msgId, hint) => {
                 setActiveThreadRootId(null);
-                setTimeout(() => void jumpToMsg(msgId), 60);
+                setTimeout(() => void jumpToMsg(msgId, false, hint), 60);
               }}
               onSendThreadReply={handleSendThreadReply}
               onSendThreadAttachment={handleSendThreadAttachment}
@@ -19065,7 +19326,7 @@ export default function App({
                       )}
                       <div className="min-w-0 flex-1">
                         <div className="flex min-w-0 items-center gap-1.5">
-                          <h2 className="min-w-0 truncate text-[16px] font-semibold">
+                          <h2 className="chat-header-title min-w-0 truncate font-semibold">
                             {headerPrimaryTitle || activeThread.title}
                           </h2>
                           {headerOriginalTitle && (
@@ -21543,9 +21804,9 @@ export default function App({
             initialThreadId={mediaHubInitialThreadId}
             threads={threads}
             onClose={() => setMediaHubOpen(false)}
-            onJumpToMessage={(tid, mid) => {
+            onJumpToMessage={(tid, mid, hint) => {
               setContactsOpen(false);
-              handleJumpToPipMessage(tid, mid);
+              handleJumpToPipMessage(tid, mid, hint);
             }}
             onOpenLightbox={(item: MediaHubItemDto, allVisual: MediaHubItemDto[]) => {
               const gallery: LightboxItem[] = allVisual
@@ -21648,7 +21909,10 @@ export default function App({
               if (!item.msgId) return;
               setMediaHubOpen(false);
               setContactsOpen(false);
-              handleJumpToPipMessage(item.threadId || selectedIdRef.current || "", item.msgId);
+              handleJumpToPipMessage(item.threadId || selectedIdRef.current || "", item.msgId, {
+                attachmentUrl: item.url || null,
+                thumbUrl: item.thumbUrl ?? null,
+              });
             }}
             onOpenVideoPip={(item, currentTime, autoPlay) =>
               handleOpenMediaVideoPip({
@@ -21805,6 +22069,14 @@ export default function App({
             muteBusy={callMuteBusy}
             cameraBusy={callCameraBusy}
             hangupBusy={callHangupBusy}
+            recordingActive={callRecordingActive}
+            recordingBusy={callRecordingBusy}
+            onToggleRecording={() => void handleToggleCallRecording()}
+            captionsActive={callCaptionState.active}
+            captionsBusy={callCaptionBusy}
+            latestCaptions={latestVideoCaptions}
+            onToggleCaptions={() => void handleToggleCallCaptions()}
+            onOpenCaptionsPanel={() => setCallCaptionsPanelOpen(true)}
             minimized={videoOverlayMode === "minimized"}
             viewMode={videoOverlayMode === "minimized" ? "floating" : videoOverlayMode}
             onViewModeChange={(mode) => setVideoOverlayMode(mode)}
@@ -21821,6 +22093,34 @@ export default function App({
             onRefreshCameras={refreshCameraDevices}
             onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
             onSelectCamera={handleSelectCameraDevice}
+          />
+        </Suspense>
+      )}
+
+      {callCaptionsPanelOpen && !isLocked && (
+        <Suspense fallback={null}>
+          <CallCaptionsOverlay
+            open={callCaptionsPanelOpen}
+            isCallConnected={Boolean(callState.active && callState.active.phase === "connected")}
+            partnerName={
+              callState.active?.partner_name ||
+              callCaptionPartnerName ||
+              callState.active?.partner_id ||
+              ""
+            }
+            captionState={callCaptionState}
+            captionBusy={callCaptionBusy}
+            lines={callCaptionLines}
+            livePartials={callCaptionPartials}
+            errorMsg={callCaptionError}
+            onToggleActive={() => void handleToggleCallCaptions()}
+            onUpdateConfig={handleUpdateCallCaptionConfig}
+            onClearLines={() => {
+              setCallCaptionLines([]);
+              setCallCaptionPartials({});
+            }}
+            onClose={() => setCallCaptionsPanelOpen(false)}
+            onRetryAfterDownload={() => handleStartCallCaptions()}
           />
         </Suspense>
       )}

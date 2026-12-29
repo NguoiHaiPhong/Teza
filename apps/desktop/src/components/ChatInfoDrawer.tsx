@@ -10,6 +10,7 @@ import {
   type RefObject,
   type SetStateAction,
 } from "react";
+import { buildJumpHintFromMessage, type QuoteJumpHint } from "../utils/quoteJump";
 import {
   Archive,
   ArchiveRestore,
@@ -222,7 +223,7 @@ export interface ChatInfoDrawerProps {
       tab: "media" | "files" | "links";
     } | null>
   >;
-  jumpToActiveThreadMsg: (msgId: string) => void;
+  jumpToActiveThreadMsg: (msgId: string, hint?: QuoteJumpHint) => void;
   handleOpenExternalUrl: (url: string) => void;
   handleSaveRemoteFile: (
     url: string,
@@ -1667,7 +1668,7 @@ export function ChatInfoDrawer({
                                 { threadId: item.thread_id, msgId: item.msg_id },
                               );
                             } else if (isVid) {
-                              jumpToActiveThreadMsg(item.msg_id);
+                              jumpToActiveThreadMsg(item.msg_id, buildJumpHintFromMessage(item));
                             } else if (item.attachment_url) {
                               openLightboxForUrl(
                                 item.attachment_url,
@@ -1772,7 +1773,7 @@ export function ChatInfoDrawer({
                               { threadId: item.thread_id, msgId: item.msg_id },
                             );
                           } else {
-                            jumpToActiveThreadMsg(item.msg_id);
+                            jumpToActiveThreadMsg(item.msg_id, buildJumpHintFromMessage(item));
                           }
                         }}
                         title={
@@ -1844,7 +1845,7 @@ export function ChatInfoDrawer({
                       >
                         <button
                           type="button"
-                          onClick={() => jumpToActiveThreadMsg(item.msg_id)}
+                          onClick={() => jumpToActiveThreadMsg(item.msg_id, buildJumpHintFromMessage(item))}
                           title={t("jumpToMsgTitle")}
                           className="min-w-0 flex-1 text-left transition hover:opacity-85"
                         >

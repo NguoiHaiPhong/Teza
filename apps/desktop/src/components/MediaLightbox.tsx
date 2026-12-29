@@ -307,6 +307,9 @@ export function MediaLightbox({
         if (res.local_vi_installed) {
           setLocalViInstalled(true);
         }
+        if (forceRun && res.warning) {
+          onNotify?.(res.warning);
+        }
         onReady?.(res);
       } catch (err) {
         if (ocrReqSeqRef.current !== reqSeq) return;

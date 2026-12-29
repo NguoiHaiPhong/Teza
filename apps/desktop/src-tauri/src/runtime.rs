@@ -521,6 +521,8 @@ pub struct AppState {
     pub media_viewer: crate::media_viewer::MediaViewerController,
     pub local_ocr: Arc<crate::local_ocr::LocalOcrManager>,
     pub tts: Arc<crate::tts::TtsManager>,
+    pub stt: Arc<crate::stt::SttManager>,
+    pub call_captions: Arc<crate::call_captions::CallCaptionsManager>,
     pub webapp_op_lock: Arc<Mutex<()>>,
     pub webapp_epoch: Arc<AtomicU64>,
     pub webapp_base_urls: Arc<Mutex<HashMap<String, String>>>,
@@ -3430,13 +3432,20 @@ pub(crate) async fn restart_ws_worker(
                                     {
                                         return;
                                     }
+                                    let reader_opt = if let Some(st) = app_bg.try_state::<AppState>() {
+                                        Some(st.store_reader.read().await.clone())
+                                    } else {
+                                        None
+                                    };
                                     if let Ok(obj) = vault_bg
-                                        .ensure_cached_url_with_priority(
+                                        .ensure_cached_url_routed_with_reader(
                                             &sess_bg,
                                             &store_bg,
+                                            reader_opt.as_ref(),
                                             &url,
                                             kind,
                                             Some((tid.as_str(), mid.as_str())),
+                                            Some(tid.as_str()),
                                             None,
                                             zalo_core::media_vault::DownloadPriority::Background,
                                             |_, _| {},

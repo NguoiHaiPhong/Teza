@@ -892,7 +892,7 @@ export function ThreadSidebar({
                   }
                 }}
                 placeholder={t("searchThreadPlaceholder")}
-                className="w-full min-w-0 bg-transparent text-[15px] outline-none"
+                className="composer-input-text w-full min-w-0 bg-transparent outline-none"
               />
               {filterText.length > 0 && (
                 <button
@@ -1832,7 +1832,7 @@ export function ThreadSidebar({
                         const typingLabel = isLockedHiddenRow ? "" : formatTypingForThread(thread);
                         return (
                           <span
-                            className={`truncate text-[13.5px] ${
+                            className={`list-preview-text truncate ${
                               isLockedHiddenRow
                                 ? "italic"
                                 : typingLabel

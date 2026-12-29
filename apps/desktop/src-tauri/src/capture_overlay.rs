@@ -1197,7 +1197,10 @@ pub(crate) async fn capture_ocr_rgba(
     let mut local_vi_installed = local_ocr::are_local_ocr_models_installed(&data_root);
 
     if mode == "local_vi" || mode == "local_vi_installed_only" {
-        if !local_vi_installed && mode == "local_vi" {
+        if !local_vi_installed {
+            if mode == "local_vi_installed_only" {
+                return Err("Bộ OCR Tiếng Việt cục bộ chưa được cài đầy đủ.".into());
+            }
             let app_emit = app.clone();
             state
                 .local_ocr
@@ -1205,11 +1208,32 @@ pub(crate) async fn capture_ocr_rgba(
                     let _ = app_emit.emit("teza://local-ocr-progress", &progress);
                 })
                 .await?;
+            local_vi_installed = true;
         }
-        return state
+        match state
             .local_ocr
-            .recognize_rgba(&data_root, width, height, bytes, ai_available)
-            .await;
+            .recognize_rgba(&data_root, width, height, bytes.clone(), ai_available)
+            .await
+        {
+            Ok(res) => return Ok(res),
+            Err(local_err) => {
+                let bytes_for_win = bytes.clone();
+                let pref_for_win = preferred_lang.clone();
+                if let Ok(Ok(mut fallback)) = tokio::task::spawn_blocking(move || {
+                    ocr::ocr_rgba_image(width, height, &bytes_for_win, pref_for_win.as_deref())
+                })
+                .await
+                {
+                    fallback.ai_available = ai_available;
+                    fallback.local_vi_installed = local_vi_installed;
+                    fallback.warning = Some(format!(
+                        "OCR Tiếng Việt cục bộ tạm lỗi ({local_err}) — đã tự chuyển sang Windows OCR dự phòng."
+                    ));
+                    return Ok(fallback);
+                }
+                return Err(local_err);
+            }
+        }
     }
 
     if mode == "auto" && (local_vi_installed || local_vi_models_present) {

@@ -257,6 +257,8 @@ export const vi = {
   fontSmall: "Nhỏ",
   fontMedium: "Vừa",
   fontLarge: "Lớn",
+  fontExtraLarge: "Rất lớn",
+  fontSizePreviewSample: "Xin chào! Đây là cỡ chữ hiển thị trong cuộc hội thoại.",
   densityHeading: "Mật độ danh sách hội thoại",
   densityComfortable: "Thoáng",
   densityCompact: "Gọn",

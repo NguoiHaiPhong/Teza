@@ -2,6 +2,15 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.54] - 2026-12-29
+- [Mới] **Ghi âm cuộc gọi & Chép lời cuộc gọi**: ghi âm trực tiếp ngay trên thanh cuộc gọi (hoặc bật tự động ghi âm trong *Cài đặt → Cuộc gọi*), nghe lại, mở tệp ghi âm, chép lời tách riêng hai bên (*Bạn* / *Đối phương*) và tóm tắt nhanh bằng AI.
+- [Mới] **Phụ đề cuộc gọi trực tiếp (`CC`)**: hiện lời nói hai chiều theo thời gian thực ngay trong lúc gọi, hỗ trợ dịch song ngữ trực tiếp, sao chép biên bản và tóm tắt sau cuộc gọi.
+- [Mới] **Chuyển giọng nói thành văn bản ngay trên máy**: bấm biểu tượng micro ở khung nhập để nói thành chữ, hoặc bấm **Chép lời** trực tiếp trên mọi tin nhắn thoại; hỗ trợ Tiếng Việt, Tiếng Anh, Tiếng Hàn và tự động tải ngầm gói Tiếng Việt + Tiếng Anh khi mạng ổn định.
+- [Cải tiến] **Cỡ chữ 4 mức rõ ràng hơn** (*Nhỏ · Vừa · Lớn · Rất lớn*) áp dụng đồng bộ cho nội dung tin nhắn, trích dẫn, tên người gửi và ô nhập liệu.
+- [Sửa lỗi] **Ảnh mới đến, nhãn dán và gợi ý nhãn dán hiển thị tức thì**: khắc phục tình trạng người khác gửi ảnh kèm tin nhắn nhưng ảnh hiện chậm hoặc bị ẩn trên lịch sử chat lớn; tăng tốc rõ rệt gợi ý nhãn dán khi gõ.
+- [Sửa lỗi] **Nhảy chính xác về tin nhắn gốc khi bấm vào đường link hoặc đính kèm** trong mục Liên kết/Tệp của hội thoại, Kho phương tiện và tin nhắn trích dẫn.
+- [Sửa lỗi] **Nhận diện chữ trong ảnh (OCR) hoạt động ổn định trên mọi máy Windows**: đi kèm sẵn thư viện hệ thống cần thiết và tự động dùng bộ OCR tích hợp của Windows nếu máy chưa sẵn sàng.
+
 ## [0.14.53] - 2026-12-28
 - [Mới] **Chọn hàng loạt hội thoại để Lưu trữ / Bỏ lưu trữ**: bật nhanh qua nút ô tích ở đầu danh sách, chuột phải → *Chọn nhiều hội thoại*, hoặc giữ `Ctrl + Click` / `Shift + Click` chọn theo dải — hỗ trợ **Chọn tất cả**, thao tác 1 lượt và nút **Hoàn tác** ngay lập tức.
 - [Cải tiến] **Phân tách rạch ròi giữa Ưu tiên, Ưu tiên thấp và Lưu trữ**: mỗi cuộc hội thoại chỉ nằm ở đúng một nơi (không còn tình trạng vừa lưu trữ vừa ở ưu tiên thấp); khi bỏ lưu trữ sẽ luôn quay thẳng về mục **Ưu tiên**.

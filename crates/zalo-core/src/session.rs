@@ -333,6 +333,14 @@ fn is_relay_policy_block(chain_lower: &str) -> bool {
         || chain_lower.contains("unsuccessful")
 }
 
+fn is_direct_connect_timeout_error(relay: &RelayConfig, err: &reqwest::Error, chain_lower: &str) -> bool {
+    if relay.enabled {
+        return false;
+    }
+    err.is_timeout()
+        || (err.is_connect() && (chain_lower.contains("timed out") || chain_lower.contains("timeout")))
+}
+
 fn should_retry_media_send_error(relay: &RelayConfig, err: &reqwest::Error) -> bool {
     if err.is_builder() {
         return false;
@@ -344,8 +352,10 @@ fn should_retry_media_send_error(relay: &RelayConfig, err: &reqwest::Error) -> b
     if relay.enabled {
         return true;
     }
-    err.is_connect()
-        || chain_lower.contains("reset")
+    if is_direct_connect_timeout_error(relay, err, &chain_lower) {
+        return false;
+    }
+    chain_lower.contains("reset")
         || chain_lower.contains("eof")
         || chain_lower.contains("closed")
         || chain_lower.contains("incomplete message")
@@ -554,6 +564,8 @@ pub enum MediaDownloadError {
     UntrustedUrl { origin: String },
     #[error("Tệp vượt quá giới hạn tải tự động ({size_bytes} > {limit_bytes} bytes)")]
     SizeLimitExceeded { size_bytes: u64, limit_bytes: u64 },
+    #[error("Máy chủ CDN media không phản hồi ({host})")]
+    UnreachableHost { host: String },
 }
 
 impl MediaDownloadError {
@@ -564,6 +576,114 @@ impl MediaDownloadError {
     pub fn is_size_limit_exceeded(&self) -> bool {
         matches!(self, Self::SizeLimitExceeded { .. })
     }
+
+    pub fn is_unreachable_host(&self) -> bool {
+        matches!(self, Self::UnreachableHost { .. })
+    }
+}
+
+const MEDIA_HOST_BREAKER_THRESHOLD: u8 = 2;
+const MEDIA_HOST_BREAKER_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+const MEDIA_HOST_BREAKER_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const MEDIA_HOST_BREAKER_MAX_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone)]
+struct MediaHostBreakerEntry {
+    consecutive_timeouts: u8,
+    window_start: std::time::Instant,
+    open_until: Option<std::time::Instant>,
+}
+
+fn media_host_breaker() -> &'static std::sync::Mutex<std::collections::HashMap<String, MediaHostBreakerEntry>> {
+    static BREAKER: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, MediaHostBreakerEntry>>,
+    > = std::sync::OnceLock::new();
+    BREAKER.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn media_host_breaker_key(url: &reqwest::Url) -> Option<String> {
+    let host = url.host_str()?.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    Some(format!("{host}:{port}"))
+}
+
+pub fn clear_media_host_circuit_breaker() {
+    let mut guard = media_host_breaker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+}
+
+pub(crate) fn check_media_host_unreachable(url: &reqwest::Url) -> Option<String> {
+    let key = media_host_breaker_key(url)?;
+    let now = std::time::Instant::now();
+    let mut guard = media_host_breaker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = guard.get(&key) {
+        if let Some(until) = entry.open_until {
+            if now < until {
+                return Some(url.host_str().unwrap_or(&key).to_string());
+            }
+        }
+    }
+    if guard
+        .get(&key)
+        .and_then(|e| e.open_until)
+        .is_some_and(|until| now >= until)
+    {
+        guard.remove(&key);
+    }
+    None
+}
+
+pub(crate) fn record_media_host_connect_timeout(url: &reqwest::Url) -> bool {
+    let Some(key) = media_host_breaker_key(url) else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    let mut guard = media_host_breaker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MEDIA_HOST_BREAKER_MAX_ENTRIES && !guard.contains_key(&key) {
+        guard.retain(|_, e| {
+            e.open_until.is_some_and(|u| now < u)
+                || now.saturating_duration_since(e.window_start) < MEDIA_HOST_BREAKER_WINDOW
+        });
+        if guard.len() >= MEDIA_HOST_BREAKER_MAX_ENTRIES {
+            guard.clear();
+        }
+    }
+    let entry = guard.entry(key).or_insert(MediaHostBreakerEntry {
+        consecutive_timeouts: 0,
+        window_start: now,
+        open_until: None,
+    });
+    if now.saturating_duration_since(entry.window_start) > MEDIA_HOST_BREAKER_WINDOW {
+        entry.consecutive_timeouts = 0;
+        entry.window_start = now;
+        entry.open_until = None;
+    }
+    entry.consecutive_timeouts = entry.consecutive_timeouts.saturating_add(1);
+    if entry.consecutive_timeouts >= MEDIA_HOST_BREAKER_THRESHOLD {
+        entry.open_until = Some(now + MEDIA_HOST_BREAKER_COOLDOWN);
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn record_media_host_reachable(url: &reqwest::Url) {
+    let Some(key) = media_host_breaker_key(url) else {
+        return;
+    };
+    let mut guard = media_host_breaker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.remove(&key);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2355,6 +2475,11 @@ impl Session {
         const MAX_MANUAL_REDIRECT_HOPS: usize = 5;
         let mut hops = 0usize;
         loop {
+            if !self.relay.enabled {
+                if let Some(dead_host) = check_media_host_unreachable(&current_url) {
+                    return Err(MediaDownloadError::UnreachableHost { host: dead_host }.into());
+                }
+            }
             let mut retried = false;
             let r = loop {
                 let is_third_party_gif_cdn = current_url
@@ -2381,8 +2506,28 @@ impl Session {
                     }
                 }
                 match req.send().await {
-                    Ok(resp) => break resp,
+                    Ok(resp) => {
+                        if !self.relay.enabled {
+                            record_media_host_reachable(&current_url);
+                        }
+                        break resp;
+                    }
                     Err(e) => {
+                        let chain_lower =
+                            collect_sanitized_error_chain(&e, &self.relay).to_ascii_lowercase();
+                        if is_direct_connect_timeout_error(&self.relay, &e, &chain_lower) {
+                            let tripped = record_media_host_connect_timeout(&current_url);
+                            if tripped {
+                                let host = current_url
+                                    .host_str()
+                                    .unwrap_or("cdn")
+                                    .to_string();
+                                eprintln!(
+                                    "[litechat][media] circuit breaker opened for unreachable CDN host={host} (5m cooldown)"
+                                );
+                                return Err(MediaDownloadError::UnreachableHost { host }.into());
+                            }
+                        }
                         if !retried && should_retry_media_send_error(&self.relay, &e) {
                             retried = true;
                             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -3163,10 +3308,11 @@ fn build_http_client(jar: Arc<Jar>, relay: &RelayConfig) -> Result<Client> {
 }
 
 fn build_media_http_client(relay: &RelayConfig) -> Result<Client> {
+    let connect_secs = if relay.enabled { 15 } else { 8 };
     let mut builder = Client::builder()
         .redirect(redirect::Policy::none())
         .user_agent(ZALO_CLIENT_USER_AGENT)
-        .connect_timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(connect_secs))
         .read_timeout(std::time::Duration::from_secs(60));
     if relay.enabled {
         builder = builder.http1_only().pool_max_idle_per_host(0);
@@ -5079,5 +5225,30 @@ mod tests {
         assert_eq!(sess2.profile.uid, "555");
         assert_eq!(sess2.profile.display_name, "Minh");
         assert_eq!(sess2.profile.avatar, "https://s160-ava-talk.zadn.vn/b.jpg");
+    }
+
+    #[test]
+    fn media_host_circuit_breaker_opens_after_two_connect_timeouts_and_resets_on_success() {
+        clear_media_host_circuit_breaker();
+        let dead_url = reqwest::Url::parse("https://f20-zpg.zdn.vn/a/b/old.jpg").unwrap();
+        let live_url = reqwest::Url::parse("https://api.zaloapp.com/api/emoticon/sticker/webpc?eid=1").unwrap();
+
+        assert!(check_media_host_unreachable(&dead_url).is_none());
+        // First connect timeout does not open breaker yet
+        assert!(!record_media_host_connect_timeout(&dead_url));
+        assert!(check_media_host_unreachable(&dead_url).is_none());
+        // Second connect timeout opens breaker for dead host only
+        assert!(record_media_host_connect_timeout(&dead_url));
+        assert_eq!(
+            check_media_host_unreachable(&dead_url).as_deref(),
+            Some("f20-zpg.zdn.vn")
+        );
+        // Live host remains completely unaffected
+        assert!(check_media_host_unreachable(&live_url).is_none());
+
+        // Reaching the host clears the circuit breaker
+        record_media_host_reachable(&dead_url);
+        assert!(check_media_host_unreachable(&dead_url).is_none());
+        clear_media_host_circuit_breaker();
     }
 }

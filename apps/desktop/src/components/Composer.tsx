@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, FolderUp, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Landmark, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Table2, Underline, Undo2, Upload, Users, Video, Wand2, Wifi, X, Zap } from "lucide-react";
+import { AlertTriangle, AudioLines, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, FolderUp, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Landmark, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Table2, Underline, Undo2, Upload, Users, Video, Wand2, Wifi, X, Zap } from "lucide-react";
 import { bridge, isTauri } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
 import type {
@@ -146,6 +146,9 @@ import { promoteRecentSticker, stickerExclusions, STICKER_FIRST_VIEW } from "../
 
 const VoiceRecorderBar = lazy(() =>
   import("./VoiceRecorderBar").then((m) => ({ default: m.VoiceRecorderBar })),
+);
+const VoiceDictationBar = lazy(() =>
+  import("./VoiceDictationBar").then((m) => ({ default: m.VoiceDictationBar })),
 );
 const DraftTranslateBar = lazy(() =>
   import("./DraftTranslateBar").then((m) => ({ default: m.DraftTranslateBar })),
@@ -677,6 +680,7 @@ export function Composer({
   );
 
   const [voiceRecorderOpen, setVoiceRecorderOpen] = useState(false);
+  const [voiceDictationOpen, setVoiceDictationOpen] = useState(false);
   const voiceRecorderLabels = useMemo<VoiceRecorderLabels>(
     () => ({
       recordingStatus: t("voiceRecorderRecording"),
@@ -803,6 +807,7 @@ export function Composer({
     if (prevKey !== threadKey) {
       dtPrevThreadKeyRef.current = threadKey;
       setVoiceRecorderOpen(false);
+      setVoiceDictationOpen(false);
       resetDraftTranslateState();
       setDtUndoOriginalDraft(null);
       setDtUndoOriginalMentions([]);
@@ -814,6 +819,7 @@ export function Composer({
   useEffect(() => {
     if (!isLocked) return;
     setVoiceRecorderOpen(false);
+    setVoiceDictationOpen(false);
     resetDraftTranslateState();
     setDtUndoOriginalDraft(null);
     setDtUndoOriginalMentions([]);
@@ -2229,6 +2235,20 @@ export function Composer({
       setSuggestedGifs(cached.gifs);
       setSuggestedForQuery(activeSuggestQuery);
       return;
+    }
+    // Show instant local sticker matches (0ms) while the fast remote query refreshes in parallel.
+    const { installedStickerPacks: initPacks, stickers: initKnown } =
+      localStickerFallbackRef.current;
+    const instantLocal = matchLocalFallbackStickers(
+      activeSuggestQuery,
+      initPacks,
+      initKnown,
+      STICKER_SUGGEST_LIMIT,
+    );
+    if (instantLocal.length > 0) {
+      setSuggestedStickers(instantLocal);
+      setSuggestedGifs([]);
+      setSuggestedForQuery(activeSuggestQuery);
     }
     let cancelled = false;
     const timer = window.setTimeout(() => {
@@ -3685,6 +3705,7 @@ export function Composer({
   type UtilityItemKey =
     | "quickMessages"
     | "voice"
+    | "voiceDictate"
     | "rtf"
     | "urgency"
     | "reminder"
@@ -3745,11 +3766,41 @@ export function Composer({
         setScreenshotMenuOpen(false);
         closeEmojiPicker();
         resetDraftTranslateState();
+        setVoiceDictationOpen(false);
         setVoiceRecorderOpen(true);
       },
       icon: "voice",
       disabled: isLocked || sending || voiceRecorderOpen,
       dataTestId: "composer-voice-btn",
+    });
+  }
+  if (isTauri() && !isLocked) {
+    utilityItems.push({
+      key: "voiceDictate",
+      label:
+        lang === "en"
+          ? "Voice to text"
+          : lang === "ko"
+            ? "음성으로 입력"
+            : "Nhập tin bằng giọng nói",
+      title:
+        lang === "en"
+          ? "Speak to type into the message box (TinyASR offline)"
+          : lang === "ko"
+            ? "말해서 메시지로 입력 (TinyASR 오프라인)"
+            : "Nói để nhập chữ vào ô soạn tin (TinyASR chạy trên máy)",
+      onClick: () => {
+        setActionsMenuOpen(false);
+        setScreenshotMenuOpen(false);
+        closeEmojiPicker();
+        resetDraftTranslateState();
+        setVoiceRecorderOpen(false);
+        setVoiceDictationOpen((v) => !v);
+      },
+      icon: "voiceDictate",
+      active: voiceDictationOpen,
+      disabled: isLocked || sending || voiceRecorderOpen,
+      dataTestId: "composer-voice-dictate-btn",
     });
   }
   if (!isLocked) {
@@ -3848,6 +3899,8 @@ export function Composer({
         return <MessageSquareText className={cls} style={iconStyle} />;
       case "voice":
         return <Mic className={cls} style={iconStyle} />;
+      case "voiceDictate":
+        return <AudioLines className={cls} style={iconStyle} />;
       case "urgency":
         return (
           <AlertTriangle
@@ -5308,7 +5361,7 @@ export function Composer({
                       setIsComposing(comp);
                     }}
                     onKeyDown={(e) => handleRichKeyDown(e, "modal")}
-                    className="min-h-[300px] w-full flex-1 overflow-y-auto rounded-xl px-4 py-3 text-[15px] leading-6 transition"
+                    className="composer-input-text min-h-[300px] w-full flex-1 overflow-y-auto rounded-xl px-4 py-3 leading-6 transition"
                     style={
                       {
                         background: "var(--bg-surface)",
@@ -5379,6 +5432,32 @@ export function Composer({
           </div>,
           document.body,
         )}
+
+      {voiceDictationOpen && !voiceRecorderOpen && !isLocked && (
+        <div className="px-3 pt-2.5 @[540px]:px-4">
+          <Suspense fallback={null}>
+            <VoiceDictationBar
+              onInsertText={(spoken) => {
+                const clean = spoken.trim();
+                if (clean) {
+                  const cur = draftRef.current || "";
+                  const sep = cur.length > 0 && !/\s$/.test(cur) ? " " : "";
+                  const nextText = `${cur}${sep}${clean}`;
+                  restoredDraftSeedRef.current = null;
+                  setDraft(nextText);
+                }
+                setVoiceDictationOpen(false);
+                requestAnimationFrame(() => textareaRef.current?.focus());
+              }}
+              onCancel={() => {
+                setVoiceDictationOpen(false);
+                requestAnimationFrame(() => textareaRef.current?.focus());
+              }}
+              onError={onError}
+            />
+          </Suspense>
+        </div>
+      )}
 
       {voiceRecorderOpen && onSendVoice && !isLocked ? (
         <div className="px-3 py-2.5 @[540px]:px-4 @[540px]:py-3">
@@ -5627,6 +5706,7 @@ export function Composer({
                 >
                   <AnimatedSticker
                     sticker={s}
+                    priority={idx < 10}
                     size={48}
                     autoPlay={false}
                     maxLoops={3}
@@ -7109,7 +7189,7 @@ export function Composer({
               setIsComposing(comp);
             }}
             onKeyDown={(e) => handleRichKeyDown(e, "inline")}
-            className="min-h-[40px] max-h-[140px] min-w-0 flex-1 overflow-y-auto rounded-xl px-3.5 py-2 text-[15px] leading-6"
+            className="composer-input-text min-h-[40px] max-h-[140px] min-w-0 flex-1 overflow-y-auto rounded-xl px-3.5 py-2 leading-6"
             style={
               {
                 background: "var(--bg-surface)",

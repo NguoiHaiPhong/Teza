@@ -565,9 +565,11 @@ impl MessageStore {
         Ok(())
     }
 
-    pub fn get_media_object(&self, sha256: &str) -> Result<Option<MediaObjectRecord>> {
-        let obj = self
-            .conn
+    pub(super) fn get_media_object_with_conn(
+        conn: &rusqlite::Connection,
+        sha256: &str,
+    ) -> Result<Option<MediaObjectRecord>> {
+        let obj = conn
             .query_row(
                 "SELECT sha256, kind, mime, size_bytes, thumb_sha256, width, height, duration_ms,
                         local_state, local_rel_path, is_encrypted, pin_count, created_ts, last_accessed_ts,
@@ -580,6 +582,10 @@ impl MessageStore {
             )
             .optional()?;
         Ok(obj)
+    }
+
+    pub fn get_media_object(&self, sha256: &str) -> Result<Option<MediaObjectRecord>> {
+        Self::get_media_object_with_conn(&self.conn, sha256)
     }
 
     pub fn link_message_media(&self, rec: &MessageMediaRecord) -> Result<()> {
@@ -879,8 +885,9 @@ impl MessageStore {
         Ok(())
     }
 
-    pub fn get_message_media_record(
-        &self,
+    pub(super) fn get_message_media_record_with_conn(
+        conn: &rusqlite::Connection,
+        cipher: &super::DbCipher,
         thread_id: &str,
         msg_id: &str,
         variant: &str,
@@ -898,8 +905,7 @@ impl MessageStore {
             cdn_status: i32,
             updated_ts: i64,
         }
-        let row: Option<RawMessageMediaRow> = self
-            .conn
+        let row: Option<RawMessageMediaRow> = conn
             .query_row(
                 "SELECT url_hash, sha256, original_name, saved_user_path, cdn_status, updated_ts
                  FROM message_media
@@ -930,8 +936,8 @@ impl MessageStore {
             return Ok(None);
         };
         let aad = message_media_aad(thread_id, msg_id, variant);
-        let original_name = self.cipher.decrypt_opt(&aad, enc_name)?;
-        let saved_user_path = self.cipher.decrypt_opt(&aad, enc_saved)?;
+        let original_name = cipher.decrypt_opt(&aad, enc_name)?;
+        let saved_user_path = cipher.decrypt_opt(&aad, enc_saved)?;
         Ok(Some(MessageMediaRecord {
             thread_id: thread_id.to_string(),
             msg_id: msg_id.to_string(),
@@ -945,12 +951,29 @@ impl MessageStore {
         }))
     }
 
-    pub fn lookup_media_by_url_hash(&self, url_hash: &str) -> Result<Option<MediaObjectRecord>> {
+    pub fn get_message_media_record(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        variant: &str,
+    ) -> Result<Option<MessageMediaRecord>> {
+        Self::get_message_media_record_with_conn(
+            &self.conn,
+            &self.cipher,
+            thread_id,
+            msg_id,
+            variant,
+        )
+    }
+
+    pub(super) fn lookup_media_by_url_hash_with_conn(
+        conn: &rusqlite::Connection,
+        url_hash: &str,
+    ) -> Result<Option<MediaObjectRecord>> {
         if url_hash.trim().is_empty() {
             return Ok(None);
         }
-        let obj = self
-            .conn
+        let obj = conn
             .query_row(
                 "SELECT o.sha256, o.kind, o.mime, o.size_bytes, o.thumb_sha256, o.width, o.height, o.duration_ms,
                         o.local_state, o.local_rel_path, o.is_encrypted, o.pin_count, o.created_ts, o.last_accessed_ts,
@@ -965,6 +988,10 @@ impl MessageStore {
             )
             .optional()?;
         Ok(obj)
+    }
+
+    pub fn lookup_media_by_url_hash(&self, url_hash: &str) -> Result<Option<MediaObjectRecord>> {
+        Self::lookup_media_by_url_hash_with_conn(&self.conn, url_hash)
     }
 
     pub fn find_media_original_name_by_hash(&self, url_hash: &str) -> Result<Option<String>> {
@@ -1046,8 +1073,8 @@ impl MessageStore {
         Ok(map)
     }
 
-    pub fn lookup_media_by_msg(
-        &self,
+    pub(super) fn lookup_media_by_msg_with_conn(
+        conn: &rusqlite::Connection,
         thread_id: &str,
         msg_id: &str,
         variant: &str,
@@ -1057,8 +1084,7 @@ impl MessageStore {
         } else {
             variant.trim()
         };
-        let obj = self
-            .conn
+        let obj = conn
             .query_row(
                 "SELECT o.sha256, o.kind, o.mime, o.size_bytes, o.thumb_sha256, o.width, o.height, o.duration_ms,
                         o.local_state, o.local_rel_path, o.is_encrypted, o.pin_count, o.created_ts, o.last_accessed_ts,
@@ -1072,6 +1098,15 @@ impl MessageStore {
             )
             .optional()?;
         Ok(obj)
+    }
+
+    pub fn lookup_media_by_msg(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        variant: &str,
+    ) -> Result<Option<MediaObjectRecord>> {
+        Self::lookup_media_by_msg_with_conn(&self.conn, thread_id, msg_id, variant)
     }
 
     pub fn batch_touch_media_access(&self, touches: &[(String, i64)]) -> Result<usize> {

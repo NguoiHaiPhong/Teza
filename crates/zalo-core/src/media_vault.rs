@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -25,7 +25,7 @@ use crate::session::{
     SessionError, StreamedMediaMeta,
 };
 use crate::store::{
-    MediaObjectRecord, MediaVaultStatsDto, MessageMediaRecord, MessageStore,
+    MediaObjectRecord, MediaVaultStatsDto, MessageMediaRecord, MessageStore, MessageStoreReader,
     MEDIA_CDN_STATUS_EXPIRED, MEDIA_CDN_STATUS_OK, MEDIA_CDN_STATUS_UNKNOWN,
     MEDIA_LOCAL_STATE_LOCAL,
 };
@@ -33,8 +33,93 @@ use crate::store::{
 const DEFAULT_QUOTA_MB: u64 = 4096;
 pub const DEFAULT_AUTO_DOWNLOAD_MAX_MB: u64 = 20;
 pub const MAX_AUTO_DOWNLOAD_MAX_MB: u64 = 500;
+const URGENT_DOWNLOAD_CONCURRENCY_LIMIT: usize = 8;
 const FOREGROUND_DOWNLOAD_CONCURRENCY_LIMIT: usize = 6;
 const BACKGROUND_DOWNLOAD_CONCURRENCY_LIMIT: usize = 2;
+const URL_HIT_CACHE_MAX_ENTRIES: usize = 2048;
+const LINKED_MSG_CACHE_MAX_ENTRIES: usize = 4096;
+
+#[derive(Debug, Default)]
+struct UrlHitCache {
+    seq: u64,
+    entries: HashMap<String, (u64, MediaObjectRecord)>,
+    linked_msgs: HashSet<(String, String, String, String)>,
+}
+
+impl UrlHitCache {
+    fn get(&mut self, url_hash: &str) -> Option<MediaObjectRecord> {
+        let next_seq = self.seq.wrapping_add(1);
+        if let Some((s, obj)) = self.entries.get_mut(url_hash) {
+            *s = next_seq;
+            self.seq = next_seq;
+            return Some(obj.clone());
+        }
+        None
+    }
+
+    fn put(&mut self, url_hash: &str, obj: &MediaObjectRecord) {
+        if url_hash.is_empty() || obj.local_state != MEDIA_LOCAL_STATE_LOCAL {
+            return;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        self.entries.insert(url_hash.to_string(), (seq, obj.clone()));
+        if self.entries.len() > URL_HIT_CACHE_MAX_ENTRIES {
+            // Evict oldest ~25% in one pass to amortize cost.
+            let mut order: Vec<(u64, String)> = self
+                .entries
+                .iter()
+                .map(|(k, (s, _))| (*s, k.clone()))
+                .collect();
+            order.sort_unstable_by_key(|(s, _)| *s);
+            let remove_count = self.entries.len().saturating_sub(URL_HIT_CACHE_MAX_ENTRIES * 3 / 4);
+            for (_, k) in order.into_iter().take(remove_count) {
+                self.entries.remove(&k);
+            }
+        }
+    }
+
+    fn is_msg_linked(&self, tid: &str, mid: &str, variant: &str, sha256: &str) -> bool {
+        self.linked_msgs.contains(&(
+            tid.to_string(),
+            mid.to_string(),
+            variant.to_string(),
+            sha256.to_string(),
+        ))
+    }
+
+    fn mark_msg_linked(&mut self, tid: &str, mid: &str, variant: &str, sha256: &str) {
+        if self.linked_msgs.len() >= LINKED_MSG_CACHE_MAX_ENTRIES {
+            self.linked_msgs.clear();
+        }
+        self.linked_msgs.insert((
+            tid.to_string(),
+            mid.to_string(),
+            variant.to_string(),
+            sha256.to_string(),
+        ));
+    }
+
+    fn remove(&mut self, url_hash: &str) {
+        self.entries.remove(url_hash);
+    }
+
+    fn remove_by_rel_paths(&mut self, rel_paths: &[String]) {
+        if rel_paths.is_empty() || self.entries.is_empty() {
+            return;
+        }
+        self.entries.retain(|_, (_, obj)| {
+            obj.local_rel_path
+                .as_deref()
+                .is_none_or(|rel| !rel_paths.iter().any(|p| p == rel))
+        });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.linked_msgs.clear();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DownloadPriority {
@@ -2353,10 +2438,12 @@ pub struct MediaVault {
     config: StdRwLock<MediaVaultConfig>,
     key: Arc<VaultKey>,
     inflight: StdMutex<HashMap<String, Arc<Notify>>>,
+    urgent_gate: Arc<ForegroundPriorityGate>,
     foreground_gate: Arc<ForegroundPriorityGate>,
     background_sem: Arc<Semaphore>,
     active_thread_id: Arc<StdRwLock<Option<String>>>,
     pending_touches: StdMutex<HashMap<String, i64>>,
+    url_hit_cache: StdMutex<UrlHitCache>,
 }
 
 impl fmt::Debug for MediaVault {
@@ -2537,12 +2624,16 @@ impl MediaVault {
             config: StdRwLock::new(config),
             key,
             inflight: StdMutex::new(HashMap::new()),
+            urgent_gate: Arc::new(ForegroundPriorityGate::new(
+                URGENT_DOWNLOAD_CONCURRENCY_LIMIT,
+            )),
             foreground_gate: Arc::new(ForegroundPriorityGate::new(
                 FOREGROUND_DOWNLOAD_CONCURRENCY_LIMIT,
             )),
             background_sem: Arc::new(Semaphore::new(BACKGROUND_DOWNLOAD_CONCURRENCY_LIMIT)),
             active_thread_id: Arc::new(StdRwLock::new(None)),
             pending_touches: StdMutex::new(HashMap::new()),
+            url_hit_cache: StdMutex::new(UrlHitCache::default()),
         })
     }
 
@@ -2666,6 +2757,53 @@ impl MediaVault {
         let _ = guard.batch_touch_media_access(&batch);
     }
 
+    fn try_flush_access_touches_nonblocking(&self, store: &Arc<AsyncMutex<MessageStore>>) {
+        let Ok(guard) = store.try_lock() else {
+            return;
+        };
+        let batch: Vec<(String, i64)> = {
+            let mut map = self
+                .pending_touches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.is_empty() {
+                return;
+            }
+            map.drain().collect()
+        };
+        let _ = guard.batch_touch_media_access(&batch);
+    }
+
+    fn url_hit_cache_get(&self, url_hash: &str) -> Option<MediaObjectRecord> {
+        let mut cache = self.url_hit_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.get(url_hash)
+    }
+
+    fn url_hit_cache_put(&self, url_hash: &str, obj: &MediaObjectRecord) {
+        let mut cache = self.url_hit_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.put(url_hash, obj);
+    }
+
+    fn url_hit_cache_remove(&self, url_hash: &str) {
+        let mut cache = self.url_hit_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.remove(url_hash);
+    }
+
+    fn url_hit_cache_is_msg_linked(&self, tid: &str, mid: &str, variant: &str, sha256: &str) -> bool {
+        let cache = self.url_hit_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.is_msg_linked(tid, mid, variant, sha256)
+    }
+
+    fn url_hit_cache_mark_msg_linked(&self, tid: &str, mid: &str, variant: &str, sha256: &str) {
+        let mut cache = self.url_hit_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.mark_msg_linked(tid, mid, variant, sha256);
+    }
+
+    pub fn clear_memory_hit_cache(&self) {
+        let mut cache = self.url_hit_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.clear();
+    }
+
     pub async fn lookup_local_by_url(
         &self,
         store: &Arc<AsyncMutex<MessageStore>>,
@@ -2762,7 +2900,7 @@ impl MediaVault {
                 thread_id: tid.to_string(),
                 msg_id: mid.to_string(),
                 variant,
-                url_hash,
+                url_hash: url_hash.clone(),
                 sha256: Some(sha256_hex.to_string()),
                 original_name: original_name.map(str::to_string),
                 saved_user_path: None,
@@ -2774,7 +2912,7 @@ impl MediaVault {
                 thread_id: "__url__".to_string(),
                 msg_id: url_hash.clone(),
                 variant: default_variant.to_string(),
-                url_hash,
+                url_hash: url_hash.clone(),
                 sha256: Some(sha256_hex.to_string()),
                 original_name: original_name.map(str::to_string),
                 saved_user_path: None,
@@ -2783,6 +2921,19 @@ impl MediaVault {
             })?;
         }
         let persisted = guard.get_media_object(sha256_hex)?.unwrap_or(obj);
+        drop(guard);
+        if !url_hash.is_empty() {
+            self.url_hit_cache_put(&url_hash, &persisted);
+        }
+        if let Some((tid, mid, raw_variant)) = msg_ref {
+            let trimmed = raw_variant.trim();
+            let variant = if trimmed.is_empty() {
+                default_variant
+            } else {
+                trimmed
+            };
+            self.url_hit_cache_mark_msg_linked(tid, mid, variant, &persisted.sha256);
+        }
         Ok(persisted)
     }
 
@@ -3364,6 +3515,7 @@ impl MediaVault {
         true
     }
 
+    #[cfg(test)]
     async fn try_hit_cache(
         &self,
         store: &Arc<AsyncMutex<MessageStore>>,
@@ -3371,12 +3523,30 @@ impl MediaVault {
         kind: &str,
         msg_ref: Option<(&str, &str)>,
     ) -> Result<Option<MediaObjectRecord>> {
-        self.try_hit_cache_inner(store, url_hash, kind, msg_ref, false)
+        self.try_hit_cache_inner(None, store, url_hash, kind, msg_ref, false)
+            .await
+    }
+
+    /// Lock-free fast path for checking whether a URL is already cached locally on disk.
+    /// Checks the in-memory `url_hit_cache` first, then the WAL `store_reader` pool,
+    /// avoiding `state.store.lock().await` on cache hits.
+    pub async fn try_hit_cache_fast(
+        &self,
+        store_reader: Option<&Arc<MessageStoreReader>>,
+        store: &Arc<AsyncMutex<MessageStore>>,
+        url: &str,
+        kind: &str,
+        msg_ref: Option<(&str, &str)>,
+    ) -> Result<Option<MediaObjectRecord>> {
+        let msg_ref = Self::effective_msg_ref_for_url(url, msg_ref);
+        let url_hash = Self::sha256_url(url);
+        self.try_hit_cache_inner(store_reader, store, &url_hash, kind, msg_ref, false)
             .await
     }
 
     async fn try_post_cdn_image_thumb_fallback(
         &self,
+        store_reader: Option<&Arc<MessageStoreReader>>,
         store: &Arc<AsyncMutex<MessageStore>>,
         url_hash: &str,
         kind: &str,
@@ -3385,7 +3555,7 @@ impl MediaVault {
         if !kind.eq_ignore_ascii_case("image") || msg_ref.is_none() {
             return None;
         }
-        self.try_hit_cache_inner(store, url_hash, kind, msg_ref, true)
+        self.try_hit_cache_inner(store_reader, store, url_hash, kind, msg_ref, true)
             .await
             .ok()
             .flatten()
@@ -3393,6 +3563,7 @@ impl MediaVault {
 
     async fn try_hit_cache_inner(
         &self,
+        store_reader: Option<&Arc<MessageStoreReader>>,
         store: &Arc<AsyncMutex<MessageStore>>,
         url_hash: &str,
         kind: &str,
@@ -3400,69 +3571,144 @@ impl MediaVault {
         allow_live_thumb_fallback: bool,
     ) -> Result<Option<MediaObjectRecord>> {
         let variant = Self::default_variant_for_kind(kind);
-        let (maybe_obj, hit_via_msg_fallback) = {
-            let guard = store.lock().await;
-            if let Some(obj) = guard
-                .lookup_media_by_url_hash(url_hash)?
-                .filter(|o| o.local_state == MEDIA_LOCAL_STATE_LOCAL)
-            {
-                (Some(obj), false)
-            } else if let Some((tid, mid)) = msg_ref {
-                let raw_primary = guard.lookup_media_by_msg(tid, mid, variant)?;
-                let primary_hit = raw_primary
-                    .as_ref()
-                    .filter(|o| {
-                        o.local_state == MEDIA_LOCAL_STATE_LOCAL
-                            && Self::media_object_matches_requested_kind(o, kind)
-                    })
-                    .cloned();
-                let fallback_hit = if primary_hit.is_some() {
-                    primary_hit
-                } else if kind.eq_ignore_ascii_case("image") || kind.eq_ignore_ascii_case("thumb") {
-                    let alt_variant = if variant == "thumb" {
-                        "primary"
-                    } else {
-                        "thumb"
+        let (maybe_obj, hit_via_msg_fallback, from_mem_cache) =
+            if let Some(mem_obj) = self.url_hit_cache_get(url_hash) {
+                (Some(mem_obj), false, true)
+            } else if let Some(reader) = store_reader {
+                let reader_c = Arc::clone(reader);
+                let url_hash_owned = url_hash.to_string();
+                let kind_owned = kind.to_string();
+                let variant_str = variant.to_string();
+                let msg_ref_owned = msg_ref.map(|(t, m)| (t.to_string(), m.to_string()));
+                let (obj_opt, via_msg) = tokio::task::spawn_blocking(move || -> Result<(Option<MediaObjectRecord>, bool)> {
+                    if let Some(obj) = reader_c
+                        .lookup_media_by_url_hash(&url_hash_owned)?
+                        .filter(|o| o.local_state == MEDIA_LOCAL_STATE_LOCAL)
+                    {
+                        return Ok((Some(obj), false));
+                    }
+                    let Some((tid, mid)) = msg_ref_owned.as_ref().map(|(t, m)| (t.as_str(), m.as_str())) else {
+                        return Ok((None, false));
                     };
-                    let allow_alt = alt_variant != "thumb"
-                        || allow_live_thumb_fallback
-                        || raw_primary
-                            .as_ref()
-                            .is_some_and(|o| !Self::media_object_matches_requested_kind(o, kind))
-                        || guard
-                            .get_message_media_record(tid, mid, "thumb")?
-                            .is_some_and(|rec| rec.cdn_status == MEDIA_CDN_STATUS_EXPIRED)
-                        || guard
-                            .get_message_media_record(tid, mid, "primary")?
-                            .is_some_and(|rec| rec.cdn_status == MEDIA_CDN_STATUS_EXPIRED);
-                    if allow_alt {
-                        guard
-                            .lookup_media_by_msg(tid, mid, alt_variant)?
-                            .filter(|o| o.mime.trim().to_ascii_lowercase().starts_with("image/"))
+                    let raw_primary = reader_c.lookup_media_by_msg(tid, mid, &variant_str)?;
+                    let primary_hit = raw_primary
+                        .as_ref()
+                        .filter(|o| {
+                            o.local_state == MEDIA_LOCAL_STATE_LOCAL
+                                && Self::media_object_matches_requested_kind(o, &kind_owned)
+                        })
+                        .cloned();
+                    let fallback_hit = if primary_hit.is_some() {
+                        primary_hit
+                    } else if kind_owned.eq_ignore_ascii_case("image")
+                        || kind_owned.eq_ignore_ascii_case("thumb")
+                    {
+                        let alt_variant = if variant_str == "thumb" {
+                            "primary"
+                        } else {
+                            "thumb"
+                        };
+                        let allow_alt = alt_variant != "thumb"
+                            || allow_live_thumb_fallback
+                            || raw_primary.as_ref().is_some_and(|o| {
+                                !Self::media_object_matches_requested_kind(o, &kind_owned)
+                            })
+                            || reader_c
+                                .get_message_media_record(tid, mid, "thumb")?
+                                .is_some_and(|rec| rec.cdn_status == MEDIA_CDN_STATUS_EXPIRED)
+                            || reader_c
+                                .get_message_media_record(tid, mid, "primary")?
+                                .is_some_and(|rec| rec.cdn_status == MEDIA_CDN_STATUS_EXPIRED);
+                        if allow_alt {
+                            reader_c
+                                .lookup_media_by_msg(tid, mid, alt_variant)?
+                                .filter(|o| o.mime.trim().to_ascii_lowercase().starts_with("image/"))
+                        } else {
+                            None
+                        }
                     } else {
                         None
-                    }
-                } else {
-                    None
-                };
-                (fallback_hit, true)
+                    };
+                    Ok((fallback_hit, true))
+                })
+                .await
+                .context("Tác vụ tra cứu bộ nhớ đệm media bị hủy")??;
+                (obj_opt, via_msg, false)
             } else {
-                (None, false)
-            }
-        };
+                let guard = store.lock().await;
+                if let Some(obj) = guard
+                    .lookup_media_by_url_hash(url_hash)?
+                    .filter(|o| o.local_state == MEDIA_LOCAL_STATE_LOCAL)
+                {
+                    (Some(obj), false, false)
+                } else if let Some((tid, mid)) = msg_ref {
+                    let raw_primary = guard.lookup_media_by_msg(tid, mid, variant)?;
+                    let primary_hit = raw_primary
+                        .as_ref()
+                        .filter(|o| {
+                            o.local_state == MEDIA_LOCAL_STATE_LOCAL
+                                && Self::media_object_matches_requested_kind(o, kind)
+                        })
+                        .cloned();
+                    let fallback_hit = if primary_hit.is_some() {
+                        primary_hit
+                    } else if kind.eq_ignore_ascii_case("image") || kind.eq_ignore_ascii_case("thumb") {
+                        let alt_variant = if variant == "thumb" {
+                            "primary"
+                        } else {
+                            "thumb"
+                        };
+                        let allow_alt = alt_variant != "thumb"
+                            || allow_live_thumb_fallback
+                            || raw_primary
+                                .as_ref()
+                                .is_some_and(|o| !Self::media_object_matches_requested_kind(o, kind))
+                            || guard
+                                .get_message_media_record(tid, mid, "thumb")?
+                                .is_some_and(|rec| rec.cdn_status == MEDIA_CDN_STATUS_EXPIRED)
+                            || guard
+                                .get_message_media_record(tid, mid, "primary")?
+                                .is_some_and(|rec| rec.cdn_status == MEDIA_CDN_STATUS_EXPIRED);
+                        if allow_alt {
+                            guard
+                                .lookup_media_by_msg(tid, mid, alt_variant)?
+                                .filter(|o| o.mime.trim().to_ascii_lowercase().starts_with("image/"))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    (fallback_hit, true, false)
+                } else {
+                    (None, false, false)
+                }
+            };
         let Some(mut obj) = maybe_obj else {
             return Ok(None);
         };
         if obj.local_state != MEDIA_LOCAL_STATE_LOCAL {
+            if from_mem_cache {
+                self.url_hit_cache_remove(url_hash);
+            }
             return Ok(None);
         }
         let Some(rel) = obj.local_rel_path.as_deref() else {
+            if from_mem_cache {
+                self.url_hit_cache_remove(url_hash);
+            }
             return Ok(None);
         };
         let Ok(path) = self.resolve_blob_path(rel) else {
+            if from_mem_cache {
+                self.url_hit_cache_remove(url_hash);
+            }
             return Ok(None);
         };
         if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            if from_mem_cache {
+                self.url_hit_cache_remove(url_hash);
+            }
             return Ok(None);
         }
 
@@ -3486,6 +3732,7 @@ impl MediaVault {
                 .await
                 .is_some_and(|m| m.starts_with("image/"));
         if poisoned_zero_byte || poisoned_non_image {
+            self.url_hit_cache_remove(url_hash);
             if !hit_via_msg_fallback {
                 let orphans = {
                     let guard = store.lock().await;
@@ -3502,47 +3749,121 @@ impl MediaVault {
             if let Some(sniffed) = self.sniff_cached_mime(&obj).await {
                 if !sniffed.eq_ignore_ascii_case(obj.mime.trim()) {
                     obj.mime = sniffed.to_string();
-                    let guard = store.lock().await;
-                    let _ = guard.upsert_media_object(&obj);
+                    if let Ok(guard) = store.try_lock() {
+                        let _ = guard.upsert_media_object(&obj);
+                    }
                 }
             }
+        }
+
+        if !hit_via_msg_fallback && !from_mem_cache {
+            self.url_hit_cache_put(url_hash, &obj);
         }
 
         let pending_count = self.record_access_touch(&obj.sha256);
         if !hit_via_msg_fallback {
             if let Some((tid, mid)) = msg_ref {
-                let guard = store.lock().await;
-                let existing_link = guard
-                    .get_message_media_record(tid, mid, variant)
-                    .ok()
-                    .flatten();
-                let needs_link = match existing_link {
-                    None => true,
-                    Some(ref rec) => {
-                        rec.sha256.as_deref() != Some(obj.sha256.as_str())
-                            || (rec.url_hash.is_empty() && !url_hash.is_empty())
+                if !self.url_hit_cache_is_msg_linked(tid, mid, variant, &obj.sha256) {
+                    let needs_link = if let Some(reader) = store_reader {
+                        let reader_c = Arc::clone(reader);
+                        let tid_s = tid.to_string();
+                        let mid_s = mid.to_string();
+                        let var_s = variant.to_string();
+                        let obj_sha = obj.sha256.clone();
+                        let uhash = url_hash.to_string();
+                        tokio::task::spawn_blocking(move || {
+                            let existing_link = reader_c
+                                .get_message_media_record(&tid_s, &mid_s, &var_s)
+                                .ok()
+                                .flatten();
+                            match existing_link {
+                                None => true,
+                                Some(ref rec) => {
+                                    rec.sha256.as_deref() != Some(obj_sha.as_str())
+                                        || (rec.url_hash.is_empty() && !uhash.is_empty())
+                                }
+                            }
+                        })
+                        .await
+                        .unwrap_or(false)
+                    } else {
+                        true
+                    };
+                    if !needs_link {
+                        self.url_hit_cache_mark_msg_linked(tid, mid, variant, &obj.sha256);
+                    } else if let Ok(guard) = store.try_lock() {
+                        let existing_link = guard
+                            .get_message_media_record(tid, mid, variant)
+                            .ok()
+                            .flatten();
+                        let still_needs = match existing_link {
+                            None => true,
+                            Some(ref rec) => {
+                                rec.sha256.as_deref() != Some(obj.sha256.as_str())
+                                    || (rec.url_hash.is_empty() && !url_hash.is_empty())
+                            }
+                        };
+                        if still_needs {
+                            let mut_ts = guard
+                                .next_local_mutation_ts()
+                                .unwrap_or_else(|_| chrono::Utc::now().timestamp_millis().max(1));
+                            let _ = guard.link_message_media(&MessageMediaRecord {
+                                thread_id: tid.to_string(),
+                                msg_id: mid.to_string(),
+                                variant: variant.to_string(),
+                                url_hash: url_hash.to_string(),
+                                sha256: Some(obj.sha256.clone()),
+                                original_name: None,
+                                saved_user_path: None,
+                                cdn_status: MEDIA_CDN_STATUS_UNKNOWN,
+                                updated_ts: mut_ts,
+                            });
+                        }
+                        self.url_hit_cache_mark_msg_linked(tid, mid, variant, &obj.sha256);
+                    } else {
+                        // Writer mutex is busy: link asynchronously so UI image loads never stall.
+                        let store_bg = Arc::clone(store);
+                        let tid_s = tid.to_string();
+                        let mid_s = mid.to_string();
+                        let var_s = variant.to_string();
+                        let uhash = url_hash.to_string();
+                        let sha = obj.sha256.clone();
+                        tokio::spawn(async move {
+                            let guard = store_bg.lock().await;
+                            let existing_link = guard
+                                .get_message_media_record(&tid_s, &mid_s, &var_s)
+                                .ok()
+                                .flatten();
+                            let still_needs = match existing_link {
+                                None => true,
+                                Some(ref rec) => {
+                                    rec.sha256.as_deref() != Some(sha.as_str())
+                                        || (rec.url_hash.is_empty() && !uhash.is_empty())
+                                }
+                            };
+                            if still_needs {
+                                let mut_ts = guard.next_local_mutation_ts().unwrap_or_else(|_| {
+                                    chrono::Utc::now().timestamp_millis().max(1)
+                                });
+                                let _ = guard.link_message_media(&MessageMediaRecord {
+                                    thread_id: tid_s,
+                                    msg_id: mid_s,
+                                    variant: var_s,
+                                    url_hash: uhash,
+                                    sha256: Some(sha),
+                                    original_name: None,
+                                    saved_user_path: None,
+                                    cdn_status: MEDIA_CDN_STATUS_UNKNOWN,
+                                    updated_ts: mut_ts,
+                                });
+                            }
+                        });
                     }
-                };
-                if needs_link {
-                    let mut_ts = guard
-                        .next_local_mutation_ts()
-                        .unwrap_or_else(|_| chrono::Utc::now().timestamp_millis().max(1));
-                    let _ = guard.link_message_media(&MessageMediaRecord {
-                        thread_id: tid.to_string(),
-                        msg_id: mid.to_string(),
-                        variant: variant.to_string(),
-                        url_hash: url_hash.to_string(),
-                        sha256: Some(obj.sha256.clone()),
-                        original_name: None,
-                        saved_user_path: None,
-                        cdn_status: MEDIA_CDN_STATUS_UNKNOWN,
-                        updated_ts: mut_ts,
-                    });
                 }
             }
         }
         if pending_count >= TOUCH_FLUSH_THRESHOLD {
-            self.flush_access_touches(store).await;
+            self.try_flush_access_touches_nonblocking(store);
         }
         Ok(Some(obj))
     }
@@ -3659,6 +3980,38 @@ impl MediaVault {
         priority_tid: Option<&str>,
         max_bytes: Option<u64>,
         priority: DownloadPriority,
+        on_progress: F,
+    ) -> Result<MediaObjectRecord>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        self.ensure_cached_url_routed_with_reader(
+            session,
+            store,
+            None,
+            url,
+            kind,
+            msg_ref,
+            priority_tid,
+            max_bytes,
+            priority,
+            on_progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_cached_url_routed_with_reader<F>(
+        &self,
+        session: &Session,
+        store: &Arc<AsyncMutex<MessageStore>>,
+        store_reader: Option<&Arc<MessageStoreReader>>,
+        url: &str,
+        kind: &str,
+        msg_ref: Option<(&str, &str)>,
+        priority_tid: Option<&str>,
+        max_bytes: Option<u64>,
+        priority: DownloadPriority,
         mut on_progress: F,
     ) -> Result<MediaObjectRecord>
     where
@@ -3666,35 +4019,35 @@ impl MediaVault {
     {
         let msg_ref = Self::effective_msg_ref_for_url(url, msg_ref);
         let url_hash = Self::sha256_url(url);
-        if let Some(hit) = self.try_hit_cache(store, &url_hash, kind, msg_ref).await? {
+        if let Some(hit) = self
+            .try_hit_cache_inner(store_reader, store, &url_hash, kind, msg_ref, false)
+            .await?
+        {
             return Ok(hit);
         }
 
+        let effective_tid = priority_tid.or_else(|| msg_ref.map(|(t, _)| t));
+        let is_thumb = kind.eq_ignore_ascii_case("thumb");
+
+        // Acquire the download lane permit BEFORE claiming `Slot::Leader` in `self.inflight`.
+        // This prevents priority inversion where a `Background` auto-cache job claims Leader
+        // and then blocks behind a saturated `background_sem` (e.g. dead CDN timeouts), starving
+        // an `Urgent` / `ActiveThread` UI request for the exact same newly received photo.
         let mut waited_once = false;
-        let leader_guard = loop {
-            enum Slot {
-                Leader(Arc<Notify>),
-                Follower(Arc<Notify>),
+        let (_permit, leader_guard) = loop {
+            if let Some(hit) = self
+                .try_hit_cache_inner(store_reader, store, &url_hash, kind, msg_ref, false)
+                .await?
+            {
+                return Ok(hit);
             }
-            let slot = {
-                let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(existing) = map.get(&url_hash) {
-                    Slot::Follower(existing.clone())
-                } else {
-                    let notify = Arc::new(Notify::new());
-                    map.insert(url_hash.clone(), notify.clone());
-                    Slot::Leader(notify)
-                }
-            };
-            match slot {
-                Slot::Leader(notify) => {
-                    break InflightGuard {
-                        map: &self.inflight,
-                        key: url_hash.clone(),
-                        notify,
-                    };
-                }
-                Slot::Follower(notify) => {
+
+            if !waited_once {
+                let existing_notify = {
+                    let map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                    map.get(&url_hash).cloned()
+                };
+                if let Some(notify) = existing_notify {
                     let notified = notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
@@ -3706,37 +4059,85 @@ impl MediaVault {
                     if still_inflight {
                         notified.await;
                     }
-                    if let Some(hit) = self.try_hit_cache(store, &url_hash, kind, msg_ref).await? {
+                    if let Some(hit) = self
+                        .try_hit_cache_inner(store_reader, store, &url_hash, kind, msg_ref, false)
+                        .await?
+                    {
                         return Ok(hit);
                     }
-                    if waited_once {
-                        continue;
+                    waited_once = true;
+                    continue;
+                }
+            }
+
+            let permit = if priority == DownloadPriority::Background {
+                let permit = Arc::clone(&self.background_sem)
+                    .acquire_owned()
+                    .await
+                    .context("Hàng đợi tải media nền đã đóng")?;
+                DownloadLanePermit::Background(permit)
+            } else if priority == DownloadPriority::Urgent {
+                let permit = self
+                    .urgent_gate
+                    .acquire(priority, effective_tid, is_thumb, &self.active_thread_id)
+                    .await;
+                DownloadLanePermit::Foreground(permit)
+            } else {
+                let permit = self
+                    .foreground_gate
+                    .acquire(priority, effective_tid, is_thumb, &self.active_thread_id)
+                    .await;
+                DownloadLanePermit::Foreground(permit)
+            };
+
+            if let Some(hit) = self
+                .try_hit_cache_inner(store_reader, store, &url_hash, kind, msg_ref, false)
+                .await?
+            {
+                return Ok(hit);
+            }
+
+            let claimed = {
+                let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = map.get(&url_hash) {
+                    Err(existing.clone())
+                } else {
+                    let notify = Arc::new(Notify::new());
+                    map.insert(url_hash.clone(), notify.clone());
+                    Ok(InflightGuard {
+                        map: &self.inflight,
+                        key: url_hash.clone(),
+                        notify,
+                    })
+                }
+            };
+            match claimed {
+                Ok(guard) => break (permit, guard),
+                Err(notify) => {
+                    // Release our permit BEFORE waiting on the active Leader so we never
+                    // occupy a download slot while parked.
+                    drop(permit);
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let still_inflight = {
+                        let map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                        map.get(&url_hash)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &notify))
+                    };
+                    if still_inflight {
+                        notified.await;
+                    }
+                    if let Some(hit) = self
+                        .try_hit_cache_inner(store_reader, store, &url_hash, kind, msg_ref, false)
+                        .await?
+                    {
+                        return Ok(hit);
                     }
                     waited_once = true;
                 }
             }
         };
-
-        let _permit = if priority == DownloadPriority::Background {
-            let permit = Arc::clone(&self.background_sem)
-                .acquire_owned()
-                .await
-                .context("Hàng đợi tải media nền đã đóng")?;
-            DownloadLanePermit::Background(permit)
-        } else {
-            let effective_tid = priority_tid.or_else(|| msg_ref.map(|(t, _)| t));
-            let is_thumb = kind.eq_ignore_ascii_case("thumb");
-            let permit = self
-                .foreground_gate
-                .acquire(priority, effective_tid, is_thumb, &self.active_thread_id)
-                .await;
-            DownloadLanePermit::Foreground(permit)
-        };
-
-        if let Some(hit) = self.try_hit_cache(store, &url_hash, kind, msg_ref).await? {
-            drop(leader_guard);
-            return Ok(hit);
-        }
 
         let (part_path, meta_path) = self.partial_paths(&url_hash);
         let requires_non_empty = kind.eq_ignore_ascii_case("image")
@@ -3791,7 +4192,15 @@ impl MediaVault {
                     let is_cdn_expired = err
                         .downcast_ref::<MediaDownloadError>()
                         .is_some_and(MediaDownloadError::is_cdn_expired);
-                    if !is_forbidden_svg && !is_size_limit && !is_cdn_expired {
+                    let is_unreachable_host = err
+                        .downcast_ref::<MediaDownloadError>()
+                        .is_some_and(MediaDownloadError::is_unreachable_host);
+                    if !is_forbidden_svg
+                        && !is_size_limit
+                        && !is_cdn_expired
+                        && !is_unreachable_host
+                        && priority != DownloadPriority::Background
+                    {
                         let is_timeout_err = err
                             .downcast_ref::<reqwest::Error>()
                             .is_some_and(reqwest::Error::is_timeout)
@@ -3829,7 +4238,13 @@ impl MediaVault {
                     drop(leader_guard);
                     if !is_forbidden_svg && !is_size_limit {
                         if let Some(thumb_fallback) = self
-                            .try_post_cdn_image_thumb_fallback(store, &url_hash, kind, msg_ref)
+                            .try_post_cdn_image_thumb_fallback(
+                                store_reader,
+                                store,
+                                &url_hash,
+                                kind,
+                                msg_ref,
+                            )
                             .await
                         {
                             return Ok(thumb_fallback);
@@ -3848,7 +4263,13 @@ impl MediaVault {
                 }
                 drop(leader_guard);
                 if let Some(thumb_fallback) = self
-                    .try_post_cdn_image_thumb_fallback(store, &url_hash, kind, msg_ref)
+                    .try_post_cdn_image_thumb_fallback(
+                        store_reader,
+                        store,
+                        &url_hash,
+                        kind,
+                        msg_ref,
+                    )
                     .await
                 {
                     return Ok(thumb_fallback);
@@ -3880,7 +4301,13 @@ impl MediaVault {
                     }
                     drop(leader_guard);
                     if let Some(thumb_fallback) = self
-                        .try_post_cdn_image_thumb_fallback(store, &url_hash, kind, msg_ref)
+                        .try_post_cdn_image_thumb_fallback(
+                            store_reader,
+                            store,
+                            &url_hash,
+                            kind,
+                            msg_ref,
+                        )
                         .await
                     {
                         return Ok(thumb_fallback);
@@ -3924,7 +4351,7 @@ impl MediaVault {
                 Err(err) => {
                     drop(leader_guard);
                     if let Some(thumb_fallback) = self
-                        .try_post_cdn_image_thumb_fallback(store, &url_hash, kind, msg_ref)
+                        .try_post_cdn_image_thumb_fallback(store_reader, store, &url_hash, kind, msg_ref)
                         .await
                     {
                         return Ok(thumb_fallback);
@@ -4175,6 +4602,7 @@ impl MediaVault {
                 .unwrap_or_else(|e| e.into_inner());
             map.clear();
         }
+        self.clear_memory_hit_cache();
         let (blobs, stats) = {
             let guard = store.lock().await;
             let blobs = guard.list_unpinned_local_blobs(include_pinned)?;
@@ -4198,6 +4626,10 @@ impl MediaVault {
     }
 
     pub async fn unlink_rel_paths(&self, rel_paths: &[String]) {
+        {
+            let mut cache = self.url_hit_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.remove_by_rel_paths(rel_paths);
+        }
         for rel in rel_paths {
             if let Ok(path) = self.resolve_blob_path(rel) {
                 let _ = tokio::fs::remove_file(&path).await;
@@ -5223,8 +5655,11 @@ mod tests {
                 .update_media_object_mime(&obj_webp.sha256, "application/octet-stream")
                 .unwrap();
         }
+        // Re-open vault to simulate reading a legacy DB row after restart (cold memory cache).
+        let vault_reopened =
+            MediaVault::open(&paths, Some("u_mime"), MediaVaultConfig::default()).unwrap();
         let url_hash = MediaVault::sha256_url(url_webp);
-        let healed = vault
+        let healed = vault_reopened
             .try_hit_cache(&store, &url_hash, "image", Some(("t1", "m_webp")))
             .await
             .unwrap()
@@ -6094,7 +6529,7 @@ mod tests {
         );
 
         let post_cdn_fallback = vault
-            .try_hit_cache_inner(&store, &hd_hash, "image", Some(("t1", "m_live_photo")), true)
+            .try_hit_cache_inner(None, &store, &hd_hash, "image", Some(("t1", "m_live_photo")), true)
             .await
             .unwrap()
             .expect("post-CDN fallback should return cached thumb when HD CDN fails");
@@ -6422,6 +6857,151 @@ mod tests {
         assert!(!part2.exists());
 
         let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn try_hit_cache_fast_serves_local_blob_without_locking_writer_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "teza_vault_fast_hit_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = StoragePaths::from_dir(&dir).unwrap();
+        let store_raw = MessageStore::open(&dir.join("history.db")).unwrap();
+        let reader = Arc::new(store_raw.create_reader().unwrap());
+        let store = Arc::new(AsyncMutex::new(store_raw));
+        let vault = MediaVault::open(&paths, Some("u1"), MediaVaultConfig::default()).unwrap();
+
+        let url = "https://api.zaloapp.com/api/emoticon/sticker/webpc?eid=22296&size=130";
+        // Minimal valid PNG bytes (>= 64 bytes)
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.resize(128, 0);
+        let committed = vault
+            .ingest_relinked_bytes(
+                &store,
+                &png,
+                "image",
+                "image/png",
+                Some(url),
+                None,
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Hold the writer mutex exclusively to prove try_hit_cache_fast does NOT block on it!
+        let _held_writer_lock = store.lock().await;
+
+        // 1. RAM hit cache serves immediately while writer lock is held
+        let ram_hit = vault
+            .try_hit_cache_fast(Some(&reader), &store, url, "image", None)
+            .await
+            .unwrap()
+            .expect("RAM hit cache must succeed even when writer mutex is held");
+        assert_eq!(ram_hit.sha256, committed.sha256);
+
+        // 2. Clear RAM hit cache -> WAL reader pool still serves without writer lock
+        vault.clear_memory_hit_cache();
+        let wal_hit = vault
+            .try_hit_cache_fast(Some(&reader), &store, url, "image", None)
+            .await
+            .unwrap()
+            .expect("WAL MessageStoreReader must succeed even when writer mutex is held");
+        assert_eq!(wal_hit.sha256, committed.sha256);
+
+        drop(_held_writer_lock);
+        drop(reader);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn background_queued_task_never_claims_inflight_leader_and_starves_foreground() {
+        let dir = std::env::temp_dir().join(format!(
+            "teza_vault_no_prio_inv_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = StoragePaths::from_dir(&dir).unwrap();
+        let store_raw = MessageStore::open(&dir.join("history.db")).unwrap();
+        let store = Arc::new(AsyncMutex::new(store_raw));
+        let vault = Arc::new(
+            MediaVault::open(&paths, Some("u1"), MediaVaultConfig::default()).unwrap(),
+        );
+
+        // Saturate ALL background slots (simulating 2 slow/dead background catchup jobs).
+        let _bg1 = Arc::clone(&vault.background_sem).acquire_owned().await.unwrap();
+        let _bg2 = Arc::clone(&vault.background_sem).acquire_owned().await.unwrap();
+
+        let url = "https://f48-zpg-r.zdn.vn/new/incoming_photo_test.jpg";
+        let url_hash = MediaVault::sha256_url(url);
+        let sess = Session::new().unwrap();
+
+        // Spawn a Background auto-cache job for `url` while background_sem is full.
+        let v_bg = Arc::clone(&vault);
+        let s_bg = Arc::clone(&store);
+        let sess_bg = sess.clone_shallow();
+        let bg_handle = tokio::spawn(async move {
+            let _ = v_bg
+                .ensure_cached_url_routed(
+                    &sess_bg,
+                    &s_bg,
+                    url,
+                    "image",
+                    None,
+                    None,
+                    None,
+                    DownloadPriority::Background,
+                    |_, _| {},
+                )
+                .await;
+        });
+
+        // Give the background task time to reach `background_sem.acquire_owned().await`.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // CRITICAL INVARIANT: The queued Background task MUST NOT be in `vault.inflight`,
+        // otherwise a foreground ActiveThread/Urgent request for the same photo would stall
+        // behind the saturated background lane!
+        {
+            let map = vault.inflight.lock().unwrap();
+            assert!(
+                !map.contains_key(&url_hash),
+                "queued Background task must NOT register as inflight Leader before holding a permit"
+            );
+        }
+
+        // Also verify urgent_gate can acquire all 8 slots even while foreground_gate is full.
+        let mut fg_permits = Vec::new();
+        for _ in 0..FOREGROUND_DOWNLOAD_CONCURRENCY_LIMIT {
+            fg_permits.push(
+                vault
+                    .foreground_gate
+                    .acquire(DownloadPriority::ActiveThread, Some("t1"), false, &vault.active_thread_id)
+                    .await,
+            );
+        }
+        let urgent_permit = tokio::time::timeout(
+            Duration::from_millis(100),
+            vault
+                .urgent_gate
+                .acquire(DownloadPriority::Urgent, None, true, &vault.active_thread_id),
+        )
+        .await
+        .expect("Urgent lane must never block behind saturated regular foreground lane");
+        drop(urgent_permit);
+        drop(fg_permits);
+
+        bg_handle.abort();
+        let _ = bg_handle.await;
+        drop(_bg1);
+        drop(_bg2);
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -10,10 +10,14 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, Mutex, MutexGuard};
 use tokio::task::JoinHandle;
 
+use crate::call_recordings::{
+    build_recording_file_path, load_call_recording_prefs, save_call_recording_prefs,
+    CallRecordingEntry, CallRecordingPrefs, CallRecordingStateDto, CallRecordingsStore,
+};
 use teza_call::{
     list_input_devices, list_output_devices, poll_voip_controls, AudioDeviceInfo,
     AudioDeviceSelection, AudioLoopbackSession, CallEndReason, CallEngine, CallEngineConfig,
-    CallError, CallEvent, CallPhase, CallType, CtrlPollState,
+    CallError, CallEvent, CallPhase, CallRecordingFinished, CallType, CtrlPollState,
 };
 use teza_video::{InboundVideoFrame, VideoMediaHook, VideoSessionConfig};
 use zalo_core::chat::parser::VoipControlEvent;
@@ -100,6 +104,10 @@ pub struct CallTelemetryDto {
     pub video_rx_frames: u64,
     #[serde(default)]
     pub video_rx_dropped_incomplete: u64,
+    #[serde(default)]
+    pub recording_active: bool,
+    #[serde(default)]
+    pub recording_elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -284,6 +292,77 @@ fn should_pop_incoming_call_window(passcode_locked: &AtomicBool) -> bool {
     !passcode_locked.load(Ordering::Relaxed)
 }
 
+#[derive(Debug, Clone)]
+struct ActiveCallRecordingMeta {
+    id: String,
+    call_id: i64,
+    partner_id: String,
+    partner_name: String,
+    call_type: String,
+    is_caller: bool,
+    started_at_ms: u64,
+}
+
+async fn finalize_call_recording_entry(
+    active_meta_slot: &Arc<Mutex<Option<ActiveCallRecordingMeta>>>,
+    recordings: &Arc<CallRecordingsStore>,
+    finished: (i64, CallRecordingFinished),
+) -> Option<CallRecordingEntry> {
+    let (call_id, summary) = finished;
+    let meta = active_meta_slot.lock().await.take();
+    if summary.duration_ms == 0 && summary.size_bytes <= 44 {
+        let _ = tokio::fs::remove_file(&summary.path).await;
+        return None;
+    }
+    let ended_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let file_name = summary
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("call_{call_id}.wav"));
+    let (id, partner_id, partner_name, call_type, is_caller, started_at_ms) = match meta {
+        Some(m) if m.call_id == call_id => (
+            m.id,
+            m.partner_id,
+            m.partner_name,
+            m.call_type,
+            m.is_caller,
+            m.started_at_ms,
+        ),
+        _ => (
+            format!("rec_{ended_at_ms}_{}", call_id.unsigned_abs()),
+            String::new(),
+            "Cuộc gọi".to_string(),
+            "DirectVoice".to_string(),
+            true,
+            ended_at_ms.saturating_sub(summary.duration_ms),
+        ),
+    };
+    let entry = CallRecordingEntry {
+        id,
+        call_id,
+        partner_id,
+        partner_name,
+        call_type,
+        is_caller,
+        started_at_ms,
+        ended_at_ms,
+        duration_ms: summary.duration_ms,
+        size_bytes: summary.size_bytes,
+        sample_rate: summary.sample_rate,
+        channels: summary.channels,
+        file_name,
+        file_path: summary.path.to_string_lossy().to_string(),
+        transcript: None,
+        segments: Vec::new(),
+        ai_summary: None,
+    };
+    recordings.insert(entry).await.ok()
+}
+
 pub struct CallManager {
     lifecycle: Arc<Mutex<()>>,
     engine: Arc<Mutex<Option<Arc<CallEngine>>>>,
@@ -293,6 +372,9 @@ pub struct CallManager {
     telemetry_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     lp_poll_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     devices: Arc<Mutex<AudioDeviceSelection>>,
+    recording_prefs: Arc<Mutex<CallRecordingPrefs>>,
+    active_recording: Arc<Mutex<Option<ActiveCallRecordingMeta>>>,
+    recordings: Arc<CallRecordingsStore>,
     passcode_locked: Arc<AtomicBool>,
     paths: StoragePaths,
 }
@@ -305,6 +387,8 @@ impl CallManager {
 
     pub fn new_with_passcode_lock(paths: StoragePaths, passcode_locked: Arc<AtomicBool>) -> Self {
         let initial_devices = load_saved_devices(&paths.call_audio_file());
+        let initial_rec_prefs = load_call_recording_prefs(&paths.root);
+        let recordings = Arc::new(CallRecordingsStore::new(paths.root.clone()));
         Self {
             lifecycle: Arc::new(Mutex::new(())),
             engine: Arc::new(Mutex::new(None)),
@@ -314,9 +398,143 @@ impl CallManager {
             telemetry_task: Arc::new(Mutex::new(None)),
             lp_poll_task: Arc::new(Mutex::new(None)),
             devices: Arc::new(Mutex::new(initial_devices)),
+            recording_prefs: Arc::new(Mutex::new(initial_rec_prefs)),
+            active_recording: Arc::new(Mutex::new(None)),
+            recordings,
             passcode_locked,
             paths,
         }
+    }
+
+    pub fn recordings_store(&self) -> Arc<CallRecordingsStore> {
+        self.recordings.clone()
+    }
+
+    pub async fn get_recording_prefs(&self) -> CallRecordingPrefs {
+        self.recording_prefs.lock().await.clone()
+    }
+
+    pub async fn set_recording_prefs(
+        &self,
+        prefs: CallRecordingPrefs,
+    ) -> Result<CallRecordingPrefs, String> {
+        save_call_recording_prefs(&self.paths.root, &prefs)?;
+        *self.recording_prefs.lock().await = prefs.clone();
+        Ok(prefs)
+    }
+
+    pub async fn recording_state(&self) -> CallRecordingStateDto {
+        let auto_record = self.recording_prefs.lock().await.auto_record;
+        if let Some(eng) = self.active_engine().await {
+            let snap = eng.recording_snapshot().await;
+            CallRecordingStateDto {
+                active: snap.active,
+                call_id: snap.call_id,
+                started_at_ms: snap.started_at_ms,
+                elapsed_ms: snap.elapsed_ms,
+                auto_record,
+            }
+        } else {
+            CallRecordingStateDto {
+                active: false,
+                call_id: None,
+                started_at_ms: 0,
+                elapsed_ms: 0,
+                auto_record,
+            }
+        }
+    }
+
+    pub async fn start_recording(
+        &self,
+        app: &AppHandle,
+        store_arc: &Arc<Mutex<MessageStore>>,
+    ) -> Result<CallRecordingStateDto, String> {
+        let eng = self
+            .active_engine()
+            .await
+            .ok_or_else(|| "Không có cuộc gọi nào đang hoạt động.".to_string())?;
+        let snap = eng
+            .snapshot()
+            .await
+            .ok_or_else(|| "Không có cuộc gọi nào đang hoạt động.".to_string())?;
+        if snap.phase != CallPhase::Connected {
+            return Err("Chỉ có thể ghi âm khi cuộc gọi đã kết nối.".to_string());
+        }
+        let existing = eng.recording_snapshot().await;
+        if existing.active && existing.call_id == Some(snap.call_id) {
+            let auto_record = self.recording_prefs.lock().await.auto_record;
+            return Ok(CallRecordingStateDto {
+                active: true,
+                call_id: Some(snap.call_id),
+                started_at_ms: existing.started_at_ms,
+                elapsed_ms: existing.elapsed_ms,
+                auto_record,
+            });
+        }
+        let profiles = resolve_profiles_snapshot(store_arc).await;
+        let (partner_name, _) =
+            pick_partner_display(&snap.partner_id, &snap.partner_name, &profiles);
+        let (id, path) =
+            build_recording_file_path(&self.paths.root, snap.call_id, &partner_name)?;
+        let rec_snap = eng
+            .start_recording(path)
+            .await
+            .map_err(|e| e.to_string())?;
+        *self.active_recording.lock().await = Some(ActiveCallRecordingMeta {
+            id,
+            call_id: snap.call_id,
+            partner_id: snap.partner_id.clone(),
+            partner_name,
+            call_type: match snap.call_type {
+                CallType::DirectVideo => "DirectVideo".to_string(),
+                _ => "DirectVoice".to_string(),
+            },
+            is_caller: snap.is_caller,
+            started_at_ms: rec_snap.started_at_ms,
+        });
+        let auto_record = self.recording_prefs.lock().await.auto_record;
+        let dto = CallRecordingStateDto {
+            active: rec_snap.active,
+            call_id: rec_snap.call_id,
+            started_at_ms: rec_snap.started_at_ms,
+            elapsed_ms: rec_snap.elapsed_ms,
+            auto_record,
+        };
+        let _ = app.emit("core://call-recording-state", &dto);
+        Ok(dto)
+    }
+
+    pub async fn stop_recording(
+        &self,
+        app: &AppHandle,
+    ) -> Result<Option<CallRecordingEntry>, String> {
+        let finished = if let Some(eng) = self.active_engine().await {
+            eng.stop_recording().await
+        } else {
+            None
+        };
+        let saved = if let Some(fin) = finished {
+            finalize_call_recording_entry(&self.active_recording, &self.recordings, fin).await
+        } else {
+            let _ = self.active_recording.lock().await.take();
+            None
+        };
+        let auto_record = self.recording_prefs.lock().await.auto_record;
+        let _ = app.emit(
+            "core://call-recording-state",
+            CallRecordingStateDto {
+                active: false,
+                call_id: None,
+                started_at_ms: 0,
+                elapsed_ms: 0,
+                auto_record,
+            },
+        );
+        if let Some(ref entry) = saved {
+            let _ = app.emit("core://call-recording-saved", entry);
+        }
+        Ok(saved)
     }
 
     pub async fn active_engine(&self) -> Option<Arc<CallEngine>> {
@@ -391,6 +609,18 @@ impl CallManager {
                     snap.duration_secs,
                     stop_reason.clone(),
                 ));
+            }
+            if let Some(fin) = eng.stop_recording().await {
+                if let Some(saved) =
+                    finalize_call_recording_entry(&self.active_recording, &self.recordings, fin)
+                        .await
+                {
+                    if let Some(app_handle) = app {
+                        let _ = app_handle.emit("core://call-recording-saved", &saved);
+                    }
+                }
+            } else {
+                let _ = self.active_recording.lock().await.take();
             }
             eng.force_stop(Some(stop_reason)).await;
         }
@@ -540,6 +770,10 @@ impl CallManager {
         let eng_ev = eng.clone();
         let store_ev = store_arc.clone();
         let passcode_locked_ev = self.passcode_locked.clone();
+        let rec_prefs_ev = self.recording_prefs.clone();
+        let active_rec_ev = self.active_recording.clone();
+        let recordings_ev = self.recordings.clone();
+        let paths_root_ev = self.paths.root.clone();
         let fwd_handle = tokio::spawn(async move {
             loop {
                 match rx.recv().await {
@@ -580,11 +814,91 @@ impl CallManager {
 
                         match &ev {
                             CallEvent::Connected {
-                                call_id, rtp_ip, ..
+                                call_id,
+                                partner_id,
+                                rtp_ip,
                             } => {
                                 eprintln!(
                                     "[teza][call] connected call_id={call_id} rtp={rtp_ip}"
                                 );
+                                let auto_record = rec_prefs_ev.lock().await.auto_record;
+                                if auto_record {
+                                    let p_name = partner_name
+                                        .clone()
+                                        .unwrap_or_else(|| partner_id.clone());
+                                    if let Ok((rec_id, rec_path)) =
+                                        build_recording_file_path(&paths_root_ev, *call_id, &p_name)
+                                    {
+                                        if let Ok(rec_snap) = eng_ev.start_recording(rec_path).await
+                                        {
+                                            let call_type_str = match eng_ev
+                                                .snapshot()
+                                                .await
+                                                .map(|s| s.call_type)
+                                            {
+                                                Some(CallType::DirectVideo) => "DirectVideo",
+                                                _ => "DirectVoice",
+                                            }
+                                            .to_string();
+                                            let is_caller = eng_ev
+                                                .snapshot()
+                                                .await
+                                                .is_some_and(|s| s.is_caller);
+                                            *active_rec_ev.lock().await =
+                                                Some(ActiveCallRecordingMeta {
+                                                    id: rec_id,
+                                                    call_id: *call_id,
+                                                    partner_id: partner_id.clone(),
+                                                    partner_name: p_name,
+                                                    call_type: call_type_str,
+                                                    is_caller,
+                                                    started_at_ms: rec_snap.started_at_ms,
+                                                });
+                                            let _ = app_ev.emit(
+                                                "core://call-recording-state",
+                                                CallRecordingStateDto {
+                                                    active: true,
+                                                    call_id: Some(*call_id),
+                                                    started_at_ms: rec_snap.started_at_ms,
+                                                    elapsed_ms: 0,
+                                                    auto_record: true,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            CallEvent::CallEnded { .. }
+                            | CallEvent::DismissedByOtherDevice { .. } => {
+                                let fin = match eng_ev.stop_recording().await {
+                                    Some(f) => Some(f),
+                                    None => eng_ev.take_last_finished_recording().await,
+                                };
+                                let saved = if let Some(f) = fin {
+                                    finalize_call_recording_entry(
+                                        &active_rec_ev,
+                                        &recordings_ev,
+                                        f,
+                                    )
+                                    .await
+                                } else {
+                                    let _ = active_rec_ev.lock().await.take();
+                                    None
+                                };
+                                let auto_record = rec_prefs_ev.lock().await.auto_record;
+                                let _ = app_ev.emit(
+                                    "core://call-recording-state",
+                                    CallRecordingStateDto {
+                                        active: false,
+                                        call_id: None,
+                                        started_at_ms: 0,
+                                        elapsed_ms: 0,
+                                        auto_record,
+                                    },
+                                );
+                                if let Some(ref entry) = saved {
+                                    let _ = app_ev.emit("core://call-recording-saved", entry);
+                                }
                             }
                             CallEvent::MediaWarning { call_id, message } => {
                                 eprintln!(
@@ -652,6 +966,7 @@ impl CallManager {
                         }
 
                         if audio_t.is_some() || video_t.is_some() {
+                            let rec_snap = eng_tel.recording_snapshot().await;
                             let _ = app_tel.emit(
                                 "core://call-telemetry",
                                 CallTelemetryDto {
@@ -675,6 +990,15 @@ impl CallManager {
                                     video_tx_frames: vt.tx_frames,
                                     video_rx_frames: vt.rx_frames,
                                     video_rx_dropped_incomplete: vt.rx_dropped_incomplete,
+                                    recording_active: rec_snap.active
+                                        && rec_snap.call_id == Some(snap.call_id),
+                                    recording_elapsed_ms: if rec_snap.active
+                                        && rec_snap.call_id == Some(snap.call_id)
+                                    {
+                                        rec_snap.elapsed_ms
+                                    } else {
+                                        0
+                                    },
                                 },
                             );
                         }
@@ -1143,6 +1467,8 @@ mod tests {
             video_tx_frames: 150,
             video_rx_frames: 148,
             video_rx_dropped_incomplete: 2,
+            recording_active: true,
+            recording_elapsed_ms: 12_500,
         };
         let raw_t = serde_json::to_string(&telem).unwrap();
         let dec_t: CallTelemetryDto = serde_json::from_str(&raw_t).unwrap();

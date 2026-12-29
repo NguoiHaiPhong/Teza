@@ -7,6 +7,7 @@ import {
   Activity,
   AlertTriangle,
   Camera,
+  Circle,
   Eye,
   EyeOff,
   GripHorizontal,
@@ -20,11 +21,18 @@ import {
   PictureInPicture2,
   RefreshCw,
   SlidersHorizontal,
+  Square,
+  Subtitles,
   Video,
   VideoOff,
 } from "lucide-react";
 import { useI18n, type UiLanguage } from "../i18n";
-import type { CallDevicesDto, CallSnapshotDto, CallTelemetryDto } from "../types";
+import type {
+  CallCaptionLineDto,
+  CallDevicesDto,
+  CallSnapshotDto,
+  CallTelemetryDto,
+} from "../types";
 import {
   formatCallDuration,
   isCameraFailureStatus,
@@ -63,6 +71,14 @@ export interface VideoCallOverlayProps {
   muteBusy?: boolean;
   cameraBusy?: boolean;
   hangupBusy?: boolean;
+  recordingActive?: boolean;
+  recordingBusy?: boolean;
+  onToggleRecording?: () => void;
+  captionsActive?: boolean;
+  captionsBusy?: boolean;
+  latestCaptions?: CallCaptionLineDto[];
+  onToggleCaptions?: () => void;
+  onOpenCaptionsPanel?: () => void;
   minimized?: boolean;
   viewMode?: VideoCallViewMode;
   onViewModeChange?: (mode: VideoCallViewMode) => void;
@@ -292,6 +308,14 @@ export function VideoCallOverlay({
   muteBusy,
   cameraBusy,
   hangupBusy,
+  recordingActive = false,
+  recordingBusy = false,
+  onToggleRecording,
+  captionsActive = false,
+  captionsBusy = false,
+  latestCaptions = [],
+  onToggleCaptions,
+  onOpenCaptionsPanel,
   minimized = false,
   viewMode,
   onViewModeChange,
@@ -1129,6 +1153,14 @@ export function VideoCallOverlay({
                   >
                     {partnerDisplayName}
                   </span>
+                  {isConnected && (matchedTelemetry?.recording_active ?? recordingActive) && (
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-rose-600/85 px-2 py-0.5 text-[10px] font-bold tabular-nums text-white shadow">
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
+                      <span>
+                        REC {formatCallDuration(Math.floor((matchedTelemetry?.recording_elapsed_ms ?? 0) / 1000))}
+                      </span>
+                    </span>
+                  )}
                   {isExpanded && active.peer_mic_muted && (
                     <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/10 px-2 py-0.5 text-[10.5px] font-medium text-slate-200 backdrop-blur-xs">
                       <MicOff className="h-3 w-3" />
@@ -1484,6 +1516,49 @@ export function VideoCallOverlay({
             )}
           </div>
 
+          {captionsActive && latestCaptions.length > 0 && (
+            <div
+              data-no-drag="true"
+              onClick={onOpenCaptionsPanel}
+              title="Bấm để mở bảng biên bản phụ đề đầy đủ"
+              className={`pointer-events-auto absolute inset-x-0 z-20 flex justify-center px-3 ${
+                isExpanded ? "bottom-20" : "bottom-12"
+              }`}
+            >
+              <div className="max-w-[92%] cursor-pointer space-y-1 rounded-xl border border-white/15 bg-black/75 px-3 py-1.5 text-center text-white shadow-xl backdrop-blur-md transition hover:bg-black/85">
+                {latestCaptions.slice(-2).map((line) => (
+                  <div key={line.id} className="space-y-0.5 leading-snug">
+                    <div className={isExpanded ? "text-xs sm:text-[13px]" : "text-[11px]"}>
+                      <span
+                        className="mr-1.5 font-semibold"
+                        style={{
+                          color: line.speaker_role === "self" ? "#34d399" : "#60a5fa",
+                        }}
+                      >
+                        {line.speaker_name}:
+                      </span>
+                      <span className={line.is_final ? "" : "italic opacity-85"}>
+                        {line.text}
+                        {line.is_final ? "" : "…"}
+                      </span>
+                    </div>
+                    {line.translated_text && (
+                      <div
+                        className={
+                          isExpanded
+                            ? "text-[11.5px] text-amber-200/95"
+                            : "text-[10.5px] text-amber-200/95"
+                        }
+                      >
+                        {line.translated_text}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div
             className={`pointer-events-none absolute inset-x-0 z-20 flex justify-center ${
               isExpanded ? "bottom-4 px-4" : "bottom-2 px-2"
@@ -1637,6 +1712,74 @@ export function VideoCallOverlay({
                   </span>
                 )}
               </button>
+
+              {isConnected && onToggleRecording && (
+                <button
+                  type="button"
+                  disabled={recordingBusy}
+                  onClick={onToggleRecording}
+                  title={
+                    (matchedTelemetry?.recording_active ?? recordingActive)
+                      ? "Dừng ghi âm cuộc gọi"
+                      : "Ghi âm cuộc gọi (2 kênh WAV)"
+                  }
+                  className={`inline-flex items-center justify-center rounded-xl text-xs font-semibold transition disabled:opacity-45 ${
+                    isExpanded
+                      ? "gap-1.5 px-3 py-2"
+                      : isCompactFloating
+                        ? "h-7 w-7"
+                        : "h-8 w-8"
+                  }`}
+                  style={
+                    (matchedTelemetry?.recording_active ?? recordingActive)
+                      ? { background: "rgba(239, 68, 68, 0.28)", color: "#fca5a5" }
+                      : { background: "rgba(255, 255, 255, 0.1)", color: "#f8fafc" }
+                  }
+                >
+                  {(matchedTelemetry?.recording_active ?? recordingActive) ? (
+                    <Square className={`${isExpanded ? "h-3.5 w-3.5" : "h-3 w-3"} fill-current animate-pulse`} />
+                  ) : (
+                    <Circle className={`${isExpanded ? "h-3.5 w-3.5" : "h-3 w-3"} text-rose-400`} />
+                  )}
+                  {isExpanded && (
+                    <span className="hidden md:inline">
+                      {(matchedTelemetry?.recording_active ?? recordingActive) ? "Dừng ghi" : "Ghi âm"}
+                    </span>
+                  )}
+                </button>
+              )}
+
+              {isConnected && onToggleCaptions && (
+                <button
+                  type="button"
+                  disabled={captionsBusy}
+                  onClick={onToggleCaptions}
+                  title={
+                    captionsActive
+                      ? "Tắt phụ đề trực tiếp (CC)"
+                      : "Bật phụ đề trực tiếp (CC + dịch)"
+                  }
+                  className={`inline-flex items-center justify-center rounded-xl text-xs font-semibold transition disabled:opacity-45 ${
+                    isExpanded
+                      ? "gap-1.5 px-3 py-2"
+                      : isCompactFloating
+                        ? "h-7 w-7"
+                        : "h-8 w-8"
+                  }`}
+                  style={
+                    captionsActive
+                      ? { background: "rgba(16, 185, 129, 0.28)", color: "#6ee7b7" }
+                      : { background: "rgba(255, 255, 255, 0.1)", color: "#f8fafc" }
+                  }
+                >
+                  <Subtitles className={isExpanded ? "h-4 w-4" : "h-3.5 w-3.5"} />
+                  {isExpanded && (
+                    <span className="hidden md:inline">
+                      {captionsActive ? "Tắt CC" : "Phụ đề"}
+                    </span>
+                  )}
+                </button>
+              )}
 
               <button
                 type="button"

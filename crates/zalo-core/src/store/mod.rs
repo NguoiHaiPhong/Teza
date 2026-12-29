@@ -457,6 +457,43 @@ impl MessageStoreReader {
         })
     }
 
+    pub fn get_media_object(&self, sha256: &str) -> Result<Option<MediaObjectRecord>> {
+        self.with_conn(|conn| MessageStore::get_media_object_with_conn(conn, sha256))
+    }
+
+    pub fn lookup_media_by_url_hash(&self, url_hash: &str) -> Result<Option<MediaObjectRecord>> {
+        self.with_conn(|conn| MessageStore::lookup_media_by_url_hash_with_conn(conn, url_hash))
+    }
+
+    pub fn lookup_media_by_msg(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        variant: &str,
+    ) -> Result<Option<MediaObjectRecord>> {
+        self.with_conn(|conn| {
+            MessageStore::lookup_media_by_msg_with_conn(conn, thread_id, msg_id, variant)
+        })
+    }
+
+    pub fn get_message_media_record(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        variant: &str,
+    ) -> Result<Option<MessageMediaRecord>> {
+        self.with_conn(|conn| {
+            MessageStore::get_message_media_record_with_conn(
+                conn,
+                &self.cipher,
+                thread_id,
+                msg_id,
+                variant,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn find_quoted_message(
         &self,
         thread_id: &str,
@@ -464,6 +501,9 @@ impl MessageStoreReader {
         cli_msg_id: Option<&str>,
         thumb_url: Option<&str>,
         before_ts: Option<i64>,
+        attachment_url: Option<&str>,
+        text_hint: Option<&str>,
+        target_ts: Option<i64>,
     ) -> Result<Option<MessageDto>> {
         self.with_chat_conn(|conn| {
             MessageStore::find_quoted_message_with_conn(
@@ -474,6 +514,9 @@ impl MessageStoreReader {
                 cli_msg_id,
                 thumb_url,
                 before_ts,
+                attachment_url,
+                text_hint,
+                target_ts,
             )
         })
     }

@@ -654,23 +654,27 @@ fn teza_media_query_and_remote_url_validation_enforce_security_boundaries() {
     let parsed_urgent = super::parse_teza_media_query(&uri_urgent).unwrap();
     assert!(parsed_urgent.urgent);
     assert_eq!(
-        super::classify_media_protocol_priority(true, "image", Some("t2"), Some("t1")),
+        super::classify_media_protocol_priority(true, "image", Some("t2"), Some("t1"), false),
         zalo_core::media_vault::DownloadPriority::Urgent
     );
     assert_eq!(
-        super::classify_media_protocol_priority(false, "thumb", Some("t1"), Some("t1")),
+        super::classify_media_protocol_priority(false, "thumb", Some("t1"), Some("t1"), false),
         zalo_core::media_vault::DownloadPriority::Urgent
     );
     assert_eq!(
-        super::classify_media_protocol_priority(false, "image", Some("t1"), Some("t1")),
+        super::classify_media_protocol_priority(false, "image", None, Some("t1"), true),
+        zalo_core::media_vault::DownloadPriority::Urgent
+    );
+    assert_eq!(
+        super::classify_media_protocol_priority(false, "image", Some("t1"), Some("t1"), false),
         zalo_core::media_vault::DownloadPriority::ActiveThread
     );
     assert_eq!(
-        super::classify_media_protocol_priority(false, "image", Some("t2"), Some("t1")),
+        super::classify_media_protocol_priority(false, "image", Some("t2"), Some("t1"), false),
         zalo_core::media_vault::DownloadPriority::Normal
     );
     assert_eq!(
-        super::classify_media_protocol_priority(false, "image", None, Some("t1")),
+        super::classify_media_protocol_priority(false, "image", None, Some("t1"), false),
         zalo_core::media_vault::DownloadPriority::Normal
     );
 

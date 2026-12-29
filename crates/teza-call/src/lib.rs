@@ -2,6 +2,7 @@ pub mod audio;
 pub mod engine;
 pub mod error;
 pub mod media_hook;
+pub mod recorder;
 pub mod rtp;
 pub mod signaling;
 pub mod trace;
@@ -18,6 +19,11 @@ pub use engine::{
 };
 pub use error::{ensure_callable_session, ensure_direct_network, CallError, CallResult};
 pub use media_hook::{AuxiliaryMediaHook, AuxiliaryMediaSession, MediaTransportContext};
+pub use recorder::{
+    CallAudioChannel, CallAudioChunk, CallAudioTap, CallRecorder, CallRecorderTap,
+    CallRecordingFinished, CallRecordingSnapshot, RECORDING_BITS_PER_SAMPLE, RECORDING_CHANNELS,
+    RECORDING_SAMPLE_RATE,
+};
 pub use rtp::{
     build_rtcp_rr, build_rtp_packet, is_rtcp_packet, parse_rtp_packet, rtcp_sr_middle_ntp,
     JitterBuffer, JitterPop, JitterStats, RtpPacket, RtpRxStats, AUDIO_FRAME_SAMPLES,

@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { resolveLocalQuoteTarget } from "../src/utils/quoteJump.ts";
+import {
+  buildJumpHintFromMessage,
+  extractHttpUrlsFromText,
+  resolveLocalQuoteTarget,
+} from "../src/utils/quoteJump.ts";
 import type { MessageDto } from "../src/types.ts";
 
 function makeMsg(overrides: Partial<MessageDto> & Pick<MessageDto, "msg_id" | "ts">): MessageDto {
@@ -67,5 +71,57 @@ test("resolveLocalQuoteTarget falls back to Zalo thumb/attachment hash stem when
       replyTs: 1_780_000_010_000,
     }),
     null,
+  );
+});
+
+test("resolveLocalQuoteTarget resolves link attachments & quoted link replies across text, attachment_url, and targetTs", () => {
+  const textWithLink = makeMsg({
+    msg_id: "real-link-msg-1",
+    msg_type: "chat.text",
+    text: "Xem tài liệu này nhé: https://www.github.com/NguoiHaiPhong/Teza/.",
+    ts: 1_790_000_100_000,
+  });
+  const linkCard = makeMsg({
+    msg_id: "real-link-msg-2",
+    msg_type: "chat.link",
+    text: "Báo cáo tuần 42",
+    attachment_url: "https://docs.example.org/reports/week42?utm=1",
+    attachment_name: "Báo cáo tuần 42 - Portal",
+    ts: 1_790_000_200_000,
+  });
+  const list = [textWithLink, linkCard];
+
+  assert.deepEqual(extractHttpUrlsFromText(textWithLink.text), [
+    "https://www.github.com/NguoiHaiPhong/Teza/",
+  ]);
+
+  // 1. Server Media Store link item with synthetic srv-link id & slightly different URL form
+  const srvLinkHint = buildJumpHintFromMessage({
+    attachment_url: "http://github.com/NguoiHaiPhong/Teza",
+    text: "http://github.com/NguoiHaiPhong/Teza",
+    ts: 1_790_000_100_500,
+  });
+  assert.equal(
+    resolveLocalQuoteTarget(list, "srv-link-1790000100500-0", srvLinkHint)?.msg_id,
+    "real-link-msg-1",
+  );
+
+  // 2. Quoted reply to a link message with msg_id="0", no thumbUrl, only URL in snippet
+  assert.equal(
+    resolveLocalQuoteTarget(list, "0", {
+      textHint: "https://docs.example.org/reports/week42",
+      attachmentUrl: "https://docs.example.org/reports/week42",
+      replyTs: 1_790_000_300_000,
+    })?.msg_id,
+    "real-link-msg-2",
+  );
+
+  // 3. Quoted reply to a link message with only title snippet (no URL, no thumb)
+  assert.equal(
+    resolveLocalQuoteTarget(list, "0", {
+      textHint: "Báo cáo tuần 42 - Portal",
+      replyTs: 1_790_000_300_000,
+    })?.msg_id,
+    "real-link-msg-2",
   );
 });

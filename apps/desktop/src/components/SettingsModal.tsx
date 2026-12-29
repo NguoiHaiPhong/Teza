@@ -152,9 +152,15 @@ const AiSettingsSection = lazy(() => import("./AiSettingsSection"));
 const TtsSettingsSection = lazy(() =>
   import("./TtsSettingsSection").then((m) => ({ default: m.TtsSettingsSection })),
 );
+const SttSettingsSection = lazy(() =>
+  import("./SttSettingsSection").then((m) => ({ default: m.SttSettingsSection })),
+);
+const CallRecordingsSection = lazy(() =>
+  import("./CallRecordingsSection").then((m) => ({ default: m.CallRecordingsSection })),
+);
 const LocalApiPanel = lazy(() => import("./LocalApiPanel"));
 
-export type FontSizeScale = "sm" | "md" | "lg";
+export type FontSizeScale = "sm" | "md" | "lg" | "xl";
 export type DensityMode = "comfortable" | "compact";
 export type CanonicalSettingsTab =
   | "account"
@@ -2430,7 +2436,8 @@ export function SettingsModal({
                   </div>
                 </section>
 
-                <section data-setting-id="appearance-font-density" className="grid grid-cols-2 gap-3">
+                <section data-setting-id="appearance-font-density" className="space-y-2.5">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div>
                     <div
                       className="mb-1.5 text-xs font-medium"
@@ -2439,7 +2446,7 @@ export function SettingsModal({
                       {t("fontSizeHeading")}
                     </div>
                     <div
-                      className="grid grid-cols-3 gap-1 rounded-xl p-1"
+                      className="grid grid-cols-4 gap-1 rounded-xl p-1"
                       style={{ background: "var(--bg-surface)" }}
                     >
                       {(
@@ -2447,13 +2454,14 @@ export function SettingsModal({
                           { id: "sm", label: t("fontSmall") },
                           { id: "md", label: t("fontMedium") },
                           { id: "lg", label: t("fontLarge") },
+                          { id: "xl", label: t("fontExtraLarge") },
                         ] as const
                       ).map((opt) => (
                         <button
                           key={opt.id}
                           type="button"
                           onClick={() => onFontSizeChange(opt.id)}
-                          className="rounded-lg py-1.5 text-xs font-medium transition"
+                          className="rounded-lg px-1 py-1.5 text-xs font-medium transition"
                           style={{
                             background: fontSize === opt.id ? "var(--accent)" : "transparent",
                             color:
@@ -2501,6 +2509,21 @@ export function SettingsModal({
                           {opt.label}
                         </button>
                       ))}
+                    </div>
+                  </div>
+                  </div>
+                  <div
+                    className="rounded-xl px-3 py-2.5"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div className="list-title-text font-semibold leading-snug" style={{ color: "var(--list-title)" }}>
+                      Teza
+                    </div>
+                    <div className="msg-body-text mt-1 leading-snug" style={{ color: "var(--text-primary)" }}>
+                      {t("fontSizePreviewSample")}
                     </div>
                   </div>
                 </section>
@@ -3307,6 +3330,15 @@ export function SettingsModal({
                     </div>
                   )}
                 </div>
+
+                <Suspense fallback={null}>
+                  <CallRecordingsSection
+                    onOpenSttSettings={() => {
+                      setActiveTab("ai");
+                      requestSubTabChange("ai", "tts");
+                    }}
+                  />
+                </Suspense>
               </section>
             )}
 
@@ -3498,6 +3530,9 @@ export function SettingsModal({
                         customFolders={customFolders}
                         onConfigUpdated={onTtsConfigChange}
                       />
+                      <div className="mt-4">
+                        <SttSettingsSection />
+                      </div>
                     </Suspense>
                   )}
                 </div>

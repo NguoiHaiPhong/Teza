@@ -21,6 +21,7 @@ type ReactionActorsMap = BTreeMap<String, BTreeMap<String, u32>>;
 
 struct MediaUrlMatchKeys {
     full: String,
+    host_and_path: String,
     path: String,
     unique_stem: Option<String>,
 }
@@ -54,19 +55,63 @@ fn media_url_match_keys(raw: &str) -> Option<MediaUrlMatchKeys> {
     if trimmed.is_empty() {
         return None;
     }
-    let norm = normalize_media_url(trimmed).to_ascii_lowercase();
-    if norm.is_empty() {
+    let strict_norm = normalize_media_url(trimmed);
+    let norm_raw = if !strict_norm.is_empty() {
+        strict_norm.to_ascii_lowercase()
+    } else {
+        let unescaped = if trimmed.contains(r"\/") {
+            trimmed.replace(r"\/", "/")
+        } else {
+            trimmed.to_string()
+        };
+        let candidate = if unescaped.starts_with("//") {
+            format!("https:{unescaped}")
+        } else {
+            unescaped
+        };
+        if let Ok(parsed) = reqwest::Url::parse(&candidate) {
+            if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+                parsed.to_string().to_ascii_lowercase()
+            } else {
+                String::new()
+            }
+        } else if candidate.starts_with('/') {
+            candidate.to_ascii_lowercase()
+        } else {
+            String::new()
+        }
+    };
+    if norm_raw.is_empty() {
         return None;
     }
-    let without_frag = norm.split('#').next().unwrap_or(&norm);
-    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
-    let path = if let Some(idx) = without_query.find("://") {
-        let rest = &without_query[idx + 3..];
-        rest.find('/').map(|s| rest[s..].to_string()).unwrap_or_default()
-    } else if without_query.starts_with('/') {
-        without_query.to_string()
+    let mut norm = if let Some(rest) = norm_raw.strip_prefix("http://") {
+        format!("https://{rest}")
     } else {
-        String::new()
+        norm_raw
+    };
+    if let Some(idx) = norm.find("://") {
+        let rest = &norm[idx + 3..];
+        if let Some(no_www) = rest.strip_prefix("www.") {
+            norm = format!("{}://{no_www}", &norm[..idx]);
+        }
+    }
+    while norm.ends_with('/') && norm.len() > 9 {
+        norm.pop();
+    }
+    let without_frag = norm.split('#').next().unwrap_or(&norm);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag).trim_end_matches('/');
+    let (host_and_path, path) = if let Some(idx) = without_query.find("://") {
+        let rest = &without_query[idx + 3..];
+        let rest_clean = rest.strip_prefix("www.").unwrap_or(rest).trim_end_matches('/');
+        let p = rest_clean
+            .find('/')
+            .map(|s| rest_clean[s..].trim_end_matches('/').to_string())
+            .unwrap_or_default();
+        (rest_clean.to_string(), p)
+    } else if without_query.starts_with('/') {
+        (String::new(), without_query.to_string())
+    } else {
+        (String::new(), String::new())
     };
     let unique_stem = path
         .split('/')
@@ -75,6 +120,7 @@ fn media_url_match_keys(raw: &str) -> Option<MediaUrlMatchKeys> {
         .map(str::to_string);
     Some(MediaUrlMatchKeys {
         full: norm,
+        host_and_path,
         path,
         unique_stem,
     })
@@ -82,6 +128,12 @@ fn media_url_match_keys(raw: &str) -> Option<MediaUrlMatchKeys> {
 
 fn score_media_url_keys(target: &MediaUrlMatchKeys, candidate: &MediaUrlMatchKeys) -> u8 {
     if !target.full.is_empty() && target.full == candidate.full {
+        return 4;
+    }
+    if !target.host_and_path.is_empty()
+        && target.host_and_path == candidate.host_and_path
+        && (target.host_and_path.contains('.') || target.host_and_path.contains(':'))
+    {
         return 3;
     }
     if target.path.len() >= 8 && target.path == candidate.path {
@@ -92,6 +144,129 @@ fn score_media_url_keys(target: &MediaUrlMatchKeys, candidate: &MediaUrlMatchKey
             return 1;
         }
     }
+    0
+}
+
+fn extract_http_urls_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next_pos = [lower.find("https://"), lower.find("http://")]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(pos) = next_pos else {
+            break;
+        };
+        let tail = &rest[pos..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(tail.len());
+        let candidate = tail[..end].trim_end_matches(|c: char| {
+            matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
+        });
+        if candidate.len() >= 10 && !out.iter().any(|existing| existing == candidate) {
+            out.push(candidate.to_string());
+        }
+        rest = &tail[end..];
+    }
+    out
+}
+
+fn normalize_quote_hint_text(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn is_generic_quote_hint_text(norm: &str) -> bool {
+    matches!(
+        norm,
+        "" | "[hình ảnh]"
+            | "[ảnh]"
+            | "[photo]"
+            | "[image]"
+            | "[video]"
+            | "[tập tin]"
+            | "[tệp]"
+            | "[file]"
+            | "[tin nhắn thoại]"
+            | "[voice]"
+            | "[nhãn dán]"
+            | "[sticker]"
+            | "[liên kết]"
+            | "[link]"
+            | "[ảnh gif]"
+            | "[gif]"
+            | "[tin nhắn đính kèm]"
+            | "[tệp đính kèm]"
+            | "[đính kèm]"
+            | "[attachment]"
+    )
+}
+
+fn score_candidate_against_jump_hints(
+    candidate: &MessageDto,
+    target_url_keys: &[MediaUrlMatchKeys],
+    norm_text_hint: Option<&str>,
+) -> u8 {
+    let mut best_url_score = 0u8;
+    if !target_url_keys.is_empty() {
+        let mut candidate_urls: Vec<String> = Vec::with_capacity(4);
+        if let Some(u) = candidate.thumb_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            candidate_urls.push(u.to_string());
+        }
+        if let Some(u) = candidate.attachment_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            candidate_urls.push(u.to_string());
+        }
+        if let Some(u) = candidate.attachment_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if u.to_ascii_lowercase().contains("http://") || u.to_ascii_lowercase().contains("https://") {
+                candidate_urls.extend(extract_http_urls_from_text(u));
+            }
+        }
+        if !candidate.text.is_empty() {
+            candidate_urls.extend(extract_http_urls_from_text(&candidate.text));
+        }
+        for cu in &candidate_urls {
+            let Some(cand_keys) = media_url_match_keys(cu) else {
+                continue;
+            };
+            for tk in target_url_keys {
+                let s = score_media_url_keys(tk, &cand_keys);
+                if s > best_url_score {
+                    best_url_score = s;
+                }
+            }
+        }
+    }
+    if best_url_score > 0 {
+        return best_url_score.saturating_add(4); // 5..8
+    }
+
+    if let Some(hint_norm) = norm_text_hint {
+        let fields = [
+            candidate.text.as_str(),
+            candidate.attachment_name.as_deref().unwrap_or(""),
+            candidate.attachment_url.as_deref().unwrap_or(""),
+        ];
+        for raw_field in fields {
+            let field_norm = normalize_quote_hint_text(raw_field);
+            if field_norm.is_empty() {
+                continue;
+            }
+            if field_norm == hint_norm {
+                return 3;
+            }
+            if hint_norm.chars().count() >= 6
+                && (field_norm.contains(hint_norm) || hint_norm.contains(field_norm.as_str()))
+            {
+                return 2;
+            }
+        }
+    }
+
     0
 }
 
@@ -247,6 +422,7 @@ pub fn compute_message_index_mask(
     }
 
     let att_name_is_web_url = attachment_name.is_some_and(is_external_web_page_url);
+    let att_url_is_web_url = attachment_url.is_some_and(is_external_web_page_url);
     let text_lower = text.to_ascii_lowercase();
     let att_name_lower = attachment_name
         .map(|s| s.to_ascii_lowercase())
@@ -254,6 +430,7 @@ pub fn compute_message_index_mask(
     if text_lower.contains("http://")
         || text_lower.contains("https://")
         || att_name_is_web_url
+        || att_url_is_web_url
         || ((mt_lower.contains("recommended") || mt_lower.contains("link") || mt_lower.ends_with(".url"))
             && (att_name_lower.contains("http://") || att_name_lower.contains("https://")))
     {
@@ -2493,6 +2670,7 @@ impl MessageStore {
         Self::get_message_by_ids_with_conn(&self.conn, &self.cipher, thread_id, msg_id, cli_msg_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn find_quoted_message_with_conn(
         conn: &Connection,
         cipher: &DbCipher,
@@ -2501,13 +2679,42 @@ impl MessageStore {
         cli_msg_id: Option<&str>,
         thumb_url: Option<&str>,
         before_ts: Option<i64>,
+        attachment_url: Option<&str>,
+        text_hint: Option<&str>,
+        target_ts: Option<i64>,
     ) -> Result<Option<MessageDto>> {
         if let Some(m) = Self::get_message_by_ids_with_conn(conn, cipher, thread_id, msg_id, cli_msg_id)? {
             return Ok(Some(m));
         }
-        let Some(target_keys) = thumb_url.and_then(media_url_match_keys) else {
-            return Ok(None);
+
+        let mut target_url_keys: Vec<MediaUrlMatchKeys> = Vec::new();
+        let mut push_url_key = |raw: &str| {
+            if let Some(k) = media_url_match_keys(raw) {
+                if !target_url_keys.iter().any(|existing| existing.full == k.full) {
+                    target_url_keys.push(k);
+                }
+            }
         };
+        if let Some(u) = thumb_url {
+            push_url_key(u);
+        }
+        if let Some(u) = attachment_url {
+            push_url_key(u);
+        }
+        if let Some(t) = text_hint {
+            for u in extract_http_urls_from_text(t) {
+                push_url_key(&u);
+            }
+        }
+        let norm_text_hint = text_hint
+            .map(normalize_quote_hint_text)
+            .filter(|s| !is_generic_quote_hint_text(s));
+        let clean_target_ts = target_ts.filter(|&t| t >= 1_000_000_000_000);
+
+        if target_url_keys.is_empty() && norm_text_hint.is_none() && clean_target_ts.is_none() {
+            return Ok(None);
+        }
+
         let mut tid_candidates: Vec<&str> = Vec::with_capacity(2);
         let raw_tid = thread_id.trim();
         if !raw_tid.is_empty() {
@@ -2521,9 +2728,12 @@ impl MessageStore {
             return Ok(None);
         }
         let now_ms = super::current_store_now_ms();
-        let cutoff = before_ts.unwrap_or(0).max(0);
-        let passes: &[i64] = if cutoff > 0 { &[cutoff, 0] } else { &[0] };
-        for &ts_limit in passes {
+
+        // Pass 0: When target_ts is known (e.g. server Media Store link/file/media item whose ID
+        // differs from local SQLite msg_id), search a tight ±5s window around target_ts first.
+        if let Some(tts) = clean_target_ts {
+            let win_start = tts.saturating_sub(5_000);
+            let win_end = tts.saturating_add(5_000);
             let mut best: Option<(u8, i64, MessageDto)> = None;
             for tid in &tid_candidates {
                 let candidates = Self::query_messages_with_conn(
@@ -2532,32 +2742,37 @@ impl MessageStore {
                     "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                      FROM messages
                      WHERE thread_id = ?1
-                       AND (index_mask & 3) != 0
-                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
-                       AND (?3 <= 0 OR ts <= ?3)
-                     ORDER BY ts DESC
-                     LIMIT 600",
-                    params![*tid, now_ms, ts_limit],
+                       AND ts BETWEEN ?2 AND ?3
+                       AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?4)
+                     ORDER BY ABS(ts - ?5) ASC
+                     LIMIT 80",
+                    params![*tid, win_start, win_end, now_ms, tts],
                 )?;
                 for candidate in candidates {
-                    let score = [candidate.thumb_url.as_deref(), candidate.attachment_url.as_deref()]
-                        .into_iter()
-                        .flatten()
-                        .filter_map(media_url_match_keys)
-                        .map(|keys| score_media_url_keys(&target_keys, &keys))
-                        .max()
-                        .unwrap_or(0);
+                    let hint_score = score_candidate_against_jump_hints(
+                        &candidate,
+                        &target_url_keys,
+                        norm_text_hint.as_deref(),
+                    );
+                    let delta = (candidate.ts - tts).abs();
+                    let score = if hint_score > 0 {
+                        hint_score
+                    } else if delta <= 1_000 && target_url_keys.is_empty() && norm_text_hint.is_none() {
+                        1
+                    } else {
+                        0
+                    };
                     if score == 0 {
                         continue;
                     }
                     let replace = match &best {
                         None => true,
-                        Some((best_score, best_ts, _)) => {
-                            score > *best_score || (score == *best_score && candidate.ts > *best_ts)
+                        Some((best_score, best_delta, _)) => {
+                            score > *best_score || (score == *best_score && delta < *best_delta)
                         }
                     };
                     if replace {
-                        best = Some((score, candidate.ts, candidate));
+                        best = Some((score, delta, candidate));
                     }
                 }
             }
@@ -2565,6 +2780,98 @@ impl MessageStore {
                 return Ok(Some(matched));
             }
         }
+
+        let cutoff = before_ts.unwrap_or(0).max(0);
+        let passes: &[i64] = if cutoff > 0 { &[cutoff, 0] } else { &[0] };
+
+        // Pass 1: Match by URL across ALL media/file/voice/link messages (index_mask & 31).
+        if !target_url_keys.is_empty() {
+            for &ts_limit in passes {
+                let mut best: Option<(u8, i64, MessageDto)> = None;
+                for tid in &tid_candidates {
+                    let candidates = Self::query_messages_with_conn(
+                        conn,
+                        cipher,
+                        "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
+                         FROM messages
+                         WHERE thread_id = ?1
+                           AND (index_mask & 31) != 0
+                           AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
+                           AND (?3 <= 0 OR ts <= ?3)
+                         ORDER BY ts DESC
+                         LIMIT 800",
+                        params![*tid, now_ms, ts_limit],
+                    )?;
+                    for candidate in candidates {
+                        let score = score_candidate_against_jump_hints(
+                            &candidate,
+                            &target_url_keys,
+                            None,
+                        );
+                        if score == 0 {
+                            continue;
+                        }
+                        let replace = match &best {
+                            None => true,
+                            Some((best_score, best_ts, _)) => {
+                                score > *best_score || (score == *best_score && candidate.ts > *best_ts)
+                            }
+                        };
+                        if replace {
+                            best = Some((score, candidate.ts, candidate));
+                        }
+                    }
+                }
+                if let Some((_, _, matched)) = best {
+                    return Ok(Some(matched));
+                }
+            }
+        }
+
+        // Pass 2: Fallback by URL or normalized text/title hint across recent messages in thread
+        // (covers replies to text/link messages or rows whose index_mask predates link indexing).
+        if !target_url_keys.is_empty() || norm_text_hint.is_some() {
+            for &ts_limit in passes {
+                let mut best: Option<(u8, i64, MessageDto)> = None;
+                for tid in &tid_candidates {
+                    let candidates = Self::query_messages_with_conn(
+                        conn,
+                        cipher,
+                        "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
+                         FROM messages
+                         WHERE thread_id = ?1
+                           AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
+                           AND (?3 <= 0 OR ts <= ?3)
+                         ORDER BY ts DESC
+                         LIMIT 400",
+                        params![*tid, now_ms, ts_limit],
+                    )?;
+                    for candidate in candidates {
+                        let score = score_candidate_against_jump_hints(
+                            &candidate,
+                            &target_url_keys,
+                            norm_text_hint.as_deref(),
+                        );
+                        if score == 0 {
+                            continue;
+                        }
+                        let replace = match &best {
+                            None => true,
+                            Some((best_score, best_ts, _)) => {
+                                score > *best_score || (score == *best_score && candidate.ts > *best_ts)
+                            }
+                        };
+                        if replace {
+                            best = Some((score, candidate.ts, candidate));
+                        }
+                    }
+                }
+                if let Some((_, _, matched)) = best {
+                    return Ok(Some(matched));
+                }
+            }
+        }
+
         Ok(None)
     }
 
@@ -2584,6 +2891,35 @@ impl MessageStore {
             cli_msg_id,
             thumb_url,
             before_ts,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_quoted_message_with_hints(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: Option<&str>,
+        thumb_url: Option<&str>,
+        before_ts: Option<i64>,
+        attachment_url: Option<&str>,
+        text_hint: Option<&str>,
+        target_ts: Option<i64>,
+    ) -> Result<Option<MessageDto>> {
+        Self::find_quoted_message_with_conn(
+            &self.conn,
+            &self.cipher,
+            thread_id,
+            msg_id,
+            cli_msg_id,
+            thumb_url,
+            before_ts,
+            attachment_url,
+            text_hint,
+            target_ts,
         )
     }
 
@@ -4490,10 +4826,13 @@ impl MessageStore {
                 if text_lower.contains("http://") || text_lower.contains("https://") {
                     return true;
                 }
-                m.attachment_name.as_deref().is_some_and(|name| {
+                if m.attachment_name.as_deref().is_some_and(|name| {
                     let n = name.to_ascii_lowercase();
                     n.contains("http://") || n.contains("https://")
-                })
+                }) {
+                    return true;
+                }
+                m.attachment_url.as_deref().is_some_and(is_external_web_page_url)
             })
             .collect())
     }
@@ -6841,6 +7180,115 @@ mod tests {
                 + cov.older_expired_uncached_media,
             cov.total_media
         );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_quoted_message_resolves_link_and_server_media_store_attachments() {
+        let dir = std::env::temp_dir().join(format!(
+            "teza_find_link_quote_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("history.db");
+        let mut store = MessageStore::open(&db_path).unwrap();
+        let tid = "g-link-test";
+        let base_ts = 1_790_000_100_000i64;
+
+        let link_in_text = MessageDto {
+            msg_id: "m-link-text".to_string(),
+            thread_id: tid.to_string(),
+            sender_id: "u1".to_string(),
+            sender_name: "Phong".to_string(),
+            text: "Xem link nay nhe: https://www.github.com/NguoiHaiPhong/Teza/.".to_string(),
+            msg_type: "chat.text".to_string(),
+            ts: base_ts,
+            ..Default::default()
+        };
+        let link_card = MessageDto {
+            msg_id: "m-link-card".to_string(),
+            thread_id: tid.to_string(),
+            sender_id: "u2".to_string(),
+            sender_name: "Nam".to_string(),
+            text: "Tai lieu moi".to_string(),
+            msg_type: "chat.link".to_string(),
+            ts: base_ts + 20_000,
+            attachment_url: Some("https://docs.example.org/spec/v2?ref=zalo".to_string()),
+            attachment_name: Some("Tai lieu ky thuat V2".to_string()),
+            ..Default::default()
+        };
+        let file_msg = MessageDto {
+            msg_id: "m-file-1".to_string(),
+            thread_id: tid.to_string(),
+            sender_id: "u1".to_string(),
+            sender_name: "Phong".to_string(),
+            text: "[Tập tin]".to_string(),
+            msg_type: "share.file".to_string(),
+            ts: base_ts + 40_000,
+            attachment_url: Some("https://f10-zpc.zdn.vn/file/abc1234567890abcdef/report.xlsx".to_string()),
+            attachment_name: Some("report_q4_2026.xlsx".to_string()),
+            ..Default::default()
+        };
+        for m in [&link_in_text, &link_card, &file_msg] {
+            store.upsert_message(m).unwrap();
+        }
+
+        // 1. Server Media Store synthetic id (`srv-link-...`) with target_ts + normalized URL
+        let hit1 = store
+            .find_quoted_message_with_hints(
+                tid,
+                "srv-link-1790000100500-0",
+                None,
+                None,
+                None,
+                Some("http://github.com/NguoiHaiPhong/Teza"),
+                Some("http://github.com/NguoiHaiPhong/Teza"),
+                Some(base_ts + 500),
+            )
+            .unwrap()
+            .expect("must resolve server link item to original text message");
+        assert_eq!(hit1.msg_id, "m-link-text");
+
+        // 2. Quoted link message (msg_id="0", no thumbUrl, only URL in attachment_url/text_hint)
+        let hit2 = store
+            .find_quoted_message_with_hints(
+                tid,
+                "0",
+                None,
+                None,
+                Some(base_ts + 90_000),
+                Some("https://docs.example.org/spec/v2"),
+                Some("Tai lieu ky thuat V2"),
+                None,
+            )
+            .unwrap()
+            .expect("must resolve quoted chat.link via attachment_url");
+        assert_eq!(hit2.msg_id, "m-link-card");
+
+        // 3. Quoted file message via filename text_hint (previously excluded by index_mask & 3!)
+        let hit3 = store
+            .find_quoted_message_with_hints(
+                tid,
+                "0",
+                None,
+                None,
+                Some(base_ts + 90_000),
+                None,
+                Some("report_q4_2026.xlsx"),
+                None,
+            )
+            .unwrap()
+            .expect("must resolve quoted share.file via attachment_name hint");
+        assert_eq!(hit3.msg_id, "m-file-1");
+
+        // 4. list_thread_links includes chat.link where URL is only in attachment_url
+        let links = store.list_thread_links(tid, 20).unwrap();
+        let link_ids: Vec<&str> = links.iter().map(|m| m.msg_id.as_str()).collect();
+        assert!(link_ids.contains(&"m-link-text"));
+        assert!(link_ids.contains(&"m-link-card"));
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "teza-stt-worker"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Standalone GPLv3 speech-to-text sidecar worker powered by tinyasr for Teza"
+
+[dependencies]
+base64 = "0.22"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tinyasr = { git = "https://github.com/dkaraush/tinyasr.git", rev = "8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

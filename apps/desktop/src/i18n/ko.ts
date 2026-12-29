@@ -259,6 +259,8 @@ export const ko: Record<TranslationKey, string> = {
   fontSmall: "작게",
   fontMedium: "보통",
   fontLarge: "크게",
+  fontExtraLarge: "아주 크게",
+  fontSizePreviewSample: "안녕하세요! 대화창에 표시되는 메시지 글자 크기입니다.",
   densityHeading: "대화 목록 밀도",
   densityComfortable: "여유롭게",
   densityCompact: "촘촘하게",

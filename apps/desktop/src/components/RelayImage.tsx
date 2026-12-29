@@ -136,6 +136,7 @@ interface Props extends Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> {
   threadId?: string;
   msgId?: string;
   retryKey?: number;
+  loadingPlaceholderClassName?: string;
   onFallbackFail?: () => void;
 }
 
@@ -149,6 +150,7 @@ export function RelayImage({
   threadId,
   msgId,
   retryKey = 0,
+  loadingPlaceholderClassName,
   onFallbackFail,
   onError,
   onLoad,
@@ -161,6 +163,7 @@ export function RelayImage({
   const [upgradedForKey, setUpgradedForKey] = useState<string | null>(null);
   const [thumbBypassedForKey, setThumbBypassedForKey] = useState<string | null>(null);
   const [thumbLoadedForKey, setThumbLoadedForKey] = useState<string | null>(null);
+  const [paintedForKey, setPaintedForKey] = useState<string | null>(null);
 
   const fullAlreadyCached =
     isFullPhotoLoaded(normalizedFullSrc) ||
@@ -235,11 +238,53 @@ export function RelayImage({
         <span
           aria-hidden="true"
           data-no-copy="true"
-          className={`inline-block min-h-[72px] min-w-[96px] animate-pulse rounded-xl bg-black/10 ${className ?? ""}`}
+          className={`inline-block min-h-[72px] min-w-[96px] rounded-xl bg-black/10 ${loadingPlaceholderClassName ?? ""} ${className ?? ""}`}
         />
       );
     }
     return null;
+  }
+
+  if (loadingPlaceholderClassName && isRemoteMediaUrl(normalizedFullSrc)) {
+    const showPendingBox = !fullAlreadyCached && paintedForKey !== baseKey;
+    return (
+      <span
+        className={
+          showPendingBox
+            ? `relative inline-flex items-center justify-center overflow-hidden rounded-xl bg-black/10 ${loadingPlaceholderClassName}`
+            : "relative inline-block"
+        }
+      >
+        {showPendingBox && (
+          <span
+            aria-hidden="true"
+            className="h-5 w-5 animate-spin rounded-full border-2 border-current/25 border-t-current/70 opacity-60"
+          />
+        )}
+        <img
+          key={autoRetry}
+          {...rest}
+          className={
+            showPendingBox
+              ? "pointer-events-none absolute inset-0 h-full w-full opacity-0"
+              : className
+          }
+          src={resolvedSrc}
+          onLoad={(e) => {
+            setPaintedForKey(baseKey);
+            if (usingThumbStage) {
+              setThumbLoadedForKey(baseKey);
+            } else if (normalizedFullSrc) {
+              markFullPhotoLoaded(normalizedFullSrc);
+            }
+            onLoad?.(e);
+          }}
+          onError={(e) => {
+            if (!triggerErrorFallback()) onError?.(e);
+          }}
+        />
+      </span>
+    );
   }
 
   return (
@@ -249,6 +294,7 @@ export function RelayImage({
       className={className}
       src={resolvedSrc}
       onLoad={(e) => {
+        setPaintedForKey(baseKey);
         if (usingThumbStage) {
           setThumbLoadedForKey(baseKey);
         } else if (normalizedFullSrc) {

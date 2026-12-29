@@ -4109,6 +4109,7 @@ pub(crate) async fn messages_list_pinned(
     .map_err(|e| e.to_string())?
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn message_get_by_id(
     state: State<'_, AppState>,
@@ -4117,6 +4118,9 @@ pub(crate) async fn message_get_by_id(
     cli_msg_id: Option<String>,
     thumb_url: Option<String>,
     before_ts: Option<i64>,
+    attachment_url: Option<String>,
+    text_hint: Option<String>,
+    target_ts: Option<i64>,
 ) -> Result<Option<MessageDto>, String> {
     let reader = state.store_reader.read().await.clone();
     tokio::task::spawn_blocking(move || {
@@ -4127,6 +4131,9 @@ pub(crate) async fn message_get_by_id(
                 cli_msg_id.as_deref(),
                 thumb_url.as_deref(),
                 before_ts,
+                attachment_url.as_deref(),
+                text_hint.as_deref(),
+                target_ts,
             )
             .map_err(|e| e.to_string())
     })
@@ -7218,27 +7225,168 @@ pub(crate) async fn stickers_suggest(
     )
     .await
     {
-        Ok(bundle) => {
+        Ok(mut bundle) => {
             check_sticker_epoch(&state, epoch)?;
             if !bundle.stickers.is_empty() {
-                let mut entries: Vec<(String, Vec<messaging::StickerItem>)> = Vec::new();
-                let norm = messaging::normalize_sticker_suggest_key(&keyword);
-                if !norm.is_empty() {
-                    entries.push((norm.clone(), bundle.stickers.clone()));
-                }
-                if let Some(ref matched) = bundle.matched_keyword {
-                    let matched_norm = messaging::normalize_sticker_suggest_key(matched);
-                    if !matched_norm.is_empty() && matched_norm != norm {
-                        entries.push((matched_norm, bundle.stickers.clone()));
+                // Enrich instantaneously from in-memory sticker_details and lock-free SQLite reader
+                // (zero remote HTTP round-trips, zero writer mutex contention).
+                let mut missing_ids: Vec<(usize, i64)> = Vec::new();
+                {
+                    let cache = state.account.sticker_cache.lock().await;
+                    for (idx, item) in bundle.stickers.iter_mut().enumerate() {
+                        if item.cate_id > 0 || item.id <= 30 {
+                            continue;
+                        }
+                        if let Some(hit) = cache.sticker_details.get(&(item.id as i64)) {
+                            if hit.cate_id > 0 {
+                                item.cate_id = hit.cate_id;
+                            }
+                            if hit.sticker_type > 0 {
+                                item.sticker_type = hit.sticker_type;
+                            }
+                            if !hit.sticker_sprite_url.is_empty() {
+                                item.sticker_sprite_url = hit.sticker_sprite_url.clone();
+                            }
+                            if !hit.sticker_webp_url.is_empty() {
+                                item.sticker_webp_url = hit.sticker_webp_url.clone();
+                            }
+                            if hit.total_frames > 0 {
+                                item.total_frames = hit.total_frames;
+                            }
+                            if hit.duration > 0 {
+                                item.duration = hit.duration;
+                            }
+                        } else if let Ok(sid) = i64::try_from(item.id) {
+                            missing_ids.push((idx, sid));
+                        }
                     }
                 }
-                let bucket_src = bundle.matched_keyword.as_deref().unwrap_or(&keyword);
-                if let Some(bucket) = messaging::canonical_emotion_bucket(bucket_src) {
-                    if !entries.iter().any(|(k, _)| k == bucket) {
-                        entries.push((bucket.to_string(), bundle.stickers.clone()));
+                if !missing_ids.is_empty() {
+                    let reader = state.store_reader.read().await.clone();
+                    let db_hits: Vec<(usize, messaging::StickerItem)> =
+                        tokio::task::spawn_blocking(move || {
+                            let mut hits = Vec::new();
+                            for (idx, sid) in missing_ids {
+                                if let Ok(Some(hit)) = reader.get_cached_sticker(sid) {
+                                    hits.push((idx, hit));
+                                }
+                            }
+                            hits
+                        })
+                        .await
+                        .unwrap_or_default();
+                    let mut seeded = Vec::new();
+                    for (idx, hit) in db_hits {
+                        if let Some(slot) = bundle.stickers.get_mut(idx) {
+                            if hit.cate_id > 0 {
+                                slot.cate_id = hit.cate_id;
+                            }
+                            if hit.sticker_type > 0 {
+                                slot.sticker_type = hit.sticker_type;
+                            }
+                            if !hit.sticker_sprite_url.is_empty() {
+                                slot.sticker_sprite_url = hit.sticker_sprite_url.clone();
+                            }
+                            if !hit.sticker_webp_url.is_empty() {
+                                slot.sticker_webp_url = hit.sticker_webp_url.clone();
+                            }
+                            if hit.total_frames > 0 {
+                                slot.total_frames = hit.total_frames;
+                            }
+                            if hit.duration > 0 {
+                                slot.duration = hit.duration;
+                            }
+                            seeded.push(hit);
+                        }
+                    }
+                    if !seeded.is_empty() {
+                        messaging::seed_sticker_detail_mem_cache(&seeded);
                     }
                 }
-                persist_sticker_suggest_entries(&state, epoch, &entries).await;
+
+                // Persist suggest index & hydrate remaining uncached sticker details asynchronously
+                // so the UI renders suggestions immediately without blocking on sticker_detail RTTs.
+                let bg_items = bundle.stickers.clone();
+                let bg_kw = keyword.clone();
+                let bg_matched = bundle.matched_keyword.clone();
+                let sess_bg = sess_snapshot.clone_shallow();
+                let store_arc = Arc::clone(&state.store);
+                let cache_arc = Arc::clone(&state.account.sticker_cache);
+                let account_epoch = Arc::clone(&state.account.account_epoch);
+                tokio::spawn(async move {
+                    if account_epoch.load(Ordering::Acquire) != epoch {
+                        return;
+                    }
+                    let hydrated = if bg_items.iter().any(|it| it.cate_id == 0 && it.id > 30) {
+                        messaging::hydrate_sticker_details_batch(&sess_bg, bg_items, 12).await
+                    } else {
+                        bg_items
+                    };
+                    if account_epoch.load(Ordering::Acquire) != epoch || hydrated.is_empty() {
+                        return;
+                    }
+                    let mut entries: Vec<(String, Vec<messaging::StickerItem>)> = Vec::new();
+                    let norm = messaging::normalize_sticker_suggest_key(&bg_kw);
+                    if !norm.is_empty() {
+                        entries.push((norm.clone(), hydrated.clone()));
+                    }
+                    if let Some(ref matched) = bg_matched {
+                        let matched_norm = messaging::normalize_sticker_suggest_key(matched);
+                        if !matched_norm.is_empty() && matched_norm != norm {
+                            entries.push((matched_norm, hydrated.clone()));
+                        }
+                    }
+                    let bucket_src = bg_matched.as_deref().unwrap_or(&bg_kw);
+                    if let Some(bucket) = messaging::canonical_emotion_bucket(bucket_src) {
+                        if !entries.iter().any(|(k, _)| k == bucket) {
+                            entries.push((bucket.to_string(), hydrated.clone()));
+                        }
+                    }
+                    let mut hydrated_batch: Vec<messaging::StickerItem> = Vec::new();
+                    let mut seen_hydrated: HashSet<u64> = HashSet::new();
+                    for (_, items) in &entries {
+                        messaging::seed_sticker_detail_mem_cache(items);
+                        for item in items {
+                            if item.id > 0
+                                && (item.cate_id > 0
+                                    || !item.sticker_sprite_url.is_empty()
+                                    || !item.sticker_webp_url.is_empty())
+                                && seen_hydrated.insert(item.id)
+                            {
+                                hydrated_batch.push(item.clone());
+                            }
+                        }
+                    }
+                    {
+                        let mut store = store_arc.lock().await;
+                        if account_epoch.load(Ordering::Acquire) != epoch {
+                            return;
+                        }
+                        let _ = store.upsert_cached_sticker_suggest_entries(&entries);
+                        if !hydrated_batch.is_empty() {
+                            let _ = store.upsert_cached_stickers_batch(&hydrated_batch);
+                        }
+                    }
+                    {
+                        let mut cache = cache_arc.lock().await;
+                        if account_epoch.load(Ordering::Acquire) != epoch {
+                            return;
+                        }
+                        cache.ensure_epoch(epoch);
+                        for item in &hydrated_batch {
+                            cache.sticker_details.insert(item.id as i64, item.clone());
+                        }
+                        cache.enforce_limits();
+                        if let Some(ref mut index) = cache.suggest_index {
+                            for (raw_key, items) in &entries {
+                                let key = messaging::normalize_sticker_suggest_key(raw_key);
+                                if !key.is_empty() && !items.is_empty() {
+                                    index.insert(key, items.iter().take(24).cloned().collect());
+                                }
+                            }
+                        }
+                    }
+                });
             }
             Ok(StickerSuggestResultDto {
                 items: bundle.stickers,
@@ -7297,14 +7445,65 @@ pub(crate) async fn message_send_sticker(
         (sess.clone_shallow(), state.account.current_epoch())
     };
 
+    // If a suggested sticker was clicked before background hydration finished, resolve its
+    // `cate_id` and `sticker_type` on demand (memory -> lock-free SQLite -> single detail fetch).
+    let mut effective_cate_id = cate_id;
+    let mut effective_sticker_type = sticker_type;
+    if effective_cate_id == 0 && sticker_id > 30 && sess_snapshot.is_authenticated() {
+        let cached_opt = {
+            let cache = state.account.sticker_cache.lock().await;
+            i64::try_from(sticker_id)
+                .ok()
+                .and_then(|sid| cache.sticker_details.get(&sid).cloned())
+        };
+        let resolved_detail = if let Some(hit) = cached_opt.filter(|h| h.cate_id > 0) {
+            Some(hit)
+        } else {
+            let reader = state.store_reader.read().await.clone();
+            let db_hit = if let Ok(sid) = i64::try_from(sticker_id) {
+                tokio::task::spawn_blocking(move || reader.get_cached_sticker(sid).ok().flatten())
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|h| h.cate_id > 0)
+            } else {
+                None
+            };
+            if let Some(hit) = db_hit {
+                Some(hit)
+            } else {
+                let fetched = messaging::resolve_single_sticker_detail(&sess_snapshot, sticker_id).await;
+                if let Some(ref detail) = fetched {
+                    if state.account.current_epoch() == auth_epoch {
+                        let store = state.store.lock().await;
+                        let _ = store.upsert_cached_sticker(detail);
+                    }
+                    let mut cache = state.account.sticker_cache.lock().await;
+                    if cache.epoch == auth_epoch {
+                        cache.sticker_details.insert(detail.id as i64, detail.clone());
+                    }
+                }
+                fetched
+            }
+        };
+        if let Some(detail) = resolved_detail {
+            if detail.cate_id > 0 {
+                effective_cate_id = detail.cate_id;
+            }
+            if detail.sticker_type > 0 {
+                effective_sticker_type = detail.sticker_type;
+            }
+        }
+    }
+
     let msg = if sess_snapshot.is_authenticated() {
         match messaging::send_sticker_with_ttl(
             &sess_snapshot,
             &thread_id,
             kind,
             sticker_id,
-            cate_id,
-            sticker_type,
+            effective_cate_id,
+            effective_sticker_type,
             thread_ttl_ms,
         )
         .await

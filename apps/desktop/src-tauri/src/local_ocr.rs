@@ -212,6 +212,103 @@ pub fn load_vi_dictionary_tokens(dict_contents: &str) -> Result<Vec<String>, Str
     Ok(tokens)
 }
 
+const REQUIRED_ORT_VC_CRT_DLLS: &[&str] = &[
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+];
+
+#[cfg(target_os = "windows")]
+fn find_missing_vc_crt_dlls_in_dirs(search_dirs: &[PathBuf]) -> Vec<&'static str> {
+    REQUIRED_ORT_VC_CRT_DLLS
+        .iter()
+        .copied()
+        .filter(|dll| !search_dirs.iter().any(|dir| dir.join(dll).is_file()))
+        .collect()
+}
+
+fn format_ort_load_error_with_code(
+    err_code: u32,
+    missing_crt_dlls: &[&str],
+) -> String {
+    match err_code {
+        126 | 127 => {
+            if !missing_crt_dlls.is_empty() {
+                format!(
+                    "Thiếu thư viện Microsoft Visual C++ 2015–2022 Redistributable x64 ({}) để chạy OCR cục bộ (mã lỗi Windows {err_code}). Hãy cài đặt tại https://aka.ms/vs/17/release/vc_redist.x64.exe rồi mở lại Teza.",
+                    missing_crt_dlls.join(", ")
+                )
+            } else {
+                format!(
+                    "Máy đang thiếu hoặc dùng bản cũ của Microsoft Visual C++ 2015–2022 Redistributable (x64) để nạp ONNX Runtime OCR (mã lỗi Windows {err_code}). Hãy cập nhật tại https://aka.ms/vs/17/release/vc_redist.x64.exe rồi mở lại Teza."
+                )
+            }
+        }
+        5 | 225 | 577 | 4551 => {
+            format!(
+                "Tệp ONNX Runtime OCR bị Windows Smart App Control hoặc phần mềm diệt virus chặn nạp (mã lỗi Windows {err_code}). Hãy kiểm tra mục Cách ly / Loại trừ của trình bảo mật."
+            )
+        }
+        193 => {
+            "ONNX Runtime OCR (x64) không tương thích kiến trúc CPU của máy hiện tại (mã lỗi Windows 193 — VD: máy ARM64/32-bit).".to_string()
+        }
+        _ => {
+            format!(
+                "Không nạp được ONNX Runtime DLL (mã lỗi Windows {err_code}). Hãy thử cài lại Microsoft Visual C++ 2015–2022 Redistributable (x64) hoặc xóa & tải lại bộ OCR trong Cài đặt."
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn preload_ort_dll_windows(dll_path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR (0x0100)
+    // | LOAD_LIBRARY_SEARCH_APPLICATION_DIR (0x0200)
+    // | LOAD_LIBRARY_SEARCH_USER_DIRS (0x0400)
+    // | LOAD_LIBRARY_SEARCH_SYSTEM32 (0x0800)
+    // Ensures sibling onnxruntime_providers_shared.dll and App-Local MSVC CRT DLLs
+    // placed next to Teza.exe are resolved ahead of outdated System32 copies.
+    const LOAD_FLAGS: u32 = 0x0100 | 0x0200 | 0x0400 | 0x0800;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut core::ffi::c_void,
+            dw_flags: u32,
+        ) -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+
+    let wide: Vec<u16> = dll_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_FLAGS) };
+    if !handle.is_null() {
+        return Ok(());
+    }
+    let code = unsafe { GetLastError() };
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = dll_path.parent() {
+        search_dirs.push(parent.to_path_buf());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            search_dirs.push(exe_dir.to_path_buf());
+        }
+    }
+    if let Some(sys_root) = std::env::var_os("SystemRoot") {
+        search_dirs.push(PathBuf::from(sys_root).join("System32"));
+    }
+    let missing = find_missing_vc_crt_dlls_in_dirs(&search_dirs);
+    Err(format_ort_load_error_with_code(code, &missing))
+}
+
 fn ensure_ort_environment(model_dir: &Path) -> Result<Environment, String> {
     let mut guard = ORT_ENV
         .lock()
@@ -225,6 +322,9 @@ fn ensure_ort_environment(model_dir: &Path) -> Result<Environment, String> {
     if !dll_path.is_file() || !prov_path.is_file() {
         return Err("Thiếu thư viện ONNX Runtime cho OCR cục bộ.".into());
     }
+
+    #[cfg(target_os = "windows")]
+    preload_ort_dll_windows(&dll_path)?;
 
     let env = ort::init_from(&dll_path)
         .map_err(|e| format!("Không nạp được ONNX Runtime DLL: {e}"))?
@@ -1479,6 +1579,26 @@ mod tests {
         assert!((norm[0].height - 0.10).abs() < 1e-6);
         assert_eq!(norm[1].text, "Phải");
         assert_eq!(norm[2].text, "Dòng 2");
+    }
+
+    #[test]
+    fn ort_load_error_formatter_classifies_vc_redist_antivirus_and_arch() {
+        let missing_vc = format_ort_load_error_with_code(126, &["msvcp140.dll", "vcruntime140_1.dll"]);
+        assert!(missing_vc.contains("msvcp140.dll"));
+        assert!(missing_vc.contains("vc_redist.x64.exe"));
+        assert!(missing_vc.contains("126"));
+
+        let old_vc = format_ort_load_error_with_code(127, &[]);
+        assert!(old_vc.contains("Visual C++ 2015–2022"));
+        assert!(old_vc.contains("127"));
+
+        let blocked = format_ort_load_error_with_code(4551, &[]);
+        assert!(blocked.contains("Smart App Control"));
+        assert!(blocked.contains("4551"));
+
+        let bad_arch = format_ort_load_error_with_code(193, &[]);
+        assert!(bad_arch.contains("193"));
+        assert!(bad_arch.contains("ARM64"));
     }
 
     #[test]

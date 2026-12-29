@@ -2,7 +2,7 @@ import type { GifItem, StickerItem, StickerPackDetailDto } from "../types";
 
 export const STICKER_SUGGEST_MAX_CHARS = 48;
 export const STICKER_SUGGEST_MAX_WORDS = 8;
-export const STICKER_SUGGEST_DEBOUNCE_MS = 260;
+export const STICKER_SUGGEST_DEBOUNCE_MS = 120;
 export const STICKER_SUGGEST_LIMIT = 32;
 
 const SINGLE_CHAR_TRIGGERS = new Set(["네", "응"]);

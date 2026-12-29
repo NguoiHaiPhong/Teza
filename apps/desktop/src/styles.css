@@ -33,6 +33,10 @@
 
   --msg-size: 15.5px;
   --list-title-size: 15px;
+  --list-preview-size: 13.5px;
+  --composer-size: 15px;
+  --chat-header-size: 16.5px;
+  --msg-meta-size: 12.5px;
   --row-py: 11px;
   --bubble-py: 6px;
   --msg-gap-grouped: 2px;
@@ -525,13 +529,30 @@ select option {
 }
 
 [data-font-size="sm"] {
-  --msg-size: 14px;
-  --list-title-size: 14px;
+  --msg-size: 13px;
+  --list-title-size: 13.5px;
+  --list-preview-size: 12px;
+  --composer-size: 13.5px;
+  --chat-header-size: 15px;
+  --msg-meta-size: 11px;
 }
 
 [data-font-size="lg"] {
-  --msg-size: 17px;
-  --list-title-size: 16.5px;
+  --msg-size: 18.5px;
+  --list-title-size: 17px;
+  --list-preview-size: 15px;
+  --composer-size: 17.5px;
+  --chat-header-size: 18.5px;
+  --msg-meta-size: 13.5px;
+}
+
+[data-font-size="xl"] {
+  --msg-size: 21px;
+  --list-title-size: 19px;
+  --list-preview-size: 16.5px;
+  --composer-size: 19.5px;
+  --chat-header-size: 20.5px;
+  --msg-meta-size: 14.5px;
 }
 
 [data-density="compact"] {
@@ -548,6 +569,22 @@ select option {
 
 .list-title-text {
   font-size: var(--list-title-size);
+}
+
+.list-preview-text {
+  font-size: var(--list-preview-size);
+}
+
+.composer-input-text {
+  font-size: var(--composer-size);
+}
+
+.chat-header-title {
+  font-size: var(--chat-header-size);
+}
+
+.msg-meta-text {
+  font-size: var(--msg-meta-size);
 }
 
 .thread-row-perf {
