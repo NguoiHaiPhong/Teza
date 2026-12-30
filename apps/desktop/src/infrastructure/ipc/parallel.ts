@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type { Message, Page, Route, Snapshot } from "../../domain/parallel";
 import { isTauri } from "./runtime.ts";
 
+const previewSent = new Map<string, Message[]>();
+const previewRead = new Set<string>();
 const demoTime = Date.now();
 function preview(key: string): Message {
   const home = key === "home";
@@ -15,12 +17,21 @@ function preview(key: string): Message {
 export const parallelIpc = {
   async list(key: string): Promise<Snapshot> {
     if (isTauri()) return invoke("parallel_query", { key, query: { kind: "list" } });
-    const sample = preview(key);
+    const sample = previewSent.get(key)?.at(-1) ?? preview(key);
     return { epoch: 1, rows: [{ id: "shared", title: "Teza Team", preview: sample.text,
-      ts: sample.ts, unread: 1, pinned: false, muted: false }] };
+      ts: sample.ts, unread: previewRead.has(key) ? 0 : 1, pinned: false, muted: false }] };
   },
   async page({ key, epoch, thread }: Route, before: [number, string] | null): Promise<Page> {
     if (isTauri()) return invoke("parallel_query", { key, query: { kind: "page", epoch, thread, before } });
-    return { messages: [preview(key)], more: false };
+    return { messages: [preview(key), ...(previewSent.get(key) ?? [])], more: false };
+  },
+  async send({ key, epoch, thread }: Route, text: string) {
+    if (isTauri()) return invoke("parallel_query", { key, query: { kind: "send", epoch, thread, text } });
+    const row = { ...preview(key), outgoing: true, text: text.trim(), id: crypto.randomUUID(), ts: Date.now() };
+    previewSent.set(key, [...(previewSent.get(key) ?? []), row]);
+  },
+  async read({ key, epoch, thread }: Route) {
+    if (isTauri()) return invoke("parallel_query", { key, query: { kind: "read", epoch, thread } });
+    previewRead.add(key);
   },
 };

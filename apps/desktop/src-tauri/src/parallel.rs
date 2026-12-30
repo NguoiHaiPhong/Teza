@@ -34,6 +34,15 @@ type Reply = Result<Value, String>;
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum Query {
     List,
+    Send {
+        epoch: u64,
+        thread: String,
+        text: String,
+    },
+    Read {
+        epoch: u64,
+        thread: String,
+    },
     Page {
         epoch: u64,
         thread: String,
@@ -145,7 +154,22 @@ pub fn serve(app: AppHandle) {
     });
 }
 
-fn visible(t: &ThreadDto) -> bool {
+fn require_epoch(current: u64, expected: u64) -> Result<(), String> {
+    if current == expected {
+        Ok(())
+    } else {
+        Err(STALE.into())
+    }
+}
+
+fn validate_text(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() || text.chars().count() > 4000 {
+        return Err("INVALID_TEXT".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn visible(t: &ThreadDto) -> bool {
     !t.is_hidden && !t.is_archived
 }
 fn entry(t: ThreadDto) -> Value {
@@ -181,14 +205,40 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
             let rows: Vec<_> = list.into_iter().filter(visible).map(entry).collect();
             json!({"epoch":current,"rows":rows})
         }
+        Query::Send {
+            epoch,
+            thread,
+            text,
+        } => {
+            require_epoch(current, epoch)?;
+            validate_text(&text)?;
+            let msg = chat::send_text_at_epoch(
+                app.clone(),
+                app.state(),
+                thread,
+                text,
+                None,
+                None,
+                None,
+                Some(epoch),
+            )
+            .await
+            .map_err(|_| "SEND_FAILED")?;
+            json!({"id":msg.msg_id})
+        }
+        Query::Read { epoch, thread } => {
+            require_epoch(current, epoch)?;
+            chat::mark_read_at_epoch(app.clone(), app.state(), thread, Some(epoch))
+                .await
+                .map_err(|_| "READ_FAILED")?;
+            Value::Null
+        }
         Query::Page {
             epoch,
             thread,
             before,
         } => {
-            if current != epoch {
-                return Err(STALE.into());
-            }
+            require_epoch(current, epoch)?;
             check_thread(&s, &thread).await?;
             let (ts, id) = before.map_or((None, None), |(ts, id)| (Some(ts), Some(id)));
             let page = chat::messages_load(
@@ -263,6 +313,25 @@ mod tests {
             },
             rx,
         )
+    }
+    #[test]
+    fn writes_require_scoped_epoch_and_reject_owner_override() {
+        assert!(require_epoch(2, 1).is_err());
+        assert!(require_epoch(2, 2).is_ok());
+        assert!(validate_text("  ").is_err());
+        assert!(validate_text(&"a".repeat(4001)).is_err());
+        assert!(validate_text("xin chào").is_ok());
+        for q in [
+            json!({"kind":"send","thread":"same","text":"sample"}),
+            json!({"kind":"send","thread":"same","epoch":1,"text":"sample","key":"other"}),
+            json!({"kind":"read","thread":"same","epoch":1,"key":"other"}),
+        ] {
+            assert!(serde_json::from_value::<Query>(q).is_err());
+        }
+        assert!(serde_json::from_value::<Query>(
+            json!({"kind":"send","thread":"same","epoch":0,"text":"sample"})
+        )
+        .is_ok());
     }
     #[test]
     fn duplicate_sequence_ids_are_isolated_by_worker() {

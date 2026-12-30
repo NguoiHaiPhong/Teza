@@ -994,8 +994,25 @@ pub(crate) async fn thread_mark_read(
     state: State<'_, AppState>,
     thread_id: String,
 ) -> Result<(), String> {
+    mark_read_at_epoch(app, state, thread_id, None).await
+}
+
+pub(crate) async fn mark_read_at_epoch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    expected_epoch: Option<u64>,
+) -> Result<(), String> {
     let (kind, latest_incoming) = {
         let store = state.store.lock().await;
+        if let Some(epoch) = expected_epoch {
+            ensure_not_passcode_locked(&state.passcode_locked)?;
+            if state.account.current_epoch() != epoch
+                || !store.get_thread_by_id(&thread_id).ok().flatten().as_ref().is_some_and(crate::parallel::visible)
+            {
+                return Err("THREAD_UNAVAILABLE".into());
+            }
+        }
         store.mark_thread_read(&thread_id).map_err(|e| e.to_string())?;
         let read_up_to_ts = store.get_thread_last_read_in_ts(&thread_id).unwrap_or(0);
         state
@@ -4301,6 +4318,20 @@ pub(crate) async fn message_send_text(
     urgency: Option<u8>,
     text_styles: Option<Vec<TextStyleSpanDto>>,
 ) -> Result<MessageDto, String> {
+    send_text_at_epoch(app, state, thread_id, text, mentions, urgency, text_styles, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_text_at_epoch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    text: String,
+    mentions: Option<Vec<messaging::OutgoingMention>>,
+    urgency: Option<u8>,
+    text_styles: Option<Vec<TextStyleSpanDto>>,
+    expected_epoch: Option<u64>,
+) -> Result<MessageDto, String> {
     ensure_not_passcode_locked(&state.passcode_locked)?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -4311,6 +4342,14 @@ pub(crate) async fn message_send_text(
     let clean_urgency = urgency.filter(|u| matches!(u, 1 | 2)).unwrap_or(0);
     let (kind, thread_ttl_ms) = {
         let store = state.store.lock().await;
+        if let Some(epoch) = expected_epoch {
+            ensure_not_passcode_locked(&state.passcode_locked)?;
+            if state.account.current_epoch() != epoch
+                || !store.get_thread_by_id(&thread_id).ok().flatten().as_ref().is_some_and(crate::parallel::visible)
+            {
+                return Err("THREAD_UNAVAILABLE".into());
+            }
+        }
         let kind = store
             .get_thread_kind(&thread_id)
             .ok()
@@ -4324,6 +4363,12 @@ pub(crate) async fn message_send_text(
         (sess.clone_shallow(), state.account.current_epoch())
     };
 
+    if let Some(epoch) = expected_epoch {
+        ensure_not_passcode_locked(&state.passcode_locked)?;
+        if auth_epoch != epoch || !sess_snapshot.is_authenticated() {
+            return Err("PROFILE_CHANGED".into());
+        }
+    }
     let msg = if sess_snapshot.is_authenticated() {
         match crate::delivery::send_text(
             &sess_snapshot,
@@ -4383,7 +4428,7 @@ pub(crate) async fn message_send_text(
         }
     };
 
-    persist_and_emit_sent_message(&app, &state, msg).await
+    persist_at_epoch(&app, &state, msg, expected_epoch).await
 }
 
 pub(crate) fn resolve_quote_send_meta(
@@ -7986,7 +8031,19 @@ pub(crate) async fn persist_and_emit_sent_message(
     state: &State<'_, AppState>,
     msg: MessageDto,
 ) -> Result<MessageDto, String> {
+    persist_at_epoch(app, state, msg, None).await
+}
+
+pub(crate) async fn persist_at_epoch(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    msg: MessageDto,
+    expected_epoch: Option<u64>,
+) -> Result<MessageDto, String> {
     let mut store = state.store.lock().await;
+    if expected_epoch.is_some_and(|epoch| epoch != state.account.current_epoch()) {
+        return Err("PROFILE_CHANGED".into());
+    }
     let saved = crate::delivery::persist(&mut store, msg)?;
     let _ = app.emit(saved.event, &saved.message);
     if zalo_core::session::is_server_clock_calibrated() {

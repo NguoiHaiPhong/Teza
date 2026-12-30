@@ -30,6 +30,26 @@ export class InboxMemory {
   last = new Map<string, Route>();
   drafts = new Map<string, string>();
   tab = "";
+  pending = new Map<string, Promise<boolean>>();
+  errors = new Set<string>();
+
+  send(route: Route, submit: (destination: Route, text: string) => Promise<unknown>) {
+    const destination = { ...route };
+    const id = routeId(destination);
+    const text = this.drafts.get(id);
+    if (!text?.trim() || this.pending.has(id)) return;
+    this.errors.delete(id);
+    const task = Promise.resolve().then(() => submit(destination, text)).then(() => {
+      if (this.drafts.get(id) === text) this.drafts.delete(id);
+      return true;
+    }, () => {
+      this.errors.add(id);
+      return false;
+    }).finally(() => { this.pending.delete(id); });
+    this.pending.set(id, task);
+    return task;
+  }
+
   remember(route: Route) {
     this.last.set(route.key, route);
   }

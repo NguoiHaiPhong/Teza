@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { QuickComposer } from "./QuickComposer";
 import { useI18n } from "../../i18n";
 import { routeId, validMessages, type InboxMemory, type Page, type Route } from "../../domain/parallel";
 import { parallelIpc } from "../../infrastructure/ipc/parallel";
@@ -9,9 +10,11 @@ interface Props {
   title: string;
   memory: InboxMemory;
   revision: object;
+  unread: number;
+  refresh: () => void;
 }
 
-export function QuickChat({ route, owner, title, memory, revision }: Props) {
+export function QuickChat({ route, owner, title, memory, revision, unread, refresh }: Props) {
   const { t, lang } = useI18n();
   const [page, setPage] = useState<Page>();
   const [failed, setFailed] = useState(false);
@@ -21,7 +24,7 @@ export function QuickChat({ route, owner, title, memory, revision }: Props) {
   const scrollEnd = useRef(true);
   const request = useRef(0);
   const id = routeId(route);
-  const [draft, setDraft] = useState(() => memory.drafts.get(id) ?? "");
+  const [marking, setMarking] = useState(false);
 
   useEffect(() => {
     const token = ++request.current;
@@ -75,6 +78,17 @@ export function QuickChat({ route, owner, title, memory, revision }: Props) {
 
   return <section className="flex min-w-0 flex-1 flex-col">
     <header className="px-5 py-3" style={{ borderBottom: "1px solid var(--border-subtle)" }}>
+      {page && unread > 0 && (
+        <button type="button" className="hover-menu float-right rounded-lg p-2 text-xs" disabled={marking}
+          onClick={async () => {
+            if (!document.hasFocus() || document.hidden) return;
+            setMarking(true);
+            try { await parallelIpc.read(route); refresh(); }
+            catch { setFailed(true); }
+            finally { setMarking(false); }
+          }}>{t("parallelRead")}</button>
+      )}
+      {failed && page && <p role="alert">{t("parallelFailed")}</p>}
       <h3 className="truncate font-semibold">{title}</h3>
       <span className="text-xs" style={{ color: "var(--accent)" }}>{owner}</span>
     </header>
@@ -91,13 +105,6 @@ export function QuickChat({ route, owner, title, memory, revision }: Props) {
         </article>
       ))}
     </div>
-    {page && <textarea aria-label={t("parallelDraft")} placeholder={t("parallelDraft")} value={draft}
-      className="m-3 resize-none rounded-xl p-3 text-sm" style={{ background: "var(--bg-sidebar)" }}
-      onChange={e => {
-        const text = e.currentTarget.value;
-        setDraft(text);
-        if (text) memory.drafts.set(id, text);
-        else memory.drafts.delete(id);
-      }} />}
+    {page && <QuickComposer route={route} owner={owner} memory={memory} />}
   </section>;
 }

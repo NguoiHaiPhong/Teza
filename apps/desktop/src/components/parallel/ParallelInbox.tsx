@@ -93,7 +93,7 @@ export function ParallelInbox({ target, memory, close }: Props) {
           {snapshot && snapshot.rows.length > limit && <button type="button" className="w-full py-3" onClick={() => setLimit(n => n + 80)}>{t("parallelMore")}</button>}
         </aside>
         {selected && row && snapshot ?
-          <QuickChat key={routeId(selected)} route={selected} title={row.title} owner={owner} memory={memory} revision={snapshot}/> :
+          <QuickChat key={routeId(selected)} route={selected} title={row.title} owner={owner} memory={memory} revision={snapshot} unread={row.unread} refresh={refresh}/> :
           <div className="grid flex-1 place-items-center text-sm" style={secondary}>{t("parallelChoose")}</div>}
       </div>
     </div>

@@ -37,6 +37,8 @@ export function useProfiles() {
         queue.clear();
       }, 200);
     }
+    const sent = (event: Event) => invalidate((event as CustomEvent<string>).detail);
+    window.addEventListener("teza-inbox-sent", sent);
     void profilesIpc.list().then(rows => {
       if (!alive) return;
       const live = rows.filter(p => p.active || (p.background && p.signedIn));
@@ -54,6 +56,7 @@ export function useProfiles() {
     }).catch(() => { if (alive) { setProfiles([]); setSnapshots({}); } });
     return () => {
       alive = false;
+      window.removeEventListener("teza-inbox-sent", sent);
       window.clearTimeout(timer);
       for (const sub of subscriptions) void sub.then(off => off()).catch(() => undefined);
     };

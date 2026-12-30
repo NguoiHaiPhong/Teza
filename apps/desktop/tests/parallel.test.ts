@@ -27,3 +27,35 @@ test("cycle wraps in both directions and expired messages disappear", () => {
   const rows = [{ ttl: 0, ts: 1 }, { ttl: 10, ts: 1 }, { ttl: 12, ts: 1 }] as Message[];
   assert.deepEqual(validMessages(rows, 11), [rows[0], rows[2]]);
 });
+
+test("a delayed reply cannot change owner or erase a new draft after a tab switch", async () => {
+  const memory = new InboxMemory();
+  const route = { key: "A", epoch: 1, thread: "shared" };
+  const original = { ...route };
+  const b = { ...route, key: "B" };
+  memory.drafts.set(routeId(route), "message A");
+  memory.drafts.set(routeId(b), "message B");
+  const sent: string[] = [];
+  const task = memory.send(route, async (to, text) => { sent.push(routeId(to) + text); });
+  assert.equal(memory.send(route, async () => { throw Error("duplicate"); }), undefined);
+  route.key = "B";
+  memory.drafts.set(routeId(original), "new draft");
+  assert.equal(await task, true);
+  assert.deepEqual(sent, [routeId(original) + "message A"]);
+  assert.equal(memory.drafts.get(routeId(b)), "message B");
+  assert.equal(memory.drafts.get(routeId(original)), "new draft");
+  assert.equal(memory.pending.size, 0);
+});
+
+test("failure retains the draft and requires a manual retry", async () => {
+  const memory = new InboxMemory();
+  const route = { key: "B", epoch: 3, thread: "shared" };
+  const id = routeId(route);
+  memory.drafts.set(id, "retry");
+  assert.equal(await memory.send(route, async () => { throw Error("timeout"); }), false);
+  assert.ok(memory.errors.has(id));
+  assert.equal(memory.drafts.get(id), "retry");
+  assert.equal(await memory.send(route, async () => {}), true);
+  assert.ok(!memory.errors.has(id));
+  assert.equal(memory.drafts.size, 0);
+});
