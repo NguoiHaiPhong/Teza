@@ -30,6 +30,8 @@ export class InboxMemory {
   last = new Map<string, Route>();
   drafts = new Map<string, string>();
   tab = "";
+  merged?: Route;
+  excluded = new Set<string>();
   pending = new Map<string, Promise<boolean>>();
   errors = new Set<string>();
 
