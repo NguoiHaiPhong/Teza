@@ -1358,8 +1358,16 @@ pub(crate) fn classify_ws_message_is_live(
     }
 }
 
-pub(crate) fn ws_message_fallback_title(msg: &MessageDto) -> Option<&str> {
-    if msg.is_outgoing {
+pub(crate) fn ws_message_fallback_title_for_kind(
+    msg: &MessageDto,
+    kind: ThreadKind,
+) -> Option<&str> {
+    if kind != ThreadKind::Direct || msg.is_outgoing {
+        return None;
+    }
+    let sender_bare = msg.sender_id.trim().split('_').next().unwrap_or("").trim();
+    let thread_bare = msg.thread_id.trim().split('_').next().unwrap_or("").trim();
+    if !sender_bare.is_empty() && !thread_bare.is_empty() && sender_bare != thread_bare {
         return None;
     }
     let trimmed = msg.sender_name.trim();
@@ -2263,7 +2271,7 @@ pub(crate) async fn restart_ws_worker(
                         let cache = ws_name_cache.lock().await;
                         let mut inflight = in_flight_uids.lock().await;
                         for act in &mut actions {
-                            if let WsParsedAction::Message(msg) = act {
+                            if let WsParsedAction::Message { msg, .. } = act {
                                 if !msg.is_outgoing
                                     && !msg.sender_id.is_empty()
                                     && (msg.sender_name == msg.sender_id
@@ -2349,7 +2357,10 @@ pub(crate) async fn restart_ws_worker(
 
                         for act in actions {
                             match act {
-                                WsParsedAction::Message(mut msg) => {
+                                WsParsedAction::Message {
+                                    mut msg,
+                                    is_group: ws_is_group,
+                                } => {
                                     let cleared_before = *cleared_ts_cache
                                         .entry(msg.thread_id.clone())
                                         .or_insert_with(|| {
@@ -2380,12 +2391,13 @@ pub(crate) async fn restart_ws_worker(
                                         && existing_msg
                                             .as_ref()
                                             .is_some_and(|prev| !prev.is_recalled);
-                                    let is_group = *thread_kind_cache
+                                    let stored_kind = *thread_kind_cache
                                         .entry(msg.thread_id.clone())
                                         .or_insert_with(|| {
                                             store.get_thread_kind(&msg.thread_id).ok().flatten()
-                                        })
-                                        == Some(ThreadKind::Group);
+                                        });
+                                    let is_group =
+                                        ws_is_group || stored_kind == Some(ThreadKind::Group);
                                     let incoming_poll_sparse = parse_message_poll_dto(&msg)
                                         .is_some_and(|p| {
                                             p.options.is_empty()
@@ -2503,6 +2515,7 @@ pub(crate) async fn restart_ws_worker(
                                                 }
                                                 non_poll_batch[batch_idx] = (*msg).clone();
                                                 staged_msgs[staged_idx].msg = *msg;
+                                                staged_msgs[staged_idx].is_group |= is_group;
                                                 staged_msgs[staged_idx].transitioned_to_recalled |=
                                                     now_transitioned;
                                                 staged_msgs[staged_idx].incoming_poll_sparse =
@@ -2644,14 +2657,22 @@ pub(crate) async fn restart_ws_worker(
                                     st.account.record_local_mark_read(&msg.thread_id, msg_ts_norm);
                                 }
                             }
-                            let fallback_title = ws_message_fallback_title(&msg);
+                            let fallback_kind = if is_group {
+                                ThreadKind::Group
+                            } else if !send2me_id.is_empty() && msg.thread_id == send2me_id {
+                                ThreadKind::Cloud
+                            } else {
+                                ThreadKind::Direct
+                            };
+                            let fallback_title = ws_message_fallback_title_for_kind(&msg, fallback_kind);
                             let created = store
-                                .update_thread_preview_with_fallback_meta(
+                                .update_thread_preview_with_fallback_kind_and_meta(
                                     &msg.thread_id,
                                     &preview,
                                     msg.ts,
                                     inc_unread,
                                     clear_unread,
+                                    Some(fallback_kind),
                                     fallback_title,
                                     None,
                                 )
@@ -2793,7 +2814,7 @@ pub(crate) async fn restart_ws_worker(
 
                         for act in other_actions {
                             match act {
-                                WsParsedAction::Message(_) => {}
+                                WsParsedAction::Message { .. } => {}
                                 WsParsedAction::Read {
                                     thread_id,
                                     is_unread,
@@ -4984,5 +5005,43 @@ mod tests {
         assert!(!map.contains_key("t-newer"));
         assert_eq!(threads[2].unread_count, 2);
         assert!(!map.contains_key("t-other-epoch"));
+    }
+
+    #[test]
+    fn ws_message_fallback_title_never_uses_sender_for_groups_or_mismatched_sender() {
+        let mut group_msg = make_msg(
+            "5395913642515349161",
+            "gm-1",
+            None,
+            "Chào cả nhóm",
+            1_798_000_010_000,
+        );
+        group_msg.sender_id = "111222333".into();
+        group_msg.sender_name = "Nguyễn Văn A".into();
+        group_msg.is_outgoing = false;
+
+        assert_eq!(
+            ws_message_fallback_title_for_kind(&group_msg, ThreadKind::Group),
+            None
+        );
+        assert_eq!(
+            ws_message_fallback_title_for_kind(&group_msg, ThreadKind::Cloud),
+            None
+        );
+        // Defense-in-depth: even if kind were misclassified as Direct, sender_id != thread_id
+        // must refuse to stamp sender_name onto the thread title.
+        assert_eq!(
+            ws_message_fallback_title_for_kind(&group_msg, ThreadKind::Direct),
+            None
+        );
+
+        let mut direct_msg = make_msg("111222333", "dm-1", None, "Xin chào", 1_798_000_011_000);
+        direct_msg.sender_id = "111222333_0".into();
+        direct_msg.sender_name = "Nguyễn Văn A".into();
+        direct_msg.is_outgoing = false;
+        assert_eq!(
+            ws_message_fallback_title_for_kind(&direct_msg, ThreadKind::Direct),
+            Some("Nguyễn Văn A")
+        );
     }
 }
