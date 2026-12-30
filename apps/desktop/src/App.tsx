@@ -1,4 +1,3 @@
-import { useDrawerItems } from "./features/drawer";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo } from "react";
 import { setTypingEnabled } from "./utils/typingPrefs.ts";
 import {
@@ -9,41 +8,29 @@ import {
 } from "lucide-react";
 import { bridge, isTauri } from "./bridge";
 import {
-  assertMemeAccess, canEditDraftImage, createMemeAttachment, loadMemePhoto, matchesDraftReply,
-  matchesMemeDestination, matchesMemeSource, type DraftAttachment, type MemeSelection,
+  canEditDraftImage, createMemeAttachment, matchesDraftReply, matchesMemeDestination,
+  type DraftAttachment,
 } from "./utils/memeDraft";
 import { BUZZ_COOLDOWN_MS, sendConfirmedBuzz } from "./utils/buzz";
 import {
   buildTezaLocalAttachmentUrl, invalidateCachedMediaUrl, normalizeMediaRequestUrl,
 } from "./utils/mediaCache";
-import { buildInternetP2pChatMessage } from "./utils/internetP2pCard";
-import { buildLanShareChatMessage } from "./utils/lanShareCard";
 import { formatTtlLabel } from "./utils/ttl";
 import { playMessageSound } from "./utils/notify";
 import { ttsPlayer } from "./utils/ttsPlayer";
 import { TtsSpeakingPill } from "./components/TtsSpeakingPill";
 import { isExplicitPointerClick, isPrimaryMouseDown } from "./components/notifyPopupInteraction";
-import {
-  addBlockedStickerRule, buildBlockedStickerRuleFromMessage, matchBlockedStickerRule,
-  removeBlockedStickerRule, saveBlockedStickersConfig, setBlockedStickerDisplayMode,
-  type BlockedStickerDisplayMode, type BlockedStickerKind, type BlockedStickersConfig,
-} from "./utils/blockedStickers";
+import { matchBlockedStickerRule } from "./utils/blockedStickers";
 import { formatTranslateProviderLabel } from "./utils/translateBatch";
 import { formatNotificationContent, isThreadCurrentlyMuted } from "./utils/notifyPrefs";
 import {
-  applyOptimisticReaction, applyOptimisticRemoveOwnReactions, applyOptimisticTapReaction,
-  applyPollUpdateToMessages, bumpThreadList, compareThreads, dayKey, dedupeOptimisticPollMessages,
-  formatDayLabel, formatThreadTime, getDisplayBodyText, withPinActivityPreview,
-  normalizeReactionEmoji, normalizeReactions, reconcileUpdatedMessage, upsertMsg,
+  bumpThreadList, compareThreads, formatDayLabel, formatThreadTime, withPinActivityPreview,
+  upsertMsg,
 } from "./utils/threadState";
 import { isImeComposingEvent, matchesSearchQuery } from "./utils/searchNormalize";
-import {
-  buildEffectiveOnlineByUid, formatDisplayNameWithOriginal, formatOnlinePresence,
-} from "./utils/contactsHelpers";
-import { copyTextReliable, extractCleanSelectionText } from "./utils/clipboard";
-import {
-  computeGroupPermissions, fileToBase64Payload, normalizeGroupMemberUid,
-} from "./utils/groupAdmin";
+import { formatDisplayNameWithOriginal, formatOnlinePresence } from "./utils/contactsHelpers";
+import { extractCleanSelectionText } from "./utils/clipboard";
+import { fileToBase64Payload, normalizeGroupMemberUid } from "./utils/groupAdmin";
 import type {
   CreateGroupCandidate, CreateGroupLabels, CreateGroupSubmitResult,
 } from "./components/CreateGroupModal";
@@ -71,14 +58,8 @@ import { HiddenChatPinModal } from "./components/HiddenChatPinModal";
 import {
   VirtualizedTimelineRows, type TimelineEntryMeta,
 } from "./components/VirtualizedTimelineRows";
-import { groupTimelineEntries } from "./utils/albumLayout";
-import {
-  collectRecallableMessages, computeShiftClickSelection, getEntrySelectableMsgIds,
-} from "./utils/dragMessageSelect";
-import { useTimelineDragSelect } from "./hooks/useTimelineDragSelect";
-import {
-  estimateTimelineEntryHeight, getTimelineEntryKey, resolveStickyBottomOnScroll,
-} from "./utils/virtualTimeline";
+import { collectRecallableMessages } from "./utils/dragMessageSelect";
+import { resolveStickyBottomOnScroll } from "./utils/virtualTimeline";
 import { DEFAULT_PASSCODE_CONFIG, verifyPasscode } from "./utils/passcode";
 import {
   ATTACHMENT_AUTO_RETRY_MAX, MAX_STAGED_ATTACHMENTS, collectAllOutboxEntries,
@@ -94,13 +75,11 @@ import {
   extractVideoMetaFromFile, extractVideoMetaFromUrl, isVideoFileName, type ExtractedVideoMeta,
 } from "./utils/videoMeta";
 import type { VoiceRecordingResult } from "./components/VoiceRecorderBar";
-import { buildComposerMentionMembers, isPlaceholderMemberName } from "./utils/mentions";
 import { formatCornerBadgeCount } from "./utils/chatNavigation";
-import { parsePollPayload } from "./utils/richMessage";
 import { collectDownloadableBatchItems } from "./utils/batchSelect";
 import type {
-  BatchSaveFileItemInput, FolderFilter, MediaHubItemDto, MessageDto, PendingAttachment,
-  PhotoAlbumBundle, GifItem, StickerItem, ThreadDto, ThreadMemberDto, UserProfileDto,
+  FolderFilter, MediaHubItemDto, MessageDto, PendingAttachment, PhotoAlbumBundle, GifItem, ThreadDto,
+  ThreadMemberDto,
 } from "./types";
 import { TezaPresenceProvider } from "./contexts/TezaPresenceContext";
 import { DirectHistoryRestoreBanner } from "./components/DirectHistoryRestoreBanner";
@@ -270,6 +249,22 @@ import { useRetrySend } from "./app/composer/useRetrySend";
 import { useFileActions } from "./app/media/useFileActions";
 import { useLightbox } from "./app/media/useLightbox";
 import { useVideoPip } from "./app/media/useVideoPip";
+import { useReactions } from "./app/messages/useReactions";
+import { useMessageActions } from "./app/messages/useMessageActions";
+import { useDirectChat } from "./app/contacts/useDirectChat";
+import { useStickers } from "./app/composer/useStickers";
+import { useSelection } from "./app/messages/useSelection";
+import { useBulkActions } from "./app/messages/useBulkActions";
+import { usePollActions } from "./app/messages/usePollActions";
+import { useStorageCleanup } from "./app/drawer/useStorageCleanup";
+import { useMediaFilters } from "./app/drawer/useMediaFilters";
+import { useContactAliases } from "./app/contacts/useContactAliases";
+import { usePermissions } from "./app/groups/usePermissions";
+import { useSharing } from "./app/composer/useSharing";
+import { useMentions } from "./app/conversation/useMentions";
+import { useTimelineLayout } from "./app/conversation/useTimelineLayout";
+import { useTimelineSelection } from "./app/conversation/useTimelineSelection";
+import { useMemeActions } from "./app/media/useMemeActions";
 
 export interface AppProps {
   popoutThreadId?: string | null;
@@ -291,7 +286,7 @@ export default function App({
     qrRefreshing, connStatus, syncing, myProfile, myProfileRef, authedRef,
   } = account;
   const feedback = useFeedback();
-  const { setToastError, toastError, socialNotice, showError } = feedback;
+  const { toastError, socialNotice, showError } = feedback;
   const foldersState = useFoldersState();
   const {
     folder, setFolder, folderUnreadOnly, setFolderUnreadOnly, setUnreadFilterPreservedId,
@@ -309,9 +304,8 @@ export default function App({
   } = lockState;
   const inbox = useInbox({ environment, popoutThreadId, popoutTitleHint });
   const {
-    threads, setThreads, selectedId, messages, setMessages, hasMoreHistory, setHasMoreHistory,
-    hasNewerHistory, setHasNewerHistory, typingByThread, activeThread, selectedIdRef, messagesRef,
-    threadsRef, serverClockOffsetMsRef, hasNewerHistoryRef,
+    threads, setThreads, selectedId, messages, setMessages, hasMoreHistory, hasNewerHistory,
+    activeThread, selectedIdRef, messagesRef, threadsRef, serverClockOffsetMsRef, hasNewerHistoryRef,
   } = inbox;
   const sidebarState = useSidebarState();
   const {
@@ -324,16 +318,14 @@ export default function App({
   const replies = useReplies();
   const {
     replyTo, setReplyTo, replyFocusSeq, setReplyFocusSeq, activeThreadRootId, setActiveThreadRootId,
-    localThreadLinks, setLocalThreadLinks, persistLocalThreadLinkRef, replyGraphRef,
-    activeThreadRootIdRef,
+    setLocalThreadLinks, persistLocalThreadLinkRef, replyGraphRef, activeThreadRootIdRef,
   } = replies;
   const transfers = useTransfers();
   const {
     activeDownloads, completedDownload, setCompletedDownload, shareFileLimits, activeUploads,
     setActiveUploads, cancelledUploadIdsRef, uploadSeqRef, activeAttachmentUploadIds,
-    setActiveAttachmentUploadIds, batchDownloadProgress, setBatchDownloadProgress, savingToCloud,
-    setSavingToCloud, attachmentUploadQueueRef, activeAttachmentUploadIdsRef,
-    handleSendAttachmentRef, handleSendGifRef,
+    setActiveAttachmentUploadIds, batchDownloadProgress, savingToCloud, attachmentUploadQueueRef,
+    activeAttachmentUploadIdsRef, handleSendAttachmentRef, handleSendGifRef,
   } = transfers;
   const outbox = useOutbox({ account, inbox, replies });
   const {
@@ -352,14 +344,13 @@ export default function App({
     groupMembersCache, setGroupMembersCache, detailsLoading, detailsTab, setDetailsTab, drawerLimits,
     setDrawerLimits, drawerMemberQuery, setDrawerMemberQuery, drawerMediaQuery, setDrawerMediaQuery,
     drawerSenderFilter, setDrawerSenderFilter, drawerFileSubFilter, setDrawerFileSubFilter,
-    drawerContextMenu, setDrawerContextMenu, activeThreadStorageUsage, setActiveThreadStorageUsage,
-    setThreadCleanupOpen, threadCleanupOpen, setThreadCleanupDeleteMsgs, threadCleanupDeleteMsgs,
+    drawerContextMenu, setDrawerContextMenu, activeThreadStorageUsage, setThreadCleanupOpen,
+    threadCleanupOpen, setThreadCleanupDeleteMsgs, threadCleanupDeleteMsgs,
     setThreadCleanupIncludePinned, threadCleanupIncludePinned, setThreadCleanupKinds,
-    threadCleanupKinds, setThreadCleanupBusy, threadCleanupBusy, activeMediaStoreFilesEntry,
-    activeMediaStoreLinksEntry, activeMediaStoreMediaEntry, currentMediaStoreEntry,
-    handleLoadMoreMediaStore, invalidateDrawerThread, refreshDrawerMedia, visitDrawerUrls,
-    setDetailsRefreshTick, drawerMuteOpen, setDrawerMuteOpen, drawerTtlSectionRef, drawerWidth,
-    setDrawerWidth, drawerMembersOpen, setDrawerMembersOpen, drawerSettingsOpen,
+    threadCleanupKinds, threadCleanupBusy, activeMediaStoreFilesEntry, activeMediaStoreLinksEntry,
+    activeMediaStoreMediaEntry, currentMediaStoreEntry, handleLoadMoreMediaStore, refreshDrawerMedia,
+    visitDrawerUrls, setDetailsRefreshTick, drawerMuteOpen, setDrawerMuteOpen, drawerTtlSectionRef,
+    drawerWidth, setDrawerWidth, drawerMembersOpen, setDrawerMembersOpen, drawerSettingsOpen,
     setDrawerSettingsOpen, drawerIdCopied, setDrawerIdCopied, drawerDragCleanupRef,
     drawerIdCopiedTimerRef,
   } = details;
@@ -372,14 +363,14 @@ export default function App({
   } = backupState;
   const people = usePeople();
   const {
-    aliasEditing, setAliasEditing, aliasDraft, setAliasDraft, aliasSaving, setAliasSaving,
-    aliasModalTarget, setAliasModalTarget, groupRenameModalSaving, setGroupRenameModalSaving,
-    groupRenameModalTarget, setGroupRenameModalTarget, profileUid, setProfileUid, profileInitial,
-    setProfileInitial, findUserOpen, setFindUserOpen, findUserInitialPhone, setFindUserInitialPhone,
-    friendRequestsOpen, setFriendRequestsOpen, pendingFriendRequestsCount,
-    setPendingFriendRequestsCount, pendingGroupInvitesCount, setPendingGroupInvitesCount,
-    contactsOpen, setContactsOpen, onlineByUid, presenceTickNow, setShowBirthdayReminders,
-    showBirthdayReminders, pendingFriendRequestsCountRef, contactsOpenRef,
+    aliasEditing, setAliasEditing, aliasDraft, setAliasDraft, aliasSaving, aliasModalTarget,
+    setAliasModalTarget, groupRenameModalSaving, setGroupRenameModalSaving, groupRenameModalTarget,
+    setGroupRenameModalTarget, profileUid, setProfileUid, profileInitial, setProfileInitial,
+    findUserOpen, setFindUserOpen, findUserInitialPhone, setFindUserInitialPhone, friendRequestsOpen,
+    setFriendRequestsOpen, pendingFriendRequestsCount, setPendingFriendRequestsCount,
+    pendingGroupInvitesCount, setPendingGroupInvitesCount, contactsOpen, setContactsOpen,
+    presenceTickNow, setShowBirthdayReminders, showBirthdayReminders, pendingFriendRequestsCountRef,
+    contactsOpenRef,
   } = people;
   const membership = useMembership();
   const {
@@ -409,8 +400,7 @@ export default function App({
   } = scheduleState;
   const editors = useEditors({ account });
   const {
-    memeStudio, setMemeStudio, memeStudioRef, closeMemeStudio, aiComposeModalState,
-    setAiComposeModalState,
+    setMemeStudio, memeStudioRef, closeMemeStudio, aiComposeModalState, setAiComposeModalState,
   } = editors;
   const captureState = useCaptureState();
   const {
@@ -420,15 +410,13 @@ export default function App({
   } = captureState;
   const actionsState = useActionsState();
   const {
-    deleteForEveryoneBusy, setDeleteForEveryoneBusy, selectMode, setSelectMode, selectedMsgIds,
-    setSelectedMsgIds, bulkRecalling, setBulkRecalling, lastSelectAnchorMsgIdRef,
-    orderedSelectableMsgIdsRef, reactionSeqCounterRef, reactionSeqByMsgRef, reactionQueueByMsgRef,
+    deleteForEveryoneBusy, selectMode, setSelectMode, selectedMsgIds, setSelectedMsgIds,
+    bulkRecalling,
   } = actionsState;
   const pins = usePins();
   const {
-    pinnedMessages, pinnedIdx, setPinnedIdx, pinnedListOpen, setPinnedListOpen,
-    dismissedPinBannerByThread, setDismissedPinBannerByThread, confirmUnpinId, setConfirmUnpinId,
-    pinnedFilterQuery, setPinnedFilterQuery, pinnedBarRef, pinnedMsgIdsRef,
+    pinnedMessages, setPinnedIdx, pinnedListOpen, setPinnedListOpen, setDismissedPinBannerByThread,
+    confirmUnpinId, setConfirmUnpinId, pinnedFilterQuery, setPinnedFilterQuery, pinnedBarRef,
   } = pins;
   const layoutState = useLayoutState({ environment, inbox });
   const {
@@ -449,9 +437,8 @@ export default function App({
   const preferences = usePreferences();
   const {
     fontSize, setFontSize, density, setDensity, setSettingsOpen, settingsOpen, setSettingsInitialTab,
-    settingsInitialTab, blockedStickersCfg, setBlockedStickersCfg, recalledDisplayMode, sendOnEnter,
-    setSendOnEnter, setStickerSuggestEnabled, stickerSuggestEnabled, closeToTray, setCloseToTray,
-    ttsConfigRef,
+    settingsInitialTab, blockedStickersCfg, recalledDisplayMode, sendOnEnter, setSendOnEnter,
+    setStickerSuggestEnabled, stickerSuggestEnabled, closeToTray, setCloseToTray, ttsConfigRef,
   } = preferences;
   const tourState = useTourState();
   const { featureGuideOpen, setFeatureGuideOpen, activeTour, completedTourScenes } = tourState;
@@ -496,14 +483,14 @@ export default function App({
     inChatComposing, setInChatComposing, inChatSearchInputRef,
   } = messageQuery;
   const drafts = useDrafts();
-  const { draftsByThread, draftsSnapshotRef, prevMessageMentionCandidatesRef } = drafts;
+  const { draftsByThread, draftsSnapshotRef } = drafts;
   const buzz = useBuzz();
   const {
     buzzShaking, buzzToast, buzzToastHovered, setBuzzToastHovered, setBuzzCooldownUntil,
     buzzSendingThreadRef, buzzTargetRef, setBuzzNow,
   } = buzz;
   const peerState = usePeerState();
-  const { shareTezaPresence, lanTezaPeersByUid } = peerState;
+  const { shareTezaPresence } = peerState;
   const versionState = useVersionState();
   const {
     appVersion, setUpdateModalOpen, updateModalOpen, setWhatsNewEntry, whatsNewEntry,
@@ -511,7 +498,7 @@ export default function App({
     updateInstallProgress, updateInstallError, updateInstallingRef, updateCheckFailuresRef,
   } = versionState;
   const relayState = useRelayState();
-  const { relayCfg, relayCfgLoaded, focusRelaySettings, setFocusRelaySettings } = relayState;
+  const { relayCfg, focusRelaySettings, setFocusRelaySettings } = relayState;
   const callStateModel = useCallState();
   const {
     callState, callTelemetry, callActionBusy, callMuteBusy, callCameraBusy, callHangupBusy,
@@ -556,7 +543,6 @@ export default function App({
   const responsiveLayout = useResponsiveLayout({ environment, inbox, details, people, layoutState, webWindows, miniSessions });
   const { leaveWebApps, layout, chatPaneVisible } = responsiveLayout;
   const pinnedMessagesModel = usePinnedMessages({ inbox, pins });
-  const { refreshPinnedMessages } = pinnedMessagesModel;
   useWindowSync({ environment, lockState, actionsState, layoutState, preferences });
   const preferenceSync = usePreferenceSync({
     environment, account, lockState, inbox, sidebarState, preferences, toasts, popoutThreadId,
@@ -588,7 +574,6 @@ export default function App({
 });
   usePointerControls({ environment, account, lockState, preferences, webWindows, keyboardShortcuts });
   const selectionShortcuts = useSelectionShortcuts({ foldersState, inbox, sidebarState, shareDialogs, actionsState, layoutState, viewport });
-  const { handleCopySelectedMessagesRef } = selectionShortcuts;
   const alerts = useAlerts({ environment, feedback, outbox, scheduleState, buzz, callState: callStateModel });
   const {
     dismissToastError, addPendingAttachments, dismissScheduleAlert, dismissCallNotice,
@@ -785,7 +770,7 @@ export default function App({
   } = searchConversation;
   const visibleHistory = useVisibleHistory({ account, inbox, viewport, preferences });
   const {
-    visibleMessages, recalledCountInActiveChat, hiddenRecalledCountInActiveChat, firstUnreadMsgId,
+    visibleMessages, recalledCountInActiveChat, hiddenRecalledCountInActiveChat,
     availableMessageDays, unreadMentionIds,
   } = visibleHistory;
   const dateNavigation = useDateNavigation({ environment, feedback, inbox, outbox, viewport, messageNavigation, visibleHistory });
@@ -903,8 +888,8 @@ export default function App({
 });
   const {
     handleReplyMessage, handleJumpToMsgVoid, pushDrawerProfile, handleOpenProfileModal,
-    handleLookupContactCardPhone, aliasByUid, avatarByUserId, contactCardCandidates, directDirectory,
-    orderedContacts, handleForwardSingle, handleHideTranslation,
+    handleLookupContactCardPhone, aliasByUid, avatarByUserId, contactCardCandidates, orderedContacts,
+    handleForwardSingle, handleHideTranslation,
   } = contactActions;
   const sendText = useSendText({
     environment, account, feedback, inbox, replies, outbox, details, viewport, staging,
@@ -935,1746 +920,91 @@ export default function App({
     responsiveLayout, assistantEvents, openThread, messageNavigation,
 });
   const { jumpToActiveThreadMsg, handleJumpToPipMessage } = videoPip;
-
-  const handleReactMessage = useCallback(
-    (target: MessageDto, emoji: string) => {
-      const threadId = target.thread_id || selectedIdRef.current;
-      const canonicalEmoji = normalizeReactionEmoji(emoji);
-      if (!threadId || !canonicalEmoji || target.is_recalled || target.send_status) return;
-
-      const msgKey = `${threadId}:${target.msg_id}`;
-      const seq = ++reactionSeqCounterRef.current;
-      reactionSeqByMsgRef.current.set(msgKey, seq);
-      const prevReactions = normalizeReactions(target.reactions);
-
-      setMessages((list) =>
-        list.map((m) =>
-          m.msg_id === target.msg_id
-            ? { ...m, reactions: applyOptimisticReaction(m.reactions, canonicalEmoji) }
-            : m,
-        ),
-      );
-
-      void bridge
-        .reactMessage(threadId, target.msg_id, canonicalEmoji)
-        .then((updated) => {
-          if (reactionSeqByMsgRef.current.get(msgKey) !== seq) return;
-          reactionSeqByMsgRef.current.delete(msgKey);
-          if (selectedIdRef.current === updated.thread_id) {
-            setMessages((list) => reconcileUpdatedMessage(list, updated));
-          }
-        })
-        .catch((err) => {
-          if (reactionSeqByMsgRef.current.get(msgKey) === seq) {
-            reactionSeqByMsgRef.current.delete(msgKey);
-            if (selectedIdRef.current === threadId) {
-              setMessages((list) =>
-                list.map((m) =>
-                  m.msg_id === target.msg_id ? { ...m, reactions: prevReactions } : m,
-                ),
-              );
-            }
-          }
-          showError(err);
-        });
-    },
-    [showError],
-  );
-
-  const handleTapReaction = useCallback(
-    (target: MessageDto, emoji: string) => {
-      const threadId = target.thread_id || selectedIdRef.current;
-      const canonicalEmoji = normalizeReactionEmoji(emoji);
-      if (!threadId || !canonicalEmoji || target.is_recalled || target.send_status) return;
-
-      const msgKey = `${threadId}:${target.msg_id}`;
-      const seq = ++reactionSeqCounterRef.current;
-      reactionSeqByMsgRef.current.set(msgKey, seq);
-
-      setMessages((list) =>
-        list.map((m) =>
-          m.msg_id === target.msg_id
-            ? {
-                ...m,
-                ...applyOptimisticTapReaction(m, canonicalEmoji, myProfileRef.current?.uid),
-              }
-            : m,
-        ),
-      );
-
-      const prevQueue = reactionQueueByMsgRef.current.get(msgKey) ?? Promise.resolve();
-      const nextTask = prevQueue
-        .catch(() => {})
-        .then(async () => {
-          try {
-            const updated = await bridge.tapReaction(threadId, target.msg_id, canonicalEmoji);
-            if (reactionSeqByMsgRef.current.get(msgKey) !== seq) return;
-            reactionSeqByMsgRef.current.delete(msgKey);
-            if (selectedIdRef.current === updated.thread_id) {
-              setMessages((list) => reconcileUpdatedMessage(list, updated));
-            }
-          } catch (err) {
-            if (reactionSeqByMsgRef.current.get(msgKey) === seq) {
-              reactionSeqByMsgRef.current.delete(msgKey);
-              try {
-                const fresh = await bridge.getMessageById(threadId, target.msg_id);
-                if (fresh && selectedIdRef.current === fresh.thread_id) {
-                  setMessages((list) => reconcileUpdatedMessage(list, fresh));
-                }
-              } catch {
-              }
-            }
-            showError(err);
-          }
-        });
-      reactionQueueByMsgRef.current.set(msgKey, nextTask);
-      void nextTask.finally(() => {
-        if (reactionQueueByMsgRef.current.get(msgKey) === nextTask) {
-          reactionQueueByMsgRef.current.delete(msgKey);
-        }
-      });
-    },
-    [showError],
-  );
-
-  const handleRemoveReactions = useCallback(
-    (target: MessageDto) => {
-      const threadId = target.thread_id || selectedIdRef.current;
-      if (!threadId || target.is_recalled || target.send_status) return;
-
-      const msgKey = `${threadId}:${target.msg_id}`;
-      const seq = ++reactionSeqCounterRef.current;
-      reactionSeqByMsgRef.current.set(msgKey, seq);
-
-      setMessages((list) =>
-        list.map((m) =>
-          m.msg_id === target.msg_id
-            ? {
-                ...m,
-                ...applyOptimisticRemoveOwnReactions(m, myProfileRef.current?.uid),
-              }
-            : m,
-        ),
-      );
-
-      const prevQueue = reactionQueueByMsgRef.current.get(msgKey) ?? Promise.resolve();
-      const nextTask = prevQueue
-        .catch(() => {})
-        .then(async () => {
-          try {
-            const updated = await bridge.removeReactions(threadId, target.msg_id);
-            if (reactionSeqByMsgRef.current.get(msgKey) !== seq) return;
-            reactionSeqByMsgRef.current.delete(msgKey);
-            if (selectedIdRef.current === updated.thread_id) {
-              setMessages((list) => reconcileUpdatedMessage(list, updated));
-            }
-          } catch (err) {
-            if (reactionSeqByMsgRef.current.get(msgKey) === seq) {
-              reactionSeqByMsgRef.current.delete(msgKey);
-              try {
-                const fresh = await bridge.getMessageById(threadId, target.msg_id);
-                if (fresh && selectedIdRef.current === fresh.thread_id) {
-                  setMessages((list) => reconcileUpdatedMessage(list, fresh));
-                }
-              } catch {
-              }
-            }
-            showError(err);
-          }
-        });
-      reactionQueueByMsgRef.current.set(msgKey, nextTask);
-      void nextTask.finally(() => {
-        if (reactionQueueByMsgRef.current.get(msgKey) === nextTask) {
-          reactionQueueByMsgRef.current.delete(msgKey);
-        }
-      });
-    },
-    [showError],
-  );
-
-  const handleRecallMessage = useCallback(
-    (target: MessageDto) => {
-      const targetTid = target.thread_id || selectedIdRef.current;
-      if (!targetTid) return;
-      void bridge
-        .recallMessage(targetTid, target.msg_id)
-        .then((updated) => {
-          if (selectedIdRef.current !== targetTid) return;
-          setMessages((list) => upsertMsg(list, updated));
-          if (target.attachment_url) {
-            setDetailsRefreshTick((n) => n + 1);
-          }
-          if (pinnedMsgIdsRef.current.has(updated.msg_id)) {
-            void refreshPinnedMessages(targetTid);
-          }
-        })
-        .catch(showError);
-    },
-    [showError, refreshPinnedMessages],
-  );
-
-  const handleDeleteLocalMessage = useCallback(
-    async (target: MessageDto): Promise<void> => {
-      const targetTid = target.thread_id || selectedIdRef.current;
-      if (!targetTid) return;
-      try {
-        await bridge.deleteMessageLocal(targetTid, target.msg_id);
-        invalidateCachedMediaUrl(target.attachment_url);
-        invalidateCachedMediaUrl(target.thumb_url);
-        if (selectedIdRef.current !== targetTid) return;
-        setMessages((list) => list.filter((x) => x.msg_id !== target.msg_id));
-        setDetailsRefreshTick((n) => n + 1);
-        if (pinnedMsgIdsRef.current.has(target.msg_id)) {
-          void refreshPinnedMessages(targetTid);
-        }
-      } catch (err) {
-        showError(err);
-      }
-    },
-    [showError, refreshPinnedMessages],
-  );
-
-  const handleDeleteForEveryone = useCallback(
-    (target: MessageDto) => {
-      if (!selectedId) return;
-      setDeleteForEveryoneTarget({ threadId: selectedId, msg: target });
-    },
-    [selectedId],
-  );
-
-  const handleConfirmDeleteForEveryone = useCallback(async () => {
-    const pending = deleteForEveryoneTarget;
-    if (!pending || deleteForEveryoneBusy) return;
-    setDeleteForEveryoneBusy(true);
-    try {
-      await bridge.deleteMessageLocal(pending.threadId, pending.msg.msg_id, false);
-      if (selectedIdRef.current === pending.threadId) {
-        setMessages((list) => list.filter((x) => x.msg_id !== pending.msg.msg_id));
-        setDetailsRefreshTick((n) => n + 1);
-        if (pinnedMsgIdsRef.current.has(pending.msg.msg_id)) {
-          void refreshPinnedMessages(pending.threadId);
-        }
-      }
-      setDeleteForEveryoneTarget(null);
-    } catch (err) {
-      showError(err);
-    } finally {
-      setDeleteForEveryoneBusy(false);
-    }
-  }, [deleteForEveryoneTarget, deleteForEveryoneBusy, showError, refreshPinnedMessages]);
-
-  const handleTogglePinMessage = useCallback(
-    (target: MessageDto) => {
-      const targetTid = target.thread_id || selectedIdRef.current;
-      if (!targetTid) return;
-      void bridge
-        .togglePinMessage(targetTid, target.msg_id, !target.is_pinned)
-        .then((updated) => {
-          if (updated.is_pinned) {
-            setDismissedPinBannerByThread((prev) => {
-              if (!prev[targetTid]) return prev;
-              const next = { ...prev };
-              delete next[targetTid];
-              return next;
-            });
-          }
-          if (selectedIdRef.current === targetTid) {
-            setMessages((list) => upsertMsg(list, updated));
-            void refreshPinnedMessages(targetTid);
-          }
-        })
-        .catch(showError);
-    },
-    [showError, refreshPinnedMessages],
-  );
-
-  const handleBlockSticker = useCallback(
-    (target: MessageDto, opts: { kind: BlockedStickerKind; global: boolean }) => {
-      const threadTitle = threadsRef.current.find((th) => th.id === target.thread_id)?.title;
-      const input = buildBlockedStickerRuleFromMessage(target, {
-        kind: opts.kind,
-        global: opts.global,
-        threadTitle,
-      });
-      if (!input) return;
-      setBlockedStickersCfg((prev) => {
-        const next = addBlockedStickerRule(prev, input);
-        if (next !== prev) {
-          saveBlockedStickersConfig(next);
-        }
-        return next;
-      });
-    },
-    [],
-  );
-
-  const handleUnblockSticker = useCallback((ruleId: string) => {
-    setBlockedStickersCfg((prev) => {
-      const next = removeBlockedStickerRule(prev, ruleId);
-      if (next !== prev) {
-        saveBlockedStickersConfig(next);
-      }
-      return next;
-    });
-  }, []);
-
-  const handleBlockedStickerModeChange = useCallback((mode: BlockedStickerDisplayMode) => {
-    setBlockedStickersCfg((prev) => {
-      const next = setBlockedStickerDisplayMode(prev, mode);
-      if (next !== prev) {
-        saveBlockedStickersConfig(next);
-      }
-      return next;
-    });
-  }, []);
-
-  const handleClearBlockedStickers = useCallback(() => {
-    setBlockedStickersCfg((prev) => {
-      if (prev.rules.length === 0) return prev;
-      const next: BlockedStickersConfig = { ...prev, rules: [] };
-      saveBlockedStickersConfig(next);
-      return next;
-    });
-  }, []);
-
-  const openDirectChatThread = useCallback(
-    (rawUid: string, rawTitle: string, rawAvatar: string) => {
-      const uid = rawUid.trim();
-      if (!uid) return;
-      const title = rawTitle.trim() || uid;
-      const avatar = rawAvatar.trim();
-      const existing = threadsRef.current.find((t) => t.id === uid);
-      const fallbackEntry: ThreadDto = existing
-        ? {
-            ...existing,
-            title: existing.title && existing.title !== existing.id ? existing.title : title,
-            avatar: existing.avatar || avatar,
-          }
-        : {
-            id: uid,
-            title,
-            avatar,
-            kind: "direct",
-            last_preview: "",
-            last_ts: 0,
-            unread_count: 0,
-            is_pinned: false,
-            is_muted: false,
-          };
-      const nextList = existing
-        ? threadsRef.current.map((t) => (t.id === uid ? fallbackEntry : t))
-        : [fallbackEntry, ...threadsRef.current].sort(compareThreads);
-      threadsRef.current = nextList;
-      setThreads((prev) => {
-        const idx = prev.findIndex((t) => t.id === uid);
-        if (idx >= 0) {
-          const cur = prev[idx];
-          const nextTitle = cur.title && cur.title !== cur.id ? cur.title : title;
-          const nextAvatar = cur.avatar || avatar;
-          if (nextTitle === cur.title && nextAvatar === cur.avatar) return prev;
-          return prev.map((t, i) =>
-            i === idx ? { ...t, title: nextTitle, avatar: nextAvatar } : t,
-          );
-        }
-        return [fallbackEntry, ...prev].sort(compareThreads);
-      });
-      selectAndRevealThread(uid, { forceScroll: true, listOverride: nextList });
-      setMobilePane("chat");
-      void bridge
-        .ensureDirectThread(uid, title, avatar)
-        .then((ensured) => {
-          setThreads((prev) => {
-            const idx = prev.findIndex((t) => t.id === ensured.id);
-            if (idx >= 0) {
-              const cur = prev[idx];
-              const merged: ThreadDto =
-                cur.last_ts > ensured.last_ts
-                  ? {
-                      ...ensured,
-                      last_ts: cur.last_ts,
-                      last_preview: cur.last_preview || ensured.last_preview,
-                      unread_count: cur.unread_count,
-                    }
-                  : ensured;
-              return prev.map((t, i) => (i === idx ? merged : t)).sort(compareThreads);
-            }
-            return [ensured, ...prev].sort(compareThreads);
-          });
-        })
-        .catch(showError);
-    },
-    [selectAndRevealThread, showError],
-  );
-
-  const handleStartChatFromProfile = useCallback(
-    (profile: UserProfileDto) => {
-      leaveWebApps();
-      setFindUserInitialPhone("");
-      openDirectChatThread(profile.uid, profile.display_name || profile.uid, profile.avatar || "");
-    },
-    [leaveWebApps, openDirectChatThread],
-  );
-
-  const handleStartChatFromFriendRequest = useCallback(
-    (uid: string, name: string, avatar: string) => {
-      setFriendRequestsOpen(false);
-      leaveWebApps();
-      openDirectChatThread(uid, name || uid, avatar || "");
-    },
-    [leaveWebApps, openDirectChatThread],
-  );
-
-  const handleOpenContactCardChat = useCallback(
-    (contact: { userId: string; displayName: string; avatar?: string }) => {
-      const uid = contact.userId.trim();
-      if (!uid) return;
-      leaveWebApps();
-      openDirectChatThread(uid, contact.displayName || uid, contact.avatar || "");
-    },
-    [leaveWebApps, openDirectChatThread],
-  );
-
-  const handleSendSticker = useCallback(
-    async (sticker: StickerItem) => {
-      const targetTid = selectedIdRef.current;
-      if (!targetTid) return;
-      setReplyTo(null);
-      setUnreadDividerCount(0);
-      setUnreadWatermarkTs(0);
-      completeMarkReadForThread(targetTid);
-      try {
-        const sent = await bridge.sendSticker(targetTid, sticker);
-        setThreads((prev) => bumpThreadList(prev, sent, false));
-        if (selectedIdRef.current === targetTid) {
-          setMessages((prev) => upsertMsg(prev, sent));
-          setTimeout(() => {
-            if (selectedIdRef.current === targetTid) {
-              bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-            }
-          }, 40);
-        }
-      } catch (err) {
-        showError(err);
-      }
-    },
-    [showError, completeMarkReadForThread],
-  );
-
-  const handleSendThreadSticker = useCallback(
-    async (sticker: StickerItem, targetMsgId: string) => {
-      const targetTid = selectedIdRef.current;
-      if (!targetTid) return;
-      setUnreadDividerCount(0);
-      setUnreadWatermarkTs(0);
-      completeMarkReadForThread(targetTid);
-      try {
-        const sent = await bridge.sendSticker(targetTid, sticker);
-        if (targetMsgId && sent.msg_id) {
-          setLocalThreadLinks((prev) => {
-            const next = { ...prev, [sent.msg_id]: targetMsgId };
-            try {
-              localStorage.setItem("litechat.threadLinks", JSON.stringify(next));
-            } catch {
-            }
-            return next;
-          });
-        }
-        setThreads((prev) => bumpThreadList(prev, sent, false));
-        if (selectedIdRef.current === targetTid) {
-          setMessages((prev) => upsertMsg(prev, sent));
-          setTimeout(() => {
-            if (selectedIdRef.current === targetTid) {
-              bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-            }
-          }, 40);
-        }
-      } catch (err) {
-        showError(err);
-      }
-    },
-    [showError, completeMarkReadForThread],
-  );
-
-  const handleToggleSelectMsg = useCallback((msgId: string, shiftKey = false) => {
-    setSelectedMsgIds((prev) => {
-      if (shiftKey && lastSelectAnchorMsgIdRef.current) {
-        return computeShiftClickSelection({
-          currentSelection: prev,
-          anchorMsgId: lastSelectAnchorMsgIdRef.current,
-          targetMsgId: msgId,
-          orderedSelectableMsgIds: orderedSelectableMsgIdsRef.current,
-        });
-      }
-      const next = new Set(prev);
-      if (next.has(msgId)) next.delete(msgId);
-      else next.add(msgId);
-      return next;
-    });
-    lastSelectAnchorMsgIdRef.current = msgId;
-  }, []);
-
-  const handleStartSelect = useCallback((msgId: string) => {
-    setSelectMode(true);
-    setSelectedMsgIds(new Set([msgId]));
-    lastSelectAnchorMsgIdRef.current = msgId;
-  }, []);
-
-  const handleCopySelectedMessages = useCallback(() => {
-    const copyableList = messagesRef.current.filter(
-      (x) => selectedMsgIds.has(x.msg_id) && !x.is_recalled,
-    );
-    const lines = copyableList
-      .map((x) => getDisplayBodyText(x).trim())
-      .filter((line) => line.length > 0);
-    if (lines.length === 0) return;
-    void copyTextReliable(lines.join("\n"))
-      .then(() => {
-        showSocialNotice(
-          lang === "en"
-            ? `Copied ${lines.length} message${lines.length > 1 ? "s" : ""}`
-            : lang === "ko"
-              ? `메시지 ${lines.length}개를 복사했습니다`
-              : `Đã sao chép ${lines.length} tin nhắn`,
-          "success",
-        );
-        setSelectMode(false);
-        setSelectedMsgIds(new Set());
-        lastSelectAnchorMsgIdRef.current = null;
-      })
-      .catch(showError);
-  }, [lang, selectedMsgIds, showError, showSocialNotice]);
-
-  handleCopySelectedMessagesRef.current = handleCopySelectedMessages;
-
-  const handleBulkDeleteSelected = useCallback(async () => {
-    const targetTid = selectedIdRef.current;
-    const ids = Array.from(selectedMsgIds);
-    if (!targetTid || ids.length === 0) return;
-    try {
-      for (const id of ids) {
-        await bridge.deleteMessageLocal(targetTid, id);
-      }
-      if (selectedIdRef.current === targetTid) {
-        const deletedSet = new Set(ids);
-        setMessages((prev) => prev.filter((m) => !deletedSet.has(m.msg_id)));
-        setDetailsRefreshTick((n) => n + 1);
-        setSelectMode(false);
-        setSelectedMsgIds(new Set());
-        if (ids.some((id) => pinnedMsgIdsRef.current.has(id))) {
-          void refreshPinnedMessages(targetTid);
-        }
-      }
-    } catch (err) {
-      showError(err);
-    }
-  }, [selectedMsgIds, showError, refreshPinnedMessages]);
-
-  const handleBulkRecallSelected = useCallback(
-    async (targets: MessageDto[]) => {
-      const targetTid = selectedIdRef.current;
-      if (!targetTid || targets.length === 0 || bulkRecalling) return;
-      setBulkRecalling(true);
-      try {
-        let recalledCount = 0;
-        let touchedAttachment = false;
-        let touchedPin = false;
-        let lastErr: unknown = null;
-        for (const target of targets) {
-          const msgTid = target.thread_id || targetTid;
-          try {
-            const updated = await bridge.recallMessage(msgTid, target.msg_id);
-            recalledCount += 1;
-            if (target.attachment_url) touchedAttachment = true;
-            if (pinnedMsgIdsRef.current.has(updated.msg_id)) touchedPin = true;
-            if (selectedIdRef.current === msgTid) {
-              setMessages((list) => upsertMsg(list, updated));
-            }
-          } catch (err) {
-            lastErr = err;
-          }
-        }
-        if (selectedIdRef.current === targetTid) {
-          if (touchedAttachment) setDetailsRefreshTick((n) => n + 1);
-          if (touchedPin) void refreshPinnedMessages(targetTid);
-        }
-        if (recalledCount === 0) {
-          if (lastErr) showError(lastErr);
-          return;
-        }
-        setSelectMode(false);
-        setSelectedMsgIds(new Set());
-        if (recalledCount === targets.length) {
-          showSocialNotice(
-            tRef.current("bulkRecallSuccessToast", { count: recalledCount }),
-            "success",
-          );
-        } else {
-          showSocialNotice(
-            tRef.current("bulkRecallPartialToast", {
-              done: recalledCount,
-              total: targets.length,
-            }),
-            "warn",
-          );
-          if (lastErr) showError(lastErr);
-        }
-      } finally {
-        setBulkRecalling(false);
-      }
-    },
-    [bulkRecalling, refreshPinnedMessages, showError, showSocialNotice],
-  );
-
-  const handleOpenStickerStore = useCallback((cateId?: number | null) => {
-    setStickerStoreInitialCateId(cateId && cateId > 0 ? cateId : null);
-    setStickerStoreOpen(true);
-  }, []);
-
-  const handleOpenStickerPack = useCallback((cateId: number) => {
-    if (cateId > 0) {
-      setStickerStoreInitialCateId(cateId);
-      setStickerStoreOpen(true);
-    }
-  }, []);
-
-  const handleBatchDownloadSelected = useCallback(
-    async (items: BatchSaveFileItemInput[]) => {
-      if (items.length === 0 || batchDownloadProgress !== null) return;
-      setBatchDownloadProgress({ done: 0, total: items.length, file_name: items[0]?.file_name ?? "" });
-      let unlisten: (() => void) | undefined;
-      try {
-        unlisten = await bridge
-          .onBatchSaveProgress((ev) => {
-            setBatchDownloadProgress(ev);
-          })
-          .catch(() => undefined);
-        const result = await bridge.saveRemoteFilesBatch(items);
-        if (result.cancelled) {
-          return;
-        }
-        setSelectMode(false);
-        setSelectedMsgIds(new Set());
-        const revealTarget = result.saved_paths[result.saved_paths.length - 1] || "";
-        const openFolderAction =
-          result.saved_count > 0 && revealTarget
-            ? {
-                label: tRef.current("batchDownloadOpenFolderBtn"),
-                onClick: () => {
-                  void bridge.revealSavedFile(revealTarget).catch(showError);
-                },
-              }
-            : undefined;
-        if (result.saved_count > 0 && result.failed_count === 0) {
-          showSocialNotice(
-            tRef.current("batchDownloadSuccessToast", { saved: result.saved_count }),
-            "success",
-            openFolderAction,
-          );
-        } else if (result.saved_count > 0) {
-          showSocialNotice(
-            tRef.current("batchDownloadPartialToast", {
-              saved: result.saved_count,
-              failed: result.failed_count,
-            }),
-            "warn",
-            openFolderAction,
-          );
-        } else {
-          showSocialNotice(
-            tRef.current("batchDownloadFailedToast", {
-              failed: Math.max(1, result.failed_count),
-            }),
-            "error",
-          );
-        }
-      } catch (err) {
-        showError(err);
-      } finally {
-        unlisten?.();
-        setBatchDownloadProgress(null);
-      }
-    },
-    [batchDownloadProgress, showError, showSocialNotice],
-  );
-
-  const handleSaveSelectedToCloud = useCallback(
-    async (msgs: MessageDto[]) => {
-      if (msgs.length === 0 || savingToCloud) return;
-      const cloudThread = threads.find((th) => th.kind === "cloud");
-      if (!cloudThread) {
-        showSocialNotice(tRef.current("saveToCloudNotFoundError"), "error");
-        return;
-      }
-      setSavingToCloud(true);
-      try {
-        let savedCount = 0;
-        let lastErr: unknown = null;
-        for (const msg of msgs) {
-          if (msg.is_recalled || msg.send_status) continue;
-          const srcTid = msg.thread_id || selectedIdRef.current || selectedId || "";
-          try {
-            const sent = await bridge.forwardMessage(srcTid, msg.msg_id, cloudThread.id, {
-              text: msg.text,
-              msgType: msg.msg_type,
-              attachmentUrl: msg.attachment_url,
-              attachmentName: msg.attachment_name,
-            });
-            savedCount += 1;
-            setThreads((prev) => bumpThreadList(prev, sent, false));
-          } catch (err) {
-            lastErr = err;
-          }
-        }
-        if (savedCount === 0) {
-          throw lastErr ?? new Error(tRef.current("saveToCloudNotFoundError"));
-        }
-        setSelectMode(false);
-        setSelectedMsgIds(new Set());
-        showSocialNotice(
-          tRef.current("saveToCloudSuccessToast", { count: savedCount }),
-          "success",
-        );
-        if (lastErr && savedCount < msgs.length) {
-          showError(lastErr);
-        }
-      } catch (err) {
-        showError(err);
-      } finally {
-        setSavingToCloud(false);
-      }
-    },
-    [savingToCloud, threads, selectedId, showError, showSocialNotice],
-  );
-
-  const handleVotePoll = useCallback(
-    async (msg: MessageDto, optionIds: number[]): Promise<boolean | string> => {
-      const poll = parsePollPayload(msg);
-      if (!poll || poll.poll_id <= 0) return false;
-      try {
-        const updated = await bridge.votePoll(
-          poll.poll_id,
-          optionIds,
-          msg.thread_id,
-          msg.msg_id,
-        );
-        setMessages((prev) => applyPollUpdateToMessages(prev, poll.poll_id, updated, msg.msg_id));
-        return true;
-      } catch (err) {
-        showError(err);
-        return err instanceof Error ? err.message : String(err);
-      }
-    },
-    [showError],
-  );
-
-  const handleAddPollOption = useCallback(
-    async (
-      msg: MessageDto,
-      optionText: string,
-      votedOptionIds: number[],
-    ): Promise<boolean | string> => {
-      const poll = parsePollPayload(msg);
-      const trimmed = optionText.trim();
-      if (!poll || poll.poll_id <= 0 || !trimmed) return false;
-      try {
-        const updated = await bridge.addPollOptions(
-          msg.thread_id,
-          poll.poll_id,
-          [trimmed],
-          votedOptionIds,
-          msg.msg_id,
-        );
-        setMessages((prev) => applyPollUpdateToMessages(prev, poll.poll_id, updated, msg.msg_id));
-        return true;
-      } catch (err) {
-        showError(err);
-        return err instanceof Error ? err.message : String(err);
-      }
-    },
-    [showError],
-  );
-
-  const handleLockPoll = useCallback(
-    async (msg: MessageDto): Promise<boolean | string> => {
-      const poll = parsePollPayload(msg);
-      if (!poll || poll.poll_id <= 0) return false;
-      try {
-        const updated = await bridge.lockPoll(msg.thread_id, poll.poll_id, msg.msg_id);
-        setMessages((prev) =>
-          applyPollUpdateToMessages(prev, poll.poll_id, { ...updated, closed: true }, msg.msg_id),
-        );
-        return true;
-      } catch (err) {
-        showError(err);
-        return err instanceof Error ? err.message : String(err);
-      }
-    },
-    [showError],
-  );
-
-  const handleRefreshPoll = useCallback(
-    async (msg: MessageDto, silent = false): Promise<boolean | string> => {
-      const poll = parsePollPayload(msg);
-      if (!poll || poll.poll_id <= 0) return false;
-      try {
-        const updated = await bridge.getPollDetail(poll.poll_id, msg.thread_id, msg.msg_id);
-        setMessages((prev) => applyPollUpdateToMessages(prev, poll.poll_id, updated, msg.msg_id));
-        return true;
-      } catch (err) {
-        if (!silent) {
-          showError(err);
-        }
-        return err instanceof Error ? err.message : String(err);
-      }
-    },
-    [showError],
-  );
-
-  const activeThreadDetails = useMemo(
-    () =>
-      activeThread && threadDetails?.thread_id === activeThread.id ? threadDetails : null,
-    [activeThread, threadDetails],
-  );
-
-  const formatLocalBytes = useCallback((bytes: number): string => {
-    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-    if (bytes < 1024) return `${Math.round(bytes)} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  }, []);
-
-  const refreshActiveThreadStorageUsage = useCallback(
-    async (tid?: string | null) => {
-      const targetId = (tid ?? activeThread?.id ?? "").trim();
-      if (!targetId) {
-        setActiveThreadStorageUsage(null);
-        return;
-      }
-      try {
-        const usage = await bridge.mediaGetThreadStorageUsage(targetId);
-        if (selectedIdRef.current === targetId) {
-          setActiveThreadStorageUsage(usage);
-        }
-      } catch {
-      }
-    },
-    [activeThread?.id],
-  );
-
-  useEffect(() => {
-    if (!drawerOpen || !activeThread?.id) return;
-    void refreshActiveThreadStorageUsage(activeThread.id);
-  }, [drawerOpen, activeThread?.id, refreshActiveThreadStorageUsage]);
-
-  useEffect(() => {
-    if (!drawerContextMenu) return;
-    const dismiss = () => setDrawerContextMenu(null);
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented && !isImeComposingEvent(e)) {
-        e.preventDefault();
-        e.stopPropagation();
-        dismiss();
-      }
-    };
-    window.addEventListener("click", dismiss);
-    window.addEventListener("contextmenu", dismiss);
-    window.addEventListener("scroll", dismiss, true);
-    window.addEventListener("resize", dismiss);
-    window.addEventListener("blur", dismiss);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("click", dismiss);
-      window.removeEventListener("contextmenu", dismiss);
-      window.removeEventListener("scroll", dismiss, true);
-      window.removeEventListener("resize", dismiss);
-      window.removeEventListener("blur", dismiss);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [drawerContextMenu]);
-
-  const handleEvictDrawerItemLocal = useCallback(
-    async (item: MessageDto) => {
-      const tid = item.thread_id || selectedIdRef.current || "";
-      if (!tid || !item.msg_id) return;
-      try {
-        const res = await bridge.mediaEvictMessagesLocal([[tid, item.msg_id]], false);
-        if (res.removed_objects > 0) {
-          invalidateCachedMediaUrl(item.attachment_url);
-          invalidateCachedMediaUrl(item.thumb_url);
-          showSocialNotice(
-            t("drawerEvictDoneToast", { size: formatLocalBytes(res.freed_bytes) }),
-            "success",
-          );
-        } else if (res.skipped_pinned > 0) {
-          showSocialNotice(t("drawerEvictSkippedPinnedToast"), "info");
-        } else if (res.skipped_shared > 0) {
-          showSocialNotice(t("drawerEvictSkippedSharedToast"), "info");
-        } else {
-          showSocialNotice(t("drawerEvictNoneLocalToast"), "info");
-        }
-        void refreshActiveThreadStorageUsage(tid);
-      } catch (err) {
-        showError(err);
-      }
-    },
-    [formatLocalBytes, refreshActiveThreadStorageUsage, showError, showSocialNotice, t],
-  );
-
-  const handleRunThreadCleanup = useCallback(async () => {
-    const tid = activeThread?.id;
-    if (!tid || threadCleanupBusy) return;
-    const kinds: string[] = [];
-    if (threadCleanupKinds.photo) kinds.push("photo");
-    if (threadCleanupKinds.video) kinds.push("video");
-    if (threadCleanupKinds.file) kinds.push("file");
-    if (threadCleanupKinds.voice) kinds.push("voice");
-    if (kinds.length === 0) return;
-
-    const knownMediaUrls = new Set<string>();
-    const collectUrl = (raw?: string | null) => {
-      if (raw && raw.trim()) knownMediaUrls.add(raw);
-    };
-    for (const m of messagesRef.current) {
-      if (m.thread_id === tid) {
-        collectUrl(m.attachment_url);
-        collectUrl(m.thumb_url);
-      }
-    }
-    if (activeThreadDetails && activeThreadDetails.thread_id === tid) {
-      for (const it of [
-        ...activeThreadDetails.media_items,
-        ...activeThreadDetails.file_items,
-        ...activeThreadDetails.link_items,
-      ]) {
-        collectUrl(it.attachment_url);
-        collectUrl(it.thumb_url);
-      }
-    }
-    visitDrawerUrls(collectUrl, tid);
-
-    setThreadCleanupBusy(true);
-    try {
-      const res = await bridge.mediaClearThreadLocal(tid, {
-        kinds: kinds.length === 4 ? null : kinds,
-        includePinned: threadCleanupIncludePinned,
-        deleteMessages: threadCleanupDeleteMsgs,
-      });
-      setThreadCleanupOpen(false);
-      if (res.removed_objects > 0 || res.removed_messages > 0) {
-        for (const u of knownMediaUrls) {
-          invalidateCachedMediaUrl(u);
-        }
-      }
-      if (res.removed_messages > 0) {
-        showSocialNotice(
-          t("threadCleanupDoneWithMsgsToast", {
-            msgs: res.removed_messages,
-            count: res.removed_objects,
-            size: formatLocalBytes(res.freed_bytes),
-          }),
-          "success",
-        );
-        scheduleRefreshLocalThreads(true);
-        if (selectedIdRef.current === tid) {
-          void bridge
-            .loadMessages(tid, undefined, false)
-            .then((page) => {
-              if (selectedIdRef.current !== tid) return;
-              setMessages(
-                mergeOutboxIntoMessages(
-                  tid,
-                  dedupeOptimisticPollMessages(page.messages),
-                  outboxByThreadRef.current,
-                ),
-              );
-              setHasMoreHistory(Boolean(page.has_more));
-              setHasNewerHistory(false);
-            })
-            .catch(() => {});
-          void bridge
-            .getThreadDetails(tid)
-            .then((det) => {
-              if (selectedIdRef.current === tid) setThreadDetails(det);
-            })
-            .catch(() => {});
-          void refreshPinnedMessages(tid);
-          invalidateDrawerThread(tid);
-        }
-      } else {
-        showSocialNotice(
-          t("threadCleanupDoneToast", {
-            count: res.removed_objects,
-            size: formatLocalBytes(res.freed_bytes),
-          }),
-          "success",
-        );
-      }
-      void refreshActiveThreadStorageUsage(tid);
-    } catch (err) {
-      showError(err);
-    } finally {
-      setThreadCleanupBusy(false);
-    }
-  }, [
-    activeThread?.id,
-    activeThreadDetails,
-    formatLocalBytes,
-    refreshActiveThreadStorageUsage,
-    refreshPinnedMessages,
-    scheduleRefreshLocalThreads,
-    showError,
-    showSocialNotice,
-    t,
-    threadCleanupBusy,
-    threadCleanupDeleteMsgs,
-    threadCleanupIncludePinned,
-    threadCleanupKinds,
-    visitDrawerUrls,
-    invalidateDrawerThread,
-  ]);
-
-  const drawerSenderNameMap = useMemo(() => {
-    const map = new Map<string, string>();
-    const put = (rawId: string | undefined | null, rawName: string | undefined | null) => {
-      const sid = (rawId || "").trim();
-      const nm = (rawName || "").trim();
-      if (!sid || !nm) return;
-      const existing = map.get(sid);
-      if (!existing || (existing === sid && nm !== sid)) {
-        map.set(sid, nm);
-      }
-    };
-    if (myProfile?.uid) {
-      put(myProfile.uid, myProfile.display_name);
-    }
-    for (const [uid, alias] of aliasByUid.entries()) {
-      put(uid, alias);
-    }
-    if (activeThread && activeThread.kind === "direct") {
-      put(activeThread.id, activeThread.title);
-    }
-    for (const m of activeThreadDetails?.members ?? []) {
-      put(m.id, m.name);
-    }
-    if (activeThread?.kind === "group") {
-      for (const m of groupMembersCache[activeThread.id] ?? []) {
-        put(m.id, m.name);
-      }
-    }
-    for (const [uid, info] of directDirectory.entries()) {
-      put(uid, info.name);
-    }
-    for (const m of messages) {
-      put(m.sender_id, m.sender_name);
-    }
-    for (const item of activeThreadDetails?.media_items ?? []) {
-      put(item.sender_id, item.sender_name);
-    }
-    for (const item of activeThreadDetails?.file_items ?? []) {
-      put(item.sender_id, item.sender_name);
-    }
-    for (const item of activeThreadDetails?.link_items ?? []) {
-      put(item.sender_id, item.sender_name);
-    }
-    return map;
-  }, [
-    activeThread,
-    activeThreadDetails?.members,
-    activeThreadDetails?.media_items,
-    activeThreadDetails?.file_items,
-    activeThreadDetails?.link_items,
-    groupMembersCache,
-    directDirectory,
-    aliasByUid,
-    myProfile,
-    messages,
-  ]);
-
-  const { drawerAllMediaItems, drawerAllFileItems, drawerAllLinkItems } = useDrawerItems({
-    threadId: activeThread?.id, accountId: myProfile?.uid, activeThreadDetails, drawerSenderNameMap,
-    activeMediaStoreMediaEntry, activeMediaStoreFilesEntry, activeMediaStoreLinksEntry,
-  });
-
-  const drawerSenderOptions = useMemo(() => {
-    const map = new Map<string, { id: string; name: string; count: number }>();
-    const sources: MessageDto[] = [
-      ...drawerAllMediaItems,
-      ...drawerAllFileItems,
-      ...drawerAllLinkItems,
-    ];
-    for (const item of sources) {
-      const sid = (item.sender_id || "").trim();
-      if (!sid) continue;
-      const resolvedName =
-        (item.sender_name || "").trim() || drawerSenderNameMap.get(sid) || sid;
-      const prev = map.get(sid);
-      if (prev) {
-        prev.count += 1;
-        if (prev.name === sid && resolvedName !== sid) prev.name = resolvedName;
-      } else {
-        map.set(sid, { id: sid, name: resolvedName, count: 1 });
-      }
-    }
-    return Array.from(map.values()).sort(
-      (a, b) => b.count - a.count || a.name.localeCompare(b.name),
-    );
-  }, [drawerAllMediaItems, drawerAllFileItems, drawerAllLinkItems, drawerSenderNameMap]);
-
-  const drawerMediaItems = useMemo(() => {
-    const q = drawerMediaQuery.trim();
-    const sender = drawerSenderFilter.trim();
-    return drawerAllMediaItems.filter((item) => {
-      if (sender && (item.sender_id || "").trim() !== sender) return false;
-      if (q && !matchesSearchQuery(`${item.attachment_name || ""}\n${item.text || ""}`, q)) {
-        return false;
-      }
-      return true;
-    });
-  }, [drawerAllMediaItems, drawerMediaQuery, drawerSenderFilter]);
-
-  const drawerFileItems = useMemo(() => {
-    const q = drawerMediaQuery.trim();
-    const sender = drawerSenderFilter.trim();
-    return drawerAllFileItems.filter((item) => {
-      if (sender && (item.sender_id || "").trim() !== sender) return false;
-      if (drawerFileSubFilter !== "all") {
-        const ext = (item.attachment_name || item.text || "")
-          .trim()
-          .split(".")
-          .pop()
-          ?.toLowerCase() ?? "";
-        if (
-          drawerFileSubFilter === "doc" &&
-          ![
-            "pdf",
-            "doc",
-            "docx",
-            "docm",
-            "xls",
-            "xlsx",
-            "xlsm",
-            "xlsb",
-            "csv",
-            "ppt",
-            "pptx",
-            "txt",
-            "rtf",
-            "md",
-          ].includes(ext)
-        ) {
-          return false;
-        }
-        if (
-          drawerFileSubFilter === "archive" &&
-          !["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst"].includes(ext)
-        ) {
-          return false;
-        }
-      }
-      if (q && !matchesSearchQuery(`${item.attachment_name || ""}\n${item.text || ""}`, q)) {
-        return false;
-      }
-      return true;
-    });
-  }, [drawerAllFileItems, drawerMediaQuery, drawerSenderFilter, drawerFileSubFilter]);
-
-  const drawerLinkItems = useMemo(() => {
-    const q = drawerMediaQuery.trim();
-    const sender = drawerSenderFilter.trim();
-    return drawerAllLinkItems.filter((item) => {
-      if (sender && (item.sender_id || "").trim() !== sender) return false;
-      if (
-        q &&
-        !matchesSearchQuery(
-          `${item.attachment_name || ""}\n${item.text || ""}\n${item.attachment_url || ""}`,
-          q,
-        )
-      ) {
-        return false;
-      }
-      return true;
-    });
-  }, [drawerAllLinkItems, drawerMediaQuery, drawerSenderFilter]);
-
-  const formatTypingForThread = useCallback(
-    (thread: ThreadDto): string | null => {
-      if (!showTyping) return null;
-      const typers = typingByThread[thread.id];
-      if (!typers || typers.length === 0) return null;
-      if (thread.kind === "direct") {
-        return t("typingDirect");
-      }
-      if (typers.length === 1) {
-        const sid = typers[0].senderId;
-        const memberName =
-          groupMembersCache[thread.id]?.find((m) => m.id === sid)?.name ||
-          (activeThreadDetails?.thread_id === thread.id
-            ? activeThreadDetails.members.find((m) => m.id === sid)?.name
-            : undefined) ||
-          threads.find((th) => th.id === sid)?.title ||
-          "";
-        return memberName ? t("typingSingle", { name: memberName }) : t("typingDirect");
-      }
-      return t("typingMany", { count: typers.length });
-    },
-    [showTyping, typingByThread, groupMembersCache, activeThreadDetails, threads, t],
-  );
-
-  const handleSaveAliasForUid = useCallback(
-    async (uid: string, rawAlias: string) => {
-      if (!uid || aliasSaving) return;
-      const nextAlias = rawAlias.trim();
-      setAliasSaving(true);
-      try {
-        await bridge.setContactAlias(uid, nextAlias);
-        setAliasEditing(false);
-        setAliasModalTarget(null);
-        scheduleRefreshLocalThreads();
-        showSocialNotice(
-          nextAlias ? tRef.current("contactAliasSaved") : tRef.current("contactAliasCleared"),
-          "success",
-        );
-      } catch (err) {
-        showError(err);
-      } finally {
-        setAliasSaving(false);
-      }
-    },
-    [aliasSaving, scheduleRefreshLocalThreads, showSocialNotice, showError],
-  );
-
-  const handleSaveAlias = useCallback(async () => {
-    if (!activeThread || activeThread.kind !== "direct") return;
-    await handleSaveAliasForUid(activeThread.id, aliasDraft);
-  }, [activeThread, aliasDraft, handleSaveAliasForUid]);
-
-  const handleAliasUpdatedExternal = useCallback(
-    (_uid: string, nextAlias: string) => {
-      scheduleRefreshLocalThreads();
-      showSocialNotice(
-        nextAlias ? tRef.current("contactAliasSaved") : tRef.current("contactAliasCleared"),
-        "success",
-      );
-    },
-    [scheduleRefreshLocalThreads, showSocialNotice],
-  );
-
-  const displayActiveThreadDetails = useMemo(() => {
-    if (!activeThreadDetails || aliasByUid.size === 0 || activeThreadDetails.members.length === 0) {
-      return activeThreadDetails;
-    }
-    let changed = false;
-    const nextMembers = activeThreadDetails.members.map((m) => {
-      const aliased = aliasByUid.get(m.id);
-      if (aliased && aliased !== m.name) {
-        changed = true;
-        return { ...m, name: aliased };
-      }
-      return m;
-    });
-    return changed ? { ...activeThreadDetails, members: nextMembers } : activeThreadDetails;
-  }, [activeThreadDetails, aliasByUid]);
-
-  const inChatSenderOptions = useMemo(() => {
-    if (!activeThread) return [];
-    const map = new Map<string, string>();
-    if (myProfile?.uid) {
-      map.set(myProfile.uid, myProfile.display_name || "Bạn");
-    }
-    if (activeThread.kind === "direct") {
-      map.set(activeThread.id, activeThread.title);
-    } else if (activeThread.kind === "group") {
-      const members =
-        displayActiveThreadDetails?.members ?? groupMembersCache[activeThread.id] ?? [];
-      for (const m of members) {
-        if (m.id) map.set(m.id, aliasByUid.get(m.id) || m.name || m.id);
-      }
-    }
-    for (const m of messages) {
-      if (m.sender_id && !map.has(m.sender_id)) {
-        map.set(m.sender_id, aliasByUid.get(m.sender_id) || m.sender_name || m.sender_id);
-      }
-    }
-    return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
-  }, [activeThread, myProfile, displayActiveThreadDetails?.members, groupMembersCache, messages, aliasByUid]);
-
-  const activeMentionMembers = useMemo<ThreadMemberDto[]>(() => {
-    if (!activeThread || activeThread.kind !== "group") return [];
-    const rawMembers =
-      displayActiveThreadDetails && displayActiveThreadDetails.members.length > 0
-        ? displayActiveThreadDetails.members
-        : groupMembersCache[activeThread.id] ?? [];
-    if (aliasByUid.size === 0) return rawMembers;
-    return rawMembers.map((m) => {
-      const aliased = aliasByUid.get(m.id);
-      return aliased && aliased !== m.name ? { ...m, name: aliased } : m;
-    });
-  }, [activeThread, displayActiveThreadDetails, groupMembersCache, aliasByUid]);
-
-  const effectiveOnlineByUid = useMemo(
-    () => buildEffectiveOnlineByUid(onlineByUid, lanTezaPeersByUid, presenceTickNow),
-    [onlineByUid, lanTezaPeersByUid, presenceTickNow],
-  );
-
-  const canManageActivePolls = useMemo(() => {
-    if (!activeThread || activeThread.kind !== "group" || !myProfile?.uid) return false;
-    const uid = myProfile.uid;
-    if (activeThreadDetails?.creator_id && activeThreadDetails.creator_id === uid) return true;
-    if (activeThreadDetails?.admin_ids?.includes(uid)) return true;
-    const meMember = activeMentionMembers.find((m) => m.id === uid);
-    const role = (meMember?.role || "").toLowerCase();
-    return role === "creator" || role === "owner" || role === "admin" || role === "deputy";
-  }, [activeThread, activeThreadDetails, activeMentionMembers, myProfile?.uid]);
-
-  const isGroupSendLocked = useMemo(() => {
-    if (!activeThread || activeThread.kind !== "group") return false;
-    return Boolean(activeThreadDetails?.settings?.lock_send_msg) && !canManageActivePolls;
-  }, [activeThread, activeThreadDetails?.settings?.lock_send_msg, canManageActivePolls]);
-
-  groupSendLockedRef.current = isGroupSendLocked;
-
-  const canCreateGroupPoll = useMemo(() => {
-    if (!activeThread) return false;
-    if (activeThread.kind !== "group" && !/^g\d+/i.test(activeThread.id)) return false;
-    return !activeThreadDetails?.settings?.lock_create_poll || canManageActivePolls;
-  }, [activeThread, activeThreadDetails?.settings?.lock_create_poll, canManageActivePolls]);
-
-  const canPinInActiveThread = useMemo(() => {
-    if (!activeThread || activeThread.kind !== "group") return true;
-    return !activeThreadDetails?.settings?.lock_create_post || canManageActivePolls;
-  }, [activeThread, activeThreadDetails?.settings?.lock_create_post, canManageActivePolls]);
-
-  const activeThreadHasLanPeer = useMemo(() => {
-    if (!activeThread) return false;
-    if (activeThread.kind === "direct") {
-      return getTezaPeerStatus(activeThread.id)?.mode === "lan_online";
-    }
-    if (activeThread.kind === "group") {
-      const members = activeThreadDetails?.members ?? groupMembersCache[activeThread.id] ?? [];
-      for (const m of members) {
-        if (getTezaPeerStatus(m.id)?.mode === "lan_online") return true;
-      }
-    }
-    return false;
-  }, [activeThread, activeThreadDetails?.members, groupMembersCache, getTezaPeerStatus]);
-
-  const handleQuickShareFromComposer = useCallback(async () => {
-    if (effectiveLocked || !activeThread) return;
-    const targetThread = activeThread;
-    const targetHasLanPeer = activeThreadHasLanPeer;
-    let picked: string[] = [];
-    try {
-      picked = await bridge.lanSharePickFiles();
-    } catch (err) {
-      setToastError(err instanceof Error ? err.message : String(err));
-      return;
-    }
-    if (!picked.length) return;
-    if (targetThread.kind === "direct") {
-      try {
-        if (targetHasLanPeer) {
-          const sess = await bridge.lanShareCreateSend({
-            paths: picked,
-            ttl_secs: 1800,
-          });
-          const cardText = buildLanShareChatMessage({
-            title: sess.title,
-            totalFiles: sess.total_files,
-            totalBytes: sess.total_bytes,
-            url: sess.url,
-            hasPin: sess.has_pin,
-          });
-          const sent = await sendTextInternal(targetThread.id, cardText, null);
-          if (sent === false) {
-            throw new Error(t("sendFailedPrefix"));
-          }
-        } else {
-          const sess = await bridge.p2pCreateSend({
-            paths: picked,
-            ttl_secs: 1800,
-          });
-          const cardText = buildInternetP2pChatMessage({
-            title: sess.title,
-            totalFiles: sess.total_files,
-            totalBytes: sess.total_bytes,
-            ticket: sess.ticket,
-            hasPin: sess.has_pin,
-          });
-          const sent = await sendTextInternal(targetThread.id, cardText, null);
-          if (sent === false) {
-            throw new Error(t("sendFailedPrefix"));
-          }
-        }
-      } catch (err) {
-        setToastError(err instanceof Error ? err.message : String(err));
-        setLanShareInitialPaths(picked);
-        setLanShareInitialMode("send");
-        setLanShareModalOpen(true);
-      }
-      return;
-    }
-    setLanShareInitialPaths(picked);
-    setLanShareInitialMode("send");
-    setLanShareModalOpen(true);
-  }, [activeThread, activeThreadHasLanPeer, effectiveLocked, sendTextInternal, t]);
-
-  const canQuickEditActiveGroupInfo = useMemo(() => {
-    if (!activeThread || activeThread.kind !== "group" || !activeThreadDetails || effectiveLocked) {
-      return false;
-    }
-    return computeGroupPermissions(
-      myProfile?.uid?.trim() || "",
-      activeThreadDetails.creator_id?.trim() || "",
-      activeThreadDetails.admin_ids ?? [],
-      activeThreadDetails.settings ?? null,
-    ).canEditInfo;
-  }, [activeThread, activeThreadDetails, effectiveLocked, myProfile?.uid]);
-
-  const composerMentionMembers = useMemo<ThreadMemberDto[]>(
-    () =>
-      buildComposerMentionMembers({
-        thread: activeThread,
-        groupMembers: activeMentionMembers,
-        messages,
-        selfUid: myProfile?.uid,
-        directDirectory,
-        mentionAllRole: lang === "vi" ? "Mọi người" : lang === "ko" ? "모두" : "Everyone",
-      }),
-    [activeThread, activeMentionMembers, messages, myProfile?.uid, directDirectory, lang],
-  );
-
-  const messageMentionCandidates = useMemo(() => {
-    const byId = new Map<string, { id: string; name: string }>();
-    const add = (id: string | undefined, name: string | undefined) => {
-      const uid = (id || "").trim();
-      if (!uid) return;
-      let nm = (name || "").normalize("NFC").trim();
-      const dirEntry = directDirectory.get(uid);
-      if (
-        isPlaceholderMemberName(nm) &&
-        dirEntry?.name &&
-        !isPlaceholderMemberName(dirEntry.name)
-      ) {
-        nm = dirEntry.name.normalize("NFC").trim();
-      }
-      if (!nm || isPlaceholderMemberName(nm)) return;
-      const existing = byId.get(uid);
-      if (!existing || nm.length > existing.name.length) {
-        byId.set(uid, { id: uid, name: nm });
-      }
-    };
-    for (const m of activeMentionMembers) {
-      add(m.id, m.name);
-    }
-    for (const msg of messages) {
-      add(msg.sender_id, msg.sender_name);
-    }
-    if (myProfile) {
-      add(myProfile.uid, myProfile.display_name);
-    }
-    if (activeThread && activeThread.kind === "direct") {
-      add(activeThread.id, activeThread.title);
-    }
-    const nextList = Array.from(byId.values());
-    const prevList = prevMessageMentionCandidatesRef.current;
-    if (
-      prevList.length === nextList.length &&
-      prevList.every((item, idx) => item.id === nextList[idx].id && item.name === nextList[idx].name)
-    ) {
-      return prevList;
-    }
-    prevMessageMentionCandidatesRef.current = nextList;
-    return nextList;
-  }, [activeMentionMembers, messages, myProfile, activeThread, directDirectory]);
-
-  const activePinnedIdx =
-    pinnedMessages.length > 0 ? pinnedIdx % pinnedMessages.length : 0;
-  const currentPinned =
-    pinnedMessages.length > 0 ? pinnedMessages[activePinnedIdx] : null;
-  const isPinBannerDismissed = useMemo(() => {
-    if (!activeThread || pinnedMessages.length === 0) return false;
-    const dismissedIds = dismissedPinBannerByThread[activeThread.id];
-    if (!dismissedIds || dismissedIds.length === 0) return false;
-    const dismissedSet = new Set(dismissedIds);
-    return pinnedMessages.every((pm) => dismissedSet.has(pm.msg_id));
-  }, [activeThread, pinnedMessages, dismissedPinBannerByThread]);
-
-  const replyGraph = useMemo(() => {
-    const byId = new Map<string, MessageDto>();
-    for (const m of messages) {
-      byId.set(m.msg_id, m);
-      if (m.cli_msg_id && !byId.has(m.cli_msg_id)) {
-        byId.set(m.cli_msg_id, m);
-      }
-    }
-    const resolveRoot = (msgId: string): string => {
-      let cur = byId.get(msgId)?.msg_id ?? msgId;
-      const visited = new Set<string>([cur]);
-      while (true) {
-        const node = byId.get(cur);
-        const parentId = node?.quote?.msg_id || localThreadLinks[cur];
-        const parentNode = parentId ? byId.get(parentId) : undefined;
-        const nextId = parentNode?.msg_id;
-        if (!nextId || visited.has(nextId)) {
-          return cur;
-        }
-        visited.add(nextId);
-        cur = nextId;
-      }
-    };
-    const repliesByRoot: Record<string, MessageDto[]> = {};
-    for (const m of messages) {
-      const parentId = m.quote?.msg_id || localThreadLinks[m.msg_id];
-      if (!parentId) continue;
-      const rootId = byId.has(parentId) ? resolveRoot(parentId) : parentId;
-      if (!repliesByRoot[rootId]) repliesByRoot[rootId] = [];
-      repliesByRoot[rootId].push(m);
-    }
-    return { byId, resolveRoot, repliesByRoot };
-  }, [messages, localThreadLinks]);
-
-  const timelineEntries = useMemo(() => {
-    const replyCountByMsg: Record<string, number> = {};
-    for (const [rootId, replies] of Object.entries(replyGraph.repliesByRoot)) {
-      if (replies.length > 0) replyCountByMsg[rootId] = replies.length;
-    }
-    return groupTimelineEntries(visibleMessages, {
-      firstUnreadMsgId,
-      unreadDividerCount,
-      replyCountByMsg,
-      dayKeyFn: dayKey,
-    });
-  }, [visibleMessages, firstUnreadMsgId, unreadDividerCount, replyGraph.repliesByRoot]);
-
-  const activeThreadKindForLayout = activeThread?.kind ?? "direct";
-  const { timelineMeta, timelineKeys, timelineEstimates, msgIdToEntryIndex } = useMemo(() => {
-    const meta: TimelineEntryMeta[] = new Array(timelineEntries.length);
-    const keys: string[] = new Array(timelineEntries.length);
-    const estimates: number[] = new Array(timelineEntries.length);
-    const idMap = new Map<string, number>();
-
-    for (let i = 0; i < timelineEntries.length; i++) {
-      const entry = timelineEntries[i];
-      const firstMsg = entry.kind === "album" ? entry.messages[0] : entry.msg;
-      const lastMsg =
-        entry.kind === "album" ? entry.messages[entry.messages.length - 1] : entry.msg;
-      const firstIdx = entry.kind === "album" ? entry.firstIndex : entry.index;
-      const lastIdx = entry.kind === "album" ? entry.lastIndex : entry.index;
-      const prev = firstIdx > 0 ? visibleMessages[firstIdx - 1] : null;
-      const next = lastIdx < visibleMessages.length - 1 ? visibleMessages[lastIdx + 1] : null;
-      const dayKeyStr = dayKey(firstMsg.ts);
-      const showDate = !prev || dayKey(prev.ts) !== dayKeyStr;
-      const showUnread = firstUnreadMsgId === firstMsg.msg_id && unreadDividerCount > 0;
-      const groupedWithPrev =
-        !!prev &&
-        !showDate &&
-        !showUnread &&
-        prev.sender_id === firstMsg.sender_id &&
-        prev.is_outgoing === firstMsg.is_outgoing &&
-        firstMsg.ts - prev.ts < 300_000;
-      const nextShowDate = !next || dayKey(lastMsg.ts) !== dayKey(next.ts);
-      const nextShowUnread = Boolean(
-        next && firstUnreadMsgId === next.msg_id && unreadDividerCount > 0,
-      );
-      const groupedWithNext =
-        !!next &&
-        !nextShowDate &&
-        !nextShowUnread &&
-        next.sender_id === lastMsg.sender_id &&
-        next.is_outgoing === lastMsg.is_outgoing &&
-        next.ts - lastMsg.ts < 300_000;
-      const key = getTimelineEntryKey(entry);
-      const est = estimateTimelineEntryHeight(entry, {
-        showDate,
-        showUnread,
-        isGroupIncoming:
-          activeThreadKindForLayout === "group" && !firstMsg.is_outgoing && !groupedWithPrev,
-      });
-
-      meta[i] = {
-        entry,
-        key,
-        firstMsg,
-        lastMsg,
-        firstIdx,
-        lastIdx,
-        showDate,
-        showUnread,
-        groupedWithPrev,
-        groupedWithNext,
-        dayKeyStr,
-        firstMsgTs: firstMsg.ts,
-      };
-      keys[i] = key;
-      estimates[i] = est;
-
-      if (entry.kind === "album") {
-        for (const m of entry.messages) {
-          idMap.set(m.msg_id, i);
-        }
-      } else {
-        idMap.set(entry.msg.msg_id, i);
-      }
-    }
-    return {
-      timelineMeta: meta,
-      timelineKeys: keys,
-      timelineEstimates: estimates,
-      msgIdToEntryIndex: idMap,
-    };
-  }, [
-    timelineEntries,
-    visibleMessages,
-    firstUnreadMsgId,
-    unreadDividerCount,
-    activeThreadKindForLayout,
-  ]);
-
-  const { entrySelectableIds, orderedSelectableMsgIds } = useMemo(() => {
-    const byEntry: string[][] = new Array(timelineMeta.length);
-    const flat: string[] = [];
-    for (let i = 0; i < timelineMeta.length; i++) {
-      const ids = getEntrySelectableMsgIds(timelineMeta[i].entry, {
-        blockedStickerRules: blockedStickersCfg.rules,
-        blockedStickerMode: blockedStickersCfg.mode,
-      });
-      byEntry[i] = ids;
-      for (const id of ids) {
-        flat.push(id);
-      }
-    }
-    return { entrySelectableIds: byEntry, orderedSelectableMsgIds: flat };
-  }, [timelineMeta, blockedStickersCfg.rules, blockedStickersCfg.mode]);
-  orderedSelectableMsgIdsRef.current = orderedSelectableMsgIds;
-
-  const { handleTimelineMouseDown, handleTimelineClickCapture } = useTimelineDragSelect({
-    enabled: Boolean(authed && !effectiveLocked && activeThread && !hasBlockingOverlay),
-    selectMode,
-    selectedMsgIds,
-    scrollContainerRef,
-    messagesContentRef,
-    virtualTimelineRef,
-    stickToBottomRef,
-    entrySelectableIds,
-    msgIdToEntryIndex,
-    onSetSelectMode: setSelectMode,
-    onSetSelectedMsgIds: setSelectedMsgIds,
-    onUpdateLastAnchor: (msgId) => {
-      lastSelectAnchorMsgIdRef.current = msgId;
-    },
-  });
-
-  useEffect(() => {
-    const el = scrollContainerRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    virtualTimelineRef.current?.handleViewportResize(el.clientHeight || 720);
-    const ro = new ResizeObserver(() => {
-      virtualTimelineRef.current?.handleViewportResize(el.clientHeight || 720);
-    });
-    ro.observe(el);
-    return () => {
-      ro.disconnect();
-      if (scrollRafRef.current !== null) {
-        window.cancelAnimationFrame(scrollRafRef.current);
-        scrollRafRef.current = null;
-      }
-    };
-  }, [selectedId, chatStageVisible]);
-
-  const activeThreadRootMsg = useMemo(() => {
-    if (!activeThreadRootId) return null;
-    const hit = replyGraph.byId.get(activeThreadRootId);
-    if (hit) return hit;
-    const childList = replyGraph.repliesByRoot[activeThreadRootId];
-    const firstQuote = childList?.[0]?.quote;
-    if (!firstQuote) return null;
-    return {
-      msg_id: activeThreadRootId,
-      thread_id: selectedId ?? "",
-      sender_id: "",
-      sender_name: firstQuote.sender_name || "Tin nhắn gốc",
-      text: firstQuote.snippet,
-      msg_type: "chat.text",
-      ts: childList[0].ts,
-      is_outgoing: false,
-      is_recalled: false,
-      is_pinned: false,
-      quote: null,
-      reactions: [],
-      attachment_url: null,
-      attachment_name: null,
-    } satisfies MessageDto;
-  }, [activeThreadRootId, replyGraph, selectedId]);
-
-  replyGraphRef.current = replyGraph;
-
-  const isCurrentMemeStudio = useCallback((studio: MemeStudioSession) => {
-    const { selection, target, source } = studio;
-    const graph = replyGraphRef.current;
-    const baseValid =
-      memeStudioRef.current === studio &&
-      authedRef.current &&
-      !effectiveLockedRef.current &&
-      chatStageVisibleRef.current &&
-      selectedIdRef.current === target.threadId &&
-      composerTargetRef.current === target;
-    if (!baseValid) return false;
-    if (source.kind === "blank") return true;
-    return (
-      matchesMemeSource(selection, graph?.byId.get(selection.msgId)) &&
-      (!target.rootMsgId ||
-        Boolean(graph?.repliesByRoot[target.rootMsgId]?.some((m) => m.msg_id === selection.msgId)))
-    );
-  }, []);
-
-  const validateMemeStudio = useCallback(async (studio: MemeStudioSession) => {
-    try {
-      await assertMemeAccess(() => isCurrentMemeStudio(studio), bridge.appGetPasscodeLocked);
-    } catch (err) {
-      if (studio === memeStudioRef.current) closeMemeStudio();
-      throw err;
-    }
-  }, [closeMemeStudio, isCurrentMemeStudio]);
-
-  const handleOpenMeme = useCallback((selection: MemeSelection) => {
-    if (hasBlockingOverlayRef.current || selection.threadId !== composerTarget.threadId ||
-        composerTargetRef.current !== composerTarget || !composerTarget.accountUid) return;
-    const title = activeThread?.title || composerTarget.threadId;
-    const rootId = composerTarget.rootMsgId;
-    const studio: MemeStudioSession = {
-      target: composerTarget,
-      selection,
-      destination: rootId
-        ? tRef.current("replyThreadTitle", { title, count: replyGraphRef.current?.repliesByRoot[rootId]?.length ?? 0 })
-        : title,
-      source: selection.kind === "text" ? { kind: "text", text: selection.text } : {
-        kind: "photo",
-        loadImage: async (signal) => {
-          await validateMemeStudio(studio);
-          const photo = await loadMemePhoto(selection, signal);
-          await validateMemeStudio(studio);
-          return photo;
-        },
-      },
-    };
-    memeStudioRef.current = studio;
-    void validateMemeStudio(studio).then(() => {
-      if (isCurrentMemeStudio(studio)) setMemeStudio(studio);
-    }).catch(() => undefined);
-  }, [composerTarget, activeThread?.title, validateMemeStudio, isCurrentMemeStudio]);
-
-  const memeAiConfig = useMemo(() => relayCfgLoaded && relayCfg && aiConfig ? {
-    enabled: aiConfig.enabled,
-    backend: aiConfig.backend,
-    has_api_key: aiConfig.has_api_key,
-    api_base_url: aiConfig.api_base_url,
-    model: aiConfig.model,
-  } : null, [relayCfgLoaded, relayCfg, aiConfig]);
-  const activeMemeStudio = memeStudio && isCurrentMemeStudio(memeStudio) ? memeStudio : null;
-  useLayoutEffect(() => {
-    if (memeStudio && !activeMemeStudio) closeMemeStudio();
-  }, [memeStudio, activeMemeStudio, closeMemeStudio]);
+  const reactions = useReactions({ account, feedback, inbox, actionsState });
+  const { handleReactMessage, handleTapReaction, handleRemoveReactions } = reactions;
+  const messageActions = useMessageActions({
+    feedback, foldersState, inbox, details, actionsState, pins, preferences,
+    pinnedMessages: pinnedMessagesModel,
+});
+  const {
+    handleRecallMessage, handleDeleteLocalMessage, handleDeleteForEveryone,
+    handleConfirmDeleteForEveryone, handleTogglePinMessage, handleBlockSticker, handleUnblockSticker,
+    handleBlockedStickerModeChange, handleClearBlockedStickers,
+  } = messageActions;
+  const directChat = useDirectChat({ feedback, inbox, people, layoutState, responsiveLayout, openThread });
+  const {
+    openDirectChatThread, handleStartChatFromProfile, handleStartChatFromFriendRequest,
+    handleOpenContactCardChat,
+  } = directChat;
+  const stickers = useStickers({ feedback, inbox, replies, viewport, readReceipts });
+  const { handleSendSticker, handleSendThreadSticker } = stickers;
+  const selection = useSelection({ environment, feedback, inbox, actionsState, selectionShortcuts, alerts });
+  const { handleToggleSelectMsg, handleStartSelect, handleCopySelectedMessages } = selection;
+  const bulkActions = useBulkActions({
+    environment, feedback, inbox, transfers, details, actionsState, pins, shortcuts,
+    pinnedMessages: pinnedMessagesModel, alerts,
+});
+  const {
+    handleBulkDeleteSelected, handleBulkRecallSelected, handleOpenStickerStore,
+    handleOpenStickerPack, handleBatchDownloadSelected, handleSaveSelectedToCloud,
+  } = bulkActions;
+  const pollActions = usePollActions({ feedback, inbox });
+  const { handleVotePoll, handleAddPollOption, handleLockPoll, handleRefreshPoll } = pollActions;
+  const storageCleanup = useStorageCleanup({
+    environment, feedback, inbox, outbox, details, pinnedMessages: pinnedMessagesModel, alerts,
+    threadSync,
+});
+  const {
+    activeThreadDetails, formatLocalBytes, refreshActiveThreadStorageUsage,
+    handleEvictDrawerItemLocal, handleRunThreadCleanup,
+  } = storageCleanup;
+  const mediaFilters = useMediaFilters({ account, inbox, details, contactActions, storageCleanup });
+  const { drawerSenderOptions, drawerMediaItems, drawerFileItems, drawerLinkItems } = mediaFilters;
+  const contactAliases = useContactAliases({
+    environment, feedback, inbox, details, people, typing, alerts, threadSync, contactActions,
+    storageCleanup,
+});
+  const {
+    formatTypingForThread, handleSaveAliasForUid, handleSaveAlias, handleAliasUpdatedExternal,
+    displayActiveThreadDetails,
+  } = contactAliases;
+  const permissions = usePermissions({
+    account, inbox, details, people, membership, peerState, tezaPeers, contactActions,
+    storageCleanup, contactAliases,
+});
+  const {
+    inChatSenderOptions, activeMentionMembers, effectiveOnlineByUid, canManageActivePolls,
+    isGroupSendLocked, canCreateGroupPoll, canPinInActiveThread, activeThreadHasLanPeer,
+  } = permissions;
+  const sharing = useSharing({
+    environment, account, feedback, lockState, inbox, shareDialogs, contactActions, sendText,
+    storageCleanup, permissions,
+});
+  const {
+    handleQuickShareFromComposer, canQuickEditActiveGroupInfo, composerMentionMembers,
+  } = sharing;
+  const mentions = useMentions({ account, inbox, pins, drafts, contactActions, permissions });
+  const {
+    messageMentionCandidates, activePinnedIdx, currentPinned, isPinBannerDismissed,
+  } = mentions;
+  const timelineLayout = useTimelineLayout({ inbox, replies, viewport, visibleHistory });
+  const {
+    replyGraph, msgIdToEntryIndex, timelineEstimates, timelineKeys, timelineMeta,
+  } = timelineLayout;
+  const timelineSelection = useTimelineSelection({
+    account, lockState, inbox, replies, actionsState, viewport, preferences, overlayState,
+    railActions, timelineLayout,
+});
+  const {
+    handleTimelineClickCapture, handleTimelineMouseDown, activeThreadRootMsg,
+  } = timelineSelection;
+  const memeActions = useMemeActions({
+    environment, account, lockState, inbox, replies, outbox, editors, layoutState, viewport,
+    assistant, relayState,
+});
+  const {
+    isCurrentMemeStudio, validateMemeStudio, handleOpenMeme, memeAiConfig, activeMemeStudio,
+  } = memeActions;
 
   const handleOpenReplyThread = useCallback((target: MessageDto) => {
     const graph = replyGraphRef.current;
