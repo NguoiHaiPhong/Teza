@@ -1552,6 +1552,7 @@ pub(crate) struct WsThreadSyncOutcome {
     pub social_events: Vec<SocialWsEventDto>,
     pub board_updated_events: Vec<zalo_core::chat::BoardUpdatedDto>,
     pub alias_updates: Vec<(String, String)>,
+    pub group_meta_updates: Vec<(String, String, String)>,
     pub threads_touched: bool,
     pub resync_archived: bool,
     pub resync_labels: bool,
@@ -1720,7 +1721,13 @@ pub(crate) fn apply_ws_thread_sync_action(
                 continue;
             }
             if !group_name.is_empty() || !group_avatar.is_empty() {
-                let _ = store.upsert_thread_profile_meta(&resolved, &group_name, &group_avatar);
+                let _ =
+                    store.upsert_group_thread_profile_meta(&resolved, &group_name, &group_avatar);
+                out.group_meta_updates.push((
+                    resolved.clone(),
+                    group_name.clone(),
+                    group_avatar.clone(),
+                ));
             }
             if is_topic_pin_sync {
                 out.board_updated_events
@@ -2032,21 +2039,38 @@ pub(crate) async fn restart_ws_worker(
                 return;
             }
         }
-        let initial_titles = if let Some(st) = app.try_state::<AppState>() {
+        let (initial_titles, initial_group_profiles) = if let Some(st) = app.try_state::<AppState>() {
             let reader = st.store_reader.read().await.clone();
-            tokio::task::spawn_blocking(move || reader.resolve_known_titles().unwrap_or_default())
-                .await
-                .unwrap_or_default()
+            tokio::task::spawn_blocking(move || {
+                (
+                    reader.resolve_known_titles().unwrap_or_default(),
+                    reader.resolve_known_group_profiles().unwrap_or_default(),
+                )
+            })
+            .await
+            .unwrap_or_default()
         } else {
-            store_arc
-                .lock()
-                .await
-                .resolve_known_titles()
-                .unwrap_or_default()
+            let store = store_arc.lock().await;
+            (
+                store.resolve_known_titles().unwrap_or_default(),
+                store.resolve_known_group_profiles().unwrap_or_default(),
+            )
         };
+        if !initial_group_profiles.is_empty() {
+            if let Some(st) = app.try_state::<AppState>() {
+                st.account.group_profiles.remember(
+                    ws_epoch,
+                    initial_group_profiles
+                        .into_iter()
+                        .map(|(id, (title, avatar))| (id, title, avatar)),
+                );
+            }
+        }
         let ws_name_cache = Arc::new(Mutex::new(initial_titles));
         let in_flight_uids = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
         let in_flight_thread_uids =
+            Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+        let in_flight_group_ids =
             Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
         let mut cleared_up_to_msg_id: std::collections::HashMap<String, i64> =
             std::collections::HashMap::new();
@@ -2296,6 +2320,7 @@ pub(crate) async fn restart_ws_worker(
                     let main_focused = is_main_window_focused(&app);
                     let mut pending_resolve_msgs: Vec<MessageDto> = Vec::new();
                     let mut missing_direct_thread_uids: Vec<String> = Vec::new();
+                    let mut missing_group_thread_ids: Vec<String> = Vec::new();
                     let mut auto_cache_jobs: Vec<(String, &'static str, String, String)> =
                         Vec::new();
                     let mut auto_download_file_jobs: Vec<AutoDownloadFileJob> = Vec::new();
@@ -2349,6 +2374,7 @@ pub(crate) async fn restart_ws_worker(
                             prev_ts: Option<i64>,
                             transitioned_to_recalled: bool,
                             is_group: bool,
+                            kind_was_mismatched: bool,
                             was_updated_existing_poll: bool,
                             incoming_poll_sparse: bool,
                         }
@@ -2401,6 +2427,8 @@ pub(crate) async fn restart_ws_worker(
                                         });
                                     let is_group =
                                         ws_is_group || stored_kind == Some(ThreadKind::Group);
+                                    let kind_was_mismatched = ws_is_group
+                                        && stored_kind.is_some_and(|k| k != ThreadKind::Group);
                                     let incoming_poll_sparse = parse_message_poll_dto(&msg)
                                         .is_some_and(|p| {
                                             p.options.is_empty()
@@ -2436,6 +2464,7 @@ pub(crate) async fn restart_ws_worker(
                                                         prev_ts,
                                                         transitioned_to_recalled,
                                                         is_group,
+                                                        kind_was_mismatched,
                                                         was_updated_existing_poll:
                                                             was_updated_existing_poll
                                                                 && persisted_in_db,
@@ -2484,6 +2513,7 @@ pub(crate) async fn restart_ws_worker(
                                                         prev_ts,
                                                         transitioned_to_recalled,
                                                         is_group,
+                                                        kind_was_mismatched,
                                                         was_updated_existing_poll: false,
                                                         incoming_poll_sparse: false,
                                                     });
@@ -2518,9 +2548,11 @@ pub(crate) async fn restart_ws_worker(
                                                 }
                                                 non_poll_batch[batch_idx] = (*msg).clone();
                                                 staged_msgs[staged_idx].msg = *msg;
-                                                staged_msgs[staged_idx].is_group |= is_group;
                                                 staged_msgs[staged_idx].transitioned_to_recalled |=
                                                     now_transitioned;
+                                                staged_msgs[staged_idx].is_group |= is_group;
+                                                staged_msgs[staged_idx].kind_was_mismatched |=
+                                                    kind_was_mismatched;
                                                 staged_msgs[staged_idx].incoming_poll_sparse =
                                                     incoming_poll_sparse;
                                                 continue;
@@ -2541,6 +2573,7 @@ pub(crate) async fn restart_ws_worker(
                                             prev_ts,
                                             transitioned_to_recalled,
                                             is_group,
+                                            kind_was_mismatched,
                                             was_updated_existing_poll: false,
                                             incoming_poll_sparse,
                                         });
@@ -2568,6 +2601,7 @@ pub(crate) async fn restart_ws_worker(
                                 prev_ts,
                                 transitioned_to_recalled,
                                 is_group,
+                                kind_was_mismatched,
                                 was_updated_existing_poll,
                                 incoming_poll_sparse,
                             } = staged;
@@ -2667,7 +2701,33 @@ pub(crate) async fn restart_ws_worker(
                             } else {
                                 ThreadKind::Direct
                             };
-                            let fallback_title = ws_message_fallback_title_for_kind(&msg, fallback_kind);
+                            let cached_group_meta = if is_group {
+                                app.try_state::<AppState>()
+                                    .and_then(|st| st.account.group_profiles.get(ws_epoch, &msg.thread_id))
+                            } else {
+                                None
+                            };
+                            let (fallback_title, fallback_avatar): (Option<String>, Option<String>) =
+                                match fallback_kind {
+                                    ThreadKind::Group => match cached_group_meta {
+                                        Some((ref t, ref a)) => (
+                                            (!t.trim().is_empty()).then(|| t.clone()),
+                                            (!a.trim().is_empty()).then(|| a.clone()),
+                                        ),
+                                        None => (None, None),
+                                    },
+                                    ThreadKind::Cloud => {
+                                        (Some("Cloud của tôi".to_string()), None)
+                                    }
+                                    ThreadKind::Direct => (
+                                        ws_message_fallback_title_for_kind(
+                                            &msg,
+                                            ThreadKind::Direct,
+                                        )
+                                        .map(str::to_string),
+                                        None,
+                                    ),
+                                };
                             let created = store
                                 .update_thread_preview_with_fallback_kind_and_meta(
                                     &msg.thread_id,
@@ -2676,17 +2736,41 @@ pub(crate) async fn restart_ws_worker(
                                     inc_unread,
                                     clear_unread,
                                     Some(fallback_kind),
-                                    fallback_title,
-                                    None,
+                                    fallback_title.as_deref(),
+                                    fallback_avatar.as_deref(),
                                 )
                                 .unwrap_or(false);
-                            if !is_group
-                                && is_direct_peer_thread_id(
-                                    &msg.thread_id,
-                                    &my_uid,
-                                    &send2me_id,
-                                )
-                            {
+                            if kind_was_mismatched {
+                                thread_kind_cache
+                                    .insert(msg.thread_id.clone(), Some(ThreadKind::Group));
+                                threads_touched = true;
+                            } else if created {
+                                thread_kind_cache
+                                    .insert(msg.thread_id.clone(), Some(fallback_kind));
+                            }
+                            let thread_hint = if created || kind_was_mismatched || is_group {
+                                store.get_thread_by_id(&msg.thread_id).ok().flatten()
+                            } else {
+                                None
+                            };
+                            if is_group {
+                                let stored_needs_group_hydrate = thread_hint.as_ref().is_none_or(|t| {
+                                    crate::group_profiles::unresolved_title(&t.title, &t.id)
+                                        || ((created || kind_was_mismatched)
+                                            && t.avatar.trim().is_empty())
+                                });
+                                if stored_needs_group_hydrate
+                                    && !missing_group_thread_ids
+                                        .iter()
+                                        .any(|g| g == &msg.thread_id)
+                                {
+                                    missing_group_thread_ids.push(msg.thread_id.clone());
+                                }
+                            } else if is_direct_peer_thread_id(
+                                &msg.thread_id,
+                                &my_uid,
+                                &send2me_id,
+                            ) {
                                 let needs_profile = created || {
                                     let set = unresolved_direct_cache.get_or_insert_with(|| {
                                         store
@@ -2781,6 +2865,39 @@ pub(crate) async fn restart_ws_worker(
                                             "suppress_unread".into(),
                                             serde_json::Value::Bool(true),
                                         );
+                                    }
+                                    let kind_str = match thread_hint
+                                        .as_ref()
+                                        .map(|t| t.kind)
+                                        .unwrap_or(fallback_kind)
+                                    {
+                                        ThreadKind::Group => "group",
+                                        ThreadKind::Cloud => "cloud",
+                                        ThreadKind::Direct => "direct",
+                                    };
+                                    obj.insert(
+                                        "thread_kind".into(),
+                                        serde_json::Value::String(kind_str.to_string()),
+                                    );
+                                    if let Some(ref th) = thread_hint {
+                                        let tr = th.title.trim();
+                                        let is_placeholder = if th.kind == ThreadKind::Group {
+                                            crate::group_profiles::unresolved_title(tr, &th.id)
+                                        } else {
+                                            tr.is_empty() || tr == th.id || is_raw_numeric_uid_like(tr)
+                                        };
+                                        if !is_placeholder {
+                                            obj.insert(
+                                                "thread_title".into(),
+                                                serde_json::Value::String(tr.to_string()),
+                                            );
+                                        }
+                                        if !th.avatar.trim().is_empty() {
+                                            obj.insert(
+                                                "thread_avatar".into(),
+                                                serde_json::Value::String(th.avatar.clone()),
+                                            );
+                                        }
                                     }
                                 }
                                 let _ = app.emit("core://message-new", emitted);
@@ -2990,6 +3107,12 @@ pub(crate) async fn restart_ws_worker(
                                     }
                                     if !res.alias_updates.is_empty() {
                                         alias_cache_updates.extend(res.alias_updates);
+                                    }
+                                    if !res.group_meta_updates.is_empty() {
+                                        if let Some(st) = app.try_state::<AppState>() {
+                                            st.account
+                                                .group_profiles.remember(ws_epoch, res.group_meta_updates);
+                                        }
                                     }
                                 }
                                 WsParsedAction::Reaction {
@@ -3797,6 +3920,91 @@ pub(crate) async fn restart_ws_worker(
                             }
                         });
                     }
+                    let mut group_ids_to_fetch: Vec<String> = Vec::new();
+                    if !missing_group_thread_ids.is_empty() {
+                        let mut inflight_g = in_flight_group_ids.lock().await;
+                        for gid in missing_group_thread_ids {
+                            if inflight_g.insert(gid.clone()) {
+                                group_ids_to_fetch.push(gid);
+                            }
+                        }
+                    }
+                    if !group_ids_to_fetch.is_empty() {
+                        let expected_epoch = ws_epoch.or_else(|| {
+                            app.try_state::<AppState>()
+                                .map(|st| st.account.current_epoch())
+                        });
+                        let app_bg = app.clone();
+                        let sess_bg = sess_clone.clone_shallow();
+                        let store_bg = store_arc.clone();
+                        let inflight_group_bg = in_flight_group_ids.clone();
+                        tokio::spawn(async move {
+                            if is_matching_account_epoch(&app_bg, expected_epoch) {
+                                let resolved = threads::hydrate_unresolved_group_threads(
+                                    &sess_bg,
+                                    &group_ids_to_fetch,
+                                )
+                                .await;
+                                if !resolved.is_empty()
+                                    && is_matching_account_epoch(&app_bg, expected_epoch)
+                                {
+                                    if let Some(st) = app_bg.try_state::<AppState>() {
+                                        st.account.group_profiles.remember(
+                                            expected_epoch,
+                                            resolved.iter().map(|(gid, (name, avatar, _))| {
+                                                (gid.clone(), name.clone(), avatar.clone())
+                                            }),
+                                        );
+                                    }
+                                    let group_delta_ops: Vec<CoreDeltaOp> = {
+                                        let mut store = store_bg.lock().await;
+                                        if !is_matching_account_epoch(&app_bg, expected_epoch) {
+                                            Vec::new()
+                                        } else {
+                                            let mut ops = Vec::new();
+                                            let mut member_batch: HashMap<String, Vec<String>> =
+                                                HashMap::new();
+                                            for gid in &group_ids_to_fetch {
+                                                let clean = clean_group_id(gid);
+                                                let found = resolved
+                                                    .get(gid)
+                                                    .or_else(|| resolved.get(clean));
+                                                if let Some((name, avatar, member_uids)) = found {
+                                                    if !member_uids.is_empty() {
+                                                        member_batch.insert(
+                                                            gid.clone(),
+                                                            member_uids.clone(),
+                                                        );
+                                                    }
+                                                    if let Some(op) =
+                                                        apply_hydrated_group_thread_profile_upsert(
+                                                            &mut store, gid, name, avatar,
+                                                        )
+                                                    {
+                                                        ops.push(op);
+                                                    }
+                                                }
+                                            }
+                                            if !member_batch.is_empty() {
+                                                let _ = store
+                                                    .replace_group_member_index_batch(&member_batch);
+                                            }
+                                            ops
+                                        }
+                                    };
+                                    if !group_delta_ops.is_empty()
+                                        && is_matching_account_epoch(&app_bg, expected_epoch)
+                                    {
+                                        emit_core_delta_for_app(&app_bg, group_delta_ops);
+                                    }
+                                }
+                            }
+                            let mut inflight_g = inflight_group_bg.lock().await;
+                            for gid in &group_ids_to_fetch {
+                                inflight_g.remove(gid);
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -3827,6 +4035,25 @@ pub(crate) fn apply_hydrated_direct_thread_profile_patch(
             avatar: Some(updated.avatar),
             ..Default::default()
         },
+    })
+}
+
+pub(crate) fn apply_hydrated_group_thread_profile_upsert(
+    store: &mut MessageStore,
+    group_id: &str,
+    name: &str,
+    avatar: &str,
+) -> Option<CoreDeltaOp> {
+    let meta_changed = store
+        .upsert_group_thread_profile_meta(group_id, name, avatar)
+        .unwrap_or(false);
+    let preview_changed = store.recompute_thread_preview(group_id).unwrap_or(false);
+    if !meta_changed && !preview_changed {
+        return None;
+    }
+    let updated = store.get_thread_by_id(group_id).ok().flatten()?;
+    Some(CoreDeltaOp::ThreadUpsert {
+        thread: Box::new(updated),
     })
 }
 
@@ -5046,5 +5273,40 @@ mod tests {
             ws_message_fallback_title_for_kind(&direct_msg, ThreadKind::Direct),
             Some("Nguyễn Văn A")
         );
+    }
+
+    #[test]
+    fn apply_hydrated_group_thread_profile_upsert_heals_corrupted_direct_row_and_preview() {
+        let (dir, mut store) = make_temp_store("ws_hydrate_group_heal");
+        let gid = "5395913642515349161";
+        store
+            .upsert_thread(&make_thread(gid, "Nguyễn Văn A", ThreadKind::Direct))
+            .unwrap();
+        let mut msg = make_msg(gid, "gm-100", None, "Chào cả nhóm", 1_798_000_020_000);
+        msg.sender_id = "111222333".into();
+        msg.sender_name = "Nguyễn Văn A".into();
+        msg.is_outgoing = false;
+        store.upsert_message(&msg).unwrap();
+
+        let op = apply_hydrated_group_thread_profile_upsert(
+            &mut store,
+            gid,
+            "Nhóm Kỹ Thuật",
+            "https://example.com/tech.jpg",
+        )
+        .expect("should emit ThreadUpsert for healed group");
+        match op {
+            CoreDeltaOp::ThreadUpsert { thread } => {
+                assert_eq!(thread.id, gid);
+                assert_eq!(thread.kind, ThreadKind::Group);
+                assert_eq!(thread.title, "Nhóm Kỹ Thuật");
+                assert_eq!(thread.avatar, "https://example.com/tech.jpg");
+                assert_eq!(thread.last_preview, "Nguyễn Văn A: Chào cả nhóm");
+            }
+            other => panic!("expected ThreadUpsert, got {other:?}"),
+        }
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

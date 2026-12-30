@@ -36,6 +36,14 @@ pub(crate) fn unresolved_title(title: &str, id: &str) -> bool {
 }
 
 impl GroupProfiles {
+    pub(crate) fn get(&self, epoch: Option<u64>, id: &str) -> Option<(String, String)> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.epoch != epoch || epoch.is_none() {
+            return None;
+        }
+        state.groups.get(group_key(id)).cloned()
+    }
+
     pub(crate) fn reset(&self, epoch: u64) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.epoch.is_none_or(|current| current < epoch) {
@@ -92,7 +100,10 @@ mod tests {
             cache.0.lock().unwrap().groups["123456789"],
             ("Team".into(), "photo".into())
         );
+        assert!(cache.get(Some(2), "123456789").is_none());
+        assert_eq!(cache.get(Some(1), "123456789").unwrap().0, "Team");
         cache.reset(2);
+        assert!(cache.get(Some(1), "123456789").is_none());
         update(1, "Stale", "stale");
         assert!(cache.0.lock().unwrap().groups.is_empty());
         update(2, "Other", "");
