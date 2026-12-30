@@ -35,3 +35,31 @@ test("architecture gate distinguishes type edges, cycles, private imports and IP
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the app shell stays below 2000 lines and dependencies point out of the shell", () => {
+  const dir = mkdtempSync(join(tmpdir(), "teza-shell-"));
+  try {
+    const app = join(dir, "App.tsx");
+    const check = () => spawnSync(process.execPath, ["scripts/check-architecture.mjs", dir], { encoding: "utf8" });
+    mkdirSync(join(dir, "app"));
+    writeFileSync(join(dir, "app/Panel.tsx"), "export const Panel = () => null;");
+    const valid = 'import { Panel } from "./app/Panel";\r\n' + "// line\r\n".repeat(1998);
+    writeFileSync(app, valid);
+    const ok = check();
+    assert.equal(ok.status, 0, ok.stderr);
+
+    writeFileSync(app, valid + 'import { listen } from "@tauri-apps/api/event";');
+    mkdirSync(join(dir, "features/chat"), { recursive: true });
+    mkdirSync(join(dir, "infrastructure/ipc"), { recursive: true });
+    writeFileSync(join(dir, "features/chat/index.ts"), 'import type { Panel } from "../../app/Panel";');
+    writeFileSync(join(dir, "infrastructure/ipc/chat.ts"), 'import "../../App";');
+    const result = check();
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /App\.tsx must stay below 2000 lines \(found 2000\)/);
+    assert.match(result.stderr, /App\.tsx must use the IPC adapter/);
+    assert.match(result.stderr, /features\/chat\/index\.ts cannot depend on the application shell/);
+    assert.match(result.stderr, /ipc\/chat\.ts cannot depend on the application shell/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

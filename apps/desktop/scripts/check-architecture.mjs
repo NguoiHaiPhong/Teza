@@ -13,7 +13,7 @@ const feature = (name) => /^features\/([^/]+)\//.exec(name)?.[1];
 // Existing listeners migrate with the corresponding feature. Keep new callers
 // in infrastructure/ipc so the allowlist can shrink as features move.
 const legacyEventUsers = new Set([
-  "App.tsx", "hooks/useCaptureOcr.ts", "hooks/useOcrTranslation.ts",
+  "hooks/useCaptureOcr.ts", "hooks/useOcrTranslation.ts",
   "components/CaptureOverlayWindow.tsx", "components/MediaLightbox.tsx",
   "components/NotifyToastWindow.tsx", "components/UpdateModal.tsx",
 ]);
@@ -35,6 +35,14 @@ function runtime(node) {
 for (const name of paths) {
   const file = resolve(root, name);
   const source = ts.createSourceFile(name, readFileSync(file, "utf8"), ts.ScriptTarget.Latest);
+  if (name === "App.tsx") {
+    const starts = source.getLineStarts();
+    // A trailing newline terminates the last line without adding an empty one.
+    const lines = starts.length - Number(starts.at(-1) === source.text.length);
+    if (lines >= 2000) {
+      errors.add("App.tsx must stay below 2000 lines (found " + lines + "). Extract a view or hook into app/.");
+    }
+  }
   const pure = /^features\/[^/]+\/domain\//.test(name);
   for (const node of source.statements) {
     if (!(ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) || !node.moduleSpecifier) continue;
@@ -54,6 +62,10 @@ for (const name of paths) {
     if (!to) continue;
     if (feature(to) && feature(name) !== feature(to) && !/^features\/[^/]+\/index\.tsx?$/.test(to)) {
       errors.add(name + " must use the public entry point of " + feature(to));
+    }
+    if ((feature(name) || name.startsWith("infrastructure/ipc/"))
+        && (to === "App.tsx" || to.startsWith("app/"))) {
+      errors.add(name + " cannot depend on the application shell " + to);
     }
     if (pure && /(^|\/)(App\.tsx|bridge\.ts|components\/|hooks\/|infrastructure\/|stores\/)/.test(to)) {
       errors.add(name + " depends on " + to);
