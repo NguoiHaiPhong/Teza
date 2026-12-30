@@ -47,3 +47,18 @@ export function inboxRows(
   }
   return result;
 }
+
+// A conversation can move below the rendered window without changing its owner.
+// Explicit filters may hide it, but must never select an unrelated recipient.
+export function selectedRow(
+  choice: Route | undefined, snapshots: Record<string, Snapshot | null>,
+  keys: string[], unread: boolean, search: string,
+): Thread | undefined {
+  if (!choice || !keys.includes(choice.key)) return;
+  const snapshot = snapshots[choice.key];
+  if (!snapshot || snapshot.epoch !== choice.epoch) return;
+  const row = snapshot.rows.find(r => r.id === choice.thread);
+  if (!row || (unread && !row.unread)) return;
+  const needle = normalize(search.trim());
+  return !needle || normalize(row.title).includes(needle) ? row : undefined;
+}

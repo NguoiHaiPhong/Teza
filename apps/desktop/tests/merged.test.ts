@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { inboxRows } from "../src/domain/merged.ts";
+import { inboxRows, selectedRow } from "../src/domain/merged.ts";
 import type { Thread } from "../src/domain/parallel.ts";
 
 const row = (id: string, ts: number, unread = 0): Thread =>
@@ -33,4 +33,15 @@ test("changing only one profile refreshes order without mixing shared IDs", () =
   const updated = { ...input, B: { epoch: 1, rows: [row("same", 9)] } };
   assert.equal(before[0].route.key, "A");
   assert.equal(inboxRows(updated, ["A", "B"], true, 1, false, "")[0].route.key, "B");
+});
+
+test("a reordered or filtered inbox never redirects the composer to a different owner", () => {
+  const selected = { key: "A", epoch: 2, thread: "same" };
+  const updated = { ...input, B: { epoch: 1, rows: [row("same", 40)] } };
+  assert.equal(selectedRow(selected, updated, ["A", "B"], false, "")?.ts, 6);
+  assert.equal(selectedRow(selected, updated, ["B"], false, ""), undefined);
+  assert.equal(selectedRow(selected, input, ["A"], true, "doi thiet ke")?.ts, 6);
+  assert.equal(selectedRow(selected, input, ["A"], false, "other"), undefined);
+  assert.equal(selectedRow({ ...selected, epoch: 3 }, input, ["A"], false, ""), undefined);
+  assert.equal(selectedRow(undefined, input, ["A", "B"], false, ""), undefined);
 });

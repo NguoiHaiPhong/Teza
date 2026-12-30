@@ -12,7 +12,7 @@ import {
   type Route,
   type Target,
 } from "../../domain/parallel";
-import { inboxRows, unified } from "../../domain/merged";
+import { inboxRows, selectedRow, unified } from "../../domain/merged";
 import { profilesIpc } from "../../infrastructure/ipc/profiles";
 import type { ProfilesStoreState } from "./useProfiles";
 import { AccountDashboard } from "./AccountDashboard";
@@ -39,7 +39,9 @@ export function ParallelInbox({
   const { t } = useI18n();
   const { allProfiles, profiles, snapshots, listFailed, refresh, refreshKey } = profilesState;
   const [tab, setTab] = useState(memory.tab);
-  const [choice, setChoice] = useState<Route>();
+  // undefined = initial selection pending, null = unresolved notice, no default.
+  const [choice, setChoice] = useState<Route | null>();
+  const [handledTarget, setHandledTarget] = useState<Target>();
   const [limit, setLimit] = useState(80);
   const [search, setSearch] = useState("");
   const [unreadOnly, setUnreadOnly] = useState(false);
@@ -85,6 +87,7 @@ export function ParallelInbox({
   }
 
   function select(key: string, preserveFilters = false) {
+    setHandledTarget(target);
     memory.tab = key;
     setTab(key);
     setDashboardOpen(false);
@@ -100,6 +103,7 @@ export function ParallelInbox({
     if (!profiles?.length || handled.current === target) return;
     if (target.manage || target.addAccount) {
       handled.current = target;
+      setHandledTarget(target);
       setDashboardOpen(true);
       if (target.addAccount) setDashboardAction("add");
       return;
@@ -111,6 +115,12 @@ export function ParallelInbox({
       ? cycle(keys, start, target.step)
       : target.key ?? (memory.tab === unified ? unified : start);
     const key = rawKey === unified || keys.includes(rawKey) ? rawKey : active;
+    if (target.thread && (!target.key || !keys.includes(target.key))) {
+      handled.current = target;
+      select(active);
+      setChoice(null);
+      return;
+    }
     if (target.thread && keys.includes(key)) {
       const route = noticeRoute(target, snapshots[key]);
       if (!route) {
@@ -129,9 +139,9 @@ export function ParallelInbox({
         if (!state.done) return;
       }
       handled.current = target;
-      memory.last.delete(key);
-      if (route) memory.remember(route);
       select(key);
+      if (route) memory.remember(route);
+      setChoice(route ?? null);
       return;
     }
     handled.current = target;
@@ -190,17 +200,18 @@ export function ParallelInbox({
     () => inboxRows(snapshots, keys, merged, limit + 1, unreadOnly, search),
     [snapshots, keys, merged, limit, unreadOnly, search],
   );
-  const selected = useMemo(() => {
-    if (choice && rows.some((r) => routeId(r.route) === routeId(choice))) return choice;
-    if (merged) {
-      return memory.merged && rows.some((r) => routeId(r.route) === routeId(memory.merged!))
-        ? memory.merged
-        : rows[0]?.route;
-    }
-    return memory.restore(tab, snapshots[tab] ?? undefined) ?? rows[0]?.route;
-  }, [choice, rows, merged, tab, snapshots, memory]);
+  const ready = handledTarget === target;
+  useEffect(() => {
+    if (!ready || dashboardOpen || choice !== undefined || !rows.length) return;
+    const first = rows[0].route;
+    if (merged) memory.merged = first;
+    else memory.remember(first);
+    setChoice(first);
+  }, [ready, dashboardOpen, choice, rows, merged, memory]);
 
-  const row = selected ? rows.find((r) => routeId(r.route) === routeId(selected))?.row : undefined;
+  const selected = ready ? choice ?? undefined : undefined;
+  const row = useMemo(() => selectedRow(selected, snapshots, keys, unreadOnly, search),
+    [selected, snapshots, keys, unreadOnly, search]);
   const snapshot = selected ? snapshots[selected.key] : undefined;
   const loading = !profiles || keys.some((k) => snapshots[k] === undefined);
   const failed = listFailed || keys.some((k) => snapshots[k] === null);
@@ -325,7 +336,7 @@ export function ParallelInbox({
                 {t("parallelChoose")}
               </h3>
               <p className="max-w-sm text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                {t("parallelChooseHint")}
+                {t(choice === null ? "parallelNoticeExpired" : "parallelChooseHint")}
               </p>
             </div>
           )}

@@ -99,6 +99,7 @@ export const vi = {
   parallelOpenDashboard: "Mở bảng Quản lý đa tài khoản",
   parallelAccountCount: "tài khoản",
   parallelNoAccountMatch: "Không tìm thấy tài khoản phù hợp",
+  parallelNoticeExpired: "Thông báo không còn hiệu lực. Hãy chọn lại hội thoại.",
   close: "Đóng",
   cancel: "Hủy",
   save: "Lưu",

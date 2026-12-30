@@ -47,6 +47,7 @@ export function QuickChat({
   const { t } = useI18n();
   const id = routeId(route);
   const [page, setPage] = useState<Page>();
+  const [retry, setRetry] = useState(0);
   const [failed, setFailed] = useState(false);
   const [paging, setPaging] = useState(false);
   const [marking, setMarking] = useState(false);
@@ -96,7 +97,7 @@ export function QuickChat({
     return () => {
       ++latestReq.current;
     };
-  }, [id, revision]);
+  }, [id, revision, retry]);
 
   useEffect(() => {
     if (!page?.messages.some((m) => m.ttl > 0)) return;
@@ -338,7 +339,7 @@ export function QuickChat({
           <span>{t("parallelFailed")}</span>
           <button
             type="button"
-            onClick={refresh}
+            onClick={() => setRetry(n => n + 1)}
             className="inline-flex items-center gap-1 font-semibold underline"
           >
             <RotateCcw size={12} />
@@ -366,7 +367,7 @@ export function QuickChat({
                 <p>{t("parallelLocked")}</p>
                 <button
                   type="button"
-                  onClick={refresh}
+                  onClick={() => setRetry(n => n + 1)}
                   className="hover-menu mt-1 inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium"
                   style={{
                     background: "var(--bg-surface)",

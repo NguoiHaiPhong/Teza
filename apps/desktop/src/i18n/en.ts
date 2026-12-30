@@ -101,6 +101,7 @@ export const en: Record<TranslationKey, string> = {
   parallelOpenDashboard: "Open Multi-account manager",
   parallelAccountCount: "accounts",
   parallelNoAccountMatch: "No matching accounts",
+  parallelNoticeExpired: "This notification is no longer available. Choose a conversation.",
   close: "Close",
   cancel: "Cancel",
   save: "Save",

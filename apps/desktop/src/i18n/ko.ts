@@ -101,6 +101,7 @@ export const ko: Record<TranslationKey, string> = {
   parallelOpenDashboard: "다중 계정 관리 열기",
   parallelAccountCount: "계정",
   parallelNoAccountMatch: "일치하는 계정이 없습니다",
+  parallelNoticeExpired: "알림이 만료되었습니다. 대화를 다시 선택하세요.",
   close: "닫기",
   cancel: "취소",
   save: "저장",
