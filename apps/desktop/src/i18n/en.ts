@@ -102,6 +102,7 @@ export const en: Record<TranslationKey, string> = {
   parallelAccountCount: "accounts",
   parallelNoAccountMatch: "No matching accounts",
   parallelNoticeExpired: "This notification is no longer available. Choose a conversation.",
+  parallelBatchFailed: "Confirmed {done}/{total} files. Sending stopped. Check the chat before retrying.",
   close: "Close",
   cancel: "Cancel",
   save: "Save",

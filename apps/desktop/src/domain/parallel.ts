@@ -1,3 +1,4 @@
+import { InboxTransfers } from "./inboxTransfers.ts";
 export type Route = { key: string; epoch: number; thread: string };
 export type ThreadKindName = "direct" | "group" | "cloud";
 export type Thread = {
@@ -222,6 +223,7 @@ export async function refreshHistory(
 
 // Lives only for the unlocked session. Never write worker data to the main profile's storage.
 export class InboxMemory {
+  readonly transfers = new InboxTransfers();
   last = new Map<string, Route>();
   drafts = new Map<string, string>();
   replies = new Map<string, Message>();

@@ -1,20 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Film, ImageOff, Loader2, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { Route, ThreadKindName } from "../../domain/parallel";
 import { parallelIpc } from "../../infrastructure/ipc/parallel";
 import { ThreadAvatar as BaseThreadAvatar } from "../ThreadAvatar";
 
-const mediaCache = new Map<string, string>();
-const MAX_MEDIA_CACHE = 240;
-
-function rememberMedia(key: string, dataUrl: string) {
-  if (mediaCache.size >= MAX_MEDIA_CACHE) {
-    const oldest = mediaCache.keys().next().value;
-    if (oldest) mediaCache.delete(oldest);
-  }
-  mediaCache.set(key, dataUrl);
-}
+import { mediaCache } from "./mediaCache";
 
 export function ThreadAvatar({
   title,
@@ -101,6 +92,11 @@ export function QuickMediaImage({
   const direct = archived ? "" : (thumb || url || "").trim();
   const cacheKey = `${route.key}:${route.epoch}:${route.thread}:${msgId}:thumb`;
   const [src, setSrc] = useState<string>(() => mediaCache.get(cacheKey) || direct);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, [cacheKey]);
   const [fetching, setFetching] = useState(false);
   const [failed, setFailed] = useState(false);
   const [triedRpc, setTriedRpc] = useState(() => mediaCache.has(cacheKey));
@@ -125,7 +121,7 @@ export function QuickMediaImage({
           if (!alive) return;
           setTriedRpc(true);
           if (dataUrl) {
-            rememberMedia(cacheKey, dataUrl);
+            mediaCache.set(cacheKey, dataUrl);
             setSrc(dataUrl);
             setFailed(false);
           } else {
@@ -157,16 +153,17 @@ export function QuickMediaImage({
     void parallelIpc
       .media(route, msgId, true)
       .then((dataUrl) => {
+        if (!alive.current) return;
         if (dataUrl) {
-          rememberMedia(cacheKey, dataUrl);
+          mediaCache.set(cacheKey, dataUrl);
           setSrc(dataUrl);
           setFailed(false);
         } else {
           setFailed(true);
         }
       })
-      .catch(() => setFailed(true))
-      .finally(() => setFetching(false));
+      .catch(() => { if (alive.current) setFailed(true); })
+      .finally(() => { if (alive.current) setFetching(false); });
   }
 
   if (fetching) {
@@ -259,7 +256,7 @@ export function QuickLightbox({
         .then((dataUrl) => {
           if (!alive) return;
           if (dataUrl) {
-            rememberMedia(fullKey, dataUrl);
+            mediaCache.set(fullKey, dataUrl);
             setSrc(dataUrl);
           }
         })

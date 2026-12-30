@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ImagePlus, Loader2, Paperclip, Reply, SendHorizontal, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import { routeId, type InboxMemory, type Message, type Route } from "../../domain/parallel";
@@ -28,7 +28,10 @@ export function QuickComposer({
   const aliveRef = useRef(true);
   const [draft, setDraft] = useState(() => memory.drafts.get(id) ?? "");
   const [task, setTask] = useState(() => memory.pending.get(id));
-  const [sendingFile, setSendingFile] = useState(false);
+  const transfers = memory.transfers;
+  const progress = useSyncExternalStore(transfers.subscribe, () => transfers.get(id));
+  const [picking, setPicking] = useState(false);
+  const sendingFile = picking || Boolean(progress && !progress.failed);
   const [fileError, setFileError] = useState("");
 
   useEffect(() => {
@@ -61,6 +64,7 @@ export function QuickComposer({
   function send() {
     if (task || sendingFile || !draft.trim()) return;
     setFileError("");
+    transfers.clear(id);
     const result = memory.send(route, (dest, text, replyTo) =>
       parallelIpc.send(dest, text, replyTo),
     );
@@ -73,40 +77,25 @@ export function QuickComposer({
     });
   }
 
-  async function attachPhoto() {
+  async function attach(photo: boolean) {
     if (task || sendingFile) return;
     setFileError("");
+    transfers.clear(id);
+    setPicking(true);
     try {
-      const picked = await parallelIpc.pickImage();
-      if (!picked || !aliveRef.current) return;
-      setSendingFile(true);
-      await parallelIpc.sendFile(route, picked, "");
-      if (!aliveRef.current) return;
-      window.dispatchEvent(new CustomEvent("teza-inbox-sent", { detail: route.key }));
+      const paths = photo
+        ? [await parallelIpc.pickImage()].filter((path): path is string => Boolean(path))
+        : (await parallelIpc.pickFiles()).map(file => file.path);
+      if (!paths.length || !aliveRef.current) return;
+      setPicking(false);
+      await transfers.send(id, route, paths, async (dest, path) => {
+        await parallelIpc.sendFile(dest, path, "");
+        window.dispatchEvent(new CustomEvent("teza-inbox-sent", { detail: dest.key }));
+      });
     } catch {
       if (aliveRef.current) setFileError(t("parallelFileFailed"));
     } finally {
-      if (aliveRef.current) setSendingFile(false);
-    }
-  }
-
-  async function attachFiles() {
-    if (task || sendingFile) return;
-    setFileError("");
-    try {
-      const picked = await parallelIpc.pickFiles();
-      if (!picked.length || !aliveRef.current) return;
-      setSendingFile(true);
-      for (const file of picked) {
-        if (!aliveRef.current) break;
-        await parallelIpc.sendFile(route, file.path, "");
-      }
-      if (!aliveRef.current) return;
-      window.dispatchEvent(new CustomEvent("teza-inbox-sent", { detail: route.key }));
-    } catch {
-      if (aliveRef.current) setFileError(t("parallelFileFailed"));
-    } finally {
-      if (aliveRef.current) setSendingFile(false);
+      if (aliveRef.current) setPicking(false);
     }
   }
 
@@ -166,14 +155,16 @@ export function QuickComposer({
         {sendingFile && (
           <span className="inline-flex items-center gap-1.5 font-medium" style={{ color: "var(--accent)" }}>
             <Loader2 size={12} className="animate-spin" />
-            {t("parallelSendingFile")}
+            {t("parallelSendingFile")} {progress && `${progress.done}/${progress.total}`}
           </span>
         )}
       </div>
 
-      {(memory.errors.has(id) || fileError) && (
+      {(memory.errors.has(id) || fileError || progress?.failed) && (
         <p role="alert" className="mb-2 text-xs" style={{ color: "var(--danger-text)" }}>
-          {fileError || t("parallelFailed")}
+          {progress?.failed
+            ? t("parallelBatchFailed", { done: progress.done, total: progress.total })
+            : fileError || t("parallelFailed")}
         </p>
       )}
 
@@ -187,7 +178,7 @@ export function QuickComposer({
         <button
           type="button"
           disabled={busy}
-          onClick={() => void attachPhoto()}
+          onClick={() => void attach(true)}
           title={t("parallelAttachPhoto")}
           aria-label={t("parallelAttachPhoto")}
           className="hover-menu flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition disabled:opacity-45"
@@ -198,7 +189,7 @@ export function QuickComposer({
         <button
           type="button"
           disabled={busy}
-          onClick={() => void attachFiles()}
+          onClick={() => void attach(false)}
           title={t("parallelAttachFile")}
           aria-label={t("parallelAttachFile")}
           className="hover-menu flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition disabled:opacity-45"

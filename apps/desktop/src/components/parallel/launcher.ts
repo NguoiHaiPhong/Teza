@@ -1,5 +1,6 @@
 import { useEffect, useState, type RefObject } from "react";
 import type { Target } from "../../domain/parallel";
+import { mediaCache } from "./mediaCache";
 import { InboxMemory } from "../../domain/parallel";
 import { isImeComposingEvent } from "../../utils/searchNormalize";
 
@@ -27,6 +28,14 @@ export function useParallelLauncher(
     target: Target | null;
     memory: InboxMemory;
   }>(() => ({ sessionKey, target: null, memory: new InboxMemory() }));
+
+  useEffect(() => {
+    const transfers = state.memory.transfers;
+    return () => {
+      transfers.cancelAll();
+      mediaCache.clear();
+    };
+  }, [state.memory, sessionKey]);
 
   const effective =
     state.sessionKey === sessionKey

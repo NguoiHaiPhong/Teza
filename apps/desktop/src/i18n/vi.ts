@@ -100,6 +100,7 @@ export const vi = {
   parallelAccountCount: "tài khoản",
   parallelNoAccountMatch: "Không tìm thấy tài khoản phù hợp",
   parallelNoticeExpired: "Thông báo không còn hiệu lực. Hãy chọn lại hội thoại.",
+  parallelBatchFailed: "Đã xác nhận {done}/{total} tệp. Đã dừng gửi. Kiểm tra hội thoại trước khi thử lại.",
   close: "Đóng",
   cancel: "Hủy",
   save: "Lưu",

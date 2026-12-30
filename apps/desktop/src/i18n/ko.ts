@@ -102,6 +102,7 @@ export const ko: Record<TranslationKey, string> = {
   parallelAccountCount: "계정",
   parallelNoAccountMatch: "일치하는 계정이 없습니다",
   parallelNoticeExpired: "알림이 만료되었습니다. 대화를 다시 선택하세요.",
+  parallelBatchFailed: "{done}/{total}개 파일 전송이 확인되었습니다. 전송이 중지되었습니다. 재시도 전에 대화를 확인하세요.",
   close: "닫기",
   cancel: "취소",
   save: "저장",
