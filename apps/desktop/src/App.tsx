@@ -2,19 +2,14 @@ import { useTranslation } from "./features/translation";
 import { useAiProviders } from "./features/ai";
 import { useCallDevices } from "./features/calls";
 import { usePhoneSync } from "./features/sync";
-import { useMessageJump, useOlderHistory, createConversationLifetime, useSenderDirectory, useOrderedContacts } from "./features/conversation";
+import {
+  useMessageJump, useOlderHistory, createConversationLifetime, useSenderDirectory,
+  useOrderedContacts,
+} from "./features/conversation";
 import { createDesktopPresence, type PresenceEvent } from "./utils/desktopPresence";
 import { useDrawerMedia, useDrawerItems } from "./features/drawer";
 import {
-  Suspense,
-  lazy,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
+  Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
 } from "react";
 import { setTypingEnabled, subscribeTypingPrefs, typingEnabled } from "./utils/typingPrefs.ts";
 import { resolveLocalQuoteTarget, type QuoteJumpHint } from "./utils/quoteJump.ts";
@@ -24,111 +19,36 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { relaunch } from "@tauri-apps/plugin-process";
 import {
-  AlertCircle,
-  ArrowDownCircle,
-  ArrowLeft,
-  AtSign,
-  Blocks,
-  Bookmark,
-  Briefcase,
-  Check,
-  ChevronDown,
-  ChevronUp,
-  Clock,
-  Cloud,
-  Copy,
-  Download,
-  ExternalLink,
-  EyeOff,
-  Flame,
-  Folder,
-  Forward,
-  Heart,
-  Info,
-  Languages,
-  Loader2,
-  Lock,
-  MessageSquare,
-  MessagesSquare,
-  Pencil,
-  Phone,
-  Pin,
-  PinOff,
-  RefreshCw,
-  RotateCcw,
-  Search,
-  Settings,
-  Shield,
-  Sparkles,
-  Star,
-  Tag,
-  Timer,
-  Trash2,
-  UploadCloud,
-  User,
-  UserCheck,
-  Users,
-  Video,
-  X,
-  Zap,
+  AlertCircle, ArrowLeft, AtSign, Blocks, Check, ChevronDown, ChevronUp, Clock, Cloud, Copy,
+  Download, ExternalLink, EyeOff, Forward, Info, Languages, Loader2, Lock, MessageSquare, Pencil,
+  Phone, Pin, PinOff, RefreshCw, RotateCcw, Search, Settings, Shield, Sparkles, Timer, Trash2,
+  UploadCloud, UserCheck, Video, X, Zap,
 } from "lucide-react";
 import { bridge, isTauri } from "./bridge";
 import { useWindowTheme } from "./hooks/useWindowTheme";
-import type { MemeSource } from "./components/MemeStudioModal";
 import {
-  assertMemeAccess,
-  canEditDraftImage,
-  createMemeAttachment,
-  loadMemePhoto,
-  matchesDraftReply,
-  matchesMemeDestination,
-  matchesMemeSource,
-  visibleDraftAttachments,
-  type DraftAttachment,
-  type MemeDestination,
-  type MemeSelection,
+  assertMemeAccess, canEditDraftImage, createMemeAttachment, loadMemePhoto, matchesDraftReply,
+  matchesMemeDestination, matchesMemeSource, visibleDraftAttachments, type DraftAttachment,
+  type MemeDestination, type MemeSelection,
 } from "./utils/memeDraft";
 import {
-  BUZZ_COOLDOWN_MS,
-  sendConfirmedBuzz,
-  type BuzzTarget,
-  type BuzzStreakMap,
-  computeBuzzCooldownSec,
-  evaluateIncomingBuzzEffect,
-  isBuzzMessage,
-  playBuzzSound,
-  pruneExpiredBuzzCooldowns,
-  recordIncomingBuzz,
-  resetBuzzStreak,
+  BUZZ_COOLDOWN_MS, sendConfirmedBuzz, type BuzzTarget, type BuzzStreakMap, computeBuzzCooldownSec,
+  evaluateIncomingBuzzEffect, isBuzzMessage, playBuzzSound, pruneExpiredBuzzCooldowns,
+  recordIncomingBuzz, resetBuzzStreak,
 } from "./utils/buzz";
 import {
-  type CliWatermarkTracker,
-  loadKnownTezaPeers,
-  loadTezaPresenceShareEnabled,
-  mergeLanPeersIntoPassive,
-  observeMessagesForTezaPeers,
-  type PassiveTezaPeerRecord,
-  resolveTezaPeerStatus,
-  saveKnownTezaPeers,
-  saveTezaPresenceShareEnabled,
+  type CliWatermarkTracker, loadKnownTezaPeers, loadTezaPresenceShareEnabled,
+  mergeLanPeersIntoPassive, observeMessagesForTezaPeers, type PassiveTezaPeerRecord,
+  resolveTezaPeerStatus, saveKnownTezaPeers, saveTezaPresenceShareEnabled,
 } from "./utils/tezaPresence";
 import {
-  buildTezaLocalAttachmentUrl,
-  fetchCachedMediaDataUrl,
-  invalidateCachedMediaUrl,
-  isDataImageUrl,
-  isDataUrl,
-  normalizeMediaRequestUrl,
-  parseFolderTooLargeError,
-  setRelayMediaRouting,
-  TRAY_TRIM_MEDIA_CACHE_BYTES,
-  trimResolvedMediaCache,
+  buildTezaLocalAttachmentUrl, fetchCachedMediaDataUrl, invalidateCachedMediaUrl, isDataImageUrl,
+  isDataUrl, normalizeMediaRequestUrl, parseFolderTooLargeError, setRelayMediaRouting,
+  TRAY_TRIM_MEDIA_CACHE_BYTES, trimResolvedMediaCache,
 } from "./utils/mediaCache";
 import { markFullPhotoLoaded, setNetworkHealthState } from "./utils/networkHealth";
 import {
-  enforceRecordCap,
-  MAX_GROUP_MEMBERS_CACHE_THREADS,
-  setBoundedRecordEntry,
+  enforceRecordCap, MAX_GROUP_MEMBERS_CACHE_THREADS, setBoundedRecordEntry,
   TRAY_TRIM_GROUP_MEMBERS_MAX,
 } from "./utils/memoryCaps";
 import { extFromMime } from "./utils/clipboardParse";
@@ -140,183 +60,88 @@ import { formatTtlLabel } from "./utils/ttl";
 import { playMessageSound, showDesktopNotification } from "./utils/notify";
 import { ttsPlayer } from "./utils/ttsPlayer";
 import {
-  evaluateNotificationBurst,
-  formatNotificationForSpeech,
-  sanitizeTextForSpeech,
-  shouldSpeakIncomingNotification,
-  type BurstTrackerEntry,
+  evaluateNotificationBurst, formatNotificationForSpeech, sanitizeTextForSpeech,
+  shouldSpeakIncomingNotification, type BurstTrackerEntry,
 } from "./utils/ttsText";
 import { TtsSpeakingPill } from "./components/TtsSpeakingPill";
+import { isExplicitPointerClick, isPrimaryMouseDown } from "./components/notifyPopupInteraction";
 import {
-  isExplicitPointerClick,
-  isPrimaryMouseDown,
-} from "./components/notifyPopupInteraction";
-import {
-  addBlockedStickerRule,
-  buildBlockedStickerRuleFromMessage,
-  isStickerMsgType,
-  loadBlockedStickersConfig,
-  matchBlockedStickerRule,
-  removeBlockedStickerRule,
-  saveBlockedStickersConfig,
-  setBlockedStickerDisplayMode,
-  type BlockedStickerDisplayMode,
-  type BlockedStickerKind,
-  type BlockedStickersConfig,
+  addBlockedStickerRule, buildBlockedStickerRuleFromMessage, isStickerMsgType,
+  loadBlockedStickersConfig, matchBlockedStickerRule, removeBlockedStickerRule,
+  saveBlockedStickersConfig, setBlockedStickerDisplayMode, type BlockedStickerDisplayMode,
+  type BlockedStickerKind, type BlockedStickersConfig,
 } from "./utils/blockedStickers";
 import { stickerExclusions } from "./utils/stickerLibrary";
 import { clearStickerDetailCache } from "./utils/stickerCache";
 import { sharedStickerSuggestCache } from "./utils/stickerSuggest";
 import {
-  RECALLED_DISPLAY_MODE_KEY,
-  countHiddenRecalledMessages,
-  countRecalledMessages,
-  loadRecalledDisplayMode,
-  normalizeRecalledDisplayMode,
-  saveRecalledDisplayMode,
-  shouldIncludeRecalledInTimeline,
-  type RecalledMessageDisplayMode,
+  RECALLED_DISPLAY_MODE_KEY, countHiddenRecalledMessages, countRecalledMessages,
+  loadRecalledDisplayMode, normalizeRecalledDisplayMode, saveRecalledDisplayMode,
+  shouldIncludeRecalledInTimeline, type RecalledMessageDisplayMode,
 } from "./utils/recalledDisplay";
 import type { AiCommandResultDto, AiSessionDto } from "./utils/automationHelpers";
+import { stripAntigravityAuthMarker } from "./utils/antigravity";
+import { formatTranslateProviderLabel } from "./utils/translateBatch";
 import {
-  stripAntigravityAuthMarker,
-} from "./utils/antigravity";
-import {
-  formatTranslateProviderLabel,
-} from "./utils/translateBatch";
-import {
-  computeTotalUnreadBadge,
-  formatNotificationContent,
-  isMessageRecentForNotification,
-  isThreadCurrentlyMuted,
-  loadNotifyPrefs,
-  saveNotifyPrefs,
-  shouldNotifyMessage,
+  computeTotalUnreadBadge, formatNotificationContent, isMessageRecentForNotification,
+  isThreadCurrentlyMuted, loadNotifyPrefs, saveNotifyPrefs, shouldNotifyMessage,
 } from "./utils/notifyPrefs";
 import {
-  applyOpenThreadSearchState,
-  applyOptimisticReaction,
-  applyOptimisticRemoveOwnReactions,
-  applyOptimisticTapReaction,
-  applyPollUpdateToMessages,
-  applyThreadReadSync,
-  bumpThreadList,
-  compareThreads,
-  computeLayoutMode,
-  resolveSingleModeTransition,
-  computeThreadRenderLimitForTarget,
-  dayKey,
-  dedupeOptimisticPollMessages,
-  extractFirstUrl,
-  filterThreadsByFolder,
-  findFirstUnreadMsgId,
-  findNextUnreadThreadId,
-  formatDayLabel,
-  formatThreadTime,
-  getDisplayBodyText,
-  withPinActivityPreview,
-  isValidHiddenPin,
-  normalizeReactionEmoji,
-  normalizeReactions,
-  type RecentMarkReadEntry,
-  reconcileRecentlyMarkedReadThreads,
-  reconcileUpdatedMessage,
-  shouldAutoMarkReadOnFocus,
-  upsertMsg,
+  applyOpenThreadSearchState, applyOptimisticReaction, applyOptimisticRemoveOwnReactions,
+  applyOptimisticTapReaction, applyPollUpdateToMessages, applyThreadReadSync, bumpThreadList,
+  compareThreads, computeLayoutMode, resolveSingleModeTransition, computeThreadRenderLimitForTarget,
+  dayKey, dedupeOptimisticPollMessages, extractFirstUrl, filterThreadsByFolder, findFirstUnreadMsgId,
+  findNextUnreadThreadId, formatDayLabel, formatThreadTime, getDisplayBodyText,
+  withPinActivityPreview, isValidHiddenPin, normalizeReactionEmoji, normalizeReactions,
+  type RecentMarkReadEntry, reconcileRecentlyMarkedReadThreads, reconcileUpdatedMessage,
+  shouldAutoMarkReadOnFocus, upsertMsg,
 } from "./utils/threadState";
+import { applyBatchArchiveToThreads, applyLowPriorityToThreads } from "./utils/threadBatchSelect";
 import {
-  applyBatchArchiveToThreads,
-  applyLowPriorityToThreads,
-} from "./utils/threadBatchSelect";
-import {
-  compareThreadSearchRank,
-  createThreadTitleScorer,
-  isImeComposingEvent,
-  matchesContiguousSearchPhrase,
-  matchesSearchQuery,
-  normalizeSearchEpochMs,
+  compareThreadSearchRank, createThreadTitleScorer, isImeComposingEvent,
+  matchesContiguousSearchPhrase, matchesSearchQuery, normalizeSearchEpochMs,
 } from "./utils/searchNormalize";
 import { createSearchQueue } from "./utils/searchQueue";
 import {
-  isExcludedThreadHit,
-  loadedThreadHits,
-  nextThreadHit,
-  type ThreadSearchHit,
+  isExcludedThreadHit, loadedThreadHits, nextThreadHit, type ThreadSearchHit,
   type ThreadSearchRequest,
 } from "./utils/inChatSearch";
 import {
-  type CachedThreadPage,
-  getThreadPageCache,
-  patchThreadPageCacheDelete,
-  patchThreadPageCacheRecall,
-  patchThreadPageCacheUpsert,
-  reconcileFreshThreadPage,
-  saveThreadPageCache,
+  type CachedThreadPage, getThreadPageCache, patchThreadPageCacheDelete, patchThreadPageCacheRecall,
+  patchThreadPageCacheUpsert, reconcileFreshThreadPage, saveThreadPageCache,
 } from "./utils/threadPageCache";
 import {
-  buildEffectiveOnlineByUid,
-  buildThreadSearchHaystack,
-  formatDisplayNameWithOriginal,
-  formatOnlinePresence,
-  mergeServerOnlineStatuses,
-  recordLivePeerActivity,
+  buildEffectiveOnlineByUid, buildThreadSearchHaystack, formatDisplayNameWithOriginal,
+  formatOnlinePresence, mergeServerOnlineStatuses, recordLivePeerActivity,
 } from "./utils/contactsHelpers";
 import { copyTextReliable, extractCleanSelectionText } from "./utils/clipboard";
 import { splitOutgoingMessageChunks } from "./utils/longMessage";
 import {
-  computeGroupPermissions,
-  fileToBase64Payload,
-  normalizeGroupMemberUid,
+  computeGroupPermissions, fileToBase64Payload, normalizeGroupMemberUid,
 } from "./utils/groupAdmin";
 import type {
-  CreateGroupCandidate,
-  CreateGroupLabels,
-  CreateGroupSubmitResult,
+  CreateGroupCandidate, CreateGroupLabels, CreateGroupSubmitResult,
 } from "./components/CreateGroupModal";
 import type { GroupAdminLabels, GroupAdminSettings } from "./components/GroupAdminPanel";
 import {
-  computeEffectiveInAppMaxVisible,
-  decideNotifyDeliveryTarget,
-  extendNotifyStackAfterHover,
-  markNotifyItemLeaving,
-  mergeNotifyStack,
-  nextNotifyTickDelayMs,
-  NOTIFY_FLUSH_MS,
-  NOTIFY_HOVER_MAX_MS,
-  removeNotifyThreadImmediate,
-  tickNotifyStack,
-  trimNotifyStack,
+  computeEffectiveInAppMaxVisible, decideNotifyDeliveryTarget, extendNotifyStackAfterHover,
+  markNotifyItemLeaving, mergeNotifyStack, nextNotifyTickDelayMs, NOTIFY_FLUSH_MS,
+  NOTIFY_HOVER_MAX_MS, removeNotifyThreadImmediate, tickNotifyStack, trimNotifyStack,
   type NotifyStackItem,
 } from "./utils/notifyStack";
 import { validateZaloGroupInviteUrl } from "./utils/qrSvg";
+import { playCallCueTone, startIncomingRingtone, startOutgoingRingback } from "./utils/callRingtone";
 import {
-  playCallCueTone,
-  startIncomingRingtone,
-  startOutgoingRingback,
-} from "./utils/callRingtone";
-import {
-  canStartVoiceCall,
-  classifyCallEndReason,
-  formatCallDuration,
-  isCameraFailureStatus,
-  resolveIncomingCallPresentation,
-  shouldCaptureLocalVideo,
-  shouldPlayIncomingRingtone,
-  shouldPlayOutgoingRingback,
-  shouldPreviewLocalVideo,
-  shouldShowVideoOverlay,
+  canStartVoiceCall, classifyCallEndReason, formatCallDuration, isCameraFailureStatus,
+  resolveIncomingCallPresentation, shouldCaptureLocalVideo, shouldPlayIncomingRingtone,
+  shouldPlayOutgoingRingback, shouldPreviewLocalVideo, shouldShowVideoOverlay,
   type IncomingCallDismissState,
 } from "./utils/callState";
 import {
-  LocalCameraEncoder,
-  RemoteH264Renderer,
-  listBrowserCameras,
-  type LocalCameraStatus,
+  LocalCameraEncoder, RemoteH264Renderer, listBrowserCameras, type LocalCameraStatus,
 } from "./utils/videoCallMedia";
 import {
-  AiSummaryBanner,
-  AiSummaryHeaderButton,
-  AiUnreadSummaryButton,
+  AiSummaryBanner, AiSummaryHeaderButton, AiUnreadSummaryButton,
 } from "./components/AiSummarySlot";
 import { AppContextMenus } from "./components/AppContextMenus";
 import { AppRail } from "./components/AppRail";
@@ -324,532 +149,152 @@ import { AppToastBanners } from "./components/AppToastBanners";
 import { ChatInfoDrawer } from "./components/ChatInfoDrawer";
 import { Composer } from "./components/Composer";
 import { EditAliasModal, type EditAliasTarget } from "./components/EditAliasModal";
-import {
-  EditGroupNameModal,
-  type EditGroupNameTarget,
-} from "./components/EditGroupNameModal";
+import { EditGroupNameModal, type EditGroupNameTarget } from "./components/EditGroupNameModal";
 import { ThreadSidebar } from "./components/ThreadSidebar";
 import type { LightboxItem } from "./components/MediaLightbox";
 import type { FloatingMediaVideoState } from "./components/MediaVideoPip";
 import { MessageBubble } from "./components/MessageBubble";
 import { PhotoAlbumBubble } from "./components/PhotoAlbumBubble";
-import {
-  PasscodeLockScreen,
-  type PasscodeActiveCallBanner,
-} from "./components/PasscodeLockScreen";
+import { PasscodeLockScreen, type PasscodeActiveCallBanner } from "./components/PasscodeLockScreen";
 import { QrLoginModal } from "./components/QrLoginModal";
 import type { DensityMode, FontSizeScale, SettingsTab } from "./features/settings";
 import { ThreadAvatar } from "./components/ThreadAvatar";
 import { UpdateBanner } from "./components/UpdateBanner";
 import type { UpdateInstallProgress } from "./components/UpdateModal";
+import { FloatingDatePill, type FloatingDatePillHandle } from "./components/FloatingDatePill";
+import { HiddenChatPinModal, type HiddenChatPinModalMode } from "./components/HiddenChatPinModal";
 import {
-  FloatingDatePill,
-  type FloatingDatePillHandle,
-} from "./components/FloatingDatePill";
-import {
-  HiddenChatPinModal,
-  type HiddenChatPinModalMode,
-} from "./components/HiddenChatPinModal";
-import {
-  VirtualizedTimelineRows,
-  type TimelineEntryMeta,
-  type VirtualizedTimelineHandle,
+  VirtualizedTimelineRows, type TimelineEntryMeta, type VirtualizedTimelineHandle,
 } from "./components/VirtualizedTimelineRows";
 import { groupTimelineEntries } from "./utils/albumLayout";
 import {
-  collectRecallableMessages,
-  computeShiftClickSelection,
-  getEntrySelectableMsgIds,
+  collectRecallableMessages, computeShiftClickSelection, getEntrySelectableMsgIds,
 } from "./utils/dragMessageSelect";
 import { useTimelineDragSelect } from "./hooks/useTimelineDragSelect";
+import { formatPopoutWindowTitle, mergeSingleThreadDraft } from "./utils/popoutWindow";
 import {
-  formatPopoutWindowTitle,
-  mergeSingleThreadDraft,
-} from "./utils/popoutWindow";
-import {
-  estimateTimelineEntryHeight,
-  getTimelineEntryKey,
-  resolveStickyBottomOnScroll,
+  estimateTimelineEntryHeight, getTimelineEntryKey, resolveStickyBottomOnScroll,
 } from "./utils/virtualTimeline";
 import { aiStreamStore } from "./stores/aiStreamStore";
 import {
-  chatStore,
-  useChatMessages,
-  useChatSelectedId,
-  useChatThreads,
-  useChatThread,
+  chatStore, useChatMessages, useChatSelectedId, useChatThreads, useChatThread,
 } from "./stores/chatStore";
 import {
-  clampDrawerWidth,
-  DRAWER_DEFAULT_WIDTH,
-  DRAWER_WIDTH_STORAGE_KEY,
-  popDrawerFrame,
-  pushDrawerFrame,
-  topDrawerFrame,
-  type DrawerStackFrame,
+  clampDrawerWidth, DRAWER_DEFAULT_WIDTH, DRAWER_WIDTH_STORAGE_KEY, popDrawerFrame, pushDrawerFrame,
+  topDrawerFrame, type DrawerStackFrame,
 } from "./utils/drawerStack";
 import { useI18n, type TranslationKey } from "./i18n";
 import {
-  UPDATE_FOCUS_STALE_MS,
-  UPDATE_INITIAL_CHECK_DELAY_MS,
-  UPDATE_ONLINE_MIN_GAP_MS,
-  UPDATE_PERIODIC_INTERVAL_MS,
-  computeUpdateRetryDelayMs,
-  formatUpdateVersionTag,
-  isUpdateBannerVisible,
-  loadDismissedUpdateVersion,
-  normalizeUpdateVersion,
-  saveDismissedUpdateVersion,
-  shouldRunBackgroundUpdateCheck,
+  UPDATE_FOCUS_STALE_MS, UPDATE_INITIAL_CHECK_DELAY_MS, UPDATE_ONLINE_MIN_GAP_MS,
+  UPDATE_PERIODIC_INTERVAL_MS, computeUpdateRetryDelayMs, formatUpdateVersionTag,
+  isUpdateBannerVisible, loadDismissedUpdateVersion, normalizeUpdateVersion,
+  saveDismissedUpdateVersion, shouldRunBackgroundUpdateCheck,
 } from "./utils/updateBanner";
 import {
-  DEFAULT_PASSCODE_CONFIG,
-  loadPasscodeConfig,
-  savePasscodeConfig,
-  verifyPasscode,
+  DEFAULT_PASSCODE_CONFIG, loadPasscodeConfig, savePasscodeConfig, verifyPasscode,
 } from "./utils/passcode";
+import { applyDownloadProgress, type DownloadProgressItem } from "./utils/downloadState";
 import {
-  applyDownloadProgress,
-  type DownloadProgressItem,
-} from "./utils/downloadState";
-import {
-  ATTACHMENT_AUTO_RETRY_MAX,
-  MAX_STAGED_ATTACHMENTS,
-  appendStagedAttachments,
-  collectAllOutboxEntries,
-  collectRevocableAttachmentUrls,
-  diffRevocableAttachmentUrls,
-  findOutboxEntry,
-  generateStableClientId,
-  getOutboxMessages,
-  isDuplicateClientIdError,
-  isRetryableAttachmentError,
-  isRetryableAttachmentSendError,
-  isRevocableBlobUrl,
-  markOutboxFailed,
-  mergeOutboxIntoMessages,
-  reconcileOutboxWithIncomingMessage,
-  removeOutboxEntriesForThread,
-  removeOutboxEntry,
-  removeStagedAttachmentAt,
-  runAttachmentSendWithAutoRetry,
-  shouldRegenerateAttachmentClientIdOnRetry,
-  updateOutboxRetryState,
-  upsertOutboxEntry,
+  ATTACHMENT_AUTO_RETRY_MAX, MAX_STAGED_ATTACHMENTS, appendStagedAttachments,
+  collectAllOutboxEntries, collectRevocableAttachmentUrls, diffRevocableAttachmentUrls,
+  findOutboxEntry, generateStableClientId, getOutboxMessages, isDuplicateClientIdError,
+  isRetryableAttachmentError, isRetryableAttachmentSendError, isRevocableBlobUrl, markOutboxFailed,
+  mergeOutboxIntoMessages, reconcileOutboxWithIncomingMessage, removeOutboxEntriesForThread,
+  removeOutboxEntry, removeStagedAttachmentAt, runAttachmentSendWithAutoRetry,
+  shouldRegenerateAttachmentClientIdOnRetry, updateOutboxRetryState, upsertOutboxEntry,
   type OutboxByThread,
 } from "./utils/outboxState";
+import { decodeBase64DataUrl, normalizePhotoBytesForUpload } from "./utils/imageNormalize";
 import {
-  decodeBase64DataUrl,
-  normalizePhotoBytesForUpload,
-} from "./utils/imageNormalize";
-import {
-  DEFAULT_SHARE_FILE_LIMITS,
-  normalizeShareFileLimits,
-  isTerminalUploadStage,
-  removeUploadProgress,
+  DEFAULT_SHARE_FILE_LIMITS, normalizeShareFileLimits, isTerminalUploadStage, removeUploadProgress,
   upsertUploadProgress,
 } from "./utils/uploadLimits";
 import {
-  applyFolderUnreadFilter,
-  countUnreadThreadsInFolder,
-  resolveAppRailFolderClick,
-  resolveCloudDirectOpenThreadId,
-  supportsFolderKeyUnreadFilter,
+  applyFolderUnreadFilter, countUnreadThreadsInFolder, resolveAppRailFolderClick,
+  resolveCloudDirectOpenThreadId, supportsFolderKeyUnreadFilter,
 } from "./utils/folderUnreadFilter";
 import { buildScreenshotFileName } from "./utils/screenshotEditor";
 import {
-  DEFAULT_CAPTURE_HIDE_HOTKEY,
-  DEFAULT_CAPTURE_INCLUDE_HOTKEY,
-  matchesCaptureHotkeyEvent,
+  DEFAULT_CAPTURE_HIDE_HOTKEY, DEFAULT_CAPTURE_INCLUDE_HOTKEY, matchesCaptureHotkeyEvent,
 } from "./utils/captureHotkeys";
 import {
-  extractVideoMetaFromFile,
-  extractVideoMetaFromUrl,
-  isVideoFileName,
-  type ExtractedVideoMeta,
+  extractVideoMetaFromFile, extractVideoMetaFromUrl, isVideoFileName, type ExtractedVideoMeta,
 } from "./utils/videoMeta";
 import type { VoiceRecordingResult } from "./components/VoiceRecorderBar";
 import { buildComposerMentionMembers, isPlaceholderMemberName } from "./utils/mentions";
 import {
-  extractAvailableMessageDays,
-  findMessageForLocalDate,
-  findUnreadMentionMessageIds,
-  formatCornerBadgeCount,
-  formatLocalInputDate,
-  messageMentionsCurrentUser,
-  parseLocalDateToStartMs,
+  extractAvailableMessageDays, findMessageForLocalDate, findUnreadMentionMessageIds,
+  formatCornerBadgeCount, formatLocalInputDate, messageMentionsCurrentUser, parseLocalDateToStartMs,
 } from "./utils/chatNavigation";
 import { parsePollPayload } from "./utils/richMessage";
 import {
-  loadWebAppsConfig,
-  saveWebAppsConfig,
-  type WebAppItem,
-  type WebAppsConfig,
+  loadWebAppsConfig, saveWebAppsConfig, type WebAppItem, type WebAppsConfig,
 } from "./utils/webApps";
 import { collectDownloadableBatchItems } from "./utils/batchSelect";
 import type {
-  AccountProfile,
-  AiApprovalDecision,
-  AiConfigDto,
-  AiStoredMessageDto,
-  AiToolApprovalRequest,
-  AppUpdateInfo,
-  BatchSaveFileItemInput,
-  BuiltInRailFolderId,
-  CallCaptionLineDto,
-  CallCaptionStateDto,
-  CallCaptionTranslatedDto,
-  CallCaptionUpdateDto,
-  CallEventEnvelopeDto,
-  CallRecordingEntryDto,
-  CallRecordingStateDto,
-  CallSnapshotDto,
-  CallStateDto,
-  CallTelemetryDto,
-  CallVideoFrameDto,
-  CallVideoKeyframeRequestDto,
-  ChatFolderDto,
-  ConnectionStatus,
-  ContactBirthdayNoteDto,
-  DownloadProgressDto,
-  MessageSavedPathEventDto,
-  FolderFilter,
-  FriendOnlineStatusDto,
-  LinkPreviewDto,
-  LocalThreadStorageUsageDto,
-  MediaHubItemDto,
-  MessageDto,
-  SearchPreview,
-  MiniAppChatPostSummaryEvent,
-  MiniAppGroupDriverKind,
-  MiniAppGroupOverviewDto,
-  MiniAppInstallDto,
-  MiniAppManifestDto,
-  MiniAppPermissionDecision,
-  MiniAppPermissionDto,
-  MiniAppSessionDto,
-  MiniAppStoreCatalogItemDto,
-  MiniAppStoreInstallResultDto,
-  MonitorInfoDto,
-  NotificationPrefs,
-  NotifyToastPayload,
-  LanTezaPeerDto,
-  OutgoingMention,
-  PasscodeConfig,
-  PendingAttachment,
-  PhotoAlbumBundle,
-  QuickMessageItemDto,
-  RailDisplayMode,
-  RelayConfigSummary,
-  NetworkHealthDto,
-  SavedFileResultDto,
-  ScheduledMessageDto,
-  ShareFileLimitsDto,
-  GifItem,
-  StickerItem,
-  TextStyleSpanDto,
-  ThemeMode,
-  ThreadDetailsDto,
-  ThreadDto,
-  ThreadMemberDto,
-  TtsConfigDto,
-  TypingEventDto,
-  UploadProgressEntry,
-  UserProfileDto,
+  AccountProfile, AiApprovalDecision, AiConfigDto, AiStoredMessageDto, AiToolApprovalRequest,
+  AppUpdateInfo, BatchSaveFileItemInput, BuiltInRailFolderId, CallCaptionLineDto,
+  CallCaptionStateDto, CallCaptionTranslatedDto, CallCaptionUpdateDto, CallEventEnvelopeDto,
+  CallRecordingEntryDto, CallRecordingStateDto, CallSnapshotDto, CallStateDto, CallTelemetryDto,
+  CallVideoFrameDto, CallVideoKeyframeRequestDto, ChatFolderDto, ConnectionStatus,
+  ContactBirthdayNoteDto, DownloadProgressDto, MessageSavedPathEventDto, FolderFilter,
+  FriendOnlineStatusDto, LinkPreviewDto, LocalThreadStorageUsageDto, MediaHubItemDto, MessageDto,
+  SearchPreview, MiniAppChatPostSummaryEvent, MiniAppGroupDriverKind, MiniAppGroupOverviewDto,
+  MiniAppInstallDto, MiniAppManifestDto, MiniAppPermissionDecision, MiniAppPermissionDto,
+  MiniAppSessionDto, MiniAppStoreCatalogItemDto, MiniAppStoreInstallResultDto, MonitorInfoDto,
+  NotificationPrefs, NotifyToastPayload, LanTezaPeerDto, OutgoingMention, PasscodeConfig,
+  PendingAttachment, PhotoAlbumBundle, QuickMessageItemDto, RailDisplayMode, RelayConfigSummary,
+  NetworkHealthDto, SavedFileResultDto, ScheduledMessageDto, ShareFileLimitsDto, GifItem,
+  StickerItem, TextStyleSpanDto, ThemeMode, ThreadDetailsDto, ThreadDto, ThreadMemberDto,
+  TtsConfigDto, TypingEventDto, UploadProgressEntry, UserProfileDto,
 } from "./types";
-
-const AI_AUTO_PROBE_COMPLETED_KEY = "teza.aiAutoProbeCompleted";
-
-function getDraftsStorageKey(uid?: string | null): string {
-  const clean = (uid ?? "").trim();
-  return clean ? `litechat.drafts.${clean}` : "litechat.drafts";
-}
-
-function isUploadCancelledError(err: unknown): boolean {
-  const raw = err instanceof Error ? err.message : String(err ?? "");
-  return raw.toLowerCase().includes("đã hủy tải tệp lên");
-}
-
-function isRestrictedExtensionError(err: unknown): boolean {
-  const raw = err instanceof Error ? err.message : String(err ?? "");
-  const lower = raw.toLowerCase();
-  return (
-    lower.includes("không hỗ trợ gửi trực tiếp") ||
-    lower.includes("không được hỗ trợ gửi trực tiếp") ||
-    lower.includes("định dạng .")
-  );
-}
-
-function hasCompletedAiAutoProbe(): boolean {
-  try {
-    return localStorage.getItem(AI_AUTO_PROBE_COMPLETED_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function markAiAutoProbeCompleted(): void {
-  try {
-    localStorage.setItem(AI_AUTO_PROBE_COMPLETED_KEY, "1");
-  } catch {
-  }
-}
-
-const ActiveCallBar = lazy(() =>
-  import("./components/ActiveCallBar").then((m) => ({ default: m.ActiveCallBar })),
-);
-const AddGroupMembersModal = lazy(() =>
-  import("./components/AddGroupMembersModal").then((m) => ({ default: m.AddGroupMembersModal })),
-);
-const AiChatPanel = lazy(() => import("./components/AiChatPanel"));
-const CreateGroupModal = lazy(() =>
-  import("./components/CreateGroupModal").then((m) => ({ default: m.CreateGroupModal })),
-);
-const CreatePollModal = lazy(() =>
-  import("./components/CreatePollModal").then((m) => ({ default: m.CreatePollModal })),
-);
-const JoinGroupByLinkModal = lazy(() =>
-  import("./components/JoinGroupByLinkModal").then((m) => ({ default: m.JoinGroupByLinkModal })),
-);
-const CreateReminderModal = lazy(() =>
-  import("./components/CreateReminderModal").then((m) => ({ default: m.CreateReminderModal })),
-);
-const SendContactCardModal = lazy(() =>
-  import("./components/SendContactCardModal").then((m) => ({
-    default: m.SendContactCardModal,
-  })),
-);
-const SendBankAccountModal = lazy(() =>
-  import("./components/SendBankAccountModal").then((m) => ({
-    default: m.SendBankAccountModal,
-  })),
-);
-const LanShareModal = lazy(() =>
-  import("./components/LanShareModal").then((m) => ({
-    default: m.LanShareModal,
-  })),
-);
-const QuickVietQrModal = lazy(() =>
-  import("./components/QuickVietQrModal").then((m) => ({
-    default: m.QuickVietQrModal,
-  })),
-);
 import type { DetectedBankTransfer } from "./utils/vietQr";
-const DownloadOverlay = lazy(() =>
-  import("./components/DownloadOverlay").then((m) => ({ default: m.DownloadOverlay })),
-);
-const FindUserModal = lazy(() =>
-  import("./components/FindUserModal").then((m) => ({ default: m.FindUserModal })),
-);
-const FolderEditorModal = lazy(() =>
-  import("./components/FolderEditorModal").then((m) => ({ default: m.FolderEditorModal })),
-);
 import type { ForwardCaptureAttachment } from "./components/ForwardModal";
-const ForwardModal = lazy(() =>
-  import("./components/ForwardModal").then((m) => ({ default: m.ForwardModal })),
-);
-const FriendRequestsModal = lazy(() => import("./components/FriendRequestsModal"));
-const ContactsView = lazy(() => import("./components/ContactsView"));
-const IncomingCallModal = lazy(() =>
-  import("./components/IncomingCallModal").then((m) => ({ default: m.IncomingCallModal })),
-);
-const MediaLightbox = lazy(() =>
-  import("./components/MediaLightbox").then((m) => ({ default: m.MediaLightbox })),
-);
-const MediaHubModal = lazy(() => import("./components/MediaHubModal"));
-const PhoneSyncModal = lazy(() => import("./components/PhoneSyncModal"));
 import { TezaPresenceProvider } from "./contexts/TezaPresenceContext";
-const MediaVideoPip = lazy(() =>
-  import("./components/MediaVideoPip").then((m) => ({ default: m.MediaVideoPip })),
-);
-const NavDrawer = lazy(() =>
-  import("./components/NavDrawer").then((m) => ({ default: m.NavDrawer })),
-);
-const QuickMessagesModal = lazy(() =>
-  import("./components/QuickMessagesModal").then((m) => ({ default: m.QuickMessagesModal })),
-);
-const QuickSearchModal = lazy(() =>
-  import("./components/QuickSearchModal").then((m) => ({ default: m.QuickSearchModal })),
-);
-const ReplyThreadPanel = lazy(() =>
-  import("./components/ReplyThreadPanel").then((m) => ({ default: m.ReplyThreadPanel })),
-);
-const ScheduledMessagesModal = lazy(() => import("./components/ScheduledMessagesModal"));
-const ScreenshotEditorModal = lazy(() =>
-  import("./components/ScreenshotEditorModal").then((m) => ({ default: m.ScreenshotEditorModal })),
-);
-const SettingsModal = lazy(() =>
-  import("./features/settings").then((m) => ({ default: m.SettingsModal })),
-);
-const StickerStoreModal = lazy(() =>
-  import("./components/StickerStoreModal").then((m) => ({ default: m.StickerStoreModal })),
-);
-const LocalHistoryBackupModal = lazy(() =>
-  import("./components/LocalHistoryBackupModal").then((m) => ({
-    default: m.LocalHistoryBackupModal,
-  })),
-);
 import { DirectHistoryRestoreBanner } from "./components/DirectHistoryRestoreBanner";
 import type { LocalHistoryBackupTab } from "./components/LocalHistoryBackupModal";
 import { shouldShowDirectHistoryRestoreBanner } from "./utils/historyRestore";
-const TranslateSettingsModal = lazy(() =>
-  import("./components/TranslateSettingsModal").then((m) => ({
-    default: m.TranslateSettingsModal,
-  })),
-);
-const AiTranslateSetupModal = lazy(() =>
-  import("./components/AiTranslateSetupModal").then((m) => ({
-    default: m.AiTranslateSetupModal,
-  })),
-);
-const MemeStudioModal = lazy(() =>
-  import("./components/MemeStudioModal").then((m) => ({ default: m.MemeStudioModal })),
-);
-
-type MemeStudioSession = {
-  target: MemeDestination;
-  selection: MemeSelection;
-  source: MemeSource;
-  destination: string;
-};
-
-const AiComposeModal = lazy(() =>
-  import("./components/AiComposeModal").then((m) => ({
-    default: m.AiComposeModal,
-  })),
-);
+import { computeUpcomingBirthdays, getBirthdayScheduleTimestamp } from "./utils/birthdays";
 import {
-  computeUpcomingBirthdays,
-  getBirthdayScheduleTimestamp,
-} from "./utils/birthdays";
-import {
-  MEDIA_VIEWER_STANDALONE_STORAGE_KEY,
-  loadMediaViewerStandalone,
-  prepareItemsForStandaloneViewer,
+  MEDIA_VIEWER_STANDALONE_STORAGE_KEY, loadMediaViewerStandalone, prepareItemsForStandaloneViewer,
   saveMediaViewerStandalone,
 } from "./utils/mediaViewerPref";
 import {
-  checkWhatsNewOnLaunch,
-  clearPendingWhatsNew,
-  markWhatsNewSeen,
-  resolveManualUpgradeWhatsNew,
-  savePendingWhatsNew,
-  type PendingWhatsNewRecord,
+  checkWhatsNewOnLaunch, clearPendingWhatsNew, markWhatsNewSeen, resolveManualUpgradeWhatsNew,
+  savePendingWhatsNew, type PendingWhatsNewRecord,
 } from "./utils/releaseNotes";
-const UpdateModal = lazy(() =>
-  import("./components/UpdateModal").then((m) => ({ default: m.UpdateModal })),
-);
-const WhatsNewModal = lazy(() =>
-  import("./components/WhatsNewModal").then((m) => ({ default: m.WhatsNewModal })),
-);
-const FeatureGuideModal = lazy(() =>
-  import("./components/FeatureGuideModal").then((m) => ({ default: m.FeatureGuideModal })),
-);
-const GuidedTourOverlay = lazy(() =>
-  import("./components/GuidedTourOverlay").then((m) => ({ default: m.GuidedTourOverlay })),
-);
 import type { ActiveGuidedTour } from "./components/GuidedTourOverlay";
 import {
-  getTourSceneById,
-  loadCompletedTourScenes,
-  markGuidedTourSeen,
-  markTourSceneCompleted,
-  shouldAutoStartGuidedTour,
-  tourSceneRequiresChatPane,
-  tourStepRequiresChatPane,
-  type FeatureGuideActionId,
-  type FeatureGuideItem,
-  type TourSceneId,
-  type TourStage,
+  getTourSceneById, loadCompletedTourScenes, markGuidedTourSeen, markTourSceneCompleted,
+  shouldAutoStartGuidedTour, tourSceneRequiresChatPane, tourStepRequiresChatPane,
+  type FeatureGuideActionId, type FeatureGuideItem, type TourSceneId, type TourStage,
 } from "./utils/guidedTour";
-const UserProfileModal = lazy(() =>
-  import("./components/UserProfileModal").then((m) => ({ default: m.UserProfileModal })),
-);
-const VideoCallOverlay = lazy(() =>
-  import("./components/VideoCallOverlay").then((m) => ({ default: m.VideoCallOverlay })),
-);
-const CallCaptionsOverlay = lazy(() =>
-  import("./components/CallCaptionsOverlay").then((m) => ({ default: m.CallCaptionsOverlay })),
-);
 import {
-  getMissingSensitivePermissions,
-  isMiniAppPermissionDeclared,
-  mergeComposerInsertText,
-  partitionGroupBindings,
-  sanitizePngFilename,
-  shouldCloseMiniAppSessionOnThreadChange,
+  getMissingSensitivePermissions, isMiniAppPermissionDeclared, mergeComposerInsertText,
+  partitionGroupBindings, sanitizePngFilename, shouldCloseMiniAppSessionOnThreadChange,
 } from "./utils/miniAppBridge";
 import { formatTezaAppPreview, parseTezaAppMessage } from "./utils/tezaAppMessage";
 import type { MiniAppForwardedEvent, MiniAppGroupDbPushEvent } from "./components/MiniAppFrame";
-const MiniAppSidePanel = lazy(() =>
-  import("./components/MiniAppSidePanel").then((m) => ({ default: m.MiniAppSidePanel })),
-);
-const MiniAppPermissionModal = lazy(() =>
-  import("./components/MiniAppPermissionModal").then((m) => ({
-    default: m.MiniAppPermissionModal,
-  })),
-);
-const MiniAppPostSummaryModal = lazy(() =>
-  import("./components/MiniAppPermissionModal").then((m) => ({
-    default: m.MiniAppPostSummaryModal,
-  })),
-);
-const MiniAppQuickBuilderModal = lazy(() =>
-  import("./components/MiniAppQuickBuilderModal").then((m) => ({
-    default: m.MiniAppQuickBuilderModal,
-  })),
-);
-const WebAppHub = lazy(() =>
-  import("./components/WebAppHub").then((m) => ({ default: m.WebAppHub })),
-);
-const WebAppWorkspace = lazy(() =>
-  import("./components/WebAppWorkspace").then((m) => ({ default: m.WebAppWorkspace })),
-);
-
-const FOLDER_ICON_MAP: Record<string, typeof Folder> = {
-  folder: Folder,
-  briefcase: Briefcase,
-  star: Star,
-  heart: Heart,
-  users: Users,
-  user: User,
-  tag: Tag,
-  bookmark: Bookmark,
-  flame: Flame,
-  shield: Shield,
-};
-
-function renderFolderIcon(iconId: string, className = "h-5 w-5") {
-  const Icon = FOLDER_ICON_MAP[iconId] ?? Folder;
-  return <Icon className={className} />;
-}
-
-const TRANSLATE_LANG_OPTIONS = [
-  { code: "VI", label: "Tiếng Việt (VI)" },
-  { code: "EN", label: "English (EN)" },
-  { code: "JA", label: "日本語 (JA)" },
-  { code: "KO", label: "한국어 (KO)" },
-  { code: "ZH", label: "中文 (ZH)" },
-  { code: "FR", label: "Français (FR)" },
-  { code: "DE", label: "Deutsch (DE)" },
-  { code: "RU", label: "Русский (RU)" },
-  { code: "TH", label: "ภาษาไทย (TH)" },
-  { code: "ID", label: "Bahasa Indonesia (ID)" },
-];
-
-const FOLDERS: { id: FolderFilter; labelKey: TranslationKey; icon: typeof MessageSquare }[] = [
-  { id: "priority", labelKey: "folderPriority", icon: Star },
-  { id: "low_priority", labelKey: "folderLowPriority", icon: ArrowDownCircle },
-  { id: "all", labelKey: "folderAll", icon: MessagesSquare },
-  { id: "cloud", labelKey: "folderCloud", icon: Bookmark },
-];
-
-const DEFAULT_CALL_STATE: CallStateDto = {
-  available: false,
-  unavailable_reason: null,
-  phase: "idle",
-  active: null,
-};
+import {
+  getDraftsStorageKey, hasCompletedAiAutoProbe, markAiAutoProbeCompleted,
+} from "./app/session/preferences";
+import { isUploadCancelledError, isRestrictedExtensionError } from "./app/composer/uploadErrors";
+import {
+  ActiveCallBar, AddGroupMembersModal, AiChatPanel, CreateGroupModal, CreatePollModal,
+  JoinGroupByLinkModal, CreateReminderModal, SendContactCardModal, SendBankAccountModal,
+  LanShareModal, QuickVietQrModal, DownloadOverlay, FindUserModal, FolderEditorModal, ForwardModal,
+  FriendRequestsModal, ContactsView, IncomingCallModal, MediaLightbox, MediaHubModal, PhoneSyncModal,
+  MediaVideoPip, NavDrawer, QuickMessagesModal, QuickSearchModal, ReplyThreadPanel,
+  ScheduledMessagesModal, ScreenshotEditorModal, SettingsModal, StickerStoreModal,
+  LocalHistoryBackupModal, TranslateSettingsModal, AiTranslateSetupModal, MemeStudioModal,
+  AiComposeModal, UpdateModal, WhatsNewModal, FeatureGuideModal, GuidedTourOverlay, UserProfileModal,
+  VideoCallOverlay, CallCaptionsOverlay, MiniAppSidePanel, MiniAppPermissionModal,
+  MiniAppPostSummaryModal, MiniAppQuickBuilderModal, WebAppHub, WebAppWorkspace,
+} from "./app/shell/lazyWindows";
+import type { MemeStudioSession } from "./app/media/memeSession";
+import { renderFolderIcon, FOLDERS } from "./app/sidebar/folders";
+import { TRANSLATE_LANG_OPTIONS } from "./app/translation/languages";
+import { DEFAULT_CALL_STATE } from "./app/calls/initialState";
 
 export interface AppProps {
   popoutThreadId?: string | null;
