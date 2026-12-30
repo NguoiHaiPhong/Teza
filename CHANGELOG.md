@@ -2,6 +2,14 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.56] - 2026-12-30
+- [Mới] **Theo giao diện hệ thống (Sáng / Tối riêng biệt)**: trong *Cài đặt → Giao diện & Chat*, bật **Theo hệ thống** để tự động chuyển giữa một chủ đề sáng và một chủ đề tối theo cài đặt Windows; tắt để quay lại chủ đề đã chọn thủ công.
+- [Mới] **Thu phóng giao diện 80%–150%** độc lập với cỡ chữ và mật độ hội thoại, đi kèm nút thu phóng nhanh trên thanh điều hướng trái và đồng bộ cả cửa sổ xem ảnh lẫn Web App nhúng.
+- [Mới] **Thông báo nhiều thẻ xếp chồng & Thông báo ngay trong cửa sổ Teza**: hiển thị tối đa **1–5 thẻ thông báo** cùng lúc (mặc định 3 thẻ, chỉnh nhanh ngay trong **Menu chính `≡`** hoặc *Cài đặt → Thông báo*), tự gộp nhiều tin liên tiếp cùng hội thoại, bỏ dòng chữ phụ thừa cho thẻ gọn đẹp hơn và hiện thẻ thông báo ngay góc trên bên phải khi đang mở Teza ở cuộc trò chuyện khác.
+- [Cải tiến] **Cải thiện độ tương phản trên cả 6 chủ đề màu**, giúp nội dung tin nhắn, trích dẫn và nền hội thoại dễ đọc hơn.
+- [Cải tiến] **Cuộn xem thêm không giới hạn GIF, Meme, Sticker & Clip** cùng nút **Tải thêm** nhiều trang liên tiếp (hỗ trợ cả tìm kiếm, thịnh hành và tăng sức chứa *Kho của tôi* lên 500 mục); mở rộng danh sách Nhãn dán *Gần đây* (80), *Gợi ý* (160), tìm kiếm (80) kèm lối tắt mở nhanh **Cửa hàng Sticker**.
+- [Sửa lỗi] **Trạng thái đang hoạt động ổn định hơn, vẫn bảo vệ thông báo trên điện thoại**: khắc phục lỗi hiển thị *"Truy cập 1 phút trước"* chỉ sau vài giây khi đang trò chuyện hoặc chuyển nhanh sang cửa sổ khác; vẫn ngừng tự đánh dấu đã đọc khi rời cửa sổ hoặc sau 60 giây không thao tác, và chỉ báo ngừng hoạt động khi khóa PIN, ẩn xuống khay hệ thống hoặc không tương tác đủ 3 phút.
+
 ## [0.14.55] - 2026-12-29
 - [Cải tiến] **Ghi âm cuộc gọi theo tài khoản**. Mỗi tài khoản có thư mục WAV, bản chép lời, tóm tắt và tùy chọn tự động ghi âm riêng. Bạn có thể mở tệp trực tiếp trên máy.
 - [Lưu ý] Bản ghi cũ của v0.14.54 không có thông tin chủ sở hữu. Teza giữ nguyên các tệp cũ tại `%LOCALAPPDATA%\Teza\call_recordings` và không tự đưa vào tài khoản nào.
