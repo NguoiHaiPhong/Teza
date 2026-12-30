@@ -70,6 +70,8 @@ pub(crate) enum Query {
         epoch: u64,
         thread: String,
         before: Option<(i64, String)>,
+        #[serde(default)]
+        local_only: bool,
     },
     Media {
         epoch: u64,
@@ -382,23 +384,31 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
             epoch,
             thread,
             before,
+            local_only,
         } => {
             require_epoch(current, epoch)?;
             check_thread(&s, &thread).await?;
             let (ts, id) = before.map_or((None, None), |(ts, id)| (Some(ts), Some(id)));
-            let page = chat::messages_load(
-                app.clone(),
-                app.state(),
-                thread.clone(),
-                ts,
-                id,
-                Some(50),
-                Some(false),
-            )
-            .await?;
+            // Live refreshes are authoritative local reads. Never pull a deleted
+            // page back from the network simply because its local cache is empty.
+            let (messages, more) = if local_only {
+                let reader = s.store_reader.read().await.clone();
+                let tid = thread.clone();
+                let mut rows = tokio::task::spawn_blocking(move || {
+                    reader.load_messages_before(&tid, ts, id.as_deref(), 51)
+                        .map_err(|e| e.to_string())
+                }).await.map_err(|e| e.to_string())??;
+                let more = rows.len() > 50;
+                if more { rows.remove(0); }
+                (rows, more)
+            } else {
+                let page = chat::messages_load(
+                    app.clone(), app.state(), thread.clone(), ts, id, Some(50), Some(false),
+                ).await?;
+                (page.messages, page.has_more)
+            };
             check_thread(&s, &thread).await?;
-            let rows: Vec<_> = page
-                .messages
+            let rows: Vec<_> = messages
                 .into_iter()
                 .filter(|m| m.thread_id == thread)
                 .map(|m| {
@@ -446,7 +456,7 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
                     })
                 })
                 .collect();
-            json!({"messages":rows,"more":page.has_more})
+            json!({"messages":rows,"more":more})
         }
         Query::Media {
             epoch,

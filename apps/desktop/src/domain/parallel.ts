@@ -193,27 +193,31 @@ export function validMessages(messages: Message[], now: number) {
   return messages.filter(m => m.ttl <= 0 || m.ts + m.ttl > now);
 }
 
-/**
- * Merge a freshly fetched latest page into an already-paginated QuickChat history
- * so background account refreshes or quick sends update/append newest messages
- * without discarding older loaded pages.
- */
-export function mergeLatestPage(existing: Message[], latest: Message[]): Message[] {
-  if (!existing.length) return latest;
-  if (!latest.length) return existing;
-  const latestById = new Map<string, Message>();
-  for (const m of latest) latestById.set(m.id, m);
-  const cutoffTs = latest[0].ts;
-  const keptOlder: Message[] = [];
-  for (const m of existing) {
-    if (latestById.has(m.id)) continue;
-    // Keep loaded history older than the newest page window (and any older item
-    // with equal ts not superseded in the latest slice).
-    if (m.ts <= cutoffTs) {
-      keptOlder.push(m);
-    }
-  }
-  return [...keptOlder, ...latest];
+// Re-read the already visible range, never merge back rows absent from storage.
+// A timestamp alone is not a cursor: messages can have identical timestamps.
+export async function refreshHistory(
+  previous: Page,
+  read: (before: [number, string] | null) => Promise<Page>,
+  active: () => boolean,
+): Promise<Page> {
+  const first = previous.messages[0];
+  const pages: Message[][] = [];
+  let cursor: [number, string] | null = null;
+  let more = false;
+  const seen = new Set<string>();
+  do {
+    const data = await read(cursor);
+    if (!active()) return previous;
+    const chunk = data.messages.filter(m => !seen.has(m.id));
+    for (const m of chunk) seen.add(m.id);
+    pages.push(chunk);
+    more = data.more;
+    const oldest = chunk[0];
+    if (!oldest || !first || !more || seen.has(first.id) || oldest.ts < first.ts) break;
+    cursor = [oldest.ts, oldest.id];
+  } while (pages.length <= Math.ceil(previous.messages.length / 50));
+  const messages = pages.reverse().flat();
+  return { messages, more: messages.length > 0 && (more || previous.more) };
 }
 
 // Lives only for the unlocked session. Never write worker data to the main profile's storage.

@@ -34,8 +34,8 @@ export const parallelIpc = {
       }],
     };
   },
-  async page({ key, epoch, thread }: Route, before: [number, string] | null): Promise<Page> {
-    if (isTauri()) return invoke("parallel_query", { key, query: { kind: "page", epoch, thread, before } });
+  async page({ key, epoch, thread }: Route, before: [number, string] | null, localOnly = false): Promise<Page> {
+    if (isTauri()) return invoke("parallel_query", { key, query: { kind: "page", epoch, thread, before, local_only: localOnly } });
     return { messages: [preview(key), ...(previewSent.get(key) ?? [])], more: false };
   },
   async send({ key, epoch, thread }: Route, text: string, replyTo?: string) {

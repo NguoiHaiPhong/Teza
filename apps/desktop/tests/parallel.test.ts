@@ -12,7 +12,7 @@ import {
   isImageMessage,
   isStickerMessage,
   isVoiceMessage,
-  mergeLatestPage,
+  refreshHistory,
   noticeRoute,
   reorderAccountKeys,
   routeId,
@@ -88,7 +88,7 @@ test("a frozen notice never selects a different account, session or stale thread
   assert.equal(noticeRoute(target, null), undefined);
 });
 
-test("mergeLatestPage preserves older loaded pagination while updating and appending newest messages", () => {
+test("authoritative refresh includes older pages, applies recalls and removes deleted rows", async () => {
   const mk = (id: string, ts: number, text: string, recalled = false): Message => ({
     id, ts, outgoing: false, sender: "An", text, recalled, type: "chat.text", file: null, ttl: 0,
   });
@@ -103,7 +103,12 @@ test("mergeLatestPage preserves older loaded pagination while updating and appen
     mk("m4", 400, "recent-2"),
     mk("m5", 500, "newly-sent"),
   ];
-  const merged = mergeLatestPage(existing, latest);
+  const previous = { messages: existing, more: false };
+  const refreshed = await refreshHistory(previous, async before => {
+    if (before) assert.deepEqual(before, [300, "m3"]);
+    return before ? { messages: existing.slice(0, 2), more: false } : { messages: latest, more: true };
+  }, () => true);
+  const merged = refreshed.messages;
   assert.deepEqual(
     merged.map((m) => [m.id, m.recalled]),
     [["m1", false], ["m2", false], ["m3", true], ["m4", false], ["m5", false]],
@@ -173,4 +178,15 @@ test("account reordering, card filtering, and merged inbox selection behave pred
     ["shop2"],
   );
   assert.deepEqual(selectMergedAccountKeys(cards), ["shop1", "shop2"]);
+});
+
+test("a cleared history and a deleted first row do not reappear after refresh", async () => {
+  const rows = ["deleted", "kept"].map(id => ({ id, ts: 11 } as Message));
+  const original = { messages: rows, more: true };
+  for (const messages of [[], rows.slice(1)]) {
+    const read = async () => ({ messages, more: false });
+    const result = await refreshHistory(original, read, () => true);
+    assert.deepEqual(result.messages, messages);
+    assert.equal(await refreshHistory(original, read, () => false), original);
+  }
 });

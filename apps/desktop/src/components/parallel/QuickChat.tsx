@@ -6,7 +6,7 @@ import { QuickMessageRow } from "./QuickMessageRow";
 import { useI18n } from "../../i18n";
 import {
   localDayKey,
-  mergeLatestPage,
+  refreshHistory,
   routeId,
   validMessages,
   type InboxMemory,
@@ -27,7 +27,7 @@ interface Props {
   ownerBg: string;
   isActiveAccount: boolean;
   memory: InboxMemory;
-  revision: string;
+  revision: object;
   refresh: () => void;
   onOpenMainThread?: (threadId: string) => void;
 }
@@ -49,6 +49,7 @@ export function QuickChat({
   const [page, setPage] = useState<Page>();
   const [retry, setRetry] = useState(0);
   const [failed, setFailed] = useState(false);
+  const [olderFailed, setOlderFailed] = useState(false);
   const [paging, setPaging] = useState(false);
   const [marking, setMarking] = useState(false);
   const [replyTarget, setReplyTarget] = useState<Message | null>(() => memory.replies.get(id) ?? null);
@@ -62,6 +63,8 @@ export function QuickChat({
   const offset = useRef<number | undefined>(undefined);
   const scrollEnd = useRef(true);
   const latestReq = useRef(0);
+  const pageRef = useRef(page);
+  pageRef.current = page;
   const olderReq = useRef(0);
   const aliveRef = useRef(true);
 
@@ -75,18 +78,21 @@ export function QuickChat({
   }, [id]);
 
   useEffect(() => {
+    if (paging) return;
     const token = ++latestReq.current;
-    void parallelIpc
-      .page(route, null)
+    const previous = pageRef.current;
+    const request = previous
+      ? refreshHistory(previous, before => parallelIpc.page(route, before, true),
+          () => token === latestReq.current && aliveRef.current)
+      : parallelIpc.page(route, null);
+    void request
       .then((data) => {
         if (token !== latestReq.current || !aliveRef.current) return;
         const box = scroll.current;
         if (box) {
           scrollEnd.current = box.scrollHeight - box.clientHeight - box.scrollTop < 48;
         }
-        setPage((prev) =>
-          prev ? { more: prev.more, messages: mergeLatestPage(prev.messages, data.messages) } : data,
-        );
+        setPage(data);
         setFailed(false);
       })
       .catch(() => {
@@ -97,7 +103,7 @@ export function QuickChat({
     return () => {
       ++latestReq.current;
     };
-  }, [id, revision, retry]);
+  }, [id, revision, retry, paging]);
 
   useEffect(() => {
     if (!page?.messages.some((m) => m.ttl > 0)) return;
@@ -126,7 +132,9 @@ export function QuickChat({
   async function earlier() {
     const first = page?.messages[0];
     if (!first || paging) return;
+    ++latestReq.current;
     const token = ++olderReq.current;
+    setOlderFailed(false);
     setPaging(true);
     try {
       const data = await parallelIpc.page(route, [first.ts, first.id]);
@@ -141,7 +149,7 @@ export function QuickChat({
       });
       setFailed(false);
     } catch {
-      if (token === olderReq.current && aliveRef.current) setFailed(true);
+      if (token === olderReq.current && aliveRef.current) setOlderFailed(true);
     } finally {
       if (token === olderReq.current && aliveRef.current) setPaging(false);
     }
@@ -326,7 +334,7 @@ export function QuickChat({
         </div>
       )}
 
-      {failed && page && (
+      {(failed || olderFailed) && page && (
         <div
           role="alert"
           className="flex items-center justify-between gap-2 px-4 py-1.5 text-xs"
@@ -339,7 +347,7 @@ export function QuickChat({
           <span>{t("parallelFailed")}</span>
           <button
             type="button"
-            onClick={() => setRetry(n => n + 1)}
+            onClick={() => olderFailed ? void earlier() : setRetry(n => n + 1)}
             className="inline-flex items-center gap-1 font-semibold underline"
           >
             <RotateCcw size={12} />

@@ -218,7 +218,6 @@ export function ParallelInbox({
   const mergedEmptyByConfig =
     merged && (profiles?.length ?? 0) > 0 && mergedDefaultKeys.length === 0;
   const now = Date.now();
-  const rowRevision = row ? `${row.ts}:${row.unread}:${row.preview}:${row.title}` : "";
 
   function toggleAccountFilter(key: string) {
     const next = new Set(excluded);
@@ -320,7 +319,7 @@ export function ParallelInbox({
               ownerBg={(accents.get(selected.key) ?? accountAccent(0)).bg}
               isActiveAccount={selected.key === activeKey}
               memory={memory}
-              revision={rowRevision}
+              revision={snapshot}
               refresh={refresh}
               onOpenMainThread={onOpenMainThread}
             />
