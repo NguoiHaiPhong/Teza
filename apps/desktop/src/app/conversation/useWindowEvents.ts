@@ -13,7 +13,7 @@ import type { OutboxModel } from "../composer/useOutbox";
 import type { ShareDialogsModel } from "../composer/useShareDialogs";
 import type { LayoutStateModel } from "../shell/useLayoutState";
 import type { AssistantModel } from "../ai/useAssistant";
-import type { AlertsModel } from "../notifications/useAlerts";
+import type { StagingModel } from "../composer/useStaging";
 
 interface Inputs {
   environment: Pick<EnvironmentModel, "tRef">;
@@ -27,7 +27,7 @@ interface Inputs {
   >;
   layoutState: Pick<LayoutStateModel, "setDragHover">;
   assistant: Pick<AssistantModel, "aiChatOpenRef">;
-  alerts: Pick<AlertsModel, "addPendingAttachments">;
+  staging: Pick<StagingModel, "addPendingAttachments">;
 }
 
 export function useWindowEvents({
@@ -40,7 +40,7 @@ export function useWindowEvents({
   shareDialogs: { setLanShareModalOpen, setLanShareInitialMode, setLanShareInitialPaths },
   layoutState: { setDragHover },
   assistant: { aiChatOpenRef },
-  alerts: { addPendingAttachments },
+  staging: { addPendingAttachments },
 }: Inputs) {
   useEffect(() => {
     if (!authed || !isTauri()) return;

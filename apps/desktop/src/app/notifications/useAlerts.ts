@@ -1,31 +1,20 @@
 import { useCallback } from "react";
-import { MAX_STAGED_ATTACHMENTS, appendStagedAttachments } from "../../utils/outboxState";
-import type { PendingAttachment } from "../../types";
-import type { EnvironmentModel } from "../shell/useEnvironment";
 import type { FeedbackModel } from "../shell/useFeedback";
-import type { OutboxModel } from "../composer/useOutbox";
 import type { ScheduleStateModel } from "../schedule/useScheduleState";
 import type { BuzzModel } from "./useBuzz";
 import type { CallStateModel } from "../calls/useCallState";
 
 interface Inputs {
-  environment: Pick<EnvironmentModel, "tRef">;
   feedback: Pick<FeedbackModel,
     | "setToastError" | "setSocialNotice" | "toastErrorTimerRef" | "socialNoticeTimerRef"
-    | "showError"
   >;
-  outbox: Pick<OutboxModel, "setPendingAttachments" | "pendingAttachmentsRef">;
   scheduleState: Pick<ScheduleStateModel, "setScheduleAlertNotice" | "scheduleAlertTimerRef">;
   buzz: Pick<BuzzModel, "setBuzzToast" | "setBuzzToastHovered" | "buzzToastTimerRef">;
   callState: Pick<CallStateModel, "setCallNotice" | "callNoticeTimerRef">;
 }
 
 export function useAlerts({
-  environment: { tRef },
-  feedback: {
-    setToastError, setSocialNotice, toastErrorTimerRef, socialNoticeTimerRef, showError,
-  },
-  outbox: { setPendingAttachments, pendingAttachmentsRef },
+  feedback: { setToastError, setSocialNotice, toastErrorTimerRef, socialNoticeTimerRef },
   scheduleState: { setScheduleAlertNotice, scheduleAlertTimerRef },
   buzz: { setBuzzToast, setBuzzToastHovered, buzzToastTimerRef },
   callState: { setCallNotice, callNoticeTimerRef },
@@ -37,28 +26,6 @@ export function useAlerts({
     }
     setToastError(null);
   }, []);
-
-  const addPendingAttachments = useCallback(
-    (incoming: PendingAttachment[]): boolean => {
-      const res = appendStagedAttachments(
-        pendingAttachmentsRef.current,
-        incoming,
-        MAX_STAGED_ATTACHMENTS,
-      );
-      for (const url of res.rejectedUrls) {
-        URL.revokeObjectURL(url);
-      }
-      if (res.overflowCount > 0) {
-        showError(tRef.current("composerAttachmentsMaxLimit", { max: MAX_STAGED_ATTACHMENTS }));
-      }
-      if (res.next !== pendingAttachmentsRef.current) {
-        pendingAttachmentsRef.current = res.next;
-        setPendingAttachments(res.next);
-      }
-      return res.addedCount > 0;
-    },
-    [showError],
-  );
 
   const dismissScheduleAlert = useCallback(() => {
     if (scheduleAlertTimerRef.current !== null) {
@@ -134,8 +101,8 @@ export function useAlerts({
   }, []);
 
   return {
-    dismissToastError, addPendingAttachments, dismissScheduleAlert, showScheduleAlert,
-    dismissCallNotice, showCallNotice, dismissSocialNotice, showSocialNotice, dismissBuzzToast,
+    dismissToastError, dismissScheduleAlert, showScheduleAlert, dismissCallNotice, showCallNotice,
+    dismissSocialNotice, showSocialNotice, dismissBuzzToast,
   };
 }
 

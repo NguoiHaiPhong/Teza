@@ -23,8 +23,7 @@ import type { StagingModel } from "./useStaging";
 import type { TypingModel } from "../conversation/useTyping";
 import type { EditDraftModel } from "./useEditDraft";
 import type { BuzzCooldownModel } from "../notifications/useBuzzCooldown";
-import type { AlertsModel } from "../notifications/useAlerts";
-import type { AssistantTasksModel } from "../ai/useAssistantTasks";
+import type { UploadControlsModel } from "../media/useUploadControls";
 import type { GuidedTourModel } from "../guide/useGuidedTour";
 import type { ContactActionsModel } from "../contacts/useContactActions";
 import type { SendTextModel } from "./useSendText";
@@ -35,6 +34,7 @@ import type { SharingModel } from "./useSharing";
 import type { MentionsModel } from "../conversation/useMentions";
 import type { AttachmentDeliveryModel } from "./useAttachmentDelivery";
 import type { VoiceMessagesModel } from "./useVoiceMessages";
+import type { DraftTranslationModel } from "../translation/useDraftTranslation";
 import type { GifDeliveryModel } from "./useGifDelivery";
 import type { ScreenshotActionsModel } from "../capture/useScreenshotActions";
 import type { SendBuzzModel } from "../notifications/useSendBuzz";
@@ -68,23 +68,25 @@ interface Inputs {
     | "draftTranslateResumeSeq" | "handleOpenDraftAiTranslateSetup" | "setTranslateModalOpen"
   >;
   overlayState: OverlayStateModel;
-  staging: Pick<StagingModel, "removeComposerAttachment" | "clearComposerAttachments">;
+  staging: Pick<StagingModel,
+    | "removeComposerAttachment" | "clearComposerAttachments" | "addPendingAttachments"
+  >;
   typing: Pick<TypingModel, "sendTyping">;
-  editDraft: EditDraftModel;
+  editDraft: Pick<EditDraftModel, "setDraftForThread">;
   buzzCooldown: Pick<BuzzCooldownModel, "buzzCooldownSec">;
-  alerts: Pick<AlertsModel, "addPendingAttachments">;
-  assistantTasks: Pick<AssistantTasksModel, "handleCancelUpload">;
+  uploadControls: Pick<UploadControlsModel, "handleCancelUpload">;
   guidedTour: Pick<GuidedTourModel, "composerTourShowcase">;
   contactActions: Pick<ContactActionsModel, "aliasByUid">;
   sendText: Pick<SendTextModel, "handleSendText">;
-  sendLink: Pick<SendLinkModel, "handleSendLink">;
+  sendLink: SendLinkModel;
   stickers: Pick<StickersModel, "handleSendSticker" | "handleOpenStickerStore">;
   permissions: Pick<PermissionsModel, "canCreateGroupPoll" | "activeThreadHasLanPeer">;
   sharing: SharingModel;
   mentions: Pick<MentionsModel, "composerMentionMembers">;
   attachmentDelivery: AttachmentDeliveryModel;
   voiceMessages: VoiceMessagesModel;
-  gifDelivery: Pick<GifDeliveryModel, "handleSendGif">;
+  draftTranslation: DraftTranslationModel;
+  gifDelivery: GifDeliveryModel;
   screenshotActions: Pick<ScreenshotActionsModel,
     | "handleCaptureScreenRegion" | "handleEditPendingImage"
   >;
@@ -115,12 +117,11 @@ export function MessageComposer({
     draftTranslateResumeSeq, handleOpenDraftAiTranslateSetup, setTranslateModalOpen,
   },
   overlayState: { hasBlockingOverlay },
-  staging: { removeComposerAttachment, clearComposerAttachments },
+  staging: { removeComposerAttachment, clearComposerAttachments, addPendingAttachments },
   typing: { sendTyping },
   editDraft: { setDraftForThread },
   buzzCooldown: { buzzCooldownSec },
-  alerts: { addPendingAttachments },
-  assistantTasks: { handleCancelUpload },
+  uploadControls: { handleCancelUpload },
   guidedTour: { composerTourShowcase },
   contactActions: { aliasByUid },
   sendText: { handleSendText },
@@ -130,7 +131,8 @@ export function MessageComposer({
   sharing: { handleQuickShareFromComposer },
   mentions: { composerMentionMembers },
   attachmentDelivery: { handleSendAttachment },
-  voiceMessages: { handleSendVoice, draftTranslateConfig },
+  voiceMessages: { handleSendVoice },
+  draftTranslation: { draftTranslateConfig },
   gifDelivery: { handleSendGif },
   screenshotActions: { handleCaptureScreenRegion, handleEditPendingImage },
   sendBuzz: { buzzTarget, handleSendBuzz },

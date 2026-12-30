@@ -12,9 +12,7 @@ import type { CaptureStateModel } from "./useCaptureState";
 import type { DraftsModel } from "../composer/useDrafts";
 import type { StagingModel } from "../composer/useStaging";
 import type { EditDraftModel } from "../composer/useEditDraft";
-import type { AlertsModel } from "../notifications/useAlerts";
 import type { AttachmentDeliveryModel } from "../composer/useAttachmentDelivery";
-import type { GifDeliveryModel } from "../composer/useGifDelivery";
 import type { ScreenshotActionsModel } from "./useScreenshotActions";
 
 interface Inputs {
@@ -28,13 +26,13 @@ interface Inputs {
     | "capturingScreen" | "hideWindowOnCapture" | "setHideWindowOnCapture" | "screenshotEditor"
   >;
   drafts: Pick<DraftsModel, "draftsSnapshotRef">;
-  staging: Pick<StagingModel, "replacePendingAttachments" | "removePendingAttachment">;
-  editDraft: EditDraftModel;
-  alerts: Pick<AlertsModel, "addPendingAttachments">;
+  staging: Pick<StagingModel,
+    | "replacePendingAttachments" | "removePendingAttachment" | "addPendingAttachments"
+  >;
+  editDraft: Pick<EditDraftModel, "setDraftForThread">;
   attachmentDelivery: AttachmentDeliveryModel;
-  gifDelivery: Pick<GifDeliveryModel, "closeScreenshotEditor">;
   screenshotActions: Pick<ScreenshotActionsModel,
-    | "handleCaptureScreen" | "handleCaptureScreenRegion"
+    | "closeScreenshotEditor" | "handleCaptureScreen" | "handleCaptureScreenRegion"
   >;
 }
 
@@ -49,12 +47,12 @@ export function CaptureDialogs({
     capturingScreen, hideWindowOnCapture, setHideWindowOnCapture, screenshotEditor,
   },
   drafts: { draftsSnapshotRef },
-  staging: { replacePendingAttachments, removePendingAttachment },
+  staging: { replacePendingAttachments, removePendingAttachment, addPendingAttachments },
   editDraft: { setDraftForThread },
-  alerts: { addPendingAttachments },
   attachmentDelivery: { handleSendAttachment },
-  gifDelivery: { closeScreenshotEditor },
-  screenshotActions: { handleCaptureScreen, handleCaptureScreenRegion },
+  screenshotActions: {
+    closeScreenshotEditor, handleCaptureScreen, handleCaptureScreenRegion,
+  },
 }: Inputs) {
   return (
     <>

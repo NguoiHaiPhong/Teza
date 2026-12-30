@@ -1,12 +1,17 @@
 import { useCallback, useLayoutEffect } from "react";
 import {
-  diffRevocableAttachmentUrls, removeStagedAttachmentAt, type OutboxByThread,
+  MAX_STAGED_ATTACHMENTS, appendStagedAttachments, diffRevocableAttachmentUrls,
+  removeStagedAttachmentAt, type OutboxByThread,
 } from "../../utils/outboxState";
 import type { PendingAttachment } from "../../types";
+import type { EnvironmentModel } from "../shell/useEnvironment";
+import type { FeedbackModel } from "../shell/useFeedback";
 import type { InboxModel } from "../conversation/useInbox";
 import type { OutboxModel } from "./useOutbox";
 
 interface Inputs {
+  environment: Pick<EnvironmentModel, "tRef">;
+  feedback: Pick<FeedbackModel, "showError">;
   inbox: Pick<InboxModel, "selectedIdRef" | "messagesRef" | "serverClockOffsetMsRef">;
   outbox: Pick<OutboxModel,
     | "setPendingAttachments" | "setOutboxByThread" | "pendingAttachmentsRef"
@@ -16,6 +21,8 @@ interface Inputs {
 }
 
 export function useStaging({
+  environment: { tRef },
+  feedback: { showError },
   inbox: { selectedIdRef, messagesRef, serverClockOffsetMsRef },
   outbox: {
     setPendingAttachments, setOutboxByThread, pendingAttachmentsRef, composerTarget,
@@ -112,10 +119,32 @@ export function useStaging({
     if (kept.length !== items.length) replacePendingAttachments(kept);
   }, [composerTarget.accountUid, composerTarget.threadId, replacePendingAttachments]);
 
+  const addPendingAttachments = useCallback(
+    (incoming: PendingAttachment[]): boolean => {
+      const res = appendStagedAttachments(
+        pendingAttachmentsRef.current,
+        incoming,
+        MAX_STAGED_ATTACHMENTS,
+      );
+      for (const url of res.rejectedUrls) {
+        URL.revokeObjectURL(url);
+      }
+      if (res.overflowCount > 0) {
+        showError(tRef.current("composerAttachmentsMaxLimit", { max: MAX_STAGED_ATTACHMENTS }));
+      }
+      if (res.next !== pendingAttachmentsRef.current) {
+        pendingAttachmentsRef.current = res.next;
+        setPendingAttachments(res.next);
+      }
+      return res.addedCount > 0;
+    },
+    [showError],
+  );
+
   return {
     nextOptimisticTs, commitOutbox, markOutboxReconciled, clearReconciledOutboxTracking,
     replacePendingAttachments, removePendingAttachment, removeComposerAttachment,
-    clearComposerAttachments,
+    clearComposerAttachments, addPendingAttachments,
   };
 }
 

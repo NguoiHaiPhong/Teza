@@ -19,6 +19,7 @@ import type { AssistantModel } from "../ai/useAssistant";
 import type { MessageQueryModel } from "../search/useMessageQuery";
 import type { RelayStateModel } from "../session/useRelayState";
 import type { LanguageToolsModel } from "../translation/useLanguageTools";
+import type { EditDraftModel } from "../composer/useEditDraft";
 import type { AlertsModel } from "../notifications/useAlerts";
 import type { CallActionsModel } from "../calls/useCallActions";
 import type { AssistantTasksModel } from "../ai/useAssistantTasks";
@@ -30,7 +31,6 @@ import type { DateNavigationModel } from "./useDateNavigation";
 import type { ShareToMiniAppModel } from "../miniapps/useShareToMiniApp";
 import type { MiniAppNavigationModel } from "../miniapps/useMiniAppNavigation";
 import type { ContactActionsModel } from "../contacts/useContactActions";
-import type { SendLinkModel } from "../composer/useSendLink";
 import type { RetrySendModel } from "../composer/useRetrySend";
 import type { FileActionsModel } from "../media/useFileActions";
 import type { LightboxModel } from "../media/useLightbox";
@@ -63,6 +63,7 @@ interface Inputs {
   languageTools: Pick<LanguageToolsModel,
     | "activeThreadLang" | "handleTranslateSingle" | "translationsByMsg"
   >;
+  editDraft: Pick<EditDraftModel, "handleReplyMessage">;
   alerts: Pick<AlertsModel, "showSocialNotice">;
   callActions: Pick<CallActionsModel, "handleStartVoiceCall">;
   assistantTasks: Pick<AssistantTasksModel, "handleSummarizeUnread">;
@@ -74,11 +75,10 @@ interface Inputs {
   shareToMiniApp: ShareToMiniAppModel;
   miniAppNavigation: Pick<MiniAppNavigationModel, "handleOpenMiniAppFromCard">;
   contactActions: Pick<ContactActionsModel,
-    | "handleReplyMessage" | "handleOpenProfileModal" | "handleLookupContactCardPhone"
-    | "aliasByUid" | "avatarByUserId" | "contactCardCandidates" | "handleForwardSingle"
+    | "handleOpenProfileModal" | "handleLookupContactCardPhone" | "aliasByUid"
+    | "avatarByUserId" | "contactCardCandidates" | "handleForwardSingle"
     | "handleHideTranslation"
   >;
-  sendLink: Pick<SendLinkModel, "handleDiscardFailedMessage">;
   retrySend: RetrySendModel;
   fileActions: FileActionsModel;
   lightbox: Pick<LightboxModel, "openLightboxForUrl" | "handleOpenMediaVideoPip">;
@@ -113,6 +113,7 @@ export function useTimelineRenderer({
   messageQuery: { inChatSearchOpen, inChatSearchQuery },
   relayState: { relayCfg },
   languageTools: { activeThreadLang, handleTranslateSingle, translationsByMsg },
+  editDraft: { handleReplyMessage },
   alerts: { showSocialNotice },
   callActions: { handleStartVoiceCall },
   assistantTasks: { handleSummarizeUnread },
@@ -124,11 +125,10 @@ export function useTimelineRenderer({
   shareToMiniApp: { handleForwardMessageToMiniApp, handlePinMessageToBulletinBoard },
   miniAppNavigation: { handleOpenMiniAppFromCard },
   contactActions: {
-    handleReplyMessage, handleOpenProfileModal, handleLookupContactCardPhone, aliasByUid,
-    avatarByUserId, contactCardCandidates, handleForwardSingle, handleHideTranslation,
+    handleOpenProfileModal, handleLookupContactCardPhone, aliasByUid, avatarByUserId,
+    contactCardCandidates, handleForwardSingle, handleHideTranslation,
   },
-  sendLink: { handleDiscardFailedMessage },
-  retrySend: { handleRetryFailedMessage },
+  retrySend: { handleDiscardFailedMessage, handleRetryFailedMessage },
   fileActions: {
     handleSaveRemoteFile, handleOpenSavedMessageFile, handleRevealSavedMessageFile,
     handleOpenGroupInviteLink, handleOpenExternalUrl,

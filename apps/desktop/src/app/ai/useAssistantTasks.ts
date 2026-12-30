@@ -3,10 +3,8 @@ import { bridge } from "../../bridge";
 import type { AiCommandResultDto } from "../../utils/automationHelpers";
 import { stripAntigravityAuthMarker } from "../../utils/antigravity";
 import { aiStreamStore } from "../../stores/aiStreamStore";
-import { normalizeShareFileLimits, removeUploadProgress } from "../../utils/uploadLimits";
 import type { EnvironmentModel } from "../shell/useEnvironment";
 import type { FeedbackModel } from "../shell/useFeedback";
-import type { TransfersModel } from "../media/useTransfers";
 import type { AssistantModel } from "./useAssistant";
 import type { AlertsModel } from "../notifications/useAlerts";
 import type { AssistantNavigationModel } from "./useAssistantNavigation";
@@ -14,9 +12,6 @@ import type { AssistantNavigationModel } from "./useAssistantNavigation";
 interface Inputs {
   environment: Pick<EnvironmentModel, "tRef">;
   feedback: Pick<FeedbackModel, "showError">;
-  transfers: Pick<TransfersModel,
-    | "setShareFileLimits" | "setActiveUploads" | "cancelledUploadIdsRef"
-  >;
   assistant: Pick<AssistantModel,
     | "setAiIsStreaming" | "setAiError" | "setPendingAiApprovals" | "setAiEmergencyStopping"
     | "aiIsStreamingRef" | "aiSendSeqRef" | "activeAiSessionIdRef" | "aiCancelRequestedRef"
@@ -29,7 +24,6 @@ interface Inputs {
 export function useAssistantTasks({
   environment: { tRef },
   feedback: { showError },
-  transfers: { setShareFileLimits, setActiveUploads, cancelledUploadIdsRef },
   assistant: {
     setAiIsStreaming, setAiError, setPendingAiApprovals, setAiEmergencyStopping, aiIsStreamingRef,
     aiSendSeqRef, activeAiSessionIdRef, aiCancelRequestedRef, aiEmergencyStoppingRef,
@@ -112,23 +106,8 @@ export function useAssistantTasks({
     aiStreamStore.deleteSummary(threadId);
   }, []);
 
-  const refreshShareFileLimits = useCallback(() => {
-    void bridge
-      .getAttachmentLimits()
-      .then((limits) => setShareFileLimits(normalizeShareFileLimits(limits)))
-      .catch(() => undefined);
-  }, []);
-
-  const handleCancelUpload = useCallback((uploadId: string) => {
-    if (!uploadId) return;
-    cancelledUploadIdsRef.current.add(uploadId);
-    setActiveUploads((prev) => removeUploadProgress(prev, uploadId));
-    void bridge.cancelAttachmentUpload(uploadId).catch(() => undefined);
-  }, []);
-
   return {
     handleAiEmergencyStop, handleAiRunZeroClawCommand, handleSummarizeUnread, handleDismissSummary,
-    refreshShareFileLimits, handleCancelUpload,
   };
 }
 

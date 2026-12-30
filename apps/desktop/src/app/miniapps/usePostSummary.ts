@@ -25,7 +25,7 @@ interface Inputs {
     | "setMiniAppPostSummarySending"
   >;
   drafts: Pick<DraftsModel, "draftsSnapshotRef">;
-  editDraft: EditDraftModel;
+  editDraft: Pick<EditDraftModel, "setDraftForThread">;
   alerts: Pick<AlertsModel, "showSocialNotice">;
 }
 

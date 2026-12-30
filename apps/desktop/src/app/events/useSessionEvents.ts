@@ -19,7 +19,7 @@ import type { BuzzModel } from "../notifications/useBuzz";
 import type { ToastStackModel } from "../notifications/useToastStack";
 import type { SignInModel } from "../session/useSignIn";
 import type { ResetSessionModel } from "../session/useResetSession";
-import type { AssistantTasksModel } from "../ai/useAssistantTasks";
+import type { UploadControlsModel } from "../media/useUploadControls";
 import type { ThreadSyncModel } from "../sidebar/useThreadSync";
 import type { DirectorySyncModel } from "../presence/useDirectorySync";
 
@@ -44,7 +44,7 @@ interface Inputs {
   toastStack: Pick<ToastStackModel, "enqueueInAppNotifyToast">;
   signIn: SignInModel;
   resetSession: ResetSessionModel;
-  assistantTasks: Pick<AssistantTasksModel, "refreshShareFileLimits">;
+  uploadControls: Pick<UploadControlsModel, "refreshShareFileLimits">;
   threadSync: Pick<ThreadSyncModel, "syncRemoteThreads">;
   directorySync: Pick<DirectorySyncModel, "updateDesktopPresence" | "refreshOnlineStatusesRef">;
 }
@@ -68,7 +68,7 @@ export function useSessionEvents({
   toastStack: { enqueueInAppNotifyToast },
   signIn: { refreshQr },
   resetSession: { resetSessionUi },
-  assistantTasks: { refreshShareFileLimits },
+  uploadControls: { refreshShareFileLimits },
   threadSync: { syncRemoteThreads },
   directorySync: { updateDesktopPresence, refreshOnlineStatusesRef },
 }: Inputs) {

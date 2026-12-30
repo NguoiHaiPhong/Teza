@@ -45,6 +45,22 @@ export function useRetrySend({
   contactActions: { removeLocalThreadLink },
   sendText: { sendTextInternal },
 }: Inputs) {
+  const handleDiscardFailedMessage = useCallback(
+    (msgId: string) => {
+      if (activeAttachmentUploadIdsRef.current.has(msgId)) {
+        return;
+      }
+      const { next, removed } = removeOutboxEntry(outboxByThreadRef.current, msgId);
+      commitOutbox(next);
+      if (isRevocableBlobUrl(removed?.attachment?.ownedPreviewUrl)) {
+        URL.revokeObjectURL(removed.attachment.ownedPreviewUrl);
+      }
+      removeLocalThreadLink(msgId);
+      setMessages((prev) => prev.filter((m) => m.msg_id !== msgId));
+    },
+    [commitOutbox, removeLocalThreadLink],
+  );
+
   const handleRetryFailedMessage = useCallback(
     (failedMsg: MessageDto) => {
       if (activeAttachmentUploadIdsRef.current.has(failedMsg.msg_id)) {
@@ -125,7 +141,7 @@ export function useRetrySend({
   );
 
   return {
-    handleRetryFailedMessage,
+    handleDiscardFailedMessage, handleRetryFailedMessage,
   };
 }
 

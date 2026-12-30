@@ -38,7 +38,7 @@ interface Inputs {
     | "groupDbUpdateSeqRef" | "activeMiniAppSessionRef" | "setMiniAppPostSummaryReq"
   >;
   drafts: Pick<DraftsModel, "draftsSnapshotRef">;
-  editDraft: EditDraftModel;
+  editDraft: Pick<EditDraftModel, "setDraftForThread">;
   alerts: Pick<AlertsModel, "showScheduleAlert" | "showSocialNotice">;
   scheduledItems: Pick<ScheduledItemsModel, "refreshSchedules">;
   groupDirectory: GroupDirectoryModel;

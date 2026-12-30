@@ -7,23 +7,23 @@ import { mergeComposerInsertText } from "../../utils/miniAppBridge";
 import type { FeedbackModel } from "../shell/useFeedback";
 import type { InboxModel } from "../conversation/useInbox";
 import type { DraftsModel } from "./useDrafts";
+import type { StagingModel } from "./useStaging";
 import type { EditDraftModel } from "./useEditDraft";
-import type { AlertsModel } from "../notifications/useAlerts";
 
 interface Inputs {
   feedback: Pick<FeedbackModel, "showError">;
   inbox: Pick<InboxModel, "selectedIdRef">;
   drafts: Pick<DraftsModel, "draftsSnapshotRef">;
-  editDraft: EditDraftModel;
-  alerts: Pick<AlertsModel, "addPendingAttachments">;
+  staging: Pick<StagingModel, "addPendingAttachments">;
+  editDraft: Pick<EditDraftModel, "setDraftForThread">;
 }
 
 export function useQuickInsert({
   feedback: { showError },
   inbox: { selectedIdRef },
   drafts: { draftsSnapshotRef },
+  staging: { addPendingAttachments },
   editDraft: { setDraftForThread },
-  alerts: { addPendingAttachments },
 }: Inputs) {
   const handleInsertQuickMessageFromModal = useCallback(
     (item: QuickMessageItemDto) => {

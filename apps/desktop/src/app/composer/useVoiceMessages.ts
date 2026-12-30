@@ -1,38 +1,26 @@
-import { useCallback, useMemo } from "react";
+import { useCallback } from "react";
 import { bridge } from "../../bridge";
 import { bumpThreadList, upsertMsg } from "../../utils/threadState";
 import type { VoiceRecordingResult } from "../../components/VoiceRecorderBar";
-import type { EnvironmentModel } from "../shell/useEnvironment";
 import type { InboxModel } from "../conversation/useInbox";
 import type { RepliesModel } from "../conversation/useReplies";
 import type { DetailsModel } from "../drawer/useDetails";
 import type { ViewportModel } from "../conversation/useViewport";
-import type { AssistantModel } from "../ai/useAssistant";
-import type { RelayStateModel } from "../session/useRelayState";
-import type { LanguageToolsModel } from "../translation/useLanguageTools";
 import type { ReadReceiptsModel } from "../conversation/useReadReceipts";
 
 interface Inputs {
-  environment: Pick<EnvironmentModel, "lang">;
   inbox: Pick<InboxModel, "setThreads" | "setMessages" | "selectedIdRef">;
   replies: Pick<RepliesModel, "setReplyTo">;
   details: Pick<DetailsModel, "setDetailsRefreshTick">;
   viewport: Pick<ViewportModel, "setUnreadDividerCount" | "setUnreadWatermarkTs" | "bottomRef">;
-  assistant: Pick<AssistantModel, "aiConfig">;
-  relayState: Pick<RelayStateModel, "relayCfg">;
-  languageTools: Pick<LanguageToolsModel, "translateCfg">;
   readReceipts: Pick<ReadReceiptsModel, "completeMarkReadForThread">;
 }
 
 export function useVoiceMessages({
-  environment: { lang },
   inbox: { setThreads, setMessages, selectedIdRef },
   replies: { setReplyTo },
   details: { setDetailsRefreshTick },
   viewport: { setUnreadDividerCount, setUnreadWatermarkTs, bottomRef },
-  assistant: { aiConfig },
-  relayState: { relayCfg },
-  languageTools: { translateCfg },
   readReceipts: { completeMarkReadForThread },
 }: Inputs) {
   const handleSendVoice = useCallback(
@@ -61,19 +49,8 @@ export function useVoiceMessages({
     [completeMarkReadForThread],
   );
 
-  const draftTranslateConfig = useMemo(
-    () => ({
-      preferredProvider: translateCfg?.provider ?? "ai",
-      hasDeeplKey: Boolean(translateCfg?.has_deepl_key),
-      aiEnabled: Boolean(aiConfig?.enabled),
-      relayEnabled: Boolean(relayCfg?.enabled),
-      defaultTargetLang: lang === "en" ? "VI" : "EN",
-    }),
-    [translateCfg?.provider, translateCfg?.has_deepl_key, aiConfig?.enabled, relayCfg?.enabled, lang],
-  );
-
   return {
-    handleSendVoice, draftTranslateConfig,
+    handleSendVoice,
   };
 }
 

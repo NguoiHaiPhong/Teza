@@ -15,7 +15,6 @@ import type { RepliesModel } from "../conversation/useReplies";
 import type { TransfersModel } from "../media/useTransfers";
 import type { OutboxModel } from "./useOutbox";
 import type { DetailsModel } from "../drawer/useDetails";
-import type { CaptureStateModel } from "../capture/useCaptureState";
 import type { ViewportModel } from "../conversation/useViewport";
 import type { StagingModel } from "./useStaging";
 import type { ReadReceiptsModel } from "../conversation/useReadReceipts";
@@ -35,7 +34,6 @@ interface Inputs {
   >;
   outbox: Pick<OutboxModel, "outboxByThreadRef" | "reconciledOutboxIdsRef" | "outboxSeqRef">;
   details: Pick<DetailsModel, "setDetailsRefreshTick">;
-  captureState: Pick<CaptureStateModel, "setScreenshotEditor">;
   viewport: Pick<ViewportModel, "setUnreadDividerCount" | "setUnreadWatermarkTs" | "bottomRef">;
   staging: Pick<StagingModel, "nextOptimisticTs" | "commitOutbox">;
   readReceipts: Pick<ReadReceiptsModel, "completeMarkReadForThread">;
@@ -54,7 +52,6 @@ export function useGifDelivery({
   },
   outbox: { outboxByThreadRef, reconciledOutboxIdsRef, outboxSeqRef },
   details: { setDetailsRefreshTick },
-  captureState: { setScreenshotEditor },
   viewport: { setUnreadDividerCount, setUnreadWatermarkTs, bottomRef },
   staging: { nextOptimisticTs, commitOutbox },
   readReceipts: { completeMarkReadForThread },
@@ -283,17 +280,8 @@ export function useGifDelivery({
 
   handleSendGifRef.current = handleSendGif;
 
-  const closeScreenshotEditor = useCallback(() => {
-    setScreenshotEditor((prev) => {
-      if (prev?.revokeUrl) {
-        URL.revokeObjectURL(prev.revokeUrl);
-      }
-      return null;
-    });
-  }, []);
-
   return {
-    handleSendGif, closeScreenshotEditor,
+    handleSendGif,
   };
 }
 

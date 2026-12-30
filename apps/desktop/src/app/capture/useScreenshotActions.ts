@@ -49,6 +49,15 @@ export function useScreenshotActions({
   assistant: { aiChatOpenRef },
   webWindows: { hasActiveWebAppRef, webAppHubOpenRef },
 }: Inputs) {
+  const closeScreenshotEditor = useCallback(() => {
+    setScreenshotEditor((prev) => {
+      if (prev?.revokeUrl) {
+        URL.revokeObjectURL(prev.revokeUrl);
+      }
+      return null;
+    });
+  }, []);
+
   const handleCaptureScreen = async (opts?: {
     hideWindow?: boolean;
     monitorIndex?: number | null;
@@ -176,7 +185,7 @@ export function useScreenshotActions({
   );
 
   return {
-    handleCaptureScreen, handleCaptureScreenRegion, handleEditPendingImage,
+    closeScreenshotEditor, handleCaptureScreen, handleCaptureScreenRegion, handleEditPendingImage,
   };
 }
 

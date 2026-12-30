@@ -2,49 +2,36 @@ import { useCallback } from "react";
 import { bridge } from "../../bridge";
 import { bumpThreadList, upsertMsg } from "../../utils/threadState";
 import { splitOutgoingMessageChunks } from "../../utils/longMessage";
-import { isRevocableBlobUrl, removeOutboxEntry } from "../../utils/outboxState";
-import type { LinkPreviewDto, MessageDto, OutgoingMention, TextStyleSpanDto } from "../../types";
+import type { LinkPreviewDto, OutgoingMention, TextStyleSpanDto } from "../../types";
 import type { AccountModel } from "../session/useAccount";
 import type { FeedbackModel } from "../shell/useFeedback";
 import type { InboxModel } from "../conversation/useInbox";
 import type { RepliesModel } from "../conversation/useReplies";
-import type { TransfersModel } from "../media/useTransfers";
-import type { OutboxModel } from "./useOutbox";
 import type { DetailsModel } from "../drawer/useDetails";
 import type { ViewportModel } from "../conversation/useViewport";
-import type { StagingModel } from "./useStaging";
 import type { ReadReceiptsModel } from "../conversation/useReadReceipts";
-import type { ContactActionsModel } from "../contacts/useContactActions";
 import type { SendTextModel } from "./useSendText";
 
 interface Inputs {
   account: Pick<AccountModel, "authedRef">;
   feedback: Pick<FeedbackModel, "showError">;
-  inbox: Pick<InboxModel, "setThreads" | "selectedId" | "setMessages" | "selectedIdRef">;
+  inbox: Pick<InboxModel, "setThreads" | "setMessages" | "selectedIdRef">;
   replies: Pick<RepliesModel, "setReplyTo">;
-  transfers: Pick<TransfersModel, "activeAttachmentUploadIdsRef">;
-  outbox: Pick<OutboxModel, "outboxByThreadRef">;
   details: Pick<DetailsModel, "setDetailsRefreshTick">;
   viewport: Pick<ViewportModel, "setUnreadDividerCount" | "setUnreadWatermarkTs" | "bottomRef">;
-  staging: Pick<StagingModel, "commitOutbox">;
   readReceipts: Pick<ReadReceiptsModel, "completeMarkReadForThread">;
-  contactActions: Pick<ContactActionsModel, "removeLocalThreadLink">;
-  sendText: Pick<SendTextModel, "sendSingleTextChunk" | "sendTextInternal">;
+  sendText: Pick<SendTextModel, "sendSingleTextChunk">;
 }
 
 export function useSendLink({
   account: { authedRef },
   feedback: { showError },
-  inbox: { setThreads, selectedId, setMessages, selectedIdRef },
+  inbox: { setThreads, setMessages, selectedIdRef },
   replies: { setReplyTo },
-  transfers: { activeAttachmentUploadIdsRef },
-  outbox: { outboxByThreadRef },
   details: { setDetailsRefreshTick },
   viewport: { setUnreadDividerCount, setUnreadWatermarkTs, bottomRef },
-  staging: { commitOutbox },
   readReceipts: { completeMarkReadForThread },
-  contactActions: { removeLocalThreadLink },
-  sendText: { sendSingleTextChunk, sendTextInternal },
+  sendText: { sendSingleTextChunk },
 }: Inputs) {
   const handleSendLink = useCallback(
     async (
@@ -106,38 +93,8 @@ export function useSendLink({
     [completeMarkReadForThread, sendSingleTextChunk, showError],
   );
 
-  const handleSendThreadReply = useCallback(
-    async (
-      text: string,
-      quoteTarget: MessageDto | null,
-      mentions?: OutgoingMention[],
-      urgency?: number,
-      textStyles?: TextStyleSpanDto[],
-    ): Promise<boolean> => {
-      if (!selectedId) return false;
-      return await sendTextInternal(selectedId, text, quoteTarget, mentions, urgency, textStyles);
-    },
-    [selectedId, sendTextInternal],
-  );
-
-  const handleDiscardFailedMessage = useCallback(
-    (msgId: string) => {
-      if (activeAttachmentUploadIdsRef.current.has(msgId)) {
-        return;
-      }
-      const { next, removed } = removeOutboxEntry(outboxByThreadRef.current, msgId);
-      commitOutbox(next);
-      if (isRevocableBlobUrl(removed?.attachment?.ownedPreviewUrl)) {
-        URL.revokeObjectURL(removed.attachment.ownedPreviewUrl);
-      }
-      removeLocalThreadLink(msgId);
-      setMessages((prev) => prev.filter((m) => m.msg_id !== msgId));
-    },
-    [commitOutbox, removeLocalThreadLink],
-  );
-
   return {
-    handleSendLink, handleSendThreadReply, handleDiscardFailedMessage,
+    handleSendLink,
   };
 }
 

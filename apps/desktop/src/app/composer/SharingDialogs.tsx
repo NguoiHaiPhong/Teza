@@ -14,7 +14,7 @@ import type { ShareDialogsModel } from "./useShareDialogs";
 import type { EditorsModel } from "../media/useEditors";
 import type { PreferencesModel } from "../settings/usePreferences";
 import type { RelayStateModel } from "../session/useRelayState";
-import type { AlertsModel } from "../notifications/useAlerts";
+import type { StagingModel } from "./useStaging";
 import type { ScrollControlsModel } from "../conversation/useScrollControls";
 import type { ContactActionsModel } from "../contacts/useContactActions";
 import type { SendTextModel } from "./useSendText";
@@ -35,7 +35,7 @@ interface Inputs {
   editors: Pick<EditorsModel, "memeStudioRef" | "closeMemeStudio">;
   preferences: Pick<PreferencesModel, "setSettingsOpen" | "setSettingsInitialTab">;
   relayState: Pick<RelayStateModel, "relayCfg">;
-  alerts: Pick<AlertsModel, "addPendingAttachments">;
+  staging: Pick<StagingModel, "addPendingAttachments">;
   scrollControls: Pick<ScrollControlsModel, "snapScrollToBottom">;
   contactActions: Pick<ContactActionsModel, "orderedContacts">;
   sendText: Pick<SendTextModel, "handleSendText">;
@@ -58,7 +58,7 @@ export function SharingDialogs({
   editors: { memeStudioRef, closeMemeStudio },
   preferences: { setSettingsOpen, setSettingsInitialTab },
   relayState: { relayCfg },
-  alerts: { addPendingAttachments },
+  staging: { addPendingAttachments },
   scrollControls: { snapScrollToBottom },
   contactActions: { orderedContacts },
   sendText: { handleSendText },

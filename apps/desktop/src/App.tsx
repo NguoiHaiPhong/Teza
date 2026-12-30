@@ -109,6 +109,7 @@ import { useAssistantNavigation } from "./app/ai/useAssistantNavigation";
 import { useSendPrompt } from "./app/ai/useSendPrompt";
 import { useSessionActions } from "./app/ai/useSessionActions";
 import { useAssistantTasks } from "./app/ai/useAssistantTasks";
+import { useUploadControls } from "./app/media/useUploadControls";
 import { useAssistantLifecycle } from "./app/ai/useAssistantLifecycle";
 import { useGroupDirectory } from "./app/miniapps/useGroupDirectory";
 import { useAssistantEvents } from "./app/ai/useAssistantEvents";
@@ -201,6 +202,7 @@ import { useMemeActions } from "./app/media/useMemeActions";
 import { useReplyThreads } from "./app/composer/useReplyThreads";
 import { useAttachmentDelivery } from "./app/composer/useAttachmentDelivery";
 import { useVoiceMessages } from "./app/composer/useVoiceMessages";
+import { useDraftTranslation } from "./app/translation/useDraftTranslation";
 import { useGifDelivery } from "./app/composer/useGifDelivery";
 import { useScreenshotActions } from "./app/capture/useScreenshotActions";
 import { useGroupCreation } from "./app/groups/useGroupCreation";
@@ -287,7 +289,7 @@ export default function App({
     callState: callStateModel, languageTools, incoming,
 });
   useWindowEffects({ foldersState, inbox, sidebarState, details, assistant });
-  const staging = useStaging({ inbox, outbox });
+  const staging = useStaging({ environment, feedback, inbox, outbox });
   const responsiveLayout = useResponsiveLayout({ environment, inbox, details, people, layoutState, webWindows, miniSessions });
   const { layout } = responsiveLayout;
   const pinnedMessagesModel = usePinnedMessages({ inbox, pins });
@@ -299,7 +301,7 @@ export default function App({
   const draftStorage = useDraftStorage({ environment, account, drafts, popoutThreadId });
   const folderSelection = useFolderSelection({ foldersState, sidebarState });
   const typing = useTyping({ inbox, draftStorage });
-  const editDraft = useEditDraft({ drafts, draftStorage });
+  const editDraft = useEditDraft({ replies, drafts, draftStorage });
   const relayPreferences = useRelayPreferences({ relayState });
   const appUpdates = useAppUpdates({ environment, versionState });
   const { showUpdateBanner, handleDismissUpdateBanner } = appUpdates;
@@ -313,7 +315,7 @@ export default function App({
 });
   usePointerControls({ environment, account, lockState, preferences, webWindows, keyboardShortcuts });
   const selectionShortcuts = useSelectionShortcuts({ foldersState, inbox, sidebarState, shareDialogs, actionsState, layoutState, viewport });
-  const alerts = useAlerts({ environment, feedback, outbox, scheduleState, buzz, callState: callStateModel });
+  const alerts = useAlerts({ feedback, scheduleState, buzz, callState: callStateModel });
   const toastStack = useToastStack({ lockState, toasts });
   const videoPipeline = useVideoPipeline({ environment, feedback, lockState, callState: callStateModel, devices, alerts });
   const callActions = useCallActions({ feedback, lockState, callState: callStateModel, devices, alerts, videoPipeline });
@@ -335,10 +337,11 @@ export default function App({
   const assistantNavigation = useAssistantNavigation({ replies, details, people, layoutState, assistant, responsiveLayout });
   const sendPrompt = useSendPrompt({ environment, lockState, preferences, assistant, webWindows, assistantNavigation });
   const sessionActions = useSessionActions({ environment, feedback, assistant, alerts, assistantNavigation });
-  const assistantTasks = useAssistantTasks({ environment, feedback, transfers, assistant, alerts, assistantNavigation });
+  const assistantTasks = useAssistantTasks({ environment, feedback, assistant, alerts, assistantNavigation });
+  const uploadControls = useUploadControls({ transfers });
   useAssistantLifecycle({
     account, transfers, assistant, relayState, callState: callStateModel, languageTools, devices,
-    scheduledItems, assistantNavigation, assistantTasks,
+    scheduledItems, assistantNavigation, uploadControls,
 });
   const groupDirectory = useGroupDirectory({ inbox, miniSessions });
   const assistantEvents = useAssistantEvents({
@@ -378,7 +381,7 @@ export default function App({
   const desktopPopup = useDesktopPopup({ lockState, toasts, webWindows, toastStack });
   useSessionEvents({
     environment, account, lockState, inbox, outbox, details, editors, assistant, toasts, webWindows,
-    buzz, toastStack, signIn, resetSession, assistantTasks, threadSync, directorySync,
+    buzz, toastStack, signIn, resetSession, uploadControls, threadSync, directorySync,
 });
   useNewMessageEvents({
     environment, account, foldersState, lockState, inbox, replies, outbox, details, layoutState,
@@ -403,7 +406,7 @@ export default function App({
   const quickMessagesModel = useQuickMessages({ account, shortcuts });
   const expiry = useExpiry({ environment, account, feedback, inbox, sidebarState, details, alerts });
   const ownProfile = useOwnProfile({ account });
-  const quickInsert = useQuickInsert({ feedback, inbox, drafts, editDraft, alerts });
+  const quickInsert = useQuickInsert({ feedback, inbox, drafts, staging, editDraft });
   useConnectionEffects({
     environment, account, inbox, people, layoutState, viewport, assistant, webWindows, directorySync,
     readReceipts, quickMessages: quickMessagesModel, expiry,
@@ -422,7 +425,7 @@ export default function App({
 });
   useWindowEvents({
     environment, account, feedback, lockState, inbox, outbox, shareDialogs, layoutState, assistant,
-    alerts,
+    staging,
 });
   const openHistory = useOpenHistory({
     environment, account, feedback, lockState, inbox, replies, outbox, details, actionsState, pins,
@@ -499,10 +502,7 @@ export default function App({
     environment, account, feedback, inbox, replies, outbox, details, viewport, staging,
     directorySync, readReceipts,
 });
-  const sendLink = useSendLink({
-    account, feedback, inbox, replies, transfers, outbox, details, viewport, staging, readReceipts,
-    contactActions, sendText,
-});
+  const sendLink = useSendLink({ account, feedback, inbox, replies, details, viewport, readReceipts, sendText });
   const retrySend = useRetrySend({
     account, lockState, inbox, replies, transfers, outbox, membership, staging, contactActions,
     sendText,
@@ -554,10 +554,11 @@ export default function App({
     environment, account, feedback, lockState, inbox, replies, transfers, outbox, details,
     membership, viewport, staging, readReceipts, replyThreads,
 });
-  const voiceMessages = useVoiceMessages({ environment, inbox, replies, details, viewport, assistant, relayState, languageTools, readReceipts });
+  const voiceMessages = useVoiceMessages({ inbox, replies, details, viewport, readReceipts });
+  const draftTranslation = useDraftTranslation({ environment, assistant, relayState, languageTools });
   const gifDelivery = useGifDelivery({
-    environment, account, feedback, inbox, replies, transfers, outbox, details, captureState,
-    viewport, staging, readReceipts, replyThreads,
+    environment, account, feedback, inbox, replies, transfers, outbox, details, viewport, staging,
+    readReceipts, replyThreads,
 });
   const screenshotActions = useScreenshotActions({
     environment, account, feedback, lockState, inbox, replies, outbox, people, captureState,
@@ -594,11 +595,11 @@ export default function App({
 });
   const timelineRenderer = useTimelineRenderer({
     environment, account, feedback, inbox, transfers, shareDialogs, actionsState, viewport,
-    preferences, assistant, messageQuery, relayState, languageTools, alerts, callActions,
+    preferences, assistant, messageQuery, relayState, languageTools, editDraft, alerts, callActions,
     assistantTasks, speech, messageNavigation, conversationStatus, searchConversation,
-    dateNavigation, shareToMiniApp, miniAppNavigation, contactActions, sendLink, retrySend,
-    fileActions, lightbox, reactions, messageActions, directChat, stickers, selection, pollActions,
-    permissions, mentions, timelineLayout, memeActions, replyThreads, groupSettings,
+    dateNavigation, shareToMiniApp, miniAppNavigation, contactActions, retrySend, fileActions,
+    lightbox, reactions, messageActions, directChat, stickers, selection, pollActions, permissions,
+    mentions, timelineLayout, memeActions, replyThreads, groupSettings,
 });
 
   const utilityModals = (
@@ -783,15 +784,15 @@ export default function App({
               layoutState={layoutState} preferences={preferences} shortcuts={shortcuts} drafts={drafts}
               languageTools={languageTools} overlayState={overlayState} staging={staging}
               editDraft={editDraft} buzzCooldown={buzzCooldown} alerts={alerts} callActions={callActions}
-              assistantTasks={assistantTasks} speech={speech} messageNavigation={messageNavigation}
-              contactActions={contactActions} sendLink={sendLink} retrySend={retrySend}
-              fileActions={fileActions} lightbox={lightbox} reactions={reactions}
+              uploadControls={uploadControls} speech={speech} messageNavigation={messageNavigation}
+              contactActions={contactActions} sendText={sendText} sendLink={sendLink}
+              retrySend={retrySend} fileActions={fileActions} lightbox={lightbox} reactions={reactions}
               messageActions={messageActions} directChat={directChat} stickers={stickers}
               pollActions={pollActions} permissions={permissions} mentions={mentions}
               timelineLayout={timelineLayout} timelineSelection={timelineSelection}
-              memeActions={memeActions} voiceMessages={voiceMessages} gifDelivery={gifDelivery}
-              screenshotActions={screenshotActions} groupSettings={groupSettings}
-              threadAttachments={threadAttachments}
+              memeActions={memeActions} voiceMessages={voiceMessages} draftTranslation={draftTranslation}
+              gifDelivery={gifDelivery} screenshotActions={screenshotActions}
+              groupSettings={groupSettings} threadAttachments={threadAttachments}
             />
           ) : (
             <>
@@ -860,11 +861,12 @@ export default function App({
                   captureState={captureState} layoutState={layoutState} preferences={preferences}
                   shortcuts={shortcuts} drafts={drafts} languageTools={languageTools}
                   overlayState={overlayState} staging={staging} typing={typing} editDraft={editDraft}
-                  buzzCooldown={buzzCooldown} alerts={alerts} assistantTasks={assistantTasks}
-                  guidedTour={guidedTour} contactActions={contactActions} sendText={sendText}
-                  sendLink={sendLink} stickers={stickers} permissions={permissions} sharing={sharing}
-                  mentions={mentions} attachmentDelivery={attachmentDelivery} voiceMessages={voiceMessages}
-                  gifDelivery={gifDelivery} screenshotActions={screenshotActions} sendBuzz={sendBuzz}
+                  buzzCooldown={buzzCooldown} uploadControls={uploadControls} guidedTour={guidedTour}
+                  contactActions={contactActions} sendText={sendText} sendLink={sendLink}
+                  stickers={stickers} permissions={permissions} sharing={sharing} mentions={mentions}
+                  attachmentDelivery={attachmentDelivery} voiceMessages={voiceMessages}
+                  draftTranslation={draftTranslation} gifDelivery={gifDelivery}
+                  screenshotActions={screenshotActions} sendBuzz={sendBuzz}
                 />
               )}
             </>
@@ -937,7 +939,7 @@ export default function App({
       <SharingDialogs
         environment={environment} lockState={lockState} inbox={inbox} replies={replies}
         membership={membership} shareDialogs={shareDialogs} editors={editors} preferences={preferences}
-        relayState={relayState} alerts={alerts} scrollControls={scrollControls}
+        relayState={relayState} staging={staging} scrollControls={scrollControls}
         contactActions={contactActions} sendText={sendText} permissions={permissions}
         memeActions={memeActions} attachmentDelivery={attachmentDelivery}
       />
@@ -977,8 +979,8 @@ export default function App({
       <CaptureDialogs
         feedback={feedback} lockState={lockState} inbox={inbox} replies={replies} transfers={transfers}
         outbox={outbox} captureState={captureState} drafts={drafts} staging={staging}
-        editDraft={editDraft} alerts={alerts} attachmentDelivery={attachmentDelivery}
-        gifDelivery={gifDelivery} screenshotActions={screenshotActions}
+        editDraft={editDraft} attachmentDelivery={attachmentDelivery}
+        screenshotActions={screenshotActions}
       />
 
       <CallOverlays

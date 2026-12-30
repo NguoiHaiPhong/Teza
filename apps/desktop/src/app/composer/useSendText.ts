@@ -183,8 +183,22 @@ export function useSendText({
     return await sendTextInternal(selectedId, text, q, mentions, urgency, textStyles);
   };
 
+  const handleSendThreadReply = useCallback(
+    async (
+      text: string,
+      quoteTarget: MessageDto | null,
+      mentions?: OutgoingMention[],
+      urgency?: number,
+      textStyles?: TextStyleSpanDto[],
+    ): Promise<boolean> => {
+      if (!selectedId) return false;
+      return await sendTextInternal(selectedId, text, quoteTarget, mentions, urgency, textStyles);
+    },
+    [selectedId, sendTextInternal],
+  );
+
   return {
-    sendSingleTextChunk, sendTextInternal, handleSendText,
+    sendSingleTextChunk, sendTextInternal, handleSendText, handleSendThreadReply,
   };
 }
 

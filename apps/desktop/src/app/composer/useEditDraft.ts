@@ -1,13 +1,17 @@
 import { useCallback } from "react";
+import type { MessageDto } from "../../types";
+import type { RepliesModel } from "../conversation/useReplies";
 import type { DraftsModel } from "./useDrafts";
 import type { DraftStorageModel } from "./useDraftStorage";
 
 interface Inputs {
+  replies: Pick<RepliesModel, "setReplyTo" | "setReplyFocusSeq">;
   drafts: Pick<DraftsModel, "setDraftsByThread" | "draftsPersistTimerRef" | "draftsSnapshotRef">;
   draftStorage: Pick<DraftStorageModel, "flushDraftsToStorage">;
 }
 
 export function useEditDraft({
+  replies: { setReplyTo, setReplyFocusSeq },
   drafts: { setDraftsByThread, draftsPersistTimerRef, draftsSnapshotRef },
   draftStorage: { flushDraftsToStorage },
 }: Inputs) {
@@ -36,8 +40,13 @@ export function useEditDraft({
     [flushDraftsToStorage],
   );
 
+  const handleReplyMessage = useCallback((target: MessageDto) => {
+    setReplyTo(target);
+    setReplyFocusSeq((n) => n + 1);
+  }, []);
+
   return {
-    setDraftForThread,
+    setDraftForThread, handleReplyMessage,
   };
 }
 

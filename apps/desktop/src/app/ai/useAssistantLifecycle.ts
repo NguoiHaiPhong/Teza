@@ -13,7 +13,7 @@ import type { LanguageToolsModel } from "../translation/useLanguageTools";
 import type { DevicesModel } from "../calls/useDevices";
 import type { ScheduledItemsModel } from "../schedule/useScheduledItems";
 import type { AssistantNavigationModel } from "./useAssistantNavigation";
-import type { AssistantTasksModel } from "./useAssistantTasks";
+import type { UploadControlsModel } from "../media/useUploadControls";
 
 interface Inputs {
   account: Pick<AccountModel, "authed">;
@@ -29,7 +29,7 @@ interface Inputs {
   devices: Pick<DevicesModel, "refreshCallDevices">;
   scheduledItems: Pick<ScheduledItemsModel, "refreshSchedules">;
   assistantNavigation: Pick<AssistantNavigationModel, "selectActiveAiSessionId">;
-  assistantTasks: Pick<AssistantTasksModel, "refreshShareFileLimits">;
+  uploadControls: Pick<UploadControlsModel, "refreshShareFileLimits">;
 }
 
 export function useAssistantLifecycle({
@@ -46,7 +46,7 @@ export function useAssistantLifecycle({
   devices: { refreshCallDevices },
   scheduledItems: { refreshSchedules },
   assistantNavigation: { selectActiveAiSessionId },
-  assistantTasks: { refreshShareFileLimits },
+  uploadControls: { refreshShareFileLimits },
 }: Inputs) {
   useEffect(() => {
     if (!authed) {

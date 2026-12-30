@@ -24,10 +24,11 @@ import type { EditDraftModel } from "../composer/useEditDraft";
 import type { BuzzCooldownModel } from "../notifications/useBuzzCooldown";
 import type { AlertsModel } from "../notifications/useAlerts";
 import type { CallActionsModel } from "../calls/useCallActions";
-import type { AssistantTasksModel } from "../ai/useAssistantTasks";
+import type { UploadControlsModel } from "../media/useUploadControls";
 import type { SpeechModel } from "./useSpeech";
 import type { MessageNavigationModel } from "./useMessageNavigation";
 import type { ContactActionsModel } from "../contacts/useContactActions";
+import type { SendTextModel } from "../composer/useSendText";
 import type { SendLinkModel } from "../composer/useSendLink";
 import type { RetrySendModel } from "../composer/useRetrySend";
 import type { FileActionsModel } from "../media/useFileActions";
@@ -43,6 +44,7 @@ import type { TimelineLayoutModel } from "./useTimelineLayout";
 import type { TimelineSelectionModel } from "./useTimelineSelection";
 import type { MemeActionsModel } from "../media/useMemeActions";
 import type { VoiceMessagesModel } from "../composer/useVoiceMessages";
+import type { DraftTranslationModel } from "../translation/useDraftTranslation";
 import type { GifDeliveryModel } from "../composer/useGifDelivery";
 import type { ScreenshotActionsModel } from "../capture/useScreenshotActions";
 import type { GroupSettingsModel } from "../groups/useGroupSettings";
@@ -74,18 +76,21 @@ interface Inputs {
     | "translationsByMsg"
   >;
   overlayState: OverlayStateModel;
-  staging: Pick<StagingModel, "removeComposerAttachment" | "clearComposerAttachments">;
-  editDraft: EditDraftModel;
+  staging: Pick<StagingModel,
+    | "removeComposerAttachment" | "clearComposerAttachments" | "addPendingAttachments"
+  >;
+  editDraft: Pick<EditDraftModel, "setDraftForThread">;
   buzzCooldown: Pick<BuzzCooldownModel, "buzzCooldownSec">;
-  alerts: Pick<AlertsModel, "addPendingAttachments" | "showSocialNotice">;
+  alerts: Pick<AlertsModel, "showSocialNotice">;
   callActions: Pick<CallActionsModel, "handleStartVoiceCall">;
-  assistantTasks: Pick<AssistantTasksModel, "handleCancelUpload">;
+  uploadControls: Pick<UploadControlsModel, "handleCancelUpload">;
   speech: SpeechModel;
   messageNavigation: Pick<MessageNavigationModel, "deferJump">;
   contactActions: Pick<ContactActionsModel,
     | "handleLookupContactCardPhone" | "aliasByUid" | "avatarByUserId"
     | "contactCardCandidates"
   >;
+  sendText: Pick<SendTextModel, "handleSendThreadReply">;
   sendLink: SendLinkModel;
   retrySend: RetrySendModel;
   fileActions: FileActionsModel;
@@ -106,7 +111,8 @@ interface Inputs {
   timelineSelection: Pick<TimelineSelectionModel, "activeThreadRootMsg">;
   memeActions: Pick<MemeActionsModel, "handleOpenMeme">;
   voiceMessages: VoiceMessagesModel;
-  gifDelivery: Pick<GifDeliveryModel, "handleSendGif">;
+  draftTranslation: DraftTranslationModel;
+  gifDelivery: GifDeliveryModel;
   screenshotActions: Pick<ScreenshotActionsModel,
     | "handleCaptureScreenRegion" | "handleEditPendingImage"
   >;
@@ -139,19 +145,20 @@ export function ReplyWorkspace({
     handleTranslateSingle, setTranslateModalOpen, setTranslationsByMsg, translationsByMsg,
   },
   overlayState: { hasBlockingOverlay },
-  staging: { removeComposerAttachment, clearComposerAttachments },
+  staging: { removeComposerAttachment, clearComposerAttachments, addPendingAttachments },
   editDraft: { setDraftForThread },
   buzzCooldown: { buzzCooldownSec },
-  alerts: { addPendingAttachments, showSocialNotice },
+  alerts: { showSocialNotice },
   callActions: { handleStartVoiceCall },
-  assistantTasks: { handleCancelUpload },
+  uploadControls: { handleCancelUpload },
   speech: { handleSpeakMessage },
   messageNavigation: { deferJump },
   contactActions: {
     handleLookupContactCardPhone, aliasByUid, avatarByUserId, contactCardCandidates,
   },
-  sendLink: { handleSendLink, handleSendThreadReply, handleDiscardFailedMessage },
-  retrySend: { handleRetryFailedMessage },
+  sendText: { handleSendThreadReply },
+  sendLink: { handleSendLink },
+  retrySend: { handleDiscardFailedMessage, handleRetryFailedMessage },
   fileActions: {
     handleSaveRemoteFile, handleOpenSavedMessageFile, handleRevealSavedMessageFile,
     handleOpenGroupInviteLink, handleOpenExternalUrl,
@@ -172,7 +179,8 @@ export function ReplyWorkspace({
   timelineLayout: { replyGraph },
   timelineSelection: { activeThreadRootMsg },
   memeActions: { handleOpenMeme },
-  voiceMessages: { handleSendVoice, draftTranslateConfig },
+  voiceMessages: { handleSendVoice },
+  draftTranslation: { draftTranslateConfig },
   gifDelivery: { handleSendGif },
   screenshotActions: { handleCaptureScreenRegion, handleEditPendingImage },
   groupSettings: { handleReminderRsvp },

@@ -14,7 +14,7 @@ import type { LanguageToolsModel } from "../translation/useLanguageTools";
 interface Inputs {
   account: Pick<AccountModel, "myProfile">;
   inbox: Pick<InboxModel, "threads" | "selectedId">;
-  replies: Pick<RepliesModel, "setReplyTo" | "setReplyFocusSeq" | "setLocalThreadLinks">;
+  replies: Pick<RepliesModel, "setLocalThreadLinks">;
   details: Pick<DetailsModel,
     | "setDrawerOpen" | "setDrawerStack" | "threadDetails" | "groupMembersCache"
     | "drawerOpenRef"
@@ -28,18 +28,13 @@ interface Inputs {
 export function useContactActions({
   account: { myProfile },
   inbox: { threads, selectedId },
-  replies: { setReplyTo, setReplyFocusSeq, setLocalThreadLinks },
+  replies: { setLocalThreadLinks },
   details: { setDrawerOpen, setDrawerStack, threadDetails, groupMembersCache, drawerOpenRef },
   people: { setProfileUid, setFindUserOpen, setFindUserInitialPhone },
   shareDialogs: { sendContactCardOpen, setForwardMessages },
   assistant: { aiChatOpenRef },
   languageTools: { setTranslationsByMsg },
 }: Inputs) {
-  const handleReplyMessage = useCallback((target: MessageDto) => {
-    setReplyTo(target);
-    setReplyFocusSeq((n) => n + 1);
-  }, []);
-
   const pushDrawerProfile = useCallback(
     (userId: string, initialProfile?: UserProfileDto | null) => {
       setDrawerOpen(true);
@@ -103,9 +98,9 @@ export function useContactActions({
   }, []);
 
   return {
-    handleReplyMessage, pushDrawerProfile, handleOpenProfileModal, handleLookupContactCardPhone,
-    aliasByUid, avatarByUserId, contactCardCandidates, directDirectory, orderedContacts,
-    handleForwardSingle, handleHideTranslation, removeLocalThreadLink,
+    pushDrawerProfile, handleOpenProfileModal, handleLookupContactCardPhone, aliasByUid,
+    avatarByUserId, contactCardCandidates, directDirectory, orderedContacts, handleForwardSingle,
+    handleHideTranslation, removeLocalThreadLink,
   };
 }
 

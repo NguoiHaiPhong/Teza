@@ -40,10 +40,10 @@ interface Inputs {
   assistant: Pick<AssistantModel, "aiChatOpen">;
   webWindows: Pick<WebWindowsModel, "webAppHubOpen">;
   drafts: Pick<DraftsModel, "draftsSnapshotRef">;
-  staging: Pick<StagingModel, "clearReconciledOutboxTracking">;
+  staging: Pick<StagingModel, "clearReconciledOutboxTracking" | "addPendingAttachments">;
   responsiveLayout: Pick<ResponsiveLayoutModel, "chatPaneVisible">;
-  editDraft: EditDraftModel;
-  alerts: Pick<AlertsModel, "addPendingAttachments" | "showSocialNotice">;
+  editDraft: Pick<EditDraftModel, "setDraftForThread">;
+  alerts: Pick<AlertsModel, "showSocialNotice">;
   webAppSelection: Pick<WebAppSelectionModel, "activeWebApp">;
 }
 
@@ -61,10 +61,10 @@ export function useWindowCommands({
   assistant: { aiChatOpen },
   webWindows: { webAppHubOpen },
   drafts: { draftsSnapshotRef },
-  staging: { clearReconciledOutboxTracking },
+  staging: { clearReconciledOutboxTracking, addPendingAttachments },
   responsiveLayout: { chatPaneVisible },
   editDraft: { setDraftForThread },
-  alerts: { addPendingAttachments, showSocialNotice },
+  alerts: { showSocialNotice },
   webAppSelection: { activeWebApp },
 }: Inputs) {
   useEffect(() => {
