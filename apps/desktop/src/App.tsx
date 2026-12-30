@@ -1,11 +1,5 @@
 import { createDesktopPresence, type PresenceEvent } from "./utils/desktopPresence";
-import {
-  canFetchDrawerPage,
-  mergeDrawerMedia,
-  requestDrawerPage,
-  receiveDrawerPage,
-  type DrawerMediaStoreTabEntry,
-} from "./utils/drawerMedia";
+import { useDrawerMedia, useDrawerItems } from "./features/drawer";
 import {
   Suspense,
   lazy,
@@ -129,7 +123,6 @@ import { markFullPhotoLoaded, setNetworkHealthState } from "./utils/networkHealt
 import {
   enforceRecordCap,
   MAX_GROUP_MEMBERS_CACHE_THREADS,
-  MAX_SERVER_MEDIA_STORE_THREADS,
   MAX_TRANSLATION_CACHE_ENTRIES,
   setBoundedMapEntry,
   setBoundedRecordEntry,
@@ -1016,20 +1009,6 @@ export default function App({
   const [groupRenameModalSaving, setGroupRenameModalSaving] = useState(false);
   const [groupRenameModalTarget, setGroupRenameModalTarget] =
     useState<EditGroupNameTarget | null>(null);
-  const [serverMediaStoreCache, setServerMediaStoreCache] = useState<
-    Record<
-      string,
-      Partial<
-        Record<
-          "media" | "files" | "links",
-          DrawerMediaStoreTabEntry
-        >
-      >
-    >
-  >({});
-  const serverMediaStoreCacheRef = useRef(serverMediaStoreCache);
-  serverMediaStoreCacheRef.current = serverMediaStoreCache;
-  const [serverMediaStoreRefreshTick, setServerMediaStoreRefreshTick] = useState(0);
   const [typingByThread, setTypingByThread] = useState<
     Record<string, Array<{ senderId: string; ts: number }>>
   >({});
@@ -1039,6 +1018,34 @@ export default function App({
   const [threadMenuTop, setThreadMenuTop] = useState<number | null>(null);
   const [folderMenuConfirmDelete, setFolderMenuConfirmDelete] = useState(false);
   const [myProfile, setMyProfile] = useState<AccountProfile | null>(null);
+  const activeThread = useMemo(() => {
+    const found = threads.find((t) => t.id === selectedId);
+    if (found) return found;
+    if (isPopoutMode && popoutThreadId && selectedId === popoutThreadId) {
+      const fallback: ThreadDto = {
+        id: popoutThreadId,
+        kind: popoutThreadId === "cloud-me" ? "cloud" : "direct",
+        title: popoutTitleHint || popoutThreadId,
+        avatar: "",
+        last_preview: "",
+        last_ts: 0,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false,
+        is_archived: false,
+        is_hidden: false,
+        is_low_priority: false,
+      };
+      return fallback;
+    }
+    return null;
+  }, [threads, selectedId, isPopoutMode, popoutThreadId, popoutTitleHint]);
+
+  const {
+    resetDrawerCache, trimDrawerCache, invalidateDrawerThread, visitDrawerUrls,
+    activeMediaStoreMediaEntry, activeMediaStoreFilesEntry, activeMediaStoreLinksEntry,
+    currentMediaStoreEntry, handleLoadMoreMediaStore, refreshDrawerMedia,
+  } = useDrawerMedia({ activeThread, drawerOpen, authed, accountId: myProfile?.uid, detailsTab });
   const [profileUid, setProfileUid] = useState<string | null>(null);
   const [profileInitial, setProfileInitial] = useState<UserProfileDto | null>(null);
   const [findUserOpen, setFindUserOpen] = useState(false);
@@ -4205,7 +4212,7 @@ export default function App({
     setActiveThreadStorageUsage(null);
     setThreadCleanupOpen(false);
     setMediaHubOpen(false);
-    setServerMediaStoreCache({});
+    resetDrawerCache();
     setDismissedPinBannerByThread({});
     setConfirmUnpinId(null);
     setPinnedFilterQuery("");
@@ -7764,9 +7771,7 @@ export default function App({
         listen("teza://memory-trim", () => {
           trimResolvedMediaCache(TRAY_TRIM_MEDIA_CACHE_BYTES);
           trimBoundedMap(translationCacheRef.current, TRAY_TRIM_TRANSLATION_MAX);
-          setServerMediaStoreCache((prev) =>
-            enforceRecordCap(prev, 1, selectedIdRef.current),
-          );
+          trimDrawerCache(selectedIdRef.current);
           setGroupMembersCache((prev) =>
             enforceRecordCap(prev, TRAY_TRIM_GROUP_MEMBERS_MAX, selectedIdRef.current),
           );
@@ -10011,29 +10016,6 @@ export default function App({
       }
     }
   }, [selectedId, visibleThreads, threadRenderLimit]);
-
-  const activeThread = useMemo(() => {
-    const found = threads.find((t) => t.id === selectedId);
-    if (found) return found;
-    if (isPopoutMode && popoutThreadId && selectedId === popoutThreadId) {
-      const fallback: ThreadDto = {
-        id: popoutThreadId,
-        kind: popoutThreadId === "cloud-me" ? "cloud" : "direct",
-        title: popoutTitleHint || popoutThreadId,
-        avatar: "",
-        last_preview: "",
-        last_ts: 0,
-        unread_count: 0,
-        is_pinned: false,
-        is_muted: false,
-        is_archived: false,
-        is_hidden: false,
-        is_low_priority: false,
-      };
-      return fallback;
-    }
-    return null;
-  }, [threads, selectedId, isPopoutMode, popoutThreadId, popoutTitleHint]);
 
   const handleOpenChatPopout = useCallback(
     (target: { id: string; title?: string }) => {
@@ -14296,100 +14278,6 @@ export default function App({
     [activeThread, threadDetails],
   );
 
-  useEffect(() => {
-    const supportsServerMediaStore =
-      activeThread && (activeThread.kind === "group" || activeThread.kind === "cloud");
-    if (!drawerOpen || !authed || !supportsServerMediaStore) {
-      return;
-    }
-    const tid = activeThread.id;
-    const tab = detailsTab;
-    const existing = serverMediaStoreCacheRef.current[tid]?.[tab];
-    if (!canFetchDrawerPage(existing)) {
-      return;
-    }
-    const apiType = tab === "files" ? "file" : tab === "links" ? "link" : "media";
-    const cursor = existing?.requestCursor ?? null;
-    let cancelled = false;
-    setServerMediaStoreCache((prev) => {
-      const thread = prev[tid] ?? {};
-      return setBoundedRecordEntry(
-        prev, tid, { ...thread, [tab]: requestDrawerPage(thread[tab], cursor) },
-        MAX_SERVER_MEDIA_STORE_THREADS,
-      );
-    });
-    void bridge
-      .fetchMediaStore(tid, apiType, 50, cursor)
-      .then((page) => {
-        if (cancelled) return;
-        setServerMediaStoreCache((prev) => {
-          const thread = prev[tid];
-          const pending = thread?.[tab];
-          if (!pending || pending.requestCursor !== cursor) return prev;
-          return { ...prev, [tid]: { ...thread, [tab]: receiveDrawerPage(pending, page) } };
-        });
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setServerMediaStoreCache((prev) => {
-            const prevThread = prev[tid];
-            const prevTab = prevThread?.[tab];
-            if (!prevTab || prevTab.requestCursor !== cursor) return prev;
-            return {
-              ...prev,
-              [tid]: {
-                ...prevThread,
-                [tab]: { ...prevTab, loading: false, fetched: false },
-              },
-            };
-          });
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    drawerOpen,
-    authed,
-    activeThread?.id,
-    activeThread?.kind,
-    myProfile?.uid,
-    detailsTab,
-    serverMediaStoreRefreshTick,
-  ]);
-
-  useEffect(() => {
-    if (!drawerOpen || !activeThread?.id) return;
-    const retry = () => {
-      const page = serverMediaStoreCacheRef.current[activeThread.id]?.[detailsTab];
-      if (page && !page.loading && !page.fetched) setServerMediaStoreRefreshTick((n) => n + 1);
-    };
-    window.addEventListener("online", retry);
-    return () => window.removeEventListener("online", retry);
-  }, [drawerOpen, activeThread?.id, detailsTab]);
-
-  const handleLoadMoreMediaStore = useCallback(() => {
-    if (!activeThread) return;
-    const tid = activeThread.id;
-    const tab = detailsTab;
-    const cur = serverMediaStoreCacheRef.current[tid]?.[tab];
-    if (cur && !cur.loading && !cur.fetched) {
-      setServerMediaStoreRefreshTick((tick) => tick + 1);
-      return;
-    }
-    if (!cur || cur.loading || !cur.hasMore || !cur.lastId) {
-      return;
-    }
-    const cursor = cur.lastId;
-    setServerMediaStoreCache((prev) => {
-      const thread = prev[tid];
-      const entry = thread?.[tab];
-      if (!entry || entry.loading || entry.lastId !== cursor) return prev;
-      return { ...prev, [tid]: { ...thread, [tab]: requestDrawerPage(entry, cursor) } };
-    });
-    setServerMediaStoreRefreshTick((tick) => tick + 1);
-  }, [activeThread, detailsTab]);
-
   const formatLocalBytes = useCallback((bytes: number): string => {
     if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
     if (bytes < 1024) return `${Math.round(bytes)} B`;
@@ -14505,16 +14393,7 @@ export default function App({
         collectUrl(it.thumb_url);
       }
     }
-    const cachedTabsForThread = serverMediaStoreCacheRef.current[tid];
-    if (cachedTabsForThread) {
-      for (const tabEntry of Object.values(cachedTabsForThread)) {
-        if (!tabEntry) continue;
-        for (const s of tabEntry.items) {
-          collectUrl(s.src_url);
-          collectUrl(s.thumb_url);
-        }
-      }
-    }
+    visitDrawerUrls(collectUrl, tid);
 
     setThreadCleanupBusy(true);
     try {
@@ -14562,13 +14441,7 @@ export default function App({
             })
             .catch(() => {});
           void refreshPinnedMessages(tid);
-          setServerMediaStoreCache((prev) => {
-            if (!prev[tid]) return prev;
-            const next = { ...prev };
-            delete next[tid];
-            return next;
-          });
-          setServerMediaStoreRefreshTick((n) => n + 1);
+          invalidateDrawerThread(tid);
         }
       } else {
         showSocialNotice(
@@ -14599,13 +14472,9 @@ export default function App({
     threadCleanupDeleteMsgs,
     threadCleanupIncludePinned,
     threadCleanupKinds,
+    visitDrawerUrls,
+    invalidateDrawerThread,
   ]);
-
-  const activeMediaStoreByTab = activeThread ? serverMediaStoreCache[activeThread.id] : undefined;
-  const activeMediaStoreMediaEntry = activeMediaStoreByTab?.media;
-  const activeMediaStoreFilesEntry = activeMediaStoreByTab?.files;
-  const activeMediaStoreLinksEntry = activeMediaStoreByTab?.links;
-  const currentMediaStoreEntry = activeMediaStoreByTab?.[detailsTab];
 
   const aliasByUid = useMemo(() => {
     const map = new Map<string, string>();
@@ -14681,132 +14550,10 @@ export default function App({
     messages,
   ]);
 
-  const drawerAllMediaItems = useMemo(() => {
-    const local = activeThreadDetails?.media_items ?? [];
-    const srv = activeMediaStoreMediaEntry?.items ?? [];
-    const out: MessageDto[] = [];
-    for (const s of srv) {
-      const msgKey = s.global_msg_id || s.id;
-      if (!s.src_url && !s.thumb_url) continue;
-      const ownerId = (s.owner_id || "").trim();
-      out.push({
-        msg_id: msgKey || `srv-media-${s.ts}-${out.length}`,
-        cli_msg_id: s.client_msg_id || null,
-        thread_id: activeThread?.id ?? "",
-        sender_id: ownerId,
-        sender_name: ownerId ? drawerSenderNameMap.get(ownerId) || "" : "",
-        text: s.title || s.file_name || "",
-        msg_type:
-          s.sub_type === 2 || s.media_type.toLowerCase() === "video"
-            ? "chat.video"
-            : "chat.photo",
-        ts: s.ts,
-        is_outgoing: Boolean(ownerId && myProfile?.uid && ownerId === myProfile.uid),
-        is_recalled: false,
-        is_pinned: false,
-        quote: null,
-        reactions: [],
-        attachment_url: s.src_url,
-        attachment_name: s.file_name || s.title || null,
-        thumb_url: s.thumb_url || null,
-        duration_ms: s.duration_ms || null,
-      });
-    }
-    return mergeDrawerMedia(local, out);
-  }, [
-    activeThread?.id,
-    activeThreadDetails?.media_items,
-    activeMediaStoreMediaEntry?.items,
-    drawerSenderNameMap,
-    myProfile?.uid,
-  ]);
-
-  const drawerAllFileItems = useMemo(() => {
-    const local = activeThreadDetails?.file_items ?? [];
-    const srv = activeMediaStoreFilesEntry?.items ?? [];
-    const seen = new Set<string>();
-    const out: MessageDto[] = [];
-    for (const item of local) {
-      const k = item.msg_id || item.attachment_url || "";
-      if (k) seen.add(k);
-      out.push(item);
-    }
-    for (const s of srv) {
-      const msgKey = s.global_msg_id || s.id;
-      const k = msgKey || s.src_url || "";
-      if (!k || seen.has(k) || !s.src_url) continue;
-      seen.add(k);
-      const ownerId = (s.owner_id || "").trim();
-      out.push({
-        msg_id: msgKey || `srv-file-${s.ts}-${out.length}`,
-        cli_msg_id: s.client_msg_id || null,
-        thread_id: activeThread?.id ?? "",
-        sender_id: ownerId,
-        sender_name: ownerId ? drawerSenderNameMap.get(ownerId) || "" : "",
-        text: s.file_name || s.title || s.src_url,
-        msg_type: "share.file",
-        ts: s.ts,
-        is_outgoing: Boolean(ownerId && myProfile?.uid && ownerId === myProfile.uid),
-        is_recalled: false,
-        is_pinned: false,
-        quote: null,
-        reactions: [],
-        attachment_url: s.src_url,
-        attachment_name: s.file_name || s.title || null,
-      });
-    }
-    return out;
-  }, [
-    activeThread?.id,
-    activeThreadDetails?.file_items,
-    activeMediaStoreFilesEntry?.items,
-    drawerSenderNameMap,
-    myProfile?.uid,
-  ]);
-
-  const drawerAllLinkItems = useMemo(() => {
-    const local = activeThreadDetails?.link_items ?? [];
-    const srv = activeMediaStoreLinksEntry?.items ?? [];
-    const seen = new Set<string>();
-    const out: MessageDto[] = [];
-    for (const item of local) {
-      const k = item.msg_id || item.attachment_url || item.text || "";
-      if (k) seen.add(k);
-      out.push(item);
-    }
-    for (const s of srv) {
-      const msgKey = s.global_msg_id || s.id;
-      const k = msgKey || s.src_url || "";
-      if (!k || seen.has(k) || !s.src_url) continue;
-      seen.add(k);
-      const ownerId = (s.owner_id || "").trim();
-      out.push({
-        msg_id: msgKey || `srv-link-${s.ts}-${out.length}`,
-        cli_msg_id: s.client_msg_id || null,
-        thread_id: activeThread?.id ?? "",
-        sender_id: ownerId,
-        sender_name: ownerId ? drawerSenderNameMap.get(ownerId) || "" : "",
-        text: s.src_url,
-        msg_type: "chat.link",
-        ts: s.ts,
-        is_outgoing: Boolean(ownerId && myProfile?.uid && ownerId === myProfile.uid),
-        is_recalled: false,
-        is_pinned: false,
-        quote: null,
-        reactions: [],
-        attachment_url: s.src_url,
-        attachment_name: s.title || s.file_name || s.src_url,
-        thumb_url: s.thumb_url || null,
-      });
-    }
-    return out;
-  }, [
-    activeThread?.id,
-    activeThreadDetails?.link_items,
-    activeMediaStoreLinksEntry?.items,
-    drawerSenderNameMap,
-    myProfile?.uid,
-  ]);
+  const { drawerAllMediaItems, drawerAllFileItems, drawerAllLinkItems } = useDrawerItems({
+    threadId: activeThread?.id, accountId: myProfile?.uid, activeThreadDetails, drawerSenderNameMap,
+    activeMediaStoreMediaEntry, activeMediaStoreFilesEntry, activeMediaStoreLinksEntry,
+  });
 
   const drawerSenderOptions = useMemo(() => {
     const map = new Map<string, { id: string; name: string; count: number }>();
@@ -21401,17 +21148,7 @@ export default function App({
         activeMediaStoreLinksEntry={activeMediaStoreLinksEntry}
         currentMediaStoreEntry={currentMediaStoreEntry}
         handleLoadMoreMediaStore={handleLoadMoreMediaStore}
-        refreshDrawerMedia={() => {
-          if (!activeThread || activeThread.kind === "direct" || currentMediaStoreEntry?.loading) return;
-          const tid = activeThread.id;
-          setServerMediaStoreCache((prev) => {
-            const page = prev[tid]?.media;
-            return page
-              ? { ...prev, [tid]: { ...prev[tid], media: requestDrawerPage(page, null) } }
-              : prev;
-          });
-          setServerMediaStoreRefreshTick((n) => n + 1);
-        }}
+        refreshDrawerMedia={refreshDrawerMedia}
         setDrawerContextMenu={setDrawerContextMenu}
         jumpToActiveThreadMsg={jumpToActiveThreadMsg}
         handleOpenExternalUrl={handleOpenExternalUrl}
@@ -22132,15 +21869,7 @@ export default function App({
                   invalidateCachedMediaUrl(it.thumb_url);
                 }
               }
-              for (const threadTabs of Object.values(serverMediaStoreCacheRef.current)) {
-                for (const entry of Object.values(threadTabs)) {
-                  if (!entry) continue;
-                  for (const s of entry.items) {
-                    invalidateCachedMediaUrl(s.src_url);
-                    invalidateCachedMediaUrl(s.thumb_url);
-                  }
-                }
-              }
+              visitDrawerUrls(invalidateCachedMediaUrl);
               if (activeThread?.id) void refreshActiveThreadStorageUsage(activeThread.id);
             }}
           />
