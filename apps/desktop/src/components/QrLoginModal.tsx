@@ -1,3 +1,4 @@
+import { ProfileSwitcher } from "./ProfileSwitcher";
 import { useEffect, useRef, useState } from "react";
 import { Clock, Network, QrCode, RefreshCw } from "lucide-react";
 import { useI18n } from "../i18n";
@@ -151,6 +152,7 @@ export function QrLoginModal({
         )}
 
         <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+          <ProfileSwitcher login />
           <button
             type="button"
             disabled={refreshing}

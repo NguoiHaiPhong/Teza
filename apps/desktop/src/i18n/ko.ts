@@ -1,6 +1,19 @@
 import type { TranslationKey } from "./vi.ts";
 
 export const ko: Record<TranslationKey, string> = {
+  profilesTitle: "Zalo 계정",
+  profilesNew: "계정 추가",
+  profilesMain: "기본 프로필",
+  profilesCurrent: "사용 중",
+  profilesOffline: "로그인 필요",
+  profilesSaved: "세션 저장됨",
+  profilesSwitch: "계정 전환",
+  profilesForget: "프로필 제거",
+  profilesKeep: "목록에서만 제거하며 로컬 데이터는 유지됩니다.",
+  profilesReopen: "Teza가 다시 열립니다. 작업을 저장하세요. 현재 계정의 예약 전송은 일시 중지됩니다.",
+  profilesDemo: "계정 전환은 데스크톱 앱에서만 가능합니다.",
+  profilesPending: "Teza를 다시 여는 중…",
+  profilesByQr: "QR 스캔",
   close: "닫기",
   cancel: "취소",
   save: "저장",

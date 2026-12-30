@@ -1,3 +1,4 @@
+import { ProfileSwitcher } from "./ProfileSwitcher";
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -169,7 +170,7 @@ export function NavDrawer({
   useEffect(() => {
     if (!open || isLocked || tourShowcase) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isLocked) return;
+      if (isLocked || drawerRef.current?.querySelector("dialog[open]")) return;
       if (e.key === "Tab") {
         const root = drawerRef.current;
         if (!root) return;
@@ -743,6 +744,7 @@ export function NavDrawer({
 
           <div className="my-2 h-px" style={{ background: "var(--border-subtle)" }} />
 
+          {!isLocked && <ProfileSwitcher />}
           {!confirmLogout ? (
             <button
               type="button"

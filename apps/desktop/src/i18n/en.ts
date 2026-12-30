@@ -1,6 +1,19 @@
 import type { TranslationKey } from "./vi.ts";
 
 export const en: Record<TranslationKey, string> = {
+  profilesTitle: "Zalo accounts",
+  profilesNew: "Add account",
+  profilesMain: "Main profile",
+  profilesCurrent: "Current",
+  profilesOffline: "Sign in",
+  profilesSaved: "Session saved",
+  profilesSwitch: "Switch accounts",
+  profilesForget: "Remove profile",
+  profilesKeep: "Remove from the list and keep local data.",
+  profilesReopen: "Teza will reopen. Save your work. Scheduled sends for this account will pause.",
+  profilesDemo: "Account switching is available in the desktop app.",
+  profilesPending: "Reopening Teza…",
+  profilesByQr: "Scan QR",
   close: "Close",
   cancel: "Cancel",
   save: "Save",
