@@ -1,5 +1,4 @@
 import { Suspense } from "react";
-import { setTypingEnabled } from "./utils/typingPrefs.ts";
 import {
   AlertCircle, ArrowLeft, AtSign, Blocks, ChevronDown, ChevronUp, Cloud, Copy, Download,
   ExternalLink, EyeOff, Forward, Info, Languages, Loader2, Lock, MessageSquare, Pencil, Phone, Pin,
@@ -10,12 +9,9 @@ import { bridge, isTauri } from "./bridge";
 import { createMemeAttachment } from "./utils/memeDraft";
 import { invalidateCachedMediaUrl, normalizeMediaRequestUrl } from "./utils/mediaCache";
 import { formatTtlLabel } from "./utils/ttl";
-import { playMessageSound } from "./utils/notify";
-import { ttsPlayer } from "./utils/ttsPlayer";
 import { TtsSpeakingPill } from "./components/TtsSpeakingPill";
 import { isExplicitPointerClick, isPrimaryMouseDown } from "./components/notifyPopupInteraction";
 import { formatTranslateProviderLabel } from "./utils/translateBatch";
-import { formatNotificationContent } from "./utils/notifyPrefs";
 import { bumpThreadList, formatThreadTime, upsertMsg } from "./utils/threadState";
 import { isImeComposingEvent, matchesSearchQuery } from "./utils/searchNormalize";
 import { formatDisplayNameWithOriginal, formatOnlinePresence } from "./utils/contactsHelpers";
@@ -35,7 +31,6 @@ import { QrLoginModal } from "./components/QrLoginModal";
 import { ThreadAvatar } from "./components/ThreadAvatar";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { FloatingDatePill } from "./components/FloatingDatePill";
-import { HiddenChatPinModal } from "./components/HiddenChatPinModal";
 import { VirtualizedTimelineRows } from "./components/VirtualizedTimelineRows";
 import { collectRecallableMessages } from "./utils/dragMessageSelect";
 import { resolveStickyBottomOnScroll } from "./utils/virtualTimeline";
@@ -43,28 +38,30 @@ import { DEFAULT_PASSCODE_CONFIG, verifyPasscode } from "./utils/passcode";
 import { MAX_STAGED_ATTACHMENTS } from "./utils/outboxState";
 import { formatCornerBadgeCount } from "./utils/chatNavigation";
 import { collectDownloadableBatchItems } from "./utils/batchSelect";
-import type { FolderFilter, MediaHubItemDto, MessageDto, PendingAttachment } from "./types";
+import type { FolderFilter, MediaHubItemDto, PendingAttachment } from "./types";
 import { TezaPresenceProvider } from "./contexts/TezaPresenceContext";
 import { DirectHistoryRestoreBanner } from "./components/DirectHistoryRestoreBanner";
 import { getBirthdayScheduleTimestamp } from "./utils/birthdays";
-import { markWhatsNewSeen } from "./utils/releaseNotes";
 import { shouldCloseMiniAppSessionOnThreadChange } from "./utils/miniAppBridge";
 import { formatTezaAppPreview } from "./utils/tezaAppMessage";
 import {
-  AddGroupMembersModal, AiChatPanel, CreateGroupModal, CreatePollModal, JoinGroupByLinkModal,
-  CreateReminderModal, SendContactCardModal, SendBankAccountModal, LanShareModal, QuickVietQrModal,
-  DownloadOverlay, FindUserModal, FolderEditorModal, ForwardModal, FriendRequestsModal, ContactsView,
-  IncomingCallModal, MediaLightbox, MediaHubModal, PhoneSyncModal, MediaVideoPip, NavDrawer,
-  QuickMessagesModal, QuickSearchModal, ReplyThreadPanel, ScheduledMessagesModal,
-  ScreenshotEditorModal, SettingsModal, StickerStoreModal, LocalHistoryBackupModal,
-  TranslateSettingsModal, AiTranslateSetupModal, MemeStudioModal, AiComposeModal, UpdateModal,
-  WhatsNewModal, FeatureGuideModal, GuidedTourOverlay, UserProfileModal, VideoCallOverlay,
-  CallCaptionsOverlay, MiniAppSidePanel, MiniAppPermissionModal, MiniAppPostSummaryModal,
-  MiniAppQuickBuilderModal, WebAppHub, WebAppWorkspace,
+  AddGroupMembersModal, AiChatPanel, CreatePollModal, JoinGroupByLinkModal, CreateReminderModal,
+  SendContactCardModal, SendBankAccountModal, LanShareModal, QuickVietQrModal, DownloadOverlay,
+  ForwardModal, ContactsView, IncomingCallModal, MediaLightbox, MediaHubModal, PhoneSyncModal,
+  MediaVideoPip, NavDrawer, QuickMessagesModal, QuickSearchModal, ReplyThreadPanel,
+  ScreenshotEditorModal, StickerStoreModal, MemeStudioModal, AiComposeModal, FeatureGuideModal,
+  GuidedTourOverlay, UserProfileModal, VideoCallOverlay, CallCaptionsOverlay, MiniAppSidePanel,
+  MiniAppPermissionModal, MiniAppPostSummaryModal, MiniAppQuickBuilderModal, WebAppHub,
+  WebAppWorkspace,
 } from "./app/shell/lazyWindows";
 import type { MemeStudioSession } from "./app/media/memeSession";
 import { renderFolderIcon } from "./app/sidebar/folders";
 import { TRANSLATE_LANG_OPTIONS } from "./app/translation/languages";
+import { PeopleDialogs } from "./app/contacts/PeopleDialogs";
+import { SettingsDialog } from "./app/settings/SettingsDialog";
+import { MaintenanceDialogs } from "./app/updates/MaintenanceDialogs";
+import { LanguageDialogs } from "./app/translation/LanguageDialogs";
+import { ScheduleDialogs } from "./app/schedule/ScheduleDialogs";
 import { useEnvironment } from "./app/shell/useEnvironment";
 import { useAccount } from "./app/session/useAccount";
 import { useFeedback } from "./app/shell/useFeedback";
@@ -254,8 +251,7 @@ export default function App({
 }: AppProps = {}) {
   const environment = useEnvironment({ popoutThreadId });
   const {
-    isPopoutMode, popoutAlwaysOnTop, lang, t, translateCode, cycleTheme, setFollowSystem, setTheme,
-    systemTheme, theme, tRef,
+    isPopoutMode, popoutAlwaysOnTop, lang, t, translateCode, cycleTheme, theme, tRef,
   } = environment;
   const account = useAccount({ environment });
   const {
@@ -268,16 +264,15 @@ export default function App({
   const {
     folder, setFolder, folderUnreadOnly, setFolderUnreadOnly, setUnreadFilterPreservedId,
     deleteForEveryoneTarget, setDeleteForEveryoneTarget, customFolders, setCustomFolders,
-    folderModalOpen, setFolderModalOpen, editingFolder, setEditingFolder, folderMenu, setFolderMenu,
-    categoryDropdownOpen, setCategoryDropdownOpen, lastBuiltInFolderRef, folderMenuConfirmDelete,
-    setFolderMenuConfirmDelete, hiddenBuiltInFolders, railDisplayMode, setRailDisplayMode,
-    folderMenuRef,
+    setFolderModalOpen, setEditingFolder, folderMenu, setFolderMenu, categoryDropdownOpen,
+    setCategoryDropdownOpen, lastBuiltInFolderRef, folderMenuConfirmDelete,
+    setFolderMenuConfirmDelete, hiddenBuiltInFolders, railDisplayMode, folderMenuRef,
   } = foldersState;
   const lockState = useLockState({ environment, account });
   const {
-    hasHiddenPin, hiddenPinSearchMatched, setHiddenListUnlocked, hiddenPinModal, setHiddenPinModal,
-    passcodeCfg, isLocked, setIsLocked, focusPasscodeSettings, setFocusPasscodeSettings,
-    passcodeUnlockedSessionRef, effectiveLockedRef, lastActivityAtRef, effectiveLocked,
+    hasHiddenPin, hiddenPinSearchMatched, setHiddenListUnlocked, setHiddenPinModal, passcodeCfg,
+    isLocked, setIsLocked, passcodeUnlockedSessionRef, effectiveLockedRef, lastActivityAtRef,
+    effectiveLocked,
   } = lockState;
   const inbox = useInbox({ environment, popoutThreadId, popoutTitleHint });
   const {
@@ -310,8 +305,7 @@ export default function App({
   const viewer = useViewer();
   const {
     lightboxState, setLightboxState, floatingMediaVideo, setFloatingMediaVideo, mediaHubOpen,
-    setMediaHubOpen, mediaHubInitialThreadId, setMediaHubInitialThreadId, standaloneMediaViewer,
-    handleStandaloneMediaViewerChange,
+    setMediaHubOpen, mediaHubInitialThreadId, setMediaHubInitialThreadId,
   } = viewer;
   const details = useDetails({ account, inbox });
   const {
@@ -332,29 +326,27 @@ export default function App({
   const backupState = useBackupState({ account, lockState });
   const {
     phoneSyncModalOpen, setPhoneSyncModalOpen, phoneSyncPostLoginBanner, setPhoneSyncPostLoginBanner,
-    setDismissedRestoreBannerIds, gdriveRestoreBusy, localBackupModalState, setLocalBackupModalState,
-    phoneRelinkProgress, phoneSyncPillDismissedKey, phoneSyncSawActive, phoneSyncStatus,
-    setPhoneSyncPillDismissedKey, setPhoneSyncStatus,
+    setDismissedRestoreBannerIds, gdriveRestoreBusy, setLocalBackupModalState, phoneRelinkProgress,
+    phoneSyncPillDismissedKey, phoneSyncSawActive, phoneSyncStatus, setPhoneSyncPillDismissedKey,
+    setPhoneSyncStatus,
   } = backupState;
   const people = usePeople();
   const {
     aliasEditing, setAliasEditing, aliasDraft, setAliasDraft, aliasSaving, aliasModalTarget,
     setAliasModalTarget, groupRenameModalSaving, groupRenameModalTarget, setGroupRenameModalTarget,
-    profileUid, setProfileUid, profileInitial, setProfileInitial, findUserOpen, setFindUserOpen,
-    findUserInitialPhone, setFindUserInitialPhone, friendRequestsOpen, setFriendRequestsOpen,
-    pendingFriendRequestsCount, setPendingFriendRequestsCount, pendingGroupInvitesCount,
-    setPendingGroupInvitesCount, contactsOpen, setContactsOpen, presenceTickNow,
-    setShowBirthdayReminders, showBirthdayReminders, pendingFriendRequestsCountRef,
+    profileUid, setProfileUid, profileInitial, setProfileInitial, setFindUserOpen,
+    setFindUserInitialPhone, setFriendRequestsOpen, pendingFriendRequestsCount,
+    pendingGroupInvitesCount, setPendingGroupInvitesCount, contactsOpen, setContactsOpen,
+    presenceTickNow, showBirthdayReminders,
   } = people;
   const membership = useMembership();
   const {
     leaveGroupTarget, setLeaveGroupTarget, leaveGroupSilent, setLeaveGroupSilent, leaveGroupBusy,
     leaveGroupError, setLeaveGroupError, deleteThreadTarget, setDeleteThreadTarget, deleteThreadBusy,
     deleteThreadError, setDeleteThreadError, kickTarget, setKickTarget, kickBusy, kickError,
-    setKickError, kickBlockRejoin, setKickBlockRejoin, deputyBusyUid, createGroupOpen,
-    setCreateGroupOpen, joinGroupLinkOpen, setJoinGroupLinkOpen, joinGroupInitialLink,
-    setJoinGroupInitialLink, boardRefreshTick, setBoardRefreshTick, addMembersOpen,
-    setAddMembersOpen, groupSendLockedRef,
+    setKickError, kickBlockRejoin, setKickBlockRejoin, deputyBusyUid, setCreateGroupOpen,
+    joinGroupLinkOpen, setJoinGroupLinkOpen, joinGroupInitialLink, setJoinGroupInitialLink,
+    boardRefreshTick, setBoardRefreshTick, addMembersOpen, setAddMembersOpen, groupSendLockedRef,
   } = membership;
   const shareDialogs = useShareDialogs();
   const {
@@ -367,10 +359,8 @@ export default function App({
   } = shareDialogs;
   const scheduleState = useScheduleState();
   const {
-    scheduledInitialSendAtTs, setScheduledInitialSendAtTs, scheduledInitialPromptContext,
-    setScheduledInitialPromptContext, schedules, schedulesLoading, scheduledModalOpen,
-    setScheduledModalOpen, scheduledInitialThreadId, setScheduledInitialThreadId,
-    scheduleAlertNotice,
+    setScheduledInitialSendAtTs, setScheduledInitialPromptContext, setScheduledModalOpen,
+    setScheduledInitialThreadId, scheduleAlertNotice,
   } = scheduleState;
   const editors = useEditors({ account });
   const {
@@ -408,22 +398,19 @@ export default function App({
   } = viewport;
   const preferences = usePreferences();
   const {
-    fontSize, setFontSize, density, setDensity, setSettingsOpen, settingsOpen, setSettingsInitialTab,
-    settingsInitialTab, blockedStickersCfg, recalledDisplayMode, sendOnEnter, setSendOnEnter,
-    setStickerSuggestEnabled, stickerSuggestEnabled, closeToTray, setCloseToTray, ttsConfigRef,
+    setSettingsOpen, settingsOpen, setSettingsInitialTab, blockedStickersCfg, recalledDisplayMode,
+    sendOnEnter, stickerSuggestEnabled,
   } = preferences;
   const tourState = useTourState();
   const { featureGuideOpen, setFeatureGuideOpen, activeTour, completedTourScenes } = tourState;
   const assistant = useAssistant();
   const {
-    aiConfig, setAiConfig, aiChatOpen, setAiChatOpen, showTezaAiCard, aiMessages, aiSessions,
-    activeAiSessionId, aiIsStreaming, aiError, setAiError, pendingAiApprovals, aiEmergencyStopping,
-    aiDraftBySession, setAiDraftBySession, aiUnreadCompletedCount, aiConfigRef,
+    aiConfig, aiChatOpen, setAiChatOpen, showTezaAiCard, aiMessages, aiSessions, activeAiSessionId,
+    aiIsStreaming, aiError, setAiError, pendingAiApprovals, aiEmergencyStopping, aiDraftBySession,
+    setAiDraftBySession, aiUnreadCompletedCount,
   } = assistant;
   const toasts = useToasts();
-  const {
-    notifyPrefs, setNotifyPrefs, inAppNotifyToasts, inAppToastHovered, testNotifySampleSeqRef,
-  } = toasts;
+  const { notifyPrefs, setNotifyPrefs, inAppNotifyToasts, inAppToastHovered } = toasts;
   const shortcuts = useShortcuts();
   const {
     quickMessages, setQuickMessages, quickMessagesLoading, quickMessagesModalOpen,
@@ -456,15 +443,10 @@ export default function App({
   const buzz = useBuzz();
   const { buzzShaking, buzzToast, buzzToastHovered, setBuzzToastHovered } = buzz;
   const peerState = usePeerState();
-  const { shareTezaPresence } = peerState;
   const versionState = useVersionState();
-  const {
-    appVersion, setUpdateModalOpen, updateModalOpen, setWhatsNewEntry, whatsNewEntry,
-    availableUpdate, checkingUpdate, updateError, lastUpdateCheckAt, updateInstalling,
-    updateInstallProgress, updateInstallError, updateInstallingRef, updateCheckFailuresRef,
-  } = versionState;
+  const { appVersion, setUpdateModalOpen, availableUpdate } = versionState;
   const relayState = useRelayState();
-  const { relayCfg, focusRelaySettings, setFocusRelaySettings } = relayState;
+  const { relayCfg, setFocusRelaySettings } = relayState;
   const callStateModel = useCallState();
   const {
     callState, callTelemetry, callActionBusy, callMuteBusy, callCameraBusy, callHangupBusy,
@@ -476,11 +458,10 @@ export default function App({
   } = callStateModel;
   const languageTools = useLanguageTools({ account, feedback, inbox, assistant, relayState });
   const {
-    activeThreadLang, aiTranslateSetupOpen, applyTranslationConfig, clearTranslationCache,
-    draftTranslateResumeSeq, handleAiTranslateSetupReady, handleOpenDraftAiTranslateSetup,
-    handleToggleThreadTranslate, handleTranslateSingle, pendingTranslateActionRef,
-    setAiTranslateSetupOpen, setThreadAutoTranslate, setTranslateModalOpen, setTranslationsByMsg,
-    threadTranslating, translateBatchMessages, translateCfg, translateModalOpen, translationsByMsg,
+    activeThreadLang, aiTranslateSetupOpen, draftTranslateResumeSeq, handleOpenDraftAiTranslateSetup,
+    handleToggleThreadTranslate, handleTranslateSingle, setThreadAutoTranslate,
+    setTranslateModalOpen, setTranslationsByMsg, threadTranslating, translateBatchMessages,
+    translateCfg, translateModalOpen, translationsByMsg,
   } = languageTools;
   const devices = useDevices({ feedback });
   const {
@@ -518,20 +499,18 @@ export default function App({
   const folderSelection = useFolderSelection({ foldersState, sidebarState });
   const { prevFolderKeyRef } = folderSelection;
   const typing = useTyping({ inbox, draftStorage });
-  const { sendTyping, showTyping } = typing;
+  const { sendTyping } = typing;
   const editDraft = useEditDraft({ drafts, draftStorage });
   const { setDraftForThread } = editDraft;
   const relayPreferences = useRelayPreferences({ relayState });
-  const { applyRelaySummary } = relayPreferences;
   const appUpdates = useAppUpdates({ environment, versionState });
   const {
-    checkForUpdates, handleStartAppUpdateInstall, availableUpdateVersion, availableUpdateTag,
-    showUpdateBanner, handleDismissUpdateBanner,
+    availableUpdateVersion, availableUpdateTag, showUpdateBanner, handleDismissUpdateBanner,
   } = appUpdates;
   const buzzCooldown = useBuzzCooldown({ inbox, buzz });
   const { buzzCooldownSec } = buzzCooldown;
   const tezaPeers = useTezaPeers({ account, inbox, peerState });
-  const { getTezaPeerStatus, handleToggleShareTezaPresence } = tezaPeers;
+  const { getTezaPeerStatus } = tezaPeers;
   const keyboardShortcuts = useKeyboardShortcuts({
     environment, account, foldersState, lockState, inbox, sidebarState, replies, details, people,
     captureState, pins, layoutState, preferences, tourState, assistant, webWindows, messageQuery,
@@ -546,8 +525,7 @@ export default function App({
   } = alerts;
   const toastStack = useToastStack({ lockState, toasts });
   const {
-    enqueueInAppNotifyToast, dismissInAppNotifyToast, dismissInAppNotifyThread,
-    handleInAppNotifyHoverChange,
+    dismissInAppNotifyToast, dismissInAppNotifyThread, handleInAppNotifyHoverChange,
   } = toastStack;
   const videoPipeline = useVideoPipeline({ environment, feedback, lockState, callState: callStateModel, devices, alerts });
   const { handleRemoteCanvasChange, handleReconnectCallAudio } = videoPipeline;
@@ -575,11 +553,11 @@ export default function App({
 });
   const { resetSessionUi } = resetSession;
   const scheduledItems = useScheduledItems({ scheduleState });
-  const { pendingSchedulesCount, attentionScheduleCount, refreshSchedules } = scheduledItems;
+  const { pendingSchedulesCount, attentionScheduleCount } = scheduledItems;
   const assistantNavigation = useAssistantNavigation({ replies, details, people, layoutState, assistant, responsiveLayout });
   const {
-    handleToggleShowTezaAiCard, handleOpenAiChat, handleOpenContacts, handleAiInstallZeroClaw,
-    handleAiListModels, handleAiQuickSwitchConfig, handleAntigravityLogin, handleInstallAntigravity,
+    handleOpenAiChat, handleOpenContacts, handleAiInstallZeroClaw, handleAiListModels,
+    handleAiQuickSwitchConfig, handleAntigravityLogin, handleInstallAntigravity,
     handleProbeAntigravity, handleSubscribeAntigravityProgress, handleSubscribeZeroClawProgress,
   } = assistantNavigation;
   const sendPrompt = useSendPrompt({ environment, lockState, preferences, assistant, webWindows, assistantNavigation });
@@ -650,7 +628,6 @@ export default function App({
 });
   const { handleRestoreHistoryFromGoogleDrive } = restoreCloud;
   const desktopPopup = useDesktopPopup({ lockState, toasts, webWindows, toastStack });
-  const { triggerNotifyPopup } = desktopPopup;
   useSessionEvents({
     environment, account, lockState, inbox, outbox, details, editors, assistant, toasts, webWindows,
     buzz, toastStack, signIn, resetSession, assistantTasks, threadSync, directorySync,
@@ -739,9 +716,7 @@ export default function App({
     handleJumpToNextUnreadMention,
   } = dateNavigation;
   const folderActions = useFolderActions({ foldersState, inbox, sidebarState });
-  const {
-    archivedThreads, archivedUnread, visibleBuiltInFolders, handleToggleBuiltInFolder,
-  } = folderActions;
+  const { archivedThreads, archivedUnread, visibleBuiltInFolders } = folderActions;
   const passcodeActions = usePasscodeActions({ environment, lockState, preferences, relayState });
   const { handleUpdatePasscode, handleLockAppOrSetup } = passcodeActions;
   const webAppSelection = useWebAppSelection({ webWindows, miniSessions });
@@ -830,8 +805,7 @@ export default function App({
 });
   const {
     handleToggleHidden, handleRequestHideThread, handleRequestOpenHiddenThread,
-    handleLockHiddenChatsAgain, handleSubmitSetupHiddenPin, handleSubmitChangeHiddenPin,
-    handleSubmitUnlockHiddenPin, handleResetHiddenPin,
+    handleLockHiddenChatsAgain,
   } = hiddenChats;
   const threadActions = useThreadActions({
     environment, account, feedback, foldersState, lockState, inbox, details, layoutState, viewport,
@@ -887,13 +861,9 @@ export default function App({
   const {
     handleRecallMessage, handleDeleteLocalMessage, handleDeleteForEveryone,
     handleConfirmDeleteForEveryone, handleTogglePinMessage, handleBlockSticker, handleUnblockSticker,
-    handleBlockedStickerModeChange, handleClearBlockedStickers,
   } = messageActions;
   const directChat = useDirectChat({ feedback, inbox, people, layoutState, responsiveLayout, openThread });
-  const {
-    openDirectChatThread, handleStartChatFromProfile, handleStartChatFromFriendRequest,
-    handleOpenContactCardChat,
-  } = directChat;
+  const { openDirectChatThread, handleStartChatFromProfile, handleOpenContactCardChat } = directChat;
   const stickers = useStickers({ feedback, inbox, replies, viewport, readReceipts });
   const { handleSendSticker, handleSendThreadSticker } = stickers;
   const selection = useSelection({ environment, feedback, inbox, actionsState, selectionShortcuts, alerts });
@@ -984,16 +954,13 @@ export default function App({
     handleCaptureScreen, handleCaptureScreenRegion, handleEditPendingImage,
   } = screenshotActions;
   const groupCreation = useGroupCreation({ environment, account, inbox, people, layoutState, responsiveLayout, openThread, threadFilters });
-  const {
-    handleOpenMutualGroup, createGroupCandidates, createGroupLabels, groupAdminLabels,
-  } = groupCreation;
+  const { handleOpenMutualGroup, groupAdminLabels } = groupCreation;
   const groupAdministration = useGroupAdministration({
     environment, inbox, details, people, membership, layoutState, responsiveLayout, alerts,
     threadSync, openThread,
 });
   const {
-    handleGroupCreated, handleToggleGroupDeputy, handleRenameGroup, handleSaveGroupNameModal,
-    handleChangeGroupAvatar,
+    handleToggleGroupDeputy, handleRenameGroup, handleSaveGroupNameModal, handleChangeGroupAvatar,
   } = groupAdministration;
   const groupSettings = useGroupSettings({ environment, inbox, details, membership, captureState, alerts, groupExit, screenshotActions });
   const {
@@ -1043,525 +1010,42 @@ export default function App({
 
   const utilityModals = (
     <>
-      {findUserOpen && (
-        <Suspense fallback={null}>
-          <FindUserModal
-            open={findUserOpen}
-            isLocked={effectiveLocked}
-            initialPhone={findUserInitialPhone}
-            threads={threads}
-            onClose={() => {
-              setFindUserOpen(false);
-              setFindUserInitialPhone("");
-            }}
-            onOpenProfile={(profile) => {
-              setProfileInitial(profile);
-              setProfileUid(profile.uid);
-            }}
-            onStartChat={handleStartChatFromProfile}
-            onSelectThread={(thread) => {
-              selectAndRevealThread(thread.id);
-              if (layout.mode === "single") setMobilePane("chat");
-            }}
-            onRequestUnlockHiddenThread={handleRequestOpenHiddenThread}
-            onRelationshipChanged={handleRelationshipChanged}
-          />
-        </Suspense>
-      )}
+      <PeopleDialogs
+        environment={environment} account={account} foldersState={foldersState} lockState={lockState}
+        inbox={inbox} people={people} membership={membership} layoutState={layoutState}
+        responsiveLayout={responsiveLayout} threadSync={threadSync} directorySync={directorySync}
+        openThread={openThread} threadFilters={threadFilters} hiddenChats={hiddenChats}
+        directChat={directChat} groupCreation={groupCreation} groupAdministration={groupAdministration}
+      />
 
-      {authed && friendRequestsOpen && (
-        <Suspense fallback={null}>
-          <FriendRequestsModal
-            open={friendRequestsOpen}
-            isLocked={effectiveLocked}
-            onClose={() => setFriendRequestsOpen(false)}
-            onOpenProfile={(uid) => {
-              setProfileInitial(null);
-              setProfileUid(uid);
-            }}
-            onStartChat={handleStartChatFromFriendRequest}
-            onChanged={(receivedCount) => {
-              const prevCount = pendingFriendRequestsCountRef.current;
-              setPendingFriendRequestsCount(receivedCount);
-              if (receivedCount < prevCount) {
-                void refreshThreadsSilently();
-              }
-            }}
-          />
-        </Suspense>
-      )}
+      <SettingsDialog
+        environment={environment} account={account} feedback={feedback} foldersState={foldersState}
+        lockState={lockState} inbox={inbox} viewer={viewer} backupState={backupState} people={people}
+        preferences={preferences} assistant={assistant} toasts={toasts} shortcuts={shortcuts}
+        webWindows={webWindows} peerState={peerState} versionState={versionState} relayState={relayState}
+        languageTools={languageTools} devices={devices} preferenceSync={preferenceSync} typing={typing}
+        relayPreferences={relayPreferences} appUpdates={appUpdates} tezaPeers={tezaPeers}
+        toastStack={toastStack} signIn={signIn} resetSession={resetSession}
+        assistantNavigation={assistantNavigation} assistantTasks={assistantTasks}
+        desktopPopup={desktopPopup} threadFilters={threadFilters} folderActions={folderActions}
+        passcodeActions={passcodeActions} webAppActions={webAppActions} hiddenChats={hiddenChats}
+        messageActions={messageActions}
+      />
 
-      {authed && createGroupOpen && (
-        <Suspense fallback={null}>
-          <CreateGroupModal
-            open={createGroupOpen}
-            isLocked={effectiveLocked}
-            myUid={myProfile?.uid}
-            candidates={createGroupCandidates}
-            defaultCountryCode={lang === "ko" ? "82" : "84"}
-            onFindUserByPhone={(phone, countryCode) => bridge.findUserByPhone(phone, countryCode)}
-            onCreateGroup={(payload) => bridge.groupCreate(payload)}
-            onCreated={handleGroupCreated}
-            onClose={() => setCreateGroupOpen(false)}
-            labels={createGroupLabels}
-          />
-        </Suspense>
-      )}
+      <MaintenanceDialogs
+        lockState={lockState} inbox={inbox} backupState={backupState} versionState={versionState}
+        appUpdates={appUpdates}
+      />
 
-      {folderModalOpen && (
-        <Suspense fallback={null}>
-          <FolderEditorModal
-            open={folderModalOpen}
-            isLocked={effectiveLocked}
-            folders={customFolders}
-            threads={nonHiddenThreads}
-            initialEditingFolder={editingFolder}
-            onClose={() => {
-              setFolderModalOpen(false);
-              setEditingFolder(null);
-            }}
-            onSaveFolder={async (targetFolder) => {
-              const updated = await bridge.saveChatFolder(targetFolder);
-              setCustomFolders(updated);
-            }}
-            onDeleteFolder={async (folderId) => {
-              const updated = await bridge.deleteChatFolder(folderId);
-              setCustomFolders(updated);
-              if (folder === `custom:${folderId}`) {
-                setFolder("priority");
-              }
-            }}
-            onReorderFolders={async (orderedIds) => {
-              const updated = await bridge.reorderChatFolders(orderedIds);
-              setCustomFolders(updated);
-            }}
-            onSyncRemoteLabels={async () => {
-              const updated = await bridge.syncRemoteLabelFolders();
-              setCustomFolders(updated);
-              return updated.filter((f) => Boolean(f.remote_label_id)).length;
-            }}
-          />
-        </Suspense>
-      )}
+      <LanguageDialogs
+        lockState={lockState} preferences={preferences} assistant={assistant} relayState={relayState}
+        languageTools={languageTools} assistantNavigation={assistantNavigation}
+      />
 
-      {settingsOpen && (
-        <Suspense fallback={null}>
-          <SettingsModal
-            open={settingsOpen}
-            authed={authed}
-            isLocked={effectiveLocked}
-            initialTab={settingsInitialTab}
-            myProfile={myProfile}
-            connStatus={connStatus}
-            initialPhoneSyncStatus={phoneSyncStatus}
-            initialPhoneRelinkProgress={phoneRelinkProgress}
-            onOpenMyProfile={() => {
-              if (myProfile?.uid) setProfileUid(myProfile.uid);
-            }}
-            onLogout={() => {
-              void bridge
-                .logout()
-                .then(() => {
-                  setAuthed(false);
-                  resetSessionUi();
-                  void refreshQr();
-                })
-                .catch(showError);
-            }}
-            theme={theme}
-            systemTheme={systemTheme}
-            onFollowSystemChange={setFollowSystem}
-            onThemeChange={setTheme}
-            fontSize={fontSize}
-            onFontSizeChange={setFontSize}
-            density={density}
-            onDensityChange={setDensity}
-            standaloneMediaViewer={standaloneMediaViewer}
-            onStandaloneMediaViewerChange={handleStandaloneMediaViewerChange}
-            showBirthdayReminders={showBirthdayReminders}
-            onShowBirthdayRemindersChange={(next) => {
-              setShowBirthdayReminders(next);
-              try {
-                localStorage.setItem("teza.showBirthdayReminders", next ? "1" : "0");
-              } catch {
-              }
-            }}
-            sendOnEnter={sendOnEnter}
-            onSendOnEnterChange={setSendOnEnter}
-            stickerSuggestEnabled={stickerSuggestEnabled}
-            onStickerSuggestEnabledChange={setStickerSuggestEnabled}
-            notifyPrefs={notifyPrefs}
-            onNotifyPrefsChange={setNotifyPrefs}
-            onTestSound={() => playMessageSound(true)}
-            onTestNotification={() => {
-              const candidates = nonHiddenThreads.filter((th) => th.kind !== "cloud");
-              const pool = candidates.length > 0 ? candidates : nonHiddenThreads;
-              const idx = testNotifySampleSeqRef.current;
-              testNotifySampleSeqRef.current += 1;
-              const sampleThread = pool.length > 0 ? pool[idx % pool.length] : undefined;
-              const syntheticSlot = (idx % Math.max(1, notifyPrefs.maxVisible)) + 1;
-              const fallbackThreadId = sampleThread?.id || `preview-thread-${syntheticSlot}`;
-              const fallbackTitle = sampleThread?.title || `Teza #${syntheticSlot}`;
-              const sampleMsg: MessageDto = {
-                msg_id: `preview-${Date.now()}-${idx}`,
-                thread_id: fallbackThreadId,
-                sender_id: fallbackThreadId,
-                sender_name: sampleThread?.kind === "group" ? "" : fallbackTitle,
-                text: t("notifySampleText"),
-                msg_type: "chat.text",
-                ts: Date.now(),
-                is_outgoing: false,
-                is_recalled: false,
-                is_pinned: false,
-                quote: null,
-                reactions: [],
-                attachment_url: null,
-                attachment_name: null,
-              };
-              const { title, body } = formatNotificationContent({
-                msg: sampleMsg,
-                thread: sampleThread,
-                previewMode: notifyPrefs.previewMode,
-              });
-              triggerNotifyPopup(
-                {
-                  thread_id: sampleMsg.thread_id,
-                  title,
-                  body,
-                  avatar: sampleThread?.avatar || "",
-                  theme,
-                  position: notifyPrefs.position,
-                  duration_ms: notifyPrefs.durationSec * 1000,
-                  msg_id: sampleMsg.msg_id,
-                },
-                { forceDesktopPopup: true },
-              );
-            }}
-            onTestInAppNotification={() => {
-              const candidates = nonHiddenThreads.filter(
-                (th) => th.kind !== "cloud" && th.id !== selectedId,
-              );
-              const pool = candidates.length > 0 ? candidates : nonHiddenThreads;
-              const idx = testNotifySampleSeqRef.current;
-              testNotifySampleSeqRef.current += 1;
-              const sampleThread = pool.length > 0 ? pool[idx % pool.length] : undefined;
-              const syntheticSlot = (idx % Math.max(1, notifyPrefs.maxVisible)) + 1;
-              const fallbackThreadId = sampleThread?.id || `preview-inapp-${syntheticSlot}`;
-              const fallbackTitle = sampleThread?.title || `Teza #${syntheticSlot}`;
-              const sampleMsg: MessageDto = {
-                msg_id: `preview-inapp-${Date.now()}-${idx}`,
-                thread_id: fallbackThreadId,
-                sender_id: fallbackThreadId,
-                sender_name: sampleThread?.kind === "group" ? "" : fallbackTitle,
-                text: t("notifySampleText"),
-                msg_type: "chat.text",
-                ts: Date.now(),
-                is_outgoing: false,
-                is_recalled: false,
-                is_pinned: false,
-                quote: null,
-                reactions: [],
-                attachment_url: null,
-                attachment_name: null,
-              };
-              const { title, body } = formatNotificationContent({
-                msg: sampleMsg,
-                thread: sampleThread,
-                previewMode: notifyPrefs.previewMode,
-              });
-              enqueueInAppNotifyToast({
-                thread_id: sampleMsg.thread_id,
-                title,
-                body,
-                avatar: sampleThread?.avatar || "",
-                theme,
-                position: notifyPrefs.position,
-                duration_ms: notifyPrefs.durationSec * 1000,
-                msg_id: sampleMsg.msg_id,
-              });
-            }}
-            closeToTray={closeToTray}
-            onCloseToTrayChange={setCloseToTray}
-            customFoldersCount={customFolders.length}
-            customFolders={customFolders}
-            onTtsConfigChange={(cfg) => {
-              ttsConfigRef.current = cfg;
-              ttsPlayer.setCachedConfig(cfg);
-            }}
-            hiddenBuiltInFolders={hiddenBuiltInFolders}
-            onToggleBuiltInFolder={handleToggleBuiltInFolder}
-            railDisplayMode={railDisplayMode}
-            onRailDisplayModeChange={(mode) => {
-              setRailDisplayMode(mode);
-              localStorage.setItem("teza.railDisplayMode", mode);
-            }}
-            onOpenFoldersModal={() => {
-              setEditingFolder(null);
-              setFolderModalOpen(true);
-            }}
-            quickMessagesCount={quickMessages.length}
-            onOpenQuickMessages={() => setQuickMessagesModalOpen(true)}
-            webAppsCfg={webAppsCfg}
-            onWebAppsCfgChange={handleWebAppsCfgChange}
-            onOpenWebApp={handleActivateWebApp}
-            passcodeCfg={passcodeCfg}
-            onUpdatePasscode={handleUpdatePasscode}
-            onLockNow={() => {
-              if (passcodeCfg.enabled) setIsLocked(true);
-            }}
-            hasHiddenPin={hasHiddenPin}
-            hiddenThreadsCount={hiddenThreads.length}
-            onOpenHiddenChats={() => {
-              if (hasHiddenPin) {
-                setHiddenPinModal({ mode: "unlock", targetThread: null });
-              } else {
-                setHiddenListUnlocked(true);
-              }
-            }}
-            onOpenSetupHiddenPin={() => setHiddenPinModal({ mode: "setup", targetThread: null })}
-            onOpenChangeHiddenPin={() => setHiddenPinModal({ mode: "change" })}
-            onResetHiddenPin={handleResetHiddenPin}
-            translateCfg={translateCfg}
-            onOpenTranslateModal={() => setTranslateModalOpen(true)}
-            threads={nonHiddenThreads}
-            aiConfig={aiConfig}
-            onAiConfigChange={(cfg) => {
-              aiConfigRef.current = cfg;
-              setAiConfig(cfg);
-            }}
-            onOpenAiChat={handleOpenAiChat}
-            onProbeAntigravity={handleProbeAntigravity}
-            onInstallAntigravity={handleInstallAntigravity}
-            onAntigravityLogin={handleAntigravityLogin}
-            onSubscribeAntigravityInstallProgress={handleSubscribeAntigravityProgress}
-            emergencyStopping={aiEmergencyStopping}
-            onEmergencyStop={handleAiEmergencyStop}
-            blockedStickersConfig={blockedStickersCfg}
-            onBlockedStickerModeChange={handleBlockedStickerModeChange}
-            onUnblockStickerRule={handleUnblockSticker}
-            onClearBlockedStickers={handleClearBlockedStickers}
-            recalledDisplayMode={recalledDisplayMode}
-            onRecalledDisplayModeChange={handleRecalledDisplayModeChange}
-            showTezaAiCard={showTezaAiCard}
-            onToggleShowTezaAiCard={handleToggleShowTezaAiCard}
-            relayCfg={relayCfg}
-            onRelaySaved={(cfg) => {
-              applyRelaySummary(cfg);
-              updateCheckFailuresRef.current = 0;
-              void checkForUpdates(true);
-              if (!authed) {
-                void refreshQr();
-              }
-            }}
-            focusRelay={focusRelaySettings}
-            focusPasscode={focusPasscodeSettings}
-            callDevices={callDevices}
-            callDevicesLoading={callDevicesLoading}
-            onRefreshCallDevices={refreshCallDevices}
-            onSelectCallDevices={handleSelectCallDevices}
-            appVersion={appVersion}
-            availableUpdate={availableUpdate}
-            onOpenUpdateModal={() => setUpdateModalOpen(true)}
-            onOpenLocalHistoryBackup={(tab) => setLocalBackupModalState({ open: true, tab })}
-            onOpenMediaHub={(tid) => {
-              setMediaHubInitialThreadId(tid ?? null);
-              setMediaHubOpen(true);
-            }}
-            sendTyping={sendTyping}
-            showTyping={showTyping}
-            onToggleTyping={setTypingEnabled}
-            shareTezaPresence={shareTezaPresence}
-            onToggleShareTezaPresence={handleToggleShareTezaPresence}
-            onClose={() => {
-              setSettingsOpen(false);
-              setFocusRelaySettings(false);
-              setFocusPasscodeSettings(false);
-            }}
-          />
-        </Suspense>
-      )}
-
-      {localBackupModalState.open && (
-        <Suspense fallback={null}>
-          <LocalHistoryBackupModal
-            open={localBackupModalState.open}
-            isLocked={effectiveLocked}
-            initialTab={localBackupModalState.tab}
-            activeThread={
-              activeThread ? { id: activeThread.id, title: activeThread.title } : null
-            }
-            onClose={() => setLocalBackupModalState((prev) => ({ ...prev, open: false }))}
-          />
-        </Suspense>
-      )}
-
-      {updateModalOpen && (
-        <Suspense fallback={null}>
-          <UpdateModal
-            open={updateModalOpen}
-            isLocked={effectiveLocked}
-            currentVersion={appVersion}
-            availableUpdate={availableUpdate}
-            checking={checkingUpdate}
-            errorText={updateError}
-            lastCheckedAt={lastUpdateCheckAt}
-            installing={updateInstalling}
-            progress={updateInstallProgress}
-            error={updateInstallError}
-            onInstall={handleStartAppUpdateInstall}
-            onCheckNow={() => checkForUpdates(false)}
-            onClose={() => {
-              if (!updateInstallingRef.current) {
-                setUpdateModalOpen(false);
-              }
-            }}
-          />
-        </Suspense>
-      )}
-
-      {whatsNewEntry && !effectiveLocked && (
-        <Suspense fallback={null}>
-          <WhatsNewModal
-            entry={whatsNewEntry}
-            isLocked={effectiveLocked}
-            onClose={() => {
-              markWhatsNewSeen(whatsNewEntry.version);
-              setWhatsNewEntry(null);
-            }}
-          />
-        </Suspense>
-      )}
-
-      {translateModalOpen && (
-        <Suspense fallback={null}>
-          <TranslateSettingsModal
-            open={translateModalOpen}
-            isLocked={effectiveLocked}
-            config={translateCfg}
-            aiConfig={aiConfig}
-            relayEnabled={Boolean(relayCfg?.enabled)}
-            onOpenAiTranslateSetup={() => {
-              setTranslateModalOpen(false);
-              pendingTranslateActionRef.current = null;
-              setAiTranslateSetupOpen(true);
-            }}
-            onOpenAiSettings={() => {
-              setTranslateModalOpen(false);
-              setSettingsInitialTab("ai");
-              setSettingsOpen(true);
-            }}
-            onClose={() => setTranslateModalOpen(false)}
-            onSaved={applyTranslationConfig}
-            onCacheCleared={clearTranslationCache}
-          />
-        </Suspense>
-      )}
-      {aiTranslateSetupOpen && (
-        <Suspense fallback={null}>
-          <AiTranslateSetupModal
-            open={aiTranslateSetupOpen}
-            isLocked={effectiveLocked}
-            aiConfig={aiConfig}
-            relayEnabled={Boolean(relayCfg?.enabled)}
-            onProbeAntigravity={handleProbeAntigravity}
-            onInstallAntigravity={handleInstallAntigravity}
-            onAntigravityLogin={handleAntigravityLogin}
-            onSubscribeAntigravityInstallProgress={handleSubscribeAntigravityProgress}
-            onEnableAiConfig={handleAiQuickSwitchConfig}
-            onReady={handleAiTranslateSetupReady}
-            onOpenDeepLSettings={() => {
-              pendingTranslateActionRef.current = null;
-              setAiTranslateSetupOpen(false);
-              setTranslateModalOpen(true);
-            }}
-            onOpenFullAiSettings={() => {
-              pendingTranslateActionRef.current = null;
-              setAiTranslateSetupOpen(false);
-              setSettingsInitialTab("ai");
-              setSettingsOpen(true);
-            }}
-            onClose={() => {
-              pendingTranslateActionRef.current = null;
-              setAiTranslateSetupOpen(false);
-            }}
-          />
-        </Suspense>
-      )}
-      {authed && scheduledModalOpen && (
-        <Suspense fallback={null}>
-          <ScheduledMessagesModal
-            open={scheduledModalOpen}
-            isLocked={effectiveLocked}
-            aiSetupOpen={aiTranslateSetupOpen || translateModalOpen || settingsOpen}
-            threads={nonHiddenThreads}
-            customFolders={customFolders}
-            schedules={schedules}
-            loading={schedulesLoading}
-            initialThreadId={scheduledInitialThreadId}
-            initialSendAtTs={scheduledInitialSendAtTs}
-            initialPromptContext={scheduledInitialPromptContext}
-            onClose={() => {
-              setScheduledModalOpen(false);
-              setScheduledInitialSendAtTs(null);
-              setScheduledInitialPromptContext(null);
-            }}
-            onRefresh={refreshSchedules}
-            onCreate={async (input) => {
-              const created = await bridge.scheduleCreate(input);
-              await refreshSchedules();
-              return created;
-            }}
-            onCreateBatch={async (input) => {
-              const created = await bridge.scheduleCreateBatch(input);
-              await refreshSchedules();
-              return created;
-            }}
-            onUpdate={async (id, input) => {
-              const updated = await bridge.scheduleUpdate(id, input);
-              await refreshSchedules();
-              return updated;
-            }}
-            onCancel={async (id) => {
-              const ok = await bridge.scheduleCancel(id);
-              await refreshSchedules();
-              return ok;
-            }}
-            onCancelBatch={async (batchId) => {
-              const count = await bridge.scheduleCancelBatch(batchId);
-              await refreshSchedules();
-              return count;
-            }}
-            onDelete={async (id) => {
-              const ok = await bridge.scheduleDelete(id);
-              await refreshSchedules();
-              return ok;
-            }}
-            onDeleteBatch={async (batchId) => {
-              const count = await bridge.scheduleDeleteBatch(batchId);
-              await refreshSchedules();
-              return count;
-            }}
-            onSendNow={async (id) => {
-              const updated = await bridge.scheduleSendNow(id);
-              await refreshSchedules();
-              return updated;
-            }}
-            onOpenAiSetup={() => {
-              setAiComposeModalState(null);
-              setSettingsInitialTab("ai");
-              setSettingsOpen(true);
-            }}
-          />
-        </Suspense>
-      )}
-      <HiddenChatPinModal
-        open={Boolean(hiddenPinModal)}
-        mode={hiddenPinModal?.mode ?? "setup"}
-        targetThread={hiddenPinModal?.targetThread ?? null}
-        onClose={() => setHiddenPinModal(null)}
-        onSubmitSetup={handleSubmitSetupHiddenPin}
-        onSubmitChange={handleSubmitChangeHiddenPin}
-        onSubmitUnlock={handleSubmitUnlockHiddenPin}
+      <ScheduleDialogs
+        account={account} foldersState={foldersState} lockState={lockState} scheduleState={scheduleState}
+        editors={editors} preferences={preferences} languageTools={languageTools}
+        scheduledItems={scheduledItems} threadFilters={threadFilters} hiddenChats={hiddenChats}
       />
     </>
   );
