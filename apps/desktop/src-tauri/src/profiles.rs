@@ -1,0 +1,371 @@
+//! A foreground process owns exactly one profile for its entire lifetime.
+//! Never swap a session under live tasks, queued IPC or open database handles.
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tauri::{Manager, State, WebviewWindow};
+use zalo_core::data_dir::{write_private_atomic, StoragePaths};
+use zalo_core::session::{AccountProfile, Session};
+
+use crate::AppState;
+const HOME: &str = "home";
+const INDEX: &str = "teza-profiles.json";
+const BAD: &str = "Danh sách tài khoản không hợp lệ. Dữ liệu gốc vẫn được giữ.";
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Slot {
+    key: String,
+    #[serde(default)]
+    uid: String,
+    #[serde(default)]
+    name: String,
+}
+impl Slot {
+    fn blank(key: String) -> Self {
+        Self {
+            key,
+            uid: String::new(),
+            name: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Index {
+    active: String,
+    slots: Vec<Slot>,
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        Self {
+            active: HOME.into(),
+            slots: vec![Slot::blank(HOME.into())],
+        }
+    }
+}
+
+fn valid_key(key: &str) -> bool {
+    key == HOME
+        || key.strip_prefix("account-").is_some_and(|id| {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        })
+}
+
+impl Index {
+    fn validate(&self) -> Result<(), String> {
+        let mut keys = std::collections::HashSet::new();
+        let mut uids = std::collections::HashSet::new();
+        for slot in &self.slots {
+            if !valid_key(&slot.key)
+                || !keys.insert(slot.key.as_str())
+                || (!slot.uid.is_empty() && !uids.insert(&slot.uid))
+            {
+                return Err(BAD.into());
+            }
+        }
+        if !keys.contains(HOME) || !keys.contains(self.active.as_str()) {
+            return Err(BAD.into());
+        }
+        Ok(())
+    }
+    fn bind(&mut self, profile: &AccountProfile) -> Result<(), String> {
+        let uid = profile.uid.trim();
+        if uid.is_empty() {
+            return Err("Chưa xác định được tài khoản Zalo.".into());
+        }
+        if self
+            .slots
+            .iter()
+            .any(|s| s.key != self.active && s.uid == uid)
+        {
+            return Err(
+                "Tài khoản này đã có trong danh sách. Hãy chuyển sang hồ sơ tương ứng.".into(),
+            );
+        }
+        let multi = self.slots.len() > 1;
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|s| s.key == self.active)
+            .ok_or(BAD)?;
+        if multi && !slot.uid.is_empty() && slot.uid != uid {
+            return Err("Hồ sơ này thuộc tài khoản khác. Hãy chọn Thêm tài khoản.".into());
+        }
+        slot.uid = uid.into();
+        slot.name = profile.display_name.trim().chars().take(100).collect();
+        Ok(())
+    }
+    fn activate(&mut self, key: Option<&str>) -> Result<(), String> {
+        if let Some(target) = key {
+            if target == self.active || !self.slots.iter().any(|s| s.key == target) {
+                return Err("Không thể chuyển đến hồ sơ này.".into());
+            }
+            self.active = target.into();
+        } else {
+            if let Some(blank) = self.slots.iter().find(|s| s.uid.is_empty()) {
+                if blank.key == self.active {
+                    return Err("Hãy đăng nhập bằng mã QR trong hồ sơ này.".into());
+                }
+                self.active = blank.key.clone();
+            } else {
+                let token =
+                    zalo_core::media_vault::generate_protocol_token().map_err(|e| e.to_string())?;
+                self.active = format!("account-{}", &token[..32]);
+                self.slots.push(Slot::blank(self.active.clone()));
+            }
+        }
+        self.validate()
+    }
+}
+
+fn folder(base: &Path, key: &str) -> PathBuf {
+    debug_assert!(valid_key(key));
+    if key == HOME {
+        base.to_owned()
+    } else {
+        base.join("profiles").join(key)
+    }
+}
+
+pub(crate) struct Profiles {
+    base: PathBuf,
+    current: String,
+    index: Mutex<Index>,
+}
+
+impl Profiles {
+    pub fn open(base: PathBuf) -> Result<Self, String> {
+        let index: Index = match std::fs::read(base.join(INDEX)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| BAD)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Index::default(),
+            Err(e) => return Err(e.to_string()),
+        };
+        index.validate()?;
+        Ok(Self {
+            base,
+            current: index.active.clone(),
+            index: Mutex::new(index),
+        })
+    }
+    pub fn paths(&self) -> Result<StoragePaths, String> {
+        StoragePaths::from_dir(folder(&self.base, &self.current)).map_err(|e| e.to_string())
+    }
+    pub fn configure(&self, config: &mut tauri::Config) {
+        if self.current != HOME {
+            let root = folder(&self.base, &self.current).join("webview");
+            config.app.app_directories_override =
+                Some(tauri::utils::config::AppDirectoriesOverride::Root(root));
+        }
+    }
+    fn update(&self, change: impl FnOnce(&mut Index) -> Result<(), String>) -> Result<(), String> {
+        let mut saved = self.index.lock().map_err(|_| BAD)?;
+        if saved.active != self.current {
+            return Err("Teza đang đổi tài khoản.".into());
+        }
+        let mut next = saved.clone();
+        change(&mut next)?;
+        next.validate()?;
+        let bytes = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
+        write_private_atomic(&self.base.join(INDEX), &bytes).map_err(|e| e.to_string())?;
+        *saved = next;
+        Ok(())
+    }
+    pub fn accept_login(&self, profile: &AccountProfile) -> Result<(), String> {
+        self.update(|idx| idx.bind(profile))
+    }
+    fn rows(&self, live: &Session) -> Result<Vec<ProfileRow>, String> {
+        let idx = self.index.lock().map_err(|_| BAD)?;
+        Ok(idx
+            .slots
+            .iter()
+            .map(|s| {
+                let active = s.key == self.current;
+                let signed_in = if active {
+                    live.is_authenticated()
+                } else {
+                    folder(&self.base, &s.key).join("session.json").is_file()
+                };
+                let name = if active && signed_in {
+                    live.profile.display_name.clone()
+                } else {
+                    s.name.clone()
+                };
+                ProfileRow {
+                    key: s.key.clone(),
+                    name,
+                    active,
+                    signed_in,
+                    home: s.key == HOME,
+                }
+            })
+            .collect())
+    }
+    fn forget(&self, key: &str) -> Result<(), String> {
+        self.update(|idx| {
+            if key == HOME || key == self.current || !idx.slots.iter().any(|s| s.key == key) {
+                return Err("Hãy chuyển khỏi tài khoản này trước.".into());
+            }
+            if folder(&self.base, key)
+                .join("session.json")
+                .try_exists()
+                .map_err(|e| e.to_string())?
+            {
+                return Err("Hãy đăng xuất tài khoản trước khi gỡ hồ sơ.".into());
+            }
+            idx.slots.retain(|s| s.key != key);
+            Ok(())
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProfileRow {
+    key: String,
+    name: String,
+    active: bool,
+    signed_in: bool,
+    home: bool,
+}
+
+fn allowed(label: &str, state: &AppState) -> Result<(), String> {
+    if label != "main" {
+        return Err("Chỉ có thể đổi tài khoản ở cửa sổ chính.".into());
+    }
+    crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked)
+}
+
+#[tauri::command]
+pub(crate) async fn profiles_list(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    profiles: State<'_, Profiles>,
+) -> Result<Vec<ProfileRow>, String> {
+    allowed(window.label(), &state)?;
+    let live = state.session.lock().await;
+    profiles.rows(&live)
+}
+
+#[tauri::command]
+pub(crate) fn profiles_forget(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    profiles: State<'_, Profiles>,
+    key: String,
+) -> Result<(), String> {
+    allowed(window.label(), &state)?;
+    profiles.forget(&key)
+}
+
+#[tauri::command]
+pub(crate) async fn profiles_activate(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    profiles: State<'_, Profiles>,
+    key: Option<String>,
+) -> Result<(), String> {
+    allowed(window.label(), &state)?;
+    if state
+        .call_mgr
+        .get_state(true, false, &state.store)
+        .await
+        .phase
+        != teza_call::CallPhase::Idle
+    {
+        return Err("Hãy kết thúc cuộc gọi trước khi đổi tài khoản.".into());
+    }
+    let live = state.session.lock().await;
+    allowed(window.label(), &state)?;
+    profiles.update(|idx| {
+        if live.is_authenticated() {
+            idx.bind(&live.profile)?;
+        }
+        idx.activate(key.as_deref())
+    })?;
+    drop(live);
+    state
+        .qr_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    state
+        .allow_exit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    window.app_handle().request_restart();
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn user(id: &str) -> AccountProfile {
+        AccountProfile {
+            uid: id.into(),
+            display_name: format!("Name {id}"),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn profile_legacy_layout_roundtrip_and_forget() {
+        let temp =
+            std::env::temp_dir().join(zalo_core::media_vault::generate_protocol_token().unwrap());
+        std::fs::create_dir_all(&temp).unwrap();
+        let a = Profiles::open(temp.clone()).unwrap();
+        let home = a.paths().unwrap();
+        assert_eq!(home.session_file(), temp.join("session.json"));
+        std::fs::write(home.session_file(), b"untouched").unwrap();
+        a.accept_login(&user("11")).unwrap();
+        a.update(|idx| idx.activate(None)).unwrap();
+        assert!(a.accept_login(&user("11")).is_err());
+        let b = Profiles::open(temp.clone()).unwrap();
+        let alt = b.paths().unwrap();
+        assert_ne!(alt.history_db(Some("11")), home.history_db(Some("11")));
+        assert_ne!(alt.session_file(), home.session_file());
+        assert!(b.accept_login(&user("11")).is_err());
+        b.accept_login(&user("22")).unwrap();
+        assert!(b.accept_login(&user("33")).is_err());
+        assert!(b.forget(&b.current).is_err());
+        std::fs::write(alt.session_file(), b"other").unwrap();
+        std::fs::write(alt.root.join("keep"), b"history").unwrap();
+        b.update(|idx| idx.activate(Some(HOME))).unwrap();
+        let again = Profiles::open(temp.clone()).unwrap();
+        assert_eq!(again.current, HOME);
+        assert!(again.forget(&b.current).is_err());
+        std::fs::remove_file(alt.session_file()).unwrap();
+        again.forget(&b.current).unwrap();
+        assert_eq!(std::fs::read(alt.root.join("keep")).unwrap(), b"history");
+        assert_eq!(std::fs::read(home.session_file()).unwrap(), b"untouched");
+        assert_eq!(
+            Profiles::open(temp.clone())
+                .unwrap()
+                .index
+                .lock()
+                .unwrap()
+                .slots
+                .len(),
+            1
+        );
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+    #[test]
+    fn profile_rejects_unknown_or_duplicate_slots() {
+        let mut idx = Index::default();
+        assert!(idx.activate(Some("../bad")).is_err());
+        idx.slots.push(Slot::blank("../bad".into()));
+        assert!(idx.validate().is_err());
+        idx.slots[1].key = HOME.into();
+        assert!(idx.validate().is_err());
+    }
+    #[test]
+    fn profile_unfinished_qr_is_reused() {
+        let mut idx = Index::default();
+        idx.bind(&user("1")).unwrap();
+        idx.activate(None).unwrap();
+        let key = idx.active.clone();
+        idx.activate(Some(HOME)).unwrap();
+        idx.activate(None).unwrap();
+        assert_eq!(idx.active, key);
+        assert_eq!(idx.slots.len(), 2);
+    }
+}

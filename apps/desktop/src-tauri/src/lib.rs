@@ -22,6 +22,7 @@ mod media_viewer;
 pub(crate) mod miniapps;
 mod notify_popup;
 mod ocr;
+mod profiles;
 mod runtime;
 mod scheduler;
 mod screen_shake;
@@ -94,9 +95,13 @@ use commands::webapp::*;
 use runtime::*;
 
 pub fn run() {
-    let paths = StoragePaths::resolve_default(None).expect("Failed to resolve storage directory");
+    let base = StoragePaths::resolve_default(None).expect("Failed to resolve storage directory");
+    let profiles = profiles::Profiles::open(base.root.clone()).expect("Invalid account index");
+    let paths = profiles.paths().expect("Failed to open profile");
+    let mut context = tauri::generate_context!();
+    profiles.configure(context.config_mut());
     error_log::install_panic_hook(&paths);
-    let autostart_cfg = autostart::bootstrap_on_launch(&paths);
+    let autostart_cfg = autostart::bootstrap_on_launch(&base);
     let launched_via_autostart = autostart::launched_with_autostart_arg(std::env::args());
     let start_hidden_in_tray = launched_via_autostart && autostart_cfg.start_minimized;
     let loaded_relay_cfg = RelayConfig::load_from_file(&paths.relay_file());
@@ -268,9 +273,13 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol("teza-media", handle_teza_media_protocol)
         .register_asynchronous_uri_scheme_protocol("teza-app", handle_teza_app_protocol)
+        .manage(profiles)
         .manage(state)
         .manage(commands::chat::SearchJobs::default())
         .invoke_handler(tauri::generate_handler![
+            profiles::profiles_list,
+            profiles::profiles_activate,
+            profiles::profiles_forget,
             commands::chat::app_bootstrap_snapshot,
             commands::chat::auth_get_status,
             commands::chat::auth_start_qr,
@@ -1058,7 +1067,7 @@ pub fn run() {
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building Teza")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {

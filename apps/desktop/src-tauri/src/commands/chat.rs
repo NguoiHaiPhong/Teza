@@ -450,6 +450,15 @@ pub(crate) async fn auth_start_qr(
                     "core://auth-stage",
                     "Đã xác nhận! Đang hoàn tất phiên đăng nhập...",
                 );
+                if let Err(e) = app
+                    .state::<crate::profiles::Profiles>()
+                    .accept_login(&sess_snapshot.profile)
+                {
+                    if is_current() {
+                        let _ = app.emit("core://auth-error", e);
+                    }
+                    return;
+                }
                 if let Err(e) = sess_snapshot.save_to_file(&paths.session_file()) {
                     if is_current() {
                         let _ = app.emit("core://auth-error", format!("Lỗi lưu phiên: {e}"));
