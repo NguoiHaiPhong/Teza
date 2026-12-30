@@ -7,10 +7,7 @@ import {
   UploadCloud, UserCheck, Video, X, Zap,
 } from "lucide-react";
 import { bridge, isTauri } from "./bridge";
-import {
-  canEditDraftImage, createMemeAttachment, matchesDraftReply, matchesMemeDestination,
-  type DraftAttachment,
-} from "./utils/memeDraft";
+import { createMemeAttachment, matchesDraftReply } from "./utils/memeDraft";
 import { BUZZ_COOLDOWN_MS, sendConfirmedBuzz } from "./utils/buzz";
 import {
   buildTezaLocalAttachmentUrl, invalidateCachedMediaUrl, normalizeMediaRequestUrl,
@@ -62,23 +59,14 @@ import { collectRecallableMessages } from "./utils/dragMessageSelect";
 import { resolveStickyBottomOnScroll } from "./utils/virtualTimeline";
 import { DEFAULT_PASSCODE_CONFIG, verifyPasscode } from "./utils/passcode";
 import {
-  ATTACHMENT_AUTO_RETRY_MAX, MAX_STAGED_ATTACHMENTS, collectAllOutboxEntries,
-  collectRevocableAttachmentUrls, findOutboxEntry, generateStableClientId,
-  isRetryableAttachmentError, isRetryableAttachmentSendError, isRevocableBlobUrl, markOutboxFailed,
-  mergeOutboxIntoMessages, removeOutboxEntry, runAttachmentSendWithAutoRetry,
-  shouldRegenerateAttachmentClientIdOnRetry, updateOutboxRetryState, upsertOutboxEntry,
+  MAX_STAGED_ATTACHMENTS, collectAllOutboxEntries, collectRevocableAttachmentUrls,
+  isRevocableBlobUrl,
 } from "./utils/outboxState";
-import { decodeBase64DataUrl, normalizePhotoBytesForUpload } from "./utils/imageNormalize";
-import { removeUploadProgress } from "./utils/uploadLimits";
 import { buildScreenshotFileName } from "./utils/screenshotEditor";
-import {
-  extractVideoMetaFromFile, extractVideoMetaFromUrl, isVideoFileName, type ExtractedVideoMeta,
-} from "./utils/videoMeta";
-import type { VoiceRecordingResult } from "./components/VoiceRecorderBar";
 import { formatCornerBadgeCount } from "./utils/chatNavigation";
 import { collectDownloadableBatchItems } from "./utils/batchSelect";
 import type {
-  FolderFilter, MediaHubItemDto, MessageDto, PendingAttachment, PhotoAlbumBundle, GifItem, ThreadDto,
+  FolderFilter, MediaHubItemDto, MessageDto, PendingAttachment, PhotoAlbumBundle, ThreadDto,
   ThreadMemberDto,
 } from "./types";
 import { TezaPresenceProvider } from "./contexts/TezaPresenceContext";
@@ -89,7 +77,6 @@ import {
   mergeComposerInsertText, shouldCloseMiniAppSessionOnThreadChange,
 } from "./utils/miniAppBridge";
 import { formatTezaAppPreview } from "./utils/tezaAppMessage";
-import { isUploadCancelledError, isRestrictedExtensionError } from "./app/composer/uploadErrors";
 import {
   ActiveCallBar, AddGroupMembersModal, AiChatPanel, CreateGroupModal, CreatePollModal,
   JoinGroupByLinkModal, CreateReminderModal, SendContactCardModal, SendBankAccountModal,
@@ -265,6 +252,11 @@ import { useMentions } from "./app/conversation/useMentions";
 import { useTimelineLayout } from "./app/conversation/useTimelineLayout";
 import { useTimelineSelection } from "./app/conversation/useTimelineSelection";
 import { useMemeActions } from "./app/media/useMemeActions";
+import { useReplyThreads } from "./app/composer/useReplyThreads";
+import { useAttachmentDelivery } from "./app/composer/useAttachmentDelivery";
+import { useVoiceMessages } from "./app/composer/useVoiceMessages";
+import { useGifDelivery } from "./app/composer/useGifDelivery";
+import { useScreenshotActions } from "./app/capture/useScreenshotActions";
 
 export interface AppProps {
   popoutThreadId?: string | null;
@@ -278,7 +270,7 @@ export default function App({
   const environment = useEnvironment({ popoutThreadId });
   const {
     isPopoutMode, popoutAlwaysOnTop, lang, t, translateCode, cycleTheme, setFollowSystem, setTheme,
-    systemTheme, theme, themeRef, tRef,
+    systemTheme, theme, tRef,
   } = environment;
   const account = useAccount({ environment });
   const {
@@ -305,7 +297,7 @@ export default function App({
   const inbox = useInbox({ environment, popoutThreadId, popoutTitleHint });
   const {
     threads, setThreads, selectedId, messages, setMessages, hasMoreHistory, hasNewerHistory,
-    activeThread, selectedIdRef, messagesRef, threadsRef, serverClockOffsetMsRef, hasNewerHistoryRef,
+    activeThread, selectedIdRef, messagesRef, threadsRef, hasNewerHistoryRef,
   } = inbox;
   const sidebarState = useSidebarState();
   const {
@@ -318,19 +310,17 @@ export default function App({
   const replies = useReplies();
   const {
     replyTo, setReplyTo, replyFocusSeq, setReplyFocusSeq, activeThreadRootId, setActiveThreadRootId,
-    setLocalThreadLinks, persistLocalThreadLinkRef, replyGraphRef, activeThreadRootIdRef,
+    replyGraphRef, activeThreadRootIdRef,
   } = replies;
   const transfers = useTransfers();
   const {
     activeDownloads, completedDownload, setCompletedDownload, shareFileLimits, activeUploads,
-    setActiveUploads, cancelledUploadIdsRef, uploadSeqRef, activeAttachmentUploadIds,
-    setActiveAttachmentUploadIds, batchDownloadProgress, savingToCloud, attachmentUploadQueueRef,
-    activeAttachmentUploadIdsRef, handleSendAttachmentRef, handleSendGifRef,
+    activeAttachmentUploadIds, batchDownloadProgress, savingToCloud, handleSendAttachmentRef,
   } = transfers;
   const outbox = useOutbox({ account, inbox, replies });
   const {
     outboxByThread, pendingAttachmentsRef, composerTarget, composerTargetRef, composerAttachments,
-    outboxByThreadRef, reconciledOutboxIdsRef, outboxSeqRef,
+    outboxByThreadRef, outboxSeqRef,
   } = outbox;
   const viewer = useViewer();
   const {
@@ -370,7 +360,6 @@ export default function App({
     setFriendRequestsOpen, pendingFriendRequestsCount, setPendingFriendRequestsCount,
     pendingGroupInvitesCount, setPendingGroupInvitesCount, contactsOpen, setContactsOpen,
     presenceTickNow, setShowBirthdayReminders, showBirthdayReminders, pendingFriendRequestsCountRef,
-    contactsOpenRef,
   } = people;
   const membership = useMembership();
   const {
@@ -404,9 +393,8 @@ export default function App({
   } = editors;
   const captureState = useCaptureState();
   const {
-    capturingScreen, setCapturingScreen, captureHotkeys, setCaptureHotkeys, hideWindowOnCapture,
-    setHideWindowOnCapture, screenshotEditor, setScreenshotEditor, capturingScreenRef,
-    screenshotEditorRef, handleCaptureScreenRef,
+    capturingScreen, captureHotkeys, setCaptureHotkeys, hideWindowOnCapture, setHideWindowOnCapture,
+    screenshotEditor, screenshotEditorRef, handleCaptureScreenRef,
   } = captureState;
   const actionsState = useActionsState();
   const {
@@ -421,18 +409,18 @@ export default function App({
   const layoutState = useLayoutState({ environment, inbox });
   const {
     windowWidth, mobilePane, setMobilePane, dragHover, navDrawerOpen, setNavDrawerOpen, appShellRef,
-    chatPaneVisibleRef, hasBlockingOverlayRef, setMainRtfModalOpen, setThreadRtfModalOpen,
+    hasBlockingOverlayRef, setMainRtfModalOpen, setThreadRtfModalOpen,
   } = layoutState;
   const viewport = useViewport();
   const {
     setThreadRenderLimit, threadRenderLimit, loadingMessages, setShowScrollDown, showScrollDown,
     setUnreadBelow, unreadBelow, datePickerOpen, datePickerValue, setDatePickerValue, dateJumpBusy,
-    setLiveUnreadMentionIds, setUnreadDividerCount, unreadDividerCount, setUnreadWatermarkTs,
-    virtualTimelineRef, floatingDatePillRef, scrollRafRef, showScrollDownRef, bottomRef,
-    scrollContainerRef, messagesContentRef, stickToBottomRef, initialScrollReadyRef,
-    lastProgrammaticScrollAtRef, restoringChatStageScrollRef, chatStageVisibleRef,
-    savedThreadScrollRef, visibleMessagesRef, lastUserScrollIntentAtRef, threadSwitchAtRef,
-    lastObservedScrollTopRef, lastObservedScrollHeightRef,
+    setLiveUnreadMentionIds, unreadDividerCount, virtualTimelineRef, floatingDatePillRef,
+    scrollRafRef, showScrollDownRef, bottomRef, scrollContainerRef, messagesContentRef,
+    stickToBottomRef, initialScrollReadyRef, lastProgrammaticScrollAtRef,
+    restoringChatStageScrollRef, chatStageVisibleRef, savedThreadScrollRef, visibleMessagesRef,
+    lastUserScrollIntentAtRef, threadSwitchAtRef, lastObservedScrollTopRef,
+    lastObservedScrollHeightRef,
   } = viewport;
   const preferences = usePreferences();
   const {
@@ -448,7 +436,7 @@ export default function App({
     activeAiSessionId, aiIsStreaming, aiError, setAiError, pendingAiApprovals, aiEmergencyStopping,
     aiDraftBySession, setAiDraftBySession, aiUnreadCompletedCount, aiBackgroundNotice,
     setAiBackgroundNotice, quickApprovalBusyId, setQuickApprovalBusyId, quickApprovalNow,
-    aiChatOpenRef, aiConfigRef,
+    aiConfigRef,
   } = assistant;
   const toasts = useToasts();
   const {
@@ -463,7 +451,7 @@ export default function App({
   const webWindows = useWebWindows();
   const {
     webAppsCfg, setActiveWebAppId, lastOpenedWebAppId, setWebAppHubOpen, webAppHubOpen,
-    webAppInlineTopActiveRef, hasActiveWebAppRef, webAppHubOpenRef,
+    webAppInlineTopActiveRef,
   } = webWindows;
   const miniSessions = useMiniSessions({ people, webWindows });
   const {
@@ -537,8 +525,8 @@ export default function App({
   useWindowEffects({ foldersState, inbox, sidebarState, details, assistant });
   const staging = useStaging({ inbox, outbox });
   const {
-    nextOptimisticTs, commitOutbox, clearReconciledOutboxTracking, replacePendingAttachments,
-    removePendingAttachment, removeComposerAttachment, clearComposerAttachments,
+    clearReconciledOutboxTracking, replacePendingAttachments, removePendingAttachment,
+    removeComposerAttachment, clearComposerAttachments,
   } = staging;
   const responsiveLayout = useResponsiveLayout({ environment, inbox, details, people, layoutState, webWindows, miniSessions });
   const { leaveWebApps, layout, chatPaneVisible } = responsiveLayout;
@@ -1005,913 +993,27 @@ export default function App({
   const {
     isCurrentMemeStudio, validateMemeStudio, handleOpenMeme, memeAiConfig, activeMemeStudio,
   } = memeActions;
-
-  const handleOpenReplyThread = useCallback((target: MessageDto) => {
-    const graph = replyGraphRef.current;
-    if (!graph) {
-      setActiveThreadRootId(target.msg_id);
-      return;
-    }
-    const hasOwnReplies = (graph.repliesByRoot[target.msg_id]?.length ?? 0) > 0;
-    const rootId =
-      hasOwnReplies || !target.quote?.msg_id
-        ? target.msg_id
-        : graph.byId.has(target.quote.msg_id)
-          ? graph.resolveRoot(target.quote.msg_id)
-          : target.quote.msg_id;
-    setActiveThreadRootId(rootId);
-  }, []);
-
-  const persistLocalThreadLink = useCallback((msgId: string, rootMsgId: string, replaceTempId?: string) => {
-    setLocalThreadLinks((prev) => {
-      const nextMap: Record<string, string> = { ...prev };
-      if (replaceTempId && replaceTempId !== msgId) {
-        delete nextMap[replaceTempId];
-      }
-      nextMap[msgId] = rootMsgId;
-      const entries = Object.entries(nextMap).slice(-500);
-      const next = Object.fromEntries(entries);
-      try {
-        localStorage.setItem("litechat.threadLinks", JSON.stringify(next));
-      } catch {
-      }
-      return next;
-    });
-  }, []);
-
-  persistLocalThreadLinkRef.current = persistLocalThreadLink;
-
-  const handleSendAttachment = useCallback(
-    async (
-      att: DraftAttachment,
-      caption: string,
-      opts?: {
-        threadId?: string;
-        rootMsgId?: string;
-        clientId?: number;
-        normalizedBytes?: Uint8Array;
-        normalizedFileName?: string;
-        album?: PhotoAlbumBundle | null;
-      },
-    ): Promise<MessageDto | false> => {
-      const targetThreadId = opts?.threadId || selectedIdRef.current;
-      if (!targetThreadId) return false;
-      const { memeTarget } = att;
-      if (memeTarget && (!authedRef.current || effectiveLockedRef.current || groupSendLockedRef.current ||
-          !matchesMemeDestination(memeTarget, composerTargetRef.current) ||
-          targetThreadId !== memeTarget.threadId ||
-          !matchesDraftReply(memeTarget, opts?.rootMsgId ?? null, replyGraphRef.current?.repliesByRoot))) {
-        return false;
-      }
-      if (!opts?.rootMsgId && (!opts?.threadId || opts.threadId === selectedIdRef.current)) {
-        setReplyTo(null);
-      }
-      const cleanCaption = caption.trim();
-      setUnreadDividerCount(0);
-      setUnreadWatermarkTs(0);
-      completeMarkReadForThread(targetThreadId);
-
-      const clientId =
-        opts?.clientId ?? generateStableClientId(Date.now() + serverClockOffsetMsRef.current);
-      const tempId = `opt-att-${Date.now()}-${++outboxSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
-      const initialFileName = opts?.normalizedFileName || att.fileName;
-      const isVideoAtt = !att.isImage && isVideoFileName(initialFileName);
-      const ownedPreviewUrl =
-        att.kind === "raw" && att.isImage ? URL.createObjectURL(att.file) : null;
-      const optimistic: MessageDto = {
-        msg_id: tempId,
-        cli_msg_id: String(clientId),
-        thread_id: targetThreadId,
-        sender_id: myProfileRef.current?.uid || "me",
-        sender_name: "Bạn",
-        text: att.isImage
-          ? cleanCaption || "[Hình ảnh]"
-          : isVideoAtt
-            ? cleanCaption || `[Video] ${initialFileName}`
-            : cleanCaption
-              ? `[Tập tin] ${initialFileName}\n${cleanCaption}`
-              : `[Tập tin] ${initialFileName}`,
-        msg_type: att.isImage ? "chat.photo" : isVideoAtt ? "chat.video" : "chat.file",
-        ts: nextOptimisticTs(targetThreadId),
-        is_outgoing: true,
-        is_recalled: false,
-        is_pinned: false,
-        quote: null,
-        reactions: [],
-        attachment_url: ownedPreviewUrl,
-        attachment_name: initialFileName,
-        send_status: "sending",
-        group_layout_id: opts?.album?.group_layout_id ?? null,
-      };
-
-      commitOutbox(
-        upsertOutboxEntry(outboxByThreadRef.current, {
-          msg: optimistic,
-          clientId,
-          attachment: {
-            att,
-            caption,
-            ownedPreviewUrl,
-            rootMsgId: opts?.rootMsgId,
-            normalizedBytes: opts?.normalizedBytes,
-            normalizedFileName: opts?.normalizedFileName,
-            album: opts?.album ?? null,
-          },
-        }),
-      );
-
-      if (opts?.rootMsgId) {
-        persistLocalThreadLink(tempId, opts.rootMsgId);
-      }
-      if (selectedIdRef.current === targetThreadId) {
-        setMessages((prev) => upsertMsg(prev, optimistic));
-        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 24);
-      }
-      setThreads((prev) => bumpThreadList(prev, optimistic, false));
-
-      const prevQueue = attachmentUploadQueueRef.current.get(targetThreadId) ?? Promise.resolve();
-      const uploadTask = prevQueue
-        .catch(() => undefined)
-        .then(async () => {
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-          if (
-            !authedRef.current ||
-            reconciledOutboxIdsRef.current.has(tempId) ||
-            !findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)
-          ) {
-            return;
-          }
-          const uploadId = `up-${Date.now()}-${++uploadSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
-          const stagedUploadRef: { stageId: string | null } = { stageId: null };
-          let uploadSucceeded = false;
-          activeAttachmentUploadIdsRef.current.add(tempId);
-          setActiveAttachmentUploadIds((prev) => {
-            const next = new Set(prev);
-            next.add(tempId);
-            return next;
-          });
-          try {
-            let activeClientId = clientId;
-            let cachedRawBytes: Uint8Array | null = opts?.normalizedBytes ?? null;
-            let effectiveFileName = opts?.normalizedFileName || att.fileName;
-            let extractedVideoMeta: ExtractedVideoMeta | null = null;
-            if (isVideoAtt) {
-              try {
-                if (att.kind === "raw") {
-                  extractedVideoMeta = await extractVideoMetaFromFile(att.file);
-                } else if (att.kind === "path") {
-                  const localUrl = await buildTezaLocalAttachmentUrl(att.path);
-                  if (localUrl) {
-                    extractedVideoMeta = await extractVideoMetaFromUrl(localUrl);
-                  }
-                }
-              } catch {
-                extractedVideoMeta = null;
-              }
-              if (
-                !authedRef.current ||
-                reconciledOutboxIdsRef.current.has(tempId) ||
-                !findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)
-              ) {
-                return;
-              }
-            }
-            if (att.kind === "raw" && !cachedRawBytes) {
-              if (
-                att.isImage &&
-                !att.skipNormalize &&
-                att.sizeBytes > 0 &&
-                att.sizeBytes <= 25 * 1024 * 1024
-              ) {
-                const rawBytes = new Uint8Array(await att.file.arrayBuffer());
-                const prepared = await normalizePhotoBytesForUpload(
-                  rawBytes,
-                  att.fileName,
-                  att.file.type,
-                );
-                cachedRawBytes = prepared.bytes;
-                effectiveFileName = prepared.fileName;
-              } else {
-                effectiveFileName = att.fileName;
-              }
-              if (
-                !authedRef.current ||
-                reconciledOutboxIdsRef.current.has(tempId) ||
-                !findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)
-              ) {
-                return;
-              }
-              const curEntry = findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId);
-              if (curEntry?.attachment && cachedRawBytes) {
-                commitOutbox(
-                  upsertOutboxEntry(outboxByThreadRef.current, {
-                    ...curEntry,
-                    msg: {
-                      ...curEntry.msg,
-                      attachment_name: effectiveFileName,
-                    },
-                    attachment: {
-                      ...curEntry.attachment,
-                      normalizedBytes: cachedRawBytes,
-                      normalizedFileName: effectiveFileName,
-                    },
-                  }),
-                );
-              }
-            } else if (
-              att.kind === "path" &&
-              att.isImage &&
-              !att.skipNormalize &&
-              !cachedRawBytes &&
-              !/\.gif$/i.test(att.fileName) &&
-              att.sizeBytes > 0 &&
-              att.sizeBytes <= 25 * 1024 * 1024
-            ) {
-              try {
-                const dataUrl = await bridge.readAttachmentImageDataUrl(att.path);
-                const decoded = decodeBase64DataUrl(dataUrl);
-                if (decoded && decoded.bytes.byteLength > 0) {
-                  const prepared = await normalizePhotoBytesForUpload(
-                    decoded.bytes,
-                    att.fileName,
-                    decoded.mimeType,
-                  );
-                  if (prepared.normalized) {
-                    cachedRawBytes = prepared.bytes;
-                    effectiveFileName = prepared.fileName;
-                    const curEntry = findOutboxEntry(
-                      outboxByThreadRef.current,
-                      tempId,
-                      targetThreadId,
-                    );
-                    if (curEntry?.attachment) {
-                      commitOutbox(
-                        upsertOutboxEntry(outboxByThreadRef.current, {
-                          ...curEntry,
-                          msg: {
-                            ...curEntry.msg,
-                            attachment_name: effectiveFileName,
-                          },
-                          attachment: {
-                            ...curEntry.attachment,
-                            normalizedBytes: cachedRawBytes,
-                            normalizedFileName: effectiveFileName,
-                          },
-                        }),
-                      );
-                    }
-                  }
-                }
-              } catch {
-              }
-              if (
-                !authedRef.current ||
-                reconciledOutboxIdsRef.current.has(tempId) ||
-                !findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)
-              ) {
-                return;
-              }
-            }
-            const msg = await runAttachmentSendWithAutoRetry(
-              async (attempt) => {
-                if (memeTarget && (!authedRef.current || effectiveLockedRef.current ||
-                    composerTargetRef.current.accountUid !== memeTarget.accountUid)) {
-                  throw new Error(tRef.current("sendErrorFallback"));
-                }
-                if (att.kind === "path" && !cachedRawBytes) {
-                  if (isVideoAtt) {
-                    return bridge.sendVideo(targetThreadId, att.path, caption, {
-                      durationMs:
-                        extractedVideoMeta && extractedVideoMeta.durationMs > 0
-                          ? extractedVideoMeta.durationMs
-                          : undefined,
-                      width:
-                        extractedVideoMeta && extractedVideoMeta.width > 0
-                          ? extractedVideoMeta.width
-                          : undefined,
-                      height:
-                        extractedVideoMeta && extractedVideoMeta.height > 0
-                          ? extractedVideoMeta.height
-                          : undefined,
-                      thumbBase64: extractedVideoMeta?.thumbBase64 ?? null,
-                      uploadId,
-                      clientId: activeClientId,
-                    });
-                  }
-                  return bridge.sendAttachmentPath(
-                    targetThreadId,
-                    att.path,
-                    caption,
-                    attempt,
-                    uploadId,
-                    activeClientId,
-                    opts?.album ?? null,
-                    att.captureAccountEpoch,
-                  );
-                }
-                return bridge.sendRawAttachment(
-                  targetThreadId,
-                  effectiveFileName,
-                  cachedRawBytes ?? (att.kind === "raw" ? att.file : new Uint8Array(0)),
-                  caption,
-                  ownedPreviewUrl,
-                  attempt,
-                  uploadId,
-                  activeClientId,
-                  stagedUploadRef,
-                  opts?.album ?? null,
-                  isVideoAtt ? extractedVideoMeta : null,
-                );
-              },
-              {
-                maxRetries: ATTACHMENT_AUTO_RETRY_MAX,
-                isRetryable: (err) =>
-                  !reconciledOutboxIdsRef.current.has(tempId) &&
-                  !cancelledUploadIdsRef.current.has(uploadId) &&
-                  !isUploadCancelledError(err) &&
-                  !isRestrictedExtensionError(err) &&
-                  isRetryableAttachmentSendError(err),
-                shouldContinue: () =>
-                  authedRef.current &&
-                  !reconciledOutboxIdsRef.current.has(tempId) &&
-                  !cancelledUploadIdsRef.current.has(uploadId) &&
-                  Boolean(findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)),
-                onBeforeRetry: (retryNumber, retryMax, err) => {
-                  if (shouldRegenerateAttachmentClientIdOnRetry(err)) {
-                    activeClientId = generateStableClientId(
-                      Date.now() + serverClockOffsetMsRef.current,
-                    );
-                    const curEntry = findOutboxEntry(
-                      outboxByThreadRef.current,
-                      tempId,
-                      targetThreadId,
-                    );
-                    if (curEntry) {
-                      commitOutbox(
-                        upsertOutboxEntry(outboxByThreadRef.current, {
-                          ...curEntry,
-                          clientId: activeClientId,
-                          msg: {
-                            ...curEntry.msg,
-                            cli_msg_id: String(activeClientId),
-                          },
-                        }),
-                      );
-                    }
-                  }
-                  const { next, updated } = updateOutboxRetryState(
-                    outboxByThreadRef.current,
-                    targetThreadId,
-                    tempId,
-                    retryNumber,
-                    retryMax,
-                  );
-                  if (!updated) return;
-                  commitOutbox(next);
-                  if (selectedIdRef.current === targetThreadId) {
-                    const retryMsg = updated.msg;
-                    setMessages((prev) =>
-                      prev.some((m) => m.msg_id === tempId)
-                        ? prev.map((m) => (m.msg_id === tempId ? retryMsg : m))
-                        : upsertMsg(prev, retryMsg),
-                    );
-                  }
-                },
-              },
-            );
-            uploadSucceeded = true;
-            if (!authedRef.current) return;
-            if (reconciledOutboxIdsRef.current.has(tempId)) {
-              if (selectedIdRef.current === targetThreadId) {
-                setMessages((prev) =>
-                  mergeOutboxIntoMessages(
-                    targetThreadId,
-                    upsertMsg(
-                      prev.filter((m) => m.msg_id !== tempId),
-                      msg,
-                    ),
-                    outboxByThreadRef.current,
-                  ),
-                );
-              }
-              if (ownedPreviewUrl && msg.attachment_url !== ownedPreviewUrl) {
-                window.setTimeout(() => URL.revokeObjectURL(ownedPreviewUrl), 800);
-              }
-              return;
-            }
-            const removedRes = removeOutboxEntry(
-              outboxByThreadRef.current,
-              tempId,
-              targetThreadId,
-            );
-            commitOutbox(removedRes.next);
-            if (!removedRes.removed) {
-              if (ownedPreviewUrl && msg.attachment_url !== ownedPreviewUrl) {
-                window.setTimeout(() => URL.revokeObjectURL(ownedPreviewUrl), 800);
-              }
-              return;
-            }
-            if (opts?.rootMsgId) {
-              persistLocalThreadLink(msg.msg_id, opts.rootMsgId, tempId);
-            }
-            if (selectedIdRef.current === targetThreadId) {
-              setMessages((prev) =>
-                mergeOutboxIntoMessages(
-                  targetThreadId,
-                  upsertMsg(
-                    prev.filter((m) => m.msg_id !== tempId),
-                    msg,
-                  ),
-                  outboxByThreadRef.current,
-                ),
-              );
-              setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
-            }
-            setThreads((prev) => bumpThreadList(prev, msg, false));
-            setDetailsRefreshTick((n) => n + 1);
-            if (ownedPreviewUrl && msg.attachment_url !== ownedPreviewUrl) {
-              window.setTimeout(() => URL.revokeObjectURL(ownedPreviewUrl), 800);
-            }
-          } catch (err) {
-            if (reconciledOutboxIdsRef.current.has(tempId)) {
-              if (selectedIdRef.current === targetThreadId) {
-                setMessages((prev) => prev.filter((m) => m.msg_id !== tempId));
-              }
-              if (ownedPreviewUrl) {
-                window.setTimeout(() => URL.revokeObjectURL(ownedPreviewUrl), 800);
-              }
-              return;
-            }
-            const wasCancelled =
-              cancelledUploadIdsRef.current.has(uploadId) ||
-              isUploadCancelledError(err);
-            if (wasCancelled) {
-              const removedRes = removeOutboxEntry(
-                outboxByThreadRef.current,
-                tempId,
-                targetThreadId,
-              );
-              commitOutbox(removedRes.next);
-              if (selectedIdRef.current === targetThreadId) {
-                setMessages((prev) => prev.filter((m) => m.msg_id !== tempId));
-              }
-              if (ownedPreviewUrl) {
-                window.setTimeout(() => URL.revokeObjectURL(ownedPreviewUrl), 800);
-              }
-              return;
-            }
-            const errMsg = String(err);
-            const { next, updated } = markOutboxFailed(
-              outboxByThreadRef.current,
-              targetThreadId,
-              tempId,
-              errMsg,
-            );
-            if (!updated) {
-              return;
-            }
-            commitOutbox(next);
-            const failedMsg = updated.msg;
-            if (selectedIdRef.current === targetThreadId) {
-              setMessages((prev) =>
-                prev.some((m) => m.msg_id === tempId)
-                  ? prev.map((m) => (m.msg_id === tempId ? failedMsg : m))
-                  : upsertMsg(prev, failedMsg),
-              );
-              showError(err);
-            } else {
-              const targetTitle = threadsRef.current.find((th) => th.id === targetThreadId)?.title;
-              showError(
-                targetTitle
-                  ? tRef.current("sendFailedInThreadToast", { title: targetTitle, error: errMsg })
-                  : err,
-              );
-            }
-          } finally {
-            if (!uploadSucceeded && stagedUploadRef.stageId) {
-              const sid = stagedUploadRef.stageId;
-              stagedUploadRef.stageId = null;
-              void bridge.abortStagedRawUpload(sid);
-            }
-            cancelledUploadIdsRef.current.delete(uploadId);
-            setActiveUploads((prev) => removeUploadProgress(prev, uploadId));
-            activeAttachmentUploadIdsRef.current.delete(tempId);
-            setActiveAttachmentUploadIds((prev) => {
-              if (!prev.has(tempId)) return prev;
-              const next = new Set(prev);
-              next.delete(tempId);
-              return next;
-            });
-          }
-        })
-        .finally(() => {
-          if (attachmentUploadQueueRef.current.get(targetThreadId) === uploadTask) {
-            attachmentUploadQueueRef.current.delete(targetThreadId);
-          }
-        });
-      attachmentUploadQueueRef.current.set(targetThreadId, uploadTask);
-
-      return optimistic;
-    },
-    [commitOutbox, completeMarkReadForThread, nextOptimisticTs, persistLocalThreadLink, showError],
-  );
-
-  handleSendAttachmentRef.current = handleSendAttachment;
-
-  const handleSendVoice = useCallback(
-    async (res: VoiceRecordingResult) => {
-      const targetThreadId = selectedIdRef.current;
-      if (!targetThreadId) {
-        throw new Error("Thiếu mã hội thoại");
-      }
-      setReplyTo(null);
-      setUnreadDividerCount(0);
-      setUnreadWatermarkTs(0);
-      completeMarkReadForThread(targetThreadId);
-      const sent = await bridge.sendVoiceMessage(
-        targetThreadId,
-        res.audioBase64,
-        res.mimeType,
-        res.durationMs,
-      );
-      if (selectedIdRef.current === targetThreadId) {
-        setMessages((prev) => upsertMsg(prev, sent));
-        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
-      }
-      setThreads((prev) => bumpThreadList(prev, sent, false));
-      setDetailsRefreshTick((n) => n + 1);
-    },
-    [completeMarkReadForThread],
-  );
-
-  const draftTranslateConfig = useMemo(
-    () => ({
-      preferredProvider: translateCfg?.provider ?? "ai",
-      hasDeeplKey: Boolean(translateCfg?.has_deepl_key),
-      aiEnabled: Boolean(aiConfig?.enabled),
-      relayEnabled: Boolean(relayCfg?.enabled),
-      defaultTargetLang: lang === "en" ? "VI" : "EN",
-    }),
-    [translateCfg?.provider, translateCfg?.has_deepl_key, aiConfig?.enabled, relayCfg?.enabled, lang],
-  );
-
-  const handleSendGif = useCallback(
-    async (
-      gif: GifItem,
-      opts?: { threadId?: string; rootMsgId?: string; clientId?: number },
-    ): Promise<MessageDto | false> => {
-      const targetThreadId = opts?.threadId || selectedIdRef.current;
-      if (!targetThreadId) return false;
-      setReplyTo(null);
-      setUnreadDividerCount(0);
-      setUnreadWatermarkTs(0);
-      completeMarkReadForThread(targetThreadId);
-
-      const clientId =
-        opts?.clientId ?? generateStableClientId(Date.now() + serverClockOffsetMsRef.current);
-      const tempId = `opt-gif-${Date.now()}-${++outboxSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
-      const optimistic: MessageDto = {
-        msg_id: tempId,
-        cli_msg_id: String(clientId),
-        thread_id: targetThreadId,
-        sender_id: myProfileRef.current?.uid || "me",
-        sender_name: "Bạn",
-        text: "[Ảnh GIF]",
-        msg_type: "chat.gif",
-        ts: nextOptimisticTs(targetThreadId),
-        is_outgoing: true,
-        is_recalled: false,
-        is_pinned: false,
-        quote: null,
-        reactions: [],
-        attachment_url: gif.preview_url || gif.url,
-        attachment_name: `${gif.id || "teza-gif"}.gif`,
-        send_status: "sending",
-      };
-
-      commitOutbox(
-        upsertOutboxEntry(outboxByThreadRef.current, {
-          msg: optimistic,
-          clientId,
-          gif: {
-            item: gif,
-            rootMsgId: opts?.rootMsgId,
-          },
-        }),
-      );
-      if (opts?.rootMsgId) {
-        persistLocalThreadLink(tempId, opts.rootMsgId);
-      }
-      if (selectedIdRef.current === targetThreadId) {
-        setMessages((prev) => upsertMsg(prev, optimistic));
-        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 24);
-      }
-      setThreads((prev) => bumpThreadList(prev, optimistic, false));
-
-      const prevQueue = attachmentUploadQueueRef.current.get(targetThreadId) ?? Promise.resolve();
-      const uploadTask = prevQueue
-        .catch(() => undefined)
-        .then(async () => {
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-          if (
-            !authedRef.current ||
-            reconciledOutboxIdsRef.current.has(tempId) ||
-            !findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)
-          ) {
-            return;
-          }
-          activeAttachmentUploadIdsRef.current.add(tempId);
-          setActiveAttachmentUploadIds((prev) => {
-            const next = new Set(prev);
-            next.add(tempId);
-            return next;
-          });
-          try {
-            let activeClientId = clientId;
-            const msg = await runAttachmentSendWithAutoRetry(
-              async (attempt) => bridge.sendGif(targetThreadId, gif, "", attempt, activeClientId),
-              {
-                maxRetries: ATTACHMENT_AUTO_RETRY_MAX,
-                isRetryable: (err) =>
-                  !reconciledOutboxIdsRef.current.has(tempId) &&
-                  isRetryableAttachmentError(err),
-                shouldContinue: () =>
-                  authedRef.current &&
-                  !reconciledOutboxIdsRef.current.has(tempId) &&
-                  Boolean(findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)),
-                onBeforeRetry: (retryNumber, retryMax, err) => {
-                  if (shouldRegenerateAttachmentClientIdOnRetry(err)) {
-                    activeClientId = generateStableClientId(
-                      Date.now() + serverClockOffsetMsRef.current,
-                    );
-                    const curEntry = findOutboxEntry(
-                      outboxByThreadRef.current,
-                      tempId,
-                      targetThreadId,
-                    );
-                    if (curEntry) {
-                      commitOutbox(
-                        upsertOutboxEntry(outboxByThreadRef.current, {
-                          ...curEntry,
-                          clientId: activeClientId,
-                          msg: {
-                            ...curEntry.msg,
-                            cli_msg_id: String(activeClientId),
-                          },
-                        }),
-                      );
-                    }
-                  }
-                  const { next, updated } = updateOutboxRetryState(
-                    outboxByThreadRef.current,
-                    targetThreadId,
-                    tempId,
-                    retryNumber,
-                    retryMax,
-                  );
-                  if (!updated) return;
-                  commitOutbox(next);
-                  if (selectedIdRef.current === targetThreadId) {
-                    const retryMsg = updated.msg;
-                    setMessages((prev) =>
-                      prev.some((m) => m.msg_id === tempId)
-                        ? prev.map((m) => (m.msg_id === tempId ? retryMsg : m))
-                        : upsertMsg(prev, retryMsg),
-                    );
-                  }
-                },
-              },
-            );
-            if (!authedRef.current) return;
-            if (reconciledOutboxIdsRef.current.has(tempId)) {
-              if (selectedIdRef.current === targetThreadId) {
-                setMessages((prev) =>
-                  mergeOutboxIntoMessages(
-                    targetThreadId,
-                    upsertMsg(
-                      prev.filter((m) => m.msg_id !== tempId),
-                      msg,
-                    ),
-                    outboxByThreadRef.current,
-                  ),
-                );
-              }
-              return;
-            }
-            const removedRes = removeOutboxEntry(
-              outboxByThreadRef.current,
-              tempId,
-              targetThreadId,
-            );
-            commitOutbox(removedRes.next);
-            if (!removedRes.removed) return;
-            if (opts?.rootMsgId) {
-              persistLocalThreadLink(msg.msg_id, opts.rootMsgId, tempId);
-            }
-            if (selectedIdRef.current === targetThreadId) {
-              setMessages((prev) =>
-                mergeOutboxIntoMessages(
-                  targetThreadId,
-                  upsertMsg(
-                    prev.filter((m) => m.msg_id !== tempId),
-                    msg,
-                  ),
-                  outboxByThreadRef.current,
-                ),
-              );
-              setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
-            }
-            setThreads((prev) => bumpThreadList(prev, msg, false));
-            setDetailsRefreshTick((n) => n + 1);
-          } catch (err) {
-            if (reconciledOutboxIdsRef.current.has(tempId)) {
-              if (selectedIdRef.current === targetThreadId) {
-                setMessages((prev) => prev.filter((m) => m.msg_id !== tempId));
-              }
-              return;
-            }
-            const errMsg = String(err);
-            const { next, updated } = markOutboxFailed(
-              outboxByThreadRef.current,
-              targetThreadId,
-              tempId,
-              errMsg,
-            );
-            if (!updated) return;
-            commitOutbox(next);
-            const failedMsg = updated.msg;
-            if (selectedIdRef.current === targetThreadId) {
-              setMessages((prev) =>
-                prev.some((m) => m.msg_id === tempId)
-                  ? prev.map((m) => (m.msg_id === tempId ? failedMsg : m))
-                  : upsertMsg(prev, failedMsg),
-              );
-              showError(err);
-            } else {
-              const targetTitle = threadsRef.current.find((th) => th.id === targetThreadId)?.title;
-              showError(
-                targetTitle
-                  ? tRef.current("sendFailedInThreadToast", { title: targetTitle, error: errMsg })
-                  : err,
-              );
-            }
-          } finally {
-            activeAttachmentUploadIdsRef.current.delete(tempId);
-            setActiveAttachmentUploadIds((prev) => {
-              if (!prev.has(tempId)) return prev;
-              const next = new Set(prev);
-              next.delete(tempId);
-              return next;
-            });
-          }
-        })
-        .finally(() => {
-          if (attachmentUploadQueueRef.current.get(targetThreadId) === uploadTask) {
-            attachmentUploadQueueRef.current.delete(targetThreadId);
-          }
-        });
-      attachmentUploadQueueRef.current.set(targetThreadId, uploadTask);
-      return optimistic;
-    },
-    [commitOutbox, completeMarkReadForThread, nextOptimisticTs, persistLocalThreadLink, showError],
-  );
-
-  handleSendGifRef.current = handleSendGif;
-
-  const closeScreenshotEditor = useCallback(() => {
-    setScreenshotEditor((prev) => {
-      if (prev?.revokeUrl) {
-        URL.revokeObjectURL(prev.revokeUrl);
-      }
-      return null;
-    });
-  }, []);
-
-  const handleCaptureScreen = async (opts?: {
-    hideWindow?: boolean;
-    monitorIndex?: number | null;
-    captureAll?: boolean;
-  }) => {
-    const capturedTid = selectedIdRef.current;
-    if (!authedRef.current || !capturedTid || capturingScreenRef.current) {
-      return;
-    }
-    capturingScreenRef.current = true;
-    setCapturingScreen(true);
-    try {
-      const cap = await bridge.captureScreen({
-        hideWindow: opts?.hideWindow ?? hideWindowOnCapture,
-        monitorIndex: opts?.monitorIndex ?? null,
-        captureAll: opts?.captureAll ?? false,
-      });
-      if (!authedRef.current || selectedIdRef.current !== capturedTid) {
-        return;
-      }
-      setScreenshotEditor((prev) => {
-        if (prev?.revokeUrl) {
-          URL.revokeObjectURL(prev.revokeUrl);
-        }
-        return {
-          sourceUrl: cap.data_url,
-          initialMode: "crop",
-          editingAttachmentId: null,
-          monitors: cap.monitors,
-          activeMonitorIndex: opts?.captureAll ? null : cap.active_monitor_index,
-          canRecapture: true,
-        };
-      });
-    } catch (err) {
-      if (selectedIdRef.current === capturedTid) {
-        showError(t("screenshotCaptureError", { err: String(err) }));
-      }
-    } finally {
-      capturingScreenRef.current = false;
-      setCapturingScreen(false);
-    }
-  };
-
-  const handleCaptureScreenRegion = async (opts?: { hideWindow?: boolean }) => {
-    if (capturingScreenRef.current) {
-      return;
-    }
-    const hideWin = opts?.hideWindow ?? hideWindowOnCapture;
-    if (opts?.hideWindow !== undefined) {
-      setHideWindowOnCapture(hideWin);
-      try {
-        localStorage.setItem("teza.screenshotHideWindow", hideWin ? "1" : "0");
-      } catch {
-      }
-    }
-    const canSendToChat =
-      authedRef.current &&
-      !effectiveLockedRef.current &&
-      Boolean(selectedIdRef.current) &&
-      chatPaneVisibleRef.current &&
-      !aiChatOpenRef.current &&
-      !contactsOpenRef.current &&
-      !hasActiveWebAppRef.current &&
-      !webAppHubOpenRef.current;
-
-    capturingScreenRef.current = true;
-    setCapturingScreen(true);
-    try {
-      await bridge.captureOverlayStart({
-        hideWindow: hideWin,
-        accountUid: authedRef.current && !effectiveLockedRef.current ? myProfileRef.current?.uid ?? null : null,
-        threadId: canSendToChat ? selectedIdRef.current : null,
-        rootMsgId: canSendToChat ? activeThreadRootIdRef.current : null,
-        threadTitle: canSendToChat ? activeThread?.title ?? "" : "",
-        theme: themeRef.current,
-      });
-    } catch (err) {
-      showError(t("screenshotCaptureError", { err: String(err) }));
-    } finally {
-      capturingScreenRef.current = false;
-      setCapturingScreen(false);
-    }
-  };
-
-  const handleEditPendingImage = useCallback(
-    async (attachmentId?: string) => {
-      const list = pendingAttachmentsRef.current;
-      const target = attachmentId
-        ? list.find((a) => a.id === attachmentId && canEditDraftImage(a))
-        : list.find(canEditDraftImage);
-      if (!target) return;
-
-      let sourceUrl = "";
-      let revokeUrl: string | undefined;
-      if (target.kind === "raw") {
-        const existingPreview = target.previewUrl;
-        const objectUrl = existingPreview ? undefined : URL.createObjectURL(target.file);
-        sourceUrl = existingPreview ?? objectUrl ?? "";
-        revokeUrl = objectUrl;
-      } else {
-        try {
-          sourceUrl = await bridge.readAttachmentImageDataUrl(target.path);
-        } catch (err) {
-          showError(err);
-          return;
-        }
-      }
-      if (!sourceUrl) return;
-      setScreenshotEditor((prev) => {
-        if (prev?.revokeUrl) {
-          URL.revokeObjectURL(prev.revokeUrl);
-        }
-        return {
-          sourceUrl,
-          revokeUrl,
-          initialMode: "annotate",
-          editingAttachmentId: target.id ?? null,
-          monitors: [],
-          activeMonitorIndex: null,
-          canRecapture: false,
-        };
-      });
-    },
-    [showError],
-  );
+  const replyThreads = useReplyThreads({ replies });
+  const { handleOpenReplyThread } = replyThreads;
+  const attachmentDelivery = useAttachmentDelivery({
+    environment, account, feedback, lockState, inbox, replies, transfers, outbox, details,
+    membership, viewport, staging, readReceipts, replyThreads,
+});
+  const { handleSendAttachment } = attachmentDelivery;
+  const voiceMessages = useVoiceMessages({ environment, inbox, replies, details, viewport, assistant, relayState, languageTools, readReceipts });
+  const { handleSendVoice, draftTranslateConfig } = voiceMessages;
+  const gifDelivery = useGifDelivery({
+    environment, account, feedback, inbox, replies, transfers, outbox, details, captureState,
+    viewport, staging, readReceipts, replyThreads,
+});
+  const { handleSendGif, closeScreenshotEditor } = gifDelivery;
+  const screenshotActions = useScreenshotActions({
+    environment, account, feedback, lockState, inbox, replies, outbox, people, captureState,
+    layoutState, assistant, webWindows,
+});
+  const {
+    handleCaptureScreen, handleCaptureScreenRegion, handleEditPendingImage,
+  } = screenshotActions;
 
   const handleOpenMutualGroup = useCallback(
     (group: { id: string; title: string; avatar: string }) => {
