@@ -11,6 +11,10 @@ interface Options {
   selectedIdRef: RefObject<string | null>;
   messagesRef: RefObject<MessageDto[]>;
   outboxByThreadRef: RefObject<OutboxByThread>;
+  serverClockOffsetMsRef?: RefObject<number>;
+  stickToBottomRef?: RefObject<boolean>;
+  lastProgrammaticScrollAtRef?: RefObject<number>;
+  cancelOlderHistoryRef?: RefObject<(() => void) | null>;
   recalledDisplayModeRef: RefObject<RecalledMessageDisplayMode>;
   tRef: RefObject<(key: TranslationKey) => string>;
   scrollVirtualToMsgId: (id: string, align: "center") => boolean;
@@ -24,7 +28,9 @@ interface Options {
 }
 
 export function useMessageJump({
-  selectedIdRef, messagesRef, outboxByThreadRef, recalledDisplayModeRef, tRef,
+  selectedIdRef, messagesRef, outboxByThreadRef, serverClockOffsetMsRef,
+  stickToBottomRef, lastProgrammaticScrollAtRef, cancelOlderHistoryRef,
+  recalledDisplayModeRef, tRef,
   scrollVirtualToMsgId, handleRecalledDisplayModeChange, showSocialNotice, showError,
   setMessages, setHasMoreHistory, setHasNewerHistory, setShowScrollDown,
 }: Options) {
@@ -79,15 +85,20 @@ export function useMessageJump({
       const highlightEl = (targetId: string) => {
         const el = document.getElementById(`msg-${targetId}`);
         if (el) {
+          if (stickToBottomRef) stickToBottomRef.current = false;
+          if (lastProgrammaticScrollAtRef) lastProgrammaticScrollAtRef.current = performance.now();
           el.scrollIntoView({ behavior: "smooth", block: "center" });
           triggerHighlight(targetId);
           return true;
         }
         if (scrollVirtualToMsgId(targetId, "center")) {
+          if (stickToBottomRef) stickToBottomRef.current = false;
+          if (lastProgrammaticScrollAtRef) lastProgrammaticScrollAtRef.current = performance.now();
           triggerHighlight(targetId);
           window.requestAnimationFrame(() => {
             window.requestAnimationFrame(() => {
               if (jumpSeqRef.current !== seq) return;
+              if (lastProgrammaticScrollAtRef) lastProgrammaticScrollAtRef.current = performance.now();
               document
                 .getElementById(`msg-${targetId}`)
                 ?.scrollIntoView({ behavior: "auto", block: "center" });
@@ -141,11 +152,15 @@ export function useMessageJump({
           }
           const around = await bridge.loadMessagesAround(tid, found.ts);
           if (jumpSeqRef.current !== seq || selectedIdRef.current !== tid) return;
+          cancelOlderHistoryRef?.current?.();
+          if (stickToBottomRef) stickToBottomRef.current = false;
+          if (lastProgrammaticScrollAtRef) lastProgrammaticScrollAtRef.current = performance.now();
           setMessages(
             mergeOutboxIntoMessages(
               tid,
               dedupeOptimisticPollMessages(around.messages),
               outboxByThreadRef.current,
+              serverClockOffsetMsRef?.current ?? 0,
             ),
           );
           setHasMoreHistory(Boolean(around.has_more));
@@ -179,7 +194,9 @@ export function useMessageJump({
     },
     [
       showError, showSocialNotice, handleRecalledDisplayModeChange, scrollVirtualToMsgId,
-      selectedIdRef, messagesRef, outboxByThreadRef, recalledDisplayModeRef, tRef,
+      selectedIdRef, messagesRef, outboxByThreadRef, serverClockOffsetMsRef,
+      stickToBottomRef, lastProgrammaticScrollAtRef, cancelOlderHistoryRef,
+      recalledDisplayModeRef, tRef,
       setMessages, setHasMoreHistory, setHasNewerHistory, setShowScrollDown,
     ],
   );

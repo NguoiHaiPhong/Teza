@@ -3507,6 +3507,113 @@ impl MessageStore {
         Ok(updated)
     }
 
+    /// Re-format a group thread's `last_preview` from its latest stored message ONLY when
+    /// that message is at least as new as `threads.last_ts`, so background hydration never
+    /// rewinds `last_ts`, overwrites a newer sync preview, or wipes `unread_count`.
+    pub fn refresh_group_preview_without_rewind(&mut self, thread_id: &str) -> Result<bool> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(false);
+        }
+        let tx = self.conn.transaction()?;
+        let Some((kind_str, enc_curr_preview, raw_thread_ts)): Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT kind, last_preview, COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
+                params![tid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+        else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        if kind_str != "group" {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let now_ms = super::current_store_now_ms();
+        type LatestMsgRow = (String, String, String, String, i64, i64, i64, Option<String>);
+        let latest: Option<LatestMsgRow> = tx
+            .query_row(
+                "SELECT msg_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, attachment_name
+                 FROM hist.messages
+                 WHERE thread_id = ?1
+                   AND (ttl_ms <= 0 OR ts <= 0 OR (ts + ttl_ms) > ?2)
+                 ORDER BY ts DESC, msg_id DESC
+                 LIMIT 1",
+                params![tid, now_ms],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            msg_id,
+            enc_sender,
+            enc_text,
+            msg_type,
+            raw_ts,
+            is_outgoing_i64,
+            is_recalled_i64,
+            enc_att_name,
+        )) = latest
+        else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let msg_ts = normalize_ts_ms(raw_ts);
+        let thread_ts = normalize_ts_ms(raw_thread_ts);
+        if msg_ts <= 0 || msg_ts < thread_ts {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let m_aad = msg_aad(tid, &msg_id);
+        let sender_name = self
+            .cipher
+            .decrypt_or_legacy(&m_aad, &enc_sender)
+            .unwrap_or_default();
+        let text = self
+            .cipher
+            .decrypt_or_legacy(&m_aad, &enc_text)
+            .unwrap_or_default();
+        let att_name = enc_att_name
+            .as_deref()
+            .and_then(|s| self.cipher.decrypt_or_legacy(&m_aad, s).ok());
+        let raw_preview = Self::format_stored_message_preview_text(
+            &text,
+            &msg_type,
+            att_name.as_deref(),
+            is_recalled_i64 != 0,
+        );
+        let next_preview =
+            format_thread_preview(&raw_preview, is_outgoing_i64 != 0, &sender_name, true);
+        let t_aad = thread_aad(tid);
+        let curr_preview = self
+            .cipher
+            .decrypt_or_legacy(&t_aad, &enc_curr_preview)
+            .unwrap_or_default();
+        if next_preview == curr_preview {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let enc_next = self.cipher.encrypt_str(&t_aad, &next_preview)?;
+        tx.execute(
+            "UPDATE threads SET last_preview = ?2 WHERE id = ?1",
+            params![tid, enc_next],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn is_message_deleted(&self, thread_id: &str, msg_id: &str) -> bool {
         let tid = thread_id.trim();
         let mid = msg_id.trim();

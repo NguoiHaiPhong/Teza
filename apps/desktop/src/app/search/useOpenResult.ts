@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
 import { bridge } from "../../bridge";
 import { dedupeOptimisticPollMessages } from "../../utils/threadState";
 import { mergeOutboxIntoMessages } from "../../utils/outboxState";
@@ -16,11 +16,14 @@ interface Inputs {
   feedback: Pick<FeedbackModel, "showError">;
   inbox: Pick<InboxModel,
     | "selectedId" | "messages" | "setMessages" | "setHasMoreHistory" | "setHasNewerHistory"
-    | "selectedIdRef"
+    | "selectedIdRef" | "serverClockOffsetMsRef"
   >;
   outbox: Pick<OutboxModel, "outboxByThreadRef">;
   layoutState: Pick<LayoutStateModel, "setMobilePane">;
-  viewport: Pick<ViewportModel, "setShowScrollDown" | "pendingJumpRef">;
+  viewport: Pick<ViewportModel,
+    | "setShowScrollDown" | "pendingJumpRef" | "stickToBottomRef"
+    | "lastProgrammaticScrollAtRef" | "cancelOlderHistoryRef"
+  >;
   responsiveLayout: Pick<ResponsiveLayoutModel, "leaveWebApps">;
   openThread: Pick<OpenThreadModel, "selectAndRevealThread">;
   messageNavigation: Pick<MessageNavigationModel, "deferJump">;
@@ -30,16 +33,23 @@ export function useOpenResult({
   feedback: { showError },
   inbox: {
     selectedId, messages, setMessages, setHasMoreHistory, setHasNewerHistory, selectedIdRef,
+    serverClockOffsetMsRef,
   },
   outbox: { outboxByThreadRef },
   layoutState: { setMobilePane },
-  viewport: { setShowScrollDown, pendingJumpRef },
+  viewport: {
+    setShowScrollDown, pendingJumpRef, stickToBottomRef, lastProgrammaticScrollAtRef,
+    cancelOlderHistoryRef,
+  },
   responsiveLayout: { leaveWebApps },
   openThread: { selectAndRevealThread },
   messageNavigation: { deferJump },
 }: Inputs) {
+  const resultJumpSeqRef = useRef(0);
+
   const handleSelectSearchResult = useCallback(
     async (hit: SearchPreview, opts?: { preserveSearch?: boolean }) => {
+      const seq = ++resultJumpSeqRef.current;
       const preserveSearch = Boolean(opts?.preserveSearch);
       leaveWebApps();
       setMobilePane("chat");
@@ -53,12 +63,16 @@ export function useOpenResult({
         } else {
           try {
             const around = await bridge.loadMessagesAround(hit.thread_id, hit.ts);
-            if (selectedIdRef.current !== hit.thread_id) return;
+            if (resultJumpSeqRef.current !== seq || selectedIdRef.current !== hit.thread_id) return;
+            cancelOlderHistoryRef.current?.();
+            stickToBottomRef.current = false;
+            lastProgrammaticScrollAtRef.current = performance.now();
             setMessages(
               mergeOutboxIntoMessages(
                 hit.thread_id,
                 dedupeOptimisticPollMessages(around.messages),
                 outboxByThreadRef.current,
+                serverClockOffsetMsRef.current,
               ),
             );
             setHasMoreHistory(Boolean(around.has_more));
@@ -68,7 +82,9 @@ export function useOpenResult({
             }
             deferJump(hit.msg_id, 60);
           } catch (err) {
-            showError(err);
+            if (resultJumpSeqRef.current === seq && selectedIdRef.current === hit.thread_id) {
+              showError(err);
+            }
           }
         }
       } else {

@@ -5173,14 +5173,25 @@ async fn tool_manage_schedule(
             json!({ "ok": ok, "action": "cancel", "schedule": dto })
         }
         "delete" => {
-            let ok = {
+            let (ok, still_referenced) = {
                 let store = ctx.deps.store.lock().await;
-                store
+                let deleted = store
                     .delete_scheduled_message(&schedule_id)
-                    .map_err(|e| (decision.audit_str().into(), summary.clone(), e.to_string()))?
+                    .map_err(|e| (decision.audit_str().into(), summary.clone(), e.to_string()))?;
+                let referenced = if deleted
+                    && existing.snapshot_attachment
+                    && !existing.attachment_path.trim().is_empty()
+                {
+                    store
+                        .is_scheduled_attachment_path_referenced(&existing.attachment_path)
+                        .unwrap_or(true)
+                } else {
+                    true
+                };
+                (deleted, referenced)
             };
             if ok {
-                if existing.snapshot_attachment && !existing.attachment_path.trim().is_empty() {
+                if !still_referenced {
                     crate::scheduler::remove_attachment_snapshot_if_managed(
                         &ctx.paths.root,
                         &existing.attachment_path,
@@ -10989,5 +11000,92 @@ mod tests {
         armed_guard.disarm();
         assert!(!armed_guard.armed.load(Ordering::Acquire));
         drop(armed_guard);
+    }
+
+    #[tokio::test]
+    async fn mcp_manage_schedule_delete_preserves_shared_snapshot_until_last_reference_removed() {
+        let cfg = AiConfig {
+            teza_access_level: TezaAccessLevel::Autonomous,
+            ..AiConfig::default()
+        };
+        let (root, bridge, addr, store_arc, _, _) =
+            spawn_test_bridge("mcp_sched_shared_snap", cfg).await;
+        let token = bridge.bearer_token_for_test().to_string();
+
+        let orig = root.join("batch_report.pdf");
+        std::fs::write(&orig, b"shared-pdf-payload").unwrap();
+        let (snap_path, orig_name) =
+            crate::scheduler::create_attachment_snapshot(&root, &orig)
+                .await
+                .unwrap();
+        let snap_str = snap_path.to_string_lossy().into_owned();
+        let send_at = now_ms() + 300_000;
+
+        let (sched1_id, sched2_id) = {
+            let store = store_arc.lock().await;
+            let mk = |tid: &str| NewScheduledMessageInput {
+                thread_id: tid.into(),
+                thread_title: tid.into(),
+                thread_kind: "direct".into(),
+                text: "Báo cáo".into(),
+                attachment_path: snap_str.clone(),
+                snapshot_attachment: true,
+                attachment_source_name: orig_name.clone(),
+                send_at_ts: send_at,
+                batch_id: "batch-mcp-shared".into(),
+                ..Default::default()
+            };
+            let s1 = store.create_scheduled_message(&mk("u-1")).unwrap();
+            let s2 = store.create_scheduled_message(&mk("u-2")).unwrap();
+            (s1.id, s2.id)
+        };
+
+        // Deleting the first schedule must retain the shared snapshot for the second schedule.
+        let (st1, resp1) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 90,
+                "method": "tools/call",
+                "params": {
+                    "name": "manage_schedule",
+                    "arguments": { "schedule_id": sched1_id, "action": "delete" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st1, 200);
+        assert!(resp1["result"].get("isError").is_none());
+        assert!(
+            snap_path.is_file(),
+            "shared snapshot must survive while another schedule still references it"
+        );
+
+        // Deleting the final schedule must remove the managed snapshot without touching the original file.
+        let (st2, resp2) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "tools/call",
+                "params": {
+                    "name": "manage_schedule",
+                    "arguments": { "schedule_id": sched2_id, "action": "delete" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st2, 200);
+        assert!(resp2["result"].get("isError").is_none());
+        assert!(
+            !snap_path.exists(),
+            "managed snapshot should be removed after the last schedule referencing it is deleted"
+        );
+        assert!(orig.is_file());
+
+        bridge.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

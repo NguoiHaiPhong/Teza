@@ -12,6 +12,7 @@ interface Options {
   authed: boolean;
   selectedIdRef: RefObject<string | null>;
   messages: MessageDto[];
+  messagesRef: RefObject<MessageDto[]>;
   hasMoreHistory: boolean;
   setHasMoreHistory: (value: boolean) => void;
   setMessages: (update: (previous: MessageDto[]) => MessageDto[]) => void;
@@ -24,7 +25,7 @@ interface Options {
 }
 
 export function useOlderHistory({
-  selectedId, accountId, authed, selectedIdRef, messages, hasMoreHistory,
+  selectedId, accountId, authed, selectedIdRef, messages, messagesRef, hasMoreHistory,
   setHasMoreHistory, setMessages, showError, scrollContainerRef, messagesContentRef,
   lastProgrammaticScrollAtRef, virtualTimelineRef, stickToBottomRef,
 }: Options) {
@@ -97,7 +98,6 @@ export function useOlderHistory({
     if (!request) return;
     stickToBottomRef.current = false;
     const oldest = messages[0];
-    const existingIds = new Set(messages.map((m) => m.msg_id));
     const prevCursor = lastOlderCursorRef.current;
     lastOlderCursorRef.current = oldest.msg_id;
 
@@ -109,8 +109,9 @@ export function useOlderHistory({
     try {
       const page = await bridge.loadMessages(selectedId, oldest.ts, false, oldest.msg_id);
       if (!request.active() || selectedIdRef.current !== selectedId) return;
-      const hasFresh = page.messages.some((m) => !existingIds.has(m.msg_id));
-      if (hasFresh) {
+      const liveIds = new Set(messagesRef.current.map((m) => m.msg_id));
+      const freshRows = page.messages.filter((m) => !liveIds.has(m.msg_id));
+      if (freshRows.length > 0) {
         const container = scrollContainerRef.current;
         if (container) {
           const containerRect = container.getBoundingClientRect();
@@ -143,9 +144,11 @@ export function useOlderHistory({
         setMessages((prev) => {
           const seen = new Set(prev.map((m) => m.msg_id));
           const fresh = page.messages.filter((m) => !seen.has(m.msg_id));
-          return fresh.length > 0
-            ? dedupeOptimisticPollMessages([...fresh, ...prev].sort(compareMessages))
-            : prev;
+          if (fresh.length === 0) {
+            olderScrollAnchorRef.current = null;
+            return prev;
+          }
+          return dedupeOptimisticPollMessages([...fresh, ...prev].sort(compareMessages));
         });
         setHasMoreHistory(page.has_more);
       } else {
@@ -158,7 +161,7 @@ export function useOlderHistory({
       if (request.finish()) setLoadingOlder(false);
     }
   }, [
-    selectedId, authed, selectedIdRef, messages, hasMoreHistory, setHasMoreHistory,
+    selectedId, authed, selectedIdRef, messages, messagesRef, hasMoreHistory, setHasMoreHistory,
     setMessages, showError, scrollContainerRef, messagesContentRef, lastProgrammaticScrollAtRef,
     virtualTimelineRef, stickToBottomRef, requests,
   ]);

@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { bridge } from "../../bridge";
 import { computeEffectiveInAppMaxVisible, trimNotifyStack } from "../../utils/notifyStack";
+import { ttsPlayer } from "../../utils/ttsPlayer";
 import type { AccountModel } from "./useAccount";
 import type { FoldersStateModel } from "../sidebar/useFoldersState";
 import type { LockStateModel } from "../security/useLockState";
@@ -19,7 +20,7 @@ interface Inputs {
   lockState: Pick<LockStateModel, "setHasHiddenPin" | "isLocked">;
   inbox: Pick<InboxModel,
     | "setThreads" | "selectedId" | "setSelectedId" | "selectedIdRef" | "threadsListGenRef"
-    | "recentThreadPagesRef"
+    | "threadsListTimerRef" | "threadsListQueuedRef" | "recentThreadPagesRef"
   >;
   assistant: Pick<AssistantModel, "aiChatOpen">;
   toasts: Pick<ToastsModel, "notifyPrefs" | "setInAppNotifyToasts" | "inAppToastsRef">;
@@ -36,7 +37,8 @@ export function useAccountEffects({
   foldersState: { setCustomFolders },
   lockState: { setHasHiddenPin, isLocked },
   inbox: {
-    setThreads, selectedId, setSelectedId, selectedIdRef, threadsListGenRef, recentThreadPagesRef,
+    setThreads, selectedId, setSelectedId, selectedIdRef, threadsListGenRef,
+    threadsListTimerRef, threadsListQueuedRef, recentThreadPagesRef,
   },
   assistant: { aiChatOpen },
   toasts: { notifyPrefs, setInAppNotifyToasts, inAppToastsRef },
@@ -47,6 +49,7 @@ export function useAccountEffects({
     if (isLocked) {
       recentThreadPagesRef.current.clear();
       clearAllInAppNotifyToasts();
+      ttsPlayer.stopAll();
     }
   }, [isLocked, clearAllInAppNotifyToasts]);
 
@@ -77,6 +80,12 @@ export function useAccountEffects({
       bootstrappedMoreThreadsRef.current = false;
       bootstrappedMessagesRef.current = null;
       recentThreadPagesRef.current.clear();
+      if (threadsListTimerRef.current !== null) {
+        window.clearTimeout(threadsListTimerRef.current);
+        threadsListTimerRef.current = null;
+      }
+      threadsListQueuedRef.current = false;
+      threadsListGenRef.current += 1;
       return;
     }
     const initGen = ++threadsListGenRef.current;

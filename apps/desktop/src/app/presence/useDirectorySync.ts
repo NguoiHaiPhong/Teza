@@ -8,7 +8,7 @@ import type { PeopleModel } from "../contacts/usePeople";
 import type { ThreadSyncModel } from "../sidebar/useThreadSync";
 
 interface Inputs {
-  account: Pick<AccountModel, "authedRef">;
+  account: Pick<AccountModel, "authedRef" | "myProfileRef">;
   lockState: Pick<LockStateModel, "effectiveLockedRef">;
   people: Pick<PeopleModel,
     | "setPendingFriendRequestsCount" | "setPendingGroupInvitesCount" | "setOnlineByUid"
@@ -18,7 +18,7 @@ interface Inputs {
 }
 
 export function useDirectorySync({
-  account: { authedRef },
+  account: { authedRef, myProfileRef },
   lockState: { effectiveLockedRef },
   people: {
     setPendingFriendRequestsCount, setPendingGroupInvitesCount, setOnlineByUid, desktopPresenceRef,
@@ -27,16 +27,22 @@ export function useDirectorySync({
   threadSync: { refreshThreadsSilently },
 }: Inputs) {
   const refreshFriendRequestsCount = useCallback(async () => {
+    if (!authedRef.current) return;
+    const originUid = myProfileRef.current?.uid ?? null;
     try {
       const res = await bridge.friendListRequests();
+      if (!authedRef.current || (myProfileRef.current?.uid ?? null) !== originUid) return;
       setPendingFriendRequestsCount(Array.isArray(res.received) ? res.received.length : 0);
     } catch {
     }
   }, []);
 
   const refreshGroupInvitesCount = useCallback(async () => {
+    if (!authedRef.current) return;
+    const originUid = myProfileRef.current?.uid ?? null;
     try {
       const res = await bridge.groupInvitesList(0, null);
+      if (!authedRef.current || (myProfileRef.current?.uid ?? null) !== originUid) return;
       const count = Math.max(
         typeof res.total === "number" && Number.isFinite(res.total) ? res.total : 0,
         Array.isArray(res.invitations) ? res.invitations.length : 0,
@@ -47,8 +53,11 @@ export function useDirectorySync({
   }, []);
 
   const refreshOnlineStatuses = useCallback(async () => {
+    if (!authedRef.current) return;
+    const originUid = myProfileRef.current?.uid ?? null;
     try {
       const list = await bridge.contactsGetOnlineStatuses();
+      if (!authedRef.current || (myProfileRef.current?.uid ?? null) !== originUid) return;
       if (!Array.isArray(list)) return;
       const now = Date.now();
       lastOnlineStatusesFetchAtRef.current = now;

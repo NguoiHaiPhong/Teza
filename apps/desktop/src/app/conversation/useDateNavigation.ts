@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { bridge } from "../../bridge";
 import { dedupeOptimisticPollMessages } from "../../utils/threadState";
 import { mergeOutboxIntoMessages } from "../../utils/outboxState";
@@ -18,13 +18,14 @@ interface Inputs {
   feedback: Pick<FeedbackModel, "showError">;
   inbox: Pick<InboxModel,
     | "selectedId" | "setMessages" | "setHasMoreHistory" | "setHasNewerHistory"
-    | "selectedIdRef"
+    | "selectedIdRef" | "serverClockOffsetMsRef"
   >;
   outbox: Pick<OutboxModel, "outboxByThreadRef">;
   viewport: Pick<ViewportModel,
     | "setShowScrollDown" | "datePickerOpen" | "setDatePickerOpen" | "setDatePickerValue"
     | "dateJumpBusy" | "setDateJumpBusy" | "setVisitedMentionIds" | "virtualTimelineRef"
     | "floatingDatePillRef" | "messagesContentRef" | "stickToBottomRef"
+    | "lastProgrammaticScrollAtRef" | "cancelOlderHistoryRef"
   >;
   messageNavigation: Pick<MessageNavigationModel, "deferJump" | "jumpToMsg">;
   visibleHistory: Pick<VisibleHistoryModel,
@@ -35,16 +36,20 @@ interface Inputs {
 export function useDateNavigation({
   environment: { t },
   feedback: { showError },
-  inbox: { selectedId, setMessages, setHasMoreHistory, setHasNewerHistory, selectedIdRef },
+  inbox: {
+    selectedId, setMessages, setHasMoreHistory, setHasNewerHistory, selectedIdRef,
+    serverClockOffsetMsRef,
+  },
   outbox: { outboxByThreadRef },
   viewport: {
     setShowScrollDown, datePickerOpen, setDatePickerOpen, setDatePickerValue, dateJumpBusy,
     setDateJumpBusy, setVisitedMentionIds, virtualTimelineRef, floatingDatePillRef,
-    messagesContentRef, stickToBottomRef,
+    messagesContentRef, stickToBottomRef, lastProgrammaticScrollAtRef, cancelOlderHistoryRef,
   },
   messageNavigation: { deferJump, jumpToMsg },
   visibleHistory: { visibleMessages, availableMessageDays, unreadMentionIds },
 }: Inputs) {
+  const dateJumpSeqRef = useRef(0);
   const updateFloatingDateFromScroll = useCallback((el: HTMLDivElement) => {
     const contentTopOffset = messagesContentRef.current?.offsetTop ?? 0;
     const relScrollTop = Math.max(0, el.scrollTop - contentTopOffset + 16);
@@ -107,18 +112,27 @@ export function useDateNavigation({
       }
       const startMs = parseLocalDateToStartMs(yyyyMmDd);
       if (startMs === null) return;
+      const seq = ++dateJumpSeqRef.current;
+      const targetTid = selectedId;
       setDateJumpBusy(true);
       try {
-        const around = await bridge.loadMessagesAround(selectedId, startMs + 12 * 3600 * 1000);
-        if (selectedIdRef.current !== selectedId) return;
+        const around = await bridge.loadMessagesAround(targetTid, startMs + 12 * 3600 * 1000);
+        if (dateJumpSeqRef.current !== seq || selectedIdRef.current !== targetTid) return;
         const cleanLoaded = dedupeOptimisticPollMessages(around.messages);
         if (cleanLoaded.length === 0) {
           showError(t("jumpToDateNotFound"));
           return;
         }
+        cancelOlderHistoryRef.current?.();
         stickToBottomRef.current = false;
+        lastProgrammaticScrollAtRef.current = performance.now();
         setMessages(
-          mergeOutboxIntoMessages(selectedId, cleanLoaded, outboxByThreadRef.current),
+          mergeOutboxIntoMessages(
+            targetTid,
+            cleanLoaded,
+            outboxByThreadRef.current,
+            serverClockOffsetMsRef.current,
+          ),
         );
         setHasMoreHistory(Boolean(around.has_more));
         setHasNewerHistory(Boolean(around.has_newer));
@@ -130,9 +144,13 @@ export function useDateNavigation({
           deferJump(target.msg_id, 60);
         }
       } catch (err) {
-        showError(err);
+        if (dateJumpSeqRef.current === seq && selectedIdRef.current === targetTid) {
+          showError(err);
+        }
       } finally {
-        setDateJumpBusy(false);
+        if (dateJumpSeqRef.current === seq) {
+          setDateJumpBusy(false);
+        }
       }
     },
     [selectedId, dateJumpBusy, visibleMessages, jumpToMsg, deferJump, showError, t],

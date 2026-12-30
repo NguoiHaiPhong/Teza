@@ -27,7 +27,14 @@ import { SystemPage } from "./SystemPage";
 import { ShortcutsPage } from "./ShortcutsPage";
 export type { SettingsModalProps, SettingsTab, CanonicalSettingsTab, DensityMode, FontSizeScale } from "./types";
 
-import { resolveCanonicalSettingsTarget, NAV_GROUPS, NAV_TABS, DEFAULT_SUB_TABS, SETTING_SUBTAB_MAP } from "./navigation";
+import {
+  resolveCanonicalSettingsTarget,
+  resolveSettingsJumpSubTab,
+  NAV_GROUPS,
+  NAV_TABS,
+  DEFAULT_SUB_TABS,
+  SETTING_SUBTAB_MAP,
+} from "./navigation";
 
 export function SettingsModal({
   open,
@@ -146,8 +153,20 @@ export function SettingsModal({
   const [pendingLeaveAction, setPendingLeaveAction] = useState<
     | { kind: "close"; reason?: "dirty" | "unsaved_local_api_token" }
     | { kind: "open-ai-chat"; reason?: "dirty" | "unsaved_local_api_token" }
-    | { kind: "tab"; tab: CanonicalSettingsTab; settingId?: string; reason?: "dirty" | "unsaved_local_api_token" }
-    | { kind: "subtab"; tab: CanonicalSettingsTab; subTab: string; reason?: "dirty" | "unsaved_local_api_token" }
+    | {
+        kind: "tab";
+        tab: CanonicalSettingsTab;
+        subTab?: string;
+        settingId?: string;
+        reason?: "dirty" | "unsaved_local_api_token";
+      }
+    | {
+        kind: "subtab";
+        tab: CanonicalSettingsTab;
+        subTab: string;
+        settingId?: string;
+        reason?: "dirty" | "unsaved_local_api_token";
+      }
     | null
   >(null);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
@@ -327,14 +346,25 @@ export function SettingsModal({
     return false;
   };
 
-  const requestSubTabChange = (tab: CanonicalSettingsTab, nextSubTab: string) => {
+  const requestSubTabChange = (
+    tab: CanonicalSettingsTab,
+    nextSubTab: string,
+    targetSettingId?: string,
+  ) => {
     const curSub = getSubTab(tab);
-    if (curSub === nextSubTab) return;
+    if (curSub === nextSubTab) {
+      if (targetSettingId) {
+        setHighlightedSettingId(null);
+        window.requestAnimationFrame(() => setHighlightedSettingId(targetSettingId));
+      }
+      return;
+    }
     if (tab === "system" && curSub === "local-api" && localApiHasUnsavedSecretRef.current) {
       setPendingLeaveAction({
         kind: "subtab",
         tab,
         subTab: nextSubTab,
+        settingId: targetSettingId,
         reason: "unsaved_local_api_token",
       });
       return;
@@ -344,6 +374,7 @@ export function SettingsModal({
         kind: "subtab",
         tab,
         subTab: nextSubTab,
+        settingId: targetSettingId,
         reason: "dirty",
       });
       return;
@@ -351,7 +382,12 @@ export function SettingsModal({
     setPendingLeaveAction(null);
     setConfirmAction(null);
     selectSubTab(tab, nextSubTab);
-    rightPanelRef.current?.scrollTo({ top: 0 });
+    if (targetSettingId) {
+      setHighlightedSettingId(null);
+      window.requestAnimationFrame(() => setHighlightedSettingId(targetSettingId));
+    } else {
+      rightPanelRef.current?.scrollTo({ top: 0 });
+    }
   };
 
   const requestClose = () => {
@@ -387,13 +423,13 @@ export function SettingsModal({
   const requestTabChange = (nextTabRaw: SettingsTab, targetSettingId?: string) => {
     const resolved = resolveCanonicalSettingsTarget(nextTabRaw);
     const nextTab = resolved.tab;
+    const targetSubTab = resolveSettingsJumpSubTab(nextTab, targetSettingId, resolved.subTab);
     if (nextTab === activeTab) {
-      if (targetSettingId) {
-        applySubTabForSetting(targetSettingId);
+      if (targetSubTab) {
+        requestSubTabChange(nextTab, targetSubTab, targetSettingId);
+      } else if (targetSettingId) {
         setHighlightedSettingId(null);
         window.requestAnimationFrame(() => setHighlightedSettingId(targetSettingId));
-      } else if (resolved.subTab) {
-        requestSubTabChange(nextTab, resolved.subTab);
       } else {
         rightPanelRef.current?.scrollTo({ top: 0 });
       }
@@ -407,6 +443,7 @@ export function SettingsModal({
       setPendingLeaveAction({
         kind: "tab",
         tab: nextTab,
+        subTab: resolved.subTab,
         settingId: targetSettingId,
         reason: "unsaved_local_api_token",
       });
@@ -416,6 +453,7 @@ export function SettingsModal({
       setPendingLeaveAction({
         kind: "tab",
         tab: nextTab,
+        subTab: resolved.subTab,
         settingId: targetSettingId,
         reason: "dirty",
       });
@@ -711,11 +749,25 @@ export function SettingsModal({
                     onOpenAiChat?.();
                   } else if (action.kind === "subtab") {
                     selectSubTab(action.tab, action.subTab);
-                    rightPanelRef.current?.scrollTo({ top: 0 });
+                    if (action.settingId) {
+                      setHighlightedSettingId(null);
+                      window.requestAnimationFrame(() =>
+                        setHighlightedSettingId(action.settingId ?? null),
+                      );
+                    } else {
+                      rightPanelRef.current?.scrollTo({ top: 0 });
+                    }
                   } else {
                     setActiveTab(action.tab);
+                    const targetSubTab = resolveSettingsJumpSubTab(
+                      action.tab,
+                      action.settingId,
+                      action.subTab,
+                    );
+                    if (targetSubTab) {
+                      selectSubTab(action.tab, targetSubTab);
+                    }
                     if (action.settingId) {
-                      applySubTabForSetting(action.settingId);
                       setHighlightedSettingId(action.settingId);
                     } else {
                       rightPanelRef.current?.scrollTo({ top: 0 });

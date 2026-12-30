@@ -16430,3 +16430,156 @@ fn upgrade_existing_v5_db_creates_saved_media_library_and_birthday_notes() {
     drop(reopened);
     let _ = std::fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn refresh_group_preview_without_rewind_preserves_newer_preview_and_unread() {
+    let temp = phase3_temp_dir("refresh-group-preview-no-rewind");
+    let mut store = MessageStore::open(&temp.join("msg.db")).unwrap();
+
+    // Case A: group thread with server preview/unread and zero local messages.
+    store
+        .upsert_thread(&ThreadDto {
+            id: "g-hydrate-1".into(),
+            title: "Nhóm Sản Xuất".into(),
+            kind: ThreadKind::Group,
+            last_preview: "An: Tin mới từ server".into(),
+            last_ts: 1_798_500_200_000,
+            unread_count: 4,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!store.refresh_group_preview_without_rewind("g-hydrate-1").unwrap());
+    let row = store.get_thread_by_id("g-hydrate-1").unwrap().unwrap();
+    assert_eq!(row.last_preview, "An: Tin mới từ server");
+    assert_eq!(row.last_ts, 1_798_500_200_000);
+    assert_eq!(row.unread_count, 4);
+
+    // Case B: only an older local message exists (msg_ts < thread_ts) -> must not rewind.
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-old-1".into(),
+            thread_id: "g-hydrate-1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Tin cũ hôm qua".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_798_500_100_000,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!store.refresh_group_preview_without_rewind("g-hydrate-1").unwrap());
+    let row = store.get_thread_by_id("g-hydrate-1").unwrap().unwrap();
+    assert_eq!(row.last_preview, "An: Tin mới từ server");
+    assert_eq!(row.last_ts, 1_798_500_200_000);
+    assert_eq!(row.unread_count, 4);
+
+    // Case C: latest local message matches thread_ts and current preview lacks sender prefix.
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-latest-2".into(),
+            thread_id: "g-hydrate-1".into(),
+            sender_id: "u2".into(),
+            sender_name: "Bình".into(),
+            text: "Chào cả nhóm".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_798_500_200_000,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE threads SET last_preview = ?1, unread_count = 4 WHERE id = ?2",
+            params!["Chào cả nhóm", "g-hydrate-1"],
+        )
+        .unwrap();
+    assert!(store.refresh_group_preview_without_rewind("g-hydrate-1").unwrap());
+    let row = store.get_thread_by_id("g-hydrate-1").unwrap().unwrap();
+    assert_eq!(row.last_preview, "Bình: Chào cả nhóm");
+    assert_eq!(row.last_ts, 1_798_500_200_000);
+    assert_eq!(row.unread_count, 4);
+
+    // Case D: idempotent when already up-to-date.
+    assert!(!store.refresh_group_preview_without_rewind("g-hydrate-1").unwrap());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn upsert_thread_watermark_refresh_never_downgrades_group_to_direct() {
+    let temp = phase3_temp_dir("watermark-no-group-downgrade");
+    let mut store = MessageStore::open(&temp.join("msg.db")).unwrap();
+
+    // 1) Resurrected group thread with an active clear watermark: stale Direct upsert
+    //    (last_ts <= cleared_before_ts) must NOT downgrade kind or overwrite group title/avatar.
+    let gid = "5395913642515349161";
+    store
+        .upsert_thread(&ThreadDto {
+            id: gid.into(),
+            title: "Nhóm Giao Hàng".into(),
+            original_name: "Nhóm Giao Hàng".into(),
+            avatar: "https://example.com/group.jpg".into(),
+            kind: ThreadKind::Group,
+            last_ts: 1_798_500_100_000,
+            ..Default::default()
+        })
+        .unwrap();
+    let _ = store.clear_and_delete_thread(gid, 1_798_500_150_000).unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: gid.into(),
+            title: "Nhóm Giao Hàng".into(),
+            original_name: "Nhóm Giao Hàng".into(),
+            avatar: "https://example.com/group.jpg".into(),
+            kind: ThreadKind::Group,
+            last_preview: "Lan: Đã nhận".into(),
+            last_ts: 1_798_500_200_000,
+            last_read_in_ts: 1_798_500_100_000,
+            unread_count: 1,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Enters clear-watermark branch (last_ts <= 1_798_500_150_000) with misclassified Direct kind.
+    store
+        .upsert_thread(&ThreadDto {
+            id: gid.into(),
+            title: "Lan".into(),
+            original_name: "Lan".into(),
+            avatar: "https://example.com/lan.jpg".into(),
+            kind: ThreadKind::Direct,
+            last_preview: "Đã nhận".into(),
+            last_ts: 1_798_500_140_000,
+            ..Default::default()
+        })
+        .unwrap();
+    let row = store.get_thread_by_id(gid).unwrap().unwrap();
+    assert_eq!(row.kind, ThreadKind::Group);
+    assert_eq!(row.title, "Nhóm Giao Hàng");
+    assert_eq!(row.avatar, "https://example.com/group.jpg");
+
+    // 2) Enters main ON CONFLICT branch (last_ts > clear watermark) with misclassified Direct kind.
+    store
+        .upsert_thread(&ThreadDto {
+            id: gid.into(),
+            title: "Lan".into(),
+            original_name: "Lan".into(),
+            avatar: "https://example.com/lan.jpg".into(),
+            kind: ThreadKind::Direct,
+            last_preview: "Đã nhận".into(),
+            last_ts: 1_798_500_180_000,
+            last_read_in_ts: 1_798_500_200_000,
+            unread_count: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    let row2 = store.get_thread_by_id(gid).unwrap().unwrap();
+    assert_eq!(row2.kind, ThreadKind::Group);
+    assert_eq!(row2.title, "Nhóm Giao Hàng");
+    assert_eq!(row2.avatar, "https://example.com/group.jpg");
+    assert_eq!(row2.last_read_in_ts, 1_798_500_200_000);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&temp);
+}

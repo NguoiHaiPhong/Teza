@@ -20,7 +20,7 @@ import type { AlertsModel } from "../notifications/useAlerts";
 
 interface Inputs {
   environment: Pick<EnvironmentModel, "tRef">;
-  account: Pick<AccountModel, "setSyncing" | "authedRef">;
+  account: Pick<AccountModel, "setSyncing" | "authedRef" | "myProfileRef">;
   feedback: Pick<FeedbackModel, "showError">;
   foldersState: Pick<FoldersStateModel, "setCustomFolders">;
   lockState: Pick<LockStateModel, "setHasHiddenPin">;
@@ -43,7 +43,7 @@ interface Inputs {
 
 export function useThreadSync({
   environment: { tRef },
-  account: { setSyncing, authedRef },
+  account: { setSyncing, authedRef, myProfileRef },
   feedback: { showError },
   foldersState: { setCustomFolders },
   lockState: { setHasHiddenPin },
@@ -63,6 +63,7 @@ export function useThreadSync({
 }: Inputs) {
   const scheduleRefreshLocalThreads = useCallback((immediate = false) => {
     const run = () => {
+      if (!authedRef.current) return;
       if (threadsListInFlightRef.current) {
         threadsListQueuedRef.current = true;
         return;
@@ -70,33 +71,41 @@ export function useThreadSync({
       threadsListInFlightRef.current = true;
       threadsListQueuedRef.current = false;
       const gen = ++threadsListGenRef.current;
+      const originUid = myProfileRef.current?.uid ?? null;
       void bridge
         .listThreads("all")
         .then((list) => {
-          if (gen === threadsListGenRef.current) {
-            const reconciled = reconcileRecentlyMarkedReadThreads(
-              list,
-              recentlyMarkedReadRef.current,
-            );
-            threadsRef.current = reconciled;
-            setThreads(reconciled);
-            if (!selectedIdRef.current && reconciled.length > 0) {
-              const firstVisible =
-                reconciled.find((t) => !t.is_hidden && !t.is_archived && !t.is_low_priority) ??
-                reconciled.find((t) => !t.is_hidden && !t.is_archived) ??
-                reconciled.find((t) => !t.is_hidden);
-              if (firstVisible) {
-                setSelectedId(firstVisible.id);
-              }
+          if (
+            !authedRef.current ||
+            (myProfileRef.current?.uid ?? null) !== originUid ||
+            gen !== threadsListGenRef.current
+          ) {
+            return;
+          }
+          const reconciled = reconcileRecentlyMarkedReadThreads(
+            list,
+            recentlyMarkedReadRef.current,
+          );
+          threadsRef.current = reconciled;
+          setThreads(reconciled);
+          if (!selectedIdRef.current && reconciled.length > 0) {
+            const firstVisible =
+              reconciled.find((t) => !t.is_hidden && !t.is_archived && !t.is_low_priority) ??
+              reconciled.find((t) => !t.is_hidden && !t.is_archived) ??
+              reconciled.find((t) => !t.is_hidden);
+            if (firstVisible) {
+              setSelectedId(firstVisible.id);
             }
           }
         })
         .catch(() => undefined)
         .finally(() => {
           threadsListInFlightRef.current = false;
-          if (threadsListQueuedRef.current) {
+          if (threadsListQueuedRef.current && authedRef.current) {
             threadsListQueuedRef.current = false;
             scheduleRefreshLocalThreads(false);
+          } else {
+            threadsListQueuedRef.current = false;
           }
         });
     };
@@ -152,6 +161,10 @@ export function useThreadSync({
   }, []);
 
   const syncRemoteThreads = useCallback(async (notify = false) => {
+    if (!authedRef.current) return;
+    const originUid = myProfileRef.current?.uid ?? null;
+    const isSameSession = () =>
+      authedRef.current && (myProfileRef.current?.uid ?? null) === originUid;
     setSyncing(true);
     if (notify) {
       showSocialNotice(tRef.current("syncThreadsStartedToast"), "info");
@@ -159,6 +172,7 @@ export function useThreadSync({
     try {
       const prevThreads = threadsRef.current;
       const rawList = await bridge.syncThreads("all");
+      if (!isSameSession()) return;
       const list = reconcileRecentlyMarkedReadThreads(rawList, recentlyMarkedReadRef.current);
       sidebarMutualCacheRef.current.clear();
       setSidebarMutualEpoch((n) => n + 1);
@@ -168,7 +182,7 @@ export function useThreadSync({
       void bridge
         .autodeleteGetConvers(true)
         .then((ttlMap) => {
-          if (!authedRef.current || !ttlMap) return;
+          if (!isSameSession() || !ttlMap) return;
           setThreads((prev) => {
             let changed = false;
             const next = prev.map((th) => {
@@ -183,12 +197,14 @@ export function useThreadSync({
         .catch(() => undefined);
       void bridge
         .hasHiddenPin()
-        .then(setHasHiddenPin)
+        .then((hasPin) => {
+          if (isSameSession()) setHasHiddenPin(hasPin);
+        })
         .catch(() => undefined);
       void bridge
         .syncRemoteLabelFolders()
         .then((updated) => {
-          if (authedRef.current) setCustomFolders(updated);
+          if (isSameSession()) setCustomFolders(updated);
         })
         .catch(() => undefined);
       const curTid = selectedIdRef.current;
@@ -223,18 +239,22 @@ export function useThreadSync({
         showSocialNotice(tRef.current("syncThreadsDoneToast", { count: list.length }), "success");
       }
     } catch (err) {
-      showError(err);
+      if (isSameSession()) showError(err);
     } finally {
       setSyncing(false);
     }
   }, [healSelectedThreadIfBehindPreview, showError, showSocialNotice]);
 
   const refreshThreadsSilently = useCallback(async () => {
-    if (silentSyncInFlightRef.current) return;
+    if (!authedRef.current || silentSyncInFlightRef.current) return;
+    const originUid = myProfileRef.current?.uid ?? null;
+    const isSameSession = () =>
+      authedRef.current && (myProfileRef.current?.uid ?? null) === originUid;
     silentSyncInFlightRef.current = true;
     try {
       const prevThreads = threadsRef.current;
       const rawList = await bridge.syncThreads("all");
+      if (!isSameSession()) return;
       const list = reconcileRecentlyMarkedReadThreads(rawList, recentlyMarkedReadRef.current);
       sidebarMutualCacheRef.current.clear();
       setSidebarMutualEpoch((n) => n + 1);
@@ -244,7 +264,7 @@ export function useThreadSync({
       void bridge
         .autodeleteGetConvers(true)
         .then((ttlMap) => {
-          if (!authedRef.current || !ttlMap) return;
+          if (!isSameSession() || !ttlMap) return;
           setThreads((prev) => {
             let changed = false;
             const next = prev.map((th) => {
@@ -259,12 +279,14 @@ export function useThreadSync({
         .catch(() => undefined);
       void bridge
         .hasHiddenPin()
-        .then(setHasHiddenPin)
+        .then((hasPin) => {
+          if (isSameSession()) setHasHiddenPin(hasPin);
+        })
         .catch(() => undefined);
       void bridge
         .syncRemoteLabelFolders()
         .then((updated) => {
-          if (authedRef.current) setCustomFolders(updated);
+          if (isSameSession()) setCustomFolders(updated);
         })
         .catch(() => undefined);
       const curTid = selectedIdRef.current;

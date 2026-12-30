@@ -259,6 +259,9 @@ impl MessageStore {
                     )?;
                     return Ok(());
                 }
+                if curr_kind == "group" && t.kind == ThreadKind::Direct {
+                    return Ok(());
+                }
                 let kind_str = match t.kind {
                     ThreadKind::Direct => "direct",
                     ThreadKind::Group => "group",
@@ -339,6 +342,7 @@ impl MessageStore {
             VALUES (?1, ?2, '', ?22, ?23, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?15, ?16, ?17, ?18, ?20, ?21, ?26, ?28)
             ON CONFLICT(id) DO UPDATE SET
                 title = CASE
+                    WHEN threads.kind = 'group' AND excluded.kind = 'direct' THEN threads.title
                     WHEN ?25 = 0 THEN excluded.title
                     WHEN excluded.kind = 'group' AND threads.kind != 'group' AND threads.alias = '' THEN excluded.title
                     WHEN ?12 = 1 THEN threads.title
@@ -347,6 +351,7 @@ impl MessageStore {
                 END,
                 title_norm = '',
                 original_name = CASE
+                    WHEN threads.kind = 'group' AND excluded.kind = 'direct' THEN threads.original_name
                     WHEN excluded.kind = 'group' AND threads.kind != 'group' THEN excluded.original_name
                     WHEN ?24 = 1 THEN threads.original_name
                     ELSE excluded.original_name
@@ -357,9 +362,13 @@ impl MessageStore {
                     ELSE threads.alias
                 END,
                 avatar = CASE
+                    WHEN threads.kind = 'group' AND excluded.kind = 'direct' THEN threads.avatar
                     WHEN excluded.kind = 'group' AND threads.kind != 'group' THEN excluded.avatar
                     WHEN ?11 = 1 THEN threads.avatar ELSE excluded.avatar END,
-                kind = excluded.kind,
+                kind = CASE
+                    WHEN threads.kind = 'group' AND excluded.kind = 'direct' THEN threads.kind
+                    ELSE excluded.kind
+                END,
                 last_preview = CASE
                     WHEN ?10 = 1 OR excluded.last_ts < threads.last_ts THEN threads.last_preview
                     ELSE excluded.last_preview

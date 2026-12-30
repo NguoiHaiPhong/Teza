@@ -3936,9 +3936,15 @@ pub(crate) async fn restart_ws_worker(
                                                 HashMap::new();
                                             for gid in &group_ids_to_fetch {
                                                 let clean = clean_group_id(gid);
+                                                let bare = clean
+                                                    .split('_')
+                                                    .next()
+                                                    .unwrap_or(clean)
+                                                    .trim();
                                                 let found = resolved
                                                     .get(gid)
-                                                    .or_else(|| resolved.get(clean));
+                                                    .or_else(|| resolved.get(clean))
+                                                    .or_else(|| resolved.get(bare));
                                                 if let Some((name, avatar, member_uids)) = found {
                                                     if !member_uids.is_empty() {
                                                         member_batch.insert(
@@ -4051,7 +4057,9 @@ pub(crate) fn apply_hydrated_group_thread_profile_upsert(
     let meta_changed = store
         .upsert_group_thread_profile_meta(group_id, name, avatar)
         .unwrap_or(false);
-    let preview_changed = store.recompute_thread_preview(group_id).unwrap_or(false);
+    let preview_changed = store
+        .refresh_group_preview_without_rewind(group_id)
+        .unwrap_or(false);
     if !meta_changed && !preview_changed {
         return None;
     }
@@ -5322,6 +5330,44 @@ mod tests {
                 assert_eq!(hint["thread_is_hidden"], true);
                 assert!(!hint.contains_key("thread_title"));
                 assert!(!hint.contains_key("thread_avatar"));
+            }
+            other => panic!("expected ThreadUpsert, got {other:?}"),
+        }
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_hydrated_group_thread_profile_upsert_does_not_rewind_newer_preview_or_unread() {
+        let (dir, mut store) = make_temp_store("ws_hydrate_group_no_rewind");
+        let gid = "5395913642515349161";
+        let mut th = make_thread(gid, "Nguyễn Văn A", ThreadKind::Direct);
+        th.last_ts = 1_798_000_200_000;
+        th.last_preview = "Tin mới chưa tải về".into();
+        th.unread_count = 3;
+        store.upsert_thread(&th).unwrap();
+
+        let mut old_msg = make_msg(gid, "gm-old", None, "Tin cũ hơn", 1_798_000_100_000);
+        old_msg.sender_id = "111222333".into();
+        old_msg.sender_name = "Nguyễn Văn A".into();
+        old_msg.is_outgoing = false;
+        store.upsert_message(&old_msg).unwrap();
+
+        let op = apply_hydrated_group_thread_profile_upsert(
+            &mut store,
+            gid,
+            "Nhóm Kỹ Thuật",
+            "https://example.com/tech.jpg",
+        )
+        .expect("should emit ThreadUpsert for healed group");
+        match op {
+            CoreDeltaOp::ThreadUpsert { thread } => {
+                assert_eq!(thread.kind, ThreadKind::Group);
+                assert_eq!(thread.title, "Nhóm Kỹ Thuật");
+                assert_eq!(thread.last_ts, 1_798_000_200_000);
+                assert_eq!(thread.last_preview, "Tin mới chưa tải về");
+                assert_eq!(thread.unread_count, 3);
             }
             other => panic!("expected ThreadUpsert, got {other:?}"),
         }

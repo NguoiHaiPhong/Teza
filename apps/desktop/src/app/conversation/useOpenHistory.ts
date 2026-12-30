@@ -37,7 +37,7 @@ interface Inputs {
   feedback: Pick<FeedbackModel, "showError">;
   lockState: Pick<LockStateModel, "isLocked" | "isLockedRef">;
   inbox: Pick<InboxModel,
-    | "selectedId" | "messages" | "setMessages" | "hasMoreHistory" | "setHasMoreHistory"
+    | "selectedId" | "messages" | "messagesRef" | "setMessages" | "hasMoreHistory" | "setHasMoreHistory"
     | "hasNewerHistory" | "setHasNewerHistory" | "selectedIdRef" | "threadsRef"
     | "serverClockOffsetMsRef" | "hasNewerHistoryRef" | "recentThreadPagesRef"
   >;
@@ -55,7 +55,7 @@ interface Inputs {
     | "initialScrollReadyRef" | "lastProgrammaticScrollAtRef" | "savedThreadScrollRef"
     | "pendingJumpRef" | "pendingMarkReadRef" | "latestMsgSeenForThreadRef"
     | "prevSelectedIdForReadRef" | "threadSwitchAtRef" | "lastObservedScrollTopRef"
-    | "lastObservedScrollHeightRef"
+    | "lastObservedScrollHeightRef" | "cancelOlderHistoryRef"
   >;
   preferences: Pick<PreferencesModel, "blockedStickersCfgRef" | "recalledDisplayModeRef">;
   assistant: Pick<AssistantModel, "aiChatOpenRef">;
@@ -76,7 +76,7 @@ export function useOpenHistory({
   feedback: { showError },
   lockState: { isLocked, isLockedRef },
   inbox: {
-    selectedId, messages, setMessages, hasMoreHistory, setHasMoreHistory, hasNewerHistory,
+    selectedId, messages, messagesRef, setMessages, hasMoreHistory, setHasMoreHistory, hasNewerHistory,
     setHasNewerHistory, selectedIdRef, threadsRef, serverClockOffsetMsRef, hasNewerHistoryRef,
     recentThreadPagesRef,
   },
@@ -92,7 +92,7 @@ export function useOpenHistory({
     virtualTimelineRef, floatingDatePillRef, scrollContainerRef, messagesContentRef,
     stickToBottomRef, initialScrollReadyRef, lastProgrammaticScrollAtRef, savedThreadScrollRef,
     pendingJumpRef, pendingMarkReadRef, latestMsgSeenForThreadRef, prevSelectedIdForReadRef,
-    threadSwitchAtRef, lastObservedScrollTopRef, lastObservedScrollHeightRef,
+    threadSwitchAtRef, lastObservedScrollTopRef, lastObservedScrollHeightRef, cancelOlderHistoryRef,
   },
   preferences: { blockedStickersCfgRef, recalledDisplayModeRef },
   assistant: { aiChatOpenRef },
@@ -107,10 +107,11 @@ export function useOpenHistory({
   messageNavigation: { cancelJump, jumpToMsg },
 }: Inputs) {
   const { loadOlderMessages, loadingOlder, resetHistory } = useOlderHistory({
-    selectedId, accountId: myProfile?.uid, authed, selectedIdRef, messages, hasMoreHistory,
-    setHasMoreHistory, setMessages, showError, scrollContainerRef, messagesContentRef,
-    lastProgrammaticScrollAtRef, virtualTimelineRef, stickToBottomRef,
+    selectedId, accountId: myProfile?.uid, authed, selectedIdRef, messages, messagesRef,
+    hasMoreHistory, setHasMoreHistory, setMessages, showError, scrollContainerRef,
+    messagesContentRef, lastProgrammaticScrollAtRef, virtualTimelineRef, stickToBottomRef,
   });
+  cancelOlderHistoryRef.current = resetHistory;
 
   useEffect(() => {
     const prevTid = prevSelectedIdForReadRef.current;

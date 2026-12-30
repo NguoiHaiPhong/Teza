@@ -1,7 +1,9 @@
 import { useCallback } from "react";
 import { bridge } from "../../bridge";
 import { aiStreamStore } from "../../stores/aiStreamStore";
+import { chatStore } from "../../stores/chatStore";
 import { collectAllOutboxEntries, isRevocableBlobUrl } from "../../utils/outboxState";
+import { ttsPlayer } from "../../utils/ttsPlayer";
 import { DEFAULT_SHARE_FILE_LIMITS } from "../../utils/uploadLimits";
 import { DEFAULT_CALL_STATE } from "../calls/initialState";
 import type { AccountModel } from "./useAccount";
@@ -38,6 +40,7 @@ import type { StagingModel } from "../composer/useStaging";
 import type { ResponsiveLayoutModel } from "../shell/useResponsiveLayout";
 import type { DraftStorageModel } from "../composer/useDraftStorage";
 import type { VideoPipelineModel } from "../calls/useVideoPipeline";
+import type { ToastStackModel } from "../notifications/useToastStack";
 
 interface Inputs {
   account: Pick<AccountModel, "setMyProfile">;
@@ -52,8 +55,11 @@ interface Inputs {
   inbox: Pick<InboxModel,
     | "setThreads" | "setSelectedId" | "setMessages" | "setHasNewerHistory"
     | "setTypingByThread" | "pendingOpenThreadIdRef"
+    | "threadsListTimerRef" | "threadsListQueuedRef" | "threadsListGenRef"
   >;
   sidebarState: Pick<SidebarStateModel,
+    | "setFilterText" | "setQuickSearchOpen" | "setThreadBatchSelectActive"
+    | "setThreadBatchSelectSeed" | "pendingSidebarScrollIdRef"
     | "setThreadMenu" | "setSidebarMutualGroupsByUid" | "setThreadMenuFoldersExpanded"
     | "setThreadMenuTtlExpanded" | "setThreadTtlSavingId" | "sidebarMutualCacheRef"
   >;
@@ -64,7 +70,10 @@ interface Inputs {
     | "setSavingToCloud" | "activeAttachmentUploadIdsRef"
   >;
   outbox: Pick<OutboxModel, "outboxByThreadRef" | "textQueue">;
-  viewer: Pick<ViewerModel, "setMediaHubOpen">;
+  viewer: Pick<ViewerModel,
+    | "setMediaHubOpen" | "setMediaHubInitialThreadId" | "setLightboxState"
+    | "setFloatingMediaVideo"
+  >;
   details: Pick<DetailsModel,
     | "setThreadDetails" | "setGroupMembersCache" | "detailsFetchKeyRef" | "detailsInFlightRef"
     | "setDrawerMediaQuery" | "setDrawerSenderFilter" | "setDrawerFileSubFilter"
@@ -108,7 +117,8 @@ interface Inputs {
     | "setPinnedFilterQuery"
   >;
   viewport: Pick<ViewportModel,
-    | "setThreadRenderLimit" | "setShowScrollDown" | "setUnreadBelow" | "stickToBottomRef"
+    | "setThreadRenderLimit" | "setShowScrollDown" | "setUnreadBelow" | "setUnreadDividerCount"
+    | "setLiveUnreadMentionIds" | "pendingMarkReadRef" | "stickToBottomRef"
     | "recentlyMarkedReadRef" | "latestMsgSeenForThreadRef" | "prevSelectedIdForReadRef"
   >;
   tourState: Pick<TourStateModel, "setFeatureGuideOpen" | "setActiveTour">;
@@ -135,11 +145,18 @@ interface Inputs {
     | "setInChatSearchFromDate" | "setInChatSearchToDate" | "setInChatSearchUrgentOnly"
     | "setInChatDeepResults"
   >;
-  drafts: Pick<DraftsModel, "setDraftsByThread" | "draftsSnapshotRef">;
-  buzz: Pick<BuzzModel, "resetBuzzDispatch">;
+  drafts: Pick<DraftsModel, "setDraftsByThread" | "draftsSnapshotRef" | "draftsPersistTimerRef">;
+  buzz: Pick<BuzzModel,
+    | "resetBuzzDispatch" | "setBuzzToast" | "setBuzzToastHovered" | "setBuzzShaking"
+    | "buzzStreaksRef" | "buzzToastTimerRef" | "buzzShakeTimerRef"
+  >;
   callState: Pick<CallStateModel,
-    | "setCallState" | "setCallTelemetry" | "setCallActionBusy" | "setCallHangupBusy"
-    | "setActiveCallDevicesOpen" | "setCallNotice" | "setVideoOverlayMode"
+    | "setCallState" | "setCallTelemetry" | "setCallActionBusy" | "setCallMuteBusy"
+    | "setCallCameraBusy" | "setCallHangupBusy" | "setCallRecordingActive"
+    | "setCallRecordingBusy" | "setCallCaptionState" | "setCallCaptionBusy"
+    | "setCallCaptionsPanelOpen" | "setCallCaptionLines" | "setCallCaptionPartials"
+    | "setCallCaptionPartnerName" | "setCallCaptionError" | "callCaptionCallIdRef"
+    | "endedCallIdsRef" | "setActiveCallDevicesOpen" | "setCallNotice" | "setVideoOverlayMode"
     | "setLocalCameraStatus" | "setLocalCameraError" | "setHasRemoteVideoFrame"
     | "setRemoteVideoDims" | "remoteVideoRendererRef" | "lastVideoCallIdRef"
     | "lastPliRequestAtRef"
@@ -151,6 +168,7 @@ interface Inputs {
   responsiveLayout: Pick<ResponsiveLayoutModel, "leaveWebApps">;
   draftStorage: Pick<DraftStorageModel, "loadedDraftsUidRef">;
   videoPipeline: Pick<VideoPipelineModel, "stopLocalCameraEncoder">;
+  toastStack: Pick<ToastStackModel, "clearAllInAppNotifyToasts">;
 }
 
 export function useResetSession({
@@ -165,11 +183,13 @@ export function useResetSession({
   },
   inbox: {
     setThreads, setSelectedId, setMessages, setHasNewerHistory, setTypingByThread,
-    pendingOpenThreadIdRef,
+    pendingOpenThreadIdRef, threadsListTimerRef, threadsListQueuedRef, threadsListGenRef,
   },
   sidebarState: {
-    setThreadMenu, setSidebarMutualGroupsByUid, setThreadMenuFoldersExpanded,
-    setThreadMenuTtlExpanded, setThreadTtlSavingId, sidebarMutualCacheRef,
+    setFilterText, setQuickSearchOpen, setThreadBatchSelectActive, setThreadBatchSelectSeed,
+    pendingSidebarScrollIdRef, setThreadMenu, setSidebarMutualGroupsByUid,
+    setThreadMenuFoldersExpanded, setThreadMenuTtlExpanded, setThreadTtlSavingId,
+    sidebarMutualCacheRef,
   },
   replies: { setReplyTo, setActiveThreadRootId },
   transfers: {
@@ -178,7 +198,9 @@ export function useResetSession({
     activeAttachmentUploadIdsRef,
   },
   outbox: { outboxByThreadRef, textQueue },
-  viewer: { setMediaHubOpen },
+  viewer: {
+    setMediaHubOpen, setMediaHubInitialThreadId, setLightboxState, setFloatingMediaVideo,
+  },
   details: {
     setThreadDetails, setGroupMembersCache, detailsFetchKeyRef, detailsInFlightRef,
     setDrawerMediaQuery, setDrawerSenderFilter, setDrawerFileSubFilter, setDrawerContextMenu,
@@ -216,7 +238,8 @@ export function useResetSession({
     setPinnedIdx, setDismissedPinBannerByThread, setConfirmUnpinId, setPinnedFilterQuery,
   },
   viewport: {
-    setThreadRenderLimit, setShowScrollDown, setUnreadBelow, stickToBottomRef, recentlyMarkedReadRef,
+    setThreadRenderLimit, setShowScrollDown, setUnreadBelow, setUnreadDividerCount,
+    setLiveUnreadMentionIds, pendingMarkReadRef, stickToBottomRef, recentlyMarkedReadRef,
     latestMsgSeenForThreadRef, prevSelectedIdForReadRef,
   },
   tourState: { setFeatureGuideOpen, setActiveTour },
@@ -241,19 +264,26 @@ export function useResetSession({
     setInChatSearchOpen, setInChatSearchQuery, setInChatSearchSender, setInChatSearchFromDate,
     setInChatSearchToDate, setInChatSearchUrgentOnly, setInChatDeepResults,
   },
-  drafts: { setDraftsByThread, draftsSnapshotRef },
-  buzz: { resetBuzzDispatch },
+  drafts: { setDraftsByThread, draftsSnapshotRef, draftsPersistTimerRef },
+  buzz: {
+    resetBuzzDispatch, setBuzzToast, setBuzzToastHovered, setBuzzShaking, buzzStreaksRef,
+    buzzToastTimerRef, buzzShakeTimerRef,
+  },
   callState: {
-    setCallState, setCallTelemetry, setCallActionBusy, setCallHangupBusy, setActiveCallDevicesOpen,
-    setCallNotice, setVideoOverlayMode, setLocalCameraStatus, setLocalCameraError,
-    setHasRemoteVideoFrame, setRemoteVideoDims, remoteVideoRendererRef, lastVideoCallIdRef,
-    lastPliRequestAtRef,
+    setCallState, setCallTelemetry, setCallActionBusy, setCallMuteBusy, setCallCameraBusy,
+    setCallHangupBusy, setCallRecordingActive, setCallRecordingBusy, setCallCaptionState,
+    setCallCaptionBusy, setCallCaptionsPanelOpen, setCallCaptionLines, setCallCaptionPartials,
+    setCallCaptionPartnerName, setCallCaptionError, callCaptionCallIdRef, endedCallIdsRef,
+    setActiveCallDevicesOpen, setCallNotice, setVideoOverlayMode, setLocalCameraStatus,
+    setLocalCameraError, setHasRemoteVideoFrame, setRemoteVideoDims, remoteVideoRendererRef,
+    lastVideoCallIdRef, lastPliRequestAtRef,
   },
   languageTools: { resetTranslations },
   staging: { commitOutbox, clearReconciledOutboxTracking, replacePendingAttachments },
   responsiveLayout: { leaveWebApps },
   draftStorage: { loadedDraftsUidRef },
   videoPipeline: { stopLocalCameraEncoder },
+  toastStack: { clearAllInAppNotifyToasts },
 }: Inputs) {
   const resetSessionUi = useCallback(() => {
     closeMemeStudio();
@@ -315,10 +345,27 @@ export function useResetSession({
     setPinnedIdx(0);
     setThreadRenderLimit(100);
     resetTranslations();
+    ttsPlayer.stopAll();
+    clearAllInAppNotifyToasts();
+    if (threadsListTimerRef.current !== null) {
+      window.clearTimeout(threadsListTimerRef.current);
+      threadsListTimerRef.current = null;
+    }
+    threadsListQueuedRef.current = false;
+    threadsListGenRef.current += 1;
     stickToBottomRef.current = false;
+    pendingMarkReadRef.current = null;
+    setUnreadDividerCount(0);
+    setLiveUnreadMentionIds(new Set());
     recentlyMarkedReadRef.current.clear();
     latestMsgSeenForThreadRef.current = null;
     prevSelectedIdForReadRef.current = null;
+    setFilterText("");
+    setQuickSearchOpen(false);
+    setThreadBatchSelectActive(false);
+    setThreadBatchSelectSeed(null);
+    pendingSidebarScrollIdRef.current = null;
+    chatStore.reset();
     setThreads([]);
     setCustomFolders([]);
     setFolder("priority");
@@ -342,10 +389,17 @@ export function useResetSession({
     setActiveThreadStorageUsage(null);
     setThreadCleanupOpen(false);
     setMediaHubOpen(false);
+    setMediaHubInitialThreadId(null);
+    setLightboxState(null);
+    setFloatingMediaVideo(null);
     resetDrawerCache();
     setDismissedPinBannerByThread({});
     setConfirmUnpinId(null);
     setPinnedFilterQuery("");
+    if (draftsPersistTimerRef.current !== null) {
+      window.clearTimeout(draftsPersistTimerRef.current);
+      draftsPersistTimerRef.current = null;
+    }
     loadedDraftsUidRef.current = null;
     draftsSnapshotRef.current = {};
     setDraftsByThread({});
@@ -388,7 +442,28 @@ export function useResetSession({
     setCallState(DEFAULT_CALL_STATE);
     setCallTelemetry(null);
     setCallActionBusy(false);
+    setCallMuteBusy(false);
+    setCallCameraBusy(false);
     setCallHangupBusy(false);
+    setCallRecordingActive(false);
+    setCallRecordingBusy(false);
+    setCallCaptionState({
+      active: false,
+      call_id: null,
+      mode: "both",
+      language: "vi",
+      translate_enabled: false,
+      translate_target: "vi",
+      error: null,
+    });
+    setCallCaptionBusy(false);
+    setCallCaptionsPanelOpen(false);
+    setCallCaptionLines([]);
+    setCallCaptionPartials({});
+    setCallCaptionPartnerName("");
+    setCallCaptionError(null);
+    callCaptionCallIdRef.current = null;
+    endedCallIdsRef.current.clear();
     setActiveCallDevicesOpen(false);
     setCallNotice(null);
     stopLocalCameraEncoder(true);
@@ -413,6 +488,18 @@ export function useResetSession({
     aiMsgFetchSeqRef.current += 1;
     aiSessionsReqSeqRef.current += 1;
     resetBuzzDispatch();
+    setBuzzToast(null);
+    setBuzzToastHovered(false);
+    setBuzzShaking(false);
+    buzzStreaksRef.current.clear();
+    if (buzzToastTimerRef.current !== null) {
+      window.clearTimeout(buzzToastTimerRef.current);
+      buzzToastTimerRef.current = null;
+    }
+    if (buzzShakeTimerRef.current !== null) {
+      window.clearTimeout(buzzShakeTimerRef.current);
+      buzzShakeTimerRef.current = null;
+    }
     const prevMiniApp = activeMiniAppSessionRef.current;
     if (prevMiniApp) {
       void bridge.miniappCloseSession(prevMiniApp.session_id).catch(() => undefined);
@@ -453,7 +540,11 @@ export function useResetSession({
     setHasNewerHistory(false);
     pendingOpenThreadIdRef.current = null;
     leaveWebApps();
-  }, [stopLocalCameraEncoder, replacePendingAttachments, commitOutbox, leaveWebApps, closeMemeStudio, resetBuzzDispatch]);
+  }, [
+    stopLocalCameraEncoder, replacePendingAttachments, commitOutbox, leaveWebApps,
+    closeMemeStudio, resetBuzzDispatch, clearAllInAppNotifyToasts, resetTranslations,
+    resetDrawerCache, clearReconciledOutboxTracking, textQueue,
+  ]);
 
   return {
     resetSessionUi,

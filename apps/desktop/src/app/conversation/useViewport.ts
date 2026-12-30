@@ -54,6 +54,7 @@ export function useViewport() {
   const threadSwitchAtRef = useRef<number>(0);
   const lastObservedScrollTopRef = useRef<number>(0);
   const lastObservedScrollHeightRef = useRef<number>(0);
+  const cancelOlderHistoryRef = useRef<(() => void) | null>(null);
 
   return {
     setThreadRenderLimit, threadRenderLimit, loadingMessages, setLoadingMessages, setShowScrollDown,
@@ -66,7 +67,7 @@ export function useViewport() {
     restoringChatStageScrollRef, chatStageVisibleRef, savedThreadScrollRef, pendingJumpRef,
     pendingMarkReadRef, recentlyMarkedReadRef, latestMsgSeenForThreadRef, prevSelectedIdForReadRef,
     visibleMessagesRef, lastUserScrollIntentAtRef, threadSwitchAtRef, lastObservedScrollTopRef,
-    lastObservedScrollHeightRef,
+    lastObservedScrollHeightRef, cancelOlderHistoryRef,
   };
 }
 

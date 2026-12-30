@@ -16,10 +16,13 @@ interface Inputs {
   feedback: Pick<FeedbackModel, "showError">;
   inbox: Pick<InboxModel,
     | "setMessages" | "setHasMoreHistory" | "setHasNewerHistory" | "selectedIdRef"
-    | "messagesRef"
+    | "messagesRef" | "serverClockOffsetMsRef"
   >;
   outbox: Pick<OutboxModel, "outboxByThreadRef">;
-  viewport: Pick<ViewportModel, "setShowScrollDown">;
+  viewport: Pick<ViewportModel,
+    | "setShowScrollDown" | "stickToBottomRef" | "lastProgrammaticScrollAtRef"
+    | "cancelOlderHistoryRef"
+  >;
   preferences: Pick<PreferencesModel, "recalledDisplayModeRef">;
   preferenceSync: PreferenceSyncModel;
   alerts: Pick<AlertsModel, "showSocialNotice">;
@@ -29,16 +32,23 @@ interface Inputs {
 export function useMessageNavigation({
   environment: { tRef },
   feedback: { showError },
-  inbox: { setMessages, setHasMoreHistory, setHasNewerHistory, selectedIdRef, messagesRef },
+  inbox: {
+    setMessages, setHasMoreHistory, setHasNewerHistory, selectedIdRef, messagesRef,
+    serverClockOffsetMsRef,
+  },
   outbox: { outboxByThreadRef },
-  viewport: { setShowScrollDown },
+  viewport: {
+    setShowScrollDown, stickToBottomRef, lastProgrammaticScrollAtRef, cancelOlderHistoryRef,
+  },
   preferences: { recalledDisplayModeRef },
   preferenceSync: { handleRecalledDisplayModeChange },
   alerts: { showSocialNotice },
   scrollControls: { scrollVirtualToMsgId },
 }: Inputs) {
   const { jumpToMsg, deferJump, cancelJump, cancelSearchJump, highlightedId } = useMessageJump({
-    selectedIdRef, messagesRef, outboxByThreadRef, recalledDisplayModeRef, tRef,
+    selectedIdRef, messagesRef, outboxByThreadRef, serverClockOffsetMsRef,
+    stickToBottomRef, lastProgrammaticScrollAtRef, cancelOlderHistoryRef,
+    recalledDisplayModeRef, tRef,
     scrollVirtualToMsgId, handleRecalledDisplayModeChange, showSocialNotice, showError,
     setMessages, setHasMoreHistory, setHasNewerHistory, setShowScrollDown,
   });

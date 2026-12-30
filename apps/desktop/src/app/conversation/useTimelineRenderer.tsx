@@ -420,6 +420,8 @@ export function useTimelineRenderer({
       handleForwardSingle,
       handleOpenMeme,
       handleOpenMiniAppFromCard,
+      handleForwardMessageToMiniApp,
+      handlePinMessageToBulletinBoard,
       handleSaveRemoteFile,
       handleOpenSavedMessageFile,
       handleRevealSavedMessageFile,

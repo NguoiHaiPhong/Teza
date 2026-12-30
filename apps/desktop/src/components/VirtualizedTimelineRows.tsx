@@ -457,6 +457,8 @@ export const VirtualizedTimelineRows = memo(
             window.clearTimeout(idleReconcileTimerRef.current);
             idleReconcileTimerRef.current = null;
           }
+          pendingPrependRef.current = null;
+          suppressAboveDeltaRef.current = false;
           topSpacerBiasRef.current = 0;
           const safeVh = Math.max(120, viewportHeight || lastViewportHeightRef.current);
           const targetTop = computeScrollTopForIndex(layoutRef.current, idx, safeVh, align);
@@ -475,6 +477,8 @@ export const VirtualizedTimelineRows = memo(
             window.clearTimeout(idleReconcileTimerRef.current);
             idleReconcileTimerRef.current = null;
           }
+          pendingPrependRef.current = null;
+          suppressAboveDeltaRef.current = false;
           topSpacerBiasRef.current = 0;
           const safeVh = Math.max(120, viewportHeight || lastViewportHeightRef.current);
           const totalH = layoutRef.current.totalHeight;

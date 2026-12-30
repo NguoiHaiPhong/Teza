@@ -48,7 +48,7 @@ import type { DesktopPopupModel } from "../notifications/useDesktopPopup";
 interface Inputs {
   popoutThreadId: string | null;
   environment: Pick<EnvironmentModel, "isPopoutMode" | "themeRef" | "tRef" | "uiLangRef">;
-  account: Pick<AccountModel, "myProfileRef">;
+  account: Pick<AccountModel, "myProfileRef" | "authedRef">;
   foldersState: Pick<FoldersStateModel, "customFoldersRef">;
   lockState: Pick<LockStateModel, "isLockedRef">;
   inbox: Pick<InboxModel,
@@ -87,7 +87,7 @@ interface Inputs {
 export function useNewMessageEvents({
   popoutThreadId,
   environment: { isPopoutMode, themeRef, tRef, uiLangRef },
-  account: { myProfileRef },
+  account: { myProfileRef, authedRef },
   foldersState: { customFoldersRef },
   lockState: { isLockedRef },
   inbox: {
@@ -124,6 +124,7 @@ export function useNewMessageEvents({
     if (!isTauri()) return;
     return ownSubscriptions([
       onDesktopEvent("core://message-new", (ev) => {
+        if (!authedRef.current) return;
         const msg = ev.payload;
         if (!msg.is_outgoing && msg.sender_id) {
           observeIncomingTezaMessages([msg]);

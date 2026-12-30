@@ -835,8 +835,11 @@ pub(crate) async fn threads_sync(
             let mut group_member_batch: HashMap<String, Vec<String>> = HashMap::new();
             for gid in &unresolved_groups {
                 let clean = clean_group_id(gid);
-                if let Some((name, avatar, members)) =
-                    resolved_groups.get(gid).or_else(|| resolved_groups.get(clean))
+                let bare = clean.split('_').next().unwrap_or(clean).trim();
+                if let Some((name, avatar, members)) = resolved_groups
+                    .get(gid)
+                    .or_else(|| resolved_groups.get(clean))
+                    .or_else(|| resolved_groups.get(bare))
                 {
                     group_profile_batch.push((gid.clone(), name.clone(), avatar.clone()));
                     if !members.is_empty() {

@@ -292,7 +292,7 @@ export default function App({
   const staging = useStaging({ environment, feedback, inbox, outbox });
   const responsiveLayout = useResponsiveLayout({ environment, inbox, details, people, layoutState, webWindows, miniSessions });
   const { layout } = responsiveLayout;
-  const pinnedMessagesModel = usePinnedMessages({ inbox, pins });
+  const pinnedMessagesModel = usePinnedMessages({ account, inbox, pins });
   useWindowSync({ environment, lockState, actionsState, layoutState, preferences });
   const preferenceSync = usePreferenceSync({
     environment, account, lockState, inbox, sidebarState, preferences, toasts, popoutThreadId,
@@ -331,7 +331,7 @@ export default function App({
     viewer, details, backupState, people, membership, shareDialogs, scheduleState, editors,
     actionsState, pins, viewport, tourState, assistant, shortcuts, webWindows, miniSessions,
     messageQuery, drafts, buzz, callState: callStateModel, languageTools, staging, responsiveLayout,
-    draftStorage, videoPipeline,
+    draftStorage, videoPipeline, toastStack,
 });
   const scheduledItems = useScheduledItems({ scheduleState });
   const assistantNavigation = useAssistantNavigation({ replies, details, people, layoutState, assistant, responsiveLayout });
@@ -373,7 +373,7 @@ export default function App({
     environment, account, feedback, foldersState, lockState, inbox, sidebarState, replies, people,
     layoutState, assistant, responsiveLayout, popoutThreadId,
 });
-  const reloadHistory = useReloadHistory({ feedback, inbox, outbox, viewport, scrollControls, readReceipts });
+  const reloadHistory = useReloadHistory({ account, feedback, inbox, outbox, viewport, scrollControls, readReceipts });
   const restoreCloud = useRestoreCloud({
     environment, feedback, inbox, backupState, preferences, relayState, alerts, threadSync,
     reloadHistory,

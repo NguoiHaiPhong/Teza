@@ -9,6 +9,11 @@ import {
   searchSettingsEntries,
   type SettingsSearchTabId,
 } from "../src/utils/settingsSearch.ts";
+import {
+  DEFAULT_SUB_TABS,
+  resolveCanonicalSettingsTarget,
+  resolveSettingsJumpSubTab,
+} from "../src/features/settings/targetResolver.ts";
 
 const tVi = (k: TranslationKey) => vi[k];
 const tEn = (k: TranslationKey) => en[k];
@@ -93,4 +98,21 @@ test("searchSettingsEntries finds settings across vi accent-free, en, ko, and te
   const adbHits = searchSettingsEntries("adb", tVi);
   assert.equal(adbHits[0]?.entry.id, "storage-phone-sync");
   assert.equal(adbHits[0]?.entry.tab, "sync-backup");
+});
+
+test("resolveSettingsJumpSubTab resolves subtabs for every multi-subtab search entry and legacy alias", () => {
+  for (const entry of SETTINGS_SEARCH_INDEX) {
+    const resolved = resolveCanonicalSettingsTarget(entry.tab);
+    const targetSubTab = resolveSettingsJumpSubTab(resolved.tab, entry.id, resolved.subTab);
+    if (DEFAULT_SUB_TABS[resolved.tab]) {
+      assert.ok(
+        targetSubTab,
+        `multi-subtab search entry '${entry.id}' on tab '${resolved.tab}' must resolve to a target subtab so dirty/secret guards run`,
+      );
+    }
+  }
+  assert.equal(resolveSettingsJumpSubTab("system", "network-relay"), "network");
+  assert.equal(resolveSettingsJumpSubTab("system", "local-api-server"), "local-api");
+  assert.equal(resolveSettingsJumpSubTab("ai", "translate-config"), "translate");
+  assert.equal(resolveSettingsJumpSubTab("system", "unknown-setting", "network"), "network");
 });

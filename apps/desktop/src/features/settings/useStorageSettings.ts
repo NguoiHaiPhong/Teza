@@ -97,7 +97,7 @@ export function useStorageSettings({
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && seq === storageReqSeqRef.current) {
         setStorageLoading(false);
       }
     }
@@ -124,7 +124,7 @@ export function useStorageSettings({
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && seq === storageReqSeqRef.current) {
         setStorageSaving(false);
       }
     }
@@ -216,7 +216,7 @@ export function useStorageSettings({
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && seq === storageReqSeqRef.current) {
         setStorageClearing(false);
       }
     }
@@ -224,6 +224,7 @@ export function useStorageSettings({
 
   const handleClearThreadLocalCache = async (row: LocalThreadStorageUsageDto) => {
     if (clearingThreadId) return;
+    const seq = ++storageReqSeqRef.current;
     setClearingThreadId(row.thread_id);
     setStorageFeedback(null);
     try {
@@ -235,7 +236,7 @@ export function useStorageSettings({
         bridge.mediaGetStats(),
         bridge.mediaListStorageByThread(30).catch(() => []),
       ]);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || seq !== storageReqSeqRef.current) return;
       setStorageStats(stats);
       setThreadStorageList(byThread);
       setStorageFeedback({
@@ -246,7 +247,7 @@ export function useStorageSettings({
         }),
       });
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || seq !== storageReqSeqRef.current) return;
       setStorageFeedback({
         ok: false,
         text: err instanceof Error ? err.message : String(err),
@@ -258,7 +259,8 @@ export function useStorageSettings({
     }
   };
 
-  const storageBusy = storageLoading || storageSaving || storageClearing || storagePickingDir;
+  const storageBusy =
+    storageLoading || storageSaving || storageClearing || storagePickingDir || storagePickingAutoDlDir;
   const storageManagedCacheBytes = storageStats
     ? Math.max(0, storageStats.total_bytes - (storageStats.protected_history_bytes ?? 0))
     : 0;

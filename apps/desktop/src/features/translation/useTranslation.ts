@@ -63,6 +63,10 @@ export function useTranslation({ selectedId, selectedIdRef, messages, authed, re
   const threadAutoTranslateRef = useRef<Record<string, string>>(threadAutoTranslate);
   const translationCacheRef = useRef<Map<string, MessageTranslationState>>(new Map());
   const inFlightTranslateRef = useRef<Set<string>>(new Set());
+  const translateGenRef = useRef(0);
+  const activeThreadBatchesRef = useRef(0);
+  const authedRef = useRef(authed);
+  authedRef.current = authed;
   translationsRef.current = translationsByMsg;
   translateCfgRef.current = translateCfg;
   threadAutoTranslateRef.current = threadAutoTranslate;
@@ -164,7 +168,20 @@ export function useTranslation({ selectedId, selectedIdRef, messages, authed, re
       const activeProvider = translateCfgRef.current?.provider ?? "ai";
       const waves = splitNewestFirstTranslateWaves(toFetch, activeProvider);
       const originThreadId = selectedIdRef.current;
+      const batchGen = translateGenRef.current;
       const pendingSet = new Set(toFetch.map(({ msg: m }) => m.msg_id));
+      const isBatchStillValid = () => {
+        if (!authedRef.current || batchGen !== translateGenRef.current) return false;
+        if (
+          !singleMode &&
+          originThreadId &&
+          (selectedIdRef.current !== originThreadId ||
+            threadAutoTranslateRef.current[originThreadId] !== targetLang)
+        ) {
+          return false;
+        }
+        return true;
+      };
 
       for (const { msg: m } of toFetch) {
         inFlightTranslateRef.current.add(`${m.msg_id}:${targetLang}`);
@@ -176,18 +193,15 @@ export function useTranslation({ selectedId, selectedIdRef, messages, authed, re
         }
         return next;
       });
-      if (!singleMode) setThreadTranslating(true);
+      if (!singleMode) {
+        activeThreadBatchesRef.current += 1;
+        setThreadTranslating(true);
+      }
 
       try {
         for (let waveIdx = 0; waveIdx < waves.length; waveIdx += 1) {
           const wave = waves[waveIdx];
-          if (
-            waveIdx > 0 &&
-            !singleMode &&
-            originThreadId &&
-            (selectedIdRef.current !== originThreadId ||
-              threadAutoTranslateRef.current[originThreadId] !== targetLang)
-          ) {
+          if (!isBatchStillValid()) {
             break;
           }
           const results = await translationIpc.translateMessages(
@@ -196,6 +210,9 @@ export function useTranslation({ selectedId, selectedIdRef, messages, authed, re
             undefined,
             forceRefresh,
           );
+          if (!isBatchStillValid()) {
+            break;
+          }
           const byId = new Map(results.map((r) => [r.msg_id, r]));
           const fetchedEntries: Record<string, MessageTranslationState> = {};
           const missingIds: string[] = [];
@@ -253,6 +270,7 @@ export function useTranslation({ selectedId, selectedIdRef, messages, authed, re
           });
         }
       } catch (err) {
+        if (!isBatchStillValid()) return;
         const msg = String(err);
         if (
           activeProvider === "ai" &&
@@ -302,7 +320,7 @@ export function useTranslation({ selectedId, selectedIdRef, messages, authed, re
         });
         showError(cleanMsg);
       } finally {
-        if (pendingSet.size > 0) {
+        if (pendingSet.size > 0 && batchGen === translateGenRef.current) {
           setTranslationsByMsg((prev) => {
             const next = { ...prev };
             for (const mid of pendingSet) {
@@ -313,10 +331,17 @@ export function useTranslation({ selectedId, selectedIdRef, messages, authed, re
             return next;
           });
         }
-        for (const { msg: m } of toFetch) {
-          inFlightTranslateRef.current.delete(`${m.msg_id}:${targetLang}`);
+        if (batchGen === translateGenRef.current) {
+          for (const { msg: m } of toFetch) {
+            inFlightTranslateRef.current.delete(`${m.msg_id}:${targetLang}`);
+          }
         }
-        if (!singleMode) setThreadTranslating(false);
+        if (!singleMode) {
+          activeThreadBatchesRef.current = Math.max(0, activeThreadBatchesRef.current - 1);
+          if (activeThreadBatchesRef.current === 0) {
+            setThreadTranslating(false);
+          }
+        }
       }
     },
     [isTranslatableText, showError, t],
@@ -349,6 +374,10 @@ export function useTranslation({ selectedId, selectedIdRef, messages, authed, re
     if (!selectedId) return;
     const current = threadAutoTranslate[selectedId];
     if (current) {
+      translateGenRef.current += 1;
+      inFlightTranslateRef.current.clear();
+      activeThreadBatchesRef.current = 0;
+      setThreadTranslating(false);
       setThreadAutoTranslate((prev) => {
         const next = { ...prev };
         delete next[selectedId];
@@ -459,6 +488,10 @@ export function useTranslation({ selectedId, selectedIdRef, messages, authed, re
     const modeChanged = Boolean(prevCfg && prevCfg.detect_mode !== cfg.detect_mode);
     const langChanged = Boolean(prevCfg && prevCfg.target_lang !== cfg.target_lang);
     if (providerChanged || modeChanged || langChanged) {
+      translateGenRef.current += 1;
+      inFlightTranslateRef.current.clear();
+      activeThreadBatchesRef.current = 0;
+      setThreadTranslating(false);
       translationCacheRef.current.clear();
       translationsRef.current = {};
       setTranslationsByMsg({});
@@ -476,6 +509,10 @@ export function useTranslation({ selectedId, selectedIdRef, messages, authed, re
   };
 
   const clearTranslationCache = () => {
+    translateGenRef.current += 1;
+    inFlightTranslateRef.current.clear();
+    activeThreadBatchesRef.current = 0;
+    setThreadTranslating(false);
     translationCacheRef.current.clear();
     translationsRef.current = {};
     setTranslationsByMsg({});
@@ -484,16 +521,23 @@ export function useTranslation({ selectedId, selectedIdRef, messages, authed, re
     }
   };
 
-  const resetTranslations = () => {
+  const resetTranslations = useCallback(() => {
+    translateGenRef.current += 1;
+    inFlightTranslateRef.current.clear();
+    activeThreadBatchesRef.current = 0;
+    pendingTranslateActionRef.current = null;
+    setThreadTranslating(false);
+    setTranslateModalOpen(false);
+    setAiTranslateSetupOpen(false);
     translationsRef.current = {};
     setTranslationsByMsg({});
     translationCacheRef.current.clear();
     setThreadAutoTranslate({});
-  };
+  }, []);
 
-  const trimTranslationCache = () => {
+  const trimTranslationCache = useCallback(() => {
     trimBoundedMap(translationCacheRef.current, TRAY_TRIM_TRANSLATION_MAX);
-  };
+  }, []);
 
   return {
     translateCfg, setTranslateCfg, translateModalOpen, setTranslateModalOpen,

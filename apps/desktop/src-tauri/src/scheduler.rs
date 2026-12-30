@@ -156,8 +156,54 @@ pub async fn remove_attachment_snapshot_if_managed(teza_data_root: &Path, path_s
     }
 }
 
-// Multiple schedules in a batch share one snapshot. Recheck after the delay,
-// when the vault has had time to ingest the sent attachment.
+// Multiple schedules in a batch share one snapshot. Extend the per-path grace deadline
+// on every completion so an earlier recipient's timer cannot remove the shared file
+// before a later recipient's vault ingest window finishes.
+fn snapshot_cleanup_key(path: &str) -> String {
+    let trimmed = path.trim();
+    if cfg!(windows) {
+        trimmed.replace('/', "\\").to_uppercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn snapshot_cleanup_deadlines(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static DEADLINES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    DEADLINES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn record_snapshot_cleanup_deadline(path: &str, deadline: std::time::Instant) -> String {
+    let key = snapshot_cleanup_key(path);
+    let mut map = snapshot_cleanup_deadlines()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.entry(key.clone())
+        .and_modify(|cur| {
+            if deadline > *cur {
+                *cur = deadline;
+            }
+        })
+        .or_insert(deadline);
+    key
+}
+
+fn claim_snapshot_cleanup_if_due(key: &str, now: std::time::Instant) -> bool {
+    let mut map = snapshot_cleanup_deadlines()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match map.get(key).copied() {
+        Some(deadline) if now < deadline => false,
+        _ => {
+            map.remove(key);
+            true
+        }
+    }
+}
+
 fn schedule_snapshot_cleanup(
     app: &AppHandle,
     completed: Option<&ScheduledMessageDto>,
@@ -169,8 +215,13 @@ fn schedule_snapshot_cleanup(
     }
     let app = app.clone();
     let path = item.attachment_path.clone();
+    let delay = Duration::from_secs(5);
+    let key = record_snapshot_cleanup_deadline(&path, std::time::Instant::now() + delay);
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(delay).await;
+        if !claim_snapshot_cleanup_if_due(&key, std::time::Instant::now()) {
+            return;
+        }
         let Some(state) = app.try_state::<crate::AppState>() else { return };
         remove_unused_snapshot(&state.paths.root, &path, &state.store, || {
             is_claimed_epoch_active(&app, claimed_epoch)
@@ -1977,5 +2028,32 @@ mod tests {
             decide_attachment_text_followup(true, false, true, "chat.file"),
             AttachmentTextFollowup::None
         );
+    }
+
+    #[test]
+    fn shared_snapshot_cleanup_deadline_extends_across_staggered_completions() {
+        let base = std::time::Instant::now();
+        let unique = format!(
+            "C:\\TezaTest\\scheduled_snapshots\\snap-grace-{}-{}.pdf",
+            std::process::id(),
+            now_epoch_ms()
+        );
+        let alt_variant = unique.replace('\\', "/").to_lowercase();
+        let key1 = record_snapshot_cleanup_deadline(&unique, base + Duration::from_secs(5));
+        let key2 = record_snapshot_cleanup_deadline(&alt_variant, base + Duration::from_secs(8));
+        if cfg!(windows) {
+            assert_eq!(key1, key2);
+        }
+        // Out-of-order earlier deadline must never shrink an already-extended deadline.
+        record_snapshot_cleanup_deadline(&unique, base + Duration::from_secs(3));
+
+        // First recipient's 5s timer wakes up before final recipient's 8s grace window elapses.
+        assert!(!claim_snapshot_cleanup_if_due(&key1, base + Duration::from_secs(5)));
+        assert!(!claim_snapshot_cleanup_if_due(&key1, base + Duration::from_secs(7)));
+        // Once the extended deadline passes, cleanup proceeds and clears the entry.
+        assert!(claim_snapshot_cleanup_if_due(&key1, base + Duration::from_secs(8)));
+        if !cfg!(windows) {
+            assert!(claim_snapshot_cleanup_if_due(&key2, base + Duration::from_secs(8)));
+        }
     }
 }
