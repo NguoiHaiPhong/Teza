@@ -3839,10 +3839,18 @@ pub(crate) fn webview_window_hwnd(
     }
 }
 
+static GRACEFUL_SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn reset_graceful_shutdown_flag() {
+    GRACEFUL_SHUTDOWN_STARTED.store(false, Ordering::SeqCst);
+}
+
 pub(crate) async fn graceful_shutdown_services(state: &AppState) {
-    static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
-    if SHUTDOWN_STARTED.swap(true, Ordering::SeqCst) {
+    if GRACEFUL_SHUTDOWN_STARTED.swap(true, Ordering::SeqCst) {
         return;
+    }
+    if let Some(handle) = state.ws_task.lock().await.take() {
+        handle.abort();
     }
     let sess_for_deactive = {
         let sess = state.session.lock().await;

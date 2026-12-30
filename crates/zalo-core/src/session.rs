@@ -341,6 +341,39 @@ fn is_direct_connect_timeout_error(relay: &RelayConfig, err: &reqwest::Error, ch
         || (err.is_connect() && (chain_lower.contains("timed out") || chain_lower.contains("timeout")))
 }
 
+pub(crate) fn is_http_connect_error(err: &reqwest::Error, relay: &RelayConfig) -> bool {
+    if err.is_builder() {
+        return false;
+    }
+    if err.is_connect() {
+        return true;
+    }
+    let chain_lower = collect_sanitized_error_chain(err, relay).to_ascii_lowercase();
+    chain_lower.contains("client error (connect)")
+        || chain_lower.contains("error trying to connect")
+        || chain_lower.contains("tcp connect error")
+        || chain_lower.contains("dns error")
+        || chain_lower.contains("failed to lookup address")
+        || chain_lower.contains("connection refused")
+        || chain_lower.contains("proxy")
+}
+
+fn format_http_network_error(
+    url: &reqwest::Url,
+    relay: &RelayConfig,
+    err: &reqwest::Error,
+) -> SessionError {
+    let host = url.host_str().unwrap_or("zalo");
+    let path = url.path();
+    let detail = collect_sanitized_error_chain(err, relay);
+    let msg = if err.is_timeout() {
+        format!("timeout ({host}{path}): {detail}")
+    } else {
+        format!("{host}{path}: {detail}")
+    };
+    SessionError::Network(msg)
+}
+
 fn should_retry_media_send_error(relay: &RelayConfig, err: &reqwest::Error) -> bool {
     if err.is_builder() {
         return false;
@@ -1378,6 +1411,7 @@ pub struct Session {
     pub jar: Arc<Jar>,
     pub http: Client,
     pub media_http: Client,
+    http_recovered: Arc<std::sync::RwLock<Option<Client>>>,
 }
 
 impl fmt::Debug for Session {
@@ -1424,6 +1458,7 @@ impl Session {
             jar,
             http,
             media_http,
+            http_recovered: Arc::new(std::sync::RwLock::new(None)),
         })
     }
 
@@ -1447,7 +1482,53 @@ impl Session {
         self.relay = relay;
         self.http = next_http;
         self.media_http = next_media;
+        if let Ok(mut guard) = self.http_recovered.write() {
+            *guard = None;
+        }
         Ok(())
+    }
+
+    fn active_http_client(&self) -> Client {
+        if let Ok(guard) = self.http_recovered.read() {
+            if let Some(ref client) = *guard {
+                return client.clone();
+            }
+        }
+        self.http.clone()
+    }
+
+    fn fresh_http_client(&self) -> Option<Client> {
+        build_http_client(self.jar.clone(), &self.relay).ok()
+    }
+
+    fn promote_recovered_http_client(&self, client: Client) {
+        if let Ok(mut guard) = self.http_recovered.write() {
+            *guard = Some(client);
+        }
+    }
+
+    pub fn is_pre_send_connect_network_error(err: &anyhow::Error) -> bool {
+        let Some(SessionError::Network(msg)) = err.downcast_ref::<SessionError>() else {
+            return false;
+        };
+        let lower = msg.to_ascii_lowercase();
+        if lower.starts_with("timeout (") || lower.starts_with("timeout:") {
+            return false;
+        }
+        lower.contains("client error (connect)")
+            || lower.contains("error trying to connect")
+            || lower.contains("tcp connect error")
+            || lower.contains("dns error")
+            || lower.contains("failed to lookup address")
+            || lower.contains("connection refused")
+            || lower.contains("proxy")
+            || lower.contains("network is unreachable")
+            || lower.contains("host is unreachable")
+            || lower.contains("no route to host")
+            || lower.contains("10013")
+            || lower.contains("10051")
+            || lower.contains("10061")
+            || lower.contains("10065")
     }
 
     pub fn set_zpw_sek(&mut self, sek: String) {
@@ -1527,6 +1608,7 @@ impl Session {
             jar: self.jar.clone(),
             http: self.http.clone(),
             media_http: self.media_http.clone(),
+            http_recovered: Arc::clone(&self.http_recovered),
         }
     }
 
@@ -1726,6 +1808,7 @@ impl Session {
             jar,
             http,
             media_http,
+            http_recovered: Arc::new(std::sync::RwLock::new(None)),
         })
     }
 
@@ -1772,10 +1855,10 @@ impl Session {
             message: format!("URL không hợp lệ: {e}"),
         })?;
         let resp = self
-            .attach_zalo_auth_headers(self.http.get(parsed.clone()), &parsed)
+            .attach_zalo_auth_headers(self.active_http_client().get(parsed.clone()), &parsed)
             .send()
             .await
-            .map_err(|e| SessionError::Network(e.to_string()))?;
+            .map_err(|e| format_http_network_error(&parsed, &self.relay, &e))?;
         if let Some(date_hdr) = resp.headers().get(DATE).and_then(|v| v.to_str().ok()) {
             observe_http_date_header(date_hdr);
         }
@@ -1783,7 +1866,7 @@ impl Session {
         let text = resp
             .text()
             .await
-            .map_err(|e| SessionError::Network(e.to_string()))?;
+            .map_err(|e| format_http_network_error(&parsed, &self.relay, &e))?;
 
         if status != 200 {
             return Err(SessionError::Http {
@@ -1874,42 +1957,57 @@ impl Session {
             message: format!("URL không hợp lệ: {e}"),
         })?;
         const RETRY_DELAYS_MS: [Option<u64>; 3] = [Some(250), Some(600), None];
+        let mut use_fresh_client = false;
         for (attempt_idx, retry_delay_ms) in RETRY_DELAYS_MS.into_iter().enumerate() {
+            let fresh_client = if use_fresh_client {
+                self.fresh_http_client()
+            } else {
+                None
+            };
+            let client = fresh_client
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| self.active_http_client());
             let mut req = self
-                .attach_zalo_auth_headers(self.http.post(parsed.clone()), &parsed)
+                .attach_zalo_auth_headers(client.post(parsed.clone()), &parsed)
                 .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(body.clone());
             if close_connection || attempt_idx > 0 {
                 req = req.header(CONNECTION, "close");
             }
             match req.send().await {
-                Ok(resp) => match Self::decode_http_response(resp).await {
-                    Ok(v) => return Ok(v),
-                    Err(err) => {
-                        if let Some(delay_ms) = retry_delay_ms {
-                            if is_retryable_decoded_error(&err) {
-                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
-                                    .await;
-                                continue;
-                            }
-                        }
-                        return Err(err);
+                Ok(resp) => {
+                    if let Some(recovered) = fresh_client {
+                        self.promote_recovered_http_client(recovered);
                     }
-                },
+                    match Self::decode_http_response(resp).await {
+                        Ok(v) => return Ok(v),
+                        Err(err) => {
+                            if let Some(delay_ms) = retry_delay_ms {
+                                if is_retryable_decoded_error(&err) {
+                                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
+                                        .await;
+                                    continue;
+                                }
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
                 Err(e) => {
                     if let Some(delay_ms) = retry_delay_ms {
-                        if should_retry_media_send_error(&self.relay, &e) {
+                        let connect_err = is_http_connect_error(&e, &self.relay);
+                        if connect_err || should_retry_media_send_error(&self.relay, &e) {
+                            use_fresh_client = connect_err || use_fresh_client;
                             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                             continue;
                         }
                     }
-                    return Err(if e.is_timeout() {
+                    if e.is_timeout() {
                         crate::network_health::global_network_health()
                             .record_timeout("http_timeout");
-                        SessionError::Network(format!("timeout: {e}")).into()
-                    } else {
-                        SessionError::Network(e.to_string()).into()
-                    });
+                    }
+                    return Err(format_http_network_error(&parsed, &self.relay, &e).into());
                 }
             }
         }
@@ -1981,14 +2079,24 @@ impl Session {
         const RETRY_DELAYS_MS: [Option<u64>; 3] = [Some(250), Some(600), None];
         const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
+        let mut use_fresh_client = false;
         for (attempt_idx, retry_delay_ms) in RETRY_DELAYS_MS.into_iter().enumerate() {
             let part = Part::bytes(bytes.to_vec())
                 .file_name(file_name.to_string())
                 .mime_str(mime)
                 .context("Invalid MIME type")?;
             let form = Form::new().part(field_name.to_string(), part);
+            let fresh_client = if use_fresh_client {
+                self.fresh_http_client()
+            } else {
+                None
+            };
+            let client = fresh_client
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| self.active_http_client());
             let mut req = self
-                .attach_zalo_auth_headers(self.http.post(parsed.clone()).multipart(form), &parsed)
+                .attach_zalo_auth_headers(client.post(parsed.clone()).multipart(form), &parsed)
                 .timeout(UPLOAD_TIMEOUT);
             let effective_nretry = nretry.saturating_add(attempt_idx as u32);
             if effective_nretry > 0 {
@@ -1998,33 +2106,38 @@ impl Session {
                 req = req.header(CONNECTION, "close");
             }
             match req.send().await {
-                Ok(resp) => match Self::decode_http_response(resp).await {
-                    Ok(v) => return Ok(v),
-                    Err(err) => {
-                        if let Some(delay_ms) = retry_delay_ms {
-                            if is_retryable_decoded_error(&err) {
-                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
-                                    .await;
-                                continue;
-                            }
-                        }
-                        return Err(err);
+                Ok(resp) => {
+                    if let Some(recovered) = fresh_client {
+                        self.promote_recovered_http_client(recovered);
                     }
-                },
+                    match Self::decode_http_response(resp).await {
+                        Ok(v) => return Ok(v),
+                        Err(err) => {
+                            if let Some(delay_ms) = retry_delay_ms {
+                                if is_retryable_decoded_error(&err) {
+                                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
+                                        .await;
+                                    continue;
+                                }
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
                 Err(e) => {
                     if let Some(delay_ms) = retry_delay_ms {
-                        if should_retry_upload_send_error(&self.relay, &e) {
+                        let connect_err = is_http_connect_error(&e, &self.relay);
+                        if connect_err || should_retry_upload_send_error(&self.relay, &e) {
+                            use_fresh_client = connect_err || use_fresh_client;
                             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                             continue;
                         }
                     }
-                    return Err(if e.is_timeout() {
+                    if e.is_timeout() {
                         crate::network_health::global_network_health()
                             .record_timeout("http_timeout");
-                        SessionError::Network(format!("timeout: {e}")).into()
-                    } else {
-                        SessionError::Network(e.to_string()).into()
-                    });
+                    }
+                    return Err(format_http_network_error(&parsed, &self.relay, &e).into());
                 }
             }
         }
@@ -2081,7 +2194,28 @@ impl Session {
         form_body: Option<String>,
         timeout_override: Option<std::time::Duration>,
     ) -> Result<Value> {
-        if !is_allowed_zalo_http_url(url) {
+        self.send_raw_with_timeout_and_validator(
+            method,
+            url,
+            form_body,
+            timeout_override,
+            is_allowed_zalo_http_url,
+        )
+        .await
+    }
+
+    async fn send_raw_with_timeout_and_validator<F>(
+        &self,
+        method: Method,
+        url: &str,
+        form_body: Option<String>,
+        timeout_override: Option<std::time::Duration>,
+        validate_url: F,
+    ) -> Result<Value>
+    where
+        F: Fn(&str) -> bool,
+    {
+        if !validate_url(url) {
             return Err(SessionError::Protocol {
                 code: -1,
                 message: "Từ chối gửi cookie/yêu cầu tới host không hợp lệ".into(),
@@ -2093,26 +2227,65 @@ impl Session {
             message: format!("URL không hợp lệ: {e}"),
         })?;
         let is_post = method == Method::POST;
-        let mut req =
-            self.attach_zalo_auth_headers(self.http.request(method, parsed.clone()), &parsed);
-        if let Some(timeout) = timeout_override {
-            req = req.timeout(timeout);
-        }
-        if let Some(body) = form_body {
-            req = req
-                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(body);
-        } else if is_post {
-            req = req.header(reqwest::header::CONTENT_LENGTH, "0");
-        }
-        let resp = req.send().await.map_err(|e| {
-            if e.is_timeout() {
-                crate::network_health::global_network_health().record_timeout("http_timeout");
-                SessionError::Network(format!("timeout: {e}"))
-            } else {
-                SessionError::Network(e.to_string())
+        let build_req = |client: &Client, close_conn: bool| {
+            let mut req = self.attach_zalo_auth_headers(
+                client.request(method.clone(), parsed.clone()),
+                &parsed,
+            );
+            if let Some(timeout) = timeout_override {
+                req = req.timeout(timeout);
             }
-        })?;
+            if close_conn {
+                req = req.header(CONNECTION, "close");
+            }
+            if let Some(ref body) = form_body {
+                req = req
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(body.clone());
+            } else if is_post {
+                req = req.header(reqwest::header::CONTENT_LENGTH, "0");
+            }
+            req
+        };
+
+        let base_client = self.active_http_client();
+        let resp = match build_req(&base_client, false).send().await {
+            Ok(resp) => resp,
+            Err(first_err) => {
+                // Safe to retry on pre-send connect failures (even for POST) or GET
+                // transport resets. Rebuilding the Client clears stale boot-time proxy
+                // snapshots and poisoned HTTP/2 pools without restarting Teza.
+                let can_retry = is_http_connect_error(&first_err, &self.relay)
+                    || (!is_post && should_retry_media_send_error(&self.relay, &first_err));
+                if !can_retry {
+                    if first_err.is_timeout() {
+                        crate::network_health::global_network_health()
+                            .record_timeout("http_timeout");
+                    }
+                    return Err(format_http_network_error(&parsed, &self.relay, &first_err).into());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let fresh_client = self.fresh_http_client();
+                let retry_client = fresh_client.as_ref().unwrap_or(&base_client);
+                match build_req(retry_client, true).send().await {
+                    Ok(resp) => {
+                        if let Some(recovered) = fresh_client {
+                            self.promote_recovered_http_client(recovered);
+                        }
+                        resp
+                    }
+                    Err(retry_err) => {
+                        if retry_err.is_timeout() {
+                            crate::network_health::global_network_health()
+                                .record_timeout("http_timeout");
+                        }
+                        return Err(
+                            format_http_network_error(&parsed, &self.relay, &retry_err).into()
+                        );
+                    }
+                }
+            }
+        };
         Self::decode_http_response(resp).await
     }
 
@@ -5251,5 +5424,81 @@ mod tests {
         record_media_host_reachable(&dead_url);
         assert!(check_media_host_unreachable(&dead_url).is_none());
         clear_media_host_circuit_breaker();
+    }
+
+    #[tokio::test]
+    async fn send_raw_surfaces_underlying_connect_cause_without_query_secrets() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let sess = Session::new().unwrap();
+        let url = format!("http://{closed_addr}/api/group/sticker?zpw_ver=697&params=TOP_SECRET_123");
+        let err = sess
+            .send_raw_with_timeout_and_validator(
+                Method::POST,
+                &url,
+                Some("params=BODY_SECRET".to_string()),
+                Some(std::time::Duration::from_secs(3)),
+                |u| u.starts_with("http://127.0.0.1:"),
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("127.0.0.1/api/group/sticker"), "got: {msg}");
+        assert!(!msg.contains("TOP_SECRET_123"), "query secret leaked: {msg}");
+        assert!(!msg.contains("BODY_SECRET"), "body secret leaked: {msg}");
+        assert!(
+            Session::is_pre_send_connect_network_error(&err),
+            "expected pre-send connect classification for: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_raw_recovers_via_fresh_client_and_promotes_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error_code":0,"data":{"ok":true}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let dead_proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_proxy_addr = dead_proxy_listener.local_addr().unwrap();
+        drop(dead_proxy_listener);
+
+        // Simulate a stale boot-time Client bound to a dead proxy while current relay is direct.
+        let mut sess = Session::new().unwrap();
+        sess.http = Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{dead_proxy_addr}")).unwrap())
+            .connect_timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+
+        let clone_before = sess.clone_shallow();
+        let url = format!("http://{addr}/api/group/sticker?zpw_ver=697&zpw_type=30");
+        let val = sess
+            .send_raw_with_timeout_and_validator(
+                Method::POST,
+                &url,
+                Some("params=abc".to_string()),
+                Some(std::time::Duration::from_secs(5)),
+                |u| u.starts_with("http://127.0.0.1:"),
+            )
+            .await
+            .expect("fresh client retry should bypass poisoned boot-time client");
+        assert_eq!(val["error_code"], 0);
+        assert!(clone_before.http_recovered.read().unwrap().is_some());
+        server.await.unwrap();
     }
 }

@@ -1,6 +1,7 @@
 import {
   memo,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -182,9 +183,13 @@ import {
   REACTION_DETAIL_POPOVER_WIDTH,
   REACTION_POPOVER_HOVER_CLOSE_DELAY_MS,
   REACTION_POPOVER_HOVER_OPEN_DELAY_MS,
+  QUICK_REACT_MAX_PARTICLES,
+  QUICK_REACT_STREAK_WINDOW_MS,
   ZALO_NATIVE_REACTION_EMOJIS,
+  buildQuickReactKeyframes,
   canShowHoverReactionTrigger,
   computeHoverReactionBarPlacement,
+  computeQuickReactFlight,
   computeReactionPopoverPosition,
   exceededHoverDwellThreshold,
   filterReactionEmojis,
@@ -205,6 +210,7 @@ import {
   type HoverReactionBarPlacement,
   type PointLike,
   type PopoverLayout,
+  type QuickReactFlightSpec,
   type QuickReactShortcutPref,
 } from "../utils/reactionPicker";
 import { RelayImage, RelayVideo } from "./RelayImage";
@@ -1537,10 +1543,19 @@ export const MessageBubble = memo(function MessageBubble({
   const [quickReactPref, setQuickReactPref] = useState<QuickReactShortcutPref>(() =>
     loadQuickReactShortcutPref(),
   );
-  const [quickReactBurst, setQuickReactBurst] = useState<{ emoji: string; seq: number } | null>(
-    null,
-  );
-  const quickReactBurstTimerRef = useRef<number | null>(null);
+  const [quickReactFlyers, setQuickReactFlyers] = useState<
+    Array<{ id: number; emoji: string; flight: QuickReactFlightSpec }>
+  >([]);
+  const [reactionPillBumpActive, setReactionPillBumpActive] = useState(false);
+  const quickReactSeqRef = useRef(0);
+  const quickReactStreakRef = useRef<{
+    anchorX: number;
+    anchorY: number;
+    count: number;
+    lastAt: number;
+  } | null>(null);
+  const quickReactTimersRef = useRef<Set<number>>(new Set());
+  const reactionPillBumpTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -1570,7 +1585,9 @@ export const MessageBubble = memo(function MessageBubble({
     setCoordsCopied(false);
     setCopiedCodeIdx(null);
     setReactionDetailPos(null);
-    setQuickReactBurst(null);
+    setQuickReactFlyers([]);
+    setReactionPillBumpActive(false);
+    quickReactStreakRef.current = null;
     setRsvpState({
       acceptMembers: [],
       rejectMembers: [],
@@ -1591,9 +1608,13 @@ export const MessageBubble = memo(function MessageBubble({
         window.clearTimeout(codeCopiedTimerRef.current);
         codeCopiedTimerRef.current = null;
       }
-      if (quickReactBurstTimerRef.current !== null) {
-        window.clearTimeout(quickReactBurstTimerRef.current);
-        quickReactBurstTimerRef.current = null;
+      for (const id of quickReactTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      quickReactTimersRef.current.clear();
+      if (reactionPillBumpTimerRef.current !== null) {
+        window.clearTimeout(reactionPillBumpTimerRef.current);
+        reactionPillBumpTimerRef.current = null;
       }
     };
   }, [msg.msg_id]);
@@ -2905,14 +2926,65 @@ export const MessageBubble = memo(function MessageBubble({
     window.getSelection()?.removeAllRanges();
     const emoji = quickReactPref.emoji;
     handlePickReaction(emoji, { keepHoverOpen: false });
-    setQuickReactBurst((prev) => ({ emoji, seq: (prev?.seq ?? 0) + 1 }));
-    if (quickReactBurstTimerRef.current !== null) {
-      window.clearTimeout(quickReactBurstTimerRef.current);
+
+    const bubbleRect = bubbleRef.current?.getBoundingClientRect();
+    if (!bubbleRect || (bubbleRect.width <= 0 && bubbleRect.height <= 0)) {
+      return;
     }
-    quickReactBurstTimerRef.current = window.setTimeout(() => {
-      quickReactBurstTimerRef.current = null;
-      setQuickReactBurst(null);
-    }, 550);
+    const targetRect = reactionSummaryBtnRef.current?.getBoundingClientRect() ?? null;
+    const now = Date.now();
+    const prevStreak = quickReactStreakRef.current;
+    const inStreak = prevStreak !== null && now - prevStreak.lastAt <= QUICK_REACT_STREAK_WINDOW_MS;
+    const burstIndex = inStreak ? prevStreak.count : 0;
+    const flight = computeQuickReactFlight({
+      bubbleRect,
+      targetRect,
+      pointer: { x: e.clientX, y: e.clientY },
+      streakAnchor: inStreak ? { x: prevStreak.anchorX, y: prevStreak.anchorY } : null,
+      burstIndex,
+      jitter: Math.random(),
+    });
+    quickReactStreakRef.current = {
+      anchorX: flight.startX,
+      anchorY: flight.startY,
+      count: burstIndex + 1,
+      lastAt: now,
+    };
+
+    const flyerId = ++quickReactSeqRef.current;
+    setQuickReactFlyers((prev) => {
+      const next = [...prev, { id: flyerId, emoji, flight }];
+      return next.length > QUICK_REACT_MAX_PARTICLES
+        ? next.slice(next.length - QUICK_REACT_MAX_PARTICLES)
+        : next;
+    });
+
+    const bumpTimer = window.setTimeout(() => {
+      quickReactTimersRef.current.delete(bumpTimer);
+      if (!isMountedRef.current) return;
+      setReactionPillBumpActive(false);
+      window.requestAnimationFrame(() => {
+        if (!isMountedRef.current) return;
+        setReactionPillBumpActive(true);
+        if (reactionPillBumpTimerRef.current !== null) {
+          window.clearTimeout(reactionPillBumpTimerRef.current);
+        }
+        reactionPillBumpTimerRef.current = window.setTimeout(() => {
+          reactionPillBumpTimerRef.current = null;
+          if (isMountedRef.current) {
+            setReactionPillBumpActive(false);
+          }
+        }, 260);
+      });
+    }, flight.landBumpDelayMs);
+    quickReactTimersRef.current.add(bumpTimer);
+
+    const removeTimer = window.setTimeout(() => {
+      quickReactTimersRef.current.delete(removeTimer);
+      if (!isMountedRef.current) return;
+      setQuickReactFlyers((prev) => prev.filter((item) => item.id !== flyerId));
+    }, flight.durationMs + 50);
+    quickReactTimersRef.current.add(removeTimer);
   };
 
   const handleRowClick = (e: ReactMouseEvent<HTMLDivElement>) => {
@@ -2958,6 +3030,9 @@ export const MessageBubble = memo(function MessageBubble({
     );
     const isRowBackground = e.target === e.currentTarget;
     const selectedText = window.getSelection()?.toString() ?? "";
+    const recentQuickReact = Boolean(
+      quickReactStreakRef.current && Date.now() - quickReactStreakRef.current.lastAt <= 650,
+    );
     if (
       shouldTriggerBubbleDoubleClickReply({
         selectMode,
@@ -2966,6 +3041,11 @@ export const MessageBubble = memo(function MessageBubble({
         isInteractiveTarget,
         isRowBackground,
         selectedText,
+        shiftKey: e.shiftKey,
+        altKey: e.altKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        recentQuickReact,
       })
     ) {
       e.preventDefault();
@@ -3585,23 +3665,20 @@ export const MessageBubble = memo(function MessageBubble({
                 : undefined,
         }}
       >
-        {quickReactBurst && (
-          <div
-            key={quickReactBurst.seq}
-            aria-hidden="true"
-            data-no-copy="true"
-            data-testid="msg-quick-react-burst"
-            className={`teza-anim-pop pointer-events-none absolute -top-3.5 z-40 inline-flex select-none items-center justify-center rounded-full px-1.5 py-0.5 shadow-md ${
-              msg.is_outgoing ? "left-2" : "right-2"
-            }`}
-            style={{
-              background: "var(--bg-panel-solid)",
-              border: "1px solid var(--accent)",
-            }}
-          >
-            <EmojiGlyph emoji={quickReactBurst.emoji} size={16} animated={false} />
-          </div>
-        )}
+        {quickReactFlyers.length > 0 &&
+          typeof document !== "undefined" &&
+          createPortal(
+            <>
+              {quickReactFlyers.map((item) => (
+                <QuickReactFlyerSprite
+                  key={item.id}
+                  emoji={item.emoji}
+                  flight={item.flight}
+                />
+              ))}
+            </>,
+            document.body,
+          )}
         {urgencyLevel > 0 && (
           <div
             data-no-copy="true"
@@ -6619,7 +6696,9 @@ export const MessageBubble = memo(function MessageBubble({
                       openReactionDetail(e.currentTarget);
                     }
                   }}
-                  className="teza-reaction-summary-pill inline-flex items-center gap-1.5 rounded-full px-1.5 py-0.5 text-[12px] shadow-xs transition duration-150 hover:brightness-105 active:scale-95"
+                  className={`teza-reaction-summary-pill inline-flex items-center gap-1.5 rounded-full px-1.5 py-0.5 text-[12px] shadow-xs transition duration-150 hover:brightness-105 active:scale-95 ${
+                    reactionPillBumpActive ? "teza-reaction-pill-bump" : ""
+                  }`}
                   style={
                     reactionSummary.hasMine
                       ? {
@@ -7530,6 +7609,58 @@ export const MessageBubble = memo(function MessageBubble({
             document.body,
           )}
       </div>
+    </div>
+  );
+});
+
+const QuickReactFlyerSprite = memo(function QuickReactFlyerSprite({
+  emoji,
+  flight,
+}: {
+  emoji: string;
+  flight: QuickReactFlightSpec;
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || typeof el.animate !== "function") return;
+    const reduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const keyframes = reduced
+      ? [
+          { opacity: 0, transform: "translate3d(-50%, -50%, 0) scale(0.9)" },
+          { opacity: 1, transform: "translate3d(-50%, -50%, 0) scale(1.15)", offset: 0.35 },
+          { opacity: 0, transform: "translate3d(-50%, -50%, 0) scale(0.9)" },
+        ]
+      : buildQuickReactKeyframes(flight, 24);
+    const anim = el.animate(keyframes, {
+      duration: reduced ? 240 : flight.durationMs,
+      easing: "linear",
+      fill: "forwards",
+    });
+    return () => {
+      anim.cancel();
+    };
+  }, [flight]);
+
+  return (
+    <div
+      ref={ref}
+      aria-hidden="true"
+      data-no-copy="true"
+      data-testid="msg-quick-react-burst"
+      className="teza-quick-react-flyer inline-flex items-center justify-center"
+      style={{
+        left: `${flight.startX}px`,
+        top: `${flight.startY}px`,
+        opacity: 0,
+        transform: "translate3d(-50%, -50%, 0) scale(0.38)",
+      }}
+    >
+      <EmojiGlyph emoji={emoji} size={24} animated={false} />
     </div>
   );
 });

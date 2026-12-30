@@ -969,56 +969,7 @@ pub fn run() {
                     }
                 });
             }
-            let open_item = MenuItem::with_id(app, "open", "Mở Teza", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Thoát Teza", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
-            let exit_flag = allow_exit.clone();
-            let mut tray = TrayIconBuilder::with_id(taskbar_badge::MAIN_TRAY_ID)
-                .tooltip("Teza")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(move |app_handle, event| {
-                    if event.id() == "open" {
-                        if let Some(w) = app_handle.get_window("main") {
-                            let _ = w.show();
-                            let _ = w.unminimize();
-                            let _ = w.set_focus();
-                        }
-                        webview_memory::apply_main_window_active_memory_profile(app_handle);
-                    } else if event.id() == "quit" {
-                        exit_flag.store(true, Ordering::SeqCst);
-                        let quit_app = app_handle.clone();
-                        tauri::async_runtime::spawn(async move {
-                            commands::popout::close_all_chat_popout_windows(&quit_app);
-                            if let Some(st) = quit_app.try_state::<AppState>() {
-                                st.capture_overlay.force_close_all_sync(&quit_app);
-                                notify_popup::force_hide_or_destroy(&quit_app, &st.notify_popup)
-                                    .await;
-                                graceful_shutdown_services(&st).await;
-                            }
-                            quit_app.exit(0);
-                        });
-                    }
-                })
-                .on_tray_icon_event(|tray_icon, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        if let Some(w) = tray_icon.app_handle().get_window("main") {
-                            let _ = w.show();
-                            let _ = w.unminimize();
-                            let _ = w.set_focus();
-                        }
-                        webview_memory::apply_main_window_active_memory_profile(tray_icon.app_handle());
-                    }
-                });
-            if let Some(icon) = app.default_window_icon().cloned() {
-                tray = tray.icon(icon);
-            }
-            let _ = tray.build(app)?;
+            build_main_tray(app.handle(), allow_exit.clone())?;
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1108,6 +1059,7 @@ pub fn run() {
         .expect("error while building Teza")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                cleanup_main_tray(app_handle);
                 commands::popout::close_all_chat_popout_windows(app_handle);
                 if let Some(st) = app_handle.try_state::<AppState>() {
                     st.capture_overlay.force_close_all_sync(app_handle);
@@ -1116,4 +1068,70 @@ pub fn run() {
                 }
             }
         });
+}
+
+pub(crate) fn cleanup_main_tray(app: &tauri::AppHandle) {
+    if let Some(tray) = app.remove_tray_by_id(taskbar_badge::MAIN_TRAY_ID) {
+        drop(tray);
+    }
+}
+
+pub(crate) fn build_main_tray(
+    app: &tauri::AppHandle,
+    allow_exit: Arc<AtomicBool>,
+) -> tauri::Result<()> {
+    if app.tray_by_id(taskbar_badge::MAIN_TRAY_ID).is_some() {
+        return Ok(());
+    }
+    let open_item = MenuItem::with_id(app, "open", "Mở Teza", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Thoát Teza", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+    let exit_flag = allow_exit;
+    let mut tray = TrayIconBuilder::with_id(taskbar_badge::MAIN_TRAY_ID)
+        .tooltip("Teza")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(move |app_handle, event| {
+            if event.id() == "open" {
+                if let Some(w) = app_handle.get_window("main") {
+                    let _ = w.show();
+                    let _ = w.unminimize();
+                    let _ = w.set_focus();
+                }
+                webview_memory::apply_main_window_active_memory_profile(app_handle);
+            } else if event.id() == "quit" {
+                exit_flag.store(true, Ordering::SeqCst);
+                cleanup_main_tray(app_handle);
+                let quit_app = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    commands::popout::close_all_chat_popout_windows(&quit_app);
+                    if let Some(st) = quit_app.try_state::<AppState>() {
+                        st.capture_overlay.force_close_all_sync(&quit_app);
+                        notify_popup::force_hide_or_destroy(&quit_app, &st.notify_popup).await;
+                        graceful_shutdown_services(&st).await;
+                    }
+                    quit_app.exit(0);
+                });
+            }
+        })
+        .on_tray_icon_event(|tray_icon, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                if let Some(w) = tray_icon.app_handle().get_window("main") {
+                    let _ = w.show();
+                    let _ = w.unminimize();
+                    let _ = w.set_focus();
+                }
+                webview_memory::apply_main_window_active_memory_profile(tray_icon.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        tray = tray.icon(icon);
+    }
+    let _ = tray.build(app)?;
+    Ok(())
 }

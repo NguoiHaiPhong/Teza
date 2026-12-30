@@ -37,6 +37,8 @@ import {
   shouldToggleCloseReactionPopoverOnClick,
   shouldTriggerBubbleCtrlClickReply,
   shouldTriggerBubbleDoubleClickReply,
+  buildQuickReactKeyframes,
+  computeQuickReactFlight,
   shouldTriggerBubbleQuickReactClick,
   subscribeQuickReactShortcutPref,
   subscribeRecentReactions,
@@ -729,4 +731,91 @@ test("shouldTriggerBubbleQuickReactClick respects modifier mode, selectMode, int
   for (const override of blockedCases) {
     assert.equal(shouldTriggerBubbleQuickReactClick({ ...baseShift, ...override }), false);
   }
+});
+
+test("computeQuickReactFlight spawns from cursor, locks anchor and scatters inside bubble on burst, and lands on reaction pill", () => {
+  const bubbleRect = { left: 100, top: 200, width: 260, height: 120 };
+  const targetRect = { left: 112, top: 300, width: 44, height: 22 };
+
+  const single = computeQuickReactFlight({
+    bubbleRect,
+    targetRect,
+    pointer: { x: 240, y: 245 },
+    burstIndex: 0,
+    jitter: 0.5,
+  });
+  assert.equal(single.startX, 240);
+  assert.equal(single.startY, 245);
+  assert.equal(single.startX + single.endDx, 134);
+  assert.equal(single.startY + single.endDy, 311);
+  assert.ok(single.c1Dy < 0, "first pop should lift upward before arcing to pill");
+  assert.ok(single.peakScale > 1.2);
+  assert.ok(single.landBumpDelayMs < single.durationMs);
+
+  const frames = buildQuickReactKeyframes(single, 24);
+  assert.equal(frames.length, 25);
+  assert.equal(frames[0].offset, 0);
+  assert.equal(frames[0].opacity, 0);
+  assert.equal(frames[24].offset, 1);
+  assert.equal(frames[24].opacity, 0);
+  assert.ok(frames[24].transform.includes(`${single.endDx}.0px`));
+  assert.ok(frames[24].transform.includes(`${single.endDy}.0px`));
+
+  // Rapid consecutive clicks share the exact same spawn anchor and scatter to distinct Bezier arcs inside the bubble
+  const anchor = { x: single.startX, y: single.startY };
+  const burstPoints = [1, 2, 3, 4].map((idx) =>
+    computeQuickReactFlight({
+      bubbleRect,
+      targetRect,
+      pointer: { x: 290, y: 280 },
+      streakAnchor: anchor,
+      burstIndex: idx,
+      jitter: (idx * 0.23) % 1,
+    }),
+  );
+  for (const spec of burstPoints) {
+    assert.equal(spec.startX, anchor.x);
+    assert.equal(spec.startY, anchor.y);
+    assert.equal(spec.startX + spec.endDx, 134);
+    assert.equal(spec.startY + spec.endDy, 311);
+    const c1X = spec.startX + spec.c1Dx;
+    const c1Y = spec.startY + spec.c1Dy;
+    assert.ok(c1X >= bubbleRect.left && c1X <= bubbleRect.left + bubbleRect.width);
+    assert.ok(c1Y >= bubbleRect.top - 24 && c1Y <= bubbleRect.top + bubbleRect.height);
+  }
+  const uniqueArcs = new Set(burstPoints.map((p) => `${p.c1Dx},${p.c1Dy}|${p.c2Dx},${p.c2Dy}`));
+  assert.ok(uniqueArcs.size >= 3, "rapid burst should scatter across multiple distinct Bezier arcs");
+
+  // First reaction (no pill rendered yet) predicts bottom-left footer landing inside bubble
+  const firstEver = computeQuickReactFlight({
+    bubbleRect,
+    targetRect: null,
+    pointer: { x: 200, y: 240 },
+    burstIndex: 0,
+    jitter: 0.4,
+  });
+  const predictedEndX = firstEver.startX + firstEver.endDx;
+  const predictedEndY = firstEver.startY + firstEver.endDy;
+  assert.ok(predictedEndX >= bubbleRect.left && predictedEndX <= bubbleRect.left + 40);
+  assert.ok(predictedEndY >= bubbleRect.top + bubbleRect.height - 25 && predictedEndY <= bubbleRect.top + bubbleRect.height);
+});
+
+test("shouldTriggerBubbleDoubleClickReply ignores modifier-held double clicks and recent quick-react bursts", () => {
+  const baseRowBg = {
+    selectMode: false,
+    isRecalled: false,
+    hasSendStatus: false,
+    isInteractiveTarget: false,
+    isRowBackground: true,
+    selectedText: "",
+  };
+  assert.equal(shouldTriggerBubbleDoubleClickReply(baseRowBg), true);
+  assert.equal(shouldTriggerBubbleDoubleClickReply({ ...baseRowBg, shiftKey: true }), false);
+  assert.equal(shouldTriggerBubbleDoubleClickReply({ ...baseRowBg, altKey: true }), false);
+  assert.equal(shouldTriggerBubbleDoubleClickReply({ ...baseRowBg, ctrlKey: true }), false);
+  assert.equal(shouldTriggerBubbleDoubleClickReply({ ...baseRowBg, metaKey: true }), false);
+  assert.equal(
+    shouldTriggerBubbleDoubleClickReply({ ...baseRowBg, recentQuickReact: true }),
+    false,
+  );
 });

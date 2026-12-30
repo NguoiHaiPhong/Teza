@@ -2,6 +2,12 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.57] - 2026-12-30
+- [Sửa lỗi] **Tự phục hồi kết nối gửi tin nhắn, ảnh và nhãn dán ngay sau khi cập nhật**: khi phiên kết nối vừa khởi tạo gặp lỗi mạng hoặc proxy hệ thống, Teza tự làm mới kết nối và chuyển sang máy chủ dự phòng (giữ nguyên mã tin để không gửi trùng) thay vì phải thoát ứng dụng mở lại, đồng thời hiển thị rõ nguyên nhân lỗi mạng để dễ xử lý.
+- [Sửa lỗi] **Hết biểu tượng Teza trùng lặp ở khay hệ thống Windows**: gỡ sạch biểu tượng khay hệ thống và ngắt kết nối nền gọn gàng khi thoát ứng dụng hoặc tự cập nhật, không còn để lại nhiều biểu tượng thừa phải rê chuột mới biến mất.
+- [Cải tiến] **Hiệu ứng thả cảm xúc nhanh mượt mà hơn** (`Shift + Chuột trái` / `Alt + Chuột trái`): biểu tượng bung to tại vị trí con trỏ chuột rồi lướt cong thu nhỏ về đúng nút đếm cảm xúc; khi bấm liên tiếp nhiều lần sẽ phun tỏa nhiều hướng trong khung bong bóng từ cùng một điểm và làm nút đếm nảy nhẹ khi hạ cánh.
+- [Sửa lỗi] **Không bật nhầm trả lời tin nhắn** khi bấm nhanh `Shift + Chuột trái` ở vùng trống cùng dòng bên ngoài bong bóng tin nhắn.
+
 ## [0.14.56] - 2026-12-30
 - [Mới] **Theo giao diện hệ thống (Sáng / Tối riêng biệt)**: trong *Cài đặt → Giao diện & Chat*, bật **Theo hệ thống** để tự động chuyển giữa một chủ đề sáng và một chủ đề tối theo cài đặt Windows; tắt để quay lại chủ đề đã chọn thủ công.
 - [Mới] **Thu phóng giao diện 80%–150%** độc lập với cỡ chữ và mật độ hội thoại, đi kèm nút thu phóng nhanh trên thanh điều hướng trái và đồng bộ cả cửa sổ xem ảnh lẫn Web App nhúng.

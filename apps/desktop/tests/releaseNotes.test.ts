@@ -167,6 +167,10 @@ test("parseChangelogVersions parses real CHANGELOG.md and filters accent-insensi
   assert.equal(entries[0].version, pkgVersion);
   assert.match(entries[0].date ?? "", /^\d{4}-\d{2}-\d{2}$/);
   // Head moves on every release. Assert feature text against its own version.
+  const v57 = findChangelogVersion(entries, "0.14.57");
+  assert.ok(v57?.body.includes("Tự phục hồi kết nối"));
+  assert.ok(v57?.body.includes("khay hệ thống"));
+  assert.ok(v57?.body.includes("Hiệu ứng thả cảm xúc nhanh"));
   const v56 = findChangelogVersion(entries, "0.14.56");
   assert.ok(v56?.body.includes("Theo giao diện hệ thống"));
   assert.ok(v56?.body.includes("Thu phóng giao diện"));

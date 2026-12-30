@@ -1546,7 +1546,7 @@ pub async fn send_sticker_with_ttl(
     let safe_ttl = ttl_ms.max(0);
     let client_id = next_client_id();
     let is_group = kind == ThreadKind::Group;
-    let (url, body) = if is_group {
+    let (hosts, path, body) = if is_group {
         let grid = clean_group_id(thread_id);
         let body = obj(&[
             ("grid", json!(grid)),
@@ -1558,14 +1558,12 @@ pub async fn send_sticker_with_ttl(
             ("zsource", json!(101)),
             ("ttl", json!(safe_ttl)),
         ]);
-        let url = format!(
-            "{}/api/group/sticker?{}",
-            session.domains.group.trim_end_matches('/'),
-            session.common_params()
-        );
-        (url, body)
+        (
+            resolve_group_send_hosts(session),
+            format!("/api/group/sticker?{}", session.common_params()),
+            body,
+        )
     } else {
-        let host = resolve_chat_host(session);
         let body = obj(&[
             ("toid", json!(thread_id)),
             ("stickerId", json!(sticker_id)),
@@ -1576,14 +1574,43 @@ pub async fn send_sticker_with_ttl(
             ("zsource", json!(101)),
             ("ttl", json!(safe_ttl)),
         ]);
-        let url = format!("{host}/api/message/sticker?{}", session.common_params());
-        (url, body)
+        (
+            resolve_chat_send_hosts(session),
+            format!("/api/message/sticker?{}", session.common_params()),
+            body,
+        )
     };
 
     let params = session.encoded_params(&body)?;
-    let raw = session.post_form(&url, format!("params={params}")).await?;
-    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-    check_error_code(&dec)?;
+    let form_body = format!("params={params}");
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut dec_opt: Option<Value> = None;
+    for host in hosts.iter().take(3) {
+        let url = format!("{}{path}", host.trim_end_matches('/'));
+        match session.post_form(&url, form_body.clone()).await {
+            Ok(raw) => {
+                let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                check_error_code(&dec)?;
+                dec_opt = Some(dec);
+                break;
+            }
+            Err(err) => {
+                let can_try_next = Session::is_pre_send_connect_network_error(&err);
+                last_err = Some(err);
+                if !can_try_next {
+                    break;
+                }
+            }
+        }
+    }
+    let dec = match dec_opt {
+        Some(v) => v,
+        None => {
+            return Err(
+                last_err.unwrap_or_else(|| anyhow::anyhow!("Không có máy chủ gửi nhãn dán khả dụng"))
+            );
+        }
+    };
 
     let msg_id = dec
         .get("data")
@@ -2946,6 +2973,43 @@ fn resolve_chat_host(session: &Session) -> &str {
     }
 }
 
+fn resolve_chat_send_hosts(session: &Session) -> Vec<String> {
+    let mut out = vec![resolve_chat_host(session).to_string()];
+    for candidate in session.domains.candidates("chat") {
+        let clean = candidate.trim_end_matches('/').to_string();
+        if clean.is_empty()
+            || clean.contains("-msg-chat.")
+            || clean.contains("tt-chat2-wpa")
+            || out.iter().any(|h| h == &clean)
+        {
+            continue;
+        }
+        out.push(clean);
+    }
+    if !out.iter().any(|h| h == "https://tt-chat3-wpa.chat.zalo.me") {
+        out.push("https://tt-chat3-wpa.chat.zalo.me".to_string());
+    }
+    out
+}
+
+fn resolve_group_send_hosts(session: &Session) -> Vec<String> {
+    let mut out = Vec::new();
+    let primary = session.domains.group.trim_end_matches('/');
+    if !primary.is_empty() {
+        out.push(primary.to_string());
+    }
+    for candidate in session.domains.candidates("group") {
+        let clean = candidate.trim_end_matches('/').to_string();
+        if !clean.is_empty() && !out.iter().any(|h| h == &clean) {
+            out.push(clean);
+        }
+    }
+    if out.is_empty() {
+        out.push("https://tt-group-wpa.chat.zalo.me".to_string());
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DuplicateNeedsNewClientId {
     pub client_id: u64,
@@ -3284,17 +3348,33 @@ pub async fn send_text_with_styles_and_ttl(
         .as_deref()
         .and_then(|s| serialize_text_properties(s, text));
 
-    let send_once = |url: String, body: Value| async move {
+    let send_across_hosts = |hosts: Vec<String>, path: String, body: Value| async move {
         let params = session.encoded_params(&body)?;
-        let raw = session.post_form(&url, format!("params={params}")).await?;
-        let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-        check_error_code(&dec)?;
-        Ok::<Value, anyhow::Error>(dec)
+        let form_body = format!("params={params}");
+        let mut last_err: Option<anyhow::Error> = None;
+        for host in hosts.iter().take(3) {
+            let url = format!("{}{path}", host.trim_end_matches('/'));
+            match session.post_form(&url, form_body.clone()).await {
+                Ok(raw) => {
+                    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                    check_error_code(&dec)?;
+                    return Ok::<Value, anyhow::Error>(dec);
+                }
+                Err(err) => {
+                    let can_try_next = Session::is_pre_send_connect_network_error(&err);
+                    last_err = Some(err);
+                    if !can_try_next {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Không có máy chủ gửi tin nhắn khả dụng")))
     };
 
     let (dec, used_client_id) = if is_group {
         let grid = clean_group_id(thread_id);
-        let group_host = session.domains.group.trim_end_matches('/');
+        let group_hosts = resolve_group_send_hosts(session);
         if let Some(ref mention_info) = mention_info_json {
             let mut mention_body = build_group_mention_body_with_options(
                 grid,
@@ -3306,8 +3386,8 @@ pub async fn send_text_with_styles_and_ttl(
                 text_properties_json.as_deref(),
             );
             attach_ttl(&mut mention_body, safe_ttl);
-            let mention_url = format!("{group_host}/api/group/mention?{}", session.common_params());
-            match send_once(mention_url, mention_body).await {
+            let mention_path = format!("/api/group/mention?{}", session.common_params());
+            match send_across_hosts(group_hosts.clone(), mention_path, mention_body).await {
                 Ok(ok) => (ok, client_id),
                 Err(first_err) => {
                     if !should_fallback_group_mention_endpoint(&first_err) {
@@ -3323,9 +3403,11 @@ pub async fn send_text_with_styles_and_ttl(
                         text_properties_json.as_deref(),
                     );
                     attach_ttl(&mut fallback_body, safe_ttl);
-                    let fallback_url =
-                        format!("{group_host}/api/group/sendmsg?{}", session.common_params());
-                    (send_once(fallback_url, fallback_body).await?, client_id)
+                    let fallback_path = format!("/api/group/sendmsg?{}", session.common_params());
+                    (
+                        send_across_hosts(group_hosts, fallback_path, fallback_body).await?,
+                        client_id,
+                    )
                 }
             }
         } else {
@@ -3339,11 +3421,11 @@ pub async fn send_text_with_styles_and_ttl(
                 text_properties_json.as_deref(),
             );
             attach_ttl(&mut body, safe_ttl);
-            let url = format!("{group_host}/api/group/sendmsg?{}", session.common_params());
-            (send_once(url, body).await?, client_id)
+            let path = format!("/api/group/sendmsg?{}", session.common_params());
+            (send_across_hosts(group_hosts, path, body).await?, client_id)
         }
     } else {
-        let host = resolve_chat_host(session);
+        let chat_hosts = resolve_chat_send_hosts(session);
         let mut body = build_dm_text_body(
             thread_id,
             text,
@@ -3354,8 +3436,8 @@ pub async fn send_text_with_styles_and_ttl(
             text_properties_json.as_deref(),
         );
         attach_ttl(&mut body, safe_ttl);
-        let url = format!("{host}/api/message/sms?{}", session.common_params());
-        (send_once(url, body).await?, client_id)
+        let path = format!("/api/message/sms?{}", session.common_params());
+        (send_across_hosts(chat_hosts, path, body).await?, client_id)
     };
 
     let msg_id = dec
@@ -11699,5 +11781,29 @@ mod tests {
         assert!(is_expired_err(&exp));
         assert!(is_non_retryable_attachment_error(&exp));
         assert!(!exp.to_string().contains("[upload"));
+    }
+
+    #[test]
+    fn send_host_candidates_include_verified_fallback_for_group_and_chat() {
+        let mut sess = Session::new().unwrap();
+        sess.domains.group = "https://tt-group-wpa.zaloapp.com".into();
+        let group_hosts = resolve_group_send_hosts(&sess);
+        assert_eq!(group_hosts[0], "https://tt-group-wpa.zaloapp.com");
+        assert!(
+            group_hosts
+                .iter()
+                .any(|h| h == "https://tt-group-wpa.chat.zalo.me"),
+            "expected verified group fallback in {group_hosts:?}"
+        );
+
+        sess.domains.chat = "https://tt-chat3-wpa.api.zaloapp.com".into();
+        let chat_hosts = resolve_chat_send_hosts(&sess);
+        assert_eq!(chat_hosts[0], "https://tt-chat3-wpa.api.zaloapp.com");
+        assert!(
+            chat_hosts
+                .iter()
+                .any(|h| h == "https://tt-chat3-wpa.chat.zalo.me"),
+            "expected verified chat fallback in {chat_hosts:?}"
+        );
     }
 }

@@ -1242,6 +1242,34 @@ textarea {
   outline-offset: 1px;
 }
 
+.teza-quick-react-flyer {
+  position: fixed;
+  pointer-events: none;
+  user-select: none;
+  z-index: 68;
+  will-change: transform, opacity;
+  contain: layout style;
+}
+
+@keyframes teza-reaction-pill-bump {
+  0% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(1.16);
+  }
+  72% {
+    transform: scale(0.95);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.teza-reaction-pill-bump {
+  animation: teza-reaction-pill-bump 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 .teza-reaction-stack-icon {
   line-height: 1;
 }
@@ -1274,6 +1302,8 @@ textarea {
   .teza-anim-slide-right,
   .teza-anim-float-in,
   .teza-setting-highlight,
+  .teza-quick-react-flyer,
+  .teza-reaction-pill-bump,
   .re-anim-bounce,
   .re-anim-rofl,
   .re-anim-wink,

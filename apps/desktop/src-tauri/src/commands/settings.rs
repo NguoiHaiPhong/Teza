@@ -25,8 +25,9 @@ use crate::commands::webapp::hide_all_webapp_children;
 use crate::local_api;
 use crate::notify_popup;
 use crate::runtime::{
-    extract_invoke_body_bytes, graceful_shutdown_services, restart_ws_worker, webview_window_hwnd,
-    AppState, NotifyToastPayload,
+    ensure_ws_worker, extract_invoke_body_bytes, graceful_shutdown_services,
+    reset_graceful_shutdown_flag, restart_ws_worker, webview_window_hwnd, AppState,
+    NotifyToastPayload,
 };
 use crate::{clipboard, screen_shake, screenshot};
 
@@ -665,8 +666,10 @@ pub(crate) async fn app_check_update(
         .header("Pragma", "no-cache")
         .map_err(|e| e.to_string())?
         .on_before_exit(move || {
+            crate::cleanup_main_tray(&app_before_exit);
             if let Some(st) = app_before_exit.try_state::<AppState>() {
                 st.allow_exit.store(true, Ordering::SeqCst);
+                st.capture_overlay.force_close_all_sync(&app_before_exit);
                 notify_popup::force_destroy_sync(&app_before_exit, &st.notify_popup);
                 let app_cleanup = app_before_exit.clone();
                 let _ = std::thread::spawn(move || {
@@ -779,10 +782,14 @@ pub(crate) async fn app_install_update(app: AppHandle, state: State<'_, AppState
         }
     };
 
-    state.allow_exit.store(true, Ordering::SeqCst);
-    state.capture_overlay.force_close_all_sync(&app);
-    notify_popup::force_hide_or_destroy(&app, &state.notify_popup).await;
-    graceful_shutdown_services(&state).await;
+    #[cfg(not(windows))]
+    {
+        state.allow_exit.store(true, Ordering::SeqCst);
+        crate::cleanup_main_tray(&app);
+        state.capture_overlay.force_close_all_sync(&app);
+        notify_popup::force_hide_or_destroy(&app, &state.notify_popup).await;
+        graceful_shutdown_services(&state).await;
+    }
 
     let res = upd.install(&bytes).map_err(|e| {
         let msg = e.to_string();
@@ -796,7 +803,23 @@ pub(crate) async fn app_install_update(app: AppHandle, state: State<'_, AppState
         msg
     });
     if res.is_err() {
+        reset_graceful_shutdown_flag();
         state.allow_exit.store(false, Ordering::SeqCst);
+        let _ = crate::build_main_tray(&app, state.allow_exit.clone());
+        let is_authed = state.session.lock().await.is_authenticated();
+        if is_authed {
+            ensure_ws_worker(
+                app.clone(),
+                state.session.clone(),
+                state.store.clone(),
+                state.media_vault.clone(),
+                state.ws_task.clone(),
+                state.active_thread_id.clone(),
+                state.call_mgr.clone(),
+                state.paths.clone(),
+            )
+            .await;
+        }
         let mut pending = state.pending_update.lock().await;
         if pending.is_none() {
             *pending = Some(upd);
