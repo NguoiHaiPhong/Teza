@@ -2085,8 +2085,9 @@ pub(crate) async fn restart_ws_worker(
                     let _ = app.emit("core://connection-status", status);
                     if let Some(st) = app.try_state::<AppState>() {
                         let connected = status == socket::WsStatus::Connected;
+                        crate::background::ws_status(&app, connected);
                         st.account.phone_sync.set_ws_connected(connected);
-                        if connected {
+                        if connected && app.try_state::<crate::background::Headless>().is_none() {
                             crate::commands::phone_sync::maybe_schedule_startup_recent_photo_catchup(
                                 app.clone(),
                                 st.account.current_epoch(),

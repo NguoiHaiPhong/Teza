@@ -1,5 +1,6 @@
 mod adb_sync;
 mod autostart;
+mod background;
 mod call;
 mod call_captions;
 mod call_recordings;
@@ -96,17 +97,45 @@ use runtime::*;
 
 pub fn run() {
     let base = StoragePaths::resolve_default(None).expect("Failed to resolve storage directory");
-    let profiles = profiles::Profiles::open(base.root.clone()).expect("Invalid account index");
+    let mut profiles = profiles::Profiles::open(base.root.clone()).expect("Invalid account index");
+    let expected_uid = match background::requested() {
+        None => None,
+        Some(key) => match profiles.use_background(key) {
+            Some(uid) => Some(uid),
+            None => return,
+        },
+    };
+    let headless = expected_uid.is_some();
     let paths = profiles.paths().expect("Failed to open profile");
+    // A second launch must never duplicate a background socket or scheduler.
+    let _worker_lock = if headless {
+        let Ok(file) = std::fs::File::create(paths.root.join("profile-worker.lock")) else { return };
+        if file.try_lock().is_err() {
+            return;
+        }
+        Some(file)
+    } else {
+        None
+    };
     let mut context = tauri::generate_context!();
     profiles.configure(context.config_mut());
+    if headless {
+        context.config_mut().app.windows.clear();
+    }
     error_log::install_panic_hook(&paths);
-    let autostart_cfg = autostart::bootstrap_on_launch(&base);
+    let autostart_cfg = if headless {
+        autostart::AutoStartConfig::default()
+    } else {
+        autostart::bootstrap_on_launch(&base)
+    };
     let launched_via_autostart = autostart::launched_with_autostart_arg(std::env::args());
     let start_hidden_in_tray = launched_via_autostart && autostart_cfg.start_minimized;
     let loaded_relay_cfg = RelayConfig::load_from_file(&paths.relay_file());
     let session_path = paths.session_file();
     let (session, relay_cfg) = init_session_with_relay_fallback(&session_path, loaded_relay_cfg);
+    if expected_uid.is_some_and(|uid| !session.is_authenticated() || uid != session.profile.uid) {
+        return;
+    }
     let uid = if session.profile.uid.is_empty() {
         None
     } else {
@@ -258,14 +287,18 @@ pub fn run() {
 
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        if let Some(w) = app.get_window("main") {
-            let _ = w.show();
-            let _ = w.unminimize();
-            let _ = w.set_focus();
-        }
-        webview_memory::apply_main_window_active_memory_profile(app);
-    }));
+    let builder = if headless {
+        builder
+    } else {
+        builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_window("main") {
+                let _ = w.show();
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+            webview_memory::apply_main_window_active_memory_profile(app);
+        }))
+    };
 
     builder
         .plugin(tauri_plugin_notification::init())
@@ -273,11 +306,13 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol("teza-media", handle_teza_media_protocol)
         .register_asynchronous_uri_scheme_protocol("teza-app", handle_teza_app_protocol)
+        .manage(background::Workers::default())
         .manage(profiles)
         .manage(state)
         .manage(commands::chat::SearchJobs::default())
         .invoke_handler(tauri::generate_handler![
             profiles::profiles_list,
+            profiles::profiles_background,
             profiles::profiles_activate,
             profiles::profiles_forget,
             commands::chat::app_bootstrap_snapshot,
@@ -734,6 +769,11 @@ pub fn run() {
             commands::settings::app_set_autostart_config,
         ])
         .setup(move |app| {
+            if headless {
+                background::setup(app.handle());
+                return Ok(());
+            }
+            app.state::<background::Workers>().start(&app.state::<profiles::Profiles>());
             if let Some(main_win) = app.get_window("main") {
                 if start_hidden_in_tray {
                     let _ = main_win.hide();
@@ -1071,6 +1111,7 @@ pub fn run() {
         .expect("error while building Teza")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                app_handle.state::<background::Workers>().stop();
                 cleanup_main_tray(app_handle);
                 commands::popout::close_all_chat_popout_windows(app_handle);
                 if let Some(st) = app_handle.try_state::<AppState>() {

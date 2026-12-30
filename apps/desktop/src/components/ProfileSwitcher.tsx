@@ -34,6 +34,7 @@ function ProfileDialog({ onClose }: { onClose: () => void }) {
   const [choice, choose] = useState<Action | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const active = rows.find((row) => row.active);
   const name = (row: ProfileRow) => row.name || t(row.home ? "profilesMain" : "profilesByQr");
   useEffect(() => {
     const dialog = ref.current!;
@@ -43,6 +44,19 @@ function ProfileDialog({ onClose }: { onClose: () => void }) {
       .catch((e) => { if (live) setError(String(e)); });
     return () => { live = false; dialog.close(); };
   }, []);
+  async function background(enabled: boolean) {
+    if (!profilesIpc.available()) { setError(t("profilesDemo")); return; }
+    setBusy(true);
+    setError("");
+    try {
+      await profilesIpc.background(enabled);
+      setRows(await profilesIpc.list());
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
   async function confirm() {
     if (!choice || busy) return;
     setError("");
@@ -75,7 +89,7 @@ function ProfileDialog({ onClose }: { onClose: () => void }) {
       {choice ? (
         <div className="space-y-4">
           <h3 className="break-words font-medium">{choice.kind === "add" ? t("profilesNew") : name(choice.row)}</h3>
-          <p style={{ color: "var(--text-secondary)" }}>{t(choice.kind === "forget" ? "profilesKeep" : "profilesReopen")}</p>
+          <p style={{ color: "var(--text-secondary)" }}>{t(choice.kind === "forget" ? "profilesKeep" : active?.background ? "profilesReopenBg" : "profilesReopen")}</p>
           <div className="flex justify-end gap-2">
             <button type="button" disabled={busy} className="hover-menu rounded-lg px-3 py-2" onClick={() => { choose(null); setError(""); }}>{t("cancel")}</button>
             <button type="button" data-testid="profiles-confirm" disabled={busy} onClick={() => void confirm()}
@@ -89,7 +103,7 @@ function ProfileDialog({ onClose }: { onClose: () => void }) {
         <>
           {rows.map((row) => (
             <div key={row.key} className="flex items-center gap-1">
-              <button type="button" disabled={row.active} data-testid={"profiles-slot-" + row.key}
+              <button type="button" disabled={row.active || busy} data-testid={"profiles-slot-" + row.key}
                 className="hover-menu flex min-w-0 flex-1 items-center gap-3 rounded-xl p-3 text-left"
                 onClick={() => choose({ kind: "switch", row })}>
                 <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full font-semibold"
@@ -97,7 +111,7 @@ function ProfileDialog({ onClose }: { onClose: () => void }) {
                 <span className="min-w-0 flex-1">
                   <span className="block truncate font-medium">{name(row)}</span>
                   <span className="block text-xs" style={{ color: "var(--text-secondary)" }}>
-                    {row.active && t("profilesCurrent")}{row.active && " · "}{t(row.signedIn ? "profilesSaved" : "profilesOffline")}
+                    {row.active && t("profilesCurrent")}{row.active && " · "}{t(!row.signedIn ? "profilesOffline" : row.active || !row.background ? "profilesSaved" : row.connected ? "profilesConnected" : "profilesConnecting")}
                   </span>
                 </span>
                 {row.active ? <Check size={16} color="var(--accent)" /> : <ArrowRightLeft size={16} />}
@@ -108,7 +122,17 @@ function ProfileDialog({ onClose }: { onClose: () => void }) {
               )}
             </div>
           ))}
-          <button type="button" data-testid="profiles-add" className="hover-menu mt-2 flex w-full items-center gap-3 rounded-xl p-3 font-medium"
+          {active?.signedIn && (
+            <label className="my-2 flex cursor-pointer items-start gap-3 rounded-xl p-3" style={{ background: "var(--bg-sidebar)" }}>
+              <input type="checkbox" data-testid="profiles-background" className="mt-1" style={{ accentColor: "var(--accent)" }}
+                checked={active.background} disabled={busy} onChange={(e) => void background(e.currentTarget.checked)} />
+              <span className="flex flex-col gap-1">
+                <span className="font-medium">{t("profilesBg")}</span>
+                <span className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>{t("profilesBgHint")}</span>
+              </span>
+            </label>
+          )}
+          <button type="button" disabled={busy} data-testid="profiles-add" className="hover-menu mt-2 flex w-full items-center gap-3 rounded-xl p-3 font-medium"
             style={{ color: "var(--accent)" }} onClick={() => choose({ kind: "add" })}>
             <UserPlus size={18} />{t("profilesNew")}
           </button>

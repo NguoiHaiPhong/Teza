@@ -1380,9 +1380,9 @@ pub(crate) async fn teza_presence_set_sharing(
 
 #[tauri::command]
 pub(crate) async fn app_get_autostart_config(
-    state: State<'_, AppState>,
+    profiles: State<'_, crate::profiles::Profiles>,
 ) -> Result<crate::autostart::AutoStartStatusDto, String> {
-    let paths = state.paths.clone();
+    let paths = profiles.global_paths();
     tokio::task::spawn_blocking(move || crate::autostart::get_status(&paths))
         .await
         .map_err(|e| format!("Lỗi đọc cấu hình khởi động cùng Windows: {e}"))
@@ -1390,11 +1390,11 @@ pub(crate) async fn app_get_autostart_config(
 
 #[tauri::command]
 pub(crate) async fn app_set_autostart_config(
-    state: State<'_, AppState>,
+    profiles: State<'_, crate::profiles::Profiles>,
     enabled: bool,
     start_minimized: bool,
 ) -> Result<crate::autostart::AutoStartStatusDto, String> {
-    let paths = state.paths.clone();
+    let paths = profiles.global_paths();
     tokio::task::spawn_blocking(move || {
         crate::autostart::set_config(&paths, enabled, start_minimized)
     })

@@ -19,6 +19,8 @@ struct Slot {
     uid: String,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    background: bool,
 }
 impl Slot {
     fn blank(key: String) -> Self {
@@ -26,6 +28,7 @@ impl Slot {
             key,
             uid: String::new(),
             name: String::new(),
+            background: false,
         }
     }
 }
@@ -95,6 +98,9 @@ impl Index {
         if multi && !slot.uid.is_empty() && slot.uid != uid {
             return Err("Hồ sơ này thuộc tài khoản khác. Hãy chọn Thêm tài khoản.".into());
         }
+        if slot.uid != uid {
+            slot.background = false;
+        }
         slot.uid = uid.into();
         slot.name = profile.display_name.trim().chars().take(100).collect();
         Ok(())
@@ -151,6 +157,35 @@ impl Profiles {
             index: Mutex::new(index),
         })
     }
+    pub fn global_paths(&self) -> StoragePaths {
+        StoragePaths { root:self.base.clone() }
+    }
+
+    pub fn background_keys(&self) -> Vec<String> {
+        let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        index
+            .slots
+            .iter()
+            .filter(|s| {
+                s.key != index.active
+                    && s.background
+                    && !s.uid.is_empty()
+                    && folder(&self.base, &s.key).join("session.json").is_file()
+            })
+            .map(|s| s.key.clone())
+            .collect()
+    }
+
+    pub fn use_background(&mut self, key: String) -> Option<String> {
+        if !self.background_keys().contains(&key) {
+            return None;
+        }
+        let index = self.index.lock().ok()?;
+        let uid = index.slots.iter().find(|s| s.key == key)?.uid.clone();
+        self.current = key;
+        Some(uid)
+    }
+
     pub fn paths(&self) -> Result<StoragePaths, String> {
         StoragePaths::from_dir(folder(&self.base, &self.current)).map_err(|e| e.to_string())
     }
@@ -177,7 +212,11 @@ impl Profiles {
     pub fn accept_login(&self, profile: &AccountProfile) -> Result<(), String> {
         self.update(|idx| idx.bind(profile))
     }
-    fn rows(&self, live: &Session) -> Result<Vec<ProfileRow>, String> {
+    fn rows(
+        &self,
+        live: &Session,
+        workers: &crate::background::Workers,
+    ) -> Result<Vec<ProfileRow>, String> {
         let idx = self.index.lock().map_err(|_| BAD)?;
         Ok(idx
             .slots
@@ -200,6 +239,8 @@ impl Profiles {
                     active,
                     signed_in,
                     home: s.key == HOME,
+                    background: s.background,
+                    connected: !active && workers.connected(&s.key),
                 }
             })
             .collect())
@@ -230,6 +271,8 @@ pub(crate) struct ProfileRow {
     active: bool,
     signed_in: bool,
     home: bool,
+    background: bool,
+    connected: bool,
 }
 
 fn allowed(label: &str, state: &AppState) -> Result<(), String> {
@@ -247,7 +290,31 @@ pub(crate) async fn profiles_list(
 ) -> Result<Vec<ProfileRow>, String> {
     allowed(window.label(), &state)?;
     let live = state.session.lock().await;
-    profiles.rows(&live)
+    profiles.rows(&live, &window.state::<crate::background::Workers>())
+}
+
+#[tauri::command]
+pub(crate) async fn profiles_background(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    profiles: State<'_, Profiles>,
+    enabled: bool,
+) -> Result<(), String> {
+    let live = state.session.lock().await;
+    allowed(window.label(), &state)?;
+    if !live.is_authenticated() {
+        return Err("Vui lòng đăng nhập trước.".into());
+    }
+    profiles.update(|idx| {
+        idx.bind(&live.profile)?;
+        let current = idx
+            .slots
+            .iter_mut()
+            .find(|s| s.key == idx.active)
+            .ok_or(BAD)?;
+        current.background = enabled;
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -356,6 +423,32 @@ mod tests {
         assert!(idx.validate().is_err());
         idx.slots[1].key = HOME.into();
         assert!(idx.validate().is_err());
+    }
+    #[test]
+    fn background_requires_opt_in_matching_session_and_an_inactive_slot() {
+        let temp =
+            std::env::temp_dir().join(zalo_core::media_vault::generate_protocol_token().unwrap());
+        std::fs::create_dir_all(&temp).unwrap();
+        let mut profiles = Profiles::open(temp.clone()).unwrap();
+        profiles.accept_login(&user("1")).unwrap();
+        assert!(profiles.use_background(HOME.into()).is_none());
+        profiles.update(|idx| idx.activate(None)).unwrap();
+        let b = Profiles::open(temp.clone()).unwrap();
+        std::fs::write(temp.join("session.json"), b"session").unwrap();
+        assert!(b.background_keys().is_empty());
+        b.update(|idx| {
+            idx.slots[0].background = true;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(b.background_keys(), vec![HOME]);
+        let mut worker = Profiles::open(temp.clone()).unwrap();
+        assert!(worker.use_background("../".into()).is_none());
+        assert_eq!(worker.use_background(HOME.into()).as_deref(), Some("1"));
+        assert!(worker.accept_login(&user("2")).is_err());
+        std::fs::remove_file(temp.join("session.json")).unwrap();
+        assert!(b.background_keys().is_empty());
+        std::fs::remove_dir_all(temp).unwrap();
     }
     #[test]
     fn profile_unfinished_qr_is_reused() {
