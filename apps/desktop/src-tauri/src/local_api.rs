@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::scheduler::{is_expired_err, SchedulerHandle};
 use zalo_core::chat::messaging;
-use zalo_core::chat::parser::{format_thread_preview, normalize_ts_ms};
+use zalo_core::chat::parser::normalize_ts_ms;
 use zalo_core::chat::{strip_vi_accents, FolderFilter, ThreadKind};
 use zalo_core::data_dir::{write_private_atomic, StoragePaths};
 use zalo_core::session::Session;
@@ -2450,7 +2450,7 @@ async fn handle_send_message(
         messaging::send_attachment_file(&sess_snapshot, thread_id, kind, att_path, trimmed_text)
             .await
     } else {
-        messaging::send_text(&sess_snapshot, thread_id, kind, trimmed_text).await
+        crate::delivery::send_plain(&sess_snapshot, thread_id, kind, trimmed_text).await
     };
 
     match send_res {
@@ -2480,18 +2480,7 @@ async fn handle_send_message(
 
             {
                 let mut store = ctx.store_arc.lock().await;
-                let _ = store.upsert_message(&msg);
-                let preview = format_thread_preview(&msg.text, true, "", false);
-                let _ = store.update_thread_preview_with_fallback_kind_and_meta(
-                    &msg.thread_id,
-                    &preview,
-                    msg.ts,
-                    false,
-                    true,
-                    Some(kind),
-                    None,
-                    None,
-                );
+                crate::delivery::record_delivered(&mut store, &msg, kind, None);
                 if let Some(ref scoped_key) = idem_key {
                     if let Err(err) = store.put_api_idempotency_with_hash(
                         &client.id,
@@ -2506,15 +2495,15 @@ async fn handle_send_message(
                 }
             }
 
-            ctx.sink.emit_json("core://message-new", &msg);
-            ctx.sink.emit_json("core://threads-updated", &());
+            ctx.sink.emit_json(crate::delivery::MESSAGE_NEW, &msg);
+            ctx.sink.emit_json(crate::delivery::THREADS_UPDATED, &());
 
             if resolved_attachment.is_some()
                 && msg.msg_type == "chat.file"
                 && !trimmed_text.is_empty()
             {
                 if let Ok(caption_msg) =
-                    messaging::send_text(&sess_snapshot, thread_id, kind, trimmed_text).await
+                    crate::delivery::send_plain(&sess_snapshot, thread_id, kind, trimmed_text).await
                 {
                     let still_same_cap = {
                         let sess = ctx.sess_arc.lock().await;
@@ -2523,22 +2512,10 @@ async fn handle_send_message(
                     if still_same_cap {
                         {
                             let mut store = ctx.store_arc.lock().await;
-                            let _ = store.upsert_message(&caption_msg);
-                            let cap_preview =
-                                format_thread_preview(&caption_msg.text, true, "", false);
-                            let _ = store.update_thread_preview_with_fallback_kind_and_meta(
-                                &caption_msg.thread_id,
-                                &cap_preview,
-                                caption_msg.ts,
-                                false,
-                                true,
-                                Some(kind),
-                                None,
-                                None,
-                            );
+                            crate::delivery::record_delivered(&mut store, &caption_msg, kind, None);
                         }
-                        ctx.sink.emit_json("core://message-new", &caption_msg);
-                        ctx.sink.emit_json("core://threads-updated", &());
+                        ctx.sink.emit_json(crate::delivery::MESSAGE_NEW, &caption_msg);
+                        ctx.sink.emit_json(crate::delivery::THREADS_UPDATED, &());
                     }
                 }
             }

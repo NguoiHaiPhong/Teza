@@ -6,6 +6,7 @@ mod call_recordings;
 mod capture_overlay;
 mod clipboard;
 mod commands;
+mod delivery;
 mod delta;
 pub(crate) mod diag;
 pub(crate) mod error_log;

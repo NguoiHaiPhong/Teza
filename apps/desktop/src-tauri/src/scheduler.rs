@@ -13,7 +13,6 @@ use zalo_core::ai::{
 };
 use zalo_core::antigravity_acp::{AcpPermissionCallback, AcpPermissionPrompt};
 use zalo_core::chat::messaging;
-use zalo_core::chat::parser::format_thread_preview;
 use zalo_core::chat::ThreadKind;
 use zalo_core::media_vault::MediaVault;
 use zalo_core::session::{Session, SessionError};
@@ -824,18 +823,16 @@ async fn process_claimed_schedule(
         if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await {
             return ScheduleStepOutcome::AccountSwitched;
         }
-        messaging::send_text_with_styles(
+        crate::delivery::send_text(
             &sess_snapshot,
             &item.thread_id,
             kind,
             text_trimmed,
-            &[],
-            0,
-            if item.text_styles.is_empty() {
+            crate::delivery::TextOptions::automated(if item.text_styles.is_empty() {
                 None
             } else {
                 Some(&item.text_styles)
-            },
+            }),
         )
         .await
     };
@@ -857,18 +854,7 @@ async fn process_claimed_schedule(
                 if !is_claimed_epoch_active(app, claimed_epoch) {
                     return ScheduleStepOutcome::AccountSwitched;
                 }
-                let _ = store.upsert_message(&msg);
-                let preview = format_thread_preview(&msg.text, true, "", false);
-                let _ = store.update_thread_preview_with_fallback_kind_and_meta(
-                    &msg.thread_id,
-                    &preview,
-                    msg.ts,
-                    false,
-                    true,
-                    Some(kind),
-                    fallback_title,
-                    None,
-                );
+                crate::delivery::record_delivered(&mut store, &msg, kind, fallback_title);
                 store
                     .complete_scheduled_message(&item.id, finish_now)
                     .ok()
@@ -877,8 +863,8 @@ async fn process_claimed_schedule(
             if !is_claimed_epoch_active(app, claimed_epoch) {
                 return ScheduleStepOutcome::AccountSwitched;
             }
-            let _ = app.emit("core://message-new", &msg);
-            let _ = app.emit("core://threads-updated", ());
+            let _ = app.emit(crate::delivery::MESSAGE_NEW, &msg);
+            let _ = app.emit(crate::delivery::THREADS_UPDATED, ());
             emit_schedule_updated(app, updated_sched.as_ref());
 
             let followup = decide_attachment_text_followup(
@@ -895,19 +881,17 @@ async fn process_claimed_schedule(
                 }
                 let followup_res = match followup {
                     AttachmentTextFollowup::StyledText => {
-                        messaging::send_text_with_styles(
+                        crate::delivery::send_text(
                             &sess_snapshot,
                             &item.thread_id,
                             kind,
                             text_trimmed,
-                            &[],
-                            0,
-                            Some(&item.text_styles),
+                            crate::delivery::TextOptions::automated(Some(&item.text_styles)),
                         )
                         .await
                     }
                     AttachmentTextFollowup::PlainCaption => {
-                        messaging::send_text(&sess_snapshot, &item.thread_id, kind, text_trimmed)
+                        crate::delivery::send_plain(&sess_snapshot, &item.thread_id, kind, text_trimmed)
                             .await
                     }
                     AttachmentTextFollowup::None => unreachable!(),
@@ -929,25 +913,13 @@ async fn process_claimed_schedule(
                             if !is_claimed_epoch_active(app, claimed_epoch) {
                                 return ScheduleStepOutcome::AccountSwitched;
                             }
-                            let _ = store.upsert_message(&caption_msg);
-                            let cap_preview =
-                                format_thread_preview(&caption_msg.text, true, "", false);
-                            let _ = store.update_thread_preview_with_fallback_kind_and_meta(
-                                &caption_msg.thread_id,
-                                &cap_preview,
-                                caption_msg.ts,
-                                false,
-                                true,
-                                Some(kind),
-                                fallback_title,
-                                None,
-                            );
+                            crate::delivery::record_delivered(&mut store, &caption_msg, kind, fallback_title);
                         }
                         if !is_claimed_epoch_active(app, claimed_epoch) {
                             return ScheduleStepOutcome::AccountSwitched;
                         }
-                        let _ = app.emit("core://message-new", &caption_msg);
-                        let _ = app.emit("core://threads-updated", ());
+                        let _ = app.emit(crate::delivery::MESSAGE_NEW, &caption_msg);
+                        let _ = app.emit(crate::delivery::THREADS_UPDATED, ());
                     }
                     Err(err) => {
                         eprintln!(
@@ -1339,7 +1311,7 @@ async fn process_scheduled_ai_job(
                         .await
                     }
                 } else if !reply_text.is_empty() {
-                    messaging::send_text(sess_snapshot, &item.thread_id, kind, reply_text).await
+                    crate::delivery::send_plain(sess_snapshot, &item.thread_id, kind, reply_text).await
                 } else {
                     Err(anyhow::anyhow!("Trợ lý AI trả về nội dung trống"))
                 };
@@ -1363,24 +1335,13 @@ async fn process_scheduled_ai_job(
                             if !is_claimed_epoch_active(app, claimed_epoch) {
                                 return ScheduleStepOutcome::AccountSwitched;
                             }
-                            let _ = store.upsert_message(&msg);
-                            let preview = format_thread_preview(&msg.text, true, "", false);
-                            let _ = store.update_thread_preview_with_fallback_kind_and_meta(
-                                &msg.thread_id,
-                                &preview,
-                                msg.ts,
-                                false,
-                                true,
-                                Some(kind),
-                                fallback_title,
-                                None,
-                            );
+                            crate::delivery::record_delivered(&mut store, &msg, kind, fallback_title);
                         }
                         if !is_claimed_epoch_active(app, claimed_epoch) {
                             return ScheduleStepOutcome::AccountSwitched;
                         }
-                        let _ = app.emit("core://message-new", &msg);
-                        let _ = app.emit("core://threads-updated", ());
+                        let _ = app.emit(crate::delivery::MESSAGE_NEW, &msg);
+                        let _ = app.emit(crate::delivery::THREADS_UPDATED, ());
 
                         if !att_trimmed.is_empty()
                             && msg.msg_type == "chat.file"
@@ -1396,7 +1357,7 @@ async fn process_scheduled_ai_job(
                             {
                                 return ScheduleStepOutcome::AccountSwitched;
                             }
-                            if let Ok(cap_msg) = messaging::send_text(
+                            if let Ok(cap_msg) = crate::delivery::send_plain(
                                 sess_snapshot,
                                 &item.thread_id,
                                 kind,
@@ -1419,25 +1380,13 @@ async fn process_scheduled_ai_job(
                                     if !is_claimed_epoch_active(app, claimed_epoch) {
                                         return ScheduleStepOutcome::AccountSwitched;
                                     }
-                                    let _ = store.upsert_message(&cap_msg);
-                                    let preview =
-                                        format_thread_preview(&cap_msg.text, true, "", false);
-                                    let _ = store.update_thread_preview_with_fallback_kind_and_meta(
-                                        &cap_msg.thread_id,
-                                        &preview,
-                                        cap_msg.ts,
-                                        false,
-                                        true,
-                                        Some(kind),
-                                        fallback_title,
-                                        None,
-                                    );
+                                    crate::delivery::record_delivered(&mut store, &cap_msg, kind, fallback_title);
                                 }
                                 if !is_claimed_epoch_active(app, claimed_epoch) {
                                     return ScheduleStepOutcome::AccountSwitched;
                                 }
-                                let _ = app.emit("core://message-new", &cap_msg);
-                                let _ = app.emit("core://threads-updated", ());
+                                let _ = app.emit(crate::delivery::MESSAGE_NEW, &cap_msg);
+                                let _ = app.emit(crate::delivery::THREADS_UPDATED, ());
                             }
                         }
 

@@ -2733,14 +2733,7 @@ pub(crate) fn is_synthetic_poll_msg_id(msg_id: &str) -> bool {
     msg_id.starts_with("poll-") || msg_id.starts_with("local-poll-")
 }
 
-pub(crate) fn is_reminder_for_dedupe(msg: &MessageDto) -> bool {
-    msg.msg_type.eq_ignore_ascii_case("chat.reminder")
-        || msg
-            .attachment_name
-            .as_deref()
-            .is_some_and(|s| s.starts_with("teza-reminder:"))
-        || zalo_core::store::is_synthetic_reminder_msg_id(&msg.msg_id)
-}
+pub(crate) use crate::delivery::is_reminder_for_dedupe;
 
 pub(crate) fn real_poll_id_for_dedupe(msg: &MessageDto) -> Option<i64> {
     if is_synthetic_poll_msg_id(&msg.msg_id) {
@@ -4254,15 +4247,17 @@ pub(crate) async fn message_send_text(
     };
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_text_with_styles_and_ttl(
+        match crate::delivery::send_text(
             &sess_snapshot,
             &thread_id,
             kind,
             trimmed,
-            &shifted_mentions,
-            clean_urgency,
-            clean_text_styles.as_deref(),
-            thread_ttl_ms,
+            crate::delivery::TextOptions {
+                mentions: &shifted_mentions,
+                urgency: clean_urgency,
+                styles: clean_text_styles.as_deref(),
+                thread_ttl_ms,
+            },
         )
         .await
         {
@@ -5066,15 +5061,17 @@ pub(crate) async fn message_forward(
     }
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_text_with_styles_and_ttl(
+        match crate::delivery::send_text(
             &sess_snapshot,
             &target_tid,
             target_kind,
             forward_text,
-            &[],
-            0,
-            None,
-            target_ttl_ms,
+            crate::delivery::TextOptions {
+                mentions: &[],
+                urgency: 0,
+                styles: None,
+                thread_ttl_ms: target_ttl_ms,
+            },
         )
         .await
         {
@@ -7912,43 +7909,18 @@ pub(crate) async fn persist_and_emit_sent_message(
     msg: MessageDto,
 ) -> Result<MessageDto, String> {
     let mut store = state.store.lock().await;
-    let (saved_msg, merged_into_existing) = if is_reminder_for_dedupe(&msg) {
-        let (merged, updated_existing, _deleted) = store
-            .upsert_or_merge_reminder_message(&msg)
-            .map_err(|e| e.to_string())?;
-        (merged, updated_existing)
-    } else {
-        store.upsert_message(&msg).map_err(|e| e.to_string())?;
-        (msg, false)
-    };
-    let preview = format_thread_preview(&saved_msg.text, true, "", false);
-    let created = store
-        .update_thread_preview_returning_created(
-            &saved_msg.thread_id,
-            &preview,
-            saved_msg.ts,
-            false,
-            true,
-        )
-        .unwrap_or(false);
-    let _ = app.emit(
-        if merged_into_existing {
-            "core://message-updated"
-        } else {
-            "core://message-new"
-        },
-        &saved_msg,
-    );
+    let saved = crate::delivery::persist(&mut store, msg)?;
+    let _ = app.emit(saved.event, &saved.message);
     if zalo_core::session::is_server_clock_calibrated() {
         let _ = app.emit(
             "core://server-clock-offset",
             zalo_core::session::server_clock_offset_ms(),
         );
     }
-    if created {
-        let _ = app.emit("core://threads-updated", ());
+    if saved.created_thread {
+        let _ = app.emit(crate::delivery::THREADS_UPDATED, ());
     }
-    Ok(saved_msg)
+    Ok(saved.message)
 }
 
 pub(crate) const MAX_SEARCH_GLOBAL_LIMIT: usize = 200;

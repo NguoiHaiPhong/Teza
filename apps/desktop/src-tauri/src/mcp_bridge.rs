@@ -37,7 +37,7 @@ use zalo_core::ai::{
 };
 use zalo_core::chat::messaging;
 use zalo_core::chat::parser::{
-    canonicalize_reaction_emoji, clean_group_id, format_thread_preview, normalize_ts_ms,
+    canonicalize_reaction_emoji, clean_group_id, normalize_ts_ms,
 };
 use zalo_core::chat::threads;
 use zalo_core::chat::{strip_vi_accents, FolderFilter, MessageDto, ThreadDto, ThreadKind};
@@ -3500,36 +3500,16 @@ async fn persist_sent_message(
     ctx: &McpServerContext,
     msg: MessageDto,
 ) -> Result<MessageDto, String> {
-    let (saved_msg, merged_into_existing, created) = {
+    let saved = {
         let mut store = ctx.deps.store.lock().await;
-        let (saved, merged_existing) = if crate::commands::chat::is_reminder_for_dedupe(&msg) {
-            let (m, updated_existing, _deleted) = store
-                .upsert_or_merge_reminder_message(&msg)
-                .map_err(|e| e.to_string())?;
-            (m, updated_existing)
-        } else {
-            store.upsert_message(&msg).map_err(|e| e.to_string())?;
-            (msg, false)
-        };
-        let preview = format_thread_preview(&saved.text, true, "", false);
-        let created = store
-            .update_thread_preview_returning_created(&saved.thread_id, &preview, saved.ts, false, true)
-            .unwrap_or(false);
-        (saved, merged_existing, created)
+        crate::delivery::persist(&mut store, msg)?
     };
-    ctx.sink.emit_json(
-        if merged_into_existing {
-            "core://message-updated"
-        } else {
-            "core://message-new"
-        },
-        &saved_msg,
-    );
-    if created {
-        ctx.sink.emit_json("core://threads-updated", &Value::Null);
+    ctx.sink.emit_json(saved.event, &saved.message);
+    if saved.created_thread {
+        ctx.sink.emit_json(crate::delivery::THREADS_UPDATED, &Value::Null);
     }
     ctx.sink.notify_gdrive_sync();
-    Ok(saved_msg)
+    Ok(saved.message)
 }
 
 async fn tool_get_account_info(ctx: &McpServerContext) -> Result<(String, Value), String> {
@@ -4315,7 +4295,7 @@ async fn tool_send_message(
             }
         }
     } else {
-        match messaging::send_text(&sess_snapshot, &thread_id, kind, &text).await {
+        match crate::delivery::send_plain(&sess_snapshot, &thread_id, kind, &text).await {
             Ok(m) => m,
             Err(e) => {
                 let err = handle_session_error(ctx, e, "Gửi tin nhắn thất bại").await;
@@ -4417,7 +4397,7 @@ async fn tool_send_attachment(
         .map_err(|e| (decision.audit_str().into(), summary.clone(), e))?;
 
     if saved.msg_type == "chat.file" && !caption.trim().is_empty() {
-        match messaging::send_text(&sess_snapshot, &thread_id, kind, caption.trim()).await {
+        match crate::delivery::send_plain(&sess_snapshot, &thread_id, kind, caption.trim()).await {
             Ok(cap_msg) => {
                 let _ = persist_sent_message(ctx, cap_msg).await;
             }
@@ -8024,7 +8004,7 @@ async fn tool_miniapp_submit_to_group(
             Some(&packed.manifest.name),
         ) {
             if let Ok(sent_msg) =
-                messaging::send_text(&sess_snapshot, &group_id, ThreadKind::Group, &msg_text).await
+                crate::delivery::send_plain(&sess_snapshot, &group_id, ThreadKind::Group, &msg_text).await
             {
                 let mut store = ctx.deps.store.lock().await;
                 let _ = store.upsert_message(&sent_msg);
