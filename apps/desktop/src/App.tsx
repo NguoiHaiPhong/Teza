@@ -1,8 +1,6 @@
-import { useSenderDirectory, useOrderedContacts } from "./features/conversation";
 import { useDrawerItems } from "./features/drawer";
-import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo } from "react";
 import { setTypingEnabled } from "./utils/typingPrefs.ts";
-import { type QuoteJumpHint } from "./utils/quoteJump.ts";
 import {
   AlertCircle, ArrowLeft, AtSign, Blocks, Check, ChevronDown, ChevronUp, Clock, Cloud, Copy,
   Download, ExternalLink, EyeOff, Forward, Info, Languages, Loader2, Lock, MessageSquare, Pencil,
@@ -16,39 +14,33 @@ import {
 } from "./utils/memeDraft";
 import { BUZZ_COOLDOWN_MS, sendConfirmedBuzz } from "./utils/buzz";
 import {
-  buildTezaLocalAttachmentUrl, invalidateCachedMediaUrl, isDataImageUrl, normalizeMediaRequestUrl,
+  buildTezaLocalAttachmentUrl, invalidateCachedMediaUrl, normalizeMediaRequestUrl,
 } from "./utils/mediaCache";
-import { markFullPhotoLoaded } from "./utils/networkHealth";
 import { buildInternetP2pChatMessage } from "./utils/internetP2pCard";
 import { buildLanShareChatMessage } from "./utils/lanShareCard";
-import { makeTextEntry, deliverText, reconcileText } from "./features/outbox";
 import { formatTtlLabel } from "./utils/ttl";
 import { playMessageSound } from "./utils/notify";
 import { ttsPlayer } from "./utils/ttsPlayer";
 import { TtsSpeakingPill } from "./components/TtsSpeakingPill";
 import { isExplicitPointerClick, isPrimaryMouseDown } from "./components/notifyPopupInteraction";
 import {
-  addBlockedStickerRule, buildBlockedStickerRuleFromMessage, isStickerMsgType,
-  matchBlockedStickerRule, removeBlockedStickerRule, saveBlockedStickersConfig,
-  setBlockedStickerDisplayMode, type BlockedStickerDisplayMode, type BlockedStickerKind,
-  type BlockedStickersConfig,
+  addBlockedStickerRule, buildBlockedStickerRuleFromMessage, matchBlockedStickerRule,
+  removeBlockedStickerRule, saveBlockedStickersConfig, setBlockedStickerDisplayMode,
+  type BlockedStickerDisplayMode, type BlockedStickerKind, type BlockedStickersConfig,
 } from "./utils/blockedStickers";
 import { formatTranslateProviderLabel } from "./utils/translateBatch";
 import { formatNotificationContent, isThreadCurrentlyMuted } from "./utils/notifyPrefs";
 import {
   applyOptimisticReaction, applyOptimisticRemoveOwnReactions, applyOptimisticTapReaction,
-  applyPollUpdateToMessages, applyThreadReadSync, bumpThreadList, compareThreads, dayKey,
-  dedupeOptimisticPollMessages, extractFirstUrl, filterThreadsByFolder, formatDayLabel,
-  formatThreadTime, getDisplayBodyText, withPinActivityPreview, isValidHiddenPin,
+  applyPollUpdateToMessages, bumpThreadList, compareThreads, dayKey, dedupeOptimisticPollMessages,
+  formatDayLabel, formatThreadTime, getDisplayBodyText, withPinActivityPreview,
   normalizeReactionEmoji, normalizeReactions, reconcileUpdatedMessage, upsertMsg,
 } from "./utils/threadState";
-import { applyBatchArchiveToThreads, applyLowPriorityToThreads } from "./utils/threadBatchSelect";
 import { isImeComposingEvent, matchesSearchQuery } from "./utils/searchNormalize";
 import {
   buildEffectiveOnlineByUid, formatDisplayNameWithOriginal, formatOnlinePresence,
 } from "./utils/contactsHelpers";
 import { copyTextReliable, extractCleanSelectionText } from "./utils/clipboard";
-import { splitOutgoingMessageChunks } from "./utils/longMessage";
 import {
   computeGroupPermissions, fileToBase64Payload, normalizeGroupMemberUid,
 } from "./utils/groupAdmin";
@@ -56,7 +48,6 @@ import type {
   CreateGroupCandidate, CreateGroupLabels, CreateGroupSubmitResult,
 } from "./components/CreateGroupModal";
 import type { GroupAdminLabels, GroupAdminSettings } from "./components/GroupAdminPanel";
-import { validateZaloGroupInviteUrl } from "./utils/qrSvg";
 import {
   AiSummaryBanner, AiSummaryHeaderButton, AiUnreadSummaryButton,
 } from "./components/AiSummarySlot";
@@ -88,12 +79,10 @@ import { useTimelineDragSelect } from "./hooks/useTimelineDragSelect";
 import {
   estimateTimelineEntryHeight, getTimelineEntryKey, resolveStickyBottomOnScroll,
 } from "./utils/virtualTimeline";
-import { pushDrawerFrame } from "./utils/drawerStack";
 import { DEFAULT_PASSCODE_CONFIG, verifyPasscode } from "./utils/passcode";
-import { applyDownloadProgress } from "./utils/downloadState";
 import {
   ATTACHMENT_AUTO_RETRY_MAX, MAX_STAGED_ATTACHMENTS, collectAllOutboxEntries,
-  collectRevocableAttachmentUrls, findOutboxEntry, generateStableClientId, isDuplicateClientIdError,
+  collectRevocableAttachmentUrls, findOutboxEntry, generateStableClientId,
   isRetryableAttachmentError, isRetryableAttachmentSendError, isRevocableBlobUrl, markOutboxFailed,
   mergeOutboxIntoMessages, removeOutboxEntry, runAttachmentSendWithAutoRetry,
   shouldRegenerateAttachmentClientIdOnRetry, updateOutboxRetryState, upsertOutboxEntry,
@@ -110,16 +99,12 @@ import { formatCornerBadgeCount } from "./utils/chatNavigation";
 import { parsePollPayload } from "./utils/richMessage";
 import { collectDownloadableBatchItems } from "./utils/batchSelect";
 import type {
-  BatchSaveFileItemInput, ChatFolderDto, FolderFilter, LinkPreviewDto, MediaHubItemDto, MessageDto,
-  OutgoingMention, PendingAttachment, PhotoAlbumBundle, GifItem, StickerItem, TextStyleSpanDto,
-  ThreadDto, ThreadMemberDto, UserProfileDto,
+  BatchSaveFileItemInput, FolderFilter, MediaHubItemDto, MessageDto, PendingAttachment,
+  PhotoAlbumBundle, GifItem, StickerItem, ThreadDto, ThreadMemberDto, UserProfileDto,
 } from "./types";
 import { TezaPresenceProvider } from "./contexts/TezaPresenceContext";
 import { DirectHistoryRestoreBanner } from "./components/DirectHistoryRestoreBanner";
 import { getBirthdayScheduleTimestamp } from "./utils/birthdays";
-import {
-  MEDIA_VIEWER_STANDALONE_STORAGE_KEY, loadMediaViewerStandalone, prepareItemsForStandaloneViewer,
-} from "./utils/mediaViewerPref";
 import { markWhatsNewSeen } from "./utils/releaseNotes";
 import {
   mergeComposerInsertText, shouldCloseMiniAppSessionOnThreadChange,
@@ -275,6 +260,16 @@ import { useGroupApps } from "./app/miniapps/useGroupApps";
 import { useAiBuilder } from "./app/miniapps/useAiBuilder";
 import { useMiniAppTargets } from "./app/miniapps/useMiniAppTargets";
 import { usePostSummary } from "./app/miniapps/usePostSummary";
+import { useArchiveActions } from "./app/sidebar/useArchiveActions";
+import { useHiddenChats } from "./app/security/useHiddenChats";
+import { useThreadActions } from "./app/sidebar/useThreadActions";
+import { useContactActions } from "./app/contacts/useContactActions";
+import { useSendText } from "./app/composer/useSendText";
+import { useSendLink } from "./app/composer/useSendLink";
+import { useRetrySend } from "./app/composer/useRetrySend";
+import { useFileActions } from "./app/media/useFileActions";
+import { useLightbox } from "./app/media/useLightbox";
+import { useVideoPip } from "./app/media/useVideoPip";
 
 export interface AppProps {
   popoutThreadId?: string | null;
@@ -303,21 +298,20 @@ export default function App({
     deleteForEveryoneTarget, setDeleteForEveryoneTarget, customFolders, setCustomFolders,
     folderModalOpen, setFolderModalOpen, editingFolder, setEditingFolder, folderMenu, setFolderMenu,
     categoryDropdownOpen, setCategoryDropdownOpen, lastBuiltInFolderRef, folderMenuConfirmDelete,
-    setFolderMenuConfirmDelete, hiddenBuiltInFolders, railDisplayMode, setRailDisplayMode, folderRef,
+    setFolderMenuConfirmDelete, hiddenBuiltInFolders, railDisplayMode, setRailDisplayMode,
     folderMenuRef,
   } = foldersState;
   const lockState = useLockState({ environment, account });
   const {
-    hasHiddenPin, setHasHiddenPin, hiddenPinSearchMatched, setHiddenPinSearchMatched,
-    setHiddenListUnlocked, hiddenPinModal, setHiddenPinModal, passcodeCfg, isLocked, setIsLocked,
-    focusPasscodeSettings, setFocusPasscodeSettings, passcodeUnlockedSessionRef, effectiveLockedRef,
-    isLockedRef, lastActivityAtRef, effectiveLocked,
+    hasHiddenPin, hiddenPinSearchMatched, setHiddenListUnlocked, hiddenPinModal, setHiddenPinModal,
+    passcodeCfg, isLocked, setIsLocked, focusPasscodeSettings, setFocusPasscodeSettings,
+    passcodeUnlockedSessionRef, effectiveLockedRef, lastActivityAtRef, effectiveLocked,
   } = lockState;
   const inbox = useInbox({ environment, popoutThreadId, popoutTitleHint });
   const {
-    threads, setThreads, selectedId, setSelectedId, messages, setMessages, hasMoreHistory,
-    setHasMoreHistory, hasNewerHistory, setHasNewerHistory, typingByThread, activeThread,
-    selectedIdRef, messagesRef, threadsRef, serverClockOffsetMsRef, hasNewerHistoryRef,
+    threads, setThreads, selectedId, messages, setMessages, hasMoreHistory, setHasMoreHistory,
+    hasNewerHistory, setHasNewerHistory, typingByThread, activeThread, selectedIdRef, messagesRef,
+    threadsRef, serverClockOffsetMsRef, hasNewerHistoryRef,
   } = inbox;
   const sidebarState = useSidebarState();
   const {
@@ -335,22 +329,22 @@ export default function App({
   } = replies;
   const transfers = useTransfers();
   const {
-    activeDownloads, setActiveDownloads, completedDownload, setCompletedDownload, shareFileLimits,
-    activeUploads, setActiveUploads, cancelledUploadIdsRef, uploadSeqRef, activeAttachmentUploadIds,
+    activeDownloads, completedDownload, setCompletedDownload, shareFileLimits, activeUploads,
+    setActiveUploads, cancelledUploadIdsRef, uploadSeqRef, activeAttachmentUploadIds,
     setActiveAttachmentUploadIds, batchDownloadProgress, setBatchDownloadProgress, savingToCloud,
-    setSavingToCloud, downloadSeqRef, handledDoneDownloadIdsRef, attachmentUploadQueueRef,
-    activeAttachmentUploadIdsRef, handleSendAttachmentRef, handleSendGifRef,
+    setSavingToCloud, attachmentUploadQueueRef, activeAttachmentUploadIdsRef,
+    handleSendAttachmentRef, handleSendGifRef,
   } = transfers;
   const outbox = useOutbox({ account, inbox, replies });
   const {
     outboxByThread, pendingAttachmentsRef, composerTarget, composerTargetRef, composerAttachments,
-    outboxByThreadRef, reconciledOutboxIdsRef, outboxSeqRef, textQueue,
+    outboxByThreadRef, reconciledOutboxIdsRef, outboxSeqRef,
   } = outbox;
   const viewer = useViewer();
   const {
     lightboxState, setLightboxState, floatingMediaVideo, setFloatingMediaVideo, mediaHubOpen,
-    setMediaHubOpen, mediaHubInitialThreadId, setMediaHubInitialThreadId, setStandaloneMediaViewer,
-    standaloneMediaViewer, standaloneMediaViewerRef, handleStandaloneMediaViewerChange,
+    setMediaHubOpen, mediaHubInitialThreadId, setMediaHubInitialThreadId, standaloneMediaViewer,
+    handleStandaloneMediaViewerChange,
   } = viewer;
   const details = useDetails({ account, inbox });
   const {
@@ -366,7 +360,7 @@ export default function App({
     handleLoadMoreMediaStore, invalidateDrawerThread, refreshDrawerMedia, visitDrawerUrls,
     setDetailsRefreshTick, drawerMuteOpen, setDrawerMuteOpen, drawerTtlSectionRef, drawerWidth,
     setDrawerWidth, drawerMembersOpen, setDrawerMembersOpen, drawerSettingsOpen,
-    setDrawerSettingsOpen, drawerIdCopied, setDrawerIdCopied, drawerOpenRef, drawerDragCleanupRef,
+    setDrawerSettingsOpen, drawerIdCopied, setDrawerIdCopied, drawerDragCleanupRef,
     drawerIdCopiedTimerRef,
   } = details;
   const backupState = useBackupState({ account, lockState });
@@ -449,8 +443,7 @@ export default function App({
     virtualTimelineRef, floatingDatePillRef, scrollRafRef, showScrollDownRef, bottomRef,
     scrollContainerRef, messagesContentRef, stickToBottomRef, initialScrollReadyRef,
     lastProgrammaticScrollAtRef, restoringChatStageScrollRef, chatStageVisibleRef,
-    savedThreadScrollRef, pendingJumpRef, pendingMarkReadRef, recentlyMarkedReadRef,
-    latestMsgSeenForThreadRef, visibleMessagesRef, lastUserScrollIntentAtRef, threadSwitchAtRef,
+    savedThreadScrollRef, visibleMessagesRef, lastUserScrollIntentAtRef, threadSwitchAtRef,
     lastObservedScrollTopRef, lastObservedScrollHeightRef,
   } = viewport;
   const preferences = usePreferences();
@@ -458,7 +451,7 @@ export default function App({
     fontSize, setFontSize, density, setDensity, setSettingsOpen, settingsOpen, setSettingsInitialTab,
     settingsInitialTab, blockedStickersCfg, setBlockedStickersCfg, recalledDisplayMode, sendOnEnter,
     setSendOnEnter, setStickerSuggestEnabled, stickerSuggestEnabled, closeToTray, setCloseToTray,
-    blockedStickersCfgRef, ttsConfigRef,
+    ttsConfigRef,
   } = preferences;
   const tourState = useTourState();
   const { featureGuideOpen, setFeatureGuideOpen, activeTour, completedTourScenes } = tourState;
@@ -618,7 +611,7 @@ export default function App({
     handleToggleCallCamera,
   } = callActions;
   const scrollControls = useScrollControls({ inbox, viewport });
-  const { snapScrollToBottom, scrollVirtualToMsgId } = scrollControls;
+  const { snapScrollToBottom } = scrollControls;
   useDisposeResources({
     feedback, inbox, sidebarState, details, membership, scheduleState, actionsState, toasts, buzz,
     callState: callStateModel, toastStack,
@@ -663,7 +656,6 @@ export default function App({
     environment, account, feedback, lockState, inbox, replies, people, assistant, webWindows,
     miniSessions, drafts, editDraft, alerts, scheduledItems, groupDirectory, popoutThreadId,
 });
-  const { handleJumpToPipMessageRef } = assistantEvents;
   const callLifecycle = useCallLifecycle({
     environment, account, lockState, toasts, callState: callStateModel, devices, incoming,
     videoPipeline,
@@ -677,7 +669,7 @@ export default function App({
 });
   const { scheduleRefreshLocalThreads, syncRemoteThreads, refreshThreadsSilently } = threadSync;
   const directorySync = useDirectorySync({ account, lockState, people, threadSync });
-  const { canReadHere, updateDesktopPresence, handleRelationshipChanged } = directorySync;
+  const { handleRelationshipChanged } = directorySync;
   const groupExit = useGroupExit({
     environment, foldersState, inbox, replies, outbox, viewer, details, membership, shareDialogs,
     actionsState, pins, layoutState, viewport, messageQuery, drafts, buzz, languageTools, staging,
@@ -886,1197 +878,63 @@ export default function App({
   } = miniAppTargets;
   const postSummary = usePostSummary({ environment, feedback, inbox, replies, miniSessions, drafts, editDraft, alerts });
   const { handleConfirmPostSummarySend, handleInsertPostSummaryToComposer } = postSummary;
-
-  const handleToggleArchive = async (target: ThreadDto, archived: boolean, silent = false) => {
-    const prevWasLowPriority = Boolean(target.is_low_priority);
-    try {
-      await bridge.toggleArchive(target.id, archived);
-      setThreads((prev) =>
-        applyBatchArchiveToThreads(prev, new Set([target.id]), archived),
-      );
-      if (!archived && folderRef.current === "archived") {
-        const remaining = threadsRef.current.filter(
-          (t) => t.id !== target.id && Boolean(t.is_archived) && !t.is_hidden,
-        ).length;
-        if (remaining === 0) {
-          setFolder("priority");
-        }
-      }
-      if (!silent) {
-        showSocialNotice(
-          tRef.current(archived ? "archiveSuccessToast" : "unarchiveSuccessToast", {
-            name: target.title,
-          }),
-          "info",
-          {
-            label: tRef.current("undoBtn"),
-            onClick: () => {
-              void (async () => {
-                if (archived && prevWasLowPriority) {
-                  await handleToggleLowPriority(
-                    { ...target, is_archived: true, is_low_priority: false },
-                    true,
-                    true,
-                  );
-                } else {
-                  await handleToggleArchive(target, !archived, true);
-                }
-              })();
-            },
-          },
-        );
-      }
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleBatchToggleArchive = async (
-    threadIds: string[],
-    archived: boolean,
-    silent = false,
-  ): Promise<boolean> => {
-    const uniqueIds = Array.from(new Set(threadIds.map((id) => id.trim()).filter(Boolean)));
-    if (uniqueIds.length === 0) return false;
-    const prevLowPriorityIds = archived
-      ? threadsRef.current
-          .filter((t) => uniqueIds.includes(t.id) && Boolean(t.is_low_priority) && !t.is_archived)
-          .map((t) => t.id)
-      : [];
-    try {
-      const affectedIds = await bridge.setThreadsArchivedBatch(uniqueIds, archived);
-      if (affectedIds.length === 0) return false;
-      const affectedSet = new Set(affectedIds);
-      setThreads((prev) => applyBatchArchiveToThreads(prev, affectedSet, archived));
-      if (!archived && folderRef.current === "archived") {
-        const remaining = threadsRef.current.filter(
-          (t) => !affectedSet.has(t.id) && Boolean(t.is_archived) && !t.is_hidden,
-        ).length;
-        if (remaining === 0) {
-          setFolder("priority");
-        }
-      }
-      if (!silent) {
-        showSocialNotice(
-          tRef.current(archived ? "batchArchiveSuccessToast" : "batchUnarchiveSuccessToast", {
-            count: affectedIds.length,
-          }),
-          "info",
-          {
-            label: tRef.current("undoBtn"),
-            onClick: () => {
-              void (async () => {
-                const undone = await handleBatchToggleArchive(affectedIds, !archived, true);
-                if (undone && archived && prevLowPriorityIds.length > 0) {
-                  for (const lowId of prevLowPriorityIds) {
-                    const row = threadsRef.current.find((t) => t.id === lowId);
-                    if (row) {
-                      await handleToggleLowPriority(
-                        { ...row, is_archived: false, is_low_priority: false },
-                        true,
-                        true,
-                      );
-                    }
-                  }
-                }
-              })();
-            },
-          },
-        );
-      }
-      return true;
-    } catch (err) {
-      showError(err);
-      return false;
-    }
-  };
-
-  const handleToggleLowPriority = async (
-    target: ThreadDto,
-    lowPriority: boolean,
-    silent = false,
-  ) => {
-    try {
-      await bridge.toggleLowPriority(target.id, lowPriority);
-      setThreads((prev) => applyLowPriorityToThreads(prev, target.id, lowPriority));
-      if (!silent) {
-        showSocialNotice(
-          tRef.current(
-            lowPriority ? "movedToLowPriorityToast" : "movedToPriorityToast",
-            { name: target.title },
-          ),
-          "info",
-          {
-            label: tRef.current("undoBtn"),
-            onClick: () => void handleToggleLowPriority(target, !lowPriority, true),
-          },
-        );
-      }
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleToggleHidden = async (target: ThreadDto, hidden: boolean) => {
-    try {
-      await bridge.toggleHidden(target.id, hidden);
-      setThreads((prev) =>
-        prev.map((t) => (t.id === target.id ? { ...t, is_hidden: hidden } : t)),
-      );
-      if (hidden && selectedIdRef.current === target.id) {
-        setSelectedId(null);
-        setActiveThreadRootId(null);
-        setMobilePane("list");
-      }
-      const notice = hidden
-        ? lang === "en"
-          ? `Hidden "${target.title}". Reopen via search (name or 4-digit PIN) or the Hidden Chats lock button.`
-          : lang === "ko"
-            ? `"${target.title}" 대화를 숨겼습니다. 검색창(이름 또는 4자리 PIN)이나 잠금 버튼으로 다시 열 수 있습니다.`
-            : `Đã ẩn "${target.title}". Mở lại bằng cách gõ tên/mã PIN 4 số vào ô tìm kiếm hoặc nhấn nút khóa Trò chuyện ẩn.`
-        : tRef.current("threadUnhiddenToast", { name: target.title });
-      showSocialNotice(notice, "info");
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleRequestHideThread = (target: ThreadDto) => {
-    if (target.is_hidden) {
-      void handleToggleHidden(target, false);
-      return;
-    }
-    if (!hasHiddenPin) {
-      setHiddenPinModal({ mode: "setup", targetThread: target });
-      return;
-    }
-    void handleToggleHidden(target, true);
-  };
-
-  const handleRequestOpenHiddenThread = (target: ThreadDto) => {
-    if (isHiddenListVisible || !hasHiddenPin) {
-      selectAndRevealThread(target.id);
-      if (layout.mode === "single") setMobilePane("chat");
-      return;
-    }
-    setHiddenPinModal({ mode: "unlock", targetThread: target });
-  };
-
-  const handleLockHiddenChatsAgain = () => {
-    setHiddenListUnlocked(false);
-    setHiddenPinSearchMatched(false);
-    if (isValidHiddenPin(filterText.trim())) {
-      setFilterText("");
-    }
-    const curTid = selectedIdRef.current;
-    if (curTid && threadsRef.current.some((t) => t.id === curTid && t.is_hidden)) {
-      setSelectedId(null);
-      setActiveThreadRootId(null);
-      setMobilePane("list");
-    }
-  };
-
-  const handleSubmitSetupHiddenPin = async (pin: string) => {
-    await bridge.setHiddenPin(pin);
-    setHasHiddenPin(true);
-    const pendingThread = hiddenPinModal?.targetThread;
-    if (pendingThread) {
-      await handleToggleHidden(pendingThread, true);
-    } else {
-      showSocialNotice(tRef.current("hiddenPinSavedToast"), "success");
-    }
-  };
-
-  const handleSubmitChangeHiddenPin = async (currentPin: string, newPin: string) => {
-    const ok = await bridge.changeHiddenPin(currentPin, newPin);
-    if (ok) {
-      setHasHiddenPin(true);
-      showSocialNotice(tRef.current("hiddenPinChangedToast"), "success");
-    }
-    return ok;
-  };
-
-  const handleSubmitUnlockHiddenPin = async (pin: string) => {
-    const ok = await bridge.verifyHiddenPin(pin);
-    if (!ok) return false;
-    const pendingThread = hiddenPinModal?.targetThread;
-    if (pendingThread) {
-      setFilterText("");
-      selectAndRevealThread(pendingThread.id);
-      if (layout.mode === "single") setMobilePane("chat");
-    } else {
-      setHiddenListUnlocked(true);
-      setFilterText("");
-    }
-    return true;
-  };
-
-  const handleResetHiddenPin = async () => {
-    try {
-      const unhiddenIds = await bridge.resetHiddenPin();
-      setHasHiddenPin(false);
-      setHiddenPinSearchMatched(false);
-      setHiddenListUnlocked(false);
-      if (unhiddenIds.length > 0) {
-        const unhiddenSet = new Set(unhiddenIds);
-        setThreads((prev) =>
-          prev.map((t) => (unhiddenSet.has(t.id) ? { ...t, is_hidden: false } : t)),
-        );
-      }
-      showSocialNotice(tRef.current("hiddenPinResetToast"), "info");
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleTogglePin = async (target: ThreadDto) => {
-    const nextPinned = !target.is_pinned;
-    try {
-      await bridge.togglePin(target.id, nextPinned);
-      setThreads((prev) =>
-        prev.map((t) => (t.id === target.id ? { ...t, is_pinned: nextPinned } : t)).sort(compareThreads),
-      );
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleToggleMute = async (target: ThreadDto, durationSecs?: number) => {
-    const nextMuted = durationSecs !== undefined ? true : !isThreadCurrentlyMuted(target);
-    try {
-      const untilTs = await bridge.toggleMute(target.id, nextMuted, durationSecs);
-      setThreads((prev) =>
-        prev.map((t) =>
-          t.id === target.id
-            ? { ...t, is_muted: nextMuted, muted_until_ts: nextMuted ? untilTs : 0 }
-            : t,
-        ),
-      );
-      setDrawerMuteOpen(false);
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const formatMuteUntil = (ts?: number): string => {
-    if (!ts || ts <= Date.now()) return "";
-    return new Date(ts).toLocaleTimeString("vi-VN", {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  };
-
-  const handleMarkRead = useCallback(
-    async (target: ThreadDto) => {
-      try {
-        await bridge.markRead(target.id);
-        recentlyMarkedReadRef.current.set(target.id, {
-          markedAt: Date.now(),
-          readUpToTs: Math.max(target.last_ts ?? 0, target.last_read_in_ts ?? 0),
-        });
-        if (pendingMarkReadRef.current === target.id) {
-          pendingMarkReadRef.current = null;
-        }
-        if (selectedIdRef.current === target.id) {
-          setUnreadDividerCount(0);
-          setUnreadBelow(0);
-          if (
-            !isPopoutMode &&
-            authedRef.current &&
-            !isLockedRef.current &&
-            !hasActiveWebAppRef.current &&
-            !webAppHubOpenRef.current &&
-            !aiChatOpenRef.current &&
-            chatPaneVisibleRef.current
-          ) {
-            if (canReadHere()) void bridge.setActiveThread(target.id);
-          }
-        }
-        threadsRef.current = applyThreadReadSync(threadsRef.current, target.id, false);
-        setThreads((prev) => applyThreadReadSync(prev, target.id, false));
-      } catch (err) {
-        showError(err);
-      }
-    },
-    [showError, scrollVirtualToMsgId],
-  );
-
-  const handleMarkUnread = async (target: ThreadDto) => {
-    try {
-      recentlyMarkedReadRef.current.delete(target.id);
-      if (latestMsgSeenForThreadRef.current === target.id) {
-        latestMsgSeenForThreadRef.current = null;
-      }
-      await bridge.markUnread(target.id);
-      if (selectedIdRef.current === target.id) {
-        pendingMarkReadRef.current = target.id;
-      }
-      setThreads((prev) =>
-        prev
-          .map((t) =>
-            t.id === target.id
-              ? {
-                  ...t,
-                  unread_count: Math.max(1, t.unread_count),
-                  last_read_in_ts:
-                    t.last_read_in_ts && t.last_ts
-                      ? Math.min(t.last_read_in_ts, t.last_ts - 1)
-                      : t.last_read_in_ts,
-                }
-              : t,
-          )
-          .sort(compareThreads),
-      );
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleMarkFolderRead = useCallback(
-    async (selection: string) => {
-      const targets = filterThreadsByFolder(threadsRef.current, selection, customFolders).filter(
-        (t) => t.unread_count > 0,
-      );
-      if (targets.length === 0) return;
-      try {
-        await Promise.all(targets.map((t) => bridge.markRead(t.id)));
-        const markedAt = Date.now();
-        for (const t of targets) {
-          recentlyMarkedReadRef.current.set(t.id, {
-            markedAt,
-            readUpToTs: Math.max(t.last_ts ?? 0, t.last_read_in_ts ?? 0),
-          });
-        }
-        const ids = new Set(targets.map((t) => t.id));
-        const curTid = selectedIdRef.current;
-        if (curTid && ids.has(curTid)) {
-          if (pendingMarkReadRef.current === curTid) {
-            pendingMarkReadRef.current = null;
-          }
-          setUnreadDividerCount(0);
-          setUnreadBelow(0);
-          if (
-            !isPopoutMode &&
-            authedRef.current &&
-            !isLockedRef.current &&
-            !hasActiveWebAppRef.current &&
-            !webAppHubOpenRef.current &&
-            !aiChatOpenRef.current &&
-            chatPaneVisibleRef.current
-          ) {
-            if (canReadHere()) void bridge.setActiveThread(curTid);
-          }
-        }
-        const applyAll = (list: ThreadDto[]) =>
-          list.map((t) =>
-            ids.has(t.id)
-              ? {
-                  ...t,
-                  unread_count: 0,
-                  last_read_in_ts: Math.max(t.last_read_in_ts ?? 0, t.last_ts),
-                }
-              : t,
-          );
-        threadsRef.current = applyAll(threadsRef.current);
-        setThreads(applyAll);
-      } catch (err) {
-        showError(err);
-      }
-    },
-    [customFolders, showError],
-  );
-
-  const handleToggleThreadInFolder = useCallback(
-    async (targetFolder: ChatFolderDto, threadId: string) => {
-      const exists = targetFolder.thread_ids.includes(threadId);
-      const nextFolder: ChatFolderDto = {
-        ...targetFolder,
-        thread_ids: exists
-          ? targetFolder.thread_ids.filter((id) => id !== threadId)
-          : [...targetFolder.thread_ids, threadId],
-      };
-      try {
-        const list = await bridge.saveChatFolder(nextFolder);
-        setCustomFolders(list);
-      } catch (err) {
-        showError(err);
-      }
-    },
-    [showError, scrollVirtualToMsgId],
-  );
-
-  const handleReplyMessage = useCallback((target: MessageDto) => {
-    setReplyTo(target);
-    setReplyFocusSeq((n) => n + 1);
-  }, []);
-
-  const handleJumpToMsgVoid = useCallback(
-    (msgId: string, hint?: QuoteJumpHint) => {
-      void jumpToMsg(msgId, false, hint);
-    },
-    [jumpToMsg],
-  );
-
-  const pushDrawerProfile = useCallback(
-    (userId: string, initialProfile?: UserProfileDto | null) => {
-      setDrawerOpen(true);
-      setDrawerStack((prev) =>
-        pushDrawerFrame(prev, {
-          kind: "profile",
-          userId,
-          initialProfile: initialProfile ?? null,
-        }),
-      );
-    },
-    [],
-  );
-
-  const handleOpenProfileModal = useCallback(
-    (uid: string) => {
-      if (drawerOpenRef.current && !aiChatOpenRef.current) {
-        pushDrawerProfile(uid);
-        return;
-      }
-      setProfileUid(uid);
-    },
-    [pushDrawerProfile],
-  );
-
-  const handleLookupContactCardPhone = useCallback((phone: string) => {
-    const clean = phone.trim();
-    if (!clean) return;
-    setFindUserInitialPhone(clean);
-    setFindUserOpen(true);
-  }, []);
-
-  const { contactCardCandidates, avatarByUserId, aliasByUid, directDirectory } = useSenderDirectory({
-    selectedId, myProfile, groupMembersCache, threadDetails,
-  });
-  const orderedContacts = useOrderedContacts(sendContactCardOpen, threads, myProfile, groupMembersCache);
-
-  const handleForwardSingle = useCallback((target: MessageDto) => {
-    setForwardMessages([target]);
-  }, []);
-
-  const handleHideTranslation = useCallback((msgId: string) => {
-    setTranslationsByMsg((prev) => {
-      const next = { ...prev };
-      delete next[msgId];
-      return next;
-    });
-  }, []);
-
-  const removeLocalThreadLink = useCallback((msgId: string) => {
-    setLocalThreadLinks((prev) => {
-      if (!(msgId in prev)) return prev;
-      const next = { ...prev };
-      delete next[msgId];
-      try {
-        localStorage.setItem("litechat.threadLinks", JSON.stringify(next));
-      } catch {
-      }
-      return next;
-    });
-  }, []);
-
-  const sendSingleTextChunk = useCallback(
-    async (
-      targetThreadId: string,
-      text: string,
-      quoteTarget: MessageDto | null,
-      mentions?: OutgoingMention[],
-      urgency?: number,
-      textStyles?: TextStyleSpanDto[],
-    ): Promise<boolean> => {
-      const senderId = myProfile?.uid;
-      const authorized = () => authedRef.current && senderId === myProfileRef.current?.uid;
-      if (!authorized()) return false;
-      const tempId = `opt-${Date.now()}-${++outboxSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
-      const entry = makeTextEntry({
-        targetThreadId, tempId, text, quoteTarget, mentions, urgency, textStyles,
-        timestamp: nextOptimisticTs(targetThreadId), senderId, lang,
-      });
-      commitOutbox(upsertOutboxEntry(outboxByThreadRef.current, entry));
-      const scrollAfterSend = (delay: number) => setTimeout(() => {
-        if (authorized() && selectedIdRef.current === targetThreadId) {
-          bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-        }
-      }, delay);
-      if (selectedIdRef.current === targetThreadId) {
-        setMessages((prev) => upsertMsg(prev, entry.msg, serverClockOffsetMsRef.current));
-        scrollAfterSend(30);
-      }
-      void textQueue.enqueue(targetThreadId, {
-        authorized,
-        send: () => deliverText(bridge, entry),
-        sent(msg) {
-          commitOutbox(removeOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId).next);
-          if (selectedIdRef.current === targetThreadId) {
-            setMessages((prev) => reconcileText(
-              prev, tempId, msg, outboxByThreadRef.current, serverClockOffsetMsRef.current,
-            ));
-            if (extractFirstUrl(msg.text)) setDetailsRefreshTick((n) => n + 1);
-            scrollAfterSend(40);
-          }
-          setThreads((prev) => bumpThreadList(prev, msg, false));
-        },
-        failed(err) {
-          if (reconciledOutboxIdsRef.current.has(tempId)) {
-            if (selectedIdRef.current === targetThreadId) {
-              setMessages((prev) => prev.filter((m) => m.msg_id !== tempId));
-            }
-            return;
-          }
-          const errMsg = String(err);
-          const { next, updated } = markOutboxFailed(
-            outboxByThreadRef.current,
-            targetThreadId,
-            tempId,
-            errMsg,
-          );
-          if (!updated) {
-            return;
-          }
-          commitOutbox(next);
-          const failedMsg = updated.msg;
-          if (selectedIdRef.current === targetThreadId) {
-            setMessages((prev) =>
-              prev.some((m) => m.msg_id === tempId)
-                ? prev.map((m) => (m.msg_id === tempId ? failedMsg : m))
-                : upsertMsg(prev, failedMsg, serverClockOffsetMsRef.current),
-            );
-            showError(err);
-          } else {
-            const targetTitle = threadsRef.current.find((th) => th.id === targetThreadId)?.title;
-            showError(
-              targetTitle
-                ? tRef.current("sendFailedInThreadToast", { title: targetTitle, error: errMsg })
-                : err,
-            );
-          }
-        },
-      }).catch((err) => {
-        if (authorized()) showError(err);
-      });
-      return true;
-    },
-    [textQueue, commitOutbox, lang, myProfile?.uid, nextOptimisticTs, showError],
-  );
-
-  const sendTextInternal = useCallback(
-    async (
-      targetThreadId: string,
-      text: string,
-      quoteTarget: MessageDto | null,
-      mentions?: OutgoingMention[],
-      urgency?: number,
-      textStyles?: TextStyleSpanDto[],
-    ): Promise<boolean> => {
-      const normalizedUrgency = urgency === 1 || urgency === 2 ? urgency : 0;
-      const chunks = splitOutgoingMessageChunks({
-        text,
-        mentions,
-        styles: textStyles,
-      });
-      if (chunks.length === 0) return false;
-      for (let i = 0; i < chunks.length; i += 1) {
-        const ch = chunks[i];
-        await sendSingleTextChunk(
-          targetThreadId,
-          ch.text,
-          i === 0 ? quoteTarget : null,
-          ch.mentions.length > 0 ? ch.mentions : undefined,
-          i === 0 ? normalizedUrgency : 0,
-          ch.styles.length > 0 ? ch.styles : undefined,
-        );
-      }
-      return true;
-    },
-    [sendSingleTextChunk],
-  );
-
-  const handleSendText = async (
-    text: string,
-    mentions?: OutgoingMention[],
-    urgency?: number,
-    textStyles?: TextStyleSpanDto[],
-  ): Promise<boolean> => {
-    if (!selectedId) return false;
-    updateDesktopPresence("input");
-    const q = replyTo;
-    setReplyTo(null);
-    setUnreadDividerCount(0);
-    setUnreadWatermarkTs(0);
-    completeMarkReadForThread(selectedId);
-    return await sendTextInternal(selectedId, text, q, mentions, urgency, textStyles);
-  };
-
-  const handleSendLink = useCallback(
-    async (
-      text: string,
-      preview: LinkPreviewDto,
-      mentions?: OutgoingMention[],
-      urgency?: number,
-      textStyles?: TextStyleSpanDto[],
-    ): Promise<boolean> => {
-      const targetThreadId = selectedIdRef.current;
-      if (!targetThreadId) return false;
-      setReplyTo(null);
-      setUnreadDividerCount(0);
-      setUnreadWatermarkTs(0);
-      completeMarkReadForThread(targetThreadId);
-      try {
-        const chunks = splitOutgoingMessageChunks({
-          text,
-          mentions,
-          styles: textStyles,
-        });
-        const first = chunks[0] ?? {
-          text,
-          mentions: mentions ?? [],
-          styles: textStyles ?? [],
-        };
-        const msg = await bridge.sendLinkMessage(
-          targetThreadId,
-          first.text,
-          preview,
-          first.mentions.length > 0 ? first.mentions : undefined,
-          urgency,
-          first.styles.length > 0 ? first.styles : undefined,
-        );
-        if (!authedRef.current) return false;
-        if (selectedIdRef.current === targetThreadId) {
-          setMessages((prev) => upsertMsg(prev, msg));
-          setDetailsRefreshTick((n) => n + 1);
-          setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
-        }
-        setThreads((prev) => bumpThreadList(prev, msg, false));
-        for (let i = 1; i < chunks.length; i += 1) {
-          const rest = chunks[i];
-          await sendSingleTextChunk(
-            targetThreadId,
-            rest.text,
-            null,
-            rest.mentions.length > 0 ? rest.mentions : undefined,
-            0,
-            rest.styles.length > 0 ? rest.styles : undefined,
-          );
-        }
-        return true;
-      } catch (err) {
-        showError(err);
-        return false;
-      }
-    },
-    [completeMarkReadForThread, sendSingleTextChunk, showError],
-  );
-
-  const handleSendThreadReply = useCallback(
-    async (
-      text: string,
-      quoteTarget: MessageDto | null,
-      mentions?: OutgoingMention[],
-      urgency?: number,
-      textStyles?: TextStyleSpanDto[],
-    ): Promise<boolean> => {
-      if (!selectedId) return false;
-      return await sendTextInternal(selectedId, text, quoteTarget, mentions, urgency, textStyles);
-    },
-    [selectedId, sendTextInternal],
-  );
-
-  const handleDiscardFailedMessage = useCallback(
-    (msgId: string) => {
-      if (activeAttachmentUploadIdsRef.current.has(msgId)) {
-        return;
-      }
-      const { next, removed } = removeOutboxEntry(outboxByThreadRef.current, msgId);
-      commitOutbox(next);
-      if (isRevocableBlobUrl(removed?.attachment?.ownedPreviewUrl)) {
-        URL.revokeObjectURL(removed.attachment.ownedPreviewUrl);
-      }
-      removeLocalThreadLink(msgId);
-      setMessages((prev) => prev.filter((m) => m.msg_id !== msgId));
-    },
-    [commitOutbox, removeLocalThreadLink],
-  );
-
-  const handleRetryFailedMessage = useCallback(
-    (failedMsg: MessageDto) => {
-      if (activeAttachmentUploadIdsRef.current.has(failedMsg.msg_id)) {
-        return;
-      }
-      const { next, removed } = removeOutboxEntry(
-        outboxByThreadRef.current,
-        failedMsg.msg_id,
-        failedMsg.thread_id,
-      );
-      if (!removed) {
-        return;
-      }
-      const retryAttachment: DraftAttachment | undefined = removed.attachment?.att;
-      if (retryAttachment?.memeTarget && (
-        !authedRef.current || effectiveLockedRef.current || groupSendLockedRef.current ||
-        !matchesMemeDestination(retryAttachment.memeTarget, composerTargetRef.current) ||
-        !matchesDraftReply(retryAttachment.memeTarget, removed.attachment?.rootMsgId ?? null, replyGraphRef.current?.repliesByRoot)
-      )) return;
-      commitOutbox(next);
-      removeLocalThreadLink(failedMsg.msg_id);
-      setMessages((prev) => prev.filter((m) => m.msg_id !== failedMsg.msg_id));
-
-      const retryClientId = (
-        removed.attachment
-          ? shouldRegenerateAttachmentClientIdOnRetry(failedMsg.send_error, { manual: true })
-          : isDuplicateClientIdError(failedMsg.send_error)
-      )
-        ? generateStableClientId(Date.now() + serverClockOffsetMsRef.current)
-        : removed.clientId;
-
-      if (removed.attachment) {
-        const savedAtt = removed.attachment;
-        void handleSendAttachmentRef.current(savedAtt.att, savedAtt.caption, {
-          threadId: failedMsg.thread_id,
-          rootMsgId: savedAtt.rootMsgId,
-          clientId: retryClientId,
-          normalizedBytes: savedAtt.normalizedBytes,
-          normalizedFileName: savedAtt.normalizedFileName,
-          album: savedAtt.album ?? null,
-        });
-        if (isRevocableBlobUrl(savedAtt.ownedPreviewUrl)) {
-          URL.revokeObjectURL(savedAtt.ownedPreviewUrl);
-        }
-        return;
-      }
-
-      if (removed.gif) {
-        const savedGif = removed.gif;
-        void handleSendGifRef.current(savedGif.item, {
-          threadId: failedMsg.thread_id,
-          rootMsgId: savedGif.rootMsgId,
-          clientId: retryClientId,
-        });
-        return;
-      }
-
-      const quoteTarget =
-        removed.quoteTarget ??
-        (failedMsg.quote
-          ? messagesRef.current.find((m) => m.msg_id === failedMsg.quote?.msg_id) ?? {
-              ...failedMsg,
-              msg_id: failedMsg.quote.msg_id,
-              sender_name: failedMsg.quote.sender_name,
-              text: failedMsg.quote.snippet,
-            }
-          : null);
-      void sendTextInternal(
-        failedMsg.thread_id,
-        failedMsg.text,
-        quoteTarget,
-        removed.mentions,
-        removed.urgency ?? failedMsg.urgency,
-        removed.textStyles ?? failedMsg.text_styles ?? undefined,
-      );
-    },
-    [commitOutbox, removeLocalThreadLink, sendTextInternal],
-  );
-
-  const handleSaveRemoteFile = useCallback(
-    (url: string, suggestedName: string, opts?: { threadId?: string; msgId?: string; previewOnly?: boolean }) => {
-      const downloadId = `dl-${Date.now()}-${++downloadSeqRef.current}`;
-      if (isTauri()) {
-        setActiveDownloads((prev) =>
-          applyDownloadProgress(prev, {
-            id: downloadId,
-            file_name: suggestedName.trim() || "download",
-            stage: "downloading",
-            downloaded_bytes: 0,
-            total_bytes: null,
-            saved_path: null,
-            can_open_directly: false,
-            error: null,
-          }),
-        );
-      }
-      void bridge
-        .saveRemoteFile(url, suggestedName, downloadId, opts)
-        .then((res) => {
-          setActiveDownloads((prev) => prev.filter((item) => item.id !== downloadId));
-          if (res && !handledDoneDownloadIdsRef.current.has(downloadId)) {
-            if (handledDoneDownloadIdsRef.current.size > 200) {
-              handledDoneDownloadIdsRef.current.clear();
-            }
-            handledDoneDownloadIdsRef.current.add(downloadId);
-            setCompletedDownload(res);
-          }
-          if (res?.path && opts?.msgId && !opts.previewOnly) {
-            const savedPath = res.path;
-            const targetMsgId = opts.msgId;
-            setMessages((prev) =>
-              prev.map((m) => (m.msg_id === targetMsgId ? { ...m, saved_path: savedPath } : m)),
-            );
-          }
-        })
-        .catch((err) => {
-          setActiveDownloads((prev) => prev.filter((item) => item.id !== downloadId));
-          showError(err);
-        });
-    },
-    [showError],
-  );
-
-  const handleOpenSavedMessageFile = useCallback(
-    (msg: MessageDto) => {
-      void bridge
-        .openMessageSavedFile(msg.thread_id, msg.msg_id)
-        .then((res) => {
-          if (res.status === "missing") {
-            setMessages((prev) =>
-              prev.map((m) => (m.msg_id === msg.msg_id ? { ...m, saved_path: null } : m)),
-            );
-            const url = normalizeMediaRequestUrl(msg.attachment_url);
-            if (url) {
-              handleSaveRemoteFile(url, msg.attachment_name || "download", {
-                threadId: msg.thread_id,
-                msgId: msg.msg_id,
-              });
-            }
-          } else if (res.status === "revealed_unsafe") {
-            showSocialNotice(tRef.current("savedFileExecutableRevealedNotice"), "info");
-          }
-        })
-        .catch(showError);
-    },
-    [handleSaveRemoteFile, showError, showSocialNotice],
-  );
-
-  const handleRevealSavedMessageFile = useCallback(
-    (msg: MessageDto) => {
-      void bridge
-        .revealMessageSavedFile(msg.thread_id, msg.msg_id)
-        .then((res) => {
-          if (res.status === "missing") {
-            setMessages((prev) =>
-              prev.map((m) => (m.msg_id === msg.msg_id ? { ...m, saved_path: null } : m)),
-            );
-            const url = normalizeMediaRequestUrl(msg.attachment_url);
-            if (url) {
-              handleSaveRemoteFile(url, msg.attachment_name || "download", {
-                threadId: msg.thread_id,
-                msgId: msg.msg_id,
-              });
-            }
-          }
-        })
-        .catch(showError);
-    },
-    [handleSaveRemoteFile, showError],
-  );
-
-  const handleOpenGroupInviteLink = useCallback((url: string) => {
-    const clean = validateZaloGroupInviteUrl(url);
-    if (!clean) return;
-    setJoinGroupInitialLink(clean);
-    setJoinGroupLinkOpen(true);
-  }, []);
-
-  const handleOpenExternalUrl = useCallback(
-    (url: string) => {
-      const inviteLink = validateZaloGroupInviteUrl(url);
-      if (inviteLink) {
-        setJoinGroupInitialLink(inviteLink);
-        setJoinGroupLinkOpen(true);
-        return;
-      }
-      void bridge.openExternalUrl(url).catch(showError);
-    },
-    [showError],
-  );
-
-  const buildThreadLightboxGallery = useCallback((): LightboxItem[] => {
-    const blockedRules = blockedStickersCfgRef.current.rules;
-    const out: LightboxItem[] = [];
-    for (const m of messagesRef.current) {
-      if (m.is_recalled) continue;
-      const norm = normalizeMediaRequestUrl(m.attachment_url);
-      if (!norm) continue;
-      if (isStickerMsgType(m.msg_type) || matchBlockedStickerRule(m, blockedRules) !== null) {
-        continue;
-      }
-      const msgTypeLower = m.msg_type.toLowerCase();
-      if (msgTypeLower.includes("voice") || m.msg_type === "3" || m.msg_type === "31") continue;
-      const isVid =
-        msgTypeLower.includes("video") ||
-        m.msg_type === "18" ||
-        m.msg_type === "44" ||
-        /^data:video\//i.test(norm);
-      const thumbUrl = normalizeMediaRequestUrl(m.thumb_url) || m.thumb_url || undefined;
-      if (isVid) {
-        const videoItem: LightboxItem & { thumbUrl?: string } = {
-          url: norm,
-          title: m.attachment_name || "Video",
-          kind: "video",
-          threadId: m.thread_id,
-          msgId: m.msg_id,
-          thumbUrl,
-        };
-        out.push(videoItem);
-        continue;
-      }
-      if (
-        msgTypeLower.includes("photo") ||
-        msgTypeLower.includes("gif") ||
-        msgTypeLower.includes("doodle") ||
-        m.msg_type === "2" ||
-        m.msg_type === "5" ||
-        m.msg_type === "7" ||
-        m.msg_type === "11" ||
-        m.msg_type === "32" ||
-        m.msg_type === "37" ||
-        m.msg_type === "49" ||
-        isDataImageUrl(norm) ||
-        /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(norm)
-      ) {
-        const imageItem: LightboxItem & { thumbUrl?: string } = {
-          url: norm,
-          title: m.attachment_name || "Hình ảnh",
-          kind: "image",
-          threadId: m.thread_id,
-          msgId: m.msg_id,
-          thumbUrl,
-        };
-        out.push(imageItem);
-      }
-    }
-    return out;
-  }, []);
-
-  useEffect(() => {
-    const onStorage = (ev: StorageEvent) => {
-      if (ev.key === MEDIA_VIEWER_STANDALONE_STORAGE_KEY) {
-        setStandaloneMediaViewer(loadMediaViewerStandalone());
-      }
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, []);
-
-  const mediaOpenSeqRef = useRef(0);
-
-  const openMediaLightbox = useCallback((items: LightboxItem[], index: number) => {
-    if (!items.length || isLockedRef.current || !authedRef.current) return;
-    const reqSeq = ++mediaOpenSeqRef.current;
-    const clampedIdx = Math.max(0, Math.min(index, items.length - 1));
-    if (isTauri() && standaloneMediaViewerRef.current) {
-      const convertBlobImage = async (blobUrl: string): Promise<string | null> => {
-        try {
-          const res = await fetch(blobUrl);
-          if (!res.ok) return null;
-          const blob = await res.blob();
-          if (!blob.type.startsWith("image/")) return null;
-          return await new Promise<string | null>((resolve) => {
-            const reader = new FileReader();
-            reader.onload = () =>
-              resolve(
-                typeof reader.result === "string" &&
-                  reader.result.startsWith("data:image/")
-                  ? reader.result
-                  : null,
-              );
-            reader.onerror = () => resolve(null);
-            reader.readAsDataURL(blob);
-          });
-        } catch {
-          return null;
-        }
-      };
-      void prepareItemsForStandaloneViewer(items, clampedIdx, convertBlobImage)
-        .then(async (prepared) => {
-          if (mediaOpenSeqRef.current !== reqSeq || isLockedRef.current || !authedRef.current) {
-            return;
-          }
-          if (!prepared) {
-            setLightboxState({ items, index: clampedIdx });
-            return;
-          }
-          try {
-            await bridge.mediaViewerOpen(prepared.items, prepared.activeIndex);
-          } catch (err) {
-            if (mediaOpenSeqRef.current !== reqSeq || isLockedRef.current || !authedRef.current) {
-              return;
-            }
-            const msg = String(err || "").toLowerCase();
-            if (msg.includes("khóa") || msg.includes("đăng nhập") || msg.includes("locked")) {
-              return;
-            }
-            setLightboxState({ items, index: clampedIdx });
-          }
-        })
-        .catch(() => {
-          if (mediaOpenSeqRef.current !== reqSeq || isLockedRef.current || !authedRef.current) {
-            return;
-          }
-          setLightboxState({ items, index: clampedIdx });
-        });
-      return;
-    }
-    setLightboxState({ items, index: clampedIdx });
-  }, []);
-
-  const openLightboxForUrl = useCallback(
-    (url: string, title: string, opts?: { threadId?: string; msgId?: string; previewOnly?: boolean }) => {
-      const targetUrl = normalizeMediaRequestUrl(url) || url;
-      if (targetUrl && !opts?.previewOnly) {
-        markFullPhotoLoaded(targetUrl);
-      }
-      const gallery = buildThreadLightboxGallery();
-      const foundIdx = opts?.msgId
-        ? gallery.findIndex((item) => item.msgId === opts.msgId)
-        : gallery.findIndex((item) => item.url === targetUrl);
-      const resolvedIdx =
-        foundIdx >= 0 ? foundIdx : gallery.findIndex((item) => item.url === targetUrl);
-      if (resolvedIdx >= 0) {
-        openMediaLightbox(gallery, resolvedIdx);
-      } else {
-        openMediaLightbox(
-          [
-            {
-              url: targetUrl,
-              title,
-              kind: "image",
-              previewOnly: opts?.previewOnly,
-              threadId: opts?.threadId,
-              msgId: opts?.msgId,
-            },
-          ],
-          0,
-        );
-      }
-    },
-    [buildThreadLightboxGallery, openMediaLightbox],
-  );
-
-  const openLightboxForVideo = useCallback(
-    (
-      url: string,
-      title: string,
-      opts?: { threadId?: string; msgId?: string; initialTime?: number },
-    ) => {
-      const targetUrl = normalizeMediaRequestUrl(url) || url;
-      const gallery = buildThreadLightboxGallery();
-      const foundIdx = opts?.msgId
-        ? gallery.findIndex((item) => item.msgId === opts.msgId)
-        : gallery.findIndex((item) => item.url === targetUrl);
-      const resolvedIdx =
-        foundIdx >= 0 ? foundIdx : gallery.findIndex((item) => item.url === targetUrl);
-      if (resolvedIdx >= 0) {
-        const itemsWithSeek =
-          typeof opts?.initialTime === "number" && opts.initialTime > 0
-            ? gallery.map((item, idx) =>
-                idx === resolvedIdx ? { ...item, initialTime: opts.initialTime } : item,
-              )
-            : gallery;
-        openMediaLightbox(itemsWithSeek, resolvedIdx);
-      } else {
-        openMediaLightbox(
-          [
-            {
-              url: targetUrl,
-              title,
-              kind: "video",
-              threadId: opts?.threadId,
-              msgId: opts?.msgId,
-              initialTime: opts?.initialTime,
-            },
-          ],
-          0,
-        );
-      }
-    },
-    [buildThreadLightboxGallery, openMediaLightbox],
-  );
-
-  const handleOpenMediaVideoPip = useCallback(
-    (opts: {
-      url: string;
-      title: string;
-      threadId?: string;
-      msgId?: string;
-      initialTime?: number;
-      autoPlay?: boolean;
-    }) => {
-      const threadTitle = opts.threadId
-        ? threadsRef.current.find((th) => th.id === opts.threadId)?.title
-        : undefined;
-      setLightboxState(null);
-      setFloatingMediaVideo({
-        url: normalizeMediaRequestUrl(opts.url) || opts.url,
-        title: opts.title,
-        threadId: opts.threadId,
-        threadTitle,
-        msgId: opts.msgId,
-        initialTime: opts.initialTime,
-        autoPlay: opts.autoPlay ?? true,
-      });
-    },
-    [],
-  );
-
-  const jumpToActiveThreadMsg = useCallback(
-    (msgId: string, hint?: QuoteJumpHint) => {
-      if (!msgId && !hint?.cliMsgId && !hint?.attachmentUrl && !hint?.thumbUrl && !hint?.textHint) {
-        return;
-      }
-      const hadBlockingPane = Boolean(
-        activeThreadRootIdRef.current !== null ||
-          aiChatOpenRef.current ||
-          webAppHubOpenRef.current ||
-          hasActiveWebAppRef.current,
-      );
-      setActiveThreadRootId(null);
-      setAiChatOpen(false);
-      setActiveWebAppId(null);
-      setWebAppHubOpen(false);
-      setMiniAppFullMode(false);
-      if (hasActiveWebAppRef.current || webAppHubOpenRef.current) {
-        void bridge.webappHideAll();
-      }
-      setMobilePane("chat");
-      if (hadBlockingPane) {
-        deferJump(msgId, 60, hint);
-      } else {
-        void jumpToMsg(msgId, false, hint);
-      }
-    },
-    [jumpToMsg, deferJump],
-  );
-
-  const handleJumpToPipMessage = useCallback(
-    (threadId: string, msgId: string, hint?: QuoteJumpHint) => {
-      if (!threadId || (!msgId && !hint?.attachmentUrl && !hint?.thumbUrl && !hint?.textHint)) {
-        return;
-      }
-      if (selectedIdRef.current !== threadId) {
-        leaveWebApps();
-        setAiChatOpen(false);
-        setActiveThreadRootId(null);
-        setContactsOpen(false);
-        setMobilePane("chat");
-        pendingJumpRef.current = {
-          threadId,
-          msgId,
-          ts: hint?.targetTs ?? undefined,
-          hint,
-        };
-        selectAndRevealThread(threadId, { forceScroll: true });
-      } else {
-        setContactsOpen(false);
-        jumpToActiveThreadMsg(msgId, hint);
-      }
-    },
-    [jumpToActiveThreadMsg, leaveWebApps, selectAndRevealThread],
-  );
-
-  handleJumpToPipMessageRef.current = handleJumpToPipMessage;
+  const archiveActions = useArchiveActions({ environment, feedback, foldersState, inbox, alerts });
+  const { handleToggleArchive, handleBatchToggleArchive, handleToggleLowPriority } = archiveActions;
+  const hiddenChats = useHiddenChats({
+    environment, feedback, lockState, inbox, sidebarState, replies, layoutState, responsiveLayout,
+    alerts, openThread, threadFilters,
+});
+  const {
+    handleToggleHidden, handleRequestHideThread, handleRequestOpenHiddenThread,
+    handleLockHiddenChatsAgain, handleSubmitSetupHiddenPin, handleSubmitChangeHiddenPin,
+    handleSubmitUnlockHiddenPin, handleResetHiddenPin,
+  } = hiddenChats;
+  const threadActions = useThreadActions({
+    environment, account, feedback, foldersState, lockState, inbox, details, layoutState, viewport,
+    assistant, webWindows, scrollControls, directorySync,
+});
+  const {
+    handleTogglePin, handleToggleMute, formatMuteUntil, handleMarkRead, handleMarkUnread,
+    handleMarkFolderRead, handleToggleThreadInFolder,
+  } = threadActions;
+  const contactActions = useContactActions({
+    account, inbox, replies, details, people, shareDialogs, assistant, languageTools,
+    messageNavigation,
+});
+  const {
+    handleReplyMessage, handleJumpToMsgVoid, pushDrawerProfile, handleOpenProfileModal,
+    handleLookupContactCardPhone, aliasByUid, avatarByUserId, contactCardCandidates, directDirectory,
+    orderedContacts, handleForwardSingle, handleHideTranslation,
+  } = contactActions;
+  const sendText = useSendText({
+    environment, account, feedback, inbox, replies, outbox, details, viewport, staging,
+    directorySync, readReceipts,
+});
+  const { sendTextInternal, handleSendText } = sendText;
+  const sendLink = useSendLink({
+    account, feedback, inbox, replies, transfers, outbox, details, viewport, staging, readReceipts,
+    contactActions, sendText,
+});
+  const { handleSendLink, handleSendThreadReply, handleDiscardFailedMessage } = sendLink;
+  const retrySend = useRetrySend({
+    account, lockState, inbox, replies, transfers, outbox, membership, staging, contactActions,
+    sendText,
+});
+  const { handleRetryFailedMessage } = retrySend;
+  const fileActions = useFileActions({ environment, feedback, inbox, transfers, membership, alerts });
+  const {
+    handleSaveRemoteFile, handleOpenSavedMessageFile, handleRevealSavedMessageFile,
+    handleOpenGroupInviteLink, handleOpenExternalUrl,
+  } = fileActions;
+  const lightbox = useLightbox({ account, lockState, inbox, viewer, preferences });
+  const {
+    openMediaLightbox, openLightboxForUrl, openLightboxForVideo, handleOpenMediaVideoPip,
+  } = lightbox;
+  const videoPip = useVideoPip({
+    inbox, replies, people, layoutState, viewport, assistant, webWindows, miniSessions,
+    responsiveLayout, assistantEvents, openThread, messageNavigation,
+});
+  const { jumpToActiveThreadMsg, handleJumpToPipMessage } = videoPip;
 
   const handleReactMessage = useCallback(
     (target: MessageDto, emoji: string) => {
