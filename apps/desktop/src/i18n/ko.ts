@@ -254,6 +254,12 @@ export const ko: Record<TranslationKey, string> = {
 
   uiLanguageHeading: "인터페이스 언어 (언어 팩)",
   uiLanguageDesc: "앱 전체 표시 언어를 변경하고 전체 대화 번역 시 대상 언어를 자동으로 맞춥니다.",
+  themeFollowSystem: "시스템 설정 따르기",
+  themeChoosePair: "밝은 테마와 어두운 테마를 하나씩 선택하세요. 현재 {theme} 사용 중.",
+  themeDay: "밝게",
+  themeNight: "어둡게",
+  uiZoom: "화면 배율",
+  uiZoomFailed: "화면 배율을 변경할 수 없습니다.",
   themeHeading: "색상 테마",
   fontSizeHeading: "글꼴 크기 및 메시지 간격",
   fontSmall: "작게",

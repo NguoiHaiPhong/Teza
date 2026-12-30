@@ -254,6 +254,12 @@ export const en: Record<TranslationKey, string> = {
 
   uiLanguageHeading: "Interface Language (Language Pack)",
   uiLanguageDesc: "Switch UI language across the entire app and automatically match the chat translation target language.",
+  themeFollowSystem: "Follow system",
+  themeChoosePair: "Choose one light and one dark theme. Using {theme}.",
+  themeDay: "Light",
+  themeNight: "Dark",
+  uiZoom: "Interface zoom",
+  uiZoomFailed: "Could not change the interface zoom.",
   themeHeading: "Color Theme",
   fontSizeHeading: "Font Size & Message Spacing",
   fontSmall: "Small",

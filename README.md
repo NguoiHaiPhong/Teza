@@ -89,7 +89,8 @@ Bộ cài gọn nhẹ (~10–15 MB), đăng nhập nhanh bằng quét mã QR t�
 - **5 Mini App văn phòng tích hợp sẵn & Web App nhúng:**
   - *Đăng ký tăng ca (Manpower Daily)* xuất bảng Excel `.xlsx`, copy/gửi ảnh báo cáo PNG sắc nét vào nhóm; *Bảng tin Ghim không giới hạn*; *Ghi chú hội thoại*; *Báo giá nhanh*; *Chia hóa đơn nhóm*.
   - Ghim sẵn **Notion, Jira, Google Drive** hoặc cổng nội bộ ngay trên thanh bên.
-- **Giao diện linh hoạt:** 5 chủ đề màu (*Trắng sáng*, *Sáng dịu*, *Obsidian Vàng Kim*, *Night Blue*, *Dark Violet*), chỉnh cỡ chữ, mật độ, kéo rộng thanh bên, thông báo nổi 4 góc và xem **Lịch sử phiên bản** ngoại tuyến ngay trong Cài đặt.
+- **Giao diện linh hoạt** với 6 chủ đề màu (*Trắng sáng*, *Sáng dịu*, *Obsidian Vàng Kim*, *Night Blue*, *Xanh than*, *Dark Tím*). Trong **Cài đặt → Giao diện & Chat**, bật **Theo hệ thống** để chọn riêng một gói sáng và một gói tối. Tắt tùy chọn này để quay về gói đã chọn thủ công. Bạn có thể thu phóng giao diện từ 80% đến 150% độc lập với cỡ chữ và mật độ hội thoại.
+- Kéo để đổi độ rộng thanh bên, đặt thông báo nổi ở một trong bốn góc màn hình và xem **Lịch sử phiên bản** ngoại tuyến trong Cài đặt.
 
 ---
 
@@ -199,6 +200,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cd apps/desktop
 pnpm tauri build
 ```
+
+Khi chạy `pnpm dev`, mở [trang kiểm tra giao diện](http://localhost:1420/?view=appearance-lab) để so sánh sáu chủ đề bằng dữ liệu mẫu. Trang này chỉ có trong môi trường phát triển.
 
 </details>
 

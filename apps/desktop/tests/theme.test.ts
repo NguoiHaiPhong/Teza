@@ -6,6 +6,10 @@ import { buildMiniAppThemePayload } from "../src/utils/miniAppBridge.ts";
 import { searchSettingsEntries } from "../src/utils/settingsSearch.ts";
 import {
   applyWindowTheme,
+  parseSystemTheme,
+  resolveTheme,
+  selectTheme,
+  SYSTEM_THEME_KEY,
   isThemeMode,
   nextTheme,
   THEME_MODES,
@@ -52,6 +56,7 @@ test("secondary windows prefer current settings to stale payloads and never writ
         writes++;
       },
       getItem(key: string) {
+        if (key === SYSTEM_THEME_KEY) return null;
         assert.equal(key, "litechat.theme");
         return saved;
       },
@@ -91,6 +96,91 @@ test("secondary windows prefer current settings to stale payloads and never writ
   notify("litechat.theme");
   assert.equal(applied, "zalo-light");
   assert.equal(writes, 0);
+});
+
+test("system themes retain manual choice, accept only the matching scheme and survive disabling", () => {
+  const defaults = parseSystemTheme(null);
+  for (const invalid of ["not-json", "null", "false", '{"enabled":1,"dark":"light","light":"dark"}']) {
+    assert.deepEqual(parseSystemTheme(invalid), defaults);
+  }
+  const prefs = { manual: "triforce", system: { ...defaults, enabled: true } } as const;
+  assert.equal(resolveTheme(prefs, false), "zalo-light");
+  assert.equal(resolveTheme(prefs, true), "blue-slate");
+  const pair = selectTheme(selectTheme(prefs, "night-blue"), "light");
+  assert.equal(resolveTheme(pair, true), "night-blue");
+  assert.equal(resolveTheme(pair, false), "light");
+  const off = { ...pair, system: { ...pair.system, enabled: false } };
+  assert.equal(resolveTheme(off, true), "triforce");
+  assert.equal(resolveTheme(off, false), "triforce");
+  assert.deepEqual(selectTheme(off, "dark").system, off.system);
+  assert.deepEqual(parseSystemTheme(JSON.stringify(pair.system)), pair.system);
+});
+
+test("secondary windows follow live OS changes and stop on cleanup without writing preferences", (t) => {
+  const media = Object.assign(new EventTarget(), { matches: false });
+  let enabled = true;
+  let applied = "";
+  const target = Object.assign(new EventTarget(), {
+    matchMedia: () => media,
+    localStorage: {
+      getItem(key: string) {
+        return key === SYSTEM_THEME_KEY ? JSON.stringify({ enabled, dark: "night-blue" }) : "triforce";
+      },
+    },
+  });
+  Object.assign(globalThis, { window: target, document: { documentElement: {
+    setAttribute(_key: string, value: string) { applied = value; },
+  } } });
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "window");
+    Reflect.deleteProperty(globalThis, "document");
+  });
+  const stop = watchWindowTheme();
+  assert.equal(applied, "zalo-light");
+  media.matches = true;
+  media.dispatchEvent(new Event("change"));
+  assert.equal(applied, "night-blue");
+  enabled = false;
+  target.dispatchEvent(Object.assign(new Event("storage"), { key: SYSTEM_THEME_KEY }));
+  media.matches = false;
+  media.dispatchEvent(new Event("change"));
+  assert.equal(applied, "triforce");
+  stop();
+  enabled = true;
+  media.dispatchEvent(new Event("change"));
+  assert.equal(applied, "triforce");
+});
+
+function blend(layer: string, background: string) {
+  if (layer.startsWith("#")) return layer;
+  const [r, g, b, alpha] = layer.match(/[\d.]+/g)!.map(Number);
+  return "#" + [r, g, b].map((channel, index) => {
+    const start = 1 + index * 2;
+    const base = parseInt(background.slice(start, start + 2), 16);
+    return Math.round(channel * alpha + base * (1 - alpha)).toString(16).padStart(2, "0");
+  }).join("");
+}
+
+test("small chat metadata, quotations, active controls and rail labels stay readable across all six palettes", () => {
+  for (const id of THEME_MODES) {
+    const block = css.split(`[data-theme="${id}"] {`)[1].split("}")[0];
+    const c = Object.fromEntries(Array.from(block.matchAll(/--([\w-]+):\s*([^;]+);/g), ([, key, value]) => [key, value]));
+    const rail = blend(c["bg-rail"], c["bg-stage"]);
+    const fill = c["control-fill"] === "var(--accent)" ? c.accent : c["control-fill"];
+    for (const [ink, surface] of [
+      ["text-secondary", c["bg-bubble-in"]],
+      ["text-bubble-out-meta", c["bg-bubble-out"]],
+      ["text-bubble-out-meta", blend(c["quote-bg"], c["bg-bubble-out"])],
+      ["text-primary", blend(c["quote-bg"], c["bg-bubble-in"])],
+      ["text-on-accent", fill],
+      ["control-active-text", blend(c["accent-soft"], c["bg-panel-solid"])],
+      ["rail-text", rail],
+      ["rail-text-active", blend(c["rail-active-bg"], rail)],
+    ]) {
+      const ratio = contrast(c[ink], surface);
+      assert.ok(ratio >= 4.5, `${id}: ${ink} on ${surface} = ${ratio}`);
+    }
+  }
 });
 
 function luminance(hex: string): number {

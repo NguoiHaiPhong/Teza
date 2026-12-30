@@ -252,6 +252,12 @@ export const vi = {
 
   uiLanguageHeading: "Ngôn ngữ giao diện (Language Pack)",
   uiLanguageDesc: "Thay đổi ngôn ngữ hiển thị toàn ứng dụng và tự động đồng bộ ngôn ngữ đích khi dịch hội thoại.",
+  themeFollowSystem: "Theo hệ thống",
+  themeChoosePair: "Chọn một gói sáng và một gói tối. Đang dùng {theme}.",
+  themeDay: "Sáng",
+  themeNight: "Tối",
+  uiZoom: "Thu phóng",
+  uiZoomFailed: "Không thể đổi tỷ lệ giao diện.",
   themeHeading: "Chủ đề màu sắc",
   fontSizeHeading: "Cỡ chữ & Mật độ tin nhắn",
   fontSmall: "Nhỏ",

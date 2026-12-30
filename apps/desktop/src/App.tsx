@@ -74,7 +74,7 @@ import {
   Zap,
 } from "lucide-react";
 import { bridge, isTauri } from "./bridge";
-import { isThemeMode, nextTheme } from "./utils/theme";
+import { useWindowTheme } from "./hooks/useWindowTheme";
 import type { MemeSource } from "./components/MemeStudioModal";
 import {
   assertMemeAccess,
@@ -873,10 +873,7 @@ export default function App({
   const isPopoutMode = Boolean(popoutThreadId);
   const [popoutAlwaysOnTop, setPopoutAlwaysOnTop] = useState(false);
   const { lang, translateCode, t } = useI18n();
-  const [theme, setTheme] = useState<ThemeMode>(() => {
-    const saved = localStorage.getItem("litechat.theme");
-    return isThemeMode(saved) ? saved : "zalo-light";
-  });
+  const { theme, systemTheme, setTheme, setFollowSystem, cycleTheme } = useWindowTheme();
   const [authChecking, setAuthChecking] = useState(true);
   const [authed, setAuthed] = useState(false);
   const [qrSvg, setQrSvg] = useState("");
@@ -2145,10 +2142,7 @@ export default function App({
       })
       .catch(() => undefined);
     const onStorage = (e: StorageEvent) => {
-      if (e.key === "litechat.theme") {
-        const next = e.newValue;
-        if (isThemeMode(next)) setTheme(next);
-      } else if (e.key === "litechat.fontSize") {
+      if (e.key === "litechat.fontSize") {
         const next = e.newValue;
         if (next === "sm" || next === "md" || next === "lg" || next === "xl") {
           setFontSize(next);
@@ -2182,11 +2176,6 @@ export default function App({
     }, 60_000);
     return () => window.clearInterval(timer);
   }, [hasTimedMute]);
-
-  useLayoutEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-    if (!isPopoutMode) localStorage.setItem("litechat.theme", theme);
-  }, [theme, isPopoutMode]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-font-size", fontSize);
@@ -16911,10 +16900,6 @@ export default function App({
     }
   }, [buzzTarget, buzzSession, composerTarget, showError]);
 
-  const cycleTheme = () => {
-    setTheme(nextTheme);
-  };
-
   const webAppStageFallback = (
     <div
       className="relative z-10 flex min-w-0 flex-1 items-center justify-center"
@@ -18088,6 +18073,8 @@ export default function App({
                 .catch(showError);
             }}
             theme={theme}
+            systemTheme={systemTheme}
+            onFollowSystemChange={setFollowSystem}
             onThemeChange={setTheme}
             fontSize={fontSize}
             onFontSizeChange={setFontSize}

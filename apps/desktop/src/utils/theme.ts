@@ -20,21 +20,80 @@ export function nextTheme(theme: ThemeMode): ThemeMode {
   return THEME_MODES[(THEME_MODES.indexOf(theme) + 1) % THEME_MODES.length];
 }
 
-export function applyWindowTheme(fallback?: string): void {
-  let theme = isThemeMode(fallback) ? fallback : "zalo-light";
+export const SYSTEM_THEME_KEY = "litechat.systemTheme";
+const MANUAL_THEME_KEY = "litechat.theme";
+const SYSTEM_DARK = "(prefers-color-scheme: dark)";
+
+export type SystemTheme = { enabled: boolean; light: ThemeMode; dark: ThemeMode };
+
+export function parseSystemTheme(raw: string | null): SystemTheme {
+  let saved: Partial<SystemTheme> | null = null;
   try {
-    const saved = window.localStorage.getItem("litechat.theme");
-    if (isThemeMode(saved)) theme = saved;
+    if (raw) saved = JSON.parse(raw);
   } catch {
+    // An unreadable preference should never replace the user's manual theme.
   }
-  document.documentElement.setAttribute("data-theme", theme);
+  return {
+    enabled: saved?.enabled === true,
+    light: isThemeMode(saved?.light) && THEMES[saved.light].mode === "light" ? saved.light : "zalo-light",
+    dark: isThemeMode(saved?.dark) && THEMES[saved.dark].mode === "dark" ? saved.dark : "blue-slate",
+  };
+}
+
+function read(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function readThemeSettings(fallback?: string) {
+  const saved = read(MANUAL_THEME_KEY);
+  const manual: ThemeMode = isThemeMode(saved) ? saved : isThemeMode(fallback) ? fallback : "zalo-light";
+  return { manual, system: parseSystemTheme(read(SYSTEM_THEME_KEY)) };
+}
+
+export type ThemeSettings = ReturnType<typeof readThemeSettings>;
+
+export function resolveTheme(settings: ThemeSettings, dark: boolean): ThemeMode {
+  return settings.system.enabled ? settings.system[dark ? "dark" : "light"] : settings.manual;
+}
+
+export function selectTheme(settings: ThemeSettings, theme: ThemeMode): ThemeSettings {
+  if (!settings.system.enabled) return { ...settings, manual: theme };
+  return { ...settings, system: { ...settings.system, [THEMES[theme].mode]: theme } };
+}
+
+export function saveThemeSettings(settings: ThemeSettings, previous: ThemeSettings): void {
+  // Only user actions write preferences. OS changes and secondary windows just read them.
+  if (settings.manual !== previous.manual) window.localStorage.setItem(MANUAL_THEME_KEY, settings.manual);
+  if (settings.system !== previous.system) window.localStorage.setItem(SYSTEM_THEME_KEY, JSON.stringify(settings.system));
+}
+
+export function systemIsDark(): boolean {
+  return window.matchMedia?.(SYSTEM_DARK).matches ?? false;
+}
+
+export function subscribeTheme(onSettings: () => void, onScheme: () => void): () => void {
+  const sync = (event: StorageEvent) => {
+    if (event.key === MANUAL_THEME_KEY || event.key === SYSTEM_THEME_KEY || event.key === null) onSettings();
+  };
+  const media = window.matchMedia?.(SYSTEM_DARK);
+  window.addEventListener("storage", sync);
+  media?.addEventListener("change", onScheme);
+  return () => {
+    window.removeEventListener("storage", sync);
+    media?.removeEventListener("change", onScheme);
+  };
+}
+
+export function applyWindowTheme(fallback?: string): void {
+  document.documentElement.setAttribute("data-theme", resolveTheme(readThemeSettings(fallback), systemIsDark()));
 }
 
 export function watchWindowTheme(): () => void {
-  const sync = (event: StorageEvent) => {
-    if (event.key === "litechat.theme" || event.key === null) applyWindowTheme();
-  };
-  applyWindowTheme();
-  window.addEventListener("storage", sync);
-  return () => window.removeEventListener("storage", sync);
+  const sync = () => applyWindowTheme();
+  sync();
+  return subscribeTheme(sync, sync);
 }

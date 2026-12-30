@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { bridge } from "../bridge";
-import { applyWindowTheme } from "../utils/theme";
+import { watchWindowTheme } from "../utils/theme";
 import { MediaLightbox, type LightboxItem } from "./MediaLightbox";
 
 export function MediaViewerWindow() {
@@ -60,10 +60,11 @@ export function MediaViewerWindow() {
     }, 3200);
   }, []);
 
+  useEffect(watchWindowTheme, []);
+
   useEffect(() => {
     const syncAppearance = () => {
       try {
-        applyWindowTheme();
         const fontSize = window.localStorage.getItem("litechat.fontSize");
         if (fontSize) {
           document.documentElement.setAttribute("data-font-size", fontSize);
@@ -73,7 +74,7 @@ export function MediaViewerWindow() {
     };
     syncAppearance();
     const onStorage = (e: StorageEvent) => {
-      if (e.key === null || e.key === "litechat.theme" || e.key === "litechat.fontSize") {
+      if (e.key === null || e.key === "litechat.fontSize") {
         syncAppearance();
       }
     };
