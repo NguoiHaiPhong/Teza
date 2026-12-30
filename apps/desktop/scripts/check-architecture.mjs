@@ -10,10 +10,15 @@ const paths = readdirSync(root, { recursive: true })
 const graph = new Map(paths.map((name) => [name, []]));
 const errors = new Set();
 const feature = (name) => /^features\/([^/]+)\//.exec(name)?.[1];
+// Existing listeners migrate with the corresponding feature. Keep new callers
+// in infrastructure/ipc so the allowlist can shrink as features move.
 const legacyEventUsers = new Set([
+  "App.tsx", "hooks/useCaptureOcr.ts", "hooks/useOcrTranslation.ts",
   "components/CaptureOverlayWindow.tsx", "components/MediaLightbox.tsx",
   "components/NotifyToastWindow.tsx", "components/UpdateModal.tsx",
 ]);
+
+const legacyCoreUsers = new Set(["utils/clipboard.ts", "utils/uiZoom.ts"]);
 
 function runtime(node) {
   if (ts.isExportDeclaration(node)) {
@@ -36,8 +41,8 @@ for (const name of paths) {
     const spec = node.moduleSpecifier.text;
     if (!spec.startsWith(".")) {
       if (runtime(node) && /^@tauri-apps\/api\/(core|event)$/.test(spec)
-          && (feature(name) || name.startsWith("components/"))
-          && !(spec.endsWith("/event") && legacyEventUsers.has(name))) {
+          && name !== "bridge.ts" && !name.startsWith("infrastructure/ipc/")
+          && !(spec.endsWith("/event") ? legacyEventUsers : legacyCoreUsers).has(name)) {
         errors.add(name + " must use the IPC adapter instead of " + spec);
       }
       if (pure && /^(react($|\/)|@tauri-apps\/)/.test(spec)) errors.add(name + " depends on " + spec);
@@ -50,8 +55,11 @@ for (const name of paths) {
     if (feature(to) && feature(name) !== feature(to) && !/^features\/[^/]+\/index\.tsx?$/.test(to)) {
       errors.add(name + " must use the public entry point of " + feature(to));
     }
-    if (pure && /(^|\/)(App\.tsx|bridge\.ts|components\/|hooks\/|infrastructure\/)/.test(to)) {
+    if (pure && /(^|\/)(App\.tsx|bridge\.ts|components\/|hooks\/|infrastructure\/|stores\/)/.test(to)) {
       errors.add(name + " depends on " + to);
+    }
+    if (name.startsWith("infrastructure/ipc/") && (feature(to) || to === "bridge.ts")) {
+      errors.add(name + " cannot depend on UI features or the compatibility bridge");
     }
     if (runtime(node)) graph.get(name).push(to);
   }
