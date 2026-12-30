@@ -336,7 +336,7 @@ export function useTranslation({ selectedId, selectedIdRef, messages, authed, re
             inFlightTranslateRef.current.delete(`${m.msg_id}:${targetLang}`);
           }
         }
-        if (!singleMode) {
+        if (!singleMode && batchGen === translateGenRef.current) {
           activeThreadBatchesRef.current = Math.max(0, activeThreadBatchesRef.current - 1);
           if (activeThreadBatchesRef.current === 0) {
             setThreadTranslating(false);

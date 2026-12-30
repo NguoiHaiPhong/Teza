@@ -1,3 +1,4 @@
+import { createSessionGuard } from "./sessionGuard";
 import { useEffect } from "react";
 import { bridge } from "../../bridge";
 import { computeEffectiveInAppMaxVisible, trimNotifyStack } from "../../utils/notifyStack";
@@ -14,7 +15,7 @@ import type { DirectorySyncModel } from "../presence/useDirectorySync";
 interface Inputs {
   account: Pick<AccountModel,
     | "authed" | "bootstrappedAuthRef" | "bootstrappedMoreThreadsRef"
-    | "bootstrappedMessagesRef" | "authedRef"
+    | "bootstrappedMessagesRef" | "authedRef" | "myProfile" | "myProfileRef"
   >;
   foldersState: Pick<FoldersStateModel, "setCustomFolders">;
   lockState: Pick<LockStateModel, "setHasHiddenPin" | "isLocked">;
@@ -32,7 +33,7 @@ interface Inputs {
 
 export function useAccountEffects({
   account: {
-    authed, bootstrappedAuthRef, bootstrappedMoreThreadsRef, bootstrappedMessagesRef, authedRef,
+    authed, bootstrappedAuthRef, bootstrappedMoreThreadsRef, bootstrappedMessagesRef, authedRef, myProfile, myProfileRef,
   },
   foldersState: { setCustomFolders },
   lockState: { setHasHiddenPin, isLocked },
@@ -88,6 +89,9 @@ export function useAccountEffects({
       threadsListGenRef.current += 1;
       return;
     }
+    const guard = createSessionGuard(myProfile?.uid, () =>
+      authedRef.current ? myProfileRef.current?.uid : null,
+    );
     const initGen = ++threadsListGenRef.current;
     if (bootstrappedAuthRef.current) {
       bootstrappedAuthRef.current = false;
@@ -98,7 +102,7 @@ export function useAccountEffects({
           void bridge
             .listThreads("all")
             .then((list) => {
-              if (initGen !== threadsListGenRef.current) return;
+              if (!guard.current() || initGen !== threadsListGenRef.current) return;
               setThreads(list);
             })
             .catch(() => undefined);
@@ -106,17 +110,18 @@ export function useAccountEffects({
         void bridge
           .syncRemoteLabelFolders()
           .then((updated) => {
-            if (authedRef.current) setCustomFolders(updated);
+            if (guard.current()) setCustomFolders(updated);
           })
           .catch(() => undefined);
         void refreshFriendRequestsCount();
       }, 260);
       return () => {
+        guard.close();
         window.clearTimeout(timer);
       };
     }
     void bridge.listThreads("all").then((list) => {
-      if (initGen !== threadsListGenRef.current) return;
+      if (!guard.current() || initGen !== threadsListGenRef.current) return;
       setThreads(list);
       if (!selectedIdRef.current && list.length > 0) {
         const firstVisible =
@@ -130,18 +135,19 @@ export function useAccountEffects({
     });
     void bridge
       .listChatFolders()
-      .then(setCustomFolders)
+      .then((folders) => { if (guard.current()) setCustomFolders(folders); })
       .catch(() => undefined);
     void bridge
       .syncRemoteLabelFolders()
       .then((updated) => {
-        if (authedRef.current) setCustomFolders(updated);
+        if (guard.current()) setCustomFolders(updated);
       })
       .catch(() => undefined);
     void bridge
       .hasHiddenPin()
-      .then(setHasHiddenPin)
+      .then((hasPin) => { if (guard.current()) setHasHiddenPin(hasPin); })
       .catch(() => undefined);
     void refreshFriendRequestsCount();
-  }, [authed, refreshFriendRequestsCount]);
+    return guard.close;
+  }, [authed, myProfile?.uid, refreshFriendRequestsCount]);
 }
