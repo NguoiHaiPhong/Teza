@@ -1482,9 +1482,9 @@ impl Session {
         self.relay = relay;
         self.http = next_http;
         self.media_http = next_media;
-        if let Ok(mut guard) = self.http_recovered.write() {
-            *guard = None;
-        }
+        // Snapshots on the old route may still finish recovery. Only clones of
+        // this new route should be able to promote its replacement client.
+        self.http_recovered = Arc::new(std::sync::RwLock::new(None));
         Ok(())
     }
 
@@ -5500,5 +5500,48 @@ mod tests {
         assert_eq!(val["error_code"], 0);
         assert!(clone_before.http_recovered.read().unwrap().is_some());
         server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod relay_recovery_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn relay_switch_should_isolate_late_client_recovery() {
+        let mut session = Session::new().unwrap();
+        let old = session.clone_shallow();
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/demo", destination.local_addr().unwrap());
+        session
+            .set_relay(RelayConfig {
+                mode: crate::relay::RelayMode::Http,
+                enabled: true,
+                host: "127.0.0.1".to_string(),
+                port: relay.local_addr().unwrap().port(),
+                ..Default::default()
+            })
+            .unwrap();
+        async fn path(
+            client: Client,
+            url: &str,
+            destination: &TcpListener,
+            relay: &TcpListener,
+        ) -> &'static str {
+            let request = client.get(url).send();
+            tokio::select! {
+                Ok(_) = destination.accept() => "direct",
+                Ok(_) = relay.accept() => "configured relay",
+                _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => "timeout",
+                result = request => panic!("unexpected request result {:?}", result),
+            }
+        }
+        let before = path(session.active_http_client(), &url, &destination, &relay).await;
+        assert_eq!(before, "configured relay");
+        old.promote_recovered_http_client(old.fresh_http_client().unwrap());
+        let after = path(session.active_http_client(), &url, &destination, &relay).await;
+        assert_eq!(after, before);
     }
 }
