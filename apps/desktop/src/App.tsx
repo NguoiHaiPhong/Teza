@@ -2,7 +2,7 @@ import { useTranslation } from "./features/translation";
 import { useAiProviders } from "./features/ai";
 import { useCallDevices } from "./features/calls";
 import { usePhoneSync } from "./features/sync";
-import { useOlderHistory, createConversationLifetime, useSenderDirectory, useOrderedContacts } from "./features/conversation";
+import { useMessageJump, useOlderHistory, createConversationLifetime, useSenderDirectory, useOrderedContacts } from "./features/conversation";
 import { createDesktopPresence, type PresenceEvent } from "./utils/desktopPresence";
 import { useDrawerMedia, useDrawerItems } from "./features/drawer";
 import {
@@ -931,7 +931,6 @@ export default function App({
   const [activeUploads, setActiveUploads] = useState<UploadProgressEntry[]>([]);
   const cancelledUploadIdsRef = useRef<Set<string>>(new Set());
   const uploadSeqRef = useRef(0);
-  const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [lightboxState, setLightboxState] = useState<{
     items: LightboxItem[];
     index: number;
@@ -1369,7 +1368,6 @@ export default function App({
     id: string;
   } | null>(null);
   const pendingInChatStep = useRef<1 | -1 | null>(null);
-  const inChatJumpSeq = useRef<number | null>(null);
   const [unreadDividerCount, setUnreadDividerCount] = useState(0);
   const [unreadWatermarkTs, setUnreadWatermarkTs] = useState(0);
   const [draftsByThread, setDraftsByThread] = useState<Record<string, string>>(() => {
@@ -1617,9 +1615,6 @@ export default function App({
   const buzzStreaksRef = useRef<BuzzStreakMap>(new Map());
   const buzzShakeTimerRef = useRef<number | null>(null);
   const buzzToastTimerRef = useRef<number | null>(null);
-  const jumpHighlightTimerRef = useRef<number | null>(null);
-  const jumpRetryTimerRef = useRef<number | null>(null);
-  const jumpSeqRef = useRef<number>(0);
   const sidebarDragCleanupRef = useRef<(() => void) | null>(null);
   const drawerDragCleanupRef = useRef<(() => void) | null>(null);
   const drawerIdCopiedTimerRef = useRef<number | null>(null);
@@ -3983,14 +3978,6 @@ export default function App({
       if (buzzShakeTimerRef.current !== null) {
         window.clearTimeout(buzzShakeTimerRef.current);
         buzzShakeTimerRef.current = null;
-      }
-      if (jumpHighlightTimerRef.current !== null) {
-        window.clearTimeout(jumpHighlightTimerRef.current);
-        jumpHighlightTimerRef.current = null;
-      }
-      if (jumpRetryTimerRef.current !== null) {
-        window.clearTimeout(jumpRetryTimerRef.current);
-        jumpRetryTimerRef.current = null;
       }
       if (threadsListTimerRef.current !== null) {
         window.clearTimeout(threadsListTimerRef.current);
@@ -8364,134 +8351,11 @@ export default function App({
     };
   }, [pinnedListOpen, effectiveLocked]);
 
-  const jumpToMsg = useCallback(
-    async (msgId: string, fromSearch = false, hint?: QuoteJumpHint) => {
-      const seq = ++jumpSeqRef.current;
-      if (fromSearch) inChatJumpSeq.current = seq;
-      if (jumpRetryTimerRef.current !== null) {
-        window.clearTimeout(jumpRetryTimerRef.current);
-        jumpRetryTimerRef.current = null;
-      }
-      const triggerHighlight = (targetId: string) => {
-        if (fromSearch) return;
-        setHighlightedId(targetId);
-        if (jumpHighlightTimerRef.current !== null) {
-          window.clearTimeout(jumpHighlightTimerRef.current);
-        }
-        jumpHighlightTimerRef.current = window.setTimeout(() => {
-          jumpHighlightTimerRef.current = null;
-          setHighlightedId(null);
-        }, 1800);
-      };
-      const highlightEl = (targetId: string) => {
-        const el = document.getElementById(`msg-${targetId}`);
-        if (el) {
-          el.scrollIntoView({ behavior: "smooth", block: "center" });
-          triggerHighlight(targetId);
-          return true;
-        }
-        if (scrollVirtualToMsgId(targetId, "center")) {
-          triggerHighlight(targetId);
-          window.requestAnimationFrame(() => {
-            window.requestAnimationFrame(() => {
-              if (jumpSeqRef.current !== seq) return;
-              document
-                .getElementById(`msg-${targetId}`)
-                ?.scrollIntoView({ behavior: "auto", block: "center" });
-            });
-          });
-          return true;
-        }
-        return false;
-      };
-      const localMatch = resolveLocalQuoteTarget(messagesRef.current, msgId, hint);
-      if (localMatch) {
-        if (localMatch.is_recalled && recalledDisplayModeRef.current === "hide") {
-          showSocialNotice(tRef.current("recalledHiddenJumpNotice"), "info", {
-            label: tRef.current("recalledShowAgainBtn"),
-            onClick: () => {
-              handleRecalledDisplayModeChange("show");
-              window.setTimeout(() => void jumpToMsg(localMatch.msg_id), 60);
-            },
-          });
-          return;
-        }
-        if (highlightEl(localMatch.msg_id)) return;
-      } else if (msgId && msgId !== "0" && highlightEl(msgId)) {
-        return;
-      }
-      if (recalledDisplayModeRef.current === "hide") {
-        const localRecalled = messagesRef.current.find(
-          (m) => m.msg_id === msgId && m.is_recalled,
-        );
-        if (localRecalled) {
-          showSocialNotice(tRef.current("recalledHiddenJumpNotice"), "info", {
-            label: tRef.current("recalledShowAgainBtn"),
-            onClick: () => {
-              handleRecalledDisplayModeChange("show");
-              window.setTimeout(() => void jumpToMsg(msgId), 60);
-            },
-          });
-          return;
-        }
-      }
-      const tid = selectedIdRef.current;
-      if (!tid) return;
-      try {
-        const found = await bridge.getMessageById(tid, msgId, hint);
-        if (jumpSeqRef.current !== seq || selectedIdRef.current !== tid) return;
-        if (found) {
-          const resolvedId = found.msg_id || msgId;
-          if (found.is_recalled && recalledDisplayModeRef.current === "hide") {
-            showSocialNotice(tRef.current("recalledHiddenJumpNotice"), "info", {
-              label: tRef.current("recalledShowAgainBtn"),
-              onClick: () => {
-                handleRecalledDisplayModeChange("show");
-                window.setTimeout(() => void jumpToMsg(resolvedId), 60);
-              },
-            });
-            return;
-          }
-          const around = await bridge.loadMessagesAround(tid, found.ts);
-          if (jumpSeqRef.current !== seq || selectedIdRef.current !== tid) return;
-          setMessages(
-            mergeOutboxIntoMessages(
-              tid,
-              dedupeOptimisticPollMessages(around.messages),
-              outboxByThreadRef.current,
-            ),
-          );
-          setHasMoreHistory(Boolean(around.has_more));
-          setHasNewerHistory(Boolean(around.has_newer));
-          if (around.has_newer) {
-            setShowScrollDown(true);
-          }
-          if (jumpRetryTimerRef.current !== null) {
-            window.clearTimeout(jumpRetryTimerRef.current);
-          }
-          const tryScrollAndHighlight = (attempt: number) => {
-            jumpRetryTimerRef.current = null;
-            if (jumpSeqRef.current !== seq || selectedIdRef.current !== tid) return;
-            if (highlightEl(resolvedId)) return;
-            if (attempt < 4) {
-              jumpRetryTimerRef.current = window.setTimeout(() => {
-                tryScrollAndHighlight(attempt + 1);
-              }, 80);
-            }
-          };
-          jumpRetryTimerRef.current = window.setTimeout(() => {
-            tryScrollAndHighlight(0);
-          }, 60);
-        } else {
-          showError(tRef.current("jumpToMsgNotFound"));
-        }
-      } catch (err) {
-        if (jumpSeqRef.current !== seq || selectedIdRef.current !== tid) return;
-        showError(err);
-      }
-    },
-    [showError, showSocialNotice, handleRecalledDisplayModeChange, scrollVirtualToMsgId],
-  );
+  const { jumpToMsg, deferJump, cancelJump, cancelSearchJump, highlightedId } = useMessageJump({
+    selectedIdRef, messagesRef, outboxByThreadRef, recalledDisplayModeRef, tRef,
+    scrollVirtualToMsgId, handleRecalledDisplayModeChange, showSocialNotice, showError,
+    setMessages, setHasMoreHistory, setHasNewerHistory, setShowScrollDown,
+  });
 
   useEffect(() => {
     if (!authed || !isTauri()) return;
@@ -8606,11 +8470,7 @@ export default function App({
     if (!authed || !selectedId) return;
     const lifetime = createConversationLifetime();
     threadSwitchAtRef.current = performance.now();
-    jumpSeqRef.current += 1;
-    if (jumpRetryTimerRef.current !== null) {
-      window.clearTimeout(jumpRetryTimerRef.current);
-      jumpRetryTimerRef.current = null;
-    }
+    cancelJump();
     initialScrollReadyRef.current = false;
     savedThreadScrollRef.current.delete(selectedId);
     lastObservedScrollTopRef.current = 0;
@@ -9010,10 +8870,7 @@ export default function App({
       });
     return () => {
       lifetime.close();
-      if (jumpRetryTimerRef.current !== null) {
-        window.clearTimeout(jumpRetryTimerRef.current);
-        jumpRetryTimerRef.current = null;
-      }
+      cancelJump();
       detachUserWatch?.();
       detachUserWatch = null;
     };
@@ -9021,6 +8878,7 @@ export default function App({
     authed,
     selectedId,
     resetHistory,
+    cancelJump,
     jumpToMsg,
     refreshPinnedMessages,
     completeMarkReadForThread,
@@ -9052,7 +8910,7 @@ export default function App({
           preserveSearch,
         });
         if (messages.some((m) => m.msg_id === hit.msg_id)) {
-          setTimeout(() => jumpToMsg(hit.msg_id), 40);
+          deferJump(hit.msg_id, 40);
         } else {
           try {
             const around = await bridge.loadMessagesAround(hit.thread_id, hit.ts);
@@ -9069,7 +8927,7 @@ export default function App({
             if (around.has_newer) {
               setShowScrollDown(true);
             }
-            setTimeout(() => jumpToMsg(hit.msg_id), 60);
+            deferJump(hit.msg_id, 60);
           } catch (err) {
             showError(err);
           }
@@ -9082,7 +8940,7 @@ export default function App({
         });
       }
     },
-    [selectedId, messages, jumpToMsg, showError, leaveWebApps, selectAndRevealThread],
+    [selectedId, messages, deferJump, showError, leaveWebApps, selectAndRevealThread],
   );
 
   const hiddenThreads = useMemo(
@@ -9505,10 +9363,9 @@ export default function App({
     return () => {
       cancel();
       pendingInChatStep.current = null;
-      if (inChatJumpSeq.current === jumpSeqRef.current) jumpSeqRef.current += 1;
-      inChatJumpSeq.current = null;
+      cancelSearchJump();
     };
-  }, [inChatRequest, inChatQueue, inChatSearchOpen]);
+  }, [inChatRequest, inChatQueue, inChatSearchOpen, cancelSearchJump]);
 
   const inChatSearchBusy = !!inChatRequest && inChatDeepResults?.request !== inChatRequest;
   const inChatMatches = useMemo(() => {
@@ -9690,7 +9547,7 @@ export default function App({
         setDatePickerOpen(false);
         floatingDatePillRef.current?.hide();
         if (target) {
-          window.setTimeout(() => void jumpToMsg(target.msg_id), 60);
+          deferJump(target.msg_id, 60);
         }
       } catch (err) {
         showError(err);
@@ -9698,7 +9555,7 @@ export default function App({
         setDateJumpBusy(false);
       }
     },
-    [selectedId, dateJumpBusy, visibleMessages, jumpToMsg, showError, t],
+    [selectedId, dateJumpBusy, visibleMessages, jumpToMsg, deferJump, showError, t],
   );
 
   const handleJumpToNextUnreadMention = useCallback(() => {
@@ -12615,20 +12472,12 @@ export default function App({
       }
       setMobilePane("chat");
       if (hadBlockingPane) {
-        if (jumpRetryTimerRef.current !== null) {
-          window.clearTimeout(jumpRetryTimerRef.current);
-        }
-        const expectedTid = selectedIdRef.current;
-        jumpRetryTimerRef.current = window.setTimeout(() => {
-          jumpRetryTimerRef.current = null;
-          if (selectedIdRef.current !== expectedTid) return;
-          void jumpToMsg(msgId, false, hint);
-        }, 60);
+        deferJump(msgId, 60, hint);
       } else {
         void jumpToMsg(msgId, false, hint);
       }
     },
-    [jumpToMsg],
+    [jumpToMsg, deferJump],
   );
 
   const handleJumpToPipMessage = useCallback(
@@ -18299,7 +18148,7 @@ export default function App({
               onClose={() => setActiveThreadRootId(null)}
               onJumpToMsgInMainChat={(msgId, hint) => {
                 setActiveThreadRootId(null);
-                setTimeout(() => void jumpToMsg(msgId, false, hint), 60);
+                deferJump(msgId, 60, hint);
               }}
               onSendThreadReply={handleSendThreadReply}
               onSendThreadAttachment={handleSendThreadAttachment}
