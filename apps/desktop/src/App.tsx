@@ -2,31 +2,18 @@ import { Suspense } from "react";
 import {
   AlertCircle, ArrowLeft, AtSign, Blocks, ChevronDown, ChevronUp, Cloud, Copy, Download,
   ExternalLink, EyeOff, Forward, Info, Languages, Loader2, Lock, MessageSquare, Pencil, Phone, Pin,
-  PinOff, RefreshCw, RotateCcw, Search, Settings, Shield, Sparkles, Timer, Trash2, UploadCloud,
-  Video, X, Zap,
+  PinOff, RefreshCw, RotateCcw, Search, Settings, Timer, Trash2, UploadCloud, Video, X, Zap,
 } from "lucide-react";
 import { bridge, isTauri } from "./bridge";
-import { createMemeAttachment } from "./utils/memeDraft";
-import { invalidateCachedMediaUrl, normalizeMediaRequestUrl } from "./utils/mediaCache";
 import { formatTtlLabel } from "./utils/ttl";
-import { TtsSpeakingPill } from "./components/TtsSpeakingPill";
 import { isExplicitPointerClick, isPrimaryMouseDown } from "./components/notifyPopupInteraction";
 import { formatTranslateProviderLabel } from "./utils/translateBatch";
-import { bumpThreadList, formatThreadTime, upsertMsg } from "./utils/threadState";
+import { formatThreadTime } from "./utils/threadState";
 import { isImeComposingEvent, matchesSearchQuery } from "./utils/searchNormalize";
 import { formatDisplayNameWithOriginal, formatOnlinePresence } from "./utils/contactsHelpers";
 import { extractCleanSelectionText } from "./utils/clipboard";
 import { AiSummaryBanner, AiSummaryHeaderButton } from "./components/AiSummarySlot";
-import { AppContextMenus } from "./components/AppContextMenus";
-import { AppRail } from "./components/AppRail";
-import { AppToastBanners } from "./components/AppToastBanners";
-import { ChatInfoDrawer } from "./components/ChatInfoDrawer";
 import { Composer } from "./components/Composer";
-import { EditAliasModal } from "./components/EditAliasModal";
-import { EditGroupNameModal } from "./components/EditGroupNameModal";
-import { ThreadSidebar } from "./components/ThreadSidebar";
-import type { LightboxItem } from "./components/MediaLightbox";
-import { PasscodeLockScreen } from "./components/PasscodeLockScreen";
 import { QrLoginModal } from "./components/QrLoginModal";
 import { ThreadAvatar } from "./components/ThreadAvatar";
 import { UpdateBanner } from "./components/UpdateBanner";
@@ -34,34 +21,41 @@ import { FloatingDatePill } from "./components/FloatingDatePill";
 import { VirtualizedTimelineRows } from "./components/VirtualizedTimelineRows";
 import { collectRecallableMessages } from "./utils/dragMessageSelect";
 import { resolveStickyBottomOnScroll } from "./utils/virtualTimeline";
-import { DEFAULT_PASSCODE_CONFIG, verifyPasscode } from "./utils/passcode";
-import { MAX_STAGED_ATTACHMENTS } from "./utils/outboxState";
 import { formatCornerBadgeCount } from "./utils/chatNavigation";
 import { collectDownloadableBatchItems } from "./utils/batchSelect";
-import type { FolderFilter, MediaHubItemDto, PendingAttachment } from "./types";
 import { TezaPresenceProvider } from "./contexts/TezaPresenceContext";
 import { DirectHistoryRestoreBanner } from "./components/DirectHistoryRestoreBanner";
-import { getBirthdayScheduleTimestamp } from "./utils/birthdays";
 import { shouldCloseMiniAppSessionOnThreadChange } from "./utils/miniAppBridge";
 import { formatTezaAppPreview } from "./utils/tezaAppMessage";
-import {
-  AddGroupMembersModal, AiChatPanel, CreatePollModal, JoinGroupByLinkModal, CreateReminderModal,
-  SendContactCardModal, SendBankAccountModal, LanShareModal, QuickVietQrModal, DownloadOverlay,
-  ForwardModal, ContactsView, IncomingCallModal, MediaLightbox, MediaHubModal, PhoneSyncModal,
-  MediaVideoPip, NavDrawer, QuickMessagesModal, QuickSearchModal, ReplyThreadPanel,
-  ScreenshotEditorModal, StickerStoreModal, MemeStudioModal, AiComposeModal, FeatureGuideModal,
-  GuidedTourOverlay, UserProfileModal, VideoCallOverlay, CallCaptionsOverlay, MiniAppSidePanel,
-  MiniAppPermissionModal, MiniAppPostSummaryModal, MiniAppQuickBuilderModal, WebAppHub,
-  WebAppWorkspace,
-} from "./app/shell/lazyWindows";
+import { AiChatPanel, ReplyThreadPanel } from "./app/shell/lazyWindows";
 import type { MemeStudioSession } from "./app/media/memeSession";
-import { renderFolderIcon } from "./app/sidebar/folders";
 import { TRANSLATE_LANG_OPTIONS } from "./app/translation/languages";
 import { PeopleDialogs } from "./app/contacts/PeopleDialogs";
 import { SettingsDialog } from "./app/settings/SettingsDialog";
 import { MaintenanceDialogs } from "./app/updates/MaintenanceDialogs";
 import { LanguageDialogs } from "./app/translation/LanguageDialogs";
 import { ScheduleDialogs } from "./app/schedule/ScheduleDialogs";
+import { Navigation } from "./app/sidebar/Navigation";
+import { EmbeddedWorkspace } from "./app/webapps/EmbeddedWorkspace";
+import { FullMiniApp } from "./app/miniapps/FullMiniApp";
+import { AppHub } from "./app/webapps/AppHub";
+import { ContactsWorkspace } from "./app/contacts/ContactsWorkspace";
+import { ConversationList } from "./app/sidebar/ConversationList";
+import { DockedMiniApp } from "./app/miniapps/DockedMiniApp";
+import { ConversationDrawer } from "./app/drawer/ConversationDrawer";
+import { ContextMenus } from "./app/sidebar/ContextMenus";
+import { GroupDialogs } from "./app/groups/GroupDialogs";
+import { SharingDialogs } from "./app/composer/SharingDialogs";
+import { CreationDialogs } from "./app/composer/CreationDialogs";
+import { ForwardingDialog } from "./app/messages/ForwardingDialog";
+import { ProfileDialogs } from "./app/contacts/ProfileDialogs";
+import { StorageDialogs } from "./app/media/StorageDialogs";
+import { ViewerDialogs } from "./app/media/ViewerDialogs";
+import { CaptureDialogs } from "./app/capture/CaptureDialogs";
+import { CallOverlays } from "./app/calls/CallOverlays";
+import { ToastBanners } from "./app/notifications/ToastBanners";
+import { MiniAppDialogs } from "./app/miniapps/MiniAppDialogs";
+import { LockAndGuide } from "./app/security/LockAndGuide";
 import { useEnvironment } from "./app/shell/useEnvironment";
 import { useAccount } from "./app/session/useAccount";
 import { useFeedback } from "./app/shell/useFeedback";
@@ -250,130 +244,57 @@ export default function App({
   popoutTitleHint = "",
 }: AppProps = {}) {
   const environment = useEnvironment({ popoutThreadId });
-  const {
-    isPopoutMode, popoutAlwaysOnTop, lang, t, translateCode, cycleTheme, theme, tRef,
-  } = environment;
+  const { isPopoutMode, popoutAlwaysOnTop, lang, t, translateCode, tRef } = environment;
   const account = useAccount({ environment });
   const {
     authChecking, authed, setAuthed, qrSvg, qrStatus, qrError, qrTimeoutSec, qrIssuedAtMs,
-    qrRefreshing, connStatus, syncing, myProfile, myProfileRef, authedRef,
+    qrRefreshing, connStatus, myProfile,
   } = account;
   const feedback = useFeedback();
-  const { toastError, socialNotice, showError } = feedback;
+  const { showError } = feedback;
   const foldersState = useFoldersState();
-  const {
-    folder, setFolder, folderUnreadOnly, setFolderUnreadOnly, setUnreadFilterPreservedId,
-    deleteForEveryoneTarget, setDeleteForEveryoneTarget, customFolders, setCustomFolders,
-    setFolderModalOpen, setEditingFolder, folderMenu, setFolderMenu, categoryDropdownOpen,
-    setCategoryDropdownOpen, lastBuiltInFolderRef, folderMenuConfirmDelete,
-    setFolderMenuConfirmDelete, hiddenBuiltInFolders, railDisplayMode, folderMenuRef,
-  } = foldersState;
   const lockState = useLockState({ environment, account });
-  const {
-    hasHiddenPin, hiddenPinSearchMatched, setHiddenListUnlocked, setHiddenPinModal, passcodeCfg,
-    isLocked, setIsLocked, passcodeUnlockedSessionRef, effectiveLockedRef, lastActivityAtRef,
-    effectiveLocked,
-  } = lockState;
+  const { effectiveLocked } = lockState;
   const inbox = useInbox({ environment, popoutThreadId, popoutTitleHint });
   const {
-    threads, setThreads, selectedId, messages, setMessages, hasMoreHistory, hasNewerHistory,
-    activeThread, selectedIdRef, messagesRef, hasNewerHistoryRef,
+    selectedId, messages, hasMoreHistory, hasNewerHistory, activeThread, hasNewerHistoryRef,
   } = inbox;
   const sidebarState = useSidebarState();
-  const {
-    filterText, setFilterText, quickSearchOpen, setQuickSearchOpen, setThreadMenu, threadMenu,
-    threadMenuTop, setThreadBatchSelectActive, setThreadBatchSelectSeed, threadBatchSelectSeed,
-    muteTickNow, setThreadMenuFoldersExpanded, threadMenuFoldersExpanded, setThreadMenuTtlExpanded,
-    threadMenuTtlExpanded, threadTtlSavingId, setSidebarWidth, sidebarWidth, sidebarListRef,
-    sidebarSearchInputRef, threadMenuRef, sidebarDragCleanupRef,
-  } = sidebarState;
   const replies = useReplies();
   const {
-    replyTo, setReplyTo, replyFocusSeq, setReplyFocusSeq, activeThreadRootId, setActiveThreadRootId,
-    replyGraphRef, activeThreadRootIdRef,
+    replyTo, setReplyTo, replyFocusSeq, activeThreadRootId, setActiveThreadRootId, replyGraphRef,
   } = replies;
   const transfers = useTransfers();
   const {
-    activeDownloads, completedDownload, setCompletedDownload, shareFileLimits, activeUploads,
-    activeAttachmentUploadIds, batchDownloadProgress, savingToCloud, handleSendAttachmentRef,
+    shareFileLimits, activeUploads, activeAttachmentUploadIds, batchDownloadProgress, savingToCloud,
   } = transfers;
   const outbox = useOutbox({ account, inbox, replies });
-  const {
-    outboxByThread, pendingAttachmentsRef, composerTarget, composerTargetRef, composerAttachments,
-    outboxSeqRef,
-  } = outbox;
+  const { composerTarget, composerTargetRef, composerAttachments } = outbox;
   const viewer = useViewer();
-  const {
-    lightboxState, setLightboxState, floatingMediaVideo, setFloatingMediaVideo, mediaHubOpen,
-    setMediaHubOpen, mediaHubInitialThreadId, setMediaHubInitialThreadId,
-  } = viewer;
   const details = useDetails({ account, inbox });
-  const {
-    drawerOpen, setDrawerOpen, setDrawerStack, activeDrawerFrame, threadDetails, groupMembersCache,
-    detailsLoading, detailsTab, setDetailsTab, drawerLimits, setDrawerLimits, drawerMemberQuery,
-    setDrawerMemberQuery, drawerMediaQuery, setDrawerMediaQuery, drawerSenderFilter,
-    setDrawerSenderFilter, drawerFileSubFilter, setDrawerFileSubFilter, drawerContextMenu,
-    setDrawerContextMenu, activeThreadStorageUsage, setThreadCleanupOpen, threadCleanupOpen,
-    setThreadCleanupDeleteMsgs, threadCleanupDeleteMsgs, setThreadCleanupIncludePinned,
-    threadCleanupIncludePinned, setThreadCleanupKinds, threadCleanupKinds, threadCleanupBusy,
-    activeMediaStoreFilesEntry, activeMediaStoreLinksEntry, activeMediaStoreMediaEntry,
-    currentMediaStoreEntry, handleLoadMoreMediaStore, refreshDrawerMedia, visitDrawerUrls,
-    setDetailsRefreshTick, drawerMuteOpen, setDrawerMuteOpen, drawerTtlSectionRef, drawerWidth,
-    setDrawerWidth, drawerMembersOpen, setDrawerMembersOpen, drawerSettingsOpen,
-    setDrawerSettingsOpen, drawerIdCopied, setDrawerIdCopied, drawerDragCleanupRef,
-    drawerIdCopiedTimerRef,
-  } = details;
+  const { drawerOpen, setDrawerOpen, groupMembersCache } = details;
   const backupState = useBackupState({ account, lockState });
-  const {
-    phoneSyncModalOpen, setPhoneSyncModalOpen, phoneSyncPostLoginBanner, setPhoneSyncPostLoginBanner,
-    setDismissedRestoreBannerIds, gdriveRestoreBusy, setLocalBackupModalState, phoneRelinkProgress,
-    phoneSyncPillDismissedKey, phoneSyncSawActive, phoneSyncStatus, setPhoneSyncPillDismissedKey,
-    setPhoneSyncStatus,
-  } = backupState;
+  const { setDismissedRestoreBannerIds, gdriveRestoreBusy, setLocalBackupModalState } = backupState;
   const people = usePeople();
   const {
-    aliasEditing, setAliasEditing, aliasDraft, setAliasDraft, aliasSaving, aliasModalTarget,
-    setAliasModalTarget, groupRenameModalSaving, groupRenameModalTarget, setGroupRenameModalTarget,
-    profileUid, setProfileUid, profileInitial, setProfileInitial, setFindUserOpen,
-    setFindUserInitialPhone, setFriendRequestsOpen, pendingFriendRequestsCount,
-    pendingGroupInvitesCount, setPendingGroupInvitesCount, contactsOpen, setContactsOpen,
-    presenceTickNow, showBirthdayReminders,
+    setAliasModalTarget, setGroupRenameModalTarget, setProfileUid, contactsOpen, presenceTickNow,
   } = people;
   const membership = useMembership();
-  const {
-    leaveGroupTarget, setLeaveGroupTarget, leaveGroupSilent, setLeaveGroupSilent, leaveGroupBusy,
-    leaveGroupError, setLeaveGroupError, deleteThreadTarget, setDeleteThreadTarget, deleteThreadBusy,
-    deleteThreadError, setDeleteThreadError, kickTarget, setKickTarget, kickBusy, kickError,
-    setKickError, kickBlockRejoin, setKickBlockRejoin, deputyBusyUid, setCreateGroupOpen,
-    joinGroupLinkOpen, setJoinGroupLinkOpen, joinGroupInitialLink, setJoinGroupInitialLink,
-    boardRefreshTick, setBoardRefreshTick, addMembersOpen, setAddMembersOpen, groupSendLockedRef,
-  } = membership;
   const shareDialogs = useShareDialogs();
   const {
-    createReminderOpen, setCreateReminderOpen, sendContactCardOpen, setSendContactCardOpen,
-    sendBankAccountOpen, setSendBankAccountOpen, lanShareModalOpen, setLanShareModalOpen,
-    lanShareInitialMode, setLanShareInitialMode, lanShareInitialPaths, setLanShareInitialPaths,
-    lanShareActiveCount, quickVietQrTransfer, setQuickVietQrTransfer, createPollOpen,
-    setCreatePollOpen, forwardMessages, setForwardMessages, forwardCaptureAttachment,
-    setForwardCaptureAttachment,
+    setCreateReminderOpen, setSendContactCardOpen, setSendBankAccountOpen, setLanShareModalOpen,
+    setLanShareInitialMode, setLanShareInitialPaths, setQuickVietQrTransfer, setCreatePollOpen,
+    setForwardMessages,
   } = shareDialogs;
   const scheduleState = useScheduleState();
-  const {
-    setScheduledInitialSendAtTs, setScheduledInitialPromptContext, setScheduledModalOpen,
-    setScheduledInitialThreadId, scheduleAlertNotice,
-  } = scheduleState;
+  const { setScheduledModalOpen, setScheduledInitialThreadId } = scheduleState;
   const editors = useEditors({ account });
-  const {
-    setMemeStudio, memeStudioRef, closeMemeStudio, aiComposeModalState, setAiComposeModalState,
-  } = editors;
+  const { setMemeStudio, memeStudioRef, setAiComposeModalState } = editors;
   const captureState = useCaptureState();
-  const {
-    capturingScreen, captureHotkeys, hideWindowOnCapture, setHideWindowOnCapture, screenshotEditor,
-  } = captureState;
+  const { capturingScreen, captureHotkeys } = captureState;
   const actionsState = useActionsState();
   const {
-    deleteForEveryoneBusy, selectMode, setSelectMode, selectedMsgIds, setSelectedMsgIds,
-    bulkRecalling,
+    selectMode, setSelectMode, selectedMsgIds, setSelectedMsgIds, bulkRecalling,
   } = actionsState;
   const pins = usePins();
   const {
@@ -382,54 +303,39 @@ export default function App({
   } = pins;
   const layoutState = useLayoutState({ environment, inbox });
   const {
-    windowWidth, mobilePane, setMobilePane, dragHover, navDrawerOpen, setNavDrawerOpen, appShellRef,
-    setMainRtfModalOpen, setThreadRtfModalOpen,
+    mobilePane, setMobilePane, dragHover, appShellRef, setMainRtfModalOpen, setThreadRtfModalOpen,
   } = layoutState;
   const viewport = useViewport();
   const {
-    setThreadRenderLimit, threadRenderLimit, loadingMessages, setShowScrollDown, showScrollDown,
-    setUnreadBelow, unreadBelow, datePickerOpen, datePickerValue, setDatePickerValue, dateJumpBusy,
-    setLiveUnreadMentionIds, unreadDividerCount, virtualTimelineRef, floatingDatePillRef,
-    scrollRafRef, showScrollDownRef, bottomRef, scrollContainerRef, messagesContentRef,
-    stickToBottomRef, initialScrollReadyRef, lastProgrammaticScrollAtRef,
-    restoringChatStageScrollRef, chatStageVisibleRef, savedThreadScrollRef, visibleMessagesRef,
-    lastUserScrollIntentAtRef, threadSwitchAtRef, lastObservedScrollTopRef,
-    lastObservedScrollHeightRef,
+    loadingMessages, setShowScrollDown, showScrollDown, setUnreadBelow, unreadBelow, datePickerOpen,
+    datePickerValue, setDatePickerValue, dateJumpBusy, setLiveUnreadMentionIds, unreadDividerCount,
+    virtualTimelineRef, floatingDatePillRef, scrollRafRef, showScrollDownRef, bottomRef,
+    scrollContainerRef, messagesContentRef, stickToBottomRef, initialScrollReadyRef,
+    lastProgrammaticScrollAtRef, restoringChatStageScrollRef, chatStageVisibleRef,
+    savedThreadScrollRef, visibleMessagesRef, lastUserScrollIntentAtRef, threadSwitchAtRef,
+    lastObservedScrollTopRef, lastObservedScrollHeightRef,
   } = viewport;
   const preferences = usePreferences();
   const {
-    setSettingsOpen, settingsOpen, setSettingsInitialTab, blockedStickersCfg, recalledDisplayMode,
-    sendOnEnter, stickerSuggestEnabled,
+    setSettingsOpen, setSettingsInitialTab, blockedStickersCfg, recalledDisplayMode, sendOnEnter,
+    stickerSuggestEnabled,
   } = preferences;
   const tourState = useTourState();
-  const { featureGuideOpen, setFeatureGuideOpen, activeTour, completedTourScenes } = tourState;
   const assistant = useAssistant();
   const {
-    aiConfig, aiChatOpen, setAiChatOpen, showTezaAiCard, aiMessages, aiSessions, activeAiSessionId,
-    aiIsStreaming, aiError, setAiError, pendingAiApprovals, aiEmergencyStopping, aiDraftBySession,
-    setAiDraftBySession, aiUnreadCompletedCount,
+    aiConfig, aiChatOpen, setAiChatOpen, aiMessages, aiSessions, activeAiSessionId, aiIsStreaming,
+    aiError, setAiError, pendingAiApprovals, aiEmergencyStopping, aiDraftBySession,
+    setAiDraftBySession,
   } = assistant;
   const toasts = useToasts();
-  const { notifyPrefs, setNotifyPrefs, inAppNotifyToasts, inAppToastHovered } = toasts;
   const shortcuts = useShortcuts();
-  const {
-    quickMessages, setQuickMessages, quickMessagesLoading, quickMessagesModalOpen,
-    setQuickMessagesModalOpen, setStickerStoreOpen, stickerStoreOpen, setStickerStoreInitialCateId,
-    stickerStoreInitialCateId,
-  } = shortcuts;
+  const { quickMessages, setQuickMessagesModalOpen } = shortcuts;
   const webWindows = useWebWindows();
-  const {
-    webAppsCfg, setActiveWebAppId, lastOpenedWebAppId, setWebAppHubOpen, webAppHubOpen,
-  } = webWindows;
+  const { webAppHubOpen } = webWindows;
   const miniSessions = useMiniSessions({ people, webWindows });
   const {
-    miniApps, miniAppsLoading, miniAppSidePanelOpen, setMiniAppSidePanelOpen, miniAppFullMode,
-    setMiniAppFullMode, activeMiniAppSession, setActiveMiniAppSession, miniAppSessionLoading,
-    miniAppSessionError, activeMiniAppPermissions, groupMiniAppOverview, groupMiniAppsLoading,
-    forwardedToMiniApp, groupDbUpdateForMiniApp, miniAppQuickBuilderCtx, setMiniAppQuickBuilderCtx,
-    activeMiniAppSessionRef, miniAppPermModal, setMiniAppPermModal, miniAppPermModalBusy,
-    miniAppPostSummaryReq, setMiniAppPostSummaryReq, miniAppPostSummarySending,
-    pendingAiMiniAppBuild, setPendingAiMiniAppBuild, enablingMiniAppBuilder,
+    miniAppSidePanelOpen, setMiniAppSidePanelOpen, miniAppFullMode, setMiniAppFullMode,
+    activeMiniAppSession, setActiveMiniAppSession, activeMiniAppSessionRef,
   } = miniSessions;
   const messageQuery = useMessageQuery();
   const {
@@ -439,40 +345,25 @@ export default function App({
     inChatComposing, setInChatComposing, inChatSearchInputRef,
   } = messageQuery;
   const drafts = useDrafts();
-  const { draftsByThread, draftsSnapshotRef } = drafts;
+  const { draftsByThread } = drafts;
   const buzz = useBuzz();
   const { buzzShaking, buzzToast, buzzToastHovered, setBuzzToastHovered } = buzz;
   const peerState = usePeerState();
   const versionState = useVersionState();
-  const { appVersion, setUpdateModalOpen, availableUpdate } = versionState;
+  const { setUpdateModalOpen, availableUpdate } = versionState;
   const relayState = useRelayState();
   const { relayCfg, setFocusRelaySettings } = relayState;
   const callStateModel = useCallState();
-  const {
-    callState, callTelemetry, callActionBusy, callMuteBusy, callCameraBusy, callHangupBusy,
-    callRecordingActive, callRecordingBusy, callCaptionState, callCaptionBusy, callCaptionsPanelOpen,
-    setCallCaptionsPanelOpen, callCaptionLines, setCallCaptionLines, callCaptionPartials,
-    setCallCaptionPartials, callCaptionPartnerName, callCaptionError, setVideoSystemPipActive,
-    callNotice, setVideoOverlayMode, videoOverlayMode, localVideoStream, localCameraStatus,
-    localCameraError, hasRemoteVideoFrame, remoteVideoDims,
-  } = callStateModel;
+  const { callActionBusy } = callStateModel;
   const languageTools = useLanguageTools({ account, feedback, inbox, assistant, relayState });
   const {
-    activeThreadLang, aiTranslateSetupOpen, draftTranslateResumeSeq, handleOpenDraftAiTranslateSetup,
+    activeThreadLang, draftTranslateResumeSeq, handleOpenDraftAiTranslateSetup,
     handleToggleThreadTranslate, handleTranslateSingle, setThreadAutoTranslate,
     setTranslateModalOpen, setTranslationsByMsg, threadTranslating, translateBatchMessages,
-    translateCfg, translateModalOpen, translationsByMsg,
+    translateCfg, translationsByMsg,
   } = languageTools;
   const devices = useDevices({ feedback });
-  const {
-    callDevices, callDevicesLoading, cameraDevices, handleSelectCallDevices,
-    handleSelectCameraDevice, refreshCallDevices, refreshCameraDevices, selectedCameraId,
-  } = devices;
   const incoming = useIncoming({ environment, account, lockState, callState: callStateModel });
-  const {
-    hasActiveVideoCall, incomingCallModalOpen, handleMinimizeIncomingCall, handleHideIncomingCallBar,
-    handleExpandIncomingCall, handleMuteIncomingRingtone,
-  } = incoming;
   const overlayState = useOverlayState({
     foldersState, lockState, sidebarState, replies, transfers, viewer, details, backupState, people,
     membership, shareDialogs, scheduleState, editors, captureState, actionsState, pins, layoutState,
@@ -482,12 +373,9 @@ export default function App({
   const { hasBlockingOverlay } = overlayState;
   useWindowEffects({ foldersState, inbox, sidebarState, details, assistant });
   const staging = useStaging({ inbox, outbox });
-  const {
-    replacePendingAttachments, removePendingAttachment, removeComposerAttachment,
-    clearComposerAttachments,
-  } = staging;
+  const { removeComposerAttachment, clearComposerAttachments } = staging;
   const responsiveLayout = useResponsiveLayout({ environment, inbox, details, people, layoutState, webWindows, miniSessions });
-  const { leaveWebApps, layout } = responsiveLayout;
+  const { layout } = responsiveLayout;
   const pinnedMessagesModel = usePinnedMessages({ inbox, pins });
   useWindowSync({ environment, lockState, actionsState, layoutState, preferences });
   const preferenceSync = usePreferenceSync({
@@ -497,16 +385,13 @@ export default function App({
   const { handleRecalledDisplayModeChange } = preferenceSync;
   const draftStorage = useDraftStorage({ environment, account, drafts, popoutThreadId });
   const folderSelection = useFolderSelection({ foldersState, sidebarState });
-  const { prevFolderKeyRef } = folderSelection;
   const typing = useTyping({ inbox, draftStorage });
   const { sendTyping } = typing;
   const editDraft = useEditDraft({ drafts, draftStorage });
   const { setDraftForThread } = editDraft;
   const relayPreferences = useRelayPreferences({ relayState });
   const appUpdates = useAppUpdates({ environment, versionState });
-  const {
-    availableUpdateVersion, availableUpdateTag, showUpdateBanner, handleDismissUpdateBanner,
-  } = appUpdates;
+  const { showUpdateBanner, handleDismissUpdateBanner } = appUpdates;
   const buzzCooldown = useBuzzCooldown({ inbox, buzz });
   const { buzzCooldownSec } = buzzCooldown;
   const tezaPeers = useTezaPeers({ account, inbox, peerState });
@@ -519,23 +404,11 @@ export default function App({
   usePointerControls({ environment, account, lockState, preferences, webWindows, keyboardShortcuts });
   const selectionShortcuts = useSelectionShortcuts({ foldersState, inbox, sidebarState, shareDialogs, actionsState, layoutState, viewport });
   const alerts = useAlerts({ environment, feedback, outbox, scheduleState, buzz, callState: callStateModel });
-  const {
-    dismissToastError, addPendingAttachments, dismissScheduleAlert, dismissCallNotice,
-    dismissSocialNotice, showSocialNotice, dismissBuzzToast,
-  } = alerts;
+  const { addPendingAttachments, showSocialNotice, dismissBuzzToast } = alerts;
   const toastStack = useToastStack({ lockState, toasts });
-  const {
-    dismissInAppNotifyToast, dismissInAppNotifyThread, handleInAppNotifyHoverChange,
-  } = toastStack;
   const videoPipeline = useVideoPipeline({ environment, feedback, lockState, callState: callStateModel, devices, alerts });
-  const { handleRemoteCanvasChange, handleReconnectCallAudio } = videoPipeline;
   const callActions = useCallActions({ feedback, lockState, callState: callStateModel, devices, alerts, videoPipeline });
-  const {
-    handleStartVoiceCall, handleStartVideoCall, handleAnswerCall, handleDeclineCall,
-    handleHangupCall, handleToggleCallMute, handleToggleCallRecording, handleStartCallCaptions,
-    handleToggleCallCaptions, handleUpdateCallCaptionConfig, latestVideoCaptions,
-    handleToggleCallCamera,
-  } = callActions;
+  const { handleStartVoiceCall, handleStartVideoCall } = callActions;
   const scrollControls = useScrollControls({ inbox, viewport });
   const { snapScrollToBottom } = scrollControls;
   useDisposeResources({
@@ -551,14 +424,12 @@ export default function App({
     messageQuery, drafts, buzz, callState: callStateModel, languageTools, staging, responsiveLayout,
     draftStorage, videoPipeline,
 });
-  const { resetSessionUi } = resetSession;
   const scheduledItems = useScheduledItems({ scheduleState });
-  const { pendingSchedulesCount, attentionScheduleCount } = scheduledItems;
   const assistantNavigation = useAssistantNavigation({ replies, details, people, layoutState, assistant, responsiveLayout });
   const {
-    handleOpenAiChat, handleOpenContacts, handleAiInstallZeroClaw, handleAiListModels,
-    handleAiQuickSwitchConfig, handleAntigravityLogin, handleInstallAntigravity,
-    handleProbeAntigravity, handleSubscribeAntigravityProgress, handleSubscribeZeroClawProgress,
+    handleAiInstallZeroClaw, handleAiListModels, handleAiQuickSwitchConfig, handleAntigravityLogin,
+    handleInstallAntigravity, handleProbeAntigravity, handleSubscribeAntigravityProgress,
+    handleSubscribeZeroClawProgress,
   } = assistantNavigation;
   const sendPrompt = useSendPrompt({ environment, lockState, preferences, assistant, webWindows, assistantNavigation });
   const { handleAiSend } = sendPrompt;
@@ -577,7 +448,6 @@ export default function App({
     scheduledItems, assistantNavigation, assistantTasks,
 });
   const groupDirectory = useGroupDirectory({ inbox, miniSessions });
-  const { refreshGroupMiniApps } = groupDirectory;
   const assistantEvents = useAssistantEvents({
     environment, account, feedback, lockState, inbox, replies, people, assistant, webWindows,
     miniSessions, drafts, editDraft, alerts, scheduledItems, groupDirectory, popoutThreadId,
@@ -586,27 +456,19 @@ export default function App({
     environment, account, lockState, toasts, callState: callStateModel, devices, incoming,
     videoPipeline,
 });
-  const { incomingRingtoneActive } = callLifecycle;
   const speech = useSpeech({ environment });
   const { handleSpeakMessage } = speech;
   const threadSync = useThreadSync({
     environment, account, feedback, foldersState, lockState, inbox, sidebarState, replies, outbox,
     layoutState, viewport, alerts,
 });
-  const { syncRemoteThreads, refreshThreadsSilently } = threadSync;
   const directorySync = useDirectorySync({ account, lockState, people, threadSync });
-  const { handleRelationshipChanged } = directorySync;
   const groupExit = useGroupExit({
     environment, foldersState, inbox, replies, outbox, viewer, details, membership, shareDialogs,
     actionsState, pins, layoutState, viewport, messageQuery, drafts, buzz, languageTools, staging,
     draftStorage,
 });
-  const { handleOpenLeaveGroupDialog } = groupExit;
   const moderation = useModeration({ environment, details, membership, alerts, groupExit });
-  const {
-    handleConfirmLeaveGroup, handleOpenDeleteThreadDialog, handleConfirmDeleteThreadHistory,
-    handleConfirmKickMember,
-  } = moderation;
   useBootstrap({ environment, account, feedback, foldersState, lockState, inbox, signIn, threadSync, popoutThreadId });
   const readReceipts = useReadReceipts({
     environment, account, lockState, inbox, outbox, layoutState, viewport, assistant, webWindows,
@@ -619,7 +481,7 @@ export default function App({
     environment, account, feedback, foldersState, lockState, inbox, sidebarState, replies, people,
     layoutState, assistant, responsiveLayout, popoutThreadId,
 });
-  const { selectAndRevealThread, openThreadById } = openThread;
+  const { selectAndRevealThread } = openThread;
   const reloadHistory = useReloadHistory({ feedback, inbox, outbox, viewport, scrollControls, readReceipts });
   const { reloadLatestMessages } = reloadHistory;
   const restoreCloud = useRestoreCloud({
@@ -653,13 +515,10 @@ export default function App({
 });
   useAccountEffects({ account, foldersState, lockState, inbox, assistant, toasts, toastStack, directorySync });
   const quickMessagesModel = useQuickMessages({ account, shortcuts });
-  const { refreshQuickMessages } = quickMessagesModel;
   const expiry = useExpiry({ environment, account, feedback, inbox, sidebarState, alerts });
-  const { handleSetThreadTtl } = expiry;
   const ownProfile = useOwnProfile({ account });
-  const { handleSelfProfileUpdated } = ownProfile;
   const quickInsert = useQuickInsert({ feedback, inbox, details, drafts, editDraft, alerts });
-  const { handleJumpToDrawerTtl, handleInsertQuickMessageFromModal } = quickInsert;
+  const { handleJumpToDrawerTtl } = quickInsert;
   useConnectionEffects({
     environment, account, inbox, people, layoutState, viewport, assistant, webWindows, directorySync,
     readReceipts, quickMessages: quickMessagesModel, expiry,
@@ -689,14 +548,8 @@ export default function App({
     windowEvents,
 });
   const openResult = useOpenResult({ feedback, inbox, outbox, layoutState, viewport, responsiveLayout, openThread, messageNavigation });
-  const { handleSelectSearchResult } = openResult;
   const threadFilters = useThreadFilters({ account, foldersState, lockState, inbox, sidebarState, people });
-  const {
-    hiddenThreads, nonHiddenThreads, canFilterCurrentFolderUnread, birthdaySummary,
-    activeFolderUnreadCount, labelsByThreadId, isHiddenListVisible, visibleThreads,
-  } = threadFilters;
   const sidebarSearch = useSidebarSearch({ account, inbox, sidebarState, viewport, threadFilters });
-  const { sidebarMutualGroups } = sidebarSearch;
   const popout = usePopout({ environment, feedback, inbox, popoutThreadId });
   const { handleOpenChatPopout, handleTogglePopoutAlwaysOnTop, handleFocusPopoutInMain } = popout;
   const conversationStatus = useConversationStatus({ account, inbox, backupState, viewport, relayState, callState: callStateModel });
@@ -707,8 +560,7 @@ export default function App({
   } = searchConversation;
   const visibleHistory = useVisibleHistory({ account, inbox, viewport, preferences });
   const {
-    visibleMessages, recalledCountInActiveChat, hiddenRecalledCountInActiveChat,
-    availableMessageDays, unreadMentionIds,
+    visibleMessages, hiddenRecalledCountInActiveChat, availableMessageDays, unreadMentionIds,
   } = visibleHistory;
   const dateNavigation = useDateNavigation({ environment, feedback, inbox, outbox, viewport, messageNavigation, visibleHistory });
   const {
@@ -716,17 +568,14 @@ export default function App({
     handleJumpToNextUnreadMention,
   } = dateNavigation;
   const folderActions = useFolderActions({ foldersState, inbox, sidebarState });
-  const { archivedThreads, archivedUnread, visibleBuiltInFolders } = folderActions;
   const passcodeActions = usePasscodeActions({ environment, lockState, preferences, relayState });
-  const { handleUpdatePasscode, handleLockAppOrSetup } = passcodeActions;
   const webAppSelection = useWebAppSelection({ webWindows, miniSessions });
-  const { embeddedWebApps, activeWebApp, webAppHubVisible, miniAppFullVisible } = webAppSelection;
+  const { activeWebApp, miniAppFullVisible } = webAppSelection;
   const railActions = useRailActions({
     account, foldersState, inbox, sidebarState, people, viewport, assistant, webWindows,
     responsiveLayout, folderSelection, scrollControls, openThread, conversationStatus,
     webAppSelection,
 });
-  const { handleRailFolderClick } = railActions;
   useStageVisibility({ inbox, shareDialogs, viewport, scrollControls, railActions });
   const suspension = useSuspension({
     environment, account, foldersState, lockState, sidebarState, transfers, viewer, backupState,
@@ -734,100 +583,64 @@ export default function App({
     tourState, shortcuts, miniSessions, versionState, callState: callStateModel, languageTools,
     incoming, overlayState,
 });
-  const { webappSuspended } = suspension;
   const guidedTour = useGuidedTour({
     environment, account, lockState, inbox, sidebarState, people, layoutState, tourState, assistant,
     responsiveLayout, openThread,
 });
-  const {
-    tourNavDrawerOpen, composerTourShowcase, handleCloseGuidedTour, handleCompleteTourScene,
-    handleChangeGuidedTour, handleStartTourScene, handleSpotlightFeatureGuide,
-  } = guidedTour;
+  const { composerTourShowcase } = guidedTour;
   const guideActions = useGuideActions({
     environment, account, foldersState, lockState, inbox, sidebarState, replies, outbox, viewer,
     backupState, shareDialogs, scheduleState, editors, layoutState, preferences, tourState,
     assistant, webWindows, relayState, responsiveLayout, assistantNavigation, webAppSelection,
 });
-  const { handleFeatureGuideAction } = guideActions;
   useOverlayVisibility({
     environment, account, lockState, inbox, viewport, assistant, webWindows, responsiveLayout,
     directorySync, readReceipts, webAppSelection, guideActions,
 });
   const webAppActions = useWebAppActions({ feedback, people, layoutState, assistant, webWindows, miniSessions, responsiveLayout });
-  const { handleWebAppsCfgChange, handleActivateWebApp, refreshMiniApps } = webAppActions;
   const miniDirectory = useMiniDirectory({ account, inbox, miniSessions, groupDirectory, webAppActions });
   const { activeGroupApprovedMiniApps } = miniDirectory;
   const launchMiniApp = useLaunchMiniApp({ inbox, details, people, assistant, webWindows, miniSessions, responsiveLayout, miniDirectory });
-  const {
-    launchMiniAppSessionNow, openMiniAppWithPermissionCheck, handleCloseMiniAppSidePanel,
-  } = launchMiniApp;
+  const { openMiniAppWithPermissionCheck, handleCloseMiniAppSidePanel } = launchMiniApp;
   const miniPanel = useMiniPanel({
     feedback, lockState, inbox, layoutState, miniSessions, responsiveLayout, miniDirectory,
     launchMiniApp,
 });
-  const {
-    handleForwardedMiniAppConsumed, handleReloadMiniAppSession, handleSetMiniAppPermission,
-    handleMiniAppPermissionRequired, handleResolveMiniAppPermModal,
-  } = miniPanel;
   const shareToMiniApp = useShareToMiniApp({ environment, inbox, miniSessions, alerts, launchMiniApp });
   const miniAppNavigation = useMiniAppNavigation({ environment, feedback, inbox, miniSessions, alerts, groupDirectory, webAppActions, launchMiniApp });
-  const {
-    handleInstallLocalMiniApp, handleExportSkillMd, handleToggleMiniAppEnabled,
-    handleUninstallMiniApp, handleSetGroupMiniAppDriver, handleSubmitGroupMiniAppLocal,
-    handleInstallGroupBuiltinMiniApp,
-  } = miniAppNavigation;
   const groupApps = useGroupApps({
     environment, feedback, inbox, webWindows, miniSessions, alerts, groupDirectory, launchMiniApp,
     miniAppNavigation,
 });
-  const {
-    handleActivateGroupBuiltinFromHub, handleReviewGroupMiniApp, handleRemoveGroupMiniApp,
-  } = groupApps;
   const aiBuilder = useAiBuilder({
     environment, feedback, layoutState, assistant, miniSessions, responsiveLayout, alerts,
     assistantNavigation,
 });
-  const {
-    handleQuickBuildMiniAppWithAi, handleForkMiniAppWithAi, handleConfirmEnableAiMiniAppBuilder,
-  } = aiBuilder;
   const miniAppTargets = useMiniAppTargets({ environment, account, inbox, details, alerts, groupDirectory, webAppActions });
-  const {
-    miniAppGroupTargets, handleProbeGroupAdminRole, handleStoreAppInstalled,
-    handleQuickBuilderCreated, handlePostHubChallengeToGroup,
-  } = miniAppTargets;
   const postSummary = usePostSummary({ environment, feedback, inbox, replies, miniSessions, drafts, editDraft, alerts });
-  const { handleConfirmPostSummarySend, handleInsertPostSummaryToComposer } = postSummary;
   const archiveActions = useArchiveActions({ environment, feedback, foldersState, inbox, alerts });
-  const { handleToggleArchive, handleBatchToggleArchive, handleToggleLowPriority } = archiveActions;
   const hiddenChats = useHiddenChats({
     environment, feedback, lockState, inbox, sidebarState, replies, layoutState, responsiveLayout,
     alerts, openThread, threadFilters,
 });
-  const {
-    handleToggleHidden, handleRequestHideThread, handleRequestOpenHiddenThread,
-    handleLockHiddenChatsAgain,
-  } = hiddenChats;
+  const { handleToggleHidden } = hiddenChats;
   const threadActions = useThreadActions({
     environment, account, feedback, foldersState, lockState, inbox, details, layoutState, viewport,
     assistant, webWindows, scrollControls, directorySync,
 });
-  const {
-    handleTogglePin, handleToggleMute, formatMuteUntil, handleMarkRead, handleMarkUnread,
-    handleMarkFolderRead, handleToggleThreadInFolder,
-  } = threadActions;
   const contactActions = useContactActions({
     account, inbox, replies, details, people, shareDialogs, assistant, languageTools,
     messageNavigation,
 });
   const {
-    handleJumpToMsgVoid, pushDrawerProfile, handleLookupContactCardPhone, aliasByUid, avatarByUserId,
-    contactCardCandidates, orderedContacts,
+    handleJumpToMsgVoid, handleLookupContactCardPhone, aliasByUid, avatarByUserId,
+    contactCardCandidates,
   } = contactActions;
   const sendText = useSendText({
     environment, account, feedback, inbox, replies, outbox, details, viewport, staging,
     directorySync, readReceipts,
 });
-  const { sendTextInternal, handleSendText } = sendText;
+  const { handleSendText } = sendText;
   const sendLink = useSendLink({
     account, feedback, inbox, replies, transfers, outbox, details, viewport, staging, readReceipts,
     contactActions, sendText,
@@ -844,14 +657,11 @@ export default function App({
     handleOpenGroupInviteLink, handleOpenExternalUrl,
   } = fileActions;
   const lightbox = useLightbox({ account, lockState, inbox, viewer, preferences });
-  const {
-    openMediaLightbox, openLightboxForUrl, openLightboxForVideo, handleOpenMediaVideoPip,
-  } = lightbox;
+  const { openLightboxForUrl, handleOpenMediaVideoPip } = lightbox;
   const videoPip = useVideoPip({
     inbox, replies, people, layoutState, viewport, assistant, webWindows, miniSessions,
     responsiveLayout, assistantEvents, openThread, messageNavigation,
 });
-  const { jumpToActiveThreadMsg, handleJumpToPipMessage } = videoPip;
   const reactions = useReactions({ account, feedback, inbox, actionsState });
   const { handleReactMessage, handleTapReaction, handleRemoveReactions } = reactions;
   const messageActions = useMessageActions({
@@ -859,11 +669,11 @@ export default function App({
     pinnedMessages: pinnedMessagesModel,
 });
   const {
-    handleRecallMessage, handleDeleteLocalMessage, handleDeleteForEveryone,
-    handleConfirmDeleteForEveryone, handleTogglePinMessage, handleBlockSticker, handleUnblockSticker,
+    handleRecallMessage, handleDeleteLocalMessage, handleDeleteForEveryone, handleTogglePinMessage,
+    handleBlockSticker, handleUnblockSticker,
   } = messageActions;
   const directChat = useDirectChat({ feedback, inbox, people, layoutState, responsiveLayout, openThread });
-  const { openDirectChatThread, handleStartChatFromProfile, handleOpenContactCardChat } = directChat;
+  const { handleOpenContactCardChat } = directChat;
   const stickers = useStickers({ feedback, inbox, replies, viewport, readReceipts });
   const { handleSendSticker, handleSendThreadSticker } = stickers;
   const selection = useSelection({ environment, feedback, inbox, actionsState, selectionShortcuts, alerts });
@@ -882,27 +692,20 @@ export default function App({
     environment, feedback, inbox, outbox, details, pinnedMessages: pinnedMessagesModel, alerts,
     threadSync,
 });
-  const {
-    activeThreadDetails, formatLocalBytes, refreshActiveThreadStorageUsage,
-    handleEvictDrawerItemLocal, handleRunThreadCleanup,
-  } = storageCleanup;
+  const { activeThreadDetails } = storageCleanup;
   const mediaFilters = useMediaFilters({ account, inbox, details, contactActions, storageCleanup });
-  const { drawerSenderOptions, drawerMediaItems, drawerFileItems, drawerLinkItems } = mediaFilters;
   const contactAliases = useContactAliases({
     environment, feedback, inbox, details, people, typing, alerts, threadSync, contactActions,
     storageCleanup,
 });
-  const {
-    formatTypingForThread, handleSaveAliasForUid, handleSaveAlias, handleAliasUpdatedExternal,
-    displayActiveThreadDetails,
-  } = contactAliases;
+  const { formatTypingForThread } = contactAliases;
   const permissions = usePermissions({
     account, inbox, details, people, membership, peerState, tezaPeers, contactActions,
     storageCleanup, contactAliases,
 });
   const {
-    inChatSenderOptions, activeMentionMembers, effectiveOnlineByUid, canManageActivePolls,
-    isGroupSendLocked, canCreateGroupPoll, canPinInActiveThread, activeThreadHasLanPeer,
+    inChatSenderOptions, effectiveOnlineByUid, canManageActivePolls, isGroupSendLocked,
+    canCreateGroupPoll, canPinInActiveThread, activeThreadHasLanPeer,
   } = permissions;
   const sharing = useSharing({
     environment, account, feedback, lockState, inbox, shareDialogs, contactActions, sendText,
@@ -930,9 +733,7 @@ export default function App({
     environment, account, lockState, inbox, replies, outbox, editors, layoutState, viewport,
     assistant, relayState,
 });
-  const {
-    isCurrentMemeStudio, validateMemeStudio, handleOpenMeme, memeAiConfig, activeMemeStudio,
-  } = memeActions;
+  const { handleOpenMeme } = memeActions;
   const replyThreads = useReplyThreads({ replies });
   const attachmentDelivery = useAttachmentDelivery({
     environment, account, feedback, lockState, inbox, replies, transfers, outbox, details,
@@ -945,30 +746,19 @@ export default function App({
     environment, account, feedback, inbox, replies, transfers, outbox, details, captureState,
     viewport, staging, readReceipts, replyThreads,
 });
-  const { handleSendGif, closeScreenshotEditor } = gifDelivery;
+  const { handleSendGif } = gifDelivery;
   const screenshotActions = useScreenshotActions({
     environment, account, feedback, lockState, inbox, replies, outbox, people, captureState,
     layoutState, assistant, webWindows,
 });
-  const {
-    handleCaptureScreen, handleCaptureScreenRegion, handleEditPendingImage,
-  } = screenshotActions;
+  const { handleCaptureScreenRegion, handleEditPendingImage } = screenshotActions;
   const groupCreation = useGroupCreation({ environment, account, inbox, people, layoutState, responsiveLayout, openThread, threadFilters });
-  const { handleOpenMutualGroup, groupAdminLabels } = groupCreation;
   const groupAdministration = useGroupAdministration({
     environment, inbox, details, people, membership, layoutState, responsiveLayout, alerts,
     threadSync, openThread,
 });
-  const {
-    handleToggleGroupDeputy, handleRenameGroup, handleSaveGroupNameModal, handleChangeGroupAvatar,
-  } = groupAdministration;
   const groupSettings = useGroupSettings({ environment, inbox, details, membership, captureState, alerts, groupExit, screenshotActions });
-  const {
-    handleUpdateGroupSettings, handleLoadPendingMembers, handleReviewPendingMembers,
-    handleGetGroupLinkDetail, handleEnableGroupLink, handleDisableGroupLink,
-    handleTransferGroupOwner, handleDisperseGroup, handleLoadGroupBlockedMembers,
-    handleUnblockGroupMember, handleReminderRsvp,
-  } = groupSettings;
+  const { handleReminderRsvp } = groupSettings;
   useWindowCommands({
     environment, account, lockState, inbox, replies, transfers, outbox, people, shareDialogs,
     captureState, assistant, webWindows, drafts, staging, responsiveLayout, editDraft, alerts,
@@ -982,9 +772,7 @@ export default function App({
 });
   const { buzzTarget, handleSendBuzz } = sendBuzz;
   const workspaceFallback = useWorkspaceFallback();
-  const { webAppStageFallback } = workspaceFallback;
   const lockedCallBanner = useLockedCallBanner({ lockState, callState: callStateModel, callActions });
-  const { passcodeActiveCallBanner } = lockedCallBanner;
   const backgroundBanner = useBackgroundBanner({ environment, lockState, assistant, assistantNavigation, sessionActions });
   const { aiBackgroundBanner } = backgroundBanner;
   const callSurfaces = useCallSurfaces({
@@ -992,12 +780,11 @@ export default function App({
     assistant, webWindows, callState: callStateModel, devices, incoming, responsiveLayout,
     videoPipeline, callActions, openThread, webAppSelection, suspension,
 });
-  const { webAppInlineTopActive, sidebarPinnedCallCard, fallbackInlineCallBar } = callSurfaces;
+  const { fallbackInlineCallBar } = callSurfaces;
   const topBar = useTopBar({
     environment, feedback, lockState, scheduleState, callState: callStateModel, devices, incoming,
     alerts, videoPipeline, callActions, openThread, backgroundBanner, callSurfaces,
 });
-  const { webAppTopSlot } = topBar;
   const timelineRenderer = useTimelineRenderer({
     environment, account, feedback, inbox, transfers, shareDialogs, actionsState, viewport,
     preferences, assistant, messageQuery, relayState, languageTools, alerts, callActions,
@@ -1106,448 +893,60 @@ export default function App({
         />
       )}
       <div className="relative flex min-h-0 w-full flex-1 overflow-hidden">
-      <Suspense fallback={null}>
-        <NavDrawer
-          open={navDrawerOpen || tourNavDrawerOpen}
-          tourShowcase={tourNavDrawerOpen}
-          isLocked={effectiveLocked}
-          isNarrowMode={layout.mode === "single"}
-          onClose={() => setNavDrawerOpen(false)}
-          onOpenFeatureGuide={() => setFeatureGuideOpen(true)}
-          myProfile={myProfile}
-          connStatus={connStatus}
-          theme={theme}
-          notifyMaxVisible={notifyPrefs.maxVisible}
-          onNotifyMaxVisibleChange={(maxVisible) =>
-            setNotifyPrefs((prev) => ({ ...prev, maxVisible }))
-          }
-          appVersion={appVersion}
-          availableUpdate={availableUpdate}
-          archivedCount={archivedThreads.length}
-          hasPasscode={passcodeCfg.enabled}
-          aiEnabled={Boolean(aiConfig?.enabled)}
-          pendingSchedulesCount={pendingSchedulesCount}
-          attentionScheduleCount={attentionScheduleCount}
-          onOpenMyProfile={() => {
-            if (myProfile?.uid) setProfileUid(myProfile.uid);
-          }}
-          onOpenSavedMessages={() => {
-            const cloudId = threads.find((t) => t.kind === "cloud")?.id || "cloud-me";
-            openThreadById(cloudId);
-          }}
-          onOpenMediaHub={() => {
-            setMediaHubInitialThreadId(null);
-            setMediaHubOpen(true);
-          }}
-          onOpenContacts={handleOpenContacts}
-          onOpenAiChat={handleOpenAiChat}
-          onOpenScheduledMessages={() => {
-            setScheduledInitialThreadId(selectedId);
-            setScheduledModalOpen(true);
-          }}
-          onOpenArchived={() => {
-            leaveWebApps();
-            setContactsOpen(false);
-            setFolder("archived");
-          }}
-          onOpenFindUser={() => {
-            setFindUserInitialPhone("");
-            setFindUserOpen(true);
-          }}
-          onOpenFriendRequests={() => setFriendRequestsOpen(true)}
-          pendingFriendRequestsCount={pendingFriendRequestsCount}
-          pendingGroupInvitesCount={pendingGroupInvitesCount}
-          onOpenFolders={() => {
-            setEditingFolder(null);
-            setFolderModalOpen(true);
-          }}
-          syncing={syncing}
-          onSyncThreads={() => void syncRemoteThreads(true)}
-          onOpenPhoneSync={() => {
-            setPhoneSyncPostLoginBanner(false);
-            setPhoneSyncModalOpen(true);
-          }}
-          phoneSyncActive={Boolean(
-            phoneSyncStatus?.active || (phoneRelinkProgress && !phoneRelinkProgress.done),
-          )}
-          phoneSyncHasFastKey={Boolean(phoneSyncStatus?.has_temp_key && !phoneSyncStatus?.active)}
-          onOpenLanShare={() => {
-            setLanShareInitialPaths([]);
-            setLanShareInitialMode("send");
-            setLanShareModalOpen(true);
-          }}
-          lanShareActiveCount={lanShareActiveCount}
-          onLockApp={handleLockAppOrSetup}
-          onOpenSettings={(tab) => {
-            setSettingsInitialTab(tab || "notifications");
-            setSettingsOpen(true);
-          }}
-          onCycleTheme={cycleTheme}
-          onOpenUpdateModal={() => setUpdateModalOpen(true)}
-          onLogout={() => {
-            void bridge
-              .logout()
-              .then(() => {
-                setAuthed(false);
-                resetSessionUi();
-                void refreshQr();
-              })
-              .catch(showError);
-          }}
-        />
-      </Suspense>
-      {!isPopoutMode && (
-        <AppRail
-          layoutMode={layout.mode}
-          mobilePane={mobilePane}
-          contactsOpen={contactsOpen}
-          railDisplayMode={railDisplayMode}
-          attentionScheduleCount={attentionScheduleCount}
-          availableUpdate={Boolean(availableUpdate)}
-          availableUpdateVersion={availableUpdateVersion}
-          availableUpdateTag={availableUpdateTag}
-          visibleBuiltInFolders={visibleBuiltInFolders}
-          activeWebApp={Boolean(activeWebApp)}
-          webAppHubVisible={webAppHubVisible}
-          webAppHubOpen={webAppHubOpen}
-          miniAppFullVisible={miniAppFullVisible}
-          aiChatOpen={aiChatOpen}
-          folder={folder}
-          folderUnreadOnly={folderUnreadOnly}
-          isCloudThreadActive={Boolean(activeThread?.kind === "cloud")}
-          threads={threads}
-          customFolders={customFolders}
-          muteTickNow={muteTickNow}
-          pendingFriendRequestsCount={pendingFriendRequestsCount}
-          pendingGroupInvitesCount={pendingGroupInvitesCount}
-          showTezaAiCard={showTezaAiCard}
-          pendingAiApprovalsCount={pendingAiApprovals.length}
-          aiIsStreaming={aiIsStreaming}
-          aiUnreadCompletedCount={aiUnreadCompletedCount}
-          miniApps={miniApps}
-          webAppsEnabled={webAppsCfg.enabled}
-          webAppsCount={webAppsCfg.items.length}
-          passcodeEnabled={passcodeCfg.enabled}
-          onOpenNavDrawer={() => setNavDrawerOpen(true)}
-          onSelectFolder={(folderId) => {
-            setCategoryDropdownOpen(false);
-            handleRailFolderClick(folderId as FolderFilter);
-          }}
-          onOpenContacts={handleOpenContacts}
-          onOpenAiChat={handleOpenAiChat}
-          onOpenAppsHub={() => {
-            if (activeWebApp) {
-              void bridge.webappHideAll();
-            }
-            setAiChatOpen(false);
-            setContactsOpen(false);
-            setActiveWebAppId(null);
-            setMiniAppFullMode(false);
-            setWebAppHubOpen(true);
-            if (layout.mode === "single") setMobilePane("chat");
-          }}
-          onLockApp={handleLockAppOrSetup}
-          onOpenFeatureGuide={() => setFeatureGuideOpen(true)}
-          onOpenUpdateModal={() => setUpdateModalOpen(true)}
-          onOpenSettings={() => {
-            setSettingsInitialTab("notifications");
-            setSettingsOpen(true);
-          }}
-        />
-      )}
+      <Navigation
+        environment={environment} account={account} feedback={feedback} foldersState={foldersState}
+        lockState={lockState} inbox={inbox} sidebarState={sidebarState} viewer={viewer}
+        backupState={backupState} people={people} shareDialogs={shareDialogs}
+        scheduleState={scheduleState} layoutState={layoutState} preferences={preferences}
+        tourState={tourState} assistant={assistant} toasts={toasts} webWindows={webWindows}
+        miniSessions={miniSessions} versionState={versionState} responsiveLayout={responsiveLayout}
+        appUpdates={appUpdates} signIn={signIn} resetSession={resetSession}
+        scheduledItems={scheduledItems} assistantNavigation={assistantNavigation} threadSync={threadSync}
+        openThread={openThread} folderActions={folderActions} passcodeActions={passcodeActions}
+        webAppSelection={webAppSelection} railActions={railActions} guidedTour={guidedTour}
+      />
 
       {!isPopoutMode && activeWebApp ? (
-        <Suspense fallback={webAppStageFallback}>
-          <WebAppWorkspace
-            app={activeWebApp}
-            suspended={webappSuspended}
-            topSlot={webAppTopSlot}
-            allEmbeddedApps={embeddedWebApps}
-            onSelectApp={handleActivateWebApp}
-            onBackToHub={() => {
-              void bridge.webappHideAll();
-              setActiveWebAppId(null);
-              setWebAppHubOpen(true);
-            }}
-            onCloseToChat={leaveWebApps}
-            onOpenExternal={(url) => void bridge.openExternalUrl(url).catch(showError)}
-            onError={showError}
-          />
-        </Suspense>
+        <EmbeddedWorkspace
+          feedback={feedback} webWindows={webWindows} responsiveLayout={responsiveLayout}
+          webAppSelection={webAppSelection} suspension={suspension} webAppActions={webAppActions}
+          workspaceFallback={workspaceFallback} topBar={topBar}
+        />
       ) : miniAppFullVisible ? (
-        <div className="flex min-w-0 flex-1 flex-col">
-          {fallbackInlineCallBar}
-          <Suspense fallback={webAppStageFallback}>
-            <MiniAppSidePanel
-            open
-            fullMode
-            isLocked={effectiveLocked}
-            theme={theme}
-            activeThread={
-              activeThread
-                ? {
-                    threadId: activeThread.id,
-                    title: activeThread.title,
-                    kind: activeThread.kind,
-                  }
-                : null
-            }
-            personalApps={miniApps}
-            groupActiveApps={activeGroupApprovedMiniApps}
-            session={activeMiniAppSession}
-            loading={miniAppSessionLoading}
-            error={miniAppSessionError}
-            permissions={activeMiniAppPermissions}
-            forwardedEvent={forwardedToMiniApp}
-            groupDbEvent={groupDbUpdateForMiniApp}
-            onSelectApp={(appId, opts) =>
-              void openMiniAppWithPermissionCheck({
-                appId,
-                mode: "full",
-                groupId: opts?.groupId ?? null,
-              })
-            }
-            onReloadSession={handleReloadMiniAppSession}
-            onToggleFullMode={() => setMiniAppFullMode(false)}
-            onOpenHub={() => {
-              setMiniAppFullMode(false);
-              setWebAppHubOpen(true);
-            }}
-            onClose={handleCloseMiniAppSidePanel}
-            onForwardedConsumed={handleForwardedMiniAppConsumed}
-            onSetPermission={handleSetMiniAppPermission}
-            onPermissionRequired={handleMiniAppPermissionRequired}
-            onRpcError={showError}
-          />
-          </Suspense>
-        </div>
+        <FullMiniApp
+          environment={environment} feedback={feedback} lockState={lockState} inbox={inbox}
+          webWindows={webWindows} miniSessions={miniSessions} miniDirectory={miniDirectory}
+          launchMiniApp={launchMiniApp} miniPanel={miniPanel} workspaceFallback={workspaceFallback}
+          callSurfaces={callSurfaces}
+        />
       ) : webAppHubOpen ? (
-        <Suspense fallback={webAppStageFallback}>
-          <WebAppHub
-            config={webAppsCfg}
-            lastActiveId={lastOpenedWebAppId}
-            topSlot={
-              <>
-                {fallbackInlineCallBar}
-                {aiBackgroundBanner}
-              </>
-            }
-            miniApps={miniApps}
-            miniAppsLoading={miniAppsLoading}
-            activeMiniAppId={activeMiniAppSession?.app_id ?? null}
-            activeGroupId={activeThread?.kind === "group" ? activeThread.id : null}
-            activeGroupTitle={activeThread?.kind === "group" ? activeThread.title : null}
-            activeGroupApprovedAppIds={activeGroupApprovedMiniApps.map((b) => b.app_id)}
-            groupTargets={miniAppGroupTargets}
-            canBuildWithAi={Boolean(aiConfig?.enabled)}
-            onChangeConfig={handleWebAppsCfgChange}
-            onLaunch={handleActivateWebApp}
-            onOpenExternal={(url) => void bridge.openExternalUrl(url).catch(showError)}
-            onRefreshMiniApps={() => void refreshMiniApps()}
-            onLaunchMiniApp={(appId, mode) =>
-              void openMiniAppWithPermissionCheck({
-                appId,
-                mode,
-                groupId:
-                  activeThread?.kind === "group" &&
-                  miniApps.find((m) => m.app_id === appId)?.scope === "group"
-                    ? activeThread.id
-                    : null,
-              })
-            }
-            onActivateGroupBuiltinMiniApp={handleActivateGroupBuiltinFromHub}
-            onToggleMiniAppEnabled={handleToggleMiniAppEnabled}
-            onUninstallMiniApp={handleUninstallMiniApp}
-            onInstallLocalMiniApp={handleInstallLocalMiniApp}
-            onExportSkillMd={handleExportSkillMd}
-            onInspectMiniAppPermissions={(manifest, sha256) =>
-              setMiniAppPermModal({
-                manifest,
-                requestedPermissions: manifest.permissions,
-                sha256,
-                threadId: selectedIdRef.current || null,
-                threadTitle: activeThread?.title ?? null,
-              })
-            }
-            onProbeGroupAdminRole={handleProbeGroupAdminRole}
-            onStoreAppInstalled={handleStoreAppInstalled}
-            onBuildMiniAppWithAi={() => handleQuickBuildMiniAppWithAi()}
-            onForkMiniAppWithAi={(app) =>
-              handleForkMiniAppWithAi({
-                appId: app.app_id,
-                name: app.manifest.name,
-                version: app.version,
-                groupId:
-                  activeThread?.kind === "group" && app.scope === "group"
-                    ? activeThread.id
-                    : undefined,
-                groupTitle:
-                  activeThread?.kind === "group" && app.scope === "group"
-                    ? activeThread.title
-                    : undefined,
-              })
-            }
-            onOpenQuickBuilder={() =>
-              setMiniAppQuickBuilderCtx({
-                open: true,
-                groupId: activeThread?.kind === "group" ? activeThread.id : null,
-                groupTitle: activeThread?.kind === "group" ? activeThread.title : null,
-              })
-            }
-            onCloseToChat={() => {
-              setWebAppHubOpen(false);
-              if (!selectedIdRef.current) {
-                setMobilePane("list");
-              }
-            }}
-          />
-        </Suspense>
+        <AppHub
+          feedback={feedback} inbox={inbox} layoutState={layoutState} assistant={assistant}
+          webWindows={webWindows} miniSessions={miniSessions} webAppActions={webAppActions}
+          miniDirectory={miniDirectory} launchMiniApp={launchMiniApp}
+          miniAppNavigation={miniAppNavigation} groupApps={groupApps} aiBuilder={aiBuilder}
+          miniAppTargets={miniAppTargets} workspaceFallback={workspaceFallback}
+          backgroundBanner={backgroundBanner} callSurfaces={callSurfaces}
+        />
       ) : contactsOpen ? (
-        <div className="flex min-w-0 flex-1 flex-col">
-          {fallbackInlineCallBar}
-          <Suspense fallback={webAppStageFallback}>
-            <ContactsView
-            threads={threads}
-            onlineByUid={effectiveOnlineByUid}
-            pendingFriendRequestsCount={pendingFriendRequestsCount}
-            onOpenChatWithUser={(uid, name, avatar) => {
-              setContactsOpen(false);
-              leaveWebApps();
-              openDirectChatThread(uid, name || uid, avatar || "");
-            }}
-            onOpenThread={(threadId) => {
-              setContactsOpen(false);
-              openThreadById(threadId);
-            }}
-            onOpenProfile={(uid) => {
-              setProfileInitial(null);
-              setProfileUid(uid);
-            }}
-            onOpenFriendRequests={() => setFriendRequestsOpen(true)}
-            onOpenFindUser={() => {
-              setFindUserInitialPhone("");
-              setFindUserOpen(true);
-            }}
-            onOpenCreateGroup={() => setCreateGroupOpen(true)}
-            onOpenJoinGroupByLink={() => {
-              setJoinGroupInitialLink("");
-              setJoinGroupLinkOpen(true);
-            }}
-            onRefreshThreads={refreshThreadsSilently}
-            onInvitesCountChanged={(count) => setPendingGroupInvitesCount(count)}
-          />
-          </Suspense>
-        </div>
+        <ContactsWorkspace
+          inbox={inbox} people={people} membership={membership} responsiveLayout={responsiveLayout}
+          threadSync={threadSync} openThread={openThread} directChat={directChat}
+          permissions={permissions} workspaceFallback={workspaceFallback} callSurfaces={callSurfaces}
+        />
       ) : (
         <>
-      <ThreadSidebar
-        isPopoutMode={isPopoutMode}
-        layout={layout}
-        mobilePane={mobilePane}
-        sidebarWidth={sidebarWidth}
-        setSidebarWidth={setSidebarWidth}
-        sidebarDragCleanupRef={sidebarDragCleanupRef}
-        sidebarListRef={sidebarListRef}
-        aiBackgroundBanner={aiBackgroundBanner}
-        pinnedCallCard={sidebarPinnedCallCard}
-        pinnedCallPartnerId={
-          sidebarPinnedCallCard && callState.active ? callState.active.partner_id : null
-        }
-        isHiddenListVisible={isHiddenListVisible}
-        folder={folder}
-        setFolder={setFolder}
-        folderUnreadOnly={folderUnreadOnly}
-        setFolderUnreadOnly={setFolderUnreadOnly}
-        canFilterCurrentFolderUnread={canFilterCurrentFolderUnread}
-        activeFolderUnreadCount={activeFolderUnreadCount}
-        customFolders={customFolders}
-        threads={threads}
-        visibleThreads={visibleThreads}
-        archivedThreads={archivedThreads}
-        archivedUnread={archivedUnread}
-        hiddenThreads={hiddenThreads}
-        hasHiddenPin={hasHiddenPin}
-        hiddenPinSearchMatched={hiddenPinSearchMatched}
-        hiddenBuiltInFolders={hiddenBuiltInFolders}
-        lastBuiltInFolderRef={lastBuiltInFolderRef}
-        prevFolderKeyRef={prevFolderKeyRef}
-        categoryDropdownOpen={categoryDropdownOpen}
-        setCategoryDropdownOpen={setCategoryDropdownOpen}
-        renderFolderIcon={renderFolderIcon}
-        handleRailFolderClick={handleRailFolderClick}
-        setUnreadFilterPreservedId={setUnreadFilterPreservedId}
-        setEditingFolder={setEditingFolder}
-        setFolderModalOpen={setFolderModalOpen}
-        setThreadMenu={setThreadMenu}
-        setFolderMenu={setFolderMenu}
-        filterText={filterText}
-        setFilterText={setFilterText}
-        searchInputRef={sidebarSearchInputRef}
-        recalledDisplayMode={recalledDisplayMode}
-        onSelectSearchMessage={(hit) =>
-          void handleSelectSearchResult(hit, { preserveSearch: true })
-        }
-        setQuickSearchOpen={setQuickSearchOpen}
-        setFindUserInitialPhone={setFindUserInitialPhone}
-        setFindUserOpen={setFindUserOpen}
-        setJoinGroupInitialLink={setJoinGroupInitialLink}
-        setJoinGroupLinkOpen={setJoinGroupLinkOpen}
-        setCreateGroupOpen={setCreateGroupOpen}
-        setFriendRequestsOpen={setFriendRequestsOpen}
-        pendingFriendRequestsCount={pendingFriendRequestsCount}
-        syncing={syncing}
-        syncRemoteThreads={syncRemoteThreads}
-        handleLockHiddenChatsAgain={handleLockHiddenChatsAgain}
-        setHiddenListUnlocked={setHiddenListUnlocked}
-        setHiddenPinModal={setHiddenPinModal}
-        aiChatOpen={aiChatOpen}
-        contactsOpen={contactsOpen}
-        onToggleArchive={handleToggleArchive}
-        onBatchToggleArchive={handleBatchToggleArchive}
-        batchSelectSeed={threadBatchSelectSeed}
-        onBatchSelectModeChange={setThreadBatchSelectActive}
-        selectedId={selectedId}
-        outboxByThread={outboxByThread}
-        draftsByThread={draftsByThread}
-        labelsByThreadId={labelsByThreadId}
-        muteTickNow={muteTickNow}
-        threadRenderLimit={threadRenderLimit}
-        setThreadRenderLimit={setThreadRenderLimit}
-        sidebarMutualGroups={sidebarMutualGroups}
-        formatTypingForThread={formatTypingForThread}
-        handleRequestOpenHiddenThread={handleRequestOpenHiddenThread}
-        selectAndRevealThread={selectAndRevealThread}
-        setMobilePane={setMobilePane}
-        setProfileUid={setProfileUid}
-        phoneSyncStatus={phoneSyncStatus}
-        phoneRelinkProgress={phoneRelinkProgress}
-        phoneSyncSawActive={phoneSyncSawActive}
-        phoneSyncPillDismissedKey={phoneSyncPillDismissedKey}
-        setPhoneSyncPillDismissedKey={setPhoneSyncPillDismissedKey}
-        setPhoneSyncPostLoginBanner={setPhoneSyncPostLoginBanner}
-        setPhoneSyncModalOpen={setPhoneSyncModalOpen}
-        setPhoneSyncStatus={setPhoneSyncStatus}
-        birthdaySummary={birthdaySummary}
-        showBirthdayReminders={showBirthdayReminders}
-        onGreetBirthday={(th, mode) => {
-          selectAndRevealThread(th.id);
-          setAiComposeModalState({
-            view: mode === "card" ? "card" : "text",
-            action: "send",
-            preset: "birthday",
-            recipientName: th.title,
-            targetName: th.title || th.id,
-            targetThreadId: th.id,
-            accountUid: myProfile?.uid,
-          });
-        }}
-        onScheduleBirthday={(th, nextDate) => {
-          setScheduledInitialThreadId(th.id);
-          setScheduledInitialSendAtTs(getBirthdayScheduleTimestamp(nextDate, 8, 0));
-          setScheduledInitialPromptContext({ recipientName: th.title, preset: "birthday" });
-          setScheduledModalOpen(true);
-        }}
-        showError={showError}
+      <ConversationList
+        environment={environment} account={account} feedback={feedback} foldersState={foldersState}
+        lockState={lockState} inbox={inbox} sidebarState={sidebarState} outbox={outbox}
+        backupState={backupState} people={people} membership={membership} scheduleState={scheduleState}
+        editors={editors} layoutState={layoutState} viewport={viewport} preferences={preferences}
+        assistant={assistant} drafts={drafts} callState={callStateModel}
+        responsiveLayout={responsiveLayout} folderSelection={folderSelection} threadSync={threadSync}
+        openThread={openThread} openResult={openResult} threadFilters={threadFilters}
+        sidebarSearch={sidebarSearch} folderActions={folderActions} railActions={railActions}
+        archiveActions={archiveActions} hiddenChats={hiddenChats} contactAliases={contactAliases}
+        backgroundBanner={backgroundBanner} callSurfaces={callSurfaces}
       />
 
       <main
@@ -3578,1377 +2977,122 @@ export default function App({
         )}
       </main>
 
-      {miniAppSidePanelOpen && !miniAppFullMode && !aiChatOpen && (() => {
-        const panelNode = (
-          <Suspense fallback={null}>
-            <MiniAppSidePanel
-              open
-              fullMode={false}
-              isLocked={effectiveLocked}
-              theme={theme}
-              activeThread={
-                activeThread
-                  ? {
-                      threadId: activeThread.id,
-                      title: activeThread.title,
-                      kind: activeThread.kind,
-                    }
-                  : null
-              }
-              personalApps={miniApps}
-              groupActiveApps={activeGroupApprovedMiniApps}
-              session={activeMiniAppSession}
-              loading={miniAppSessionLoading}
-              error={miniAppSessionError}
-              permissions={activeMiniAppPermissions}
-              forwardedEvent={forwardedToMiniApp}
-              groupDbEvent={groupDbUpdateForMiniApp}
-              onSelectApp={(appId, opts) =>
-                void openMiniAppWithPermissionCheck({
-                  appId,
-                  mode: "side-panel",
-                  groupId: opts?.groupId ?? null,
-                })
-              }
-              onReloadSession={handleReloadMiniAppSession}
-              onToggleFullMode={() => setMiniAppFullMode(true)}
-              onOpenHub={() => {
-                setMiniAppFullMode(false);
-                setWebAppHubOpen(true);
-              }}
-              onClose={handleCloseMiniAppSidePanel}
-              onForwardedConsumed={handleForwardedMiniAppConsumed}
-              onSetPermission={handleSetMiniAppPermission}
-              onPermissionRequired={handleMiniAppPermissionRequired}
-              onRpcError={showError}
-            />
-          </Suspense>
-        );
-        if (layout.autoCompactDrawer) {
-          return (
-            <>
-              <div
-                className="fixed inset-0 z-30 bg-black/40"
-                onClick={handleCloseMiniAppSidePanel}
-              />
-              <div className="miniapp-compact-overlay teza-anim-slide-right fixed inset-y-0 right-0 z-40 flex w-[min(420px,100vw)] overflow-hidden shadow-2xl">
-                {panelNode}
-              </div>
-            </>
-          );
-        }
-        return panelNode;
-      })()}
+      <DockedMiniApp
+        environment={environment} feedback={feedback} lockState={lockState} inbox={inbox}
+        assistant={assistant} webWindows={webWindows} miniSessions={miniSessions}
+        responsiveLayout={responsiveLayout} miniDirectory={miniDirectory} launchMiniApp={launchMiniApp}
+        miniPanel={miniPanel}
+      />
 
-      <ChatInfoDrawer
-        drawerOpen={drawerOpen}
-        activeThread={activeThread}
-        aiChatOpen={aiChatOpen}
-        drawerWidth={drawerWidth}
-        setDrawerWidth={setDrawerWidth}
-        windowWidth={windowWidth}
-        layout={layout}
-        drawerDragCleanupRef={drawerDragCleanupRef}
-        setDrawerOpen={setDrawerOpen}
-        activeDrawerFrame={activeDrawerFrame}
-        setDrawerStack={setDrawerStack}
-        effectiveLocked={effectiveLocked}
-        getTezaPeerStatus={getTezaPeerStatus}
-        handleStartChatFromProfile={handleStartChatFromProfile}
-        handleOpenMutualGroup={handleOpenMutualGroup}
-        openLightboxForUrl={openLightboxForUrl}
-        openLightboxForVideo={openLightboxForVideo}
-        handleRelationshipChanged={handleRelationshipChanged}
-        handleSelfProfileUpdated={handleSelfProfileUpdated}
-        handleAliasUpdatedExternal={handleAliasUpdatedExternal}
-        onlineByUid={effectiveOnlineByUid}
-        presenceTickNow={presenceTickNow}
-        myProfile={myProfile}
-        aliasEditing={aliasEditing}
-        setAliasEditing={setAliasEditing}
-        aliasDraft={aliasDraft}
-        setAliasDraft={setAliasDraft}
-        aliasSaving={aliasSaving}
-        handleSaveAlias={handleSaveAlias}
-        drawerIdCopied={drawerIdCopied}
-        setDrawerIdCopied={setDrawerIdCopied}
-        drawerIdCopiedTimerRef={drawerIdCopiedTimerRef}
-        activeThreadDetails={displayActiveThreadDetails}
-        detailsLoading={detailsLoading}
-        drawerMuteOpen={drawerMuteOpen}
-        setDrawerMuteOpen={setDrawerMuteOpen}
-        handleToggleMute={handleToggleMute}
-        formatMuteUntil={formatMuteUntil}
-        handleTogglePin={handleTogglePin}
-        handleMarkRead={handleMarkRead}
-        handleMarkUnread={handleMarkUnread}
-        handleToggleArchive={handleToggleArchive}
-        drawerTtlSectionRef={drawerTtlSectionRef}
-        threadTtlSavingId={threadTtlSavingId}
-        handleSetThreadTtl={handleSetThreadTtl}
-        recalledDisplayMode={recalledDisplayMode}
-        recalledCountInActiveChat={recalledCountInActiveChat}
-        handleRecalledDisplayModeChange={handleRecalledDisplayModeChange}
-        activeThreadStorageUsage={activeThreadStorageUsage}
-        formatLocalBytes={formatLocalBytes}
-        threadCleanupOpen={threadCleanupOpen}
-        setThreadCleanupOpen={setThreadCleanupOpen}
-        threadCleanupKinds={threadCleanupKinds}
-        setThreadCleanupKinds={setThreadCleanupKinds}
-        threadCleanupDeleteMsgs={threadCleanupDeleteMsgs}
-        setThreadCleanupDeleteMsgs={setThreadCleanupDeleteMsgs}
-        threadCleanupIncludePinned={threadCleanupIncludePinned}
-        setThreadCleanupIncludePinned={setThreadCleanupIncludePinned}
-        threadCleanupBusy={threadCleanupBusy}
-        handleRunThreadCleanup={handleRunThreadCleanup}
-        setMediaHubInitialThreadId={setMediaHubInitialThreadId}
-        setMediaHubOpen={setMediaHubOpen}
-        setPhoneSyncModalOpen={setPhoneSyncModalOpen}
-        detailsTab={detailsTab}
-        setDetailsTab={setDetailsTab}
-        drawerMediaQuery={drawerMediaQuery}
-        setDrawerMediaQuery={setDrawerMediaQuery}
-        drawerSenderFilter={drawerSenderFilter}
-        setDrawerSenderFilter={setDrawerSenderFilter}
-        drawerSenderOptions={drawerSenderOptions}
-        drawerFileSubFilter={drawerFileSubFilter}
-        setDrawerFileSubFilter={setDrawerFileSubFilter}
-        drawerMediaItems={drawerMediaItems}
-        drawerFileItems={drawerFileItems}
-        drawerLinkItems={drawerLinkItems}
-        drawerLimits={drawerLimits}
-        setDrawerLimits={setDrawerLimits}
-        activeMediaStoreMediaEntry={activeMediaStoreMediaEntry}
-        activeMediaStoreFilesEntry={activeMediaStoreFilesEntry}
-        activeMediaStoreLinksEntry={activeMediaStoreLinksEntry}
-        currentMediaStoreEntry={currentMediaStoreEntry}
-        handleLoadMoreMediaStore={handleLoadMoreMediaStore}
-        refreshDrawerMedia={refreshDrawerMedia}
-        setDrawerContextMenu={setDrawerContextMenu}
-        jumpToActiveThreadMsg={jumpToActiveThreadMsg}
-        handleOpenExternalUrl={handleOpenExternalUrl}
-        handleSaveRemoteFile={handleSaveRemoteFile}
-        messages={messages}
-        boardRefreshTick={boardRefreshTick}
-        canManageActivePolls={canManageActivePolls}
-        setCreateReminderOpen={setCreateReminderOpen}
-        setCreatePollOpen={setCreatePollOpen}
-        pushDrawerProfile={pushDrawerProfile}
-        drawerMembersOpen={drawerMembersOpen}
-        setDrawerMembersOpen={setDrawerMembersOpen}
-        drawerMemberQuery={drawerMemberQuery}
-        setDrawerMemberQuery={setDrawerMemberQuery}
-        setAddMembersOpen={setAddMembersOpen}
-        deputyBusyUid={deputyBusyUid}
-        handleToggleGroupDeputy={handleToggleGroupDeputy}
-        kickTarget={kickTarget}
-        setKickTarget={setKickTarget}
-        kickBusy={kickBusy}
-        kickError={kickError}
-        setKickError={setKickError}
-        kickBlockRejoin={kickBlockRejoin}
-        setKickBlockRejoin={setKickBlockRejoin}
-        handleConfirmKickMember={handleConfirmKickMember}
-        drawerSettingsOpen={drawerSettingsOpen}
-        setDrawerSettingsOpen={setDrawerSettingsOpen}
-        handleRenameGroup={handleRenameGroup}
-        handleChangeGroupAvatar={handleChangeGroupAvatar}
-        handleUpdateGroupSettings={handleUpdateGroupSettings}
-        handleLoadPendingMembers={handleLoadPendingMembers}
-        handleReviewPendingMembers={handleReviewPendingMembers}
-        handleGetGroupLinkDetail={handleGetGroupLinkDetail}
-        handleEnableGroupLink={handleEnableGroupLink}
-        handleDisableGroupLink={handleDisableGroupLink}
-        groupAdminLabels={groupAdminLabels}
-        groupMiniAppOverview={groupMiniAppOverview}
-        groupMiniAppsLoading={groupMiniAppsLoading}
-        refreshGroupMiniApps={refreshGroupMiniApps}
-        openMiniAppWithPermissionCheck={openMiniAppWithPermissionCheck}
-        launchMiniAppSessionNow={launchMiniAppSessionNow}
-        handleSetGroupMiniAppDriver={handleSetGroupMiniAppDriver}
-        handleSubmitGroupMiniAppLocal={handleSubmitGroupMiniAppLocal}
-        handleInstallGroupBuiltinMiniApp={handleInstallGroupBuiltinMiniApp}
-        handleReviewGroupMiniApp={handleReviewGroupMiniApp}
-        handleRemoveGroupMiniApp={handleRemoveGroupMiniApp}
-        handleQuickBuildMiniAppWithAi={handleQuickBuildMiniAppWithAi}
-        handleForkMiniAppWithAi={handleForkMiniAppWithAi}
-        setMiniAppQuickBuilderCtx={setMiniAppQuickBuilderCtx}
-        handlePostHubChallengeToGroup={handlePostHubChallengeToGroup}
-        handleTransferGroupOwner={handleTransferGroupOwner}
-        handleDisperseGroup={handleDisperseGroup}
-        handleLoadGroupBlockedMembers={handleLoadGroupBlockedMembers}
-        handleUnblockGroupMember={handleUnblockGroupMember}
-        setDismissedPinBannerByThread={setDismissedPinBannerByThread}
-        handleOpenDeleteThreadDialog={handleOpenDeleteThreadDialog}
-        handleOpenLeaveGroupDialog={handleOpenLeaveGroupDialog}
-        showError={showError}
+      <ConversationDrawer
+        account={account} feedback={feedback} lockState={lockState} inbox={inbox}
+        sidebarState={sidebarState} viewer={viewer} details={details} backupState={backupState}
+        people={people} membership={membership} shareDialogs={shareDialogs} pins={pins}
+        layoutState={layoutState} preferences={preferences} assistant={assistant}
+        miniSessions={miniSessions} responsiveLayout={responsiveLayout} preferenceSync={preferenceSync}
+        tezaPeers={tezaPeers} groupDirectory={groupDirectory} directorySync={directorySync}
+        groupExit={groupExit} moderation={moderation} expiry={expiry} ownProfile={ownProfile}
+        visibleHistory={visibleHistory} launchMiniApp={launchMiniApp}
+        miniAppNavigation={miniAppNavigation} groupApps={groupApps} aiBuilder={aiBuilder}
+        miniAppTargets={miniAppTargets} archiveActions={archiveActions} threadActions={threadActions}
+        contactActions={contactActions} fileActions={fileActions} lightbox={lightbox} videoPip={videoPip}
+        directChat={directChat} storageCleanup={storageCleanup} mediaFilters={mediaFilters}
+        contactAliases={contactAliases} permissions={permissions} groupCreation={groupCreation}
+        groupAdministration={groupAdministration} groupSettings={groupSettings}
       />
         </>
       )}
 
-      <AppContextMenus
-        threadMenu={threadMenu}
-        threadMenuTop={threadMenuTop}
-        threadMenuRef={threadMenuRef}
-        threadMenuTtlExpanded={threadMenuTtlExpanded}
-        threadMenuFoldersExpanded={threadMenuFoldersExpanded}
-        threadTtlSavingId={threadTtlSavingId}
-        muteTickNow={muteTickNow}
-        customFolders={customFolders}
-        renderFolderIcon={renderFolderIcon}
-        formatMuteUntil={formatMuteUntil}
-        onCloseThreadMenu={() => setThreadMenu(null)}
-        onToggleThreadMenuTtlExpanded={() => setThreadMenuTtlExpanded((v) => !v)}
-        onToggleThreadMenuFoldersExpanded={() => setThreadMenuFoldersExpanded((v) => !v)}
-        onOpenChatPopout={handleOpenChatPopout}
-        onOpenEditAlias={(th) =>
-          setAliasModalTarget({
-            uid: th.id,
-            title: th.title,
-            alias: th.alias,
-            originalName: th.original_name,
-            avatar: th.avatar,
-          })
-        }
-        onTogglePin={handleTogglePin}
-        onMarkRead={handleMarkRead}
-        onMarkUnread={handleMarkUnread}
-        onToggleMute={handleToggleMute}
-        onToggleLowPriority={handleToggleLowPriority}
-        onRequestHideThread={handleRequestHideThread}
-        onToggleArchive={handleToggleArchive}
-        onStartThreadBatchSelect={(th) =>
-          setThreadBatchSelectSeed((prev) => ({
-            threadId: th.id,
-            seq: (prev?.seq ?? 0) + 1,
-          }))
-        }
-        onSetThreadTtl={handleSetThreadTtl}
-        onToggleThreadInFolder={handleToggleThreadInFolder}
-        onOpenManageFolders={() => {
-          setEditingFolder(null);
-          setFolderModalOpen(true);
-        }}
-        onOpenDeleteThreadDialog={handleOpenDeleteThreadDialog}
-        onOpenLeaveGroupDialog={handleOpenLeaveGroupDialog}
-        folderMenu={folderMenu}
-        folderMenuRef={folderMenuRef}
-        folderMenuConfirmDelete={folderMenuConfirmDelete}
-        onCloseFolderMenu={() => setFolderMenu(null)}
-        onMarkFolderRead={handleMarkFolderRead}
-        onEditFolder={(cf) => {
-          setEditingFolder(cf);
-          setFolderModalOpen(true);
-        }}
-        onSetFolderMenuConfirmDelete={setFolderMenuConfirmDelete}
-        onConfirmDeleteFolder={(fid) => {
-          void bridge.deleteChatFolder(fid).then((list) => {
-            setCustomFolders(list);
-            if (folder === `custom:${fid}`) setFolder("priority");
-          });
-        }}
-        drawerContextMenu={drawerContextMenu}
-        onCloseDrawerContextMenu={() => setDrawerContextMenu(null)}
-        onJumpToActiveThreadMsg={jumpToActiveThreadMsg}
-        onOpenExternalUrl={handleOpenExternalUrl}
-        onSaveRemoteFile={handleSaveRemoteFile}
-        onForwardSingleMessage={(msg) => setForwardMessages([msg])}
-        onEvictDrawerItemLocal={handleEvictDrawerItemLocal}
-        onDeleteDrawerItemForMe={async (msg) => {
-          await handleDeleteLocalMessage(msg);
-          await refreshActiveThreadStorageUsage(msg.thread_id);
-        }}
-        leaveGroupTarget={leaveGroupTarget}
-        leaveGroupSilent={leaveGroupSilent}
-        leaveGroupBusy={leaveGroupBusy}
-        leaveGroupError={leaveGroupError}
-        onSetLeaveGroupSilent={setLeaveGroupSilent}
-        onCloseLeaveGroupDialog={() => {
-          setLeaveGroupTarget(null);
-          setLeaveGroupError(null);
-        }}
-        onConfirmLeaveGroup={handleConfirmLeaveGroup}
-        deleteForEveryoneOpen={Boolean(deleteForEveryoneTarget)}
-        deleteForEveryoneBusy={deleteForEveryoneBusy}
-        onCloseDeleteForEveryone={() => setDeleteForEveryoneTarget(null)}
-        onConfirmDeleteForEveryone={handleConfirmDeleteForEveryone}
-        deleteThreadTarget={deleteThreadTarget}
-        deleteThreadBusy={deleteThreadBusy}
-        deleteThreadError={deleteThreadError}
-        onCloseDeleteThreadDialog={() => {
-          setDeleteThreadTarget(null);
-          setDeleteThreadError(null);
-        }}
-        onConfirmDeleteThreadHistory={handleConfirmDeleteThreadHistory}
+      <ContextMenus
+        foldersState={foldersState} sidebarState={sidebarState} details={details} people={people}
+        membership={membership} shareDialogs={shareDialogs} actionsState={actionsState}
+        groupExit={groupExit} moderation={moderation} expiry={expiry} popout={popout}
+        archiveActions={archiveActions} hiddenChats={hiddenChats} threadActions={threadActions}
+        fileActions={fileActions} videoPip={videoPip} messageActions={messageActions}
+        storageCleanup={storageCleanup}
       />
 
       {utilityModals}
 
-      {quickSearchOpen && (
-        <Suspense fallback={null}>
-          <QuickSearchModal
-            open={quickSearchOpen}
-            isLocked={effectiveLocked}
-            threads={threads}
-            recalledDisplayMode={recalledDisplayMode}
-            onClose={() => setQuickSearchOpen(false)}
-            onSelectMessage={(hit) => void handleSelectSearchResult(hit)}
-            onSelectThread={(threadId) => openThreadById(threadId)}
-            onRequestUnlockHiddenThread={handleRequestOpenHiddenThread}
-            onFindPhone={(phone) => {
-              setFindUserInitialPhone(phone);
-              setFindUserOpen(true);
-            }}
-          />
-        </Suspense>
-      )}
-
-      {activeThread && activeThread.kind === "group" && addMembersOpen && (
-        <Suspense fallback={null}>
-          <AddGroupMembersModal
-            open={addMembersOpen}
-            isLocked={effectiveLocked}
-            threadId={activeThread.id}
-            groupTitle={activeThread.title}
-            threads={nonHiddenThreads}
-            existingMemberIds={(activeThreadDetails?.members ?? activeMentionMembers).map((m) => m.id)}
-            onClose={() => setAddMembersOpen(false)}
-            onAdded={(res) => {
-              if (res.added.length > 0) {
-                setDetailsRefreshTick((n) => n + 1);
-              }
-            }}
-          />
-        </Suspense>
-      )}
-
-      {activeThread && createReminderOpen && (
-        <Suspense fallback={null}>
-          <CreateReminderModal
-            open={createReminderOpen}
-            isLocked={effectiveLocked}
-            threadTitle={activeThread.title}
-            onClose={() => setCreateReminderOpen(false)}
-            onSubmit={async (title, startTimeMs, repeat) => {
-              const msg = await bridge.createReminder(
-                activeThread.id,
-                title,
-                startTimeMs,
-                repeat,
-              );
-              setMessages((prev) => upsertMsg(prev, msg));
-              setThreads((prev) => bumpThreadList(prev, msg, false));
-              setBoardRefreshTick((n) => n + 1);
-              snapScrollToBottom();
-            }}
-          />
-        </Suspense>
-      )}
-
-      {joinGroupLinkOpen && (
-        <Suspense fallback={null}>
-          <JoinGroupByLinkModal
-            open={joinGroupLinkOpen}
-            initialLink={joinGroupInitialLink}
-            isLocked={effectiveLocked}
-            onClose={() => setJoinGroupLinkOpen(false)}
-            onJoined={() => {
-              void refreshThreadsSilently();
-            }}
-            onOpenGroup={(gid) => {
-              setContactsOpen(false);
-              openThreadById(gid);
-            }}
-          />
-        </Suspense>
-      )}
-
-      {activeThread && sendContactCardOpen && (
-        <Suspense fallback={null}>
-          <SendContactCardModal
-            open={sendContactCardOpen}
-            isLocked={effectiveLocked}
-            threadTitle={activeThread.title}
-            candidates={orderedContacts}
-            onClose={() => setSendContactCardOpen(false)}
-            onSubmit={async (contact, phoneNumber) => {
-              const msg = await bridge.sendContactCard(activeThread.id, {
-                userId: contact.userId,
-                displayName: contact.displayName,
-                avatar: contact.avatar,
-                phoneNumber,
-              });
-              setMessages((prev) => upsertMsg(prev, msg));
-              setThreads((prev) => bumpThreadList(prev, msg, false));
-              snapScrollToBottom();
-            }}
-          />
-        </Suspense>
-      )}
-
-      {activeThread && sendBankAccountOpen && (
-        <Suspense fallback={null}>
-          <SendBankAccountModal
-            open={sendBankAccountOpen}
-            threadTitle={activeThread.title}
-            onClose={() => setSendBankAccountOpen(false)}
-            onSendQrCard={async (file, caption) => {
-              const att: PendingAttachment = {
-                kind: "raw",
-                file,
-                fileName: file.name,
-                sizeBytes: file.size,
-                isImage: true,
-                previewUrl: null,
-                skipNormalize: true,
-              };
-              const sent = await handleSendAttachment(att, caption);
-              if (sent === false) {
-                throw new Error(t("bankSendFailed"));
-              }
-            }}
-            onSendText={async (text) => {
-              const sent = await handleSendText(text);
-              if (sent === false) {
-                throw new Error(t("bankSendFailed"));
-              }
-            }}
-          />
-        </Suspense>
-      )}
-
-      {activeMemeStudio && (
-        <Suspense fallback={null}>
-          <MemeStudioModal
-            source={activeMemeStudio.source}
-            destination={activeMemeStudio.destination}
-            canAttach={!isGroupSendLocked}
-            aiConfig={memeAiConfig}
-            relayEnabled={Boolean(relayCfg?.enabled)}
-            onOpenAiSettings={() => {
-              closeMemeStudio();
-              setSettingsInitialTab("ai");
-              setSettingsOpen(true);
-            }}
-            onClose={() => {
-              if (memeStudioRef.current === activeMemeStudio) closeMemeStudio();
-            }}
-            onAttach={async (file, signal) => {
-              await validateMemeStudio(activeMemeStudio);
-              signal.throwIfAborted();
-              if (!isCurrentMemeStudio(activeMemeStudio) || groupSendLockedRef.current) {
-                throw new DOMException("", "AbortError");
-              }
-              const att = createMemeAttachment(file, activeMemeStudio.target);
-              if (!addPendingAttachments([att])) throw new Error(t("composerAttachmentsMaxLimit", { max: MAX_STAGED_ATTACHMENTS }));
-              closeMemeStudio();
-              setReplyFocusSeq((n) => n + 1);
-            }}
-          />
-        </Suspense>
-      )}
-
-      {aiComposeModalState && authed && aiComposeModalState.accountUid === myProfile?.uid && (
-        <Suspense fallback={null}>
-          <AiComposeModal
-            key={aiComposeModalState.targetThreadId}
-            initialView={aiComposeModalState.view}
-            initialPreset={aiComposeModalState.preset}
-            initialRecipientName={aiComposeModalState.recipientName}
-            action={aiComposeModalState.action}
-            destination={aiComposeModalState.targetName}
-            isLocked={effectiveLocked || aiTranslateSetupOpen || translateModalOpen || settingsOpen}
-            onClose={() => setAiComposeModalState(null)}
-            onOpenAiSetup={() => {
-              setAiComposeModalState(null);
-              setSettingsInitialTab("ai");
-              setSettingsOpen(true);
-            }}
-            onApply={async (res) => {
-              const { action, accountUid, targetThreadId, apply } = aiComposeModalState;
-              if (!targetThreadId || effectiveLockedRef.current || !authedRef.current || myProfileRef.current?.uid !== accountUid) {
-                throw new Error(t("sendErrorFallback"));
-              }
-              if (action === "draft") {
-                if (!apply || selectedIdRef.current !== targetThreadId) {
-                  throw new Error(lang === "en" ? "The chat has changed. Your draft was not replaced." : lang === "ko" ? "채팅이 변경되어 초안을 바꾸지 않았습니다." : "Hội thoại đã thay đổi. Bản nháp chưa bị thay thế.");
-                }
-                apply(res.text, res.text_styles);
-                return;
-              }
-              const sent = await sendTextInternal(targetThreadId, res.text, null, undefined, 0, res.text_styles);
-              if (!sent) throw new Error(t("sendErrorFallback"));
-            }}
-            onSubmitFile={async (file, caption) => {
-              const { targetThreadId, accountUid } = aiComposeModalState;
-              if (!targetThreadId || effectiveLockedRef.current || !authedRef.current || myProfileRef.current?.uid !== accountUid) {
-                throw new Error(t("sendErrorFallback"));
-              }
-              const att: PendingAttachment = {
-                kind: "raw",
-                file,
-                fileName: file.name,
-                sizeBytes: file.size,
-                isImage: true,
-                previewUrl: null,
-                skipNormalize: true,
-              };
-              const sent = await handleSendAttachment(att, caption, { threadId: targetThreadId });
-              if (sent === false) {
-                throw new Error(t("sendFailedPrefix"));
-              }
-            }}
-          />
-        </Suspense>
-      )}
-
-      {lanShareModalOpen && (
-        <Suspense fallback={null}>
-          <LanShareModal
-            open={lanShareModalOpen}
-            initialMode={lanShareInitialMode}
-            initialPaths={lanShareInitialPaths}
-            activeThreadTitle={activeThread?.title ?? null}
-            activeThreadKind={activeThread?.kind ?? null}
-            peerOnSameLan={activeThreadHasLanPeer}
-            onClose={() => {
-              setLanShareModalOpen(false);
-              setLanShareInitialPaths([]);
-            }}
-            onSendChatMessage={
-              activeThread && !effectiveLocked
-                ? async (text) => {
-                    const sent = await handleSendText(text);
-                    if (sent === false) {
-                      throw new Error(t("sendFailedPrefix"));
-                    }
-                  }
-                : undefined
-            }
-            onOpenExternalUrl={handleOpenExternalUrl}
-          />
-        </Suspense>
-      )}
-
-      {quickVietQrTransfer && (
-        <Suspense fallback={null}>
-          <QuickVietQrModal
-            transfer={quickVietQrTransfer}
-            isLocked={effectiveLocked}
-            onClose={() => setQuickVietQrTransfer(null)}
-          />
-        </Suspense>
-      )}
-
-      {activeThread && activeThread.kind === "group" && createPollOpen && (
-        <Suspense fallback={null}>
-          <CreatePollModal
-            open={createPollOpen}
-            isLocked={effectiveLocked}
-            groupTitle={activeThread.title}
-            onClose={() => setCreatePollOpen(false)}
-            onSubmit={async (payload) => {
-              const msg = await bridge.createPoll(
-                activeThread.id,
-                payload.question,
-                payload.options,
-                payload.expiredTimeMs,
-                payload.allowMulti,
-                payload.allowAddOption,
-                payload.isAnonymous,
-              );
-              setMessages((prev) => upsertMsg(prev, msg));
-              setThreads((prev) => bumpThreadList(prev, msg, false));
-              snapScrollToBottom();
-            }}
-          />
-        </Suspense>
-      )}
-
-      {(forwardMessages.length > 0 || forwardCaptureAttachment !== null) && (
-        <Suspense fallback={null}>
-          <ForwardModal
-            messages={forwardMessages}
-            captureAttachment={forwardCaptureAttachment}
-            threads={nonHiddenThreads}
-            isLocked={effectiveLocked}
-            onClose={() => {
-              setForwardMessages([]);
-              setForwardCaptureAttachment(null);
-            }}
-            onSendAttachmentTo={async (targetThreadIds, attachment, caption) => {
-              try {
-                let sentCount = 0;
-                let lastErr: unknown = null;
-                for (const targetThreadId of targetThreadIds) {
-                  try {
-                    const sent = await handleSendAttachmentRef.current(attachment, caption, {
-                      threadId: targetThreadId,
-                    });
-                    if (sent) {
-                      sentCount += 1;
-                    }
-                  } catch (err) {
-                    lastErr = err;
-                  }
-                }
-                if (sentCount === 0) {
-                  throw lastErr ?? new Error("Gửi ảnh chụp màn hình thất bại");
-                }
-                showSocialNotice(
-                  tRef.current("forwardSuccessToast", { count: sentCount }),
-                  "success",
-                );
-                if (lastErr && sentCount < targetThreadIds.length) {
-                  showError(lastErr);
-                }
-                return true;
-              } catch (err) {
-                showError(err);
-                return false;
-              }
-            }}
-            onForwardTo={async (targetThreadIds, msgs) => {
-              try {
-                let forwardedCount = 0;
-                const succeededTargets = new Set<string>();
-                let refreshedActive = false;
-                let lastForwardErr: unknown = null;
-                if (targetThreadIds.length > 1) {
-                  for (const msg of msgs) {
-                    if (msg.is_recalled) continue;
-                    const srcTid = msg.thread_id || selectedIdRef.current || selectedId || "";
-                    const batchSucceededTids = new Set<string>();
-                    try {
-                      const batchSent = await bridge.forwardMessageBatch(
-                        srcTid,
-                        msg.msg_id,
-                        targetThreadIds,
-                      );
-                      for (const sent of batchSent) {
-                        batchSucceededTids.add(sent.thread_id);
-                        succeededTargets.add(sent.thread_id);
-                        forwardedCount += 1;
-                        setThreads((prev) => bumpThreadList(prev, sent, false));
-                        if (sent.thread_id === selectedIdRef.current) {
-                          setMessages((prev) => upsertMsg(prev, sent));
-                          refreshedActive = true;
-                        }
-                      }
-                    } catch (err) {
-                      lastForwardErr = err;
-                    }
-                    const missingTargets = targetThreadIds.filter(
-                      (tid) => !batchSucceededTids.has(tid),
-                    );
-                    for (const targetThreadId of missingTargets) {
-                      try {
-                        const sent = await bridge.forwardMessage(srcTid, msg.msg_id, targetThreadId, {
-                          text: msg.text,
-                          msgType: msg.msg_type,
-                          attachmentUrl: msg.attachment_url,
-                          attachmentName: msg.attachment_name,
-                        });
-                        succeededTargets.add(targetThreadId);
-                        forwardedCount += 1;
-                        setThreads((prev) => bumpThreadList(prev, sent, false));
-                        if (targetThreadId === selectedIdRef.current) {
-                          setMessages((prev) => upsertMsg(prev, sent));
-                          refreshedActive = true;
-                        }
-                      } catch (err) {
-                        lastForwardErr = err;
-                      }
-                    }
-                  }
-                } else {
-                  for (const targetThreadId of targetThreadIds) {
-                    let forwardedAnyForTarget = false;
-                    for (const msg of msgs) {
-                      if (msg.is_recalled) continue;
-                      const sent = await bridge.forwardMessage(
-                        msg.thread_id || selectedIdRef.current || selectedId || "",
-                        msg.msg_id,
-                        targetThreadId,
-                        {
-                          text: msg.text,
-                          msgType: msg.msg_type,
-                          attachmentUrl: msg.attachment_url,
-                          attachmentName: msg.attachment_name,
-                        },
-                      );
-                      forwardedAnyForTarget = true;
-                      succeededTargets.add(targetThreadId);
-                      forwardedCount += 1;
-                      setThreads((prev) => bumpThreadList(prev, sent, false));
-                      if (targetThreadId === selectedIdRef.current) {
-                        setMessages((prev) => upsertMsg(prev, sent));
-                      }
-                    }
-                    if (forwardedAnyForTarget && targetThreadId === selectedIdRef.current) {
-                      refreshedActive = true;
-                    }
-                  }
-                }
-                if (forwardedCount === 0) {
-                  throw lastForwardErr ?? new Error("Chuyển tiếp tin nhắn thất bại");
-                }
-                if (refreshedActive) {
-                  setDetailsRefreshTick((n) => n + 1);
-                  setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
-                }
-                setSelectMode(false);
-                setSelectedMsgIds(new Set());
-                showSocialNotice(
-                  tRef.current("forwardSuccessToast", {
-                    count: Math.max(1, succeededTargets.size),
-                  }),
-                  "success",
-                );
-                if (lastForwardErr && succeededTargets.size < targetThreadIds.length) {
-                  showError(lastForwardErr);
-                }
-                return true;
-              } catch (err) {
-                showError(err);
-                return false;
-              }
-            }}
-          />
-        </Suspense>
-      )}
-
-      {quickMessagesModalOpen && (
-        <Suspense fallback={null}>
-          <QuickMessagesModal
-            open={quickMessagesModalOpen}
-            isLocked={effectiveLocked}
-            items={quickMessages}
-            loading={quickMessagesLoading}
-            onRefresh={refreshQuickMessages}
-            onItemsChange={setQuickMessages}
-            onSelectInsert={activeThread ? handleInsertQuickMessageFromModal : undefined}
-            onClose={() => setQuickMessagesModalOpen(false)}
-          />
-        </Suspense>
-      )}
-
-      {stickerStoreOpen && !effectiveLocked && (
-        <Suspense fallback={null}>
-          <StickerStoreModal
-            open={stickerStoreOpen}
-            initialCateId={stickerStoreInitialCateId}
-            onClose={() => {
-              setStickerStoreOpen(false);
-              setStickerStoreInitialCateId(null);
-            }}
-            onSendSticker={
-              activeThread ? (sticker) => void handleSendSticker(sticker) : undefined
-            }
-            onShowNotice={showSocialNotice}
-            onError={showError}
-          />
-        </Suspense>
-      )}
-
-      {profileUid && (
-        <Suspense fallback={null}>
-          <UserProfileModal
-            userId={profileUid}
-            isLocked={effectiveLocked}
-            initialProfile={profileInitial}
-            tezaStatus={getTezaPeerStatus(profileUid)}
-            onClose={() => {
-              setProfileUid(null);
-              setProfileInitial(null);
-            }}
-            onOpenImage={openLightboxForUrl}
-            onOpenGroup={handleOpenMutualGroup}
-            onStartChat={handleStartChatFromProfile}
-            onRelationshipChanged={handleRelationshipChanged}
-            onProfileUpdated={handleSelfProfileUpdated}
-            onAliasUpdated={handleAliasUpdatedExternal}
-          />
-        </Suspense>
-      )}
-
-      <EditAliasModal
-        target={aliasModalTarget}
-        busy={aliasSaving}
-        onClose={() => setAliasModalTarget(null)}
-        onSave={handleSaveAliasForUid}
+      <GroupDialogs
+        lockState={lockState} inbox={inbox} sidebarState={sidebarState} details={details} people={people}
+        membership={membership} shareDialogs={shareDialogs} preferences={preferences}
+        scrollControls={scrollControls} threadSync={threadSync} openThread={openThread}
+        openResult={openResult} threadFilters={threadFilters} hiddenChats={hiddenChats}
+        storageCleanup={storageCleanup} permissions={permissions}
       />
 
-      <EditGroupNameModal
-        target={groupRenameModalTarget}
-        busy={groupRenameModalSaving}
-        onClose={() => setGroupRenameModalTarget(null)}
-        onSave={handleSaveGroupNameModal}
+      <SharingDialogs
+        environment={environment} lockState={lockState} inbox={inbox} replies={replies}
+        membership={membership} shareDialogs={shareDialogs} editors={editors} preferences={preferences}
+        relayState={relayState} alerts={alerts} scrollControls={scrollControls}
+        contactActions={contactActions} sendText={sendText} permissions={permissions}
+        memeActions={memeActions} attachmentDelivery={attachmentDelivery}
       />
 
-      {mediaHubOpen && (
-        <Suspense fallback={null}>
-          <MediaHubModal
-            open={mediaHubOpen}
-            isLocked={effectiveLocked}
-            initialThreadId={mediaHubInitialThreadId}
-            threads={threads}
-            onClose={() => setMediaHubOpen(false)}
-            onJumpToMessage={(tid, mid, hint) => {
-              setContactsOpen(false);
-              handleJumpToPipMessage(tid, mid, hint);
-            }}
-            onOpenLightbox={(item: MediaHubItemDto, allVisual: MediaHubItemDto[]) => {
-              const gallery: LightboxItem[] = allVisual
-                .filter((it) => Boolean(it.attachment_url))
-                .map((it): LightboxItem & { thumbUrl?: string } => ({
-                  url: normalizeMediaRequestUrl(it.attachment_url) || it.attachment_url || "",
-                  title: it.attachment_name || it.thread_title || "Media",
-                  kind: it.category === "video" ? "video" : "image",
-                  threadId: it.thread_id,
-                  msgId: it.msg_id,
-                  thumbUrl: normalizeMediaRequestUrl(it.thumb_url) || it.thumb_url || undefined,
-                }));
-              const idx = gallery.findIndex(
-                (g) => g.msgId === item.msg_id && g.threadId === item.thread_id,
-              );
-              if (idx >= 0) {
-                openMediaLightbox(gallery, idx);
-              } else if (item.attachment_url) {
-                const singleItem: LightboxItem & { thumbUrl?: string } = {
-                  url: normalizeMediaRequestUrl(item.attachment_url) || item.attachment_url,
-                  title: item.attachment_name || item.thread_title || "Media",
-                  kind: item.category === "video" ? "video" : "image",
-                  threadId: item.thread_id,
-                  msgId: item.msg_id,
-                  thumbUrl: normalizeMediaRequestUrl(item.thumb_url) || item.thumb_url || undefined,
-                };
-                openMediaLightbox([singleItem], 0);
-              }
-            }}
-            onSaveFile={(url, fileName, ref) => handleSaveRemoteFile(url, fileName, ref)}
-            onOpenExternalUrl={(url) => handleOpenExternalUrl(url)}
-            onNotify={(msg) => showSocialNotice(msg, "info")}
-            onStorageChanged={() => {
-              for (const m of messagesRef.current) {
-                invalidateCachedMediaUrl(m.attachment_url);
-                invalidateCachedMediaUrl(m.thumb_url);
-              }
-              if (threadDetails) {
-                for (const it of [
-                  ...threadDetails.media_items,
-                  ...threadDetails.file_items,
-                  ...threadDetails.link_items,
-                ]) {
-                  invalidateCachedMediaUrl(it.attachment_url);
-                  invalidateCachedMediaUrl(it.thumb_url);
-                }
-              }
-              visitDrawerUrls(invalidateCachedMediaUrl);
-              if (activeThread?.id) void refreshActiveThreadStorageUsage(activeThread.id);
-            }}
-          />
-        </Suspense>
-      )}
+      <CreationDialogs
+        environment={environment} account={account} lockState={lockState} inbox={inbox}
+        shareDialogs={shareDialogs} editors={editors} preferences={preferences}
+        languageTools={languageTools} scrollControls={scrollControls} sendText={sendText}
+        fileActions={fileActions} permissions={permissions} attachmentDelivery={attachmentDelivery}
+      />
 
-      {phoneSyncModalOpen && (
-        <Suspense fallback={null}>
-          <PhoneSyncModal
-            open={phoneSyncModalOpen}
-            isLocked={effectiveLocked}
-            connStatus={connStatus}
-            postLoginPrompt={phoneSyncPostLoginBanner}
-            initialSyncStatus={phoneSyncStatus}
-            initialRelinkProgress={phoneRelinkProgress}
-            onClose={() => {
-              setPhoneSyncModalOpen(false);
-              setPhoneSyncPostLoginBanner(false);
-            }}
-            onStorageStatsChanged={() => {
-              if (activeThread?.id) void refreshActiveThreadStorageUsage(activeThread.id);
-            }}
-          />
-        </Suspense>
-      )}
+      <ForwardingDialog
+        environment={environment} feedback={feedback} lockState={lockState} inbox={inbox}
+        transfers={transfers} details={details} shareDialogs={shareDialogs} actionsState={actionsState}
+        viewport={viewport} alerts={alerts} threadFilters={threadFilters}
+      />
 
-      {lightboxState && (
-        <Suspense fallback={null}>
-          <MediaLightbox
-            items={lightboxState.items}
-            activeIndex={lightboxState.index}
-            isLocked={effectiveLocked}
-            onIndexChange={(idx) =>
-              setLightboxState((prev) => (prev ? { ...prev, index: idx } : null))
-            }
-            onClose={() => setLightboxState(null)}
-            onNotify={showError}
-            onOpenAiSetup={() => {
-              setLightboxState(null);
-              setSettingsInitialTab("ai");
-              setSettingsOpen(true);
-            }}
-            onJumpToMessage={(item) => {
-              if (!item.msgId) return;
-              setMediaHubOpen(false);
-              setContactsOpen(false);
-              handleJumpToPipMessage(item.threadId || selectedIdRef.current || "", item.msgId, {
-                attachmentUrl: item.url || null,
-                thumbUrl: item.thumbUrl ?? null,
-              });
-            }}
-            onOpenVideoPip={(item, currentTime, autoPlay) =>
-              handleOpenMediaVideoPip({
-                url: item.url,
-                title: item.title,
-                threadId: item.threadId,
-                msgId: item.msgId,
-                initialTime: currentTime,
-                autoPlay,
-              })
-            }
-          />
-        </Suspense>
-      )}
+      <ProfileDialogs
+        feedback={feedback} lockState={lockState} inbox={inbox} people={people} shortcuts={shortcuts}
+        tezaPeers={tezaPeers} alerts={alerts} directorySync={directorySync}
+        quickMessages={quickMessagesModel} ownProfile={ownProfile} quickInsert={quickInsert}
+        lightbox={lightbox} directChat={directChat} stickers={stickers} contactAliases={contactAliases}
+        groupCreation={groupCreation} groupAdministration={groupAdministration}
+      />
 
-      {floatingMediaVideo && (
-        <Suspense fallback={null}>
-          <MediaVideoPip
-            video={floatingMediaVideo}
-            isLocked={effectiveLocked}
-            onClose={() => setFloatingMediaVideo(null)}
-            onExpandToLightbox={(video, currentTime) => {
-              setFloatingMediaVideo(null);
-              openLightboxForVideo(video.url, video.title, {
-                threadId: video.threadId,
-                msgId: video.msgId,
-                initialTime: currentTime,
-              });
-            }}
-            onJumpToMessage={handleJumpToPipMessage}
-          />
-        </Suspense>
-      )}
+      <StorageDialogs
+        account={account} lockState={lockState} inbox={inbox} viewer={viewer} details={details}
+        backupState={backupState} people={people} alerts={alerts} fileActions={fileActions}
+        lightbox={lightbox} videoPip={videoPip} storageCleanup={storageCleanup}
+      />
 
-      {screenshotEditor && (
-        <Suspense fallback={null}>
-          <ScreenshotEditorModal
-            open
-            isLocked={effectiveLocked}
-            sourceUrl={screenshotEditor.sourceUrl}
-            initialMode={screenshotEditor.initialMode}
-            monitors={screenshotEditor.monitors}
-            activeMonitorIndex={screenshotEditor.activeMonitorIndex}
-            hideWindowOnCapture={hideWindowOnCapture}
-            capturing={capturingScreen}
-            canRecapture={screenshotEditor.canRecapture}
-            onToggleHideWindow={(val) => {
-              setHideWindowOnCapture(val);
-              try {
-                localStorage.setItem("teza.screenshotHideWindow", val ? "1" : "0");
-              } catch {
-              }
-            }}
-            onRecapture={(opts) => {
-              void handleCaptureScreen({
-                monitorIndex: opts.monitorIndex,
-                captureAll: opts.captureAll,
-              });
-            }}
-            onRecaptureRegion={() => {
-              void handleCaptureScreenRegion({ hideWindow: hideWindowOnCapture });
-            }}
-            onClose={closeScreenshotEditor}
-            onAttach={(att, cap) => {
-              const editId = screenshotEditor.editingAttachmentId;
-              const isEditingExisting =
-                screenshotEditor.initialMode === "annotate" && !screenshotEditor.canRecapture;
-              const withId: PendingAttachment = {
-                ...att,
-                id:
-                  isEditingExisting && editId
-                    ? editId
-                    : att.id ?? `raw-${Date.now()}-${++outboxSeqRef.current}`,
-              };
-              if (isEditingExisting) {
-                const cur = pendingAttachmentsRef.current;
-                const matchIdx = editId ? cur.findIndex((item) => item.id === editId) : -1;
-                if (matchIdx >= 0) {
-                  replacePendingAttachments(cur.map((item, i) => (i === matchIdx ? withId : item)));
-                } else if (!editId) {
-                  replacePendingAttachments([...cur.filter((item) => item.memeTarget), withId]);
-                } else {
-                  const added = addPendingAttachments([withId]);
-                  if (!added) return false;
-                }
-              } else {
-                const added = addPendingAttachments([withId]);
-                if (!added) return false;
-              }
-              const draftKey =
-                selectedId && activeThreadRootIdRef.current
-                  ? `${selectedId}:thread:${activeThreadRootIdRef.current}`
-                  : selectedId;
-              if (draftKey && cap.trim()) {
-                const existing = draftsSnapshotRef.current[draftKey] ?? "";
-                const nextDraft = existing.trim() ? `${existing}\n${cap}` : cap;
-                setDraftForThread(draftKey, nextDraft);
-              }
-              return true;
-            }}
-            onSend={async (att, cap) => {
-              const sent = await handleSendAttachment(att, cap, {
-                rootMsgId: activeThreadRootIdRef.current ?? undefined,
-              });
-              const isEditingExisting =
-                screenshotEditor.initialMode === "annotate" && !screenshotEditor.canRecapture;
-              if (sent && isEditingExisting) {
-                const editId = screenshotEditor.editingAttachmentId;
-                if (editId) {
-                  const idx = pendingAttachmentsRef.current.findIndex((item) => item.id === editId);
-                  if (idx >= 0) {
-                    removePendingAttachment(idx);
-                  }
-                } else {
-                  replacePendingAttachments(pendingAttachmentsRef.current.filter((item) => item.memeTarget));
-                }
-              }
-              return sent;
-            }}
-            onError={showError}
-          />
-        </Suspense>
-      )}
+      <ViewerDialogs
+        feedback={feedback} lockState={lockState} inbox={inbox} viewer={viewer} people={people}
+        preferences={preferences} lightbox={lightbox} videoPip={videoPip}
+      />
 
-      {!effectiveLocked && (activeDownloads.length > 0 || completedDownload !== null) && (
-        <Suspense fallback={null}>
-          <DownloadOverlay
-            isLocked={effectiveLocked}
-            activeDownloads={activeDownloads}
-            completedDownload={completedDownload}
-            onDismissCompleted={() => setCompletedDownload(null)}
-            onOpenFile={(path) => bridge.openSavedFile(path)}
-            onRevealFile={(path) => bridge.revealSavedFile(path)}
-            onError={showError}
-          />
-        </Suspense>
-      )}
+      <CaptureDialogs
+        feedback={feedback} lockState={lockState} inbox={inbox} replies={replies} transfers={transfers}
+        outbox={outbox} captureState={captureState} drafts={drafts} staging={staging}
+        editDraft={editDraft} alerts={alerts} attachmentDelivery={attachmentDelivery}
+        gifDelivery={gifDelivery} screenshotActions={screenshotActions}
+      />
 
-      {hasActiveVideoCall && callState.active && (
-        <Suspense fallback={null}>
-          <VideoCallOverlay
-            active={callState.active}
-            telemetry={callTelemetry}
-            devices={callDevices}
-            devicesLoading={callDevicesLoading}
-            cameraDevices={cameraDevices}
-            selectedCameraId={selectedCameraId}
-            localStream={localVideoStream}
-            localCameraStatus={localCameraStatus}
-            localCameraError={localCameraError}
-            hasRemoteVideoFrame={hasRemoteVideoFrame}
-            remoteVideoDims={remoteVideoDims}
-            busy={callActionBusy}
-            muteBusy={callMuteBusy}
-            cameraBusy={callCameraBusy}
-            hangupBusy={callHangupBusy}
-            recordingActive={callRecordingActive}
-            recordingBusy={callRecordingBusy}
-            onToggleRecording={() => void handleToggleCallRecording()}
-            captionsActive={callCaptionState.active}
-            captionsBusy={callCaptionBusy}
-            latestCaptions={latestVideoCaptions}
-            onToggleCaptions={() => void handleToggleCallCaptions()}
-            onOpenCaptionsPanel={() => setCallCaptionsPanelOpen(true)}
-            minimized={videoOverlayMode === "minimized"}
-            viewMode={videoOverlayMode === "minimized" ? "floating" : videoOverlayMode}
-            onViewModeChange={(mode) => setVideoOverlayMode(mode)}
-            onCollapseToBar={() => setVideoOverlayMode("minimized")}
-            onSystemPipChange={setVideoSystemPipActive}
-            onRemoteCanvasChange={handleRemoteCanvasChange}
-            onToggleMute={(nextMuted) => void handleToggleCallMute(nextMuted)}
-            onToggleCamera={(nextEnabled) => void handleToggleCallCamera(nextEnabled)}
-            onReconnectAudio={() => void handleReconnectCallAudio()}
-            onHangup={() => void handleHangupCall()}
-            onMinimize={() => setVideoOverlayMode("floating")}
-            onSelectThread={(partnerId) => openThreadById(partnerId)}
-            onRefreshDevices={refreshCallDevices}
-            onRefreshCameras={refreshCameraDevices}
-            onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
-            onSelectCamera={handleSelectCameraDevice}
-          />
-        </Suspense>
-      )}
+      <CallOverlays
+        lockState={lockState} callState={callStateModel} devices={devices} incoming={incoming}
+        videoPipeline={videoPipeline} callActions={callActions} callLifecycle={callLifecycle}
+        openThread={openThread}
+      />
 
-      {callCaptionsPanelOpen && !isLocked && (
-        <Suspense fallback={null}>
-          <CallCaptionsOverlay
-            open={callCaptionsPanelOpen}
-            isCallConnected={Boolean(callState.active && callState.active.phase === "connected")}
-            partnerName={
-              callState.active?.partner_name ||
-              callCaptionPartnerName ||
-              callState.active?.partner_id ||
-              ""
-            }
-            captionState={callCaptionState}
-            captionBusy={callCaptionBusy}
-            lines={callCaptionLines}
-            livePartials={callCaptionPartials}
-            errorMsg={callCaptionError}
-            onToggleActive={() => void handleToggleCallCaptions()}
-            onUpdateConfig={handleUpdateCallCaptionConfig}
-            onClearLines={() => {
-              setCallCaptionLines([]);
-              setCallCaptionPartials({});
-            }}
-            onClose={() => setCallCaptionsPanelOpen(false)}
-            onRetryAfterDownload={() => handleStartCallCaptions()}
-          />
-        </Suspense>
-      )}
-
-      {incomingCallModalOpen && callState.active && (
-        <Suspense fallback={null}>
-          <IncomingCallModal
-            mode="modal"
-            active={callState.active}
-            devices={callDevices}
-            devicesLoading={callDevicesLoading}
-            busy={callActionBusy}
-            ringMuted={!incomingRingtoneActive}
-            onAnswer={(cid) => void handleAnswerCall(cid)}
-            onDecline={(cid) => void handleDeclineCall(cid)}
-            onMinimize={handleMinimizeIncomingCall}
-            onExpand={handleExpandIncomingCall}
-            onHideBar={handleHideIncomingCallBar}
-            onMuteRingtone={handleMuteIncomingRingtone}
-            onSelectThread={(partnerId) => openThreadById(partnerId)}
-            onRefreshDevices={refreshCallDevices}
-            onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
-          />
-        </Suspense>
-      )}
-
-      <AppToastBanners
-        isLocked={isLocked}
-        webAppInlineTopActive={webAppInlineTopActive}
-        inAppNotifyToasts={inAppNotifyToasts}
-        inAppNotifyHovered={inAppToastHovered}
-        onInAppNotifyHoverChange={handleInAppNotifyHoverChange}
-        onDismissInAppNotifyToast={dismissInAppNotifyToast}
-        onOpenInAppNotifyThread={(item) => {
-          dismissInAppNotifyThread(item.thread_id);
-          handleInAppNotifyHoverChange(false);
-          if (item.thread_id) {
-            openThreadById(item.thread_id);
-          }
-        }}
-        callNotice={callNotice}
-        isActiveVideoCall={callState.active?.call_type === "DirectVideo"}
-        onDismissCallNotice={dismissCallNotice}
-        socialNotice={socialNotice}
-        onDismissSocialNotice={dismissSocialNotice}
-        scheduleAlertNotice={scheduleAlertNotice}
-        onDismissScheduleAlert={dismissScheduleAlert}
-        onOpenScheduledModal={() => {
-          setScheduledInitialThreadId(null);
-          setScheduledModalOpen(true);
-        }}
-        toastError={toastError}
-        onDismissToastError={dismissToastError}
+      <ToastBanners
+        feedback={feedback} lockState={lockState} scheduleState={scheduleState} toasts={toasts}
+        callState={callStateModel} alerts={alerts} toastStack={toastStack} openThread={openThread}
+        callSurfaces={callSurfaces}
       />
       </div>
       </div>
 
-      <Suspense fallback={null}>
-        <MiniAppPermissionModal
-          open={Boolean(miniAppPermModal)}
-          manifest={miniAppPermModal?.manifest ?? null}
-          requestedPermissions={miniAppPermModal?.requestedPermissions ?? []}
-          sha256={miniAppPermModal?.sha256}
-          threadTitle={miniAppPermModal?.threadTitle ?? null}
-          busy={miniAppPermModalBusy}
-          onAllowGlobal={() => void handleResolveMiniAppPermModal("allow", false)}
-          onAllowForThread={
-            miniAppPermModal?.threadId
-              ? () => void handleResolveMiniAppPermModal("allow", true)
-              : undefined
-          }
-          onDeny={() => void handleResolveMiniAppPermModal("deny", false)}
-        />
-        <MiniAppPostSummaryModal
-          request={miniAppPostSummaryReq}
-          targetThreadTitle={
-            (miniAppPostSummaryReq
-              ? threads.find((th) => th.id === miniAppPostSummaryReq.thread_id)?.title
-              : null) ||
-            activeThread?.title ||
-            miniAppPostSummaryReq?.thread_id ||
-            ""
-          }
-          sending={miniAppPostSummarySending}
-          onConfirmSend={(finalText) => void handleConfirmPostSummarySend(finalText)}
-          onInsertToComposer={handleInsertPostSummaryToComposer}
-          onCancel={() => setMiniAppPostSummaryReq(null)}
-        />
-        <MiniAppQuickBuilderModal
-          open={miniAppQuickBuilderCtx.open}
-          initialGroupId={miniAppQuickBuilderCtx.groupId}
-          initialGroupTitle={miniAppQuickBuilderCtx.groupTitle}
-          groupOptions={miniAppGroupTargets}
-          onClose={() =>
-            setMiniAppQuickBuilderCtx((prev) => ({ ...prev, open: false }))
-          }
-          onCreated={handleQuickBuilderCreated}
-        />
-      </Suspense>
+      <MiniAppDialogs
+        environment={environment} lockState={lockState} inbox={inbox} miniSessions={miniSessions}
+        miniPanel={miniPanel} aiBuilder={aiBuilder} miniAppTargets={miniAppTargets}
+        postSummary={postSummary}
+      />
 
-      {pendingAiMiniAppBuild && !effectiveLocked && (
-        <div
-          className="fixed inset-0 z-[85] flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="miniapp-ai-builder-enable-title"
-          onClick={() => {
-            if (!enablingMiniAppBuilder) setPendingAiMiniAppBuild(null);
-          }}
-        >
-          <div
-            className="w-full max-w-md space-y-4 rounded-2xl p-5 shadow-2xl"
-            style={{
-              background: "var(--bg-surface)",
-              border: "1px solid var(--border-subtle)",
-              color: "var(--text-primary)",
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <span
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"
-                  style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                >
-                  <Sparkles className="h-4.5 w-4.5" />
-                </span>
-                <h3 id="miniapp-ai-builder-enable-title" className="text-sm font-semibold">
-                  {t("miniAppAiBuilderEnableModalTitle")}
-                </h3>
-              </div>
-              <button
-                type="button"
-                disabled={enablingMiniAppBuilder}
-                onClick={() => setPendingAiMiniAppBuild(null)}
-                className="hover-menu rounded-lg p-1 text-xs disabled:opacity-50"
-                style={{ color: "var(--text-secondary)" }}
-                aria-label={t("close")}
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              {t("miniAppAiBuilderEnableModalDesc")}
-            </p>
-            <div
-              className="flex items-start gap-2 rounded-xl px-3 py-2 text-[11.5px] leading-relaxed"
-              style={{
-                background: "var(--bg-sidebar)",
-                border: "1px solid var(--border-subtle)",
-                color: "var(--text-secondary)",
-              }}
-            >
-              <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
-              <span>{t("aiMiniAppBuilderSafetyNote")}</span>
-            </div>
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                disabled={enablingMiniAppBuilder}
-                onClick={() => setPendingAiMiniAppBuild(null)}
-                className="hover-menu rounded-xl px-3.5 py-2 text-xs font-medium disabled:opacity-50"
-                style={{
-                  background: "var(--bg-sidebar)",
-                  border: "1px solid var(--border-subtle)",
-                  color: "var(--text-primary)",
-                }}
-              >
-                {t("cancel")}
-              </button>
-              <button
-                type="button"
-                disabled={enablingMiniAppBuilder}
-                onClick={() => void handleConfirmEnableAiMiniAppBuilder()}
-                className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition hover:opacity-90 disabled:opacity-60"
-                style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-              >
-                {enablingMiniAppBuilder ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    <span>{t("miniAppAiBuilderEnableModalEnabling")}</span>
-                  </>
-                ) : (
-                  <>
-                    <Blocks className="h-3.5 w-3.5" />
-                    <span>{t("miniAppAiBuilderEnableModalConfirm")}</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {featureGuideOpen && authed && !effectiveLocked && (
-        <Suspense fallback={null}>
-          <FeatureGuideModal
-            open={featureGuideOpen}
-            completedScenes={completedTourScenes}
-            onClose={() => setFeatureGuideOpen(false)}
-            onStartTourScene={handleStartTourScene}
-            onSpotlightAnchor={handleSpotlightFeatureGuide}
-            onRunAction={handleFeatureGuideAction}
-          />
-        </Suspense>
-      )}
-
-      {activeTour && authed && !effectiveLocked && (
-        <Suspense fallback={null}>
-          <GuidedTourOverlay
-            tour={activeTour}
-            completedScenes={completedTourScenes}
-            onChangeTour={handleChangeGuidedTour}
-            onCompleteScene={handleCompleteTourScene}
-            onClose={handleCloseGuidedTour}
-          />
-        </Suspense>
-      )}
-
-      <TtsSpeakingPill />
-
-      <PasscodeLockScreen
-        open={effectiveLocked}
-        myName={myProfile?.display_name}
-        activeCallBanner={passcodeActiveCallBanner}
-        onLockoutChange={handleUpdatePasscode}
-        onUnlock={async (pin) => {
-          const ok = await verifyPasscode(pin, passcodeCfg);
-          if (ok) {
-            passcodeUnlockedSessionRef.current = true;
-            lastActivityAtRef.current = Date.now();
-            setIsLocked(false);
-          }
-          return ok;
-        }}
-        onLogout={() => {
-          void bridge
-            .logout()
-            .then(() => {
-              handleUpdatePasscode(DEFAULT_PASSCODE_CONFIG);
-              setAuthed(false);
-              resetSessionUi();
-              void refreshQr();
-            })
-            .catch(showError);
-        }}
+      <LockAndGuide
+        account={account} feedback={feedback} lockState={lockState} tourState={tourState} signIn={signIn}
+        resetSession={resetSession} passcodeActions={passcodeActions} guidedTour={guidedTour}
+        guideActions={guideActions} lockedCallBanner={lockedCallBanner}
       />
     </div>
     </TezaPresenceProvider>
