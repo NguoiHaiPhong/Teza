@@ -48,9 +48,10 @@ Bộ cài gọn nhẹ (~10–15 MB), đăng nhập nhanh bằng quét mã QR t�
 | **Chuyển khoản nhanh từ tin nhắn** | Tự nhận diện STK + ngân hàng + số tiền trong tin nhắn đến → mở mã **VietQR offline tức thì**; lưu sẵn STK cá nhân để gửi nhanh bằng lệnh `/stk` |
 | **Sao chép chữ trên ảnh & chụp màn hình** | **Live Text bôi đen chữ ngay trên ảnh** + **OCR tiếng Việt offline (~106 ms)** ngay trên CPU + **Chụp màn hình toàn cục có Ghim ảnh nổi (`Pin to Screen`)** |
 | **Làm việc đa nhiệm / nhiều màn hình** | Tách **nhiều cửa sổ chat nổi (Pop-out)** + **cửa sổ xem ảnh/video độc lập có ghim luôn trên cùng** + **ghim tin không giới hạn** |
-| **Xử lý cuộc gọi đến khi đang bận** | **Thu nhỏ & tắt chuông cuộc gọi đến** về thanh nổi gọn gàng để tiếp tục nhắn tin mà không ngắt cuộc gọi của đối phương |
+| **Xử lý cuộc gọi & chép lời trực tiếp** | Điều khiển gọn ngay trong thẻ hội thoại, **thu nhỏ & tắt chuông cuộc gọi đến** khi bận, **ghi âm cuộc gọi theo tài khoản**, **phụ đề trực tiếp (`CC`)** & chép lời tin nhắn thoại offline (*TinyASR*) |
+| **Thông báo gọn đẹp & không mất thông báo điện thoại** | **1–5 thẻ thông báo xếp chồng** tùy chỉnh nhanh + **thông báo nổi ngay trong khung Teza** khi đang ở hội thoại khác; tự ngừng đánh dấu đã đọc khi rời cửa sổ để điện thoại luôn nhận đủ tin |
 | **Chủ động quyền riêng tư & bảo mật** | Tắt trạng thái *"Đang soạn tin"* độc lập 2 chiều, **khóa ứng dụng bằng mã PIN (`Ctrl+L`)**, dữ liệu & kho media trên đĩa **mã hóa hoàn toàn** |
-| **AI, dịch thuật & tiện ích nhóm** | **Trợ lý AI** (tóm tắt, soạn thảo, MCP/Obsidian), **dịch hàng loạt cả hội thoại** (Việt–Anh–Hàn), **hẹn giờ gửi tin**, **5 Mini Apps văn phòng** & ghim Web App (Notion/Jira) |
+| **AI, giọng nói, dịch thuật & tiện ích nhóm** | **Trợ lý AI** (tóm tắt, soạn thiệp, **Meme Studio**, MCP/Obsidian), **đọc thông báo tiếng Việt (VieNeu TTS)**, **dịch hàng loạt cả hội thoại** (Việt–Anh–Hàn), **hẹn giờ gửi tin**, **5 Mini Apps** & ghim Web App |
 | **Mạng nội bộ hạn chế & sao lưu đa máy** | Hỗ trợ **Mạng Relay nội bộ**, **bộ cài Offline**, và **sao lưu đa máy lên Google Drive cá nhân mã hóa đầu cuối (E2EE)** |
 | **Nhẹ, nhanh & minh bạch** | Lõi **Rust + Tauri v2** (~10–15 MB), **100% mã nguồn mở**, không quảng cáo, không máy chủ trung gian lưu tin nhắn |
 
@@ -66,7 +67,7 @@ Bộ cài gọn nhẹ (~10–15 MB), đăng nhập nhanh bằng quét mã QR t�
 
 ### 2. Giao tiếp tốc độ cao & công cụ văn phòng thực chiến
 - **Buzz (Nhắc khẩn cấp):** Gửi tín hiệu rung cửa sổ kèm âm báo giúp đồng nghiệp/đối tác chú ý ngay lập tức khi có việc gấp.
-- **Chia sẻ tệp qua mạng LAN không giới hạn dung lượng:** Truyền nhiều tệp hoặc cả thư mục tốc độ mạng nội bộ không qua đám mây; tự nhận diện đồng nghiệp đang dùng Teza cùng mạng LAN để **tải 1 chạm ngay trong khung chat**, hoặc mở **mã QR** để gửi/nhận với điện thoại và trình duyệt khác.
+- **Chia sẻ tệp qua mạng LAN không giới hạn dung lượng & Gửi thư mục trực tiếp:** Truyền nhiều tệp hoặc cả thư mục tốc độ mạng nội bộ không qua đám mây (tự nhận diện đồng nghiệp cùng mạng LAN để **tải 1 chạm ngay trong khung chat** hoặc quét **mã QR** từ điện thoại), hỗ trợ **gửi thư mục nén `.zip`** ngay từ khung chat và tự chuyển sang gửi nhanh LAN/P2P khi vượt giới hạn dung lượng.
 - **Tự nhận diện STK ngân hàng & VietQR Offline tức thì:** Tự động nhận diện số tài khoản, ngân hàng, số tiền và nội dung chuyển khoản ngay dưới tin nhắn đến để bật mã VietQR quét chuyển tiền mà không cần gọi API ngoài; lưu sẵn tài khoản cá nhân để gửi nhanh bằng lệnh `/stk`.
 - **Chụp màn hình toàn cục, Ghim ảnh nổi & OCR tiếng Việt Offline:**
   - Hoạt động từ mọi ứng dụng Windows với **`Ctrl + Shift + S`** (ẩn Teza) hoặc **`Ctrl + Alt + D`** (kèm Teza), tự bám khung cửa sổ, kính lúp `3.5×` kèm mã màu `#HEX`, vẽ mũi tên/chữ tiếng Việt/làm mờ Mosaic và chuyển tiếp tới nhiều hội thoại (`F`).
@@ -74,7 +75,7 @@ Bộ cài gọn nhẹ (~10–15 MB), đăng nhập nhanh bằng quét mã QR t�
   - **Bôi đen & sao chép chữ trực tiếp trên ảnh (Live Text)** nhờ bộ **OCR tiếng Việt Offline (~106 ms, PP-OCRv5)** tự tải ngầm chạy thẳng trên CPU (hỗ trợ thêm AI Vision OCR & Windows OCR).
 - **Đa cửa sổ thực thụ & cộng tác nhóm trọn vẹn:**
   - Tách nhiều **cửa sổ chat nổi (Pop-out)** và **cửa sổ xem ảnh/video độc lập (`Teza Media Viewer`)** có nút **Ghim luôn trên cùng** để vừa xem tài liệu vừa nhắn tin.
-  - Đầy đủ **Gọi thoại & Video 1-1**, **Luồng trả lời (Thread)**, **Bình chọn**, **Nhắc hẹn**, **Bảng tin nhóm**, **Tin nhắn tự xóa (TTL)**, **Hẹn giờ gửi tin**, **Đặt tên gợi nhớ đồng bộ cả trong nhóm chung**, **Cảm xúc cộng dồn & xem rõ ai đã thả**, **Kéo chuột chọn nhiều tin nhắn**, dán bảng Excel trực tiếp và tự phục hồi gửi tệp khi mạng Wi-Fi chập chờn.
+  - Đầy đủ **Gọi thoại & Video 1-1** (điều khiển gọn ngay trong thẻ hội thoại, **ghi âm cuộc gọi**, **phụ đề trực tiếp `CC`**), **nhập tin bằng giọng nói & chép lời tin nhắn thoại offline**, **Kho GIF / Meme / Sticker / Clip cuộn vô hạn** + **Meme Studio**, **Luồng trả lời (Thread)**, **Bình chọn**, **Nhắc hẹn**, **Bảng tin nhóm**, **Tin nhắn tự xóa (TTL)**, **Hẹn giờ gửi tin**, **Chọn hàng loạt hội thoại để lưu trữ**, **Đặt tên gợi nhớ đồng bộ cả trong nhóm chung**, **Thả cảm xúc nhanh (`Shift + Click`)**, **Kéo chuột chọn nhiều tin nhắn**, dán bảng Excel trực tiếp và tự phục hồi gửi tệp khi mạng Wi-Fi chập chờn.
 
 ### 3. Quyền riêng tư chủ động & ít bị làm phiền
 - **Thu nhỏ & tắt chuông cuộc gọi đến:** Bấm thu nhỏ, bấm ra nền ngoài hoặc nhấn `Esc` để tắt chuông lập tức và tiếp tục thao tác trên Teza mà không từ chối cuộc gọi của đối phương.
@@ -89,7 +90,10 @@ Bộ cài gọn nhẹ (~10–15 MB), đăng nhập nhanh bằng quét mã QR t�
 - **5 Mini App văn phòng tích hợp sẵn & Web App nhúng:**
   - *Đăng ký tăng ca (Manpower Daily)* xuất bảng Excel `.xlsx`, copy/gửi ảnh báo cáo PNG sắc nét vào nhóm; *Bảng tin Ghim không giới hạn*; *Ghi chú hội thoại*; *Báo giá nhanh*; *Chia hóa đơn nhóm*.
   - Ghim sẵn **Notion, Jira, Google Drive** hoặc cổng nội bộ ngay trên thanh bên.
-- **Giao diện linh hoạt:** 5 chủ đề màu (*Trắng sáng*, *Sáng dịu*, *Obsidian Vàng Kim*, *Night Blue*, *Dark Violet*), chỉnh cỡ chữ, mật độ, kéo rộng thanh bên, thông báo nổi 4 góc và xem **Lịch sử phiên bản** ngoại tuyến ngay trong Cài đặt.
+- **Đọc thông báo & tin nhắn bằng giọng tiếng Việt (VieNeu TTS):** Đọc to tin nhắn mới, tóm tắt hội thoại hoặc câu trả lời của Trợ lý AI ngay trên máy với nhiều giọng đọc và tốc độ tùy chọn.
+- **Giao diện linh hoạt, độ tương phản cao & Thu phóng độc lập:** 6 chủ đề màu (*Trắng sáng*, *Sáng dịu*, *Obsidian Vàng Kim*, *Night Blue*, *Xanh than*, *Dark Tím*). Trong **Cài đặt → Giao diện & Chat**, bật **Theo hệ thống** để tự động chuyển giữa một gói sáng và một gói tối theo cài đặt Windows; tắt tùy chọn này để quay về gói đã chọn thủ công. Hỗ trợ **thu phóng giao diện 80%–150%** độc lập với cỡ chữ và mật độ hội thoại (đồng bộ cả cửa sổ xem ảnh & Web App nhúng).
+- **Thông báo nhiều thẻ xếp chồng & Thông báo ngay trong khung Teza:** Hiển thị tối đa **1–5 thẻ thông báo cùng lúc** (mặc định 3 thẻ, chỉnh nhanh trong **Menu chính `≡`** hoặc *Cài đặt → Thông báo*), tùy chọn 4 góc màn hình, tự gộp tin liên tiếp cùng hội thoại và hiện thẻ thông báo ngay góc trên bên phải khi đang mở Teza ở hội thoại khác.
+- **Bản đồ hướng dẫn tương tác (`F1`) & Lịch sử phiên bản ngoại tuyến:** Kéo đổi độ rộng thanh bên, tra cứu nhanh tính năng qua phím `F1` và xem **Lịch sử phiên bản** ngoại tuyến ngay trong Cài đặt.
 
 ---
 
@@ -140,8 +144,12 @@ Chuẩn bị sẵn 2 gói chính thức từ Microsoft cùng bộ cài Teza trê
 | `Ctrl + K` | Tìm kiếm nhanh hội thoại & cụm từ tin nhắn toàn văn không dấu/có dấu |
 | `Ctrl + F` | Tìm kiếm tin nhắn trong hội thoại đang mở |
 | `Ctrl + Click` | Mở nhanh trả lời trích dẫn cho tin nhắn |
+| `Shift + Click` | Thả cảm xúc nhanh vào tin nhắn, ảnh, GIF hoặc nhãn dán (tùy chỉnh trong Cài đặt) |
 | `Ctrl + 1` – `Ctrl + 9` | Chuyển nhanh giữa các thư mục trên thanh bên |
 | `Alt + ↑` / `Alt + ↓` | Di chuyển nhanh giữa các cuộc hội thoại |
+| `Alt + Shift + ↑` / `↓` | Nhảy nhanh tới hội thoại chưa đọc trước / tiếp theo |
+| `Ctrl + ,` | Mở nhanh cửa sổ Cài đặt |
+| `F1` | Mở Trung tâm Khám phá tính năng & Bản đồ hướng dẫn tương tác |
 | `Ctrl + L` | Khóa ứng dụng ngay lập tức bằng mã PIN |
 | `Ctrl + V` | Dán trực tiếp ảnh / bảng Excel / tệp từ Clipboard vào khung soạn thảo |
 | `Esc` | Đóng tuần tự lớp phủ / menu / khung tìm kiếm / tắt chuông & thu nhỏ cuộc gọi đến |
@@ -199,6 +207,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cd apps/desktop
 pnpm tauri build
 ```
+
+Khi chạy `pnpm dev`, mở [trang kiểm tra giao diện](http://localhost:1420/?view=appearance-lab) để so sánh sáu chủ đề bằng dữ liệu mẫu. Trang này chỉ có trong môi trường phát triển.
 
 </details>
 

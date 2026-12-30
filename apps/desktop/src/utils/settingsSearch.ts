@@ -136,6 +136,9 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     keywords: [
       "theme",
       "chu de",
+      "theo he thong",
+      "follow system",
+      "시스템 설정",
       "mau sac",
       "dark",
       "light",
@@ -163,6 +166,9 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     keywords: [
       "font",
       "co chu",
+      "thu phong",
+      "zoom",
+      "화면 배율",
       "size",
       "density",
       "mat do",

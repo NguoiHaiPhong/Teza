@@ -6579,7 +6579,7 @@ fn check_sticker_epoch(state: &AppState, epoch: u64) -> Result<(), String> {
 
 fn local_sticker_items(store: &MessageStore) -> Vec<messaging::StickerItem> {
     let recent = store
-            .list_recent_stickers_with_types(40)
+            .list_recent_stickers_with_types(80)
             .unwrap_or_default()
             .into_iter()
             .map(|(id, cate_id, sticker_type, url)| {

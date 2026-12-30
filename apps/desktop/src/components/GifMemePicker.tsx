@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ChevronDown,
   FolderOpen,
   Laugh,
   Loader2,
@@ -22,6 +23,16 @@ import type {
   SavedMediaItemDto,
 } from "../types";
 import { getCachedMediaProtocolToken, getMediaProtocolToken } from "../utils/mediaCache";
+import {
+  KLIPY_MAX_PAGES,
+  KLIPY_PAGE_SIZE,
+  LIBRARY_MAX_LIMIT,
+  LIBRARY_PAGE_STEP,
+  klipyItemUniqueKey,
+  mergeKlipyPageItems,
+  nextLibraryLimit,
+  shouldTriggerScrollLoadMore,
+} from "../utils/klipyPagination";
 
 export interface GifMemePickerProps {
   threadId?: string;
@@ -60,6 +71,7 @@ export function GifMemePicker({
   const [section, setSection] = useState<"library" | "klipy">("klipy");
   const [libTab, setLibTab] = useState<LibrarySubTab>("all");
   const [libQuery, setLibQuery] = useState("");
+  const [libLimit, setLibLimit] = useState(LIBRARY_PAGE_STEP);
   const [libItems, setLibItems] = useState<SavedMediaItemDto[]>([]);
   const [libStats, setLibStats] = useState<MediaLibraryStatsDto | null>(null);
   const [libLoading, setLibLoading] = useState(false);
@@ -67,15 +79,29 @@ export function GifMemePicker({
   const [klipyTab, setKlipyTab] = useState<KlipySubTab>("gif");
   const [klipyQuery, setKlipyQuery] = useState("");
   const [klipyItems, setKlipyItems] = useState<KlipyMediaItem[]>([]);
+  const [klipyPage, setKlipyPage] = useState(1);
+  const [klipyHasNext, setKlipyHasNext] = useState(false);
   const [klipyLoading, setKlipyLoading] = useState(false);
+  const [klipyLoadingMore, setKlipyLoadingMore] = useState(false);
   const [klipyError, setKlipyError] = useState<string | null>(null);
+  const [klipyLoadMoreError, setKlipyLoadMoreError] = useState<string | null>(null);
   const [klipyStatus, setKlipyStatus] = useState<KlipyStatusDto | null>(null);
   const [klipyLogoFailed, setKlipyLogoFailed] = useState(false);
   const [klipyNonce, setKlipyNonce] = useState(0);
   const [sendingKey, setSendingKey] = useState<string | null>(null);
 
+  const klipyGridRef = useRef<HTMLDivElement | null>(null);
+  const klipyItemsRef = useRef<KlipyMediaItem[]>([]);
+  klipyItemsRef.current = klipyItems;
+  const klipyReqSeqRef = useRef(0);
+  const klipyLoadingMoreRef = useRef(false);
+
   const [libError, setLibError] = useState<string | null>(null);
   const [mediaToken, setMediaToken] = useState<string>(() => getCachedMediaProtocolToken() ?? "");
+
+  useEffect(() => {
+    setLibLimit(LIBRARY_PAGE_STEP);
+  }, [libTab, libQuery]);
 
   const loadLibrary = useCallback(async () => {
     setLibLoading(true);
@@ -86,7 +112,7 @@ export function GifMemePicker({
           kind: libTab === "gif" ? "gif" : libTab === "meme" ? "meme" : "all",
           pinnedOnly: libTab === "pinned",
           query: libQuery,
-          limit: 120,
+          limit: libLimit,
         }),
         bridge.mediaLibraryStats(),
         getMediaProtocolToken(),
@@ -106,7 +132,7 @@ export function GifMemePicker({
     } finally {
       setLibLoading(false);
     }
-  }, [libTab, libQuery]);
+  }, [libTab, libQuery, libLimit]);
 
   useEffect(() => {
     if (section !== "library") return;
@@ -135,40 +161,95 @@ export function GifMemePicker({
     };
   }, [klipyNonce]);
 
+  const klipyLocale = lang === "ko" ? "kr" : lang === "en" ? "us" : "vn";
+
   useEffect(() => {
     if (section !== "klipy") return;
     let cancelled = false;
+    const seq = ++klipyReqSeqRef.current;
+    klipyLoadingMoreRef.current = false;
+    setKlipyLoadingMore(false);
+    setKlipyLoadMoreError(null);
     const delay = klipyQuery.trim() ? 320 : 0;
     const timer = window.setTimeout(() => {
       setKlipyLoading(true);
       setKlipyError(null);
       void bridge
-        .klipyBrowse({
+        .klipyBrowsePage({
           kind: klipyTab,
           query: klipyQuery.trim(),
-          locale: lang === "ko" ? "kr" : lang === "en" ? "us" : "vn",
+          locale: klipyLocale,
           page: 1,
-          perPage: 24,
+          perPage: KLIPY_PAGE_SIZE,
         })
-        .then((list) => {
-          if (!cancelled) {
-            setKlipyItems(list);
-            setKlipyLoading(false);
-          }
+        .then((res) => {
+          if (cancelled || klipyReqSeqRef.current !== seq) return;
+          const merged = mergeKlipyPageItems([], res.items);
+          klipyItemsRef.current = merged.items;
+          setKlipyItems(merged.items);
+          setKlipyPage(res.page);
+          setKlipyHasNext(res.has_next && res.page < KLIPY_MAX_PAGES && merged.items.length > 0);
+          setKlipyLoading(false);
+          if (klipyGridRef.current) klipyGridRef.current.scrollTop = 0;
         })
         .catch((err) => {
-          if (!cancelled) {
-            setKlipyItems([]);
-            setKlipyError(err instanceof Error ? err.message : String(err));
-            setKlipyLoading(false);
-          }
+          if (cancelled || klipyReqSeqRef.current !== seq) return;
+          klipyItemsRef.current = [];
+          setKlipyItems([]);
+          setKlipyPage(1);
+          setKlipyHasNext(false);
+          setKlipyError(err instanceof Error ? err.message : String(err));
+          setKlipyLoading(false);
         });
     }, delay);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [section, klipyTab, klipyQuery, lang, klipyNonce]);
+  }, [section, klipyTab, klipyQuery, klipyLocale, klipyNonce]);
+
+  const loadMoreKlipy = useCallback(() => {
+    if (
+      section !== "klipy" ||
+      klipyLoading ||
+      klipyLoadingMoreRef.current ||
+      !klipyHasNext ||
+      klipyPage >= KLIPY_MAX_PAGES
+    ) {
+      return;
+    }
+    const seq = klipyReqSeqRef.current;
+    const nextPage = klipyPage + 1;
+    klipyLoadingMoreRef.current = true;
+    setKlipyLoadingMore(true);
+    setKlipyLoadMoreError(null);
+    void bridge
+      .klipyBrowsePage({
+        kind: klipyTab,
+        query: klipyQuery.trim(),
+        locale: klipyLocale,
+        page: nextPage,
+        perPage: KLIPY_PAGE_SIZE,
+      })
+      .then((res) => {
+        if (klipyReqSeqRef.current !== seq) return;
+        const merged = mergeKlipyPageItems(klipyItemsRef.current, res.items);
+        klipyItemsRef.current = merged.items;
+        setKlipyItems(merged.items);
+        setKlipyPage(res.page);
+        setKlipyHasNext(res.has_next && res.page < KLIPY_MAX_PAGES && merged.addedCount > 0);
+      })
+      .catch((err) => {
+        if (klipyReqSeqRef.current !== seq) return;
+        setKlipyLoadMoreError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (klipyReqSeqRef.current === seq) {
+          klipyLoadingMoreRef.current = false;
+          setKlipyLoadingMore(false);
+        }
+      });
+  }, [section, klipyLoading, klipyHasNext, klipyPage, klipyTab, klipyQuery, klipyLocale]);
 
   const handleSendKlipyItem = async (item: KlipyMediaItem) => {
     if (sendingKey) return;
@@ -459,7 +540,21 @@ export function GifMemePicker({
             </div>
           ) : (
             <div
+              ref={klipyGridRef}
               data-testid="composer-gif-grid"
+              onScroll={(e) => {
+                if (klipyLoadMoreError) return;
+                const el = e.currentTarget;
+                if (
+                  shouldTriggerScrollLoadMore({
+                    scrollTop: el.scrollTop,
+                    clientHeight: el.clientHeight,
+                    scrollHeight: el.scrollHeight,
+                  })
+                ) {
+                  loadMoreKlipy();
+                }
+              }}
               className="grid max-h-52 grid-cols-2 gap-1.5 overflow-y-auto pr-1"
             >
               {klipyItems.map((item) => {
@@ -467,7 +562,7 @@ export function GifMemePicker({
                 const isSending = sendingKey === item.id;
                 return (
                   <button
-                    key={`${item.kind}-${item.id}`}
+                    key={klipyItemUniqueKey(item)}
                     type="button"
                     title={item.title || item.slug}
                     disabled={Boolean(sendingKey)}
@@ -497,6 +592,58 @@ export function GifMemePicker({
                   </button>
                 );
               })}
+
+              {klipyLoadingMore ? (
+                <div
+                  className="col-span-2 flex items-center justify-center gap-1.5 py-2 text-[11px]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>{tr("Đang tải thêm...", "Loading more...", "더 불러오는 중...")}</span>
+                </div>
+              ) : klipyLoadMoreError ? (
+                <div className="col-span-2 flex flex-col items-center gap-1 py-1.5 text-center text-[11px]">
+                  <span style={{ color: "var(--danger-text)" }}>{klipyLoadMoreError}</span>
+                  <button
+                    type="button"
+                    onClick={loadMoreKlipy}
+                    className="hover-surface inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium"
+                    style={{
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>{tr("Thử tải thêm", "Retry loading more", "다시 불러오기")}</span>
+                  </button>
+                </div>
+              ) : klipyHasNext ? (
+                <button
+                  type="button"
+                  data-testid="klipy-load-more-btn"
+                  onClick={loadMoreKlipy}
+                  className="hover-surface col-span-2 inline-flex items-center justify-center gap-1 rounded-xl py-1.5 text-[11.5px] font-semibold transition"
+                  style={{
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--accent)",
+                  }}
+                >
+                  <ChevronDown className="h-3.5 w-3.5" />
+                  <span>{tr("Tải thêm", "Load more", "더 보기")}</span>
+                </button>
+              ) : klipyItems.length > KLIPY_PAGE_SIZE ? (
+                <div
+                  className="col-span-2 py-1 text-center text-[10.5px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {tr(
+                    `Đã hiển thị hết ${klipyItems.length} kết quả`,
+                    `Showing all ${klipyItems.length} results`,
+                    `총 ${klipyItems.length}개 결과를 모두 표시했습니다`,
+                  )}
+                </div>
+              ) : null}
             </div>
           )}
 
@@ -618,7 +765,29 @@ export function GifMemePicker({
               </span>
             </div>
           ) : (
-            <div className="grid max-h-52 grid-cols-2 gap-1.5 overflow-y-auto pr-1">
+            <div
+              onScroll={(e) => {
+                if (
+                  libLoading ||
+                  libLimit >= LIBRARY_MAX_LIMIT ||
+                  libItems.length < libLimit ||
+                  (libStats && libStats.total_count <= libItems.length)
+                ) {
+                  return;
+                }
+                const el = e.currentTarget;
+                if (
+                  shouldTriggerScrollLoadMore({
+                    scrollTop: el.scrollTop,
+                    clientHeight: el.clientHeight,
+                    scrollHeight: el.scrollHeight,
+                  })
+                ) {
+                  setLibLimit((prev) => nextLibraryLimit(prev));
+                }
+              }}
+              className="grid max-h-52 grid-cols-2 gap-1.5 overflow-y-auto pr-1"
+            >
               {libItems.map((item) => {
                 const url = mediaToken ? bridge.buildMediaLibraryUrl(item.id, mediaToken) : "";
                 return (
@@ -677,6 +846,23 @@ export function GifMemePicker({
                   </div>
                 );
               })}
+              {libItems.length >= libLimit &&
+                libLimit < LIBRARY_MAX_LIMIT &&
+                (!libStats || libStats.total_count > libItems.length) && (
+                  <button
+                    type="button"
+                    onClick={() => setLibLimit((prev) => nextLibraryLimit(prev))}
+                    className="hover-surface col-span-2 inline-flex items-center justify-center gap-1 rounded-xl py-1.5 text-[11.5px] font-semibold transition"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    <ChevronDown className="h-3.5 w-3.5" />
+                    <span>{tr("Tải thêm từ kho", "Load more from library", "보관함에서 더 보기")}</span>
+                  </button>
+                )}
             </div>
           )}
 

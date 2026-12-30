@@ -115,6 +115,7 @@ export interface NotificationPrefs {
   previewMode: NotifyPreviewMode;
   position: NotifyPosition;
   durationSec: number;
+  maxVisible: number;
   badgeMode: NotifyBadgeMode;
   includeMutedInBadge: boolean;
   useCustomPopup: boolean;
@@ -131,6 +132,34 @@ export interface NotifyToastPayload {
   is_buzz?: boolean;
   buzz_streak?: number;
   full_screen_buzz?: boolean;
+  msg_id?: string;
+  max_visible?: number;
+}
+
+export interface NotifyPopupItem {
+  id: string;
+  key: string;
+  thread_id: string;
+  title: string;
+  body: string;
+  avatar: string;
+  theme: string;
+  position: NotifyPosition;
+  duration_ms: number;
+  count: number;
+  is_buzz: boolean;
+  buzz_streak: number;
+  full_screen_buzz: boolean;
+  buzz_pulse: number;
+  updated_at_ms: number;
+  expires_at_ms: number;
+  last_msg_id?: string;
+}
+
+export interface NotifyPopupStackState {
+  position: NotifyPosition;
+  theme: string;
+  items: NotifyPopupItem[];
 }
 
 export interface LanTezaPeerDto {
@@ -475,6 +504,13 @@ export interface KlipyMediaItem {
   height: number;
   byte_size: number;
   tags?: string[];
+}
+
+export interface KlipyBrowsePage {
+  items: KlipyMediaItem[];
+  page: number;
+  per_page: number;
+  has_next: boolean;
 }
 
 export interface KlipyStatusDto {

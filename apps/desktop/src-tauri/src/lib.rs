@@ -60,9 +60,11 @@ pub(crate) use commands::sync::{spawn_gdrive_background_sync_loop, GDriveRuntime
 pub(crate) use commands::webapp::hide_all_webapp_children;
 pub(crate) use runtime::{
     clear_expired_session_for_app, compute_notify_position_for_size, compute_notify_shake_offsets,
-    compute_toast_logical_size, graceful_shutdown_services, init_session_with_relay_fallback,
+    compute_toast_stack_logical_size, graceful_shutdown_services, init_session_with_relay_fallback,
     open_message_store_with_recovery, AccountRuntime, AppState, NotifyToastPayload,
 };
+#[cfg(test)]
+pub(crate) use runtime::compute_toast_logical_size;
 
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -394,6 +396,7 @@ pub fn run() {
             commands::media_library::klipy_get_status,
             commands::media_library::klipy_set_api_key,
             commands::media_library::klipy_browse,
+            commands::media_library::klipy_browse_page,
             commands::chat::message_send_contact_card,
             commands::media::pick_attachment_file,
             commands::media::pick_attachment_files,
@@ -463,9 +466,12 @@ pub fn run() {
             commands::call::call_caption_summarize,
             commands::settings::notify_show_popup,
             commands::settings::notify_get_current,
+            commands::settings::notify_get_stack,
             commands::settings::notify_dismiss,
+            commands::settings::notify_dismiss_thread,
             commands::settings::notify_click,
-            commands::settings::notify_set_quick_reply_mode,
+            commands::settings::notify_set_hover,
+            commands::settings::notify_set_max_visible,
             commands::settings::buzz_shake_screen,
             commands::settings::app_check_update,
             commands::settings::app_install_update,

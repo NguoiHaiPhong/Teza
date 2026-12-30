@@ -40,6 +40,7 @@ import {
   formatDisplayNameWithOriginal,
   formatOnlinePresence,
   groupFriendsAlphabetically,
+  resolveEffectiveOnlineStatus,
 } from "../utils/contactsHelpers";
 import { isImeComposingEvent, matchesSearchQuery } from "../utils/searchNormalize";
 import { formatThreadTime } from "../utils/threadState";
@@ -620,18 +621,35 @@ export function ContactsView({
   }, [loadFriends, loadFriendRequests, loadGroupInvites, loadBlockedUsers]);
 
   const mergedFriends = useMemo(() => {
+    const now = Date.now();
     return friends.map((friend) => {
-      const live = wsPresenceByUid[friend.uid] ?? onlineByUid[friend.uid];
-      const baseLastTs = friend.last_online_ts || friend.last_action_ts || 0;
-      if (!live) {
+      const wsLive = wsPresenceByUid[friend.uid];
+      const baseEntry = onlineByUid[friend.uid];
+      const baseLastTs = Math.max(
+        baseEntry?.last_online_ts || 0,
+        friend.last_online_ts || 0,
+        friend.last_action_ts || 0,
+      );
+      if (!wsLive && !baseEntry) {
         return baseLastTs !== friend.last_online_ts
           ? { ...friend, last_online_ts: baseLastTs }
           : friend;
       }
+      const merged = resolveEffectiveOnlineStatus(
+        {
+          uid: friend.uid,
+          is_online: wsLive ? wsLive.is_online : Boolean(baseEntry?.is_online),
+          last_online_ts: Math.max(wsLive?.last_online_ts || 0, baseLastTs),
+          status: (wsLive ? wsLive.is_online : baseEntry?.is_online) ? "online" : "offline",
+        },
+        false,
+        now,
+      );
+      if (!merged) return friend;
       return {
         ...friend,
-        is_online: live.is_online,
-        last_online_ts: live.last_online_ts || baseLastTs,
+        is_online: merged.is_online,
+        last_online_ts: merged.last_online_ts || baseLastTs,
       };
     });
   }, [friends, wsPresenceByUid, onlineByUid]);

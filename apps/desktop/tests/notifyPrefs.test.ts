@@ -52,16 +52,24 @@ function makeThread(overrides: Partial<ThreadDto>): ThreadDto {
 }
 
 test("normalizeNotifyPrefs restores defaults and clamps invalid values", () => {
+  assert.equal(DEFAULT_NOTIFY_PREFS.notifyWhenFocused, true);
+  assert.equal(DEFAULT_NOTIFY_PREFS.maxVisible, 3);
   const res = normalizeNotifyPrefs({
     durationSec: 99,
+    maxVisible: 99,
     position: "center" as unknown as "bottom-right",
     previewMode: "full",
     notifyGroup: false,
+    notifyWhenFocused: false,
   });
   assert.equal(res.durationSec, DEFAULT_NOTIFY_PREFS.durationSec);
+  assert.equal(res.maxVisible, 5);
+  assert.equal(normalizeNotifyPrefs({ maxVisible: 0 }).maxVisible, 1);
+  assert.equal(normalizeNotifyPrefs({ maxVisible: 4 }).maxVisible, 4);
   assert.equal(res.position, "bottom-right");
   assert.equal(res.notifyGroup, false);
   assert.equal(res.notifyDirect, true);
+  assert.equal(res.notifyWhenFocused, false);
 });
 
 test("isThreadCurrentlyMuted respects forever mute and timed mute expiry", () => {

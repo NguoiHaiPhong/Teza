@@ -330,15 +330,9 @@ export function AppRail({
             >
               {!isTextOnly &&
                 (bgStreaming && pendingAiApprovalsCount === 0 ? (
-                  <Loader2
-                    className="h-5 w-5 shrink-0 animate-spin"
-                    style={{ color: "var(--accent)" }}
-                  />
+                  <Loader2 className="h-5 w-5 shrink-0 animate-spin" />
                 ) : (
-                  <Sparkles
-                    className="h-5 w-5 shrink-0"
-                    style={{ color: aiActive ? "var(--rail-text-active)" : "var(--accent)" }}
-                  />
+                  <Sparkles className="h-5 w-5 shrink-0" />
                 ))}
               {railDisplayMode !== "icon-only" && (
                 <span
@@ -376,8 +370,8 @@ export function AppRail({
                       : "absolute right-1.5 top-1.5 h-2.5 w-2.5 animate-pulse rounded-full shadow-sm"
                   }
                   style={{
-                    background: "var(--accent)",
-                    color: "var(--text-on-accent)",
+                    background: "var(--rail-text-active)",
+                    color: "var(--bg-rail)",
                     boxShadow: "0 0 0 2px var(--bg-rail, rgba(56,189,248,0.35))",
                   }}
                 >
@@ -438,8 +432,8 @@ export function AppRail({
                   : "absolute right-1 top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
               }
               style={{
-                background: appsActive ? "var(--accent)" : "var(--rail-badge-bg)",
-                color: appsActive ? "var(--text-on-accent)" : "var(--rail-badge-text)",
+                background: "var(--rail-badge-bg)",
+                color: "var(--rail-badge-text)",
               }}
             >
               {totalApps}
@@ -463,7 +457,7 @@ export function AppRail({
           className={`tf-rail-btn flex w-full items-center justify-center rounded-lg py-2 transition ${
             passcodeEnabled ? "" : "opacity-65 hover:opacity-100"
           }`}
-          style={{ color: passcodeEnabled ? "var(--accent)" : "var(--rail-text)" }}
+          style={{ color: passcodeEnabled ? "var(--rail-text-active)" : "var(--rail-text)" }}
         >
           <Lock className="h-5 w-5" />
         </button>
@@ -481,9 +475,9 @@ export function AppRail({
                   : "flex-col items-center justify-center gap-0.5 px-1 py-1.5 text-center"
             }`}
             style={{
-              background: "var(--accent-soft)",
-              color: "var(--accent)",
-              border: "1px solid var(--accent)",
+              background: "var(--rail-active-bg)",
+              color: "var(--rail-text-active)",
+              border: "1px solid currentColor",
             }}
           >
             {railDisplayMode !== "text-only" && (

@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import React, { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
 import { I18nProvider } from "./i18n";
@@ -5,6 +6,8 @@ import { bridge } from "./bridge";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
 import { installFrontendErrorCapture } from "./utils/errorLog";
 import { parsePopoutWindowParams } from "./utils/popoutWindow";
+import { applyWindowTheme } from "./utils/theme";
+import { installUiZoom } from "./utils/uiZoom";
 import "./styles.css";
 
 installFrontendErrorCapture((entry) => {
@@ -57,12 +60,23 @@ const view = new URLSearchParams(search).get("view");
 const isAuxiliaryView =
   view === "notify" || view === "capture" || view === "pin" || view === "media";
 const popoutParams = isAuxiliaryView ? null : parsePopoutWindowParams(search);
+const AppearanceLab = import.meta.env.DEV && view === "appearance-lab"
+  ? lazy(() => import("./components/AppearanceLab"))
+  : null;
+
+if (view === "notify" && typeof document !== "undefined") {
+  document.documentElement.classList.add("teza-notify-view");
+}
+applyWindowTheme();
+if (!isAuxiliaryView || view === "media") installUiZoom();
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <I18nProvider>
       <Suspense fallback={null}>
-        {view === "notify" ? (
+        {AppearanceLab ? (
+          <AppearanceLab />
+        ) : view === "notify" ? (
           <NotifyToastWindow />
         ) : view === "capture" ? (
           <CaptureOverlayWindow />

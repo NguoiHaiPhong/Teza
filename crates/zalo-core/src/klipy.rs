@@ -70,6 +70,14 @@ pub struct KlipyMediaItem {
     pub tags: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KlipyBrowsePage {
+    pub items: Vec<KlipyMediaItem>,
+    pub page: u32,
+    pub per_page: u32,
+    pub has_next: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KlipyStatusDto {
     pub configured: bool,
@@ -359,8 +367,31 @@ pub fn parse_klipy_response(raw: &Value, kind: KlipyMediaKind) -> Vec<KlipyMedia
     out
 }
 
+pub fn parse_klipy_page(
+    raw: &Value,
+    kind: KlipyMediaKind,
+    page: u32,
+    per_page: u32,
+) -> KlipyBrowsePage {
+    let items = parse_klipy_response(raw, kind);
+    let explicit_has_next = raw
+        .pointer("/data/has_next")
+        .and_then(Value::as_bool)
+        .or_else(|| raw.get("has_next").and_then(Value::as_bool));
+    let has_next = match explicit_has_next {
+        Some(flag) => flag && !items.is_empty(),
+        None => items.len() >= per_page.max(1) as usize,
+    };
+    KlipyBrowsePage {
+        items,
+        page: page.max(1),
+        per_page: per_page.clamp(1, MAX_PER_PAGE.max(DEFAULT_PER_PAGE)),
+        has_next,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub async fn klipy_browse(
+pub async fn klipy_browse_page(
     client: &Client,
     api_key: &str,
     kind: KlipyMediaKind,
@@ -369,7 +400,7 @@ pub async fn klipy_browse(
     locale: &str,
     page: u32,
     per_page: u32,
-) -> Result<Vec<KlipyMediaItem>> {
+) -> Result<KlipyBrowsePage> {
     let key = api_key.trim();
     if key.is_empty() {
         bail!("Chưa cấu hình khóa KLIPY API");
@@ -409,7 +440,7 @@ pub async fn klipy_browse(
         let msg = if code == 401 || code == 403 {
             "Khóa KLIPY API không hợp lệ hoặc đã bị thu hồi".to_string()
         } else if code == 429 {
-            "Đã vượt giới hạn lượt gọi KLIPY tạm thời (100 req/giờ cho khóa test)".to_string()
+            "Đã vượt giới hạn lượt gọi KLIPY tạm thời".to_string()
         } else {
             format!("KLIPY trả về lỗi HTTP {code}")
         };
@@ -419,7 +450,23 @@ pub async fn klipy_browse(
         .json()
         .await
         .map_err(|e| anyhow!("Dữ liệu KLIPY không hợp lệ: {}", sanitize_klipy_error(&e.to_string(), key)))?;
-    Ok(parse_klipy_response(&raw, kind))
+    Ok(parse_klipy_page(&raw, kind, safe_page, safe_per_page))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn klipy_browse(
+    client: &Client,
+    api_key: &str,
+    kind: KlipyMediaKind,
+    query: &str,
+    customer_id: &str,
+    locale: &str,
+    page: u32,
+    per_page: u32,
+) -> Result<Vec<KlipyMediaItem>> {
+    klipy_browse_page(client, api_key, kind, query, customer_id, locale, page, per_page)
+        .await
+        .map(|p| p.items)
 }
 
 #[cfg(test)]
@@ -533,5 +580,38 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert!(a.bytes().all(|ch| ch.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn parse_klipy_page_respects_has_next_and_fallback() {
+        let item = json!({
+            "id": "g1",
+            "slug": "cat",
+            "title": "Cat",
+            "file": {
+                "sm": { "gif": { "url": "https://static.klipy.com/cat.gif", "width": 200, "height": 200, "size": 10000 } }
+            }
+        });
+        let explicit_true = json!({ "data": { "data": [item.clone()], "has_next": true } });
+        let p1 = parse_klipy_page(&explicit_true, KlipyMediaKind::Gif, 1, 24);
+        assert_eq!(p1.page, 1);
+        assert_eq!(p1.per_page, 24);
+        assert!(p1.has_next);
+
+        let explicit_false = json!({ "data": { "data": [item.clone()], "has_next": false } });
+        let p2 = parse_klipy_page(&explicit_false, KlipyMediaKind::Gif, 2, 24);
+        assert!(!p2.has_next);
+
+        let explicit_empty = json!({ "data": { "data": [], "has_next": true } });
+        let p3 = parse_klipy_page(&explicit_empty, KlipyMediaKind::Gif, 3, 24);
+        assert!(!p3.has_next);
+
+        let omitted_full = json!({ "data": { "data": [item.clone(), item.clone()] } });
+        let p4 = parse_klipy_page(&omitted_full, KlipyMediaKind::Gif, 1, 2);
+        assert!(p4.has_next);
+
+        let omitted_short = json!({ "data": { "data": [item] } });
+        let p5 = parse_klipy_page(&omitted_short, KlipyMediaKind::Gif, 2, 2);
+        assert!(!p5.has_next);
     }
 }

@@ -3775,7 +3775,7 @@ export const MessageBubble = memo(function MessageBubble({
                 </div>
                 <div
                   className="flex min-w-0 items-center gap-1"
-                  style={{ color: "var(--text-secondary)" }}
+                  style={{ color: msg.is_outgoing ? "var(--text-bubble-out-meta)" : "var(--text-primary)" }}
                   title={quoteDisplay.tooltipText}
                 >
                   {quoteDisplay.kind === "file" && (

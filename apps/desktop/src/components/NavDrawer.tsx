@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Archive,
   ArrowDownToLine,
+  Bell,
   BookUser,
   Bookmark,
   Bot,
@@ -78,6 +79,8 @@ export interface NavDrawerProps {
   onOpenSettings: (tab?: SettingsTab) => void;
   onOpenFeatureGuide?: () => void;
   onCycleTheme: () => void;
+  notifyMaxVisible?: number;
+  onNotifyMaxVisibleChange?: (count: number) => void;
   onOpenUpdateModal: () => void;
   onLogout: () => void;
 }
@@ -121,6 +124,8 @@ export function NavDrawer({
   onOpenSettings,
   onOpenFeatureGuide,
   onCycleTheme,
+  notifyMaxVisible = 3,
+  onNotifyMaxVisibleChange,
   onOpenUpdateModal,
   onLogout,
 }: NavDrawerProps) {
@@ -626,6 +631,43 @@ export function NavDrawer({
               {t(THEMES[theme].labelKey)}
             </span>
           </button>
+
+          {onNotifyMaxVisibleChange && (
+            <div
+              data-testid="drawer-notify-max-visible"
+              className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 font-medium"
+            >
+              <span className="flex min-w-0 items-center gap-2.5">
+                <Bell className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                <span className="truncate whitespace-nowrap">{t("notifyMaxVisibleShort")}</span>
+              </span>
+              <div
+                role="group"
+                aria-label={t("notifyMaxVisibleLabel")}
+                className="flex shrink-0 items-center gap-0.5 rounded-lg p-0.5"
+                style={{ background: "var(--bg-surface)" }}
+              >
+                {([1, 2, 3, 4, 5] as const).map((count) => {
+                  const active = notifyMaxVisible === count;
+                  return (
+                    <button
+                      key={count}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onNotifyMaxVisibleChange(count)}
+                      className="h-[22px] w-[22px] rounded-md text-[11px] font-semibold transition"
+                      style={{
+                        background: active ? "var(--accent)" : "transparent",
+                        color: active ? "var(--text-on-accent)" : "var(--text-secondary)",
+                      }}
+                    >
+                      {count}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {onOpenFeatureGuide && (
             <button

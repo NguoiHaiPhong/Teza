@@ -112,14 +112,13 @@ import type {
   RailDisplayMode,
   RelayConfigSummary,
   RelayMode,
-  ThemeMode,
   ThreadDto,
   TranslateConfigSummary,
   TtsConfigDto,
   ZaloPrivacySettingsDto,
 } from "../types";
 import { MAX_QUICK_MESSAGES } from "../utils/quickMessages";
-import { THEME_MODES, THEMES } from "../utils/theme";
+import { ThemePicker, UiZoomPicker, type ThemePickerProps } from "./ThemePicker";
 import { DEFAULT_LOCAL_API_AUDIT_LIMIT } from "../utils/automationHelpers";
 import { resolveEffectiveCallDevices } from "../utils/callState";
 import type {
@@ -202,7 +201,7 @@ function resolveCanonicalSettingsTarget(tab: SettingsTab): {
   }
 }
 
-export interface SettingsModalProps {
+export interface SettingsModalProps extends ThemePickerProps {
   open: boolean;
   authed?: boolean;
   isLocked?: boolean;
@@ -213,8 +212,6 @@ export interface SettingsModalProps {
   initialPhoneRelinkProgress?: LocalMediaRelinkProgressDto | null;
   onOpenMyProfile: () => void;
   onLogout: () => void;
-  theme: ThemeMode;
-  onThemeChange: (t: ThemeMode) => void;
   fontSize: FontSizeScale;
   onFontSizeChange: (f: FontSizeScale) => void;
   density: DensityMode;
@@ -236,6 +233,7 @@ export interface SettingsModalProps {
   notifyPrefs: NotificationPrefs;
   onNotifyPrefsChange: (next: NotificationPrefs) => void;
   onTestNotification: () => void;
+  onTestInAppNotification?: () => void;
   onTestSound: () => void;
   closeToTray: boolean;
   onCloseToTrayChange: (v: boolean) => void;
@@ -431,7 +429,7 @@ function SubTabBar({
             className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition"
             style={{
               background: active ? "var(--accent-soft)" : "var(--bg-surface)",
-              color: active ? "var(--accent)" : "var(--text-secondary)",
+              color: active ? "var(--control-active-text)" : "var(--text-secondary)",
               border: active ? "1px solid var(--accent)" : "1px solid var(--border-subtle)",
             }}
           >
@@ -540,6 +538,8 @@ export function SettingsModal({
   onOpenMyProfile,
   onLogout,
   theme,
+  systemTheme,
+  onFollowSystemChange,
   onThemeChange,
   fontSize,
   onFontSizeChange,
@@ -562,6 +562,7 @@ export function SettingsModal({
   notifyPrefs,
   onNotifyPrefsChange,
   onTestNotification,
+  onTestInAppNotification,
   onTestSound,
   closeToTray,
   onCloseToTrayChange,
@@ -1763,7 +1764,7 @@ export function SettingsModal({
         role="dialog"
         aria-modal="true"
         aria-label={t("settingsTeza")}
-        className="flex h-[86vh] max-h-[780px] w-full max-w-4xl flex-col overflow-hidden rounded-2xl shadow-2xl"
+        className="@container/settings flex h-[min(86vh,100%)] max-h-[780px] w-full max-w-4xl flex-col overflow-hidden rounded-2xl shadow-2xl"
         style={{
           background: "var(--bg-panel-solid)",
           border: "1px solid var(--border-subtle)",
@@ -1980,9 +1981,9 @@ export function SettingsModal({
           </div>
         )}
 
-        <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+        <div className="flex min-h-0 flex-1 flex-col @min-[734px]/settings:flex-row">
           <nav
-            className="scrollbar-none flex shrink-0 gap-1 overflow-x-auto p-2.5 md:w-56 md:flex-col md:gap-2.5 md:overflow-y-auto"
+            className="scrollbar-none flex shrink-0 gap-1 overflow-x-auto p-2.5 @min-[734px]/settings:w-56 @min-[734px]/settings:flex-col @min-[734px]/settings:gap-2.5 @min-[734px]/settings:overflow-y-auto"
             style={{
               borderBottom: "1px solid var(--border-subtle)",
               borderRight: "1px solid var(--border-subtle)",
@@ -1990,9 +1991,9 @@ export function SettingsModal({
             }}
           >
             {NAV_GROUPS.map((group, groupIdx) => (
-              <div key={group.id} className="contents md:block md:space-y-0.5">
+              <div key={group.id} className="contents @min-[734px]/settings:block @min-[734px]/settings:space-y-0.5">
                 <div
-                  className={`hidden px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider md:block ${
+                  className={`hidden px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider @min-[734px]/settings:block ${
                     groupIdx === 0 ? "pt-0.5" : "pt-1"
                   }`}
                   style={{ color: "var(--text-secondary)", opacity: 0.78 }}
@@ -2010,10 +2011,10 @@ export function SettingsModal({
                       }}
                       type="button"
                       onClick={() => requestTabChange(tab.id)}
-                      className="flex shrink-0 items-center gap-2.5 rounded-xl px-3 py-1.5 text-left text-[13px] font-medium transition md:w-full"
+                      className="flex shrink-0 items-center gap-2.5 rounded-xl px-3 py-1.5 text-left text-[13px] font-medium transition @min-[734px]/settings:w-full"
                       style={{
                         background: active ? "var(--accent-soft)" : "transparent",
-                        color: active ? "var(--accent)" : "var(--text-secondary)",
+                        color: active ? "var(--control-active-text)" : "var(--text-secondary)",
                       }}
                     >
                       <Icon className="h-4 w-4 shrink-0" />
@@ -2028,7 +2029,7 @@ export function SettingsModal({
             ))}
           </nav>
 
-          <div ref={rightPanelRef} className="min-h-0 flex-1 overflow-y-auto">
+          <div ref={rightPanelRef} className="@container/panel min-h-0 min-w-0 flex-1 overflow-y-auto">
             {activeTab === "notifications" && (
               <>
                 <SubTabBar
@@ -2070,6 +2071,21 @@ export function SettingsModal({
                       desc={t("notifyFocusedDesc")}
                       checked={notifyPrefs.notifyWhenFocused}
                       onChange={(notifyWhenFocused) => patchNotify({ notifyWhenFocused })}
+                      action={
+                        onTestInAppNotification ? (
+                          <button
+                            type="button"
+                            onClick={onTestInAppNotification}
+                            className="hover-menu shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold"
+                            style={{
+                              border: "1px solid var(--border-subtle)",
+                              color: "var(--accent)",
+                            }}
+                          >
+                            {t("notifyTestBtn")}
+                          </button>
+                        ) : undefined
+                      }
                     />
                     <ToggleRow
                       icon={<Volume2 className="h-4 w-4" />}
@@ -2201,7 +2217,7 @@ export function SettingsModal({
                             style={{
                               background: active ? "var(--accent-soft)" : "var(--bg-surface)",
                               border: `1.5px solid ${active ? "var(--accent)" : "var(--border-subtle)"}`,
-                              color: active ? "var(--accent)" : "var(--text-secondary)",
+                              color: active ? "var(--control-active-text)" : "var(--text-secondary)",
                             }}
                           >
                             <div
@@ -2249,6 +2265,36 @@ export function SettingsModal({
                             {t("secondsUnit", { sec })}
                           </button>
                         ))}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                        {t("notifyMaxVisibleLabel")}
+                      </span>
+                      <div
+                        role="group"
+                        aria-label={t("notifyMaxVisibleLabel")}
+                        className="grid grid-cols-5 gap-1 rounded-xl p-1"
+                        style={{ background: "var(--bg-sidebar)" }}
+                      >
+                        {([1, 2, 3, 4, 5] as const).map((count) => {
+                          const active = notifyPrefs.maxVisible === count;
+                          return (
+                            <button
+                              key={count}
+                              type="button"
+                              onClick={() => patchNotify({ maxVisible: count })}
+                              className="rounded-lg px-2.5 py-1 text-xs font-semibold transition"
+                              style={{
+                                background: active ? "var(--accent)" : "transparent",
+                                color: active ? "var(--text-on-accent)" : "var(--text-secondary)",
+                              }}
+                            >
+                              {count}
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
                   </div>
@@ -2391,7 +2437,7 @@ export function SettingsModal({
                           style={{
                             background: active ? "var(--accent-soft)" : "var(--bg-surface)",
                             border: `1px solid ${active ? "var(--accent)" : "var(--border-subtle)"}`,
-                            color: active ? "var(--accent)" : "var(--text-primary)",
+                            color: active ? "var(--control-active-text)" : "var(--text-primary)",
                           }}
                         >
                           {opt.label}
@@ -2401,43 +2447,15 @@ export function SettingsModal({
                   </div>
                 </section>
 
-                <section data-setting-id="appearance-theme" className="space-y-3">
-                  <h4
-                    className="text-xs font-semibold uppercase tracking-wider"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    {t("themeHeading")}
-                  </h4>
-                  <div className="grid grid-cols-2 gap-2">
-                    {THEME_MODES.map((id) => {
-                      const item = THEMES[id];
-                      const active = theme === id;
-                      return (
-                        <button
-                          key={id}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => onThemeChange(id)}
-                          className="flex items-center gap-2 rounded-xl px-3 py-2.5 text-left text-[13.5px] font-medium transition"
-                          style={{
-                            background: active ? "var(--accent-soft)" : "var(--bg-surface)",
-                            border: `1px solid ${active ? "var(--accent)" : "var(--border-subtle)"}`,
-                            color: active ? "var(--accent)" : "var(--text-primary)",
-                          }}
-                        >
-                          <span
-                            className="h-3 w-3 shrink-0 rounded-full"
-                            style={{ background: item.dot }}
-                          />
-                          <span className="truncate">{t(item.labelKey)}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </section>
+                <ThemePicker
+                  theme={theme}
+                  systemTheme={systemTheme}
+                  onThemeChange={onThemeChange}
+                  onFollowSystemChange={onFollowSystemChange}
+                />
 
                 <section data-setting-id="appearance-font-density" className="space-y-2.5">
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-3 @min-[560px]/panel:grid-cols-2">
                   <div>
                     <div
                       className="mb-1.5 text-xs font-medium"
@@ -2463,7 +2481,7 @@ export function SettingsModal({
                           onClick={() => onFontSizeChange(opt.id)}
                           className="rounded-lg px-1 py-1.5 text-xs font-medium transition"
                           style={{
-                            background: fontSize === opt.id ? "var(--accent)" : "transparent",
+                            background: fontSize === opt.id ? "var(--control-fill)" : "transparent",
                             color:
                               fontSize === opt.id
                                 ? "var(--text-on-accent)"
@@ -2499,7 +2517,7 @@ export function SettingsModal({
                           onClick={() => onDensityChange(opt.id)}
                           className="rounded-lg py-1.5 text-xs font-medium transition"
                           style={{
-                            background: density === opt.id ? "var(--accent)" : "transparent",
+                            background: density === opt.id ? "var(--control-fill)" : "transparent",
                             color:
                               density === opt.id
                                 ? "var(--text-on-accent)"
@@ -2519,8 +2537,11 @@ export function SettingsModal({
                       border: "1px solid var(--border-subtle)",
                     }}
                   >
-                    <div className="list-title-text font-semibold leading-snug" style={{ color: "var(--list-title)" }}>
-                      Teza
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <div className="list-title-text font-semibold leading-snug" style={{ color: "var(--list-title)" }}>
+                        Teza
+                      </div>
+                      <UiZoomPicker />
                     </div>
                     <div className="msg-body-text mt-1 leading-snug" style={{ color: "var(--text-primary)" }}>
                       {t("fontSizePreviewSample")}
@@ -6712,7 +6733,7 @@ export function SettingsModal({
                             className="rounded-lg px-2.5 py-1 font-mono text-[11px] font-semibold transition"
                             style={{
                               background: active ? "var(--accent-soft)" : "var(--bg-sidebar)",
-                              color: active ? "var(--accent)" : "var(--text-secondary)",
+                              color: active ? "var(--control-active-text)" : "var(--text-secondary)",
                               border: active
                                 ? "1px solid var(--accent)"
                                 : "1px solid var(--border-subtle)",

@@ -4,7 +4,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use zalo_core::chat::{messaging, MessageDto, ThreadKind};
 use zalo_core::klipy::{
     anonymize_klipy_customer_id, klipy_status, resolve_klipy_key,
-    save_custom_klipy_key, KlipyMediaItem, KlipyMediaKind, KlipyStatusDto,
+    save_custom_klipy_key, KlipyBrowsePage, KlipyMediaItem, KlipyMediaKind, KlipyStatusDto,
 };
 use zalo_core::store::{
     is_valid_media_library_id, MediaLibraryStatsDto, SaveMediaLibraryInput, SavedMediaItemDto,
@@ -490,14 +490,14 @@ pub(crate) async fn klipy_set_api_key(
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-pub(crate) async fn klipy_browse(
+pub(crate) async fn klipy_browse_page(
     state: State<'_, AppState>,
     kind: Option<String>,
     query: Option<String>,
     locale: Option<String>,
     page: Option<u32>,
     per_page: Option<u32>,
-) -> Result<Vec<KlipyMediaItem>, String> {
+) -> Result<KlipyBrowsePage, String> {
     let (key_opt, _source) = resolve_klipy_key(&state.paths.root);
     let Some(api_key) = key_opt else {
         return Err("KLIPY_NOT_CONFIGURED".into());
@@ -516,7 +516,7 @@ pub(crate) async fn klipy_browse(
         .map_err(|e| e.to_string())?;
     let customer_id = anonymize_klipy_customer_id(&uid);
     let media_kind = KlipyMediaKind::parse_str(kind.as_deref().unwrap_or("gif"));
-    zalo_core::klipy::klipy_browse(
+    zalo_core::klipy::klipy_browse_page(
         &client,
         &api_key,
         media_kind,
@@ -528,4 +528,19 @@ pub(crate) async fn klipy_browse(
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub(crate) async fn klipy_browse(
+    state: State<'_, AppState>,
+    kind: Option<String>,
+    query: Option<String>,
+    locale: Option<String>,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> Result<Vec<KlipyMediaItem>, String> {
+    klipy_browse_page(state, kind, query, locale, page, per_page)
+        .await
+        .map(|p| p.items)
 }

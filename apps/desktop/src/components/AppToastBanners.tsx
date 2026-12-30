@@ -1,6 +1,7 @@
-import { Clock, Phone, UserCheck, Video, X } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef } from "react";
+import { Clock, Phone, UserCheck, Video, X, Zap } from "lucide-react";
 import { useI18n } from "../i18n";
-import type { NotifyToastPayload } from "../types";
+import type { NotifyStackItem } from "../utils/notifyStack";
 import { isExplicitPointerClick, isPrimaryMouseDown } from "./notifyPopupInteraction";
 import { ThreadAvatar } from "./ThreadAvatar";
 
@@ -23,11 +24,11 @@ export interface AppScheduleAlertNotice {
 export interface AppToastBannersProps {
   isLocked: boolean;
   webAppInlineTopActive: boolean;
-  webNotifyToast: NotifyToastPayload | null;
-  webToastHovered: boolean;
-  onWebToastHoverChange: (hovered: boolean) => void;
-  onDismissWebNotifyToast: () => void;
-  onOpenThreadById: (threadId: string) => void;
+  inAppNotifyToasts: readonly NotifyStackItem[];
+  inAppNotifyHovered: boolean;
+  onInAppNotifyHoverChange: (hovered: boolean) => void;
+  onDismissInAppNotifyToast: (idOrKey: string) => void;
+  onOpenInAppNotifyThread: (item: NotifyStackItem) => void;
   callNotice: AppCallNotice | null;
   isActiveVideoCall: boolean;
   onDismissCallNotice: () => void;
@@ -43,11 +44,11 @@ export interface AppToastBannersProps {
 export function AppToastBanners({
   isLocked,
   webAppInlineTopActive,
-  webNotifyToast,
-  webToastHovered,
-  onWebToastHoverChange,
-  onDismissWebNotifyToast,
-  onOpenThreadById,
+  inAppNotifyToasts,
+  inAppNotifyHovered,
+  onInAppNotifyHoverChange,
+  onDismissInAppNotifyToast,
+  onOpenInAppNotifyThread,
   callNotice,
   isActiveVideoCall,
   onDismissCallNotice,
@@ -60,99 +61,161 @@ export function AppToastBanners({
   onDismissToastError,
 }: AppToastBannersProps) {
   const { t } = useI18n();
+  const stackContainerRef = useRef<HTMLDivElement | null>(null);
+  const prevTopsRef = useRef<Map<string, number>>(new Map());
+
+  const showInAppStack = !isLocked && !webAppInlineTopActive && inAppNotifyToasts.length > 0;
+
+  // Re-check hover after list changes so removing the hovered card never sticks hover=true.
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      const el = stackContainerRef.current;
+      if (!el || !el.matches(":hover")) {
+        onInAppNotifyHoverChange(false);
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [inAppNotifyToasts.length, onInAppNotifyHoverChange]);
+
+  // Smooth FLIP reposition when sibling cards enter or leave the stack.
+  useLayoutEffect(() => {
+    const el = stackContainerRef.current;
+    const next = new Map<string, number>();
+    if (el) {
+      const reduceMotion =
+        window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+      for (const child of Array.from(el.children) as HTMLElement[]) {
+        const id = child.dataset.toastId;
+        if (!id) continue;
+        const top = child.offsetTop;
+        const prev = prevTopsRef.current.get(id);
+        next.set(id, top);
+        if (prev === undefined || prev === top || reduceMotion || typeof child.animate !== "function") {
+          continue;
+        }
+        child.animate(
+          [{ transform: `translate3d(0, ${prev - top}px, 0)` }, { transform: "none" }],
+          { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+        );
+      }
+    }
+    prevTopsRef.current = next;
+  });
 
   return (
     <>
-      {webNotifyToast && !isLocked && (
+      {showInAppStack && (
         <div
-          role="button"
-          tabIndex={-1}
-          onMouseEnter={() => onWebToastHoverChange(true)}
-          onMouseLeave={() => onWebToastHoverChange(false)}
-          onMouseDown={(e) => {
-            if (isPrimaryMouseDown(e)) e.preventDefault();
-          }}
-          onClick={(e) => {
-            if (!isExplicitPointerClick(e)) return;
-            const targetId = webNotifyToast.thread_id;
-            onDismissWebNotifyToast();
-            onOpenThreadById(targetId);
-          }}
-          className={`fixed z-[75] flex w-[320px] max-w-[calc(100vw-2rem)] cursor-pointer select-none items-center gap-2.5 overflow-hidden rounded-xl px-3 py-2 shadow-2xl transition hover:brightness-105 ${
-            webNotifyToast.is_buzz && !webToastHovered ? "notify-buzz-shaking" : ""
-          } ${
-            webNotifyToast.position === "top-left"
-              ? "left-4 top-4"
-              : webNotifyToast.position === "top-right"
-                ? "right-4 top-4"
-                : webNotifyToast.position === "bottom-left"
-                  ? "bottom-4 left-4"
-                  : "bottom-4 right-4"
-          }`}
-          style={{
-            background: "var(--bg-panel-solid)",
-            border: webNotifyToast.is_buzz
-              ? "1px solid rgba(245, 158, 11, 0.55)"
-              : "1px solid var(--border-subtle)",
-            color: "var(--text-primary)",
-          }}
+          ref={stackContainerRef}
+          aria-live="polite"
+          onMouseEnter={() => onInAppNotifyHoverChange(true)}
+          onMouseLeave={() => onInAppNotifyHoverChange(false)}
+          className="pointer-events-none fixed right-4 top-[60px] z-[76] flex w-[320px] max-w-[calc(100vw-2rem)] flex-col gap-2"
         >
-          <span
-            aria-hidden="true"
-            className="absolute inset-y-0 left-0 w-[3px]"
-            style={{
-              background: webNotifyToast.is_buzz ? "var(--status-warn-text)" : "var(--accent)",
-            }}
-          />
-          <div className="shrink-0 pl-0.5">
-            <ThreadAvatar
-              avatar={webNotifyToast.avatar}
-              title={webNotifyToast.title}
-              kind="direct"
-              size="sm"
-            />
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center justify-between gap-1.5">
-              <div className="min-w-0 truncate text-[13px] font-semibold leading-tight">
-                {webNotifyToast.title}
-              </div>
-              <button
-                type="button"
+          {inAppNotifyToasts.map((item) => {
+            const isLeaving = item.leaving_at_ms !== undefined;
+            const isBuzz = Boolean(item.is_buzz);
+            const buzzStreak = item.buzz_streak ?? 1;
+            return (
+              <div
+                key={item.id}
+                data-toast-id={item.id}
+                role="button"
                 tabIndex={-1}
                 onMouseDown={(e) => {
-                  if (!isPrimaryMouseDown(e)) return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onDismissWebNotifyToast();
+                  if (isPrimaryMouseDown(e)) e.preventDefault();
                 }}
                 onClick={(e) => {
-                  e.stopPropagation();
                   if (!isExplicitPointerClick(e)) return;
-                  onDismissWebNotifyToast();
+                  if (e.target instanceof Element && e.target.closest("[data-notify-close]")) return;
+                  onOpenInAppNotifyThread(item);
                 }}
-                onKeyDown={(e) => e.stopPropagation()}
-                className="hover-menu -mr-1 shrink-0 rounded-md p-0.5 transition"
-                style={{ color: "var(--text-secondary)" }}
-                title={t("notifyCloseTitle")}
-                aria-label={t("notifyCloseTitle")}
+                className={`pointer-events-auto relative flex w-full cursor-pointer select-none items-center overflow-hidden rounded-2xl shadow-xl backdrop-blur-md transition-[filter] duration-150 hover:brightness-105 ${
+                  isLeaving ? "teza-toast-out" : "teza-toast-in"
+                } ${isBuzz && !inAppNotifyHovered ? "notify-buzz-shaking" : ""}`}
+                style={{
+                  background: "var(--bg-panel-solid)",
+                  border: isBuzz
+                    ? "1px solid rgba(245, 158, 11, 0.55)"
+                    : "1px solid var(--border-subtle)",
+                  color: "var(--text-primary)",
+                }}
               >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <div
-              className="mt-0.5 line-clamp-2 break-words text-[12px] leading-[1.35]"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              {webNotifyToast.body}
-            </div>
-            <div
-              className="mt-0.5 truncate text-[10.5px] font-medium leading-tight"
-              style={{ color: "var(--accent)" }}
-            >
-              {t("notifyClickHint")}
-            </div>
-          </div>
+                <span
+                  aria-hidden="true"
+                  className="absolute inset-y-0 left-0 w-[3px]"
+                  style={{
+                    background: isBuzz ? "var(--status-warn-text)" : "var(--accent)",
+                  }}
+                />
+                <div className="flex min-h-[60px] w-full items-center gap-2.5 px-3 py-2.5">
+                  <div className="shrink-0 pl-0.5">
+                    <ThreadAvatar
+                      avatar={item.avatar}
+                      title={item.title}
+                      kind="direct"
+                      size="sm"
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <div className="min-w-0 truncate text-[13px] font-semibold leading-tight">
+                          {item.title}
+                        </div>
+                        {isBuzz && (
+                          <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold leading-none text-amber-400">
+                            <Zap className="h-2.5 w-2.5 fill-amber-400" />
+                            BUZZ{buzzStreak >= 2 ? ` ×${buzzStreak}` : "!"}
+                          </span>
+                        )}
+                        {item.count > 1 && (
+                          <span
+                            className="inline-flex shrink-0 items-center justify-center rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+                            style={{
+                              background: "var(--accent-soft)",
+                              color: "var(--accent)",
+                            }}
+                          >
+                            {item.count}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        data-notify-close="true"
+                        onMouseDown={(e) => {
+                          if (!isPrimaryMouseDown(e)) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onDismissInAppNotifyToast(item.id);
+                        }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (!isExplicitPointerClick(e)) return;
+                          onDismissInAppNotifyToast(item.id);
+                        }}
+                        onKeyDown={(e) => e.stopPropagation()}
+                        className="hover-menu -mr-1 shrink-0 rounded-md p-0.5 transition"
+                        style={{ color: "var(--text-secondary)" }}
+                        title={t("notifyCloseTitle")}
+                        aria-label={t("notifyCloseTitle")}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div
+                      className="mt-0.5 line-clamp-2 break-words text-[12px] leading-[1.35]"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {item.body}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
 
