@@ -14,6 +14,7 @@ import type { ShareDialogsModel } from "../composer/useShareDialogs";
 import type { ScheduleStateModel } from "../schedule/useScheduleState";
 import type { EditorsModel } from "../media/useEditors";
 import type { CaptureStateModel } from "../capture/useCaptureState";
+import type { ActionsStateModel } from "../messages/useActionsState";
 import type { LayoutStateModel } from "../shell/useLayoutState";
 import type { PreferencesModel } from "../settings/usePreferences";
 import type { TourStateModel } from "../guide/useTourState";
@@ -28,9 +29,7 @@ import type { OverlayStateModel } from "../shell/useOverlayState";
 interface Inputs {
   environment: Pick<EnvironmentModel, "isPopoutMode">;
   account: Pick<AccountModel, "authed" | "authedRef">;
-  foldersState: Pick<FoldersStateModel,
-    | "deleteForEveryoneTarget" | "folderModalOpen" | "folderMenu"
-  >;
+  foldersState: Pick<FoldersStateModel, "folderModalOpen" | "folderMenu">;
   lockState: Pick<LockStateModel, "isLockedRef" | "effectiveLocked">;
   sidebarState: Pick<SidebarStateModel, "quickSearchOpen" | "threadMenu">;
   transfers: Pick<TransfersModel, "activeDownloads" | "completedDownload">;
@@ -52,6 +51,7 @@ interface Inputs {
   scheduleState: Pick<ScheduleStateModel, "scheduledModalOpen">;
   editors: Pick<EditorsModel, "memeStudio" | "aiComposeModalState">;
   captureState: Pick<CaptureStateModel, "screenshotEditor">;
+  actionsState: Pick<ActionsStateModel, "deleteForEveryoneTarget">;
   layoutState: Pick<LayoutStateModel,
     | "navDrawerOpen" | "hasBlockingOverlayRef" | "rtfComposerModalOpen"
   >;
@@ -72,7 +72,7 @@ interface Inputs {
 export function useSuspension({
   environment: { isPopoutMode },
   account: { authed, authedRef },
-  foldersState: { deleteForEveryoneTarget, folderModalOpen, folderMenu },
+  foldersState: { folderModalOpen, folderMenu },
   lockState: { isLockedRef, effectiveLocked },
   sidebarState: { quickSearchOpen, threadMenu },
   transfers: { activeDownloads, completedDownload },
@@ -91,6 +91,7 @@ export function useSuspension({
   scheduleState: { scheduledModalOpen },
   editors: { memeStudio, aiComposeModalState },
   captureState: { screenshotEditor },
+  actionsState: { deleteForEveryoneTarget },
   layoutState: { navDrawerOpen, hasBlockingOverlayRef, rtfComposerModalOpen },
   preferences: { settingsOpen },
   tourState: { featureGuideOpen, activeTour, setActiveTour },

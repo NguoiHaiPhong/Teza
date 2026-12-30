@@ -6,6 +6,7 @@ import type { FeedbackModel } from "../shell/useFeedback";
 import type { InboxModel } from "../conversation/useInbox";
 import type { RepliesModel } from "../conversation/useReplies";
 import type { ViewportModel } from "../conversation/useViewport";
+import type { ShortcutsModel } from "./useShortcuts";
 import type { ReadReceiptsModel } from "../conversation/useReadReceipts";
 
 interface Inputs {
@@ -13,6 +14,7 @@ interface Inputs {
   inbox: Pick<InboxModel, "setThreads" | "setMessages" | "selectedIdRef">;
   replies: Pick<RepliesModel, "setReplyTo" | "setLocalThreadLinks">;
   viewport: Pick<ViewportModel, "setUnreadDividerCount" | "setUnreadWatermarkTs" | "bottomRef">;
+  shortcuts: Pick<ShortcutsModel, "setStickerStoreOpen" | "setStickerStoreInitialCateId">;
   readReceipts: Pick<ReadReceiptsModel, "completeMarkReadForThread">;
 }
 
@@ -21,6 +23,7 @@ export function useStickers({
   inbox: { setThreads, setMessages, selectedIdRef },
   replies: { setReplyTo, setLocalThreadLinks },
   viewport: { setUnreadDividerCount, setUnreadWatermarkTs, bottomRef },
+  shortcuts: { setStickerStoreOpen, setStickerStoreInitialCateId },
   readReceipts: { completeMarkReadForThread },
 }: Inputs) {
   const handleSendSticker = useCallback(
@@ -84,8 +87,20 @@ export function useStickers({
     [showError, completeMarkReadForThread],
   );
 
+  const handleOpenStickerStore = useCallback((cateId?: number | null) => {
+    setStickerStoreInitialCateId(cateId && cateId > 0 ? cateId : null);
+    setStickerStoreOpen(true);
+  }, []);
+
+  const handleOpenStickerPack = useCallback((cateId: number) => {
+    if (cateId > 0) {
+      setStickerStoreInitialCateId(cateId);
+      setStickerStoreOpen(true);
+    }
+  }, []);
+
   return {
-    handleSendSticker, handleSendThreadSticker,
+    handleSendSticker, handleSendThreadSticker, handleOpenStickerStore, handleOpenStickerPack,
   };
 }
 

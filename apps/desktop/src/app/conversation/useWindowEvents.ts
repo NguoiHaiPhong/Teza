@@ -1,4 +1,3 @@
-import { useOlderHistory } from "../../features/conversation";
 import { useEffect } from "react";
 import { type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -13,47 +12,33 @@ import type { InboxModel } from "./useInbox";
 import type { OutboxModel } from "../composer/useOutbox";
 import type { ShareDialogsModel } from "../composer/useShareDialogs";
 import type { LayoutStateModel } from "../shell/useLayoutState";
-import type { ViewportModel } from "./useViewport";
 import type { AssistantModel } from "../ai/useAssistant";
 import type { AlertsModel } from "../notifications/useAlerts";
 
 interface Inputs {
   environment: Pick<EnvironmentModel, "tRef">;
-  account: Pick<AccountModel, "authed" | "myProfile">;
+  account: Pick<AccountModel, "authed">;
   feedback: Pick<FeedbackModel, "showError">;
   lockState: Pick<LockStateModel, "isLockedRef">;
-  inbox: Pick<InboxModel,
-    | "selectedId" | "messages" | "setMessages" | "hasMoreHistory" | "setHasMoreHistory"
-    | "selectedIdRef"
-  >;
+  inbox: Pick<InboxModel, "selectedIdRef">;
   outbox: Pick<OutboxModel, "outboxSeqRef">;
   shareDialogs: Pick<ShareDialogsModel,
     | "setLanShareModalOpen" | "setLanShareInitialMode" | "setLanShareInitialPaths"
   >;
   layoutState: Pick<LayoutStateModel, "setDragHover">;
-  viewport: Pick<ViewportModel,
-    | "virtualTimelineRef" | "scrollContainerRef" | "messagesContentRef" | "stickToBottomRef"
-    | "lastProgrammaticScrollAtRef"
-  >;
   assistant: Pick<AssistantModel, "aiChatOpenRef">;
   alerts: Pick<AlertsModel, "addPendingAttachments">;
 }
 
 export function useWindowEvents({
   environment: { tRef },
-  account: { authed, myProfile },
+  account: { authed },
   feedback: { showError },
   lockState: { isLockedRef },
-  inbox: {
-    selectedId, messages, setMessages, hasMoreHistory, setHasMoreHistory, selectedIdRef,
-  },
+  inbox: { selectedIdRef },
   outbox: { outboxSeqRef },
   shareDialogs: { setLanShareModalOpen, setLanShareInitialMode, setLanShareInitialPaths },
   layoutState: { setDragHover },
-  viewport: {
-    virtualTimelineRef, scrollContainerRef, messagesContentRef, stickToBottomRef,
-    lastProgrammaticScrollAtRef,
-  },
   assistant: { aiChatOpenRef },
   alerts: { addPendingAttachments },
 }: Inputs) {
@@ -147,16 +132,4 @@ export function useWindowEvents({
       unlisten?.();
     };
   }, [authed, showError, addPendingAttachments]);
-
-  const { loadOlderMessages, loadingOlder, resetHistory } = useOlderHistory({
-    selectedId, accountId: myProfile?.uid, authed, selectedIdRef, messages, hasMoreHistory,
-    setHasMoreHistory, setMessages, showError, scrollContainerRef, messagesContentRef,
-    lastProgrammaticScrollAtRef, virtualTimelineRef, stickToBottomRef,
-  });
-
-  return {
-    loadOlderMessages, loadingOlder, resetHistory,
-  };
 }
-
-export type WindowEventsModel = ReturnType<typeof useWindowEvents>;

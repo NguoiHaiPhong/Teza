@@ -1,6 +1,5 @@
 import { useSenderDirectory, useOrderedContacts } from "../../features/conversation";
 import { useCallback } from "react";
-import { type QuoteJumpHint } from "../../utils/quoteJump.ts";
 import { pushDrawerFrame } from "../../utils/drawerStack";
 import type { MessageDto, UserProfileDto } from "../../types";
 import type { AccountModel } from "../session/useAccount";
@@ -11,7 +10,6 @@ import type { PeopleModel } from "./usePeople";
 import type { ShareDialogsModel } from "../composer/useShareDialogs";
 import type { AssistantModel } from "../ai/useAssistant";
 import type { LanguageToolsModel } from "../translation/useLanguageTools";
-import type { MessageNavigationModel } from "../conversation/useMessageNavigation";
 
 interface Inputs {
   account: Pick<AccountModel, "myProfile">;
@@ -25,7 +23,6 @@ interface Inputs {
   shareDialogs: Pick<ShareDialogsModel, "sendContactCardOpen" | "setForwardMessages">;
   assistant: Pick<AssistantModel, "aiChatOpenRef">;
   languageTools: Pick<LanguageToolsModel, "setTranslationsByMsg">;
-  messageNavigation: Pick<MessageNavigationModel, "jumpToMsg">;
 }
 
 export function useContactActions({
@@ -37,19 +34,11 @@ export function useContactActions({
   shareDialogs: { sendContactCardOpen, setForwardMessages },
   assistant: { aiChatOpenRef },
   languageTools: { setTranslationsByMsg },
-  messageNavigation: { jumpToMsg },
 }: Inputs) {
   const handleReplyMessage = useCallback((target: MessageDto) => {
     setReplyTo(target);
     setReplyFocusSeq((n) => n + 1);
   }, []);
-
-  const handleJumpToMsgVoid = useCallback(
-    (msgId: string, hint?: QuoteJumpHint) => {
-      void jumpToMsg(msgId, false, hint);
-    },
-    [jumpToMsg],
-  );
 
   const pushDrawerProfile = useCallback(
     (userId: string, initialProfile?: UserProfileDto | null) => {
@@ -114,9 +103,9 @@ export function useContactActions({
   }, []);
 
   return {
-    handleReplyMessage, handleJumpToMsgVoid, pushDrawerProfile, handleOpenProfileModal,
-    handleLookupContactCardPhone, aliasByUid, avatarByUserId, contactCardCandidates, directDirectory,
-    orderedContacts, handleForwardSingle, handleHideTranslation, removeLocalThreadLink,
+    handleReplyMessage, pushDrawerProfile, handleOpenProfileModal, handleLookupContactCardPhone,
+    aliasByUid, avatarByUserId, contactCardCandidates, directDirectory, orderedContacts,
+    handleForwardSingle, handleHideTranslation, removeLocalThreadLink,
   };
 }
 

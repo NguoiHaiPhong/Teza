@@ -1,7 +1,5 @@
 import { useRef, useState } from "react";
-import type {
-  BuiltInRailFolderId, ChatFolderDto, FolderFilter, MessageDto, RailDisplayMode,
-} from "../../types";
+import type { BuiltInRailFolderId, ChatFolderDto, FolderFilter, RailDisplayMode } from "../../types";
 
 export function useFoldersState() {
   const [folder, setFolder] = useState<string>("priority");
@@ -9,10 +7,6 @@ export function useFoldersState() {
   const folderUnreadOnlyRef = useRef<boolean>(false);
   folderUnreadOnlyRef.current = folderUnreadOnly;
   const [unreadFilterPreservedId, setUnreadFilterPreservedId] = useState<string | null>(null);
-  const [deleteForEveryoneTarget, setDeleteForEveryoneTarget] = useState<{
-    threadId: string;
-    msg: MessageDto;
-  } | null>(null);
 
   const [customFolders, setCustomFolders] = useState<ChatFolderDto[]>([]);
   const [folderModalOpen, setFolderModalOpen] = useState(false);
@@ -66,10 +60,9 @@ export function useFoldersState() {
 
   return {
     folder, setFolder, folderUnreadOnly, setFolderUnreadOnly, folderUnreadOnlyRef,
-    setUnreadFilterPreservedId, unreadFilterPreservedId, deleteForEveryoneTarget,
-    setDeleteForEveryoneTarget, customFolders, setCustomFolders, folderModalOpen, setFolderModalOpen,
-    editingFolder, setEditingFolder, folderMenu, setFolderMenu, categoryDropdownOpen,
-    setCategoryDropdownOpen, lastBuiltInFolderRef, folderMenuConfirmDelete,
+    setUnreadFilterPreservedId, unreadFilterPreservedId, customFolders, setCustomFolders,
+    folderModalOpen, setFolderModalOpen, editingFolder, setEditingFolder, folderMenu, setFolderMenu,
+    categoryDropdownOpen, setCategoryDropdownOpen, lastBuiltInFolderRef, folderMenuConfirmDelete,
     setFolderMenuConfirmDelete, hiddenBuiltInFolders, setHiddenBuiltInFolders, railDisplayMode,
     setRailDisplayMode, folderRef, folderMenuRef, customFoldersRef, hiddenBuiltInFoldersRef,
   };

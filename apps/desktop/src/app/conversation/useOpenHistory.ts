@@ -1,4 +1,4 @@
-import { createConversationLifetime } from "../../features/conversation";
+import { useOlderHistory, createConversationLifetime } from "../../features/conversation";
 import { useEffect } from "react";
 import { resolveLocalQuoteTarget } from "../../utils/quoteJump.ts";
 import { bridge } from "../../bridge";
@@ -11,6 +11,7 @@ import {
 import { getOutboxMessages, mergeOutboxIntoMessages } from "../../utils/outboxState";
 import type { EnvironmentModel } from "../shell/useEnvironment";
 import type { AccountModel } from "../session/useAccount";
+import type { FeedbackModel } from "../shell/useFeedback";
 import type { LockStateModel } from "../security/useLockState";
 import type { InboxModel } from "./useInbox";
 import type { RepliesModel } from "./useReplies";
@@ -29,11 +30,11 @@ import type { PinnedMessagesModel } from "./usePinnedMessages";
 import type { ScrollControlsModel } from "./useScrollControls";
 import type { ReadReceiptsModel } from "./useReadReceipts";
 import type { MessageNavigationModel } from "./useMessageNavigation";
-import type { WindowEventsModel } from "./useWindowEvents";
 
 interface Inputs {
   environment: Pick<EnvironmentModel, "isPopoutMode">;
-  account: Pick<AccountModel, "authed" | "bootstrappedMessagesRef">;
+  account: Pick<AccountModel, "authed" | "myProfile" | "bootstrappedMessagesRef">;
+  feedback: Pick<FeedbackModel, "showError">;
   lockState: Pick<LockStateModel, "isLocked" | "isLockedRef">;
   inbox: Pick<InboxModel,
     | "selectedId" | "messages" | "setMessages" | "hasMoreHistory" | "setHasMoreHistory"
@@ -63,16 +64,16 @@ interface Inputs {
     | "setInChatSearchOpen" | "setInChatSearchQuery" | "setInChatSelection"
   >;
   staging: Pick<StagingModel, "replacePendingAttachments">;
-  pinnedMessages: PinnedMessagesModel;
+  pinnedMessages: Pick<PinnedMessagesModel, "refreshPinnedMessages">;
   scrollControls: ScrollControlsModel;
   readReceipts: ReadReceiptsModel;
   messageNavigation: Pick<MessageNavigationModel, "cancelJump" | "jumpToMsg">;
-  windowEvents: Pick<WindowEventsModel, "resetHistory">;
 }
 
 export function useOpenHistory({
   environment: { isPopoutMode },
-  account: { authed, bootstrappedMessagesRef },
+  account: { authed, myProfile, bootstrappedMessagesRef },
+  feedback: { showError },
   lockState: { isLocked, isLockedRef },
   inbox: {
     selectedId, messages, setMessages, hasMoreHistory, setHasMoreHistory, hasNewerHistory,
@@ -104,8 +105,13 @@ export function useOpenHistory({
     isLatestMessageVisibleInViewport, completeMarkReadForThread, tryAutoMarkReadActiveThread,
   },
   messageNavigation: { cancelJump, jumpToMsg },
-  windowEvents: { resetHistory },
 }: Inputs) {
+  const { loadOlderMessages, loadingOlder, resetHistory } = useOlderHistory({
+    selectedId, accountId: myProfile?.uid, authed, selectedIdRef, messages, hasMoreHistory,
+    setHasMoreHistory, setMessages, showError, scrollContainerRef, messagesContentRef,
+    lastProgrammaticScrollAtRef, virtualTimelineRef, stickToBottomRef,
+  });
+
   useEffect(() => {
     const prevTid = prevSelectedIdForReadRef.current;
     prevSelectedIdForReadRef.current = authed ? selectedId : null;
@@ -550,4 +556,10 @@ export function useOpenHistory({
     }
     saveThreadPageCache(recentThreadPagesRef.current, selectedId, messages, hasMoreHistory);
   }, [authed, isLocked, selectedId, messages, hasMoreHistory, hasNewerHistory]);
+
+  return {
+    loadOlderMessages, loadingOlder,
+  };
 }
+
+export type OpenHistoryModel = ReturnType<typeof useOpenHistory>;

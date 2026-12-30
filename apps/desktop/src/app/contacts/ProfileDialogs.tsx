@@ -39,7 +39,7 @@ interface Inputs {
   directorySync: Pick<DirectorySyncModel, "handleRelationshipChanged">;
   quickMessages: QuickMessagesModel;
   ownProfile: OwnProfileModel;
-  quickInsert: Pick<QuickInsertModel, "handleInsertQuickMessageFromModal">;
+  quickInsert: QuickInsertModel;
   lightbox: Pick<LightboxModel, "openLightboxForUrl">;
   directChat: Pick<DirectChatModel, "handleStartChatFromProfile">;
   stickers: Pick<StickersModel, "handleSendSticker">;

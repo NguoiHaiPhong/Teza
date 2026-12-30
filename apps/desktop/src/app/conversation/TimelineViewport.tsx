@@ -15,11 +15,11 @@ import type { ScrollControlsModel } from "./useScrollControls";
 import type { ReadReceiptsModel } from "./useReadReceipts";
 import type { ReloadHistoryModel } from "./useReloadHistory";
 import type { RestoreCloudModel } from "../sync/useRestoreCloud";
-import type { WindowEventsModel } from "./useWindowEvents";
+import type { MessageNavigationModel } from "./useMessageNavigation";
+import type { OpenHistoryModel } from "./useOpenHistory";
 import type { ConversationStatusModel } from "./useConversationStatus";
 import type { VisibleHistoryModel } from "./useVisibleHistory";
 import type { DateNavigationModel } from "./useDateNavigation";
-import type { ContactActionsModel } from "../contacts/useContactActions";
 import type { TimelineLayoutModel } from "./useTimelineLayout";
 import type { TimelineSelectionModel } from "./useTimelineSelection";
 import type { TimelineRendererModel } from "./useTimelineRenderer";
@@ -48,14 +48,14 @@ interface Inputs {
   readReceipts: ReadReceiptsModel;
   reloadHistory: ReloadHistoryModel;
   restoreCloud: RestoreCloudModel;
-  windowEvents: Pick<WindowEventsModel, "loadOlderMessages" | "loadingOlder">;
+  messageNavigation: Pick<MessageNavigationModel, "handleJumpToMsgVoid">;
+  openHistory: OpenHistoryModel;
   conversationStatus: Pick<ConversationStatusModel, "showDirectHistoryRestoreBanner">;
   visibleHistory: Pick<VisibleHistoryModel,
     | "visibleMessages" | "hiddenRecalledCountInActiveChat" | "availableMessageDays"
     | "unreadMentionIds"
   >;
   dateNavigation: DateNavigationModel;
-  contactActions: Pick<ContactActionsModel, "handleJumpToMsgVoid">;
   timelineLayout: Pick<TimelineLayoutModel,
     | "msgIdToEntryIndex" | "timelineEstimates" | "timelineKeys" | "timelineMeta"
   >;
@@ -86,7 +86,8 @@ export function TimelineViewport({
   },
   reloadHistory: { reloadLatestMessages },
   restoreCloud: { handleRestoreHistoryFromGoogleDrive },
-  windowEvents: { loadOlderMessages, loadingOlder },
+  messageNavigation: { handleJumpToMsgVoid },
+  openHistory: { loadOlderMessages, loadingOlder },
   conversationStatus: { showDirectHistoryRestoreBanner },
   visibleHistory: {
     visibleMessages, hiddenRecalledCountInActiveChat, availableMessageDays, unreadMentionIds,
@@ -95,7 +96,6 @@ export function TimelineViewport({
     updateFloatingDateFromScroll, openDatePickerForTs, handleCloseDatePicker, handleJumpToDate,
     handleJumpToNextUnreadMention,
   },
-  contactActions: { handleJumpToMsgVoid },
   timelineLayout: { msgIdToEntryIndex, timelineEstimates, timelineKeys, timelineMeta },
   timelineSelection: { handleTimelineClickCapture, handleTimelineMouseDown },
   timelineRenderer: { renderTimelineEntry },

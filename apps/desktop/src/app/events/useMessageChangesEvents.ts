@@ -16,7 +16,7 @@ interface Inputs {
   actionsState: Pick<ActionsStateModel, "pollRefreshTimersRef">;
   pins: Pick<PinsModel, "pinnedMsgIdsRef">;
   messageQuery: Pick<MessageQueryModel, "setInChatSearchRevision" | "inChatSearchInputRef">;
-  pinnedMessages: PinnedMessagesModel;
+  pinnedMessages: Pick<PinnedMessagesModel, "refreshPinnedMessages">;
 }
 
 export function useMessageChangesEvents({

@@ -1,4 +1,6 @@
 import { useMessageJump } from "../../features/conversation";
+import { useCallback } from "react";
+import { type QuoteJumpHint } from "../../utils/quoteJump.ts";
 import type { EnvironmentModel } from "../shell/useEnvironment";
 import type { FeedbackModel } from "../shell/useFeedback";
 import type { InboxModel } from "./useInbox";
@@ -41,8 +43,15 @@ export function useMessageNavigation({
     setMessages, setHasMoreHistory, setHasNewerHistory, setShowScrollDown,
   });
 
+  const handleJumpToMsgVoid = useCallback(
+    (msgId: string, hint?: QuoteJumpHint) => {
+      void jumpToMsg(msgId, false, hint);
+    },
+    [jumpToMsg],
+  );
+
   return {
-    cancelJump, cancelSearchJump, deferJump, highlightedId, jumpToMsg,
+    cancelJump, cancelSearchJump, deferJump, highlightedId, jumpToMsg, handleJumpToMsgVoid,
   };
 }
 

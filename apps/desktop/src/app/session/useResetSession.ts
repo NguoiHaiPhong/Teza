@@ -43,8 +43,7 @@ interface Inputs {
   account: Pick<AccountModel, "setMyProfile">;
   feedback: Pick<FeedbackModel, "setSocialNotice">;
   foldersState: Pick<FoldersStateModel,
-    | "setFolder" | "setFolderUnreadOnly" | "setUnreadFilterPreservedId"
-    | "setDeleteForEveryoneTarget" | "setCustomFolders"
+    | "setFolder" | "setFolderUnreadOnly" | "setUnreadFilterPreservedId" | "setCustomFolders"
   >;
   lockState: Pick<LockStateModel,
     | "setHasHiddenPin" | "setHiddenPinSearchMatched" | "setHiddenListUnlocked"
@@ -101,8 +100,8 @@ interface Inputs {
   >;
   editors: Pick<EditorsModel, "closeMemeStudio">;
   actionsState: Pick<ActionsStateModel,
-    | "setDeleteForEveryoneBusy" | "setSelectMode" | "setSelectedMsgIds"
-    | "pollRefreshTimersRef"
+    | "setDeleteForEveryoneTarget" | "setDeleteForEveryoneBusy" | "setSelectMode"
+    | "setSelectedMsgIds" | "pollRefreshTimersRef"
   >;
   pins: Pick<PinsModel,
     | "setPinnedIdx" | "setDismissedPinBannerByThread" | "setConfirmUnpinId"
@@ -158,8 +157,7 @@ export function useResetSession({
   account: { setMyProfile },
   feedback: { setSocialNotice },
   foldersState: {
-    setFolder, setFolderUnreadOnly, setUnreadFilterPreservedId, setDeleteForEveryoneTarget,
-    setCustomFolders,
+    setFolder, setFolderUnreadOnly, setUnreadFilterPreservedId, setCustomFolders,
   },
   lockState: {
     setHasHiddenPin, setHiddenPinSearchMatched, setHiddenListUnlocked, setHiddenPinModal,
@@ -211,7 +209,8 @@ export function useResetSession({
   },
   editors: { closeMemeStudio },
   actionsState: {
-    setDeleteForEveryoneBusy, setSelectMode, setSelectedMsgIds, pollRefreshTimersRef,
+    setDeleteForEveryoneTarget, setDeleteForEveryoneBusy, setSelectMode, setSelectedMsgIds,
+    pollRefreshTimersRef,
   },
   pins: {
     setPinnedIdx, setDismissedPinBannerByThread, setConfirmUnpinId, setPinnedFilterQuery,

@@ -401,9 +401,9 @@ export default function App({
 });
   useAccountEffects({ account, foldersState, lockState, inbox, assistant, toasts, toastStack, directorySync });
   const quickMessagesModel = useQuickMessages({ account, shortcuts });
-  const expiry = useExpiry({ environment, account, feedback, inbox, sidebarState, alerts });
+  const expiry = useExpiry({ environment, account, feedback, inbox, sidebarState, details, alerts });
   const ownProfile = useOwnProfile({ account });
-  const quickInsert = useQuickInsert({ feedback, inbox, details, drafts, editDraft, alerts });
+  const quickInsert = useQuickInsert({ feedback, inbox, drafts, editDraft, alerts });
   useConnectionEffects({
     environment, account, inbox, people, layoutState, viewport, assistant, webWindows, directorySync,
     readReceipts, quickMessages: quickMessagesModel, expiry,
@@ -420,15 +420,14 @@ export default function App({
     environment, feedback, inbox, outbox, viewport, preferences, preferenceSync, alerts,
     scrollControls,
 });
-  const windowEvents = useWindowEvents({
-    environment, account, feedback, lockState, inbox, outbox, shareDialogs, layoutState, viewport,
-    assistant, alerts,
+  useWindowEvents({
+    environment, account, feedback, lockState, inbox, outbox, shareDialogs, layoutState, assistant,
+    alerts,
 });
-  useOpenHistory({
-    environment, account, lockState, inbox, replies, outbox, details, actionsState, pins,
+  const openHistory = useOpenHistory({
+    environment, account, feedback, lockState, inbox, replies, outbox, details, actionsState, pins,
     layoutState, viewport, preferences, assistant, webWindows, messageQuery, staging,
     pinnedMessages: pinnedMessagesModel, scrollControls, readReceipts, messageNavigation,
-    windowEvents,
 });
   const openResult = useOpenResult({ feedback, inbox, outbox, layoutState, viewport, responsiveLayout, openThread, messageNavigation });
   const threadFilters = useThreadFilters({ account, foldersState, lockState, inbox, sidebarState, people });
@@ -450,9 +449,9 @@ export default function App({
   useStageVisibility({ inbox, shareDialogs, viewport, scrollControls, railActions });
   const suspension = useSuspension({
     environment, account, foldersState, lockState, sidebarState, transfers, viewer, backupState,
-    people, membership, shareDialogs, scheduleState, editors, captureState, layoutState, preferences,
-    tourState, shortcuts, miniSessions, versionState, callState: callStateModel, languageTools,
-    incoming, overlayState,
+    people, membership, shareDialogs, scheduleState, editors, captureState, actionsState,
+    layoutState, preferences, tourState, shortcuts, miniSessions, versionState,
+    callState: callStateModel, languageTools, incoming, overlayState,
 });
   const guidedTour = useGuidedTour({
     environment, account, lockState, inbox, sidebarState, people, layoutState, tourState, assistant,
@@ -495,10 +494,7 @@ export default function App({
     environment, account, feedback, foldersState, lockState, inbox, details, layoutState, viewport,
     assistant, webWindows, scrollControls, directorySync,
 });
-  const contactActions = useContactActions({
-    account, inbox, replies, details, people, shareDialogs, assistant, languageTools,
-    messageNavigation,
-});
+  const contactActions = useContactActions({ account, inbox, replies, details, people, shareDialogs, assistant, languageTools });
   const sendText = useSendText({
     environment, account, feedback, inbox, replies, outbox, details, viewport, staging,
     directorySync, readReceipts,
@@ -518,15 +514,12 @@ export default function App({
     responsiveLayout, assistantEvents, openThread, messageNavigation,
 });
   const reactions = useReactions({ account, feedback, inbox, actionsState });
-  const messageActions = useMessageActions({
-    feedback, foldersState, inbox, details, actionsState, pins, preferences,
-    pinnedMessages: pinnedMessagesModel,
-});
+  const messageActions = useMessageActions({ feedback, inbox, details, actionsState, pins, preferences, pinnedMessages: pinnedMessagesModel });
   const directChat = useDirectChat({ feedback, inbox, people, layoutState, responsiveLayout, openThread });
-  const stickers = useStickers({ feedback, inbox, replies, viewport, readReceipts });
+  const stickers = useStickers({ feedback, inbox, replies, viewport, shortcuts, readReceipts });
   const selection = useSelection({ environment, feedback, inbox, actionsState, selectionShortcuts, alerts });
   const bulkActions = useBulkActions({
-    environment, feedback, inbox, transfers, details, actionsState, pins, shortcuts,
+    environment, feedback, inbox, transfers, details, actionsState, pins,
     pinnedMessages: pinnedMessagesModel, alerts,
 });
   const pollActions = usePollActions({ feedback, inbox });
@@ -540,15 +533,12 @@ export default function App({
     storageCleanup,
 });
   const permissions = usePermissions({
-    account, inbox, details, people, membership, peerState, tezaPeers, contactActions,
+    account, lockState, inbox, details, people, membership, peerState, tezaPeers, contactActions,
     storageCleanup, contactAliases,
 });
   const { isGroupSendLocked } = permissions;
-  const sharing = useSharing({
-    environment, account, feedback, lockState, inbox, shareDialogs, contactActions, sendText,
-    storageCleanup, permissions,
-});
-  const mentions = useMentions({ account, inbox, pins, drafts, contactActions, permissions });
+  const sharing = useSharing({ environment, feedback, lockState, inbox, shareDialogs, sendText, permissions });
+  const mentions = useMentions({ environment, account, inbox, drafts, contactActions, permissions });
   const timelineLayout = useTimelineLayout({ inbox, replies, viewport, visibleHistory });
   const timelineSelection = useTimelineSelection({
     account, lockState, inbox, replies, actionsState, viewport, preferences, overlayState,
@@ -607,8 +597,8 @@ export default function App({
     preferences, assistant, messageQuery, relayState, languageTools, alerts, callActions,
     assistantTasks, speech, messageNavigation, conversationStatus, searchConversation,
     dateNavigation, shareToMiniApp, miniAppNavigation, contactActions, sendLink, retrySend,
-    fileActions, lightbox, reactions, messageActions, directChat, selection, bulkActions,
-    pollActions, permissions, mentions, timelineLayout, memeActions, replyThreads, groupSettings,
+    fileActions, lightbox, reactions, messageActions, directChat, stickers, selection, pollActions,
+    permissions, mentions, timelineLayout, memeActions, replyThreads, groupSettings,
 });
 
   const utilityModals = (
@@ -797,10 +787,9 @@ export default function App({
               contactActions={contactActions} sendLink={sendLink} retrySend={retrySend}
               fileActions={fileActions} lightbox={lightbox} reactions={reactions}
               messageActions={messageActions} directChat={directChat} stickers={stickers}
-              bulkActions={bulkActions} pollActions={pollActions} permissions={permissions}
-              sharing={sharing} mentions={mentions} timelineLayout={timelineLayout}
-              timelineSelection={timelineSelection} memeActions={memeActions}
-              voiceMessages={voiceMessages} gifDelivery={gifDelivery}
+              pollActions={pollActions} permissions={permissions} mentions={mentions}
+              timelineLayout={timelineLayout} timelineSelection={timelineSelection}
+              memeActions={memeActions} voiceMessages={voiceMessages} gifDelivery={gifDelivery}
               screenshotActions={screenshotActions} groupSettings={groupSettings}
               threadAttachments={threadAttachments}
             />
@@ -811,17 +800,18 @@ export default function App({
                 details={details} people={people} pins={pins} layoutState={layoutState}
                 viewport={viewport} assistant={assistant} miniSessions={miniSessions}
                 messageQuery={messageQuery} relayState={relayState} callState={callStateModel}
-                languageTools={languageTools} responsiveLayout={responsiveLayout} tezaPeers={tezaPeers}
-                callActions={callActions} assistantTasks={assistantTasks} quickInsert={quickInsert}
-                popout={popout} conversationStatus={conversationStatus} miniDirectory={miniDirectory}
+                languageTools={languageTools} responsiveLayout={responsiveLayout}
+                pinnedMessages={pinnedMessagesModel} tezaPeers={tezaPeers} callActions={callActions}
+                assistantTasks={assistantTasks} expiry={expiry} popout={popout}
+                conversationStatus={conversationStatus} miniDirectory={miniDirectory}
                 launchMiniApp={launchMiniApp} hiddenChats={hiddenChats} storageCleanup={storageCleanup}
-                contactAliases={contactAliases} permissions={permissions} sharing={sharing}
-                mentions={mentions}
+                contactAliases={contactAliases} permissions={permissions}
               />
 
               <PinnedMessages
-                environment={environment} inbox={inbox} pins={pins} messageNavigation={messageNavigation}
-                contactActions={contactActions} messageActions={messageActions} mentions={mentions}
+                environment={environment} inbox={inbox} pins={pins} pinnedMessages={pinnedMessagesModel}
+                messageNavigation={messageNavigation} contactActions={contactActions}
+                messageActions={messageActions}
               />
 
               <ConversationSearch
@@ -838,11 +828,10 @@ export default function App({
                 environment={environment} inbox={inbox} backupState={backupState}
                 actionsState={actionsState} viewport={viewport} preferenceSync={preferenceSync}
                 scrollControls={scrollControls} readReceipts={readReceipts} reloadHistory={reloadHistory}
-                restoreCloud={restoreCloud} windowEvents={windowEvents}
+                restoreCloud={restoreCloud} messageNavigation={messageNavigation} openHistory={openHistory}
                 conversationStatus={conversationStatus} visibleHistory={visibleHistory}
-                dateNavigation={dateNavigation} contactActions={contactActions}
-                timelineLayout={timelineLayout} timelineSelection={timelineSelection}
-                timelineRenderer={timelineRenderer}
+                dateNavigation={dateNavigation} timelineLayout={timelineLayout}
+                timelineSelection={timelineSelection} timelineRenderer={timelineRenderer}
               />
 
               {selectMode ? (
@@ -873,10 +862,9 @@ export default function App({
                   overlayState={overlayState} staging={staging} typing={typing} editDraft={editDraft}
                   buzzCooldown={buzzCooldown} alerts={alerts} assistantTasks={assistantTasks}
                   guidedTour={guidedTour} contactActions={contactActions} sendText={sendText}
-                  sendLink={sendLink} stickers={stickers} bulkActions={bulkActions}
-                  permissions={permissions} sharing={sharing} attachmentDelivery={attachmentDelivery}
-                  voiceMessages={voiceMessages} gifDelivery={gifDelivery}
-                  screenshotActions={screenshotActions} sendBuzz={sendBuzz}
+                  sendLink={sendLink} stickers={stickers} permissions={permissions} sharing={sharing}
+                  mentions={mentions} attachmentDelivery={attachmentDelivery} voiceMessages={voiceMessages}
+                  gifDelivery={gifDelivery} screenshotActions={screenshotActions} sendBuzz={sendBuzz}
                 />
               )}
             </>

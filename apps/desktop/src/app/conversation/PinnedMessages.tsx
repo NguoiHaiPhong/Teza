@@ -5,10 +5,10 @@ import { formatTezaAppPreview } from "../../utils/tezaAppMessage";
 import type { EnvironmentModel } from "../shell/useEnvironment";
 import type { InboxModel } from "./useInbox";
 import type { PinsModel } from "./usePins";
+import type { PinnedMessagesModel } from "./usePinnedMessages";
 import type { MessageNavigationModel } from "./useMessageNavigation";
 import type { ContactActionsModel } from "../contacts/useContactActions";
 import type { MessageActionsModel } from "../messages/useMessageActions";
-import type { MentionsModel } from "./useMentions";
 
 interface Inputs {
   environment: Pick<EnvironmentModel, "lang" | "t">;
@@ -18,10 +18,12 @@ interface Inputs {
     | "setDismissedPinBannerByThread" | "confirmUnpinId" | "setConfirmUnpinId"
     | "pinnedFilterQuery" | "setPinnedFilterQuery" | "pinnedBarRef"
   >;
+  pinnedMessages: Pick<PinnedMessagesModel,
+    | "activePinnedIdx" | "currentPinned" | "isPinBannerDismissed"
+  >;
   messageNavigation: Pick<MessageNavigationModel, "jumpToMsg">;
   contactActions: Pick<ContactActionsModel, "aliasByUid">;
   messageActions: Pick<MessageActionsModel, "handleTogglePinMessage">;
-  mentions: Pick<MentionsModel, "activePinnedIdx" | "currentPinned" | "isPinBannerDismissed">;
 }
 
 export function PinnedMessages({
@@ -31,10 +33,10 @@ export function PinnedMessages({
     pinnedMessages, setPinnedIdx, pinnedListOpen, setPinnedListOpen, setDismissedPinBannerByThread,
     confirmUnpinId, setConfirmUnpinId, pinnedFilterQuery, setPinnedFilterQuery, pinnedBarRef,
   },
+  pinnedMessages: { activePinnedIdx, currentPinned, isPinBannerDismissed },
   messageNavigation: { jumpToMsg },
   contactActions: { aliasByUid },
   messageActions: { handleTogglePinMessage },
-  mentions: { activePinnedIdx, currentPinned, isPinBannerDismissed },
 }: Inputs) {
   if (!activeThread) return null;
   return (

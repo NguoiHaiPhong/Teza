@@ -9,7 +9,6 @@ import type { TransfersModel } from "../media/useTransfers";
 import type { DetailsModel } from "../drawer/useDetails";
 import type { ActionsStateModel } from "./useActionsState";
 import type { PinsModel } from "../conversation/usePins";
-import type { ShortcutsModel } from "../composer/useShortcuts";
 import type { PinnedMessagesModel } from "../conversation/usePinnedMessages";
 import type { AlertsModel } from "../notifications/useAlerts";
 
@@ -27,8 +26,7 @@ interface Inputs {
     | "setBulkRecalling"
   >;
   pins: Pick<PinsModel, "pinnedMsgIdsRef">;
-  shortcuts: Pick<ShortcutsModel, "setStickerStoreOpen" | "setStickerStoreInitialCateId">;
-  pinnedMessages: PinnedMessagesModel;
+  pinnedMessages: Pick<PinnedMessagesModel, "refreshPinnedMessages">;
   alerts: Pick<AlertsModel, "showSocialNotice">;
 }
 
@@ -44,7 +42,6 @@ export function useBulkActions({
     setSelectMode, selectedMsgIds, setSelectedMsgIds, bulkRecalling, setBulkRecalling,
   },
   pins: { pinnedMsgIdsRef },
-  shortcuts: { setStickerStoreOpen, setStickerStoreInitialCateId },
   pinnedMessages: { refreshPinnedMessages },
   alerts: { showSocialNotice },
 }: Inputs) {
@@ -126,18 +123,6 @@ export function useBulkActions({
     },
     [bulkRecalling, refreshPinnedMessages, showError, showSocialNotice],
   );
-
-  const handleOpenStickerStore = useCallback((cateId?: number | null) => {
-    setStickerStoreInitialCateId(cateId && cateId > 0 ? cateId : null);
-    setStickerStoreOpen(true);
-  }, []);
-
-  const handleOpenStickerPack = useCallback((cateId: number) => {
-    if (cateId > 0) {
-      setStickerStoreInitialCateId(cateId);
-      setStickerStoreOpen(true);
-    }
-  }, []);
 
   const handleBatchDownloadSelected = useCallback(
     async (items: BatchSaveFileItemInput[]) => {
@@ -249,8 +234,8 @@ export function useBulkActions({
   );
 
   return {
-    handleBulkDeleteSelected, handleBulkRecallSelected, handleOpenStickerStore,
-    handleOpenStickerPack, handleBatchDownloadSelected, handleSaveSelectedToCloud,
+    handleBulkDeleteSelected, handleBulkRecallSelected, handleBatchDownloadSelected,
+    handleSaveSelectedToCloud,
   };
 }
 

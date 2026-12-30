@@ -26,7 +26,7 @@ interface Inputs {
     | "recentThreadPagesRef"
   >;
   miniSessions: Pick<MiniSessionsModel, "setGroupDbUpdateForMiniApp" | "groupDbUpdateSeqRef">;
-  pinnedMessages: PinnedMessagesModel;
+  pinnedMessages: Pick<PinnedMessagesModel, "refreshPinnedMessages">;
   threadSync: Pick<ThreadSyncModel, "scheduleRefreshLocalThreads">;
   directorySync: Pick<DirectorySyncModel, "touchLivePeerActivityRef">;
   groupExit: Pick<GroupExitModel, "removeThreadLocallyRef">;

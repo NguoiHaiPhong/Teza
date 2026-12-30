@@ -25,7 +25,7 @@ import type { DraftStorageModel } from "../composer/useDraftStorage";
 
 interface Inputs {
   environment: Pick<EnvironmentModel, "isPopoutMode">;
-  foldersState: Pick<FoldersStateModel, "setDeleteForEveryoneTarget" | "setCustomFolders">;
+  foldersState: Pick<FoldersStateModel, "setCustomFolders">;
   inbox: Pick<InboxModel,
     | "setThreads" | "setSelectedId" | "setMessages" | "setHasMoreHistory"
     | "setHasNewerHistory" | "selectedIdRef" | "threadsRef" | "recentThreadPagesRef"
@@ -46,7 +46,9 @@ interface Inputs {
     | "setCreateReminderOpen" | "setSendContactCardOpen" | "setCreatePollOpen"
     | "setForwardMessages" | "setForwardCaptureAttachment"
   >;
-  actionsState: Pick<ActionsStateModel, "setSelectMode" | "setSelectedMsgIds">;
+  actionsState: Pick<ActionsStateModel,
+    | "setDeleteForEveryoneTarget" | "setSelectMode" | "setSelectedMsgIds"
+  >;
   pins: Pick<PinsModel, "setPinnedMessages" | "setPinnedListOpen">;
   layoutState: Pick<LayoutStateModel, "setMobilePane">;
   viewport: Pick<ViewportModel,
@@ -63,7 +65,7 @@ interface Inputs {
 
 export function useGroupExit({
   environment: { isPopoutMode },
-  foldersState: { setDeleteForEveryoneTarget, setCustomFolders },
+  foldersState: { setCustomFolders },
   inbox: {
     setThreads, setSelectedId, setMessages, setHasMoreHistory, setHasNewerHistory, selectedIdRef,
     threadsRef, recentThreadPagesRef,
@@ -83,7 +85,7 @@ export function useGroupExit({
     setCreateReminderOpen, setSendContactCardOpen, setCreatePollOpen, setForwardMessages,
     setForwardCaptureAttachment,
   },
-  actionsState: { setSelectMode, setSelectedMsgIds },
+  actionsState: { setDeleteForEveryoneTarget, setSelectMode, setSelectedMsgIds },
   pins: { setPinnedMessages, setPinnedListOpen },
   layoutState: { setMobilePane },
   viewport: {

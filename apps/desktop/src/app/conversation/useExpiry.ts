@@ -7,6 +7,7 @@ import type { AccountModel } from "../session/useAccount";
 import type { FeedbackModel } from "../shell/useFeedback";
 import type { InboxModel } from "./useInbox";
 import type { SidebarStateModel } from "../sidebar/useSidebarState";
+import type { DetailsModel } from "../drawer/useDetails";
 import type { AlertsModel } from "../notifications/useAlerts";
 
 interface Inputs {
@@ -15,6 +16,9 @@ interface Inputs {
   feedback: Pick<FeedbackModel, "showError">;
   inbox: Pick<InboxModel, "setThreads">;
   sidebarState: Pick<SidebarStateModel, "setThreadTtlSavingId">;
+  details: Pick<DetailsModel,
+    | "setDrawerOpen" | "setDrawerStack" | "drawerTtlSectionRef" | "setDrawerSettingsOpen"
+  >;
   alerts: Pick<AlertsModel, "showSocialNotice">;
 }
 
@@ -24,6 +28,7 @@ export function useExpiry({
   feedback: { showError },
   inbox: { setThreads },
   sidebarState: { setThreadTtlSavingId },
+  details: { setDrawerOpen, setDrawerStack, drawerTtlSectionRef, setDrawerSettingsOpen },
   alerts: { showSocialNotice },
 }: Inputs) {
   const hydrateThreadTtls = useCallback(async (force = false) => {
@@ -74,8 +79,25 @@ export function useExpiry({
     [lang, setThreads, showError, showSocialNotice],
   );
 
+  const handleJumpToDrawerTtl = useCallback(() => {
+    setDrawerStack([]);
+    setDrawerSettingsOpen(true);
+    setDrawerOpen(true);
+    window.setTimeout(() => {
+      const target = drawerTtlSectionRef.current;
+      if (!target) return;
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.classList.remove("teza-setting-highlight");
+      void target.offsetWidth;
+      target.classList.add("teza-setting-highlight");
+      window.setTimeout(() => {
+        target.classList.remove("teza-setting-highlight");
+      }, 1800);
+    }, 120);
+  }, []);
+
   return {
-    hydrateThreadTtls, handleSetThreadTtl,
+    hydrateThreadTtls, handleSetThreadTtl, handleJumpToDrawerTtl,
   };
 }
 

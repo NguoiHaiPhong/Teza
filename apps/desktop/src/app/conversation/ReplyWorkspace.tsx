@@ -36,10 +36,8 @@ import type { ReactionsModel } from "../messages/useReactions";
 import type { MessageActionsModel } from "../messages/useMessageActions";
 import type { DirectChatModel } from "../contacts/useDirectChat";
 import type { StickersModel } from "../composer/useStickers";
-import type { BulkActionsModel } from "../messages/useBulkActions";
 import type { PollActionsModel } from "../messages/usePollActions";
 import type { PermissionsModel } from "../groups/usePermissions";
-import type { SharingModel } from "../composer/useSharing";
 import type { MentionsModel } from "./useMentions";
 import type { TimelineLayoutModel } from "./useTimelineLayout";
 import type { TimelineSelectionModel } from "./useTimelineSelection";
@@ -99,13 +97,11 @@ interface Inputs {
   >;
   directChat: Pick<DirectChatModel, "handleOpenContactCardChat">;
   stickers: StickersModel;
-  bulkActions: Pick<BulkActionsModel, "handleOpenStickerStore" | "handleOpenStickerPack">;
   pollActions: PollActionsModel;
   permissions: Pick<PermissionsModel,
     | "canManageActivePolls" | "isGroupSendLocked" | "canPinInActiveThread"
   >;
-  sharing: Pick<SharingModel, "composerMentionMembers">;
-  mentions: Pick<MentionsModel, "messageMentionCandidates">;
+  mentions: MentionsModel;
   timelineLayout: Pick<TimelineLayoutModel, "replyGraph">;
   timelineSelection: Pick<TimelineSelectionModel, "activeThreadRootMsg">;
   memeActions: Pick<MemeActionsModel, "handleOpenMeme">;
@@ -167,12 +163,12 @@ export function ReplyWorkspace({
     handleBlockSticker, handleUnblockSticker,
   },
   directChat: { handleOpenContactCardChat },
-  stickers: { handleSendSticker, handleSendThreadSticker },
-  bulkActions: { handleOpenStickerStore, handleOpenStickerPack },
+  stickers: {
+    handleSendSticker, handleSendThreadSticker, handleOpenStickerStore, handleOpenStickerPack,
+  },
   pollActions: { handleVotePoll, handleAddPollOption, handleLockPoll, handleRefreshPoll },
   permissions: { canManageActivePolls, isGroupSendLocked, canPinInActiveThread },
-  sharing: { composerMentionMembers },
-  mentions: { messageMentionCandidates },
+  mentions: { composerMentionMembers, messageMentionCandidates },
   timelineLayout: { replyGraph },
   timelineSelection: { activeThreadRootMsg },
   memeActions: { handleOpenMeme },

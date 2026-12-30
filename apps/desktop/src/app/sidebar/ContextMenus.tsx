@@ -22,10 +22,9 @@ import type { StorageCleanupModel } from "../drawer/useStorageCleanup";
 
 interface Inputs {
   foldersState: Pick<FoldersStateModel,
-    | "folder" | "setFolder" | "deleteForEveryoneTarget" | "setDeleteForEveryoneTarget"
-    | "customFolders" | "setCustomFolders" | "setFolderModalOpen" | "setEditingFolder"
-    | "folderMenu" | "setFolderMenu" | "folderMenuConfirmDelete" | "setFolderMenuConfirmDelete"
-    | "folderMenuRef"
+    | "folder" | "setFolder" | "customFolders" | "setCustomFolders" | "setFolderModalOpen"
+    | "setEditingFolder" | "folderMenu" | "setFolderMenu" | "folderMenuConfirmDelete"
+    | "setFolderMenuConfirmDelete" | "folderMenuRef"
   >;
   sidebarState: Pick<SidebarStateModel,
     | "setThreadMenu" | "threadMenu" | "threadMenuTop" | "setThreadBatchSelectSeed"
@@ -42,7 +41,9 @@ interface Inputs {
     | "setDeleteThreadError"
   >;
   shareDialogs: Pick<ShareDialogsModel, "setForwardMessages">;
-  actionsState: Pick<ActionsStateModel, "deleteForEveryoneBusy">;
+  actionsState: Pick<ActionsStateModel,
+    | "deleteForEveryoneTarget" | "setDeleteForEveryoneTarget" | "deleteForEveryoneBusy"
+  >;
   groupExit: Pick<GroupExitModel, "handleOpenLeaveGroupDialog">;
   moderation: Pick<ModerationModel,
     | "handleConfirmLeaveGroup" | "handleOpenDeleteThreadDialog"
@@ -65,9 +66,8 @@ interface Inputs {
 
 export function ContextMenus({
   foldersState: {
-    folder, setFolder, deleteForEveryoneTarget, setDeleteForEveryoneTarget, customFolders,
-    setCustomFolders, setFolderModalOpen, setEditingFolder, folderMenu, setFolderMenu,
-    folderMenuConfirmDelete, setFolderMenuConfirmDelete, folderMenuRef,
+    folder, setFolder, customFolders, setCustomFolders, setFolderModalOpen, setEditingFolder,
+    folderMenu, setFolderMenu, folderMenuConfirmDelete, setFolderMenuConfirmDelete, folderMenuRef,
   },
   sidebarState: {
     setThreadMenu, threadMenu, threadMenuTop, setThreadBatchSelectSeed, muteTickNow,
@@ -82,7 +82,9 @@ export function ContextMenus({
     deleteThreadError, setDeleteThreadError,
   },
   shareDialogs: { setForwardMessages },
-  actionsState: { deleteForEveryoneBusy },
+  actionsState: {
+    deleteForEveryoneTarget, setDeleteForEveryoneTarget, deleteForEveryoneBusy,
+  },
   groupExit: { handleOpenLeaveGroupDialog },
   moderation: {
     handleConfirmLeaveGroup, handleOpenDeleteThreadDialog, handleConfirmDeleteThreadHistory,

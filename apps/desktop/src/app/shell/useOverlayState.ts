@@ -27,9 +27,7 @@ import type { LanguageToolsModel } from "../translation/useLanguageTools";
 import type { IncomingModel } from "../calls/useIncoming";
 
 interface Inputs {
-  foldersState: Pick<FoldersStateModel,
-    | "deleteForEveryoneTarget" | "folderModalOpen" | "folderMenu" | "categoryDropdownOpen"
-  >;
+  foldersState: Pick<FoldersStateModel, "folderModalOpen" | "folderMenu" | "categoryDropdownOpen">;
   lockState: Pick<LockStateModel, "hiddenPinModal" | "effectiveLocked">;
   sidebarState: Pick<SidebarStateModel,
     | "quickSearchOpen" | "threadMenu" | "threadBatchSelectActive"
@@ -55,7 +53,7 @@ interface Inputs {
   scheduleState: Pick<ScheduleStateModel, "scheduledModalOpen">;
   editors: Pick<EditorsModel, "memeStudio" | "aiComposeModalState">;
   captureState: Pick<CaptureStateModel, "screenshotEditor">;
-  actionsState: Pick<ActionsStateModel, "selectMode">;
+  actionsState: Pick<ActionsStateModel, "deleteForEveryoneTarget" | "selectMode">;
   pins: Pick<PinsModel, "pinnedListOpen">;
   layoutState: Pick<LayoutStateModel,
     | "navDrawerOpen" | "hasBlockingOverlayRef" | "progressiveEscStateRef"
@@ -77,9 +75,7 @@ interface Inputs {
 }
 
 export function useOverlayState({
-  foldersState: {
-    deleteForEveryoneTarget, folderModalOpen, folderMenu, categoryDropdownOpen,
-  },
+  foldersState: { folderModalOpen, folderMenu, categoryDropdownOpen },
   lockState: { hiddenPinModal, effectiveLocked },
   sidebarState: { quickSearchOpen, threadMenu, threadBatchSelectActive },
   replies: { replyTo, activeThreadRootId },
@@ -100,7 +96,7 @@ export function useOverlayState({
   scheduleState: { scheduledModalOpen },
   editors: { memeStudio, aiComposeModalState },
   captureState: { screenshotEditor },
-  actionsState: { selectMode },
+  actionsState: { deleteForEveryoneTarget, selectMode },
   pins: { pinnedListOpen },
   layoutState: {
     navDrawerOpen, hasBlockingOverlayRef, progressiveEscStateRef, rtfComposerModalOpen,

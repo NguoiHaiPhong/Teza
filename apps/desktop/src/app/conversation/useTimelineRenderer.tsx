@@ -37,8 +37,8 @@ import type { LightboxModel } from "../media/useLightbox";
 import type { ReactionsModel } from "../messages/useReactions";
 import type { MessageActionsModel } from "../messages/useMessageActions";
 import type { DirectChatModel } from "../contacts/useDirectChat";
+import type { StickersModel } from "../composer/useStickers";
 import type { SelectionModel } from "../messages/useSelection";
-import type { BulkActionsModel } from "../messages/useBulkActions";
 import type { PollActionsModel } from "../messages/usePollActions";
 import type { PermissionsModel } from "../groups/usePermissions";
 import type { MentionsModel } from "./useMentions";
@@ -67,16 +67,16 @@ interface Inputs {
   callActions: Pick<CallActionsModel, "handleStartVoiceCall">;
   assistantTasks: Pick<AssistantTasksModel, "handleSummarizeUnread">;
   speech: SpeechModel;
-  messageNavigation: Pick<MessageNavigationModel, "highlightedId">;
+  messageNavigation: Pick<MessageNavigationModel, "highlightedId" | "handleJumpToMsgVoid">;
   conversationStatus: Pick<ConversationStatusModel, "activeCallCheck">;
   searchConversation: Pick<SearchConversationModel, "inChatActiveMatchId">;
   dateNavigation: Pick<DateNavigationModel, "openDatePickerForTs">;
   shareToMiniApp: ShareToMiniAppModel;
   miniAppNavigation: Pick<MiniAppNavigationModel, "handleOpenMiniAppFromCard">;
   contactActions: Pick<ContactActionsModel,
-    | "handleReplyMessage" | "handleJumpToMsgVoid" | "handleOpenProfileModal"
-    | "handleLookupContactCardPhone" | "aliasByUid" | "avatarByUserId"
-    | "contactCardCandidates" | "handleForwardSingle" | "handleHideTranslation"
+    | "handleReplyMessage" | "handleOpenProfileModal" | "handleLookupContactCardPhone"
+    | "aliasByUid" | "avatarByUserId" | "contactCardCandidates" | "handleForwardSingle"
+    | "handleHideTranslation"
   >;
   sendLink: Pick<SendLinkModel, "handleDiscardFailedMessage">;
   retrySend: RetrySendModel;
@@ -88,8 +88,8 @@ interface Inputs {
     | "handleTogglePinMessage" | "handleBlockSticker" | "handleUnblockSticker"
   >;
   directChat: Pick<DirectChatModel, "handleOpenContactCardChat">;
+  stickers: Pick<StickersModel, "handleOpenStickerPack">;
   selection: Pick<SelectionModel, "handleToggleSelectMsg" | "handleStartSelect">;
-  bulkActions: Pick<BulkActionsModel, "handleOpenStickerPack">;
   pollActions: PollActionsModel;
   permissions: Pick<PermissionsModel, "canManageActivePolls" | "canPinInActiveThread">;
   mentions: Pick<MentionsModel, "messageMentionCandidates">;
@@ -117,15 +117,15 @@ export function useTimelineRenderer({
   callActions: { handleStartVoiceCall },
   assistantTasks: { handleSummarizeUnread },
   speech: { handleSpeakMessage },
-  messageNavigation: { highlightedId },
+  messageNavigation: { highlightedId, handleJumpToMsgVoid },
   conversationStatus: { activeCallCheck },
   searchConversation: { inChatActiveMatchId },
   dateNavigation: { openDatePickerForTs },
   shareToMiniApp: { handleForwardMessageToMiniApp, handlePinMessageToBulletinBoard },
   miniAppNavigation: { handleOpenMiniAppFromCard },
   contactActions: {
-    handleReplyMessage, handleJumpToMsgVoid, handleOpenProfileModal, handleLookupContactCardPhone,
-    aliasByUid, avatarByUserId, contactCardCandidates, handleForwardSingle, handleHideTranslation,
+    handleReplyMessage, handleOpenProfileModal, handleLookupContactCardPhone, aliasByUid,
+    avatarByUserId, contactCardCandidates, handleForwardSingle, handleHideTranslation,
   },
   sendLink: { handleDiscardFailedMessage },
   retrySend: { handleRetryFailedMessage },
@@ -140,8 +140,8 @@ export function useTimelineRenderer({
     handleBlockSticker, handleUnblockSticker,
   },
   directChat: { handleOpenContactCardChat },
+  stickers: { handleOpenStickerPack },
   selection: { handleToggleSelectMsg, handleStartSelect },
-  bulkActions: { handleOpenStickerPack },
   pollActions: { handleVotePoll, handleAddPollOption, handleLockPoll, handleRefreshPoll },
   permissions: { canManageActivePolls, canPinInActiveThread },
   mentions: { messageMentionCandidates },

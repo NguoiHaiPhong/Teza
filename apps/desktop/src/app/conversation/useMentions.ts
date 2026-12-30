@@ -1,29 +1,43 @@
 import { useMemo } from "react";
-import { isPlaceholderMemberName } from "../../utils/mentions";
+import { buildComposerMentionMembers, isPlaceholderMemberName } from "../../utils/mentions";
+import type { ThreadMemberDto } from "../../types";
+import type { EnvironmentModel } from "../shell/useEnvironment";
 import type { AccountModel } from "../session/useAccount";
 import type { InboxModel } from "./useInbox";
-import type { PinsModel } from "./usePins";
 import type { DraftsModel } from "../composer/useDrafts";
 import type { ContactActionsModel } from "../contacts/useContactActions";
 import type { PermissionsModel } from "../groups/usePermissions";
 
 interface Inputs {
+  environment: Pick<EnvironmentModel, "lang">;
   account: Pick<AccountModel, "myProfile">;
   inbox: Pick<InboxModel, "messages" | "activeThread">;
-  pins: Pick<PinsModel, "pinnedMessages" | "pinnedIdx" | "dismissedPinBannerByThread">;
   drafts: Pick<DraftsModel, "prevMessageMentionCandidatesRef">;
   contactActions: Pick<ContactActionsModel, "directDirectory">;
   permissions: Pick<PermissionsModel, "activeMentionMembers">;
 }
 
 export function useMentions({
+  environment: { lang },
   account: { myProfile },
   inbox: { messages, activeThread },
-  pins: { pinnedMessages, pinnedIdx, dismissedPinBannerByThread },
   drafts: { prevMessageMentionCandidatesRef },
   contactActions: { directDirectory },
   permissions: { activeMentionMembers },
 }: Inputs) {
+  const composerMentionMembers = useMemo<ThreadMemberDto[]>(
+    () =>
+      buildComposerMentionMembers({
+        thread: activeThread,
+        groupMembers: activeMentionMembers,
+        messages,
+        selfUid: myProfile?.uid,
+        directDirectory,
+        mentionAllRole: lang === "vi" ? "Mọi người" : lang === "ko" ? "모두" : "Everyone",
+      }),
+    [activeThread, activeMentionMembers, messages, myProfile?.uid, directDirectory, lang],
+  );
+
   const messageMentionCandidates = useMemo(() => {
     const byId = new Map<string, { id: string; name: string }>();
     const add = (id: string | undefined, name: string | undefined) => {
@@ -68,20 +82,8 @@ export function useMentions({
     return nextList;
   }, [activeMentionMembers, messages, myProfile, activeThread, directDirectory]);
 
-  const activePinnedIdx =
-    pinnedMessages.length > 0 ? pinnedIdx % pinnedMessages.length : 0;
-  const currentPinned =
-    pinnedMessages.length > 0 ? pinnedMessages[activePinnedIdx] : null;
-  const isPinBannerDismissed = useMemo(() => {
-    if (!activeThread || pinnedMessages.length === 0) return false;
-    const dismissedIds = dismissedPinBannerByThread[activeThread.id];
-    if (!dismissedIds || dismissedIds.length === 0) return false;
-    const dismissedSet = new Set(dismissedIds);
-    return pinnedMessages.every((pm) => dismissedSet.has(pm.msg_id));
-  }, [activeThread, pinnedMessages, dismissedPinBannerByThread]);
-
   return {
-    messageMentionCandidates, activePinnedIdx, currentPinned, isPinBannerDismissed,
+    composerMentionMembers, messageMentionCandidates,
   };
 }
 

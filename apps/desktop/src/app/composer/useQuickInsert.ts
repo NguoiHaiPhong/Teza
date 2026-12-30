@@ -6,7 +6,6 @@ import type { QuickMessageItemDto } from "../../types";
 import { mergeComposerInsertText } from "../../utils/miniAppBridge";
 import type { FeedbackModel } from "../shell/useFeedback";
 import type { InboxModel } from "../conversation/useInbox";
-import type { DetailsModel } from "../drawer/useDetails";
 import type { DraftsModel } from "./useDrafts";
 import type { EditDraftModel } from "./useEditDraft";
 import type { AlertsModel } from "../notifications/useAlerts";
@@ -14,9 +13,6 @@ import type { AlertsModel } from "../notifications/useAlerts";
 interface Inputs {
   feedback: Pick<FeedbackModel, "showError">;
   inbox: Pick<InboxModel, "selectedIdRef">;
-  details: Pick<DetailsModel,
-    | "setDrawerOpen" | "setDrawerStack" | "drawerTtlSectionRef" | "setDrawerSettingsOpen"
-  >;
   drafts: Pick<DraftsModel, "draftsSnapshotRef">;
   editDraft: EditDraftModel;
   alerts: Pick<AlertsModel, "addPendingAttachments">;
@@ -25,28 +21,10 @@ interface Inputs {
 export function useQuickInsert({
   feedback: { showError },
   inbox: { selectedIdRef },
-  details: { setDrawerOpen, setDrawerStack, drawerTtlSectionRef, setDrawerSettingsOpen },
   drafts: { draftsSnapshotRef },
   editDraft: { setDraftForThread },
   alerts: { addPendingAttachments },
 }: Inputs) {
-  const handleJumpToDrawerTtl = useCallback(() => {
-    setDrawerStack([]);
-    setDrawerSettingsOpen(true);
-    setDrawerOpen(true);
-    window.setTimeout(() => {
-      const target = drawerTtlSectionRef.current;
-      if (!target) return;
-      target.scrollIntoView({ behavior: "smooth", block: "center" });
-      target.classList.remove("teza-setting-highlight");
-      void target.offsetWidth;
-      target.classList.add("teza-setting-highlight");
-      window.setTimeout(() => {
-        target.classList.remove("teza-setting-highlight");
-      }, 1800);
-    }, 120);
-  }, []);
-
   const handleInsertQuickMessageFromModal = useCallback(
     (item: QuickMessageItemDto) => {
       const targetTid = selectedIdRef.current;
@@ -100,7 +78,7 @@ export function useQuickInsert({
   );
 
   return {
-    handleJumpToDrawerTtl, handleInsertQuickMessageFromModal,
+    handleInsertQuickMessageFromModal,
   };
 }
 

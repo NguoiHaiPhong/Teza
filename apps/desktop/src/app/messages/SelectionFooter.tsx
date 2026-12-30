@@ -18,10 +18,7 @@ interface Inputs {
     | "setSelectMode" | "selectedMsgIds" | "setSelectedMsgIds" | "bulkRecalling"
   >;
   selection: Pick<SelectionModel, "handleCopySelectedMessages">;
-  bulkActions: Pick<BulkActionsModel,
-    | "handleBulkDeleteSelected" | "handleBulkRecallSelected" | "handleBatchDownloadSelected"
-    | "handleSaveSelectedToCloud"
-  >;
+  bulkActions: BulkActionsModel;
 }
 
 export function SelectionFooter({

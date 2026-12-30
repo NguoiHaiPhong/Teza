@@ -8,10 +8,7 @@ import type { MembershipModel } from "./useMembership";
 import type { ActionsStateModel } from "../messages/useActionsState";
 
 interface Inputs {
-  foldersState: Pick<FoldersStateModel,
-    | "deleteForEveryoneTarget" | "setDeleteForEveryoneTarget" | "folderMenu" | "setFolderMenu"
-    | "folderMenuRef"
-  >;
+  foldersState: Pick<FoldersStateModel, "folderMenu" | "setFolderMenu" | "folderMenuRef">;
   lockState: Pick<LockStateModel, "effectiveLocked">;
   inbox: Pick<InboxModel, "selectedId">;
   details: Pick<DetailsModel,
@@ -23,13 +20,13 @@ interface Inputs {
     | "deleteThreadTarget" | "setDeleteThreadTarget" | "deleteThreadBusy"
     | "setDeleteThreadError" | "setKickTarget" | "setKickError" | "setKickBlockRejoin"
   >;
-  actionsState: Pick<ActionsStateModel, "deleteForEveryoneBusy">;
+  actionsState: Pick<ActionsStateModel,
+    | "deleteForEveryoneTarget" | "setDeleteForEveryoneTarget" | "deleteForEveryoneBusy"
+  >;
 }
 
 export function useDialogEffects({
-  foldersState: {
-    deleteForEveryoneTarget, setDeleteForEveryoneTarget, folderMenu, setFolderMenu, folderMenuRef,
-  },
+  foldersState: { folderMenu, setFolderMenu, folderMenuRef },
   lockState: { effectiveLocked },
   inbox: { selectedId },
   details: {
@@ -41,7 +38,9 @@ export function useDialogEffects({
     setDeleteThreadTarget, deleteThreadBusy, setDeleteThreadError, setKickTarget, setKickError,
     setKickBlockRejoin,
   },
-  actionsState: { deleteForEveryoneBusy },
+  actionsState: {
+    deleteForEveryoneTarget, setDeleteForEveryoneTarget, deleteForEveryoneBusy,
+  },
 }: Inputs) {
   useEffect(() => {
     if (!leaveGroupTarget || effectiveLocked) return;

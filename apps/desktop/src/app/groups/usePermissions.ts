@@ -1,7 +1,9 @@
 import { useMemo } from "react";
 import { buildEffectiveOnlineByUid } from "../../utils/contactsHelpers";
+import { computeGroupPermissions } from "../../utils/groupAdmin";
 import type { ThreadMemberDto } from "../../types";
 import type { AccountModel } from "../session/useAccount";
+import type { LockStateModel } from "../security/useLockState";
 import type { InboxModel } from "../conversation/useInbox";
 import type { DetailsModel } from "../drawer/useDetails";
 import type { PeopleModel } from "../contacts/usePeople";
@@ -14,6 +16,7 @@ import type { ContactAliasesModel } from "../contacts/useContactAliases";
 
 interface Inputs {
   account: Pick<AccountModel, "myProfile">;
+  lockState: Pick<LockStateModel, "effectiveLocked">;
   inbox: Pick<InboxModel, "messages" | "activeThread">;
   details: Pick<DetailsModel, "groupMembersCache">;
   people: Pick<PeopleModel, "onlineByUid" | "presenceTickNow">;
@@ -27,6 +30,7 @@ interface Inputs {
 
 export function usePermissions({
   account: { myProfile },
+  lockState: { effectiveLocked },
   inbox: { messages, activeThread },
   details: { groupMembersCache },
   people: { onlineByUid, presenceTickNow },
@@ -120,9 +124,22 @@ export function usePermissions({
     return false;
   }, [activeThread, activeThreadDetails?.members, groupMembersCache, getTezaPeerStatus]);
 
+  const canQuickEditActiveGroupInfo = useMemo(() => {
+    if (!activeThread || activeThread.kind !== "group" || !activeThreadDetails || effectiveLocked) {
+      return false;
+    }
+    return computeGroupPermissions(
+      myProfile?.uid?.trim() || "",
+      activeThreadDetails.creator_id?.trim() || "",
+      activeThreadDetails.admin_ids ?? [],
+      activeThreadDetails.settings ?? null,
+    ).canEditInfo;
+  }, [activeThread, activeThreadDetails, effectiveLocked, myProfile?.uid]);
+
   return {
     inChatSenderOptions, activeMentionMembers, effectiveOnlineByUid, canManageActivePolls,
     isGroupSendLocked, canCreateGroupPoll, canPinInActiveThread, activeThreadHasLanPeer,
+    canQuickEditActiveGroupInfo,
   };
 }
 

@@ -24,10 +24,11 @@ import type { RelayStateModel } from "../session/useRelayState";
 import type { CallStateModel } from "../calls/useCallState";
 import type { LanguageToolsModel } from "../translation/useLanguageTools";
 import type { ResponsiveLayoutModel } from "../shell/useResponsiveLayout";
+import type { PinnedMessagesModel } from "./usePinnedMessages";
 import type { TezaPeersModel } from "../presence/useTezaPeers";
 import type { CallActionsModel } from "../calls/useCallActions";
 import type { AssistantTasksModel } from "../ai/useAssistantTasks";
-import type { QuickInsertModel } from "../composer/useQuickInsert";
+import type { ExpiryModel } from "./useExpiry";
 import type { PopoutModel } from "./usePopout";
 import type { ConversationStatusModel } from "./useConversationStatus";
 import type { MiniDirectoryModel } from "../miniapps/useMiniDirectory";
@@ -36,8 +37,6 @@ import type { HiddenChatsModel } from "../security/useHiddenChats";
 import type { StorageCleanupModel } from "../drawer/useStorageCleanup";
 import type { ContactAliasesModel } from "../contacts/useContactAliases";
 import type { PermissionsModel } from "../groups/usePermissions";
-import type { SharingModel } from "../composer/useSharing";
-import type { MentionsModel } from "./useMentions";
 
 interface Inputs {
   environment: Pick<EnvironmentModel,
@@ -66,10 +65,11 @@ interface Inputs {
   callState: Pick<CallStateModel, "callActionBusy">;
   languageTools: Pick<LanguageToolsModel, "activeThreadLang" | "handleToggleThreadTranslate">;
   responsiveLayout: Pick<ResponsiveLayoutModel, "layout">;
+  pinnedMessages: Pick<PinnedMessagesModel, "isPinBannerDismissed">;
   tezaPeers: Pick<TezaPeersModel, "getTezaPeerStatus">;
   callActions: Pick<CallActionsModel, "handleStartVoiceCall" | "handleStartVideoCall">;
   assistantTasks: Pick<AssistantTasksModel, "handleSummarizeUnread">;
-  quickInsert: Pick<QuickInsertModel, "handleJumpToDrawerTtl">;
+  expiry: Pick<ExpiryModel, "handleJumpToDrawerTtl">;
   popout: PopoutModel;
   conversationStatus: Pick<ConversationStatusModel, "activeCallCheck">;
   miniDirectory: Pick<MiniDirectoryModel, "activeGroupApprovedMiniApps">;
@@ -79,9 +79,7 @@ interface Inputs {
   hiddenChats: Pick<HiddenChatsModel, "handleToggleHidden">;
   storageCleanup: Pick<StorageCleanupModel, "activeThreadDetails">;
   contactAliases: Pick<ContactAliasesModel, "formatTypingForThread">;
-  permissions: Pick<PermissionsModel, "effectiveOnlineByUid">;
-  sharing: Pick<SharingModel, "canQuickEditActiveGroupInfo">;
-  mentions: Pick<MentionsModel, "isPinBannerDismissed">;
+  permissions: Pick<PermissionsModel, "effectiveOnlineByUid" | "canQuickEditActiveGroupInfo">;
 }
 
 export function ConversationHeader({
@@ -104,10 +102,11 @@ export function ConversationHeader({
   callState: { callActionBusy },
   languageTools: { activeThreadLang, handleToggleThreadTranslate },
   responsiveLayout: { layout },
+  pinnedMessages: { isPinBannerDismissed },
   tezaPeers: { getTezaPeerStatus },
   callActions: { handleStartVoiceCall, handleStartVideoCall },
   assistantTasks: { handleSummarizeUnread },
-  quickInsert: { handleJumpToDrawerTtl },
+  expiry: { handleJumpToDrawerTtl },
   popout: { handleOpenChatPopout, handleTogglePopoutAlwaysOnTop, handleFocusPopoutInMain },
   conversationStatus: { activeCallCheck },
   miniDirectory: { activeGroupApprovedMiniApps },
@@ -115,9 +114,7 @@ export function ConversationHeader({
   hiddenChats: { handleToggleHidden },
   storageCleanup: { activeThreadDetails },
   contactAliases: { formatTypingForThread },
-  permissions: { effectiveOnlineByUid },
-  sharing: { canQuickEditActiveGroupInfo },
-  mentions: { isPinBannerDismissed },
+  permissions: { effectiveOnlineByUid, canQuickEditActiveGroupInfo },
 }: Inputs) {
   if (!activeThread) return null;
   return (

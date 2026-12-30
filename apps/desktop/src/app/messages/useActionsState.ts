@@ -1,6 +1,11 @@
 import { useRef, useState } from "react";
+import type { MessageDto } from "../../types";
 
 export function useActionsState() {
+  const [deleteForEveryoneTarget, setDeleteForEveryoneTarget] = useState<{
+    threadId: string;
+    msg: MessageDto;
+  } | null>(null);
   const [deleteForEveryoneBusy, setDeleteForEveryoneBusy] = useState(false);
 
   const [selectMode, setSelectMode] = useState(false);
@@ -17,10 +22,10 @@ export function useActionsState() {
   const reactionQueueByMsgRef = useRef<Map<string, Promise<void>>>(new Map());
 
   return {
-    deleteForEveryoneBusy, setDeleteForEveryoneBusy, selectMode, setSelectMode, selectedMsgIds,
-    setSelectedMsgIds, bulkRecalling, setBulkRecalling, lastSelectAnchorMsgIdRef,
-    orderedSelectableMsgIdsRef, pollRefreshTimersRef, reactionSeqCounterRef, reactionSeqByMsgRef,
-    reactionQueueByMsgRef,
+    deleteForEveryoneTarget, setDeleteForEveryoneTarget, deleteForEveryoneBusy,
+    setDeleteForEveryoneBusy, selectMode, setSelectMode, selectedMsgIds, setSelectedMsgIds,
+    bulkRecalling, setBulkRecalling, lastSelectAnchorMsgIdRef, orderedSelectableMsgIdsRef,
+    pollRefreshTimersRef, reactionSeqCounterRef, reactionSeqByMsgRef, reactionQueueByMsgRef,
   };
 }
 

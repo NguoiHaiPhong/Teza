@@ -30,9 +30,9 @@ import type { ContactActionsModel } from "../contacts/useContactActions";
 import type { SendTextModel } from "./useSendText";
 import type { SendLinkModel } from "./useSendLink";
 import type { StickersModel } from "./useStickers";
-import type { BulkActionsModel } from "../messages/useBulkActions";
 import type { PermissionsModel } from "../groups/usePermissions";
 import type { SharingModel } from "./useSharing";
+import type { MentionsModel } from "../conversation/useMentions";
 import type { AttachmentDeliveryModel } from "./useAttachmentDelivery";
 import type { VoiceMessagesModel } from "./useVoiceMessages";
 import type { GifDeliveryModel } from "./useGifDelivery";
@@ -78,10 +78,10 @@ interface Inputs {
   contactActions: Pick<ContactActionsModel, "aliasByUid">;
   sendText: Pick<SendTextModel, "handleSendText">;
   sendLink: Pick<SendLinkModel, "handleSendLink">;
-  stickers: Pick<StickersModel, "handleSendSticker">;
-  bulkActions: Pick<BulkActionsModel, "handleOpenStickerStore">;
+  stickers: Pick<StickersModel, "handleSendSticker" | "handleOpenStickerStore">;
   permissions: Pick<PermissionsModel, "canCreateGroupPoll" | "activeThreadHasLanPeer">;
-  sharing: Pick<SharingModel, "handleQuickShareFromComposer" | "composerMentionMembers">;
+  sharing: SharingModel;
+  mentions: Pick<MentionsModel, "composerMentionMembers">;
   attachmentDelivery: AttachmentDeliveryModel;
   voiceMessages: VoiceMessagesModel;
   gifDelivery: Pick<GifDeliveryModel, "handleSendGif">;
@@ -125,10 +125,10 @@ export function MessageComposer({
   contactActions: { aliasByUid },
   sendText: { handleSendText },
   sendLink: { handleSendLink },
-  stickers: { handleSendSticker },
-  bulkActions: { handleOpenStickerStore },
+  stickers: { handleSendSticker, handleOpenStickerStore },
   permissions: { canCreateGroupPoll, activeThreadHasLanPeer },
-  sharing: { handleQuickShareFromComposer, composerMentionMembers },
+  sharing: { handleQuickShareFromComposer },
+  mentions: { composerMentionMembers },
   attachmentDelivery: { handleSendAttachment },
   voiceMessages: { handleSendVoice, draftTranslateConfig },
   gifDelivery: { handleSendGif },

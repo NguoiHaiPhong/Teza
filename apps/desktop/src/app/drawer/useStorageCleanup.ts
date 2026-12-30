@@ -29,7 +29,7 @@ interface Inputs {
     | "setThreadCleanupBusy" | "threadCleanupBusy" | "invalidateDrawerThread"
     | "visitDrawerUrls"
   >;
-  pinnedMessages: PinnedMessagesModel;
+  pinnedMessages: Pick<PinnedMessagesModel, "refreshPinnedMessages">;
   alerts: Pick<AlertsModel, "showSocialNotice">;
   threadSync: Pick<ThreadSyncModel, "scheduleRefreshLocalThreads">;
 }

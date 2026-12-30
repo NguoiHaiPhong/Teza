@@ -9,7 +9,6 @@ import {
 import { upsertMsg } from "../../utils/threadState";
 import type { MessageDto } from "../../types";
 import type { FeedbackModel } from "../shell/useFeedback";
-import type { FoldersStateModel } from "../sidebar/useFoldersState";
 import type { InboxModel } from "../conversation/useInbox";
 import type { DetailsModel } from "../drawer/useDetails";
 import type { ActionsStateModel } from "./useActionsState";
@@ -19,21 +18,25 @@ import type { PinnedMessagesModel } from "../conversation/usePinnedMessages";
 
 interface Inputs {
   feedback: Pick<FeedbackModel, "showError">;
-  foldersState: Pick<FoldersStateModel, "deleteForEveryoneTarget" | "setDeleteForEveryoneTarget">;
   inbox: Pick<InboxModel, "selectedId" | "setMessages" | "selectedIdRef" | "threadsRef">;
   details: Pick<DetailsModel, "setDetailsRefreshTick">;
-  actionsState: Pick<ActionsStateModel, "deleteForEveryoneBusy" | "setDeleteForEveryoneBusy">;
+  actionsState: Pick<ActionsStateModel,
+    | "deleteForEveryoneTarget" | "setDeleteForEveryoneTarget" | "deleteForEveryoneBusy"
+    | "setDeleteForEveryoneBusy"
+  >;
   pins: Pick<PinsModel, "setDismissedPinBannerByThread" | "pinnedMsgIdsRef">;
   preferences: Pick<PreferencesModel, "setBlockedStickersCfg">;
-  pinnedMessages: PinnedMessagesModel;
+  pinnedMessages: Pick<PinnedMessagesModel, "refreshPinnedMessages">;
 }
 
 export function useMessageActions({
   feedback: { showError },
-  foldersState: { deleteForEveryoneTarget, setDeleteForEveryoneTarget },
   inbox: { selectedId, setMessages, selectedIdRef, threadsRef },
   details: { setDetailsRefreshTick },
-  actionsState: { deleteForEveryoneBusy, setDeleteForEveryoneBusy },
+  actionsState: {
+    deleteForEveryoneTarget, setDeleteForEveryoneTarget, deleteForEveryoneBusy,
+    setDeleteForEveryoneBusy,
+  },
   pins: { setDismissedPinBannerByThread, pinnedMsgIdsRef },
   preferences: { setBlockedStickersCfg },
   pinnedMessages: { refreshPinnedMessages },
