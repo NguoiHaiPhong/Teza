@@ -134,7 +134,7 @@ import {
 import { extFromMime } from "./utils/clipboardParse";
 import { buildInternetP2pChatMessage } from "./utils/internetP2pCard";
 import { buildLanShareChatMessage } from "./utils/lanShareCard";
-import { buildOptimisticQuoteRef } from "./utils/quoteDisplay";
+import { createTextQueue, makeTextEntry, deliverText, reconcileText } from "./features/outbox";
 import { getQuickMessageImageUrl } from "./utils/quickMessages";
 import { formatTtlLabel } from "./utils/ttl";
 import { playMessageSound, showDesktopNotification } from "./utils/notify";
@@ -1644,7 +1644,8 @@ export default function App({
   const aiMsgFetchSeqRef = useRef(0);
   const aiSessionsReqSeqRef = useRef(0);
   const attachmentUploadQueueRef = useRef<Map<string, Promise<void>>>(new Map());
-  const textSendQueueRef = useRef<Map<string, Promise<void>>>(new Map());
+  const [textQueue] = useState(createTextQueue);
+  useLayoutEffect(() => textQueue.reset, [textQueue, authed, myProfile?.uid]);
   const activeAttachmentUploadIdsRef = useRef<Set<string>>(new Set());
   const draftsPersistTimerRef = useRef<number | null>(null);
   const draftsSnapshotRef = useRef<Record<string, string>>(draftsByThread);
@@ -4223,6 +4224,7 @@ export default function App({
         URL.revokeObjectURL(entry.attachment.ownedPreviewUrl);
       }
     }
+    textQueue.reset();
     clearReconciledOutboxTracking();
     commitOutbox({});
     setThreadDetails(null);
@@ -12564,129 +12566,79 @@ export default function App({
       urgency?: number,
       textStyles?: TextStyleSpanDto[],
     ): Promise<boolean> => {
-      const normalizedUrgency = urgency === 1 || urgency === 2 ? urgency : 0;
-      const cleanTextStyles = textStyles && textStyles.length > 0 ? textStyles : undefined;
+      const senderId = myProfile?.uid;
+      const authorized = () => authedRef.current && senderId === myProfileRef.current?.uid;
+      if (!authorized()) return false;
       const tempId = `opt-${Date.now()}-${++outboxSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
-      const quoteSnap = quoteTarget ? buildOptimisticQuoteRef(quoteTarget, lang) : null;
-      const optimistic: MessageDto = {
-        msg_id: tempId,
-        thread_id: targetThreadId,
-        sender_id: myProfile?.uid || "me",
-        sender_name: "Bạn",
-        text,
-        msg_type: "chat.text",
-        ts: nextOptimisticTs(targetThreadId),
-        is_outgoing: true,
-        is_recalled: false,
-        is_pinned: false,
-        quote: quoteSnap,
-        reactions: [],
-        attachment_url: null,
-        attachment_name: null,
-        text_styles: cleanTextStyles ?? null,
-        send_status: "sending",
-        urgency: normalizedUrgency,
-      };
-      commitOutbox(
-        upsertOutboxEntry(outboxByThreadRef.current, {
-          msg: optimistic,
-          quoteTarget,
-          mentions,
-          urgency: normalizedUrgency,
-          textStyles: cleanTextStyles,
-        }),
-      );
-      if (selectedIdRef.current === targetThreadId) {
-        setMessages((prev) => upsertMsg(prev, optimistic, serverClockOffsetMsRef.current));
-        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 30);
-      }
-      const prevSendChain = textSendQueueRef.current.get(targetThreadId) ?? Promise.resolve();
-      const sendTask = prevSendChain
-        .catch(() => undefined)
-        .then(async () => {
-          try {
-            const msg = quoteTarget
-              ? await bridge.sendQuote(
-                  targetThreadId,
-                  text,
-                  quoteTarget,
-                  mentions,
-                  normalizedUrgency || undefined,
-                  cleanTextStyles,
-                )
-              : await bridge.sendText(
-                  targetThreadId,
-                  text,
-                  mentions,
-                  normalizedUrgency || undefined,
-                  cleanTextStyles,
-                );
-            if (!authedRef.current) return;
-            commitOutbox(removeOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId).next);
-            if (selectedIdRef.current === targetThreadId) {
-              setMessages((prev) =>
-                mergeOutboxIntoMessages(
-                  targetThreadId,
-                  upsertMsg(
-                    prev.filter((m) => m.msg_id !== tempId),
-                    msg,
-                    serverClockOffsetMsRef.current,
-                  ),
-                  outboxByThreadRef.current,
-                  serverClockOffsetMsRef.current,
-                ),
-              );
-              if (extractFirstUrl(msg.text)) {
-                setDetailsRefreshTick((n) => n + 1);
-              }
-              setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
-            }
-            setThreads((prev) => bumpThreadList(prev, msg, false));
-          } catch (err) {
-            if (reconciledOutboxIdsRef.current.has(tempId)) {
-              if (selectedIdRef.current === targetThreadId) {
-                setMessages((prev) => prev.filter((m) => m.msg_id !== tempId));
-              }
-              return;
-            }
-            const errMsg = String(err);
-            const { next, updated } = markOutboxFailed(
-              outboxByThreadRef.current,
-              targetThreadId,
-              tempId,
-              errMsg,
-            );
-            if (!updated) {
-              return;
-            }
-            commitOutbox(next);
-            const failedMsg = updated.msg;
-            if (selectedIdRef.current === targetThreadId) {
-              setMessages((prev) =>
-                prev.some((m) => m.msg_id === tempId)
-                  ? prev.map((m) => (m.msg_id === tempId ? failedMsg : m))
-                  : upsertMsg(prev, failedMsg, serverClockOffsetMsRef.current),
-              );
-              showError(err);
-            } else {
-              const targetTitle = threadsRef.current.find((th) => th.id === targetThreadId)?.title;
-              showError(
-                targetTitle
-                  ? tRef.current("sendFailedInThreadToast", { title: targetTitle, error: errMsg })
-                  : err,
-              );
-            }
-          }
-        });
-      textSendQueueRef.current.set(targetThreadId, sendTask);
-      void sendTask.finally(() => {
-        if (textSendQueueRef.current.get(targetThreadId) === sendTask) {
-          textSendQueueRef.current.delete(targetThreadId);
+      const entry = makeTextEntry({
+        targetThreadId, tempId, text, quoteTarget, mentions, urgency, textStyles,
+        timestamp: nextOptimisticTs(targetThreadId), senderId, lang,
+      });
+      commitOutbox(upsertOutboxEntry(outboxByThreadRef.current, entry));
+      const scrollAfterSend = (delay: number) => setTimeout(() => {
+        if (authorized() && selectedIdRef.current === targetThreadId) {
+          bottomRef.current?.scrollIntoView({ behavior: "smooth" });
         }
+      }, delay);
+      if (selectedIdRef.current === targetThreadId) {
+        setMessages((prev) => upsertMsg(prev, entry.msg, serverClockOffsetMsRef.current));
+        scrollAfterSend(30);
+      }
+      void textQueue.enqueue(targetThreadId, {
+        authorized,
+        send: () => deliverText(bridge, entry),
+        sent(msg) {
+          commitOutbox(removeOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId).next);
+          if (selectedIdRef.current === targetThreadId) {
+            setMessages((prev) => reconcileText(
+              prev, tempId, msg, outboxByThreadRef.current, serverClockOffsetMsRef.current,
+            ));
+            if (extractFirstUrl(msg.text)) setDetailsRefreshTick((n) => n + 1);
+            scrollAfterSend(40);
+          }
+          setThreads((prev) => bumpThreadList(prev, msg, false));
+        },
+        failed(err) {
+          if (reconciledOutboxIdsRef.current.has(tempId)) {
+            if (selectedIdRef.current === targetThreadId) {
+              setMessages((prev) => prev.filter((m) => m.msg_id !== tempId));
+            }
+            return;
+          }
+          const errMsg = String(err);
+          const { next, updated } = markOutboxFailed(
+            outboxByThreadRef.current,
+            targetThreadId,
+            tempId,
+            errMsg,
+          );
+          if (!updated) {
+            return;
+          }
+          commitOutbox(next);
+          const failedMsg = updated.msg;
+          if (selectedIdRef.current === targetThreadId) {
+            setMessages((prev) =>
+              prev.some((m) => m.msg_id === tempId)
+                ? prev.map((m) => (m.msg_id === tempId ? failedMsg : m))
+                : upsertMsg(prev, failedMsg, serverClockOffsetMsRef.current),
+            );
+            showError(err);
+          } else {
+            const targetTitle = threadsRef.current.find((th) => th.id === targetThreadId)?.title;
+            showError(
+              targetTitle
+                ? tRef.current("sendFailedInThreadToast", { title: targetTitle, error: errMsg })
+                : err,
+            );
+          }
+        },
+      }).catch((err) => {
+        if (authorized()) showError(err);
       });
       return true;
     },
-    [commitOutbox, lang, myProfile?.uid, nextOptimisticTs, showError],
+    [textQueue, commitOutbox, lang, myProfile?.uid, nextOptimisticTs, showError],
   );
 
   const sendTextInternal = useCallback(
