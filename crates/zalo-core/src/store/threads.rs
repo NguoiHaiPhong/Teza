@@ -125,6 +125,17 @@ pub(super) fn is_placeholder_thread_title(title: &str, thread_id: &str) -> bool 
     trimmed.is_empty() || trimmed == thread_id.trim() || is_raw_numeric_uid_like(trimmed)
 }
 
+pub(super) fn is_placeholder_group_title(title: &str, thread_id: &str) -> bool {
+    if is_placeholder_thread_title(title, thread_id) {
+        return true;
+    }
+    let trimmed = title.trim();
+    if let Some(rest) = trimmed.strip_prefix("Nhóm ").map(str::trim) {
+        return rest == thread_id.trim() || is_raw_numeric_uid_like(rest);
+    }
+    false
+}
+
 fn decrypt_thread_opt_field(cipher: &DbCipher, aad: &[u8], stored: &str) -> Result<String> {
     if stored.is_empty() {
         Ok(String::new())
@@ -229,6 +240,49 @@ impl MessageStore {
     ) -> Result<()> {
         let last_ts = normalize_ts_ms(t.last_ts);
         if cleared_before_ts > 0 && last_ts <= cleared_before_ts {
+            // Keep deleted threads suppressed when their remote last_ts predates the clear
+            // watermark, but if the row ALREADY exists (resurrected by a newer message), refresh
+            // its authoritative kind/title/avatar without touching last_ts, last_preview, or unread.
+            let existing_kind: Option<String> = conn
+                .prepare_cached("SELECT kind FROM threads WHERE id = ?1 LIMIT 1")?
+                .query_row(params![&t.id], |r| r.get(0))
+                .optional()?;
+            if let Some(curr_kind) = existing_kind {
+                if t.kind == ThreadKind::Group {
+                    let title = if is_placeholder_group_title(&t.original_name, &t.id) {
+                        &t.title
+                    } else {
+                        &t.original_name
+                    };
+                    Self::upsert_group_thread_profile_meta_on_conn(
+                        conn, cipher, &t.id, title, &t.avatar,
+                    )?;
+                    return Ok(());
+                }
+                let kind_str = match t.kind {
+                    ThreadKind::Direct => "direct",
+                    ThreadKind::Group => "group",
+                    ThreadKind::Cloud => "cloud",
+                };
+                if curr_kind != kind_str {
+                    conn.prepare_cached("UPDATE threads SET kind = ?2 WHERE id = ?1")?
+                        .execute(params![&t.id, kind_str])?;
+                }
+                let raw_title = if !t.original_name.trim().is_empty()
+                    && !is_placeholder_thread_title(&t.original_name, &t.id)
+                {
+                    t.original_name.trim()
+                } else {
+                    t.title.trim()
+                };
+                let _ = Self::upsert_thread_profile_meta_on_conn(
+                    conn,
+                    cipher,
+                    &t.id,
+                    raw_title,
+                    t.avatar.trim(),
+                )?;
+            }
             return Ok(());
         }
         let kind_str = match t.kind {
@@ -286,12 +340,14 @@ impl MessageStore {
             ON CONFLICT(id) DO UPDATE SET
                 title = CASE
                     WHEN ?25 = 0 THEN excluded.title
+                    WHEN excluded.kind = 'group' AND threads.kind != 'group' AND threads.alias = '' THEN excluded.title
                     WHEN ?12 = 1 THEN threads.title
                     WHEN ?27 = 0 AND threads.alias != '' THEN threads.title
                     ELSE excluded.title
                 END,
                 title_norm = '',
                 original_name = CASE
+                    WHEN excluded.kind = 'group' AND threads.kind != 'group' THEN excluded.original_name
                     WHEN ?24 = 1 THEN threads.original_name
                     ELSE excluded.original_name
                 END,
@@ -300,7 +356,9 @@ impl MessageStore {
                     WHEN ?27 = 1 THEN excluded.alias
                     ELSE threads.alias
                 END,
-                avatar = CASE WHEN ?11 = 1 THEN threads.avatar ELSE excluded.avatar END,
+                avatar = CASE
+                    WHEN excluded.kind = 'group' AND threads.kind != 'group' THEN excluded.avatar
+                    WHEN ?11 = 1 THEN threads.avatar ELSE excluded.avatar END,
                 kind = excluded.kind,
                 last_preview = CASE
                     WHEN ?10 = 1 OR excluded.last_ts < threads.last_ts THEN threads.last_preview
@@ -1099,25 +1157,63 @@ impl MessageStore {
             return Ok(true);
         }
 
-        if clean_fallback_title.is_some() || clean_fallback_avatar.is_some() {
-            let existing: Option<(String, String, String)> = self
+        if fallback_kind.is_some()
+            || clean_fallback_title.is_some()
+            || clean_fallback_avatar.is_some()
+        {
+            let existing: Option<(String, String, String, String, String)> = self
                 .conn
                 .query_row(
-                    "SELECT title, original_name, avatar FROM threads WHERE id = ?1 LIMIT 1",
+                    "SELECT kind, title, original_name, alias, avatar FROM threads WHERE id = ?1 LIMIT 1",
                     params![thread_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            if let Some((enc_title, enc_orig, enc_avatar)) = existing {
+            if let Some((curr_kind, enc_title, enc_orig, enc_alias, enc_avatar)) = existing {
+                if fallback_kind == Some(ThreadKind::Group) && curr_kind != "group" {
+                    Self::upsert_group_thread_profile_meta_on_conn(
+                        &self.conn, &self.cipher, thread_id,
+                        clean_fallback_title.unwrap_or_default(),
+                        clean_fallback_avatar.unwrap_or_default(),
+                    )?;
+                    return Ok(false); // existing row, not a newly created thread
+                }
+                let next_kind = if fallback_kind == Some(ThreadKind::Cloud) {
+                    "cloud"
+                } else {
+                    curr_kind.as_str()
+                };
+                let kind_changed = next_kind != curr_kind;
                 let curr_title = self.cipher.decrypt_str(&aad, &enc_title)?;
                 let curr_orig = decrypt_thread_opt_field(&self.cipher, &aad, &enc_orig)?;
+                let curr_alias = decrypt_thread_opt_field(&self.cipher, &aad, &enc_alias)?;
                 let curr_avatar = self.cipher.decrypt_str(&aad, &enc_avatar)?;
-                let upgrade_title = clean_fallback_title
-                    .filter(|_| is_placeholder_thread_title(&curr_title, thread_id));
-                let upgrade_orig = clean_fallback_title
-                    .filter(|_| is_placeholder_thread_title(&curr_orig, thread_id));
-                let upgrade_avatar = clean_fallback_avatar.filter(|_| curr_avatar.trim().is_empty());
-                if upgrade_title.is_some() || upgrade_orig.is_some() || upgrade_avatar.is_some() {
+                let has_alias = !curr_alias.trim().is_empty();
+                let title_is_placeholder = if next_kind == "group" {
+                    is_placeholder_group_title(&curr_title, thread_id)
+                } else {
+                    is_placeholder_thread_title(&curr_title, thread_id)
+                };
+                let orig_is_placeholder = if next_kind == "group" {
+                    is_placeholder_group_title(&curr_orig, thread_id)
+                } else {
+                    is_placeholder_thread_title(&curr_orig, thread_id)
+                };
+                let upgrade_title = clean_fallback_title.filter(|t| {
+                    !(next_kind == "group" && is_placeholder_group_title(t, thread_id))
+                        && title_is_placeholder && !has_alias
+                });
+                let upgrade_orig = clean_fallback_title.filter(|t| {
+                    !(next_kind == "group" && is_placeholder_group_title(t, thread_id))
+                        && orig_is_placeholder
+                });
+                let upgrade_avatar = clean_fallback_avatar
+                    .filter(|_| curr_avatar.trim().is_empty());
+                if kind_changed
+                    || upgrade_title.is_some()
+                    || upgrade_orig.is_some()
+                    || upgrade_avatar.is_some()
+                {
                     let next_enc_title = match upgrade_title {
                         Some(t) => self.cipher.encrypt_str(&aad, t)?,
                         None => enc_title,
@@ -1131,8 +1227,8 @@ impl MessageStore {
                         None => enc_avatar,
                     };
                     self.conn.execute(
-                        "UPDATE threads SET title = ?2, original_name = ?3, avatar = ?4, title_norm = '' WHERE id = ?1",
-                        params![thread_id, next_enc_title, next_enc_orig, next_enc_avatar],
+                        "UPDATE threads SET kind = ?2, title = ?3, original_name = ?4, avatar = ?5, title_norm = '' WHERE id = ?1",
+                        params![thread_id, next_kind, next_enc_title, next_enc_orig, next_enc_avatar],
                     )?;
                 }
             }
@@ -1271,6 +1367,90 @@ impl MessageStore {
         avatar: &str,
     ) -> Result<bool> {
         Self::upsert_thread_profile_meta_on_conn(&self.conn, &self.cipher, thread_id, title, avatar)
+    }
+
+    fn upsert_group_thread_profile_meta_on_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        thread_id: &str,
+        title: &str,
+        avatar: &str,
+    ) -> Result<bool> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(false);
+        }
+        let existing: Option<(String, String)> = conn
+            .prepare_cached("SELECT kind, alias FROM threads WHERE id = ?1 LIMIT 1")?
+            .query_row(params![tid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((kind, enc_alias)) = existing else {
+            return Ok(false);
+        };
+        let name = if is_placeholder_group_title(title, tid) { "" } else { title.trim() };
+        if kind == "group" {
+            return Self::upsert_thread_profile_meta_on_conn(conn, cipher, tid, name, avatar);
+        }
+        // The previous row represented a person. Never promote their identity to a
+        // group profile. Leave the group unresolved until authoritative data arrives.
+        let aad = thread_aad(tid);
+        let alias = decrypt_thread_opt_field(cipher, &aad, &enc_alias)?;
+        let display = if !alias.trim().is_empty() {
+            alias.trim()
+        } else if !name.is_empty() {
+            name
+        } else {
+            tid
+        };
+        let changed = conn.prepare_cached(
+            "UPDATE threads SET kind = 'group', title = ?2, original_name = ?3,
+             avatar = ?4, title_norm = '' WHERE id = ?1",
+        )?.execute(params![
+            tid,
+            cipher.encrypt_str(&aad, display)?,
+            cipher.encrypt_str(&aad, name)?,
+            cipher.encrypt_str(&aad, avatar.trim())?,
+        ])?;
+        Ok(changed > 0)
+    }
+
+    pub fn upsert_group_thread_profile_meta(
+        &self,
+        thread_id: &str,
+        title: &str,
+        avatar: &str,
+    ) -> Result<bool> {
+        Self::upsert_group_thread_profile_meta_on_conn(
+            &self.conn,
+            &self.cipher,
+            thread_id,
+            title,
+            avatar,
+        )
+    }
+
+    pub fn upsert_group_thread_profiles_batch(
+        &mut self,
+        items: &[(String, String, String)],
+    ) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut modified = 0usize;
+        for (tid, title, avatar) in items {
+            if Self::upsert_group_thread_profile_meta_on_conn(
+                &tx,
+                &self.cipher,
+                tid,
+                title,
+                avatar,
+            )? {
+                modified += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(modified)
     }
 
     pub fn set_group_thread_title(&self, group_id: &str, new_title: &str) -> Result<bool> {
@@ -1417,6 +1597,37 @@ impl MessageStore {
                 .decrypt_str(&aad, &enc_avatar)
                 .unwrap_or_default();
             if is_placeholder_thread_title(&title, &id) || avatar.trim().is_empty() {
+                out.push(id);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_unresolved_group_thread_ids(&self, limit: usize) -> Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title
+             FROM threads
+             WHERE kind = 'group'
+             ORDER BY last_ts DESC, id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let trimmed_id = id.trim();
+            if trimmed_id.is_empty() {
+                continue;
+            }
+            let enc_title: String = row.get(1)?;
+            let aad = thread_aad(&id);
+            let title = self.cipher.decrypt_str(&aad, &enc_title).unwrap_or_default();
+            if is_placeholder_group_title(&title, &id) {
                 out.push(id);
                 if out.len() >= limit {
                     break;
@@ -2083,6 +2294,39 @@ impl MessageStore {
         &self,
     ) -> Result<std::collections::HashMap<String, (String, String)>> {
         Self::resolve_known_profiles_with_conn(&self.conn, &self.cipher)
+    }
+
+    pub(super) fn resolve_known_group_profiles_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+    ) -> Result<std::collections::HashMap<String, (String, String)>> {
+        let mut stmt = conn.prepare("SELECT id, title, avatar FROM threads WHERE kind = 'group'")?;
+        let mut rows = stmt.query([])?;
+        let mut map = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let enc_title: String = row.get(1)?;
+            let enc_avatar: String = row.get(2)?;
+            let aad = thread_aad(&id);
+            if let Ok(title) = cipher.decrypt_str(&aad, &enc_title) {
+                let avatar = cipher.decrypt_str(&aad, &enc_avatar).unwrap_or_default();
+                let real_title = if is_placeholder_group_title(&title, &id) {
+                    String::new()
+                } else {
+                    title.trim().to_string()
+                };
+                if !real_title.is_empty() || !avatar.trim().is_empty() {
+                    map.insert(id, (real_title, avatar));
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn resolve_known_group_profiles(
+        &self,
+    ) -> Result<std::collections::HashMap<String, (String, String)>> {
+        Self::resolve_known_group_profiles_with_conn(&self.conn, &self.cipher)
     }
 
     pub(super) fn resolve_known_aliases_with_conn(

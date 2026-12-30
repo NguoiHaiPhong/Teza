@@ -413,6 +413,14 @@ impl MessageStoreReader {
         })
     }
 
+    pub fn resolve_known_group_profiles(
+        &self,
+    ) -> Result<std::collections::HashMap<String, (String, String)>> {
+        self.with_chat_conn(|conn| {
+            MessageStore::resolve_known_group_profiles_with_conn(conn, &self.cipher)
+        })
+    }
+
     pub fn resolve_known_aliases(&self) -> Result<std::collections::HashMap<String, String>> {
         self.with_chat_conn(|conn| {
             MessageStore::resolve_known_aliases_with_conn(conn, &self.cipher)
