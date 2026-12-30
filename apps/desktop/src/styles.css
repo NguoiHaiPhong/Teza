@@ -621,6 +621,14 @@ body,
   user-select: none;
 }
 
+html.teza-notify-view,
+html.teza-notify-view body,
+html.teza-notify-view #root {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+}
+
 .selectable-text,
 input,
 textarea {
@@ -883,6 +891,44 @@ textarea {
 
 .notify-buzz-shaking {
   animation: litechat-notify-buzz-shake 0.32s cubic-bezier(0.36, 0.07, 0.19, 0.97) 3 both;
+}
+
+@keyframes teza-toast-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes teza-toast-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(12px, 0, 0) scale(0.97);
+  }
+}
+
+.teza-toast-in {
+  animation: teza-toast-in 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.teza-toast-out {
+  animation: teza-toast-out 0.18s ease-in forwards;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .teza-toast-in,
+  .teza-toast-out {
+    animation: none !important;
+  }
 }
 
 .msg-row-perf {

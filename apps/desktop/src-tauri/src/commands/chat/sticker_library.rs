@@ -170,7 +170,7 @@ async fn refresh_metadata(
     if hydrated > 1 {
         updated(app, state, epoch);
     }
-    let keys: Vec<String> = keywords.into_iter().take(3).map(str::to_owned).collect();
+    let keys: Vec<String> = keywords.into_iter().take(6).map(str::to_owned).collect();
     let mut requests = stream::iter(keys)
         .map(|key: String| async move {
             let result = messaging::refresh_picker_suggestion(session, &key).await;

@@ -50,8 +50,28 @@ pub(crate) async fn notify_get_current(state: State<'_, AppState>) -> Result<Opt
 }
 
 #[tauri::command]
-pub(crate) async fn notify_dismiss(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.notify_popup.dismiss_popup(&app).await
+pub(crate) async fn notify_get_stack(
+    state: State<'_, AppState>,
+) -> Result<notify_popup::NotifyPopupStackState, String> {
+    Ok(state.notify_popup.get_stack().await)
+}
+
+#[tauri::command]
+pub(crate) async fn notify_dismiss(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: Option<String>,
+) -> Result<(), String> {
+    state.notify_popup.dismiss_popup(&app, item_id).await
+}
+
+#[tauri::command]
+pub(crate) async fn notify_dismiss_thread(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<(), String> {
+    state.notify_popup.dismiss_thread(&app, thread_id).await
 }
 
 #[tauri::command]
@@ -59,17 +79,27 @@ pub(crate) async fn notify_click(
     app: AppHandle,
     state: State<'_, AppState>,
     thread_id: String,
+    item_id: Option<String>,
 ) -> Result<(), String> {
-    state.notify_popup.click_popup(&app, thread_id).await
+    state.notify_popup.click_popup(&app, thread_id, item_id).await
 }
 
 #[tauri::command]
-pub(crate) async fn notify_set_quick_reply_mode(
+pub(crate) async fn notify_set_hover(
     app: AppHandle,
     state: State<'_, AppState>,
-    active: bool,
+    hovering: bool,
 ) -> Result<(), String> {
-    state.notify_popup.set_quick_reply_mode(&app, active).await
+    state.notify_popup.set_hover(&app, hovering).await
+}
+
+#[tauri::command]
+pub(crate) async fn notify_set_max_visible(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    max_visible: usize,
+) -> Result<(), String> {
+    state.notify_popup.set_max_visible(&app, max_visible).await
 }
 
 #[tauri::command]

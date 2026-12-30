@@ -95,6 +95,7 @@ import type {
   GDriveStorageOverviewDto,
   GDriveThreadUsageDto,
   GifItem,
+  KlipyBrowsePage,
   KlipyMediaItem,
   KlipyStatusDto,
   MediaLibraryStatsDto,
@@ -187,6 +188,7 @@ import type {
   MiniAppStoreSourceDto,
   MiniAppStoreSourceInput,
   MiniAppToastEvent,
+  NotifyPopupStackState,
   NotifyToastPayload,
   OutgoingMention,
   PasscodeConfig,
@@ -2200,13 +2202,29 @@ export const bridge = {
     if (!isTauri()) return null;
     return invoke<NotifyToastPayload | null>("notify_get_current");
   },
-  async dismissNotifyPopup(): Promise<void> {
-    if (!isTauri()) return;
-    return invoke("notify_dismiss");
+  async getNotifyPopupStack(): Promise<NotifyPopupStackState> {
+    if (!isTauri()) return { position: "bottom-right", theme: "zalo-light", items: [] };
+    return invoke<NotifyPopupStackState>("notify_get_stack");
   },
-  async clickNotifyPopup(threadId: string): Promise<void> {
+  async dismissNotifyPopup(itemId?: string): Promise<void> {
     if (!isTauri()) return;
-    return invoke("notify_click", { threadId });
+    return invoke("notify_dismiss", itemId ? { itemId } : {});
+  },
+  async dismissNotifyPopupThread(threadId: string): Promise<void> {
+    if (!isTauri() || !threadId) return;
+    return invoke("notify_dismiss_thread", { threadId });
+  },
+  async clickNotifyPopup(threadId: string, itemId?: string): Promise<void> {
+    if (!isTauri()) return;
+    return invoke("notify_click", itemId ? { threadId, itemId } : { threadId });
+  },
+  async setNotifyPopupHover(hovering: boolean): Promise<void> {
+    if (!isTauri()) return;
+    return invoke("notify_set_hover", { hovering });
+  },
+  async setNotifyPopupMaxVisible(maxVisible: number): Promise<void> {
+    if (!isTauri()) return;
+    return invoke("notify_set_max_visible", { maxVisible });
   },
   async buzzShakeScreen(): Promise<void> {
     if (!isTauri()) return;
@@ -9495,13 +9513,8 @@ export const bridge = {
     );
   },
 
-  async notifySetQuickReplyMode(active: boolean): Promise<void> {
-    if (!isTauri()) return;
-    return invoke("notify_set_quick_reply_mode", { active });
-  },
-
-  async notifyDismiss(): Promise<void> {
-    return this.dismissNotifyPopup();
+  async notifyDismiss(itemId?: string): Promise<void> {
+    return this.dismissNotifyPopup(itemId);
   },
 
   async historyPreloadConvers(): Promise<PreloadConversResultDto> {
@@ -10237,6 +10250,27 @@ export const bridge = {
       locale: opts.locale ?? "vn",
       page: opts.page ?? 1,
       perPage: opts.perPage ?? 24,
+    });
+  },
+
+  async klipyBrowsePage(opts: {
+    kind?: "gif" | "meme" | "sticker" | "clip";
+    query?: string;
+    locale?: string;
+    page?: number;
+    perPage?: number;
+  }): Promise<KlipyBrowsePage> {
+    const page = Math.max(1, opts.page ?? 1);
+    const perPage = opts.perPage ?? 24;
+    if (!isTauri()) {
+      return { items: [], page, per_page: perPage, has_next: false };
+    }
+    return invoke<KlipyBrowsePage>("klipy_browse_page", {
+      kind: opts.kind ?? "gif",
+      query: opts.query ?? "",
+      locale: opts.locale ?? "vn",
+      page,
+      perPage,
     });
   },
 

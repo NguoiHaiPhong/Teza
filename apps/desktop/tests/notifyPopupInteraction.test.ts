@@ -59,4 +59,29 @@ test("NotifyToastWindow keeps all controls non-focusable and never opens on Ente
     true,
     "NotifyToastWindow keydown listener must guard with classifyNotifyPopupKey",
   );
+  assert.equal(
+    src.includes("notifyClickHint"),
+    false,
+    "NotifyToastWindow must not render redundant notifyClickHint footer",
+  );
+  assert.equal(
+    src.includes("notifyQuickReplyBtn"),
+    false,
+    "NotifyToastWindow must not render redundant notifyQuickReplyBtn footer",
+  );
+
+  const bannersSrc = readFileSync(
+    join(__dirname, "../src/components/AppToastBanners.tsx"),
+    "utf8",
+  );
+  assert.equal(
+    bannersSrc.includes("notifyClickHint"),
+    false,
+    "AppToastBanners must not render redundant notifyClickHint footer",
+  );
+  assert.equal(
+    bannersSrc.includes("notifyQuickReplyBtn"),
+    false,
+    "AppToastBanners must not render redundant notifyQuickReplyBtn footer",
+  );
 });

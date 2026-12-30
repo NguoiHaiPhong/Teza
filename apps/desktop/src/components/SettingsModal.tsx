@@ -233,6 +233,7 @@ export interface SettingsModalProps extends ThemePickerProps {
   notifyPrefs: NotificationPrefs;
   onNotifyPrefsChange: (next: NotificationPrefs) => void;
   onTestNotification: () => void;
+  onTestInAppNotification?: () => void;
   onTestSound: () => void;
   closeToTray: boolean;
   onCloseToTrayChange: (v: boolean) => void;
@@ -561,6 +562,7 @@ export function SettingsModal({
   notifyPrefs,
   onNotifyPrefsChange,
   onTestNotification,
+  onTestInAppNotification,
   onTestSound,
   closeToTray,
   onCloseToTrayChange,
@@ -2069,6 +2071,21 @@ export function SettingsModal({
                       desc={t("notifyFocusedDesc")}
                       checked={notifyPrefs.notifyWhenFocused}
                       onChange={(notifyWhenFocused) => patchNotify({ notifyWhenFocused })}
+                      action={
+                        onTestInAppNotification ? (
+                          <button
+                            type="button"
+                            onClick={onTestInAppNotification}
+                            className="hover-menu shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold"
+                            style={{
+                              border: "1px solid var(--border-subtle)",
+                              color: "var(--accent)",
+                            }}
+                          >
+                            {t("notifyTestBtn")}
+                          </button>
+                        ) : undefined
+                      }
                     />
                     <ToggleRow
                       icon={<Volume2 className="h-4 w-4" />}
@@ -2248,6 +2265,36 @@ export function SettingsModal({
                             {t("secondsUnit", { sec })}
                           </button>
                         ))}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                        {t("notifyMaxVisibleLabel")}
+                      </span>
+                      <div
+                        role="group"
+                        aria-label={t("notifyMaxVisibleLabel")}
+                        className="grid grid-cols-5 gap-1 rounded-xl p-1"
+                        style={{ background: "var(--bg-sidebar)" }}
+                      >
+                        {([1, 2, 3, 4, 5] as const).map((count) => {
+                          const active = notifyPrefs.maxVisible === count;
+                          return (
+                            <button
+                              key={count}
+                              type="button"
+                              onClick={() => patchNotify({ maxVisible: count })}
+                              className="rounded-lg px-2.5 py-1 text-xs font-semibold transition"
+                              style={{
+                                background: active ? "var(--accent)" : "transparent",
+                                color: active ? "var(--text-on-accent)" : "var(--text-secondary)",
+                              }}
+                            >
+                              {count}
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
                   </div>

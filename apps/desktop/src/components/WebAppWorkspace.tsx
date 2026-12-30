@@ -31,6 +31,7 @@ import {
 import { bridge, isTauri } from "../bridge";
 import { useI18n } from "../i18n";
 import type { WebAppAccountDto } from "../types";
+import { scaleDomRectToWindowBounds, subscribeActiveUiZoom } from "../utils/uiZoom";
 import { extractWebAppDomain, type WebAppItem } from "../utils/webApps";
 import {
   buildWebAppAccountInput,
@@ -281,15 +282,7 @@ export function WebAppWorkspace({
     let cancelled = false;
     let attempted = false;
 
-    const getBounds = () => {
-      const rect = hostEl.getBoundingClientRect();
-      return {
-        x: Math.round(rect.left),
-        y: Math.round(rect.top),
-        width: Math.round(rect.width),
-        height: Math.round(rect.height),
-      };
-    };
+    const getBounds = () => scaleDomRectToWindowBounds(hostEl.getBoundingClientRect());
 
     const syncOpenOrBounds = () => {
       if (cancelled) return;
@@ -388,6 +381,7 @@ export function WebAppWorkspace({
       }
     };
     window.addEventListener("resize", onResize);
+    const unsubscribeZoom = subscribeActiveUiZoom(onResize);
 
     return () => {
       cancelled = true;
@@ -399,6 +393,7 @@ export function WebAppWorkspace({
       window.cancelAnimationFrame(rafId);
       ro.disconnect();
       window.removeEventListener("resize", onResize);
+      unsubscribeZoom();
     };
   }, [app.id, app.url, effectiveSuspended, onError, retrySeq]);
 

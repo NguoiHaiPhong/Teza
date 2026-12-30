@@ -6158,6 +6158,24 @@ export function Composer({
                         />
                       </button>
                     ))}
+                    {onOpenStickerStore && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          closeEmojiPicker();
+                          onOpenStickerStore(null);
+                        }}
+                        className="hover-surface col-span-4 mt-0.5 inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-[11.5px] font-semibold transition"
+                        style={{
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--accent)",
+                        }}
+                      >
+                        <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                        <span>{t("stickerStoreOpenBtnTitle")}</span>
+                      </button>
+                    )}
                   </div>
                 )}
 

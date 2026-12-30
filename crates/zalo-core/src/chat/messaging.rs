@@ -1193,7 +1193,7 @@ async fn fetch_sticker_search_result(
     }
     let kw_len = keyword.chars().count();
     let (primary_timeout, _, _, _) = sticker_suggest_timeouts(session.relay.enabled);
-    let safe_limit = limit.clamp(10, 40);
+    let safe_limit = limit.clamp(10, 80);
     let body = obj(&[
         ("keyword", json!(keyword)),
         ("limit", json!(safe_limit)),
@@ -1338,9 +1338,9 @@ pub fn local_sticker_list(recent: Vec<StickerItem>, suggestions: Vec<StickerItem
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (category, items, limit) in [
-        ("Gần đây", recent, 40),
+        ("Gần đây", recent, 80),
         ("Mặc định", default_stickers(), 30),
-        ("Gợi ý", suggestions, 64),
+        ("Gợi ý", suggestions, 160),
     ] {
         let cap = out.len() + limit;
         for mut item in items {
@@ -1371,41 +1371,42 @@ pub async fn search_stickers(session: &Session, keyword: &str) -> Result<Vec<Sti
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    match fetch_sticker_search_result(session, trimmed, 40, "Tìm kiếm", 24).await {
-        Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, 40),
+    let search_cap = 80usize;
+    match fetch_sticker_search_result(session, trimmed, search_cap, "Tìm kiếm", 24).await {
+        Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, search_cap),
         Err(err) if is_expired_err(&err) => return Err(err),
         Err(search_err) => {
             match fetch_sticker_suggest_result(session, trimmed, "Tìm kiếm", 20).await {
-                Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, 40),
+                Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, search_cap),
                 Err(err) if is_expired_err(&err) => return Err(err),
                 Err(_) => return Err(search_err),
             }
         }
     }
 
-    if out.len() < 16 {
+    if out.len() < 32 {
         match fetch_sticker_suggest_result(session, trimmed, "Tìm kiếm", 16).await {
-            Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, 40),
+            Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, search_cap),
             Err(err) if is_expired_err(&err) => return Err(err),
             Err(_) => {}
         }
     }
 
-    if out.len() < 12 {
+    if out.len() < 24 {
         for fallback in canonical_sticker_fallback_keywords(trimmed).into_iter().take(2) {
-            match fetch_sticker_search_result(session, &fallback, 32, "Tìm kiếm", 16).await {
-                Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, 40),
+            match fetch_sticker_search_result(session, &fallback, 48, "Tìm kiếm", 16).await {
+                Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, search_cap),
                 Err(err) if is_expired_err(&err) => return Err(err),
                 Err(_) => {}
             }
-            if out.len() < 12 {
+            if out.len() < 24 {
                 match fetch_sticker_suggest_result(session, &fallback, "Tìm kiếm", 12).await {
-                    Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, 40),
+                    Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, search_cap),
                     Err(err) if is_expired_err(&err) => return Err(err),
                     Err(_) => {}
                 }
             }
-            if out.len() >= 18 {
+            if out.len() >= 36 {
                 break;
             }
         }
@@ -9033,13 +9034,18 @@ mod tests {
     #[test]
     fn sticker_picker_local_precedence_dedup_and_limits() {
         let item = |id| StickerItem { id, ..Default::default() };
-        let list = local_sticker_list(vec![item(88), item(4), item(88), item(0)], (1..=150).map(item).collect());
+        let list = local_sticker_list(vec![item(88), item(4), item(88), item(0)], (1..=250).map(item).collect());
         assert_eq!((list[0].id, list[1].id, list[2].id), (88, 4, 1));
         assert_eq!(list[0].category, "Gần đây");
         assert_eq!(list[2].category, "Mặc định");
         assert_eq!(list[31].category, "Gợi ý");
-        assert_eq!(list.len(), 2 + 29 + 64);
+        assert_eq!(list.len(), 2 + 29 + 160);
         assert_eq!(list.iter().map(|s| s.id).collect::<std::collections::HashSet<_>>().len(), list.len());
+        let capped_recent = local_sticker_list((1001..=1100).map(item).collect(), vec![]);
+        assert_eq!(
+            capped_recent.iter().filter(|s| s.category == "Gần đây").count(),
+            80
+        );
         assert_eq!(local_sticker_list(vec![], vec![]), default_stickers());
     }
 

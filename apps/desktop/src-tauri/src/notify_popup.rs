@@ -1,8 +1,9 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
@@ -11,16 +12,21 @@ use tokio::sync::Mutex;
 
 use crate::webview_memory;
 use crate::{
-    compute_notify_position_for_size, compute_notify_shake_offsets, compute_toast_logical_size,
-    NotifyToastPayload,
+    compute_notify_position_for_size, compute_notify_shake_offsets,
+    compute_toast_stack_logical_size, NotifyToastPayload,
 };
 
 pub const NOTIFY_WINDOW_LABEL: &str = "teza-notify";
-pub const NOTIFY_PAYLOAD_EVENT: &str = "core://notify-payload";
+pub const NOTIFY_STACK_EVENT: &str = "core://notify-stack";
+pub const NOTIFY_HANDOFF_EVENT: &str = "core://notify-handoff";
+pub const MIN_POPUP_TOASTS: usize = 1;
+pub const DEFAULT_POPUP_TOASTS: usize = 3;
+pub const MAX_POPUP_TOASTS: usize = 5;
 pub const MIN_TOAST_DURATION_MS: u64 = 2_500;
 pub const MAX_TOAST_DURATION_MS: u64 = 15_000;
 pub const WATCHDOG_GRACE_MS: u64 = 3_000;
-pub const QUICK_REPLY_EXTRA_LOGICAL_HEIGHT: f64 = 44.0;
+pub const HOVER_RESUME_GRACE_MS: u64 = 1_200;
+pub const HOVER_MAX_HOLD_MS: u64 = 15_000;
 #[cfg(target_os = "windows")]
 const MAIN_THREAD_OP_TIMEOUT_MS: u64 = 1_500;
 const DESTROY_WAIT_TIMEOUT_MS: u64 = 400;
@@ -40,55 +46,61 @@ pub const WIN32_SWP_FRAMECHANGED: u32 = 0x0020;
 pub const WIN32_SWP_SHOWWINDOW: u32 = 0x0040;
 pub const WIN32_SWP_ASYNCWINDOWPOS: u32 = 0x4000;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotifyPopupItem {
+    pub id: String,
+    pub key: String,
+    pub thread_id: String,
+    pub title: String,
+    pub body: String,
+    pub avatar: String,
+    pub theme: String,
+    pub position: String,
+    pub duration_ms: u64,
+    pub count: u32,
+    #[serde(default)]
+    pub is_buzz: bool,
+    #[serde(default)]
+    pub buzz_streak: u32,
+    #[serde(default)]
+    pub full_screen_buzz: bool,
+    #[serde(default)]
+    pub buzz_pulse: u32,
+    pub updated_at_ms: u64,
+    pub expires_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub last_msg_id: Option<String>,
+}
+
+impl NotifyPopupItem {
+    pub fn to_payload(&self) -> NotifyToastPayload {
+        NotifyToastPayload {
+            thread_id: self.thread_id.clone(),
+            title: self.title.clone(),
+            body: self.body.clone(),
+            avatar: self.avatar.clone(),
+            theme: self.theme.clone(),
+            position: self.position.clone(),
+            duration_ms: self.duration_ms,
+            is_buzz: self.is_buzz,
+            buzz_streak: self.buzz_streak,
+            full_screen_buzz: self.full_screen_buzz,
+            msg_id: self.last_msg_id.clone(),
+            max_visible: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct NotifyPopupStackState {
+    pub position: String,
+    pub theme: String,
+    pub items: Vec<NotifyPopupItem>,
+}
+
 pub fn apply_non_activating_popup_ex_style(ex_style: isize) -> isize {
     (ex_style | WIN32_WS_EX_NOACTIVATE | WIN32_WS_EX_TOOLWINDOW | WIN32_WS_EX_TOPMOST)
         & !WIN32_WS_EX_APPWINDOW
-}
-
-pub fn apply_focusable_popup_ex_style(ex_style: isize) -> isize {
-    (ex_style | WIN32_WS_EX_TOOLWINDOW | WIN32_WS_EX_TOPMOST)
-        & !(WIN32_WS_EX_NOACTIVATE | WIN32_WS_EX_APPWINDOW)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PopupGeometry {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-}
-
-pub fn compute_quick_reply_geometry(
-    base: PopupGeometry,
-    work_y: i32,
-    work_h: u32,
-    scale: f64,
-    position: &str,
-) -> PopupGeometry {
-    let safe_scale = scale.max(0.5);
-    let extra_px = (QUICK_REPLY_EXTRA_LOGICAL_HEIGHT * safe_scale)
-        .round()
-        .max(1.0) as u32;
-    let max_h = work_h.max(1);
-    let new_h = base.height.saturating_add(extra_px).min(max_h);
-    let actual_delta = new_h.saturating_sub(base.height) as i32;
-    let is_bottom = matches!(
-        position.trim().to_ascii_lowercase().as_str(),
-        "bottom-left" | "bottom-right" | ""
-    );
-    let max_y = work_y.saturating_add((max_h as i32 - new_h as i32).max(0));
-    let raw_y = if is_bottom {
-        base.y.saturating_sub(actual_delta)
-    } else {
-        base.y
-    };
-    let new_y = raw_y.clamp(work_y, max_y);
-    PopupGeometry {
-        x: base.x,
-        y: new_y,
-        width: base.width,
-        height: new_h,
-    }
 }
 
 pub fn popup_frame_sync_swp_flags() -> u32 {
@@ -113,6 +125,54 @@ pub fn should_recreate_popup_after_show_error(reused_existing: bool, err: &str) 
 
 pub fn clamp_toast_duration_ms(duration_ms: u64) -> u64 {
     duration_ms.clamp(MIN_TOAST_DURATION_MS, MAX_TOAST_DURATION_MS)
+}
+
+pub fn clamp_max_visible(max_visible: Option<usize>) -> usize {
+    max_visible
+        .unwrap_or(DEFAULT_POPUP_TOASTS)
+        .clamp(MIN_POPUP_TOASTS, MAX_POPUP_TOASTS)
+}
+
+pub fn trim_stack_to_limit(items: &mut Vec<NotifyPopupItem>, max_items: usize) -> bool {
+    let limit = max_items.clamp(MIN_POPUP_TOASTS, MAX_POPUP_TOASTS);
+    let before = items.len();
+    while items.len() > limit {
+        let mut drop_idx = 0usize;
+        for i in 1..items.len() {
+            if items[i].updated_at_ms < items[drop_idx].updated_at_ms {
+                drop_idx = i;
+            }
+        }
+        items.remove(drop_idx);
+    }
+    items.len() != before
+}
+
+pub fn trim_stack_to_work_area_height(
+    items: &mut Vec<NotifyPopupItem>,
+    work_h: u32,
+    scale: f64,
+) -> bool {
+    if items.len() <= 1 || work_h == 0 {
+        return false;
+    }
+    let max_logical_h = ((work_h as f64) / scale.max(0.5)) * 0.85;
+    let before = items.len();
+    while items.len() > 1 {
+        let bodies: Vec<&str> = items.iter().map(|i| i.body.as_str()).collect();
+        let (_, logical_h) = compute_toast_stack_logical_size(&bodies);
+        if logical_h <= max_logical_h {
+            break;
+        }
+        let mut drop_idx = 0usize;
+        for i in 1..items.len() {
+            if items[i].updated_at_ms < items[drop_idx].updated_at_ms {
+                drop_idx = i;
+            }
+        }
+        items.remove(drop_idx);
+    }
+    items.len() != before
 }
 
 pub fn compute_watchdog_duration_ms(clamped_duration_ms: u64) -> u64 {
@@ -140,16 +200,173 @@ pub fn should_destroy_after_hide(hide_succeeded: bool, visible_after_hide: Optio
     !hide_succeeded || visible_after_hide.unwrap_or(true)
 }
 
-pub fn ensure_quick_reply_allowed_for_passcode(
-    active: bool,
-    passcode_locked: bool,
-) -> Result<(), String> {
-    if active && passcode_locked {
-        return Err(
-            "Ứng dụng đang khóa bằng mật mã — không thể bật Trả lời nhanh khi đang khóa.".into(),
-        );
+pub fn notify_item_key(thread_id: &str) -> String {
+    let trimmed = thread_id.trim();
+    if trimmed.is_empty() {
+        "__locked__".to_string()
+    } else {
+        trimmed.to_string()
     }
-    Ok(())
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn normalize_msg_id(msg_id: Option<&str>) -> Option<String> {
+    msg_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+pub fn merge_stack_item(
+    items: &mut Vec<NotifyPopupItem>,
+    next_seq: &mut u64,
+    payload: NotifyToastPayload,
+    now_ms: u64,
+    max_items: usize,
+) {
+    let limit = max_items.clamp(MIN_POPUP_TOASTS, MAX_POPUP_TOASTS);
+    let key = notify_item_key(&payload.thread_id);
+    let duration_ms = clamp_toast_duration_ms(payload.duration_ms);
+    let msg_id = normalize_msg_id(payload.msg_id.as_deref());
+    let expires_at_ms = now_ms.saturating_add(duration_ms);
+
+    if let Some(existing) = items.iter_mut().find(|item| item.key == key) {
+        let same_msg = msg_id.is_some() && existing.last_msg_id == msg_id;
+        existing.thread_id = payload.thread_id;
+        existing.title = payload.title;
+        existing.body = payload.body;
+        existing.avatar = payload.avatar;
+        existing.theme = payload.theme;
+        existing.position = payload.position;
+        existing.duration_ms = duration_ms;
+        if !same_msg {
+            existing.count = existing.count.saturating_add(1);
+        }
+        existing.is_buzz = payload.is_buzz || existing.is_buzz;
+        if payload.is_buzz {
+            existing.buzz_streak = existing.buzz_streak.max(payload.buzz_streak.max(1));
+            existing.buzz_pulse = existing.buzz_pulse.saturating_add(1);
+        }
+        existing.full_screen_buzz = payload.full_screen_buzz;
+        existing.updated_at_ms = now_ms;
+        existing.expires_at_ms = expires_at_ms;
+        if msg_id.is_some() {
+            existing.last_msg_id = msg_id;
+        }
+    } else {
+        *next_seq = next_seq.saturating_add(1);
+        let id = format!("{key}@{now_ms}#{}", *next_seq);
+        items.push(NotifyPopupItem {
+            id,
+            key,
+            thread_id: payload.thread_id,
+            title: payload.title,
+            body: payload.body,
+            avatar: payload.avatar,
+            theme: payload.theme,
+            position: payload.position,
+            duration_ms,
+            count: 1,
+            is_buzz: payload.is_buzz,
+            buzz_streak: if payload.is_buzz {
+                payload.buzz_streak.max(1)
+            } else {
+                payload.buzz_streak
+            },
+            full_screen_buzz: payload.full_screen_buzz,
+            buzz_pulse: if payload.is_buzz { 1 } else { 0 },
+            updated_at_ms: now_ms,
+            expires_at_ms,
+            last_msg_id: msg_id,
+        });
+    }
+
+    trim_stack_to_limit(items, limit);
+}
+
+pub fn prune_expired_items(items: &mut Vec<NotifyPopupItem>, now_ms: u64) -> bool {
+    let before = items.len();
+    items.retain(|item| item.expires_at_ms > now_ms);
+    items.len() != before
+}
+
+pub fn extend_items_after_hover(items: &mut [NotifyPopupItem], now_ms: u64, grace_ms: u64) {
+    let floor = now_ms.saturating_add(grace_ms);
+    for item in items.iter_mut() {
+        if item.expires_at_ms < floor {
+            item.expires_at_ms = floor;
+        }
+    }
+}
+
+pub fn next_expiry_delay_ms(
+    items: &[NotifyPopupItem],
+    now_ms: u64,
+    hovering: bool,
+    hover_started_at_ms: Option<u64>,
+) -> Option<u64> {
+    if items.is_empty() {
+        return None;
+    }
+    if hovering {
+        let started = hover_started_at_ms.unwrap_or(now_ms);
+        let cap = started.saturating_add(HOVER_MAX_HOLD_MS);
+        return Some(cap.saturating_sub(now_ms));
+    }
+    let earliest = items.iter().map(|i| i.expires_at_ms).min()?;
+    Some(earliest.saturating_sub(now_ms))
+}
+
+pub fn latest_expiry_delay_ms(items: &[NotifyPopupItem], now_ms: u64) -> Option<u64> {
+    let latest = items.iter().map(|i| i.expires_at_ms).max()?;
+    Some(latest.saturating_sub(now_ms))
+}
+
+#[derive(Debug, Clone)]
+struct PopupStackInternal {
+    items: Vec<NotifyPopupItem>,
+    position: String,
+    theme: String,
+    max_visible: usize,
+    hovering: bool,
+    hover_started_at_ms: Option<u64>,
+    next_item_seq: u64,
+}
+
+impl Default for PopupStackInternal {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            position: "bottom-right".to_string(),
+            theme: "zalo-light".to_string(),
+            max_visible: DEFAULT_POPUP_TOASTS,
+            hovering: false,
+            hover_started_at_ms: None,
+            next_item_seq: 0,
+        }
+    }
+}
+
+impl PopupStackInternal {
+    fn snapshot(&self) -> NotifyPopupStackState {
+        NotifyPopupStackState {
+            position: self.position.clone(),
+            theme: self.theme.clone(),
+            items: self.items.clone(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.hovering = false;
+        self.hover_started_at_ms = None;
+    }
 }
 
 struct ShownPopupMeta {
@@ -165,23 +382,12 @@ struct ShownPopupMeta {
     actual_h: u32,
 }
 
-#[derive(Debug, Clone, Default)]
-struct QuickReplyState {
-    active: bool,
-    base_geometry: Option<PopupGeometry>,
-    work_y: i32,
-    work_h: u32,
-    scale: f64,
-    position: String,
-}
-
 #[derive(Debug, Clone)]
 pub struct NotifyPopupController {
     op_lock: Arc<Mutex<()>>,
     generation: Arc<AtomicU64>,
-    pending: Arc<Mutex<Option<NotifyToastPayload>>>,
+    stack: Arc<Mutex<PopupStackInternal>>,
     active_window_id: Arc<AtomicU64>,
-    quick_reply: Arc<Mutex<QuickReplyState>>,
 }
 
 impl Default for NotifyPopupController {
@@ -195,9 +401,8 @@ impl NotifyPopupController {
         Self {
             op_lock: Arc::new(Mutex::new(())),
             generation: Arc::new(AtomicU64::new(0)),
-            pending: Arc::new(Mutex::new(None)),
+            stack: Arc::new(Mutex::new(PopupStackInternal::default())),
             active_window_id: Arc::new(AtomicU64::new(0)),
-            quick_reply: Arc::new(Mutex::new(QuickReplyState::default())),
         }
     }
 
@@ -217,50 +422,33 @@ impl NotifyPopupController {
         self.active_window_id.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    async fn stage_pending(&self, payload: NotifyToastPayload) {
-        *self.pending.lock().await = Some(payload);
+    async fn clear_stack(&self) {
+        self.stack.lock().await.clear();
     }
 
-    async fn reset_quick_reply_state(&self) {
-        let mut qr = self.quick_reply.lock().await;
-        qr.active = false;
-        qr.base_geometry = None;
-    }
-
-    async fn record_base_geometry(
-        &self,
-        geometry: PopupGeometry,
-        work_y: i32,
-        work_h: u32,
-        scale: f64,
-        position: String,
-    ) {
-        let mut qr = self.quick_reply.lock().await;
-        qr.active = false;
-        qr.base_geometry = Some(geometry);
-        qr.work_y = work_y;
-        qr.work_h = work_h;
-        qr.scale = scale;
-        qr.position = position;
-    }
-
-    #[cfg(test)]
-    async fn is_quick_reply_active(&self) -> bool {
-        self.quick_reply.lock().await.active
-    }
-
-    async fn invalidate_and_clear_pending(&self) -> u64 {
+    async fn invalidate_and_clear_stack(&self) -> u64 {
         let next_gen = self.begin_generation();
-        *self.pending.lock().await = None;
-        self.reset_quick_reply_state().await;
+        self.clear_stack().await;
         next_gen
     }
 
     #[cfg(test)]
+    async fn stage_pending(&self, payload: NotifyToastPayload) {
+        let mut st = self.stack.lock().await;
+        st.clear();
+        st.position = payload.position.clone();
+        st.theme = payload.theme.clone();
+        let now_ms = now_epoch_ms();
+        let mut seq = st.next_item_seq;
+        merge_stack_item(&mut st.items, &mut seq, payload, now_ms, MAX_POPUP_TOASTS);
+        st.next_item_seq = seq;
+    }
+
+    #[cfg(test)]
     async fn clear_pending_if_generation(&self, expected_gen: u64) -> bool {
-        let mut pending = self.pending.lock().await;
+        let mut st = self.stack.lock().await;
         if self.is_generation_current(expected_gen) {
-            *pending = None;
+            st.clear();
             true
         } else {
             false
@@ -291,8 +479,7 @@ impl NotifyPopupController {
         if !self.is_generation_current(expected_gen) {
             return false;
         }
-        *self.pending.lock().await = None;
-        self.reset_quick_reply_state().await;
+        self.clear_stack().await;
         hide_fn().await;
         true
     }
@@ -314,13 +501,252 @@ impl NotifyPopupController {
         Fut: Future<Output = ()>,
     {
         let _op = self.op_lock.lock().await;
-        let next_gen = self.invalidate_and_clear_pending().await;
+        let next_gen = self.invalidate_and_clear_stack().await;
         hide_fn().await;
         next_gen
     }
 
     pub async fn get_current(&self) -> Option<NotifyToastPayload> {
-        self.pending.lock().await.clone()
+        let st = self.stack.lock().await;
+        st.items.last().map(NotifyPopupItem::to_payload)
+    }
+
+    pub async fn get_stack(&self) -> NotifyPopupStackState {
+        self.stack.lock().await.snapshot()
+    }
+
+    async fn sync_window_for_stack_locked(
+        &self,
+        app: &AppHandle,
+        generation: u64,
+        snapshot: &NotifyPopupStackState,
+    ) -> Result<Option<ShownPopupMeta>, String> {
+        if snapshot.items.is_empty() {
+            hide_or_destroy_window(app).await;
+            return Ok(None);
+        }
+
+        let target_mon = app
+            .get_window("main")
+            .filter(|m| m.is_visible().unwrap_or(false) && !m.is_minimized().unwrap_or(false))
+            .and_then(|m| m.current_monitor().ok().flatten())
+            .or_else(|| app.primary_monitor().ok().flatten());
+
+        let (work_x, work_y, work_w, work_h, scale) = target_mon
+            .map(|mon| {
+                let work = mon.work_area();
+                (
+                    work.position.x,
+                    work.position.y,
+                    work.size.width,
+                    work.size.height,
+                    mon.scale_factor().max(0.5),
+                )
+            })
+            .unwrap_or((0, 0, 1920, 1040, 1.0));
+
+        let mut effective_snapshot = snapshot.clone();
+        if trim_stack_to_work_area_height(&mut effective_snapshot.items, work_h, scale) {
+            let mut st = self.stack.lock().await;
+            st.items = effective_snapshot.items.clone();
+        }
+        let bodies: Vec<&str> = effective_snapshot
+            .items
+            .iter()
+            .map(|i| i.body.as_str())
+            .collect();
+        let (logical_w, logical_h) = compute_toast_stack_logical_size(&bodies);
+        let (pw, ph) = compute_physical_toast_size(logical_w, logical_h, work_w, work_h, scale);
+        let (est_x, est_y) = compute_notify_position_for_size(
+            work_x,
+            work_y,
+            work_w,
+            work_h,
+            pw,
+            ph,
+            scale,
+            &effective_snapshot.position,
+        );
+
+        let mut attempt: u8 = 0;
+        let (px, py, actual_w, actual_h) = loop {
+            let (win, reused_existing) =
+                if let Some(existing) = app.get_webview_window(NOTIFY_WINDOW_LABEL) {
+                    (existing, true)
+                } else {
+                    let built = match self.build_popup_window(
+                        app,
+                        logical_w,
+                        logical_h,
+                        est_x,
+                        est_y,
+                        scale,
+                    ) {
+                        Ok(w) => w,
+                        Err(err) => {
+                            self.invalidate_and_clear_stack().await;
+                            return Err(err);
+                        }
+                    };
+                    (built, false)
+                };
+
+            if !self.is_generation_current(generation) {
+                return Ok(None);
+            }
+
+            let _ = win.set_shadow(false);
+            webview_memory::set_window_low_memory(&win, false);
+            let _ = win.set_focusable(false);
+            let _ = win.set_position(PhysicalPosition::new(est_x, est_y));
+            let _ = win.set_size(PhysicalSize::new(pw, ph));
+            let (actual_w, actual_h) = win
+                .outer_size()
+                .ok()
+                .filter(|s| s.width > 0 && s.height > 0)
+                .map(|s| (s.width, s.height))
+                .unwrap_or((pw, ph));
+            let (px, py) = compute_notify_position_for_size(
+                work_x,
+                work_y,
+                work_w,
+                work_h,
+                actual_w,
+                actual_h,
+                scale,
+                &snapshot.position,
+            );
+            let _ = win.set_position(PhysicalPosition::new(px, py));
+            #[cfg(not(target_os = "windows"))]
+            let _ = win.set_always_on_top(true);
+            let _ = win.set_ignore_cursor_events(false);
+
+            if !self.is_generation_current(generation) {
+                return Ok(None);
+            }
+
+            let _ = app.emit_to(NOTIFY_WINDOW_LABEL, NOTIFY_STACK_EVENT, &effective_snapshot);
+            match show_popup_window(&win, px, py, self.generation.clone(), generation).await {
+                Ok(()) => break (px, py, actual_w, actual_h),
+                Err(err) => {
+                    if attempt == 0 && should_recreate_popup_after_show_error(reused_existing, &err)
+                    {
+                        attempt = 1;
+                        let _ = self.next_window_instance_id();
+                        force_destroy_webview_window_async(app, &win).await;
+                        if !self.is_generation_current(generation) {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    self.invalidate_and_clear_stack().await;
+                    force_destroy_webview_window_async(app, &win).await;
+                    return Err(err);
+                }
+            }
+        };
+
+        Ok(Some(ShownPopupMeta {
+            generation,
+            work_x,
+            work_y,
+            work_w,
+            work_h,
+            scale,
+            px,
+            py,
+            actual_w,
+            actual_h,
+        }))
+    }
+
+    fn spawn_expiry_timers(
+        &self,
+        app: &AppHandle,
+        generation: u64,
+        next_delay_ms: Option<u64>,
+        watchdog_delay_ms: Option<u64>,
+    ) {
+        if let Some(delay_ms) = next_delay_ms {
+            let ctrl_tick = self.clone();
+            let app_tick = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                ctrl_tick.handle_expiry_tick(&app_tick, generation).await;
+            });
+        }
+        if let Some(wd_ms) = watchdog_delay_ms {
+            let ctrl_wd = self.clone();
+            let app_wd = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(wd_ms)).await;
+                let _ = ctrl_wd
+                    .serialized_hide_if_generation_async(generation, || async {
+                        watchdog_ensure_hidden_or_destroyed(&app_wd).await;
+                    })
+                    .await;
+            });
+        }
+    }
+
+    async fn compute_timer_delays(&self, now_ms: u64) -> (Option<u64>, Option<u64>) {
+        let st = self.stack.lock().await;
+        if st.items.is_empty() {
+            return (None, None);
+        }
+        let next_ms = next_expiry_delay_ms(&st.items, now_ms, st.hovering, st.hover_started_at_ms);
+        let wd_ms = if st.hovering {
+            None
+        } else {
+            latest_expiry_delay_ms(&st.items, now_ms).map(compute_watchdog_duration_ms)
+        };
+        (next_ms, wd_ms)
+    }
+
+    async fn handle_expiry_tick(&self, app: &AppHandle, expected_gen: u64) {
+        let (next_gen, next_delay, wd_delay) = {
+            let _op = self.op_lock.lock().await;
+            if !self.is_generation_current(expected_gen) {
+                return;
+            }
+            let now_ms = now_epoch_ms();
+            let snapshot = {
+                let mut st = self.stack.lock().await;
+                if st.hovering {
+                    let started = st.hover_started_at_ms.unwrap_or(now_ms);
+                    if now_ms.saturating_sub(started) < HOVER_MAX_HOLD_MS {
+                        let remaining = started
+                            .saturating_add(HOVER_MAX_HOLD_MS)
+                            .saturating_sub(now_ms)
+                            .max(50);
+                        let gen_next = self.begin_generation();
+                        drop(st);
+                        self.spawn_expiry_timers(app, gen_next, Some(remaining), None);
+                        return;
+                    }
+                    st.hovering = false;
+                    st.hover_started_at_ms = None;
+                }
+                prune_expired_items(&mut st.items, now_ms);
+                if st.items.is_empty() {
+                    st.clear();
+                }
+                st.snapshot()
+            };
+
+            if snapshot.items.is_empty() {
+                hide_or_destroy_window(app).await;
+                return;
+            }
+
+            let next_gen = self.begin_generation();
+            let _ = self
+                .sync_window_for_stack_locked(app, next_gen, &snapshot)
+                .await;
+            let (next_delay, wd_delay) = self.compute_timer_delays(now_ms).await;
+            (next_gen, next_delay, wd_delay)
+        };
+        self.spawn_expiry_timers(app, next_gen, next_delay, wd_delay);
     }
 
     pub async fn show_popup(
@@ -328,150 +754,38 @@ impl NotifyPopupController {
         app: &AppHandle,
         payload: NotifyToastPayload,
     ) -> Result<(), String> {
-        let meta = {
+        let should_shake = should_shake_popup(&payload);
+        let (meta, next_delay, wd_delay) = {
             let _op = self.op_lock.lock().await;
             let generation = self.begin_generation();
-            self.reset_quick_reply_state().await;
-            self.stage_pending(payload.clone()).await;
+            let now_ms = now_epoch_ms();
 
-            let target_mon = app
-                .get_window("main")
-                .filter(|m| m.is_visible().unwrap_or(false) && !m.is_minimized().unwrap_or(false))
-                .and_then(|m| m.current_monitor().ok().flatten())
-                .or_else(|| app.primary_monitor().ok().flatten());
-
-            let (work_x, work_y, work_w, work_h, scale) = target_mon
-                .map(|mon| {
-                    let work = mon.work_area();
-                    (
-                        work.position.x,
-                        work.position.y,
-                        work.size.width,
-                        work.size.height,
-                        mon.scale_factor().max(0.5),
-                    )
-                })
-                .unwrap_or((0, 0, 1920, 1040, 1.0));
-
-            let (logical_w, logical_h) = compute_toast_logical_size(&payload.body);
-            let (pw, ph) = compute_physical_toast_size(logical_w, logical_h, work_w, work_h, scale);
-            let (est_x, est_y) = compute_notify_position_for_size(
-                work_x,
-                work_y,
-                work_w,
-                work_h,
-                pw,
-                ph,
-                scale,
-                &payload.position,
-            );
-
-            let mut attempt: u8 = 0;
-            let (px, py, actual_w, actual_h) = loop {
-                let (win, reused_existing) =
-                    if let Some(existing) = app.get_webview_window(NOTIFY_WINDOW_LABEL) {
-                        (existing, true)
-                    } else {
-                        let built = match self.build_popup_window(
-                            app,
-                            logical_w,
-                            logical_h,
-                            est_x,
-                            est_y,
-                            scale,
-                        ) {
-                            Ok(w) => w,
-                            Err(err) => {
-                                self.invalidate_and_clear_pending().await;
-                                return Err(err);
-                            }
-                        };
-                        (built, false)
-                    };
-
-                if !self.is_generation_current(generation) {
-                    return Ok(());
+            let snapshot = {
+                let mut st = self.stack.lock().await;
+                st.position = payload.position.clone();
+                st.theme = payload.theme.clone();
+                if let Some(limit) = payload.max_visible {
+                    st.max_visible = clamp_max_visible(Some(limit));
                 }
-
-                let _ = win.set_shadow(false);
-                webview_memory::set_window_low_memory(&win, false);
-                let _ = win.set_focusable(false);
-                let _ = win.set_position(PhysicalPosition::new(est_x, est_y));
-                let _ = win.set_size(PhysicalSize::new(pw, ph));
-                let (actual_w, actual_h) = win
-                    .outer_size()
-                    .ok()
-                    .filter(|s| s.width > 0 && s.height > 0)
-                    .map(|s| (s.width, s.height))
-                    .unwrap_or((pw, ph));
-                let (px, py) = compute_notify_position_for_size(
-                    work_x,
-                    work_y,
-                    work_w,
-                    work_h,
-                    actual_w,
-                    actual_h,
-                    scale,
-                    &payload.position,
-                );
-                let _ = win.set_position(PhysicalPosition::new(px, py));
-                #[cfg(not(target_os = "windows"))]
-                let _ = win.set_always_on_top(true);
-                let _ = win.set_ignore_cursor_events(false);
-
-                if !self.is_generation_current(generation) {
-                    return Ok(());
-                }
-
-                let _ = app.emit_to(NOTIFY_WINDOW_LABEL, NOTIFY_PAYLOAD_EVENT, &payload);
-                match show_popup_window(&win, px, py, self.generation.clone(), generation).await {
-                    Ok(()) => break (px, py, actual_w, actual_h),
-                    Err(err) => {
-                        if attempt == 0 && should_recreate_popup_after_show_error(reused_existing, &err) {
-                            attempt = 1;
-                            let _ = self.next_window_instance_id();
-                            force_destroy_webview_window_async(app, &win).await;
-                            if !self.is_generation_current(generation) {
-                                return Ok(());
-                            }
-                            continue;
-                        }
-                        self.invalidate_and_clear_pending().await;
-                        force_destroy_webview_window_async(app, &win).await;
-                        return Err(err);
-                    }
-                }
+                let max_visible = st.max_visible;
+                let mut seq = st.next_item_seq;
+                merge_stack_item(&mut st.items, &mut seq, payload, now_ms, max_visible);
+                st.next_item_seq = seq;
+                st.snapshot()
             };
 
-            self.record_base_geometry(
-                PopupGeometry {
-                    x: px,
-                    y: py,
-                    width: actual_w,
-                    height: actual_h,
-                },
-                work_y,
-                work_h,
-                scale,
-                payload.position.clone(),
-            )
-            .await;
-
-            ShownPopupMeta {
-                generation,
-                work_x,
-                work_y,
-                work_w,
-                work_h,
-                scale,
-                px,
-                py,
-                actual_w,
-                actual_h,
-            }
+            let meta = self
+                .sync_window_for_stack_locked(app, generation, &snapshot)
+                .await?;
+            let (next_delay, wd_delay) = self.compute_timer_delays(now_ms).await;
+            (meta, next_delay, wd_delay)
         };
 
-        if should_shake_popup(&payload) {
+        let Some(meta) = meta else {
+            return Ok(());
+        };
+
+        if should_shake {
             let ctrl_shake = self.clone();
             let app_shake = app.clone();
             let max_x = meta.work_x + (meta.work_w as i32 - meta.actual_w as i32).max(0);
@@ -516,50 +830,186 @@ impl NotifyPopupController {
             });
         }
 
-        let hide_ms = clamp_toast_duration_ms(payload.duration_ms);
-        let watchdog_ms = compute_watchdog_duration_ms(hide_ms);
-        let timer_gen = meta.generation;
-
-        let ctrl_hide = self.clone();
-        let app_hide = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(hide_ms)).await;
-            let _ = ctrl_hide
-                .serialized_hide_if_generation_async(timer_gen, || async {
-                    hide_or_destroy_window(&app_hide).await;
-                })
-                .await;
-        });
-
-        let ctrl_watchdog = self.clone();
-        let app_watchdog = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(watchdog_ms)).await;
-            let _ = ctrl_watchdog
-                .serialized_hide_if_generation_async(timer_gen, || async {
-                    watchdog_ensure_hidden_or_destroyed(&app_watchdog).await;
-                })
-                .await;
-        });
-
+        self.spawn_expiry_timers(app, meta.generation, next_delay, wd_delay);
         Ok(())
     }
 
-    pub async fn dismiss_popup(&self, app: &AppHandle) -> Result<(), String> {
-        let _ = self
-            .serialized_dismiss_async(|| async {
+    pub async fn dismiss_popup(
+        &self,
+        app: &AppHandle,
+        item_id: Option<String>,
+    ) -> Result<(), String> {
+        let Some(target_id) = item_id.filter(|s| !s.trim().is_empty()) else {
+            let _ = self
+                .serialized_dismiss_async(|| async {
+                    hide_or_destroy_window(app).await;
+                })
+                .await;
+            return Ok(());
+        };
+
+        let (next_gen, next_delay, wd_delay) = {
+            let _op = self.op_lock.lock().await;
+            let next_gen = self.begin_generation();
+            let now_ms = now_epoch_ms();
+            let snapshot = {
+                let mut st = self.stack.lock().await;
+                st.items
+                    .retain(|item| item.id != target_id && item.key != target_id);
+                if st.items.is_empty() {
+                    st.clear();
+                }
+                st.snapshot()
+            };
+
+            if snapshot.items.is_empty() {
                 hide_or_destroy_window(app).await;
-            })
-            .await;
+                return Ok(());
+            }
+
+            let _ = self
+                .sync_window_for_stack_locked(app, next_gen, &snapshot)
+                .await;
+            let (next_delay, wd_delay) = self.compute_timer_delays(now_ms).await;
+            (next_gen, next_delay, wd_delay)
+        };
+        self.spawn_expiry_timers(app, next_gen, next_delay, wd_delay);
         Ok(())
     }
 
-    pub async fn click_popup(&self, app: &AppHandle, thread_id: String) -> Result<(), String> {
-        let _ = self
-            .serialized_dismiss_async(|| async {
+    pub async fn dismiss_thread(&self, app: &AppHandle, thread_id: String) -> Result<(), String> {
+        let tid = thread_id.trim().to_string();
+        if tid.is_empty() {
+            return Ok(());
+        }
+        let (next_gen, next_delay, wd_delay) = {
+            let _op = self.op_lock.lock().await;
+            let now_ms = now_epoch_ms();
+            let (removed, snapshot) = {
+                let mut st = self.stack.lock().await;
+                let before = st.items.len();
+                st.items
+                    .retain(|item| item.thread_id != tid && item.key != tid);
+                let removed = st.items.len() != before;
+                if st.items.is_empty() {
+                    st.clear();
+                }
+                (removed, st.snapshot())
+            };
+            if !removed {
+                return Ok(());
+            }
+            let next_gen = self.begin_generation();
+            if snapshot.items.is_empty() {
                 hide_or_destroy_window(app).await;
-            })
-            .await;
+                return Ok(());
+            }
+            let _ = self
+                .sync_window_for_stack_locked(app, next_gen, &snapshot)
+                .await;
+            let (next_delay, wd_delay) = self.compute_timer_delays(now_ms).await;
+            (next_gen, next_delay, wd_delay)
+        };
+        self.spawn_expiry_timers(app, next_gen, next_delay, wd_delay);
+        Ok(())
+    }
+
+    pub async fn set_max_visible(
+        &self,
+        app: &AppHandle,
+        max_visible: usize,
+    ) -> Result<(), String> {
+        let clamped = clamp_max_visible(Some(max_visible));
+        let (next_gen, next_delay, wd_delay) = {
+            let _op = self.op_lock.lock().await;
+            let now_ms = now_epoch_ms();
+            let (trimmed, snapshot) = {
+                let mut st = self.stack.lock().await;
+                st.max_visible = clamped;
+                let trimmed = trim_stack_to_limit(&mut st.items, clamped);
+                (trimmed, st.snapshot())
+            };
+            if !trimmed {
+                return Ok(());
+            }
+            let next_gen = self.begin_generation();
+            let _ = self
+                .sync_window_for_stack_locked(app, next_gen, &snapshot)
+                .await;
+            let (next_delay, wd_delay) = self.compute_timer_delays(now_ms).await;
+            (next_gen, next_delay, wd_delay)
+        };
+        self.spawn_expiry_timers(app, next_gen, next_delay, wd_delay);
+        Ok(())
+    }
+
+    pub async fn set_hover(&self, app: &AppHandle, hovering: bool) -> Result<(), String> {
+        let (next_gen, next_delay, wd_delay) = {
+            let _op = self.op_lock.lock().await;
+            let now_ms = now_epoch_ms();
+            let changed = {
+                let mut st = self.stack.lock().await;
+                if st.items.is_empty() || st.hovering == hovering {
+                    false
+                } else {
+                    st.hovering = hovering;
+                    if hovering {
+                        st.hover_started_at_ms = Some(now_ms);
+                    } else {
+                        st.hover_started_at_ms = None;
+                        extend_items_after_hover(&mut st.items, now_ms, HOVER_RESUME_GRACE_MS);
+                    }
+                    true
+                }
+            };
+            if !changed {
+                return Ok(());
+            }
+            let next_gen = self.begin_generation();
+            let (next_delay, wd_delay) = self.compute_timer_delays(now_ms).await;
+            (next_gen, next_delay, wd_delay)
+        };
+        self.spawn_expiry_timers(app, next_gen, next_delay, wd_delay);
+        Ok(())
+    }
+
+    pub async fn click_popup(
+        &self,
+        app: &AppHandle,
+        thread_id: String,
+        item_id: Option<String>,
+    ) -> Result<(), String> {
+        let handoff: Vec<NotifyToastPayload> = {
+            let _op = self.op_lock.lock().await;
+            let _ = self.begin_generation();
+            let now_ms = now_epoch_ms();
+            let remaining = {
+                let mut st = self.stack.lock().await;
+                let clicked_id = item_id.as_deref().unwrap_or("");
+                let out: Vec<NotifyToastPayload> = st
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        let same_id = !clicked_id.is_empty() && item.id == clicked_id;
+                        let same_thread = !thread_id.is_empty() && item.thread_id == thread_id;
+                        !same_id && !same_thread && item.expires_at_ms > now_ms
+                    })
+                    .map(|item| {
+                        let mut p = item.to_payload();
+                        p.duration_ms = item
+                            .expires_at_ms
+                            .saturating_sub(now_ms)
+                            .clamp(MIN_TOAST_DURATION_MS, MAX_TOAST_DURATION_MS);
+                        p
+                    })
+                    .collect();
+                st.clear();
+                out
+            };
+            hide_or_destroy_window(app).await;
+            remaining
+        };
+
         if let Some(main_win) = app.get_window("main") {
             let _ = main_win.show();
             let _ = main_win.unminimize();
@@ -567,64 +1017,8 @@ impl NotifyPopupController {
         }
         webview_memory::apply_main_window_active_memory_profile(app);
         let _ = app.emit_to("main", "core://open-thread", thread_id);
-        Ok(())
-    }
-
-    async fn transition_quick_reply_state(&self, active: bool) -> (bool, Option<PopupGeometry>) {
-        let mut qr = self.quick_reply.lock().await;
-        if active {
-            let was_active = qr.active;
-            self.begin_generation();
-            qr.active = true;
-            let expanded = qr.base_geometry.map(|base| {
-                compute_quick_reply_geometry(base, qr.work_y, qr.work_h, qr.scale, &qr.position)
-            });
-            (was_active, expanded)
-        } else {
-            let was_active = qr.active;
-            qr.active = false;
-            (was_active, qr.base_geometry)
-        }
-    }
-
-    pub async fn set_quick_reply_mode(
-        &self,
-        app: &AppHandle,
-        active: bool,
-    ) -> Result<(), String> {
-        if active {
-            let locked = app
-                .try_state::<crate::AppState>()
-                .is_some_and(|st| st.passcode_locked.load(Ordering::Relaxed));
-            ensure_quick_reply_allowed_for_passcode(true, locked)?;
-        }
-        let _op = self.op_lock.lock().await;
-        let (was_active, target_geom) = self.transition_quick_reply_state(active).await;
-        let Some(win) = app.get_webview_window(NOTIFY_WINDOW_LABEL) else {
-            return Ok(());
-        };
-
-        if active {
-            if !was_active {
-                if let Some(geom) = target_geom {
-                    let _ = win.set_size(PhysicalSize::new(geom.width, geom.height));
-                    let _ = win.set_position(PhysicalPosition::new(geom.x, geom.y));
-                }
-            }
-            #[cfg(target_os = "windows")]
-            win32::set_popup_focusable_style(&win, true).await;
-            let _ = win.set_focusable(true);
-            let _ = win.set_focus();
-        } else {
-            let _ = win.set_focusable(false);
-            #[cfg(target_os = "windows")]
-            win32::set_popup_focusable_style(&win, false).await;
-            if was_active && win.is_visible().unwrap_or(false) {
-                if let Some(geom) = target_geom {
-                    let _ = win.set_size(PhysicalSize::new(geom.width, geom.height));
-                    let _ = win.set_position(PhysicalPosition::new(geom.x, geom.y));
-                }
-            }
+        if !handoff.is_empty() {
+            let _ = app.emit_to("main", NOTIFY_HANDOFF_EVENT, &handoff);
         }
         Ok(())
     }
@@ -649,6 +1043,7 @@ impl NotifyPopupController {
         .position(est_x as f64 / scale, est_y as f64 / scale)
         .resizable(false)
         .decorations(false)
+        .transparent(true)
         .shadow(false)
         .always_on_top(true)
         .skip_taskbar(true)
@@ -664,7 +1059,7 @@ impl NotifyPopupController {
             window_id,
             self.active_window_id.clone(),
             self.generation.clone(),
-            self.pending.clone(),
+            self.stack.clone(),
         );
         Ok(built)
     }
@@ -685,8 +1080,8 @@ pub async fn force_hide_or_destroy(app: &AppHandle, ctrl: &NotifyPopupController
 #[allow(dead_code)]
 pub fn force_destroy_sync(app: &AppHandle, ctrl: &NotifyPopupController) {
     ctrl.begin_generation();
-    if let Ok(mut pending) = ctrl.pending.try_lock() {
-        *pending = None;
+    if let Ok(mut st) = ctrl.stack.try_lock() {
+        st.clear();
     }
     force_destroy_window(app);
 }
@@ -696,7 +1091,7 @@ fn attach_close_cleanup_handler(
     my_window_id: u64,
     active_window_id: Arc<AtomicU64>,
     gen_ev: Arc<AtomicU64>,
-    pending_ev: Arc<Mutex<Option<NotifyToastPayload>>>,
+    stack_ev: Arc<Mutex<PopupStackInternal>>,
 ) {
     win.on_window_event(move |event| {
         if !matches!(
@@ -709,22 +1104,22 @@ fn attach_close_cleanup_handler(
             return;
         }
         let next_gen = gen_ev.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Ok(mut guard) = pending_ev.try_lock() {
+        if let Ok(mut guard) = stack_ev.try_lock() {
             if active_window_id.load(Ordering::SeqCst) == my_window_id
                 && gen_ev.load(Ordering::SeqCst) == next_gen
             {
-                *guard = None;
+                guard.clear();
             }
         } else {
-            let pending_clear = pending_ev.clone();
+            let stack_clear = stack_ev.clone();
             let gen_clear = gen_ev.clone();
             let active_id_clear = active_window_id.clone();
             tauri::async_runtime::spawn(async move {
-                let mut guard = pending_clear.lock().await;
+                let mut guard = stack_clear.lock().await;
                 if active_id_clear.load(Ordering::SeqCst) == my_window_id
                     && gen_clear.load(Ordering::SeqCst) == next_gen
                 {
-                    *guard = None;
+                    guard.clear();
                 }
             });
         }
@@ -741,10 +1136,9 @@ mod win32 {
     use tauri::WebviewWindow;
 
     use super::{
-        apply_focusable_popup_ex_style, apply_non_activating_popup_ex_style,
-        popup_force_hide_async_swp_flags, popup_frame_sync_swp_flags, popup_hide_swp_flags,
-        popup_reveal_swp_flags, MAIN_THREAD_OP_TIMEOUT_MS, SHOW_TIMEOUT_ERR_MSG, WIN32_SW_HIDE,
-        WIN32_SW_SHOWNOACTIVATE,
+        apply_non_activating_popup_ex_style, popup_force_hide_async_swp_flags,
+        popup_frame_sync_swp_flags, popup_hide_swp_flags, popup_reveal_swp_flags,
+        MAIN_THREAD_OP_TIMEOUT_MS, SHOW_TIMEOUT_ERR_MSG, WIN32_SW_HIDE, WIN32_SW_SHOWNOACTIVATE,
     };
 
     const GWL_EXSTYLE: i32 = -20;
@@ -887,46 +1281,6 @@ mod win32 {
             Ok(Err(_)) => Err("notify popup show channel closed".to_string()),
             Err(_) => Err(SHOW_TIMEOUT_ERR_MSG.to_string()),
         }
-    }
-
-    pub(super) async fn set_popup_focusable_style(win: &WebviewWindow, focusable: bool) {
-        let Ok(hwnd) = win.hwnd() else {
-            return;
-        };
-        let hwnd_raw = hwnd.0 as usize;
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        if win
-            .run_on_main_thread(move || {
-                let hwnd_ptr = hwnd_raw as *mut c_void;
-                unsafe {
-                    if IsWindow(hwnd_ptr) != 0 {
-                        let cur_ex = get_ex_style(hwnd_ptr);
-                        let next_ex = if focusable {
-                            apply_focusable_popup_ex_style(cur_ex)
-                        } else {
-                            apply_non_activating_popup_ex_style(cur_ex)
-                        };
-                        if next_ex != cur_ex {
-                            set_ex_style(hwnd_ptr, next_ex);
-                        }
-                        let _ = SetWindowPos(
-                            hwnd_ptr,
-                            HWND_TOPMOST,
-                            0,
-                            0,
-                            0,
-                            0,
-                            popup_hide_swp_flags() | super::WIN32_SWP_FRAMECHANGED,
-                        );
-                    }
-                }
-                let _ = tx.send(());
-            })
-            .is_err()
-        {
-            return;
-        }
-        let _ = tokio::time::timeout(Duration::from_millis(MAIN_THREAD_OP_TIMEOUT_MS), rx).await;
     }
 
     pub(super) async fn hide_popup_no_activate(win: &WebviewWindow) -> (bool, Option<bool>) {
@@ -1127,7 +1481,7 @@ mod tests {
     ) -> NotifyToastPayload {
         NotifyToastPayload {
             thread_id: thread_id.to_string(),
-            title: "Teza".to_string(),
+            title: format!("Chat {thread_id}"),
             body: "Xin chào".to_string(),
             avatar: String::new(),
             theme: "triforce".to_string(),
@@ -1136,6 +1490,8 @@ mod tests {
             is_buzz,
             buzz_streak,
             full_screen_buzz: false,
+            msg_id: None,
+            max_visible: None,
         }
     }
 
@@ -1194,6 +1550,164 @@ mod tests {
             (200, 60)
         );
         assert_eq!(compute_physical_toast_size(320.0, 72.0, 0, 0, 0.1), (1, 1));
+    }
+
+    #[test]
+    fn stack_merges_same_thread_caps_at_three_and_evicts_oldest() {
+        let mut items = Vec::new();
+        let mut seq = 0u64;
+
+        let mut p1 = sample_payload("t1", 5000, false, 0);
+        p1.msg_id = Some("m1".into());
+        merge_stack_item(&mut items, &mut seq, p1, 1_000, DEFAULT_POPUP_TOASTS);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].count, 1);
+        let stable_id = items[0].id.clone();
+
+        // Duplicate msg_id does not bump count
+        let mut p1_dup = sample_payload("t1", 5000, false, 0);
+        p1_dup.msg_id = Some("m1".into());
+        merge_stack_item(&mut items, &mut seq, p1_dup, 1_200, DEFAULT_POPUP_TOASTS);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].count, 1);
+        assert_eq!(items[0].id, stable_id);
+
+        // New message in same thread coalesces and bumps count
+        let mut p1_next = sample_payload("t1", 5000, false, 0);
+        p1_next.body = "Tin số 2".into();
+        p1_next.msg_id = Some("m2".into());
+        merge_stack_item(&mut items, &mut seq, p1_next, 1_500, DEFAULT_POPUP_TOASTS);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].count, 2);
+        assert_eq!(items[0].body, "Tin số 2");
+        assert_eq!(items[0].id, stable_id);
+
+        // Add t2 and t3 -> stack has 3 items
+        merge_stack_item(
+            &mut items,
+            &mut seq,
+            sample_payload("t2", 5000, false, 0),
+            2_000,
+            DEFAULT_POPUP_TOASTS,
+        );
+        merge_stack_item(
+            &mut items,
+            &mut seq,
+            sample_payload("t3", 5000, false, 0),
+            3_000,
+            DEFAULT_POPUP_TOASTS,
+        );
+        assert_eq!(items.len(), 3);
+
+        // Update t1 so t2 becomes the oldest activity
+        merge_stack_item(
+            &mut items,
+            &mut seq,
+            sample_payload("t1", 5000, false, 0),
+            3_500,
+            DEFAULT_POPUP_TOASTS,
+        );
+
+        // Add t4 -> evicts t2 (oldest updated_at_ms = 2000)
+        merge_stack_item(
+            &mut items,
+            &mut seq,
+            sample_payload("t4", 5000, false, 0),
+            4_000,
+            DEFAULT_POPUP_TOASTS,
+        );
+        assert_eq!(items.len(), 3);
+        let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, vec!["t1", "t3", "t4"]);
+    }
+
+    #[test]
+    fn stack_supports_up_to_five_and_trims_to_limit_or_small_work_area() {
+        assert_eq!(clamp_max_visible(None), DEFAULT_POPUP_TOASTS);
+        assert_eq!(clamp_max_visible(Some(0)), MIN_POPUP_TOASTS);
+        assert_eq!(clamp_max_visible(Some(5)), MAX_POPUP_TOASTS);
+        assert_eq!(clamp_max_visible(Some(9)), MAX_POPUP_TOASTS);
+
+        let mut items = Vec::new();
+        let mut seq = 0u64;
+        for idx in 1..=6 {
+            let mut p = sample_payload(&format!("t{idx}"), 5000, false, 0);
+            p.body = "Tin nhắn khá dài vượt quá ba mươi tư ký tự để kiểm tra chiều cao".into();
+            merge_stack_item(&mut items, &mut seq, p, idx * 1_000, MAX_POPUP_TOASTS);
+        }
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0].thread_id, "t2");
+
+        // Lowering limit to 2 keeps the 2 most recently updated cards
+        assert!(trim_stack_to_limit(&mut items, 2));
+        let keys: Vec<&str> = items.iter().map(|i| i.thread_id.as_str()).collect();
+        assert_eq!(keys, vec!["t5", "t6"]);
+
+        // Re-fill 5 tall cards and clamp against a short work area (300 logical px -> 85% = 255px -> fits 2)
+        items.clear();
+        for idx in 1..=5 {
+            let mut p = sample_payload(&format!("s{idx}"), 5000, false, 0);
+            p.body = "Tin nhắn khá dài vượt quá ba mươi tư ký tự để kiểm tra chiều cao".into();
+            merge_stack_item(&mut items, &mut seq, p, idx * 1_000, MAX_POPUP_TOASTS);
+        }
+        assert!(trim_stack_to_work_area_height(&mut items, 300, 1.0));
+        assert!(items.len() <= 3 && !items.is_empty());
+    }
+
+    #[test]
+    fn stack_expiry_and_hover_grace_work_accurately() {
+        let mut items = Vec::new();
+        let mut seq = 0u64;
+        merge_stack_item(
+            &mut items,
+            &mut seq,
+            sample_payload("t1", 3000, false, 0),
+            1_000,
+            MAX_POPUP_TOASTS,
+        );
+        merge_stack_item(
+            &mut items,
+            &mut seq,
+            sample_payload("t2", 5000, false, 0),
+            2_000,
+            MAX_POPUP_TOASTS,
+        );
+
+        // Earliest expires at 4_000, latest at 7_000
+        assert_eq!(next_expiry_delay_ms(&items, 2_500, false, None), Some(1_500));
+        assert_eq!(latest_expiry_delay_ms(&items, 2_500), Some(4_500));
+
+        // While hovering, delay uses hover safety cap
+        assert_eq!(
+            next_expiry_delay_ms(&items, 3_500, true, Some(3_000)),
+            Some(HOVER_MAX_HOLD_MS - 500)
+        );
+
+        // Leaving hover at 3_800 extends t1 (which expires at 4_000) to 3_800 + 1_200 = 5_000
+        extend_items_after_hover(&mut items, 3_800, HOVER_RESUME_GRACE_MS);
+        assert_eq!(items[0].expires_at_ms, 5_000);
+        assert_eq!(items[1].expires_at_ms, 7_000);
+
+        // At 5_000, t1 is pruned while t2 remains
+        assert!(prune_expired_items(&mut items, 5_000));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].thread_id, "t2");
+    }
+
+    #[test]
+    fn stack_logical_size_scales_for_one_two_and_three_cards() {
+        let (w1, h1) = compute_toast_stack_logical_size(&["Chào bạn"]);
+        assert_eq!(w1, 332.0);
+        assert_eq!(h1, 76.0);
+
+        let (w3, h3) = compute_toast_stack_logical_size(&[
+            "Chào bạn",
+            "Tin nhắn thứ hai ngắn gọn",
+            "Đây là tin nhắn dài hơn ba mươi tư ký tự nên cần hai dòng",
+        ]);
+        assert_eq!(w3, 332.0);
+        // 64 + 64 + 80 + 8*2 + 12 = 236
+        assert_eq!(h3, 236.0);
     }
 
     #[test]
@@ -1415,7 +1929,7 @@ mod tests {
             ctrl.stage_pending(sample_payload("thread-timeout", 4000, false, 0))
                 .await;
 
-            let gen_after_timeout = ctrl.invalidate_and_clear_pending().await;
+            let gen_after_timeout = ctrl.invalidate_and_clear_stack().await;
             assert!(gen_after_timeout > gen_at_show);
             assert!(ctrl.get_current().await.is_none());
 
@@ -1458,137 +1972,5 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 2);
             assert!(!ctrl.is_generation_current(g1));
         });
-    }
-
-    #[test]
-    fn quick_reply_geometry_shifts_bottom_anchored_upward_and_clamps_to_work_area() {
-        let base = PopupGeometry {
-            x: 1580,
-            y: 920,
-            width: 320,
-            height: 84,
-        };
-        let expanded = compute_quick_reply_geometry(base, 0, 1040, 1.0, "bottom-right");
-        assert_eq!(expanded.width, 320);
-        assert_eq!(expanded.height, 128);
-        assert_eq!(expanded.y, 876);
-        assert_eq!(
-            expanded.y + expanded.height as i32,
-            base.y + base.height as i32
-        );
-
-        let scaled = compute_quick_reply_geometry(
-            PopupGeometry {
-                x: 24,
-                y: 800,
-                width: 480,
-                height: 120,
-            },
-            0,
-            1040,
-            1.5,
-            "bottom-left",
-        );
-        assert_eq!(scaled.height, 186);
-        assert_eq!(scaled.y, 734);
-
-        let clamped_top = compute_quick_reply_geometry(
-            PopupGeometry {
-                x: 20,
-                y: 50,
-                width: 320,
-                height: 80,
-            },
-            40,
-            200,
-            1.0,
-            "bottom-right",
-        );
-        assert_eq!(clamped_top.height, 124);
-        assert_eq!(clamped_top.y, 40);
-
-        let top_right = compute_quick_reply_geometry(
-            PopupGeometry {
-                x: 1580,
-                y: 16,
-                width: 320,
-                height: 84,
-            },
-            0,
-            1040,
-            1.0,
-            "top-right",
-        );
-        assert_eq!(top_right.y, 16);
-        assert_eq!(top_right.height, 128);
-    }
-
-    #[test]
-    fn quick_reply_ex_style_and_state_transitions_reset_focus_safety() {
-        let non_act = apply_non_activating_popup_ex_style(WIN32_WS_EX_APPWINDOW);
-        assert_ne!(non_act & WIN32_WS_EX_NOACTIVATE, 0);
-
-        let focusable = apply_focusable_popup_ex_style(non_act);
-        assert_eq!(focusable & WIN32_WS_EX_NOACTIVATE, 0);
-        assert_eq!(focusable & WIN32_WS_EX_APPWINDOW, 0);
-        assert_ne!(focusable & WIN32_WS_EX_TOOLWINDOW, 0);
-        assert_ne!(focusable & WIN32_WS_EX_TOPMOST, 0);
-
-        let restored = apply_non_activating_popup_ex_style(focusable);
-        assert_eq!(restored, non_act);
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let ctrl = NotifyPopupController::new();
-            let g_show = ctrl.begin_generation();
-            let base = PopupGeometry {
-                x: 1500,
-                y: 900,
-                width: 320,
-                height: 80,
-            };
-            ctrl.record_base_geometry(base, 0, 1040, 1.0, "bottom-right".into())
-                .await;
-            assert!(!ctrl.is_quick_reply_active().await);
-
-            let (was_active, expanded) = ctrl.transition_quick_reply_state(true).await;
-            assert!(!was_active);
-            assert!(ctrl.is_quick_reply_active().await);
-            assert!(!ctrl.is_generation_current(g_show));
-            assert_eq!(
-                expanded,
-                Some(PopupGeometry {
-                    x: 1500,
-                    y: 856,
-                    width: 320,
-                    height: 124,
-                })
-            );
-
-            assert!(!ctrl.serialized_hide_if_generation(g_show, || {}).await);
-
-            let (was_active_off, restored_geom) = ctrl.transition_quick_reply_state(false).await;
-            assert!(was_active_off);
-            assert!(!ctrl.is_quick_reply_active().await);
-            assert_eq!(restored_geom, Some(base));
-
-            let _ = ctrl.transition_quick_reply_state(true).await;
-            assert!(ctrl.is_quick_reply_active().await);
-            let _ = ctrl.serialized_dismiss(|| {}).await;
-            assert!(!ctrl.is_quick_reply_active().await);
-        });
-    }
-
-    #[test]
-    fn quick_reply_mode_rejected_when_passcode_locked() {
-        assert!(ensure_quick_reply_allowed_for_passcode(true, true).is_err());
-
-        assert!(ensure_quick_reply_allowed_for_passcode(true, false).is_ok());
-
-        assert!(ensure_quick_reply_allowed_for_passcode(false, true).is_ok());
-        assert!(ensure_quick_reply_allowed_for_passcode(false, false).is_ok());
     }
 }

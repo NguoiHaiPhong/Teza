@@ -370,8 +370,8 @@ export function AppRail({
                       : "absolute right-1.5 top-1.5 h-2.5 w-2.5 animate-pulse rounded-full shadow-sm"
                   }
                   style={{
-                    background: "var(--accent)",
-                    color: "var(--text-on-accent)",
+                    background: "var(--rail-text-active)",
+                    color: "var(--bg-rail)",
                     boxShadow: "0 0 0 2px var(--bg-rail, rgba(56,189,248,0.35))",
                   }}
                 >
@@ -432,8 +432,8 @@ export function AppRail({
                   : "absolute right-1 top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
               }
               style={{
-                background: appsActive ? "var(--accent)" : "var(--rail-badge-bg)",
-                color: appsActive ? "var(--text-on-accent)" : "var(--rail-badge-text)",
+                background: "var(--rail-badge-bg)",
+                color: "var(--rail-badge-text)",
               }}
             >
               {totalApps}

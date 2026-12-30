@@ -724,6 +724,10 @@ pub struct NotifyToastPayload {
     pub buzz_streak: u32,
     #[serde(default)]
     pub full_screen_buzz: bool,
+    #[serde(default)]
+    pub msg_id: Option<String>,
+    #[serde(default)]
+    pub max_visible: Option<usize>,
 }
 
 pub(crate) fn compute_notify_shake_offsets(scale: f64) -> Vec<(i32, i32)> {
@@ -747,7 +751,12 @@ pub(crate) const TOAST_LOGICAL_W: f64 = 320.0;
 pub(crate) const TOAST_LOGICAL_H_COMPACT: f64 = 72.0;
 pub(crate) const TOAST_LOGICAL_H_TALL: f64 = 86.0;
 pub(crate) const TOAST_MARGIN: f64 = 16.0;
+pub(crate) const TOAST_STACK_PAD: f64 = 6.0;
+pub(crate) const TOAST_STACK_GAP: f64 = 8.0;
+pub(crate) const TOAST_CARD_H_COMPACT: f64 = 64.0;
+pub(crate) const TOAST_CARD_H_TALL: f64 = 80.0;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compute_toast_logical_size(body: &str) -> (f64, f64) {
     let trimmed = body.trim();
     if trimmed.contains('\n') || trimmed.chars().count() > 38 {
@@ -755,6 +764,28 @@ pub(crate) fn compute_toast_logical_size(body: &str) -> (f64, f64) {
     } else {
         (TOAST_LOGICAL_W, TOAST_LOGICAL_H_COMPACT)
     }
+}
+
+pub(crate) fn compute_toast_card_logical_height(body: &str) -> f64 {
+    let trimmed = body.trim();
+    if trimmed.contains('\n') || trimmed.chars().count() > 34 {
+        TOAST_CARD_H_TALL
+    } else {
+        TOAST_CARD_H_COMPACT
+    }
+}
+
+pub(crate) fn compute_toast_stack_logical_size<S: AsRef<str>>(bodies: &[S]) -> (f64, f64) {
+    let width = TOAST_LOGICAL_W + TOAST_STACK_PAD * 2.0;
+    if bodies.is_empty() {
+        return (width, TOAST_CARD_H_COMPACT + TOAST_STACK_PAD * 2.0);
+    }
+    let cards_h: f64 = bodies
+        .iter()
+        .map(|b| compute_toast_card_logical_height(b.as_ref()))
+        .sum();
+    let gaps_h = TOAST_STACK_GAP * (bodies.len().saturating_sub(1) as f64);
+    (width, cards_h + gaps_h + TOAST_STACK_PAD * 2.0)
 }
 
 #[allow(clippy::too_many_arguments)]

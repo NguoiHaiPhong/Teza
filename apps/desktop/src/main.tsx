@@ -64,6 +64,9 @@ const AppearanceLab = import.meta.env.DEV && view === "appearance-lab"
   ? lazy(() => import("./components/AppearanceLab"))
   : null;
 
+if (view === "notify" && typeof document !== "undefined") {
+  document.documentElement.classList.add("teza-notify-view");
+}
 applyWindowTheme();
 if (!isAuxiliaryView || view === "media") installUiZoom();
 

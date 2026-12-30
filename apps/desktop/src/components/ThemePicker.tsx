@@ -56,13 +56,17 @@ export function ThemePicker({ theme, systemTheme, onThemeChange, onFollowSystemC
             >
               <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: item.dot }} />
               <span className="min-w-0 break-words">{t(item.labelKey)}</span>
-              {auto && (
+              {(auto || selected) && (
                 <span className="ml-auto flex shrink-0 items-center gap-1">
-                  <span className="sr-only">{t(item.mode === "light" ? "themeDay" : "themeNight")}</span>
-                  <ModeIcon aria-hidden className="h-3.5 w-3.5" />
+                  {auto && (
+                    <>
+                      <span className="sr-only">{t(item.mode === "light" ? "themeDay" : "themeNight")}</span>
+                      <ModeIcon aria-hidden className="h-3.5 w-3.5" />
+                    </>
+                  )}
+                  {selected && <Check aria-hidden className="h-3.5 w-3.5 shrink-0" />}
                 </span>
               )}
-              {selected && <Check aria-hidden className="h-3.5 w-3.5 shrink-0" />}
             </button>
           );
         })}

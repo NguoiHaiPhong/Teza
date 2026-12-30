@@ -283,6 +283,20 @@ import type {
   CreateGroupSubmitResult,
 } from "./components/CreateGroupModal";
 import type { GroupAdminLabels, GroupAdminSettings } from "./components/GroupAdminPanel";
+import {
+  computeEffectiveInAppMaxVisible,
+  decideNotifyDeliveryTarget,
+  extendNotifyStackAfterHover,
+  markNotifyItemLeaving,
+  mergeNotifyStack,
+  nextNotifyTickDelayMs,
+  NOTIFY_FLUSH_MS,
+  NOTIFY_HOVER_MAX_MS,
+  removeNotifyThreadImmediate,
+  tickNotifyStack,
+  trimNotifyStack,
+  type NotifyStackItem,
+} from "./utils/notifyStack";
 import { validateZaloGroupInviteUrl } from "./utils/qrSvg";
 import {
   playCallCueTone,
@@ -1276,8 +1290,8 @@ export default function App({
   const [stickerSuggestEnabled, setStickerSuggestEnabled] = useState<boolean>(
     () => localStorage.getItem("teza.stickerSuggestEnabled") !== "0",
   );
-  const [webNotifyToast, setWebNotifyToast] = useState<NotifyToastPayload | null>(null);
-  const [webToastHovered, setWebToastHovered] = useState(false);
+  const [inAppNotifyToasts, setInAppNotifyToasts] = useState<NotifyStackItem[]>([]);
+  const [inAppToastHovered, setInAppToastHovered] = useState(false);
   const [drawerMuteOpen, setDrawerMuteOpen] = useState(false);
   const [hiddenBuiltInFolders, setHiddenBuiltInFolders] = useState<BuiltInRailFolderId[]>(() => {
     try {
@@ -1537,7 +1551,15 @@ export default function App({
   const themeRef = useRef<ThemeMode>(theme);
   const tRef = useRef(t);
   const myProfileRef = useRef<AccountProfile | null>(myProfile);
-  const webToastTimerRef = useRef<number | null>(null);
+  const inAppToastsRef = useRef<NotifyStackItem[]>([]);
+  inAppToastsRef.current = inAppNotifyToasts;
+  const inAppToastHoveredRef = useRef(false);
+  const inAppToastPendingRef = useRef<NotifyToastPayload[]>([]);
+  const inAppToastFlushTimerRef = useRef<number | null>(null);
+  const inAppToastTickTimerRef = useRef<number | null>(null);
+  const inAppToastHoverGuardRef = useRef<number | null>(null);
+  const webAppInlineTopActiveRef = useRef(false);
+  const testNotifySampleSeqRef = useRef(0);
   const downloadSeqRef = useRef(0);
   const handledDoneDownloadIdsRef = useRef<Set<string>>(new Set());
   const toastErrorTimerRef = useRef<number | null>(null);
@@ -3242,14 +3264,137 @@ export default function App({
     setBuzzToast(null);
   }, []);
 
-  const dismissWebNotifyToast = useCallback(() => {
-    if (webToastTimerRef.current !== null) {
-      window.clearTimeout(webToastTimerRef.current);
-      webToastTimerRef.current = null;
+  const clearInAppToastTimers = useCallback(() => {
+    if (inAppToastFlushTimerRef.current !== null) {
+      window.clearTimeout(inAppToastFlushTimerRef.current);
+      inAppToastFlushTimerRef.current = null;
     }
-    setWebToastHovered(false);
-    setWebNotifyToast(null);
+    if (inAppToastTickTimerRef.current !== null) {
+      window.clearTimeout(inAppToastTickTimerRef.current);
+      inAppToastTickTimerRef.current = null;
+    }
+    if (inAppToastHoverGuardRef.current !== null) {
+      window.clearTimeout(inAppToastHoverGuardRef.current);
+      inAppToastHoverGuardRef.current = null;
+    }
   }, []);
+
+  const scheduleInAppToastTick = useCallback((items: readonly NotifyStackItem[]) => {
+    if (inAppToastTickTimerRef.current !== null) {
+      window.clearTimeout(inAppToastTickTimerRef.current);
+      inAppToastTickTimerRef.current = null;
+    }
+    const delay = nextNotifyTickDelayMs(items, Date.now(), inAppToastHoveredRef.current);
+    if (delay === null) return;
+    inAppToastTickTimerRef.current = window.setTimeout(() => {
+      inAppToastTickTimerRef.current = null;
+      const now = Date.now();
+      const { next, changed } = tickNotifyStack(
+        inAppToastsRef.current,
+        now,
+        inAppToastHoveredRef.current,
+      );
+      if (changed) {
+        inAppToastsRef.current = next;
+        setInAppNotifyToasts(next);
+      }
+      scheduleInAppToastTick(next);
+    }, delay);
+  }, []);
+
+  const clearAllInAppNotifyToasts = useCallback(() => {
+    inAppToastPendingRef.current = [];
+    clearInAppToastTimers();
+    inAppToastHoveredRef.current = false;
+    setInAppToastHovered(false);
+    if (inAppToastsRef.current.length > 0) {
+      inAppToastsRef.current = [];
+      setInAppNotifyToasts([]);
+    }
+  }, [clearInAppToastTimers]);
+
+  const enqueueInAppNotifyToast = useCallback(
+    (payload: NotifyToastPayload) => {
+      if (isLockedRef.current) return;
+      inAppToastPendingRef.current.push(payload);
+      if (inAppToastFlushTimerRef.current !== null) return;
+      inAppToastFlushTimerRef.current = window.setTimeout(() => {
+        inAppToastFlushTimerRef.current = null;
+        const batch = inAppToastPendingRef.current;
+        inAppToastPendingRef.current = [];
+        if (batch.length === 0 || isLockedRef.current) return;
+        const limit = computeEffectiveInAppMaxVisible(
+          notifyPrefsRef.current.maxVisible,
+          typeof window !== "undefined" ? window.innerHeight : 760,
+        );
+        const next = mergeNotifyStack(inAppToastsRef.current, batch, Date.now(), limit);
+        inAppToastsRef.current = next;
+        setInAppNotifyToasts(next);
+        scheduleInAppToastTick(next);
+      }, NOTIFY_FLUSH_MS);
+    },
+    [scheduleInAppToastTick],
+  );
+
+  const dismissInAppNotifyToast = useCallback(
+    (idOrKey: string) => {
+      const next = markNotifyItemLeaving(inAppToastsRef.current, idOrKey, Date.now());
+      if (next !== inAppToastsRef.current) {
+        inAppToastsRef.current = next;
+        setInAppNotifyToasts(next);
+      }
+      scheduleInAppToastTick(next);
+    },
+    [scheduleInAppToastTick],
+  );
+
+  const dismissInAppNotifyThread = useCallback(
+    (threadId: string) => {
+      const tid = threadId.trim();
+      if (!tid) return;
+      if (inAppToastPendingRef.current.length > 0) {
+        inAppToastPendingRef.current = inAppToastPendingRef.current.filter(
+          (item) => item.thread_id !== tid,
+        );
+      }
+      const next = removeNotifyThreadImmediate(inAppToastsRef.current, tid);
+      if (next !== inAppToastsRef.current) {
+        inAppToastsRef.current = next;
+        setInAppNotifyToasts(next);
+        scheduleInAppToastTick(next);
+      }
+    },
+    [scheduleInAppToastTick],
+  );
+
+  const handleInAppNotifyHoverChange = useCallback(
+    (nextHovered: boolean) => {
+      if (inAppToastHoverGuardRef.current !== null) {
+        window.clearTimeout(inAppToastHoverGuardRef.current);
+        inAppToastHoverGuardRef.current = null;
+      }
+      if (nextHovered) {
+        inAppToastHoverGuardRef.current = window.setTimeout(() => {
+          inAppToastHoverGuardRef.current = null;
+          handleInAppNotifyHoverChange(false);
+        }, NOTIFY_HOVER_MAX_MS);
+      }
+      if (inAppToastHoveredRef.current === nextHovered) return;
+      inAppToastHoveredRef.current = nextHovered;
+      setInAppToastHovered(nextHovered);
+      if (!nextHovered) {
+        const extended = extendNotifyStackAfterHover(inAppToastsRef.current, Date.now());
+        if (extended !== inAppToastsRef.current) {
+          inAppToastsRef.current = extended;
+          setInAppNotifyToasts(extended);
+        }
+        scheduleInAppToastTick(extended);
+      } else {
+        scheduleInAppToastTick(inAppToastsRef.current);
+      }
+    },
+    [scheduleInAppToastTick],
+  );
 
   const refreshCallDevices = useCallback(() => {
     setCallDevicesLoading(true);
@@ -3909,10 +4054,8 @@ export default function App({
         window.clearTimeout(timerId);
       }
       pollRefreshTimersRef.current.clear();
-      if (webToastTimerRef.current !== null) {
-        window.clearTimeout(webToastTimerRef.current);
-        webToastTimerRef.current = null;
-      }
+      inAppToastPendingRef.current = [];
+      clearInAppToastTimers();
       if (buzzToastTimerRef.current !== null) {
         window.clearTimeout(buzzToastTimerRef.current);
         buzzToastTimerRef.current = null;
@@ -5810,11 +5953,14 @@ export default function App({
     setOnlineByUid((prev) => recordLivePeerActivity(prev, uid, tsMs));
   }, []);
 
-  const desktopInForeground = useCallback(
-    () => authedRef.current && !effectiveLockedRef.current && nativeWindowFocusedRef.current !== false &&
-      document.visibilityState === "visible" && document.hasFocus(),
-    [],
-  );
+  const desktopInForeground = useCallback(() => {
+    if (!authedRef.current || effectiveLockedRef.current) return false;
+    if (document.visibilityState !== "visible") return false;
+    if (nativeWindowFocusedRef.current !== null) {
+      return nativeWindowFocusedRef.current;
+    }
+    return document.hasFocus();
+  }, []);
 
   const canReadHere = useCallback(
     () => desktopInForeground() && desktopPresenceRef.current?.canRead(Date.now()) === true,
@@ -6499,26 +6645,39 @@ export default function App({
     showSocialNotice,
   ]);
 
-  const triggerNotifyPopup = useCallback((payload: NotifyToastPayload) => {
-    if (isTauri()) {
-      if (payload.is_buzz || notifyPrefsRef.current.useCustomPopup) {
-        void bridge.showNotifyPopup(payload).catch(() => undefined);
-      } else {
-        void showDesktopNotification(payload.title, payload.body);
+  const triggerNotifyPopup = useCallback(
+    (
+      payload: NotifyToastPayload,
+      opts?: { windowFocused?: boolean; forceDesktopPopup?: boolean },
+    ) => {
+      const windowFocused =
+        opts?.windowFocused ?? (document.hasFocus() && document.visibilityState === "visible");
+      const target = decideNotifyDeliveryTarget({
+        isDesktopTauri: isTauri(),
+        windowFocused,
+        isLocked: isLockedRef.current,
+        webAppInlineTopActive: webAppInlineTopActiveRef.current,
+        useCustomPopup: notifyPrefsRef.current.useCustomPopup,
+        isBuzz: payload.is_buzz,
+        forceDesktopPopup: opts?.forceDesktopPopup,
+      });
+      if (target === "in-app") {
+        enqueueInAppNotifyToast(payload);
+        return;
       }
-      return;
-    }
-    setWebToastHovered(false);
-    setWebNotifyToast(payload);
-    if (webToastTimerRef.current !== null) {
-      window.clearTimeout(webToastTimerRef.current);
-    }
-    webToastTimerRef.current = window.setTimeout(() => {
-      webToastTimerRef.current = null;
-      setWebToastHovered(false);
-      setWebNotifyToast(null);
-    }, Math.max(2500, Math.min(15000, payload.duration_ms)));
-  }, []);
+      if (target === "desktop-popup") {
+        void bridge
+          .showNotifyPopup({
+            ...payload,
+            max_visible: payload.max_visible ?? notifyPrefsRef.current.maxVisible,
+          })
+          .catch(() => undefined);
+        return;
+      }
+      void showDesktopNotification(payload.title, payload.body);
+    },
+    [enqueueInAppNotifyToast],
+  );
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -6536,6 +6695,27 @@ export default function App({
         }),
         listen<string>("core://auth-stage", (ev) => {
           setQrStatus(ev.payload);
+        }),
+        listen<NotifyToastPayload[]>("core://notify-handoff", (ev) => {
+          if (
+            isPopoutMode ||
+            isLockedRef.current ||
+            !notifyPrefsRef.current.enabled ||
+            !notifyPrefsRef.current.notifyWhenFocused ||
+            webAppInlineTopActiveRef.current
+          ) {
+            return;
+          }
+          for (const item of ev.payload ?? []) {
+            if (
+              item.thread_id &&
+              !aiChatOpenRef.current &&
+              item.thread_id === selectedIdRef.current
+            ) {
+              continue;
+            }
+            enqueueInAppNotifyToast(item);
+          }
         }),
         listen("teza://signing-out", () => {
           buzzTargetRef.current = null;
@@ -6631,6 +6811,9 @@ export default function App({
           const msg = ev.payload;
           if (!msg.is_outgoing && msg.sender_id) {
             observeIncomingTezaMessages([msg]);
+            if (msg.is_live !== false) {
+              touchLivePeerActivityRef.current(msg.sender_id, msg.ts || Date.now());
+            }
             setTypingByThread((prev) => {
               const list = prev[msg.thread_id];
               if (!list || list.length === 0) return prev;
@@ -6861,26 +7044,30 @@ export default function App({
                   }
                   const senderName = msg.sender_name || matchedThread?.title || "Liên hệ";
                   if (decision.shouldShowPopup) {
-                    triggerNotifyPopup({
-                      thread_id: decision.anonymizePopup ? "" : msg.thread_id,
-                      title: decision.anonymizePopup
-                        ? "Teza"
-                        : matchedThread?.title || msg.sender_name || "Teza",
-                      body: decision.anonymizePopup
-                        ? streak.count >= 2
-                          ? `⚡ BUZZ! (×${streak.count})`
-                          : "⚡ BUZZ!"
-                        : `${tRef.current("buzzSentByUser", { name: senderName })}${
-                            streak.count >= 2 ? ` (×${streak.count})` : ""
-                          }`,
-                      avatar: decision.anonymizePopup ? "" : matchedThread?.avatar || "",
-                      theme: themeRef.current,
-                      position: prefs.position,
-                      duration_ms: prefs.durationSec * 1000,
-                      is_buzz: true,
-                      buzz_streak: streak.count,
-                      full_screen_buzz: decision.shouldShakeFullScreen,
-                    });
+                    triggerNotifyPopup(
+                      {
+                        thread_id: decision.anonymizePopup ? "" : msg.thread_id,
+                        title: decision.anonymizePopup
+                          ? "Teza"
+                          : matchedThread?.title || msg.sender_name || "Teza",
+                        body: decision.anonymizePopup
+                          ? streak.count >= 2
+                            ? `⚡ BUZZ! (×${streak.count})`
+                            : "⚡ BUZZ!"
+                          : `${tRef.current("buzzSentByUser", { name: senderName })}${
+                              streak.count >= 2 ? ` (×${streak.count})` : ""
+                            }`,
+                        avatar: decision.anonymizePopup ? "" : matchedThread?.avatar || "",
+                        theme: themeRef.current,
+                        position: prefs.position,
+                        duration_ms: prefs.durationSec * 1000,
+                        is_buzz: true,
+                        buzz_streak: streak.count,
+                        full_screen_buzz: decision.shouldShakeFullScreen,
+                        msg_id: msg.msg_id,
+                      },
+                      { windowFocused: isWindowActive, forceDesktopPopup: true },
+                    );
                   }
                   if (decision.shouldShowInAppToast) {
                     setBuzzToastHovered(false);
@@ -6946,11 +7133,13 @@ export default function App({
               }
             }
           } else if (isRecent && !isPopoutMode) {
+            const windowFocused =
+              document.hasFocus() && document.visibilityState === "visible";
             const { showPopup, playSound } = shouldNotifyMessage({
               msg,
               thread: matchedThread,
               isActiveThread: !aiChatOpenRef.current && msg.thread_id === selectedIdRef.current,
-              windowFocused: document.hasFocus() && document.visibilityState === "visible",
+              windowFocused,
               prefs,
               myUid: myProfileRef.current?.uid ?? "",
               myName: myProfileRef.current?.display_name ?? "",
@@ -6966,15 +7155,19 @@ export default function App({
                 thread: matchedThread,
                 previewMode: locked ? "hidden" : prefs.previewMode,
               });
-              triggerNotifyPopup({
-                thread_id: locked ? "" : msg.thread_id,
-                title,
-                body,
-                avatar: locked ? "" : matchedThread?.avatar || "",
-                theme: themeRef.current,
-                position: prefs.position,
-                duration_ms: prefs.durationSec * 1000,
-              });
+              triggerNotifyPopup(
+                {
+                  thread_id: locked ? "" : msg.thread_id,
+                  title,
+                  body,
+                  avatar: locked ? "" : matchedThread?.avatar || "",
+                  theme: themeRef.current,
+                  position: prefs.position,
+                  duration_ms: prefs.durationSec * 1000,
+                  msg_id: msg.msg_id,
+                },
+                { windowFocused },
+              );
             }
             const ttsCfg = ttsConfigRef.current;
             if (
@@ -7637,6 +7830,7 @@ export default function App({
     updateDesktopPresence,
     openThreadById,
     triggerNotifyPopup,
+    enqueueInAppNotifyToast,
     snapScrollToBottom,
     showCallNotice,
     ensureRemoteVideoRenderer,
@@ -7651,8 +7845,30 @@ export default function App({
   useEffect(() => {
     if (isLocked) {
       recentThreadPagesRef.current.clear();
+      clearAllInAppNotifyToasts();
     }
-  }, [isLocked]);
+  }, [isLocked, clearAllInAppNotifyToasts]);
+
+  useEffect(() => {
+    if (!aiChatOpen && selectedId) {
+      dismissInAppNotifyThread(selectedId);
+      void bridge.dismissNotifyPopupThread(selectedId).catch(() => undefined);
+    }
+  }, [selectedId, aiChatOpen, dismissInAppNotifyThread]);
+
+  useEffect(() => {
+    const limit = computeEffectiveInAppMaxVisible(
+      notifyPrefs.maxVisible,
+      typeof window !== "undefined" ? window.innerHeight : 760,
+    );
+    const trimmed = trimNotifyStack(inAppToastsRef.current, limit);
+    if (trimmed !== inAppToastsRef.current) {
+      inAppToastsRef.current = trimmed;
+      setInAppNotifyToasts(trimmed);
+      scheduleInAppToastTick(trimmed);
+    }
+    void bridge.setNotifyPopupMaxVisible(notifyPrefs.maxVisible).catch(() => undefined);
+  }, [notifyPrefs.maxVisible, scheduleInAppToastTick]);
 
   useEffect(() => {
     if (!authed) {
@@ -7962,9 +8178,18 @@ export default function App({
       },
     );
     desktopPresenceRef.current = presence;
+    let lastMoveAt = 0;
     const input = () => updateDesktopPresence("input");
+    const onPointerMove = () => {
+      const now = Date.now();
+      if (now - lastMoveAt < 2_000) return;
+      lastMoveAt = now;
+      updateDesktopPresence("input");
+    };
     const blur = () => updateDesktopPresence("blur");
-    const visibility = () => updateDesktopPresence(document.visibilityState === "visible" ? "tick" : "blur");
+    const hide = () => updateDesktopPresence("hide");
+    const visibility = () =>
+      updateDesktopPresence(document.visibilityState === "visible" ? "tick" : "hide");
     // Native tray/minimize events can precede WebView visibility changes.
     let disposed = false;
     let unlistenFocus: (() => void) | undefined;
@@ -7992,11 +8217,12 @@ export default function App({
       input();
     }
     window.addEventListener("pointerdown", input, true);
+    window.addEventListener("pointermove", onPointerMove, { capture: true, passive: true });
     window.addEventListener("keydown", input, true);
     window.addEventListener("wheel", input, { capture: true, passive: true });
     window.addEventListener("focus", input);
     window.addEventListener("blur", blur);
-    window.addEventListener("pagehide", blur);
+    window.addEventListener("pagehide", hide);
     document.addEventListener("visibilitychange", visibility);
     let timer: number;
     const tick = () => {
@@ -8018,11 +8244,12 @@ export default function App({
       window.clearTimeout(timer);
       window.clearInterval(refresh);
       window.removeEventListener("pointerdown", input, true);
+      window.removeEventListener("pointermove", onPointerMove, true);
       window.removeEventListener("keydown", input, true);
       window.removeEventListener("wheel", input, true);
       window.removeEventListener("focus", input);
       window.removeEventListener("blur", blur);
-      window.removeEventListener("pagehide", blur);
+      window.removeEventListener("pagehide", hide);
       document.removeEventListener("visibilitychange", visibility);
     };
   }, [authed, myProfile?.uid, isPopoutMode, canReadHere, updateDesktopPresence, tryAutoMarkReadActiveThread]);
@@ -8031,7 +8258,7 @@ export default function App({
   useEffect(() => {
     if (presenceLockedRef.current === effectiveLocked) return;
     presenceLockedRef.current = effectiveLocked;
-    updateDesktopPresence(effectiveLocked ? "blur" : "input");
+    updateDesktopPresence(effectiveLocked ? "lock" : "input");
   }, [effectiveLocked, updateDesktopPresence]);
 
   useEffect(() => {
@@ -17096,6 +17323,7 @@ export default function App({
   ]);
 
   const webAppInlineTopActive = Boolean(activeWebApp && !webappSuspended);
+  webAppInlineTopActiveRef.current = webAppInlineTopActive;
 
   const threadSidebarVisibleForCall = Boolean(
     !isPopoutMode &&
@@ -18098,15 +18326,19 @@ export default function App({
             onNotifyPrefsChange={setNotifyPrefs}
             onTestSound={() => playMessageSound(true)}
             onTestNotification={() => {
-              const sampleThread =
-                nonHiddenThreads.find((t) => t.id === selectedId) ??
-                nonHiddenThreads.find((t) => t.kind !== "cloud") ??
-                nonHiddenThreads[0];
+              const candidates = nonHiddenThreads.filter((th) => th.kind !== "cloud");
+              const pool = candidates.length > 0 ? candidates : nonHiddenThreads;
+              const idx = testNotifySampleSeqRef.current;
+              testNotifySampleSeqRef.current += 1;
+              const sampleThread = pool.length > 0 ? pool[idx % pool.length] : undefined;
+              const syntheticSlot = (idx % Math.max(1, notifyPrefs.maxVisible)) + 1;
+              const fallbackThreadId = sampleThread?.id || `preview-thread-${syntheticSlot}`;
+              const fallbackTitle = sampleThread?.title || `Teza #${syntheticSlot}`;
               const sampleMsg: MessageDto = {
-                msg_id: `preview-${Date.now()}`,
-                thread_id: sampleThread?.id || "cloud-me",
-                sender_id: sampleThread?.id || "u-demo",
-                sender_name: sampleThread?.title || "Teza",
+                msg_id: `preview-${Date.now()}-${idx}`,
+                thread_id: fallbackThreadId,
+                sender_id: fallbackThreadId,
+                sender_name: sampleThread?.kind === "group" ? "" : fallbackTitle,
                 text: t("notifySampleText"),
                 msg_type: "chat.text",
                 ts: Date.now(),
@@ -18123,7 +18355,53 @@ export default function App({
                 thread: sampleThread,
                 previewMode: notifyPrefs.previewMode,
               });
-              triggerNotifyPopup({
+              triggerNotifyPopup(
+                {
+                  thread_id: sampleMsg.thread_id,
+                  title,
+                  body,
+                  avatar: sampleThread?.avatar || "",
+                  theme,
+                  position: notifyPrefs.position,
+                  duration_ms: notifyPrefs.durationSec * 1000,
+                  msg_id: sampleMsg.msg_id,
+                },
+                { forceDesktopPopup: true },
+              );
+            }}
+            onTestInAppNotification={() => {
+              const candidates = nonHiddenThreads.filter(
+                (th) => th.kind !== "cloud" && th.id !== selectedId,
+              );
+              const pool = candidates.length > 0 ? candidates : nonHiddenThreads;
+              const idx = testNotifySampleSeqRef.current;
+              testNotifySampleSeqRef.current += 1;
+              const sampleThread = pool.length > 0 ? pool[idx % pool.length] : undefined;
+              const syntheticSlot = (idx % Math.max(1, notifyPrefs.maxVisible)) + 1;
+              const fallbackThreadId = sampleThread?.id || `preview-inapp-${syntheticSlot}`;
+              const fallbackTitle = sampleThread?.title || `Teza #${syntheticSlot}`;
+              const sampleMsg: MessageDto = {
+                msg_id: `preview-inapp-${Date.now()}-${idx}`,
+                thread_id: fallbackThreadId,
+                sender_id: fallbackThreadId,
+                sender_name: sampleThread?.kind === "group" ? "" : fallbackTitle,
+                text: t("notifySampleText"),
+                msg_type: "chat.text",
+                ts: Date.now(),
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: null,
+                reactions: [],
+                attachment_url: null,
+                attachment_name: null,
+              };
+              const { title, body } = formatNotificationContent({
+                msg: sampleMsg,
+                thread: sampleThread,
+                previewMode: notifyPrefs.previewMode,
+              });
+              enqueueInAppNotifyToast({
                 thread_id: sampleMsg.thread_id,
                 title,
                 body,
@@ -18131,6 +18409,7 @@ export default function App({
                 theme,
                 position: notifyPrefs.position,
                 duration_ms: notifyPrefs.durationSec * 1000,
+                msg_id: sampleMsg.msg_id,
               });
             }}
             closeToTray={closeToTray}
@@ -18515,6 +18794,10 @@ export default function App({
           myProfile={myProfile}
           connStatus={connStatus}
           theme={theme}
+          notifyMaxVisible={notifyPrefs.maxVisible}
+          onNotifyMaxVisibleChange={(maxVisible) =>
+            setNotifyPrefs((prev) => ({ ...prev, maxVisible }))
+          }
           appVersion={appVersion}
           availableUpdate={availableUpdate}
           archivedCount={archivedThreads.length}
@@ -22145,11 +22428,17 @@ export default function App({
       <AppToastBanners
         isLocked={isLocked}
         webAppInlineTopActive={webAppInlineTopActive}
-        webNotifyToast={webNotifyToast}
-        webToastHovered={webToastHovered}
-        onWebToastHoverChange={setWebToastHovered}
-        onDismissWebNotifyToast={dismissWebNotifyToast}
-        onOpenThreadById={openThreadById}
+        inAppNotifyToasts={inAppNotifyToasts}
+        inAppNotifyHovered={inAppToastHovered}
+        onInAppNotifyHoverChange={handleInAppNotifyHoverChange}
+        onDismissInAppNotifyToast={dismissInAppNotifyToast}
+        onOpenInAppNotifyThread={(item) => {
+          dismissInAppNotifyThread(item.thread_id);
+          handleInAppNotifyHoverChange(false);
+          if (item.thread_id) {
+            openThreadById(item.thread_id);
+          }
+        }}
         callNotice={callNotice}
         isActiveVideoCall={callState.active?.call_type === "DirectVideo"}
         onDismissCallNotice={dismissCallNotice}

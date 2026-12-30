@@ -11,6 +11,11 @@ import { matchBlockedStickerRule, type BlockedStickerRule } from "./blockedStick
 import { tokenizeMentions } from "./mentions.ts";
 
 const PREFS_STORAGE_KEY = "teza.notifyPrefs";
+const IN_APP_DEFAULT_MIGRATED_KEY = "teza.notifyInAppDefaultV1";
+
+export const NOTIFY_MIN_VISIBLE = 1;
+export const NOTIFY_MAX_VISIBLE = 5;
+export const NOTIFY_DEFAULT_VISIBLE = 3;
 
 export const DEFAULT_NOTIFY_PREFS: NotificationPrefs = {
   enabled: true,
@@ -19,14 +24,21 @@ export const DEFAULT_NOTIFY_PREFS: NotificationPrefs = {
   notifyDirect: true,
   notifyGroup: true,
   mentionOverride: true,
-  notifyWhenFocused: false,
+  notifyWhenFocused: true,
   previewMode: "full",
   position: "bottom-right",
   durationSec: 5,
+  maxVisible: NOTIFY_DEFAULT_VISIBLE,
   badgeMode: "unread_messages",
   includeMutedInBadge: false,
   useCustomPopup: true,
 };
+
+export function clampNotifyMaxVisible(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return NOTIFY_DEFAULT_VISIBLE;
+  return Math.max(NOTIFY_MIN_VISIBLE, Math.min(NOTIFY_MAX_VISIBLE, Math.round(num)));
+}
 
 const VALID_POSITIONS = new Set<NotifyPosition>([
   "top-left",
@@ -74,6 +86,10 @@ export function normalizeNotifyPrefs(
         ? src.position
         : DEFAULT_NOTIFY_PREFS.position,
     durationSec: safeDuration,
+    maxVisible:
+      src.maxVisible !== undefined
+        ? clampNotifyMaxVisible(src.maxVisible)
+        : DEFAULT_NOTIFY_PREFS.maxVisible,
     badgeMode:
       src.badgeMode && VALID_BADGE_MODES.has(src.badgeMode)
         ? src.badgeMode
@@ -96,8 +112,19 @@ export function loadNotifyPrefs(): NotificationPrefs {
   try {
     const raw = localStorage.getItem(PREFS_STORAGE_KEY);
     if (raw) {
-      return normalizeNotifyPrefs(JSON.parse(raw) as Partial<NotificationPrefs>);
+      const parsed = JSON.parse(raw) as Partial<NotificationPrefs>;
+      const normalized = normalizeNotifyPrefs(parsed);
+      if (localStorage.getItem(IN_APP_DEFAULT_MIGRATED_KEY) !== "1") {
+        localStorage.setItem(IN_APP_DEFAULT_MIGRATED_KEY, "1");
+        if (!normalized.notifyWhenFocused) {
+          const upgraded: NotificationPrefs = { ...normalized, notifyWhenFocused: true };
+          localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(upgraded));
+          return upgraded;
+        }
+      }
+      return normalized;
     }
+    localStorage.setItem(IN_APP_DEFAULT_MIGRATED_KEY, "1");
     return normalizeNotifyPrefs({
       enabled: localStorage.getItem("litechat.notify") !== "0",
       sound: localStorage.getItem("litechat.sound") !== "0",
