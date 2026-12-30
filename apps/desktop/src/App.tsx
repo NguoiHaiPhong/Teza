@@ -1,15 +1,12 @@
-import { useTranslation } from "./features/translation";
 import { useAiProviders } from "./features/ai";
-import { useCallDevices } from "./features/calls";
-import { usePhoneSync } from "./features/sync";
 import {
   useMessageJump, useOlderHistory, createConversationLifetime, useSenderDirectory,
   useOrderedContacts,
 } from "./features/conversation";
 import { createDesktopPresence, type PresenceEvent } from "./utils/desktopPresence";
-import { useDrawerMedia, useDrawerItems } from "./features/drawer";
+import { useDrawerItems } from "./features/drawer";
 import {
-  Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+  Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore,
 } from "react";
 import { setTypingEnabled, subscribeTypingPrefs, typingEnabled } from "./utils/typingPrefs.ts";
 import { resolveLocalQuoteTarget, type QuoteJumpHint } from "./utils/quoteJump.ts";
@@ -25,21 +22,18 @@ import {
   UploadCloud, UserCheck, Video, X, Zap,
 } from "lucide-react";
 import { bridge, isTauri } from "./bridge";
-import { useWindowTheme } from "./hooks/useWindowTheme";
 import {
   assertMemeAccess, canEditDraftImage, createMemeAttachment, loadMemePhoto, matchesDraftReply,
-  matchesMemeDestination, matchesMemeSource, visibleDraftAttachments, type DraftAttachment,
-  type MemeDestination, type MemeSelection,
+  matchesMemeDestination, matchesMemeSource, type DraftAttachment, type MemeDestination,
+  type MemeSelection,
 } from "./utils/memeDraft";
 import {
-  BUZZ_COOLDOWN_MS, sendConfirmedBuzz, type BuzzTarget, type BuzzStreakMap, computeBuzzCooldownSec,
-  evaluateIncomingBuzzEffect, isBuzzMessage, playBuzzSound, pruneExpiredBuzzCooldowns,
-  recordIncomingBuzz, resetBuzzStreak,
+  BUZZ_COOLDOWN_MS, sendConfirmedBuzz, computeBuzzCooldownSec, evaluateIncomingBuzzEffect,
+  isBuzzMessage, playBuzzSound, pruneExpiredBuzzCooldowns, recordIncomingBuzz, resetBuzzStreak,
 } from "./utils/buzz";
 import {
-  type CliWatermarkTracker, loadKnownTezaPeers, loadTezaPresenceShareEnabled,
-  mergeLanPeersIntoPassive, observeMessagesForTezaPeers, type PassiveTezaPeerRecord,
-  resolveTezaPeerStatus, saveKnownTezaPeers, saveTezaPresenceShareEnabled,
+  loadKnownTezaPeers, mergeLanPeersIntoPassive, observeMessagesForTezaPeers, resolveTezaPeerStatus,
+  saveKnownTezaPeers, saveTezaPresenceShareEnabled,
 } from "./utils/tezaPresence";
 import {
   buildTezaLocalAttachmentUrl, fetchCachedMediaDataUrl, invalidateCachedMediaUrl, isDataImageUrl,
@@ -54,37 +48,37 @@ import {
 import { extFromMime } from "./utils/clipboardParse";
 import { buildInternetP2pChatMessage } from "./utils/internetP2pCard";
 import { buildLanShareChatMessage } from "./utils/lanShareCard";
-import { createTextQueue, makeTextEntry, deliverText, reconcileText } from "./features/outbox";
+import { makeTextEntry, deliverText, reconcileText } from "./features/outbox";
 import { getQuickMessageImageUrl } from "./utils/quickMessages";
 import { formatTtlLabel } from "./utils/ttl";
 import { playMessageSound, showDesktopNotification } from "./utils/notify";
 import { ttsPlayer } from "./utils/ttsPlayer";
 import {
   evaluateNotificationBurst, formatNotificationForSpeech, sanitizeTextForSpeech,
-  shouldSpeakIncomingNotification, type BurstTrackerEntry,
+  shouldSpeakIncomingNotification,
 } from "./utils/ttsText";
 import { TtsSpeakingPill } from "./components/TtsSpeakingPill";
 import { isExplicitPointerClick, isPrimaryMouseDown } from "./components/notifyPopupInteraction";
 import {
   addBlockedStickerRule, buildBlockedStickerRuleFromMessage, isStickerMsgType,
-  loadBlockedStickersConfig, matchBlockedStickerRule, removeBlockedStickerRule,
-  saveBlockedStickersConfig, setBlockedStickerDisplayMode, type BlockedStickerDisplayMode,
-  type BlockedStickerKind, type BlockedStickersConfig,
+  matchBlockedStickerRule, removeBlockedStickerRule, saveBlockedStickersConfig,
+  setBlockedStickerDisplayMode, type BlockedStickerDisplayMode, type BlockedStickerKind,
+  type BlockedStickersConfig,
 } from "./utils/blockedStickers";
 import { stickerExclusions } from "./utils/stickerLibrary";
 import { clearStickerDetailCache } from "./utils/stickerCache";
 import { sharedStickerSuggestCache } from "./utils/stickerSuggest";
 import {
   RECALLED_DISPLAY_MODE_KEY, countHiddenRecalledMessages, countRecalledMessages,
-  loadRecalledDisplayMode, normalizeRecalledDisplayMode, saveRecalledDisplayMode,
-  shouldIncludeRecalledInTimeline, type RecalledMessageDisplayMode,
+  normalizeRecalledDisplayMode, saveRecalledDisplayMode, shouldIncludeRecalledInTimeline,
+  type RecalledMessageDisplayMode,
 } from "./utils/recalledDisplay";
 import type { AiCommandResultDto, AiSessionDto } from "./utils/automationHelpers";
 import { stripAntigravityAuthMarker } from "./utils/antigravity";
 import { formatTranslateProviderLabel } from "./utils/translateBatch";
 import {
   computeTotalUnreadBadge, formatNotificationContent, isMessageRecentForNotification,
-  isThreadCurrentlyMuted, loadNotifyPrefs, saveNotifyPrefs, shouldNotifyMessage,
+  isThreadCurrentlyMuted, saveNotifyPrefs, shouldNotifyMessage,
 } from "./utils/notifyPrefs";
 import {
   applyOpenThreadSearchState, applyOptimisticReaction, applyOptimisticRemoveOwnReactions,
@@ -93,21 +87,18 @@ import {
   dayKey, dedupeOptimisticPollMessages, extractFirstUrl, filterThreadsByFolder, findFirstUnreadMsgId,
   findNextUnreadThreadId, formatDayLabel, formatThreadTime, getDisplayBodyText,
   withPinActivityPreview, isValidHiddenPin, normalizeReactionEmoji, normalizeReactions,
-  type RecentMarkReadEntry, reconcileRecentlyMarkedReadThreads, reconcileUpdatedMessage,
-  shouldAutoMarkReadOnFocus, upsertMsg,
+  reconcileRecentlyMarkedReadThreads, reconcileUpdatedMessage, shouldAutoMarkReadOnFocus, upsertMsg,
 } from "./utils/threadState";
 import { applyBatchArchiveToThreads, applyLowPriorityToThreads } from "./utils/threadBatchSelect";
 import {
   compareThreadSearchRank, createThreadTitleScorer, isImeComposingEvent,
   matchesContiguousSearchPhrase, matchesSearchQuery, normalizeSearchEpochMs,
 } from "./utils/searchNormalize";
-import { createSearchQueue } from "./utils/searchQueue";
 import {
-  isExcludedThreadHit, loadedThreadHits, nextThreadHit, type ThreadSearchHit,
-  type ThreadSearchRequest,
+  isExcludedThreadHit, loadedThreadHits, nextThreadHit, type ThreadSearchRequest,
 } from "./utils/inChatSearch";
 import {
-  type CachedThreadPage, getThreadPageCache, patchThreadPageCacheDelete, patchThreadPageCacheRecall,
+  getThreadPageCache, patchThreadPageCacheDelete, patchThreadPageCacheRecall,
   patchThreadPageCacheUpsert, reconcileFreshThreadPage, saveThreadPageCache,
 } from "./utils/threadPageCache";
 import {
@@ -133,13 +124,10 @@ import { validateZaloGroupInviteUrl } from "./utils/qrSvg";
 import { playCallCueTone, startIncomingRingtone, startOutgoingRingback } from "./utils/callRingtone";
 import {
   canStartVoiceCall, classifyCallEndReason, formatCallDuration, isCameraFailureStatus,
-  resolveIncomingCallPresentation, shouldCaptureLocalVideo, shouldPlayIncomingRingtone,
-  shouldPlayOutgoingRingback, shouldPreviewLocalVideo, shouldShowVideoOverlay,
-  type IncomingCallDismissState,
+  shouldCaptureLocalVideo, shouldPlayIncomingRingtone, shouldPlayOutgoingRingback,
+  shouldPreviewLocalVideo,
 } from "./utils/callState";
-import {
-  LocalCameraEncoder, RemoteH264Renderer, listBrowserCameras, type LocalCameraStatus,
-} from "./utils/videoCallMedia";
+import { LocalCameraEncoder, RemoteH264Renderer, listBrowserCameras } from "./utils/videoCallMedia";
 import {
   AiSummaryBanner, AiSummaryHeaderButton, AiUnreadSummaryButton,
 } from "./components/AiSummarySlot";
@@ -148,23 +136,20 @@ import { AppRail } from "./components/AppRail";
 import { AppToastBanners } from "./components/AppToastBanners";
 import { ChatInfoDrawer } from "./components/ChatInfoDrawer";
 import { Composer } from "./components/Composer";
-import { EditAliasModal, type EditAliasTarget } from "./components/EditAliasModal";
-import { EditGroupNameModal, type EditGroupNameTarget } from "./components/EditGroupNameModal";
+import { EditAliasModal } from "./components/EditAliasModal";
+import { EditGroupNameModal } from "./components/EditGroupNameModal";
 import { ThreadSidebar } from "./components/ThreadSidebar";
 import type { LightboxItem } from "./components/MediaLightbox";
-import type { FloatingMediaVideoState } from "./components/MediaVideoPip";
 import { MessageBubble } from "./components/MessageBubble";
 import { PhotoAlbumBubble } from "./components/PhotoAlbumBubble";
 import { PasscodeLockScreen, type PasscodeActiveCallBanner } from "./components/PasscodeLockScreen";
 import { QrLoginModal } from "./components/QrLoginModal";
-import type { DensityMode, FontSizeScale, SettingsTab } from "./features/settings";
 import { ThreadAvatar } from "./components/ThreadAvatar";
 import { UpdateBanner } from "./components/UpdateBanner";
-import type { UpdateInstallProgress } from "./components/UpdateModal";
-import { FloatingDatePill, type FloatingDatePillHandle } from "./components/FloatingDatePill";
-import { HiddenChatPinModal, type HiddenChatPinModalMode } from "./components/HiddenChatPinModal";
+import { FloatingDatePill } from "./components/FloatingDatePill";
+import { HiddenChatPinModal } from "./components/HiddenChatPinModal";
 import {
-  VirtualizedTimelineRows, type TimelineEntryMeta, type VirtualizedTimelineHandle,
+  VirtualizedTimelineRows, type TimelineEntryMeta,
 } from "./components/VirtualizedTimelineRows";
 import { groupTimelineEntries } from "./utils/albumLayout";
 import {
@@ -176,24 +161,19 @@ import {
   estimateTimelineEntryHeight, getTimelineEntryKey, resolveStickyBottomOnScroll,
 } from "./utils/virtualTimeline";
 import { aiStreamStore } from "./stores/aiStreamStore";
-import {
-  chatStore, useChatMessages, useChatSelectedId, useChatThreads, useChatThread,
-} from "./stores/chatStore";
-import {
-  clampDrawerWidth, DRAWER_DEFAULT_WIDTH, DRAWER_WIDTH_STORAGE_KEY, popDrawerFrame, pushDrawerFrame,
-  topDrawerFrame, type DrawerStackFrame,
-} from "./utils/drawerStack";
-import { useI18n, type TranslationKey } from "./i18n";
+import { chatStore } from "./stores/chatStore";
+import { popDrawerFrame, pushDrawerFrame } from "./utils/drawerStack";
+import { type TranslationKey } from "./i18n";
 import {
   UPDATE_FOCUS_STALE_MS, UPDATE_INITIAL_CHECK_DELAY_MS, UPDATE_ONLINE_MIN_GAP_MS,
   UPDATE_PERIODIC_INTERVAL_MS, computeUpdateRetryDelayMs, formatUpdateVersionTag,
-  isUpdateBannerVisible, loadDismissedUpdateVersion, normalizeUpdateVersion,
-  saveDismissedUpdateVersion, shouldRunBackgroundUpdateCheck,
+  isUpdateBannerVisible, normalizeUpdateVersion, saveDismissedUpdateVersion,
+  shouldRunBackgroundUpdateCheck,
 } from "./utils/updateBanner";
 import {
   DEFAULT_PASSCODE_CONFIG, loadPasscodeConfig, savePasscodeConfig, verifyPasscode,
 } from "./utils/passcode";
-import { applyDownloadProgress, type DownloadProgressItem } from "./utils/downloadState";
+import { applyDownloadProgress } from "./utils/downloadState";
 import {
   ATTACHMENT_AUTO_RETRY_MAX, MAX_STAGED_ATTACHMENTS, appendStagedAttachments,
   collectAllOutboxEntries, collectRevocableAttachmentUrls, diffRevocableAttachmentUrls,
@@ -214,9 +194,7 @@ import {
   resolveCloudDirectOpenThreadId, supportsFolderKeyUnreadFilter,
 } from "./utils/folderUnreadFilter";
 import { buildScreenshotFileName } from "./utils/screenshotEditor";
-import {
-  DEFAULT_CAPTURE_HIDE_HOTKEY, DEFAULT_CAPTURE_INCLUDE_HOTKEY, matchesCaptureHotkeyEvent,
-} from "./utils/captureHotkeys";
+import { matchesCaptureHotkeyEvent } from "./utils/captureHotkeys";
 import {
   extractVideoMetaFromFile, extractVideoMetaFromUrl, isVideoFileName, type ExtractedVideoMeta,
 } from "./utils/videoMeta";
@@ -227,54 +205,42 @@ import {
   formatCornerBadgeCount, formatLocalInputDate, messageMentionsCurrentUser, parseLocalDateToStartMs,
 } from "./utils/chatNavigation";
 import { parsePollPayload } from "./utils/richMessage";
-import {
-  loadWebAppsConfig, saveWebAppsConfig, type WebAppItem, type WebAppsConfig,
-} from "./utils/webApps";
+import { saveWebAppsConfig, type WebAppItem, type WebAppsConfig } from "./utils/webApps";
 import { collectDownloadableBatchItems } from "./utils/batchSelect";
 import type {
-  AccountProfile, AiApprovalDecision, AiConfigDto, AiStoredMessageDto, AiToolApprovalRequest,
-  AppUpdateInfo, BatchSaveFileItemInput, BuiltInRailFolderId, CallCaptionLineDto,
-  CallCaptionStateDto, CallCaptionTranslatedDto, CallCaptionUpdateDto, CallEventEnvelopeDto,
-  CallRecordingEntryDto, CallRecordingStateDto, CallSnapshotDto, CallStateDto, CallTelemetryDto,
-  CallVideoFrameDto, CallVideoKeyframeRequestDto, ChatFolderDto, ConnectionStatus,
-  ContactBirthdayNoteDto, DownloadProgressDto, MessageSavedPathEventDto, FolderFilter,
-  FriendOnlineStatusDto, LinkPreviewDto, LocalThreadStorageUsageDto, MediaHubItemDto, MessageDto,
-  SearchPreview, MiniAppChatPostSummaryEvent, MiniAppGroupDriverKind, MiniAppGroupOverviewDto,
-  MiniAppInstallDto, MiniAppManifestDto, MiniAppPermissionDecision, MiniAppPermissionDto,
-  MiniAppSessionDto, MiniAppStoreCatalogItemDto, MiniAppStoreInstallResultDto, MonitorInfoDto,
-  NotificationPrefs, NotifyToastPayload, LanTezaPeerDto, OutgoingMention, PasscodeConfig,
-  PendingAttachment, PhotoAlbumBundle, QuickMessageItemDto, RailDisplayMode, RelayConfigSummary,
-  NetworkHealthDto, SavedFileResultDto, ScheduledMessageDto, ShareFileLimitsDto, GifItem,
-  StickerItem, TextStyleSpanDto, ThemeMode, ThreadDetailsDto, ThreadDto, ThreadMemberDto,
-  TtsConfigDto, TypingEventDto, UploadProgressEntry, UserProfileDto,
+  AccountProfile, AiApprovalDecision, AiStoredMessageDto, BatchSaveFileItemInput,
+  BuiltInRailFolderId, CallCaptionLineDto, CallCaptionStateDto, CallCaptionTranslatedDto,
+  CallCaptionUpdateDto, CallEventEnvelopeDto, CallRecordingEntryDto, CallRecordingStateDto,
+  CallStateDto, CallTelemetryDto, CallVideoFrameDto, CallVideoKeyframeRequestDto, ChatFolderDto,
+  ConnectionStatus, DownloadProgressDto, MessageSavedPathEventDto, FolderFilter, LinkPreviewDto,
+  MediaHubItemDto, MessageDto, SearchPreview, MiniAppGroupDriverKind, MiniAppManifestDto,
+  MiniAppPermissionDecision, MiniAppStoreCatalogItemDto, MiniAppStoreInstallResultDto,
+  NotifyToastPayload, LanTezaPeerDto, OutgoingMention, PasscodeConfig, PendingAttachment,
+  PhotoAlbumBundle, QuickMessageItemDto, RelayConfigSummary, NetworkHealthDto, GifItem, StickerItem,
+  TextStyleSpanDto, ThreadDto, ThreadMemberDto, TypingEventDto, UserProfileDto,
 } from "./types";
-import type { DetectedBankTransfer } from "./utils/vietQr";
-import type { ForwardCaptureAttachment } from "./components/ForwardModal";
 import { TezaPresenceProvider } from "./contexts/TezaPresenceContext";
 import { DirectHistoryRestoreBanner } from "./components/DirectHistoryRestoreBanner";
-import type { LocalHistoryBackupTab } from "./components/LocalHistoryBackupModal";
 import { shouldShowDirectHistoryRestoreBanner } from "./utils/historyRestore";
 import { computeUpcomingBirthdays, getBirthdayScheduleTimestamp } from "./utils/birthdays";
 import {
   MEDIA_VIEWER_STANDALONE_STORAGE_KEY, loadMediaViewerStandalone, prepareItemsForStandaloneViewer,
-  saveMediaViewerStandalone,
 } from "./utils/mediaViewerPref";
 import {
   checkWhatsNewOnLaunch, clearPendingWhatsNew, markWhatsNewSeen, resolveManualUpgradeWhatsNew,
-  savePendingWhatsNew, type PendingWhatsNewRecord,
+  savePendingWhatsNew,
 } from "./utils/releaseNotes";
 import type { ActiveGuidedTour } from "./components/GuidedTourOverlay";
 import {
-  getTourSceneById, loadCompletedTourScenes, markGuidedTourSeen, markTourSceneCompleted,
-  shouldAutoStartGuidedTour, tourSceneRequiresChatPane, tourStepRequiresChatPane,
-  type FeatureGuideActionId, type FeatureGuideItem, type TourSceneId, type TourStage,
+  getTourSceneById, markGuidedTourSeen, markTourSceneCompleted, shouldAutoStartGuidedTour,
+  tourSceneRequiresChatPane, tourStepRequiresChatPane, type FeatureGuideActionId,
+  type FeatureGuideItem, type TourSceneId, type TourStage,
 } from "./utils/guidedTour";
 import {
   getMissingSensitivePermissions, isMiniAppPermissionDeclared, mergeComposerInsertText,
   partitionGroupBindings, sanitizePngFilename, shouldCloseMiniAppSessionOnThreadChange,
 } from "./utils/miniAppBridge";
 import { formatTezaAppPreview, parseTezaAppMessage } from "./utils/tezaAppMessage";
-import type { MiniAppForwardedEvent, MiniAppGroupDbPushEvent } from "./components/MiniAppFrame";
 import {
   getDraftsStorageKey, hasCompletedAiAutoProbe, markAiAutoProbeCompleted,
 } from "./app/session/preferences";
@@ -295,6 +261,46 @@ import type { MemeStudioSession } from "./app/media/memeSession";
 import { renderFolderIcon, FOLDERS } from "./app/sidebar/folders";
 import { TRANSLATE_LANG_OPTIONS } from "./app/translation/languages";
 import { DEFAULT_CALL_STATE } from "./app/calls/initialState";
+import { useEnvironment } from "./app/shell/useEnvironment";
+import { useAccount } from "./app/session/useAccount";
+import { useFeedback } from "./app/shell/useFeedback";
+import { useFoldersState } from "./app/sidebar/useFoldersState";
+import { useLockState } from "./app/security/useLockState";
+import { useInbox } from "./app/conversation/useInbox";
+import { useSidebarState } from "./app/sidebar/useSidebarState";
+import { useReplies } from "./app/conversation/useReplies";
+import { useTransfers } from "./app/media/useTransfers";
+import { useOutbox } from "./app/composer/useOutbox";
+import { useViewer } from "./app/media/useViewer";
+import { useDetails } from "./app/drawer/useDetails";
+import { useBackupState } from "./app/sync/useBackupState";
+import { usePeople } from "./app/contacts/usePeople";
+import { useMembership } from "./app/groups/useMembership";
+import { useShareDialogs } from "./app/composer/useShareDialogs";
+import { useScheduleState } from "./app/schedule/useScheduleState";
+import { useEditors } from "./app/media/useEditors";
+import { useCaptureState } from "./app/capture/useCaptureState";
+import { useActionsState } from "./app/messages/useActionsState";
+import { usePins } from "./app/conversation/usePins";
+import { useLayoutState } from "./app/shell/useLayoutState";
+import { useViewport } from "./app/conversation/useViewport";
+import { usePreferences } from "./app/settings/usePreferences";
+import { useTourState } from "./app/guide/useTourState";
+import { useAssistant } from "./app/ai/useAssistant";
+import { useToasts } from "./app/notifications/useToasts";
+import { useShortcuts } from "./app/composer/useShortcuts";
+import { useWebWindows } from "./app/webapps/useWebWindows";
+import { useMiniSessions } from "./app/miniapps/useMiniSessions";
+import { useMessageQuery } from "./app/search/useMessageQuery";
+import { useDrafts } from "./app/composer/useDrafts";
+import { useBuzz } from "./app/notifications/useBuzz";
+import { usePeerState } from "./app/presence/usePeerState";
+import { useVersionState } from "./app/updates/useVersionState";
+import { useRelayState } from "./app/session/useRelayState";
+import { useCallState } from "./app/calls/useCallState";
+import { useLanguageTools } from "./app/translation/useLanguageTools";
+import { useDevices } from "./app/calls/useDevices";
+import { useIncoming } from "./app/calls/useIncoming";
 
 export interface AppProps {
   popoutThreadId?: string | null;
@@ -305,960 +311,341 @@ export default function App({
   popoutThreadId = null,
   popoutTitleHint = "",
 }: AppProps = {}) {
-  const isPopoutMode = Boolean(popoutThreadId);
-  const [popoutAlwaysOnTop, setPopoutAlwaysOnTop] = useState(false);
-  const { lang, translateCode, t } = useI18n();
-  const { theme, systemTheme, setTheme, setFollowSystem, cycleTheme } = useWindowTheme();
-  const [authChecking, setAuthChecking] = useState(true);
-  const [authed, setAuthed] = useState(false);
-  const [qrSvg, setQrSvg] = useState("");
-  const [qrStatus, setQrStatus] = useState(() => t("qrStatusInit"));
-  const [qrError, setQrError] = useState<string | null>(null);
-  const [qrTimeoutSec, setQrTimeoutSec] = useState<number | null>(null);
-  const [qrIssuedAtMs, setQrIssuedAtMs] = useState<number | null>(null);
-  const [qrRefreshing, setQrRefreshing] = useState(false);
-  const [connStatus, setConnStatus] = useState<ConnectionStatus>("connecting");
-  const [syncing, setSyncing] = useState(false);
-  const [toastError, setToastError] = useState<string | null>(null);
-
-  const [folder, setFolder] = useState<string>("priority");
-  const [folderUnreadOnly, setFolderUnreadOnly] = useState<boolean>(false);
-  const folderUnreadOnlyRef = useRef<boolean>(false);
-  folderUnreadOnlyRef.current = folderUnreadOnly;
-  const [unreadFilterPreservedId, setUnreadFilterPreservedId] = useState<string | null>(null);
-  const [deleteForEveryoneTarget, setDeleteForEveryoneTarget] = useState<{
-    threadId: string;
-    msg: MessageDto;
-  } | null>(null);
-  const [deleteForEveryoneBusy, setDeleteForEveryoneBusy] = useState(false);
-  const [customFolders, setCustomFolders] = useState<ChatFolderDto[]>([]);
-  const [folderModalOpen, setFolderModalOpen] = useState(false);
-  const [editingFolder, setEditingFolder] = useState<ChatFolderDto | null>(null);
-  const [folderMenu, setFolderMenu] = useState<{ folder: ChatFolderDto; x: number; y: number } | null>(
-    null,
-  );
-  const [categoryDropdownOpen, setCategoryDropdownOpen] = useState(false);
-  const lastBuiltInFolderRef = useRef<FolderFilter>("priority");
-  const [hasHiddenPin, setHasHiddenPin] = useState(false);
-  const [hiddenPinSearchMatched, setHiddenPinSearchMatched] = useState(false);
-  const [hiddenListUnlocked, setHiddenListUnlocked] = useState(false);
-  const [hiddenPinModal, setHiddenPinModal] = useState<{
-    mode: HiddenChatPinModalMode;
-    targetThread?: ThreadDto | null;
-  } | null>(null);
-  const threads = useChatThreads();
-  const setThreads = chatStore.setThreads;
-  const [filterText, setFilterText] = useState("");
-  const selectedId = useChatSelectedId();
-  const setSelectedId = chatStore.setSelectedId;
-  const messages = useChatMessages();
-  const setMessages = chatStore.setMessages;
-  const [hasMoreHistory, setHasMoreHistory] = useState(false);
-  const [hasNewerHistory, setHasNewerHistory] = useState(false);
-  const [replyTo, setReplyTo] = useState<MessageDto | null>(null);
-  const [replyFocusSeq, setReplyFocusSeq] = useState(0);
-  const [activeDownloads, setActiveDownloads] = useState<DownloadProgressItem[]>([]);
-  const [completedDownload, setCompletedDownload] = useState<SavedFileResultDto | null>(null);
-  const [activeThreadRootId, setActiveThreadRootId] = useState<string | null>(null);
-  const [localThreadLinks, setLocalThreadLinks] = useState<Record<string, string>>(() => {
-    try {
-      const raw = localStorage.getItem("litechat.threadLinks");
-      return raw ? (JSON.parse(raw) as Record<string, string>) : {};
-    } catch {
-      return {};
-    }
-  });
-  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
-  const [outboxByThread, setOutboxByThread] = useState<OutboxByThread>({});
-  const [shareFileLimits, setShareFileLimits] = useState<ShareFileLimitsDto>(
-    DEFAULT_SHARE_FILE_LIMITS,
-  );
-  const [activeUploads, setActiveUploads] = useState<UploadProgressEntry[]>([]);
-  const cancelledUploadIdsRef = useRef<Set<string>>(new Set());
-  const uploadSeqRef = useRef(0);
-  const [lightboxState, setLightboxState] = useState<{
-    items: LightboxItem[];
-    index: number;
-  } | null>(null);
-  const [floatingMediaVideo, setFloatingMediaVideo] = useState<FloatingMediaVideoState | null>(null);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerStack, setDrawerStack] = useState<DrawerStackFrame[]>([]);
-  const activeDrawerFrame = topDrawerFrame(drawerStack);
-  const [quickSearchOpen, setQuickSearchOpen] = useState(false);
-  const [threadDetails, setThreadDetails] = useState<ThreadDetailsDto | null>(null);
-  const [groupMembersCache, setGroupMembersCache] = useState<Record<string, ThreadMemberDto[]>>(
-    {},
-  );
-  const detailsFetchKeyRef = useRef<string | null>(null);
-  const detailsInFlightRef = useRef<string | null>(null);
-  const [detailsLoading, setDetailsLoading] = useState(false);
-  const [detailsTab, setDetailsTab] = useState<"media" | "files" | "links">("media");
-  const [drawerLimits, setDrawerLimits] = useState({ media: 18, files: 20, links: 25 });
-  const [drawerMemberQuery, setDrawerMemberQuery] = useState("");
-  const [drawerMediaQuery, setDrawerMediaQuery] = useState("");
-  const [drawerSenderFilter, setDrawerSenderFilter] = useState("");
-  const [drawerFileSubFilter, setDrawerFileSubFilter] = useState<"all" | "doc" | "archive">("all");
-  const [drawerContextMenu, setDrawerContextMenu] = useState<{
-    x: number;
-    y: number;
-    item: MessageDto;
-    tab: "media" | "files" | "links";
-  } | null>(null);
-  const [activeThreadStorageUsage, setActiveThreadStorageUsage] =
-    useState<LocalThreadStorageUsageDto | null>(null);
-  const [threadCleanupOpen, setThreadCleanupOpen] = useState(false);
-  const [threadCleanupDeleteMsgs, setThreadCleanupDeleteMsgs] = useState(false);
-  const [threadCleanupIncludePinned, setThreadCleanupIncludePinned] = useState(false);
-  const [threadCleanupKinds, setThreadCleanupKinds] = useState({
-    photo: true,
-    video: true,
-    file: true,
-    voice: true,
-  });
-  const [threadCleanupBusy, setThreadCleanupBusy] = useState(false);
-  const [mediaHubOpen, setMediaHubOpen] = useState(false);
-  const [mediaHubInitialThreadId, setMediaHubInitialThreadId] = useState<string | null>(null);
-  const [phoneSyncModalOpen, setPhoneSyncModalOpen] = useState(false);
-  const [phoneSyncPostLoginBanner, setPhoneSyncPostLoginBanner] = useState(false);
-  const [aliasEditing, setAliasEditing] = useState(false);
-  const [aliasDraft, setAliasDraft] = useState("");
-  const [aliasSaving, setAliasSaving] = useState(false);
-  const [aliasModalTarget, setAliasModalTarget] = useState<EditAliasTarget | null>(null);
-  const [groupRenameModalSaving, setGroupRenameModalSaving] = useState(false);
-  const [groupRenameModalTarget, setGroupRenameModalTarget] =
-    useState<EditGroupNameTarget | null>(null);
-  const [typingByThread, setTypingByThread] = useState<
-    Record<string, Array<{ senderId: string; ts: number }>>
-  >({});
-  const [threadMenu, setThreadMenu] = useState<{ thread: ThreadDto; x: number; y: number } | null>(
-    null,
-  );
-  const [threadMenuTop, setThreadMenuTop] = useState<number | null>(null);
-  const [folderMenuConfirmDelete, setFolderMenuConfirmDelete] = useState(false);
-  const [myProfile, setMyProfile] = useState<AccountProfile | null>(null);
-  const found = useChatThread(selectedId);
-  const activeThread = useMemo(() => {
-    if (found) return found;
-    if (isPopoutMode && popoutThreadId && selectedId === popoutThreadId) {
-      const fallback: ThreadDto = {
-        id: popoutThreadId,
-        kind: popoutThreadId === "cloud-me" ? "cloud" : "direct",
-        title: popoutTitleHint || popoutThreadId,
-        avatar: "",
-        last_preview: "",
-        last_ts: 0,
-        unread_count: 0,
-        is_pinned: false,
-        is_muted: false,
-        is_archived: false,
-        is_hidden: false,
-        is_low_priority: false,
-      };
-      return fallback;
-    }
-    return null;
-  }, [found, selectedId, isPopoutMode, popoutThreadId, popoutTitleHint]);
-
+  const environment = useEnvironment({ popoutThreadId });
   const {
-    resetDrawerCache, trimDrawerCache, invalidateDrawerThread, visitDrawerUrls,
-    activeMediaStoreMediaEntry, activeMediaStoreFilesEntry, activeMediaStoreLinksEntry,
-    currentMediaStoreEntry, handleLoadMoreMediaStore, refreshDrawerMedia,
-  } = useDrawerMedia({ activeThread, drawerOpen, authed, accountId: myProfile?.uid, detailsTab });
-  const [profileUid, setProfileUid] = useState<string | null>(null);
-  const [profileInitial, setProfileInitial] = useState<UserProfileDto | null>(null);
-  const [findUserOpen, setFindUserOpen] = useState(false);
-  const [findUserInitialPhone, setFindUserInitialPhone] = useState("");
-  const [friendRequestsOpen, setFriendRequestsOpen] = useState(false);
-  const [pendingFriendRequestsCount, setPendingFriendRequestsCount] = useState(0);
-  const [pendingGroupInvitesCount, setPendingGroupInvitesCount] = useState(0);
-  const [contactsOpen, setContactsOpen] = useState(false);
-  const [onlineByUid, setOnlineByUid] = useState<Record<string, FriendOnlineStatusDto>>({});
-  const [presenceTickNow, setPresenceTickNow] = useState<number>(() => Date.now());
-  const desktopPresenceRef = useRef<ReturnType<typeof createDesktopPresence> | null>(null);
-  const nativeWindowFocusedRef = useRef<boolean | null>(null);
-  const lastOnlineStatusesFetchAtRef = useRef<number>(0);
-  const [sidebarMutualGroupsByUid, setSidebarMutualGroupsByUid] = useState<
-    Record<string, string[]>
-  >({});
-  const [sidebarMutualEpoch, setSidebarMutualEpoch] = useState(0);
-  const [socialNotice, setSocialNotice] = useState<{
-    text: string;
-    tone: "info" | "success" | "warn" | "error";
-    action?: { label: string; onClick: () => void };
-  } | null>(null);
-  const [leaveGroupTarget, setLeaveGroupTarget] = useState<ThreadDto | null>(null);
-  const [leaveGroupSilent, setLeaveGroupSilent] = useState(false);
-  const [leaveGroupBusy, setLeaveGroupBusy] = useState(false);
-  const [leaveGroupError, setLeaveGroupError] = useState<string | null>(null);
-  const [deleteThreadTarget, setDeleteThreadTarget] = useState<ThreadDto | null>(null);
-  const [deleteThreadBusy, setDeleteThreadBusy] = useState(false);
-  const [deleteThreadError, setDeleteThreadError] = useState<string | null>(null);
-  const [kickTarget, setKickTarget] = useState<{
-    groupId: string;
-    member: ThreadMemberDto;
-  } | null>(null);
-  const [kickBusy, setKickBusy] = useState(false);
-  const [kickError, setKickError] = useState<string | null>(null);
-  const [kickBlockRejoin, setKickBlockRejoin] = useState(false);
-  const [deputyBusyUid, setDeputyBusyUid] = useState<string | null>(null);
-  const deputyBusyRef = useRef<string | null>(null);
-  const [createGroupOpen, setCreateGroupOpen] = useState(false);
-  const [joinGroupLinkOpen, setJoinGroupLinkOpen] = useState(false);
-  const [joinGroupInitialLink, setJoinGroupInitialLink] = useState("");
-  const [boardRefreshTick, setBoardRefreshTick] = useState(0);
-  const [addMembersOpen, setAddMembersOpen] = useState(false);
-  const [createReminderOpen, setCreateReminderOpen] = useState(false);
-  const [sendContactCardOpen, setSendContactCardOpen] = useState(false);
-  const [sendBankAccountOpen, setSendBankAccountOpen] = useState(false);
-  const [birthdayNotes, setBirthdayNotes] = useState<ContactBirthdayNoteDto[]>([]);
-  const [showBirthdayReminders, setShowBirthdayReminders] = useState<boolean>(
-    () => localStorage.getItem("teza.showBirthdayReminders") !== "0",
-  );
-  const [scheduledInitialSendAtTs, setScheduledInitialSendAtTs] = useState<number | null>(null);
-  const [scheduledInitialPromptContext, setScheduledInitialPromptContext] = useState<{
-    recipientName?: string;
-    preset?: string;
-  } | null>(null);
-  const [memeStudio, setMemeStudio] = useState<MemeStudioSession | null>(null);
-  const memeStudioRef = useRef<MemeStudioSession | null>(null);
-  const closeMemeStudio = useCallback(() => {
-    memeStudioRef.current = null;
-    setMemeStudio(null);
-  }, []);
-  useLayoutEffect(() => () => {
-    memeStudioRef.current = null;
-  }, []);
-  const [aiComposeModalState, setAiComposeModalState] = useState<{
-    view: "text" | "card";
-    action: "draft" | "send";
-    preset: string;
-    recipientName: string;
-    targetName: string;
-    targetThreadId: string;
-    accountUid: string | undefined;
-    apply?: (text: string, styles: TextStyleSpanDto[]) => void;
-  } | null>(null);
-  useEffect(() => {
-    if (aiComposeModalState && (!authed || aiComposeModalState.accountUid !== myProfile?.uid)) {
-      setAiComposeModalState(null);
-    }
-  }, [aiComposeModalState, authed, myProfile?.uid]);
-  const [lanShareModalOpen, setLanShareModalOpen] = useState(false);
-  const [lanShareInitialMode, setLanShareInitialMode] = useState<"send" | "receive">("send");
-  const [lanShareInitialPaths, setLanShareInitialPaths] = useState<string[]>([]);
-  const [lanShareActiveCount, setLanShareActiveCount] = useState(0);
-  const [quickVietQrTransfer, setQuickVietQrTransfer] = useState<DetectedBankTransfer | null>(null);
-  const [createPollOpen, setCreatePollOpen] = useState(false);
-  const [capturingScreen, setCapturingScreen] = useState(false);
-  const [captureHotkeys, setCaptureHotkeys] = useState({
-    hide_hotkey: DEFAULT_CAPTURE_HIDE_HOTKEY,
-    include_hotkey: DEFAULT_CAPTURE_INCLUDE_HOTKEY,
-    hide_registered: false,
-    include_registered: false,
-  });
-  const captureHotkeysRef = useRef(captureHotkeys);
-  captureHotkeysRef.current = captureHotkeys;
-  const [hideWindowOnCapture, setHideWindowOnCapture] = useState(
-    () => localStorage.getItem("teza.screenshotHideWindow") !== "0",
-  );
-  const [standaloneMediaViewer, setStandaloneMediaViewer] = useState<boolean>(() =>
-    loadMediaViewerStandalone(),
-  );
-  const standaloneMediaViewerRef = useRef<boolean>(standaloneMediaViewer);
-  standaloneMediaViewerRef.current = standaloneMediaViewer;
-  const handleStandaloneMediaViewerChange = useCallback((enabled: boolean) => {
-    setStandaloneMediaViewer(enabled);
-    saveMediaViewerStandalone(enabled);
-  }, []);
-  const [screenshotEditor, setScreenshotEditor] = useState<{
-    sourceUrl: string;
-    revokeUrl?: string;
-    initialMode: "crop" | "annotate";
-    editingAttachmentId?: string | null;
-    monitors: MonitorInfoDto[];
-    activeMonitorIndex: number | null;
-    canRecapture: boolean;
-  } | null>(null);
-  const [forwardMessages, setForwardMessages] = useState<MessageDto[]>([]);
-  const [forwardCaptureAttachment, setForwardCaptureAttachment] =
-    useState<ForwardCaptureAttachment | null>(null);
-  const [selectMode, setSelectMode] = useState(false);
-  const [selectedMsgIds, setSelectedMsgIds] = useState<Set<string>>(() => new Set());
-  const [bulkRecalling, setBulkRecalling] = useState(false);
-  const [threadBatchSelectActive, setThreadBatchSelectActive] = useState(false);
-  const [threadBatchSelectSeed, setThreadBatchSelectSeed] = useState<{
-    threadId: string;
-    seq: number;
-  } | null>(null);
-  const lastSelectAnchorMsgIdRef = useRef<string | null>(null);
-  const orderedSelectableMsgIdsRef = useRef<string[]>([]);
-  const [pinnedMessages, setPinnedMessages] = useState<MessageDto[]>([]);
-  const [pinnedIdx, setPinnedIdx] = useState(0);
-  const [pinnedListOpen, setPinnedListOpen] = useState(false);
-  const [dismissedPinBannerByThread, setDismissedPinBannerByThread] = useState<
-    Record<string, string[]>
-  >({});
-  const [confirmUnpinId, setConfirmUnpinId] = useState<string | null>(null);
-  const [pinnedFilterQuery, setPinnedFilterQuery] = useState("");
-  const [detailsRefreshTick, setDetailsRefreshTick] = useState(0);
-  const [windowWidth, setWindowWidth] = useState<number>(() =>
-    typeof window !== "undefined" ? window.innerWidth : 1280,
-  );
-  const [mobilePane, setMobilePane] = useState<"list" | "chat">(() =>
-    isPopoutMode || Boolean(selectedId) ? "chat" : "list",
-  );
-  const [threadRenderLimit, setThreadRenderLimit] = useState(100);
-  const [loadingMessages, setLoadingMessages] = useState(false);
-  const [showScrollDown, setShowScrollDown] = useState(false);
-  const [unreadBelow, setUnreadBelow] = useState(0);
-  const [datePickerOpen, setDatePickerOpen] = useState(false);
-  const [datePickerValue, setDatePickerValue] = useState("");
-  const [dateJumpBusy, setDateJumpBusy] = useState(false);
-  const [liveUnreadMentionIds, setLiveUnreadMentionIds] = useState<Set<string>>(() => new Set());
-  const [visitedMentionIds, setVisitedMentionIds] = useState<Set<string>>(() => new Set());
-  const [dragHover, setDragHover] = useState(false);
-  const [fontSize, setFontSize] = useState<FontSizeScale>(() => {
-    const raw = localStorage.getItem("litechat.fontSize");
-    return raw === "sm" || raw === "lg" || raw === "xl" ? raw : "md";
-  });
-  const [density, setDensity] = useState<DensityMode>(() =>
-    localStorage.getItem("litechat.density") === "compact" ? "compact" : "comfortable",
-  );
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("notifications");
-  const [dismissedRestoreBannerIds, setDismissedRestoreBannerIds] = useState<Set<string>>(
-    () => new Set(),
-  );
-  const [gdriveRestoreBusy, setGdriveRestoreBusy] = useState(false);
-  const [localBackupModalState, setLocalBackupModalState] = useState<{
-    open: boolean;
-    tab: LocalHistoryBackupTab;
-  }>({ open: false, tab: "export" });
-  const [navDrawerOpen, setNavDrawerOpen] = useState(false);
-  const [featureGuideOpen, setFeatureGuideOpen] = useState(false);
-  const [activeTour, setActiveTour] = useState<ActiveGuidedTour | null>(null);
-  const [completedTourScenes, setCompletedTourScenes] = useState<TourSceneId[]>(() =>
-    loadCompletedTourScenes(),
-  );
-  const [aiConfig, setAiConfig] = useState<AiConfigDto | null>(null);
-  const [aiChatOpen, setAiChatOpen] = useState(false);
-  const [showTezaAiCard, setShowTezaAiCard] = useState<boolean>(
-    () => localStorage.getItem("teza.showAiCard") !== "0",
-  );
-  const [aiMessages, setAiMessages] = useState<AiStoredMessageDto[]>([]);
-  const [aiSessions, setAiSessions] = useState<AiSessionDto[]>([]);
-  const [activeAiSessionId, setActiveAiSessionId] = useState<string>(() => {
-    try {
-      const saved = localStorage.getItem("teza.aiActiveSessionId");
-      return saved && saved.trim() ? saved.trim() : "default";
-    } catch {
-      return "default";
-    }
-  });
-  const [aiIsStreaming, setAiIsStreaming] = useState(false);
-  const [aiError, setAiError] = useState<string | null>(null);
-  const [pendingAiApprovals, setPendingAiApprovals] = useState<AiToolApprovalRequest[]>([]);
-  const [aiEmergencyStopping, setAiEmergencyStopping] = useState(false);
-  const [aiDraftBySession, setAiDraftBySession] = useState<Record<string, string>>({});
-  const [aiUnreadCompletedCount, setAiUnreadCompletedCount] = useState(0);
-  const [aiBackgroundNotice, setAiBackgroundNotice] = useState<{
-    tone: "done" | "error";
-    preview: string;
-    sessionId?: string;
-  } | null>(null);
-  const [quickApprovalBusyId, setQuickApprovalBusyId] = useState<string | null>(null);
-  const [quickApprovalNow, setQuickApprovalNow] = useState<number>(() => Date.now());
-  const [activeAttachmentUploadIds, setActiveAttachmentUploadIds] = useState<Set<string>>(
-    () => new Set(),
-  );
-  const [schedules, setSchedules] = useState<ScheduledMessageDto[]>([]);
-  const [schedulesLoading, setSchedulesLoading] = useState(false);
-  const [scheduledModalOpen, setScheduledModalOpen] = useState(false);
-  const [scheduledInitialThreadId, setScheduledInitialThreadId] = useState<string | null>(null);
-  const [scheduleAlertNotice, setScheduleAlertNotice] = useState<{
-    text: string;
-    tone: "warn" | "error";
-  } | null>(null);
-  const [muteTickNow, setMuteTickNow] = useState(() => Date.now());
-  const aiIsStreamingRef = useRef(false);
-  const aiSendSeqRef = useRef(0);
-  const activeAiSessionIdRef = useRef(activeAiSessionId);
-  activeAiSessionIdRef.current = activeAiSessionId;
-  const aiSessionsRef = useRef<AiSessionDto[]>(aiSessions);
-  aiSessionsRef.current = aiSessions;
-  const aiCancelRequestedRef = useRef(false);
-  const [notifyPrefs, setNotifyPrefs] = useState<NotificationPrefs>(() => loadNotifyPrefs());
-  const [blockedStickersCfg, setBlockedStickersCfg] = useState<BlockedStickersConfig>(() =>
-    loadBlockedStickersConfig(),
-  );
-  const [recalledDisplayMode, setRecalledDisplayMode] = useState<RecalledMessageDisplayMode>(() =>
-    loadRecalledDisplayMode(),
-  );
-  const [sendOnEnter, setSendOnEnter] = useState<boolean>(
-    () => localStorage.getItem("teza.sendOnEnter") !== "0",
-  );
-  const [stickerSuggestEnabled, setStickerSuggestEnabled] = useState<boolean>(
-    () => localStorage.getItem("teza.stickerSuggestEnabled") !== "0",
-  );
-  const [inAppNotifyToasts, setInAppNotifyToasts] = useState<NotifyStackItem[]>([]);
-  const [inAppToastHovered, setInAppToastHovered] = useState(false);
-  const [drawerMuteOpen, setDrawerMuteOpen] = useState(false);
-  const [hiddenBuiltInFolders, setHiddenBuiltInFolders] = useState<BuiltInRailFolderId[]>(() => {
-    try {
-      const raw = localStorage.getItem("litechat.hiddenBuiltInFolders");
-      if (!raw) return [];
-      const parsed = JSON.parse(raw) as unknown;
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter(
-        (x): x is BuiltInRailFolderId =>
-          x === "low_priority" || x === "all" || x === "cloud",
-      );
-    } catch {
-      return [];
-    }
-  });
-  const [passcodeCfg, setPasscodeCfg] = useState<PasscodeConfig>(() => loadPasscodeConfig());
-  const [isLocked, setIsLocked] = useState<boolean>(() =>
-    isPopoutMode ? false : loadPasscodeConfig().enabled,
-  );
-  const [threadMenuFoldersExpanded, setThreadMenuFoldersExpanded] = useState(false);
-  const [threadMenuTtlExpanded, setThreadMenuTtlExpanded] = useState(false);
-  const [quickMessages, setQuickMessages] = useState<QuickMessageItemDto[]>([]);
-  const [quickMessagesLoading, setQuickMessagesLoading] = useState(false);
-  const [quickMessagesModalOpen, setQuickMessagesModalOpen] = useState(false);
-  const [stickerStoreOpen, setStickerStoreOpen] = useState(false);
-  const [stickerStoreInitialCateId, setStickerStoreInitialCateId] = useState<number | null>(null);
-  const [batchDownloadProgress, setBatchDownloadProgress] = useState<{
-    done: number;
-    total: number;
-    file_name: string;
-  } | null>(null);
-  const [savingToCloud, setSavingToCloud] = useState(false);
-  const [threadTtlSavingId, setThreadTtlSavingId] = useState<string | null>(null);
-  const drawerTtlSectionRef = useRef<HTMLDivElement | null>(null);
-  const [railDisplayMode, setRailDisplayMode] = useState<RailDisplayMode>(() => {
-    const raw = localStorage.getItem("teza.railDisplayMode");
-    return raw === "icon-only" || raw === "text-only" ? raw : "icon-text";
-  });
-  const [webAppsCfg, setWebAppsCfg] = useState<WebAppsConfig>(() => loadWebAppsConfig());
-  const [activeWebAppId, setActiveWebAppId] = useState<string | null>(null);
-  const [lastOpenedWebAppId, setLastOpenedWebAppId] = useState<string | null>(null);
-  const [webAppHubOpen, setWebAppHubOpen] = useState<boolean>(false);
-
-  const [miniApps, setMiniApps] = useState<MiniAppInstallDto[]>([]);
-  const [miniAppsLoading, setMiniAppsLoading] = useState<boolean>(false);
-  const [miniAppSidePanelOpen, setMiniAppSidePanelOpen] = useState<boolean>(false);
-  const [miniAppFullMode, setMiniAppFullMode] = useState<boolean>(false);
-  const [activeMiniAppSession, setActiveMiniAppSession] = useState<MiniAppSessionDto | null>(null);
-  const [miniAppSessionLoading, setMiniAppSessionLoading] = useState<boolean>(false);
-  const [miniAppSessionError, setMiniAppSessionError] = useState<string | null>(null);
-  const [activeMiniAppPermissions, setActiveMiniAppPermissions] = useState<MiniAppPermissionDto[]>(
-    [],
-  );
-  const [groupMiniAppOverview, setGroupMiniAppOverview] =
-    useState<MiniAppGroupOverviewDto | null>(null);
-  const [groupMiniAppsLoading, setGroupMiniAppsLoading] = useState<boolean>(false);
-  const [forwardedToMiniApp, setForwardedToMiniApp] = useState<MiniAppForwardedEvent | null>(null);
-  const forwardedMiniAppSeqRef = useRef(0);
-  const [groupDbUpdateForMiniApp, setGroupDbUpdateForMiniApp] =
-    useState<MiniAppGroupDbPushEvent | null>(null);
-  const groupDbUpdateSeqRef = useRef(0);
-  const [miniAppQuickBuilderCtx, setMiniAppQuickBuilderCtx] = useState<{
-    open: boolean;
-    groupId: string | null;
-    groupTitle: string | null;
-  }>({ open: false, groupId: null, groupTitle: null });
-  const activeMiniAppSessionRef = useRef<MiniAppSessionDto | null>(null);
-  activeMiniAppSessionRef.current = activeMiniAppSession;
-  const miniAppsRef = useRef<MiniAppInstallDto[]>([]);
-  miniAppsRef.current = miniApps;
-  const groupMiniAppOverviewRef = useRef<MiniAppGroupOverviewDto | null>(null);
-  groupMiniAppOverviewRef.current = groupMiniAppOverview;
-  const [miniAppPermModal, setMiniAppPermModal] = useState<{
-    manifest: MiniAppManifestDto;
-    requestedPermissions: string[];
-    sha256?: string;
-    threadId?: string | null;
-    threadTitle?: string | null;
-    onResolved?: (allowed: boolean) => void;
-  } | null>(null);
-  const [miniAppPermModalBusy, setMiniAppPermModalBusy] = useState(false);
-  const [miniAppPostSummaryReq, setMiniAppPostSummaryReq] =
-    useState<MiniAppChatPostSummaryEvent | null>(null);
-  const [miniAppPostSummarySending, setMiniAppPostSummarySending] = useState(false);
-  const [pendingAiMiniAppBuild, setPendingAiMiniAppBuild] = useState<{
-    groupId?: string;
-    groupTitle?: string;
-    customPrompt?: string;
-  } | null>(null);
-  const [enablingMiniAppBuilder, setEnablingMiniAppBuilder] = useState(false);
-  const [closeToTray, setCloseToTray] = useState<boolean>(
-    () => localStorage.getItem("litechat.closeToTray") !== "0",
-  );
-  const [inChatSearchOpen, setInChatSearchOpen] = useState(false);
-  const [inChatSearchQuery, setInChatSearchQuery] = useState("");
-  const [inChatSearchSender, setInChatSearchSender] = useState("");
-  const [inChatSearchFromDate, setInChatSearchFromDate] = useState("");
-  const [inChatSearchToDate, setInChatSearchToDate] = useState("");
-  const [inChatSearchUrgentOnly, setInChatSearchUrgentOnly] = useState(false);
-  const [inChatComposing, setInChatComposing] = useState(false);
-  const [inChatSearchRevision, setInChatSearchRevision] = useState(0);
-  const [inChatQueue] = useState(() => createSearchQueue());
-  const [inChatDeepResults, setInChatDeepResults] = useState<{
-    request: ThreadSearchRequest;
-    hits: ThreadSearchHit[] | null;
-  } | null>(null);
-  const [inChatSelection, setInChatSelection] = useState<{
-    request: ThreadSearchRequest;
-    id: string;
-  } | null>(null);
-  const pendingInChatStep = useRef<1 | -1 | null>(null);
-  const [unreadDividerCount, setUnreadDividerCount] = useState(0);
-  const [unreadWatermarkTs, setUnreadWatermarkTs] = useState(0);
-  const [draftsByThread, setDraftsByThread] = useState<Record<string, string>>(() => {
-    try {
-      const raw = localStorage.getItem("litechat.drafts");
-      return raw ? (JSON.parse(raw) as Record<string, string>) : {};
-    } catch {
-      return {};
-    }
-  });
-  const [buzzShaking, setBuzzShaking] = useState(false);
-  const [buzzToast, setBuzzToast] = useState<{
-    threadId: string;
-    threadTitle: string;
-    senderName: string;
-    streak: number;
-    nonce: number;
-  } | null>(null);
-  const [buzzToastHovered, setBuzzToastHovered] = useState(false);
-  const [buzzCooldownUntil, setBuzzCooldownUntil] = useState<Record<string, number>>({});
-  const buzzSendingThreadRef = useRef<Set<string>>(new Set());
-  const buzzTargetRef = useRef<BuzzTarget | null>(null);
-  const resetBuzzDispatch = useCallback(() => {
-    buzzTargetRef.current = null;
-    buzzSendingThreadRef.current = new Set();
-    setBuzzCooldownUntil({});
-  }, []);
-  const [buzzNow, setBuzzNow] = useState(() => Date.now());
-  const [shareTezaPresence, setShareTezaPresence] = useState<boolean>(() =>
-    loadTezaPresenceShareEnabled(),
-  );
-  const [lanTezaPeersByUid, setLanTezaPeersByUid] = useState<Record<string, LanTezaPeerDto>>({});
-  const [passiveTezaPeersByUid, setPassiveTezaPeersByUid] = useState<
-    Record<string, PassiveTezaPeerRecord>
-  >({});
-  const passiveTezaPeersRef = useRef<Record<string, PassiveTezaPeerRecord>>({});
-  passiveTezaPeersRef.current = passiveTezaPeersByUid;
-  const cliWatermarkTrackerRef = useRef<CliWatermarkTracker>(new Map());
-  const [appVersion, setAppVersion] = useState("0.6.1");
-  const [updateModalOpen, setUpdateModalOpen] = useState(false);
-  const [whatsNewEntry, setWhatsNewEntry] = useState<PendingWhatsNewRecord | null>(null);
-  const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(null);
-  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() =>
-    loadDismissedUpdateVersion(),
-  );
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [updateError, setUpdateError] = useState<string | null>(null);
-  const [lastUpdateCheckAt, setLastUpdateCheckAt] = useState<number | null>(null);
-  const [updateInstalling, setUpdateInstalling] = useState(false);
-  const [updateInstallProgress, setUpdateInstallProgress] = useState<UpdateInstallProgress | null>(
-    null,
-  );
-  const [updateInstallError, setUpdateInstallError] = useState<string | null>(null);
-  const [relayCfg, setRelayCfg] = useState<RelayConfigSummary | null>(null);
-  const relayCfgRef = useRef<RelayConfigSummary | null>(relayCfg);
-  relayCfgRef.current = relayCfg;
-  const [relayCfgLoaded, setRelayCfgLoaded] = useState(false);
-  const [focusRelaySettings, setFocusRelaySettings] = useState(false);
-  const [focusPasscodeSettings, setFocusPasscodeSettings] = useState(false);
-  const passcodeUnlockedSessionRef = useRef(false);
-  const [callState, setCallState] = useState<CallStateDto>(DEFAULT_CALL_STATE);
-  const [callTelemetry, setCallTelemetry] = useState<CallTelemetryDto | null>(null);
-  const [callActionBusy, setCallActionBusy] = useState(false);
-  const [callMuteBusy, setCallMuteBusy] = useState(false);
-  const [callCameraBusy, setCallCameraBusy] = useState(false);
-  const [callHangupBusy, setCallHangupBusy] = useState(false);
-  const [callRecordingActive, setCallRecordingActive] = useState(false);
-  const [callRecordingBusy, setCallRecordingBusy] = useState(false);
-  const [callCaptionState, setCallCaptionState] = useState<CallCaptionStateDto>({
-    active: false,
-    call_id: null,
-    mode: "both",
-    language: "vi",
-    translate_enabled: false,
-    translate_target: "vi",
-    error: null,
-  });
-  const [callCaptionBusy, setCallCaptionBusy] = useState(false);
-  const [callCaptionsPanelOpen, setCallCaptionsPanelOpen] = useState(false);
-  const [callCaptionLines, setCallCaptionLines] = useState<CallCaptionLineDto[]>([]);
-  const [callCaptionPartials, setCallCaptionPartials] = useState<
-    Record<string, CallCaptionLineDto>
-  >({});
-  const [callCaptionPartnerName, setCallCaptionPartnerName] = useState("");
-  const [callCaptionError, setCallCaptionError] = useState<string | null>(null);
-  const callCaptionCallIdRef = useRef<number | null>(null);
-  const [videoSystemPipActive, setVideoSystemPipActive] = useState(false);
-  const endedCallIdsRef = useRef<Set<number>>(new Set());
-  const [activeCallDevicesOpen, setActiveCallDevicesOpen] = useState(false);
-  const [incomingCallDismiss, setIncomingCallDismiss] =
-    useState<IncomingCallDismissState | null>(null);
-  const [mutedIncomingRingCallId, setMutedIncomingRingCallId] = useState<number | null>(null);
-  const [callNotice, setCallNotice] = useState<{
-    text: string;
-    tone: "info" | "warn" | "error";
-  } | null>(null);
-  const [videoOverlayMode, setVideoOverlayMode] = useState<"expanded" | "floating" | "minimized">(
-    "expanded",
-  );
-  const [localVideoStream, setLocalVideoStream] = useState<MediaStream | null>(null);
-  const [localCameraStatus, setLocalCameraStatus] = useState<LocalCameraStatus>("idle");
-  const [localCameraError, setLocalCameraError] = useState<string | null>(null);
-  const [hasRemoteVideoFrame, setHasRemoteVideoFrame] = useState(false);
-  const [remoteVideoDims, setRemoteVideoDims] = useState<{
-    width: number;
-    height: number;
-  } | null>(null);
-  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
-    const raw = Number(localStorage.getItem("litechat.sidebarWidth"));
-    return Number.isFinite(raw) && raw >= 240 && raw <= 440 ? raw : 308;
-  });
-  const [drawerWidth, setDrawerWidth] = useState<number>(() => {
-    const raw = Number(localStorage.getItem(DRAWER_WIDTH_STORAGE_KEY));
-    return Number.isFinite(raw) && raw > 0
-      ? clampDrawerWidth(raw, window.innerWidth, false)
-      : DRAWER_DEFAULT_WIDTH;
-  });
-  const [drawerMembersOpen, setDrawerMembersOpen] = useState(false);
-  const [drawerSettingsOpen, setDrawerSettingsOpen] = useState(false);
-  const [drawerIdCopied, setDrawerIdCopied] = useState(false);
-
-  const selectedIdRef = useRef<string | null>(null);
-  const messagesRef = useRef<MessageDto[]>(messages);
-  const pollRefreshTimersRef = useRef<Map<number, number>>(new Map());
-  const folderRef = useRef<string>(folder);
-  const filterTextRef = useRef<string>(filterText);
-  const threadsRef = useRef<ThreadDto[]>(threads);
-  const visibleThreadsRef = useRef<ThreadDto[]>([]);
-  const sidebarListRef = useRef<HTMLDivElement | null>(null);
-  const sidebarSearchInputRef = useRef<HTMLInputElement | null>(null);
-  const pendingSidebarScrollIdRef = useRef<string | null>(null);
-  const reactionSeqCounterRef = useRef(0);
-  const reactionSeqByMsgRef = useRef<Map<string, number>>(new Map());
-  const reactionQueueByMsgRef = useRef<Map<string, Promise<void>>>(new Map());
-  const notifyPrefsRef = useRef<NotificationPrefs>(notifyPrefs);
-  const blockedStickersCfgRef = useRef<BlockedStickersConfig>(blockedStickersCfg);
-  const recalledDisplayModeRef = useRef<RecalledMessageDisplayMode>(recalledDisplayMode);
-  const serverClockOffsetMsRef = useRef<number>(0);
-  const themeRef = useRef<ThemeMode>(theme);
-  const tRef = useRef(t);
-  const myProfileRef = useRef<AccountProfile | null>(myProfile);
-  const inAppToastsRef = useRef<NotifyStackItem[]>([]);
-  inAppToastsRef.current = inAppNotifyToasts;
-  const inAppToastHoveredRef = useRef(false);
-  const inAppToastPendingRef = useRef<NotifyToastPayload[]>([]);
-  const inAppToastFlushTimerRef = useRef<number | null>(null);
-  const inAppToastTickTimerRef = useRef<number | null>(null);
-  const inAppToastHoverGuardRef = useRef<number | null>(null);
-  const webAppInlineTopActiveRef = useRef(false);
-  const testNotifySampleSeqRef = useRef(0);
-  const downloadSeqRef = useRef(0);
-  const handledDoneDownloadIdsRef = useRef<Set<string>>(new Set());
-  const toastErrorTimerRef = useRef<number | null>(null);
-  const callNoticeTimerRef = useRef<number | null>(null);
-  const socialNoticeTimerRef = useRef<number | null>(null);
-  const scheduleAlertTimerRef = useRef<number | null>(null);
-  const scheduleRefreshSeqRef = useRef(0);
-  const appShellRef = useRef<HTMLDivElement | null>(null);
-  const pendingOpenThreadIdRef = useRef<string | null>(null);
-  const hasNewerHistoryRef = useRef(false);
-  const loadingLatestHistoryRef = useRef(false);
-  const qrRefreshingRef = useRef(false);
-  const updateInstallingRef = useRef(false);
-  const updateCheckInFlightRef = useRef(false);
-  const lastUpdateSuccessAtRef = useRef<number | null>(null);
-  const lastUpdateAttemptAtRef = useRef<number | null>(null);
-  const updateCheckFailuresRef = useRef(0);
-  const updateRetryTimerRef = useRef<number | null>(null);
-  const quickSearchOpenRef = useRef(false);
-  const virtualTimelineRef = useRef<VirtualizedTimelineHandle | null>(null);
-  const floatingDatePillRef = useRef<FloatingDatePillHandle | null>(null);
-  const scrollRafRef = useRef<number | null>(null);
-  const showScrollDownRef = useRef(false);
-  showScrollDownRef.current = showScrollDown;
-  const pinnedBarRef = useRef<HTMLDivElement | null>(null);
-  const threadMenuRef = useRef<HTMLDivElement | null>(null);
-  const folderMenuRef = useRef<HTMLDivElement | null>(null);
-  const pendingFriendRequestsCountRef = useRef<number>(pendingFriendRequestsCount);
-  const silentSyncInFlightRef = useRef<boolean>(false);
-  const threadsListTimerRef = useRef<number | null>(null);
-  const threadsListInFlightRef = useRef<boolean>(false);
-  const threadsListQueuedRef = useRef<boolean>(false);
-  const threadsListGenRef = useRef<number>(0);
-  const recentlyLeftGroupIdsRef = useRef<Set<string>>(new Set());
-  const recentlyLeftTimersRef = useRef<Map<string, number>>(new Map());
-  const activeCallRef = useRef<CallSnapshotDto | null>(null);
-  const remoteVideoRendererRef = useRef<RemoteH264Renderer | null>(null);
-  const remoteCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const localCameraEncoderRef = useRef<LocalCameraEncoder | null>(null);
-  const cameraStartSeqRef = useRef(0);
-  const encoderRunningCallIdRef = useRef<number | null>(null);
-  const encoderRunningDeviceIdRef = useRef<string | null>(null);
-  const lastVideoCallIdRef = useRef<number | null>(null);
-  const lastPliRequestAtRef = useRef<number>(0);
-  const inFlightVideoPushesRef = useRef(0);
-  const groupMembersCacheRef = useRef<Record<string, ThreadMemberDto[]>>(groupMembersCache);
-  const pendingAttachmentsRef = useRef<DraftAttachment[]>(pendingAttachments);
-  const composerTarget = useMemo<MemeDestination>(() => ({
-    accountUid: authed ? myProfile?.uid ?? (isTauri() ? "" : "demo") : "",
-    threadId: selectedId ?? "",
-    rootMsgId: activeThreadRootId,
-  }), [authed, myProfile?.uid, selectedId, activeThreadRootId]);
-  const composerTargetRef = useRef(composerTarget);
-  composerTargetRef.current = composerTarget;
-  const composerAttachments = useMemo(
-    () => visibleDraftAttachments(pendingAttachments, composerTarget),
-    [pendingAttachments, composerTarget],
-  );
-  const outboxByThreadRef = useRef<OutboxByThread>(outboxByThread);
-  const reconciledOutboxIdsRef = useRef<Set<string>>(new Set());
-  const reconciledOutboxTimersRef = useRef<Map<string, number>>(new Map());
-  const persistLocalThreadLinkRef = useRef<
-    (msgId: string, rootMsgId: string, replaceTempId?: string) => void
-  >(() => undefined);
-  const outboxSeqRef = useRef(0);
-  const lastOptimisticTsRef = useRef(0);
-  const aiChatOpenRef = useRef(aiChatOpen);
-  const contactsOpenRef = useRef(contactsOpen);
-  const sidebarMutualCacheRef = useRef<Map<string, Record<string, string[]>>>(new Map());
-  const drawerOpenRef = useRef(drawerOpen);
-  const aiConfigRef = useRef<AiConfigDto | null>(aiConfig);
-  const aiEmergencyStoppingRef = useRef(false);
-  const effectiveLockedRef = useRef(false);
-  const groupSendLockedRef = useRef(false);
-  const openThreadByIdRef = useRef<(tid: string) => void>(() => undefined);
-  const aiAutoProbeDoneRef = useRef(false);
-  const aiMsgFetchSeqRef = useRef(0);
-  const aiSessionsReqSeqRef = useRef(0);
-  const attachmentUploadQueueRef = useRef<Map<string, Promise<void>>>(new Map());
-  const [textQueue] = useState(createTextQueue);
-  useLayoutEffect(() => textQueue.reset, [textQueue, authed, myProfile?.uid]);
-  const activeAttachmentUploadIdsRef = useRef<Set<string>>(new Set());
-  const draftsPersistTimerRef = useRef<number | null>(null);
-  const draftsSnapshotRef = useRef<Record<string, string>>(draftsByThread);
-  const prevMessageMentionCandidatesRef = useRef<Array<{ id: string; name: string }>>([]);
-  const replyGraphRef = useRef<{
-    byId: Map<string, MessageDto>;
-    resolveRoot: (msgId: string) => string;
-    repliesByRoot: Record<string, MessageDto[]>;
-  } | null>(null);
-  const hasActiveWebAppRef = useRef<boolean>(false);
-  const webAppHubOpenRef = useRef<boolean>(false);
-  const chatPaneVisibleRef = useRef<boolean>(true);
-  const hasBlockingOverlayRef = useRef<boolean>(false);
-  const buzzStreaksRef = useRef<BuzzStreakMap>(new Map());
-  const buzzShakeTimerRef = useRef<number | null>(null);
-  const buzzToastTimerRef = useRef<number | null>(null);
-  const sidebarDragCleanupRef = useRef<(() => void) | null>(null);
-  const drawerDragCleanupRef = useRef<(() => void) | null>(null);
-  const drawerIdCopiedTimerRef = useRef<number | null>(null);
-  const activeThreadRootIdRef = useRef<string | null>(activeThreadRootId);
-  const inChatSearchInputRef = useRef<HTMLInputElement | null>(null);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const messagesContentRef = useRef<HTMLDivElement | null>(null);
-  const stickToBottomRef = useRef<boolean>(false);
-  const initialScrollReadyRef = useRef<boolean>(true);
-  const lastProgrammaticScrollAtRef = useRef<number>(0);
-  const restoringChatStageScrollRef = useRef<boolean>(false);
-  const chatStageVisibleRef = useRef<boolean>(false);
-  const savedThreadScrollRef = useRef<
-    Map<string, { atBottom: boolean; distFromBottom: number }>
-  >(new Map());
-  const pendingJumpRef = useRef<{
-    threadId: string;
-    msgId: string;
-    ts?: number;
-    hint?: QuoteJumpHint;
-  } | null>(null);
-  const bootedRef = useRef(false);
-  const bootstrappedAuthRef = useRef(false);
-  const bootstrappedMoreThreadsRef = useRef(false);
-  const bootstrappedMessagesRef = useRef<{
-    threadId: string;
-    messages: MessageDto[];
-    hasMore: boolean;
-  } | null>(null);
-  const recentThreadPagesRef = useRef<Map<string, CachedThreadPage>>(new Map());
-  const ttsConfigRef = useRef<TtsConfigDto | null>(null);
-  const ttsBurstTrackerRef = useRef<Map<string, BurstTrackerEntry>>(new Map());
-  const uiLangRef = useRef(lang);
-  uiLangRef.current = lang;
-  const isInActiveCallRef = useRef(false);
-  const prevConnStatusRef = useRef<ConnectionStatus>(connStatus);
-  const pinnedMsgIdsRef = useRef<Set<string>>(new Set());
-  const pendingMarkReadRef = useRef<string | null>(null);
-  const recentlyMarkedReadRef = useRef<Map<string, RecentMarkReadEntry>>(new Map());
-  const latestMsgSeenForThreadRef = useRef<string | null>(null);
-  const prevSelectedIdForReadRef = useRef<string | null>(null);
-  const visibleMessagesRef = useRef<MessageDto[]>([]);
-  const lastUserScrollIntentAtRef = useRef<number>(0);
-  const threadSwitchAtRef = useRef<number>(0);
-  const lastObservedScrollTopRef = useRef<number>(0);
-  const lastObservedScrollHeightRef = useRef<number>(0);
-  const isLockedRef = useRef<boolean>(isLocked);
-  const passcodeEnabledRef = useRef<boolean>(passcodeCfg.enabled);
-  const customFoldersRef = useRef<ChatFolderDto[]>(customFolders);
-  const hiddenBuiltInFoldersRef = useRef<BuiltInRailFolderId[]>(hiddenBuiltInFolders);
-  const lastActivityAtRef = useRef<number>(Date.now());
-  const authedRef = useRef<boolean>(authed);
-  const capturingScreenRef = useRef<boolean>(capturingScreen);
-  const screenshotEditorRef = useRef(screenshotEditor);
-  const handleCaptureScreenRef = useRef<(opts?: { hideWindow?: boolean }) => void>(() => {});
-  const handleSendAttachmentRef = useRef<
-    (
-      att: PendingAttachment,
-      caption: string,
-      opts?: {
-        threadId?: string;
-        rootMsgId?: string;
-        clientId?: number;
-        normalizedBytes?: Uint8Array;
-        normalizedFileName?: string;
-        album?: PhotoAlbumBundle | null;
-      },
-    ) => Promise<MessageDto | false>
-  >(async () => false);
-  const handleSendGifRef = useRef<
-    (
-      gif: GifItem,
-      opts?: { threadId?: string; rootMsgId?: string; clientId?: number },
-    ) => Promise<MessageDto | false>
-  >(async () => false);
-  const progressiveEscStateRef = useRef({
-    hasOverlay: false,
-    hasMenu: false,
-    hasDrawerStack: false,
-    hasCompactDrawer: false,
-    inChatSearch: false,
-    hasThreadPanel: false,
-    hasReply: false,
-  });
-
-  selectedIdRef.current = selectedId;
-  messagesRef.current = messages;
-  folderRef.current = folder;
-  if (
-    folder === "priority" ||
-    folder === "low_priority" ||
-    folder === "all"
-  ) {
-    lastBuiltInFolderRef.current = folder;
-  }
-  filterTextRef.current = filterText;
-  threadsRef.current = threads;
-  notifyPrefsRef.current = notifyPrefs;
-  blockedStickersCfgRef.current = blockedStickersCfg;
-  recalledDisplayModeRef.current = recalledDisplayMode;
-  themeRef.current = theme;
-  tRef.current = t;
-  myProfileRef.current = myProfile;
-  pendingFriendRequestsCountRef.current = pendingFriendRequestsCount;
-  activeThreadRootIdRef.current = activeThreadRootId;
-  const showError = useCallback((err: unknown) => {
-    setToastError(String(err));
-    if (toastErrorTimerRef.current !== null) {
-      window.clearTimeout(toastErrorTimerRef.current);
-    }
-    toastErrorTimerRef.current = window.setTimeout(() => {
-      toastErrorTimerRef.current = null;
-      setToastError(null);
-    }, 5000);
-  }, []);
-
+    isPopoutMode, popoutAlwaysOnTop, setPopoutAlwaysOnTop, lang, t, translateCode, cycleTheme,
+    setFollowSystem, setTheme, systemTheme, theme, themeRef, tRef, uiLangRef,
+  } = environment;
+  const account = useAccount({ environment });
   const {
-    translateCfg, setTranslateCfg, translateModalOpen, setTranslateModalOpen,
-    aiTranslateSetupOpen, setAiTranslateSetupOpen, draftTranslateResumeSeq,
-    pendingTranslateActionRef, translationsByMsg, setTranslationsByMsg, setThreadAutoTranslate,
-    threadTranslating, activeThreadLang, translateBatchMessages, handleTranslateSingle,
-    handleToggleThreadTranslate, handleOpenDraftAiTranslateSetup, handleAiTranslateSetupReady,
-    applyTranslationConfig, clearTranslationCache, resetTranslations, trimTranslationCache,
-  } = useTranslation({ selectedId, selectedIdRef, messages, authed, relayCfgRef, aiConfigRef, showError });
-  pinnedMsgIdsRef.current = new Set(pinnedMessages.map((p) => p.msg_id));
-  isLockedRef.current = isLocked;
-  passcodeEnabledRef.current = passcodeCfg.enabled;
-  customFoldersRef.current = customFolders;
-  hiddenBuiltInFoldersRef.current = hiddenBuiltInFolders;
-  authedRef.current = authed;
-  capturingScreenRef.current = capturingScreen;
-  screenshotEditorRef.current = screenshotEditor;
-  activeCallRef.current = callState.active;
+    authChecking, setAuthChecking, authed, setAuthed, qrSvg, setQrSvg, qrStatus, setQrStatus,
+    qrError, setQrError, qrTimeoutSec, setQrTimeoutSec, qrIssuedAtMs, setQrIssuedAtMs, qrRefreshing,
+    setQrRefreshing, connStatus, setConnStatus, setSyncing, syncing, myProfile, setMyProfile,
+    myProfileRef, qrRefreshingRef, bootedRef, bootstrappedAuthRef, bootstrappedMoreThreadsRef,
+    bootstrappedMessagesRef, prevConnStatusRef, authedRef,
+  } = account;
+  const feedback = useFeedback();
   const {
-    callDevices, setCallDevices, callDevicesLoading, setCallDevicesLoading, cameraDevices,
-    setCameraDevices, selectedCameraId, setSelectedCameraId, selectedCameraIdRef,
-    refreshCallDevices, refreshCameraDevices, handleSelectCameraDevice, handleSelectCallDevices,
-  } = useCallDevices(showError);
-  groupMembersCacheRef.current = groupMembersCache;
-  pendingAttachmentsRef.current = pendingAttachments;
-  aiChatOpenRef.current = aiChatOpen;
-  contactsOpenRef.current = contactsOpen;
-  drawerOpenRef.current = drawerOpen;
-  aiConfigRef.current = aiConfig;
-  hasNewerHistoryRef.current = hasNewerHistory;
-  updateInstallingRef.current = updateInstalling;
-  quickSearchOpenRef.current = quickSearchOpen;
-  webAppHubOpenRef.current = Boolean(
-    webAppHubOpen || contactsOpen || (miniAppSidePanelOpen && miniAppFullMode),
-  );
-  const effectiveLocked = Boolean(authed && isLocked);
-  effectiveLockedRef.current = effectiveLocked;
+    setToastError, toastError, setSocialNotice, socialNotice, toastErrorTimerRef,
+    socialNoticeTimerRef, showError,
+  } = feedback;
+  const foldersState = useFoldersState();
   const {
-    phoneSyncStatus, setPhoneSyncStatus, phoneRelinkProgress, setPhoneRelinkProgress,
-    phoneSyncSawActive, setPhoneSyncSawActive, phoneSyncPillDismissedKey,
-    setPhoneSyncPillDismissedKey, phoneSyncTempKeyPromptedUidRef,
-  } = usePhoneSync({ authed, effectiveLocked, setPhoneSyncModalOpen, setPhoneSyncPostLoginBanner });
-  const hasActiveVideoCall = Boolean(
-    authed &&
-      !isLocked &&
-      callState.active &&
-      callState.active.call_type === "DirectVideo" &&
-      callState.phase !== "idle" &&
-      callState.phase !== "incoming_ringing",
-  );
-  const showVideoOverlay = Boolean(
-    authed &&
-      !isLocked &&
-      shouldShowVideoOverlay(callState.active, videoOverlayMode === "minimized"),
-  );
-  const incomingCallPresentation = resolveIncomingCallPresentation(
-    callState.active,
-    incomingCallDismiss,
-  );
-  const incomingCallModalOpen = Boolean(
-    authed && !isPopoutMode && !isLocked && incomingCallPresentation === "modal",
-  );
-  const incomingCallBarVisible = Boolean(
-    authed && !isPopoutMode && !isLocked && incomingCallPresentation === "minimized",
-  );
-  const handleMinimizeIncomingCall = useCallback((callId: number) => {
-    setIncomingCallDismiss({ callId, mode: "minimized" });
-    setMutedIncomingRingCallId(callId);
-  }, []);
-  const handleHideIncomingCallBar = useCallback((callId: number) => {
-    setIncomingCallDismiss({ callId, mode: "hidden" });
-    setMutedIncomingRingCallId(callId);
-  }, []);
-  const handleExpandIncomingCall = useCallback(() => {
-    setIncomingCallDismiss(null);
-  }, []);
-  const handleMuteIncomingRingtone = useCallback((callId: number) => {
-    setMutedIncomingRingCallId(callId);
-  }, []);
+    folder, setFolder, folderUnreadOnly, setFolderUnreadOnly, folderUnreadOnlyRef,
+    setUnreadFilterPreservedId, unreadFilterPreservedId, deleteForEveryoneTarget,
+    setDeleteForEveryoneTarget, customFolders, setCustomFolders, folderModalOpen, setFolderModalOpen,
+    editingFolder, setEditingFolder, folderMenu, setFolderMenu, categoryDropdownOpen,
+    setCategoryDropdownOpen, lastBuiltInFolderRef, folderMenuConfirmDelete,
+    setFolderMenuConfirmDelete, hiddenBuiltInFolders, setHiddenBuiltInFolders, railDisplayMode,
+    setRailDisplayMode, folderRef, folderMenuRef, customFoldersRef, hiddenBuiltInFoldersRef,
+  } = foldersState;
+  const lockState = useLockState({ environment, account });
+  const {
+    hasHiddenPin, setHasHiddenPin, hiddenPinSearchMatched, setHiddenPinSearchMatched,
+    hiddenListUnlocked, setHiddenListUnlocked, hiddenPinModal, setHiddenPinModal, passcodeCfg,
+    setPasscodeCfg, isLocked, setIsLocked, focusPasscodeSettings, setFocusPasscodeSettings,
+    passcodeUnlockedSessionRef, effectiveLockedRef, isLockedRef, passcodeEnabledRef,
+    lastActivityAtRef, effectiveLocked,
+  } = lockState;
+  const inbox = useInbox({ environment, popoutThreadId, popoutTitleHint });
+  const {
+    threads, setThreads, selectedId, setSelectedId, messages, setMessages, hasMoreHistory,
+    setHasMoreHistory, hasNewerHistory, setHasNewerHistory, setTypingByThread, typingByThread,
+    activeThread, selectedIdRef, messagesRef, threadsRef, serverClockOffsetMsRef,
+    pendingOpenThreadIdRef, hasNewerHistoryRef, silentSyncInFlightRef, threadsListTimerRef,
+    threadsListInFlightRef, threadsListQueuedRef, threadsListGenRef, openThreadByIdRef,
+    recentThreadPagesRef,
+  } = inbox;
+  const sidebarState = useSidebarState();
+  const {
+    filterText, setFilterText, quickSearchOpen, setQuickSearchOpen, setThreadMenu, threadMenu,
+    setThreadMenuTop, threadMenuTop, setSidebarMutualGroupsByUid, sidebarMutualGroupsByUid,
+    setSidebarMutualEpoch, sidebarMutualEpoch, setThreadBatchSelectActive, threadBatchSelectActive,
+    setThreadBatchSelectSeed, threadBatchSelectSeed, muteTickNow, setMuteTickNow,
+    setThreadMenuFoldersExpanded, threadMenuFoldersExpanded, setThreadMenuTtlExpanded,
+    threadMenuTtlExpanded, setThreadTtlSavingId, threadTtlSavingId, setSidebarWidth, sidebarWidth,
+    filterTextRef, visibleThreadsRef, sidebarListRef, sidebarSearchInputRef,
+    pendingSidebarScrollIdRef, quickSearchOpenRef, threadMenuRef, sidebarMutualCacheRef,
+    sidebarDragCleanupRef,
+  } = sidebarState;
+  const replies = useReplies();
+  const {
+    replyTo, setReplyTo, replyFocusSeq, setReplyFocusSeq, activeThreadRootId, setActiveThreadRootId,
+    localThreadLinks, setLocalThreadLinks, persistLocalThreadLinkRef, replyGraphRef,
+    activeThreadRootIdRef,
+  } = replies;
+  const transfers = useTransfers();
+  const {
+    activeDownloads, setActiveDownloads, completedDownload, setCompletedDownload, setShareFileLimits,
+    shareFileLimits, activeUploads, setActiveUploads, cancelledUploadIdsRef, uploadSeqRef,
+    activeAttachmentUploadIds, setActiveAttachmentUploadIds, batchDownloadProgress,
+    setBatchDownloadProgress, savingToCloud, setSavingToCloud, downloadSeqRef,
+    handledDoneDownloadIdsRef, attachmentUploadQueueRef, activeAttachmentUploadIdsRef,
+    handleSendAttachmentRef, handleSendGifRef,
+  } = transfers;
+  const outbox = useOutbox({ account, inbox, replies });
+  const {
+    setPendingAttachments, outboxByThread, setOutboxByThread, pendingAttachmentsRef, composerTarget,
+    composerTargetRef, composerAttachments, outboxByThreadRef, reconciledOutboxIdsRef,
+    reconciledOutboxTimersRef, outboxSeqRef, lastOptimisticTsRef, textQueue,
+  } = outbox;
+  const viewer = useViewer();
+  const {
+    lightboxState, setLightboxState, floatingMediaVideo, setFloatingMediaVideo, mediaHubOpen,
+    setMediaHubOpen, mediaHubInitialThreadId, setMediaHubInitialThreadId, setStandaloneMediaViewer,
+    standaloneMediaViewer, standaloneMediaViewerRef, handleStandaloneMediaViewerChange,
+  } = viewer;
+  const details = useDetails({ account, inbox });
+  const {
+    drawerOpen, setDrawerOpen, drawerStack, setDrawerStack, activeDrawerFrame, setThreadDetails,
+    threadDetails, groupMembersCache, setGroupMembersCache, detailsFetchKeyRef, detailsInFlightRef,
+    detailsLoading, setDetailsLoading, detailsTab, setDetailsTab, drawerLimits, setDrawerLimits,
+    drawerMemberQuery, setDrawerMemberQuery, drawerMediaQuery, setDrawerMediaQuery,
+    drawerSenderFilter, setDrawerSenderFilter, drawerFileSubFilter, setDrawerFileSubFilter,
+    drawerContextMenu, setDrawerContextMenu, activeThreadStorageUsage, setActiveThreadStorageUsage,
+    setThreadCleanupOpen, threadCleanupOpen, setThreadCleanupDeleteMsgs, threadCleanupDeleteMsgs,
+    setThreadCleanupIncludePinned, threadCleanupIncludePinned, setThreadCleanupKinds,
+    threadCleanupKinds, setThreadCleanupBusy, threadCleanupBusy, activeMediaStoreFilesEntry,
+    activeMediaStoreLinksEntry, activeMediaStoreMediaEntry, currentMediaStoreEntry,
+    handleLoadMoreMediaStore, invalidateDrawerThread, refreshDrawerMedia, resetDrawerCache,
+    trimDrawerCache, visitDrawerUrls, detailsRefreshTick, setDetailsRefreshTick, drawerMuteOpen,
+    setDrawerMuteOpen, drawerTtlSectionRef, drawerWidth, setDrawerWidth, drawerMembersOpen,
+    setDrawerMembersOpen, drawerSettingsOpen, setDrawerSettingsOpen, drawerIdCopied,
+    setDrawerIdCopied, groupMembersCacheRef, drawerOpenRef, drawerDragCleanupRef,
+    drawerIdCopiedTimerRef,
+  } = details;
+  const backupState = useBackupState({ account, lockState });
+  const {
+    phoneSyncModalOpen, setPhoneSyncModalOpen, phoneSyncPostLoginBanner, setPhoneSyncPostLoginBanner,
+    dismissedRestoreBannerIds, setDismissedRestoreBannerIds, gdriveRestoreBusy, setGdriveRestoreBusy,
+    localBackupModalState, setLocalBackupModalState, phoneRelinkProgress, phoneSyncPillDismissedKey,
+    phoneSyncSawActive, phoneSyncStatus, phoneSyncTempKeyPromptedUidRef, setPhoneRelinkProgress,
+    setPhoneSyncPillDismissedKey, setPhoneSyncSawActive, setPhoneSyncStatus,
+  } = backupState;
+  const people = usePeople();
+  const {
+    aliasEditing, setAliasEditing, aliasDraft, setAliasDraft, aliasSaving, setAliasSaving,
+    aliasModalTarget, setAliasModalTarget, groupRenameModalSaving, setGroupRenameModalSaving,
+    groupRenameModalTarget, setGroupRenameModalTarget, profileUid, setProfileUid, profileInitial,
+    setProfileInitial, findUserOpen, setFindUserOpen, findUserInitialPhone, setFindUserInitialPhone,
+    friendRequestsOpen, setFriendRequestsOpen, pendingFriendRequestsCount,
+    setPendingFriendRequestsCount, pendingGroupInvitesCount, setPendingGroupInvitesCount,
+    contactsOpen, setContactsOpen, onlineByUid, setOnlineByUid, presenceTickNow, setPresenceTickNow,
+    desktopPresenceRef, nativeWindowFocusedRef, lastOnlineStatusesFetchAtRef, birthdayNotes,
+    setBirthdayNotes, setShowBirthdayReminders, showBirthdayReminders, pendingFriendRequestsCountRef,
+    contactsOpenRef,
+  } = people;
+  const membership = useMembership();
+  const {
+    leaveGroupTarget, setLeaveGroupTarget, leaveGroupSilent, setLeaveGroupSilent, leaveGroupBusy,
+    setLeaveGroupBusy, leaveGroupError, setLeaveGroupError, deleteThreadTarget,
+    setDeleteThreadTarget, deleteThreadBusy, setDeleteThreadBusy, deleteThreadError,
+    setDeleteThreadError, kickTarget, setKickTarget, kickBusy, setKickBusy, kickError, setKickError,
+    kickBlockRejoin, setKickBlockRejoin, deputyBusyUid, setDeputyBusyUid, deputyBusyRef,
+    createGroupOpen, setCreateGroupOpen, joinGroupLinkOpen, setJoinGroupLinkOpen,
+    joinGroupInitialLink, setJoinGroupInitialLink, boardRefreshTick, setBoardRefreshTick,
+    addMembersOpen, setAddMembersOpen, recentlyLeftGroupIdsRef, recentlyLeftTimersRef,
+    groupSendLockedRef,
+  } = membership;
+  const shareDialogs = useShareDialogs();
+  const {
+    createReminderOpen, setCreateReminderOpen, sendContactCardOpen, setSendContactCardOpen,
+    sendBankAccountOpen, setSendBankAccountOpen, lanShareModalOpen, setLanShareModalOpen,
+    lanShareInitialMode, setLanShareInitialMode, lanShareInitialPaths, setLanShareInitialPaths,
+    lanShareActiveCount, setLanShareActiveCount, quickVietQrTransfer, setQuickVietQrTransfer,
+    createPollOpen, setCreatePollOpen, forwardMessages, setForwardMessages, forwardCaptureAttachment,
+    setForwardCaptureAttachment,
+  } = shareDialogs;
+  const scheduleState = useScheduleState();
+  const {
+    scheduledInitialSendAtTs, setScheduledInitialSendAtTs, scheduledInitialPromptContext,
+    setScheduledInitialPromptContext, schedules, setSchedules, schedulesLoading, setSchedulesLoading,
+    scheduledModalOpen, setScheduledModalOpen, scheduledInitialThreadId, setScheduledInitialThreadId,
+    scheduleAlertNotice, setScheduleAlertNotice, scheduleAlertTimerRef, scheduleRefreshSeqRef,
+  } = scheduleState;
+  const editors = useEditors({ account });
+  const {
+    memeStudio, setMemeStudio, memeStudioRef, closeMemeStudio, aiComposeModalState,
+    setAiComposeModalState,
+  } = editors;
+  const captureState = useCaptureState();
+  const {
+    capturingScreen, setCapturingScreen, captureHotkeys, setCaptureHotkeys, captureHotkeysRef,
+    hideWindowOnCapture, setHideWindowOnCapture, screenshotEditor, setScreenshotEditor,
+    capturingScreenRef, screenshotEditorRef, handleCaptureScreenRef,
+  } = captureState;
+  const actionsState = useActionsState();
+  const {
+    deleteForEveryoneBusy, setDeleteForEveryoneBusy, selectMode, setSelectMode, selectedMsgIds,
+    setSelectedMsgIds, bulkRecalling, setBulkRecalling, lastSelectAnchorMsgIdRef,
+    orderedSelectableMsgIdsRef, pollRefreshTimersRef, reactionSeqCounterRef, reactionSeqByMsgRef,
+    reactionQueueByMsgRef,
+  } = actionsState;
+  const pins = usePins();
+  const {
+    pinnedMessages, setPinnedMessages, pinnedIdx, setPinnedIdx, pinnedListOpen, setPinnedListOpen,
+    dismissedPinBannerByThread, setDismissedPinBannerByThread, confirmUnpinId, setConfirmUnpinId,
+    pinnedFilterQuery, setPinnedFilterQuery, pinnedBarRef, pinnedMsgIdsRef,
+  } = pins;
+  const layoutState = useLayoutState({ environment, inbox });
+  const {
+    setWindowWidth, windowWidth, mobilePane, setMobilePane, dragHover, setDragHover, navDrawerOpen,
+    setNavDrawerOpen, appShellRef, chatPaneVisibleRef, hasBlockingOverlayRef, progressiveEscStateRef,
+    setMainRtfModalOpen, setThreadRtfModalOpen, rtfComposerModalOpen,
+  } = layoutState;
+  const viewport = useViewport();
+  const {
+    setThreadRenderLimit, threadRenderLimit, loadingMessages, setLoadingMessages, setShowScrollDown,
+    showScrollDown, setUnreadBelow, unreadBelow, datePickerOpen, setDatePickerOpen, datePickerValue,
+    setDatePickerValue, dateJumpBusy, setDateJumpBusy, liveUnreadMentionIds, setLiveUnreadMentionIds,
+    setVisitedMentionIds, visitedMentionIds, setUnreadDividerCount, unreadDividerCount,
+    setUnreadWatermarkTs, unreadWatermarkTs, loadingLatestHistoryRef, virtualTimelineRef,
+    floatingDatePillRef, scrollRafRef, showScrollDownRef, bottomRef, scrollContainerRef,
+    messagesContentRef, stickToBottomRef, initialScrollReadyRef, lastProgrammaticScrollAtRef,
+    restoringChatStageScrollRef, chatStageVisibleRef, savedThreadScrollRef, pendingJumpRef,
+    pendingMarkReadRef, recentlyMarkedReadRef, latestMsgSeenForThreadRef, prevSelectedIdForReadRef,
+    visibleMessagesRef, lastUserScrollIntentAtRef, threadSwitchAtRef, lastObservedScrollTopRef,
+    lastObservedScrollHeightRef,
+  } = viewport;
+  const preferences = usePreferences();
+  const {
+    fontSize, setFontSize, density, setDensity, setSettingsOpen, settingsOpen, setSettingsInitialTab,
+    settingsInitialTab, blockedStickersCfg, setBlockedStickersCfg, recalledDisplayMode,
+    setRecalledDisplayMode, sendOnEnter, setSendOnEnter, setStickerSuggestEnabled,
+    stickerSuggestEnabled, closeToTray, setCloseToTray, blockedStickersCfgRef,
+    recalledDisplayModeRef, ttsConfigRef, ttsBurstTrackerRef,
+  } = preferences;
+  const tourState = useTourState();
+  const {
+    featureGuideOpen, setFeatureGuideOpen, activeTour, setActiveTour, completedTourScenes,
+    setCompletedTourScenes,
+  } = tourState;
+  const assistant = useAssistant();
+  const {
+    aiConfig, setAiConfig, aiChatOpen, setAiChatOpen, setShowTezaAiCard, showTezaAiCard, aiMessages,
+    setAiMessages, aiSessions, setAiSessions, activeAiSessionId, setActiveAiSessionId, aiIsStreaming,
+    setAiIsStreaming, aiError, setAiError, pendingAiApprovals, setPendingAiApprovals,
+    aiEmergencyStopping, setAiEmergencyStopping, aiDraftBySession, setAiDraftBySession,
+    aiUnreadCompletedCount, setAiUnreadCompletedCount, aiBackgroundNotice, setAiBackgroundNotice,
+    quickApprovalBusyId, setQuickApprovalBusyId, quickApprovalNow, setQuickApprovalNow,
+    aiIsStreamingRef, aiSendSeqRef, activeAiSessionIdRef, aiSessionsRef, aiCancelRequestedRef,
+    aiChatOpenRef, aiConfigRef, aiEmergencyStoppingRef, aiAutoProbeDoneRef, aiMsgFetchSeqRef,
+    aiSessionsReqSeqRef,
+  } = assistant;
+  const toasts = useToasts();
+  const {
+    notifyPrefs, setNotifyPrefs, inAppNotifyToasts, setInAppNotifyToasts, inAppToastHovered,
+    setInAppToastHovered, notifyPrefsRef, inAppToastsRef, inAppToastHoveredRef, inAppToastPendingRef,
+    inAppToastFlushTimerRef, inAppToastTickTimerRef, inAppToastHoverGuardRef, testNotifySampleSeqRef,
+  } = toasts;
+  const shortcuts = useShortcuts();
+  const {
+    quickMessages, setQuickMessages, quickMessagesLoading, setQuickMessagesLoading,
+    quickMessagesModalOpen, setQuickMessagesModalOpen, setStickerStoreOpen, stickerStoreOpen,
+    setStickerStoreInitialCateId, stickerStoreInitialCateId,
+  } = shortcuts;
+  const webWindows = useWebWindows();
+  const {
+    setWebAppsCfg, webAppsCfg, activeWebAppId, setActiveWebAppId, lastOpenedWebAppId,
+    setLastOpenedWebAppId, setWebAppHubOpen, webAppHubOpen, webAppInlineTopActiveRef,
+    hasActiveWebAppRef, webAppHubOpenRef,
+  } = webWindows;
+  const miniSessions = useMiniSessions({ people, webWindows });
+  const {
+    miniApps, setMiniApps, miniAppsLoading, setMiniAppsLoading, miniAppSidePanelOpen,
+    setMiniAppSidePanelOpen, miniAppFullMode, setMiniAppFullMode, activeMiniAppSession,
+    setActiveMiniAppSession, miniAppSessionLoading, setMiniAppSessionLoading, miniAppSessionError,
+    setMiniAppSessionError, activeMiniAppPermissions, setActiveMiniAppPermissions,
+    groupMiniAppOverview, setGroupMiniAppOverview, groupMiniAppsLoading, setGroupMiniAppsLoading,
+    forwardedToMiniApp, setForwardedToMiniApp, forwardedMiniAppSeqRef, groupDbUpdateForMiniApp,
+    setGroupDbUpdateForMiniApp, groupDbUpdateSeqRef, miniAppQuickBuilderCtx,
+    setMiniAppQuickBuilderCtx, activeMiniAppSessionRef, miniAppsRef, groupMiniAppOverviewRef,
+    miniAppPermModal, setMiniAppPermModal, miniAppPermModalBusy, setMiniAppPermModalBusy,
+    miniAppPostSummaryReq, setMiniAppPostSummaryReq, miniAppPostSummarySending,
+    setMiniAppPostSummarySending, pendingAiMiniAppBuild, setPendingAiMiniAppBuild,
+    enablingMiniAppBuilder, setEnablingMiniAppBuilder,
+  } = miniSessions;
+  const messageQuery = useMessageQuery();
+  const {
+    inChatSearchOpen, setInChatSearchOpen, inChatSearchQuery, setInChatSearchQuery,
+    inChatSearchSender, setInChatSearchSender, inChatSearchFromDate, setInChatSearchFromDate,
+    inChatSearchToDate, setInChatSearchToDate, inChatSearchUrgentOnly, setInChatSearchUrgentOnly,
+    inChatComposing, setInChatComposing, inChatSearchRevision, setInChatSearchRevision, inChatQueue,
+    inChatDeepResults, setInChatDeepResults, inChatSelection, setInChatSelection, pendingInChatStep,
+    inChatSearchInputRef,
+  } = messageQuery;
+  const drafts = useDrafts();
+  const {
+    draftsByThread, setDraftsByThread, draftsPersistTimerRef, draftsSnapshotRef,
+    prevMessageMentionCandidatesRef,
+  } = drafts;
+  const buzz = useBuzz();
+  const {
+    buzzShaking, setBuzzShaking, buzzToast, setBuzzToast, buzzToastHovered, setBuzzToastHovered,
+    buzzCooldownUntil, setBuzzCooldownUntil, buzzSendingThreadRef, buzzTargetRef, resetBuzzDispatch,
+    buzzNow, setBuzzNow, buzzStreaksRef, buzzShakeTimerRef, buzzToastTimerRef,
+  } = buzz;
+  const peerState = usePeerState();
+  const {
+    setShareTezaPresence, shareTezaPresence, lanTezaPeersByUid, setLanTezaPeersByUid,
+    passiveTezaPeersByUid, setPassiveTezaPeersByUid, passiveTezaPeersRef, cliWatermarkTrackerRef,
+  } = peerState;
+  const versionState = useVersionState();
+  const {
+    appVersion, setAppVersion, setUpdateModalOpen, updateModalOpen, setWhatsNewEntry, whatsNewEntry,
+    availableUpdate, setAvailableUpdate, dismissedUpdateVersion, setDismissedUpdateVersion,
+    checkingUpdate, setCheckingUpdate, setUpdateError, updateError, lastUpdateCheckAt,
+    setLastUpdateCheckAt, setUpdateInstalling, updateInstalling, setUpdateInstallProgress,
+    updateInstallProgress, setUpdateInstallError, updateInstallError, updateInstallingRef,
+    updateCheckInFlightRef, lastUpdateSuccessAtRef, lastUpdateAttemptAtRef, updateCheckFailuresRef,
+    updateRetryTimerRef,
+  } = versionState;
+  const relayState = useRelayState();
+  const {
+    relayCfg, setRelayCfg, relayCfgLoaded, setRelayCfgLoaded, focusRelaySettings,
+    setFocusRelaySettings,
+  } = relayState;
+  const callStateModel = useCallState();
+  const {
+    callState, setCallState, callTelemetry, setCallTelemetry, callActionBusy, setCallActionBusy,
+    callMuteBusy, setCallMuteBusy, callCameraBusy, setCallCameraBusy, callHangupBusy,
+    setCallHangupBusy, callRecordingActive, setCallRecordingActive, callRecordingBusy,
+    setCallRecordingBusy, callCaptionState, setCallCaptionState, callCaptionBusy, setCallCaptionBusy,
+    callCaptionsPanelOpen, setCallCaptionsPanelOpen, callCaptionLines, setCallCaptionLines,
+    callCaptionPartials, setCallCaptionPartials, callCaptionPartnerName, setCallCaptionPartnerName,
+    callCaptionError, setCallCaptionError, callCaptionCallIdRef, setVideoSystemPipActive,
+    videoSystemPipActive, endedCallIdsRef, activeCallDevicesOpen, setActiveCallDevicesOpen,
+    incomingCallDismiss, setIncomingCallDismiss, mutedIncomingRingCallId, setMutedIncomingRingCallId,
+    callNotice, setCallNotice, setVideoOverlayMode, videoOverlayMode, localVideoStream,
+    setLocalVideoStream, localCameraStatus, setLocalCameraStatus, localCameraError,
+    setLocalCameraError, hasRemoteVideoFrame, setHasRemoteVideoFrame, remoteVideoDims,
+    setRemoteVideoDims, callNoticeTimerRef, activeCallRef, remoteVideoRendererRef, remoteCanvasRef,
+    localCameraEncoderRef, cameraStartSeqRef, encoderRunningCallIdRef, encoderRunningDeviceIdRef,
+    lastVideoCallIdRef, lastPliRequestAtRef, inFlightVideoPushesRef, isInActiveCallRef,
+  } = callStateModel;
+  const languageTools = useLanguageTools({ account, feedback, inbox, assistant, relayState });
+  const {
+    activeThreadLang, aiTranslateSetupOpen, applyTranslationConfig, clearTranslationCache,
+    draftTranslateResumeSeq, handleAiTranslateSetupReady, handleOpenDraftAiTranslateSetup,
+    handleToggleThreadTranslate, handleTranslateSingle, pendingTranslateActionRef, resetTranslations,
+    setAiTranslateSetupOpen, setThreadAutoTranslate, setTranslateCfg, setTranslateModalOpen,
+    setTranslationsByMsg, threadTranslating, translateBatchMessages, translateCfg,
+    translateModalOpen, translationsByMsg, trimTranslationCache,
+  } = languageTools;
+  const devices = useDevices({ feedback });
+  const {
+    callDevices, callDevicesLoading, cameraDevices, handleSelectCallDevices,
+    handleSelectCameraDevice, refreshCallDevices, refreshCameraDevices, selectedCameraId,
+    selectedCameraIdRef, setCallDevices, setCallDevicesLoading, setCameraDevices,
+    setSelectedCameraId,
+  } = devices;
+  const incoming = useIncoming({ environment, account, lockState, callState: callStateModel });
+  const {
+    hasActiveVideoCall, showVideoOverlay, incomingCallModalOpen, incomingCallBarVisible,
+    handleMinimizeIncomingCall, handleHideIncomingCallBar, handleExpandIncomingCall,
+    handleMuteIncomingRingtone,
+  } = incoming;
 
-  const [mainRtfModalOpen, setMainRtfModalOpen] = useState(false);
-  const [threadRtfModalOpen, setThreadRtfModalOpen] = useState(false);
-  const rtfComposerModalOpen = mainRtfModalOpen || threadRtfModalOpen;
   const hasBlockingOverlay = Boolean(
     effectiveLocked ||
       rtfComposerModalOpen ||
