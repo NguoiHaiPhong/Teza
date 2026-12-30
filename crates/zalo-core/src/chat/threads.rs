@@ -1022,6 +1022,98 @@ pub async fn hydrate_unresolved_direct_threads(
     out
 }
 
+/// Hydrate group titles, avatars (including synthetic multi-member avatars), and member UIDs
+/// for unresolved or freshly-resurrected group threads using `/api/group/getmg-v2`.
+pub async fn hydrate_unresolved_group_threads(
+    session: &Session,
+    group_ids: &[String],
+) -> HashMap<String, (String, String, Vec<String>)> {
+    let mut out: HashMap<String, (String, String, Vec<String>)> = HashMap::new();
+    if !session.is_authenticated() || group_ids.is_empty() {
+        return out;
+    }
+    let mut clean_gids: Vec<String> = Vec::new();
+    for raw in group_ids {
+        let clean = clean_group_id(raw);
+        let clean = clean.split('_').next().unwrap_or(clean).trim();
+        if clean.is_empty() || clean == "0" || clean_gids.iter().any(|x| x == clean) {
+            continue;
+        }
+        clean_gids.push(clean.to_string());
+    }
+    if clean_gids.is_empty() {
+        return out;
+    }
+    let (info_map, removed) = match fetch_group_profiles(session, &clean_gids).await {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("[litechat][groups] hydrate_unresolved_group_threads error: {e}");
+            return out;
+        }
+    };
+
+    let mut need_mem_uids: Vec<String> = Vec::new();
+    let mut pending: Vec<(String, String, String, Vec<String>)> = Vec::new();
+    for gid in &clean_gids {
+        if removed.contains(gid) {
+            continue;
+        }
+        let Some(info) = info_map
+            .get(gid)
+            .or_else(|| info_map.get(&format!("g{gid}")))
+        else {
+            continue;
+        };
+        let title = pick_str(info, &["name", "groupName", "displayName"]).unwrap_or_default();
+        let avatar = pick_str(info, &["fullAvt", "avt", "avatar", "groupAvatar", "thumb"])
+            .map(|u| normalize_avatar_url(&u))
+            .unwrap_or_default();
+        let member_uids = extract_group_member_uids_from_info(info);
+        if avatar.is_empty() {
+            let (mids, _) = extract_group_member_ids(info);
+            for uid in mids {
+                if !need_mem_uids.iter().any(|x| x == &uid) {
+                    need_mem_uids.push(uid);
+                }
+            }
+        }
+        pending.push((gid.clone(), title, avatar, member_uids));
+    }
+
+    let mut all_profiles = Map::new();
+    if !need_mem_uids.is_empty() {
+        for chunk in need_mem_uids.chunks(50) {
+            match get_mini_profiles(session, chunk).await {
+                Ok(mp) => {
+                    for (k, v) in mp {
+                        all_profiles.insert(k, v);
+                    }
+                }
+                Err(e) if is_expired_err(&e) => break,
+                Err(_) => {}
+            }
+        }
+    }
+
+    for (gid, title, mut avatar, member_uids) in pending {
+        if avatar.is_empty() {
+            if let Some(info) = info_map
+                .get(&gid)
+                .or_else(|| info_map.get(&format!("g{gid}")))
+            {
+                let (mids, tot) = extract_group_member_ids(info);
+                if let Some(multi) = format_multi_group_avatar(&title, &mids, tot, &all_profiles) {
+                    avatar = multi;
+                }
+            }
+        }
+        if !title.trim().is_empty() || !avatar.trim().is_empty() || !member_uids.is_empty() {
+            out.insert(gid, (title, avatar, member_uids));
+        }
+    }
+    out
+}
+
 const LAST_MSG_BUCKETS: &[(&str, bool)] = &[
     ("msgs", false),
     ("groupMsgs", true),

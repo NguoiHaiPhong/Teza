@@ -11,6 +11,7 @@ mod delta;
 pub(crate) mod diag;
 pub(crate) mod error_log;
 mod file_dialog;
+mod group_profiles;
 mod internet_p2p;
 mod lan_presence;
 mod lan_share;
@@ -198,6 +199,7 @@ pub fn run() {
         recent_local_mark_read: Arc::new(std::sync::Mutex::new(HashMap::new())),
         archived_sync_lock: Arc::new(Mutex::new(())),
         recent_local_archive: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        group_profiles: Arc::new(group_profiles::GroupProfiles::default()),
     };
     let internet_p2p = Arc::new(internet_p2p::InternetP2pManager::new(&paths.root));
     let tts_mgr = Arc::new(tts::TtsManager::new(paths.root.clone()));

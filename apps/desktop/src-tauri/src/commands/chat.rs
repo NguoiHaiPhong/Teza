@@ -689,7 +689,7 @@ pub(crate) async fn threads_sync(
             zalo_core::session::server_clock_offset_ms(),
         );
     }
-    let (unresolved, inserted_last_msgs, hidden_pin_event) = {
+    let (unresolved, unresolved_groups, inserted_last_msgs, hidden_pin_event) = {
         let mut store = state.store.lock().await;
         if state.account.current_epoch() != auth_epoch {
             return Err("Phiên tài khoản đã thay đổi".into());
@@ -704,6 +704,14 @@ pub(crate) async fn threads_sync(
             &mut remote.threads,
             auth_epoch,
             sync_started_at,
+        );
+        state.account.group_profiles.remember(
+            Some(auth_epoch),
+            remote
+                .threads
+                .iter()
+                .filter(|t| t.kind == ThreadKind::Group)
+                .map(|t| (t.id.clone(), t.title.clone(), t.avatar.clone())),
         );
         let batch: Vec<(&ThreadDto, bool, bool)> = remote
             .threads
@@ -761,7 +769,10 @@ pub(crate) async fn threads_sync(
         let unres = store
             .list_unresolved_direct_thread_ids(60)
             .unwrap_or_default();
-        (unres, inserted, pin_changed)
+        let unres_groups = store
+            .list_unresolved_group_thread_ids(60)
+            .unwrap_or_default();
+        (unres, unres_groups, inserted, pin_changed)
     };
     if state.account.current_epoch() != auth_epoch {
         return Err("Phiên tài khoản đã thay đổi".into());
@@ -804,6 +815,46 @@ pub(crate) async fn threads_sync(
                     return Err("Phiên tài khoản đã thay đổi".into());
                 }
                 let _ = store.upsert_thread_profiles_batch(&profile_batch);
+            }
+        }
+    }
+    if !unresolved_groups.is_empty() && sess_snapshot.is_authenticated() {
+        let resolved_groups =
+            threads::hydrate_unresolved_group_threads(&sess_snapshot, &unresolved_groups).await;
+        if state.account.current_epoch() != auth_epoch {
+            return Err("Phiên tài khoản đã thay đổi".into());
+        }
+        if !resolved_groups.is_empty() {
+            state.account.group_profiles.remember(
+                Some(auth_epoch),
+                resolved_groups
+                    .iter()
+                    .map(|(gid, (name, avatar, _))| (gid.clone(), name.clone(), avatar.clone())),
+            );
+            let mut group_profile_batch: Vec<(String, String, String)> = Vec::new();
+            let mut group_member_batch: HashMap<String, Vec<String>> = HashMap::new();
+            for gid in &unresolved_groups {
+                let clean = clean_group_id(gid);
+                if let Some((name, avatar, members)) =
+                    resolved_groups.get(gid).or_else(|| resolved_groups.get(clean))
+                {
+                    group_profile_batch.push((gid.clone(), name.clone(), avatar.clone()));
+                    if !members.is_empty() {
+                        group_member_batch.insert(gid.clone(), members.clone());
+                    }
+                }
+            }
+            if !group_profile_batch.is_empty() || !group_member_batch.is_empty() {
+                let mut store = state.store.lock().await;
+                if state.account.current_epoch() != auth_epoch {
+                    return Err("Phiên tài khoản đã thay đổi".into());
+                }
+                if !group_profile_batch.is_empty() {
+                    let _ = store.upsert_group_thread_profiles_batch(&group_profile_batch);
+                }
+                if !group_member_batch.is_empty() {
+                    let _ = store.replace_group_member_index_batch(&group_member_batch);
+                }
             }
         }
     }
@@ -1536,12 +1587,21 @@ pub(crate) async fn thread_delete_history(
         return Err("Mã hội thoại không hợp lệ".to_string());
     }
     let cleared_before_ts = zalo_core::session::server_now_ms();
+    let delete_epoch = state.account.current_epoch();
     let (orphaned_paths, kind, last_msg) = {
         let mut store = state.store.lock().await;
-        let kind = store
-            .get_thread_kind(&tid)
-            .ok()
-            .flatten()
+        let existing_thread = store.get_thread_by_id(&tid).ok().flatten();
+        if let Some(ref th) = existing_thread {
+            if th.kind == ThreadKind::Group {
+                state
+                    .account
+                    .group_profiles
+                    .remember(Some(delete_epoch), [(tid.clone(), th.title.clone(), th.avatar.clone())]);
+            }
+        }
+        let kind = existing_thread
+            .as_ref()
+            .map(|t| t.kind)
             .unwrap_or(ThreadKind::Direct);
         let last_msg = store
             .load_messages(&tid, None, 1)
@@ -3391,12 +3451,15 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
                     kind == ThreadKind::Group,
                 );
                 created_thread = store
-                    .update_thread_preview_returning_created(
+                    .update_thread_preview_with_fallback_kind_and_meta(
                         thread_id,
                         &preview,
                         newest.ts,
                         false,
                         newest.is_outgoing,
+                        Some(kind),
+                        None,
+                        None,
                     )
                     .unwrap_or(false);
             }
@@ -3625,12 +3688,15 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
                                     &newest.sender_name,
                                     ctx.kind == ThreadKind::Group,
                                 );
-                                let _ = store.update_thread_preview_returning_created(
+                                let _ = store.update_thread_preview_with_fallback_kind_and_meta(
                                     &ctx.thread_id,
                                     &preview,
                                     newest.ts,
                                     false,
                                     newest.is_outgoing,
+                                    Some(ctx.kind),
+                                    None,
+                                    None,
                                 );
                             }
                         }

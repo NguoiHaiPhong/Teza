@@ -285,6 +285,7 @@ pub struct AccountRuntime {
     pub recent_local_mark_read: Arc<std::sync::Mutex<HashMap<String, RecentLocalMarkRead>>>,
     pub archived_sync_lock: Arc<Mutex<()>>,
     pub recent_local_archive: Arc<std::sync::Mutex<HashMap<String, RecentLocalArchive>>>,
+    pub group_profiles: Arc<crate::group_profiles::GroupProfiles>,
 }
 
 impl AccountRuntime {
@@ -307,6 +308,8 @@ impl AccountRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         arch_guard.clear();
+        drop(arch_guard);
+        self.group_profiles.reset(next);
         next
     }
 
