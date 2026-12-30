@@ -5,16 +5,12 @@ import {
 } from "./features/conversation";
 import { createDesktopPresence, type PresenceEvent } from "./utils/desktopPresence";
 import { useDrawerItems } from "./features/drawer";
-import {
-  Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore,
-} from "react";
-import { setTypingEnabled, subscribeTypingPrefs, typingEnabled } from "./utils/typingPrefs.ts";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { setTypingEnabled, typingEnabled } from "./utils/typingPrefs.ts";
 import { resolveLocalQuoteTarget, type QuoteJumpHint } from "./utils/quoteJump.ts";
-import { getVersion } from "@tauri-apps/api/app";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { relaunch } from "@tauri-apps/plugin-process";
 import {
   AlertCircle, ArrowLeft, AtSign, Blocks, Check, ChevronDown, ChevronUp, Clock, Cloud, Copy,
   Download, ExternalLink, EyeOff, Forward, Info, Languages, Loader2, Lock, MessageSquare, Pencil,
@@ -28,17 +24,13 @@ import {
   type MemeSelection,
 } from "./utils/memeDraft";
 import {
-  BUZZ_COOLDOWN_MS, sendConfirmedBuzz, computeBuzzCooldownSec, evaluateIncomingBuzzEffect,
-  isBuzzMessage, playBuzzSound, pruneExpiredBuzzCooldowns, recordIncomingBuzz, resetBuzzStreak,
+  BUZZ_COOLDOWN_MS, sendConfirmedBuzz, evaluateIncomingBuzzEffect, isBuzzMessage, playBuzzSound,
+  recordIncomingBuzz, resetBuzzStreak,
 } from "./utils/buzz";
 import {
-  loadKnownTezaPeers, mergeLanPeersIntoPassive, observeMessagesForTezaPeers, resolveTezaPeerStatus,
-  saveKnownTezaPeers, saveTezaPresenceShareEnabled,
-} from "./utils/tezaPresence";
-import {
   buildTezaLocalAttachmentUrl, fetchCachedMediaDataUrl, invalidateCachedMediaUrl, isDataImageUrl,
-  isDataUrl, normalizeMediaRequestUrl, parseFolderTooLargeError, setRelayMediaRouting,
-  TRAY_TRIM_MEDIA_CACHE_BYTES, trimResolvedMediaCache,
+  isDataUrl, normalizeMediaRequestUrl, parseFolderTooLargeError, TRAY_TRIM_MEDIA_CACHE_BYTES,
+  trimResolvedMediaCache,
 } from "./utils/mediaCache";
 import { markFullPhotoLoaded, setNetworkHealthState } from "./utils/networkHealth";
 import {
@@ -65,29 +57,24 @@ import {
   setBlockedStickerDisplayMode, type BlockedStickerDisplayMode, type BlockedStickerKind,
   type BlockedStickersConfig,
 } from "./utils/blockedStickers";
-import { stickerExclusions } from "./utils/stickerLibrary";
-import { clearStickerDetailCache } from "./utils/stickerCache";
-import { sharedStickerSuggestCache } from "./utils/stickerSuggest";
 import {
-  RECALLED_DISPLAY_MODE_KEY, countHiddenRecalledMessages, countRecalledMessages,
-  normalizeRecalledDisplayMode, saveRecalledDisplayMode, shouldIncludeRecalledInTimeline,
-  type RecalledMessageDisplayMode,
+  countHiddenRecalledMessages, countRecalledMessages, shouldIncludeRecalledInTimeline,
 } from "./utils/recalledDisplay";
 import type { AiCommandResultDto, AiSessionDto } from "./utils/automationHelpers";
 import { stripAntigravityAuthMarker } from "./utils/antigravity";
 import { formatTranslateProviderLabel } from "./utils/translateBatch";
 import {
-  computeTotalUnreadBadge, formatNotificationContent, isMessageRecentForNotification,
-  isThreadCurrentlyMuted, saveNotifyPrefs, shouldNotifyMessage,
+  formatNotificationContent, isMessageRecentForNotification, isThreadCurrentlyMuted,
+  shouldNotifyMessage,
 } from "./utils/notifyPrefs";
 import {
   applyOpenThreadSearchState, applyOptimisticReaction, applyOptimisticRemoveOwnReactions,
   applyOptimisticTapReaction, applyPollUpdateToMessages, applyThreadReadSync, bumpThreadList,
-  compareThreads, computeLayoutMode, resolveSingleModeTransition, computeThreadRenderLimitForTarget,
-  dayKey, dedupeOptimisticPollMessages, extractFirstUrl, filterThreadsByFolder, findFirstUnreadMsgId,
-  findNextUnreadThreadId, formatDayLabel, formatThreadTime, getDisplayBodyText,
-  withPinActivityPreview, isValidHiddenPin, normalizeReactionEmoji, normalizeReactions,
-  reconcileRecentlyMarkedReadThreads, reconcileUpdatedMessage, shouldAutoMarkReadOnFocus, upsertMsg,
+  compareThreads, computeThreadRenderLimitForTarget, dayKey, dedupeOptimisticPollMessages,
+  extractFirstUrl, filterThreadsByFolder, findFirstUnreadMsgId, formatDayLabel, formatThreadTime,
+  getDisplayBodyText, withPinActivityPreview, isValidHiddenPin, normalizeReactionEmoji,
+  normalizeReactions, reconcileRecentlyMarkedReadThreads, reconcileUpdatedMessage,
+  shouldAutoMarkReadOnFocus, upsertMsg,
 } from "./utils/threadState";
 import { applyBatchArchiveToThreads, applyLowPriorityToThreads } from "./utils/threadBatchSelect";
 import {
@@ -115,19 +102,14 @@ import type {
 } from "./components/CreateGroupModal";
 import type { GroupAdminLabels, GroupAdminSettings } from "./components/GroupAdminPanel";
 import {
-  computeEffectiveInAppMaxVisible, decideNotifyDeliveryTarget, extendNotifyStackAfterHover,
-  markNotifyItemLeaving, mergeNotifyStack, nextNotifyTickDelayMs, NOTIFY_FLUSH_MS,
-  NOTIFY_HOVER_MAX_MS, removeNotifyThreadImmediate, tickNotifyStack, trimNotifyStack,
-  type NotifyStackItem,
+  computeEffectiveInAppMaxVisible, decideNotifyDeliveryTarget, trimNotifyStack,
 } from "./utils/notifyStack";
 import { validateZaloGroupInviteUrl } from "./utils/qrSvg";
 import { playCallCueTone, startIncomingRingtone, startOutgoingRingback } from "./utils/callRingtone";
 import {
   canStartVoiceCall, classifyCallEndReason, formatCallDuration, isCameraFailureStatus,
-  shouldCaptureLocalVideo, shouldPlayIncomingRingtone, shouldPlayOutgoingRingback,
-  shouldPreviewLocalVideo,
+  shouldPlayIncomingRingtone, shouldPlayOutgoingRingback, shouldPreviewLocalVideo,
 } from "./utils/callState";
-import { LocalCameraEncoder, RemoteH264Renderer, listBrowserCameras } from "./utils/videoCallMedia";
 import {
   AiSummaryBanner, AiSummaryHeaderButton, AiUnreadSummaryButton,
 } from "./components/AiSummarySlot";
@@ -156,31 +138,22 @@ import {
   collectRecallableMessages, computeShiftClickSelection, getEntrySelectableMsgIds,
 } from "./utils/dragMessageSelect";
 import { useTimelineDragSelect } from "./hooks/useTimelineDragSelect";
-import { formatPopoutWindowTitle, mergeSingleThreadDraft } from "./utils/popoutWindow";
 import {
   estimateTimelineEntryHeight, getTimelineEntryKey, resolveStickyBottomOnScroll,
 } from "./utils/virtualTimeline";
 import { aiStreamStore } from "./stores/aiStreamStore";
 import { chatStore } from "./stores/chatStore";
-import { popDrawerFrame, pushDrawerFrame } from "./utils/drawerStack";
-import { type TranslationKey } from "./i18n";
-import {
-  UPDATE_FOCUS_STALE_MS, UPDATE_INITIAL_CHECK_DELAY_MS, UPDATE_ONLINE_MIN_GAP_MS,
-  UPDATE_PERIODIC_INTERVAL_MS, computeUpdateRetryDelayMs, formatUpdateVersionTag,
-  isUpdateBannerVisible, normalizeUpdateVersion, saveDismissedUpdateVersion,
-  shouldRunBackgroundUpdateCheck,
-} from "./utils/updateBanner";
+import { pushDrawerFrame } from "./utils/drawerStack";
 import {
   DEFAULT_PASSCODE_CONFIG, loadPasscodeConfig, savePasscodeConfig, verifyPasscode,
 } from "./utils/passcode";
 import { applyDownloadProgress } from "./utils/downloadState";
 import {
-  ATTACHMENT_AUTO_RETRY_MAX, MAX_STAGED_ATTACHMENTS, appendStagedAttachments,
-  collectAllOutboxEntries, collectRevocableAttachmentUrls, diffRevocableAttachmentUrls,
-  findOutboxEntry, generateStableClientId, getOutboxMessages, isDuplicateClientIdError,
-  isRetryableAttachmentError, isRetryableAttachmentSendError, isRevocableBlobUrl, markOutboxFailed,
-  mergeOutboxIntoMessages, reconcileOutboxWithIncomingMessage, removeOutboxEntriesForThread,
-  removeOutboxEntry, removeStagedAttachmentAt, runAttachmentSendWithAutoRetry,
+  ATTACHMENT_AUTO_RETRY_MAX, MAX_STAGED_ATTACHMENTS, collectAllOutboxEntries,
+  collectRevocableAttachmentUrls, findOutboxEntry, generateStableClientId, getOutboxMessages,
+  isDuplicateClientIdError, isRetryableAttachmentError, isRetryableAttachmentSendError,
+  isRevocableBlobUrl, markOutboxFailed, mergeOutboxIntoMessages, reconcileOutboxWithIncomingMessage,
+  removeOutboxEntriesForThread, removeOutboxEntry, runAttachmentSendWithAutoRetry,
   shouldRegenerateAttachmentClientIdOnRetry, updateOutboxRetryState, upsertOutboxEntry,
   type OutboxByThread,
 } from "./utils/outboxState";
@@ -194,7 +167,6 @@ import {
   resolveCloudDirectOpenThreadId, supportsFolderKeyUnreadFilter,
 } from "./utils/folderUnreadFilter";
 import { buildScreenshotFileName } from "./utils/screenshotEditor";
-import { matchesCaptureHotkeyEvent } from "./utils/captureHotkeys";
 import {
   extractVideoMetaFromFile, extractVideoMetaFromUrl, isVideoFileName, type ExtractedVideoMeta,
 } from "./utils/videoMeta";
@@ -210,14 +182,14 @@ import { collectDownloadableBatchItems } from "./utils/batchSelect";
 import type {
   AccountProfile, AiApprovalDecision, AiStoredMessageDto, BatchSaveFileItemInput,
   BuiltInRailFolderId, CallCaptionLineDto, CallCaptionStateDto, CallCaptionTranslatedDto,
-  CallCaptionUpdateDto, CallEventEnvelopeDto, CallRecordingEntryDto, CallRecordingStateDto,
-  CallStateDto, CallTelemetryDto, CallVideoFrameDto, CallVideoKeyframeRequestDto, ChatFolderDto,
-  ConnectionStatus, DownloadProgressDto, MessageSavedPathEventDto, FolderFilter, LinkPreviewDto,
-  MediaHubItemDto, MessageDto, SearchPreview, MiniAppGroupDriverKind, MiniAppManifestDto,
-  MiniAppPermissionDecision, MiniAppStoreCatalogItemDto, MiniAppStoreInstallResultDto,
-  NotifyToastPayload, LanTezaPeerDto, OutgoingMention, PasscodeConfig, PendingAttachment,
-  PhotoAlbumBundle, QuickMessageItemDto, RelayConfigSummary, NetworkHealthDto, GifItem, StickerItem,
-  TextStyleSpanDto, ThreadDto, ThreadMemberDto, TypingEventDto, UserProfileDto,
+  CallEventEnvelopeDto, CallRecordingEntryDto, CallRecordingStateDto, CallStateDto, CallTelemetryDto,
+  CallVideoFrameDto, CallVideoKeyframeRequestDto, ChatFolderDto, ConnectionStatus,
+  DownloadProgressDto, MessageSavedPathEventDto, FolderFilter, LinkPreviewDto, MediaHubItemDto,
+  MessageDto, SearchPreview, MiniAppGroupDriverKind, MiniAppManifestDto, MiniAppPermissionDecision,
+  MiniAppStoreCatalogItemDto, MiniAppStoreInstallResultDto, NotifyToastPayload, LanTezaPeerDto,
+  OutgoingMention, PasscodeConfig, PendingAttachment, PhotoAlbumBundle, QuickMessageItemDto,
+  RelayConfigSummary, NetworkHealthDto, GifItem, StickerItem, TextStyleSpanDto, ThreadDto,
+  ThreadMemberDto, TypingEventDto, UserProfileDto,
 } from "./types";
 import { TezaPresenceProvider } from "./contexts/TezaPresenceContext";
 import { DirectHistoryRestoreBanner } from "./components/DirectHistoryRestoreBanner";
@@ -226,10 +198,7 @@ import { computeUpcomingBirthdays, getBirthdayScheduleTimestamp } from "./utils/
 import {
   MEDIA_VIEWER_STANDALONE_STORAGE_KEY, loadMediaViewerStandalone, prepareItemsForStandaloneViewer,
 } from "./utils/mediaViewerPref";
-import {
-  checkWhatsNewOnLaunch, clearPendingWhatsNew, markWhatsNewSeen, resolveManualUpgradeWhatsNew,
-  savePendingWhatsNew,
-} from "./utils/releaseNotes";
+import { markWhatsNewSeen } from "./utils/releaseNotes";
 import type { ActiveGuidedTour } from "./components/GuidedTourOverlay";
 import {
   getTourSceneById, markGuidedTourSeen, markTourSceneCompleted, shouldAutoStartGuidedTour,
@@ -241,9 +210,7 @@ import {
   partitionGroupBindings, sanitizePngFilename, shouldCloseMiniAppSessionOnThreadChange,
 } from "./utils/miniAppBridge";
 import { formatTezaAppPreview, parseTezaAppMessage } from "./utils/tezaAppMessage";
-import {
-  getDraftsStorageKey, hasCompletedAiAutoProbe, markAiAutoProbeCompleted,
-} from "./app/session/preferences";
+import { hasCompletedAiAutoProbe, markAiAutoProbeCompleted } from "./app/session/preferences";
 import { isUploadCancelledError, isRestrictedExtensionError } from "./app/composer/uploadErrors";
 import {
   ActiveCallBar, AddGroupMembersModal, AiChatPanel, CreateGroupModal, CreatePollModal,
@@ -301,6 +268,30 @@ import { useCallState } from "./app/calls/useCallState";
 import { useLanguageTools } from "./app/translation/useLanguageTools";
 import { useDevices } from "./app/calls/useDevices";
 import { useIncoming } from "./app/calls/useIncoming";
+import { useOverlayState } from "./app/shell/useOverlayState";
+import { useWindowEffects } from "./app/shell/useWindowEffects";
+import { useStaging } from "./app/composer/useStaging";
+import { useResponsiveLayout } from "./app/shell/useResponsiveLayout";
+import { usePinnedMessages } from "./app/conversation/usePinnedMessages";
+import { useWindowSync } from "./app/shell/useWindowSync";
+import { usePreferenceSync } from "./app/settings/usePreferenceSync";
+import { useDraftStorage } from "./app/composer/useDraftStorage";
+import { useFolderSelection } from "./app/sidebar/useFolderSelection";
+import { useTyping } from "./app/conversation/useTyping";
+import { useEditDraft } from "./app/composer/useEditDraft";
+import { useRelayPreferences } from "./app/session/useRelayPreferences";
+import { useAppUpdates } from "./app/updates/useAppUpdates";
+import { useBuzzCooldown } from "./app/notifications/useBuzzCooldown";
+import { useTezaPeers } from "./app/presence/useTezaPeers";
+import { useKeyboardShortcuts } from "./app/shell/useKeyboardShortcuts";
+import { usePointerControls } from "./app/shell/usePointerControls";
+import { useSelectionShortcuts } from "./app/messages/useSelectionShortcuts";
+import { useAlerts } from "./app/notifications/useAlerts";
+import { useToastStack } from "./app/notifications/useToastStack";
+import { useVideoPipeline } from "./app/calls/useVideoPipeline";
+import { useCallActions } from "./app/calls/useCallActions";
+import { useScrollControls } from "./app/conversation/useScrollControls";
+import { useDisposeResources } from "./app/shell/useDisposeResources";
 
 export interface AppProps {
   popoutThreadId?: string | null;
@@ -325,10 +316,7 @@ export default function App({
     bootstrappedMessagesRef, prevConnStatusRef, authedRef,
   } = account;
   const feedback = useFeedback();
-  const {
-    setToastError, toastError, setSocialNotice, socialNotice, toastErrorTimerRef,
-    socialNoticeTimerRef, showError,
-  } = feedback;
+  const { setToastError, toastError, setSocialNotice, socialNotice, showError } = feedback;
   const foldersState = useFoldersState();
   const {
     folder, setFolder, folderUnreadOnly, setFolderUnreadOnly, folderUnreadOnlyRef,
@@ -359,14 +347,12 @@ export default function App({
   const sidebarState = useSidebarState();
   const {
     filterText, setFilterText, quickSearchOpen, setQuickSearchOpen, setThreadMenu, threadMenu,
-    setThreadMenuTop, threadMenuTop, setSidebarMutualGroupsByUid, sidebarMutualGroupsByUid,
-    setSidebarMutualEpoch, sidebarMutualEpoch, setThreadBatchSelectActive, threadBatchSelectActive,
-    setThreadBatchSelectSeed, threadBatchSelectSeed, muteTickNow, setMuteTickNow,
-    setThreadMenuFoldersExpanded, threadMenuFoldersExpanded, setThreadMenuTtlExpanded,
+    threadMenuTop, setSidebarMutualGroupsByUid, sidebarMutualGroupsByUid, setSidebarMutualEpoch,
+    sidebarMutualEpoch, setThreadBatchSelectActive, setThreadBatchSelectSeed, threadBatchSelectSeed,
+    muteTickNow, setThreadMenuFoldersExpanded, threadMenuFoldersExpanded, setThreadMenuTtlExpanded,
     threadMenuTtlExpanded, setThreadTtlSavingId, threadTtlSavingId, setSidebarWidth, sidebarWidth,
     filterTextRef, visibleThreadsRef, sidebarListRef, sidebarSearchInputRef,
-    pendingSidebarScrollIdRef, quickSearchOpenRef, threadMenuRef, sidebarMutualCacheRef,
-    sidebarDragCleanupRef,
+    pendingSidebarScrollIdRef, threadMenuRef, sidebarMutualCacheRef, sidebarDragCleanupRef,
   } = sidebarState;
   const replies = useReplies();
   const {
@@ -385,9 +371,8 @@ export default function App({
   } = transfers;
   const outbox = useOutbox({ account, inbox, replies });
   const {
-    setPendingAttachments, outboxByThread, setOutboxByThread, pendingAttachmentsRef, composerTarget,
-    composerTargetRef, composerAttachments, outboxByThreadRef, reconciledOutboxIdsRef,
-    reconciledOutboxTimersRef, outboxSeqRef, lastOptimisticTsRef, textQueue,
+    outboxByThread, pendingAttachmentsRef, composerTarget, composerTargetRef, composerAttachments,
+    outboxByThreadRef, reconciledOutboxIdsRef, outboxSeqRef, lastOptimisticTsRef, textQueue,
   } = outbox;
   const viewer = useViewer();
   const {
@@ -397,12 +382,12 @@ export default function App({
   } = viewer;
   const details = useDetails({ account, inbox });
   const {
-    drawerOpen, setDrawerOpen, drawerStack, setDrawerStack, activeDrawerFrame, setThreadDetails,
-    threadDetails, groupMembersCache, setGroupMembersCache, detailsFetchKeyRef, detailsInFlightRef,
-    detailsLoading, setDetailsLoading, detailsTab, setDetailsTab, drawerLimits, setDrawerLimits,
-    drawerMemberQuery, setDrawerMemberQuery, drawerMediaQuery, setDrawerMediaQuery,
-    drawerSenderFilter, setDrawerSenderFilter, drawerFileSubFilter, setDrawerFileSubFilter,
-    drawerContextMenu, setDrawerContextMenu, activeThreadStorageUsage, setActiveThreadStorageUsage,
+    drawerOpen, setDrawerOpen, setDrawerStack, activeDrawerFrame, setThreadDetails, threadDetails,
+    groupMembersCache, setGroupMembersCache, detailsFetchKeyRef, detailsInFlightRef, detailsLoading,
+    setDetailsLoading, detailsTab, setDetailsTab, drawerLimits, setDrawerLimits, drawerMemberQuery,
+    setDrawerMemberQuery, drawerMediaQuery, setDrawerMediaQuery, drawerSenderFilter,
+    setDrawerSenderFilter, drawerFileSubFilter, setDrawerFileSubFilter, drawerContextMenu,
+    setDrawerContextMenu, activeThreadStorageUsage, setActiveThreadStorageUsage,
     setThreadCleanupOpen, threadCleanupOpen, setThreadCleanupDeleteMsgs, threadCleanupDeleteMsgs,
     setThreadCleanupIncludePinned, threadCleanupIncludePinned, setThreadCleanupKinds,
     threadCleanupKinds, setThreadCleanupBusy, threadCleanupBusy, activeMediaStoreFilesEntry,
@@ -461,7 +446,7 @@ export default function App({
     scheduledInitialSendAtTs, setScheduledInitialSendAtTs, scheduledInitialPromptContext,
     setScheduledInitialPromptContext, schedules, setSchedules, schedulesLoading, setSchedulesLoading,
     scheduledModalOpen, setScheduledModalOpen, scheduledInitialThreadId, setScheduledInitialThreadId,
-    scheduleAlertNotice, setScheduleAlertNotice, scheduleAlertTimerRef, scheduleRefreshSeqRef,
+    scheduleAlertNotice, setScheduleAlertNotice, scheduleRefreshSeqRef,
   } = scheduleState;
   const editors = useEditors({ account });
   const {
@@ -470,9 +455,9 @@ export default function App({
   } = editors;
   const captureState = useCaptureState();
   const {
-    capturingScreen, setCapturingScreen, captureHotkeys, setCaptureHotkeys, captureHotkeysRef,
-    hideWindowOnCapture, setHideWindowOnCapture, screenshotEditor, setScreenshotEditor,
-    capturingScreenRef, screenshotEditorRef, handleCaptureScreenRef,
+    capturingScreen, setCapturingScreen, captureHotkeys, setCaptureHotkeys, hideWindowOnCapture,
+    setHideWindowOnCapture, screenshotEditor, setScreenshotEditor, capturingScreenRef,
+    screenshotEditorRef, handleCaptureScreenRef,
   } = captureState;
   const actionsState = useActionsState();
   const {
@@ -489,9 +474,9 @@ export default function App({
   } = pins;
   const layoutState = useLayoutState({ environment, inbox });
   const {
-    setWindowWidth, windowWidth, mobilePane, setMobilePane, dragHover, setDragHover, navDrawerOpen,
-    setNavDrawerOpen, appShellRef, chatPaneVisibleRef, hasBlockingOverlayRef, progressiveEscStateRef,
-    setMainRtfModalOpen, setThreadRtfModalOpen, rtfComposerModalOpen,
+    windowWidth, mobilePane, setMobilePane, dragHover, setDragHover, navDrawerOpen, setNavDrawerOpen,
+    appShellRef, chatPaneVisibleRef, hasBlockingOverlayRef, setMainRtfModalOpen,
+    setThreadRtfModalOpen, rtfComposerModalOpen,
   } = layoutState;
   const viewport = useViewport();
   const {
@@ -510,10 +495,9 @@ export default function App({
   const preferences = usePreferences();
   const {
     fontSize, setFontSize, density, setDensity, setSettingsOpen, settingsOpen, setSettingsInitialTab,
-    settingsInitialTab, blockedStickersCfg, setBlockedStickersCfg, recalledDisplayMode,
-    setRecalledDisplayMode, sendOnEnter, setSendOnEnter, setStickerSuggestEnabled,
-    stickerSuggestEnabled, closeToTray, setCloseToTray, blockedStickersCfgRef,
-    recalledDisplayModeRef, ttsConfigRef, ttsBurstTrackerRef,
+    settingsInitialTab, blockedStickersCfg, setBlockedStickersCfg, recalledDisplayMode, sendOnEnter,
+    setSendOnEnter, setStickerSuggestEnabled, stickerSuggestEnabled, closeToTray, setCloseToTray,
+    blockedStickersCfgRef, recalledDisplayModeRef, ttsConfigRef, ttsBurstTrackerRef,
   } = preferences;
   const tourState = useTourState();
   const {
@@ -527,16 +511,14 @@ export default function App({
     setAiIsStreaming, aiError, setAiError, pendingAiApprovals, setPendingAiApprovals,
     aiEmergencyStopping, setAiEmergencyStopping, aiDraftBySession, setAiDraftBySession,
     aiUnreadCompletedCount, setAiUnreadCompletedCount, aiBackgroundNotice, setAiBackgroundNotice,
-    quickApprovalBusyId, setQuickApprovalBusyId, quickApprovalNow, setQuickApprovalNow,
-    aiIsStreamingRef, aiSendSeqRef, activeAiSessionIdRef, aiSessionsRef, aiCancelRequestedRef,
-    aiChatOpenRef, aiConfigRef, aiEmergencyStoppingRef, aiAutoProbeDoneRef, aiMsgFetchSeqRef,
-    aiSessionsReqSeqRef,
+    quickApprovalBusyId, setQuickApprovalBusyId, quickApprovalNow, aiIsStreamingRef, aiSendSeqRef,
+    activeAiSessionIdRef, aiSessionsRef, aiCancelRequestedRef, aiChatOpenRef, aiConfigRef,
+    aiEmergencyStoppingRef, aiAutoProbeDoneRef, aiMsgFetchSeqRef, aiSessionsReqSeqRef,
   } = assistant;
   const toasts = useToasts();
   const {
     notifyPrefs, setNotifyPrefs, inAppNotifyToasts, setInAppNotifyToasts, inAppToastHovered,
-    setInAppToastHovered, notifyPrefsRef, inAppToastsRef, inAppToastHoveredRef, inAppToastPendingRef,
-    inAppToastFlushTimerRef, inAppToastTickTimerRef, inAppToastHoverGuardRef, testNotifySampleSeqRef,
+    notifyPrefsRef, inAppToastsRef, testNotifySampleSeqRef,
   } = toasts;
   const shortcuts = useShortcuts();
   const {
@@ -576,52 +558,39 @@ export default function App({
   } = messageQuery;
   const drafts = useDrafts();
   const {
-    draftsByThread, setDraftsByThread, draftsPersistTimerRef, draftsSnapshotRef,
-    prevMessageMentionCandidatesRef,
+    draftsByThread, setDraftsByThread, draftsSnapshotRef, prevMessageMentionCandidatesRef,
   } = drafts;
   const buzz = useBuzz();
   const {
     buzzShaking, setBuzzShaking, buzzToast, setBuzzToast, buzzToastHovered, setBuzzToastHovered,
-    buzzCooldownUntil, setBuzzCooldownUntil, buzzSendingThreadRef, buzzTargetRef, resetBuzzDispatch,
-    buzzNow, setBuzzNow, buzzStreaksRef, buzzShakeTimerRef, buzzToastTimerRef,
+    setBuzzCooldownUntil, buzzSendingThreadRef, buzzTargetRef, resetBuzzDispatch, setBuzzNow,
+    buzzStreaksRef, buzzShakeTimerRef, buzzToastTimerRef,
   } = buzz;
   const peerState = usePeerState();
-  const {
-    setShareTezaPresence, shareTezaPresence, lanTezaPeersByUid, setLanTezaPeersByUid,
-    passiveTezaPeersByUid, setPassiveTezaPeersByUid, passiveTezaPeersRef, cliWatermarkTrackerRef,
-  } = peerState;
+  const { shareTezaPresence, lanTezaPeersByUid } = peerState;
   const versionState = useVersionState();
   const {
-    appVersion, setAppVersion, setUpdateModalOpen, updateModalOpen, setWhatsNewEntry, whatsNewEntry,
-    availableUpdate, setAvailableUpdate, dismissedUpdateVersion, setDismissedUpdateVersion,
-    checkingUpdate, setCheckingUpdate, setUpdateError, updateError, lastUpdateCheckAt,
-    setLastUpdateCheckAt, setUpdateInstalling, updateInstalling, setUpdateInstallProgress,
-    updateInstallProgress, setUpdateInstallError, updateInstallError, updateInstallingRef,
-    updateCheckInFlightRef, lastUpdateSuccessAtRef, lastUpdateAttemptAtRef, updateCheckFailuresRef,
-    updateRetryTimerRef,
+    appVersion, setUpdateModalOpen, updateModalOpen, setWhatsNewEntry, whatsNewEntry,
+    availableUpdate, checkingUpdate, updateError, lastUpdateCheckAt, updateInstalling,
+    updateInstallProgress, updateInstallError, updateInstallingRef, updateCheckFailuresRef,
   } = versionState;
   const relayState = useRelayState();
-  const {
-    relayCfg, setRelayCfg, relayCfgLoaded, setRelayCfgLoaded, focusRelaySettings,
-    setFocusRelaySettings,
-  } = relayState;
+  const { relayCfg, relayCfgLoaded, focusRelaySettings, setFocusRelaySettings } = relayState;
   const callStateModel = useCallState();
   const {
     callState, setCallState, callTelemetry, setCallTelemetry, callActionBusy, setCallActionBusy,
-    callMuteBusy, setCallMuteBusy, callCameraBusy, setCallCameraBusy, callHangupBusy,
-    setCallHangupBusy, callRecordingActive, setCallRecordingActive, callRecordingBusy,
-    setCallRecordingBusy, callCaptionState, setCallCaptionState, callCaptionBusy, setCallCaptionBusy,
-    callCaptionsPanelOpen, setCallCaptionsPanelOpen, callCaptionLines, setCallCaptionLines,
-    callCaptionPartials, setCallCaptionPartials, callCaptionPartnerName, setCallCaptionPartnerName,
-    callCaptionError, setCallCaptionError, callCaptionCallIdRef, setVideoSystemPipActive,
-    videoSystemPipActive, endedCallIdsRef, activeCallDevicesOpen, setActiveCallDevicesOpen,
-    incomingCallDismiss, setIncomingCallDismiss, mutedIncomingRingCallId, setMutedIncomingRingCallId,
-    callNotice, setCallNotice, setVideoOverlayMode, videoOverlayMode, localVideoStream,
-    setLocalVideoStream, localCameraStatus, setLocalCameraStatus, localCameraError,
-    setLocalCameraError, hasRemoteVideoFrame, setHasRemoteVideoFrame, remoteVideoDims,
-    setRemoteVideoDims, callNoticeTimerRef, activeCallRef, remoteVideoRendererRef, remoteCanvasRef,
-    localCameraEncoderRef, cameraStartSeqRef, encoderRunningCallIdRef, encoderRunningDeviceIdRef,
-    lastVideoCallIdRef, lastPliRequestAtRef, inFlightVideoPushesRef, isInActiveCallRef,
+    callMuteBusy, callCameraBusy, callHangupBusy, setCallHangupBusy, callRecordingActive,
+    setCallRecordingActive, callRecordingBusy, callCaptionState, setCallCaptionState,
+    callCaptionBusy, callCaptionsPanelOpen, setCallCaptionsPanelOpen, callCaptionLines,
+    setCallCaptionLines, callCaptionPartials, setCallCaptionPartials, callCaptionPartnerName,
+    setCallCaptionPartnerName, callCaptionError, setCallCaptionError, callCaptionCallIdRef,
+    setVideoSystemPipActive, videoSystemPipActive, endedCallIdsRef, activeCallDevicesOpen,
+    setActiveCallDevicesOpen, incomingCallDismiss, setIncomingCallDismiss, mutedIncomingRingCallId,
+    setMutedIncomingRingCallId, callNotice, setCallNotice, setVideoOverlayMode, videoOverlayMode,
+    localVideoStream, localCameraStatus, setLocalCameraStatus, localCameraError, setLocalCameraError,
+    hasRemoteVideoFrame, setHasRemoteVideoFrame, remoteVideoDims, setRemoteVideoDims, activeCallRef,
+    remoteVideoRendererRef, localCameraEncoderRef, encoderRunningCallIdRef,
+    encoderRunningDeviceIdRef, lastVideoCallIdRef, lastPliRequestAtRef, isInActiveCallRef,
   } = callStateModel;
   const languageTools = useLanguageTools({ account, feedback, inbox, assistant, relayState });
   const {
@@ -636,8 +605,6 @@ export default function App({
   const {
     callDevices, callDevicesLoading, cameraDevices, handleSelectCallDevices,
     handleSelectCameraDevice, refreshCallDevices, refreshCameraDevices, selectedCameraId,
-    selectedCameraIdRef, setCallDevices, setCallDevicesLoading, setCameraDevices,
-    setSelectedCameraId,
   } = devices;
   const incoming = useIncoming({ environment, account, lockState, callState: callStateModel });
   const {
@@ -645,2194 +612,89 @@ export default function App({
     handleMinimizeIncomingCall, handleHideIncomingCallBar, handleExpandIncomingCall,
     handleMuteIncomingRingtone,
   } = incoming;
-
-  const hasBlockingOverlay = Boolean(
-    effectiveLocked ||
-      rtfComposerModalOpen ||
-      Boolean(miniAppPermModal) ||
-      Boolean(miniAppPostSummaryReq) ||
-      Boolean(pendingAiMiniAppBuild) ||
-      miniAppQuickBuilderCtx.open ||
-      settingsOpen ||
-      mediaHubOpen ||
-      phoneSyncModalOpen ||
-      localBackupModalState.open ||
-      navDrawerOpen ||
-      featureGuideOpen ||
-      Boolean(activeTour) ||
-      folderModalOpen ||
-      quickMessagesModalOpen ||
-      stickerStoreOpen ||
-      quickSearchOpen ||
-      findUserOpen ||
-      friendRequestsOpen ||
-      Boolean(leaveGroupTarget) ||
-      Boolean(deleteThreadTarget) ||
-      Boolean(deleteForEveryoneTarget) ||
-      Boolean(hiddenPinModal) ||
-      createGroupOpen ||
-      joinGroupLinkOpen ||
-      addMembersOpen ||
-      createReminderOpen ||
-      sendContactCardOpen ||
-      sendBankAccountOpen ||
-      Boolean(aiComposeModalState) ||
-      Boolean(memeStudio) ||
-      lanShareModalOpen ||
-      Boolean(quickVietQrTransfer) ||
-      Boolean(aliasModalTarget) ||
-      Boolean(groupRenameModalTarget) ||
-      createPollOpen ||
-      scheduledModalOpen ||
-      screenshotEditor ||
-      profileUid ||
-      lightboxState ||
-      forwardMessages.length > 0 ||
-    Boolean(forwardCaptureAttachment) ||
-      updateModalOpen ||
-      Boolean(whatsNewEntry && !effectiveLocked) ||
-      translateModalOpen ||
-      aiTranslateSetupOpen ||
-      Boolean(completedDownload) ||
-      (showVideoOverlay && videoOverlayMode === "expanded") ||
-      activeCallDevicesOpen ||
-      incomingCallModalOpen,
-  );
-  hasBlockingOverlayRef.current = hasBlockingOverlay;
-  progressiveEscStateRef.current = {
-    hasOverlay: Boolean(hasBlockingOverlay || selectMode || threadBatchSelectActive),
-    hasMenu: Boolean(
-      threadMenu ||
-        folderMenu ||
-        categoryDropdownOpen ||
-        drawerMuteOpen ||
-        pinnedListOpen ||
-        drawerContextMenu,
-    ),
-    hasDrawerStack: Boolean(drawerOpen && !aiChatOpen && drawerStack.length > 0),
-    hasCompactDrawer: false,
-    inChatSearch: inChatSearchOpen,
-    hasThreadPanel: Boolean(activeThreadRootId),
-    hasReply: Boolean(replyTo),
-  };
-
-  useEffect(() => {
-    setDrawerLimits({ media: 18, files: 20, links: 25 });
-    setDrawerMemberQuery("");
-    setDrawerStack([]);
-  }, [selectedId]);
-
-  useEffect(() => {
-    if (!drawerOpen || aiChatOpen) {
-      setDrawerStack([]);
-      setDrawerContextMenu(null);
-    }
-  }, [drawerOpen, aiChatOpen]);
-
-  useEffect(() => {
-    setFolderMenuConfirmDelete(false);
-  }, [folderMenu]);
-
-  useLayoutEffect(() => {
-    if (!threadMenu) {
-      setThreadMenuTop(null);
-      return;
-    }
-    const el = threadMenuRef.current;
-    const vh = window.innerHeight;
-    if (!el) {
-      setThreadMenuTop(Math.max(8, Math.min(threadMenu.y, vh - 220)));
-      return;
-    }
-    const menuH = Math.min(el.scrollHeight || el.getBoundingClientRect().height || 260, vh - 16);
-    const fitsBelow = threadMenu.y + menuH <= vh - 8;
-    const top = fitsBelow
-      ? Math.max(8, threadMenu.y)
-      : Math.max(8, Math.min(threadMenu.y - menuH, vh - menuH - 8));
-    setThreadMenuTop(top);
-  }, [threadMenu, threadMenuFoldersExpanded, threadMenuTtlExpanded]);
-
-  useEffect(() => {
-    if (aiChatOpen || pendingAiApprovals.length === 0) return;
-    setQuickApprovalNow(Date.now());
-    const id = window.setInterval(() => setQuickApprovalNow(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [aiChatOpen, pendingAiApprovals.length]);
-
-  useEffect(() => {
-    if (!isTauri()) return;
-    const onDocClick = (e: MouseEvent) => {
-      if (e.defaultPrevented || e.button !== 0) return;
-      const target = e.target instanceof Element ? e.target.closest("a[href]") : null;
-      if (!(target instanceof HTMLAnchorElement)) return;
-      const href = target.getAttribute("href")?.trim() || "";
-      if (!/^https?:\/\//i.test(href)) return;
-      if (target.hasAttribute("download")) return;
-      e.preventDefault();
-      void bridge.openExternalUrl(href).catch(() => undefined);
-    };
-    document.addEventListener("click", onDocClick);
-    return () => document.removeEventListener("click", onDocClick);
-  }, []);
-
-  const nextOptimisticTs = useCallback((targetThreadId?: string) => {
-    const offset = Number.isFinite(serverClockOffsetMsRef.current)
-      ? serverClockOffsetMsRef.current
-      : 0;
-    const estimatedNow = Date.now() + offset;
-    let floor = estimatedNow;
-    const prevOpt = lastOptimisticTsRef.current;
-    if (prevOpt >= estimatedNow && prevOpt <= estimatedNow + 5_000) {
-      floor = Math.max(floor, prevOpt + 1);
-    }
-    if (
-      targetThreadId &&
-      targetThreadId === selectedIdRef.current &&
-      messagesRef.current.length > 0
-    ) {
-      const lastVisibleTs = messagesRef.current[messagesRef.current.length - 1]?.ts ?? 0;
-      if (lastVisibleTs >= floor && lastVisibleTs <= estimatedNow + 5_000) {
-        floor = lastVisibleTs + 1;
-      }
-    }
-    lastOptimisticTsRef.current = floor;
-    return floor;
-  }, []);
-
-  const commitOutbox = useCallback((next: OutboxByThread) => {
-    outboxByThreadRef.current = next;
-    setOutboxByThread(next);
-  }, []);
-
-  const markOutboxReconciled = useCallback((tempId: string) => {
-    reconciledOutboxIdsRef.current.add(tempId);
-    const prevTimer = reconciledOutboxTimersRef.current.get(tempId);
-    if (prevTimer !== undefined) {
-      window.clearTimeout(prevTimer);
-    }
-    const timerId = window.setTimeout(() => {
-      reconciledOutboxIdsRef.current.delete(tempId);
-      reconciledOutboxTimersRef.current.delete(tempId);
-    }, 120_000);
-    reconciledOutboxTimersRef.current.set(tempId, timerId);
-  }, []);
-
-  const clearReconciledOutboxTracking = useCallback(() => {
-    for (const timerId of reconciledOutboxTimersRef.current.values()) {
-      window.clearTimeout(timerId);
-    }
-    reconciledOutboxTimersRef.current.clear();
-    reconciledOutboxIdsRef.current.clear();
-  }, []);
-
-  const replacePendingAttachments = useCallback((next: PendingAttachment[]) => {
-    const prev = pendingAttachmentsRef.current;
-    for (const url of diffRevocableAttachmentUrls(prev, next)) {
-      URL.revokeObjectURL(url);
-    }
-    pendingAttachmentsRef.current = next;
-    setPendingAttachments(next);
-  }, []);
-
-  const removePendingAttachment = useCallback((index: number) => {
-    const res = removeStagedAttachmentAt(pendingAttachmentsRef.current, index);
-    for (const url of res.revokedUrls) {
-      URL.revokeObjectURL(url);
-    }
-    if (res.next !== pendingAttachmentsRef.current) {
-      pendingAttachmentsRef.current = res.next;
-      setPendingAttachments(res.next);
-    }
-  }, []);
-
-  const removeComposerAttachment = useCallback((index: number) => {
-    if (composerTargetRef.current !== composerTarget) return;
-    const item = composerAttachments[index];
-    if (item) removePendingAttachment(pendingAttachmentsRef.current.indexOf(item));
-  }, [composerAttachments, composerTarget, removePendingAttachment]);
-
-  const clearComposerAttachments = useCallback(() => {
-    if (composerTargetRef.current !== composerTarget) return;
-    replacePendingAttachments(pendingAttachmentsRef.current.filter((item) => !composerAttachments.includes(item)));
-  }, [composerAttachments, composerTarget, replacePendingAttachments]);
-
-  useLayoutEffect(() => {
-    const items = pendingAttachmentsRef.current;
-    const kept = items.filter(({ memeTarget }) => !memeTarget || (
-      memeTarget.accountUid === composerTarget.accountUid && memeTarget.threadId === composerTarget.threadId
-    ));
-    if (kept.length !== items.length) replacePendingAttachments(kept);
-  }, [composerTarget.accountUid, composerTarget.threadId, replacePendingAttachments]);
-
-  const leaveWebApps = useCallback(() => {
-    setActiveWebAppId(null);
-    setWebAppHubOpen(false);
-    setMiniAppFullMode(false);
-    if (!selectedIdRef.current) {
-      setMobilePane("list");
-    }
-    void bridge.webappHideAll();
-  }, []);
-
-  const layout = useMemo(
-    () => computeLayoutMode(windowWidth, false),
-    [windowWidth],
-  );
-  const layoutModeRef = useRef(layout.mode);
-  layoutModeRef.current = layout.mode;
-  progressiveEscStateRef.current.hasCompactDrawer = Boolean(drawerOpen && layout.autoCompactDrawer);
-  const chatPaneVisible = isPopoutMode || !(layout.mode === "single" && mobilePane === "list");
-  chatPaneVisibleRef.current = chatPaneVisible;
-  const prevAutoCompactDrawerRef = useRef(layout.autoCompactDrawer);
-  const prevLayoutModeRef = useRef(layout.mode);
-
-  useEffect(() => {
-    const onResize = () => setWindowWidth(window.innerWidth);
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
-
-  useEffect(() => {
-    if (!prevAutoCompactDrawerRef.current && layout.autoCompactDrawer) {
-      setDrawerOpen(false);
-    }
-    prevAutoCompactDrawerRef.current = layout.autoCompactDrawer;
-  }, [layout.autoCompactDrawer]);
-
-  useEffect(() => {
-    const transition = resolveSingleModeTransition(
-      prevLayoutModeRef.current,
-      layout.mode,
-      Boolean(selectedIdRef.current),
-    );
-    prevLayoutModeRef.current = layout.mode;
-    if (transition.nextMobilePane) {
-      setMobilePane(transition.nextMobilePane);
-    }
-    if (transition.enteredSingleWithActiveChat) {
-      setDrawerOpen(false);
-      setContactsOpen(false);
-      setMiniAppSidePanelOpen(false);
-      setMiniAppFullMode(false);
-    }
-  }, [layout.mode]);
-
-  const refreshPinnedMessages = useCallback(async (tid: string) => {
-    try {
-      const list = await bridge.listPinnedMessages(tid);
-      if (selectedIdRef.current === tid) {
-        setPinnedMessages(list);
-        if (list.length === 0) {
-          setPinnedListOpen(false);
-        }
-      }
-    } catch {
-    }
-  }, []);
-
-  useLayoutEffect(() => {
-    const el = appShellRef.current as (HTMLDivElement & { inert: boolean }) | null;
-    if (!el) return;
-    el.inert = effectiveLocked;
-    if (effectiveLocked) {
-      el.setAttribute("inert", "");
-      const active = document.activeElement;
-      if (active instanceof HTMLElement && el.contains(active)) {
-        active.blur();
-      }
-    } else {
-      el.removeAttribute("inert");
-    }
-  }, [effectiveLocked]);
-
-  useEffect(() => {
-    if (isPopoutMode) return;
-    void bridge.appSetPasscodeLocked(effectiveLocked).catch(() => undefined);
-    if (effectiveLocked) {
-      window.dispatchEvent(new CustomEvent("teza:passcode-locked"));
-    }
-  }, [effectiveLocked, isPopoutMode]);
-
-  useEffect(() => {
-    if (!isPopoutMode) return;
-    void bridge
-      .appGetPasscodeLocked()
-      .then((locked) => {
-        if (locked && isTauri()) {
-          void getCurrentWindow().close().catch(() => undefined);
-        }
-      })
-      .catch(() => undefined);
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === "litechat.fontSize") {
-        const next = e.newValue;
-        if (next === "sm" || next === "md" || next === "lg" || next === "xl") {
-          setFontSize(next);
-        }
-      } else if (e.key === "litechat.density") {
-        const next = e.newValue;
-        if (next === "compact" || next === "comfortable") {
-          setDensity(next);
-        }
-      }
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, [isPopoutMode]);
-
-  useEffect(() => {
-    if (!selectMode) {
-      lastSelectAnchorMsgIdRef.current = null;
-    }
-  }, [selectMode]);
-
-  const hasTimedMute = useMemo(
-    () => threads.some((th) => th.is_muted && (th.muted_until_ts ?? 0) > muteTickNow),
-    [threads, muteTickNow],
-  );
-
-  useEffect(() => {
-    if (!hasTimedMute) return;
-    const timer = window.setInterval(() => {
-      setMuteTickNow(Date.now());
-    }, 60_000);
-    return () => window.clearInterval(timer);
-  }, [hasTimedMute]);
-
-  useEffect(() => {
-    document.documentElement.setAttribute("data-font-size", fontSize);
-    localStorage.setItem("litechat.fontSize", fontSize);
-  }, [fontSize]);
-
-  useEffect(() => {
-    document.documentElement.setAttribute("data-density", density);
-    localStorage.setItem("litechat.density", density);
-  }, [density]);
-
-  useEffect(() => {
-    saveNotifyPrefs(notifyPrefs);
-  }, [notifyPrefs]);
-
-  useEffect(() => {
-    saveBlockedStickersConfig(blockedStickersCfg);
-  }, [blockedStickersCfg]);
-
-  useEffect(() => {
-    clearStickerDetailCache();
-    sharedStickerSuggestCache.clear();
-  }, [authed, myProfile?.uid]);
-
-  useEffect(() => {
-    const uid = myProfile?.uid?.trim();
-    if (!authed || effectiveLocked || !uid || !isTauri()) return;
-    let disposed = false;
-    let idle: number | undefined;
-    let unlisten: (() => void) | undefined;
-    const refresh = (pickerOpened = false) => {
-      if (disposed) return;
-      const blocked = stickerExclusions(blockedStickersCfgRef.current.rules);
-      void bridge.refreshStickerLibrary(uid, [...blocked.stickers], [...blocked.packs], pickerOpened).catch(() => undefined);
-    };
-    const sync = () => refresh(false);
-    const openPicker = () => refresh(true);
-    const timer = isPopoutMode ? undefined : window.setTimeout(() => {
-      if (typeof window.requestIdleCallback === "function") {
-        idle = window.requestIdleCallback(sync, { timeout: 5000 });
-      } else refresh();
-    }, 2500);
-    if (!isPopoutMode) {
-      void bridge.onStickersSynced(sync).then((off) => {
-        if (disposed) off();
-        else unlisten = off;
-      }).catch(() => undefined);
-    }
-    window.addEventListener("teza:sticker-picker-opened", openPicker);
-    return () => {
-      disposed = true;
-      window.clearTimeout(timer);
-      if (idle !== undefined) window.cancelIdleCallback(idle);
-      window.removeEventListener("teza:sticker-picker-opened", openPicker);
-      unlisten?.();
-    };
-  }, [authed, effectiveLocked, isPopoutMode, myProfile?.uid]);
-
-  const handleRecalledDisplayModeChange = useCallback((nextMode: RecalledMessageDisplayMode) => {
-    const normalized = normalizeRecalledDisplayMode(nextMode);
-    recalledDisplayModeRef.current = normalized;
-    setRecalledDisplayMode(normalized);
-    saveRecalledDisplayMode(normalized);
-  }, []);
-
-  useEffect(() => {
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === RECALLED_DISPLAY_MODE_KEY) {
-        const synced = normalizeRecalledDisplayMode(e.newValue);
-        recalledDisplayModeRef.current = synced;
-        setRecalledDisplayMode(synced);
-      }
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, []);
-
-  useEffect(() => {
-    localStorage.setItem("teza.sendOnEnter", sendOnEnter ? "1" : "0");
-  }, [sendOnEnter]);
-
-  useEffect(() => {
-    localStorage.setItem("teza.stickerSuggestEnabled", stickerSuggestEnabled ? "1" : "0");
-  }, [stickerSuggestEnabled]);
-
-  useEffect(() => {
-    if (isPopoutMode) return;
-    localStorage.setItem("litechat.closeToTray", closeToTray ? "1" : "0");
-    void bridge.setCloseToTray(closeToTray);
-  }, [closeToTray, isPopoutMode]);
-
-  useEffect(() => {
-    const popThread = isPopoutMode ? threads.find((th) => th.id === popoutThreadId) : null;
-    const totalUnread = authed ? computeTotalUnreadBadge(threads, notifyPrefs) : 0;
-    const windowUnread = !authed
-      ? 0
-      : isPopoutMode
-        ? Math.max(0, popThread?.unread_count ?? 0)
-        : totalUnread;
-    const title = isPopoutMode
-      ? formatPopoutWindowTitle(
-          popThread?.title || popoutTitleHint || "Teza",
-          popThread?.unread_count ?? 0,
-        )
-      : totalUnread > 0
-        ? `(${totalUnread}) Teza`
-        : "Teza";
-    document.title = title;
-    if (isTauri()) {
-      void getCurrentWindow()
-        .setTitle(title)
-        .catch(() => undefined);
-      void bridge
-        .setUnreadBadge(windowUnread, isPopoutMode ? null : totalUnread, effectiveLocked)
-        .catch(() => undefined);
-    }
-  }, [
-    authed,
-    effectiveLocked,
-    threads,
-    notifyPrefs,
-    muteTickNow,
-    isPopoutMode,
-    popoutThreadId,
+  const overlayState = useOverlayState({
+    foldersState, lockState, sidebarState, replies, transfers, viewer, details, backupState, people,
+    membership, shareDialogs, scheduleState, editors, captureState, actionsState, pins, layoutState,
+    preferences, tourState, assistant, shortcuts, miniSessions, messageQuery, versionState,
+    callState: callStateModel, languageTools, incoming,
+});
+  const { hasBlockingOverlay } = overlayState;
+  useWindowEffects({ foldersState, inbox, sidebarState, details, assistant });
+  const staging = useStaging({ inbox, outbox });
+  const {
+    nextOptimisticTs, commitOutbox, markOutboxReconciled, clearReconciledOutboxTracking,
+    replacePendingAttachments, removePendingAttachment, removeComposerAttachment,
+    clearComposerAttachments,
+  } = staging;
+  const responsiveLayout = useResponsiveLayout({ environment, inbox, details, people, layoutState, webWindows, miniSessions });
+  const { leaveWebApps, layout, chatPaneVisible } = responsiveLayout;
+  const pinnedMessagesModel = usePinnedMessages({ inbox, pins });
+  const { refreshPinnedMessages } = pinnedMessagesModel;
+  useWindowSync({ environment, lockState, actionsState, layoutState, preferences });
+  const preferenceSync = usePreferenceSync({
+    environment, account, lockState, inbox, sidebarState, preferences, toasts, popoutThreadId,
     popoutTitleHint,
-  ]);
-
-  const flushDraftsToStorage = useCallback(() => {
-    if (draftsPersistTimerRef.current !== null) {
-      window.clearTimeout(draftsPersistTimerRef.current);
-      draftsPersistTimerRef.current = null;
-    }
-    try {
-      const uid = myProfileRef.current?.uid;
-      const key = getDraftsStorageKey(uid);
-      if (isPopoutMode && popoutThreadId) {
-        const merged = mergeSingleThreadDraft(
-          localStorage.getItem(key),
-          popoutThreadId,
-          draftsSnapshotRef.current[popoutThreadId] ?? "",
-        );
-        localStorage.setItem(key, merged);
-        return;
-      }
-      const entries = Object.entries(draftsSnapshotRef.current).slice(-80);
-      localStorage.setItem(key, JSON.stringify(Object.fromEntries(entries)));
-    } catch {
-    }
-  }, [isPopoutMode, popoutThreadId]);
-
-  const loadedDraftsUidRef = useRef<string | null>(null);
-  useEffect(() => {
-    const uid = myProfile?.uid?.trim() || "";
-    if (!uid || loadedDraftsUidRef.current === uid) return;
-    loadedDraftsUidRef.current = uid;
-    try {
-      const scopedKey = getDraftsStorageKey(uid);
-      const raw = localStorage.getItem(scopedKey);
-      if (raw !== null) {
-        const parsed = JSON.parse(raw) as Record<string, string>;
-        if (parsed && typeof parsed === "object") {
-          draftsSnapshotRef.current = parsed;
-          setDraftsByThread(parsed);
-          return;
-        }
-      }
-      const legacy = localStorage.getItem("litechat.drafts");
-      if (legacy) {
-        const parsed = JSON.parse(legacy) as Record<string, string>;
-        if (parsed && typeof parsed === "object") {
-          draftsSnapshotRef.current = parsed;
-          setDraftsByThread(parsed);
-          localStorage.setItem(scopedKey, legacy);
-          localStorage.removeItem("litechat.drafts");
-          return;
-        }
-      }
-    } catch {
-    }
-    draftsSnapshotRef.current = {};
-    setDraftsByThread({});
-  }, [myProfile?.uid]);
-
-  const prevFolderKeyRef = useRef(folder);
-  useEffect(() => {
-    if (prevFolderKeyRef.current !== folder) {
-      prevFolderKeyRef.current = folder;
-      setFolderUnreadOnly(false);
-      setUnreadFilterPreservedId(null);
-    } else if (!supportsFolderKeyUnreadFilter(folder)) {
-      setFolderUnreadOnly(false);
-      setUnreadFilterPreservedId(null);
-    }
-  }, [folder]);
-
-  useEffect(() => {
-    if (!folderUnreadOnly) {
-      setUnreadFilterPreservedId(null);
-    }
-  }, [folderUnreadOnly]);
-
-  useEffect(() => {
-    if (filterText.trim().length > 0 && folderUnreadOnly) {
-      setFolderUnreadOnly(false);
-      setUnreadFilterPreservedId(null);
-    }
-  }, [filterText, folderUnreadOnly]);
-
-  const sendTyping = useSyncExternalStore(subscribeTypingPrefs, () => typingEnabled("send"));
-  const showTyping = useSyncExternalStore(subscribeTypingPrefs, () => typingEnabled("show"));
-  useEffect(() => {
-    if (!showTyping) setTypingByThread({});
-  }, [showTyping]);
-
-  const hasActiveTypers = Object.keys(typingByThread).length > 0;
-  useEffect(() => {
-    if (!hasActiveTypers) return;
-    const timer = window.setInterval(() => {
-      const cutoff = Date.now() - 10_000;
-      setTypingByThread((prev) => {
-        let changed = false;
-        const next: Record<string, Array<{ senderId: string; ts: number }>> = {};
-        for (const [tid, list] of Object.entries(prev)) {
-          const kept = list.filter((e) => e.ts >= cutoff);
-          if (kept.length !== list.length) changed = true;
-          if (kept.length > 0) next[tid] = kept;
-        }
-        return changed ? next : prev;
-      });
-    }, 2_000);
-    return () => window.clearInterval(timer);
-  }, [hasActiveTypers]);
-
-  useEffect(() => {
-    window.addEventListener("beforeunload", flushDraftsToStorage);
-    return () => {
-      window.removeEventListener("beforeunload", flushDraftsToStorage);
-      flushDraftsToStorage();
-    };
-  }, [flushDraftsToStorage]);
-
-  const setDraftForThread = useCallback(
-    (tid: string, val: string) => {
-      setDraftsByThread((prev) => {
-        const cur = prev[tid] ?? "";
-        if (cur === val) return prev;
-        const next = { ...prev };
-        if (!val) {
-          delete next[tid];
-        } else {
-          next[tid] = val;
-        }
-        draftsSnapshotRef.current = next;
-        if (draftsPersistTimerRef.current !== null) {
-          window.clearTimeout(draftsPersistTimerRef.current);
-        }
-        draftsPersistTimerRef.current = window.setTimeout(() => {
-          draftsPersistTimerRef.current = null;
-          flushDraftsToStorage();
-        }, 1000);
-        return next;
-      });
-    },
-    [flushDraftsToStorage],
-  );
-
-  const applyRelaySummary = useCallback((cfg: RelayConfigSummary) => {
-    setRelayCfg(cfg);
-    setRelayMediaRouting(Boolean(cfg.enabled && cfg.route_webview_media));
-  }, []);
-
-  useEffect(() => {
-    void bridge
-      .getRelayConfig()
-      .then(applyRelaySummary)
-      .catch(() => undefined)
-      .finally(() => setRelayCfgLoaded(true));
-    void bridge
-      .getNetworkHealth()
-      .then(setNetworkHealthState)
-      .catch(() => undefined);
-  }, [applyRelaySummary]);
-
-  const checkForUpdates = useCallback(async (silent = false) => {
-    if (!isTauri()) {
-      if (!silent) {
-        setUpdateError(tRef.current("updateDesktopOnlyError"));
-      }
-      return;
-    }
-    if (updateCheckInFlightRef.current || updateInstallingRef.current) {
-      return;
-    }
-    if (updateRetryTimerRef.current !== null) {
-      window.clearTimeout(updateRetryTimerRef.current);
-      updateRetryTimerRef.current = null;
-    }
-    updateCheckInFlightRef.current = true;
-    lastUpdateAttemptAtRef.current = Date.now();
-    setCheckingUpdate(true);
-    if (!silent) setUpdateError(null);
-    try {
-      const update = await bridge.checkAppUpdate();
-      setAvailableUpdate(update);
-      const now = Date.now();
-      lastUpdateSuccessAtRef.current = now;
-      updateCheckFailuresRef.current = 0;
-      setLastUpdateCheckAt(now);
-      if (!silent) setUpdateError(null);
-    } catch (err) {
-      updateCheckFailuresRef.current += 1;
-      if (!silent) setUpdateError(String(err));
-      const retryDelayMs = computeUpdateRetryDelayMs(updateCheckFailuresRef.current);
-      if (retryDelayMs !== null && !updateInstallingRef.current) {
-        updateRetryTimerRef.current = window.setTimeout(() => {
-          updateRetryTimerRef.current = null;
-          void checkForUpdates(true);
-        }, retryDelayMs);
-      }
-    } finally {
-      updateCheckInFlightRef.current = false;
-      setCheckingUpdate(false);
-    }
-  }, []);
-
-  const handleStartAppUpdateInstall = useCallback(async () => {
-    if (!availableUpdate || updateInstallingRef.current) return;
-    updateInstallingRef.current = true;
-    setUpdateInstalling(true);
-    setUpdateInstallError(null);
-    let downloaded = 0;
-    let total: number | null = null;
-    setUpdateInstallProgress({
-      downloadedBytes: 0,
-      totalBytes: null,
-      stageText: tRef.current("updateDownloading"),
-      percent: null,
-    });
-    let unlisten: UnlistenFn | null = null;
-    try {
-      if (isTauri()) {
-        unlisten = await listen<{ event: string; total?: number | null; chunk?: number }>(
-          "core://update-progress",
-          (ev) => {
-            const p = ev.payload;
-            if (p.event === "started") {
-              total = p.total ?? null;
-              setUpdateInstallProgress({
-                downloadedBytes: downloaded,
-                totalBytes: total,
-                stageText: tRef.current("updateDownloadingPkg"),
-                percent: total && total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : null,
-              });
-            } else if (p.event === "progress" && p.chunk) {
-              downloaded += p.chunk;
-              setUpdateInstallProgress({
-                downloadedBytes: downloaded,
-                totalBytes: total,
-                stageText: tRef.current("updateDownloadingPkg"),
-                percent: total && total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : null,
-              });
-            } else if (p.event === "finished") {
-              setUpdateInstallProgress({
-                downloadedBytes: downloaded,
-                totalBytes: total,
-                stageText: tRef.current("updateFinishingRestart"),
-                percent: 100,
-              });
-            }
-          },
-        );
-      }
-      savePendingWhatsNew(availableUpdate);
-      await bridge.installAppUpdate();
-      await relaunch();
-    } catch (err) {
-      clearPendingWhatsNew();
-      setUpdateInstallError(String(err));
-      updateInstallingRef.current = false;
-      setUpdateInstalling(false);
-    } finally {
-      unlisten?.();
-    }
-  }, [availableUpdate]);
-
-  useEffect(() => {
-    if (!isTauri() || isPopoutMode) return;
-    let cancelled = false;
-    void getVersion()
-      .then(async (ver) => {
-        if (cancelled) return;
-        setAppVersion(ver);
-        const launchCheck = checkWhatsNewOnLaunch(ver);
-        if (launchCheck.kind === "pending") {
-          setWhatsNewEntry(launchCheck.record);
-        } else if (launchCheck.kind === "manual_upgrade") {
-          try {
-            const raw = await bridge.getAppChangelog();
-            if (cancelled) return;
-            const resolved = resolveManualUpgradeWhatsNew(ver, raw);
-            if (resolved) {
-              setWhatsNewEntry(resolved);
-            }
-          } catch {
-            if (!cancelled) {
-              markWhatsNewSeen(ver);
-            }
-          }
-        }
-      })
-      .catch(() => undefined);
-    const initialTimer = window.setTimeout(() => {
-      void checkForUpdates(true);
-    }, UPDATE_INITIAL_CHECK_DELAY_MS);
-    const periodicTimer = window.setInterval(() => {
-      if (
-        shouldRunBackgroundUpdateCheck({
-          nowMs: Date.now(),
-          lastSuccessAtMs: lastUpdateSuccessAtRef.current,
-          lastAttemptAtMs: lastUpdateAttemptAtRef.current,
-          inFlight: updateCheckInFlightRef.current,
-          installing: updateInstallingRef.current,
-          minStaleMs: UPDATE_PERIODIC_INTERVAL_MS,
-          minAttemptGapMs: UPDATE_ONLINE_MIN_GAP_MS,
-        })
-      ) {
-        void checkForUpdates(true);
-      }
-    }, UPDATE_PERIODIC_INTERVAL_MS);
-    const triggerResumeCheck = () => {
-      if (document.visibilityState !== "visible") return;
-      if (
-        shouldRunBackgroundUpdateCheck({
-          nowMs: Date.now(),
-          lastSuccessAtMs: lastUpdateSuccessAtRef.current,
-          lastAttemptAtMs: lastUpdateAttemptAtRef.current,
-          inFlight: updateCheckInFlightRef.current,
-          installing: updateInstallingRef.current,
-          minStaleMs: UPDATE_FOCUS_STALE_MS,
-          minAttemptGapMs: UPDATE_ONLINE_MIN_GAP_MS,
-        })
-      ) {
-        void checkForUpdates(true);
-      }
-    };
-    const triggerOnlineCheck = () => {
-      if (
-        shouldRunBackgroundUpdateCheck({
-          nowMs: Date.now(),
-          lastSuccessAtMs: lastUpdateSuccessAtRef.current,
-          lastAttemptAtMs: lastUpdateAttemptAtRef.current,
-          inFlight: updateCheckInFlightRef.current,
-          installing: updateInstallingRef.current,
-          minStaleMs: UPDATE_ONLINE_MIN_GAP_MS,
-          minAttemptGapMs: UPDATE_ONLINE_MIN_GAP_MS,
-        })
-      ) {
-        void checkForUpdates(true);
-      }
-    };
-    window.addEventListener("focus", triggerResumeCheck);
-    document.addEventListener("visibilitychange", triggerResumeCheck);
-    window.addEventListener("online", triggerOnlineCheck);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(initialTimer);
-      window.clearInterval(periodicTimer);
-      if (updateRetryTimerRef.current !== null) {
-        window.clearTimeout(updateRetryTimerRef.current);
-        updateRetryTimerRef.current = null;
-      }
-      window.removeEventListener("focus", triggerResumeCheck);
-      document.removeEventListener("visibilitychange", triggerResumeCheck);
-      window.removeEventListener("online", triggerOnlineCheck);
-    };
-  }, [checkForUpdates, isPopoutMode]);
-
-  const availableUpdateVersion = useMemo(
-    () => normalizeUpdateVersion(availableUpdate?.version),
-    [availableUpdate],
-  );
-  const availableUpdateTag = useMemo(
-    () => formatUpdateVersionTag(availableUpdateVersion),
-    [availableUpdateVersion],
-  );
-  const showUpdateBanner = useMemo(
-    () => isUpdateBannerVisible(availableUpdate, dismissedUpdateVersion),
-    [availableUpdate, dismissedUpdateVersion],
-  );
-  const handleDismissUpdateBanner = useCallback(() => {
-    if (!availableUpdate) return;
-    const saved = saveDismissedUpdateVersion(availableUpdate.version);
-    setDismissedUpdateVersion(saved);
-  }, [availableUpdate]);
-
-  const activeBuzzUntil = selectedId ? buzzCooldownUntil[selectedId] ?? 0 : 0;
-  const activeBuzzUntilRef = useRef(activeBuzzUntil);
-  activeBuzzUntilRef.current = activeBuzzUntil;
-  const buzzCooldownSec = computeBuzzCooldownSec(activeBuzzUntil, buzzNow);
-
-  useEffect(() => {
-    if (activeBuzzUntil <= 0) return;
-    const syncNow = () => {
-      const now = Date.now();
-      setBuzzNow(now);
-      if (now >= activeBuzzUntil) {
-        setBuzzCooldownUntil((prev) => pruneExpiredBuzzCooldowns(prev, now));
-        return true;
-      }
-      return false;
-    };
-    if (syncNow()) return;
-
-    const remainingMs = Math.max(0, activeBuzzUntil - Date.now());
-    const intervalId = window.setInterval(() => {
-      if (syncNow()) {
-        window.clearInterval(intervalId);
-      }
-    }, 250);
-    const exactExpiryId = window.setTimeout(() => {
-      window.clearInterval(intervalId);
-      syncNow();
-    }, remainingMs + 25);
-    const onResume = () => {
-      if (syncNow()) {
-        window.clearInterval(intervalId);
-      }
-    };
-    window.addEventListener("focus", onResume);
-    document.addEventListener("visibilitychange", onResume);
-    return () => {
-      window.clearInterval(intervalId);
-      window.clearTimeout(exactExpiryId);
-      window.removeEventListener("focus", onResume);
-      document.removeEventListener("visibilitychange", onResume);
-    };
-  }, [selectedId, activeBuzzUntil]);
-
-  useEffect(() => {
-    saveTezaPresenceShareEnabled(shareTezaPresence);
-    if (isTauri()) {
-      void bridge.setTezaPresenceSharing(shareTezaPresence).catch(() => undefined);
-    }
-  }, [shareTezaPresence]);
-
-  const applyLanPeersList = useCallback((list: readonly LanTezaPeerDto[]) => {
-    const ownUid = myProfileRef.current?.uid?.trim() || "";
-    const nextLan: Record<string, LanTezaPeerDto> = {};
-    for (const peer of list) {
-      const uid = (peer.uid || "").trim();
-      if (!uid || uid === ownUid) continue;
-      nextLan[uid] = peer;
-    }
-    setLanTezaPeersByUid(nextLan);
-    if (ownUid && list.length > 0) {
-      const merged = mergeLanPeersIntoPassive(list, ownUid, passiveTezaPeersRef.current);
-      if (merged.changed) {
-        passiveTezaPeersRef.current = merged.peers;
-        setPassiveTezaPeersByUid(merged.peers);
-        saveKnownTezaPeers(ownUid, merged.peers);
-      }
-    }
-  }, []);
-
-  const observeIncomingTezaMessages = useCallback((batch: readonly MessageDto[]) => {
-    const ownUid = myProfileRef.current?.uid?.trim() || "";
-    if (!ownUid || batch.length === 0) return;
-    const res = observeMessagesForTezaPeers(
-      batch,
-      ownUid,
-      passiveTezaPeersRef.current,
-      cliWatermarkTrackerRef.current,
-    );
-    if (res.changed) {
-      passiveTezaPeersRef.current = res.peers;
-      setPassiveTezaPeersByUid(res.peers);
-      saveKnownTezaPeers(ownUid, res.peers);
-    }
-  }, []);
-
-  const myAccountUid = myProfile?.uid?.trim() || "";
-  useEffect(() => {
-    cliWatermarkTrackerRef.current.clear();
-    if (!myAccountUid) {
-      passiveTezaPeersRef.current = {};
-      setPassiveTezaPeersByUid({});
-      return;
-    }
-    const loaded = loadKnownTezaPeers(myAccountUid);
-    passiveTezaPeersRef.current = loaded;
-    setPassiveTezaPeersByUid(loaded);
-    if (isTauri()) {
-      void bridge
-        .getLanTezaPeers()
-        .then((peers) => applyLanPeersList(peers))
-        .catch(() => undefined);
-    }
-  }, [myAccountUid, applyLanPeersList]);
-
-  useEffect(() => {
-    if (messages.length === 0) return;
-    observeIncomingTezaMessages(messages);
-  }, [messages, observeIncomingTezaMessages]);
-
-  const getTezaPeerStatus = useCallback(
-    (uid?: string | null) =>
-      resolveTezaPeerStatus(uid, lanTezaPeersByUid, passiveTezaPeersByUid),
-    [lanTezaPeersByUid, passiveTezaPeersByUid],
-  );
-
-  const handleToggleShareTezaPresence = useCallback((enabled: boolean) => {
-    setShareTezaPresence(enabled);
-  }, []);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isImeComposingEvent(e)) return;
-      const keyLower = e.key.toLowerCase();
-      const isCodeOrKey = (code: string, key: string) => e.code === code || keyLower === key;
-      const isHideScreenshotShortcut = matchesCaptureHotkeyEvent(
-        e,
-        captureHotkeysRef.current.hide_hotkey,
-      );
-      const isIncludeScreenshotShortcut = matchesCaptureHotkeyEvent(
-        e,
-        captureHotkeysRef.current.include_hotkey,
-      );
-      if (isHideScreenshotShortcut || isIncludeScreenshotShortcut) {
-        e.preventDefault();
-        const registered = isHideScreenshotShortcut
-          ? captureHotkeysRef.current.hide_registered
-          : captureHotkeysRef.current.include_registered;
-        if (!registered && !e.repeat && !capturingScreenRef.current && !screenshotEditorRef.current) {
-          handleCaptureScreenRef.current({ hideWindow: isHideScreenshotShortcut });
-        }
-        return;
-      }
-      if (isLockedRef.current) return;
-      if (e.key === "F1" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (!authedRef.current || isPopoutMode) return;
-        e.preventDefault();
-        setActiveTour(null);
-        setFeatureGuideOpen((v) => !v);
-        return;
-      }
-      if (
-        (e.ctrlKey || e.metaKey) &&
-        !e.shiftKey &&
-        !e.altKey &&
-        (e.key === "," || e.code === "Comma")
-      ) {
-        if (!authedRef.current || isPopoutMode || hasBlockingOverlayRef.current) return;
-        e.preventDefault();
-        setFocusRelaySettings(false);
-        setFocusPasscodeSettings(false);
-        setSettingsOpen(true);
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && isCodeOrKey("KeyL", "l")) {
-        e.preventDefault();
-        if (passcodeEnabledRef.current) {
-          setIsLocked(true);
-        } else if (!hasBlockingOverlayRef.current) {
-          setFocusRelaySettings(false);
-          setSettingsInitialTab("security");
-          setFocusPasscodeSettings(true);
-          setSettingsOpen(true);
-        }
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && isCodeOrKey("KeyK", "k")) {
-        if (hasBlockingOverlayRef.current && !quickSearchOpenRef.current) return;
-        e.preventDefault();
-        if (quickSearchOpenRef.current) {
-          setQuickSearchOpen(false);
-          return;
-        }
-        const canFocusSidebarSearch =
-          !isPopoutMode &&
-          layoutModeRef.current !== "compact" &&
-          !hasActiveWebAppRef.current &&
-          !webAppHubOpenRef.current &&
-          !contactsOpenRef.current;
-        if (canFocusSidebarSearch) {
-          if (layoutModeRef.current === "single") {
-            setMobilePane("list");
-          }
-          window.requestAnimationFrame(() => {
-            const input = sidebarSearchInputRef.current;
-            if (input) {
-              input.focus();
-              input.select();
-            } else {
-              setQuickSearchOpen(true);
-            }
-          });
-        } else {
-          setQuickSearchOpen((v) => !v);
-        }
-      } else if ((e.ctrlKey || e.metaKey) && isCodeOrKey("KeyF", "f")) {
-        if (hasBlockingOverlayRef.current) return;
-        if (
-          selectedIdRef.current &&
-          !activeThreadRootIdRef.current &&
-          !hasActiveWebAppRef.current &&
-          !webAppHubOpenRef.current &&
-          !aiChatOpenRef.current
-        ) {
-          e.preventDefault();
-          setInChatSearchOpen(true);
-          setTimeout(() => inChatSearchInputRef.current?.focus(), 20);
-        }
-      } else if (
-        (e.ctrlKey || e.metaKey) &&
-        !e.shiftKey &&
-        !e.altKey &&
-        e.key >= "1" &&
-        e.key <= "9"
-      ) {
-        if (hasBlockingOverlayRef.current) return;
-        const railIds: string[] = [
-          ...FOLDERS.filter(
-            (item) => item.id === "priority" || !hiddenBuiltInFoldersRef.current.includes(item.id),
-          ).map((item) => item.id),
-          ...customFoldersRef.current.map((cf) => `custom:${cf.id}`),
-        ];
-        const targetFolder = railIds[Number(e.key) - 1];
-        if (targetFolder) {
-          e.preventDefault();
-          leaveWebApps();
-          setContactsOpen(false);
-          setFolder(targetFolder);
-        }
-      } else if (
-        e.altKey &&
-        !e.ctrlKey &&
-        !e.metaKey &&
-        (e.key === "ArrowUp" || e.key === "ArrowDown")
-      ) {
-        if (hasBlockingOverlayRef.current || aiChatOpenRef.current || contactsOpenRef.current) return;
-        const delta: 1 | -1 = e.key === "ArrowDown" ? 1 : -1;
-        if (e.shiftKey) {
-          if (!authedRef.current) return;
-          const nextUnreadId =
-            findNextUnreadThreadId(visibleThreadsRef.current, selectedIdRef.current, delta) ??
-            findNextUnreadThreadId(threadsRef.current, selectedIdRef.current, delta);
-          if (nextUnreadId) {
-            e.preventDefault();
-            openThreadByIdRef.current(nextUnreadId);
-          }
-          return;
-        }
-        const list = visibleThreadsRef.current;
-        if (list.length === 0) return;
-        e.preventDefault();
-        const curIdx = list.findIndex((t) => t.id === selectedIdRef.current);
-        const nextIdx =
-          curIdx < 0 ? 0 : (curIdx + delta + list.length) % list.length;
-        setSelectedId(list[nextIdx].id);
-      } else if (e.key === "Escape") {
-        if (e.defaultPrevented) return;
-        const esc = progressiveEscStateRef.current;
-        if (esc.hasOverlay) {
-          return;
-        }
-        if (document.querySelector("[data-teza-floating-popup]")) {
-          return;
-        }
-        if (esc.hasMenu) {
-          e.preventDefault();
-          setThreadMenu(null);
-          setFolderMenu(null);
-          setCategoryDropdownOpen(false);
-          setDrawerMuteOpen(false);
-          setPinnedListOpen(false);
-          setDrawerContextMenu(null);
-        } else if (esc.inChatSearch) {
-          e.preventDefault();
-          setInChatSearchOpen(false);
-          setInChatSearchQuery("");
-        } else if (esc.hasDrawerStack) {
-          e.preventDefault();
-          setDrawerStack((prev) => popDrawerFrame(prev));
-        } else if (esc.hasCompactDrawer) {
-          e.preventDefault();
-          setDrawerOpen(false);
-        } else if (esc.hasThreadPanel) {
-          e.preventDefault();
-          setActiveThreadRootId(null);
-        } else if (esc.hasReply) {
-          e.preventDefault();
-          setReplyTo(null);
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [leaveWebApps]);
-
-  const isInActiveCall = callState.phase !== "idle";
-  isInActiveCallRef.current = isInActiveCall;
-  useEffect(() => {
-    ttsPlayer.setInActiveCall(isInActiveCall);
-  }, [isInActiveCall]);
-
-  useEffect(() => {
-    if (isPopoutMode) return;
-    let alive = true;
-    void bridge
-      .ttsGetConfig()
-      .then((cfg) => {
-        if (!alive) return;
-        ttsConfigRef.current = cfg;
-        ttsPlayer.setCachedConfig(cfg);
-      })
-      .catch(() => undefined);
-    let unlistenAiSpeak: (() => void) | null = null;
-    void bridge
-      .onTtsAiSpeak((payload) => {
-        if (!alive || isLockedRef.current) return;
-        const clean = sanitizeTextForSpeech(payload.text || "", 1200, uiLangRef.current);
-        if (!clean) return;
-        ttsPlayer.enqueue({
-          text: clean,
-          label: "Teza AI",
-          voice: payload.voice || undefined,
-          speed: payload.speed ?? undefined,
-          priority: "high",
-        });
-      })
-      .then((fn) => {
-        if (!alive) fn();
-        else unlistenAiSpeak = fn;
-      });
-    return () => {
-      alive = false;
-      unlistenAiSpeak?.();
-    };
-  }, [isPopoutMode]);
-  useEffect(() => {
-    if (
-      isPopoutMode ||
-      !authed ||
-      !passcodeCfg.enabled ||
-      passcodeCfg.autoLockMinutes <= 0 ||
-      isLocked ||
-      isInActiveCall
-    ) {
-      return;
-    }
-    lastActivityAtRef.current = Date.now();
-    const markActivity = () => {
-      lastActivityAtRef.current = Date.now();
-    };
-    const events: (keyof WindowEventMap)[] = [
-      "mousemove",
-      "mousedown",
-      "pointermove",
-      "pointerdown",
-      "keydown",
-      "wheel",
-      "touchstart",
-      "focus",
-    ];
-    for (const evName of events) {
-      window.addEventListener(evName, markActivity, { passive: true });
-    }
-    const thresholdMs = passcodeCfg.autoLockMinutes * 60_000;
-    const timer = window.setInterval(() => {
-      if (hasActiveWebAppRef.current && document.visibilityState === "visible") {
-        if (isTauri()) {
-          void getCurrentWindow()
-            .isFocused()
-            .then((focused) => {
-              if (focused) {
-                lastActivityAtRef.current = Date.now();
-              } else if (Date.now() - lastActivityAtRef.current >= thresholdMs) {
-                setIsLocked(true);
-              }
-            })
-            .catch(() => {
-              if (document.hasFocus()) {
-                lastActivityAtRef.current = Date.now();
-              } else if (Date.now() - lastActivityAtRef.current >= thresholdMs) {
-                setIsLocked(true);
-              }
-            });
-          return;
-        }
-        if (document.hasFocus()) {
-          lastActivityAtRef.current = Date.now();
-          return;
-        }
-      }
-      if (Date.now() - lastActivityAtRef.current >= thresholdMs) {
-        setIsLocked(true);
-      }
-    }, 15_000);
-    return () => {
-      for (const evName of events) {
-        window.removeEventListener(evName, markActivity);
-      }
-      window.clearInterval(timer);
-    };
-  }, [authed, passcodeCfg.enabled, passcodeCfg.autoLockMinutes, isLocked, isInActiveCall]);
-
-  useEffect(() => {
-    if (!selectMode || forwardMessages.length > 0) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || hasBlockingOverlayRef.current) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setSelectMode(false);
-        setSelectedMsgIds(new Set());
-        lastSelectAnchorMsgIdRef.current = null;
-        return;
-      }
-      if (
-        (e.ctrlKey || e.metaKey) &&
-        !e.altKey &&
-        !e.shiftKey &&
-        e.key.toLowerCase() === "c"
-      ) {
-        const active = document.activeElement as HTMLElement | null;
-        if (
-          active &&
-          (active.tagName === "INPUT" ||
-            active.tagName === "TEXTAREA" ||
-            active.isContentEditable)
-        ) {
-          return;
-        }
-        const nativeSelection = window.getSelection()?.toString() ?? "";
-        if (nativeSelection.length > 0) return;
-        e.preventDefault();
-        handleCopySelectedMessagesRef.current();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectMode, forwardMessages.length]);
-
-  useEffect(() => {
-    setThreadRenderLimit(
-      computeThreadRenderLimitForTarget(
-        visibleThreadsRef.current,
-        pendingSidebarScrollIdRef.current ?? selectedIdRef.current,
-        100,
-      ),
-    );
-  }, [folder, filterText]);
-
-  const dismissToastError = useCallback(() => {
-    if (toastErrorTimerRef.current !== null) {
-      window.clearTimeout(toastErrorTimerRef.current);
-      toastErrorTimerRef.current = null;
-    }
-    setToastError(null);
-  }, []);
-
-  const addPendingAttachments = useCallback(
-    (incoming: PendingAttachment[]): boolean => {
-      const res = appendStagedAttachments(
-        pendingAttachmentsRef.current,
-        incoming,
-        MAX_STAGED_ATTACHMENTS,
-      );
-      for (const url of res.rejectedUrls) {
-        URL.revokeObjectURL(url);
-      }
-      if (res.overflowCount > 0) {
-        showError(tRef.current("composerAttachmentsMaxLimit", { max: MAX_STAGED_ATTACHMENTS }));
-      }
-      if (res.next !== pendingAttachmentsRef.current) {
-        pendingAttachmentsRef.current = res.next;
-        setPendingAttachments(res.next);
-      }
-      return res.addedCount > 0;
-    },
-    [showError],
-  );
-
-  const dismissScheduleAlert = useCallback(() => {
-    if (scheduleAlertTimerRef.current !== null) {
-      window.clearTimeout(scheduleAlertTimerRef.current);
-      scheduleAlertTimerRef.current = null;
-    }
-    setScheduleAlertNotice(null);
-  }, []);
-
-  const showScheduleAlert = useCallback((text: string, tone: "warn" | "error" = "warn") => {
-    setScheduleAlertNotice({ text, tone });
-    if (scheduleAlertTimerRef.current !== null) {
-      window.clearTimeout(scheduleAlertTimerRef.current);
-    }
-    scheduleAlertTimerRef.current = window.setTimeout(() => {
-      scheduleAlertTimerRef.current = null;
-      setScheduleAlertNotice(null);
-    }, 9000);
-  }, []);
-
-  const dismissCallNotice = useCallback(() => {
-    if (callNoticeTimerRef.current !== null) {
-      window.clearTimeout(callNoticeTimerRef.current);
-      callNoticeTimerRef.current = null;
-    }
-    setCallNotice(null);
-  }, []);
-
-  const showCallNotice = useCallback((text: string, tone: "info" | "warn" | "error" = "info") => {
-    setCallNotice({ text, tone });
-    if (callNoticeTimerRef.current !== null) {
-      window.clearTimeout(callNoticeTimerRef.current);
-    }
-    callNoticeTimerRef.current = window.setTimeout(() => {
-      callNoticeTimerRef.current = null;
-      setCallNotice(null);
-    }, 4500);
-  }, []);
-
-  const dismissSocialNotice = useCallback(() => {
-    if (socialNoticeTimerRef.current !== null) {
-      window.clearTimeout(socialNoticeTimerRef.current);
-      socialNoticeTimerRef.current = null;
-    }
-    setSocialNotice(null);
-  }, []);
-
-  const showSocialNotice = useCallback(
-    (
-      text: string,
-      tone: "info" | "success" | "warn" | "error" = "info",
-      action?: { label: string; onClick: () => void },
-    ) => {
-      setSocialNotice({ text, tone, action });
-      if (socialNoticeTimerRef.current !== null) {
-        window.clearTimeout(socialNoticeTimerRef.current);
-      }
-      socialNoticeTimerRef.current = window.setTimeout(() => {
-        socialNoticeTimerRef.current = null;
-        setSocialNotice(null);
-      }, action ? 6000 : 4500);
-    },
-    [],
-  );
-
-  const dismissBuzzToast = useCallback(() => {
-    if (buzzToastTimerRef.current !== null) {
-      window.clearTimeout(buzzToastTimerRef.current);
-      buzzToastTimerRef.current = null;
-    }
-    setBuzzToastHovered(false);
-    setBuzzToast(null);
-  }, []);
-
-  const clearInAppToastTimers = useCallback(() => {
-    if (inAppToastFlushTimerRef.current !== null) {
-      window.clearTimeout(inAppToastFlushTimerRef.current);
-      inAppToastFlushTimerRef.current = null;
-    }
-    if (inAppToastTickTimerRef.current !== null) {
-      window.clearTimeout(inAppToastTickTimerRef.current);
-      inAppToastTickTimerRef.current = null;
-    }
-    if (inAppToastHoverGuardRef.current !== null) {
-      window.clearTimeout(inAppToastHoverGuardRef.current);
-      inAppToastHoverGuardRef.current = null;
-    }
-  }, []);
-
-  const scheduleInAppToastTick = useCallback((items: readonly NotifyStackItem[]) => {
-    if (inAppToastTickTimerRef.current !== null) {
-      window.clearTimeout(inAppToastTickTimerRef.current);
-      inAppToastTickTimerRef.current = null;
-    }
-    const delay = nextNotifyTickDelayMs(items, Date.now(), inAppToastHoveredRef.current);
-    if (delay === null) return;
-    inAppToastTickTimerRef.current = window.setTimeout(() => {
-      inAppToastTickTimerRef.current = null;
-      const now = Date.now();
-      const { next, changed } = tickNotifyStack(
-        inAppToastsRef.current,
-        now,
-        inAppToastHoveredRef.current,
-      );
-      if (changed) {
-        inAppToastsRef.current = next;
-        setInAppNotifyToasts(next);
-      }
-      scheduleInAppToastTick(next);
-    }, delay);
-  }, []);
-
-  const clearAllInAppNotifyToasts = useCallback(() => {
-    inAppToastPendingRef.current = [];
-    clearInAppToastTimers();
-    inAppToastHoveredRef.current = false;
-    setInAppToastHovered(false);
-    if (inAppToastsRef.current.length > 0) {
-      inAppToastsRef.current = [];
-      setInAppNotifyToasts([]);
-    }
-  }, [clearInAppToastTimers]);
-
-  const enqueueInAppNotifyToast = useCallback(
-    (payload: NotifyToastPayload) => {
-      if (isLockedRef.current) return;
-      inAppToastPendingRef.current.push(payload);
-      if (inAppToastFlushTimerRef.current !== null) return;
-      inAppToastFlushTimerRef.current = window.setTimeout(() => {
-        inAppToastFlushTimerRef.current = null;
-        const batch = inAppToastPendingRef.current;
-        inAppToastPendingRef.current = [];
-        if (batch.length === 0 || isLockedRef.current) return;
-        const limit = computeEffectiveInAppMaxVisible(
-          notifyPrefsRef.current.maxVisible,
-          typeof window !== "undefined" ? window.innerHeight : 760,
-        );
-        const next = mergeNotifyStack(inAppToastsRef.current, batch, Date.now(), limit);
-        inAppToastsRef.current = next;
-        setInAppNotifyToasts(next);
-        scheduleInAppToastTick(next);
-      }, NOTIFY_FLUSH_MS);
-    },
-    [scheduleInAppToastTick],
-  );
-
-  const dismissInAppNotifyToast = useCallback(
-    (idOrKey: string) => {
-      const next = markNotifyItemLeaving(inAppToastsRef.current, idOrKey, Date.now());
-      if (next !== inAppToastsRef.current) {
-        inAppToastsRef.current = next;
-        setInAppNotifyToasts(next);
-      }
-      scheduleInAppToastTick(next);
-    },
-    [scheduleInAppToastTick],
-  );
-
-  const dismissInAppNotifyThread = useCallback(
-    (threadId: string) => {
-      const tid = threadId.trim();
-      if (!tid) return;
-      if (inAppToastPendingRef.current.length > 0) {
-        inAppToastPendingRef.current = inAppToastPendingRef.current.filter(
-          (item) => item.thread_id !== tid,
-        );
-      }
-      const next = removeNotifyThreadImmediate(inAppToastsRef.current, tid);
-      if (next !== inAppToastsRef.current) {
-        inAppToastsRef.current = next;
-        setInAppNotifyToasts(next);
-        scheduleInAppToastTick(next);
-      }
-    },
-    [scheduleInAppToastTick],
-  );
-
-  const handleInAppNotifyHoverChange = useCallback(
-    (nextHovered: boolean) => {
-      if (inAppToastHoverGuardRef.current !== null) {
-        window.clearTimeout(inAppToastHoverGuardRef.current);
-        inAppToastHoverGuardRef.current = null;
-      }
-      if (nextHovered) {
-        inAppToastHoverGuardRef.current = window.setTimeout(() => {
-          inAppToastHoverGuardRef.current = null;
-          handleInAppNotifyHoverChange(false);
-        }, NOTIFY_HOVER_MAX_MS);
-      }
-      if (inAppToastHoveredRef.current === nextHovered) return;
-      inAppToastHoveredRef.current = nextHovered;
-      setInAppToastHovered(nextHovered);
-      if (!nextHovered) {
-        const extended = extendNotifyStackAfterHover(inAppToastsRef.current, Date.now());
-        if (extended !== inAppToastsRef.current) {
-          inAppToastsRef.current = extended;
-          setInAppNotifyToasts(extended);
-        }
-        scheduleInAppToastTick(extended);
-      } else {
-        scheduleInAppToastTick(inAppToastsRef.current);
-      }
-    },
-    [scheduleInAppToastTick],
-  );
-
-  const ensureRemoteVideoRenderer = useCallback(() => {
-    if (!remoteVideoRendererRef.current) {
-      remoteVideoRendererRef.current = new RemoteH264Renderer({
-        onFirstFrame: () => {
-          setHasRemoteVideoFrame(true);
-        },
-        onDimensions: (width, height) => {
-          setRemoteVideoDims((prev) =>
-            prev && prev.width === width && prev.height === height ? prev : { width, height },
-          );
-        },
-        onKeyframeNeeded: () => {
-          const cur = activeCallRef.current;
-          if (
-            !cur ||
-            cur.call_type !== "DirectVideo" ||
-            cur.phase !== "connected" ||
-            !cur.peer_cam_enabled
-          ) {
-            return;
-          }
-          const now = Date.now();
-          if (now - lastPliRequestAtRef.current < 800) {
-            return;
-          }
-          lastPliRequestAtRef.current = now;
-          void bridge.callRequestVideoKeyframe(cur.call_id).catch(() => undefined);
-        },
-        onError: (err) => {
-          console.debug("[video-ui] remote renderer:", err);
-        },
-      });
-      if (remoteCanvasRef.current) {
-        remoteVideoRendererRef.current.attachCanvas(remoteCanvasRef.current);
-      }
-    }
-    return remoteVideoRendererRef.current;
-  }, []);
-
-  const handleRemoteCanvasChange = useCallback(
-    (canvas: HTMLCanvasElement | null) => {
-      remoteCanvasRef.current = canvas;
-      if (canvas) {
-        ensureRemoteVideoRenderer().attachCanvas(canvas);
-      } else {
-        remoteVideoRendererRef.current?.attachCanvas(null);
-      }
-    },
-    [ensureRemoteVideoRenderer],
-  );
-
-  const stopLocalCameraEncoder = useCallback((destroy = false) => {
-    cameraStartSeqRef.current += 1;
-    encoderRunningCallIdRef.current = null;
-    encoderRunningDeviceIdRef.current = null;
-    const enc = localCameraEncoderRef.current;
-    if (enc) {
-      if (destroy) {
-        enc.destroy();
-        localCameraEncoderRef.current = null;
-      } else {
-        enc.stop();
-      }
-    }
-    setLocalVideoStream(null);
-  }, []);
-
-  const exitDocumentPictureInPictureSafely = useCallback(() => {
-    setVideoSystemPipActive(false);
-    if (typeof document !== "undefined" && document.pictureInPictureElement) {
-      void document.exitPictureInPicture().catch(() => undefined);
-    }
-  }, []);
-
-  const recordEndedCallId = useCallback((callId: number | null | undefined) => {
-    if (!callId || callId <= 0) return;
-    const set = endedCallIdsRef.current;
-    set.add(callId);
-    if (set.size > 64) {
-      const first = set.values().next().value;
-      if (typeof first === "number") {
-        set.delete(first);
-      }
-    }
-  }, []);
-
-  const applyCallStateFromInvoke = useCallback((next: CallStateDto) => {
-    if (next.active && endedCallIdsRef.current.has(next.active.call_id)) {
-      return;
-    }
-    setCallState(next);
-  }, []);
-
-  const handleExpandVideoFromCard = useCallback(() => {
-    setVideoOverlayMode((prev) => (prev === "floating" ? "expanded" : "floating"));
-    const renderer = remoteVideoRendererRef.current;
-    if (renderer) {
-      const repainted = renderer.repaintCachedFrame();
-      if (!repainted && !renderer.hasRenderedFrame()) {
-        renderer.requestKeyframe();
-      }
-    }
-  }, []);
-
-  const handleReconnectCallAudio = useCallback(async () => {
-    setCallDevicesLoading(true);
-    try {
-      const next = await bridge.callReconnectAudio();
-      setCallDevices(next);
-    } catch (err) {
-      showError(err);
-    } finally {
-      setCallDevicesLoading(false);
-    }
-  }, [showError]);
-
-  const startLocalCameraForCall = useCallback(
-    async (callId: number, deviceId: string | null) => {
-      const seq = ++cameraStartSeqRef.current;
-      if (localCameraEncoderRef.current) {
-        localCameraEncoderRef.current.destroy();
-        localCameraEncoderRef.current = null;
-      }
-      encoderRunningCallIdRef.current = callId;
-      encoderRunningDeviceIdRef.current = deviceId;
-      setLocalCameraError(null);
-      setLocalCameraStatus("starting");
-
-      const encoder = new LocalCameraEncoder({
-        onEncodedAu: (dataB64, isKeyFrame) => {
-          const cur = activeCallRef.current;
-          if (
-            !cur ||
-            cur.call_id !== callId ||
-            !shouldCaptureLocalVideo(cur, effectiveLockedRef.current)
-          ) {
-            return;
-          }
-          if (
-            (!isKeyFrame && inFlightVideoPushesRef.current >= 2) ||
-            inFlightVideoPushesRef.current >= 4
-          ) {
-            localCameraEncoderRef.current?.requestKeyframe();
-            return;
-          }
-          inFlightVideoPushesRef.current += 1;
-          void bridge
-            .callPushVideoFrame(callId, dataB64)
-            .catch(() => undefined)
-            .finally(() => {
-              inFlightVideoPushesRef.current = Math.max(0, inFlightVideoPushesRef.current - 1);
-            });
-        },
-        onStatusChange: (status, detail) => {
-          if (cameraStartSeqRef.current !== seq) return;
-          setLocalCameraStatus(status);
-          setLocalCameraError(detail ?? null);
-          if (startResolved && (status === "error" || status === "unavailable")) {
-            encoder.destroy();
-            if (localCameraEncoderRef.current === encoder) {
-              localCameraEncoderRef.current = null;
-            }
-            setLocalVideoStream(null);
-            showCallNotice(
-              tRef.current(
-                status === "error"
-                  ? "callVideoCameraErrorNotice"
-                  : "callVideoCameraUnavailableNotice",
-              ),
-              "warn",
-            );
-            const cur = activeCallRef.current;
-            if (
-              cur &&
-              cur.call_type === "DirectVideo" &&
-              cur.call_id === callId &&
-              cur.cam_enabled
-            ) {
-              void bridge
-                .callSetCamera(false)
-                .then(applyCallStateFromInvoke)
-                .catch(() => undefined)
-                .finally(() => {
-                  if (
-                    cameraStartSeqRef.current === seq &&
-                    encoderRunningCallIdRef.current === callId
-                  ) {
-                    encoderRunningCallIdRef.current = null;
-                    encoderRunningDeviceIdRef.current = null;
-                  }
-                });
-            } else if (cameraStartSeqRef.current === seq) {
-              encoderRunningCallIdRef.current = null;
-              encoderRunningDeviceIdRef.current = null;
-            }
-          }
-        },
-        onStreamChange: (stream) => {
-          if (cameraStartSeqRef.current !== seq) {
-            if (stream) {
-              stream.getTracks().forEach((tr) => tr.stop());
-            }
-            return;
-          }
-          setLocalVideoStream(stream);
-        },
-      });
-      localCameraEncoderRef.current = encoder;
-
-      let startResolved = false;
-      let status = await encoder.start(deviceId);
-      if (cameraStartSeqRef.current !== seq) {
-        encoder.destroy();
-        if (localCameraEncoderRef.current === encoder) {
-          localCameraEncoderRef.current = null;
-        }
-        return status;
-      }
-
-      if (deviceId && (status === "error" || status === "unavailable")) {
-        localStorage.removeItem("teza.callCameraId");
-        setSelectedCameraId(null);
-        encoderRunningDeviceIdRef.current = null;
-        status = await encoder.start(null);
-        if (cameraStartSeqRef.current !== seq) {
-          encoder.destroy();
-          if (localCameraEncoderRef.current === encoder) {
-            localCameraEncoderRef.current = null;
-          }
-          return status;
-        }
-      }
-      startResolved = true;
-
-      void listBrowserCameras()
-        .then(setCameraDevices)
-        .catch(() => undefined);
-
-      if (isCameraFailureStatus(status)) {
-        encoder.destroy();
-        if (localCameraEncoderRef.current === encoder) {
-          localCameraEncoderRef.current = null;
-        }
-        setLocalVideoStream(null);
-        setLocalCameraStatus(status);
-
-        const noticeKey: TranslationKey =
-          status === "denied"
-            ? "callVideoCameraDeniedNotice"
-            : status === "unsupported"
-              ? "callVideoCameraUnsupportedNotice"
-              : status === "error"
-                ? "callVideoCameraErrorNotice"
-                : "callVideoCameraUnavailableNotice";
-        showCallNotice(tRef.current(noticeKey), "warn");
-
-        const cur = activeCallRef.current;
-        if (
-          cur &&
-          cur.call_type === "DirectVideo" &&
-          cur.call_id === callId &&
-          cur.cam_enabled
-        ) {
-          void bridge
-            .callSetCamera(false)
-            .then(applyCallStateFromInvoke)
-            .catch(() => undefined)
-            .finally(() => {
-              if (
-                cameraStartSeqRef.current === seq &&
-                encoderRunningCallIdRef.current === callId
-              ) {
-                encoderRunningCallIdRef.current = null;
-                encoderRunningDeviceIdRef.current = null;
-              }
-            });
-        } else if (cameraStartSeqRef.current === seq) {
-          encoderRunningCallIdRef.current = null;
-          encoderRunningDeviceIdRef.current = null;
-        }
-      }
-      return status;
-    },
-    [applyCallStateFromInvoke, showCallNotice],
-  );
-
-  const handleStartVoiceCall = useCallback(
-    async (partnerId: string, partnerName?: string) => {
-      if (callActionBusy) return;
-      setCallActionBusy(true);
-      setCallNotice(null);
-      try {
-        const next = await bridge.callStartVoice(partnerId, partnerName);
-        applyCallStateFromInvoke(next);
-      } catch (err) {
-        showError(err);
-      } finally {
-        setCallActionBusy(false);
-      }
-    },
-    [applyCallStateFromInvoke, callActionBusy, showError],
-  );
-
-  const handleStartVideoCall = useCallback(
-    async (partnerId: string, partnerName?: string) => {
-      if (callActionBusy) return;
-      setCallActionBusy(true);
-      setCallNotice(null);
-      setVideoOverlayMode("expanded");
-      try {
-        const next = await bridge.callStartVideo(partnerId, partnerName);
-        applyCallStateFromInvoke(next);
-      } catch (err) {
-        showError(err);
-      } finally {
-        setCallActionBusy(false);
-      }
-    },
-    [applyCallStateFromInvoke, callActionBusy, showError],
-  );
-
-  const handleAnswerCall = useCallback(
-    async (callId: number) => {
-      if (callActionBusy) return;
-      setCallActionBusy(true);
-      setVideoOverlayMode("expanded");
-      try {
-        const next = await bridge.callAnswer(callId);
-        applyCallStateFromInvoke(next);
-      } catch (err) {
-        showError(err);
-      } finally {
-        setCallActionBusy(false);
-      }
-    },
-    [applyCallStateFromInvoke, callActionBusy, showError],
-  );
-
-  const handleDeclineCall = useCallback(
-    async (callId: number) => {
-      if (callActionBusy) return;
-      setCallActionBusy(true);
-      recordEndedCallId(callId);
-      exitDocumentPictureInPictureSafely();
-      try {
-        const next = await bridge.callDecline(callId);
-        setCallState(next);
-        if (next.phase === "idle") {
-          setCallTelemetry(null);
-          stopLocalCameraEncoder(true);
-          remoteVideoRendererRef.current?.reset();
-        }
-      } catch (err) {
-        showError(err);
-      } finally {
-        setCallActionBusy(false);
-      }
-    },
-    [
-      callActionBusy,
-      exitDocumentPictureInPictureSafely,
-      recordEndedCallId,
-      showError,
-      stopLocalCameraEncoder,
-    ],
-  );
-
-  const handleHangupCall = useCallback(async () => {
-    if (callHangupBusy) return;
-    setCallHangupBusy(true);
-    const activeId = activeCallRef.current?.call_id ?? null;
-    recordEndedCallId(activeId);
-    exitDocumentPictureInPictureSafely();
-    stopLocalCameraEncoder(true);
-    remoteVideoRendererRef.current?.reset();
-    setCallTelemetry(null);
-    setHasRemoteVideoFrame(false);
-    setRemoteVideoDims(null);
-    setCallState((prev) => ({
-      ...prev,
-      phase: "idle",
-      active: null,
-    }));
-    try {
-      const next = await bridge.callHangup();
-      if (next.phase === "idle" || !next.active || next.active.call_id !== activeId) {
-        setCallState(next);
-      }
-    } catch (err) {
-      showError(err);
-    } finally {
-      setCallHangupBusy(false);
-    }
-  }, [
-    callHangupBusy,
-    exitDocumentPictureInPictureSafely,
-    recordEndedCallId,
-    showError,
-    stopLocalCameraEncoder,
-  ]);
-
-  const handleToggleCallMute = useCallback(
-    async (nextMuted: boolean) => {
-      if (callMuteBusy) return;
-      setCallMuteBusy(true);
-      try {
-        const next = await bridge.callSetMute(nextMuted);
-        applyCallStateFromInvoke(next);
-      } catch (err) {
-        showError(err);
-      } finally {
-        setCallMuteBusy(false);
-      }
-    },
-    [applyCallStateFromInvoke, callMuteBusy, showError],
-  );
-
-  const handleToggleCallRecording = useCallback(async () => {
-    if (callRecordingBusy) return;
-    const isRec = Boolean(callTelemetry?.recording_active ?? callRecordingActive);
-    setCallRecordingBusy(true);
-    try {
-      if (isRec) {
-        const saved = await bridge.callRecordingStop();
-        setCallRecordingActive(false);
-        if (saved) {
-          showCallNotice(
-            `Đã lưu ghi âm cuộc gọi với ${saved.partner_name || "đối phương"} (${formatCallDuration(Math.floor(saved.duration_ms / 1000))})`,
-            "info",
-          );
-        }
-      } else {
-        const st = await bridge.callRecordingStart();
-        setCallRecordingActive(st.active);
-        showCallNotice("Đang ghi âm cuộc gọi (2 kênh WAV)", "info");
-      }
-    } catch (err) {
-      showError(err);
-    } finally {
-      setCallRecordingBusy(false);
-    }
-  }, [callRecordingActive, callRecordingBusy, callTelemetry?.recording_active, showCallNotice, showError]);
-
-  const handleStartCallCaptions = useCallback(
-    async (patch?: CallCaptionUpdateDto) => {
-      if (callCaptionBusy) return;
-      setCallCaptionBusy(true);
-      setCallCaptionError(null);
-      setCallCaptionsPanelOpen(true);
-      const cur = activeCallRef.current;
-      if (cur) {
-        setCallCaptionPartnerName(cur.partner_name || cur.partner_id || "Đối phương");
-        if (callCaptionCallIdRef.current !== cur.call_id) {
-          callCaptionCallIdRef.current = cur.call_id;
-          setCallCaptionLines([]);
-          setCallCaptionPartials({});
-        }
-      }
-      try {
-        const st = await bridge.callCaptionStart(patch);
-        setCallCaptionState(st);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setCallCaptionError(msg);
-      } finally {
-        setCallCaptionBusy(false);
-      }
-    },
-    [callCaptionBusy],
-  );
-
-  const handleToggleCallCaptions = useCallback(async () => {
-    if (callCaptionBusy) return;
-    if (callCaptionState.active) {
-      setCallCaptionBusy(true);
-      try {
-        const st = await bridge.callCaptionStop();
-        setCallCaptionState(st);
-        setCallCaptionPartials({});
-        if (callCaptionLines.length === 0) {
-          setCallCaptionsPanelOpen(false);
-        }
-      } catch (err) {
-        showError(err);
-      } finally {
-        setCallCaptionBusy(false);
-      }
-      return;
-    }
-    await handleStartCallCaptions();
-  }, [
-    callCaptionBusy,
-    callCaptionLines.length,
-    callCaptionState.active,
-    handleStartCallCaptions,
-    showError,
-  ]);
-
-  const handleUpdateCallCaptionConfig = useCallback(
-    async (patch: CallCaptionUpdateDto) => {
-      setCallCaptionBusy(true);
-      setCallCaptionError(null);
-      try {
-        const st = await bridge.callCaptionUpdate(patch);
-        setCallCaptionState(st);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setCallCaptionError(msg);
-      } finally {
-        setCallCaptionBusy(false);
-      }
-    },
-    [],
-  );
-
-  const latestVideoCaptions = useMemo(() => {
-    const partials = Object.values(callCaptionPartials).filter((p) => p.text.trim().length > 0);
-    return [...callCaptionLines.slice(-2), ...partials].slice(-2);
-  }, [callCaptionLines, callCaptionPartials]);
-
-  const handleToggleCallCamera = useCallback(
-    async (nextEnabled: boolean) => {
-      if (callCameraBusy) return;
-      setCallCameraBusy(true);
-      try {
-        const next = await bridge.callSetCamera(nextEnabled);
-        if (!nextEnabled && (!next.active || !next.active.cam_enabled)) {
-          stopLocalCameraEncoder(true);
-          setLocalCameraStatus("off");
-          setLocalCameraError(null);
-        }
-        applyCallStateFromInvoke(next);
-        if (
-          nextEnabled &&
-          next.active &&
-          !endedCallIdsRef.current.has(next.active.call_id) &&
-          shouldPreviewLocalVideo(next.active, effectiveLockedRef.current) &&
-          encoderRunningCallIdRef.current !== next.active.call_id
-        ) {
-          void startLocalCameraForCall(next.active.call_id, selectedCameraIdRef.current);
-        }
-      } catch (err) {
-        showError(err);
-      } finally {
-        setCallCameraBusy(false);
-      }
-    },
-    [
-      applyCallStateFromInvoke,
-      callCameraBusy,
-      showError,
-      startLocalCameraForCall,
-      stopLocalCameraEncoder,
-    ],
-  );
-
-  const snapScrollToBottom = useCallback(() => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    lastProgrammaticScrollAtRef.current = performance.now();
-    const totalH = virtualTimelineRef.current?.snapToBottom(el.clientHeight || 720) ?? 0;
-    el.scrollTop = Math.max(el.scrollHeight, totalH);
-    lastObservedScrollTopRef.current = el.scrollTop;
-    lastObservedScrollHeightRef.current = el.scrollHeight;
-    if (selectedIdRef.current) {
-      savedThreadScrollRef.current.set(selectedIdRef.current, {
-        atBottom: true,
-        distFromBottom: 0,
-      });
-    }
-  }, []);
-
-  const scrollVirtualToMsgId = useCallback(
-    (targetId: string, align: "start" | "center" | "end" = "center"): boolean => {
-      const el = scrollContainerRef.current;
-      if (!el) return false;
-      const targetTop = virtualTimelineRef.current?.scrollToMsgId(
-        targetId,
-        el.clientHeight || 720,
-        align,
-      );
-      if (targetTop === null || targetTop === undefined) return false;
-      stickToBottomRef.current = false;
-      const contentTop = messagesContentRef.current?.offsetTop ?? 0;
-      lastProgrammaticScrollAtRef.current = performance.now();
-      el.scrollTop = contentTop + targetTop;
-      lastObservedScrollTopRef.current = el.scrollTop;
-      lastObservedScrollHeightRef.current = el.scrollHeight;
-      return true;
-    },
-    [],
-  );
-
-  useEffect(() => {
-    return () => {
-      if (toastErrorTimerRef.current !== null) {
-        window.clearTimeout(toastErrorTimerRef.current);
-        toastErrorTimerRef.current = null;
-      }
-      if (callNoticeTimerRef.current !== null) {
-        window.clearTimeout(callNoticeTimerRef.current);
-        callNoticeTimerRef.current = null;
-      }
-      if (socialNoticeTimerRef.current !== null) {
-        window.clearTimeout(socialNoticeTimerRef.current);
-        socialNoticeTimerRef.current = null;
-      }
-      for (const timerId of recentlyLeftTimersRef.current.values()) {
-        window.clearTimeout(timerId);
-      }
-      recentlyLeftTimersRef.current.clear();
-      recentlyLeftGroupIdsRef.current.clear();
-      for (const timerId of pollRefreshTimersRef.current.values()) {
-        window.clearTimeout(timerId);
-      }
-      pollRefreshTimersRef.current.clear();
-      inAppToastPendingRef.current = [];
-      clearInAppToastTimers();
-      if (buzzToastTimerRef.current !== null) {
-        window.clearTimeout(buzzToastTimerRef.current);
-        buzzToastTimerRef.current = null;
-      }
-      if (buzzShakeTimerRef.current !== null) {
-        window.clearTimeout(buzzShakeTimerRef.current);
-        buzzShakeTimerRef.current = null;
-      }
-      if (threadsListTimerRef.current !== null) {
-        window.clearTimeout(threadsListTimerRef.current);
-        threadsListTimerRef.current = null;
-      }
-      if (scheduleAlertTimerRef.current !== null) {
-        window.clearTimeout(scheduleAlertTimerRef.current);
-        scheduleAlertTimerRef.current = null;
-      }
-      sidebarDragCleanupRef.current?.();
-      sidebarDragCleanupRef.current = null;
-      drawerDragCleanupRef.current?.();
-      drawerDragCleanupRef.current = null;
-      if (drawerIdCopiedTimerRef.current !== null) {
-        window.clearTimeout(drawerIdCopiedTimerRef.current);
-        drawerIdCopiedTimerRef.current = null;
-      }
-      localCameraEncoderRef.current?.destroy();
-      localCameraEncoderRef.current = null;
-      remoteVideoRendererRef.current?.destroy();
-      remoteVideoRendererRef.current = null;
-    };
-  }, []);
+});
+  const { handleRecalledDisplayModeChange } = preferenceSync;
+  const draftStorage = useDraftStorage({ environment, account, drafts, popoutThreadId });
+  const { flushDraftsToStorage, loadedDraftsUidRef } = draftStorage;
+  const folderSelection = useFolderSelection({ foldersState, sidebarState });
+  const { prevFolderKeyRef } = folderSelection;
+  const typing = useTyping({ inbox, draftStorage });
+  const { sendTyping, showTyping } = typing;
+  const editDraft = useEditDraft({ drafts, draftStorage });
+  const { setDraftForThread } = editDraft;
+  const relayPreferences = useRelayPreferences({ relayState });
+  const { applyRelaySummary } = relayPreferences;
+  const appUpdates = useAppUpdates({ environment, versionState });
+  const {
+    checkForUpdates, handleStartAppUpdateInstall, availableUpdateVersion, availableUpdateTag,
+    showUpdateBanner, handleDismissUpdateBanner,
+  } = appUpdates;
+  const buzzCooldown = useBuzzCooldown({ inbox, buzz });
+  const { activeBuzzUntilRef, buzzCooldownSec } = buzzCooldown;
+  const tezaPeers = useTezaPeers({ account, inbox, peerState });
+  const {
+    applyLanPeersList, observeIncomingTezaMessages, myAccountUid, getTezaPeerStatus,
+    handleToggleShareTezaPresence,
+  } = tezaPeers;
+  const keyboardShortcuts = useKeyboardShortcuts({
+    environment, account, foldersState, lockState, inbox, sidebarState, replies, details, people,
+    captureState, pins, layoutState, preferences, tourState, assistant, webWindows, messageQuery,
+    relayState, callState: callStateModel, responsiveLayout,
+});
+  usePointerControls({ environment, account, lockState, preferences, webWindows, keyboardShortcuts });
+  const selectionShortcuts = useSelectionShortcuts({ foldersState, inbox, sidebarState, shareDialogs, actionsState, layoutState, viewport });
+  const { handleCopySelectedMessagesRef } = selectionShortcuts;
+  const alerts = useAlerts({ environment, feedback, outbox, scheduleState, buzz, callState: callStateModel });
+  const {
+    dismissToastError, addPendingAttachments, dismissScheduleAlert, showScheduleAlert,
+    dismissCallNotice, showCallNotice, dismissSocialNotice, showSocialNotice, dismissBuzzToast,
+  } = alerts;
+  const toastStack = useToastStack({ lockState, toasts });
+  const {
+    scheduleInAppToastTick, clearAllInAppNotifyToasts, enqueueInAppNotifyToast,
+    dismissInAppNotifyToast, dismissInAppNotifyThread, handleInAppNotifyHoverChange,
+  } = toastStack;
+  const videoPipeline = useVideoPipeline({ environment, feedback, lockState, callState: callStateModel, devices, alerts });
+  const {
+    ensureRemoteVideoRenderer, handleRemoteCanvasChange, stopLocalCameraEncoder,
+    exitDocumentPictureInPictureSafely, recordEndedCallId, handleExpandVideoFromCard,
+    handleReconnectCallAudio, startLocalCameraForCall,
+  } = videoPipeline;
+  const callActions = useCallActions({ feedback, lockState, callState: callStateModel, devices, alerts, videoPipeline });
+  const {
+    handleStartVoiceCall, handleStartVideoCall, handleAnswerCall, handleDeclineCall,
+    handleHangupCall, handleToggleCallMute, handleToggleCallRecording, handleStartCallCaptions,
+    handleToggleCallCaptions, handleUpdateCallCaptionConfig, latestVideoCaptions,
+    handleToggleCallCamera,
+  } = callActions;
+  const scrollControls = useScrollControls({ inbox, viewport });
+  const { snapScrollToBottom, scrollVirtualToMsgId } = scrollControls;
+  useDisposeResources({
+    feedback, inbox, sidebarState, details, membership, scheduleState, actionsState, toasts, buzz,
+    callState: callStateModel, toastStack,
+});
 
   const refreshQr = useCallback(async () => {
     if (qrRefreshingRef.current) return;
@@ -11848,7 +9710,6 @@ export default function App({
       .catch(showError);
   }, [lang, selectedMsgIds, showError, showSocialNotice]);
 
-  const handleCopySelectedMessagesRef = useRef(handleCopySelectedMessages);
   handleCopySelectedMessagesRef.current = handleCopySelectedMessages;
 
   const handleBulkDeleteSelected = useCallback(async () => {
