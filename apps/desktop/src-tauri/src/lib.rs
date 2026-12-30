@@ -129,7 +129,7 @@ pub fn run() {
         autostart::bootstrap_on_launch(&base)
     };
     let launched_via_autostart = autostart::launched_with_autostart_arg(std::env::args());
-    let start_hidden_in_tray = launched_via_autostart && autostart_cfg.start_minimized;
+    let start_hidden_in_tray = launched_via_autostart && autostart_cfg.start_minimized && !profiles.reopening();
     let loaded_relay_cfg = RelayConfig::load_from_file(&paths.relay_file());
     let session_path = paths.session_file();
     let (session, relay_cfg) = init_session_with_relay_fallback(&session_path, loaded_relay_cfg);
@@ -312,6 +312,7 @@ pub fn run() {
         .manage(commands::chat::SearchJobs::default())
         .invoke_handler(tauri::generate_handler![
             profiles::profiles_list,
+            profiles::profiles_destination,
             profiles::profiles_background,
             profiles::profiles_activate,
             profiles::profiles_forget,
@@ -773,7 +774,7 @@ pub fn run() {
                 background::setup(app.handle());
                 return Ok(());
             }
-            app.state::<background::Workers>().start(&app.state::<profiles::Profiles>());
+            app.state::<background::Workers>().start(app.handle(), &app.state::<profiles::Profiles>());
             if let Some(main_win) = app.get_window("main") {
                 if start_hidden_in_tray {
                     let _ = main_win.hide();

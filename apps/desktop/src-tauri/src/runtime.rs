@@ -2856,6 +2856,13 @@ pub(crate) async fn restart_ws_worker(
                             }
                             let suppress_unread = !msg.is_outgoing
                                 && (already_in_store || already_cleared || msg_already_read);
+                            if is_live_flag == Some(true) && !suppress_unread
+                                && app.try_state::<crate::background::Headless>().is_some()
+                            {
+                                if let Ok(Some(thread)) = store.get_thread_by_id(&msg.thread_id) {
+                                    crate::background::incoming(&app, &msg, &thread);
+                                }
+                            }
                             if let Ok(mut emitted) = serde_json::to_value(&msg) {
                                 if let Some(obj) = emitted.as_object_mut() {
                                     if let Some(flag) = is_live_flag {

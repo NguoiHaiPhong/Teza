@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowRightLeft, Check, ChevronRight, Trash2, UserPlus, UsersRound, X } from "lucide-react";
 import { profilesIpc, type ProfileRow } from "../infrastructure/ipc/profiles";
+import { loadNotifyPrefs } from "../utils/notifyPrefs";
 import { useI18n } from "../i18n";
 
 type Action = { kind: "add" } | { kind: "switch" | "forget"; row: ProfileRow };
@@ -69,7 +70,11 @@ function ProfileDialog({ onClose }: { onClose: () => void }) {
         choose(null);
         setBusy(false);
       } else {
-        await profilesIpc.activate(choice.kind === "add" ? null : choice.row.key);
+        const prefs = loadNotifyPrefs();
+        await profilesIpc.activate(choice.kind === "add" ? null : choice.row.key, {
+          direct: prefs.enabled && prefs.notifyDirect,
+          group: prefs.enabled && prefs.notifyGroup,
+        });
       }
     } catch (e) {
       setError(String(e));

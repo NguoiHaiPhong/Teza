@@ -19,6 +19,7 @@ export const ko: Record<TranslationKey, string> = {
   profilesConnected: "백그라운드 연결됨",
   profilesConnecting: "백그라운드 오프라인",
   profilesReopenBg: "Teza가 다시 열립니다. 작업을 저장하세요. 앱 실행 후 백그라운드 연결과 예약 전송이 재개됩니다.",
+  profilesNewMessage: "다른 계정에 새 메시지가 있습니다",
   close: "닫기",
   cancel: "취소",
   save: "저장",

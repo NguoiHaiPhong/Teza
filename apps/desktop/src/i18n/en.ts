@@ -19,6 +19,7 @@ export const en: Record<TranslationKey, string> = {
   profilesConnected: "Connected in background",
   profilesConnecting: "Background offline",
   profilesReopenBg: "Teza will reopen. Save your work. Background connections and scheduled sends will resume after startup.",
+  profilesNewMessage: "New message in another account",
   close: "Close",
   cancel: "Cancel",
   save: "Save",

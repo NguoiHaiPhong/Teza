@@ -11,7 +11,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+use zalo_core::chat::{MessageDto, ThreadDto, ThreadKind};
 
 const WORKER: &str = "--teza-background-profile";
 const UP: &str = "teza-profile:connected";
@@ -36,13 +37,69 @@ pub fn ws_status(app: &AppHandle, connected: bool) {
     }
 }
 
+const MESSAGE: &str = "teza-profile:incoming:";
+
+fn eligible(msg: &MessageDto, thread: &ThreadDto) -> bool {
+    !msg.is_outgoing
+        && !msg.is_recalled
+        && msg.thread_id == thread.id
+        && !thread.is_muted
+        && !thread.is_hidden
+        && !thread.is_archived
+        && thread.kind != ThreadKind::Cloud
+        && valid_thread(&thread.id)
+}
+fn valid_thread(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn incoming(app: &AppHandle, msg: &MessageDto, thread: &ThreadDto) {
+    if eligible(msg, thread)
+        && app
+            .state::<Profiles>()
+            .allows(thread.kind == ThreadKind::Group)
+    {
+        let _ = writeln!(std::io::stdout(), "{MESSAGE}{}", thread.id);
+    }
+}
+
+#[derive(Default)]
+struct Recent {
+    serial: u64,
+    items: std::collections::VecDeque<(u64, String)>,
+}
+impl Recent {
+    fn push(&mut self, line: &str) -> bool {
+        let Some(id) = line.strip_prefix(MESSAGE).filter(|s| valid_thread(s)) else {
+            return false;
+        };
+        self.serial += 1;
+        if self.items.len() >= 32 {
+            self.items.pop_front();
+        }
+        self.items.push_back((self.serial, id.into()));
+        true
+    }
+    fn lookup(&self, serial: u64) -> Option<String> {
+        self.items
+            .iter()
+            .find(|(n, _)| *n == serial)
+            .map(|(_, id)| id.clone())
+    }
+}
+
 struct Worker {
     key: String,
     process: Child,
     connected: Arc<AtomicBool>,
+    recent: Arc<Mutex<Recent>>,
 }
 impl Worker {
-    fn spawn(key: String) -> std::io::Result<Self> {
+    fn spawn(app: AppHandle, key: String) -> std::io::Result<Self> {
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg(WORKER)
             .stdin(Stdio::piped())
@@ -59,6 +116,7 @@ impl Worker {
             key,
             process,
             connected: Arc::new(AtomicBool::new(false)),
+            recent: Default::default(),
         };
         writeln!(
             worker.process.stdin.as_mut().expect("parent pipe"),
@@ -66,6 +124,8 @@ impl Worker {
             worker.key
         )?;
         let online = worker.connected.clone();
+        let recent = worker.recent.clone();
+        let slot = worker.key.clone();
         std::thread::Builder::new()
             .name("teza-profile-status".into())
             .spawn(move || {
@@ -73,7 +133,13 @@ impl Worker {
                     match line.as_str() {
                         UP => online.store(true, Ordering::Release),
                         DOWN => online.store(false, Ordering::Release),
-                        _ => {}
+                        _ => {
+                            let added =
+                                recent.lock().unwrap_or_else(|e| e.into_inner()).push(&line);
+                            if added {
+                                let _ = app.emit_to("main", "teza://background-message", &slot);
+                            }
+                        }
                     }
                 }
                 online.store(false, Ordering::Release);
@@ -99,16 +165,29 @@ impl Drop for Worker {
 #[derive(Default)]
 pub struct Workers(Mutex<Vec<Worker>>);
 impl Workers {
-    pub fn start(&self, profiles: &Profiles) {
+    pub fn start(&self, app: &AppHandle, profiles: &Profiles) {
         let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
         for key in profiles.background_keys() {
             if !pool.iter().any(|w| w.key == key) {
-                match Worker::spawn(key) {
+                match Worker::spawn(app.clone(), key) {
                     Ok(child) => pool.push(child),
                     Err(e) => eprintln!("[profiles] failed to start background process: {e}"),
                 }
             }
         }
+    }
+    pub fn latest(&self, key: &str) -> u64 {
+        let pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        pool.iter()
+            .find(|w| w.key == key)
+            .map(|w| w.recent.lock().unwrap_or_else(|e| e.into_inner()).serial)
+            .unwrap_or(0)
+    }
+    pub fn target(&self, key: &str, serial: u64) -> Option<String> {
+        let pool = self.0.lock().ok()?;
+        let worker = pool.iter().find(|w| w.key == key)?;
+        let recent = worker.recent.lock().ok()?;
+        recent.lookup(serial)
     }
     pub fn connected(&self, key: &str) -> bool {
         self.0
@@ -168,4 +247,49 @@ pub fn setup(app: &AppHandle) {
             crate::runtime::run_expired_messages_purge_pass(&app, &s).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn simultaneous_notices_preserve_slot_and_original_destination() {
+        let mut a = Recent::default();
+        let mut b = Recent::default();
+        assert!(!a.push("debug info"));
+        assert!(!a.push("teza-profile:incoming:../../other"));
+        assert!(a.push("teza-profile:incoming:101"));
+        assert!(b.push("teza-profile:incoming:201"));
+        assert!(a.push("teza-profile:incoming:102"));
+        assert_eq!(a.lookup(1).as_deref(), Some("101"));
+        assert_eq!(b.lookup(1).as_deref(), Some("201"));
+        for _ in 0..32 {
+            a.push("teza-profile:incoming:103");
+        }
+        assert!(a.lookup(1).is_none());
+        assert_eq!(b.lookup(1).as_deref(), Some("201"));
+    }
+    #[test]
+    fn no_notice_for_hidden_muted_recalled_or_own_messages() {
+        let mut thread = ThreadDto {
+            id: "101".into(),
+            ..Default::default()
+        };
+        let mut msg = MessageDto {
+            thread_id: "101".into(),
+            ..Default::default()
+        };
+        assert!(eligible(&msg, &thread));
+        thread.is_hidden = true;
+        assert!(!eligible(&msg, &thread));
+        thread.is_hidden = false;
+        thread.is_muted = true;
+        assert!(!eligible(&msg, &thread));
+        thread.is_muted = false;
+        msg.is_outgoing = true;
+        assert!(!eligible(&msg, &thread));
+        msg.is_outgoing = false;
+        msg.is_recalled = true;
+        assert!(!eligible(&msg, &thread));
+    }
 }

@@ -14,6 +14,8 @@ const BAD: &str = "Danh sách tài khoản không hợp lệ. Dữ liệu gốc 
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Slot {
+    #[serde(default)]
+    rules: Rules,
     key: String,
     #[serde(default)]
     uid: String,
@@ -26,6 +28,7 @@ impl Slot {
     fn blank(key: String) -> Self {
         Self {
             key,
+            rules: Rules::default(),
             uid: String::new(),
             name: String::new(),
             background: false,
@@ -35,6 +38,10 @@ impl Slot {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Index {
+    #[serde(default)]
+    reopen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination: Option<String>,
     active: String,
     slots: Vec<Slot>,
 }
@@ -42,9 +49,44 @@ struct Index {
 impl Default for Index {
     fn default() -> Self {
         Self {
+            reopen: 0,
+            destination: None,
             active: HOME.into(),
             slots: vec![Slot::blank(HOME.into())],
         }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Rules {
+    direct: bool,
+    group: bool,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Serialize, Deserialize)]
+struct Destination {
+    key: String,
+    uid: String,
+    thread: String,
+    expires: u64,
+}
+impl Destination {
+    fn seal(&self) -> Result<String, String> {
+        let json = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        zalo_core::dpapi::protect_secret(&json).map_err(|e| e.to_string())
+    }
+    fn resolve(sealed: &str, key: &str, uid: &str, at: u64) -> Option<String> {
+        let json = zalo_core::dpapi::unprotect_secret(sealed).ok()?;
+        let target: Self = serde_json::from_str(&json).ok()?;
+        (target.key == key && target.uid == uid && target.expires >= at && !uid.is_empty())
+            .then_some(target.thread)
     }
 }
 
@@ -157,8 +199,23 @@ impl Profiles {
             index: Mutex::new(index),
         })
     }
+    pub fn reopening(&self) -> bool {
+        self.index
+            .lock()
+            .is_ok_and(|idx| idx.reopen > 0 && now().abs_diff(idx.reopen) < 120)
+    }
+    pub fn allows(&self, group: bool) -> bool {
+        self.index.lock().is_ok_and(|idx| {
+            idx.slots
+                .iter()
+                .find(|s| s.key == self.current)
+                .is_some_and(|s| if group { s.rules.group } else { s.rules.direct })
+        })
+    }
     pub fn global_paths(&self) -> StoragePaths {
-        StoragePaths { root:self.base.clone() }
+        StoragePaths {
+            root: self.base.clone(),
+        }
     }
 
     pub fn background_keys(&self) -> Vec<String> {
@@ -241,6 +298,7 @@ impl Profiles {
                     home: s.key == HOME,
                     background: s.background,
                     connected: !active && workers.connected(&s.key),
+                    notice: workers.latest(&s.key),
                 }
             })
             .collect())
@@ -273,6 +331,7 @@ pub(crate) struct ProfileRow {
     home: bool,
     background: bool,
     connected: bool,
+    notice: u64,
 }
 
 fn allowed(label: &str, state: &AppState) -> Result<(), String> {
@@ -329,11 +388,53 @@ pub(crate) fn profiles_forget(
 }
 
 #[tauri::command]
+pub(crate) async fn profiles_destination(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    profiles: State<'_, Profiles>,
+) -> Result<Option<String>, String> {
+    allowed(window.label(), &state)?;
+    let live = state.session.lock().await;
+    if !live.is_authenticated()
+        || profiles
+            .index
+            .lock()
+            .map_err(|_| BAD)?
+            .destination
+            .is_none()
+    {
+        return Ok(None);
+    }
+    let mut target = None;
+    profiles.update(|idx| {
+        if let Some(sealed) = idx.destination.take() {
+            target = Destination::resolve(&sealed, &profiles.current, &live.profile.uid, now());
+        }
+        Ok(())
+    })?;
+    if let Some(id) = target {
+        let store = state.store.lock().await;
+        if store
+            .get_thread_by_id(&id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| !t.is_hidden && !t.is_archived)
+        {
+            allowed(window.label(), &state)?;
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+#[tauri::command]
 pub(crate) async fn profiles_activate(
     window: WebviewWindow,
     state: State<'_, AppState>,
     profiles: State<'_, Profiles>,
     key: Option<String>,
+    notice: Option<u64>,
+    rules: Option<Rules>,
 ) -> Result<(), String> {
     allowed(window.label(), &state)?;
     if state
@@ -347,11 +448,43 @@ pub(crate) async fn profiles_activate(
     }
     let live = state.session.lock().await;
     allowed(window.label(), &state)?;
+    let thread = match notice {
+        Some(n) => Some(
+            window
+                .state::<crate::background::Workers>()
+                .target(key.as_deref().ok_or(BAD)?, n)
+                .ok_or("Thông báo đã cũ. Hãy mở tài khoản từ menu.")?,
+        ),
+        None => None,
+    };
     profiles.update(|idx| {
         if live.is_authenticated() {
             idx.bind(&live.profile)?;
+            if let Some(prefs) = rules {
+                idx.slots
+                    .iter_mut()
+                    .find(|s| s.key == idx.active)
+                    .ok_or(BAD)?
+                    .rules = prefs;
+            }
         }
-        idx.activate(key.as_deref())
+        idx.activate(key.as_deref())?;
+        idx.reopen = now();
+        idx.destination = if let Some(thread) = thread {
+            let to = idx.slots.iter().find(|s| s.key == idx.active).ok_or(BAD)?;
+            Some(
+                Destination {
+                    key: to.key.clone(),
+                    uid: to.uid.clone(),
+                    thread,
+                    expires: now() + 180,
+                }
+                .seal()?,
+            )
+        } else {
+            None
+        };
+        Ok(())
     })?;
     drop(live);
     state
@@ -450,6 +583,25 @@ mod tests {
         assert!(b.background_keys().is_empty());
         std::fs::remove_dir_all(temp).unwrap();
     }
+    #[test]
+    fn notification_destination_requires_profile_uid_and_freshness() {
+        let sealed = Destination {
+            key: HOME.into(),
+            uid: "1".into(),
+            thread: "thread-A".into(),
+            expires: 100,
+        }
+        .seal()
+        .unwrap();
+        assert_eq!(
+            Destination::resolve(&sealed, HOME, "1", 90).as_deref(),
+            Some("thread-A")
+        );
+        assert!(Destination::resolve(&sealed, "other", "1", 90).is_none());
+        assert!(Destination::resolve(&sealed, HOME, "2", 90).is_none());
+        assert!(Destination::resolve(&sealed, HOME, "1", 101).is_none());
+    }
+
     #[test]
     fn profile_unfinished_qr_is_reused() {
         let mut idx = Index::default();

@@ -121,6 +121,7 @@ import { useGroupExit } from "./app/groups/useGroupExit";
 import { useModeration } from "./app/groups/useModeration";
 import { useBootstrap } from "./app/session/useBootstrap";
 import { useReadReceipts } from "./app/conversation/useReadReceipts";
+import { ProfileNotices } from "./components/ProfileNotices";
 import { useOpenThread } from "./app/conversation/useOpenThread";
 import { useReloadHistory } from "./app/conversation/useReloadHistory";
 import { useRestoreCloud } from "./app/sync/useRestoreCloud";
@@ -692,6 +693,9 @@ export default function App({
     <TezaPresenceProvider getPeerStatus={getTezaPeerStatus}>
     <div className={`relative flex h-full w-full overflow-hidden ${buzzShaking ? "buzz-shaking" : ""}`}>
       <div ref={appShellRef} className="relative flex h-full w-full min-w-0 flex-1 flex-col overflow-hidden">
+      {!isPopoutMode && !lockState.isLocked && (
+        <ProfileNotices openThread={openThread.openThreadById} prefs={toasts.notifyPrefs} />
+      )}
       {!isPopoutMode && showUpdateBanner && availableUpdate && (
         <UpdateBanner
           availableUpdate={availableUpdate}

@@ -17,6 +17,7 @@ export const vi = {
   profilesConnected: "Đang kết nối nền",
   profilesConnecting: "Nền chưa kết nối",
   profilesReopenBg: "Teza sẽ mở lại. Hãy lưu công việc đang làm. Kết nối nền và lịch gửi sẽ tiếp tục khi mở xong.",
+  profilesNewMessage: "Có tin nhắn mới ở tài khoản khác",
   close: "Đóng",
   cancel: "Hủy",
   save: "Lưu",
