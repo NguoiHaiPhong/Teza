@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { getCachedMediaProtocolToken } from "./utils/mediaCache.ts";
+import { getCachedMediaProtocolToken } from "./utils/mediaProtocolToken.ts";
 import { resolveLocalQuoteTarget, type QuoteJumpHint } from "./utils/quoteJump.ts";
 import { typingEnabled } from "./utils/typingPrefs.ts";
 import type { CoreDeltaEnvelope } from "./stores/chatStore";
