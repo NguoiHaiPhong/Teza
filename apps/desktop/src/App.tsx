@@ -1,4 +1,5 @@
 import { useTranslation } from "./features/translation";
+import { useAiProviders } from "./features/ai";
 import { useOlderHistory, createConversationLifetime } from "./features/conversation";
 import { createDesktopPresence, type PresenceEvent } from "./utils/desktopPresence";
 import { useDrawerMedia, useDrawerItems } from "./features/drawer";
@@ -489,11 +490,8 @@ import type {
   AccountProfile,
   AiApprovalDecision,
   AiConfigDto,
-  AiConfigUpdateDto,
   AiStoredMessageDto,
   AiToolApprovalRequest,
-  AntigravityInstallProgressDto,
-  ZeroClawInstallProgressDto,
   AppUpdateInfo,
   BatchSaveFileItemInput,
   BuiltInRailFolderId,
@@ -1758,11 +1756,10 @@ export default function App({
   const {
     translateCfg, setTranslateCfg, translateModalOpen, setTranslateModalOpen,
     aiTranslateSetupOpen, setAiTranslateSetupOpen, draftTranslateResumeSeq,
-    pendingTranslateActionRef, translationsByMsg, setTranslationsByMsg,
-    setThreadAutoTranslate, threadTranslating, activeThreadLang, translateBatchMessages,
-    handleTranslateSingle, handleToggleThreadTranslate, handleOpenDraftAiTranslateSetup,
-    handleAiTranslateSetupReady, applyTranslationConfig, clearTranslationCache,
-    resetTranslations, trimTranslationCache,
+    pendingTranslateActionRef, translationsByMsg, setTranslationsByMsg, setThreadAutoTranslate,
+    threadTranslating, activeThreadLang, translateBatchMessages, handleTranslateSingle,
+    handleToggleThreadTranslate, handleOpenDraftAiTranslateSetup, handleAiTranslateSetupReady,
+    applyTranslationConfig, clearTranslationCache, resetTranslations, trimTranslationCache,
   } = useTranslation({ selectedId, selectedIdRef, messages, authed, relayCfgRef, aiConfigRef, showError });
   pinnedMsgIdsRef.current = new Set(pinnedMessages.map((p) => p.msg_id));
   isLockedRef.current = isLocked;
@@ -4367,54 +4364,13 @@ export default function App({
     return () => window.clearTimeout(timer);
   }, [aiBackgroundNotice]);
 
-  const handleAiQuickSwitchConfig = useCallback(async (update: AiConfigUpdateDto) => {
-    const saved = await bridge.aiUpdateConfig(update);
-    aiAutoProbeDoneRef.current = true;
-    markAiAutoProbeCompleted();
-    aiConfigRef.current = saved;
-    setAiConfig(saved);
-    return saved;
-  }, []);
-
-  const handleAiListModels = useCallback((baseUrl?: string, apiKey?: string) => {
-    return bridge.aiListModels(baseUrl, apiKey);
-  }, []);
-
-  const handleAiInstallZeroClaw = useCallback(async () => {
-    const res = await bridge.aiInstallZeroClaw();
-    aiConfigRef.current = res.config;
-    setAiConfig(res.config);
-    return res;
-  }, []);
-
-  const handleSubscribeZeroClawProgress = useCallback(
-    (handler: (ev: ZeroClawInstallProgressDto) => void) => {
-      return bridge.onZeroClawInstallProgress(handler);
-    },
-    [],
-  );
-
-  const handleProbeAntigravity = useCallback((cliPath?: string) => {
-    return bridge.aiProbeAntigravity(cliPath);
-  }, []);
-
-  const handleInstallAntigravity = useCallback(async () => {
-    const res = await bridge.aiInstallAntigravity();
-    aiConfigRef.current = res.config;
-    setAiConfig(res.config);
-    return res;
-  }, []);
-
-  const handleAntigravityLogin = useCallback((methodId?: string) => {
-    return bridge.aiAntigravityLogin(methodId);
-  }, []);
-
-  const handleSubscribeAntigravityProgress = useCallback(
-    (handler: (ev: AntigravityInstallProgressDto) => void) => {
-      return bridge.onAntigravityInstallProgress(handler);
-    },
-    [],
-  );
+  const {
+    handleAiQuickSwitchConfig, handleProbeAntigravity, handleInstallAntigravity,
+    handleAntigravityLogin, handleSubscribeAntigravityProgress, handleAiListModels,
+    handleAiInstallZeroClaw, handleSubscribeZeroClawProgress,
+  } = useAiProviders({
+    aiAutoProbeDoneRef, aiConfigRef, setAiConfig, markCompleted: markAiAutoProbeCompleted,
+  });
 
   const refreshAiSessions = useCallback(async (): Promise<AiSessionDto[]> => {
     const seq = ++aiSessionsReqSeqRef.current;
