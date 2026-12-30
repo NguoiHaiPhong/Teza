@@ -12,8 +12,7 @@ import {
 import { bridge, isTauri } from "./bridge";
 import {
   assertMemeAccess, canEditDraftImage, createMemeAttachment, loadMemePhoto, matchesDraftReply,
-  matchesMemeDestination, matchesMemeSource, type DraftAttachment, type MemeDestination,
-  type MemeSelection,
+  matchesMemeDestination, matchesMemeSource, type DraftAttachment, type MemeSelection,
 } from "./utils/memeDraft";
 import { BUZZ_COOLDOWN_MS, sendConfirmedBuzz } from "./utils/buzz";
 import {
@@ -90,9 +89,7 @@ import {
   estimateTimelineEntryHeight, getTimelineEntryKey, resolveStickyBottomOnScroll,
 } from "./utils/virtualTimeline";
 import { pushDrawerFrame } from "./utils/drawerStack";
-import {
-  DEFAULT_PASSCODE_CONFIG, loadPasscodeConfig, savePasscodeConfig, verifyPasscode,
-} from "./utils/passcode";
+import { DEFAULT_PASSCODE_CONFIG, verifyPasscode } from "./utils/passcode";
 import { applyDownloadProgress } from "./utils/downloadState";
 import {
   ATTACHMENT_AUTO_RETRY_MAX, MAX_STAGED_ATTACHMENTS, collectAllOutboxEntries,
@@ -103,9 +100,6 @@ import {
 } from "./utils/outboxState";
 import { decodeBase64DataUrl, normalizePhotoBytesForUpload } from "./utils/imageNormalize";
 import { removeUploadProgress } from "./utils/uploadLimits";
-import {
-  resolveAppRailFolderClick, resolveCloudDirectOpenThreadId,
-} from "./utils/folderUnreadFilter";
 import { buildScreenshotFileName } from "./utils/screenshotEditor";
 import {
   extractVideoMetaFromFile, extractVideoMetaFromUrl, isVideoFileName, type ExtractedVideoMeta,
@@ -117,11 +111,10 @@ import { parsePollPayload } from "./utils/richMessage";
 import { saveWebAppsConfig, type WebAppItem, type WebAppsConfig } from "./utils/webApps";
 import { collectDownloadableBatchItems } from "./utils/batchSelect";
 import type {
-  BatchSaveFileItemInput, BuiltInRailFolderId, ChatFolderDto, FolderFilter, LinkPreviewDto,
-  MediaHubItemDto, MessageDto, MiniAppGroupDriverKind, MiniAppManifestDto, MiniAppPermissionDecision,
-  MiniAppStoreCatalogItemDto, MiniAppStoreInstallResultDto, OutgoingMention, PasscodeConfig,
-  PendingAttachment, PhotoAlbumBundle, GifItem, StickerItem, TextStyleSpanDto, ThreadDto,
-  ThreadMemberDto, UserProfileDto,
+  BatchSaveFileItemInput, ChatFolderDto, FolderFilter, LinkPreviewDto, MediaHubItemDto, MessageDto,
+  MiniAppGroupDriverKind, MiniAppManifestDto, MiniAppPermissionDecision, MiniAppStoreCatalogItemDto,
+  MiniAppStoreInstallResultDto, OutgoingMention, PendingAttachment, PhotoAlbumBundle, GifItem,
+  StickerItem, TextStyleSpanDto, ThreadDto, ThreadMemberDto, UserProfileDto,
 } from "./types";
 import { TezaPresenceProvider } from "./contexts/TezaPresenceContext";
 import { DirectHistoryRestoreBanner } from "./components/DirectHistoryRestoreBanner";
@@ -130,12 +123,6 @@ import {
   MEDIA_VIEWER_STANDALONE_STORAGE_KEY, loadMediaViewerStandalone, prepareItemsForStandaloneViewer,
 } from "./utils/mediaViewerPref";
 import { markWhatsNewSeen } from "./utils/releaseNotes";
-import type { ActiveGuidedTour } from "./components/GuidedTourOverlay";
-import {
-  getTourSceneById, markGuidedTourSeen, markTourSceneCompleted, shouldAutoStartGuidedTour,
-  tourSceneRequiresChatPane, tourStepRequiresChatPane, type FeatureGuideActionId,
-  type FeatureGuideItem, type TourSceneId, type TourStage,
-} from "./utils/guidedTour";
 import {
   getMissingSensitivePermissions, isMiniAppPermissionDeclared, mergeComposerInsertText,
   partitionGroupBindings, sanitizePngFilename, shouldCloseMiniAppSessionOnThreadChange,
@@ -155,7 +142,7 @@ import {
   MiniAppPostSummaryModal, MiniAppQuickBuilderModal, WebAppHub, WebAppWorkspace,
 } from "./app/shell/lazyWindows";
 import type { MemeStudioSession } from "./app/media/memeSession";
-import { renderFolderIcon, FOLDERS } from "./app/sidebar/folders";
+import { renderFolderIcon } from "./app/sidebar/folders";
 import { TRANSLATE_LANG_OPTIONS } from "./app/translation/languages";
 import { useEnvironment } from "./app/shell/useEnvironment";
 import { useAccount } from "./app/session/useAccount";
@@ -272,6 +259,15 @@ import { useConversationStatus } from "./app/conversation/useConversationStatus"
 import { useSearchConversation } from "./app/search/useSearchConversation";
 import { useVisibleHistory } from "./app/conversation/useVisibleHistory";
 import { useDateNavigation } from "./app/conversation/useDateNavigation";
+import { useFolderActions } from "./app/sidebar/useFolderActions";
+import { usePasscodeActions } from "./app/security/usePasscodeActions";
+import { useWebAppSelection } from "./app/webapps/useWebAppSelection";
+import { useRailActions } from "./app/sidebar/useRailActions";
+import { useStageVisibility } from "./app/shell/useStageVisibility";
+import { useSuspension } from "./app/webapps/useSuspension";
+import { useGuidedTour } from "./app/guide/useGuidedTour";
+import { useGuideActions } from "./app/guide/useGuideActions";
+import { useOverlayVisibility } from "./app/shell/useOverlayVisibility";
 
 export interface AppProps {
   popoutThreadId?: string | null;
@@ -300,15 +296,15 @@ export default function App({
     deleteForEveryoneTarget, setDeleteForEveryoneTarget, customFolders, setCustomFolders,
     folderModalOpen, setFolderModalOpen, editingFolder, setEditingFolder, folderMenu, setFolderMenu,
     categoryDropdownOpen, setCategoryDropdownOpen, lastBuiltInFolderRef, folderMenuConfirmDelete,
-    setFolderMenuConfirmDelete, hiddenBuiltInFolders, setHiddenBuiltInFolders, railDisplayMode,
-    setRailDisplayMode, folderRef, folderMenuRef, hiddenBuiltInFoldersRef,
+    setFolderMenuConfirmDelete, hiddenBuiltInFolders, railDisplayMode, setRailDisplayMode, folderRef,
+    folderMenuRef,
   } = foldersState;
   const lockState = useLockState({ environment, account });
   const {
     hasHiddenPin, setHasHiddenPin, hiddenPinSearchMatched, setHiddenPinSearchMatched,
-    setHiddenListUnlocked, hiddenPinModal, setHiddenPinModal, passcodeCfg, setPasscodeCfg, isLocked,
-    setIsLocked, focusPasscodeSettings, setFocusPasscodeSettings, passcodeUnlockedSessionRef,
-    effectiveLockedRef, isLockedRef, passcodeEnabledRef, lastActivityAtRef, effectiveLocked,
+    setHiddenListUnlocked, hiddenPinModal, setHiddenPinModal, passcodeCfg, isLocked, setIsLocked,
+    focusPasscodeSettings, setFocusPasscodeSettings, passcodeUnlockedSessionRef, effectiveLockedRef,
+    isLockedRef, lastActivityAtRef, effectiveLocked,
   } = lockState;
   const inbox = useInbox({ environment, popoutThreadId, popoutTitleHint });
   const {
@@ -321,8 +317,8 @@ export default function App({
     filterText, setFilterText, quickSearchOpen, setQuickSearchOpen, setThreadMenu, threadMenu,
     threadMenuTop, setThreadBatchSelectActive, setThreadBatchSelectSeed, threadBatchSelectSeed,
     muteTickNow, setThreadMenuFoldersExpanded, threadMenuFoldersExpanded, setThreadMenuTtlExpanded,
-    threadMenuTtlExpanded, threadTtlSavingId, setSidebarWidth, sidebarWidth, visibleThreadsRef,
-    sidebarListRef, sidebarSearchInputRef, threadMenuRef, sidebarDragCleanupRef,
+    threadMenuTtlExpanded, threadTtlSavingId, setSidebarWidth, sidebarWidth, sidebarListRef,
+    sidebarSearchInputRef, threadMenuRef, sidebarDragCleanupRef,
   } = sidebarState;
   const replies = useReplies();
   const {
@@ -399,8 +395,8 @@ export default function App({
     createReminderOpen, setCreateReminderOpen, sendContactCardOpen, setSendContactCardOpen,
     sendBankAccountOpen, setSendBankAccountOpen, lanShareModalOpen, setLanShareModalOpen,
     lanShareInitialMode, setLanShareInitialMode, lanShareInitialPaths, setLanShareInitialPaths,
-    lanShareActiveCount, setLanShareActiveCount, quickVietQrTransfer, setQuickVietQrTransfer,
-    createPollOpen, setCreatePollOpen, forwardMessages, setForwardMessages, forwardCaptureAttachment,
+    lanShareActiveCount, quickVietQrTransfer, setQuickVietQrTransfer, createPollOpen,
+    setCreatePollOpen, forwardMessages, setForwardMessages, forwardCaptureAttachment,
     setForwardCaptureAttachment,
   } = shareDialogs;
   const scheduleState = useScheduleState();
@@ -437,7 +433,6 @@ export default function App({
   const {
     windowWidth, mobilePane, setMobilePane, dragHover, navDrawerOpen, setNavDrawerOpen, appShellRef,
     chatPaneVisibleRef, hasBlockingOverlayRef, setMainRtfModalOpen, setThreadRtfModalOpen,
-    rtfComposerModalOpen,
   } = layoutState;
   const viewport = useViewport();
   const {
@@ -459,10 +454,7 @@ export default function App({
     blockedStickersCfgRef, ttsConfigRef,
   } = preferences;
   const tourState = useTourState();
-  const {
-    featureGuideOpen, setFeatureGuideOpen, activeTour, setActiveTour, completedTourScenes,
-    setCompletedTourScenes,
-  } = tourState;
+  const { featureGuideOpen, setFeatureGuideOpen, activeTour, completedTourScenes } = tourState;
   const assistant = useAssistant();
   const {
     aiConfig, setAiConfig, aiChatOpen, setAiChatOpen, showTezaAiCard, aiMessages, aiSessions,
@@ -531,9 +523,8 @@ export default function App({
     callRecordingActive, callRecordingBusy, callCaptionState, callCaptionBusy, callCaptionsPanelOpen,
     setCallCaptionsPanelOpen, callCaptionLines, setCallCaptionLines, callCaptionPartials,
     setCallCaptionPartials, callCaptionPartnerName, callCaptionError, setVideoSystemPipActive,
-    activeCallDevicesOpen, setActiveCallDevicesOpen, callNotice, setVideoOverlayMode,
-    videoOverlayMode, localVideoStream, localCameraStatus, localCameraError, hasRemoteVideoFrame,
-    remoteVideoDims,
+    setActiveCallDevicesOpen, callNotice, setVideoOverlayMode, videoOverlayMode, localVideoStream,
+    localCameraStatus, localCameraError, hasRemoteVideoFrame, remoteVideoDims,
   } = callStateModel;
   const languageTools = useLanguageTools({ account, feedback, inbox, assistant, relayState });
   const {
@@ -793,7 +784,7 @@ export default function App({
   const popout = usePopout({ environment, feedback, inbox, popoutThreadId });
   const { handleOpenChatPopout, handleTogglePopoutAlwaysOnTop, handleFocusPopoutInMain } = popout;
   const conversationStatus = useConversationStatus({ account, inbox, backupState, viewport, relayState, callState: callStateModel });
-  const { showDirectHistoryRestoreBanner, hasActiveThread, activeCallCheck } = conversationStatus;
+  const { showDirectHistoryRestoreBanner, activeCallCheck } = conversationStatus;
   const searchConversation = useSearchConversation({ account, lockState, inbox, details, people, messageQuery, tezaPeers, messageNavigation });
   const {
     inChatRequest, inChatSearchBusy, inChatMatches, inChatMatchIdx, inChatActiveMatchId, stepInChat,
@@ -808,718 +799,46 @@ export default function App({
     updateFloatingDateFromScroll, openDatePickerForTs, handleCloseDatePicker, handleJumpToDate,
     handleJumpToNextUnreadMention,
   } = dateNavigation;
-
-  const archivedThreads = useMemo(
-    () => threads.filter((t) => Boolean(t.is_archived) && !t.is_hidden).sort(compareThreads),
-    [threads],
-  );
-
-  const archivedUnread = useMemo(
-    () =>
-      archivedThreads.reduce(
-        (acc, t) => acc + (isThreadCurrentlyMuted(t, muteTickNow) ? 0 : t.unread_count),
-        0,
-      ),
-    [archivedThreads, muteTickNow],
-  );
-
-  const visibleBuiltInFolders = useMemo(
-    () => FOLDERS.filter((item) => item.id === "priority" || !hiddenBuiltInFolders.includes(item.id)),
-    [hiddenBuiltInFolders],
-  );
-
-  const handleToggleBuiltInFolder = useCallback(
-    (id: BuiltInRailFolderId) => {
-      setHiddenBuiltInFolders((prev) => {
-        const exists = prev.includes(id);
-        const next = exists ? prev.filter((x) => x !== id) : [...prev, id];
-        try {
-          localStorage.setItem("litechat.hiddenBuiltInFolders", JSON.stringify(next));
-        } catch {
-        }
-        return next;
-      });
-      if (folderRef.current === id) {
-        setFolder("priority");
-      }
-    },
-    [],
-  );
-
-  const handleUpdatePasscode = useCallback((next: PasscodeConfig) => {
-    savePasscodeConfig(next);
-    setPasscodeCfg(next);
-    void bridge.appSavePasscodeConfig(next).catch(() => undefined);
-    if (!next.enabled) {
-      setIsLocked(false);
-    }
-  }, []);
-
-  const handleLockAppOrSetup = useCallback(() => {
-    if (passcodeEnabledRef.current) {
-      setIsLocked(true);
-    } else {
-      setFocusRelaySettings(false);
-      setSettingsInitialTab("security");
-      setFocusPasscodeSettings(true);
-      setSettingsOpen(true);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (isPopoutMode) return;
-    let cancelled = false;
-    void bridge
-      .appGetPasscodeConfig()
-      .then((nativeCfg) => {
-        if (cancelled) return;
-        const localCfg = loadPasscodeConfig();
-        if (nativeCfg && nativeCfg.enabled && nativeCfg.salt && nativeCfg.hash) {
-          savePasscodeConfig(nativeCfg);
-          setPasscodeCfg(nativeCfg);
-          if (!localCfg.enabled && !passcodeUnlockedSessionRef.current) {
-            setIsLocked(true);
-          }
-        } else if (!nativeCfg && localCfg.enabled && localCfg.salt && localCfg.hash) {
-          void bridge.appSavePasscodeConfig(localCfg).catch(() => undefined);
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [isPopoutMode]);
-
-  const embeddedWebApps = useMemo(
-    () => webAppsCfg.items.filter((x) => x.openMode === "embedded"),
-    [webAppsCfg.items],
-  );
-
-  const activeWebApp = useMemo(
-    () =>
-      webAppsCfg.enabled && activeWebAppId
-        ? webAppsCfg.items.find(
-            (x) => x.id === activeWebAppId && x.openMode === "embedded",
-          ) ?? null
-        : null,
-    [webAppsCfg, activeWebAppId],
-  );
-  hasActiveWebAppRef.current = Boolean(activeWebApp);
-
-  const webAppHubVisible = Boolean(webAppHubOpen);
-  const miniAppFullVisible = Boolean(miniAppSidePanelOpen && miniAppFullMode);
-
-  const handleRailFolderClick = useCallback(
-    (targetFolderKey: string) => {
-      if (targetFolderKey === "cloud") {
-        const cloudId = resolveCloudDirectOpenThreadId(threadsRef.current);
-        if (folderRef.current === "cloud") {
-          const fallbackFolder: FolderFilter =
-            lastBuiltInFolderRef.current !== "cloud" &&
-            (lastBuiltInFolderRef.current === "priority" ||
-              !hiddenBuiltInFoldersRef.current.includes(lastBuiltInFolderRef.current))
-              ? lastBuiltInFolderRef.current
-              : "priority";
-          prevFolderKeyRef.current = fallbackFolder;
-          folderRef.current = fallbackFolder;
-          setFolder(fallbackFolder);
-          setFolderUnreadOnly(false);
-          setUnreadFilterPreservedId(null);
-        }
-        openThreadById(cloudId);
-        return;
-      }
-      const overlayOpen = Boolean(
-        activeWebApp || webAppHubVisible || miniAppFullVisible || aiChatOpen || contactsOpen,
-      );
-      const res = resolveAppRailFolderClick({
-        targetFolderKey,
-        currentFolderKey: folder,
-        overlayOpen,
-        currentUnreadOnly: folderUnreadOnly,
-      });
-      leaveWebApps();
-      if (aiChatOpen) setAiChatOpen(false);
-      if (contactsOpen) setContactsOpen(false);
-      prevFolderKeyRef.current = res.nextFolderKey;
-      setFolder(res.nextFolderKey);
-      setFolderUnreadOnly(res.nextUnreadOnly);
-      setUnreadFilterPreservedId(null);
-      if (res.shouldScrollToTop) {
-        sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
-      }
-    },
-    [
-      activeWebApp,
-      webAppHubVisible,
-      miniAppFullVisible,
-      aiChatOpen,
-      contactsOpen,
-      folder,
-      folderUnreadOnly,
-      leaveWebApps,
-      openThreadById,
-    ],
-  );
-
-  const chatStageVisible = Boolean(
-    authed &&
-      selectedId &&
-      hasActiveThread &&
-      !aiChatOpen &&
-      !contactsOpen &&
-      !activeWebApp &&
-      !webAppHubOpen &&
-      !miniAppFullVisible &&
-      chatPaneVisible,
-  );
-  chatStageVisibleRef.current = chatStageVisible;
-
-  useEffect(() => {
-    if (!chatStageVisible) return;
-    const contentEl = messagesContentRef.current;
-    if (!contentEl || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      if (stickToBottomRef.current) {
-        snapScrollToBottom();
-      }
-    });
-    observer.observe(contentEl);
-    return () => observer.disconnect();
-  }, [chatStageVisible, selectedId, snapScrollToBottom]);
-
-  const prevChatStageVisibleRef = useRef(chatStageVisible);
-  useLayoutEffect(() => {
-    const wasVisible = prevChatStageVisibleRef.current;
-    prevChatStageVisibleRef.current = chatStageVisible;
-    if (wasVisible || !chatStageVisible || !selectedId) return;
-
-    restoringChatStageScrollRef.current = true;
-    const targetTid = selectedId;
-    const applyRestore = () => {
-      if (!chatStageVisibleRef.current || selectedIdRef.current !== targetTid) return;
-      const el = scrollContainerRef.current;
-      if (!el) return;
-      const saved = savedThreadScrollRef.current.get(targetTid);
-      if (stickToBottomRef.current || !saved || saved.atBottom) {
-        stickToBottomRef.current = true;
-        snapScrollToBottom();
-        setShowScrollDown(false);
-        setUnreadBelow(0);
-      } else {
-        lastProgrammaticScrollAtRef.current = performance.now();
-        el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - saved.distFromBottom);
-        const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-        setShowScrollDown(distFromBottom > 220 || hasNewerHistoryRef.current);
-      }
-    };
-
-    applyRestore();
-    let raf1 = 0;
-    let raf2 = 0;
-    const settleTimer = window.setTimeout(() => {
-      applyRestore();
-      restoringChatStageScrollRef.current = false;
-    }, 120);
-    raf1 = window.requestAnimationFrame(() => {
-      applyRestore();
-      raf2 = window.requestAnimationFrame(() => {
-        applyRestore();
-      });
-    });
-    return () => {
-      if (raf1) window.cancelAnimationFrame(raf1);
-      if (raf2) window.cancelAnimationFrame(raf2);
-      window.clearTimeout(settleTimer);
-      restoringChatStageScrollRef.current = false;
-    };
-  }, [chatStageVisible, selectedId, snapScrollToBottom]);
-
-  useEffect(() => {
-    let active = true;
-    let unlistenLanShare: (() => void) | null = null;
-    void bridge
-      .lanShareGetStatus()
-      .then((st) => {
-        if (active) {
-          setLanShareActiveCount(st.sessions.length);
-        }
-      })
-      .catch(() => {});
-    void bridge
-      .onLanShareUpdated((st) => {
-        if (active) {
-          setLanShareActiveCount(st.sessions.length);
-        }
-      })
-      .then((unsub) => {
-        if (active) {
-          unlistenLanShare = unsub;
-        } else {
-          unsub();
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-      unlistenLanShare?.();
-    };
-  }, []);
-
-  const webappSuspended = Boolean(
-    effectiveLocked ||
-      rtfComposerModalOpen ||
-      navDrawerOpen ||
-      featureGuideOpen ||
-      Boolean(activeTour) ||
-      Boolean(miniAppPermModal) ||
-      Boolean(miniAppPostSummaryReq) ||
-      Boolean(pendingAiMiniAppBuild) ||
-      miniAppQuickBuilderCtx.open ||
-      settingsOpen ||
-      mediaHubOpen ||
-      phoneSyncModalOpen ||
-      folderModalOpen ||
-      quickMessagesModalOpen ||
-      stickerStoreOpen ||
-      quickSearchOpen ||
-      findUserOpen ||
-      friendRequestsOpen ||
-      Boolean(leaveGroupTarget) ||
-      Boolean(deleteThreadTarget) ||
-      Boolean(deleteForEveryoneTarget) ||
-      translateModalOpen ||
-      aiTranslateSetupOpen ||
-      updateModalOpen ||
-      Boolean(whatsNewEntry && !effectiveLocked) ||
-      profileUid ||
-      threadMenu ||
-      folderMenu ||
-      lightboxState ||
-      forwardMessages.length > 0 ||
-    Boolean(forwardCaptureAttachment) ||
-      createGroupOpen ||
-      joinGroupLinkOpen ||
-      addMembersOpen ||
-      createReminderOpen ||
-      sendContactCardOpen ||
-      sendBankAccountOpen ||
-      Boolean(aiComposeModalState) ||
-      Boolean(memeStudio) ||
-      lanShareModalOpen ||
-      Boolean(quickVietQrTransfer) ||
-      Boolean(aliasModalTarget) ||
-      Boolean(groupRenameModalTarget) ||
-      createPollOpen ||
-      scheduledModalOpen ||
-      screenshotEditor ||
-      Boolean(completedDownload) ||
-      activeDownloads.length > 0 ||
-      showVideoOverlay ||
-      activeCallDevicesOpen ||
-      incomingCallModalOpen,
-  );
-
-  useEffect(() => {
-    if (
-      !shouldAutoStartGuidedTour({
-        authed,
-        locked: effectiveLocked,
-        isPopout: isPopoutMode,
-        hasBlockingOverlay: hasBlockingOverlay || Boolean(whatsNewEntry),
-      })
-    ) {
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      if (
-        shouldAutoStartGuidedTour({
-          authed: authedRef.current,
-          locked: isLockedRef.current,
-          isPopout: isPopoutMode,
-          hasBlockingOverlay: hasBlockingOverlayRef.current,
-        })
-      ) {
-        setActiveTour({ mode: "scene", sceneId: "workspace" });
-      }
-    }, 900);
-    return () => window.clearTimeout(timer);
-  }, [authed, effectiveLocked, isPopoutMode, hasBlockingOverlay, whatsNewEntry]);
-
-  const ensureTourVisible = useCallback(
-    (needsChatPane: boolean, anchor?: string) => {
-      if (needsChatPane) {
-        leaveWebApps();
-        setContactsOpen(false);
-        setAiChatOpen(false);
-        if (!selectedIdRef.current) {
-          const fallbackThread = visibleThreadsRef.current[0] ?? threads[0];
-          if (fallbackThread) {
-            openThreadById(fallbackThread.id);
-          }
-        }
-        if (layout.mode === "single") setMobilePane("chat");
-      } else if (anchor === "sidebar-tools" && layout.mode === "single") {
-        setMobilePane("list");
-      }
-    },
-    [layout.mode, leaveWebApps, openThreadById, threads],
-  );
-
-  const activeTourStage: TourStage = useMemo(() => {
-    if (!activeTour || !authed || effectiveLocked) return "none";
-    if (activeTour.mode === "scene") {
-      const scene = getTourSceneById(activeTour.sceneId);
-      return scene.stage ?? "none";
-    }
-    return activeTour.stage ?? "none";
-  }, [activeTour, authed, effectiveLocked]);
-
-  const activeTourNeedsChatPane = useMemo(() => {
-    if (!activeTour || !authed || effectiveLocked) return false;
-    if (activeTour.mode === "scene") {
-      return tourSceneRequiresChatPane(getTourSceneById(activeTour.sceneId));
-    }
-    return tourStepRequiresChatPane(activeTour.anchor, activeTour.stage);
-  }, [activeTour, authed, effectiveLocked]);
-
-  const activeTourSingleAnchor =
-    activeTour && authed && !effectiveLocked && activeTour.mode === "single"
-      ? activeTour.anchor
-      : undefined;
-
-  const tourNavDrawerOpen = activeTourStage === "nav-drawer";
-  const composerTourShowcase: "actions" | "gif" | "screenshot" | "attach" | null =
-    activeTourStage === "composer-actions"
-      ? "actions"
-      : activeTourStage === "composer-gif"
-        ? "gif"
-        : activeTourStage === "composer-screenshot"
-          ? "screenshot"
-          : activeTourStage === "composer-attach"
-            ? "attach"
-            : null;
-
-  useEffect(() => {
-    if (!activeTour || !authed || effectiveLocked) return;
-    ensureTourVisible(activeTourNeedsChatPane, activeTourSingleAnchor);
-  }, [
-    activeTour,
-    authed,
-    effectiveLocked,
-    activeTourNeedsChatPane,
-    activeTourSingleAnchor,
-    ensureTourVisible,
-  ]);
-
-  useEffect(() => {
-    if (activeTourStage !== "message-context") return;
-    const timer = window.setTimeout(() => {
-      const container = document.querySelector<HTMLElement>('[data-tour="chat-timeline"]');
-      if (!container) return;
-      const tlRect = container.getBoundingClientRect();
-      const visTop = Math.max(40, tlRect.top + 8);
-      const visBottom = Math.min(window.innerHeight - 60, tlRect.bottom - 8);
-      const candidates = Array.from(
-        container.querySelectorAll<HTMLElement>('[data-tour-meme-bubble="true"]'),
-      );
-      let pickedPhoto: { el: HTMLElement; rect: DOMRect } | null = null;
-      let pickedAny: { el: HTMLElement; rect: DOMRect } | null = null;
-      for (const el of candidates) {
-        const rect = el.getBoundingClientRect();
-        if (rect.width <= 4 || rect.height <= 4) continue;
-        const interTop = Math.max(rect.top, visTop);
-        const interBottom = Math.min(rect.bottom, visBottom);
-        const visH = interBottom - interTop;
-        if (visH < Math.min(28, rect.height * 0.5)) continue;
-        pickedAny = { el, rect };
-        if (el.dataset.tourHasPhoto === "true") {
-          pickedPhoto = { el, rect };
-        }
-      }
-      const target = pickedPhoto ?? pickedAny;
-      if (!target) return;
-      const clampedY = Math.max(
-        visTop + 12,
-        Math.min(target.rect.top + Math.min(32, target.rect.height / 2), visBottom - 12),
-      );
-      const clientX = Math.max(
-        24,
-        Math.min(target.rect.left + target.rect.width / 2, window.innerWidth - 260),
-      );
-      const clientY = Math.max(60, Math.min(clampedY, window.innerHeight - 360));
-      target.el.dispatchEvent(
-        new MouseEvent("contextmenu", {
-          bubbles: true,
-          cancelable: true,
-          clientX,
-          clientY,
-        }),
-      );
-    }, 150);
-    return () => {
-      window.clearTimeout(timer);
-      window.dispatchEvent(new CustomEvent("teza:close-msg-popups", { detail: "__tour_close__" }));
-    };
-  }, [activeTourStage, activeTour]);
-
-  const handleCloseGuidedTour = useCallback(() => {
-    setActiveTour((prev) => {
-      if (prev?.mode === "scene") {
-        markGuidedTourSeen();
-      }
-      return null;
-    });
-  }, []);
-
-  const handleCompleteTourScene = useCallback((sceneId: TourSceneId) => {
-    markGuidedTourSeen();
-    setCompletedTourScenes(markTourSceneCompleted(sceneId));
-  }, []);
-
-  const handleChangeGuidedTour = useCallback(
-    (next: ActiveGuidedTour) => {
-      if (next.mode === "scene") {
-        const scene = getTourSceneById(next.sceneId);
-        ensureTourVisible(tourSceneRequiresChatPane(scene));
-      } else {
-        ensureTourVisible(tourStepRequiresChatPane(next.anchor, next.stage), next.anchor);
-      }
-      setActiveTour(next);
-    },
-    [ensureTourVisible],
-  );
-
-  const handleStartTourScene = useCallback(
-    (sceneId: TourSceneId) => {
-      setFeatureGuideOpen(false);
-      const scene = getTourSceneById(sceneId);
-      ensureTourVisible(tourSceneRequiresChatPane(scene));
-      setActiveTour({ mode: "scene", sceneId });
-    },
-    [ensureTourVisible],
-  );
-
-  const handleSpotlightFeatureGuide = useCallback(
-    (item: FeatureGuideItem) => {
-      if (!item.spotlightAnchor) return;
-      setFeatureGuideOpen(false);
-      ensureTourVisible(
-        tourStepRequiresChatPane(item.spotlightAnchor, item.spotlightStage),
-        item.spotlightAnchor,
-      );
-      setActiveTour({
-        mode: "single",
-        anchor: item.spotlightAnchor,
-        stage: item.spotlightStage,
-        title: item.title[lang],
-        desc: item.desc[lang],
-        tip: item.spotlightTip?.[lang],
-      });
-    },
-    [ensureTourVisible, lang],
-  );
-
-  const handleFeatureGuideAction = useCallback(
-    (actionId: FeatureGuideActionId) => {
-      setFeatureGuideOpen(false);
-      setActiveTour(null);
-      switch (actionId) {
-        case "open-ai-compose": {
-          const targetThread = activeThread ?? threads.find((th) => th.kind === "cloud");
-          const targetThreadId = targetThread?.id || "cloud-me";
-          setAiComposeModalState({
-            view: "text",
-            action: "send",
-            preset: "custom",
-            recipientName: targetThread?.kind === "direct" ? targetThread.title : "",
-            targetName: targetThread?.title || t("savedMessages"),
-            targetThreadId,
-            accountUid: myProfile?.uid,
-          });
-          break;
-        }
-        case "open-meme-studio": {
-          const cloudId = threads.find((th) => th.kind === "cloud")?.id || "cloud-me";
-          const targetThreadId = composerTarget.threadId || cloudId;
-          const targetThreadObj = threads.find((th) => th.id === targetThreadId) ?? activeThread;
-          const accountUid = composerTarget.accountUid || myProfile?.uid || (isTauri() ? "" : "demo");
-          if (!accountUid) break;
-          const target: MemeDestination = {
-            accountUid,
-            threadId: targetThreadId,
-            rootMsgId: composerTarget.threadId ? (composerTarget.rootMsgId ?? null) : null,
-          };
-          const title = targetThreadObj?.title || t("savedMessages");
-          const session: MemeStudioSession = {
-            target,
-            selection: {
-              kind: "text",
-              threadId: target.threadId,
-              msgId: "blank",
-              text: "",
-              rawText: "",
-            },
-            destination: target.rootMsgId
-              ? tRef.current("replyThreadTitle", {
-                  title,
-                  count: replyGraphRef.current?.repliesByRoot[target.rootMsgId]?.length ?? 0,
-                })
-              : title,
-            source: { kind: "blank" },
-          };
-          memeStudioRef.current = session;
-          setMemeStudio(session);
-          break;
-        }
-        case "open-scheduled":
-          setScheduledInitialThreadId(selectedId);
-          setScheduledModalOpen(true);
-          break;
-        case "open-lan-share":
-          setLanShareInitialPaths([]);
-          setLanShareInitialMode("send");
-          setLanShareModalOpen(true);
-          break;
-        case "open-phone-sync":
-          setPhoneSyncPostLoginBanner(false);
-          setPhoneSyncModalOpen(true);
-          break;
-        case "open-media-hub":
-          setMediaHubInitialThreadId(null);
-          setMediaHubOpen(true);
-          break;
-        case "open-folders":
-          setEditingFolder(null);
-          setFolderModalOpen(true);
-          break;
-        case "open-ai-chat":
-          handleOpenAiChat();
-          break;
-        case "open-quick-search":
-          setQuickSearchOpen(true);
-          break;
-        case "open-settings-shortcuts":
-          setSettingsInitialTab("shortcuts");
-          setSettingsOpen(true);
-          break;
-        case "open-settings-security":
-          setFocusRelaySettings(false);
-          setFocusPasscodeSettings(false);
-          setSettingsInitialTab("security");
-          setSettingsOpen(true);
-          break;
-        case "open-settings-ai":
-          setSettingsInitialTab("ai");
-          setSettingsOpen(true);
-          break;
-        case "open-settings-sync":
-          setSettingsInitialTab("sync-backup");
-          setSettingsOpen(true);
-          break;
-        case "open-settings-appearance":
-          setSettingsInitialTab("appearance");
-          setSettingsOpen(true);
-          break;
-      }
-    },
-    [
-      activeThread,
-      composerTarget,
-      handleOpenAiChat,
-      myProfile?.uid,
-      selectedId,
-      t,
-      threads,
-    ],
-  );
-
-  useEffect(() => {
-    if (
-      layout.mode === "single" &&
-      mobilePane === "chat" &&
-      !activeThread &&
-      !aiChatOpen &&
-      !activeWebApp &&
-      !webAppHubOpen &&
-      !miniAppFullVisible
-    ) {
-      setMobilePane("list");
-    }
-  }, [
-    layout.mode,
-    mobilePane,
-    activeThread,
-    aiChatOpen,
-    activeWebApp,
-    webAppHubOpen,
-    miniAppFullVisible,
-  ]);
-
-  useEffect(() => {
-    if (!activeWebApp) {
-      void bridge.webappHideAll();
-    }
-  }, [activeWebApp]);
-
-  const prevChatObscuredRef = useRef<boolean>(
-    Boolean(
-      isLocked ||
-        activeWebApp ||
-        webAppHubOpen ||
-        miniAppFullVisible ||
-        aiChatOpen ||
-        !chatPaneVisible,
-    ),
-  );
-  useEffect(() => {
-    const obscured = Boolean(
-      isLocked ||
-        activeWebApp ||
-        webAppHubOpen ||
-        miniAppFullVisible ||
-        aiChatOpen ||
-        !chatPaneVisible,
-    );
-    const wasObscured = prevChatObscuredRef.current;
-    prevChatObscuredRef.current = obscured;
-
-    if (!authed || !selectedId || obscured) {
-      if (!isPopoutMode) void bridge.setActiveThread(null);
-      return;
-    }
-
-    if (!wasObscured) return;
-
-    const activeThreadUnread =
-      threadsRef.current.find((t) => t.id === selectedId)?.unread_count ?? 0;
-    if (pendingMarkReadRef.current !== selectedId && activeThreadUnread === 0) {
-      if (!isPopoutMode && canReadHere()) void bridge.setActiveThread(selectedId);
-      return;
-    }
-
-    let raf1 = 0;
-    let raf2 = 0;
-    raf1 = window.requestAnimationFrame(() => {
-      raf2 = window.requestAnimationFrame(() => {
-        tryAutoMarkReadActiveThread();
-      });
-    });
-    return () => {
-      if (raf1) window.cancelAnimationFrame(raf1);
-      if (raf2) window.cancelAnimationFrame(raf2);
-    };
-  }, [
-    authed,
-    selectedId,
-    isLocked,
-    activeWebApp,
-    webAppHubOpen,
-    miniAppFullVisible,
-    aiChatOpen,
-    chatPaneVisible,
-    tryAutoMarkReadActiveThread,
-  ]);
+  const folderActions = useFolderActions({ foldersState, inbox, sidebarState });
+  const {
+    archivedThreads, archivedUnread, visibleBuiltInFolders, handleToggleBuiltInFolder,
+  } = folderActions;
+  const passcodeActions = usePasscodeActions({ environment, lockState, preferences, relayState });
+  const { handleUpdatePasscode, handleLockAppOrSetup } = passcodeActions;
+  const webAppSelection = useWebAppSelection({ webWindows, miniSessions });
+  const { embeddedWebApps, activeWebApp, webAppHubVisible, miniAppFullVisible } = webAppSelection;
+  const railActions = useRailActions({
+    account, foldersState, inbox, sidebarState, people, viewport, assistant, webWindows,
+    responsiveLayout, folderSelection, scrollControls, openThread, conversationStatus,
+    webAppSelection,
+});
+  const { handleRailFolderClick, chatStageVisible } = railActions;
+  useStageVisibility({ inbox, shareDialogs, viewport, scrollControls, railActions });
+  const suspension = useSuspension({
+    environment, account, foldersState, lockState, sidebarState, transfers, viewer, backupState,
+    people, membership, shareDialogs, scheduleState, editors, captureState, layoutState, preferences,
+    tourState, shortcuts, miniSessions, versionState, callState: callStateModel, languageTools,
+    incoming, overlayState,
+});
+  const { webappSuspended } = suspension;
+  const guidedTour = useGuidedTour({
+    environment, account, lockState, inbox, sidebarState, people, layoutState, tourState, assistant,
+    responsiveLayout, openThread,
+});
+  const {
+    tourNavDrawerOpen, composerTourShowcase, handleCloseGuidedTour, handleCompleteTourScene,
+    handleChangeGuidedTour, handleStartTourScene, handleSpotlightFeatureGuide,
+  } = guidedTour;
+  const guideActions = useGuideActions({
+    environment, account, foldersState, lockState, inbox, sidebarState, replies, outbox, viewer,
+    backupState, shareDialogs, scheduleState, editors, layoutState, preferences, tourState,
+    assistant, webWindows, relayState, responsiveLayout, assistantNavigation, webAppSelection,
+});
+  const { handleFeatureGuideAction } = guideActions;
+  useOverlayVisibility({
+    environment, account, lockState, inbox, viewport, assistant, webWindows, responsiveLayout,
+    directorySync, readReceipts, webAppSelection, guideActions,
+});
 
   const handleWebAppsCfgChange = useCallback(
     (next: WebAppsConfig) => {
