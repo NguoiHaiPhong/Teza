@@ -2,12 +2,11 @@ import {
   useMessageJump, useOlderHistory, createConversationLifetime, useSenderDirectory,
   useOrderedContacts,
 } from "./features/conversation";
-import { createDesktopPresence } from "./utils/desktopPresence";
 import { useDrawerItems } from "./features/drawer";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
-import { setTypingEnabled, typingEnabled } from "./utils/typingPrefs.ts";
+import { setTypingEnabled } from "./utils/typingPrefs.ts";
 import { resolveLocalQuoteTarget, type QuoteJumpHint } from "./utils/quoteJump.ts";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -22,31 +21,19 @@ import {
   matchesMemeDestination, matchesMemeSource, type DraftAttachment, type MemeDestination,
   type MemeSelection,
 } from "./utils/memeDraft";
+import { BUZZ_COOLDOWN_MS, sendConfirmedBuzz } from "./utils/buzz";
 import {
-  BUZZ_COOLDOWN_MS, sendConfirmedBuzz, evaluateIncomingBuzzEffect, isBuzzMessage, playBuzzSound,
-  recordIncomingBuzz, resetBuzzStreak,
-} from "./utils/buzz";
-import {
-  buildTezaLocalAttachmentUrl, fetchCachedMediaDataUrl, invalidateCachedMediaUrl, isDataImageUrl,
-  isDataUrl, normalizeMediaRequestUrl, parseFolderTooLargeError, TRAY_TRIM_MEDIA_CACHE_BYTES,
-  trimResolvedMediaCache,
+  buildTezaLocalAttachmentUrl, invalidateCachedMediaUrl, isDataImageUrl, normalizeMediaRequestUrl,
+  parseFolderTooLargeError,
 } from "./utils/mediaCache";
-import { markFullPhotoLoaded, setNetworkHealthState } from "./utils/networkHealth";
-import {
-  enforceRecordCap, MAX_GROUP_MEMBERS_CACHE_THREADS, setBoundedRecordEntry,
-  TRAY_TRIM_GROUP_MEMBERS_MAX,
-} from "./utils/memoryCaps";
-import { extFromMime } from "./utils/clipboardParse";
+import { markFullPhotoLoaded } from "./utils/networkHealth";
+import { MAX_GROUP_MEMBERS_CACHE_THREADS, setBoundedRecordEntry } from "./utils/memoryCaps";
 import { buildInternetP2pChatMessage } from "./utils/internetP2pCard";
 import { buildLanShareChatMessage } from "./utils/lanShareCard";
 import { makeTextEntry, deliverText, reconcileText } from "./features/outbox";
-import { getQuickMessageImageUrl } from "./utils/quickMessages";
 import { formatTtlLabel } from "./utils/ttl";
 import { playMessageSound } from "./utils/notify";
 import { ttsPlayer } from "./utils/ttsPlayer";
-import {
-  evaluateNotificationBurst, formatNotificationForSpeech, shouldSpeakIncomingNotification,
-} from "./utils/ttsText";
 import { TtsSpeakingPill } from "./components/TtsSpeakingPill";
 import { isExplicitPointerClick, isPrimaryMouseDown } from "./components/notifyPopupInteraction";
 import {
@@ -59,10 +46,7 @@ import {
   countHiddenRecalledMessages, countRecalledMessages, shouldIncludeRecalledInTimeline,
 } from "./utils/recalledDisplay";
 import { formatTranslateProviderLabel } from "./utils/translateBatch";
-import {
-  formatNotificationContent, isMessageRecentForNotification, isThreadCurrentlyMuted,
-  shouldNotifyMessage,
-} from "./utils/notifyPrefs";
+import { formatNotificationContent, isThreadCurrentlyMuted } from "./utils/notifyPrefs";
 import {
   applyOptimisticReaction, applyOptimisticRemoveOwnReactions, applyOptimisticTapReaction,
   applyPollUpdateToMessages, applyThreadReadSync, bumpThreadList, compareThreads,
@@ -80,8 +64,7 @@ import {
   isExcludedThreadHit, loadedThreadHits, nextThreadHit, type ThreadSearchRequest,
 } from "./utils/inChatSearch";
 import {
-  getThreadPageCache, patchThreadPageCacheDelete, patchThreadPageCacheRecall,
-  patchThreadPageCacheUpsert, reconcileFreshThreadPage, saveThreadPageCache,
+  getThreadPageCache, reconcileFreshThreadPage, saveThreadPageCache,
 } from "./utils/threadPageCache";
 import {
   buildEffectiveOnlineByUid, buildThreadSearchHaystack, formatDisplayNameWithOriginal,
@@ -96,10 +79,8 @@ import type {
   CreateGroupCandidate, CreateGroupLabels, CreateGroupSubmitResult,
 } from "./components/CreateGroupModal";
 import type { GroupAdminLabels, GroupAdminSettings } from "./components/GroupAdminPanel";
-import { computeEffectiveInAppMaxVisible, trimNotifyStack } from "./utils/notifyStack";
 import { validateZaloGroupInviteUrl } from "./utils/qrSvg";
-import { playCallCueTone } from "./utils/callRingtone";
-import { canStartVoiceCall, classifyCallEndReason, formatCallDuration } from "./utils/callState";
+import { canStartVoiceCall } from "./utils/callState";
 import {
   AiSummaryBanner, AiSummaryHeaderButton, AiUnreadSummaryButton,
 } from "./components/AiSummarySlot";
@@ -131,7 +112,6 @@ import { useTimelineDragSelect } from "./hooks/useTimelineDragSelect";
 import {
   estimateTimelineEntryHeight, getTimelineEntryKey, resolveStickyBottomOnScroll,
 } from "./utils/virtualTimeline";
-import { chatStore } from "./stores/chatStore";
 import { pushDrawerFrame } from "./utils/drawerStack";
 import {
   DEFAULT_PASSCODE_CONFIG, loadPasscodeConfig, savePasscodeConfig, verifyPasscode,
@@ -141,9 +121,9 @@ import {
   ATTACHMENT_AUTO_RETRY_MAX, MAX_STAGED_ATTACHMENTS, collectAllOutboxEntries,
   collectRevocableAttachmentUrls, findOutboxEntry, generateStableClientId, getOutboxMessages,
   isDuplicateClientIdError, isRetryableAttachmentError, isRetryableAttachmentSendError,
-  isRevocableBlobUrl, markOutboxFailed, mergeOutboxIntoMessages, reconcileOutboxWithIncomingMessage,
-  removeOutboxEntry, runAttachmentSendWithAutoRetry, shouldRegenerateAttachmentClientIdOnRetry,
-  updateOutboxRetryState, upsertOutboxEntry, type OutboxByThread,
+  isRevocableBlobUrl, markOutboxFailed, mergeOutboxIntoMessages, removeOutboxEntry,
+  runAttachmentSendWithAutoRetry, shouldRegenerateAttachmentClientIdOnRetry, updateOutboxRetryState,
+  upsertOutboxEntry,
 } from "./utils/outboxState";
 import { decodeBase64DataUrl, normalizePhotoBytesForUpload } from "./utils/imageNormalize";
 import { removeUploadProgress } from "./utils/uploadLimits";
@@ -159,21 +139,17 @@ import type { VoiceRecordingResult } from "./components/VoiceRecorderBar";
 import { buildComposerMentionMembers, isPlaceholderMemberName } from "./utils/mentions";
 import {
   extractAvailableMessageDays, findMessageForLocalDate, findUnreadMentionMessageIds,
-  formatCornerBadgeCount, formatLocalInputDate, messageMentionsCurrentUser, parseLocalDateToStartMs,
+  formatCornerBadgeCount, formatLocalInputDate, parseLocalDateToStartMs,
 } from "./utils/chatNavigation";
 import { parsePollPayload } from "./utils/richMessage";
 import { saveWebAppsConfig, type WebAppItem, type WebAppsConfig } from "./utils/webApps";
 import { collectDownloadableBatchItems } from "./utils/batchSelect";
 import type {
-  AccountProfile, BatchSaveFileItemInput, BuiltInRailFolderId, CallCaptionLineDto,
-  CallCaptionStateDto, CallCaptionTranslatedDto, CallEventEnvelopeDto, CallRecordingEntryDto,
-  CallRecordingStateDto, CallStateDto, CallTelemetryDto, CallVideoFrameDto,
-  CallVideoKeyframeRequestDto, ChatFolderDto, ConnectionStatus, DownloadProgressDto,
-  MessageSavedPathEventDto, FolderFilter, LinkPreviewDto, MediaHubItemDto, MessageDto, SearchPreview,
-  MiniAppGroupDriverKind, MiniAppManifestDto, MiniAppPermissionDecision, MiniAppStoreCatalogItemDto,
-  MiniAppStoreInstallResultDto, NotifyToastPayload, LanTezaPeerDto, OutgoingMention, PasscodeConfig,
-  PendingAttachment, PhotoAlbumBundle, QuickMessageItemDto, RelayConfigSummary, NetworkHealthDto,
-  GifItem, StickerItem, TextStyleSpanDto, ThreadDto, ThreadMemberDto, TypingEventDto, UserProfileDto,
+  BatchSaveFileItemInput, BuiltInRailFolderId, ChatFolderDto, FolderFilter, LinkPreviewDto,
+  MediaHubItemDto, MessageDto, SearchPreview, MiniAppGroupDriverKind, MiniAppManifestDto,
+  MiniAppPermissionDecision, MiniAppStoreCatalogItemDto, MiniAppStoreInstallResultDto,
+  OutgoingMention, PasscodeConfig, PendingAttachment, PhotoAlbumBundle, GifItem, StickerItem,
+  TextStyleSpanDto, ThreadDto, ThreadMemberDto, UserProfileDto,
 } from "./types";
 import { TezaPresenceProvider } from "./contexts/TezaPresenceContext";
 import { DirectHistoryRestoreBanner } from "./components/DirectHistoryRestoreBanner";
@@ -193,7 +169,7 @@ import {
   getMissingSensitivePermissions, isMiniAppPermissionDeclared, mergeComposerInsertText,
   partitionGroupBindings, sanitizePngFilename, shouldCloseMiniAppSessionOnThreadChange,
 } from "./utils/miniAppBridge";
-import { formatTezaAppPreview, parseTezaAppMessage } from "./utils/tezaAppMessage";
+import { formatTezaAppPreview } from "./utils/tezaAppMessage";
 import { isUploadCancelledError, isRestrictedExtensionError } from "./app/composer/uploadErrors";
 import {
   ActiveCallBar, AddGroupMembersModal, AiChatPanel, CreateGroupModal, CreatePollModal,
@@ -296,6 +272,23 @@ import { useOpenThread } from "./app/conversation/useOpenThread";
 import { useReloadHistory } from "./app/conversation/useReloadHistory";
 import { useRestoreCloud } from "./app/sync/useRestoreCloud";
 import { useDesktopPopup } from "./app/notifications/useDesktopPopup";
+import { useSessionEvents } from "./app/events/useSessionEvents";
+import { useNewMessageEvents } from "./app/events/useNewMessageEvents";
+import { useMessageChangesEvents } from "./app/events/useMessageChangesEvents";
+import { useThreadChangesEvents } from "./app/events/useThreadChangesEvents";
+import { useReceiptsEvents } from "./app/events/useReceiptsEvents";
+import { useConnectivityEvents } from "./app/events/useConnectivityEvents";
+import { useMediaEvents } from "./app/events/useMediaEvents";
+import { useAccountEffects } from "./app/session/useAccountEffects";
+import { useQuickMessages } from "./app/settings/useQuickMessages";
+import { useExpiry } from "./app/conversation/useExpiry";
+import { useOwnProfile } from "./app/contacts/useOwnProfile";
+import { useQuickInsert } from "./app/composer/useQuickInsert";
+import { useConnectionEffects } from "./app/session/useConnectionEffects";
+import { useActivitySync } from "./app/presence/useActivitySync";
+import { useSocialEvents } from "./app/contacts/useSocialEvents";
+import { useHistoryEvents } from "./app/events/useHistoryEvents";
+import { useDialogEffects } from "./app/groups/useDialogEffects";
 
 export interface AppProps {
   popoutThreadId?: string | null;
@@ -309,14 +302,12 @@ export default function App({
   const environment = useEnvironment({ popoutThreadId });
   const {
     isPopoutMode, popoutAlwaysOnTop, setPopoutAlwaysOnTop, lang, t, translateCode, cycleTheme,
-    setFollowSystem, setTheme, systemTheme, theme, themeRef, tRef, uiLangRef,
+    setFollowSystem, setTheme, systemTheme, theme, themeRef, tRef,
   } = environment;
   const account = useAccount({ environment });
   const {
-    authChecking, authed, setAuthed, qrSvg, qrStatus, setQrStatus, qrError, setQrError, qrTimeoutSec,
-    qrIssuedAtMs, qrRefreshing, connStatus, setConnStatus, syncing, myProfile, setMyProfile,
-    myProfileRef, bootstrappedAuthRef, bootstrappedMoreThreadsRef, bootstrappedMessagesRef,
-    prevConnStatusRef, authedRef,
+    authChecking, authed, setAuthed, qrSvg, qrStatus, qrError, qrTimeoutSec, qrIssuedAtMs,
+    qrRefreshing, connStatus, syncing, myProfile, myProfileRef, bootstrappedMessagesRef, authedRef,
   } = account;
   const feedback = useFeedback();
   const { setToastError, toastError, socialNotice, showError } = feedback;
@@ -328,7 +319,7 @@ export default function App({
     folderMenu, setFolderMenu, categoryDropdownOpen, setCategoryDropdownOpen, lastBuiltInFolderRef,
     folderMenuConfirmDelete, setFolderMenuConfirmDelete, hiddenBuiltInFolders,
     setHiddenBuiltInFolders, railDisplayMode, setRailDisplayMode, folderRef, folderMenuRef,
-    customFoldersRef, hiddenBuiltInFoldersRef,
+    hiddenBuiltInFoldersRef,
   } = foldersState;
   const lockState = useLockState({ environment, account });
   const {
@@ -341,19 +332,19 @@ export default function App({
   const inbox = useInbox({ environment, popoutThreadId, popoutTitleHint });
   const {
     threads, setThreads, selectedId, setSelectedId, messages, setMessages, hasMoreHistory,
-    setHasMoreHistory, hasNewerHistory, setHasNewerHistory, setTypingByThread, typingByThread,
-    activeThread, selectedIdRef, messagesRef, threadsRef, serverClockOffsetMsRef,
-    pendingOpenThreadIdRef, hasNewerHistoryRef, threadsListGenRef, recentThreadPagesRef,
+    setHasMoreHistory, hasNewerHistory, setHasNewerHistory, typingByThread, activeThread,
+    selectedIdRef, messagesRef, threadsRef, serverClockOffsetMsRef, hasNewerHistoryRef,
+    recentThreadPagesRef,
   } = inbox;
   const sidebarState = useSidebarState();
   const {
     filterText, setFilterText, quickSearchOpen, setQuickSearchOpen, setThreadMenu, threadMenu,
-    threadMenuTop, setSidebarMutualGroupsByUid, sidebarMutualGroupsByUid, setSidebarMutualEpoch,
-    sidebarMutualEpoch, setThreadBatchSelectActive, setThreadBatchSelectSeed, threadBatchSelectSeed,
-    muteTickNow, setThreadMenuFoldersExpanded, threadMenuFoldersExpanded, setThreadMenuTtlExpanded,
-    threadMenuTtlExpanded, setThreadTtlSavingId, threadTtlSavingId, setSidebarWidth, sidebarWidth,
-    visibleThreadsRef, sidebarListRef, sidebarSearchInputRef, pendingSidebarScrollIdRef,
-    threadMenuRef, sidebarMutualCacheRef, sidebarDragCleanupRef,
+    threadMenuTop, setSidebarMutualGroupsByUid, sidebarMutualGroupsByUid, sidebarMutualEpoch,
+    setThreadBatchSelectActive, setThreadBatchSelectSeed, threadBatchSelectSeed, muteTickNow,
+    setThreadMenuFoldersExpanded, threadMenuFoldersExpanded, setThreadMenuTtlExpanded,
+    threadMenuTtlExpanded, threadTtlSavingId, setSidebarWidth, sidebarWidth, visibleThreadsRef,
+    sidebarListRef, sidebarSearchInputRef, pendingSidebarScrollIdRef, threadMenuRef,
+    sidebarMutualCacheRef, sidebarDragCleanupRef,
   } = sidebarState;
   const replies = useReplies();
   const {
@@ -372,7 +363,7 @@ export default function App({
   const outbox = useOutbox({ account, inbox, replies });
   const {
     outboxByThread, pendingAttachmentsRef, composerTarget, composerTargetRef, composerAttachments,
-    outboxByThreadRef, reconciledOutboxIdsRef, outboxSeqRef, lastOptimisticTsRef, textQueue,
+    outboxByThreadRef, reconciledOutboxIdsRef, outboxSeqRef, textQueue,
   } = outbox;
   const viewer = useViewer();
   const {
@@ -392,11 +383,11 @@ export default function App({
     setThreadCleanupIncludePinned, threadCleanupIncludePinned, setThreadCleanupKinds,
     threadCleanupKinds, setThreadCleanupBusy, threadCleanupBusy, activeMediaStoreFilesEntry,
     activeMediaStoreLinksEntry, activeMediaStoreMediaEntry, currentMediaStoreEntry,
-    handleLoadMoreMediaStore, invalidateDrawerThread, refreshDrawerMedia, trimDrawerCache,
-    visitDrawerUrls, detailsRefreshTick, setDetailsRefreshTick, drawerMuteOpen, setDrawerMuteOpen,
+    handleLoadMoreMediaStore, invalidateDrawerThread, refreshDrawerMedia, visitDrawerUrls,
+    detailsRefreshTick, setDetailsRefreshTick, drawerMuteOpen, setDrawerMuteOpen,
     drawerTtlSectionRef, drawerWidth, setDrawerWidth, drawerMembersOpen, setDrawerMembersOpen,
-    drawerSettingsOpen, setDrawerSettingsOpen, drawerIdCopied, setDrawerIdCopied,
-    groupMembersCacheRef, drawerOpenRef, drawerDragCleanupRef, drawerIdCopiedTimerRef,
+    drawerSettingsOpen, setDrawerSettingsOpen, drawerIdCopied, setDrawerIdCopied, drawerOpenRef,
+    drawerDragCleanupRef, drawerIdCopiedTimerRef,
   } = details;
   const backupState = useBackupState({ account, lockState });
   const {
@@ -413,10 +404,8 @@ export default function App({
     setProfileInitial, findUserOpen, setFindUserOpen, findUserInitialPhone, setFindUserInitialPhone,
     friendRequestsOpen, setFriendRequestsOpen, pendingFriendRequestsCount,
     setPendingFriendRequestsCount, pendingGroupInvitesCount, setPendingGroupInvitesCount,
-    contactsOpen, setContactsOpen, onlineByUid, setOnlineByUid, presenceTickNow, setPresenceTickNow,
-    desktopPresenceRef, nativeWindowFocusedRef, lastOnlineStatusesFetchAtRef, birthdayNotes,
-    setBirthdayNotes, setShowBirthdayReminders, showBirthdayReminders, pendingFriendRequestsCountRef,
-    contactsOpenRef,
+    contactsOpen, setContactsOpen, onlineByUid, presenceTickNow, birthdayNotes, setBirthdayNotes,
+    setShowBirthdayReminders, showBirthdayReminders, pendingFriendRequestsCountRef, contactsOpenRef,
   } = people;
   const membership = useMembership();
   const {
@@ -426,7 +415,7 @@ export default function App({
     setKickError, kickBlockRejoin, setKickBlockRejoin, deputyBusyUid, setDeputyBusyUid,
     deputyBusyRef, createGroupOpen, setCreateGroupOpen, joinGroupLinkOpen, setJoinGroupLinkOpen,
     joinGroupInitialLink, setJoinGroupInitialLink, boardRefreshTick, setBoardRefreshTick,
-    addMembersOpen, setAddMembersOpen, recentlyLeftGroupIdsRef, groupSendLockedRef,
+    addMembersOpen, setAddMembersOpen, groupSendLockedRef,
   } = membership;
   const shareDialogs = useShareDialogs();
   const {
@@ -459,8 +448,7 @@ export default function App({
   const {
     deleteForEveryoneBusy, setDeleteForEveryoneBusy, selectMode, setSelectMode, selectedMsgIds,
     setSelectedMsgIds, bulkRecalling, setBulkRecalling, lastSelectAnchorMsgIdRef,
-    orderedSelectableMsgIdsRef, pollRefreshTimersRef, reactionSeqCounterRef, reactionSeqByMsgRef,
-    reactionQueueByMsgRef,
+    orderedSelectableMsgIdsRef, reactionSeqCounterRef, reactionSeqByMsgRef, reactionQueueByMsgRef,
   } = actionsState;
   const pins = usePins();
   const {
@@ -493,7 +481,7 @@ export default function App({
     fontSize, setFontSize, density, setDensity, setSettingsOpen, settingsOpen, setSettingsInitialTab,
     settingsInitialTab, blockedStickersCfg, setBlockedStickersCfg, recalledDisplayMode, sendOnEnter,
     setSendOnEnter, setStickerSuggestEnabled, stickerSuggestEnabled, closeToTray, setCloseToTray,
-    blockedStickersCfgRef, recalledDisplayModeRef, ttsConfigRef, ttsBurstTrackerRef,
+    blockedStickersCfgRef, recalledDisplayModeRef, ttsConfigRef,
   } = preferences;
   const tourState = useTourState();
   const {
@@ -510,14 +498,13 @@ export default function App({
   } = assistant;
   const toasts = useToasts();
   const {
-    notifyPrefs, setNotifyPrefs, inAppNotifyToasts, setInAppNotifyToasts, inAppToastHovered,
-    notifyPrefsRef, inAppToastsRef, testNotifySampleSeqRef,
+    notifyPrefs, setNotifyPrefs, inAppNotifyToasts, inAppToastHovered, testNotifySampleSeqRef,
   } = toasts;
   const shortcuts = useShortcuts();
   const {
-    quickMessages, setQuickMessages, quickMessagesLoading, setQuickMessagesLoading,
-    quickMessagesModalOpen, setQuickMessagesModalOpen, setStickerStoreOpen, stickerStoreOpen,
-    setStickerStoreInitialCateId, stickerStoreInitialCateId,
+    quickMessages, setQuickMessages, quickMessagesLoading, quickMessagesModalOpen,
+    setQuickMessagesModalOpen, setStickerStoreOpen, stickerStoreOpen, setStickerStoreInitialCateId,
+    stickerStoreInitialCateId,
   } = shortcuts;
   const webWindows = useWebWindows();
   const {
@@ -532,8 +519,7 @@ export default function App({
     setActiveMiniAppSession, miniAppSessionLoading, setMiniAppSessionLoading, miniAppSessionError,
     setMiniAppSessionError, activeMiniAppPermissions, setActiveMiniAppPermissions,
     groupMiniAppOverview, setGroupMiniAppOverview, groupMiniAppsLoading, forwardedToMiniApp,
-    setForwardedToMiniApp, forwardedMiniAppSeqRef, groupDbUpdateForMiniApp,
-    setGroupDbUpdateForMiniApp, groupDbUpdateSeqRef, miniAppQuickBuilderCtx,
+    setForwardedToMiniApp, forwardedMiniAppSeqRef, groupDbUpdateForMiniApp, miniAppQuickBuilderCtx,
     setMiniAppQuickBuilderCtx, activeMiniAppSessionRef, miniAppsRef, groupMiniAppOverviewRef,
     miniAppPermModal, setMiniAppPermModal, miniAppPermModalBusy, setMiniAppPermModalBusy,
     miniAppPostSummaryReq, setMiniAppPostSummaryReq, miniAppPostSummarySending,
@@ -545,17 +531,16 @@ export default function App({
     inChatSearchOpen, setInChatSearchOpen, inChatSearchQuery, setInChatSearchQuery,
     inChatSearchSender, setInChatSearchSender, inChatSearchFromDate, setInChatSearchFromDate,
     inChatSearchToDate, setInChatSearchToDate, inChatSearchUrgentOnly, setInChatSearchUrgentOnly,
-    inChatComposing, setInChatComposing, inChatSearchRevision, setInChatSearchRevision, inChatQueue,
-    inChatDeepResults, setInChatDeepResults, inChatSelection, setInChatSelection, pendingInChatStep,
+    inChatComposing, setInChatComposing, inChatSearchRevision, inChatQueue, inChatDeepResults,
+    setInChatDeepResults, inChatSelection, setInChatSelection, pendingInChatStep,
     inChatSearchInputRef,
   } = messageQuery;
   const drafts = useDrafts();
   const { draftsByThread, draftsSnapshotRef, prevMessageMentionCandidatesRef } = drafts;
   const buzz = useBuzz();
   const {
-    buzzShaking, setBuzzShaking, buzzToast, setBuzzToast, buzzToastHovered, setBuzzToastHovered,
-    setBuzzCooldownUntil, buzzSendingThreadRef, buzzTargetRef, resetBuzzDispatch, setBuzzNow,
-    buzzStreaksRef, buzzShakeTimerRef, buzzToastTimerRef,
+    buzzShaking, buzzToast, buzzToastHovered, setBuzzToastHovered, setBuzzCooldownUntil,
+    buzzSendingThreadRef, buzzTargetRef, setBuzzNow,
   } = buzz;
   const peerState = usePeerState();
   const { shareTezaPresence, lanTezaPeersByUid } = peerState;
@@ -569,16 +554,13 @@ export default function App({
   const { relayCfg, relayCfgLoaded, focusRelaySettings, setFocusRelaySettings } = relayState;
   const callStateModel = useCallState();
   const {
-    callState, setCallState, callTelemetry, setCallTelemetry, callActionBusy, callMuteBusy,
-    callCameraBusy, callHangupBusy, callRecordingActive, setCallRecordingActive, callRecordingBusy,
-    callCaptionState, setCallCaptionState, callCaptionBusy, callCaptionsPanelOpen,
+    callState, callTelemetry, callActionBusy, callMuteBusy, callCameraBusy, callHangupBusy,
+    callRecordingActive, callRecordingBusy, callCaptionState, callCaptionBusy, callCaptionsPanelOpen,
     setCallCaptionsPanelOpen, callCaptionLines, setCallCaptionLines, callCaptionPartials,
-    setCallCaptionPartials, callCaptionPartnerName, setCallCaptionPartnerName, callCaptionError,
-    setCallCaptionError, callCaptionCallIdRef, setVideoSystemPipActive, endedCallIdsRef,
+    setCallCaptionPartials, callCaptionPartnerName, callCaptionError, setVideoSystemPipActive,
     activeCallDevicesOpen, setActiveCallDevicesOpen, callNotice, setVideoOverlayMode,
     videoOverlayMode, localVideoStream, localCameraStatus, localCameraError, hasRemoteVideoFrame,
-    setHasRemoteVideoFrame, remoteVideoDims, setRemoteVideoDims, activeCallRef,
-    remoteVideoRendererRef, localCameraEncoderRef, isInActiveCallRef,
+    remoteVideoDims,
   } = callStateModel;
   const languageTools = useLanguageTools({ account, feedback, inbox, assistant, relayState });
   const {
@@ -587,7 +569,6 @@ export default function App({
     handleToggleThreadTranslate, handleTranslateSingle, pendingTranslateActionRef,
     setAiTranslateSetupOpen, setThreadAutoTranslate, setTranslateModalOpen, setTranslationsByMsg,
     threadTranslating, translateBatchMessages, translateCfg, translateModalOpen, translationsByMsg,
-    trimTranslationCache,
   } = languageTools;
   const devices = useDevices({ feedback });
   const {
@@ -610,9 +591,8 @@ export default function App({
   useWindowEffects({ foldersState, inbox, sidebarState, details, assistant });
   const staging = useStaging({ inbox, outbox });
   const {
-    nextOptimisticTs, commitOutbox, markOutboxReconciled, clearReconciledOutboxTracking,
-    replacePendingAttachments, removePendingAttachment, removeComposerAttachment,
-    clearComposerAttachments,
+    nextOptimisticTs, commitOutbox, clearReconciledOutboxTracking, replacePendingAttachments,
+    removePendingAttachment, removeComposerAttachment, clearComposerAttachments,
   } = staging;
   const responsiveLayout = useResponsiveLayout({ environment, inbox, details, people, layoutState, webWindows, miniSessions });
   const { leaveWebApps, layout, chatPaneVisible } = responsiveLayout;
@@ -641,10 +621,7 @@ export default function App({
   const buzzCooldown = useBuzzCooldown({ inbox, buzz });
   const { activeBuzzUntilRef, buzzCooldownSec } = buzzCooldown;
   const tezaPeers = useTezaPeers({ account, inbox, peerState });
-  const {
-    applyLanPeersList, observeIncomingTezaMessages, myAccountUid, getTezaPeerStatus,
-    handleToggleShareTezaPresence,
-  } = tezaPeers;
+  const { myAccountUid, getTezaPeerStatus, handleToggleShareTezaPresence } = tezaPeers;
   const keyboardShortcuts = useKeyboardShortcuts({
     environment, account, foldersState, lockState, inbox, sidebarState, replies, details, people,
     captureState, pins, layoutState, preferences, tourState, assistant, webWindows, messageQuery,
@@ -656,18 +633,16 @@ export default function App({
   const alerts = useAlerts({ environment, feedback, outbox, scheduleState, buzz, callState: callStateModel });
   const {
     dismissToastError, addPendingAttachments, dismissScheduleAlert, dismissCallNotice,
-    showCallNotice, dismissSocialNotice, showSocialNotice, dismissBuzzToast,
+    dismissSocialNotice, showSocialNotice, dismissBuzzToast,
   } = alerts;
   const toastStack = useToastStack({ lockState, toasts });
   const {
-    scheduleInAppToastTick, clearAllInAppNotifyToasts, enqueueInAppNotifyToast,
-    dismissInAppNotifyToast, dismissInAppNotifyThread, handleInAppNotifyHoverChange,
+    enqueueInAppNotifyToast, dismissInAppNotifyToast, dismissInAppNotifyThread,
+    handleInAppNotifyHoverChange,
   } = toastStack;
   const videoPipeline = useVideoPipeline({ environment, feedback, lockState, callState: callStateModel, devices, alerts });
   const {
-    ensureRemoteVideoRenderer, handleRemoteCanvasChange, stopLocalCameraEncoder,
-    exitDocumentPictureInPictureSafely, recordEndedCallId, handleExpandVideoFromCard,
-    handleReconnectCallAudio,
+    handleRemoteCanvasChange, handleExpandVideoFromCard, handleReconnectCallAudio,
   } = videoPipeline;
   const callActions = useCallActions({ feedback, lockState, callState: callStateModel, devices, alerts, videoPipeline });
   const {
@@ -710,7 +685,7 @@ export default function App({
   const assistantTasks = useAssistantTasks({ environment, feedback, transfers, assistant, alerts, assistantNavigation });
   const {
     handleAiEmergencyStop, handleAiRunZeroClawCommand, handleSummarizeUnread, handleDismissSummary,
-    refreshShareFileLimits, handleCancelUpload,
+    handleCancelUpload,
   } = assistantTasks;
   useAssistantLifecycle({
     account, transfers, assistant, relayState, callState: callStateModel, languageTools, devices,
@@ -736,18 +711,14 @@ export default function App({
 });
   const { scheduleRefreshLocalThreads, syncRemoteThreads, refreshThreadsSilently } = threadSync;
   const directorySync = useDirectorySync({ account, lockState, people, threadSync });
-  const {
-    refreshFriendRequestsCount, refreshGroupInvitesCount, refreshOnlineStatuses, canReadHere,
-    updateDesktopPresence, refreshOnlineStatusesRef, touchLivePeerActivityRef,
-    handleRelationshipChanged,
-  } = directorySync;
+  const { canReadHere, updateDesktopPresence, handleRelationshipChanged } = directorySync;
   const groupExit = useGroupExit({
     environment, foldersState, inbox, replies, outbox, viewer, details, membership, shareDialogs,
     actionsState, pins, layoutState, viewport, messageQuery, drafts, buzz, languageTools, staging,
     draftStorage,
 });
   const {
-    removeGroupThreadLocally, removeThreadLocallyRef, markRecentlyLeftGroup, unmarkRecentlyLeftGroup,
+    removeGroupThreadLocally, markRecentlyLeftGroup, unmarkRecentlyLeftGroup,
     handleOpenLeaveGroupDialog,
   } = groupExit;
   const moderation = useModeration({ environment, details, membership, alerts, groupExit });
@@ -777,2033 +748,49 @@ export default function App({
   const { handleRestoreHistoryFromGoogleDrive } = restoreCloud;
   const desktopPopup = useDesktopPopup({ lockState, toasts, webWindows, toastStack });
   const { triggerNotifyPopup } = desktopPopup;
-
-  useEffect(() => {
-    if (!isTauri()) return;
-    const unlisteners: UnlistenFn[] = [];
-    let cancelled = false;
-
-    const setupListeners = async () => {
-      const fns = await Promise.all([
-        listen<string | null>("core://qr-scanned", (ev) => {
-          setQrStatus(
-            ev.payload
-              ? tRef.current("qrStatusScannedUser", { user: ev.payload })
-              : tRef.current("qrStatusScannedGeneric"),
-          );
-        }),
-        listen<string>("core://auth-stage", (ev) => {
-          setQrStatus(ev.payload);
-        }),
-        listen<NotifyToastPayload[]>("core://notify-handoff", (ev) => {
-          if (
-            isPopoutMode ||
-            isLockedRef.current ||
-            !notifyPrefsRef.current.enabled ||
-            !notifyPrefsRef.current.notifyWhenFocused ||
-            webAppInlineTopActiveRef.current
-          ) {
-            return;
-          }
-          for (const item of ev.payload ?? []) {
-            if (
-              item.thread_id &&
-              !aiChatOpenRef.current &&
-              item.thread_id === selectedIdRef.current
-            ) {
-              continue;
-            }
-            enqueueInAppNotifyToast(item);
-          }
-        }),
-        listen("teza://signing-out", () => {
-          buzzTargetRef.current = null;
-          closeMemeStudio();
-        }),
-        listen("teza://passcode-locked", () => {
-          if (isPopoutMode) {
-            effectiveLockedRef.current = true;
-            setIsLocked(true);
-            closeMemeStudio();
-          }
-        }),
-        listen<AccountProfile>("core://auth-authenticated", (ev) => {
-          resetBuzzDispatch();
-          closeMemeStudio();
-          setMyProfile(ev.payload);
-          setAuthed(true);
-          setQrError(null);
-          refreshShareFileLimits();
-          void syncRemoteThreads();
-        }),
-        listen<string>("core://auth-error", (ev) => {
-          setQrError(ev.payload);
-          setQrStatus(tRef.current("qrStatusAuthFailed"));
-        }),
-        listen<string>("core://auth-expired", (ev) => {
-          if (isPopoutMode) {
-            authedRef.current = false;
-            closeMemeStudio();
-            if (isTauri()) {
-              void getCurrentWindow().close().catch(() => undefined);
-            }
-            return;
-          }
-          setAuthed(false);
-          resetSessionUi();
-          setConnStatus("reconnecting");
-          setQrError(ev.payload);
-          void refreshQr();
-        }),
-        listen<ConnectionStatus>("core://connection-status", (ev) => {
-          const prev = prevConnStatusRef.current;
-          prevConnStatusRef.current = ev.payload;
-          setConnStatus(ev.payload);
-          if (prev !== "connected" && ev.payload === "connected") {
-            updateDesktopPresence("reconnect");
-            void refreshOnlineStatusesRef.current();
-            const curTid = selectedIdRef.current;
-            if (curTid) {
-              const curThread = threadsRef.current.find((t) => t.id === curTid);
-              if (
-                curThread?.kind === "group" &&
-                (groupMembersCacheRef.current[curTid]?.length ?? 0) === 0
-              ) {
-                setDetailsRefreshTick((n) => n + 1);
-              }
-            }
-          }
-          if (
-            (prev === "reconnecting" || (prev === "connecting" && threadsRef.current.length > 0)) &&
-            ev.payload === "connected"
-          ) {
-            void syncRemoteThreads();
-            const curTid = selectedIdRef.current;
-            if (curTid && !hasNewerHistoryRef.current) {
-              void bridge
-                .loadMessages(curTid, undefined, true)
-                .then((page) => {
-                  if (selectedIdRef.current !== curTid || hasNewerHistoryRef.current) return;
-                  setMessages((prevMsgs) => {
-                    let next = prevMsgs;
-                    for (const m of page.messages) {
-                      next = upsertMsg(next, m);
-                    }
-                    return mergeOutboxIntoMessages(curTid, next, outboxByThreadRef.current);
-                  });
-                })
-                .catch(() => undefined);
-            }
-          }
-        }),
-        listen<number>("core://server-clock-offset", (ev) => {
-          const nextOffset = ev.payload;
-          if (typeof nextOffset === "number" && Number.isFinite(nextOffset)) {
-            const prevOffset = serverClockOffsetMsRef.current;
-            serverClockOffsetMsRef.current = nextOffset;
-            if (prevOffset - nextOffset > 2_000) {
-              lastOptimisticTsRef.current = 0;
-            }
-          }
-        }),
-        listen<MessageDto>("core://message-new", (ev) => {
-          const msg = ev.payload;
-          if (!msg.is_outgoing && msg.sender_id) {
-            observeIncomingTezaMessages([msg]);
-            if (msg.is_live !== false) {
-              touchLivePeerActivityRef.current(msg.sender_id, msg.ts || Date.now());
-            }
-            setTypingByThread((prev) => {
-              const list = prev[msg.thread_id];
-              if (!list || list.length === 0) return prev;
-              const kept = list.filter((e) => e.senderId !== msg.sender_id);
-              if (kept.length === list.length) return prev;
-              const next = { ...prev };
-              if (kept.length === 0) delete next[msg.thread_id];
-              else next[msg.thread_id] = kept;
-              return next;
-            });
-          }
-          if (msg.is_live === true && msg.ts > 1_000_000_000_000) {
-            const sampleOffset = msg.ts - Date.now();
-            const curOffset = serverClockOffsetMsRef.current;
-            if (curOffset === 0 || Math.abs(sampleOffset - curOffset) <= 5_000) {
-              serverClockOffsetMsRef.current = sampleOffset;
-            }
-          }
-          let reconciledTempId: string | null = null;
-          const alreadyInActiveMessages =
-            msg.thread_id === selectedIdRef.current &&
-            messagesRef.current.some((m) => m.msg_id === msg.msg_id);
-          if (msg.is_outgoing && !alreadyInActiveMessages) {
-            const threadOutbox = outboxByThreadRef.current[msg.thread_id];
-            if (threadOutbox && threadOutbox.length > 0) {
-              const rec = reconcileOutboxWithIncomingMessage(
-                threadOutbox,
-                msg,
-                serverClockOffsetMsRef.current,
-              );
-              if (rec.matchedEntry) {
-                reconciledTempId = rec.matchedEntry.msg.msg_id;
-                markOutboxReconciled(reconciledTempId);
-                const nextOutbox: OutboxByThread = { ...outboxByThreadRef.current };
-                if (rec.entries.length === 0) {
-                  delete nextOutbox[msg.thread_id];
-                } else {
-                  nextOutbox[msg.thread_id] = rec.entries;
-                }
-                commitOutbox(nextOutbox);
-                const rootId =
-                  rec.matchedEntry.attachment?.rootMsgId ?? rec.matchedEntry.gif?.rootMsgId;
-                if (rootId) {
-                  persistLocalThreadLinkRef.current(msg.msg_id, rootId, reconciledTempId);
-                }
-                const ownedUrl = rec.matchedEntry.attachment?.ownedPreviewUrl;
-                if (isRevocableBlobUrl(ownedUrl) && msg.attachment_url !== ownedUrl) {
-                  window.setTimeout(() => URL.revokeObjectURL(ownedUrl), 800);
-                }
-              }
-            }
-          }
-          const matchedThread = threadsRef.current.find((t) => t.id === msg.thread_id);
-          const hasThread = Boolean(matchedThread);
-          const isActiveThread = msg.thread_id === selectedIdRef.current;
-          const chatVisible =
-            !isLockedRef.current &&
-            !hasActiveWebAppRef.current &&
-            !webAppHubOpenRef.current &&
-            !aiChatOpenRef.current &&
-            chatPaneVisibleRef.current;
-          const el = isActiveThread && chatVisible ? scrollContainerRef.current : null;
-          const nearBottom =
-            isActiveThread &&
-            chatVisible &&
-            Boolean(el) &&
-            (stickToBottomRef.current ||
-              el!.scrollHeight - el!.scrollTop - el!.clientHeight < 140);
-          const wasPendingMarkRead = pendingMarkReadRef.current === msg.thread_id;
-          const isBlockedSticker =
-            matchBlockedStickerRule(msg, blockedStickersCfgRef.current.rules) !== null;
-          const readingLive =
-            !msg.is_outgoing &&
-            nearBottom &&
-            canReadHere() &&
-            !wasPendingMarkRead;
-          const alreadyReadByWatermark =
-            msg.is_live === false &&
-            (matchedThread?.last_read_in_ts ?? 0) > 0 &&
-            msg.ts <= (matchedThread?.last_read_in_ts ?? 0);
-          const duplicateInActive =
-            isActiveThread && messagesRef.current.some((m) => m.msg_id === msg.msg_id);
-          const incUnread =
-            !msg.is_outgoing &&
-            !readingLive &&
-            !isBlockedSticker &&
-            !msg.suppress_unread &&
-            !alreadyReadByWatermark &&
-            !duplicateInActive;
-          if (incUnread) {
-            const recentRead = recentlyMarkedReadRef.current.get(msg.thread_id);
-            if (recentRead && msg.ts > recentRead.readUpToTs) {
-              recentlyMarkedReadRef.current.delete(msg.thread_id);
-            }
-          }
-          if (!isBlockedSticker || !hasThread) {
-            setThreads((prev) => bumpThreadList(prev, msg, incUnread));
-          }
-          if (!hasThread) {
-            scheduleRefreshLocalThreads();
-          }
-          if (isActiveThread) {
-            if (hasNewerHistoryRef.current) {
-              if (msg.attachment_url) {
-                setDetailsRefreshTick((n) => n + 1);
-              }
-              if (msg.is_outgoing) {
-                void reloadLatestMessages(msg.thread_id);
-              } else if (!isBlockedSticker && !msg.suppress_unread) {
-                pendingMarkReadRef.current = msg.thread_id;
-                if (!isPopoutMode) void bridge.setActiveThread(null);
-                setUnreadBelow((n) => n + 1);
-                setShowScrollDown(true);
-              }
-            } else {
-              setMessages((prev) =>
-                mergeOutboxIntoMessages(
-                  msg.thread_id,
-                  upsertMsg(
-                    reconciledTempId ? prev.filter((m) => m.msg_id !== reconciledTempId) : prev,
-                    msg,
-                    serverClockOffsetMsRef.current,
-                  ),
-                  outboxByThreadRef.current,
-                  serverClockOffsetMsRef.current,
-                ),
-              );
-              if (msg.attachment_url) {
-                setDetailsRefreshTick((n) => n + 1);
-              }
-              if (!msg.is_outgoing) {
-                if (readingLive) {
-                  completeMarkReadForThread(msg.thread_id);
-                } else if (!isBlockedSticker && !msg.suppress_unread) {
-                  pendingMarkReadRef.current = msg.thread_id;
-                  if (!isPopoutMode) void bridge.setActiveThread(null);
-                }
-              } else if (wasPendingMarkRead) {
-                pendingMarkReadRef.current = null;
-                if (!isPopoutMode && canReadHere() && chatVisible) {
-                  void bridge.setActiveThread(msg.thread_id);
-                }
-              }
-              if (msg.is_outgoing) {
-                stickToBottomRef.current = true;
-                setUnreadDividerCount(0);
-                setUnreadBelow(0);
-                setLiveUnreadMentionIds((prev) => (prev.size > 0 ? new Set() : prev));
-              }
-              if (
-                (nearBottom &&
-                  !wasPendingMarkRead &&
-                  !(isBlockedSticker && blockedStickersCfgRef.current.mode === "hide")) ||
-                msg.is_outgoing
-              ) {
-                setTimeout(() => {
-                  lastProgrammaticScrollAtRef.current = performance.now();
-                  bottomRef.current?.scrollIntoView({
-                    behavior: document.visibilityState === "visible" ? "smooth" : "auto",
-                  });
-                }, 40);
-              } else if (!msg.is_outgoing && !isBlockedSticker && !msg.suppress_unread) {
-                setUnreadBelow((n) => n + 1);
-                setShowScrollDown(true);
-                if (
-                  messageMentionsCurrentUser(msg, {
-                    myUid: myProfileRef.current?.uid,
-                    myName: myProfileRef.current?.display_name,
-                  })
-                ) {
-                  setLiveUnreadMentionIds((prev) => {
-                    if (prev.has(msg.msg_id)) return prev;
-                    const next = new Set(prev);
-                    next.add(msg.msg_id);
-                    return next;
-                  });
-                }
-              }
-            }
-          }
-          const isRecent = isMessageRecentForNotification(
-            msg,
-            Date.now(),
-            serverClockOffsetMsRef.current,
-          );
-          const prefs = notifyPrefsRef.current;
-          if (!isBuzzMessage(msg)) {
-            resetBuzzStreak(buzzStreaksRef.current, msg.thread_id);
-          }
-          if (!msg.is_outgoing && isBuzzMessage(msg) && prefs.buzz && !matchedThread?.is_hidden) {
-            if (isPopoutMode) {
-              if (isRecent && msg.thread_id === popoutThreadId) {
-                if (buzzShakeTimerRef.current !== null) {
-                  window.clearTimeout(buzzShakeTimerRef.current);
-                  buzzShakeTimerRef.current = null;
-                }
-                setBuzzShaking(false);
-                window.requestAnimationFrame(() => setBuzzShaking(true));
-                buzzShakeTimerRef.current = window.setTimeout(() => {
-                  buzzShakeTimerRef.current = null;
-                  setBuzzShaking(false);
-                }, 1200);
-              }
-            } else if (isRecent) {
-              const streak = recordIncomingBuzz(
-                buzzStreaksRef.current,
-                msg.thread_id,
-                msg.msg_id,
-                Date.now(),
-              );
-              if (!streak.isDuplicate) {
-                const locked = isLockedRef.current;
-                const desktopTauri = isTauri();
-                const runBuzzAlert = (isWindowActive: boolean) => {
-                  const decision = evaluateIncomingBuzzEffect({
-                    msg,
-                    isRecent,
-                    buzzEnabled: prefs.buzz,
-                    isHiddenThread: Boolean(matchedThread?.is_hidden),
-                    isLocked: locked,
-                    isWindowActive,
-                    streakShouldShakeScreen: streak.shouldShakeScreen,
-                    isDesktopTauri: desktopTauri,
-                  });
-                  if (!decision.shouldTrigger) return;
-                  if (decision.shouldPlaySound) {
-                    playBuzzSound(decision.intenseSound);
-                  }
-                  const senderName = msg.sender_name || matchedThread?.title || "Liên hệ";
-                  if (decision.shouldShowPopup) {
-                    triggerNotifyPopup(
-                      {
-                        thread_id: decision.anonymizePopup ? "" : msg.thread_id,
-                        title: decision.anonymizePopup
-                          ? "Teza"
-                          : matchedThread?.title || msg.sender_name || "Teza",
-                        body: decision.anonymizePopup
-                          ? streak.count >= 2
-                            ? `⚡ BUZZ! (×${streak.count})`
-                            : "⚡ BUZZ!"
-                          : `${tRef.current("buzzSentByUser", { name: senderName })}${
-                              streak.count >= 2 ? ` (×${streak.count})` : ""
-                            }`,
-                        avatar: decision.anonymizePopup ? "" : matchedThread?.avatar || "",
-                        theme: themeRef.current,
-                        position: prefs.position,
-                        duration_ms: prefs.durationSec * 1000,
-                        is_buzz: true,
-                        buzz_streak: streak.count,
-                        full_screen_buzz: decision.shouldShakeFullScreen,
-                        msg_id: msg.msg_id,
-                      },
-                      { windowFocused: isWindowActive, forceDesktopPopup: true },
-                    );
-                  }
-                  if (decision.shouldShowInAppToast) {
-                    setBuzzToastHovered(false);
-                    setBuzzToast({
-                      threadId: msg.thread_id,
-                      threadTitle: matchedThread?.title || msg.sender_name || msg.thread_id,
-                      senderName,
-                      streak: streak.count,
-                      nonce: Date.now(),
-                    });
-                    if (buzzToastTimerRef.current !== null) {
-                      window.clearTimeout(buzzToastTimerRef.current);
-                    }
-                    buzzToastTimerRef.current = window.setTimeout(() => {
-                      buzzToastTimerRef.current = null;
-                      setBuzzToastHovered(false);
-                      setBuzzToast(null);
-                    }, 5000);
-                  }
-                  if (buzzShakeTimerRef.current !== null) {
-                    window.clearTimeout(buzzShakeTimerRef.current);
-                    buzzShakeTimerRef.current = null;
-                  }
-                  if (decision.shouldShakeFullScreen) {
-                    setBuzzShaking(false);
-                    if (locked || !isWindowActive) {
-                      void bridge.buzzShakeScreen().catch(() => undefined);
-                    } else {
-                      buzzShakeTimerRef.current = window.setTimeout(() => {
-                        buzzShakeTimerRef.current = null;
-                        void bridge.buzzShakeScreen().catch(() => undefined);
-                      }, 60);
-                    }
-                  } else if (decision.shouldShakeWindow) {
-                    setBuzzShaking(false);
-                    window.requestAnimationFrame(() => setBuzzShaking(true));
-                    buzzShakeTimerRef.current = window.setTimeout(() => {
-                      buzzShakeTimerRef.current = null;
-                      setBuzzShaking(false);
-                    }, 1200);
-                  }
-                  if (desktopTauri) {
-                    void getCurrentWindow()
-                      .requestUserAttention(2)
-                      .catch(() => undefined);
-                  }
-                };
-
-                if (locked || document.visibilityState !== "visible") {
-                  runBuzzAlert(false);
-                } else if (desktopTauri) {
-                  void getCurrentWindow()
-                    .isFocused()
-                    .then((focused) =>
-                      runBuzzAlert(Boolean(focused) && document.visibilityState === "visible"),
-                    )
-                    .catch(() =>
-                      runBuzzAlert(document.hasFocus() && document.visibilityState === "visible"),
-                    );
-                } else {
-                  runBuzzAlert(document.hasFocus());
-                }
-              }
-            }
-          } else if (isRecent && !isPopoutMode) {
-            const windowFocused =
-              document.hasFocus() && document.visibilityState === "visible";
-            const { showPopup, playSound } = shouldNotifyMessage({
-              msg,
-              thread: matchedThread,
-              isActiveThread: !aiChatOpenRef.current && msg.thread_id === selectedIdRef.current,
-              windowFocused,
-              prefs,
-              myUid: myProfileRef.current?.uid ?? "",
-              myName: myProfileRef.current?.display_name ?? "",
-              blockedStickerRules: blockedStickersCfgRef.current.rules,
-            });
-            const locked = isLockedRef.current;
-            if (playSound && !locked) {
-              playMessageSound();
-            }
-            if (showPopup) {
-              const { title, body } = formatNotificationContent({
-                msg,
-                thread: matchedThread,
-                previewMode: locked ? "hidden" : prefs.previewMode,
-              });
-              triggerNotifyPopup(
-                {
-                  thread_id: locked ? "" : msg.thread_id,
-                  title,
-                  body,
-                  avatar: locked ? "" : matchedThread?.avatar || "",
-                  theme: themeRef.current,
-                  position: prefs.position,
-                  duration_ms: prefs.durationSec * 1000,
-                  msg_id: msg.msg_id,
-                },
-                { windowFocused },
-              );
-            }
-            const ttsCfg = ttsConfigRef.current;
-            if (
-              ttsCfg &&
-              shouldSpeakIncomingNotification({
-                ttsConfig: ttsCfg,
-                msg,
-                thread: matchedThread,
-                folders: customFoldersRef.current,
-                isActiveThread: !aiChatOpenRef.current && msg.thread_id === selectedIdRef.current,
-                windowFocused: document.hasFocus() && document.visibilityState === "visible",
-                isInActiveCall: isInActiveCallRef.current,
-                locked,
-                myUid: myProfileRef.current?.uid ?? "",
-                myName: myProfileRef.current?.display_name ?? "",
-              })
-            ) {
-              const burst = evaluateNotificationBurst(
-                ttsBurstTrackerRef.current,
-                msg.thread_id,
-                matchedThread?.title || msg.sender_name || "",
-                Date.now(),
-                4500,
-                uiLangRef.current,
-              );
-              if (burst.mode === "speak_summary") {
-                ttsPlayer.enqueue({
-                  text: burst.text,
-                  label: matchedThread?.title || "Teza",
-                  priority: "normal",
-                });
-              } else if (burst.mode === "speak_single") {
-                const spoken = formatNotificationForSpeech({
-                  msg,
-                  thread: matchedThread,
-                  previewMode: prefs.previewMode,
-                  locked,
-                  maxChars: ttsCfg.notify_read_max_chars,
-                  lang: uiLangRef.current,
-                });
-                if (spoken) {
-                  ttsPlayer.enqueue({
-                    text: spoken,
-                    label: matchedThread?.title || msg.sender_name || "Teza",
-                    priority: "normal",
-                  });
-                }
-              }
-            }
-          }
-        }),
-        listen<MessageDto>("core://message-updated", (ev) => {
-          const msg = ev.payload;
-          const updatedPoll = parsePollPayload(msg);
-          if (updatedPoll && updatedPoll.poll_id > 0 && updatedPoll.options.length > 0) {
-            const pendingTimer = pollRefreshTimersRef.current.get(updatedPoll.poll_id);
-            if (pendingTimer !== undefined) {
-              window.clearTimeout(pendingTimer);
-              pollRefreshTimersRef.current.delete(updatedPoll.poll_id);
-            }
-          }
-          if (msg.thread_id === selectedIdRef.current) {
-            setMessages((prev) => reconcileUpdatedMessage(prev, msg));
-            if (msg.is_pinned || pinnedMsgIdsRef.current.has(msg.msg_id)) {
-              void refreshPinnedMessages(msg.thread_id);
-            }
-          }
-        }),
-        listen<{ thread_id?: string; poll_id?: number | null }>("core://poll-updated", (ev) => {
-          const pid = ev.payload?.poll_id;
-          const tid = ev.payload?.thread_id;
-          if (!pid || pid <= 0) return;
-          const curSelectedId = selectedIdRef.current;
-          if (!curSelectedId) return;
-          if (tid && tid !== curSelectedId) return;
-          const matched = messagesRef.current.find((m) => parsePollPayload(m)?.poll_id === pid);
-          const targetThreadId = matched?.thread_id || tid || curSelectedId;
-          if (targetThreadId !== curSelectedId) return;
-          if (!matched && !tid) return;
-          const existingTimer = pollRefreshTimersRef.current.get(pid);
-          if (existingTimer !== undefined) {
-            window.clearTimeout(existingTimer);
-          }
-          const timerId = window.setTimeout(() => {
-            pollRefreshTimersRef.current.delete(pid);
-            if (selectedIdRef.current !== targetThreadId) return;
-            const curMsg = messagesRef.current.find((m) => parsePollPayload(m)?.poll_id === pid);
-            void bridge
-              .getPollDetail(pid, targetThreadId, curMsg?.msg_id)
-              .then((updated) => {
-                if (selectedIdRef.current !== targetThreadId) return;
-                setMessages((prev) =>
-                  applyPollUpdateToMessages(prev, pid, updated, curMsg?.msg_id),
-                );
-              })
-              .catch(() => undefined);
-          }, 250);
-          pollRefreshTimersRef.current.set(pid, timerId);
-        }),
-        listen<MessageDto | { thread_id?: string; msg_id?: string }>(
-          "core://message-recalled",
-          (ev) => {
-            const payload = ev.payload;
-            const tid = payload?.thread_id;
-            const mid = payload?.msg_id;
-            if (!tid || !mid) return;
-            if (tid === selectedIdRef.current) {
-              if (inChatSearchInputRef.current) setInChatSearchRevision((v) => v + 1);
-              if ("ts" in payload && typeof payload.ts === "number") {
-                setMessages((prev) =>
-                  reconcileUpdatedMessage(prev, {
-                    ...(payload as MessageDto),
-                    is_recalled: true,
-                  }),
-                );
-              } else {
-                setMessages((prev) =>
-                  prev.map((m) =>
-                    m.msg_id === mid
-                      ? {
-                          ...m,
-                          is_recalled: true,
-                          text: "[Tin nhắn đã thu hồi]",
-                          attachment_url: null,
-                          attachment_name: null,
-                        }
-                      : m,
-                  ),
-                );
-              }
-              if (pinnedMsgIdsRef.current.has(mid)) {
-                void refreshPinnedMessages(tid);
-              }
-            }
-          },
-        ),
-        listen<{ thread_id: string; msg_id: string }>("core://message-deleted", (ev) => {
-          if (ev.payload.thread_id === selectedIdRef.current) {
-            if (inChatSearchInputRef.current) setInChatSearchRevision((v) => v + 1);
-            setMessages((prev) => prev.filter((m) => m.msg_id !== ev.payload.msg_id));
-            if (pinnedMsgIdsRef.current.has(ev.payload.msg_id)) {
-              void refreshPinnedMessages(ev.payload.thread_id);
-            }
-          }
-        }),
-        listen("core://threads-updated", () => {
-          scheduleRefreshLocalThreads();
-        }),
-        bridge.onTyping((ev: TypingEventDto) => {
-          if (!ev?.thread_id || !ev.sender_id) return;
-          if (ev.sender_id === myProfileRef.current?.uid) return;
-          const nowTs = Date.now();
-          touchLivePeerActivityRef.current(ev.sender_id, nowTs);
-          if (!typingEnabled("show")) return;
-          setTypingByThread((prev) => {
-            const cur = prev[ev.thread_id] ?? [];
-            const filtered = cur.filter(
-              (entry) => entry.senderId !== ev.sender_id && nowTs - entry.ts < 10_000,
-            );
-            return {
-              ...prev,
-              [ev.thread_id]: [...filtered, { senderId: ev.sender_id, ts: nowTs }],
-            };
-          });
-        }),
-        bridge.onLabelsUpdated(() => {
-          if (!authedRef.current) return;
-          void bridge
-            .syncRemoteLabelFolders()
-            .then((updated) => setCustomFolders(updated))
-            .catch(() => undefined);
-        }),
-        bridge.onBoardUpdated((ev) => {
-          const curTid = selectedIdRef.current;
-          if (!curTid) return;
-          const evTid = (ev?.thread_id || "").trim();
-          const curClean = curTid.startsWith("group_")
-            ? curTid.slice(6)
-            : curTid.startsWith("g")
-              ? curTid.slice(1)
-              : curTid;
-          const evClean = evTid.startsWith("group_")
-            ? evTid.slice(6)
-            : evTid.startsWith("g")
-              ? evTid.slice(1)
-              : evTid;
-          if (!evTid || evTid === curTid || (curClean && evClean === curClean)) {
-            void refreshPinnedMessages(curTid);
-          }
-        }),
-        bridge.onCoreDelta((envelope) => {
-          const report = chatStore.applyCoreDelta(envelope);
-          if (!report.accepted) return;
-          threadsRef.current = chatStore.getThreads();
-          for (const op of envelope.ops) {
-            if (op.op === "message_upsert") {
-              if (
-                !op.message.is_outgoing &&
-                op.message.sender_id &&
-                op.message.sender_id !== myProfileRef.current?.uid
-              ) {
-                touchLivePeerActivityRef.current(
-                  op.message.sender_id,
-                  op.message.ts || Date.now(),
-                );
-              }
-              patchThreadPageCacheUpsert(
-                recentThreadPagesRef.current,
-                op.thread_id,
-                op.message,
-                serverClockOffsetMsRef.current,
-              );
-              if (op.thread_id === selectedIdRef.current) {
-                const parsedApp = parseTezaAppMessage(op.message?.text);
-                if (parsedApp && parsedApp.kind === "event") {
-                  groupDbUpdateSeqRef.current += 1;
-                  setGroupDbUpdateForMiniApp({
-                    seq: groupDbUpdateSeqRef.current,
-                    event: {
-                      group_id: op.thread_id,
-                      event: "group_db_updated",
-                      app_id: parsedApp.appId,
-                      collection: parsedApp.collection,
-                      record_id: parsedApp.recordId,
-                      op: parsedApp.op,
-                      updated_at: parsedApp.tsMs || op.message.ts || Date.now(),
-                    },
-                  });
-                }
-              }
-            } else if (op.op === "message_recalled") {
-              patchThreadPageCacheRecall(
-                recentThreadPagesRef.current,
-                op.thread_id,
-                op.msg_id,
-                op.message,
-              );
-            } else if (op.op === "message_deleted") {
-              patchThreadPageCacheDelete(recentThreadPagesRef.current, op.thread_id, op.msg_id);
-            } else if (op.op === "thread_delete") {
-              recentThreadPagesRef.current.delete(op.thread_id);
-            } else if (op.op === "thread_patch") {
-              if (typeof op.patch.peer_read_ts === "number" && op.patch.peer_read_ts > 0) {
-                touchLivePeerActivityRef.current(op.thread_id, op.patch.peer_read_ts);
-              }
-              if (op.patch.is_hidden) {
-                recentThreadPagesRef.current.delete(op.thread_id);
-              }
-            }
-          }
-          for (const deletedId of report.deletedThreadIds) {
-            removeThreadLocallyRef.current(deletedId);
-          }
-          if (report.invalidatedThreads && authedRef.current) {
-            recentThreadPagesRef.current.clear();
-            scheduleRefreshLocalThreads();
-          }
-        }),
-        listen<{ thread_id: string }>("core://thread-deleted", (ev) => {
-          if (ev.payload?.thread_id) {
-            removeThreadLocallyRef.current(ev.payload.thread_id);
-          }
-        }),
-        listen<{ thread_id: string; is_unread: boolean }>("core://thread-read-synced", (ev) => {
-          const { thread_id, is_unread } = ev.payload;
-          if (is_unread) {
-            recentlyMarkedReadRef.current.delete(thread_id);
-          } else {
-            const cur = threadsRef.current.find((t) => t.id === thread_id);
-            recentlyMarkedReadRef.current.set(thread_id, {
-              markedAt: Date.now(),
-              readUpToTs: Math.max(cur?.last_ts ?? 0, cur?.last_read_in_ts ?? 0),
-            });
-          }
-          threadsRef.current = applyThreadReadSync(threadsRef.current, thread_id, is_unread);
-          setThreads((prev) => applyThreadReadSync(prev, thread_id, is_unread));
-          if (thread_id === selectedIdRef.current) {
-            if (!is_unread) {
-              setUnreadDividerCount(0);
-              setUnreadBelow(0);
-              if (pendingMarkReadRef.current === thread_id) {
-                pendingMarkReadRef.current = null;
-              }
-              const el = scrollContainerRef.current;
-              const nearBottomOrFlat =
-                Boolean(el && el.clientHeight > 0) &&
-                (el!.scrollHeight <= el!.clientHeight + 1 ||
-                  el!.scrollHeight - el!.scrollTop - el!.clientHeight < 90);
-              if (
-                !isPopoutMode &&
-                authedRef.current &&
-                !isLockedRef.current &&
-                !hasActiveWebAppRef.current &&
-                !webAppHubOpenRef.current &&
-                !aiChatOpenRef.current &&
-                chatPaneVisibleRef.current &&
-                canReadHere() &&
-                nearBottomOrFlat
-              ) {
-                void bridge.setActiveThread(thread_id);
-              }
-            } else if (!isPopoutMode) {
-              void bridge.setActiveThread(null);
-            }
-          }
-        }),
-        listen<{ thread_id: string; peer_read_ts: number }>("core://thread-receipt", (ev) => {
-          const { thread_id, peer_read_ts } = ev.payload;
-          setThreads((prev) =>
-            prev.map((t) =>
-              t.id === thread_id
-                ? { ...t, peer_read_ts: Math.max(t.peer_read_ts ?? 0, peer_read_ts) }
-                : t,
-            ),
-          );
-        }),
-        listen<{ thread_id: string; messages: MessageDto[]; has_more?: boolean }>(
-          "core://thread-messages-synced",
-          (ev) => {
-            if (ev.payload.thread_id !== selectedIdRef.current) return;
-            if (hasNewerHistoryRef.current) {
-              const newest = ev.payload.messages.reduce<MessageDto | null>(
-                (best, m) => (!best || m.ts > best.ts ? m : best),
-                null,
-              );
-              if (newest) {
-                setThreads((prev) => bumpThreadList(prev, newest, false));
-              }
-              return;
-            }
-            const el = scrollContainerRef.current;
-            const shouldStick =
-              stickToBottomRef.current ||
-              !el ||
-              el.scrollHeight - el.scrollTop - el.clientHeight < 180;
-            if (shouldStick) {
-              stickToBottomRef.current = true;
-            }
-            setMessages((prev) => {
-              let next = prev;
-              for (const m of ev.payload.messages) {
-                next = upsertMsg(next, m, serverClockOffsetMsRef.current);
-              }
-              return mergeOutboxIntoMessages(
-                ev.payload.thread_id,
-                next,
-                outboxByThreadRef.current,
-                serverClockOffsetMsRef.current,
-              );
-            });
-            if (typeof ev.payload.has_more === "boolean") {
-              setHasMoreHistory((prev) => prev || Boolean(ev.payload.has_more));
-            }
-            const newest = ev.payload.messages.reduce<MessageDto | null>(
-              (best, m) => (!best || m.ts > best.ts ? m : best),
-              null,
-            );
-            if (newest) {
-              setThreads((prev) => bumpThreadList(prev, newest, false));
-            }
-            if (shouldStick) {
-              window.requestAnimationFrame(() => {
-                if (stickToBottomRef.current && selectedIdRef.current === ev.payload.thread_id) {
-                  snapScrollToBottom();
-                }
-              });
-              if (
-                pendingMarkReadRef.current !== ev.payload.thread_id &&
-                canReadHere() &&
-                !isLockedRef.current &&
-                !hasActiveWebAppRef.current &&
-                !webAppHubOpenRef.current &&
-                !aiChatOpenRef.current &&
-                chatPaneVisibleRef.current
-              ) {
-                completeMarkReadForThread(ev.payload.thread_id);
-              }
-            }
-          },
-        ),
-        listen<RelayConfigSummary>("core://relay-updated", (ev) => {
-          applyRelaySummary(ev.payload);
-        }),
-        listen<NetworkHealthDto>("core://network-health", (ev) => {
-          setNetworkHealthState(ev.payload);
-        }),
-        listen<CallStateDto>("core://call-availability", (ev) => {
-          if (ev.payload.active && endedCallIdsRef.current.has(ev.payload.active.call_id)) {
-            return;
-          }
-          if (ev.payload.phase === "idle") {
-            exitDocumentPictureInPictureSafely();
-          }
-          setCallState(ev.payload);
-          if (ev.payload.phase !== "connected") {
-            setCallTelemetry(null);
-          }
-        }),
-        listen<CallEventEnvelopeDto>("core://call-event", (ev) => {
-          const { event, state } = ev.payload;
-          if (event.type === "call_ended") {
-            recordEndedCallId(event.call_id);
-            exitDocumentPictureInPictureSafely();
-          } else if (state.phase === "idle") {
-            exitDocumentPictureInPictureSafely();
-          } else if (state.active && endedCallIdsRef.current.has(state.active.call_id)) {
-            return;
-          }
-          setCallState(state);
-          if (state.phase !== "connected") {
-            setCallTelemetry(null);
-          }
-          if (event.type === "connected") {
-            playCallCueTone("connect", notifyPrefsRef.current.sound);
-            localCameraEncoderRef.current?.requestKeyframe();
-          } else if (event.type === "media_warning") {
-            showCallNotice(event.message, "warn");
-          } else if (event.type === "signaling_warning") {
-            showCallNotice(event.message, "error");
-          } else if (event.type === "call_ended") {
-            setCallTelemetry(null);
-            setHasRemoteVideoFrame(false);
-            setRemoteVideoDims(null);
-            stopLocalCameraEncoder(true);
-            remoteVideoRendererRef.current?.reset();
-            playCallCueTone("end", notifyPrefsRef.current.sound);
-            const classified = classifyCallEndReason(event.reason);
-            if (!classified.isSilent) {
-              if (classified.kind === "answered_on_other_device") {
-                showCallNotice(tRef.current("callAnsweredElsewhereNotice"), "info");
-              } else if (classified.kind === "ended_on_other_device") {
-                showCallNotice(tRef.current("callEndedElsewhereNotice"), "info");
-              } else if (classified.kind === "remote_cancelled") {
-                showCallNotice(tRef.current("callRemoteCancelledNotice"), "info");
-              } else if (classified.kind === "ring_timeout") {
-                showCallNotice(tRef.current("callRingTimeoutNotice"), "warn");
-              } else if (classified.kind === "remote_rejected") {
-                showCallNotice(
-                  classified.detailMessage || tRef.current("callEndedNotice"),
-                  "warn",
-                );
-              } else if (classified.kind === "error") {
-                showCallNotice(
-                  classified.detailMessage || tRef.current("callEndedNotice"),
-                  "error",
-                );
-              } else if (event.duration_secs > 0) {
-                showCallNotice(
-                  tRef.current("callEndedDurationNotice", {
-                    duration: formatCallDuration(event.duration_secs),
-                  }),
-                  "info",
-                );
-              } else if (classified.kind === "remote_ended") {
-                showCallNotice(tRef.current("callEndedNotice"), "info");
-              }
-            }
-          }
-        }),
-        listen<CallTelemetryDto>("core://call-telemetry", (ev) => {
-          const cur = activeCallRef.current;
-          if (!cur || cur.phase !== "connected" || ev.payload.call_id !== cur.call_id) {
-            return;
-          }
-          setCallTelemetry(ev.payload);
-          setCallRecordingActive(Boolean(ev.payload.recording_active));
-        }),
-        listen<CallRecordingStateDto>("core://call-recording-state", (ev) => {
-          setCallRecordingActive(Boolean(ev.payload.active));
-        }),
-        listen<CallRecordingEntryDto>("core://call-recording-saved", (ev) => {
-          setCallRecordingActive(false);
-          const rec = ev.payload;
-          if (rec && rec.duration_ms > 0) {
-            showCallNotice(
-              `Đã lưu ghi âm cuộc gọi với ${rec.partner_name || "đối phương"} (${formatCallDuration(Math.floor(rec.duration_ms / 1000))}) — xem trong Cài đặt → Cuộc gọi`,
-              "info",
-            );
-          }
-        }),
-        listen<CallCaptionStateDto>("core://call-caption-state", (ev) => {
-          setCallCaptionState(ev.payload);
-          if (ev.payload.error) {
-            setCallCaptionError(ev.payload.error);
-          }
-          if (!ev.payload.active) {
-            setCallCaptionPartials({});
-          }
-        }),
-        listen<CallCaptionLineDto>("core://call-caption-line", (ev) => {
-          const line = ev.payload;
-          if (callCaptionCallIdRef.current !== line.call_id) {
-            callCaptionCallIdRef.current = line.call_id;
-            setCallCaptionLines([]);
-            setCallCaptionPartials({});
-          }
-          if (line.speaker_role === "peer" && line.speaker_name) {
-            setCallCaptionPartnerName(line.speaker_name);
-          }
-          if (line.is_final) {
-            if (!line.text.trim()) return;
-            setCallCaptionLines((prev) => {
-              if (prev.some((x) => x.id === line.id)) return prev;
-              const next = [...prev, line];
-              return next.length > 500 ? next.slice(next.length - 500) : next;
-            });
-          } else {
-            setCallCaptionPartials((prev) => {
-              const next = { ...prev };
-              if (line.text.trim()) {
-                next[line.speaker_role] = line;
-              } else {
-                delete next[line.speaker_role];
-              }
-              return next;
-            });
-          }
-        }),
-        listen<CallCaptionTranslatedDto>("core://call-caption-translated", (ev) => {
-          const { id, translated_text } = ev.payload;
-          if (!translated_text.trim()) return;
-          setCallCaptionLines((prev) =>
-            prev.map((item) =>
-              item.id === id ? { ...item, translated_text } : item,
-            ),
-          );
-        }),
-        listen<CallVideoFrameDto>("core://call-video-frame", (ev) => {
-          const payload = ev.payload;
-          const cur = activeCallRef.current;
-          if (
-            !cur ||
-            cur.call_type !== "DirectVideo" ||
-            cur.call_id !== payload.call_id ||
-            !cur.peer_cam_enabled
-          ) {
-            return;
-          }
-          ensureRemoteVideoRenderer().pushFrame({
-            timestamp: payload.timestamp,
-            is_keyframe: payload.is_keyframe,
-            just_synced: payload.just_synced,
-            data_b64: payload.data_b64,
-          });
-        }),
-        listen<CallVideoKeyframeRequestDto>("core://call-video-keyframe-request", (ev) => {
-          const cur = activeCallRef.current;
-          if (!cur || cur.call_type !== "DirectVideo" || cur.call_id !== ev.payload.call_id) {
-            return;
-          }
-          localCameraEncoderRef.current?.requestKeyframe();
-        }),
-        listen<string>("core://open-thread", (ev) => {
-          if (isPopoutMode || !ev.payload) return;
-          if (isLockedRef.current) {
-            pendingOpenThreadIdRef.current = ev.payload;
-            return;
-          }
-          openThreadById(ev.payload);
-        }),
-        listen<{ threadId: string; msgId: string }>("core://media-viewer-jump", (ev) => {
-          if (isPopoutMode || isLockedRef.current || !ev.payload?.msgId) return;
-          setMediaHubOpen(false);
-          setContactsOpen(false);
-          handleJumpToPipMessageRef.current(
-            ev.payload.threadId || selectedIdRef.current || "",
-            ev.payload.msgId,
-          );
-        }),
-        listen<{
-          url: string;
-          title: string;
-          threadId?: string;
-          msgId?: string;
-          initialTime?: number;
-          autoPlay?: boolean;
-        }>("core://media-viewer-pip", (ev) => {
-          if (isPopoutMode || isLockedRef.current || !ev.payload?.url) return;
-          const p = ev.payload;
-          const threadTitle = p.threadId
-            ? threadsRef.current.find((th) => th.id === p.threadId)?.title
-            : undefined;
-          setLightboxState(null);
-          setFloatingMediaVideo({
-            url: normalizeMediaRequestUrl(p.url) || p.url,
-            title: p.title,
-            threadId: p.threadId,
-            threadTitle,
-            msgId: p.msgId,
-            initialTime: p.initialTime,
-            autoPlay: p.autoPlay ?? true,
-          });
-        }),
-        listen("teza://memory-trim", () => {
-          trimResolvedMediaCache(TRAY_TRIM_MEDIA_CACHE_BYTES);
-          trimTranslationCache();
-          trimDrawerCache(selectedIdRef.current);
-          setGroupMembersCache((prev) =>
-            enforceRecordCap(prev, TRAY_TRIM_GROUP_MEMBERS_MAX, selectedIdRef.current),
-          );
-        }),
-        listen<DownloadProgressDto>("core://download-progress", (ev) => {
-          const p = ev.payload;
-          setActiveDownloads((prev) => applyDownloadProgress(prev, p));
-          if (p.stage === "done" && p.saved_path && !handledDoneDownloadIdsRef.current.has(p.id)) {
-            if (handledDoneDownloadIdsRef.current.size > 200) {
-              handledDoneDownloadIdsRef.current.clear();
-            }
-            handledDoneDownloadIdsRef.current.add(p.id);
-            setCompletedDownload({
-              path: p.saved_path,
-              file_name: p.file_name,
-              can_open_directly: p.can_open_directly,
-            });
-          }
-        }),
-        listen<LanTezaPeerDto[]>("core://teza-lan-peers", (ev) => {
-          applyLanPeersList(ev.payload ?? []);
-        }),
-        listen<MessageSavedPathEventDto>("core://message-saved-path", (ev) => {
-          const payload = ev.payload;
-          if (!payload?.thread_id || !payload?.msg_id || !payload?.saved_path) return;
-          if (selectedIdRef.current !== payload.thread_id) return;
-          setMessages((prev) => {
-            let changed = false;
-            const next = prev.map((m) => {
-              if (m.msg_id === payload.msg_id && m.saved_path !== payload.saved_path) {
-                changed = true;
-                return { ...m, saved_path: payload.saved_path };
-              }
-              return m;
-            });
-            return changed ? next : prev;
-          });
-        }),
-      ]);
-
-      if (cancelled) {
-        fns.forEach((fn) => fn());
-      } else {
-        unlisteners.push(...fns);
-      }
-    };
-
-    void setupListeners();
-    return () => {
-      cancelled = true;
-      unlisteners.forEach((fn) => fn());
-    };
-  }, [
-    syncRemoteThreads,
-    scheduleRefreshLocalThreads,
-    refreshQr,
-    applyRelaySummary,
-    refreshPinnedMessages,
-    completeMarkReadForThread,
-    canReadHere,
-    updateDesktopPresence,
-    openThreadById,
-    triggerNotifyPopup,
-    enqueueInAppNotifyToast,
-    snapScrollToBottom,
-    showCallNotice,
-    ensureRemoteVideoRenderer,
-    stopLocalCameraEncoder,
-    reloadLatestMessages,
-    applyLanPeersList,
-    observeIncomingTezaMessages,
-    closeMemeStudio,
-    resetBuzzDispatch,
-  ]);
-
-  useEffect(() => {
-    if (isLocked) {
-      recentThreadPagesRef.current.clear();
-      clearAllInAppNotifyToasts();
-    }
-  }, [isLocked, clearAllInAppNotifyToasts]);
-
-  useEffect(() => {
-    if (!aiChatOpen && selectedId) {
-      dismissInAppNotifyThread(selectedId);
-      void bridge.dismissNotifyPopupThread(selectedId).catch(() => undefined);
-    }
-  }, [selectedId, aiChatOpen, dismissInAppNotifyThread]);
-
-  useEffect(() => {
-    const limit = computeEffectiveInAppMaxVisible(
-      notifyPrefs.maxVisible,
-      typeof window !== "undefined" ? window.innerHeight : 760,
-    );
-    const trimmed = trimNotifyStack(inAppToastsRef.current, limit);
-    if (trimmed !== inAppToastsRef.current) {
-      inAppToastsRef.current = trimmed;
-      setInAppNotifyToasts(trimmed);
-      scheduleInAppToastTick(trimmed);
-    }
-    void bridge.setNotifyPopupMaxVisible(notifyPrefs.maxVisible).catch(() => undefined);
-  }, [notifyPrefs.maxVisible, scheduleInAppToastTick]);
-
-  useEffect(() => {
-    if (!authed) {
-      bootstrappedAuthRef.current = false;
-      bootstrappedMoreThreadsRef.current = false;
-      bootstrappedMessagesRef.current = null;
-      recentThreadPagesRef.current.clear();
-      return;
-    }
-    const initGen = ++threadsListGenRef.current;
-    if (bootstrappedAuthRef.current) {
-      bootstrappedAuthRef.current = false;
-      const needsRemainingThreads = bootstrappedMoreThreadsRef.current;
-      bootstrappedMoreThreadsRef.current = false;
-      const timer = window.setTimeout(() => {
-        if (needsRemainingThreads && initGen === threadsListGenRef.current) {
-          void bridge
-            .listThreads("all")
-            .then((list) => {
-              if (initGen !== threadsListGenRef.current) return;
-              setThreads(list);
-            })
-            .catch(() => undefined);
-        }
-        void bridge
-          .syncRemoteLabelFolders()
-          .then((updated) => {
-            if (authedRef.current) setCustomFolders(updated);
-          })
-          .catch(() => undefined);
-        void refreshFriendRequestsCount();
-      }, 260);
-      return () => {
-        window.clearTimeout(timer);
-      };
-    }
-    void bridge.listThreads("all").then((list) => {
-      if (initGen !== threadsListGenRef.current) return;
-      setThreads(list);
-      if (!selectedIdRef.current && list.length > 0) {
-        const firstVisible =
-          list.find((t) => !t.is_hidden && !t.is_archived && !t.is_low_priority) ??
-          list.find((t) => !t.is_hidden && !t.is_archived) ??
-          list.find((t) => !t.is_hidden);
-        if (firstVisible) {
-          setSelectedId(firstVisible.id);
-        }
-      }
-    });
-    void bridge
-      .listChatFolders()
-      .then(setCustomFolders)
-      .catch(() => undefined);
-    void bridge
-      .syncRemoteLabelFolders()
-      .then((updated) => {
-        if (authedRef.current) setCustomFolders(updated);
-      })
-      .catch(() => undefined);
-    void bridge
-      .hasHiddenPin()
-      .then(setHasHiddenPin)
-      .catch(() => undefined);
-    void refreshFriendRequestsCount();
-  }, [authed, refreshFriendRequestsCount]);
-
-  const refreshQuickMessages = useCallback(async (force = false) => {
-    if (!authedRef.current) return;
-    setQuickMessagesLoading(true);
-    try {
-      const res = await bridge.quickMessagesList(force);
-      if (!authedRef.current) return;
-      setQuickMessages(res.items ?? []);
-    } catch {
-    } finally {
-      setQuickMessagesLoading(false);
-    }
-  }, []);
-
-  const hydrateThreadTtls = useCallback(async (force = false) => {
-    if (!authedRef.current) return;
-    try {
-      const ttlMap = await bridge.autodeleteGetConvers(force);
-      if (!authedRef.current || !ttlMap) return;
-      setThreads((prev) => {
-        let changed = false;
-        const next = prev.map((th) => {
-          const nextTtl = ttlMap[th.id] ?? 0;
-          if ((th.ttl_ms ?? 0) === nextTtl) return th;
-          changed = true;
-          return { ...th, ttl_ms: nextTtl };
-        });
-        return changed ? next : prev;
-      });
-    } catch {
-    }
-  }, [setThreads]);
-
-  const handleSetThreadTtl = useCallback(
-    async (threadId: string, ttlMs: number) => {
-      if (!authedRef.current || !threadId) return;
-      setThreadTtlSavingId(threadId);
-      try {
-        const updated = await bridge.threadSetTtl(threadId, ttlMs);
-        const appliedTtl = updated?.ttl_ms ?? ttlMs;
-        if (!chatStore.patchThread(threadId, { ttl_ms: appliedTtl })) {
-          setThreads((prev) =>
-            prev.map((th) => (th.id === threadId ? { ...th, ttl_ms: appliedTtl } : th)),
-          );
-        }
-        showSocialNotice(
-          appliedTtl > 0
-            ? tRef.current("ttlUpdatedToast", {
-                duration: formatTtlLabel(appliedTtl, lang),
-              })
-            : tRef.current("ttlDisabledToast"),
-          "success",
-        );
-      } catch (err) {
-        showError(err);
-      } finally {
-        setThreadTtlSavingId((cur) => (cur === threadId ? null : cur));
-      }
-    },
-    [lang, setThreads, showError, showSocialNotice],
-  );
-
-  const handleSelfProfileUpdated = useCallback((updated: UserProfileDto) => {
-    if (!updated) return;
-    setMyProfile((prev) => {
-      if (!prev) {
-        return {
-          uid: updated.uid,
-          display_name: updated.display_name || updated.account_name || updated.uid,
-          avatar: updated.avatar || "",
-        };
-      }
-      if (!updated.is_self && prev.uid !== updated.uid) return prev;
-      const nextName =
-        updated.display_name && updated.display_name.trim() !== prev.uid
-          ? updated.display_name
-          : prev.display_name;
-      const nextAvatar = updated.avatar || prev.avatar;
-      if (nextName === prev.display_name && nextAvatar === prev.avatar) return prev;
-      return {
-        ...prev,
-        display_name: nextName,
-        avatar: nextAvatar,
-      };
-    });
-  }, []);
-
-  const selfProfileBackfillUidRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!authed) {
-      selfProfileBackfillUidRef.current = null;
-      return;
-    }
-    const uid = myProfile?.uid?.trim() || "";
-    if (!uid) return;
-    const hasName = Boolean(myProfile?.display_name?.trim());
-    const hasAvatar = Boolean(myProfile?.avatar?.trim());
-    if (hasName && hasAvatar) return;
-    if (selfProfileBackfillUidRef.current === uid) return;
-    selfProfileBackfillUidRef.current = uid;
-    let cancelled = false;
-    void bridge
-      .getUserProfile(uid)
-      .then((res) => {
-        if (!cancelled && res) {
-          handleSelfProfileUpdated({ ...res, is_self: true });
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [authed, myProfile?.uid, myProfile?.display_name, myProfile?.avatar, handleSelfProfileUpdated]);
-
-  const handleJumpToDrawerTtl = useCallback(() => {
-    setDrawerStack([]);
-    setDrawerSettingsOpen(true);
-    setDrawerOpen(true);
-    window.setTimeout(() => {
-      const target = drawerTtlSectionRef.current;
-      if (!target) return;
-      target.scrollIntoView({ behavior: "smooth", block: "center" });
-      target.classList.remove("teza-setting-highlight");
-      void target.offsetWidth;
-      target.classList.add("teza-setting-highlight");
-      window.setTimeout(() => {
-        target.classList.remove("teza-setting-highlight");
-      }, 1800);
-    }, 120);
-  }, []);
-
-  const handleInsertQuickMessageFromModal = useCallback(
-    (item: QuickMessageItemDto) => {
-      const targetTid = selectedIdRef.current;
-      if (!targetTid) return;
-      if (item.title) {
-        const cur = draftsSnapshotRef.current[targetTid] ?? "";
-        const merged = mergeComposerInsertText(cur, item.title, "append");
-        setDraftForThread(targetTid, merged);
-      }
-      const mediaUrl = getQuickMessageImageUrl(item);
-      if (mediaUrl) {
-        void (async () => {
-          try {
-            const dataUrl = isDataUrl(mediaUrl)
-              ? mediaUrl
-              : await fetchCachedMediaDataUrl(mediaUrl);
-            if (selectedIdRef.current !== targetTid) return;
-            const res = await fetch(dataUrl);
-            if (selectedIdRef.current !== targetTid) return;
-            const blob = await res.blob();
-            if (selectedIdRef.current !== targetTid) return;
-            const mime = blob.type && blob.type.startsWith("image/") ? blob.type : "image/jpeg";
-            const ext = extFromMime(mime) || "jpg";
-            const safeBase =
-              item.keyword.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32) || "quick_message";
-            const file = new File([blob], `qm_${safeBase}.${ext}`, { type: mime });
-            const previewUrl = URL.createObjectURL(file);
-            if (selectedIdRef.current !== targetTid) {
-              URL.revokeObjectURL(previewUrl);
-              return;
-            }
-            addPendingAttachments([
-              {
-                id: `qm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-                kind: "raw",
-                file,
-                fileName: file.name,
-                sizeBytes: file.size,
-                isImage: true,
-                previewUrl,
-              },
-            ]);
-          } catch (err) {
-            if (selectedIdRef.current !== targetTid) return;
-            showError(err);
-          }
-        })();
-      }
-    },
-    [addPendingAttachments, setDraftForThread, showError],
-  );
-
-  useEffect(() => {
-    if (!authed) return;
-    const timer = window.setTimeout(() => {
-      void refreshGroupInvitesCount();
-      void refreshOnlineStatuses();
-      void refreshQuickMessages(false);
-      void hydrateThreadTtls(false);
-    }, 350);
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [
-    authed,
-    refreshGroupInvitesCount,
-    refreshOnlineStatuses,
-    refreshQuickMessages,
-    hydrateThreadTtls,
-  ]);
-
-  useEffect(() => {
-    if (!authed) return;
-    setPresenceTickNow(Date.now());
-    const tickTimer = window.setInterval(() => {
-      setPresenceTickNow(Date.now());
-    }, 60_000);
-    return () => {
-      window.clearInterval(tickTimer);
-    };
-  }, [authed]);
-
-  useEffect(() => {
-    if (!authed) return;
-    const uid = myProfile?.uid;
-    if (isTauri() && !uid) return;
-    const presence = createDesktopPresence(
-      async (active) => {
-        if (isPopoutMode || !authedRef.current || myProfileRef.current?.uid !== uid) return;
-        await (active ? bridge.presencePingActive(uid) : bridge.presenceDeactivate(uid));
-      },
-      (active) => {
-        if (!active) {
-          latestMsgSeenForThreadRef.current = null;
-          if (!isPopoutMode) void bridge.setActiveThread(null);
-          return;
-        }
-        const tid = selectedIdRef.current;
-        if (tid) {
-          const unread = threadsRef.current.find((t) => t.id === tid)?.unread_count ?? 0;
-          if (pendingMarkReadRef.current === tid || unread > 0) {
-            tryAutoMarkReadActiveThread();
-          } else if (!isPopoutMode && chatPaneVisibleRef.current && !aiChatOpenRef.current &&
-                     !webAppHubOpenRef.current && !hasActiveWebAppRef.current && !hasNewerHistoryRef.current) {
-            void bridge.setActiveThread(tid);
-          }
-        }
-        if (!isPopoutMode && Date.now() - lastOnlineStatusesFetchAtRef.current >= 45_000) {
-          void refreshOnlineStatusesRef.current();
-        }
-      },
-    );
-    desktopPresenceRef.current = presence;
-    let lastMoveAt = 0;
-    const input = () => updateDesktopPresence("input");
-    const onPointerMove = () => {
-      const now = Date.now();
-      if (now - lastMoveAt < 2_000) return;
-      lastMoveAt = now;
-      updateDesktopPresence("input");
-    };
-    const blur = () => updateDesktopPresence("blur");
-    const hide = () => updateDesktopPresence("hide");
-    const visibility = () =>
-      updateDesktopPresence(document.visibilityState === "visible" ? "tick" : "hide");
-    // Native tray/minimize events can precede WebView visibility changes.
-    let disposed = false;
-    let unlistenFocus: (() => void) | undefined;
-    if (isTauri()) {
-      const win = getCurrentWindow();
-      const setNativeFocus = (focused: boolean) => {
-        if (disposed) return;
-        nativeWindowFocusedRef.current = focused;
-        if (focused) input();
-        else blur();
-      };
-      void win.onFocusChanged(({ payload }) => setNativeFocus(payload))
-        .then((unlisten) => {
-          if (disposed) unlisten();
-          else unlistenFocus = unlisten;
-        })
-        .catch(() => undefined);
-      void win.isFocused().then((focused) => {
-        if (nativeWindowFocusedRef.current !== null || disposed) return;
-        nativeWindowFocusedRef.current = focused;
-        if (focused) input();
-        else blur();
-      }).catch(() => { if (!disposed) input(); });
-    } else {
-      input();
-    }
-    window.addEventListener("pointerdown", input, true);
-    window.addEventListener("pointermove", onPointerMove, { capture: true, passive: true });
-    window.addEventListener("keydown", input, true);
-    window.addEventListener("wheel", input, { capture: true, passive: true });
-    window.addEventListener("focus", input);
-    window.addEventListener("blur", blur);
-    window.addEventListener("pagehide", hide);
-    document.addEventListener("visibilitychange", visibility);
-    let timer: number;
-    const tick = () => {
-      updateDesktopPresence("tick");
-      const remaining = presence.remainingActiveMs(Date.now());
-      timer = window.setTimeout(tick, Math.min(15_000, remaining ?? 15_000));
-    };
-    timer = window.setTimeout(tick, 15_000);
-    const refresh = window.setInterval(() => {
-      if (!isPopoutMode && canReadHere()) void refreshOnlineStatusesRef.current();
-    }, 75_000);
-
-    return () => {
-      disposed = true;
-      unlistenFocus?.();
-      nativeWindowFocusedRef.current = null;
-      presence.dispose();
-      desktopPresenceRef.current = null;
-      window.clearTimeout(timer);
-      window.clearInterval(refresh);
-      window.removeEventListener("pointerdown", input, true);
-      window.removeEventListener("pointermove", onPointerMove, true);
-      window.removeEventListener("keydown", input, true);
-      window.removeEventListener("wheel", input, true);
-      window.removeEventListener("focus", input);
-      window.removeEventListener("blur", blur);
-      window.removeEventListener("pagehide", hide);
-      document.removeEventListener("visibilitychange", visibility);
-    };
-  }, [authed, myProfile?.uid, isPopoutMode, canReadHere, updateDesktopPresence, tryAutoMarkReadActiveThread]);
-
-  const presenceLockedRef = useRef(effectiveLocked);
-  useEffect(() => {
-    if (presenceLockedRef.current === effectiveLocked) return;
-    presenceLockedRef.current = effectiveLocked;
-    updateDesktopPresence(effectiveLocked ? "lock" : "input");
-  }, [effectiveLocked, updateDesktopPresence]);
-
-  useEffect(() => {
-    const q = filterText.trim();
-    if (!authed || !hasHiddenPin || !isValidHiddenPin(q)) {
-      setHiddenPinSearchMatched(false);
-      return;
-    }
-    let cancelled = false;
-    void bridge
-      .verifyHiddenPin(q)
-      .then((matched) => {
-        if (!cancelled) setHiddenPinSearchMatched(matched);
-      })
-      .catch(() => {
-        if (!cancelled) setHiddenPinSearchMatched(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [authed, hasHiddenPin, filterText]);
-
-  useEffect(() => {
-    if (!effectiveLocked) return;
-    setHiddenPinSearchMatched(false);
-    setHiddenListUnlocked(false);
-    const curId = selectedIdRef.current;
-    if (curId) {
-      const cur = threadsRef.current.find((t) => t.id === curId);
-      if (cur?.is_hidden) {
-        setSelectedId(null);
-      }
-    }
-  }, [effectiveLocked]);
-
-  useEffect(() => {
-    if (!authed) return;
-    let cancelled = false;
-    let unlistenPin: (() => void) | null = null;
-    let unlistenHidden: (() => void) | null = null;
-    void bridge
-      .onHiddenPinChanged((nextHasPin) => {
-        if (cancelled) return;
-        setHasHiddenPin(nextHasPin);
-        if (!nextHasPin) {
-          setHiddenPinSearchMatched(false);
-          setHiddenListUnlocked(false);
-        }
-      })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlistenPin = fn;
-        }
-      });
-    void bridge
-      .onThreadsHidden((hiddenIds) => {
-        if (cancelled || hiddenIds.length === 0) return;
-        const hiddenSet = new Set(hiddenIds);
-        setThreads((prev) =>
-          prev.map((t) => (hiddenSet.has(t.id) ? { ...t, is_hidden: true } : t)),
-        );
-        const curTid = selectedIdRef.current;
-        if (curTid && hiddenSet.has(curTid)) {
-          setSelectedId(null);
-          setActiveThreadRootId(null);
-          setMobilePane("list");
-        }
-      })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlistenHidden = fn;
-        }
-      });
-    return () => {
-      cancelled = true;
-      unlistenPin?.();
-      unlistenHidden?.();
-    };
-  }, [authed]);
-
-  useEffect(() => {
-    if (!authed) return;
-    let cancelled = false;
-    let unlisten: (() => void) | null = null;
-    void bridge
-      .onSocialEvent((ev) => {
-        if (cancelled) return;
-        if (
-          (ev.kind === "group_left" ||
-            ev.kind === "group_member_removed" ||
-            ev.kind === "group_dispersed") &&
-          (ev.self_removed || ev.kind === "group_dispersed") &&
-          ev.thread_id
-        ) {
-          const gid = ev.thread_id;
-          const groupTitle =
-            threadsRef.current.find((item) => item.id === gid)?.title || gid;
-          removeGroupThreadLocally(gid);
-          if (
-            !(
-              (ev.kind === "group_left" || ev.kind === "group_dispersed") &&
-              recentlyLeftGroupIdsRef.current.has(gid)
-            )
-          ) {
-            if (ev.kind === "group_left") {
-              showSocialNotice(
-                tRef.current("groupLeftSuccess", { name: groupTitle }),
-                "info",
-              );
-            } else {
-              showSocialNotice(
-                tRef.current("groupRemovedSelfNotice", { name: groupTitle }),
-                "warn",
-              );
-            }
-          }
-          return;
-        }
-
-        if (
-          ev.kind === "group_updated" ||
-          ev.kind === "group_member_removed" ||
-          ev.kind === "group_member_joined" ||
-          ev.kind === "group_admin_changed" ||
-          ev.kind === "group_owner_changed" ||
-          ev.kind === "group_block_member" ||
-          ev.kind === "group_member_blocked" ||
-          ev.kind === "group_member_unblocked"
-        ) {
-          if (ev.thread_id) {
-            const gid = ev.thread_id;
-            setGroupMembersCache((prev) => {
-              if (!(gid in prev)) return prev;
-              const next = { ...prev };
-              delete next[gid];
-              return next;
-            });
-            if (gid === selectedIdRef.current) {
-              setDetailsRefreshTick((n) => n + 1);
-            }
-            sidebarMutualCacheRef.current.clear();
-            setSidebarMutualEpoch((n) => n + 1);
-            if (
-              ev.kind === "group_updated" ||
-              (ev.kind === "group_member_joined" &&
-                !threadsRef.current.some((item) => item.id === gid))
-            ) {
-              void refreshThreadsSilently();
-            }
-          }
-          return;
-        }
-
-        if (ev.kind === "group_invite_updated") {
-          void refreshGroupInvitesCount();
-          return;
-        }
-
-        if (ev.kind.startsWith("friend_") || ev.kind.startsWith("user_")) {
-          void refreshFriendRequestsCount();
-          if (ev.kind === "friend_added") {
-            void refreshThreadsSilently();
-          }
-        }
-      })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, [
-    authed,
-    removeGroupThreadLocally,
-    refreshFriendRequestsCount,
-    refreshGroupInvitesCount,
-    refreshThreadsSilently,
-    showSocialNotice,
-  ]);
-
-  useEffect(() => {
-    if (!authed) return;
-    let cancelled = false;
-    let unlisten: (() => void) | null = null;
-    void bridge
-      .onPresenceUpdated((ev) => {
-        if (cancelled || !ev?.uid) return;
-        setOnlineByUid((prev) => ({
-          ...prev,
-          [ev.uid]: {
-            uid: ev.uid,
-            is_online: Boolean(ev.is_online),
-            last_online_ts: Number(ev.last_online_ts) || prev[ev.uid]?.last_online_ts || 0,
-            status: ev.is_online ? "online" : "offline",
-          },
-        }));
-      })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, [authed]);
-
-  useEffect(() => {
-    if (!authed) return;
-    let cancelled = false;
-    let unlistenQuickMessages: (() => void) | null = null;
-    let unlistenThreadTtl: (() => void) | null = null;
-    let unlistenMessagesExpired: (() => void) | null = null;
-    let unlistenProfileUpdated: (() => void) | null = null;
-    let unlistenHistoryImported: (() => void) | null = null;
-
-    void bridge
-      .onQuickMessagesUpdated((data) => {
-        if (cancelled) return;
-        setQuickMessages(data?.items ?? []);
-      })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlistenQuickMessages = fn;
-        }
-      })
-      .catch(() => undefined);
-
-    void bridge
-      .onThreadTtlUpdated((ev) => {
-        if (cancelled || !ev?.thread_id) return;
-        const nextTtl = Number(ev.ttl_ms) || 0;
-        if (!chatStore.patchThread(ev.thread_id, { ttl_ms: nextTtl })) {
-          setThreads((prev) =>
-            prev.map((th) => (th.id === ev.thread_id ? { ...th, ttl_ms: nextTtl } : th)),
-          );
-        }
-      })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlistenThreadTtl = fn;
-        }
-      })
-      .catch(() => undefined);
-
-    void bridge
-      .onMessagesExpired((ev) => {
-        if (cancelled || !ev || ev.deleted_count <= 0) return;
-        const affected = ev.thread_ids ?? [];
-        const curTid = selectedIdRef.current;
-        if (curTid && affected.includes(curTid)) {
-          if (inChatSearchInputRef.current) setInChatSearchRevision((v) => v + 1);
-          void bridge
-            .loadMessages(curTid, undefined, false)
-            .then((page) => {
-              if (cancelled || selectedIdRef.current !== curTid) return;
-              setMessages(
-                mergeOutboxIntoMessages(
-                  curTid,
-                  dedupeOptimisticPollMessages(page.messages),
-                  outboxByThreadRef.current,
-                ),
-              );
-              setHasMoreHistory(page.has_more);
-            })
-            .catch(() => undefined);
-        }
-      })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlistenMessagesExpired = fn;
-        }
-      })
-      .catch(() => undefined);
-
-    void bridge
-      .onProfileUpdated((updated) => {
-        if (cancelled || !updated) return;
-        handleSelfProfileUpdated(updated);
-      })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlistenProfileUpdated = fn;
-        }
-      })
-      .catch(() => undefined);
-
-    void bridge
-      .onHistoryImported((ev) => {
-        if (cancelled || !ev) return;
-        scheduleRefreshLocalThreads(true);
-        const curTid = selectedIdRef.current;
-        if (curTid) {
-          void bridge
-            .loadMessages(curTid, undefined, false)
-            .then((page) => {
-              if (cancelled || selectedIdRef.current !== curTid) return;
-              setMessages(
-                mergeOutboxIntoMessages(
-                  curTid,
-                  dedupeOptimisticPollMessages(page.messages),
-                  outboxByThreadRef.current,
-                ),
-              );
-              setHasMoreHistory(page.has_more);
-              setHasNewerHistory(false);
-            })
-            .catch(() => undefined);
-        }
-        if (ev.imported_messages > 0 || ev.imported_threads > 0) {
-          showSocialNotice(
-            tRef.current("localBackupImportedToast", {
-              messages: ev.imported_messages,
-              threads: ev.imported_threads,
-            }),
-            "success",
-          );
-        }
-      })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlistenHistoryImported = fn;
-        }
-      })
-      .catch(() => undefined);
-
-    return () => {
-      cancelled = true;
-      unlistenQuickMessages?.();
-      unlistenThreadTtl?.();
-      unlistenMessagesExpired?.();
-      unlistenProfileUpdated?.();
-      unlistenHistoryImported?.();
-    };
-  }, [
-    authed,
-    handleSelfProfileUpdated,
-    scheduleRefreshLocalThreads,
-    setMessages,
-    setThreads,
-    showSocialNotice,
-  ]);
-
-  useEffect(() => {
-    if (!leaveGroupTarget || effectiveLocked) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isImeComposingEvent(e) || e.defaultPrevented) return;
-      if (e.key === "Escape" && !leaveGroupBusy) {
-        e.preventDefault();
-        e.stopPropagation();
-        setLeaveGroupTarget(null);
-        setLeaveGroupError(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [leaveGroupTarget, leaveGroupBusy, effectiveLocked]);
-
-  useEffect(() => {
-    if (!deleteThreadTarget || effectiveLocked) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isImeComposingEvent(e) || e.defaultPrevented) return;
-      if (e.key === "Escape" && !deleteThreadBusy) {
-        e.preventDefault();
-        e.stopPropagation();
-        setDeleteThreadTarget(null);
-        setDeleteThreadError(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [deleteThreadTarget, deleteThreadBusy, effectiveLocked]);
-
-  useEffect(() => {
-    if (!deleteForEveryoneTarget || effectiveLocked) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isImeComposingEvent(e) || e.defaultPrevented) return;
-      if (e.key === "Escape" && !deleteForEveryoneBusy) {
-        e.preventDefault();
-        e.stopPropagation();
-        setDeleteForEveryoneTarget(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [deleteForEveryoneTarget, deleteForEveryoneBusy, effectiveLocked]);
-
-  useEffect(() => {
-    setKickTarget(null);
-    setKickError(null);
-    setKickBlockRejoin(false);
-  }, [selectedId, drawerOpen]);
-
-  useEffect(() => {
-    setDrawerMembersOpen(false);
-    setDrawerSettingsOpen(false);
-    setDrawerIdCopied(false);
-    if (drawerIdCopiedTimerRef.current !== null) {
-      window.clearTimeout(drawerIdCopiedTimerRef.current);
-      drawerIdCopiedTimerRef.current = null;
-    }
-  }, [selectedId]);
-
-  useEffect(() => {
-    if (!folderMenu) return;
-    const close = () => setFolderMenu(null);
-    const onScroll = (e: Event) => {
-      const target = e.target as Node | null;
-      if (target && folderMenuRef.current?.contains(target)) return;
-      setFolderMenu(null);
-    };
-    window.addEventListener("click", close);
-    window.addEventListener("contextmenu", close);
-    window.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", close);
-    window.addEventListener("blur", close);
-    return () => {
-      window.removeEventListener("click", close);
-      window.removeEventListener("contextmenu", close);
-      window.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", close);
-      window.removeEventListener("blur", close);
-    };
-  }, [folderMenu]);
+  useSessionEvents({
+    environment, account, lockState, inbox, outbox, details, editors, assistant, toasts, webWindows,
+    buzz, toastStack, signIn, resetSession, assistantTasks, threadSync, directorySync,
+});
+  useNewMessageEvents({
+    environment, account, foldersState, lockState, inbox, replies, outbox, details, layoutState,
+    viewport, preferences, assistant, toasts, webWindows, buzz, callState: callStateModel, staging,
+    tezaPeers, threadSync, directorySync, readReceipts, reloadHistory, desktopPopup, popoutThreadId,
+});
+  useMessageChangesEvents({ inbox, actionsState, pins, messageQuery, pinnedMessages: pinnedMessagesModel });
+  useThreadChangesEvents({
+    account, foldersState, inbox, miniSessions, pinnedMessages: pinnedMessagesModel, threadSync,
+    directorySync, groupExit,
+});
+  useReceiptsEvents({
+    environment, account, lockState, inbox, outbox, layoutState, viewport, assistant, webWindows,
+    scrollControls, directorySync, groupExit, readReceipts,
+});
+  useConnectivityEvents({ environment, toasts, callState: callStateModel, relayPreferences, alerts, videoPipeline });
+  useMediaEvents({
+    environment, lockState, inbox, transfers, viewer, details, people, languageTools, tezaPeers,
+    assistantEvents, openThread,
+});
+  useAccountEffects({ account, foldersState, lockState, inbox, assistant, toasts, toastStack, directorySync });
+  const quickMessagesModel = useQuickMessages({ account, shortcuts });
+  const { refreshQuickMessages } = quickMessagesModel;
+  const expiry = useExpiry({ environment, account, feedback, inbox, sidebarState, alerts });
+  const { handleSetThreadTtl } = expiry;
+  const ownProfile = useOwnProfile({ account });
+  const { handleSelfProfileUpdated } = ownProfile;
+  const quickInsert = useQuickInsert({ feedback, inbox, details, drafts, editDraft, alerts });
+  const { handleJumpToDrawerTtl, handleInsertQuickMessageFromModal } = quickInsert;
+  useConnectionEffects({
+    environment, account, inbox, people, layoutState, viewport, assistant, webWindows, directorySync,
+    readReceipts, quickMessages: quickMessagesModel, expiry,
+});
+  useActivitySync({ account, lockState, inbox, sidebarState, replies, layoutState, directorySync });
+  useSocialEvents({
+    environment, account, inbox, sidebarState, details, people, membership, alerts, threadSync,
+    directorySync, groupExit,
+});
+  useHistoryEvents({ environment, account, inbox, outbox, shortcuts, messageQuery, alerts, threadSync, ownProfile });
+  useDialogEffects({ foldersState, lockState, inbox, details, membership, actionsState });
 
   const activeThreadKind = useMemo(
     () => threads.find((t) => t.id === selectedId)?.kind ?? null,
