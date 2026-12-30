@@ -486,7 +486,10 @@ test("ChatInfoDrawer exposes quick inline group rename and avatar controls gated
 });
 
 test("Main chat header exposes direct group rename button and EditGroupNameModal matching user alias UX", () => {
-  const headerSrc = readFileSync(join(__dirname, "../src/App.tsx"), "utf8");
+  const headerSrc = readFileSync(
+    join(__dirname, "../src/app/conversation/ConversationHeader.tsx"),
+    "utf8",
+  );
   const dialogsSrc = readFileSync(join(__dirname, "../src/app/contacts/ProfileDialogs.tsx"), "utf8");
   const modalSrc = readFileSync(
     join(__dirname, "../src/components/EditGroupNameModal.tsx"),
