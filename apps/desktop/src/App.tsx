@@ -1,6 +1,7 @@
 import { useTranslation } from "./features/translation";
 import { useAiProviders } from "./features/ai";
 import { useCallDevices } from "./features/calls";
+import { usePhoneSync } from "./features/sync";
 import { useOlderHistory, createConversationLifetime } from "./features/conversation";
 import { createDesktopPresence, type PresenceEvent } from "./utils/desktopPresence";
 import { useDrawerMedia, useDrawerItems } from "./features/drawer";
@@ -546,8 +547,6 @@ import type {
   ShareFileLimitsDto,
   GifItem,
   StickerItem,
-  LocalMediaRelinkProgressDto,
-  PhoneSyncStatusDto,
   TextStyleSpanDto,
   ThemeMode,
   ThreadDetailsDto,
@@ -977,13 +976,6 @@ export default function App({
   const [mediaHubInitialThreadId, setMediaHubInitialThreadId] = useState<string | null>(null);
   const [phoneSyncModalOpen, setPhoneSyncModalOpen] = useState(false);
   const [phoneSyncPostLoginBanner, setPhoneSyncPostLoginBanner] = useState(false);
-  const [phoneSyncStatus, setPhoneSyncStatus] = useState<PhoneSyncStatusDto | null>(null);
-  const [phoneRelinkProgress, setPhoneRelinkProgress] = useState<LocalMediaRelinkProgressDto | null>(
-    null,
-  );
-  const [phoneSyncSawActive, setPhoneSyncSawActive] = useState(false);
-  const [phoneSyncPillDismissedKey, setPhoneSyncPillDismissedKey] = useState<string | null>(null);
-  const phoneSyncTempKeyPromptedUidRef = useRef<string | null>(null);
   const [aliasEditing, setAliasEditing] = useState(false);
   const [aliasDraft, setAliasDraft] = useState("");
   const [aliasSaving, setAliasSaving] = useState(false);
@@ -1781,6 +1773,11 @@ export default function App({
   );
   const effectiveLocked = Boolean(authed && isLocked);
   effectiveLockedRef.current = effectiveLocked;
+  const {
+    phoneSyncStatus, setPhoneSyncStatus, phoneRelinkProgress, setPhoneRelinkProgress,
+    phoneSyncSawActive, setPhoneSyncSawActive, phoneSyncPillDismissedKey,
+    setPhoneSyncPillDismissedKey, phoneSyncTempKeyPromptedUidRef,
+  } = usePhoneSync({ authed, effectiveLocked, setPhoneSyncModalOpen, setPhoneSyncPostLoginBanner });
   const hasActiveVideoCall = Boolean(
     authed &&
       !isLocked &&
@@ -9954,70 +9951,6 @@ export default function App({
       restoringChatStageScrollRef.current = false;
     };
   }, [chatStageVisible, selectedId, snapScrollToBottom]);
-
-  const phoneSyncLockedRef = useRef(effectiveLocked);
-  phoneSyncLockedRef.current = effectiveLocked;
-
-  useEffect(() => {
-    if (!authed) return;
-    let active = true;
-    let unlistenSync: (() => void) | null = null;
-    let unlistenRelink: (() => void) | null = null;
-
-    const applyStatus = (st: PhoneSyncStatusDto) => {
-      if (!active) return;
-      setPhoneSyncStatus(st);
-      if (st.active) {
-        setPhoneSyncSawActive(true);
-        setPhoneSyncPillDismissedKey(null);
-      } else if (
-        st.has_temp_key &&
-        phoneSyncTempKeyPromptedUidRef.current !== "prompted" &&
-        !phoneSyncLockedRef.current
-      ) {
-        phoneSyncTempKeyPromptedUidRef.current = "prompted";
-        setPhoneSyncPostLoginBanner(true);
-        setPhoneSyncModalOpen(true);
-      }
-    };
-
-    void bridge
-      .phoneSyncGetStatus()
-      .then((st) => applyStatus(st))
-      .catch(() => {});
-
-    void bridge
-      .onPhoneSyncStatus((st) => applyStatus(st))
-      .then((unsub) => {
-        if (active) {
-          unlistenSync = unsub;
-        } else {
-          unsub();
-        }
-      })
-      .catch(() => {});
-
-    void bridge
-      .onPhoneRelinkProgress((prog) => {
-        if (active) {
-          setPhoneRelinkProgress(prog);
-        }
-      })
-      .then((unsub) => {
-        if (active) {
-          unlistenRelink = unsub;
-        } else {
-          unsub();
-        }
-      })
-      .catch(() => {});
-
-    return () => {
-      active = false;
-      unlistenSync?.();
-      unlistenRelink?.();
-    };
-  }, [authed]);
 
   useEffect(() => {
     let active = true;

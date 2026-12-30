@@ -1,0 +1,1 @@
+export { usePhoneSync } from "./usePhoneSync";
