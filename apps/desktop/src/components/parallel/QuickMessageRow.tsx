@@ -1,3 +1,6 @@
+import type { RecalledMessageDisplayMode } from "../../utils/recalledDisplay";
+import { useState } from "react";
+import { inboxPresentation } from "../../domain/inboxRecall";
 import { Check, Copy, FileText, Film, Heart, Mic, Reply } from "lucide-react";
 import { QuickMediaImage } from "./QuickMedia";
 import { useI18n } from "../../i18n";
@@ -15,6 +18,7 @@ import {
 
 export interface QuickMessageRowProps {
   message: Message;
+  recallMode: RecalledMessageDisplayMode;
   route: Route;
   now: number;
   showDayDivider: boolean;
@@ -28,6 +32,7 @@ export interface QuickMessageRowProps {
 
 export function QuickMessageRow({
   message: m,
+  recallMode,
   route,
   now,
   showDayDivider,
@@ -39,11 +44,14 @@ export function QuickMessageRow({
   onPreview,
 }: QuickMessageRowProps) {
   const { t, lang } = useI18n();
-  const sticker = isStickerMessage(m);
-  const photo = isImageMessage(m);
-  const video = isVideoMessage(m);
-  const voice = isVoiceMessage(m);
-  const fileCard = isFileMessage(m);
+  const [revealed, setRevealed] = useState(false);
+  const display = inboxPresentation(m, recallMode, revealed);
+  const content = display.showArchivedBadge ? { ...m, recalled: false } : m;
+  const sticker = isStickerMessage(content);
+  const photo = isImageMessage(content);
+  const video = isVideoMessage(content);
+  const voice = isVoiceMessage(content);
+  const fileCard = isFileMessage(content);
   const timeText = new Date(m.ts).toLocaleTimeString(lang, {
     hour: "2-digit",
     minute: "2-digit",
@@ -62,7 +70,7 @@ export function QuickMessageRow({
       /^\[?(tập tin|tệp tin|tệp|file)\]?$/i.test(trimmedText) ||
       (Boolean(normalizedFile) && strippedFilePrefix === normalizedFile));
   const hasText =
-    !m.recalled &&
+    !display.renderAsTombstone &&
     Boolean(trimmedText) &&
     !(photo && /^\[?(hình ảnh|ảnh|photo|image)\]?$/i.test(trimmedText)) &&
     !(sticker && /^\[?(nhãn dán|sticker)\]?$/i.test(trimmedText)) &&
@@ -162,7 +170,12 @@ export function QuickMessageRow({
               </p>
             )}
 
-            {m.quote && !m.recalled && (
+            {display.showArchivedBadge && (
+              <div className="mb-1 text-xs font-semibold" title={t("recalledArchivedTooltip")}>
+                {t("recalledArchivedBadge")}
+              </div>
+            )}
+            {m.quote && !display.renderAsTombstone && (
               <div
                 className="msg-meta-text mb-1.5 rounded-lg px-2.5 py-1.5"
                 style={{
@@ -175,7 +188,7 @@ export function QuickMessageRow({
               </div>
             )}
 
-            {m.recalled ? (
+            {display.renderAsTombstone ? (
               <p className="msg-body-text italic opacity-75">{t("recalledMessagePlaceholder")}</p>
             ) : (
               <div className="space-y-1.5">
@@ -183,7 +196,8 @@ export function QuickMessageRow({
                   <QuickMediaImage
                     route={route}
                     msgId={m.id}
-                    url={m.url}
+                    archived={m.recalled}
+                  url={m.url}
                     thumb={m.thumb}
                     sticker={sticker}
                     video={video}
@@ -249,6 +263,12 @@ export function QuickMessageRow({
               </div>
             )}
 
+            {(display.canRevealOriginal || display.canRemaskOriginal) && (
+              <button type="button" className="mt-1 text-xs font-semibold underline"
+                onClick={() => setRevealed(!revealed)}>
+                {t(revealed ? "recalledRemaskOriginalBtn" : "recalledRevealOriginalBtn")}
+              </button>
+            )}
             <time
               className="msg-meta-text mt-1 block text-right"
               style={{

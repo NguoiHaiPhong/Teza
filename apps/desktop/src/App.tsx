@@ -801,6 +801,7 @@ export default function App({
           {...parallel}
           target={parallel.target}
           profilesState={profilesState}
+          recallMode={preferences.recalledDisplayMode}
           onViewStateChange={setParallelView}
           onOpenMainThread={(tid) => {
             parallel.close();

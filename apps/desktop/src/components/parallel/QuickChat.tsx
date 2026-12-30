@@ -1,5 +1,7 @@
+import type { RecalledMessageDisplayMode } from "../../utils/recalledDisplay";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowRightLeft, CheckCheck, ExternalLink, Loader2, RotateCcw } from "lucide-react";
+import { inboxTimeline } from "../../domain/inboxRecall";
 import { QuickComposer } from "./QuickComposer";
 import { QuickLightbox, ThreadAvatar } from "./QuickMedia";
 import { QuickMessageRow } from "./QuickMessageRow";
@@ -28,6 +30,7 @@ interface Props {
   isActiveAccount: boolean;
   memory: InboxMemory;
   revision: object;
+  recallMode: RecalledMessageDisplayMode;
   refresh: () => void;
   onOpenMainThread?: (threadId: string) => void;
 }
@@ -41,6 +44,7 @@ export function QuickChat({
   isActiveAccount,
   memory,
   revision,
+  recallMode,
   refresh,
   onOpenMainThread,
 }: Props) {
@@ -57,7 +61,7 @@ export function QuickChat({
   const [confirmSwitch, setConfirmSwitch] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [switchError, setSwitchError] = useState("");
-  const [lightbox, setLightbox] = useState<{ msgId: string; src: string; caption?: string } | null>(null);
+  const [lightbox, setLightbox] = useState<{ msgId: string; src: string; caption?: string; recalled: boolean; mode: RecalledMessageDisplayMode } | null>(null);
 
   const scroll = useRef<HTMLDivElement>(null);
   const offset = useRef<number | undefined>(undefined);
@@ -190,7 +194,17 @@ export function QuickChat({
     }
   }
 
-  const visibleMessages = validMessages(page?.messages ?? [], Date.now());
+  const visibleMessages = inboxTimeline(validMessages(page?.messages ?? [], Date.now()), recallMode);
+  const currentReply = replyTarget && visibleMessages.find(m => m.id === replyTarget.id && !m.recalled);
+  const previewValid = lightbox && lightbox.mode === recallMode &&
+    visibleMessages.some(m => m.id === lightbox.msgId && m.recalled === lightbox.recalled);
+  useEffect(() => {
+    if (replyTarget && page && !currentReply) {
+      memory.replies.delete(id);
+      setReplyTarget(null);
+    }
+    if (lightbox && !previewValid) setLightbox(null);
+  }, [id, replyTarget, page, currentReply, memory, lightbox, previewValid]);
   const now = Date.now();
   const kindLabel =
     thread.kind === "group"
@@ -433,7 +447,8 @@ export function QuickChat({
 
           return (
             <QuickMessageRow
-              key={m.id}
+              key={JSON.stringify([m.id, m.recalled, recallMode])}
+              recallMode={recallMode}
               message={m}
               route={route}
               now={now}
@@ -450,7 +465,7 @@ export function QuickChat({
                 setCopiedId(msg.id);
                 window.setTimeout(() => setCopiedId((c) => (c === msg.id ? null : c)), 1400);
               }}
-              onPreview={setLightbox}
+              onPreview={payload => setLightbox({ ...payload, recalled: m.recalled, mode: recallMode })}
             />
           );
         })}
@@ -461,11 +476,11 @@ export function QuickChat({
         owner={owner}
         ownerColor={ownerColor}
         memory={memory}
-        replyTarget={replyTarget}
+        replyTarget={currentReply ?? null}
         onClearReply={() => setReplyTarget(null)}
       />
 
-      {lightbox && (
+      {lightbox && previewValid && (
         <QuickLightbox
           route={route}
           msgId={lightbox.msgId}

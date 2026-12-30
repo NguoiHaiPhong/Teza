@@ -1,3 +1,4 @@
+import type { RecalledMessageDisplayMode } from "../../utils/recalledDisplay";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { MessagesSquare } from "lucide-react";
 import { useI18n } from "../../i18n";
@@ -23,6 +24,7 @@ type Props = {
   target: Target;
   memory: InboxMemory;
   profilesState: ProfilesStoreState;
+  recallMode: RecalledMessageDisplayMode;
   close: () => void;
   onOpenMainThread?: (threadId: string) => void;
   onViewStateChange?: (view: { tab: string; dashboardOpen: boolean }) => void;
@@ -32,6 +34,7 @@ export function ParallelInbox({
   target,
   memory,
   profilesState,
+  recallMode,
   close,
   onOpenMainThread,
   onViewStateChange,
@@ -320,6 +323,7 @@ export function ParallelInbox({
               isActiveAccount={selected.key === activeKey}
               memory={memory}
               revision={snapshot}
+              recallMode={recallMode}
               refresh={refresh}
               onOpenMainThread={onOpenMainThread}
             />

@@ -2,7 +2,9 @@
 //! The parent's pipe determines the owner. No session, generic IPC name or DB path
 //! is accepted from the renderer or transferred to the other profile.
 use crate::{
-    background::{emit_line, read_bounded_line, Headless, PipeLine, Workers, MAX_REQUEST_LINE_BYTES},
+    background::{
+        emit_line, read_bounded_line, Headless, PipeLine, Workers, MAX_REQUEST_LINE_BYTES,
+    },
     commands::{chat, media},
     profiles::Profiles,
     AppState,
@@ -23,7 +25,7 @@ use std::{
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tokio::sync::{oneshot, Semaphore};
-use zalo_core::chat::{FolderFilter, ThreadDto};
+use zalo_core::chat::{FolderFilter, MessageDto, ThreadDto};
 use zalo_core::media_vault::sniff_mime_from_bytes;
 
 const MAX_PARALLEL_MEDIA_BYTES: usize = 4 * 1024 * 1024;
@@ -159,10 +161,12 @@ impl Client {
             map.insert(id, tx);
         }
         let _cleanup = Ticket(&self.pending, id);
-        self.tx.try_send(Request { id, query }).map_err(|err| match err {
-            std::sync::mpsc::TrySendError::Full(_) => "PROFILE_BUSY",
-            std::sync::mpsc::TrySendError::Disconnected(_) => OFFLINE,
-        })?;
+        self.tx
+            .try_send(Request { id, query })
+            .map_err(|err| match err {
+                std::sync::mpsc::TrySendError::Full(_) => "PROFILE_BUSY",
+                std::sync::mpsc::TrySendError::Disconnected(_) => OFFLINE,
+            })?;
         tokio::time::timeout(Duration::from_secs(35), rx)
             .await
             .map_err(|_| "PROFILE_TIMEOUT")?
@@ -228,6 +232,22 @@ fn validate_text(text: &str) -> Result<(), String> {
 pub(crate) fn visible(t: &ThreadDto) -> bool {
     !t.is_hidden && !t.is_archived
 }
+// Only a retained original may expose media. A deletion or a recall with
+// retention disabled can still have a stale thumbnail in older stores.
+fn retained(m: &MessageDto) -> bool {
+    !m.is_recalled
+        || m.attachment_url.is_some()
+        || m.attachment_name.is_some()
+        || m.quote.is_some()
+        || !matches!(
+            m.text.trim(),
+            "" | "[Tin nhắn đã thu hồi]"
+                | "[Tin nhắn đã bị xóa]"
+                | "Tin nhắn đã được thu hồi"
+                | "[Message recalled]"
+        )
+}
+
 fn entry(t: ThreadDto) -> Value {
     json!({"id":t.id,"title":if t.alias.trim().is_empty(){t.title}else{t.alias},
         "kind":t.kind,"preview":t.last_preview,"ts":t.last_ts,"unread":t.unread_count,
@@ -356,16 +376,10 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
             emoji,
         } => {
             require_epoch(current, epoch)?;
-            let updated = chat::react_at_epoch(
-                app.clone(),
-                app.state(),
-                thread,
-                msg_id,
-                emoji,
-                Some(epoch),
-            )
-            .await
-            .map_err(|_| "REACT_FAILED")?;
+            let updated =
+                chat::react_at_epoch(app.clone(), app.state(), thread, msg_id, emoji, Some(epoch))
+                    .await
+                    .map_err(|_| "REACT_FAILED")?;
             let reactions: Vec<_> = updated
                 .reactions
                 .into_iter()
@@ -395,24 +409,61 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
                 let reader = s.store_reader.read().await.clone();
                 let tid = thread.clone();
                 let mut rows = tokio::task::spawn_blocking(move || {
-                    reader.load_messages_before(&tid, ts, id.as_deref(), 51)
+                    reader
+                        .load_messages_before(&tid, ts, id.as_deref(), 51)
                         .map_err(|e| e.to_string())
-                }).await.map_err(|e| e.to_string())??;
+                })
+                .await
+                .map_err(|e| e.to_string())??;
                 let more = rows.len() > 50;
-                if more { rows.remove(0); }
+                if more {
+                    rows.remove(0);
+                }
                 (rows, more)
             } else {
                 let page = chat::messages_load(
-                    app.clone(), app.state(), thread.clone(), ts, id, Some(50), Some(false),
-                ).await?;
+                    app.clone(),
+                    app.state(),
+                    thread.clone(),
+                    ts,
+                    id,
+                    Some(50),
+                    Some(false),
+                )
+                .await?;
                 (page.messages, page.has_more)
             };
             check_thread(&s, &thread).await?;
+            let mut messages = messages;
+            // A quoted message can be outside the page currently loaded.
+            if messages.iter().any(|m| m.quote.is_some()) {
+                let reader = s.store_reader.read().await.clone();
+                let tid = thread.clone();
+                messages = tokio::task::spawn_blocking(move || {
+                    for message in &mut messages {
+                        if let Some(q) = &message.quote {
+                            if reader
+                                .get_message(&tid, &q.msg_id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|m| m.is_recalled)
+                            {
+                                message.quote = None;
+                            }
+                        }
+                    }
+                    messages
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                check_thread(&s, &thread).await?;
+            }
             let rows: Vec<_> = messages
                 .into_iter()
                 .filter(|m| m.thread_id == thread)
                 .map(|m| {
-                    let quote = if m.is_recalled {
+                    let keep = retained(&m);
+                    let quote = if !keep {
                         None
                     } else {
                         m.quote.map(|q| {
@@ -444,14 +495,14 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
                         "sender": m.sender_name,
                         "senderId": m.sender_id,
                         "recalled": m.is_recalled,
-                        "text": if m.is_recalled { String::new() } else { m.text },
+                        "text": if keep { m.text } else { String::new() },
                         "type": m.msg_type,
-                        "file": if m.is_recalled { None } else { m.attachment_name },
-                        "url": if m.is_recalled { None } else { m.attachment_url },
-                        "thumb": if m.is_recalled { None } else { m.thumb_url },
+                        "file": if !keep { None } else { m.attachment_name },
+                        "url": if !keep { None } else { m.attachment_url },
+                        "thumb": if !keep { None } else { m.thumb_url },
                         "quote": quote,
                         "reactions": reactions,
-                        "durationMs": if m.is_recalled { None } else { m.duration_ms },
+                        "durationMs": if !keep { None } else { m.duration_ms },
                         "ttl": m.ttl_ms,
                     })
                 })
@@ -488,7 +539,7 @@ async fn load_message_media_data_url(
             .map_err(|_| "MEDIA_UNAVAILABLE")?
             .ok_or("MEDIA_UNAVAILABLE")?
     };
-    if msg.is_recalled {
+    if !retained(&msg) {
         return Err("MEDIA_UNAVAILABLE".into());
     }
     let candidates: Vec<&str> = if prefer_thumb {
@@ -511,16 +562,22 @@ async fn load_message_media_data_url(
             if obj.size_bytes > 0 && (obj.size_bytes as usize) <= MAX_PARALLEL_MEDIA_BYTES {
                 let end = obj.size_bytes.saturating_sub(1);
                 if let Ok(bytes) = vault.read_range(&obj, 0, end).await {
-                    let mime = sniff_mime_from_bytes(&bytes)
-                        .unwrap_or(obj.mime.as_str());
+                    let mime = sniff_mime_from_bytes(&bytes).unwrap_or(obj.mime.as_str());
                     if mime.starts_with("image/") && !mime.eq_ignore_ascii_case("image/svg+xml") {
-                        return Ok(format!("data:{mime};base64,{}", B64_STANDARD.encode(&bytes)));
+                        return Ok(format!(
+                            "data:{mime};base64,{}",
+                            B64_STANDARD.encode(&bytes)
+                        ));
                     }
                 }
             }
         }
     }
 
+    // Never re-fetch a recalled attachment from the network.
+    if msg.is_recalled {
+        return Err("MEDIA_UNAVAILABLE".into());
+    }
     let sess_snapshot = {
         let sess = s.session.lock().await;
         sess.clone_shallow()
@@ -618,6 +675,23 @@ mod tests {
             },
             rx,
         )
+    }
+    #[test]
+    fn retain_archives_but_never_reveal_deleted_thumbnails() {
+        let mut m = MessageDto {
+            is_recalled: true,
+            text: "[Tin nhắn đã thu hồi]".into(),
+            thumb_url: Some("stale".into()),
+            ..Default::default()
+        };
+        assert!(!retained(&m));
+        m.text = "[Tin nhắn đã bị xóa]".into();
+        assert!(!retained(&m));
+        m.text = "original".into();
+        assert!(retained(&m));
+        m.text.clear();
+        m.attachment_url = Some("local-photo".into());
+        assert!(retained(&m));
     }
     #[test]
     fn writes_require_scoped_epoch_and_reject_owner_override() {

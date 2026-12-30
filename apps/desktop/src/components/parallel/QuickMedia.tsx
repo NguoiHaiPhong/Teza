@@ -83,6 +83,7 @@ export function QuickMediaImage({
   msgId,
   url,
   thumb,
+  archived = false,
   sticker = false,
   video = false,
   onPreview,
@@ -91,12 +92,13 @@ export function QuickMediaImage({
   msgId: string;
   url?: string | null;
   thumb?: string | null;
+  archived?: boolean;
   sticker?: boolean;
   video?: boolean;
   onPreview?: (previewSrc: string) => void;
 }) {
   const { t } = useI18n();
-  const direct = (thumb || url || "").trim();
+  const direct = archived ? "" : (thumb || url || "").trim();
   const cacheKey = `${route.key}:${route.epoch}:${route.thread}:${msgId}:thumb`;
   const [src, setSrc] = useState<string>(() => mediaCache.get(cacheKey) || direct);
   const [fetching, setFetching] = useState(false);
@@ -114,7 +116,7 @@ export function QuickMediaImage({
     setSrc(direct);
     setFailed(false);
     setTriedRpc(false);
-    if (!direct && !sticker) {
+    if (!direct && (!sticker || archived)) {
       setFetching(true);
       let alive = true;
       void parallelIpc
@@ -143,7 +145,7 @@ export function QuickMediaImage({
         alive = false;
       };
     }
-  }, [cacheKey, direct, msgId, route, sticker]);
+  }, [cacheKey, direct, msgId, route, sticker, archived]);
 
   function handleImgError() {
     if (triedRpc || fetching) {
