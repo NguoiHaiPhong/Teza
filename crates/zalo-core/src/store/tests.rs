@@ -4419,6 +4419,90 @@ fn scheduled_messages_encrypted_atomic_claim_recovery_recurrence_and_misfire() {
 }
 
 #[test]
+fn scheduled_attachment_path_reference_handles_plaintext_case_and_row_encrypted_rows() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-sched-attref-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("sched_attref.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    let snap_path = r"J:\Teza\scheduled_snapshots\snap_001__ĐƠN XIN PHÉP.pdf";
+    let base_ts = 1_800_000_000_000i64;
+    let s1 = store
+        .create_scheduled_message(&NewScheduledMessageInput {
+            thread_id: "u1".into(),
+            thread_title: "User 1".into(),
+            thread_kind: "direct".into(),
+            text: "Doc 1".into(),
+            attachment_path: snap_path.into(),
+            send_at_ts: base_ts,
+            ..Default::default()
+        })
+        .unwrap();
+    let s2 = store
+        .create_scheduled_message(&NewScheduledMessageInput {
+            thread_id: "u2".into(),
+            thread_title: "User 2".into(),
+            thread_kind: "direct".into(),
+            text: "Doc 2".into(),
+            attachment_path: snap_path.into(),
+            send_at_ts: base_ts + 60_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Simulate a legacy v4 / row-level AEAD-encrypted attachment_path on s2.
+    let enc_s2 = store
+        .cipher
+        .encrypt_row_v4(&sched_aad(&s2.id), snap_path)
+        .unwrap();
+    assert!(enc_s2.starts_with(ENC_PREFIX));
+    store
+        .conn
+        .execute(
+            "UPDATE scheduled_messages SET attachment_path = ?1 WHERE id = ?2",
+            params![enc_s2, &s2.id],
+        )
+        .unwrap();
+
+    // Exact match and Windows case-insensitive match both succeed while s1 exists.
+    assert!(store.is_scheduled_attachment_path_referenced(snap_path).unwrap());
+    if cfg!(windows) {
+        assert!(store
+            .is_scheduled_attachment_path_referenced(&snap_path.to_ascii_lowercase())
+            .unwrap());
+    }
+
+    // Deleting s1 leaves only the row-encrypted s2; snapshot MUST remain referenced!
+    assert!(store.delete_scheduled_message(&s1.id).unwrap());
+    assert!(store.is_scheduled_attachment_path_referenced(snap_path).unwrap());
+    if cfg!(windows) {
+        assert!(store
+            .is_scheduled_attachment_path_referenced(&snap_path.to_ascii_uppercase())
+            .unwrap());
+    }
+
+    assert_eq!(
+        store.is_scheduled_attachment_path_referenced(&snap_path.to_lowercase()).unwrap(),
+        cfg!(windows)
+    );
+    assert_eq!(
+        store.is_scheduled_attachment_path_referenced(&snap_path.replace('\\', "/")).unwrap(),
+        cfg!(windows)
+    );
+    store.complete_scheduled_message(&s2.id, base_ts + 60_000).unwrap();
+    assert!(!store.is_scheduled_attachment_path_referenced(snap_path).unwrap());
+
+    // Removing the completed row should leave the path unreferenced.
+    assert!(store.delete_scheduled_message(&s2.id).unwrap());
+    assert!(!store.is_scheduled_attachment_path_referenced(snap_path).unwrap());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn api_clients_hash_only_verification_audit_cap_and_idempotency_ttl() {
     let dir = std::env::temp_dir().join(format!("teza-store-localapi-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
