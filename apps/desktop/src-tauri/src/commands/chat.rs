@@ -191,6 +191,9 @@ fn spawn_authenticated_background_boot(
                         dto.avatar = effective_profile.avatar.clone();
                         dto.is_self = true;
                         let _ = app_bg.emit("core://profile-updated", &dto);
+                        if let Some(p) = app_bg.try_state::<crate::profiles::Profiles>() {
+                            p.sync_profile_meta(&effective_profile);
+                        }
                     }
                     if should_rebind_uid && !effective_profile.uid.is_empty() && is_same_epoch() {
                         let prev_vault = media_vault_arc.read().await.clone();
@@ -4491,6 +4494,37 @@ pub(crate) async fn message_send_quote(
     urgency: Option<u8>,
     text_styles: Option<Vec<TextStyleSpanDto>>,
 ) -> Result<MessageDto, String> {
+    send_quote_at_epoch(
+        app,
+        state,
+        thread_id,
+        text,
+        quoted_msg_id,
+        mentions,
+        quoted_msg_type,
+        quoted_attach_json,
+        urgency,
+        text_styles,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_quote_at_epoch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    text: String,
+    quoted_msg_id: String,
+    mentions: Option<Vec<messaging::OutgoingMention>>,
+    quoted_msg_type: Option<String>,
+    quoted_attach_json: Option<String>,
+    urgency: Option<u8>,
+    text_styles: Option<Vec<TextStyleSpanDto>>,
+    expected_epoch: Option<u64>,
+) -> Result<MessageDto, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("Tin nhắn không được để trống".into());
@@ -4500,6 +4534,20 @@ pub(crate) async fn message_send_quote(
     let clean_urgency = urgency.filter(|u| matches!(u, 1 | 2)).unwrap_or(0);
     let (kind, thread_ttl_ms, quoted) = {
         let store = state.store.lock().await;
+        if let Some(epoch) = expected_epoch {
+            ensure_not_passcode_locked(&state.passcode_locked)?;
+            crate::parallel::check_headless_unlocked(&app)?;
+            if state.account.current_epoch() != epoch
+                || !store
+                    .get_thread_by_id(&thread_id)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .is_some_and(crate::parallel::visible)
+            {
+                return Err("THREAD_UNAVAILABLE".into());
+            }
+        }
         let kind = store
             .get_thread_kind(&thread_id)
             .ok()
@@ -4521,6 +4569,13 @@ pub(crate) async fn message_send_quote(
         let sess = state.session.lock().await;
         (sess.clone_shallow(), state.account.current_epoch())
     };
+    if let Some(epoch) = expected_epoch {
+        ensure_not_passcode_locked(&state.passcode_locked)?;
+        crate::parallel::check_headless_unlocked(&app)?;
+        if auth_epoch != epoch || !sess_snapshot.is_authenticated() {
+            return Err("PROFILE_CHANGED".into());
+        }
+    }
 
     let msg = if sess_snapshot.is_authenticated() {
         match messaging::send_quote_with_styles_and_ttl(
@@ -4582,7 +4637,7 @@ pub(crate) async fn message_send_quote(
         }
     };
 
-    persist_and_emit_sent_message(&app, &state, msg).await
+    persist_at_epoch(&app, &state, msg, expected_epoch).await
 }
 
 static FORWARD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -5274,6 +5329,18 @@ pub(crate) async fn message_react(
     msg_id: String,
     emoji: String,
 ) -> Result<MessageDto, String> {
+    react_at_epoch(app, state, thread_id, msg_id, emoji, None).await
+}
+
+pub(crate) async fn react_at_epoch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    msg_id: String,
+    emoji: String,
+    expected_epoch: Option<u64>,
+) -> Result<MessageDto, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     let canonical_emoji = zalo_core::chat::parser::canonicalize_reaction_emoji(&emoji)
         .unwrap_or_else(|| emoji.trim().to_string());
     if canonical_emoji.is_empty() {
@@ -5281,6 +5348,20 @@ pub(crate) async fn message_react(
     }
     let (kind, msg) = {
         let store = state.store.lock().await;
+        if let Some(epoch) = expected_epoch {
+            ensure_not_passcode_locked(&state.passcode_locked)?;
+            crate::parallel::check_headless_unlocked(&app)?;
+            if state.account.current_epoch() != epoch
+                || !store
+                    .get_thread_by_id(&thread_id)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .is_some_and(crate::parallel::visible)
+            {
+                return Err("THREAD_UNAVAILABLE".into());
+            }
+        }
         let msg = store
             .get_message_by_ids(&thread_id, &msg_id, None)
             .map_err(|e| e.to_string())?
@@ -5296,6 +5377,13 @@ pub(crate) async fn message_react(
         let sess = state.session.lock().await;
         (sess.clone_shallow(), state.account.current_epoch())
     };
+    if let Some(epoch) = expected_epoch {
+        ensure_not_passcode_locked(&state.passcode_locked)?;
+        crate::parallel::check_headless_unlocked(&app)?;
+        if auth_epoch != epoch || !sess_snapshot.is_authenticated() {
+            return Err("PROFILE_CHANGED".into());
+        }
+    }
     let remove = msg.reactions.iter().any(|r| {
         r.me && (r.emoji == canonical_emoji
             || zalo_core::chat::parser::canonicalize_reaction_emoji(&r.emoji).as_deref()
@@ -5340,6 +5428,9 @@ pub(crate) async fn message_react(
         }
     }
     let mut store = state.store.lock().await;
+    if expected_epoch.is_some_and(|epoch| epoch != state.account.current_epoch()) {
+        return Err("PROFILE_CHANGED".into());
+    }
     let updated = if remove {
         store.remove_own_reactions(&msg.thread_id, &msg.msg_id)
     } else {

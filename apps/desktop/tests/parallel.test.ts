@@ -1,6 +1,25 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cycle, InboxMemory, mergeLatestPage, noticeRoute, routeId, validMessages, type Message } from "../src/domain/parallel.ts";
+import {
+  accountAccent,
+  cycle,
+  filterAccountCards,
+  formatDurationCompact,
+  formatParallelDayLabel,
+  formatParallelRowTime,
+  InboxMemory,
+  isFileMessage,
+  isImageMessage,
+  isStickerMessage,
+  isVoiceMessage,
+  mergeLatestPage,
+  noticeRoute,
+  reorderAccountKeys,
+  routeId,
+  selectMergedAccountKeys,
+  validMessages,
+  type Message,
+} from "../src/domain/parallel.ts";
 
 test("same group in two profiles restores separate selections and drafts", () => {
   const memory = new InboxMemory();
@@ -89,4 +108,69 @@ test("mergeLatestPage preserves older loaded pagination while updating and appen
     merged.map((m) => [m.id, m.recalled]),
     [["m1", false], ["m2", false], ["m3", true], ["m4", false], ["m5", false]],
   );
+});
+
+test("InboxMemory binds reply target per route and clears it after send", async () => {
+  const memory = new InboxMemory();
+  const route = { key: "a", epoch: 1, thread: "g1" };
+  const id = routeId(route);
+  const targetMsg: Message = {
+    id: "orig-42", ts: 1000, outgoing: false, sender: "Lan", text: "Xin báo giá",
+    recalled: false, type: "chat.text", file: null, ttl: 0,
+  };
+  memory.drafts.set(id, "Đã gửi ạ");
+  memory.replies.set(id, targetMsg);
+  let capturedReply: string | undefined;
+  const ok = await memory.send(route, async (_dest, _text, replyTo) => {
+    capturedReply = replyTo;
+  });
+  assert.equal(ok, true);
+  assert.equal(capturedReply, "orig-42");
+  assert.equal(memory.replies.has(id), false);
+});
+
+test("parallel media classifiers, account accents, and date/time helpers behave cleanly", () => {
+  assert.notEqual(accountAccent(0).fg, accountAccent(1).fg);
+  assert.equal(isImageMessage({ type: "chat.photo", url: "https://a/b.jpg", thumb: null, recalled: false }), true);
+  assert.equal(isImageMessage({ type: "chat.photo", url: "https://a/b.jpg", thumb: null, recalled: true }), false);
+  assert.equal(isStickerMessage({ type: "chat.sticker", url: null, thumb: "https://a/s.png", recalled: false }), true);
+  assert.equal(isVoiceMessage({ type: "chat.voice", durationMs: 14_000, recalled: false }), true);
+  assert.equal(isFileMessage({ type: "share.file", file: "report.pdf", recalled: false }), true);
+  assert.equal(formatDurationCompact(65_000), "1:05");
+
+  const now = new Date(2026, 11, 30, 15, 0, 0).getTime();
+  const todayTs = new Date(2026, 11, 30, 9, 5, 0).getTime();
+  const yesterdayTs = new Date(2026, 11, 29, 18, 0, 0).getTime();
+  assert.equal(
+    formatParallelDayLabel(todayTs, now, "vi", { today: "Hôm nay", yesterday: "Hôm qua" }),
+    "Hôm nay",
+  );
+  assert.equal(
+    formatParallelDayLabel(yesterdayTs, now, "vi", { today: "Hôm nay", yesterday: "Hôm qua" }),
+    "Hôm qua",
+  );
+  assert.equal(formatParallelRowTime(yesterdayTs, now, "vi", "Hôm qua"), "Hôm qua");
+});
+
+test("account reordering, card filtering, and merged inbox selection behave predictably", () => {
+  assert.deepEqual(reorderAccountKeys(["home", "a", "b"], 2, 0), ["b", "home", "a"]);
+  assert.deepEqual(reorderAccountKeys(["home", "a", "b"], 0, 2), ["a", "b", "home"]);
+  assert.deepEqual(reorderAccountKeys(["home", "a"], -1, 1), ["home", "a"]);
+  assert.deepEqual(reorderAccountKeys(["home", "a"], 1, 1), ["home", "a"]);
+
+  const cards = [
+    { key: "home", name: "Nam", label: "Cá nhân", uid: "194300", includeInMerged: false },
+    { key: "shop1", name: "Hoa Mai", label: "Shop CSKH 1", uid: "735021", includeInMerged: true },
+    { key: "shop2", name: "Kho sỉ", label: "", uid: "889900" },
+  ];
+  assert.equal(filterAccountCards(cards, "").length, 3);
+  assert.deepEqual(
+    filterAccountCards(cards, "cskh").map((c) => c.key),
+    ["shop1"],
+  );
+  assert.deepEqual(
+    filterAccountCards(cards, "8899").map((c) => c.key),
+    ["shop2"],
+  );
+  assert.deepEqual(selectMergedAccountKeys(cards), ["shop1", "shop2"]);
 });

@@ -12,7 +12,7 @@ export function isParallelShortcutBlocked(hasBlockingOverlay?: boolean): boolean
   if (document.querySelector('dialog[open]:not([data-parallel]), [role="dialog"][aria-modal="true"]')) {
     return true;
   }
-  const parallelOpen = Boolean(document.querySelector("dialog[data-parallel][open]"));
+  const parallelOpen = Boolean(document.querySelector('[data-parallel="open"]'));
   return !parallelOpen && Boolean(hasBlockingOverlay);
 }
 

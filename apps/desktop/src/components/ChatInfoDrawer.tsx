@@ -675,7 +675,7 @@ export function ChatInfoDrawer({
         <>
           {layout.autoCompactDrawer && (
             <div
-              className="fixed inset-0 z-20 bg-black/40"
+              className="fixed inset-x-0 top-9 bottom-0 z-20 bg-black/40"
               onClick={() => setDrawerOpen(false)}
             />
           )}
@@ -698,7 +698,7 @@ export function ChatInfoDrawer({
             data-testid="right-info-drawer"
             className={
               layout.autoCompactDrawer
-                ? `teza-anim-slide-right fixed inset-y-0 right-0 z-30 flex max-w-[90vw] shrink-0 flex-col overflow-hidden shadow-2xl ${activeDrawerFrame ? "p-4" : ""}`
+                ? `teza-anim-slide-right fixed top-9 bottom-0 right-0 z-30 flex max-w-[90vw] shrink-0 flex-col overflow-hidden shadow-2xl ${activeDrawerFrame ? "p-4" : ""}`
                 : `static z-10 flex shrink-0 flex-col overflow-hidden ${activeDrawerFrame ? "p-4" : ""}`
             }
             style={{

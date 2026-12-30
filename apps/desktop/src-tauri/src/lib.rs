@@ -32,6 +32,7 @@ mod screenshot;
 mod stt;
 mod taskbar_badge;
 mod tts;
+mod ui_prefs;
 mod webapp_accounts;
 mod webview_memory;
 #[cfg(test)]
@@ -246,11 +247,13 @@ pub fn run() {
         group_profiles: Arc::new(group_profiles::GroupProfiles::default()),
     };
     let internet_p2p = Arc::new(internet_p2p::InternetP2pManager::new(&paths.root));
-    let tts_mgr = Arc::new(tts::TtsManager::new(paths.root.clone()));
-    let stt_mgr = Arc::new(stt::SttManager::new(paths.root.clone()));
-    let call_captions_mgr = Arc::new(call_captions::CallCaptionsManager::new(paths.root.clone()));
+    let shared_root = base.root.clone();
+    let tts_mgr = Arc::new(tts::TtsManager::new(shared_root.clone()));
+    let stt_mgr = Arc::new(stt::SttManager::new(shared_root.clone()));
+    let call_captions_mgr = Arc::new(call_captions::CallCaptionsManager::new(shared_root.clone()));
     let state = AppState {
         paths,
+        shared_root,
         account,
         media_protocol_token,
         translate_cfg: Arc::new(Mutex::new(translate_cfg)),
@@ -326,6 +329,10 @@ pub fn run() {
             profiles::profiles_list,
             profiles::profiles_destination,
             profiles::profiles_background,
+            profiles::profiles_update_meta,
+            profiles::profiles_reorder,
+            ui_prefs::profiles_ui_prefs_get,
+            ui_prefs::profiles_ui_prefs_set,
             profiles::profiles_activate,
             profiles::profiles_forget,
             commands::chat::app_bootstrap_snapshot,
@@ -858,14 +865,14 @@ pub fn run() {
                     let Some(st) = app_ocr.try_state::<AppState>() else {
                         return;
                     };
-                    if local_ocr::are_local_ocr_models_installed(&st.paths.root) {
+                    if local_ocr::are_local_ocr_models_installed(&st.shared_root) {
                         return;
                     }
                     let relay_cfg = st.relay_cfg.lock().await.clone();
                     let app_emit = app_ocr.clone();
                     let _ = st
                         .local_ocr
-                        .ensure_downloaded(&st.paths.root, &relay_cfg, move |progress| {
+                        .ensure_downloaded(&st.shared_root, &relay_cfg, move |progress| {
                             let _ = app_emit.emit("teza://local-ocr-progress", &progress);
                         })
                         .await;
@@ -882,7 +889,7 @@ pub fn run() {
                         return;
                     };
                     let cfg = st.tts.get_config().await;
-                    let managed_installed = tts::is_managed_vieneu_installed(&st.paths.root);
+                    let managed_installed = tts::is_managed_vieneu_installed(&st.shared_root);
                     let net = zalo_core::network_health::global_network_health().snapshot();
                     let in_call = st
                         .call_mgr
@@ -890,7 +897,7 @@ pub fn run() {
                         .await
                         .phase
                         != teza_call::CallPhase::Idle;
-                    let managed_dir = tts::managed_vieneu_dir(&st.paths.root);
+                    let managed_dir = tts::managed_vieneu_dir(&st.shared_root);
                     let eligible = tts::evaluate_prefetch_eligibility(
                         &tts::PrefetchEligibilityInput {
                             config: &cfg,

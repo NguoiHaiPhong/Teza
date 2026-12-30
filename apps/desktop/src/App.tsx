@@ -1,4 +1,6 @@
+import { useCallback, useMemo, useState } from "react";
 import { ArrowLeft, Lock, RefreshCw } from "lucide-react";
+import { AppTitlebar } from "./components/AppTitlebar";
 import { QrLoginModal } from "./components/QrLoginModal";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { TezaPresenceProvider } from "./contexts/TezaPresenceContext";
@@ -122,7 +124,10 @@ import { useModeration } from "./app/groups/useModeration";
 import { useBootstrap } from "./app/session/useBootstrap";
 import { useReadReceipts } from "./app/conversation/useReadReceipts";
 import { ParallelInbox } from "./components/parallel/ParallelInbox";
-import { useParallelLauncher } from "./components/parallel/launcher";
+import { openInbox, useParallelLauncher } from "./components/parallel/launcher";
+import { useProfiles } from "./components/parallel/useProfiles";
+import { unified } from "./domain/merged";
+import { profilesIpc } from "./infrastructure/ipc/profiles";
 import { ProfileNotices } from "./components/ProfileNotices";
 import { useOpenThread } from "./app/conversation/useOpenThread";
 import { useReloadHistory } from "./app/conversation/useReloadHistory";
@@ -290,6 +295,34 @@ export default function App({
     account.myProfile?.uid,
     layoutState.hasBlockingOverlayRef,
   );
+  const profilesState = useProfiles({
+    enabled: authed && !isPopoutMode && !lockState.isLocked,
+    activeOpen: Boolean(parallel.target),
+    sessionKey: account.myProfile?.uid,
+  });
+  const [parallelView, setParallelView] = useState<{ tab: string; dashboardOpen: boolean }>({
+    tab: unified,
+    dashboardOpen: false,
+  });
+  const handleReorderAccounts = useCallback(
+    (keys: string[]) => {
+      if (!profilesIpc.available()) return;
+      void profilesIpc
+        .reorder(keys)
+        .then(() => profilesState.refresh())
+        .catch(() => undefined);
+    },
+    [profilesState.refresh],
+  );
+  const primaryUnreadCount = useMemo(
+    () =>
+      inbox.threads.reduce(
+        (sum, th) =>
+          th.is_hidden || th.is_archived || th.is_muted ? sum : sum + (th.unread_count || 0),
+        0,
+      ),
+    [inbox.threads],
+  );
   const overlayState = useOverlayState({
     parallelOpen: !!parallel.target,
     foldersState, lockState, sidebarState, replies, transfers, viewer, details, backupState, people,
@@ -454,6 +487,7 @@ export default function App({
   const webAppSelection = useWebAppSelection({ webWindows, miniSessions });
   const { activeWebApp, miniAppFullVisible } = webAppSelection;
   const railActions = useRailActions({
+    parallelOpen: Boolean(parallel.target),
     account, foldersState, inbox, sidebarState, people, viewport, assistant, webWindows,
     responsiveLayout, folderSelection, scrollControls, openThread, conversationStatus,
     webAppSelection,
@@ -655,21 +689,49 @@ export default function App({
     </>
   );
 
+  const titlebar = !isPopoutMode ? (
+    <AppTitlebar
+      showAccounts={authed && !authChecking && !lockState.isLocked}
+      profiles={profilesState.allProfiles ?? profilesState.profiles ?? []}
+      snapshots={profilesState.snapshots}
+      primaryUnreadCount={primaryUnreadCount}
+      parallelOpen={Boolean(parallel.target)}
+      dashboardOpen={parallelView.dashboardOpen}
+      activeParallelTab={parallelView.tab}
+      onSelectPrimary={parallel.close}
+      onSelectUnified={() => openInbox({ key: unified })}
+      onSelectAccount={(key) => openInbox({ key })}
+      onToggleDashboard={() => {
+        if (parallel.target && parallelView.dashboardOpen) {
+          parallel.close();
+        } else {
+          openInbox({ manage: true });
+        }
+      }}
+      onAddAccount={() => openInbox({ addAccount: true })}
+      onReorderAccounts={handleReorderAccounts}
+    />
+  ) : null;
+
   if (authChecking) {
     return (
       <div
-        className="relative z-10 flex h-full w-full flex-col items-center justify-center gap-3 text-sm"
+        className="relative z-10 flex h-full w-full flex-col overflow-hidden"
         style={{ background: "var(--bg-stage)", color: "var(--text-secondary)" }}
       >
-        <RefreshCw className="h-6 w-6 animate-spin" style={{ color: "var(--accent)" }} />
-        <span>{t("authCheckingSession")}</span>
+        {titlebar}
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 text-sm">
+          <RefreshCw className="h-6 w-6 animate-spin" style={{ color: "var(--accent)" }} />
+          <span>{t("authCheckingSession")}</span>
+        </div>
       </div>
     );
   }
 
   if (!authed) {
     return (
-      <div className="relative z-10 flex h-full w-full flex-col">
+      <div className="relative z-10 flex h-full w-full flex-col overflow-hidden">
+        {titlebar}
         {showUpdateBanner && availableUpdate && (
           <UpdateBanner
             availableUpdate={availableUpdate}
@@ -703,7 +765,7 @@ export default function App({
     <TezaPresenceProvider getPeerStatus={getTezaPeerStatus}>
     <div className={`relative flex h-full w-full overflow-hidden ${buzzShaking ? "buzz-shaking" : ""}`}>
       <div ref={appShellRef} className="relative flex h-full w-full min-w-0 flex-1 flex-col overflow-hidden">
-      {parallel.target && <ParallelInbox {...parallel} target={parallel.target} />}
+      {titlebar}
       {!isPopoutMode && (
         <ProfileNotices
           openThread={openThread.openThreadById}
@@ -720,6 +782,8 @@ export default function App({
       )}
       <div className="relative flex min-h-0 w-full flex-1 overflow-hidden">
       <Navigation
+        parallelOpen={Boolean(parallel.target)}
+        onCloseParallel={parallel.close}
         environment={environment} account={account} feedback={feedback} foldersState={foldersState}
         lockState={lockState} inbox={inbox} sidebarState={sidebarState} viewer={viewer}
         backupState={backupState} people={people} shareDialogs={shareDialogs}
@@ -732,7 +796,18 @@ export default function App({
         webAppSelection={webAppSelection} railActions={railActions} guidedTour={guidedTour}
       />
 
-      {!isPopoutMode && activeWebApp ? (
+      {!isPopoutMode && parallel.target ? (
+        <ParallelInbox
+          {...parallel}
+          target={parallel.target}
+          profilesState={profilesState}
+          onViewStateChange={setParallelView}
+          onOpenMainThread={(tid) => {
+            parallel.close();
+            openThread.openThreadById(tid);
+          }}
+        />
+      ) : !isPopoutMode && activeWebApp ? (
         <EmbeddedWorkspace
           feedback={feedback} webWindows={webWindows} responsiveLayout={responsiveLayout}
           webAppSelection={webAppSelection} suspension={suspension} webAppActions={webAppActions}

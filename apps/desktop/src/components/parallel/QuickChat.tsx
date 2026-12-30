@@ -1,32 +1,68 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ArrowRightLeft, CheckCheck, ExternalLink, Loader2, RotateCcw } from "lucide-react";
 import { QuickComposer } from "./QuickComposer";
+import { QuickLightbox, ThreadAvatar } from "./QuickMedia";
+import { QuickMessageRow } from "./QuickMessageRow";
 import { useI18n } from "../../i18n";
-import { mergeLatestPage, routeId, validMessages, type InboxMemory, type Page, type Route } from "../../domain/parallel";
+import {
+  localDayKey,
+  mergeLatestPage,
+  routeId,
+  validMessages,
+  type InboxMemory,
+  type Message,
+  type Page,
+  type Route,
+  type Thread,
+} from "../../domain/parallel";
 import { parallelIpc } from "../../infrastructure/ipc/parallel";
+import { profilesIpc } from "../../infrastructure/ipc/profiles";
+import { loadNotifyPrefs } from "../../utils/notifyPrefs";
 
 interface Props {
   route: Route;
+  thread: Thread;
   owner: string;
-  title: string;
+  ownerColor: string;
+  ownerBg: string;
+  isActiveAccount: boolean;
   memory: InboxMemory;
   revision: string;
-  unread: number;
   refresh: () => void;
+  onOpenMainThread?: (threadId: string) => void;
 }
 
-export function QuickChat({ route, owner, title, memory, revision, unread, refresh }: Props) {
-  const { t, lang } = useI18n();
+export function QuickChat({
+  route,
+  thread,
+  owner,
+  ownerColor,
+  ownerBg,
+  isActiveAccount,
+  memory,
+  revision,
+  refresh,
+  onOpenMainThread,
+}: Props) {
+  const { t } = useI18n();
+  const id = routeId(route);
   const [page, setPage] = useState<Page>();
   const [failed, setFailed] = useState(false);
   const [paging, setPaging] = useState(false);
+  const [marking, setMarking] = useState(false);
+  const [replyTarget, setReplyTarget] = useState<Message | null>(() => memory.replies.get(id) ?? null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [confirmSwitch, setConfirmSwitch] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  const [switchError, setSwitchError] = useState("");
+  const [lightbox, setLightbox] = useState<{ msgId: string; src: string; caption?: string } | null>(null);
+
   const scroll = useRef<HTMLDivElement>(null);
   const offset = useRef<number | undefined>(undefined);
   const scrollEnd = useRef(true);
   const latestReq = useRef(0);
   const olderReq = useRef(0);
   const aliveRef = useRef(true);
-  const id = routeId(route);
-  const [marking, setMarking] = useState(false);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -39,34 +75,37 @@ export function QuickChat({ route, owner, title, memory, revision, unread, refre
 
   useEffect(() => {
     const token = ++latestReq.current;
-    void parallelIpc.page(route, null).then(data => {
-      if (token !== latestReq.current || !aliveRef.current) return;
-      const box = scroll.current;
-      if (box) {
-        scrollEnd.current = box.scrollHeight - box.clientHeight - box.scrollTop < 48;
-      }
-      setPage(prev =>
-        prev
-          ? { more: prev.more, messages: mergeLatestPage(prev.messages, data.messages) }
-          : data,
-      );
-      setFailed(false);
-    }).catch(() => {
-      if (token !== latestReq.current || !aliveRef.current) return;
-      setPage(prev => prev);
-      setFailed(true);
-    });
-    return () => { ++latestReq.current; };
+    void parallelIpc
+      .page(route, null)
+      .then((data) => {
+        if (token !== latestReq.current || !aliveRef.current) return;
+        const box = scroll.current;
+        if (box) {
+          scrollEnd.current = box.scrollHeight - box.clientHeight - box.scrollTop < 48;
+        }
+        setPage((prev) =>
+          prev ? { more: prev.more, messages: mergeLatestPage(prev.messages, data.messages) } : data,
+        );
+        setFailed(false);
+      })
+      .catch(() => {
+        if (token !== latestReq.current || !aliveRef.current) return;
+        setPage((prev) => prev);
+        setFailed(true);
+      });
+    return () => {
+      ++latestReq.current;
+    };
   }, [id, revision]);
 
   useEffect(() => {
-    if (!page?.messages.some(m => m.ttl > 0)) return;
+    if (!page?.messages.some((m) => m.ttl > 0)) return;
     const timer = window.setInterval(() => {
       const box = scroll.current;
       if (box) {
         scrollEnd.current = box.scrollHeight - box.clientHeight - box.scrollTop < 48;
       }
-      setPage(prev => {
+      setPage((prev) => {
         if (!prev) return prev;
         const messages = validMessages(prev.messages, Date.now());
         return messages.length === prev.messages.length ? prev : { ...prev, messages };
@@ -93,10 +132,10 @@ export function QuickChat({ route, owner, title, memory, revision, unread, refre
       if (token !== olderReq.current || !aliveRef.current) return;
       const box = scroll.current;
       if (box) offset.current = box.scrollHeight - box.scrollTop;
-      setPage(prev => {
+      setPage((prev) => {
         if (!prev) return data;
-        const seen = new Set(prev.messages.map(m => m.id));
-        const older = data.messages.filter(m => !seen.has(m.id));
+        const seen = new Set(prev.messages.map((m) => m.id));
+        const older = data.messages.filter((m) => !seen.has(m.id));
         return { more: data.more, messages: [...older, ...prev.messages] };
       });
       setFailed(false);
@@ -107,48 +146,325 @@ export function QuickChat({ route, owner, title, memory, revision, unread, refre
     }
   }
 
-  return <section className="flex min-w-0 flex-1 flex-col">
-    <header className="px-5 py-3" style={{ borderBottom: "1px solid var(--border-subtle)" }}>
-      {page && unread > 0 && (
-        <button type="button" className="hover-menu float-right rounded-lg p-2 text-xs" disabled={marking}
-          onClick={async () => {
-            if (!document.hasFocus() || document.hidden) return;
-            setMarking(true);
-            try {
-              await parallelIpc.read(route);
-              if (aliveRef.current) refresh();
-            } catch {
-              if (aliveRef.current) setFailed(true);
-            } finally {
-              if (aliveRef.current) setMarking(false);
+  async function handleReact(msg: Message, emoji = "❤️") {
+    try {
+      const reactions = await parallelIpc.react(route, msg.id, emoji);
+      if (!aliveRef.current) return;
+      setPage((prev) =>
+        prev
+          ? {
+              ...prev,
+              messages: prev.messages.map((m) => (m.id === msg.id ? { ...m, reactions } : m)),
             }
-          }}>{t("parallelRead")}</button>
+          : prev,
+      );
+    } catch {
+      if (aliveRef.current) setFailed(true);
+    }
+  }
+
+  async function handleSwitchProfile() {
+    if (switching) return;
+    setSwitching(true);
+    setSwitchError("");
+    try {
+      const prefs = loadNotifyPrefs();
+      await profilesIpc.activate(route.key, {
+        direct: prefs.enabled && prefs.notifyDirect,
+        group: prefs.enabled && prefs.notifyGroup,
+      });
+    } catch (e) {
+      if (aliveRef.current) {
+        setSwitchError(String(e));
+        setSwitching(false);
+      }
+    }
+  }
+
+  const visibleMessages = validMessages(page?.messages ?? [], Date.now());
+  const now = Date.now();
+  const kindLabel =
+    thread.kind === "group"
+      ? t("parallelGroupBadge")
+      : thread.kind === "cloud"
+        ? t("parallelCloudBadge")
+        : "";
+
+  return (
+    <section className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <header
+        className="flex h-14 shrink-0 items-center gap-3 px-4"
+        style={{ background: "var(--bg-surface)", borderBottom: "1px solid var(--border-subtle)" }}
+      >
+        <ThreadAvatar
+          title={thread.title || thread.id}
+          avatar={thread.avatar}
+          kind={thread.kind}
+          size={38}
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <h3 className="chat-header-title truncate font-semibold" style={{ color: "var(--text-primary)" }}>
+              {thread.title || thread.id}
+            </h3>
+            {kindLabel && (
+              <span
+                className="shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold"
+                style={{ background: "var(--bg-sidebar)", color: "var(--text-secondary)" }}
+              >
+                {kindLabel}
+              </span>
+            )}
+          </div>
+          <div className="mt-0.5 flex items-center gap-1.5 text-xs">
+            <span
+              className="inline-flex max-w-[200px] items-center gap-1.5 truncate rounded-full px-2 py-0.5 text-[11px] font-medium"
+              style={{ background: ownerBg, color: ownerColor }}
+            >
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: ownerColor }} />
+              <span className="truncate">{owner}</span>
+            </span>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {page && thread.unread > 0 && (
+            <button
+              type="button"
+              disabled={marking}
+              onClick={async () => {
+                if (!document.hasFocus() || document.hidden) return;
+                setMarking(true);
+                try {
+                  await parallelIpc.read(route);
+                  if (aliveRef.current) refresh();
+                } catch {
+                  if (aliveRef.current) setFailed(true);
+                } finally {
+                  if (aliveRef.current) setMarking(false);
+                }
+              }}
+              className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition disabled:opacity-50"
+              style={{
+                background: "var(--bg-sidebar)",
+                color: "var(--text-primary)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              {marking ? <Loader2 size={13} className="animate-spin" /> : <CheckCheck size={14} />}
+              <span>{t("parallelRead")}</span>
+            </button>
+          )}
+          {isActiveAccount && onOpenMainThread ? (
+            <button
+              type="button"
+              onClick={() => onOpenMainThread(route.thread)}
+              className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition"
+              style={{ background: "var(--accent-soft)", color: "var(--control-active-text)" }}
+              title={t("parallelOpenInMain")}
+            >
+              <ExternalLink size={13} />
+              <span>{t("parallelOpenInMain")}</span>
+            </button>
+          ) : (
+            !isActiveAccount &&
+            profilesIpc.available() && (
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmSwitch((v) => !v);
+                  setSwitchError("");
+                }}
+                className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition"
+                style={{
+                  background: "var(--bg-sidebar)",
+                  color: "var(--accent)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+                title={t("parallelSwitchHere")}
+              >
+                <ArrowRightLeft size={13} />
+                <span>{t("parallelSwitchHere")}</span>
+              </button>
+            )
+          )}
+        </div>
+      </header>
+
+      {confirmSwitch && !isActiveAccount && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs"
+          style={{ background: "var(--bg-sidebar)", borderBottom: "1px solid var(--border-subtle)" }}
+        >
+          <span style={{ color: "var(--text-secondary)" }}>
+            {switchError || t("parallelSwitchConfirm")}
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={switching}
+              onClick={() => {
+                setConfirmSwitch(false);
+                setSwitchError("");
+              }}
+              className="hover-menu rounded-lg px-2.5 py-1 font-medium"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              {t("cancel")}
+            </button>
+            <button
+              type="button"
+              disabled={switching}
+              onClick={() => void handleSwitchProfile()}
+              className="rounded-lg px-2.5 py-1 font-semibold transition disabled:opacity-50"
+              style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+            >
+              {switching ? t("profilesPending") : t("profilesSwitch")}
+            </button>
+          </div>
+        </div>
       )}
-      {failed && page && <p role="alert">{t("parallelFailed")}</p>}
-      <h3 className="truncate font-semibold">{title}</h3>
-      <span className="text-xs" style={{ color: "var(--accent)" }}>{owner}</span>
-    </header>
-    <div
-      ref={scroll}
-      onScroll={() => {
-        const box = scroll.current;
-        if (box) scrollEnd.current = box.scrollHeight - box.clientHeight - box.scrollTop < 48;
-      }}
-      className="flex-1 overflow-y-auto px-4 py-3"
-      style={{ background: "var(--bg-stage)" }}
-    >
-      {!page && <p className="text-center text-sm">{t(failed ? "parallelLocked" : "loading")}</p>}
-      {page?.more && <button type="button" className="mx-auto block text-xs" disabled={paging} onClick={earlier}>{t("parallelOlder")}</button>}
-      {page && !page.messages.length && <p className="text-center text-sm">{t("parallelEmpty")}</p>}
-      {validMessages(page?.messages ?? [], Date.now()).map(m => (
-        <article key={m.id} className={"my-2 w-fit max-w-[85%] rounded-2xl px-4 py-2 " + (m.outgoing ? "ml-auto" : "")}
-          style={m.outgoing ? { background: "var(--accent)", color: "var(--text-on-accent)" } : { background: "var(--bg-surface)" }}>
-          {!m.outgoing && <p className="text-xs font-semibold" style={{ color: "var(--accent)" }}>{m.sender}</p>}
-          <p className="whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">{m.recalled ? t("recalledMessagePlaceholder") : m.text || m.file || t("parallelAttachment")}</p>
-          <time className="block text-right text-[11px] opacity-75">{new Date(m.ts).toLocaleString(lang, { dateStyle: "short", timeStyle: "short" })}</time>
-        </article>
-      ))}
-    </div>
-    {page && <QuickComposer route={route} owner={owner} memory={memory} />}
-  </section>;
+
+      {failed && page && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 px-4 py-1.5 text-xs"
+          style={{
+            background: "rgba(239,68,68,0.12)",
+            color: "var(--danger-text)",
+            borderBottom: "1px solid var(--border-subtle)",
+          }}
+        >
+          <span>{t("parallelFailed")}</span>
+          <button
+            type="button"
+            onClick={refresh}
+            className="inline-flex items-center gap-1 font-semibold underline"
+          >
+            <RotateCcw size={12} />
+            {t("parallelRetry")}
+          </button>
+        </div>
+      )}
+
+      <div
+        ref={scroll}
+        onScroll={() => {
+          const box = scroll.current;
+          if (box) scrollEnd.current = box.scrollHeight - box.clientHeight - box.scrollTop < 48;
+        }}
+        className="flex-1 overflow-y-auto px-5 py-4"
+        style={{ background: "var(--bg-stage)" }}
+      >
+        {!page && (
+          <div
+            className="flex h-full flex-col items-center justify-center gap-2 text-sm"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            {failed ? (
+              <>
+                <p>{t("parallelLocked")}</p>
+                <button
+                  type="button"
+                  onClick={refresh}
+                  className="hover-menu mt-1 inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium"
+                  style={{
+                    background: "var(--bg-surface)",
+                    color: "var(--text-primary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <RotateCcw size={13} />
+                  {t("parallelRetry")}
+                </button>
+              </>
+            ) : (
+              <>
+                <Loader2 size={20} className="animate-spin" style={{ color: "var(--accent)" }} />
+                <span>{t("loading")}</span>
+              </>
+            )}
+          </div>
+        )}
+
+        {page?.more && (
+          <div className="mb-3 flex justify-center">
+            <button
+              type="button"
+              disabled={paging}
+              onClick={() => void earlier()}
+              className="hover-menu inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition disabled:opacity-60"
+              style={{
+                background: "var(--bg-surface)",
+                color: "var(--text-secondary)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              {paging && <Loader2 size={12} className="animate-spin" />}
+              <span>{t("parallelOlder")}</span>
+            </button>
+          </div>
+        )}
+
+        {page && !visibleMessages.length && (
+          <p className="py-10 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
+            {t("parallelEmpty")}
+          </p>
+        )}
+
+        {visibleMessages.map((m, idx) => {
+          const prev = idx > 0 ? visibleMessages[idx - 1] : undefined;
+          const showDayDivider = !prev || localDayKey(prev.ts) !== localDayKey(m.ts);
+          const groupedWithPrev =
+            !showDayDivider &&
+            Boolean(prev) &&
+            prev!.outgoing === m.outgoing &&
+            (prev!.senderId ? prev!.senderId === m.senderId : prev!.sender === m.sender) &&
+            m.ts - prev!.ts < 5 * 60_000;
+
+          return (
+            <QuickMessageRow
+              key={m.id}
+              message={m}
+              route={route}
+              now={now}
+              showDayDivider={showDayDivider}
+              groupedWithPrev={groupedWithPrev}
+              copied={copiedId === m.id}
+              onReact={(msg, emoji) => void handleReact(msg, emoji)}
+              onReply={(msg) => {
+                memory.replies.set(id, msg);
+                setReplyTarget(msg);
+              }}
+              onCopy={(msg) => {
+                void navigator.clipboard?.writeText(msg.text);
+                setCopiedId(msg.id);
+                window.setTimeout(() => setCopiedId((c) => (c === msg.id ? null : c)), 1400);
+              }}
+              onPreview={setLightbox}
+            />
+          );
+        })}
+      </div>
+
+      <QuickComposer
+        route={route}
+        owner={owner}
+        ownerColor={ownerColor}
+        memory={memory}
+        replyTarget={replyTarget}
+        onClearReply={() => setReplyTarget(null)}
+      />
+
+      {lightbox && (
+        <QuickLightbox
+          route={route}
+          msgId={lightbox.msgId}
+          initialSrc={lightbox.src}
+          caption={lightbox.caption}
+          onClose={() => setLightbox(null)}
+        />
+      )}
+    </section>
+  );
 }

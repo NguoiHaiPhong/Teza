@@ -38,6 +38,8 @@ import type { RailActionsModel } from "./useRailActions";
 import type { GuidedTourModel } from "../guide/useGuidedTour";
 
 interface Inputs {
+  parallelOpen?: boolean;
+  onCloseParallel?: () => void;
   environment: Pick<EnvironmentModel, "isPopoutMode" | "cycleTheme" | "theme">;
   account: Pick<AccountModel, "setAuthed" | "connStatus" | "syncing" | "myProfile">;
   feedback: Pick<FeedbackModel, "showError">;
@@ -96,6 +98,8 @@ interface Inputs {
 }
 
 export function Navigation({
+  parallelOpen = false,
+  onCloseParallel,
   environment: { isPopoutMode, cycleTheme, theme },
   account: { setAuthed, connStatus, syncing, myProfile },
   feedback: { showError },
@@ -171,6 +175,7 @@ export function Navigation({
             if (myProfile?.uid) setProfileUid(myProfile.uid);
           }}
           onOpenSavedMessages={() => {
+            onCloseParallel?.();
             const cloudId = threads.find((t) => t.kind === "cloud")?.id || "cloud-me";
             openThreadById(cloudId);
           }}
@@ -178,13 +183,20 @@ export function Navigation({
             setMediaHubInitialThreadId(null);
             setMediaHubOpen(true);
           }}
-          onOpenContacts={handleOpenContacts}
-          onOpenAiChat={handleOpenAiChat}
+          onOpenContacts={() => {
+            onCloseParallel?.();
+            handleOpenContacts();
+          }}
+          onOpenAiChat={() => {
+            onCloseParallel?.();
+            handleOpenAiChat();
+          }}
           onOpenScheduledMessages={() => {
             setScheduledInitialThreadId(selectedId);
             setScheduledModalOpen(true);
           }}
           onOpenArchived={() => {
+            onCloseParallel?.();
             leaveWebApps();
             setContactsOpen(false);
             setFolder("archived");
@@ -240,6 +252,7 @@ export function Navigation({
           layoutMode={layout.mode}
           mobilePane={mobilePane}
           contactsOpen={contactsOpen}
+          parallelOpen={parallelOpen}
           railDisplayMode={railDisplayMode}
           attentionScheduleCount={attentionScheduleCount}
           availableUpdate={Boolean(availableUpdate)}
@@ -269,12 +282,20 @@ export function Navigation({
           passcodeEnabled={passcodeCfg.enabled}
           onOpenNavDrawer={() => setNavDrawerOpen(true)}
           onSelectFolder={(folderId) => {
+            onCloseParallel?.();
             setCategoryDropdownOpen(false);
             handleRailFolderClick(folderId as FolderFilter);
           }}
-          onOpenContacts={handleOpenContacts}
-          onOpenAiChat={handleOpenAiChat}
+          onOpenContacts={() => {
+            onCloseParallel?.();
+            handleOpenContacts();
+          }}
+          onOpenAiChat={() => {
+            onCloseParallel?.();
+            handleOpenAiChat();
+          }}
           onOpenAppsHub={() => {
+            onCloseParallel?.();
             if (activeWebApp) {
               void bridge.webappHideAll();
             }

@@ -18,17 +18,19 @@ import type { InboxModel } from "../conversation/useInbox";
 import type { SidebarStateModel } from "../sidebar/useSidebarState";
 import type { PreferencesModel } from "./usePreferences";
 import type { ToastsModel } from "../notifications/useToasts";
+import { useSharedUiPrefsSync } from "./useSharedUiPrefsSync";
 
 interface Inputs {
   popoutThreadId: string | null;
   popoutTitleHint: string;
-  environment: Pick<EnvironmentModel, "isPopoutMode">;
+  environment: Pick<EnvironmentModel, "isPopoutMode" | "theme" | "systemTheme" | "lang">;
   account: Pick<AccountModel, "authed" | "myProfile">;
   lockState: Pick<LockStateModel, "effectiveLocked">;
   inbox: Pick<InboxModel, "threads">;
   sidebarState: Pick<SidebarStateModel, "muteTickNow" | "setMuteTickNow">;
   preferences: Pick<PreferencesModel,
-    | "fontSize" | "density" | "blockedStickersCfg" | "setRecalledDisplayMode" | "sendOnEnter"
+    | "fontSize" | "setFontSize" | "density" | "setDensity" | "blockedStickersCfg"
+    | "setRecalledDisplayMode" | "sendOnEnter"
     | "stickerSuggestEnabled" | "closeToTray" | "blockedStickersCfgRef"
     | "recalledDisplayModeRef"
   >;
@@ -37,17 +39,28 @@ interface Inputs {
 
 export function usePreferenceSync({
   popoutThreadId, popoutTitleHint,
-  environment: { isPopoutMode },
+  environment: { isPopoutMode, theme, systemTheme, lang },
   account: { authed, myProfile },
   lockState: { effectiveLocked },
   inbox: { threads },
   sidebarState: { muteTickNow, setMuteTickNow },
   preferences: {
-    fontSize, density, blockedStickersCfg, setRecalledDisplayMode, sendOnEnter,
+    fontSize, setFontSize, density, setDensity, blockedStickersCfg, setRecalledDisplayMode, sendOnEnter,
     stickerSuggestEnabled, closeToTray, blockedStickersCfgRef, recalledDisplayModeRef,
   },
   toasts: { notifyPrefs },
 }: Inputs) {
+  useSharedUiPrefsSync({
+    isPopoutMode,
+    fontSize,
+    setFontSize,
+    density,
+    setDensity,
+    theme,
+    systemTheme,
+    lang,
+  });
+
   const hasTimedMute = useMemo(
     () => threads.some((th) => th.is_muted && (th.muted_until_ts ?? 0) > muteTickNow),
     [threads, muteTickNow],

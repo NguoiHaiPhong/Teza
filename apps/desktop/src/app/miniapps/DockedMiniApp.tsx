@@ -107,10 +107,10 @@ export function DockedMiniApp({
           return (
             <>
               <div
-                className="fixed inset-0 z-30 bg-black/40"
+                className="fixed inset-x-0 top-9 bottom-0 z-30 bg-black/40"
                 onClick={handleCloseMiniAppSidePanel}
               />
-              <div className="miniapp-compact-overlay teza-anim-slide-right fixed inset-y-0 right-0 z-40 flex w-[min(420px,100vw)] overflow-hidden shadow-2xl">
+              <div className="miniapp-compact-overlay teza-anim-slide-right fixed top-9 bottom-0 right-0 z-40 flex w-[min(420px,100vw)] overflow-hidden shadow-2xl">
                 {panelNode}
               </div>
             </>

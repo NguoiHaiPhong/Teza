@@ -4,29 +4,60 @@ import { profilesIpc, type ProfileRow } from "../../infrastructure/ipc/profiles"
 import { parallelIpc } from "../../infrastructure/ipc/parallel";
 import { onDesktopEvent } from "../../infrastructure/ipc/desktopEvents";
 
-export function useProfiles() {
+export interface ProfilesStoreState {
+  allProfiles?: ProfileRow[];
+  profiles?: ProfileRow[];
+  snapshots: Record<string, Snapshot | null>;
+  listFailed: boolean;
+  refresh: () => Promise<void>;
+  refreshKey: (key: string) => Promise<void>;
+}
+
+export function useProfiles(options?: {
+  enabled?: boolean;
+  activeOpen?: boolean;
+  sessionKey?: string;
+}): ProfilesStoreState {
+  const enabled = options?.enabled ?? true;
+  const activeOpen = options?.activeOpen ?? true;
+  const sessionKey = options?.sessionKey ?? "";
+
+  const [allProfiles, setAllProfiles] = useState<ProfileRow[]>();
   const [profiles, setProfiles] = useState<ProfileRow[]>();
   const [snapshots, setSnapshots] = useState<Record<string, Snapshot | null>>({});
   const [listFailed, setListFailed] = useState(false);
 
+  const activeOpenRef = useRef(activeOpen);
+  activeOpenRef.current = activeOpen;
+
   const loadKeyRef = useRef<(key: string) => Promise<void>>(async () => undefined);
   const reloadAllRef = useRef<() => Promise<void>>(async () => undefined);
 
-  const refresh = useCallback(() => {
-    void reloadAllRef.current();
-  }, []);
-
+  const refresh = useCallback(() => reloadAllRef.current(), []);
   const refreshKey = useCallback((key: string) => loadKeyRef.current(key), []);
 
   useEffect(() => {
+    if (!enabled) {
+      setAllProfiles(undefined);
+      setProfiles(undefined);
+      setSnapshots({});
+      setListFailed(false);
+      return;
+    }
+
     let alive = true;
     const running = new Map<string, Promise<void>>();
     const dirty = new Set<string>();
     const liveKeys = new Set<string>();
     let activeKey = "";
+    let multiAccount = false;
+
+    function shouldLoadSnapshots(): boolean {
+      return activeOpenRef.current || multiAccount;
+    }
 
     function load(key: string): Promise<void> {
-      if (!alive || !liveKeys.has(key)) return Promise.resolve();
+      if (!alive || !liveKeys.has(key) || !shouldLoadSnapshots()) return Promise.resolve();
       const inFlight = running.get(key);
       if (inFlight) {
         dirty.add(key);
@@ -37,7 +68,7 @@ export function useProfiles() {
           dirty.delete(key);
           const data = await parallelIpc.list(key).catch(() => null);
           if (!alive || !liveKeys.has(key)) return;
-          setSnapshots(prev => ({ ...prev, [key]: data }));
+          setSnapshots((prev) => ({ ...prev, [key]: data }));
         } while (dirty.has(key));
       })().finally(() => {
         running.delete(key);
@@ -50,7 +81,7 @@ export function useProfiles() {
     const queue = new Set<string>();
     let timer: number | undefined;
     function invalidate(key: string) {
-      if (!alive || !key || !liveKeys.has(key)) return;
+      if (!alive || !key || !liveKeys.has(key) || !shouldLoadSnapshots()) return;
       queue.add(key);
       timer ??= window.setTimeout(() => {
         timer = undefined;
@@ -63,13 +94,15 @@ export function useProfiles() {
       try {
         const rows = await profilesIpc.list();
         if (!alive) return;
-        const live = rows.filter(p => p.active || (p.background && p.signedIn));
+        const live = rows.filter((p) => p.active || (p.background && p.signedIn));
+        multiAccount = rows.length > 1;
         liveKeys.clear();
         for (const row of live) liveKeys.add(row.key);
-        activeKey = live.find(p => p.active)?.key ?? "";
+        activeKey = live.find((p) => p.active)?.key ?? "";
         setListFailed(false);
+        setAllProfiles(rows);
         setProfiles(live);
-        setSnapshots(prev => {
+        setSnapshots((prev) => {
           let changed = false;
           const next: Record<string, Snapshot | null> = {};
           for (const [k, v] of Object.entries(prev)) {
@@ -78,12 +111,16 @@ export function useProfiles() {
           }
           return changed ? next : prev;
         });
-        for (const row of live) void load(row.key);
+        if (shouldLoadSnapshots()) {
+          for (const row of live) void load(row.key);
+        }
       } catch {
         if (!alive) return;
         liveKeys.clear();
         activeKey = "";
+        multiAccount = false;
         setListFailed(true);
+        setAllProfiles([]);
         setProfiles([]);
         setSnapshots({});
       }
@@ -96,7 +133,13 @@ export function useProfiles() {
         if (activeKey) invalidate(activeKey);
       };
       subscriptions.push(
-        profilesIpc.onInboxChanged(invalidate),
+        profilesIpc.onInboxChanged((slot) => {
+          if (!liveKeys.has(slot)) {
+            void reloadAll();
+            return;
+          }
+          invalidate(slot);
+        }),
         onDesktopEvent("core://message-new", invalidateActive),
         onDesktopEvent("core://message-updated", invalidateActive),
         onDesktopEvent("core://message-deleted", invalidateActive),
@@ -117,9 +160,14 @@ export function useProfiles() {
       reloadAllRef.current = async () => undefined;
       window.removeEventListener("teza-inbox-sent", sent);
       window.clearTimeout(timer);
-      for (const sub of subscriptions) void sub.then(off => off()).catch(() => undefined);
+      for (const sub of subscriptions) void sub.then((off) => off()).catch(() => undefined);
     };
-  }, []);
+  }, [enabled, sessionKey]);
 
-  return { profiles, snapshots, listFailed, refresh, refreshKey };
+  useEffect(() => {
+    if (!enabled || !activeOpen) return;
+    void reloadAllRef.current();
+  }, [enabled, activeOpen]);
+
+  return { allProfiles, profiles, snapshots, listFailed, refresh, refreshKey };
 }

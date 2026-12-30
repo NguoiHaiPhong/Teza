@@ -4,7 +4,11 @@ import { isTauri } from "./runtime.ts";
 
 export interface ProfileRow {
   key: string;
+  uid: string;
   name: string;
+  avatar: string;
+  label: string;
+  includeInMerged: boolean;
   active: boolean;
   home: boolean;
   signedIn: boolean;
@@ -13,13 +17,33 @@ export interface ProfileRow {
   notice: number;
 }
 
+export interface SharedUiPrefs {
+  fontSize?: "sm" | "md" | "lg" | "xl";
+  density?: "comfortable" | "compact";
+  theme?: string;
+  systemTheme?: string;
+  lang?: "vi" | "en" | "ko";
+}
+
 export const profilesIpc = {
   available: isTauri,
   list: async (): Promise<ProfileRow[]> => isTauri() ? invoke("profiles_list") : [
-    { key: "home", name: "Teza", active: true, home: true, signedIn: true, background: false, connected: false, notice: 0 },
-    { key: "preview", name: "Demo", active: false, home: false, signedIn: true, background: true, connected: true, notice: 0 },
+    { key: "home", uid: "10001", name: "Teza", avatar: "", label: "Chính", includeInMerged: true, active: true, home: true, signedIn: true, background: false, connected: false, notice: 0 },
+    { key: "preview", uid: "10002", name: "Demo", avatar: "", label: "CSKH", includeInMerged: true, active: false, home: false, signedIn: true, background: true, connected: true, notice: 0 },
   ],
-  background: (enabled: boolean) => invoke<void>("profiles_background", { enabled }),
+  background: (enabled: boolean, key?: string) =>
+    invoke<void>("profiles_background", { enabled, key: key ?? null }),
+  updateMeta: (key: string, patch: { label?: string; includeInMerged?: boolean }) =>
+    invoke<void>("profiles_update_meta", {
+      key,
+      label: patch.label ?? null,
+      includeInMerged: patch.includeInMerged ?? null,
+    }),
+  reorder: (keys: string[]) => invoke<void>("profiles_reorder", { keys }),
+  getUiPrefs: async (): Promise<SharedUiPrefs> =>
+    isTauri() ? invoke<SharedUiPrefs>("profiles_ui_prefs_get") : {},
+  setUiPrefs: async (patch: SharedUiPrefs): Promise<SharedUiPrefs> =>
+    isTauri() ? invoke<SharedUiPrefs>("profiles_ui_prefs_set", { patch }) : patch,
   activate: (key: string | null, rules: { direct: boolean; group: boolean }, notice?: number) =>
     invoke<void>("profiles_activate", { key, rules, notice: notice ?? null }),
   destination: () => isTauri() ? invoke<string | null>("profiles_destination") : Promise.resolve(null),

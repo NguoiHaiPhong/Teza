@@ -3,15 +3,17 @@
 //! is accepted from the renderer or transferred to the other profile.
 use crate::{
     background::{emit_line, read_bounded_line, Headless, PipeLine, Workers, MAX_REQUEST_LINE_BYTES},
-    commands::chat,
+    commands::{chat, media},
     profiles::Profiles,
     AppState,
 };
+use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     io::Write,
+    path::Path,
     process::ChildStdin,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -22,6 +24,9 @@ use std::{
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tokio::sync::{oneshot, Semaphore};
 use zalo_core::chat::{FolderFilter, ThreadDto};
+use zalo_core::media_vault::sniff_mime_from_bytes;
+
+const MAX_PARALLEL_MEDIA_BYTES: usize = 4 * 1024 * 1024;
 
 const REQUEST: &str = "teza-inbox:request:";
 const RESPONSE: &str = "teza-inbox:reply:";
@@ -41,6 +46,21 @@ pub(crate) enum Query {
         epoch: u64,
         thread: String,
         text: String,
+        #[serde(default)]
+        reply_to: Option<String>,
+    },
+    SendFile {
+        epoch: u64,
+        thread: String,
+        path: String,
+        #[serde(default)]
+        caption: String,
+    },
+    React {
+        epoch: u64,
+        thread: String,
+        msg_id: String,
+        emoji: String,
     },
     Read {
         epoch: u64,
@@ -50,6 +70,13 @@ pub(crate) enum Query {
         epoch: u64,
         thread: String,
         before: Option<(i64, String)>,
+    },
+    Media {
+        epoch: u64,
+        thread: String,
+        msg_id: String,
+        #[serde(default)]
+        thumb: bool,
     },
 }
 
@@ -244,14 +271,73 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
             epoch,
             thread,
             text,
+            reply_to,
         } => {
             require_epoch(current, epoch)?;
             validate_text(&text)?;
-            let msg = chat::send_text_at_epoch(
+            let reply_id = reply_to
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let msg = if let Some(quoted_id) = reply_id {
+                chat::send_quote_at_epoch(
+                    app.clone(),
+                    app.state(),
+                    thread,
+                    text,
+                    quoted_id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(epoch),
+                )
+                .await
+                .map_err(|_| "SEND_FAILED")?
+            } else {
+                chat::send_text_at_epoch(
+                    app.clone(),
+                    app.state(),
+                    thread,
+                    text,
+                    None,
+                    None,
+                    None,
+                    Some(epoch),
+                )
+                .await
+                .map_err(|_| "SEND_FAILED")?
+            };
+            json!({"id":msg.msg_id})
+        }
+        Query::SendFile {
+            epoch,
+            thread,
+            path,
+            caption,
+        } => {
+            require_epoch(current, epoch)?;
+            check_thread(&s, &thread).await?;
+            check_headless_unlocked(app)?;
+            if caption.chars().count() > 4000 {
+                return Err("INVALID_TEXT".into());
+            }
+            {
+                let mut approved = s
+                    .approved_attachment_paths
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                media::record_approved_attachment_path(&mut approved, Path::new(&path));
+            }
+            let msg = media::message_send_attachment_path(
                 app.clone(),
                 app.state(),
                 thread,
-                text,
+                path,
+                caption,
+                None,
                 None,
                 None,
                 None,
@@ -260,6 +346,30 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
             .await
             .map_err(|_| "SEND_FAILED")?;
             json!({"id":msg.msg_id})
+        }
+        Query::React {
+            epoch,
+            thread,
+            msg_id,
+            emoji,
+        } => {
+            require_epoch(current, epoch)?;
+            let updated = chat::react_at_epoch(
+                app.clone(),
+                app.state(),
+                thread,
+                msg_id,
+                emoji,
+                Some(epoch),
+            )
+            .await
+            .map_err(|_| "REACT_FAILED")?;
+            let reactions: Vec<_> = updated
+                .reactions
+                .into_iter()
+                .map(|r| json!({"emoji": r.emoji, "count": r.count, "me": r.me}))
+                .collect();
+            json!({"reactions": reactions})
         }
         Query::Read { epoch, thread } => {
             require_epoch(current, epoch)?;
@@ -287,12 +397,67 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
             )
             .await?;
             check_thread(&s, &thread).await?;
-            let rows:Vec<_>=page.messages.into_iter().filter(|m|m.thread_id==thread).map(|m|{
-                json!({"id":m.msg_id,"ts":m.ts,"outgoing":m.is_outgoing,"sender":m.sender_name,
-                     "recalled":m.is_recalled,"text":if m.is_recalled{String::new()}else{m.text},
-                     "type":m.msg_type,"file":if m.is_recalled{None}else{m.attachment_name},"ttl":m.ttl_ms})
-            }).collect();
+            let rows: Vec<_> = page
+                .messages
+                .into_iter()
+                .filter(|m| m.thread_id == thread)
+                .map(|m| {
+                    let quote = if m.is_recalled {
+                        None
+                    } else {
+                        m.quote.map(|q| {
+                            let text = if !q.snippet.trim().is_empty() {
+                                q.snippet
+                            } else {
+                                q.attachment_name.unwrap_or_default()
+                            };
+                            json!({
+                                "msgId": q.msg_id,
+                                "sender": q.sender_name,
+                                "text": text,
+                                "thumb": q.thumb_url,
+                            })
+                        })
+                    };
+                    let reactions: Vec<_> = if m.is_recalled {
+                        Vec::new()
+                    } else {
+                        m.reactions
+                            .into_iter()
+                            .map(|r| json!({"emoji": r.emoji, "count": r.count, "me": r.me}))
+                            .collect()
+                    };
+                    json!({
+                        "id": m.msg_id,
+                        "ts": m.ts,
+                        "outgoing": m.is_outgoing,
+                        "sender": m.sender_name,
+                        "senderId": m.sender_id,
+                        "recalled": m.is_recalled,
+                        "text": if m.is_recalled { String::new() } else { m.text },
+                        "type": m.msg_type,
+                        "file": if m.is_recalled { None } else { m.attachment_name },
+                        "url": if m.is_recalled { None } else { m.attachment_url },
+                        "thumb": if m.is_recalled { None } else { m.thumb_url },
+                        "quote": quote,
+                        "reactions": reactions,
+                        "durationMs": if m.is_recalled { None } else { m.duration_ms },
+                        "ttl": m.ttl_ms,
+                    })
+                })
+                .collect();
             json!({"messages":rows,"more":page.has_more})
+        }
+        Query::Media {
+            epoch,
+            thread,
+            msg_id,
+            thumb,
+        } => {
+            require_epoch(current, epoch)?;
+            check_thread(&s, &thread).await?;
+            let data_url = load_message_media_data_url(&s, &thread, &msg_id, thumb).await?;
+            json!({"dataUrl": data_url})
         }
     };
     if session_epoch(app).await? != current {
@@ -300,6 +465,73 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
     }
     Ok(result)
 }
+async fn load_message_media_data_url(
+    s: &AppState,
+    thread: &str,
+    msg_id: &str,
+    prefer_thumb: bool,
+) -> Result<String, String> {
+    let msg = {
+        let store = s.store.lock().await;
+        store
+            .get_message_by_ids(thread, msg_id, None)
+            .map_err(|_| "MEDIA_UNAVAILABLE")?
+            .ok_or("MEDIA_UNAVAILABLE")?
+    };
+    if msg.is_recalled {
+        return Err("MEDIA_UNAVAILABLE".into());
+    }
+    let candidates: Vec<&str> = if prefer_thumb {
+        [msg.thumb_url.as_deref(), msg.attachment_url.as_deref()]
+    } else {
+        [msg.attachment_url.as_deref(), msg.thumb_url.as_deref()]
+    }
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|u| !u.is_empty())
+    .collect();
+    if candidates.is_empty() {
+        return Err("MEDIA_UNAVAILABLE".into());
+    }
+
+    let vault = s.media_vault.read().await.clone();
+    for url in &candidates {
+        if let Ok(Some(obj)) = vault.lookup_local_by_url(&s.store, url).await {
+            if obj.size_bytes > 0 && (obj.size_bytes as usize) <= MAX_PARALLEL_MEDIA_BYTES {
+                let end = obj.size_bytes.saturating_sub(1);
+                if let Ok(bytes) = vault.read_range(&obj, 0, end).await {
+                    let mime = sniff_mime_from_bytes(&bytes)
+                        .unwrap_or(obj.mime.as_str());
+                    if mime.starts_with("image/") && !mime.eq_ignore_ascii_case("image/svg+xml") {
+                        return Ok(format!("data:{mime};base64,{}", B64_STANDARD.encode(&bytes)));
+                    }
+                }
+            }
+        }
+    }
+
+    let sess_snapshot = {
+        let sess = s.session.lock().await;
+        sess.clone_shallow()
+    };
+    for url in &candidates {
+        if let Ok(data_url) = sess_snapshot
+            .download_media_data_url(url, MAX_PARALLEL_MEDIA_BYTES)
+            .await
+        {
+            if data_url.starts_with("data:image/")
+                && !data_url
+                    .get(..19)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("data:image/svg+xml"))
+            {
+                return Ok(data_url);
+            }
+        }
+    }
+    Err("MEDIA_UNAVAILABLE".into())
+}
+
 async fn check_thread(s: &AppState, id: &str) -> Result<(), String> {
     if !s
         .store
@@ -317,12 +549,24 @@ async fn check_thread(s: &AppState, id: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub(crate) async fn parallel_query(window: WebviewWindow, key: String, query: Query) -> Reply {
+pub(crate) async fn parallel_query(window: WebviewWindow, key: String, mut query: Query) -> Reply {
     if window.label() != "main" {
         return Err(LOCKED.into());
     }
     let app = window.app_handle();
     let origin = session_epoch(app).await?;
+    // For file sends, validate the path against the foreground window's approved
+    // native file-picker registry BEFORE forwarding over any worker pipe.
+    if let Query::SendFile { ref mut path, .. } = query {
+        let state = app.state::<AppState>();
+        let approved = state
+            .approved_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let verified = media::validate_approved_attachment_path(&approved, Path::new(path))
+            .map_err(|_| "UNAPPROVED_PATH".to_string())?;
+        *path = verified.to_string_lossy().into_owned();
+    }
     let result = if app.state::<Profiles>().is_current(&key) {
         execute(app, query).await?
     } else {
@@ -383,6 +627,31 @@ mod tests {
             json!({"kind":"send","thread":"same","epoch":0,"text":"sample"})
         )
         .is_ok());
+        assert!(serde_json::from_value::<Query>(
+            json!({"kind":"send","thread":"same","epoch":1,"text":"hi","reply_to":"m-1"})
+        )
+        .is_ok());
+        assert!(serde_json::from_value::<Query>(
+            json!({"kind":"sendFile","thread":"same","epoch":1,"path":"C:\\a.pdf","caption":"bao cao"})
+        )
+        .is_ok());
+        assert!(serde_json::from_value::<Query>(
+            json!({"kind":"react","thread":"same","epoch":1,"msg_id":"m-1","emoji":"❤️"})
+        )
+        .is_ok());
+        assert!(serde_json::from_value::<Query>(
+            json!({"kind":"media","thread":"same","epoch":1,"msg_id":"m-1","thumb":true})
+        )
+        .is_ok());
+        // Unknown owner override fields are rejected across all new query kinds.
+        assert!(serde_json::from_value::<Query>(
+            json!({"kind":"sendFile","thread":"same","epoch":1,"path":"C:\\a.pdf","key":"other"})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<Query>(
+            json!({"kind":"media","thread":"same","epoch":1,"msg_id":"m-1","key":"other"})
+        )
+        .is_err());
     }
     #[test]
     fn duplicate_sequence_ids_are_isolated_by_worker() {

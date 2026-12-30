@@ -8,11 +8,9 @@ import {
   Loader2,
   Lock,
   Menu,
-  MessagesSquare as InboxIcon,
   Settings,
   Sparkles,
 } from "lucide-react";
-import { openInbox } from "./parallel/launcher";
 import { useI18n, type TranslationKey } from "../i18n";
 import type { ChatFolderDto, MiniAppInstallDto, RailDisplayMode, ThreadDto } from "../types";
 import { countFolderUnread, type LayoutMode } from "../utils/threadState";
@@ -28,6 +26,7 @@ export interface AppRailProps {
   layoutMode: LayoutMode;
   mobilePane: "list" | "chat";
   contactsOpen: boolean;
+  parallelOpen?: boolean;
   railDisplayMode: RailDisplayMode;
   attentionScheduleCount: number;
   availableUpdate: boolean;
@@ -70,6 +69,7 @@ export function AppRail({
   layoutMode,
   mobilePane,
   contactsOpen,
+  parallelOpen = false,
   railDisplayMode,
   attentionScheduleCount,
   availableUpdate,
@@ -111,13 +111,13 @@ export function AppRail({
   const isTextOnly = railDisplayMode === "text-only";
   const enabledMiniAppsCount = miniApps.filter((m) => m.enabled).length;
   const totalApps = enabledMiniAppsCount + (webAppsEnabled ? webAppsCount : 0);
-  const contactsActive = contactsOpen && !activeWebApp && !webAppHubOpen && !miniAppFullVisible;
+  const contactsActive = !parallelOpen && contactsOpen && !activeWebApp && !webAppHubOpen && !miniAppFullVisible;
   const contactsBadge = pendingFriendRequestsCount + pendingGroupInvitesCount;
   const contactsLabel = lang === "en" ? "Contacts" : lang === "ko" ? "연락처" : "Danh bạ";
-  const aiActive = aiChatOpen && !activeWebApp && !webAppHubOpen && !contactsOpen;
+  const aiActive = !parallelOpen && aiChatOpen && !activeWebApp && !webAppHubOpen && !contactsOpen;
   const bgStreaming = aiIsStreaming && !aiActive;
   const bgUnread = !aiActive ? aiUnreadCompletedCount : 0;
-  const appsActive = webAppHubOpen || activeWebApp || miniAppFullVisible;
+  const appsActive = !parallelOpen && (webAppHubOpen || activeWebApp || miniAppFullVisible);
 
   return (
     <aside
@@ -161,11 +161,6 @@ export function AppRail({
             )
           )}
         </button>
-        <button type="button" data-testid="parallel-inbox" title={t("parallelInbox") + " (Ctrl+Tab)"}
-          className="tf-rail-btn flex w-full items-center justify-center rounded-xl py-2"
-          style={{ color: "var(--rail-text)" }} onClick={() => openInbox()}>
-          <InboxIcon className="h-5 w-5" />
-        </button>
         <div className="mt-1.5 h-px w-8" style={{ background: "var(--border-subtle)" }} />
       </div>
 
@@ -177,6 +172,7 @@ export function AppRail({
           const Icon = item.icon;
           const isCloudItem = item.id === "cloud";
           const noOverlayCoveringChat =
+            !parallelOpen &&
             !activeWebApp &&
             !webAppHubVisible &&
             !miniAppFullVisible &&

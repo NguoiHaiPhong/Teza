@@ -1,4 +1,3 @@
-import { ProfileSwitcher } from "./ProfileSwitcher";
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -9,9 +8,11 @@ import {
   Bookmark,
   Bot,
   CalendarClock,
+  ChevronRight,
   Compass,
   FolderKanban,
   HardDrive,
+  Inbox,
   Lock,
   LogOut,
   Moon,
@@ -21,9 +22,12 @@ import {
   Sun,
   UserCheck,
   UserPlus,
+  UsersRound,
   Wifi,
   X,
 } from "lucide-react";
+import { openInbox } from "./parallel/launcher";
+import { unified } from "../domain/merged";
 import { useI18n } from "../i18n";
 import type { AccountProfile, AppUpdateInfo, ConnectionStatus, ThemeMode } from "../types";
 import { isImeComposingEvent } from "../utils/searchNormalize";
@@ -230,7 +234,7 @@ export function NavDrawer({
 
   return (
     <div
-      className={`fixed inset-0 z-50 flex ${
+      className={`fixed inset-x-0 top-9 bottom-0 z-50 flex ${
         tourShowcase ? "pointer-events-none bg-transparent" : "bg-black/50 backdrop-blur-[1px]"
       }`}
       onClick={tourShowcase ? undefined : onClose}
@@ -744,7 +748,44 @@ export function NavDrawer({
 
           <div className="my-2 h-px" style={{ background: "var(--border-subtle)" }} />
 
-          {!isLocked && <ProfileSwitcher onQuick={onClose} />}
+          {!isLocked && (
+            <div className="space-y-0.5">
+              <div
+                className="px-3 pb-1 pt-0.5 text-[10.5px] font-semibold uppercase tracking-wider"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {lang === "en" ? "Multi-account" : lang === "ko" ? "다중 계정" : "Đa tài khoản"}
+              </div>
+              <button
+                type="button"
+                data-testid="nav-parallel-inbox"
+                onClick={() => {
+                  onClose();
+                  openInbox({ key: unified });
+                }}
+                className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left font-medium transition"
+                style={{ color: "var(--text-primary)" }}
+              >
+                <Inbox className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                <span>{t("parallelAll")}</span>
+                <ChevronRight className="ml-auto h-4 w-4 opacity-70" />
+              </button>
+              <button
+                type="button"
+                data-testid="profiles-open"
+                onClick={() => {
+                  onClose();
+                  openInbox({ manage: true });
+                }}
+                className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left font-medium transition"
+                style={{ color: "var(--text-primary)" }}
+              >
+                <UsersRound className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                <span>{t("parallelManageAccounts")}</span>
+                <ChevronRight className="ml-auto h-4 w-4 opacity-70" />
+              </button>
+            </div>
+          )}
           {!confirmLogout ? (
             <button
               type="button"

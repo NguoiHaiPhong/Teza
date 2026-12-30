@@ -19,6 +19,7 @@ import type { ConversationStatusModel } from "../conversation/useConversationSta
 import type { WebAppSelectionModel } from "../webapps/useWebAppSelection";
 
 interface Inputs {
+  parallelOpen?: boolean;
   account: Pick<AccountModel, "authed">;
   foldersState: Pick<FoldersStateModel,
     | "folder" | "setFolder" | "folderUnreadOnly" | "setFolderUnreadOnly"
@@ -42,6 +43,7 @@ interface Inputs {
 }
 
 export function useRailActions({
+  parallelOpen = false,
   account: { authed },
   foldersState: {
     folder, setFolder, folderUnreadOnly, setFolderUnreadOnly, setUnreadFilterPreservedId,
@@ -81,7 +83,12 @@ export function useRailActions({
         return;
       }
       const overlayOpen = Boolean(
-        activeWebApp || webAppHubVisible || miniAppFullVisible || aiChatOpen || contactsOpen,
+        parallelOpen ||
+          activeWebApp ||
+          webAppHubVisible ||
+          miniAppFullVisible ||
+          aiChatOpen ||
+          contactsOpen,
       );
       const res = resolveAppRailFolderClick({
         targetFolderKey,
@@ -101,6 +108,7 @@ export function useRailActions({
       }
     },
     [
+      parallelOpen,
       activeWebApp,
       webAppHubVisible,
       miniAppFullVisible,
@@ -117,6 +125,7 @@ export function useRailActions({
     authed &&
       selectedId &&
       hasActiveThread &&
+      !parallelOpen &&
       !aiChatOpen &&
       !contactsOpen &&
       !activeWebApp &&

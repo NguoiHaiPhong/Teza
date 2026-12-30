@@ -511,6 +511,7 @@ pub type PendingOwnReactionEntry = (String, String, String, bool, std::time::Ins
 
 pub struct AppState {
     pub paths: StoragePaths,
+    pub shared_root: PathBuf,
     pub account: AccountRuntime,
     pub media_protocol_token: String,
     pub translate_cfg: Arc<Mutex<TranslateConfig>>,
@@ -1994,6 +1995,51 @@ pub(crate) fn upsert_ws_non_poll_batch_with_fallback(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WsExpiredAction {
+    ClearSession,
+    RetryAfter(std::time::Duration),
+    PauseWithoutClearing,
+}
+
+pub(crate) fn decide_ws_expired_action(
+    http_status: &zalo_core::session::SessionStatus,
+    recent_recoveries: u32,
+) -> WsExpiredAction {
+    match http_status {
+        zalo_core::session::SessionStatus::Expired { .. } => WsExpiredAction::ClearSession,
+        zalo_core::session::SessionStatus::Valid
+        | zalo_core::session::SessionStatus::Unreachable => match recent_recoveries {
+            0 => WsExpiredAction::RetryAfter(std::time::Duration::from_secs(4)),
+            1 => WsExpiredAction::RetryAfter(std::time::Duration::from_secs(10)),
+            _ => WsExpiredAction::PauseWithoutClearing,
+        },
+    }
+}
+
+fn next_ws_recovery_count(epoch: u64) -> u32 {
+    static TRACKER: std::sync::OnceLock<std::sync::Mutex<(u64, std::time::Instant, u32)>> =
+        std::sync::OnceLock::new();
+    let lock = TRACKER.get_or_init(|| {
+        std::sync::Mutex::new((
+            0,
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(120))
+                .unwrap_or_else(std::time::Instant::now),
+            0,
+        ))
+    });
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if guard.0 != epoch || now.duration_since(guard.1) > std::time::Duration::from_secs(60) {
+        *guard = (epoch, now, 1);
+        return 0;
+    }
+    let prev = guard.2;
+    guard.2 = prev.saturating_add(1);
+    prev
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn restart_ws_worker(
     app: AppHandle,
@@ -2025,20 +2071,7 @@ pub(crate) async fn restart_ws_worker(
         .map(|st| st.account.current_epoch());
 
     let handle = tokio::spawn(async move {
-        let initial_cursors = {
-            let store = store_arc.lock().await;
-            store.load_ws_queue_cursors()
-        };
         let ws_imei = sess_clone.imei.clone();
-        let (mut rx, cmd_tx) =
-            socket::spawn_with_session_and_cursors(sess_arc_for_ws.clone(), initial_cursors);
-        if let Some(st) = app.try_state::<AppState>() {
-            if is_matching_account_epoch(&app, ws_epoch) {
-                *st.account.ws_cmd_tx.lock().await = Some(cmd_tx);
-            } else {
-                return;
-            }
-        }
         let (initial_titles, initial_group_profiles) = if let Some(st) = app.try_state::<AppState>() {
             let reader = st.store_reader.read().await.clone();
             tokio::task::spawn_blocking(move || {
@@ -2076,7 +2109,26 @@ pub(crate) async fn restart_ws_worker(
             std::collections::HashMap::new();
         let mut saw_reconnect = false;
 
-        while let Some(sig) = rx.recv().await {
+        loop {
+            if !is_matching_account_epoch(&app, ws_epoch) {
+                break;
+            }
+            let initial_cursors = {
+                let store = store_arc.lock().await;
+                store.load_ws_queue_cursors()
+            };
+            let (mut rx, cmd_tx) =
+                socket::spawn_with_session_and_cursors(sess_arc_for_ws.clone(), initial_cursors);
+            if let Some(st) = app.try_state::<AppState>() {
+                if is_matching_account_epoch(&app, ws_epoch) {
+                    *st.account.ws_cmd_tx.lock().await = Some(cmd_tx);
+                } else {
+                    break;
+                }
+            }
+            let mut retry_delay: Option<std::time::Duration> = None;
+
+            while let Some(sig) = rx.recv().await {
             if !is_matching_account_epoch(&app, ws_epoch) {
                 break;
             }
@@ -2155,19 +2207,58 @@ pub(crate) async fn restart_ws_worker(
                     if !is_matching_account_epoch(&app, ws_epoch) {
                         break;
                     }
-                    let reason = format!(
-                        "Phiên đăng nhập đã hết hạn (mã {code}: {message}). Vui lòng quét lại mã QR."
-                    );
-                    clear_expired_session(
-                        &app,
-                        &sess_arc_for_ws,
-                        None,
-                        &paths,
-                        ws_epoch,
-                        reason,
-                        true,
-                    )
-                    .await;
+                    // Verify via HTTP before ever deleting session.json: transient WS
+                    // duplicate/kick frames (3000/3001/3003) during profile switches or
+                    // quick restarts do not mean the saved Zalo session is revoked.
+                    let http_status = {
+                        let mut snap = sess_arc_for_ws.lock().await.clone_shallow();
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            snap.verify_and_refresh_profile(),
+                        )
+                        .await
+                        .unwrap_or(zalo_core::session::SessionStatus::Unreachable)
+                    };
+                    if !is_matching_account_epoch(&app, ws_epoch) {
+                        break;
+                    }
+                    let recent = next_ws_recovery_count(ws_epoch.unwrap_or(0));
+                    match decide_ws_expired_action(&http_status, recent) {
+                        WsExpiredAction::ClearSession => {
+                            let reason = format!(
+                                "Phiên đăng nhập đã hết hạn (mã {code}: {message}). Vui lòng quét lại mã QR."
+                            );
+                            clear_expired_session(
+                                &app,
+                                &sess_arc_for_ws,
+                                None,
+                                &paths,
+                                ws_epoch,
+                                reason,
+                                true,
+                            )
+                            .await;
+                        }
+                        WsExpiredAction::RetryAfter(delay) => {
+                            eprintln!(
+                                "[teza][ws] WS closed with code={code} ({message}) while HTTP session is {:?}; preserving session.json and retrying in {}s (attempt {})",
+                                http_status,
+                                delay.as_secs(),
+                                recent + 1
+                            );
+                            let _ = app.emit("core://connection-status", socket::WsStatus::Reconnecting);
+                            crate::background::ws_status(&app, false);
+                            retry_delay = Some(delay);
+                        }
+                        WsExpiredAction::PauseWithoutClearing => {
+                            eprintln!(
+                                "[teza][ws] WS repeatedly closed with code={code} ({message}) while HTTP session is {:?}; pausing reconnect without deleting session.json",
+                                http_status
+                            );
+                            let _ = app.emit("core://connection-status", socket::WsStatus::Reconnecting);
+                            crate::background::ws_status(&app, false);
+                        }
+                    }
                     break;
                 }
                 WsSignal::Event(ev) => {
@@ -3991,6 +4082,16 @@ pub(crate) async fn restart_ws_worker(
                     }
                 }
             }
+            }
+            drop(rx);
+            let Some(delay) = retry_delay else {
+                break;
+            };
+            tokio::time::sleep(delay).await;
+            if !is_matching_account_epoch(&app, ws_epoch) {
+                break;
+            }
+            saw_reconnect = true;
         }
     });
 
@@ -5382,5 +5483,32 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws_expired_guard_preserves_valid_session_and_only_clears_verified_expired() {
+        use std::time::Duration;
+        use zalo_core::session::SessionStatus;
+
+        assert_eq!(
+            decide_ws_expired_action(&SessionStatus::Expired { code: 102 }, 0),
+            WsExpiredAction::ClearSession
+        );
+        assert_eq!(
+            decide_ws_expired_action(&SessionStatus::Valid, 0),
+            WsExpiredAction::RetryAfter(Duration::from_secs(4))
+        );
+        assert_eq!(
+            decide_ws_expired_action(&SessionStatus::Valid, 1),
+            WsExpiredAction::RetryAfter(Duration::from_secs(10))
+        );
+        assert_eq!(
+            decide_ws_expired_action(&SessionStatus::Valid, 2),
+            WsExpiredAction::PauseWithoutClearing
+        );
+        assert_eq!(
+            decide_ws_expired_action(&SessionStatus::Unreachable, 0),
+            WsExpiredAction::RetryAfter(Duration::from_secs(4))
+        );
     }
 }

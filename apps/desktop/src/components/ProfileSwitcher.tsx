@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowRightLeft, Check, ChevronRight, Trash2, UserPlus, UsersRound, X } from "lucide-react";
+import { ArrowRightLeft, Check, ChevronRight, LayoutGrid, Trash2, UserPlus, UsersRound, X } from "lucide-react";
 import { profilesIpc, type ProfileRow } from "../infrastructure/ipc/profiles";
 import { loadNotifyPrefs } from "../utils/notifyPrefs";
 import { openInbox } from "./parallel/launcher";
+import { ThreadAvatar as BaseThreadAvatar } from "./ThreadAvatar";
 import { useI18n } from "../i18n";
 
 type Action = { kind: "add" } | { kind: "switch" | "forget"; row: ProfileRow };
@@ -29,7 +30,7 @@ export function ProfileSwitcher({ login = false, onQuick }: { login?: boolean; o
   );
 }
 
-function ProfileDialog({ onClose, onQuick }: { onClose: () => void; onQuick?: () => void }) {
+export function ProfileDialog({ onClose, onQuick }: { onClose: () => void; onQuick?: () => void }) {
   const { t } = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
   const liveRef = useRef(true);
@@ -127,11 +128,26 @@ function ProfileDialog({ onClose, onQuick }: { onClose: () => void; onQuick?: ()
               <button type="button" disabled={row.active || busy} data-testid={"profiles-slot-" + row.key}
                 className="hover-menu flex min-w-0 flex-1 items-center gap-3 rounded-xl p-3 text-left"
                 onClick={() => choose({ kind: "switch", row })}>
-                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full font-semibold"
-                  style={{ background: "var(--bg-sidebar)", color: "var(--accent)" }}>{Array.from(name(row))[0]}</span>
+                <BaseThreadAvatar
+                  avatar={row.avatar}
+                  title={name(row)}
+                  kind="direct"
+                  size="sm"
+                  tezaStatus={null}
+                />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate font-medium">{name(row)}</span>
-                  <span className="block text-xs" style={{ color: "var(--text-secondary)" }}>
+                  <span className="flex items-center gap-1.5">
+                    <span className="truncate font-medium">{name(row)}</span>
+                    {row.label && (
+                      <span
+                        className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                        style={{ background: "var(--accent-soft)", color: "var(--control-active-text)" }}
+                      >
+                        {row.label}
+                      </span>
+                    )}
+                  </span>
+                  <span className="block truncate text-xs" style={{ color: "var(--text-secondary)" }}>
                     {row.active && t("profilesCurrent")}{row.active && " · "}{t(!row.signedIn ? "profilesOffline" : row.active || !row.background ? "profilesSaved" : row.connected ? "profilesConnected" : "profilesConnecting")}
                   </span>
                 </span>
@@ -159,10 +175,30 @@ function ProfileDialog({ onClose, onQuick }: { onClose: () => void; onQuick?: ()
               </span>
             </label>
           )}
-          <button type="button" disabled={busy} data-testid="profiles-add" className="hover-menu mt-2 flex w-full items-center gap-3 rounded-xl p-3 font-medium"
-            style={{ color: "var(--accent)" }} onClick={() => choose({ kind: "add" })}>
-            <UserPlus size={18} />{t("profilesNew")}
-          </button>
+          <div className="mt-2 space-y-1">
+            {onQuick && (
+              <button
+                type="button"
+                disabled={busy}
+                data-testid="profiles-open-dashboard"
+                className="hover-menu flex w-full items-center gap-3 rounded-xl p-3 font-medium"
+                style={{ background: "var(--bg-sidebar)", color: "var(--text-primary)" }}
+                onClick={() => {
+                  onClose();
+                  onQuick();
+                  openInbox({ manage: true });
+                }}
+              >
+                <LayoutGrid size={17} style={{ color: "var(--accent)" }} />
+                <span>{t("parallelOpenDashboard")}</span>
+                <ChevronRight size={15} className="ml-auto opacity-70" />
+              </button>
+            )}
+            <button type="button" disabled={busy} data-testid="profiles-add" className="hover-menu flex w-full items-center gap-3 rounded-xl p-3 font-medium"
+              style={{ color: "var(--accent)" }} onClick={() => choose({ kind: "add" })}>
+              <UserPlus size={18} />{t("profilesNew")}
+            </button>
+          </div>
         </>
       )}
       {error && <p role="alert" className="mt-3 text-xs" style={{ color: "var(--danger-text)" }}>{error}</p>}

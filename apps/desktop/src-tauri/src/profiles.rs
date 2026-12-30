@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::{Manager, State, WebviewWindow};
+use tauri::{Emitter, Manager, State, WebviewWindow};
 use zalo_core::data_dir::{write_private_atomic, StoragePaths};
 use zalo_core::session::{AccountProfile, Session};
 
@@ -11,6 +11,35 @@ use crate::AppState;
 const HOME: &str = "home";
 const INDEX: &str = "teza-profiles.json";
 const BAD: &str = "Danh sách tài khoản không hợp lệ. Dữ liệu gốc vẫn được giữ.";
+
+fn default_true() -> bool {
+    true
+}
+
+fn sanitize_label(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(40)
+        .collect()
+}
+
+fn normalize_profile_avatar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.ends_with("/default") {
+        return String::new();
+    }
+    let normalized = if let Some(rest) = trimmed.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        trimmed.to_string()
+    } else {
+        return String::new();
+    };
+    normalized.chars().take(512).collect()
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Slot {
@@ -22,6 +51,12 @@ struct Slot {
     #[serde(default)]
     name: String,
     #[serde(default)]
+    avatar: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default = "default_true")]
+    include_in_merged: bool,
+    #[serde(default)]
     background: bool,
 }
 impl Slot {
@@ -31,6 +66,9 @@ impl Slot {
             rules: Rules::default(),
             uid: String::new(),
             name: String::new(),
+            avatar: String::new(),
+            label: String::new(),
+            include_in_merged: true,
             background: false,
         }
     }
@@ -145,7 +183,31 @@ impl Index {
         }
         slot.uid = uid.into();
         slot.name = profile.display_name.trim().chars().take(100).collect();
+        let avatar = normalize_profile_avatar(&profile.avatar);
+        if !avatar.is_empty() {
+            slot.avatar = avatar;
+        }
         Ok(())
+    }
+    fn reorder(&mut self, keys: &[String]) -> Result<(), String> {
+        if keys.len() != self.slots.len() {
+            return Err("Danh sách sắp xếp tài khoản không khớp.".into());
+        }
+        let mut by_key: std::collections::HashMap<String, Slot> = self
+            .slots
+            .iter()
+            .cloned()
+            .map(|s| (s.key.clone(), s))
+            .collect();
+        let mut ordered = Vec::with_capacity(keys.len());
+        for key in keys {
+            let slot = by_key
+                .remove(key)
+                .ok_or_else(|| "Danh sách sắp xếp tài khoản không khớp.".to_string())?;
+            ordered.push(slot);
+        }
+        self.slots = ordered;
+        self.validate()
     }
     fn activate(&mut self, key: Option<&str>) -> Result<(), String> {
         if let Some(target) = key {
@@ -186,6 +248,10 @@ pub(crate) struct Profiles {
 }
 
 impl Profiles {
+    pub(crate) fn base_dir(&self) -> &Path {
+        &self.base
+    }
+
     pub fn open(base: PathBuf) -> Result<Self, String> {
         let index: Index = match std::fs::read(base.join(INDEX)) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| BAD)?,
@@ -303,6 +369,28 @@ impl Profiles {
     pub fn accept_login(&self, profile: &AccountProfile) -> Result<(), String> {
         self.update(|idx| idx.bind(profile))
     }
+    pub fn sync_profile_meta(&self, profile: &AccountProfile) {
+        if !self.base.join(INDEX).is_file() || profile.uid.trim().is_empty() {
+            return;
+        }
+        let next_name: String = profile.display_name.trim().chars().take(100).collect();
+        let next_avatar = normalize_profile_avatar(&profile.avatar);
+        let _ = self.update(|idx| {
+            let Some(slot) = idx.slots.iter_mut().find(|s| s.key == idx.active) else {
+                return Ok(());
+            };
+            if !slot.uid.is_empty() && slot.uid != profile.uid.trim() {
+                return Ok(());
+            }
+            if !next_name.is_empty() {
+                slot.name = next_name;
+            }
+            if !next_avatar.is_empty() {
+                slot.avatar = next_avatar;
+            }
+            Ok(())
+        });
+    }
     fn rows(
         &self,
         live: &Session,
@@ -324,9 +412,23 @@ impl Profiles {
                 } else {
                     s.name.clone()
                 };
+                let uid = if active && signed_in && !live.profile.uid.trim().is_empty() {
+                    live.profile.uid.trim().to_string()
+                } else {
+                    s.uid.clone()
+                };
+                let avatar = if active && signed_in && !live.profile.avatar.trim().is_empty() {
+                    live.profile.avatar.trim().to_string()
+                } else {
+                    s.avatar.clone()
+                };
                 ProfileRow {
                     key: s.key.clone(),
+                    uid,
                     name,
+                    avatar,
+                    label: s.label.clone(),
+                    include_in_merged: s.include_in_merged,
                     active,
                     signed_in,
                     home: s.key == HOME,
@@ -359,7 +461,11 @@ impl Profiles {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProfileRow {
     key: String,
+    uid: String,
     name: String,
+    avatar: String,
+    label: String,
+    include_in_merged: bool,
     active: bool,
     signed_in: bool,
     home: bool,
@@ -392,23 +498,112 @@ pub(crate) async fn profiles_background(
     state: State<'_, AppState>,
     profiles: State<'_, Profiles>,
     enabled: bool,
+    key: Option<String>,
 ) -> Result<(), String> {
     allowed(window.label(), &state)?;
-    let live = state.session.lock().await;
-    allowed(window.label(), &state)?;
-    if !live.is_authenticated() {
-        return Err("Vui lòng đăng nhập trước.".into());
+    let target = key.unwrap_or_else(|| profiles.current.clone());
+    if !valid_key(&target) {
+        return Err("Hồ sơ tài khoản không hợp lệ.".into());
     }
+    let is_current = profiles.is_current(&target);
+    if is_current {
+        let live = state.session.lock().await;
+        allowed(window.label(), &state)?;
+        if !live.is_authenticated() {
+            return Err("Vui lòng đăng nhập trước.".into());
+        }
+        profiles.update(|idx| {
+            idx.bind(&live.profile)?;
+            let current = idx
+                .slots
+                .iter_mut()
+                .find(|s| s.key == idx.active)
+                .ok_or(BAD)?;
+            current.background = enabled;
+            Ok(())
+        })?;
+        return Ok(());
+    }
+
+    let base = profiles.base.clone();
     profiles.update(|idx| {
-        idx.bind(&live.profile)?;
-        let current = idx
+        let slot = idx
             .slots
             .iter_mut()
-            .find(|s| s.key == idx.active)
-            .ok_or(BAD)?;
-        current.background = enabled;
+            .find(|s| s.key == target)
+            .ok_or("Không tìm thấy hồ sơ tài khoản.")?;
+        if enabled
+            && (slot.uid.is_empty() || !folder(&base, &target).join("session.json").is_file())
+        {
+            return Err("Tài khoản này chưa đăng nhập nên chưa thể chạy nền.".into());
+        }
+        slot.background = enabled;
+        Ok(())
+    })?;
+
+    if enabled {
+        window
+            .state::<crate::background::Workers>()
+            .start(window.app_handle(), &profiles);
+    } else {
+        let app_handle = window.app_handle().clone();
+        let stop_target = target.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            app_handle
+                .state::<crate::background::Workers>()
+                .stop_key(&stop_target);
+        })
+        .await;
+    }
+    let _ = window
+        .app_handle()
+        .emit("teza://background-inbox-dirty", &target);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn profiles_update_meta(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    profiles: State<'_, Profiles>,
+    key: String,
+    label: Option<String>,
+    include_in_merged: Option<bool>,
+) -> Result<(), String> {
+    allowed(window.label(), &state)?;
+    if !valid_key(&key) {
+        return Err("Hồ sơ tài khoản không hợp lệ.".into());
+    }
+    let live = state.session.lock().await;
+    allowed(window.label(), &state)?;
+    profiles.update(|idx| {
+        if key == idx.active && live.is_authenticated() {
+            idx.bind(&live.profile)?;
+        }
+        let slot = idx
+            .slots
+            .iter_mut()
+            .find(|s| s.key == key)
+            .ok_or("Không tìm thấy hồ sơ tài khoản.")?;
+        if let Some(next_label) = label {
+            slot.label = sanitize_label(&next_label);
+        }
+        if let Some(include) = include_in_merged {
+            slot.include_in_merged = include;
+        }
         Ok(())
     })
+}
+
+#[tauri::command]
+pub(crate) fn profiles_reorder(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    profiles: State<'_, Profiles>,
+    keys: Vec<String>,
+) -> Result<(), String> {
+    allowed(window.label(), &state)?;
+    profiles.update(|idx| idx.reorder(&keys))
 }
 
 #[tauri::command]
@@ -695,5 +890,43 @@ mod tests {
         assert!(!crate::commands::settings::is_passcode_enabled_on_disk(&temp));
 
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn profile_meta_avatar_merged_flag_and_reorder_validate_strictly() {
+        let mut idx = Index::default();
+        let mut u1 = user("101");
+        u1.avatar = "https://s120-ava-talk.zadn.vn/a.jpg".into();
+        idx.bind(&u1).unwrap();
+        assert_eq!(idx.slots[0].avatar, "https://s120-ava-talk.zadn.vn/a.jpg");
+        assert!(idx.slots[0].include_in_merged);
+
+        idx.activate(None).unwrap();
+        let second_key = idx.active.clone();
+        let mut u2 = user("202");
+        u2.avatar = "javascript:alert(1)".into();
+        idx.bind(&u2).unwrap();
+        assert_eq!(idx.slots[1].avatar, "");
+
+        idx.slots[0].label = sanitize_label("  Shop CSKH \n\t 1  ");
+        assert_eq!(idx.slots[0].label, "Shop CSKH  1");
+        idx.slots[1].include_in_merged = false;
+
+        // Reorder succeeds for valid exact permutation and rejects missing/duplicate keys.
+        idx.reorder(&[second_key.clone(), HOME.into()]).unwrap();
+        assert_eq!(idx.slots[0].key, second_key);
+        assert_eq!(idx.slots[1].key, HOME);
+        assert!(idx.reorder(&[HOME.into()]).is_err());
+        assert!(idx.reorder(&[HOME.into(), HOME.into()]).is_err());
+        assert!(idx.reorder(&[HOME.into(), "../bad".into()]).is_err());
+
+        // Legacy index JSON without new fields deserializes with safe defaults.
+        let legacy: Index = serde_json::from_str(
+            r#"{"active":"home","slots":[{"key":"home","uid":"1","name":"Legacy"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.slots[0].avatar, "");
+        assert_eq!(legacy.slots[0].label, "");
+        assert!(legacy.slots[0].include_in_merged);
     }
 }
