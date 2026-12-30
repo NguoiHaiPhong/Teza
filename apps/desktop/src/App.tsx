@@ -355,7 +355,7 @@ import {
   type PasscodeActiveCallBanner,
 } from "./components/PasscodeLockScreen";
 import { QrLoginModal } from "./components/QrLoginModal";
-import type { DensityMode, FontSizeScale, SettingsTab } from "./components/SettingsModal";
+import type { DensityMode, FontSizeScale, SettingsTab } from "./features/settings";
 import { ThreadAvatar } from "./components/ThreadAvatar";
 import { UpdateBanner } from "./components/UpdateBanner";
 import type { UpdateInstallProgress } from "./components/UpdateModal";
@@ -703,7 +703,7 @@ const ScreenshotEditorModal = lazy(() =>
   import("./components/ScreenshotEditorModal").then((m) => ({ default: m.ScreenshotEditorModal })),
 );
 const SettingsModal = lazy(() =>
-  import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })),
+  import("./features/settings").then((m) => ({ default: m.SettingsModal })),
 );
 const StickerStoreModal = lazy(() =>
   import("./components/StickerStoreModal").then((m) => ({ default: m.StickerStoreModal })),

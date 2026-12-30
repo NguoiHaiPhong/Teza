@@ -1,185 +1,124 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
-  ArchiveRestore,
-  ArrowDownCircle,
-  ArrowDownToLine,
-  AtSign,
-  Bell,
-  Bookmark,
-  Bot,
-  Bug,
-  Cake,
-  CheckCircle2,
-  Cloud,
-  Download,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  FileText,
-  Film,
-  FolderKanban,
-  FolderOpen,
-  Globe,
-  HardDrive,
-  Headphones,
-  Heart,
-  History,
-  Image,
-  Keyboard,
-  Languages,
-  Loader2,
-  Lock,
-  LogOut,
-  MessageSquare,
-  MessageSquareText,
-  MessagesSquare,
-  Mic,
-  Monitor,
-  Network,
-  Palette,
-  Phone,
-  Plus,
-  QrCode,
-  RefreshCw,
-  RotateCcw,
-  Search,
-  Send,
-  Shield,
-  SlidersHorizontal,
-  Sparkles,
-  Terminal,
-  Trash2,
-  Upload,
-  User,
-  UserCheck,
-  Users,
-  Volume2,
-  X,
-  Zap,
+    AlertTriangle,
+    ArchiveRestore,
+    ArrowDownCircle,
+    ArrowDownToLine,
+    AtSign,
+    Bell,
+    Bookmark,
+    Bot,
+    Bug,
+    Cake,
+    CheckCircle2,
+    Cloud,
+    Download,
+    ExternalLink,
+    Eye,
+    EyeOff,
+    FileText,
+    Film,
+    FolderKanban,
+    FolderOpen,
+    Globe,
+    HardDrive,
+    Headphones,
+    Heart,
+    History,
+    Image,
+    Keyboard,
+    Languages,
+    Loader2,
+    Lock,
+    LogOut,
+    MessageSquare,
+    MessageSquareText,
+    MessagesSquare,
+    Mic,
+    Monitor,
+    Network,
+    Palette,
+    Phone,
+    Plus,
+    QrCode,
+    RefreshCw,
+    RotateCcw,
+    Search,
+    Send,
+    Shield,
+    SlidersHorizontal,
+    Sparkles,
+    Terminal,
+    Trash2,
+    Upload,
+    User,
+    UserCheck,
+    Users,
+    Volume2,
+    X,
+    Zap,
 } from "lucide-react";
-import { bridge } from "../bridge";
-import { ErrorDiagnosticsCard } from "./ErrorDiagnosticsCard";
-import { P2pRelaySettingsSection } from "./P2pRelaySettingsSection";
-import { VersionHistoryPanel } from "./VersionHistoryPanel";
-import { UI_LANGUAGE_OPTIONS, useI18n, type TranslationKey } from "../i18n";
+import { bridge } from "../../bridge";
+import { ErrorDiagnosticsCard } from "../../components/ErrorDiagnosticsCard";
+import { P2pRelaySettingsSection } from "../../components/P2pRelaySettingsSection";
+import { VersionHistoryPanel } from "../../components/VersionHistoryPanel";
+import { UI_LANGUAGE_OPTIONS, useI18n, type TranslationKey } from "../../i18n";
 import {
-  DEFAULT_CAPTURE_HIDE_HOTKEY,
-  DEFAULT_CAPTURE_INCLUDE_HOTKEY,
-  formatHotkeyDisplay,
-  recordCaptureHotkeyFromEvent,
-} from "../utils/captureHotkeys";
-import { useEmojiStyle } from "../utils/emojiStyleContext";
-import { EmojiGlyph, RetroEmoticon } from "./RetroEmoticon";
+    formatHotkeyDisplay
+} from "../../utils/captureHotkeys";
+import { useEmojiStyle } from "../../utils/emojiStyleContext";
+import { EmojiGlyph, RetroEmoticon } from "../../components/RetroEmoticon";
 import {
-  QUICK_REACT_SHORTCUT_EMOJIS,
-  loadQuickReactShortcutPref,
-  saveQuickReactShortcutPref,
-  subscribeQuickReactShortcutPref,
-  type QuickReactModifier,
-  type QuickReactShortcutPref,
-} from "../utils/reactionPicker";
+    QUICK_REACT_SHORTCUT_EMOJIS, saveQuickReactShortcutPref, type QuickReactModifier
+} from "../../utils/reactionPicker";
 import type {
-  AccountProfile,
-  AiConfigDto,
-  AiInstallAntigravityResponseDto,
-  AiMcpStatusDto,
-  AiToolAuditEntry,
-  AntigravityInstallProgressDto,
-  AntigravityProbeDto,
-  ApiAuditLogDto,
-  ApiClientDto,
-  AppUpdateInfo,
-  AutoStartStatusDto,
-  BuiltInRailFolderId,
-  CallAudioTestResultDto,
-  CallDevicesDto,
-  CaptureHotkeysStatusDto,
-  ChatFolderDto,
-  ConnectionStatus,
-  LocalApiConfigDto,
-  LocalApiStatusDto,
-  LocalMediaRelinkProgressDto,
-  LocalThreadStorageUsageDto,
-  MediaVaultConfigDto,
-  MediaVaultStatsDto,
-  NotificationPrefs,
-  NotifyBadgeMode,
-  NotifyPosition,
-  NotifyPreviewMode,
-  PasscodeConfig,
-  PhoneSyncStatusDto,
-  RailDisplayMode,
-  RelayConfigSummary,
-  RelayMode,
-  ThreadDto,
-  TranslateConfigSummary,
-  TtsConfigDto,
-  ZaloPrivacySettingsDto,
-} from "../types";
-import { MAX_QUICK_MESSAGES } from "../utils/quickMessages";
-import { ThemePicker, UiZoomPicker, type ThemePickerProps } from "./ThemePicker";
-import { DEFAULT_LOCAL_API_AUDIT_LIMIT } from "../utils/automationHelpers";
-import { resolveEffectiveCallDevices } from "../utils/callState";
-import type {
-  BlockedStickerDisplayMode,
-  BlockedStickersConfig,
-} from "../utils/blockedStickers";
+    ApiClientDto, CallAudioTestResultDto, NotificationPrefs,
+    NotifyBadgeMode,
+    NotifyPosition,
+    NotifyPreviewMode
+} from "../../types";
+import { MAX_QUICK_MESSAGES } from "../../utils/quickMessages";
+import { ThemePicker, UiZoomPicker } from "../../components/ThemePicker";
 import {
-  RECALLED_DISPLAY_MODES,
-  type RecalledMessageDisplayMode,
-} from "../utils/recalledDisplay";
-import { hashPasscode, validatePasscodeCandidate, verifyPasscode } from "../utils/passcode";
-import { isImeComposingEvent } from "../utils/searchNormalize";
-import { searchSettingsEntries } from "../utils/settingsSearch";
-import { formatTranslateProviderLabel } from "../utils/translateBatch";
+    RECALLED_DISPLAY_MODES
+} from "../../utils/recalledDisplay";
+import { hashPasscode, validatePasscodeCandidate, verifyPasscode } from "../../utils/passcode";
+import { isImeComposingEvent } from "../../utils/searchNormalize";
+import { searchSettingsEntries } from "../../utils/settingsSearch";
+import { formatTranslateProviderLabel } from "../../utils/translateBatch";
 import {
-  extractWebAppDomain,
-  normalizeWebUrl,
-  type WebAppItem,
-  type WebAppOpenMode,
-  type WebAppsConfig,
-} from "../utils/webApps";
-import { RelayImage } from "./RelayImage";
-import { ThreadAvatar } from "./ThreadAvatar";
-import { WEBAPP_ICON_OPTIONS, renderWebAppIcon } from "./WebAppWorkspace";
+    extractWebAppDomain,
+    normalizeWebUrl,
+    type WebAppItem
+} from "../../utils/webApps";
+import { RelayImage } from "../../components/RelayImage";
+import { ThreadAvatar } from "../../components/ThreadAvatar";
+import { WEBAPP_ICON_OPTIONS, renderWebAppIcon } from "../../components/WebAppWorkspace";
 
-import { KlipyMediaLibraryCard } from "./KlipyMediaLibraryCard";
-const CloudStoragePanel = lazy(() => import("./CloudStoragePanel"));
-const PhoneHistorySyncPanel = lazy(() => import("./PhoneHistorySyncPanel"));
-const AiSettingsSection = lazy(() => import("./AiSettingsSection"));
+import { KlipyMediaLibraryCard } from "../../components/KlipyMediaLibraryCard";
+import type { SettingsModalProps, SettingsTab, CanonicalSettingsTab, ConfirmAction } from "./types";
+import { useCallsSettings } from "./useCallsSettings";
+import { useStorageSettings } from "./useStorageSettings";
+import { useSecuritySettings } from "./useSecuritySettings";
+import { useShortcutsSettings } from "./useShortcutsSettings";
+import { useSystemSettings } from "./useSystemSettings";
+import { useAiSettings } from "./useAiSettings";
+import { formatStorageBytes } from "./formatStorageBytes";
+export type { SettingsModalProps, SettingsTab, CanonicalSettingsTab, DensityMode, FontSizeScale } from "./types";
+
+const CloudStoragePanel = lazy(() => import("../../components/CloudStoragePanel"));
+const PhoneHistorySyncPanel = lazy(() => import("../../components/PhoneHistorySyncPanel"));
+const AiSettingsSection = lazy(() => import("../../components/AiSettingsSection"));
 const TtsSettingsSection = lazy(() =>
-  import("./TtsSettingsSection").then((m) => ({ default: m.TtsSettingsSection })),
+  import("../../components/TtsSettingsSection").then((m) => ({ default: m.TtsSettingsSection })),
 );
 const SttSettingsSection = lazy(() =>
-  import("./SttSettingsSection").then((m) => ({ default: m.SttSettingsSection })),
+  import("../../components/SttSettingsSection").then((m) => ({ default: m.SttSettingsSection })),
 );
 const CallRecordingsSection = lazy(() =>
-  import("./CallRecordingsSection").then((m) => ({ default: m.CallRecordingsSection })),
+  import("../../components/CallRecordingsSection").then((m) => ({ default: m.CallRecordingsSection })),
 );
-const LocalApiPanel = lazy(() => import("./LocalApiPanel"));
-
-export type FontSizeScale = "sm" | "md" | "lg" | "xl";
-export type DensityMode = "comfortable" | "compact";
-export type CanonicalSettingsTab =
-  | "account"
-  | "security"
-  | "appearance"
-  | "notifications"
-  | "folders"
-  | "shortcuts"
-  | "storage"
-  | "sync-backup"
-  | "calls"
-  | "ai"
-  | "system";
-export type SettingsTab =
-  | CanonicalSettingsTab
-  | "zalo-privacy"
-  | "translate"
-  | "webapps"
-  | "network"
-  | "local-api";
+const LocalApiPanel = lazy(() => import("../../components/LocalApiPanel"));
 
 function resolveCanonicalSettingsTarget(tab: SettingsTab): {
   tab: CanonicalSettingsTab;
@@ -199,104 +138,6 @@ function resolveCanonicalSettingsTarget(tab: SettingsTab): {
     default:
       return { tab };
   }
-}
-
-export interface SettingsModalProps extends ThemePickerProps {
-  open: boolean;
-  authed?: boolean;
-  isLocked?: boolean;
-  initialTab?: SettingsTab;
-  myProfile: AccountProfile | null;
-  connStatus: ConnectionStatus;
-  initialPhoneSyncStatus?: PhoneSyncStatusDto | null;
-  initialPhoneRelinkProgress?: LocalMediaRelinkProgressDto | null;
-  onOpenMyProfile: () => void;
-  onLogout: () => void;
-  fontSize: FontSizeScale;
-  onFontSizeChange: (f: FontSizeScale) => void;
-  density: DensityMode;
-  onDensityChange: (d: DensityMode) => void;
-  standaloneMediaViewer?: boolean;
-  onStandaloneMediaViewerChange?: (v: boolean) => void;
-  showBirthdayReminders?: boolean;
-  onShowBirthdayRemindersChange?: (v: boolean) => void;
-  sendOnEnter: boolean;
-  onSendOnEnterChange: (v: boolean) => void;
-  stickerSuggestEnabled: boolean;
-  onStickerSuggestEnabledChange: (v: boolean) => void;
-  blockedStickersConfig?: BlockedStickersConfig;
-  onBlockedStickerModeChange?: (mode: BlockedStickerDisplayMode) => void;
-  onUnblockStickerRule?: (ruleId: string) => void;
-  onClearBlockedStickers?: () => void;
-  recalledDisplayMode?: RecalledMessageDisplayMode;
-  onRecalledDisplayModeChange?: (mode: RecalledMessageDisplayMode) => void;
-  notifyPrefs: NotificationPrefs;
-  onNotifyPrefsChange: (next: NotificationPrefs) => void;
-  onTestNotification: () => void;
-  onTestInAppNotification?: () => void;
-  onTestSound: () => void;
-  closeToTray: boolean;
-  onCloseToTrayChange: (v: boolean) => void;
-  customFoldersCount: number;
-  customFolders?: ChatFolderDto[];
-  onTtsConfigChange?: (cfg: TtsConfigDto) => void;
-  hiddenBuiltInFolders: BuiltInRailFolderId[];
-  onToggleBuiltInFolder: (id: BuiltInRailFolderId) => void;
-  railDisplayMode: RailDisplayMode;
-  onRailDisplayModeChange: (m: RailDisplayMode) => void;
-  onOpenFoldersModal: () => void;
-  quickMessagesCount?: number;
-  onOpenQuickMessages?: () => void;
-  webAppsCfg: WebAppsConfig;
-  onWebAppsCfgChange: (next: WebAppsConfig) => void;
-  onOpenWebApp?: (app: WebAppItem) => void;
-  passcodeCfg: PasscodeConfig;
-  onUpdatePasscode: (next: PasscodeConfig) => void;
-  onLockNow: () => void;
-  hasHiddenPin?: boolean;
-  hiddenThreadsCount?: number;
-  onOpenHiddenChats?: () => void;
-  onOpenSetupHiddenPin?: () => void;
-  onOpenChangeHiddenPin?: () => void;
-  onResetHiddenPin?: () => Promise<void> | void;
-  translateCfg: TranslateConfigSummary | null;
-  onOpenTranslateModal: () => void;
-  threads?: ThreadDto[];
-  aiConfig?: AiConfigDto | null;
-  onAiConfigChange?: (cfg: AiConfigDto) => void;
-  onOpenAiChat?: () => void;
-  onProbeAntigravity?: (cliPath?: string) => Promise<AntigravityProbeDto>;
-  onInstallAntigravity?: () => Promise<AiInstallAntigravityResponseDto>;
-  onAntigravityLogin?: (methodId?: string) => Promise<AntigravityProbeDto>;
-  onSubscribeAntigravityInstallProgress?: (
-    handler: (ev: AntigravityInstallProgressDto) => void,
-  ) => Promise<() => void>;
-  emergencyStopping?: boolean;
-  onEmergencyStop?: () => Promise<void> | void;
-  showTezaAiCard?: boolean;
-  onToggleShowTezaAiCard?: (show: boolean) => void;
-  relayCfg: RelayConfigSummary | null;
-  onRelaySaved: (cfg: RelayConfigSummary) => void;
-  focusRelay?: boolean;
-  focusPasscode?: boolean;
-  callDevices: CallDevicesDto | null;
-  callDevicesLoading: boolean;
-  onRefreshCallDevices: () => void;
-  onSelectCallDevices: (
-    input: string | null,
-    output: string | null,
-  ) => Promise<boolean | void> | boolean | void;
-  appVersion: string;
-  availableUpdate: AppUpdateInfo | null;
-  onOpenUpdateModal: () => void;
-  onOpenLocalHistoryBackup?: (tab: "export" | "import") => void;
-  onOpenMediaHub?: (threadId?: string | null) => void;
-  sendTyping?: boolean;
-  showTyping?: boolean;
-  onToggleTyping?: (direction: "send" | "show", enabled: boolean) => void;
-  shareTezaPresence?: boolean;
-  onToggleShareTezaPresence?: (enabled: boolean) => void;
-  onClose: () => void;
 }
 
 const NAV_GROUPS: {
@@ -463,14 +304,6 @@ const STORAGE_QUOTA_OPTIONS: { mb: number; label: string | null }[] = [
   { mb: 0, label: null },
 ];
 
-function formatStorageBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  if (bytes < 1024) return `${Math.round(bytes)} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
 const POSITION_CORNERS: { id: NotifyPosition; labelKey: TranslationKey }[] = [
   { id: "top-left", labelKey: "posTopLeft" },
   { id: "top-right", labelKey: "posTopRight" },
@@ -624,10 +457,6 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const { lang, setLang, translateCode, t } = useI18n();
   const { emojiStyle, setEmojiStyle } = useEmojiStyle();
-  const [quickReactPref, setQuickReactPref] = useState<QuickReactShortcutPref>(() =>
-    loadQuickReactShortcutPref(),
-  );
-  useEffect(() => subscribeQuickReactShortcutPref(setQuickReactPref), []);
   const [activeTab, setActiveTab] = useState<CanonicalSettingsTab>(
     () => resolveCanonicalSettingsTarget(initialTab).tab,
   );
@@ -645,85 +474,6 @@ export function SettingsModal({
       prev[mapped.tab] === mapped.subTab ? prev : { ...prev, [mapped.tab]: mapped.subTab },
     );
   };
-  const [callDevicesSaved, setCallDevicesSaved] = useState(false);
-  const [callAudioTesting, setCallAudioTesting] = useState(false);
-  const [callAudioTestResult, setCallAudioTestResult] = useState<{
-    ok: boolean;
-    warn?: boolean;
-    text: string;
-  } | null>(null);
-  const effectiveCallDevices = resolveEffectiveCallDevices(callDevices);
-  const [relayEnabled, setRelayEnabled] = useState(false);
-  const [relayMode, setRelayMode] = useState<RelayMode>("socks5");
-  const [relayHost, setRelayHost] = useState("");
-  const [relayPort, setRelayPort] = useState("1088");
-  const [relayUser, setRelayUser] = useState("");
-  const [relayPassword, setRelayPassword] = useState("");
-  const [clearRelayPw, setClearRelayPw] = useState(false);
-  const [routeMedia, setRouteMedia] = useState(true);
-  const [relayTesting, setRelayTesting] = useState(false);
-  const [relaySaving, setRelaySaving] = useState(false);
-  const [relayFeedback, setRelayFeedback] = useState<{ ok: boolean; text: string } | null>(null);
-  const relaySectionRef = useRef<HTMLDivElement | null>(null);
-  const [currentPin, setCurrentPin] = useState("");
-  const [newPin, setNewPin] = useState("");
-  const [confirmPin, setConfirmPin] = useState("");
-  const [pinBusy, setPinBusy] = useState(false);
-  const [pinFeedback, setPinFeedback] = useState<{ ok: boolean; text: string } | null>(null);
-  const [confirmResetHiddenPin, setConfirmResetHiddenPin] = useState(false);
-  const [resettingHiddenPin, setResettingHiddenPin] = useState(false);
-  const [waEditingId, setWaEditingId] = useState<string | null>(null);
-  const [waName, setWaName] = useState("");
-  const [waUrl, setWaUrl] = useState("");
-  const [waIcon, setWaIcon] = useState("globe");
-  const [waMode, setWaMode] = useState<WebAppOpenMode>("embedded");
-  const [waError, setWaError] = useState<string | null>(null);
-  const [storageConfig, setStorageConfig] = useState<MediaVaultConfigDto | null>(null);
-  const [storageStats, setStorageStats] = useState<MediaVaultStatsDto | null>(null);
-  const [threadStorageList, setThreadStorageList] = useState<LocalThreadStorageUsageDto[]>([]);
-  const [clearingThreadId, setClearingThreadId] = useState<string | null>(null);
-  const [storageLoading, setStorageLoading] = useState(false);
-  const [storageSaving, setStorageSaving] = useState(false);
-  const [storageClearing, setStorageClearing] = useState(false);
-  const [storagePickingDir, setStoragePickingDir] = useState(false);
-  const [storagePickingAutoDlDir, setStoragePickingAutoDlDir] = useState(false);
-  const [autoStartStatus, setAutoStartStatus] = useState<AutoStartStatusDto | null>(null);
-  const [autoStartSaving, setAutoStartSaving] = useState(false);
-  const [autoStartError, setAutoStartError] = useState<string | null>(null);
-  const [captureHotkeys, setCaptureHotkeys] = useState<CaptureHotkeysStatusDto>({
-    hide_hotkey: DEFAULT_CAPTURE_HIDE_HOTKEY,
-    include_hotkey: DEFAULT_CAPTURE_INCLUDE_HOTKEY,
-    hide_registered: true,
-    include_registered: true,
-    hide_conflict: false,
-    include_conflict: false,
-    default_hide_hotkey: DEFAULT_CAPTURE_HIDE_HOTKEY,
-    default_include_hotkey: DEFAULT_CAPTURE_INCLUDE_HOTKEY,
-  });
-  const [recordingCaptureKey, setRecordingCaptureKey] = useState<"hide" | "include" | null>(null);
-  const [captureHotkeySaving, setCaptureHotkeySaving] = useState(false);
-  const [captureHotkeyError, setCaptureHotkeyError] = useState<string | null>(null);
-  const [keepRecalledMessages, setKeepRecalledMessages] = useState<boolean>(true);
-  const [keepRecalledSaving, setKeepRecalledSaving] = useState(false);
-  const [storageFeedback, setStorageFeedback] = useState<{ ok: boolean; text: string } | null>(
-    null,
-  );
-  const [aiLocalConfig, setAiLocalConfig] = useState<AiConfigDto | null>(aiConfig);
-  const [aiLoading, setAiLoading] = useState(false);
-  const [aiMcpStatus, setAiMcpStatus] = useState<AiMcpStatusDto | null>(null);
-  const [aiToolAuditLogs, setAiToolAuditLogs] = useState<AiToolAuditEntry[]>([]);
-  const aiMcpReqSeqRef = useRef(0);
-  const [localApiConfig, setLocalApiConfig] = useState<LocalApiConfigDto | null>(null);
-  const [localApiStatus, setLocalApiStatus] = useState<LocalApiStatusDto | null>(null);
-  const [localApiClients, setLocalApiClients] = useState<ApiClientDto[]>([]);
-  const [localApiAuditLogs, setLocalApiAuditLogs] = useState<ApiAuditLogDto[]>([]);
-  const [localApiAuditLimit, setLocalApiAuditLimit] = useState<number>(DEFAULT_LOCAL_API_AUDIT_LIMIT);
-  const [localApiLoading, setLocalApiLoading] = useState(false);
-  const localApiAuditLimitRef = useRef<number>(DEFAULT_LOCAL_API_AUDIT_LIMIT);
-  localApiAuditLimitRef.current = localApiAuditLimit;
-  const localApiHasUnsavedSecretRef = useRef(false);
-  const aiDirtyRef = useRef(false);
-  const localApiDirtyRef = useRef(false);
   const [pendingLeaveAction, setPendingLeaveAction] = useState<
     | { kind: "close"; reason?: "dirty" | "unsaved_local_api_token" }
     | { kind: "open-ai-chat"; reason?: "dirty" | "unsaved_local_api_token" }
@@ -731,13 +481,7 @@ export function SettingsModal({
     | { kind: "subtab"; tab: CanonicalSettingsTab; subTab: string; reason?: "dirty" | "unsaved_local_api_token" }
     | null
   >(null);
-  const [confirmAction, setConfirmAction] = useState<
-    | { kind: "clear_media_cache" }
-    | { kind: "clear_thread_cache"; threadId: string }
-    | { kind: "clear_blocked_stickers" }
-    | { kind: "delete_webapp"; id: string }
-    | null
-  >(null);
+  const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
   const [settingsQuery, setSettingsQuery] = useState("");
   const [settingsSearchIdx, setSettingsSearchIdx] = useState(0);
   const [highlightedSettingId, setHighlightedSettingId] = useState<string | null>(null);
@@ -745,10 +489,68 @@ export function SettingsModal({
   const rightPanelRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
-  const onAiConfigChangeRef = useRef(onAiConfigChange);
-  onAiConfigChangeRef.current = onAiConfigChange;
-  const storageReqSeqRef = useRef(0);
-
+  const aiSubTabActive = activeTab === "ai" && (subTabs.ai ?? DEFAULT_SUB_TABS.ai) === "assistant";
+  const localApiSubTabActive = activeTab === "system" && (subTabs.system ?? DEFAULT_SUB_TABS.system) === "local-api";
+  const zaloPrivacySubTabActive = activeTab === "security" && (subTabs.security ?? DEFAULT_SUB_TABS.security) === "zalo";
+  const calls = useCallsSettings({
+    callDevices, open, activeTab, onRefreshCallDevices,
+  });
+  const storage = useStorageSettings({
+    open, activeTab, mountedRef,
+  });
+  const security = useSecuritySettings({
+    authed, mountedRef, open, zaloPrivacySubTabActive,
+  });
+  const shortcuts = useShortcutsSettings({
+    open, activeTab, mountedRef,
+  });
+  const system = useSystemSettings({
+    open, relayCfg, activeTab, mountedRef, localApiSubTabActive, authed, onRelaySaved,
+  });
+  const ai = useAiSettings({
+    aiConfig, onAiConfigChange, mountedRef, open, aiSubTabActive,
+  });
+  const {
+    setCallDevicesSaved, setCallAudioTesting, setCallAudioTestResult, callAudioTesting,
+    effectiveCallDevices, callAudioTestResult, callDevicesSaved,
+  } = calls;
+  const {
+    storageReqSeqRef, setStorageLoading, setStorageFeedback, storageFeedback, storageLoading,
+    storageConfig, storageStats, keepRecalledMessages, keepRecalledSaving,
+    setKeepRecalledMessages, setKeepRecalledSaving, storageBusy, handleRefreshStorageStats,
+    storageClearing, handleClearMediaCache, storageQuotaPercent, threadStorageList,
+    clearingThreadId, handleClearThreadLocalCache, handlePickVaultDir, storagePickingDir,
+    handleOpenVaultDir, handleSaveStorageConfig, storagePickingAutoDlDir,
+    handlePickAutoDownloadDir, handleOpenAutoDownloadDir,
+  } = storage;
+  const {
+    setCurrentPin, setNewPin, setConfirmPin, setPinFeedback, pinBusy, newPin, confirmPin,
+    setPinBusy, currentPin, pinFeedback, confirmResetHiddenPin, setConfirmResetHiddenPin,
+    resettingHiddenPin, setResettingHiddenPin, zaloPrivacySavedKey, zaloPrivacyLoading,
+    loadZaloPrivacy, zaloPrivacy, zaloPrivacyError, zaloPrivacySavingKeys,
+    handleUpdateZaloPrivacy,
+  } = security;
+  const {
+    setRecordingCaptureKey, setCaptureHotkeyError, captureHotkeySaving, captureHotkeys,
+    saveCaptureHotkeys, recordingCaptureKey, captureHotkeyError, quickReactPref,
+    setQuickReactPref,
+  } = shortcuts;
+  const {
+    localApiHasUnsavedSecretRef, localApiDirtyRef, setRelayFeedback, setWaEditingId, setWaName,
+    setWaUrl, setWaIcon, setWaMode, setWaError, relaySectionRef, isRelayDirty, setRelayEnabled,
+    setRelayMode, setRelayHost, setRelayPort, setRelayUser, setRelayPassword, setClearRelayPw,
+    setRouteMedia, autoStartStatus, autoStartSaving, handleUpdateAutoStart, autoStartError,
+    waEditingId, waName, waError, waUrl, waIcon, waMode, relayEnabled, relayMode, relayHost,
+    relayPort, relayUser, clearRelayPw, relayPassword, routeMedia, relayFeedback, relayTesting,
+    relaySaving, handleTestRelay, handleSaveRelay, localApiConfig, localApiStatus,
+    localApiClients, localApiAuditLogs, localApiLoading, localApiAuditLimit,
+    localApiAuditLimitRef, setLocalApiAuditLimit, setLocalApiAuditLogs, setLocalApiStatus,
+    setLocalApiConfig, setLocalApiClients,
+  } = system;
+  const {
+    aiMcpReqSeqRef, aiDirtyRef, aiLocalConfig, aiLoading, aiMcpStatus, aiToolAuditLogs,
+    setAiLocalConfig, refreshAiMcpAndAudit,
+  } = ai;
   const settingsSearchResults = useMemo(
     () => searchSettingsEntries(settingsQuery, t),
     [settingsQuery, t],
@@ -807,8 +609,6 @@ export function SettingsModal({
       if (clearTimer !== null) window.clearTimeout(clearTimer);
     };
   }, [open, activeTab, subTabs, highlightedSettingId]);
-  const storageConfigRef = useRef<MediaVaultConfigDto | null>(null);
-  storageConfigRef.current = storageConfig;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -870,440 +670,6 @@ export function SettingsModal({
       setHighlightedSettingId("system-passcode");
     }
   }, [open, focusRelay, focusPasscode, initialTab]);
-
-  useEffect(() => {
-    if (!open) return;
-    setRelayEnabled(relayCfg?.enabled ?? false);
-    setRelayMode(relayCfg?.mode ?? "socks5");
-    setRelayHost(relayCfg?.host ?? "");
-    setRelayPort(String(relayCfg?.port || 1088));
-    setRelayUser(relayCfg?.username ?? "");
-    setRelayPassword("");
-    setClearRelayPw(false);
-    setRouteMedia(relayCfg?.route_webview_media ?? true);
-  }, [open, relayCfg]);
-
-  useEffect(() => {
-    if (open && activeTab === "calls") {
-      onRefreshCallDevices();
-    }
-  }, [open, activeTab, onRefreshCallDevices]);
-
-  useEffect(() => {
-    if (!open || activeTab !== "shortcuts") return;
-    let cancelled = false;
-    setCaptureHotkeyError(null);
-    void bridge
-      .captureGetHotkeys()
-      .then((st) => {
-        if (!cancelled && mountedRef.current) setCaptureHotkeys(st);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [open, activeTab]);
-
-  useEffect(() => {
-    if (!open || activeTab !== "system") return;
-    let cancelled = false;
-    setAutoStartError(null);
-    void bridge
-      .getAutoStartConfig()
-      .then((status) => {
-        if (!cancelled && mountedRef.current) {
-          setAutoStartStatus(status);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled && mountedRef.current) {
-          setAutoStartError(err instanceof Error ? err.message : String(err));
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, activeTab]);
-
-  const saveCaptureHotkeys = async (nextHide: string, nextInclude: string) => {
-    if (captureHotkeySaving) return;
-    setCaptureHotkeySaving(true);
-    setCaptureHotkeyError(null);
-    try {
-      const updated = await bridge.captureSetHotkeys(nextHide, nextInclude);
-      if (mountedRef.current) {
-        setCaptureHotkeys(updated);
-        setRecordingCaptureKey(null);
-      }
-    } catch (err) {
-      if (mountedRef.current) {
-        setCaptureHotkeyError(String(err));
-      }
-    } finally {
-      if (mountedRef.current) {
-        setCaptureHotkeySaving(false);
-      }
-    }
-  };
-
-  useEffect(() => {
-    if (!open || !recordingCaptureKey) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.key === "Escape") {
-        setRecordingCaptureKey(null);
-        setCaptureHotkeyError(null);
-        return;
-      }
-      if (!e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "Backspace" || e.key === "Delete")) {
-        const nextHide = recordingCaptureKey === "hide" ? "" : captureHotkeys.hide_hotkey;
-        const nextInclude = recordingCaptureKey === "include" ? "" : captureHotkeys.include_hotkey;
-        void saveCaptureHotkeys(nextHide, nextInclude);
-        return;
-      }
-      const res = recordCaptureHotkeyFromEvent(e);
-      if (res.ignored) return;
-      if (res.error === "meta_unsupported") {
-        setCaptureHotkeyError(t("captureHotkeyErrMeta"));
-        return;
-      }
-      if (res.error === "modifier_required") {
-        setCaptureHotkeyError(t("captureHotkeyErrModifier"));
-        return;
-      }
-      if (res.error === "unsupported_key" || !res.hotkey) {
-        setCaptureHotkeyError(t("captureHotkeyErrKey"));
-        return;
-      }
-      const nextHide = recordingCaptureKey === "hide" ? res.hotkey : captureHotkeys.hide_hotkey;
-      const nextInclude =
-        recordingCaptureKey === "include" ? res.hotkey : captureHotkeys.include_hotkey;
-      if (nextHide && nextInclude && nextHide === nextInclude) {
-        setCaptureHotkeyError(t("captureHotkeyErrDuplicate"));
-        return;
-      }
-      void saveCaptureHotkeys(nextHide, nextInclude);
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, recordingCaptureKey, captureHotkeys, captureHotkeySaving, t]);
-
-  useEffect(() => {
-    if (!open || activeTab !== "storage") return;
-    let cancelled = false;
-    const seq = ++storageReqSeqRef.current;
-    setStorageLoading(true);
-    void Promise.all([
-      bridge.mediaGetConfig(),
-      bridge.mediaGetStats(),
-      bridge.getKeepRecalledMessages().catch(() => true),
-      bridge.mediaListStorageByThread(30).catch(() => []),
-    ])
-      .then(([cfg, stats, keepRecalled, byThread]) => {
-        if (cancelled || !mountedRef.current || seq !== storageReqSeqRef.current) return;
-        setStorageConfig(cfg);
-        setStorageStats(stats);
-        setKeepRecalledMessages(Boolean(keepRecalled));
-        setThreadStorageList(byThread);
-      })
-      .catch((err) => {
-        if (cancelled || !mountedRef.current || seq !== storageReqSeqRef.current) return;
-        setStorageFeedback({
-          ok: false,
-          text: err instanceof Error ? err.message : String(err),
-        });
-      })
-      .finally(() => {
-        if (cancelled || !mountedRef.current || seq !== storageReqSeqRef.current) return;
-        setStorageLoading(false);
-      });
-    return () => {
-      cancelled = true;
-      setStorageLoading(false);
-    };
-  }, [open, activeTab]);
-
-  useEffect(() => {
-    setAiLocalConfig(aiConfig);
-  }, [aiConfig]);
-
-  const refreshAiMcpAndAudit = async () => {
-    const seq = ++aiMcpReqSeqRef.current;
-    const [statusRes, logsRes] = await Promise.allSettled([
-      bridge.aiMcpStatus(),
-      bridge.aiListToolAuditLogs(100),
-    ]);
-    if (!mountedRef.current || seq !== aiMcpReqSeqRef.current) return;
-    if (statusRes.status === "fulfilled") {
-      setAiMcpStatus(statusRes.value);
-    }
-    if (logsRes.status === "fulfilled") {
-      setAiToolAuditLogs(logsRes.value);
-    }
-  };
-
-  const aiSubTabActive = activeTab === "ai" && (subTabs.ai ?? DEFAULT_SUB_TABS.ai) === "assistant";
-  const localApiSubTabActive = activeTab === "system" && (subTabs.system ?? DEFAULT_SUB_TABS.system) === "local-api";
-  const zaloPrivacySubTabActive = activeTab === "security" && (subTabs.security ?? DEFAULT_SUB_TABS.security) === "zalo";
-
-  useEffect(() => {
-    if (!open || !aiSubTabActive) return;
-    let cancelled = false;
-    const seq = ++aiMcpReqSeqRef.current;
-    setAiLoading(true);
-    void Promise.allSettled([
-      bridge.aiGetConfig(),
-      bridge.aiMcpStatus(),
-      bridge.aiListToolAuditLogs(100),
-    ])
-      .then(([cfgRes, statusRes, logsRes]) => {
-        if (cancelled || !mountedRef.current || seq !== aiMcpReqSeqRef.current) return;
-        if (cfgRes.status === "fulfilled") {
-          setAiLocalConfig(cfgRes.value);
-          onAiConfigChangeRef.current?.(cfgRes.value);
-        }
-        if (statusRes.status === "fulfilled") {
-          setAiMcpStatus(statusRes.value);
-        }
-        if (logsRes.status === "fulfilled") {
-          setAiToolAuditLogs(logsRes.value);
-        }
-      })
-      .finally(() => {
-        if (!cancelled && mountedRef.current) setAiLoading(false);
-      });
-    return () => {
-      cancelled = true;
-      setAiLoading(false);
-    };
-  }, [open, aiSubTabActive]);
-
-  useEffect(() => {
-    if (!open || !localApiSubTabActive) {
-      localApiHasUnsavedSecretRef.current = false;
-      return;
-    }
-    let cancelled = false;
-    let unlistenAudit: (() => void) | null = null;
-    setLocalApiLoading(true);
-    void Promise.all([
-      bridge.localApiGetConfig(),
-      bridge.localApiGetStatus(),
-      authed ? bridge.localApiListClients() : Promise.resolve([] as ApiClientDto[]),
-      bridge.localApiListAuditLogs(localApiAuditLimitRef.current),
-    ])
-      .then(([cfg, st, clients, logs]) => {
-        if (cancelled || !mountedRef.current) return;
-        setLocalApiConfig(cfg);
-        setLocalApiStatus(st);
-        setLocalApiClients(clients);
-        setLocalApiAuditLogs(logs);
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        if (!cancelled && mountedRef.current) setLocalApiLoading(false);
-      });
-
-    void bridge
-      .onLocalApiAudit((entry) => {
-        if (cancelled || !mountedRef.current) return;
-        const limit = localApiAuditLimitRef.current;
-        setLocalApiAuditLogs((prev) => {
-          if (prev.some((row) => row.id === entry.id)) return prev;
-          return [entry, ...prev].slice(0, limit);
-        });
-        if (authed && entry.client_id && entry.client_id.trim()) {
-          void bridge
-            .localApiListClients()
-            .then((clients) => {
-              if (!cancelled && mountedRef.current) setLocalApiClients(clients);
-            })
-            .catch(() => undefined);
-        }
-      })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlistenAudit = fn;
-        }
-      })
-      .catch(() => undefined);
-
-    return () => {
-      cancelled = true;
-      setLocalApiLoading(false);
-      unlistenAudit?.();
-    };
-  }, [open, localApiSubTabActive, authed]);
-
-  const [zaloPrivacy, setZaloPrivacy] = useState<ZaloPrivacySettingsDto | null>(null);
-  const [zaloPrivacyLoading, setZaloPrivacyLoading] = useState(false);
-  const [zaloPrivacyError, setZaloPrivacyError] = useState<string | null>(null);
-  const [zaloPrivacySavingKeys, setZaloPrivacySavingKeys] = useState<Record<string, boolean>>({});
-  const [zaloPrivacySavedKey, setZaloPrivacySavedKey] = useState<string | null>(null);
-  const zaloPrivacyReqSeqRef = useRef(0);
-  const zaloPrivacySavedTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (zaloPrivacySavedTimerRef.current !== null) {
-        window.clearTimeout(zaloPrivacySavedTimerRef.current);
-        zaloPrivacySavedTimerRef.current = null;
-      }
-    };
-  }, []);
-
-  const loadZaloPrivacy = () => {
-    if (!authed) return;
-    const seq = ++zaloPrivacyReqSeqRef.current;
-    setZaloPrivacyLoading(true);
-    setZaloPrivacyError(null);
-    void bridge
-      .privacySettingsGet()
-      .then((res) => {
-        if (!mountedRef.current || seq !== zaloPrivacyReqSeqRef.current) return;
-        setZaloPrivacy(res);
-      })
-      .catch((err) => {
-        if (!mountedRef.current || seq !== zaloPrivacyReqSeqRef.current) return;
-        setZaloPrivacyError(
-          String(err).replace(/^Error:\s*/i, "").trim() || t("zaloPrivacyLoadError"),
-        );
-      })
-      .finally(() => {
-        if (!mountedRef.current || seq !== zaloPrivacyReqSeqRef.current) return;
-        setZaloPrivacyLoading(false);
-      });
-  };
-
-  useEffect(() => {
-    if (!open || !zaloPrivacySubTabActive || !authed) {
-      if (!open) {
-        setZaloPrivacyError(null);
-        setZaloPrivacySavingKeys({});
-        setZaloPrivacySavedKey(null);
-      }
-      return;
-    }
-    let cancelled = false;
-    let unlistenPrivacy: (() => void) | null = null;
-    const seq = ++zaloPrivacyReqSeqRef.current;
-    setZaloPrivacyLoading(true);
-    setZaloPrivacyError(null);
-    void bridge
-      .privacySettingsGet()
-      .then((res) => {
-        if (cancelled || !mountedRef.current || seq !== zaloPrivacyReqSeqRef.current) return;
-        setZaloPrivacy(res);
-      })
-      .catch((err) => {
-        if (cancelled || !mountedRef.current || seq !== zaloPrivacyReqSeqRef.current) return;
-        setZaloPrivacyError(
-          String(err).replace(/^Error:\s*/i, "").trim() || t("zaloPrivacyLoadError"),
-        );
-      })
-      .finally(() => {
-        if (cancelled || !mountedRef.current || seq !== zaloPrivacyReqSeqRef.current) return;
-        setZaloPrivacyLoading(false);
-      });
-
-    void bridge
-      .onPrivacySettingsUpdated((updated) => {
-        if (cancelled || !mountedRef.current) return;
-        setZaloPrivacy(updated);
-      })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlistenPrivacy = fn;
-        }
-      })
-      .catch(() => undefined);
-
-    return () => {
-      cancelled = true;
-      unlistenPrivacy?.();
-    };
-  }, [open, zaloPrivacySubTabActive, authed, t]);
-
-  const handleUpdateZaloPrivacy = async (
-    key: Exclude<keyof ZaloPrivacySettingsDto, "raw">,
-    value: number,
-  ) => {
-    if (!authed || !zaloPrivacy || zaloPrivacySavingKeys[key]) return;
-    const prevKeyVal = zaloPrivacy[key];
-    setZaloPrivacyError(null);
-    setZaloPrivacy((cur) =>
-      cur
-        ? {
-            ...cur,
-            [key]: value,
-            raw: { ...cur.raw, [key]: value },
-          }
-        : cur,
-    );
-    setZaloPrivacySavingKeys((prev) => ({ ...prev, [key]: true }));
-    try {
-      const updated = await bridge.privacySettingsUpdate(key, value);
-      if (!mountedRef.current) return;
-      setZaloPrivacy((cur) => {
-        if (!cur) return updated;
-        return {
-          ...cur,
-          [key]: updated[key] ?? value,
-          raw: {
-            ...updated.raw,
-            ...cur.raw,
-            [key]: updated.raw?.[key] ?? value,
-          },
-        };
-      });
-      setZaloPrivacySavedKey(key);
-      if (zaloPrivacySavedTimerRef.current !== null) {
-        window.clearTimeout(zaloPrivacySavedTimerRef.current);
-      }
-      zaloPrivacySavedTimerRef.current = window.setTimeout(() => {
-        zaloPrivacySavedTimerRef.current = null;
-        if (mountedRef.current) setZaloPrivacySavedKey(null);
-      }, 1800);
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setZaloPrivacy((cur) =>
-        cur
-          ? {
-              ...cur,
-              [key]: prevKeyVal,
-              raw: { ...cur.raw, [key]: prevKeyVal },
-            }
-          : cur,
-      );
-      setZaloPrivacyError(
-        String(err).replace(/^Error:\s*/i, "").trim() || t("zaloPrivacyLoadError"),
-      );
-    } finally {
-      if (mountedRef.current) {
-        setZaloPrivacySavingKeys((prev) => {
-          const next = { ...prev };
-          delete next[key];
-          return next;
-        });
-      }
-    }
-  };
-
-  const isRelayDirty = Boolean(
-    relayEnabled !== (relayCfg?.enabled ?? false) ||
-      relayMode !== (relayCfg?.mode ?? "socks5") ||
-      relayHost.trim() !== (relayCfg?.host ?? "").trim() ||
-      relayPort.trim() !== String(relayCfg?.port || 1088) ||
-      relayUser.trim() !== (relayCfg?.username ?? "").trim() ||
-      relayPassword.length > 0 ||
-      clearRelayPw ||
-      routeMedia !== (relayCfg?.route_webview_media ?? true),
-  );
 
   const isActiveTabDirty = (): boolean => {
     if (activeTab === "ai" && getSubTab("ai") === "assistant") return aiDirtyRef.current;
@@ -1485,272 +851,6 @@ export function SettingsModal({
   const patchNotify = (patch: Partial<NotificationPrefs>) => {
     onNotifyPrefsChange({ ...notifyPrefs, ...patch });
   };
-
-  const buildRelayPayload = () => {
-    const parsedPort = Number(relayPort.trim());
-    const safePort = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 0;
-    return {
-      enabled: relayEnabled,
-      mode: relayMode,
-      host: relayHost.trim(),
-      port: safePort,
-      username: relayUser.trim(),
-      password: relayPassword || undefined,
-      clear_password: clearRelayPw,
-      route_webview_media: routeMedia,
-    };
-  };
-
-  const handleTestRelay = async () => {
-    setRelayTesting(true);
-    setRelayFeedback(null);
-    try {
-      const payload = { ...buildRelayPayload(), enabled: true };
-      const res = await bridge.testRelayConnection(payload);
-      setRelayFeedback({
-        ok: true,
-        text: t("relayTestSuccess", { host: payload.host, port: payload.port, ms: res.latency_ms }),
-      });
-    } catch (err) {
-      setRelayFeedback({ ok: false, text: String(err) });
-    } finally {
-      setRelayTesting(false);
-    }
-  };
-
-  const handleSaveRelay = async () => {
-    setRelaySaving(true);
-    setRelayFeedback(null);
-    try {
-      const saved = await bridge.saveRelayConfig(buildRelayPayload());
-      onRelaySaved(saved);
-      setRelayPassword("");
-      setClearRelayPw(false);
-      setRelayFeedback({
-        ok: true,
-        text: saved.enabled
-          ? t("relaySaveOnMsg", { mode: saved.mode.toUpperCase(), host: saved.host, port: saved.port })
-          : t("relaySaveOffMsg"),
-      });
-    } catch (err) {
-      setRelayFeedback({ ok: false, text: String(err) });
-    } finally {
-      setRelaySaving(false);
-    }
-  };
-
-  const handleRefreshStorageStats = async () => {
-    const seq = ++storageReqSeqRef.current;
-    setStorageLoading(true);
-    setStorageFeedback(null);
-    try {
-      const [cfg, stats, byThread] = await Promise.all([
-        bridge.mediaGetConfig(),
-        bridge.mediaGetStats(),
-        bridge.mediaListStorageByThread(30).catch(() => []),
-      ]);
-      if (!mountedRef.current || seq !== storageReqSeqRef.current) return;
-      setStorageConfig(cfg);
-      setStorageStats(stats);
-      setThreadStorageList(byThread);
-    } catch (err) {
-      if (!mountedRef.current || seq !== storageReqSeqRef.current) return;
-      setStorageFeedback({
-        ok: false,
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      if (mountedRef.current) {
-        setStorageLoading(false);
-      }
-    }
-  };
-
-  const handleSaveStorageConfig = async (patch: Partial<MediaVaultConfigDto>) => {
-    const base = storageConfigRef.current;
-    if (!base) return;
-    const seq = ++storageReqSeqRef.current;
-    setStorageSaving(true);
-    setStorageFeedback(null);
-    try {
-      const saved = await bridge.mediaSaveConfig({ ...base, ...patch });
-      if (!mountedRef.current || seq !== storageReqSeqRef.current) return;
-      setStorageConfig(saved);
-      const stats = await bridge.mediaGetStats();
-      if (!mountedRef.current || seq !== storageReqSeqRef.current) return;
-      setStorageStats(stats);
-      setStorageFeedback({ ok: true, text: t("storageSavedNotice") });
-    } catch (err) {
-      if (!mountedRef.current || seq !== storageReqSeqRef.current) return;
-      setStorageFeedback({
-        ok: false,
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      if (mountedRef.current) {
-        setStorageSaving(false);
-      }
-    }
-  };
-
-  const handlePickVaultDir = async () => {
-    if (!storageConfigRef.current) return;
-    setStoragePickingDir(true);
-    setStorageFeedback(null);
-    try {
-      const picked = await bridge.mediaPickVaultDir();
-      if (!mountedRef.current || !picked) return;
-      await handleSaveStorageConfig({ custom_vault_dir: picked });
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setStorageFeedback({
-        ok: false,
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      if (mountedRef.current) {
-        setStoragePickingDir(false);
-      }
-    }
-  };
-
-  const handleOpenVaultDir = async () => {
-    setStorageFeedback(null);
-    try {
-      await bridge.mediaOpenVaultDir();
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setStorageFeedback({
-        ok: false,
-        text: err instanceof Error ? err.message : String(err),
-      });
-    }
-  };
-
-  const handlePickAutoDownloadDir = async () => {
-    if (!storageConfigRef.current) return;
-    setStoragePickingAutoDlDir(true);
-    setStorageFeedback(null);
-    try {
-      const picked = await bridge.mediaPickAutoDownloadDir();
-      if (!mountedRef.current || !picked) return;
-      await handleSaveStorageConfig({ auto_download_dir: picked });
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setStorageFeedback({
-        ok: false,
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      if (mountedRef.current) {
-        setStoragePickingAutoDlDir(false);
-      }
-    }
-  };
-
-  const handleOpenAutoDownloadDir = async () => {
-    setStorageFeedback(null);
-    try {
-      await bridge.mediaOpenAutoDownloadDir();
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setStorageFeedback({
-        ok: false,
-        text: err instanceof Error ? err.message : String(err),
-      });
-    }
-  };
-
-  const handleUpdateAutoStart = async (enabled: boolean, startMinimized: boolean) => {
-    setAutoStartSaving(true);
-    setAutoStartError(null);
-    try {
-      const updated = await bridge.setAutoStartConfig(enabled, startMinimized);
-      if (mountedRef.current) {
-        setAutoStartStatus(updated);
-      }
-    } catch (err) {
-      if (mountedRef.current) {
-        setAutoStartError(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      if (mountedRef.current) {
-        setAutoStartSaving(false);
-      }
-    }
-  };
-
-  const handleClearMediaCache = async () => {
-    const seq = ++storageReqSeqRef.current;
-    setStorageClearing(true);
-    setStorageFeedback(null);
-    try {
-      const nextStats = await bridge.mediaClearCache(false);
-      const byThread = await bridge.mediaListStorageByThread(30).catch(() => []);
-      if (!mountedRef.current || seq !== storageReqSeqRef.current) return;
-      setStorageStats(nextStats);
-      setThreadStorageList(byThread);
-      setStorageFeedback({ ok: true, text: t("storageClearedNotice") });
-    } catch (err) {
-      if (!mountedRef.current || seq !== storageReqSeqRef.current) return;
-      setStorageFeedback({
-        ok: false,
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      if (mountedRef.current) {
-        setStorageClearing(false);
-      }
-    }
-  };
-
-  const handleClearThreadLocalCache = async (row: LocalThreadStorageUsageDto) => {
-    if (clearingThreadId) return;
-    setClearingThreadId(row.thread_id);
-    setStorageFeedback(null);
-    try {
-      const res = await bridge.mediaClearThreadLocal(row.thread_id, {
-        includePinned: false,
-        deleteMessages: false,
-      });
-      const [stats, byThread] = await Promise.all([
-        bridge.mediaGetStats(),
-        bridge.mediaListStorageByThread(30).catch(() => []),
-      ]);
-      if (!mountedRef.current) return;
-      setStorageStats(stats);
-      setThreadStorageList(byThread);
-      setStorageFeedback({
-        ok: true,
-        text: t("threadCleanupDoneToast", {
-          count: res.removed_objects,
-          size: formatStorageBytes(res.freed_bytes),
-        }),
-      });
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setStorageFeedback({
-        ok: false,
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      if (mountedRef.current) {
-        setClearingThreadId(null);
-      }
-    }
-  };
-
-  const storageBusy = storageLoading || storageSaving || storageClearing || storagePickingDir;
-  const storageManagedCacheBytes = storageStats
-    ? Math.max(0, storageStats.total_bytes - (storageStats.protected_history_bytes ?? 0))
-    : 0;
-  const storageQuotaPercent =
-    storageConfig && storageConfig.quota_mb > 0 && storageStats
-      ? Math.min(
-          100,
-          Math.round((storageManagedCacheBytes / (storageConfig.quota_mb * 1024 * 1024)) * 100),
-        )
-      : null;
 
   const activeTitleKey = NAV_TABS.find((tab) => tab.id === activeTab)?.labelKey;
   const activeTitle = activeTitleKey ? t(activeTitleKey) : t("settingsTeza");

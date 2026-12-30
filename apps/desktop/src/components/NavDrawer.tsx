@@ -27,7 +27,7 @@ import { useI18n } from "../i18n";
 import type { AccountProfile, AppUpdateInfo, ConnectionStatus, ThemeMode } from "../types";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import { THEMES } from "../utils/theme";
-import type { SettingsTab } from "./SettingsModal";
+import type { SettingsTab } from "../features/settings";
 import { ThreadAvatar } from "./ThreadAvatar";
 
 const FOCUSABLE_SELECTOR =
