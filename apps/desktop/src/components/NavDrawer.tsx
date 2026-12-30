@@ -744,7 +744,7 @@ export function NavDrawer({
 
           <div className="my-2 h-px" style={{ background: "var(--border-subtle)" }} />
 
-          {!isLocked && <ProfileSwitcher />}
+          {!isLocked && <ProfileSwitcher onQuick={onClose} />}
           {!confirmLogout ? (
             <button
               type="button"

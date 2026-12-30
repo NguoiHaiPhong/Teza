@@ -81,7 +81,7 @@ export function useDirectorySync({
   }, []);
 
   const canReadHere = useCallback(
-    () => desktopInForeground() && desktopPresenceRef.current?.canRead(Date.now()) === true,
+    () => !document.querySelector("dialog[data-parallel][open]") && desktopInForeground() && desktopPresenceRef.current?.canRead(Date.now()) === true,
     [desktopInForeground],
   );
 

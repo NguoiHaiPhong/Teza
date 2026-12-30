@@ -14,6 +14,7 @@ import type { WebAppSelectionModel } from "../webapps/useWebAppSelection";
 import type { GuideActionsModel } from "../guide/useGuideActions";
 
 interface Inputs {
+  parallelOpen: boolean;
   environment: Pick<EnvironmentModel, "isPopoutMode">;
   account: Pick<AccountModel, "authed">;
   lockState: Pick<LockStateModel, "isLocked">;
@@ -29,6 +30,7 @@ interface Inputs {
 }
 
 export function useOverlayVisibility({
+  parallelOpen,
   environment: { isPopoutMode },
   account: { authed },
   lockState: { isLocked },
@@ -44,7 +46,7 @@ export function useOverlayVisibility({
 }: Inputs) {
   useEffect(() => {
     const obscured = Boolean(
-      isLocked ||
+      parallelOpen || isLocked ||
         activeWebApp ||
         webAppHubOpen ||
         miniAppFullVisible ||
@@ -82,6 +84,7 @@ export function useOverlayVisibility({
   }, [
     authed,
     selectedId,
+    parallelOpen,
     isLocked,
     activeWebApp,
     webAppHubOpen,

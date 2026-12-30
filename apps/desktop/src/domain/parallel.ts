@@ -1,0 +1,41 @@
+export type Route = { key: string; epoch: number; thread: string };
+export type Thread = {
+  id: string; title: string; preview: string; ts: number;
+  unread: number; pinned: boolean; muted: boolean;
+};
+export type Message = {
+  id: string; ts: number; outgoing: boolean; sender: string; text: string;
+  recalled: boolean; type: string; file: string | null; ttl: number;
+};
+export type Snapshot = { epoch: number; rows: Thread[] };
+export type Page = { messages: Message[]; more: boolean };
+export type Target = { key?: string; thread?: string; step?: number };
+
+export function routeId({ key, epoch, thread }: Route) {
+  return JSON.stringify([key, epoch, thread]);
+}
+
+export function cycle(keys: string[], current: string, step: number) {
+  if (!keys.length) return "";
+  const start = Math.max(0, keys.indexOf(current));
+  return keys[(start + step + keys.length) % keys.length];
+}
+
+export function validMessages(messages: Message[], now: number) {
+  return messages.filter(m => m.ttl <= 0 || m.ts + m.ttl > now);
+}
+
+// Lives only for the unlocked session. Never write worker data to the main profile's storage.
+export class InboxMemory {
+  last = new Map<string, Route>();
+  drafts = new Map<string, string>();
+  tab = "";
+  remember(route: Route) {
+    this.last.set(route.key, route);
+  }
+  restore(key: string, snapshot: Snapshot | undefined) {
+    const route = this.last.get(key);
+    return route && snapshot && snapshot.epoch === route.epoch &&
+      snapshot.rows.some(r => r.id === route.thread) ? route : undefined;
+  }
+}

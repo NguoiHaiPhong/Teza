@@ -8,9 +8,11 @@ import {
   Loader2,
   Lock,
   Menu,
+  MessagesSquare as InboxIcon,
   Settings,
   Sparkles,
 } from "lucide-react";
+import { openInbox } from "./parallel/launcher";
 import { useI18n, type TranslationKey } from "../i18n";
 import type { ChatFolderDto, MiniAppInstallDto, RailDisplayMode, ThreadDto } from "../types";
 import { countFolderUnread, type LayoutMode } from "../utils/threadState";
@@ -158,6 +160,11 @@ export function AppRail({
               <span className="absolute right-3 top-1.5 h-2 w-2 rounded-full bg-emerald-400" />
             )
           )}
+        </button>
+        <button type="button" data-testid="parallel-inbox" title={t("parallelInbox") + " (Ctrl+Tab)"}
+          className="tf-rail-btn flex w-full items-center justify-center rounded-xl py-2"
+          style={{ color: "var(--rail-text)" }} onClick={() => openInbox()}>
+          <InboxIcon className="h-5 w-5" />
         </button>
         <div className="mt-1.5 h-px w-8" style={{ background: "var(--border-subtle)" }} />
       </div>

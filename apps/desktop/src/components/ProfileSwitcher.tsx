@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowRightLeft, Check, ChevronRight, Trash2, UserPlus, UsersRound, X } from "lucide-react";
 import { profilesIpc, type ProfileRow } from "../infrastructure/ipc/profiles";
 import { loadNotifyPrefs } from "../utils/notifyPrefs";
+import { openInbox } from "./parallel/launcher";
 import { useI18n } from "../i18n";
 
 type Action = { kind: "add" } | { kind: "switch" | "forget"; row: ProfileRow };
 
-export function ProfileSwitcher({ login = false }: { login?: boolean }) {
+export function ProfileSwitcher({ login = false, onQuick }: { login?: boolean; onQuick?: () => void }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   return (
@@ -23,12 +24,12 @@ export function ProfileSwitcher({ login = false }: { login?: boolean }) {
         {t("profilesTitle")}
         {!login && <ChevronRight className="ml-auto h-4 w-4" />}
       </button>
-      {open && <ProfileDialog onClose={() => setOpen(false)} />}
+      {open && <ProfileDialog onQuick={login ? undefined : onQuick} onClose={() => setOpen(false)} />}
     </>
   );
 }
 
-function ProfileDialog({ onClose }: { onClose: () => void }) {
+function ProfileDialog({ onClose, onQuick }: { onClose: () => void; onQuick?: () => void }) {
   const { t } = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
   const [rows, setRows] = useState<ProfileRow[]>([]);
@@ -121,6 +122,12 @@ function ProfileDialog({ onClose }: { onClose: () => void }) {
                 </span>
                 {row.active ? <Check size={16} color="var(--accent)" /> : <ArrowRightLeft size={16} />}
               </button>
+              {onQuick && row.signedIn && (row.active || row.background) && (
+                <button type="button" disabled={busy} className="hover-menu rounded-lg p-2 text-xs font-medium"
+                  style={{ color: "var(--accent)" }} onClick={() => { onClose(); onQuick(); openInbox({ key: row.key }); }}>
+                  {t("parallelQuick")}
+                </button>
+              )}
               {!row.active && !row.signedIn && !row.home && (
                 <button type="button" className="hover-menu rounded-lg p-2" title={t("profilesForget")}
                   aria-label={t("profilesForget") + " " + name(row)} onClick={() => choose({ kind: "forget", row })}><Trash2 size={16}/></button>
