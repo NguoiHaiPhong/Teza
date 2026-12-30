@@ -2866,39 +2866,9 @@ pub(crate) async fn restart_ws_worker(
                                             serde_json::Value::Bool(true),
                                         );
                                     }
-                                    let kind_str = match thread_hint
-                                        .as_ref()
-                                        .map(|t| t.kind)
-                                        .unwrap_or(fallback_kind)
-                                    {
-                                        ThreadKind::Group => "group",
-                                        ThreadKind::Cloud => "cloud",
-                                        ThreadKind::Direct => "direct",
-                                    };
-                                    obj.insert(
-                                        "thread_kind".into(),
-                                        serde_json::Value::String(kind_str.to_string()),
+                                    add_notification_thread_hint(
+                                        obj, fallback_kind, thread_hint.as_ref(),
                                     );
-                                    if let Some(ref th) = thread_hint {
-                                        let tr = th.title.trim();
-                                        let is_placeholder = if th.kind == ThreadKind::Group {
-                                            crate::group_profiles::unresolved_title(tr, &th.id)
-                                        } else {
-                                            tr.is_empty() || tr == th.id || is_raw_numeric_uid_like(tr)
-                                        };
-                                        if !is_placeholder {
-                                            obj.insert(
-                                                "thread_title".into(),
-                                                serde_json::Value::String(tr.to_string()),
-                                            );
-                                        }
-                                        if !th.avatar.trim().is_empty() {
-                                            obj.insert(
-                                                "thread_avatar".into(),
-                                                serde_json::Value::String(th.avatar.clone()),
-                                            );
-                                        }
-                                    }
                                 }
                                 let _ = app.emit("core://message-new", emitted);
                             } else {
@@ -4036,6 +4006,40 @@ pub(crate) fn apply_hydrated_direct_thread_profile_patch(
             ..Default::default()
         },
     })
+}
+
+fn add_notification_thread_hint(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    fallback: ThreadKind,
+    thread: Option<&ThreadDto>,
+) {
+    let kind = match thread.map(|t| t.kind).unwrap_or(fallback) {
+        ThreadKind::Group => "group",
+        ThreadKind::Cloud => "cloud",
+        ThreadKind::Direct => "direct",
+    };
+    obj.insert("thread_kind".into(), kind.into());
+    let Some(thread) = thread else { return };
+    // A hidden group may not be present in the sidebar yet.
+    if thread.is_hidden {
+        obj.insert("thread_is_hidden".into(), true.into());
+        return;
+    }
+    if thread.is_muted {
+        obj.insert("thread_is_muted".into(), true.into());
+        obj.insert("thread_muted_until_ts".into(), thread.muted_until_ts.into());
+    }
+    let title = thread.title.trim();
+    let placeholder = match thread.kind {
+        ThreadKind::Group => crate::group_profiles::unresolved_title(title, &thread.id),
+        _ => title.is_empty() || title == thread.id || is_raw_numeric_uid_like(title),
+    };
+    if !placeholder {
+        obj.insert("thread_title".into(), title.into());
+    }
+    if !thread.avatar.trim().is_empty() {
+        obj.insert("thread_avatar".into(), thread.avatar.clone().into());
+    }
 }
 
 pub(crate) fn apply_hydrated_group_thread_profile_upsert(
@@ -5302,6 +5306,22 @@ mod tests {
                 assert_eq!(thread.title, "Nhóm Kỹ Thuật");
                 assert_eq!(thread.avatar, "https://example.com/tech.jpg");
                 assert_eq!(thread.last_preview, "Nguyễn Văn A: Chào cả nhóm");
+
+                let mut profile = *thread;
+                let mut hint = serde_json::Map::new();
+                profile.is_muted = true;
+                profile.muted_until_ts = 1_900_000_000_000;
+                add_notification_thread_hint(&mut hint, ThreadKind::Direct, Some(&profile));
+                assert_eq!(hint["thread_kind"], "group");
+                assert_eq!(hint["thread_title"], "Nhóm Kỹ Thuật");
+                assert_eq!(hint["thread_is_muted"], true);
+                assert_eq!(hint["thread_muted_until_ts"], profile.muted_until_ts);
+                hint.clear();
+                profile.is_hidden = true;
+                add_notification_thread_hint(&mut hint, ThreadKind::Direct, Some(&profile));
+                assert_eq!(hint["thread_is_hidden"], true);
+                assert!(!hint.contains_key("thread_title"));
+                assert!(!hint.contains_key("thread_avatar"));
             }
             other => panic!("expected ThreadUpsert, got {other:?}"),
         }

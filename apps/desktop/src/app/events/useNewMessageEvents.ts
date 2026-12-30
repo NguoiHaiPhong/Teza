@@ -11,7 +11,7 @@ import {
 } from "../../utils/ttsText";
 import { matchBlockedStickerRule } from "../../utils/blockedStickers";
 import {
-  formatNotificationContent, isMessageRecentForNotification, shouldNotifyMessage,
+  formatNotificationContent, isMessageRecentForNotification, resolveNotificationThread, shouldNotifyMessage,
 } from "../../utils/notifyPrefs";
 import { bumpThreadList, upsertMsg } from "../../utils/threadState";
 import {
@@ -184,6 +184,7 @@ export function useNewMessageEvents({
         }
         const matchedThread = threadsRef.current.find((t) => t.id === msg.thread_id);
         const hasThread = Boolean(matchedThread);
+        const notificationThread = resolveNotificationThread(msg, matchedThread);
         const isActiveThread = msg.thread_id === selectedIdRef.current;
         const chatVisible =
           !isLockedRef.current &&
@@ -319,7 +320,7 @@ export function useNewMessageEvents({
         if (!isBuzzMessage(msg)) {
           resetBuzzStreak(buzzStreaksRef.current, msg.thread_id);
         }
-        if (!msg.is_outgoing && isBuzzMessage(msg) && prefs.buzz && !matchedThread?.is_hidden) {
+        if (!msg.is_outgoing && isBuzzMessage(msg) && prefs.buzz && !notificationThread?.is_hidden) {
           if (isPopoutMode) {
             if (isRecent && msg.thread_id === popoutThreadId) {
               if (buzzShakeTimerRef.current !== null) {
@@ -348,7 +349,7 @@ export function useNewMessageEvents({
                   msg,
                   isRecent,
                   buzzEnabled: prefs.buzz,
-                  isHiddenThread: Boolean(matchedThread?.is_hidden),
+                  isHiddenThread: Boolean(notificationThread?.is_hidden),
                   isLocked: locked,
                   isWindowActive,
                   streakShouldShakeScreen: streak.shouldShakeScreen,
@@ -358,14 +359,14 @@ export function useNewMessageEvents({
                 if (decision.shouldPlaySound) {
                   playBuzzSound(decision.intenseSound);
                 }
-                const senderName = msg.sender_name || matchedThread?.title || "Liên hệ";
+                const senderName = msg.sender_name || notificationThread?.title || "Liên hệ";
                 if (decision.shouldShowPopup) {
                   triggerNotifyPopup(
                     {
                       thread_id: decision.anonymizePopup ? "" : msg.thread_id,
                       title: decision.anonymizePopup
                         ? "Teza"
-                        : matchedThread?.title || msg.sender_name || "Teza",
+                        : notificationThread?.title || msg.sender_name || "Teza",
                       body: decision.anonymizePopup
                         ? streak.count >= 2
                           ? `⚡ BUZZ! (×${streak.count})`
@@ -373,7 +374,7 @@ export function useNewMessageEvents({
                         : `${tRef.current("buzzSentByUser", { name: senderName })}${
                             streak.count >= 2 ? ` (×${streak.count})` : ""
                           }`,
-                      avatar: decision.anonymizePopup ? "" : matchedThread?.avatar || "",
+                      avatar: decision.anonymizePopup ? "" : notificationThread?.avatar || "",
                       theme: themeRef.current,
                       position: prefs.position,
                       duration_ms: prefs.durationSec * 1000,
@@ -389,7 +390,7 @@ export function useNewMessageEvents({
                   setBuzzToastHovered(false);
                   setBuzzToast({
                     threadId: msg.thread_id,
-                    threadTitle: matchedThread?.title || msg.sender_name || msg.thread_id,
+                    threadTitle: notificationThread?.title || msg.sender_name || msg.thread_id,
                     senderName,
                     streak: streak.count,
                     nonce: Date.now(),
@@ -453,7 +454,7 @@ export function useNewMessageEvents({
             document.hasFocus() && document.visibilityState === "visible";
           const { showPopup, playSound } = shouldNotifyMessage({
             msg,
-            thread: matchedThread,
+            thread: notificationThread,
             isActiveThread: !aiChatOpenRef.current && msg.thread_id === selectedIdRef.current,
             windowFocused,
             prefs,
@@ -468,7 +469,7 @@ export function useNewMessageEvents({
           if (showPopup) {
             const { title, body } = formatNotificationContent({
               msg,
-              thread: matchedThread,
+              thread: notificationThread,
               previewMode: locked ? "hidden" : prefs.previewMode,
             });
             triggerNotifyPopup(
@@ -476,7 +477,7 @@ export function useNewMessageEvents({
                 thread_id: locked ? "" : msg.thread_id,
                 title,
                 body,
-                avatar: locked ? "" : matchedThread?.avatar || "",
+                avatar: locked ? "" : notificationThread?.avatar || "",
                 theme: themeRef.current,
                 position: prefs.position,
                 duration_ms: prefs.durationSec * 1000,
@@ -491,7 +492,7 @@ export function useNewMessageEvents({
             shouldSpeakIncomingNotification({
               ttsConfig: ttsCfg,
               msg,
-              thread: matchedThread,
+              thread: notificationThread,
               folders: customFoldersRef.current,
               isActiveThread: !aiChatOpenRef.current && msg.thread_id === selectedIdRef.current,
               windowFocused: document.hasFocus() && document.visibilityState === "visible",
@@ -504,7 +505,7 @@ export function useNewMessageEvents({
             const burst = evaluateNotificationBurst(
               ttsBurstTrackerRef.current,
               msg.thread_id,
-              matchedThread?.title || msg.sender_name || "",
+              notificationThread?.title || msg.sender_name || "",
               Date.now(),
               4500,
               uiLangRef.current,
@@ -512,13 +513,13 @@ export function useNewMessageEvents({
             if (burst.mode === "speak_summary") {
               ttsPlayer.enqueue({
                 text: burst.text,
-                label: matchedThread?.title || "Teza",
+                label: notificationThread?.title || "Teza",
                 priority: "normal",
               });
             } else if (burst.mode === "speak_single") {
               const spoken = formatNotificationForSpeech({
                 msg,
-                thread: matchedThread,
+                thread: notificationThread,
                 previewMode: prefs.previewMode,
                 locked,
                 maxChars: ttsCfg.notify_read_max_chars,
@@ -527,7 +528,7 @@ export function useNewMessageEvents({
               if (spoken) {
                 ttsPlayer.enqueue({
                   text: spoken,
-                  label: matchedThread?.title || msg.sender_name || "Teza",
+                  label: notificationThread?.title || msg.sender_name || "Teza",
                   priority: "normal",
                 });
               }

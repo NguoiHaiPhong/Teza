@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { resolveNotificationThread } from "../src/utils/notifyPrefs.ts";
 import type { ChatFolderDto, MessageDto, ThreadDto, TtsConfigDto } from "../src/types.ts";
 import {
   evaluateNotificationBurst,
@@ -259,4 +260,22 @@ test("evaluateNotificationBurst coalesces 3+ rapid messages in the same thread t
   assert.deepEqual(evaluateNotificationBurst(tracker, "g1", "MTL", 12000), {
     mode: "speak_single",
   });
+});
+
+test("speech uses the recovered group and respects calls, hidden rows and lock", () => {
+  const msg = makeMsg({ thread_kind: "group", thread_title: "Team" });
+  const thread = resolveNotificationThread(msg, makeThread({ kind: "direct", title: "An" }));
+  const args = {
+    msg, thread, ttsConfig: makeTtsConfig({ notify_read_scope: "direct_only" }),
+    isActiveThread: false, windowFocused: false, isInActiveCall: false, locked: false,
+    myUid: "me", myName: "Me", folders: [],
+  };
+  assert.equal(shouldSpeakIncomingNotification(args), false);
+  const all = { ...args, ttsConfig: makeTtsConfig({ notify_read_scope: "all" }) };
+  assert.equal(shouldSpeakIncomingNotification(all), true);
+  assert.equal(shouldSpeakIncomingNotification({ ...all, isInActiveCall: true }), false);
+  const hidden = resolveNotificationThread({ ...msg, thread_is_hidden: true });
+  assert.equal(shouldSpeakIncomingNotification({ ...all, thread: hidden }), false);
+  const text = formatNotificationForSpeech({ msg, thread, previewMode: "full", locked: true, maxChars: 150 });
+  assert.doesNotMatch(text, /Team|Cường|giao xong/);
 });
