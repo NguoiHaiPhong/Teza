@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cycle, InboxMemory, routeId, validMessages, type Message } from "../src/domain/parallel.ts";
+import { cycle, InboxMemory, noticeRoute, routeId, validMessages, type Message } from "../src/domain/parallel.ts";
 
 test("same group in two profiles restores separate selections and drafts", () => {
   const memory = new InboxMemory();
@@ -58,4 +58,13 @@ test("failure retains the draft and requires a manual retry", async () => {
   assert.equal(await memory.send(route, async () => {}), true);
   assert.ok(!memory.errors.has(id));
   assert.equal(memory.drafts.size, 0);
+});
+
+test("a frozen notice never selects a different account, session or stale thread", () => {
+  const target = { key: "b", epoch: 4, thread: "shared" };
+  const rows = [{ id: "shared", title: "", preview: "", ts: 1, unread: 1, pinned: false, muted: false }];
+  assert.deepEqual(noticeRoute(target, { epoch: 4, rows }), target);
+  assert.equal(noticeRoute(target, { epoch: 5, rows }), undefined);
+  assert.equal(noticeRoute(target, { epoch: 4, rows: [] }), undefined);
+  assert.equal(noticeRoute(target, null), undefined);
 });

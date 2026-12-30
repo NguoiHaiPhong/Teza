@@ -23,6 +23,10 @@ export const profilesIpc = {
   activate: (key: string | null, rules: { direct: boolean; group: boolean }, notice?: number) =>
     invoke<void>("profiles_activate", { key, rules, notice: notice ?? null }),
   destination: () => isTauri() ? invoke<string | null>("profiles_destination") : Promise.resolve(null),
+  onInboxChanged: (fn: (slot: string) => void) =>
+    listen<string>("teza://background-inbox-dirty", event => fn(event.payload)),
+  resolveNotice: (key: string, serial: number) =>
+    invoke<{ thread: string; epoch: number }>("parallel_notice", { key, serial }),
   onMessage: (fn: (slot: string) => void) =>
     listen<string>("teza://background-message", (event) => fn(event.payload)),
   forget: (key: string) => invoke<void>("profiles_forget", { key }),

@@ -46,9 +46,14 @@ export function useProfiles() {
       const current = live.find(p => p.active);
       if (profilesIpc.available() && current) {
         subscriptions.push(
-          profilesIpc.onMessage(invalidate),
+          profilesIpc.onInboxChanged(invalidate),
           onDesktopEvent("core://message-new", () => invalidate(current.key)),
           onDesktopEvent("core://message-updated", () => invalidate(current.key)),
+          onDesktopEvent("core://message-deleted", () => invalidate(current.key)),
+          onDesktopEvent("core://message-recalled", () => invalidate(current.key)),
+          onDesktopEvent("core://threads-updated", () => invalidate(current.key)),
+          onDesktopEvent("core://thread-deleted", () => invalidate(current.key)),
+          onDesktopEvent("core://thread-read-synced", () => invalidate(current.key)),
         );
         for (const sub of subscriptions) void sub.catch(() => undefined);
       }

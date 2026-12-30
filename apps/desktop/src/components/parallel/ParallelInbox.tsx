@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Inbox, MessagesSquare, RefreshCw, X } from "lucide-react";
 import { useI18n } from "../../i18n";
-import { cycle, routeId, type InboxMemory, type Route, type Target } from "../../domain/parallel";
+import { cycle, noticeRoute, routeId, type InboxMemory, type Route, type Target } from "../../domain/parallel";
 import { inboxRows, unified } from "../../domain/merged";
 import { useProfiles } from "./useProfiles";
 import { QuickChat } from "./QuickChat";
@@ -32,14 +32,12 @@ export function ParallelInbox({ target, memory, close }: Props) {
     if (merged) memory.merged = route;
     setChoice(route);
   }
-  function select(key: string, thread?: string) {
+  function select(key: string) {
     memory.tab = key;
     setTab(key);
     setSearch("");
     setUnreadOnly(false);
     setLimit(80);
-    const snap = snapshots[key];
-    if (thread && snap) memory.remember({ key, thread, epoch: snap.epoch });
     setChoice(key === unified ? memory.merged : memory.last.get(key));
   }
   useEffect(() => {
@@ -50,7 +48,12 @@ export function ParallelInbox({ target, memory, close }: Props) {
     const key = target.step ? cycle(keys, start, target.step) : target.key ?? (memory.tab === unified ? unified : start);
     if (target.thread && snapshots[key] === undefined && keys.includes(key)) return;
     handled.current = target;
-    select(key, target.thread);
+    if (target.thread) {
+      const route = noticeRoute(target, snapshots[key]);
+      memory.last.delete(key);
+      if (route) memory.remember(route);
+    }
+    select(key);
   }, [target, profiles, snapshots]);
 
   const names = useMemo(() => {

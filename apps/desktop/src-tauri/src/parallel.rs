@@ -34,6 +34,9 @@ type Reply = Result<Value, String>;
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum Query {
     List,
+    Resolve {
+        thread: String,
+    },
     Send {
         epoch: u64,
         thread: String,
@@ -97,6 +100,11 @@ impl Client {
             next: AtomicU64::new(1),
             pending: Default::default(),
         }))
+    }
+    pub fn disconnect(&self) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.clear();
+        }
     }
     pub fn accept(&self, line: &str) -> bool {
         let Some(body) = line.strip_prefix(RESPONSE) else {
@@ -200,6 +208,10 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
     let current = session_epoch(app).await?;
     let s = app.state::<AppState>();
     let result = match query {
+        Query::Resolve { thread } => {
+            check_thread(&s, &thread).await?;
+            json!({"thread":thread,"epoch":current})
+        }
         Query::List => {
             let list = chat::threads_list(app.state(), FolderFilter::All).await?;
             let rows: Vec<_> = list.into_iter().filter(visible).map(entry).collect();
@@ -300,6 +312,17 @@ pub(crate) async fn parallel_query(window: WebviewWindow, key: String, query: Qu
     Ok(result)
 }
 
+/// Look up a frozen notice in the owning worker only. No thread identifier
+/// leaves the worker pool until the destination passes normal access checks.
+#[tauri::command]
+pub(crate) async fn parallel_notice(window: WebviewWindow, key: String, serial: u64) -> Reply {
+    let thread = window
+        .state::<Workers>()
+        .target(&key, serial)
+        .ok_or(STALE)?;
+    parallel_query(window, key, Query::Resolve { thread }).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,6 +377,15 @@ mod tests {
         }
         assert_eq!(reads[0].try_recv().unwrap().unwrap(), "first");
         assert_eq!(reads[1].try_recv().unwrap().unwrap(), "second");
+    }
+    #[test]
+    fn disconnect_releases_waiters_without_waiting_for_timeout() {
+        let (a, _rx) = client();
+        let (tx, mut reply) = oneshot::channel();
+        a.pending.lock().unwrap().insert(1, tx);
+        a.disconnect();
+        assert_eq!(reply.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert!(a.pending.lock().unwrap().is_empty());
     }
     #[test]
     fn closed_pipe_drops_the_request_and_hidden_rows_are_excluded() {

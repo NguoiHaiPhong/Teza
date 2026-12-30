@@ -11,7 +11,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Listener, Manager};
 use zalo_core::chat::{MessageDto, ThreadDto, ThreadKind};
 
 const WORKER: &str = "--teza-background-profile";
@@ -37,6 +37,8 @@ pub fn ws_status(app: &AppHandle, connected: bool) {
     }
 }
 
+const DIRTY: &str = "teza-profile:dirty";
+const REFRESH: &str = "teza://background-inbox-dirty";
 const MESSAGE: &str = "teza-profile:incoming:";
 
 fn eligible(msg: &MessageDto, thread: &ThreadDto) -> bool {
@@ -139,6 +141,9 @@ impl Worker {
                         continue;
                     }
                     match line.as_str() {
+                        DIRTY => {
+                            let _ = app.emit_to("main", REFRESH, &slot);
+                        }
                         UP => online.store(true, Ordering::Release),
                         DOWN => online.store(false, Ordering::Release),
                         _ => {
@@ -151,6 +156,10 @@ impl Worker {
                     }
                 }
                 online.store(false, Ordering::Release);
+                if let Some(rpc) = reader.upgrade() {
+                    rpc.disconnect();
+                    let _ = app.emit_to("main", REFRESH, &slot);
+                }
             })?;
         Ok(worker)
     }
@@ -227,6 +236,22 @@ impl Workers {
 
 pub fn setup(app: &AppHandle) {
     app.manage(Headless);
+    // A muted conversation must still refresh. Do not use notification payloads
+    // as a data feed or expose message content in event names.
+    for event in [
+        "core://message-new",
+        "core://message-updated",
+        "core://message-recalled",
+        "core://message-deleted",
+        "core://threads-updated",
+        "core://thread-deleted",
+        "core://thread-read-synced",
+        "core://auth-expired",
+    ] {
+        app.listen(event, |_| {
+            let _ = writeln!(std::io::stdout(), "{DIRTY}");
+        });
+    }
     crate::parallel::serve(app.clone());
     let app = app.clone();
     tauri::async_runtime::spawn(async move {

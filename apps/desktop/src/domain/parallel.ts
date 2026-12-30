@@ -9,10 +9,16 @@ export type Message = {
 };
 export type Snapshot = { epoch: number; rows: Thread[] };
 export type Page = { messages: Message[]; more: boolean };
-export type Target = { key?: string; thread?: string; step?: number };
+export type Target = { key?: string; thread?: string; epoch?: number; step?: number };
 
 export function routeId({ key, epoch, thread }: Route) {
   return JSON.stringify([key, epoch, thread]);
+}
+
+export function noticeRoute(target: Target, snapshot?: Snapshot | null): Route | undefined {
+  if (!target.key || !target.thread || !snapshot || target.epoch !== snapshot.epoch) return;
+  if (!snapshot.rows.some(row => row.id === target.thread)) return;
+  return { key: target.key, thread: target.thread, epoch: snapshot.epoch };
 }
 
 export function cycle(keys: string[], current: string, step: number) {

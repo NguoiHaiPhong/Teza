@@ -313,6 +313,7 @@ pub fn run() {
         .manage(commands::chat::SearchJobs::default())
         .invoke_handler(tauri::generate_handler![
             parallel::parallel_query,
+            parallel::parallel_notice,
             profiles::profiles_list,
             profiles::profiles_destination,
             profiles::profiles_background,

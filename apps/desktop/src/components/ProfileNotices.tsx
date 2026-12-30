@@ -3,6 +3,7 @@ import { ArrowRightLeft, X } from "lucide-react";
 import { useI18n } from "../i18n";
 import { profilesIpc, type ProfileRow } from "../infrastructure/ipc/profiles";
 import type { NotificationPrefs } from "../types";
+import { openInbox } from "./parallel/launcher";
 import { showDesktopNotification } from "../utils/notify";
 
 type Props = { openThread: (id: string) => void; prefs: NotificationPrefs };
@@ -66,6 +67,20 @@ export function ProfileNotices({ openThread, prefs }: Props) {
     setNotices((prev) => prev.filter((row) => row.key !== current.key));
     setError("");
   };
+  async function quick() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const destination = await profilesIpc.resolveNotice(current.key, current.notice);
+      openInbox({ key: current.key, ...destination });
+      setNotices(prev => prev.filter(n => n.key !== current.key || n.notice !== current.notice));
+      setError("");
+    } catch {
+      setError(t("parallelLocked"));
+    } finally {
+      setBusy(false);
+    }
+  }
   async function activate() {
     if (busy) return;
     setBusy(true);
@@ -84,6 +99,8 @@ export function ProfileNotices({ openThread, prefs }: Props) {
       style={{ color: "var(--text-primary)", background: "var(--bg-sidebar)", borderBottom: "1px solid var(--border-subtle)" }}>
       <ArrowRightLeft size={16} />
       <span className="min-w-0 flex-1 truncate">{error || t("profilesNewMessage")} · <b>{current.name || t("profilesTitle")}</b></span>
+      <button type="button" disabled={busy} className="shrink-0 font-medium" style={{ color: "var(--accent)" }}
+        onClick={() => void quick()}>{t("parallelQuick")}</button>
       <button type="button" disabled={busy} className="shrink-0 font-medium" style={{ color: "var(--accent)" }}
         title={t("profilesReopenBg")} onClick={() => void activate()}>{t(busy ? "profilesPending" : "profilesSwitch")}</button>
       <button type="button" disabled={busy} aria-label={t("close")} onClick={dismiss}><X size={16}/></button>
