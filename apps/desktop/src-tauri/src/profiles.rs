@@ -199,6 +199,9 @@ impl Profiles {
             index: Mutex::new(index),
         })
     }
+    pub fn is_current(&self, key: &str) -> bool {
+        self.current == key
+    }
     pub fn reopening(&self) -> bool {
         self.index
             .lock()

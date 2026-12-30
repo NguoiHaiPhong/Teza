@@ -1,7 +1,7 @@
 //! Background profiles run the existing WS reducer and scheduler in their own
 //! process. No webview, tray, API server, LAN discovery or microphone is started.
 //! Stdin is the parent lifetime pipe. Only the parent knows which slot owns stdout.
-use crate::{profiles::Profiles, AppState};
+use crate::{parallel::Client, profiles::Profiles, AppState};
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Child, Command, Stdio},
@@ -95,6 +95,7 @@ impl Recent {
 struct Worker {
     key: String,
     process: Child,
+    client: Option<Arc<Client>>,
     connected: Arc<AtomicBool>,
     recent: Arc<Mutex<Recent>>,
 }
@@ -115,6 +116,7 @@ impl Worker {
         let mut worker = Self {
             key,
             process,
+            client: None,
             connected: Arc::new(AtomicBool::new(false)),
             recent: Default::default(),
         };
@@ -123,6 +125,9 @@ impl Worker {
             "{}",
             worker.key
         )?;
+        let client = Client::start(worker.process.stdin.take().expect("worker input"))?;
+        let reader = Arc::downgrade(&client);
+        worker.client = Some(client);
         let online = worker.connected.clone();
         let recent = worker.recent.clone();
         let slot = worker.key.clone();
@@ -130,6 +135,9 @@ impl Worker {
             .name("teza-profile-status".into())
             .spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if reader.upgrade().is_some_and(|rpc| rpc.accept(&line)) {
+                        continue;
+                    }
                     match line.as_str() {
                         UP => online.store(true, Ordering::Release),
                         DOWN => online.store(false, Ordering::Release),
@@ -149,6 +157,7 @@ impl Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        drop(self.client.take());
         drop(self.process.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -176,6 +185,15 @@ impl Workers {
             }
         }
     }
+    pub fn client(&self, key: &str) -> Option<Arc<Client>> {
+        self.0
+            .lock()
+            .ok()?
+            .iter()
+            .find(|w| w.key == key)?
+            .client
+            .clone()
+    }
     pub fn latest(&self, key: &str) -> u64 {
         let pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
         pool.iter()
@@ -200,6 +218,7 @@ impl Workers {
         let mut workers = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
         // Signal all profiles before waiting, so normal exits overlap.
         for w in &mut workers {
+            drop(w.client.take());
             drop(w.process.stdin.take());
         }
         drop(workers);
@@ -208,12 +227,7 @@ impl Workers {
 
 pub fn setup(app: &AppHandle) {
     app.manage(Headless);
-    let exit = app.clone();
-    std::thread::spawn(move || {
-        let mut end = String::new();
-        let _ = std::io::stdin().read_line(&mut end);
-        exit.exit(0);
-    });
+    crate::parallel::serve(app.clone());
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let s = app.state::<AppState>();

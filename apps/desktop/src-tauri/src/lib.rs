@@ -23,6 +23,7 @@ mod media_viewer;
 pub(crate) mod miniapps;
 mod notify_popup;
 mod ocr;
+mod parallel;
 mod profiles;
 mod runtime;
 mod scheduler;
@@ -311,6 +312,7 @@ pub fn run() {
         .manage(state)
         .manage(commands::chat::SearchJobs::default())
         .invoke_handler(tauri::generate_handler![
+            parallel::parallel_query,
             profiles::profiles_list,
             profiles::profiles_destination,
             profiles::profiles_background,
