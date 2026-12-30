@@ -1,40 +1,26 @@
-import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo } from "react";
+import { Suspense } from "react";
 import { setTypingEnabled } from "./utils/typingPrefs.ts";
 import {
-  AlertCircle, ArrowLeft, AtSign, Blocks, Check, ChevronDown, ChevronUp, Clock, Cloud, Copy,
-  Download, ExternalLink, EyeOff, Forward, Info, Languages, Loader2, Lock, MessageSquare, Pencil,
-  Phone, Pin, PinOff, RefreshCw, RotateCcw, Search, Settings, Shield, Sparkles, Timer, Trash2,
-  UploadCloud, UserCheck, Video, X, Zap,
+  AlertCircle, ArrowLeft, AtSign, Blocks, ChevronDown, ChevronUp, Cloud, Copy, Download,
+  ExternalLink, EyeOff, Forward, Info, Languages, Loader2, Lock, MessageSquare, Pencil, Phone, Pin,
+  PinOff, RefreshCw, RotateCcw, Search, Settings, Shield, Sparkles, Timer, Trash2, UploadCloud,
+  Video, X, Zap,
 } from "lucide-react";
 import { bridge, isTauri } from "./bridge";
-import { createMemeAttachment, matchesDraftReply } from "./utils/memeDraft";
-import { BUZZ_COOLDOWN_MS, sendConfirmedBuzz } from "./utils/buzz";
-import {
-  buildTezaLocalAttachmentUrl, invalidateCachedMediaUrl, normalizeMediaRequestUrl,
-} from "./utils/mediaCache";
+import { createMemeAttachment } from "./utils/memeDraft";
+import { invalidateCachedMediaUrl, normalizeMediaRequestUrl } from "./utils/mediaCache";
 import { formatTtlLabel } from "./utils/ttl";
 import { playMessageSound } from "./utils/notify";
 import { ttsPlayer } from "./utils/ttsPlayer";
 import { TtsSpeakingPill } from "./components/TtsSpeakingPill";
 import { isExplicitPointerClick, isPrimaryMouseDown } from "./components/notifyPopupInteraction";
-import { matchBlockedStickerRule } from "./utils/blockedStickers";
 import { formatTranslateProviderLabel } from "./utils/translateBatch";
-import { formatNotificationContent, isThreadCurrentlyMuted } from "./utils/notifyPrefs";
-import {
-  bumpThreadList, compareThreads, formatDayLabel, formatThreadTime, withPinActivityPreview,
-  upsertMsg,
-} from "./utils/threadState";
+import { formatNotificationContent } from "./utils/notifyPrefs";
+import { bumpThreadList, formatThreadTime, upsertMsg } from "./utils/threadState";
 import { isImeComposingEvent, matchesSearchQuery } from "./utils/searchNormalize";
 import { formatDisplayNameWithOriginal, formatOnlinePresence } from "./utils/contactsHelpers";
 import { extractCleanSelectionText } from "./utils/clipboard";
-import { fileToBase64Payload, normalizeGroupMemberUid } from "./utils/groupAdmin";
-import type {
-  CreateGroupCandidate, CreateGroupLabels, CreateGroupSubmitResult,
-} from "./components/CreateGroupModal";
-import type { GroupAdminLabels, GroupAdminSettings } from "./components/GroupAdminPanel";
-import {
-  AiSummaryBanner, AiSummaryHeaderButton, AiUnreadSummaryButton,
-} from "./components/AiSummarySlot";
+import { AiSummaryBanner, AiSummaryHeaderButton } from "./components/AiSummarySlot";
 import { AppContextMenus } from "./components/AppContextMenus";
 import { AppRail } from "./components/AppRail";
 import { AppToastBanners } from "./components/AppToastBanners";
@@ -44,50 +30,37 @@ import { EditAliasModal } from "./components/EditAliasModal";
 import { EditGroupNameModal } from "./components/EditGroupNameModal";
 import { ThreadSidebar } from "./components/ThreadSidebar";
 import type { LightboxItem } from "./components/MediaLightbox";
-import { MessageBubble } from "./components/MessageBubble";
-import { PhotoAlbumBubble } from "./components/PhotoAlbumBubble";
-import { PasscodeLockScreen, type PasscodeActiveCallBanner } from "./components/PasscodeLockScreen";
+import { PasscodeLockScreen } from "./components/PasscodeLockScreen";
 import { QrLoginModal } from "./components/QrLoginModal";
 import { ThreadAvatar } from "./components/ThreadAvatar";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { FloatingDatePill } from "./components/FloatingDatePill";
 import { HiddenChatPinModal } from "./components/HiddenChatPinModal";
-import {
-  VirtualizedTimelineRows, type TimelineEntryMeta,
-} from "./components/VirtualizedTimelineRows";
+import { VirtualizedTimelineRows } from "./components/VirtualizedTimelineRows";
 import { collectRecallableMessages } from "./utils/dragMessageSelect";
 import { resolveStickyBottomOnScroll } from "./utils/virtualTimeline";
 import { DEFAULT_PASSCODE_CONFIG, verifyPasscode } from "./utils/passcode";
-import {
-  MAX_STAGED_ATTACHMENTS, collectAllOutboxEntries, collectRevocableAttachmentUrls,
-  isRevocableBlobUrl,
-} from "./utils/outboxState";
-import { buildScreenshotFileName } from "./utils/screenshotEditor";
+import { MAX_STAGED_ATTACHMENTS } from "./utils/outboxState";
 import { formatCornerBadgeCount } from "./utils/chatNavigation";
 import { collectDownloadableBatchItems } from "./utils/batchSelect";
-import type {
-  FolderFilter, MediaHubItemDto, MessageDto, PendingAttachment, PhotoAlbumBundle, ThreadDto,
-  ThreadMemberDto,
-} from "./types";
+import type { FolderFilter, MediaHubItemDto, MessageDto, PendingAttachment } from "./types";
 import { TezaPresenceProvider } from "./contexts/TezaPresenceContext";
 import { DirectHistoryRestoreBanner } from "./components/DirectHistoryRestoreBanner";
 import { getBirthdayScheduleTimestamp } from "./utils/birthdays";
 import { markWhatsNewSeen } from "./utils/releaseNotes";
-import {
-  mergeComposerInsertText, shouldCloseMiniAppSessionOnThreadChange,
-} from "./utils/miniAppBridge";
+import { shouldCloseMiniAppSessionOnThreadChange } from "./utils/miniAppBridge";
 import { formatTezaAppPreview } from "./utils/tezaAppMessage";
 import {
-  ActiveCallBar, AddGroupMembersModal, AiChatPanel, CreateGroupModal, CreatePollModal,
-  JoinGroupByLinkModal, CreateReminderModal, SendContactCardModal, SendBankAccountModal,
-  LanShareModal, QuickVietQrModal, DownloadOverlay, FindUserModal, FolderEditorModal, ForwardModal,
-  FriendRequestsModal, ContactsView, IncomingCallModal, MediaLightbox, MediaHubModal, PhoneSyncModal,
-  MediaVideoPip, NavDrawer, QuickMessagesModal, QuickSearchModal, ReplyThreadPanel,
-  ScheduledMessagesModal, ScreenshotEditorModal, SettingsModal, StickerStoreModal,
-  LocalHistoryBackupModal, TranslateSettingsModal, AiTranslateSetupModal, MemeStudioModal,
-  AiComposeModal, UpdateModal, WhatsNewModal, FeatureGuideModal, GuidedTourOverlay, UserProfileModal,
-  VideoCallOverlay, CallCaptionsOverlay, MiniAppSidePanel, MiniAppPermissionModal,
-  MiniAppPostSummaryModal, MiniAppQuickBuilderModal, WebAppHub, WebAppWorkspace,
+  AddGroupMembersModal, AiChatPanel, CreateGroupModal, CreatePollModal, JoinGroupByLinkModal,
+  CreateReminderModal, SendContactCardModal, SendBankAccountModal, LanShareModal, QuickVietQrModal,
+  DownloadOverlay, FindUserModal, FolderEditorModal, ForwardModal, FriendRequestsModal, ContactsView,
+  IncomingCallModal, MediaLightbox, MediaHubModal, PhoneSyncModal, MediaVideoPip, NavDrawer,
+  QuickMessagesModal, QuickSearchModal, ReplyThreadPanel, ScheduledMessagesModal,
+  ScreenshotEditorModal, SettingsModal, StickerStoreModal, LocalHistoryBackupModal,
+  TranslateSettingsModal, AiTranslateSetupModal, MemeStudioModal, AiComposeModal, UpdateModal,
+  WhatsNewModal, FeatureGuideModal, GuidedTourOverlay, UserProfileModal, VideoCallOverlay,
+  CallCaptionsOverlay, MiniAppSidePanel, MiniAppPermissionModal, MiniAppPostSummaryModal,
+  MiniAppQuickBuilderModal, WebAppHub, WebAppWorkspace,
 } from "./app/shell/lazyWindows";
 import type { MemeStudioSession } from "./app/media/memeSession";
 import { renderFolderIcon } from "./app/sidebar/folders";
@@ -257,6 +230,18 @@ import { useAttachmentDelivery } from "./app/composer/useAttachmentDelivery";
 import { useVoiceMessages } from "./app/composer/useVoiceMessages";
 import { useGifDelivery } from "./app/composer/useGifDelivery";
 import { useScreenshotActions } from "./app/capture/useScreenshotActions";
+import { useGroupCreation } from "./app/groups/useGroupCreation";
+import { useGroupAdministration } from "./app/groups/useGroupAdministration";
+import { useGroupSettings } from "./app/groups/useGroupSettings";
+import { useWindowCommands } from "./app/events/useWindowCommands";
+import { useThreadAttachments } from "./app/composer/useThreadAttachments";
+import { useSendBuzz } from "./app/notifications/useSendBuzz";
+import { useWorkspaceFallback } from "./app/shell/useWorkspaceFallback";
+import { useLockedCallBanner } from "./app/calls/useLockedCallBanner";
+import { useBackgroundBanner } from "./app/ai/useBackgroundBanner";
+import { useCallSurfaces } from "./app/calls/useCallSurfaces";
+import { useTopBar } from "./app/webapps/useTopBar";
+import { useTimelineRenderer } from "./app/conversation/useTimelineRenderer";
 
 export interface AppProps {
   popoutThreadId?: string | null;
@@ -297,7 +282,7 @@ export default function App({
   const inbox = useInbox({ environment, popoutThreadId, popoutTitleHint });
   const {
     threads, setThreads, selectedId, messages, setMessages, hasMoreHistory, hasNewerHistory,
-    activeThread, selectedIdRef, messagesRef, threadsRef, hasNewerHistoryRef,
+    activeThread, selectedIdRef, messagesRef, hasNewerHistoryRef,
   } = inbox;
   const sidebarState = useSidebarState();
   const {
@@ -320,7 +305,7 @@ export default function App({
   const outbox = useOutbox({ account, inbox, replies });
   const {
     outboxByThread, pendingAttachmentsRef, composerTarget, composerTargetRef, composerAttachments,
-    outboxByThreadRef, outboxSeqRef,
+    outboxSeqRef,
   } = outbox;
   const viewer = useViewer();
   const {
@@ -330,17 +315,17 @@ export default function App({
   } = viewer;
   const details = useDetails({ account, inbox });
   const {
-    drawerOpen, setDrawerOpen, setDrawerStack, activeDrawerFrame, setThreadDetails, threadDetails,
-    groupMembersCache, setGroupMembersCache, detailsLoading, detailsTab, setDetailsTab, drawerLimits,
-    setDrawerLimits, drawerMemberQuery, setDrawerMemberQuery, drawerMediaQuery, setDrawerMediaQuery,
-    drawerSenderFilter, setDrawerSenderFilter, drawerFileSubFilter, setDrawerFileSubFilter,
-    drawerContextMenu, setDrawerContextMenu, activeThreadStorageUsage, setThreadCleanupOpen,
-    threadCleanupOpen, setThreadCleanupDeleteMsgs, threadCleanupDeleteMsgs,
-    setThreadCleanupIncludePinned, threadCleanupIncludePinned, setThreadCleanupKinds,
-    threadCleanupKinds, threadCleanupBusy, activeMediaStoreFilesEntry, activeMediaStoreLinksEntry,
-    activeMediaStoreMediaEntry, currentMediaStoreEntry, handleLoadMoreMediaStore, refreshDrawerMedia,
-    visitDrawerUrls, setDetailsRefreshTick, drawerMuteOpen, setDrawerMuteOpen, drawerTtlSectionRef,
-    drawerWidth, setDrawerWidth, drawerMembersOpen, setDrawerMembersOpen, drawerSettingsOpen,
+    drawerOpen, setDrawerOpen, setDrawerStack, activeDrawerFrame, threadDetails, groupMembersCache,
+    detailsLoading, detailsTab, setDetailsTab, drawerLimits, setDrawerLimits, drawerMemberQuery,
+    setDrawerMemberQuery, drawerMediaQuery, setDrawerMediaQuery, drawerSenderFilter,
+    setDrawerSenderFilter, drawerFileSubFilter, setDrawerFileSubFilter, drawerContextMenu,
+    setDrawerContextMenu, activeThreadStorageUsage, setThreadCleanupOpen, threadCleanupOpen,
+    setThreadCleanupDeleteMsgs, threadCleanupDeleteMsgs, setThreadCleanupIncludePinned,
+    threadCleanupIncludePinned, setThreadCleanupKinds, threadCleanupKinds, threadCleanupBusy,
+    activeMediaStoreFilesEntry, activeMediaStoreLinksEntry, activeMediaStoreMediaEntry,
+    currentMediaStoreEntry, handleLoadMoreMediaStore, refreshDrawerMedia, visitDrawerUrls,
+    setDetailsRefreshTick, drawerMuteOpen, setDrawerMuteOpen, drawerTtlSectionRef, drawerWidth,
+    setDrawerWidth, drawerMembersOpen, setDrawerMembersOpen, drawerSettingsOpen,
     setDrawerSettingsOpen, drawerIdCopied, setDrawerIdCopied, drawerDragCleanupRef,
     drawerIdCopiedTimerRef,
   } = details;
@@ -354,22 +339,22 @@ export default function App({
   const people = usePeople();
   const {
     aliasEditing, setAliasEditing, aliasDraft, setAliasDraft, aliasSaving, aliasModalTarget,
-    setAliasModalTarget, groupRenameModalSaving, setGroupRenameModalSaving, groupRenameModalTarget,
-    setGroupRenameModalTarget, profileUid, setProfileUid, profileInitial, setProfileInitial,
-    findUserOpen, setFindUserOpen, findUserInitialPhone, setFindUserInitialPhone, friendRequestsOpen,
-    setFriendRequestsOpen, pendingFriendRequestsCount, setPendingFriendRequestsCount,
-    pendingGroupInvitesCount, setPendingGroupInvitesCount, contactsOpen, setContactsOpen,
-    presenceTickNow, setShowBirthdayReminders, showBirthdayReminders, pendingFriendRequestsCountRef,
+    setAliasModalTarget, groupRenameModalSaving, groupRenameModalTarget, setGroupRenameModalTarget,
+    profileUid, setProfileUid, profileInitial, setProfileInitial, findUserOpen, setFindUserOpen,
+    findUserInitialPhone, setFindUserInitialPhone, friendRequestsOpen, setFriendRequestsOpen,
+    pendingFriendRequestsCount, setPendingFriendRequestsCount, pendingGroupInvitesCount,
+    setPendingGroupInvitesCount, contactsOpen, setContactsOpen, presenceTickNow,
+    setShowBirthdayReminders, showBirthdayReminders, pendingFriendRequestsCountRef,
   } = people;
   const membership = useMembership();
   const {
     leaveGroupTarget, setLeaveGroupTarget, leaveGroupSilent, setLeaveGroupSilent, leaveGroupBusy,
     leaveGroupError, setLeaveGroupError, deleteThreadTarget, setDeleteThreadTarget, deleteThreadBusy,
     deleteThreadError, setDeleteThreadError, kickTarget, setKickTarget, kickBusy, kickError,
-    setKickError, kickBlockRejoin, setKickBlockRejoin, deputyBusyUid, setDeputyBusyUid,
-    deputyBusyRef, createGroupOpen, setCreateGroupOpen, joinGroupLinkOpen, setJoinGroupLinkOpen,
-    joinGroupInitialLink, setJoinGroupInitialLink, boardRefreshTick, setBoardRefreshTick,
-    addMembersOpen, setAddMembersOpen, groupSendLockedRef,
+    setKickError, kickBlockRejoin, setKickBlockRejoin, deputyBusyUid, createGroupOpen,
+    setCreateGroupOpen, joinGroupLinkOpen, setJoinGroupLinkOpen, joinGroupInitialLink,
+    setJoinGroupInitialLink, boardRefreshTick, setBoardRefreshTick, addMembersOpen,
+    setAddMembersOpen, groupSendLockedRef,
   } = membership;
   const shareDialogs = useShareDialogs();
   const {
@@ -393,8 +378,7 @@ export default function App({
   } = editors;
   const captureState = useCaptureState();
   const {
-    capturingScreen, captureHotkeys, setCaptureHotkeys, hideWindowOnCapture, setHideWindowOnCapture,
-    screenshotEditor, screenshotEditorRef, handleCaptureScreenRef,
+    capturingScreen, captureHotkeys, hideWindowOnCapture, setHideWindowOnCapture, screenshotEditor,
   } = captureState;
   const actionsState = useActionsState();
   const {
@@ -409,7 +393,7 @@ export default function App({
   const layoutState = useLayoutState({ environment, inbox });
   const {
     windowWidth, mobilePane, setMobilePane, dragHover, navDrawerOpen, setNavDrawerOpen, appShellRef,
-    hasBlockingOverlayRef, setMainRtfModalOpen, setThreadRtfModalOpen,
+    setMainRtfModalOpen, setThreadRtfModalOpen,
   } = layoutState;
   const viewport = useViewport();
   const {
@@ -434,9 +418,7 @@ export default function App({
   const {
     aiConfig, setAiConfig, aiChatOpen, setAiChatOpen, showTezaAiCard, aiMessages, aiSessions,
     activeAiSessionId, aiIsStreaming, aiError, setAiError, pendingAiApprovals, aiEmergencyStopping,
-    aiDraftBySession, setAiDraftBySession, aiUnreadCompletedCount, aiBackgroundNotice,
-    setAiBackgroundNotice, quickApprovalBusyId, setQuickApprovalBusyId, quickApprovalNow,
-    aiConfigRef,
+    aiDraftBySession, setAiDraftBySession, aiUnreadCompletedCount, aiConfigRef,
   } = assistant;
   const toasts = useToasts();
   const {
@@ -451,7 +433,6 @@ export default function App({
   const webWindows = useWebWindows();
   const {
     webAppsCfg, setActiveWebAppId, lastOpenedWebAppId, setWebAppHubOpen, webAppHubOpen,
-    webAppInlineTopActiveRef,
   } = webWindows;
   const miniSessions = useMiniSessions({ people, webWindows });
   const {
@@ -473,10 +454,7 @@ export default function App({
   const drafts = useDrafts();
   const { draftsByThread, draftsSnapshotRef } = drafts;
   const buzz = useBuzz();
-  const {
-    buzzShaking, buzzToast, buzzToastHovered, setBuzzToastHovered, setBuzzCooldownUntil,
-    buzzSendingThreadRef, buzzTargetRef, setBuzzNow,
-  } = buzz;
+  const { buzzShaking, buzzToast, buzzToastHovered, setBuzzToastHovered } = buzz;
   const peerState = usePeerState();
   const { shareTezaPresence } = peerState;
   const versionState = useVersionState();
@@ -493,8 +471,8 @@ export default function App({
     callRecordingActive, callRecordingBusy, callCaptionState, callCaptionBusy, callCaptionsPanelOpen,
     setCallCaptionsPanelOpen, callCaptionLines, setCallCaptionLines, callCaptionPartials,
     setCallCaptionPartials, callCaptionPartnerName, callCaptionError, setVideoSystemPipActive,
-    setActiveCallDevicesOpen, callNotice, setVideoOverlayMode, videoOverlayMode, localVideoStream,
-    localCameraStatus, localCameraError, hasRemoteVideoFrame, remoteVideoDims,
+    callNotice, setVideoOverlayMode, videoOverlayMode, localVideoStream, localCameraStatus,
+    localCameraError, hasRemoteVideoFrame, remoteVideoDims,
   } = callStateModel;
   const languageTools = useLanguageTools({ account, feedback, inbox, assistant, relayState });
   const {
@@ -511,9 +489,8 @@ export default function App({
   } = devices;
   const incoming = useIncoming({ environment, account, lockState, callState: callStateModel });
   const {
-    hasActiveVideoCall, showVideoOverlay, incomingCallModalOpen, incomingCallBarVisible,
-    handleMinimizeIncomingCall, handleHideIncomingCallBar, handleExpandIncomingCall,
-    handleMuteIncomingRingtone,
+    hasActiveVideoCall, incomingCallModalOpen, handleMinimizeIncomingCall, handleHideIncomingCallBar,
+    handleExpandIncomingCall, handleMuteIncomingRingtone,
   } = incoming;
   const overlayState = useOverlayState({
     foldersState, lockState, sidebarState, replies, transfers, viewer, details, backupState, people,
@@ -525,11 +502,11 @@ export default function App({
   useWindowEffects({ foldersState, inbox, sidebarState, details, assistant });
   const staging = useStaging({ inbox, outbox });
   const {
-    clearReconciledOutboxTracking, replacePendingAttachments, removePendingAttachment,
-    removeComposerAttachment, clearComposerAttachments,
+    replacePendingAttachments, removePendingAttachment, removeComposerAttachment,
+    clearComposerAttachments,
   } = staging;
   const responsiveLayout = useResponsiveLayout({ environment, inbox, details, people, layoutState, webWindows, miniSessions });
-  const { leaveWebApps, layout, chatPaneVisible } = responsiveLayout;
+  const { leaveWebApps, layout } = responsiveLayout;
   const pinnedMessagesModel = usePinnedMessages({ inbox, pins });
   useWindowSync({ environment, lockState, actionsState, layoutState, preferences });
   const preferenceSync = usePreferenceSync({
@@ -552,7 +529,7 @@ export default function App({
     showUpdateBanner, handleDismissUpdateBanner,
   } = appUpdates;
   const buzzCooldown = useBuzzCooldown({ inbox, buzz });
-  const { activeBuzzUntilRef, buzzCooldownSec } = buzzCooldown;
+  const { buzzCooldownSec } = buzzCooldown;
   const tezaPeers = useTezaPeers({ account, inbox, peerState });
   const { getTezaPeerStatus, handleToggleShareTezaPresence } = tezaPeers;
   const keyboardShortcuts = useKeyboardShortcuts({
@@ -573,9 +550,7 @@ export default function App({
     handleInAppNotifyHoverChange,
   } = toastStack;
   const videoPipeline = useVideoPipeline({ environment, feedback, lockState, callState: callStateModel, devices, alerts });
-  const {
-    handleRemoteCanvasChange, handleExpandVideoFromCard, handleReconnectCallAudio,
-  } = videoPipeline;
+  const { handleRemoteCanvasChange, handleReconnectCallAudio } = videoPipeline;
   const callActions = useCallActions({ feedback, lockState, callState: callStateModel, devices, alerts, videoPipeline });
   const {
     handleStartVoiceCall, handleStartVideoCall, handleAnswerCall, handleDeclineCall,
@@ -640,7 +615,7 @@ export default function App({
     environment, account, feedback, foldersState, lockState, inbox, sidebarState, replies, outbox,
     layoutState, viewport, alerts,
 });
-  const { scheduleRefreshLocalThreads, syncRemoteThreads, refreshThreadsSilently } = threadSync;
+  const { syncRemoteThreads, refreshThreadsSilently } = threadSync;
   const directorySync = useDirectorySync({ account, lockState, people, threadSync });
   const { handleRelationshipChanged } = directorySync;
   const groupExit = useGroupExit({
@@ -648,10 +623,7 @@ export default function App({
     actionsState, pins, layoutState, viewport, messageQuery, drafts, buzz, languageTools, staging,
     draftStorage,
 });
-  const {
-    removeGroupThreadLocally, markRecentlyLeftGroup, unmarkRecentlyLeftGroup,
-    handleOpenLeaveGroupDialog,
-  } = groupExit;
+  const { handleOpenLeaveGroupDialog } = groupExit;
   const moderation = useModeration({ environment, details, membership, alerts, groupExit });
   const {
     handleConfirmLeaveGroup, handleOpenDeleteThreadDialog, handleConfirmDeleteThreadHistory,
@@ -727,7 +699,7 @@ export default function App({
     environment, feedback, inbox, outbox, viewport, preferences, preferenceSync, alerts,
     scrollControls,
 });
-  const { deferJump, highlightedId, jumpToMsg } = messageNavigation;
+  const { deferJump, jumpToMsg } = messageNavigation;
   const windowEvents = useWindowEvents({
     environment, account, feedback, lockState, inbox, outbox, shareDialogs, layoutState, viewport,
     assistant, alerts,
@@ -754,7 +726,7 @@ export default function App({
   const { showDirectHistoryRestoreBanner, activeCallCheck } = conversationStatus;
   const searchConversation = useSearchConversation({ account, lockState, inbox, details, people, messageQuery, tezaPeers, messageNavigation });
   const {
-    inChatRequest, inChatSearchBusy, inChatMatches, inChatMatchIdx, inChatActiveMatchId, stepInChat,
+    inChatRequest, inChatSearchBusy, inChatMatches, inChatMatchIdx, stepInChat,
   } = searchConversation;
   const visibleHistory = useVisibleHistory({ account, inbox, viewport, preferences });
   const {
@@ -779,7 +751,7 @@ export default function App({
     responsiveLayout, folderSelection, scrollControls, openThread, conversationStatus,
     webAppSelection,
 });
-  const { handleRailFolderClick, chatStageVisible } = railActions;
+  const { handleRailFolderClick } = railActions;
   useStageVisibility({ inbox, shareDialogs, viewport, scrollControls, railActions });
   const suspension = useSuspension({
     environment, account, foldersState, lockState, sidebarState, transfers, viewer, backupState,
@@ -823,12 +795,11 @@ export default function App({
     handleMiniAppPermissionRequired, handleResolveMiniAppPermModal,
   } = miniPanel;
   const shareToMiniApp = useShareToMiniApp({ environment, inbox, miniSessions, alerts, launchMiniApp });
-  const { handleForwardMessageToMiniApp, handlePinMessageToBulletinBoard } = shareToMiniApp;
   const miniAppNavigation = useMiniAppNavigation({ environment, feedback, inbox, miniSessions, alerts, groupDirectory, webAppActions, launchMiniApp });
   const {
-    handleOpenMiniAppFromCard, handleInstallLocalMiniApp, handleExportSkillMd,
-    handleToggleMiniAppEnabled, handleUninstallMiniApp, handleSetGroupMiniAppDriver,
-    handleSubmitGroupMiniAppLocal, handleInstallGroupBuiltinMiniApp,
+    handleInstallLocalMiniApp, handleExportSkillMd, handleToggleMiniAppEnabled,
+    handleUninstallMiniApp, handleSetGroupMiniAppDriver, handleSubmitGroupMiniAppLocal,
+    handleInstallGroupBuiltinMiniApp,
   } = miniAppNavigation;
   const groupApps = useGroupApps({
     environment, feedback, inbox, webWindows, miniSessions, alerts, groupDirectory, launchMiniApp,
@@ -875,9 +846,8 @@ export default function App({
     messageNavigation,
 });
   const {
-    handleReplyMessage, handleJumpToMsgVoid, pushDrawerProfile, handleOpenProfileModal,
-    handleLookupContactCardPhone, aliasByUid, avatarByUserId, contactCardCandidates, orderedContacts,
-    handleForwardSingle, handleHideTranslation,
+    handleJumpToMsgVoid, pushDrawerProfile, handleLookupContactCardPhone, aliasByUid, avatarByUserId,
+    contactCardCandidates, orderedContacts,
   } = contactActions;
   const sendText = useSendText({
     environment, account, feedback, inbox, replies, outbox, details, viewport, staging,
@@ -927,7 +897,7 @@ export default function App({
   const stickers = useStickers({ feedback, inbox, replies, viewport, readReceipts });
   const { handleSendSticker, handleSendThreadSticker } = stickers;
   const selection = useSelection({ environment, feedback, inbox, actionsState, selectionShortcuts, alerts });
-  const { handleToggleSelectMsg, handleStartSelect, handleCopySelectedMessages } = selection;
+  const { handleCopySelectedMessages } = selection;
   const bulkActions = useBulkActions({
     environment, feedback, inbox, transfers, details, actionsState, pins, shortcuts,
     pinnedMessages: pinnedMessagesModel, alerts,
@@ -994,7 +964,6 @@ export default function App({
     isCurrentMemeStudio, validateMemeStudio, handleOpenMeme, memeAiConfig, activeMemeStudio,
   } = memeActions;
   const replyThreads = useReplyThreads({ replies });
-  const { handleOpenReplyThread } = replyThreads;
   const attachmentDelivery = useAttachmentDelivery({
     environment, account, feedback, lockState, inbox, replies, transfers, outbox, details,
     membership, viewport, staging, readReceipts, replyThreads,
@@ -1014,1784 +983,63 @@ export default function App({
   const {
     handleCaptureScreen, handleCaptureScreenRegion, handleEditPendingImage,
   } = screenshotActions;
-
-  const handleOpenMutualGroup = useCallback(
-    (group: { id: string; title: string; avatar: string }) => {
-      const cleanId = group.id.trim();
-      if (!cleanId) return;
-      leaveWebApps();
-      const existing = threadsRef.current.find((th) => th.id === cleanId);
-      if (existing) {
-        selectAndRevealThread(cleanId, { forceScroll: true });
-        setMobilePane("chat");
-        return;
-      }
-      const mutualMeta = profileInitial?.mutual_groups?.find((g) => g.id === cleanId);
-      const stub: ThreadDto = {
-        id: cleanId,
-        title: group.title.trim() || mutualMeta?.title?.trim() || cleanId,
-        avatar: group.avatar.trim() || mutualMeta?.avatar?.trim() || "",
-        kind: "group",
-        last_preview: "",
-        last_ts: 0,
-        unread_count: 0,
-        is_pinned: false,
-        is_muted: false,
-      };
-      const nextList = [stub, ...threadsRef.current].sort(compareThreads);
-      threadsRef.current = nextList;
-      setThreads((prev) =>
-        prev.some((th) => th.id === cleanId) ? prev : [stub, ...prev].sort(compareThreads),
-      );
-      selectAndRevealThread(cleanId, { forceScroll: true, listOverride: nextList });
-      setMobilePane("chat");
-      void bridge
-        .listThreads("all")
-        .then((fresh) => {
-          if (fresh.length > 0) {
-            setThreads((prev) => {
-              const hasGroup = fresh.some((th) => th.id === cleanId);
-              if (hasGroup) return fresh;
-              const existingStub = prev.find((th) => th.id === cleanId);
-              return existingStub ? [existingStub, ...fresh].sort(compareThreads) : fresh;
-            });
-          }
-        })
-        .catch(() => undefined);
-    },
-    [leaveWebApps, profileInitial, selectAndRevealThread],
-  );
-
-  const createGroupCandidates = useMemo<CreateGroupCandidate[]>(() => {
-    const selfUid = normalizeGroupMemberUid(myProfile?.uid);
-    const seen = new Set<string>();
-    const list: CreateGroupCandidate[] = [];
-    for (const th of nonHiddenThreads) {
-      if (th.kind !== "direct") continue;
-      const cleanId = normalizeGroupMemberUid(th.id);
-      if (!cleanId || (selfUid && cleanId === selfUid) || seen.has(cleanId)) continue;
-      seen.add(cleanId);
-      list.push({
-        id: cleanId,
-        title: th.title || cleanId,
-        avatar: th.avatar || "",
-      });
-    }
-    return list;
-  }, [nonHiddenThreads, myProfile?.uid]);
-
-  const createGroupLabels = useMemo<CreateGroupLabels>(
-    () => ({
-      title: t("createGroupTitle"),
-      closeAria: t("createGroupCloseAria"),
-      avatarPickerAria: t("createGroupAvatarPickerAria"),
-      avatarChangeTitle: t("createGroupAvatarChangeTitle"),
-      avatarRemoveAria: t("createGroupAvatarRemoveAria"),
-      avatarPreviewAlt: t("createGroupAvatarPreviewAlt"),
-      avatarErrorEmpty: t("createGroupAvatarErrorEmpty"),
-      avatarErrorTooLarge: t("createGroupAvatarErrorTooLarge"),
-      avatarErrorUnsupported: t("createGroupAvatarErrorUnsupported"),
-      groupNameLabel: t("createGroupNameLabel"),
-      groupNamePlaceholder: t("createGroupNamePlaceholder"),
-      groupNameTooLongError: t("createGroupNameTooLongError"),
-      defaultGroupTitle: t("createGroupDefaultTitle"),
-      selectedCounter: t("createGroupSelectedCounter"),
-      selectedEmptyHint: t("createGroupSelectedEmptyHint"),
-      removeMemberAria: t("createGroupRemoveMemberAria"),
-      searchPlaceholder: t("createGroupSearchPlaceholder"),
-      clearSearchAria: t("createGroupClearSearchAria"),
-      togglePhoneLookupBtn: t("createGroupTogglePhoneLookupBtn"),
-      countryCodeAria: t("createGroupCountryCodeAria"),
-      countryOverrideTitle: t("createGroupCountryOverrideTitle"),
-      phonePlaceholder: t("createGroupPhonePlaceholder"),
-      findPhoneBtn: t("createGroupFindPhoneBtn"),
-      phoneCannotAddSelf: t("createGroupPhoneCannotAddSelf"),
-      phoneAlreadyPicked: t("createGroupPhoneAlreadyPicked"),
-      quickPhoneHint: t("createGroupQuickPhoneHint"),
-      noCandidatesFound: t("createGroupNoCandidatesFound"),
-      noCandidatesAvailable: t("createGroupNoCandidatesAvailable"),
-      cancelBtn: t("createGroupCancelBtn"),
-      closeBtn: t("createGroupCloseBtn"),
-      createBtn: t("createGroupCreateBtn"),
-      creatingBtn: t("createGroupCreatingBtn"),
-      createdWithAvatarWarning: t("createGroupCreatedWithAvatarWarning"),
-      createdSuccessNotice: t("createGroupCreatedSuccessNotice"),
-    }),
-    [t],
-  );
-
-  const groupAdminLabels = useMemo<GroupAdminLabels>(
-    () => ({
-      panelAriaLabel: t("groupAdminPanelAria"),
-      renameGroupBtn: t("groupAdminRenameBtn"),
-      changeAvatarBtn: t("groupAdminChangeAvatarBtn"),
-      avatarInputAriaLabel: t("groupAdminAvatarInputAria"),
-      renameInputPlaceholder: t("groupAdminRenamePlaceholder"),
-      renameInputAriaLabel: t("groupAdminRenameInputAria"),
-      renameSaveBtn: t("groupAdminRenameSaveBtn"),
-      renameCancelBtn: t("groupAdminRenameCancelBtn"),
-      renameEmptyError: t("groupAdminRenameEmptyError"),
-      renameTooLongError: t("groupAdminRenameTooLongError"),
-      renameSuccess: t("groupAdminRenameSuccess"),
-      avatarUploading: t("groupAdminAvatarUploading"),
-      avatarSuccess: t("groupAdminAvatarSuccess"),
-      avatarEmptyError: t("groupAdminAvatarEmptyError"),
-      avatarTooLargeError: t("groupAdminAvatarTooLargeError"),
-      avatarUnsupportedTypeError: t("groupAdminAvatarUnsupportedTypeError"),
-      settingsSectionTitle: t("groupAdminSettingsTitle"),
-      settingsUnavailableHint: t("groupAdminSettingsUnavailableHint"),
-      settingJoinAppr: t("groupAdminSettingJoinAppr"),
-      settingLockSendMsg: t("groupAdminSettingLockSendMsg"),
-      settingBlockName: t("groupAdminSettingBlockName"),
-      settingEnableMsgHistory: t("groupAdminSettingEnableMsgHistory"),
-      settingSignAdminMsg: t("groupAdminSettingSignAdminMsg"),
-      settingLockCreatePoll: t("groupAdminSettingLockCreatePoll"),
-      settingLockCreatePost: t("groupAdminSettingLockCreatePost"),
-      settingSetTopicOnly: t("groupAdminSettingSetTopicOnly"),
-      settingsSaveError: t("groupAdminSettingsSaveError"),
-      noPermissionError: t("groupAdminNoPermissionError"),
-      pendingSectionTitle: t("groupAdminPendingTitle"),
-      pendingRefreshAriaLabel: t("groupAdminPendingRefreshAria"),
-      pendingLoading: t("groupAdminPendingLoading"),
-      pendingEmpty: t("groupAdminPendingEmpty"),
-      pendingApproveAllBtn: t("groupAdminPendingApproveAllBtn"),
-      pendingRejectAllBtn: t("groupAdminPendingRejectAllBtn"),
-      pendingApproveBtn: t("groupAdminPendingApproveBtn"),
-      pendingRejectBtn: t("groupAdminPendingRejectBtn"),
-      pendingApproveUserAriaLabel: t("groupAdminPendingApproveUserAria"),
-      pendingRejectUserAriaLabel: t("groupAdminPendingRejectUserAria"),
-      pendingApprovedSummary: t("groupAdminPendingApprovedSummary"),
-      pendingRejectedSummary: t("groupAdminPendingRejectedSummary"),
-      pendingAlreadyHandledSummary: t("groupAdminPendingAlreadyHandledSummary"),
-      pendingFailedSummary: t("groupAdminPendingFailedSummary"),
-      pendingLoadError: t("groupAdminPendingLoadError"),
-      linkSectionTitle: t("groupAdminLinkTitle"),
-      linkRefreshAriaLabel: t("groupAdminLinkRefreshAria"),
-      linkLoading: t("groupAdminLinkLoading"),
-      linkDisabledStatus: t("groupAdminLinkDisabledStatus"),
-      linkEnableBtn: t("groupAdminLinkEnableBtn"),
-      linkCopyBtn: t("groupAdminLinkCopyBtn"),
-      linkCopiedBtn: t("groupAdminLinkCopiedBtn"),
-      linkRenewBtn: t("groupAdminLinkRenewBtn"),
-      linkDisableBtn: t("groupAdminLinkDisableBtn"),
-      linkUrlAriaLabel: t("groupAdminLinkUrlAria"),
-      linkCopyError: t("groupAdminLinkCopyError"),
-      linkLoadError: t("groupAdminLinkLoadError"),
-      linkEnabledNotice: t("groupAdminLinkEnabledNotice"),
-      linkRenewedNotice: t("groupAdminLinkRenewedNotice"),
-      linkDisabledNotice: t("groupAdminLinkDisabledNotice"),
-    }),
-    [t],
-  );
-
-  const handleGroupCreated = useCallback(
-    (result: CreateGroupSubmitResult, fallbackTitle: string) => {
-      const gid = result.group_id.trim();
-      const displayTitle = fallbackTitle.trim() || tRef.current("createGroupDefaultTitle");
-      if (gid) {
-        leaveWebApps();
-        const existing = threadsRef.current.find((th) => th.id === gid);
-        let nextList = threadsRef.current;
-        if (!existing) {
-          const stub: ThreadDto = {
-            id: gid,
-            title: displayTitle,
-            avatar: "",
-            kind: "group",
-            last_preview: "",
-            last_ts: Date.now(),
-            unread_count: 0,
-            is_pinned: false,
-            is_muted: false,
-          };
-          nextList = [stub, ...threadsRef.current].sort(compareThreads);
-          threadsRef.current = nextList;
-          setThreads((prev) =>
-            prev.some((th) => th.id === gid) ? prev : [stub, ...prev].sort(compareThreads),
-          );
-        }
-        selectAndRevealThread(gid, { forceScroll: true, listOverride: nextList });
-        setMobilePane("chat");
-        setDetailsRefreshTick((n) => n + 1);
-        scheduleRefreshLocalThreads(true);
-      }
-      const warning = result.avatar_warning?.trim();
-      if (warning) {
-        showSocialNotice(
-          tRef.current("groupCreatedAvatarWarn", { name: displayTitle, warning }),
-          "warn",
-        );
-      } else {
-        showSocialNotice(
-          tRef.current("groupCreatedSuccess", { name: displayTitle }),
-          "success",
-        );
-      }
-    },
-    [leaveWebApps, selectAndRevealThread, scheduleRefreshLocalThreads, showSocialNotice],
-  );
-
-  const handleToggleGroupDeputy = useCallback(
-    async (groupId: string, member: ThreadMemberDto, promote: boolean) => {
-      if (deputyBusyRef.current) return;
-      deputyBusyRef.current = member.id;
-      setDeputyBusyUid(member.id);
-      try {
-        const res = promote
-          ? await bridge.groupAddDeputy(groupId, [member.id])
-          : await bridge.groupRemoveDeputy(groupId, [member.id]);
-        if (!res.ok) {
-          showSocialNotice(
-            res.message?.trim() || tRef.current("groupDeputyActionFailed"),
-            "error",
-          );
-          return;
-        }
-        const normTarget = normalizeGroupMemberUid(member.id);
-        setGroupMembersCache((prev) => {
-          if (!(groupId in prev)) return prev;
-          const next = { ...prev };
-          delete next[groupId];
-          return next;
-        });
-        setThreadDetails((prev) => {
-          if (!prev || prev.thread_id !== groupId) return prev;
-          const prevAdmins = prev.admin_ids ?? [];
-          const nextAdmins = promote
-            ? prevAdmins.some((id) => normalizeGroupMemberUid(id) === normTarget)
-              ? prevAdmins
-              : [...prevAdmins, member.id]
-            : prevAdmins.filter((id) => normalizeGroupMemberUid(id) !== normTarget);
-          const nextMembers = prev.members.map((m) =>
-            normalizeGroupMemberUid(m.id) === normTarget
-              ? { ...m, role: promote ? "Phó nhóm" : "Thành viên" }
-              : m,
-          );
-          return {
-            ...prev,
-            admin_ids: nextAdmins,
-            members: nextMembers,
-          };
-        });
-        setDetailsRefreshTick((n) => n + 1);
-        showSocialNotice(
-          tRef.current(
-            promote ? "groupPromoteDeputySuccess" : "groupDemoteDeputySuccess",
-            { name: member.name },
-          ),
-          "success",
-        );
-      } catch (err) {
-        const clean =
-          String(err).replace(/^Error:\s*/i, "").trim() ||
-          tRef.current("groupDeputyActionFailed");
-        showSocialNotice(clean, "error");
-      } finally {
-        deputyBusyRef.current = null;
-        setDeputyBusyUid(null);
-      }
-    },
-    [showSocialNotice],
-  );
-
-  const handleRenameGroup = useCallback(
-    async (groupId: string, nextName: string) => {
-      const res = await bridge.groupRename(groupId, nextName);
-      if (!res.ok) {
-        throw new Error(res.message?.trim() || tRef.current("groupAdminSettingsSaveError"));
-      }
-      const cleanName = nextName.trim();
-      threadsRef.current = threadsRef.current.map((th) =>
-        th.id === groupId ? { ...th, title: cleanName } : th,
-      );
-      setThreads((prev) =>
-        prev.map((th) => (th.id === groupId ? { ...th, title: cleanName } : th)),
-      );
-      setDetailsRefreshTick((n) => n + 1);
-      scheduleRefreshLocalThreads(true);
-      showSocialNotice(tRef.current("groupRenamedSuccess", { name: cleanName }), "success");
-    },
-    [scheduleRefreshLocalThreads, showSocialNotice],
-  );
-
-  const handleSaveGroupNameModal = useCallback(
-    async (groupId: string, nextName: string) => {
-      setGroupRenameModalSaving(true);
-      try {
-        await handleRenameGroup(groupId, nextName);
-        setGroupRenameModalTarget(null);
-      } finally {
-        setGroupRenameModalSaving(false);
-      }
-    },
-    [handleRenameGroup],
-  );
-
-  const handleChangeGroupAvatar = useCallback(
-    async (groupId: string, file: File) => {
-      const avatarBase64 = await fileToBase64Payload(file);
-      if (!avatarBase64) {
-        throw new Error(tRef.current("groupAdminAvatarEmptyError"));
-      }
-      const res = await bridge.groupChangeAvatar(groupId, avatarBase64);
-      if (!res.ok) {
-        throw new Error(res.message?.trim() || tRef.current("groupAdminSettingsSaveError"));
-      }
-      setDetailsRefreshTick((n) => n + 1);
-      scheduleRefreshLocalThreads(true);
-      showSocialNotice(tRef.current("groupAvatarUpdatedSuccess"), "success");
-    },
-    [scheduleRefreshLocalThreads, showSocialNotice],
-  );
-
-  const handleUpdateGroupSettings = useCallback(
-    async (groupId: string, next: GroupAdminSettings) => {
-      const res = await bridge.groupUpdateSettings(groupId, next);
-      if (!res.ok) {
-        throw new Error(res.message?.trim() || tRef.current("groupAdminSettingsSaveError"));
-      }
-      setThreadDetails((prev) =>
-        prev && prev.thread_id === groupId ? { ...prev, settings: { ...next } } : prev,
-      );
-    },
-    [],
-  );
-
-  const handleLoadPendingMembers = useCallback(
-    (groupId: string) => bridge.groupListPendingMembers(groupId),
-    [],
-  );
-
-  const handleReviewPendingMembers = useCallback(
-    async (groupId: string, memberIds: string[], approve: boolean) => {
-      const res = await bridge.groupReviewPendingMembers(groupId, memberIds, approve);
-      const anyApproved =
-        approve && res.items.some((item) => Boolean(item.ok) || item.status === 0);
-      if (anyApproved) {
-        setGroupMembersCache((prev) => {
-          if (!(groupId in prev)) return prev;
-          const next = { ...prev };
-          delete next[groupId];
-          return next;
-        });
-        setDetailsRefreshTick((n) => n + 1);
-      }
-      return res;
-    },
-    [],
-  );
-
-  const handleGetGroupLinkDetail = useCallback(
-    (groupId: string) => bridge.groupGetLinkDetail(groupId),
-    [],
-  );
-
-  const handleEnableGroupLink = useCallback(
-    (groupId: string) => bridge.groupEnableLink(groupId),
-    [],
-  );
-
-  const handleDisableGroupLink = useCallback(async (groupId: string) => {
-    const res = await bridge.groupDisableLink(groupId);
-    if (!res.ok) {
-      throw new Error(res.message?.trim() || tRef.current("groupAdminLinkLoadError"));
-    }
-  }, []);
-
-  const handleTransferGroupOwner = useCallback(
-    async (groupId: string, newOwnerId: string) => {
-      const res = await bridge.groupChangeOwner(groupId, newOwnerId);
-      if (res && res.ok === false) {
-        throw new Error(res.message?.trim() || "Không thể chuyển quyền trưởng nhóm");
-      }
-      setThreadDetails((prev) => {
-        if (!prev || prev.thread_id !== groupId) return prev;
-        return {
-          ...prev,
-          creator_id: newOwnerId,
-          admin_ids: (prev.admin_ids ?? []).filter((id) => id !== newOwnerId),
-        };
-      });
-      setDetailsRefreshTick((n) => n + 1);
-      showSocialNotice(
-        lang === "en"
-          ? "Transferred group ownership."
-          : lang === "ko"
-            ? "그룹장 권한을 양도했습니다."
-            : "Đã chuyển quyền trưởng nhóm.",
-        "success",
-      );
-    },
-    [lang, showSocialNotice],
-  );
-
-  const handleDisperseGroup = useCallback(
-    async (groupId: string) => {
-      const targetTitle =
-        threadsRef.current.find((item) => item.id === groupId)?.title || groupId;
-      markRecentlyLeftGroup(groupId);
-      try {
-        const res = await bridge.groupDisperse(groupId);
-        if (res && res.ok === false) {
-          unmarkRecentlyLeftGroup(groupId);
-          throw new Error(res.message?.trim() || "Không thể giải tán nhóm");
-        }
-        removeGroupThreadLocally(groupId);
-        showSocialNotice(
-          lang === "en"
-            ? `Dispersed group "${targetTitle}".`
-            : lang === "ko"
-              ? `"${targetTitle}" 그룹을 해산했습니다.`
-              : `Đã giải tán nhóm "${targetTitle}".`,
-          "success",
-        );
-      } catch (err) {
-        unmarkRecentlyLeftGroup(groupId);
-        throw err;
-      }
-    },
-    [lang, markRecentlyLeftGroup, unmarkRecentlyLeftGroup, removeGroupThreadLocally, showSocialNotice],
-  );
-
-  const handleLoadGroupBlockedMembers = useCallback(
-    (groupId: string, page?: number) => bridge.groupBlockedMembersList(groupId, page),
-    [],
-  );
-
-  const handleUnblockGroupMember = useCallback(async (groupId: string, memberIds: string[]) => {
-    const res = await bridge.groupBlockedMembersRemove(groupId, memberIds);
-    if (res && res.ok === false) {
-      throw new Error(res.message?.trim() || "Không thể bỏ chặn thành viên");
-    }
-  }, []);
-
-  const handleReminderRsvp = useCallback(
-    async (msg: MessageDto, eventId: string, accept: boolean) => {
-      const rsvpList = await bridge.boardReminderRsvp(msg.thread_id, eventId, accept);
-      setBoardRefreshTick((n) => n + 1);
-      return rsvpList;
-    },
-    [],
-  );
-
-  handleCaptureScreenRef.current = (opts) => {
-    void handleCaptureScreenRegion(opts);
-  };
-
-  useEffect(() => {
-    if (!isTauri()) return;
-    const syncActiveCaptureChat = () => {
-      if (!document.hasFocus()) return;
-      const canSend =
-        authed &&
-        !effectiveLocked &&
-        Boolean(selectedId) &&
-        chatPaneVisible &&
-        !aiChatOpen &&
-        !contactsOpen &&
-        !activeWebApp &&
-        !webAppHubOpen;
-      void bridge
-        .captureSetActiveChat({
-          threadId: canSend ? selectedId : null,
-          threadTitle: canSend ? (activeThread?.title ?? "") : "",
-          theme,
-          rootMsgId: canSend ? activeThreadRootId : null,
-          accountUid: authed && !effectiveLocked ? myProfile?.uid ?? null : null,
-        })
-        .catch(() => undefined);
-    };
-    syncActiveCaptureChat();
-    window.addEventListener("focus", syncActiveCaptureChat);
-    return () => {
-      window.removeEventListener("focus", syncActiveCaptureChat);
-    };
-  }, [
-    myProfile?.uid,
-    activeThreadRootId,
-    authed,
-    effectiveLocked,
-    selectedId,
-    activeThread?.title,
-    chatPaneVisible,
-    aiChatOpen,
-    contactsOpen,
-    activeWebApp,
-    webAppHubOpen,
-    theme,
-  ]);
-
-  useEffect(() => {
-    if (!isTauri()) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    void bridge
-      .onCaptureOverlayResult(signal, (ev) => {
-        if (ev.action === "cancel") return;
-        if (ev.action === "copy") {
-          showSocialNotice(tRef.current("screenshotCopiedNotice"), "info");
-          return;
-        }
-        if (ev.action === "save") {
-          showSocialNotice(tRef.current("screenshotSavedNotice"), "success");
-          return;
-        }
-        if (ev.action === "pin") {
-          showSocialNotice(tRef.current("capturePinnedNotice"), "info");
-          return;
-        }
-
-        const isCurrentCapture = () =>
-          !signal.aborted &&
-          authedRef.current &&
-          !effectiveLockedRef.current &&
-          Boolean(ev.account_uid) &&
-          ev.account_uid === myProfileRef.current?.uid;
-        if (!isCurrentCapture()) return;
-
-        if (ev.action === "forward" && ev.file_path) {
-          const filePath = ev.file_path;
-          void buildTezaLocalAttachmentUrl(filePath)
-            .catch(() => null)
-            .then((previewUrl) => {
-              if (!isCurrentCapture()) return;
-              const attachment: PendingAttachment = {
-                id: `capture-${ev.session_id}`,
-                kind: "path",
-                captureAccountEpoch: ev.account_epoch,
-                path: filePath,
-                fileName: ev.file_name || buildScreenshotFileName(new Date(), "jpg"),
-                sizeBytes: ev.size_bytes ?? 0,
-                isImage: true,
-                previewUrl,
-                skipNormalize: true,
-              };
-              setForwardMessages([]);
-              setForwardCaptureAttachment({
-                attachment,
-                width: ev.width,
-                height: ev.height,
-              });
-            });
-          return;
-        }
-
-        const targetTid = ev.target_thread_id;
-        if (!targetTid) return;
-
-        if (ev.action === "ocr_insert") {
-          const text = (ev.ocr_text ?? "").trim();
-          if (!text) return;
-          const draftKey = ev.root_msg_id ? `${targetTid}:thread:${ev.root_msg_id}` : targetTid;
-          const cur = draftsSnapshotRef.current[draftKey] ?? "";
-          setDraftForThread(draftKey, mergeComposerInsertText(cur, text, "append"));
-          setReplyFocusSeq((n) => n + 1);
-          showSocialNotice(tRef.current("miniAppComposerInsertedToast"), "info");
-          return;
-        }
-
-        if ((ev.action === "attach" || ev.action === "send") && ev.file_path) {
-          const filePath = ev.file_path;
-          void buildTezaLocalAttachmentUrl(filePath)
-            .catch(() => null)
-            .then(async (previewUrl) => {
-              if (!isCurrentCapture()) return;
-              const attachment: PendingAttachment = {
-                id: `capture-${ev.session_id}`,
-                kind: "path",
-                captureAccountEpoch: ev.account_epoch,
-                path: filePath,
-                fileName: ev.file_name || buildScreenshotFileName(new Date(), "jpg"),
-                sizeBytes: ev.size_bytes ?? 0,
-                isImage: true,
-                previewUrl,
-                skipNormalize: true,
-              };
-              if (ev.action === "attach") {
-                if (selectedIdRef.current !== targetTid || activeThreadRootIdRef.current !== ev.root_msg_id) return;
-                addPendingAttachments([attachment]);
-                setReplyFocusSeq((n) => n + 1);
-                return;
-              }
-              await handleSendAttachmentRef.current(attachment, ev.caption ?? "", {
-                threadId: targetTid,
-                rootMsgId: ev.root_msg_id ?? undefined,
-              });
-            });
-        }
-      })
-      .catch(() => undefined);
-    return () => controller.abort();
-  }, [addPendingAttachments, setDraftForThread, showSocialNotice]);
-
-  useEffect(() => {
-    if (!isTauri()) return;
-    let disposed = false;
-    let unlistenFn: (() => void) | null = null;
-    void bridge
-      .captureGetHotkeys()
-      .then((st) => {
-        if (!disposed) {
-          setCaptureHotkeys(st);
-        }
-      })
-      .catch(() => undefined);
-    void bridge
-      .onCaptureHotkeysUpdated((st) => {
-        if (!disposed) {
-          setCaptureHotkeys(st);
-        }
-      })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenFn = fn;
-        }
-      });
-    return () => {
-      disposed = true;
-      unlistenFn?.();
-    };
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      for (const url of collectRevocableAttachmentUrls(pendingAttachmentsRef.current)) {
-        URL.revokeObjectURL(url);
-      }
-      if (screenshotEditorRef.current?.revokeUrl) {
-        URL.revokeObjectURL(screenshotEditorRef.current.revokeUrl);
-      }
-      for (const entry of collectAllOutboxEntries(outboxByThreadRef.current)) {
-        if (isRevocableBlobUrl(entry.attachment?.ownedPreviewUrl)) {
-          URL.revokeObjectURL(entry.attachment.ownedPreviewUrl);
-        }
-      }
-      clearReconciledOutboxTracking();
-      outboxByThreadRef.current = {};
-    };
-  }, []);
-
-  const handleSendThreadAttachment = useCallback(
-    async (
-      att: PendingAttachment,
-      caption: string,
-      rootMsgId: string,
-      album?: PhotoAlbumBundle | null,
-    ): Promise<boolean> => {
-      if (composerTargetRef.current !== composerTarget || !matchesDraftReply(
-        composerTarget, rootMsgId, replyGraphRef.current?.repliesByRoot,
-      )) return false;
-      const sent = await handleSendAttachment(att, caption, { threadId: composerTarget.threadId, rootMsgId, album });
-      return Boolean(sent);
-    },
-    [handleSendAttachment, composerTarget],
-  );
-
-  const buzzSession = buzzSendingThreadRef.current;
-  const buzzAvailable = Boolean(composerTarget.accountUid) && chatStageVisible &&
-    !selectMode && !hasBlockingOverlay && !isGroupSendLocked &&
-    !composerTarget.rootMsgId &&
-    activeThread?.kind !== "cloud" && activeThread?.id === composerTarget.threadId &&
-    (!popoutThreadId || popoutThreadId === composerTarget.threadId);
-  const buzzTarget = useMemo(() => buzzAvailable ? { ...composerTarget } : null,
-    [buzzAvailable, composerTarget, buzzSession]);
-  useLayoutEffect(() => {
-    buzzTargetRef.current = buzzTarget;
-    return () => { buzzTargetRef.current = null; };
-  }, [buzzTarget]);
-
-  const handleSendBuzz = useCallback(async () => {
-    if (!buzzTarget || buzzSession !== buzzSendingThreadRef.current) return;
-    const targetTid = buzzTarget.threadId;
-    if (buzzSession.has(targetTid) || activeBuzzUntilRef.current > Date.now()) return;
-    const current = () => authedRef.current && !effectiveLockedRef.current && !groupSendLockedRef.current &&
-      !hasBlockingOverlayRef.current && chatStageVisibleRef.current && selectedIdRef.current === targetTid &&
-      composerTargetRef.current === composerTarget && document.visibilityState === "visible" && document.hasFocus()
-        ? buzzTargetRef.current : null;
-    if (current() !== buzzTarget) return;
-    buzzSession.add(targetTid);
-    const now = Date.now();
-    const optimisticUntil = now + BUZZ_COOLDOWN_MS;
-    setBuzzCooldownUntil((prev) => ({ ...prev, [targetTid]: optimisticUntil }));
-    setBuzzNow(now);
-    let sent = false;
-    try {
-      const msg = await sendConfirmedBuzz(buzzTarget, current, bridge.appGetPasscodeLocked, bridge.sendText);
-      sent = Boolean(msg);
-      if (!msg || buzzSession !== buzzSendingThreadRef.current || !authedRef.current ||
-          composerTargetRef.current.accountUid !== buzzTarget.accountUid) return;
-      const sentAt = Date.now();
-      setBuzzCooldownUntil((prev) => ({ ...prev, [targetTid]: sentAt + BUZZ_COOLDOWN_MS }));
-      setBuzzNow(sentAt);
-      setThreads((prev) => bumpThreadList(prev, msg, false));
-      if (selectedIdRef.current === targetTid) {
-        setMessages((prev) => upsertMsg(prev, msg));
-        setTimeout(() => {
-          if (current() === buzzTarget) bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-        }, 40);
-      }
-    } catch (err) {
-      if (current() === buzzTarget) showError(err);
-    } finally {
-      buzzSession.delete(targetTid);
-      if (!sent && buzzSession === buzzSendingThreadRef.current) {
-        setBuzzCooldownUntil((prev) => {
-          if (prev[targetTid] !== optimisticUntil) return prev;
-          const next = { ...prev };
-          delete next[targetTid];
-          return next;
-        });
-      }
-    }
-  }, [buzzTarget, buzzSession, composerTarget, showError]);
-
-  const webAppStageFallback = (
-    <div
-      className="relative z-10 flex min-w-0 flex-1 items-center justify-center"
-      style={{ background: "var(--bg-stage)", color: "var(--text-secondary)" }}
-    >
-      <RefreshCw className="h-5 w-5 animate-spin opacity-60" />
-    </div>
-  );
-
-  const passcodeActiveCallBanner = useMemo<PasscodeActiveCallBanner | null>(() => {
-    const active = callState.active;
-    if (!effectiveLocked || !active || callState.phase === "idle") return null;
-    return {
-      peerName: active.partner_name || active.partner_id,
-      isVideo: active.call_type === "DirectVideo",
-      muted: active.mic_muted,
-      onToggleMute: () => void handleToggleCallMute(!active.mic_muted),
-      onHangup: () => void handleHangupCall(),
-    };
-  }, [effectiveLocked, callState.active, callState.phase, handleToggleCallMute, handleHangupCall]);
-
-  const aiBackgroundBanner = useMemo(() => {
-    if (aiChatOpen || isLocked) return null;
-    if (pendingAiApprovals.length > 0) {
-      const req = pendingAiApprovals[0];
-      const busy = quickApprovalBusyId === req.approval_id;
-      const isHighRisk =
-        req.risk === "high" ||
-        req.tool_name === "win_run_powershell" ||
-        req.tool_name === "win_write_file";
-      const createdMs = req.created_ts > 1e12 ? req.created_ts : req.created_ts * 1000;
-      const remSec =
-        req.created_ts > 0 && req.timeout_secs > 0
-          ? Math.max(0, Math.ceil((createdMs + req.timeout_secs * 1000 - quickApprovalNow) / 1000))
-          : null;
-      return (
-        <div
-          className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs"
-          style={{
-            background: isHighRisk ? "var(--danger-bg)" : "rgba(245, 158, 11, 0.14)",
-            borderBottom: isHighRisk
-              ? "1px solid rgba(239, 68, 68, 0.42)"
-              : "1px solid rgba(245, 158, 11, 0.35)",
-            color: "var(--text-primary)",
-          }}
-        >
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <Shield
-              className="h-4 w-4 shrink-0"
-              style={{ color: isHighRisk ? "var(--danger-text)" : "var(--status-warn-text)" }}
-            />
-            <div className="min-w-0 flex-1">
-              <span
-                className="font-semibold"
-                style={{ color: isHighRisk ? "var(--danger-text)" : undefined }}
-              >
-                {isHighRisk ? t("aiBgHighRiskNotice") : t("aiBgApprovalBannerPrefix")}
-                {pendingAiApprovals.length > 1 ? ` (+${pendingAiApprovals.length - 1})` : ""}:{" "}
-              </span>
-              <span className="truncate font-medium">{req.title || req.tool_name}</span>
-              {req.summary && <span className="ml-1.5 opacity-80">— {req.summary}</span>}
-              {remSec !== null && (
-                <span className="ml-1.5 font-mono text-[11px] opacity-75">({remSec}s)</span>
-              )}
-            </div>
-          </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            {!isHighRisk && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  if (busy) return;
-                  setQuickApprovalBusyId(req.approval_id);
-                  void handleResolveAiApproval(req.approval_id, "allow_once").finally(() => {
-                    setQuickApprovalBusyId((cur) => (cur === req.approval_id ? null : cur));
-                  });
-                }}
-                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11.5px] font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-55"
-              >
-                {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
-                <span>{t("aiApprovalAllowOnce")}</span>
-              </button>
-            )}
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                if (busy) return;
-                setQuickApprovalBusyId(req.approval_id);
-                void handleResolveAiApproval(req.approval_id, "deny").finally(() => {
-                  setQuickApprovalBusyId((cur) => (cur === req.approval_id ? null : cur));
-                });
-              }}
-              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-90 disabled:opacity-55"
-              style={{
-                background: "var(--danger-bg)",
-                color: "var(--danger-text)",
-                border: "1px solid rgba(239, 68, 68, 0.35)",
-              }}
-            >
-              <X className="h-3 w-3" />
-              <span>{t("aiApprovalDeny")}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleOpenAiChat(req.session_id)}
-              className={
-                isHighRisk
-                  ? "tf-btn rounded-lg px-2.5 py-1 text-[11.5px] font-semibold"
-                  : "hover-menu rounded-lg px-2 py-1 text-[11.5px] font-medium"
-              }
-              style={
-                isHighRisk
-                  ? undefined
-                  : {
-                      background: "var(--bg-surface)",
-                      border: "1px solid var(--border-subtle)",
-                      color: "var(--accent)",
-                    }
-              }
-            >
-              {isHighRisk ? t("aiBgInspectAndApproveBtn") : t("aiBgOpenAiBtn")}
-            </button>
-          </div>
-        </div>
-      );
-    }
-    if (aiBackgroundNotice) {
-      return (
-        <div
-          className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs"
-          style={{
-            background:
-              aiBackgroundNotice.tone === "done"
-                ? "rgba(16, 185, 129, 0.12)"
-                : "var(--danger-bg)",
-            borderBottom:
-              aiBackgroundNotice.tone === "done"
-                ? "1px solid rgba(16, 185, 129, 0.32)"
-                : "1px solid rgba(239, 68, 68, 0.32)",
-            color: "var(--text-primary)",
-          }}
-        >
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            {aiBackgroundNotice.tone === "done" ? (
-              <Sparkles className="h-4 w-4 shrink-0" style={{ color: "var(--status-success-text)" }} />
-            ) : (
-              <AlertCircle className="h-4 w-4 shrink-0" style={{ color: "var(--danger-text)" }} />
-            )}
-            <div className="min-w-0 flex-1 truncate">
-              <span className="font-semibold">
-                {aiBackgroundNotice.tone === "done"
-                  ? t("aiBgCompletedTitle")
-                  : t("aiBgErrorTitle")}
-              </span>
-              {aiBackgroundNotice.preview && (
-                <span className="ml-1.5 opacity-80">· {aiBackgroundNotice.preview}</span>
-              )}
-            </div>
-          </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => handleOpenAiChat(aiBackgroundNotice.sessionId)}
-              className="tf-btn rounded-lg px-2.5 py-1 text-[11.5px] font-semibold"
-            >
-              {t("aiBgViewNowBtn")}
-            </button>
-            <button
-              type="button"
-              onClick={() => setAiBackgroundNotice(null)}
-              className="hover-menu rounded-lg p-1"
-              style={{ color: "var(--text-secondary)" }}
-              title={t("close")}
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
-      );
-    }
-    return null;
-  }, [
-    aiChatOpen,
-    isLocked,
-    pendingAiApprovals,
-    quickApprovalBusyId,
-    quickApprovalNow,
-    handleResolveAiApproval,
-    handleOpenAiChat,
-    aiBackgroundNotice,
-    t,
-  ]);
-
-  const webAppInlineTopActive = Boolean(activeWebApp && !webappSuspended);
-  webAppInlineTopActiveRef.current = webAppInlineTopActive;
-
-  const threadSidebarVisibleForCall = Boolean(
-    !isPopoutMode &&
-      !activeWebApp &&
-      !miniAppFullVisible &&
-      !webAppHubOpen &&
-      !contactsOpen &&
-      (layout.mode !== "single" || mobilePane !== "chat"),
-  );
-
-  const hasNonIncomingActiveCall = Boolean(
-    authed &&
-      !isLocked &&
-      callState.active &&
-      callState.phase !== "idle" &&
-      callState.phase !== "incoming_ringing",
-  );
-
-  const isVideoOverlayCurrentlyVisible = Boolean(
-    showVideoOverlay && videoOverlayMode !== "minimized",
-  );
-
-  const activeCallThread = useMemo(() => {
-    const partnerId = callState.active?.partner_id;
-    if (!partnerId) return null;
-    return threads.find((th) => th.id === partnerId) ?? null;
-  }, [callState.active?.partner_id, threads]);
-
-  const sidebarPinnedCallCard = useMemo(() => {
-    if (!threadSidebarVisibleForCall || !callState.active) return null;
-    const sidebarVariant = layout.mode === "compact" ? "sidebar-compact" : "sidebar";
-    const resolvedDisplayTitle = activeCallThread
-      ? formatDisplayNameWithOriginal(
-          activeCallThread.title,
-          activeCallThread.alias,
-          activeCallThread.original_name,
-        ).primary || activeCallThread.title
-      : undefined;
-    const resolvedAvatarUrl = activeCallThread?.avatar || undefined;
-    const isSelectedThread = Boolean(
-      !aiChatOpen &&
-        !contactsOpen &&
-        selectedId === callState.active.partner_id,
-    );
-    const unreadCount = activeCallThread?.is_hidden
-      ? 0
-      : (activeCallThread?.unread_count ?? 0);
-    const threadMuted = activeCallThread
-      ? isThreadCurrentlyMuted(activeCallThread, muteTickNow)
-      : false;
-    const handleCardContextMenu =
-      activeCallThread && !activeCallThread.is_hidden
-        ? (e: React.MouseEvent) => {
-            e.preventDefault();
-            e.stopPropagation();
-            setFolderMenu(null);
-            setThreadMenu({ thread: activeCallThread, x: e.clientX, y: e.clientY });
-          }
-        : undefined;
-    if (incomingCallBarVisible) {
-      return (
-        <Suspense fallback={null}>
-          <IncomingCallModal
-            mode="minimized"
-            variant={sidebarVariant}
-            active={callState.active}
-            devices={callDevices}
-            devicesLoading={callDevicesLoading}
-            busy={callActionBusy}
-            ringMuted
-            displayTitle={resolvedDisplayTitle}
-            avatarUrl={resolvedAvatarUrl}
-            isSelectedThread={isSelectedThread}
-            unreadCount={unreadCount}
-            threadMuted={threadMuted}
-            onContextMenu={handleCardContextMenu}
-            onAnswer={(cid) => void handleAnswerCall(cid)}
-            onDecline={(cid) => void handleDeclineCall(cid)}
-            onMinimize={handleMinimizeIncomingCall}
-            onExpand={handleExpandIncomingCall}
-            onHideBar={handleHideIncomingCallBar}
-            onMuteRingtone={handleMuteIncomingRingtone}
-            onSelectThread={(partnerId) => openThreadById(partnerId)}
-            onRefreshDevices={refreshCallDevices}
-            onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
-          />
-        </Suspense>
-      );
-    }
-    if (hasNonIncomingActiveCall) {
-      return (
-        <Suspense fallback={null}>
-          <ActiveCallBar
-            variant={sidebarVariant}
-            videoOverlayVisible={isVideoOverlayCurrentlyVisible}
-            active={callState.active}
-            telemetry={callTelemetry}
-            devices={callDevices}
-            devicesLoading={callDevicesLoading}
-            cameraDevices={cameraDevices}
-            selectedCameraId={selectedCameraId}
-            busy={callActionBusy}
-            muteBusy={callMuteBusy}
-            cameraBusy={callCameraBusy}
-            hangupBusy={callHangupBusy}
-            recordingActive={callRecordingActive}
-            recordingBusy={callRecordingBusy}
-            onToggleRecording={() => void handleToggleCallRecording()}
-            captionsActive={callCaptionState.active}
-            captionsBusy={callCaptionBusy}
-            onToggleCaptions={() => void handleToggleCallCaptions()}
-            localCameraStatus={localCameraStatus}
-            displayTitle={resolvedDisplayTitle}
-            avatarUrl={resolvedAvatarUrl}
-            isSelectedThread={isSelectedThread}
-            unreadCount={unreadCount}
-            threadMuted={threadMuted}
-            onContextMenu={handleCardContextMenu}
-            onToggleMute={(nextMuted) => void handleToggleCallMute(nextMuted)}
-            onToggleCamera={(nextEnabled) => void handleToggleCallCamera(nextEnabled)}
-            onExpandVideo={handleExpandVideoFromCard}
-            onCollapseVideo={() => setVideoOverlayMode("minimized")}
-            onReconnectAudio={() => void handleReconnectCallAudio()}
-            onHangup={() => void handleHangupCall()}
-            onSelectThread={(partnerId) => openThreadById(partnerId)}
-            onRefreshDevices={refreshCallDevices}
-            onRefreshCameras={refreshCameraDevices}
-            onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
-            onSelectCamera={handleSelectCameraDevice}
-            onDevicesPopoverChange={setActiveCallDevicesOpen}
-          />
-        </Suspense>
-      );
-    }
-    return null;
-  }, [
-    threadSidebarVisibleForCall,
-    layout.mode,
-    callState.active,
-    activeCallThread,
-    aiChatOpen,
-    contactsOpen,
-    selectedId,
-    muteTickNow,
-    incomingCallBarVisible,
-    hasNonIncomingActiveCall,
-    isVideoOverlayCurrentlyVisible,
-    callTelemetry,
-    callDevices,
-    callDevicesLoading,
-    cameraDevices,
-    selectedCameraId,
-    callActionBusy,
-    callMuteBusy,
-    callCameraBusy,
-    callHangupBusy,
-    callRecordingActive,
-    callRecordingBusy,
-    handleToggleCallRecording,
-    callCaptionState.active,
-    callCaptionBusy,
-    handleToggleCallCaptions,
-    localCameraStatus,
-    handleAnswerCall,
-    handleDeclineCall,
-    handleMinimizeIncomingCall,
-    handleExpandIncomingCall,
-    handleHideIncomingCallBar,
-    handleMuteIncomingRingtone,
-    handleToggleCallMute,
-    handleToggleCallCamera,
-    handleExpandVideoFromCard,
-    handleReconnectCallAudio,
-    handleHangupCall,
-    openThreadById,
-    refreshCallDevices,
-    refreshCameraDevices,
-    handleSelectCallDevices,
-    handleSelectCameraDevice,
-  ]);
-
-  const fallbackInlineCallBar = useMemo(() => {
-    if (threadSidebarVisibleForCall || webAppInlineTopActive || !callState.active) return null;
-    if (incomingCallBarVisible) {
-      return (
-        <Suspense fallback={null}>
-          <IncomingCallModal
-            inline
-            variant="inline"
-            mode="minimized"
-            active={callState.active}
-            devices={callDevices}
-            devicesLoading={callDevicesLoading}
-            busy={callActionBusy}
-            ringMuted
-            onAnswer={(cid) => void handleAnswerCall(cid)}
-            onDecline={(cid) => void handleDeclineCall(cid)}
-            onMinimize={handleMinimizeIncomingCall}
-            onExpand={handleExpandIncomingCall}
-            onHideBar={handleHideIncomingCallBar}
-            onMuteRingtone={handleMuteIncomingRingtone}
-            onSelectThread={(partnerId) => openThreadById(partnerId)}
-            onRefreshDevices={refreshCallDevices}
-            onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
-          />
-        </Suspense>
-      );
-    }
-    if (hasNonIncomingActiveCall && !isVideoOverlayCurrentlyVisible) {
-      return (
-        <Suspense fallback={null}>
-          <ActiveCallBar
-            inline
-            variant="inline"
-            videoOverlayVisible={isVideoOverlayCurrentlyVisible}
-            active={callState.active}
-            telemetry={callTelemetry}
-            devices={callDevices}
-            devicesLoading={callDevicesLoading}
-            cameraDevices={cameraDevices}
-            selectedCameraId={selectedCameraId}
-            busy={callActionBusy}
-            muteBusy={callMuteBusy}
-            cameraBusy={callCameraBusy}
-            hangupBusy={callHangupBusy}
-            recordingActive={callRecordingActive}
-            recordingBusy={callRecordingBusy}
-            onToggleRecording={() => void handleToggleCallRecording()}
-            captionsActive={callCaptionState.active}
-            captionsBusy={callCaptionBusy}
-            onToggleCaptions={() => void handleToggleCallCaptions()}
-            localCameraStatus={localCameraStatus}
-            onToggleMute={(nextMuted) => void handleToggleCallMute(nextMuted)}
-            onToggleCamera={(nextEnabled) => void handleToggleCallCamera(nextEnabled)}
-            onExpandVideo={handleExpandVideoFromCard}
-            onCollapseVideo={() => setVideoOverlayMode("minimized")}
-            onReconnectAudio={() => void handleReconnectCallAudio()}
-            onHangup={() => void handleHangupCall()}
-            onSelectThread={(partnerId) => openThreadById(partnerId)}
-            onRefreshDevices={refreshCallDevices}
-            onRefreshCameras={refreshCameraDevices}
-            onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
-            onSelectCamera={handleSelectCameraDevice}
-            onDevicesPopoverChange={setActiveCallDevicesOpen}
-          />
-        </Suspense>
-      );
-    }
-    return null;
-  }, [
-    threadSidebarVisibleForCall,
-    webAppInlineTopActive,
-    callState.active,
-    incomingCallBarVisible,
-    hasNonIncomingActiveCall,
-    isVideoOverlayCurrentlyVisible,
-    callTelemetry,
-    callDevices,
-    callDevicesLoading,
-    cameraDevices,
-    selectedCameraId,
-    callActionBusy,
-    callMuteBusy,
-    callCameraBusy,
-    callHangupBusy,
-    callRecordingActive,
-    callRecordingBusy,
-    handleToggleCallRecording,
-    callCaptionState.active,
-    callCaptionBusy,
-    handleToggleCallCaptions,
-    localCameraStatus,
-    handleAnswerCall,
-    handleDeclineCall,
-    handleMinimizeIncomingCall,
-    handleExpandIncomingCall,
-    handleHideIncomingCallBar,
-    handleMuteIncomingRingtone,
-    handleToggleCallMute,
-    handleToggleCallCamera,
-    handleExpandVideoFromCard,
-    handleReconnectCallAudio,
-    handleHangupCall,
-    openThreadById,
-    refreshCallDevices,
-    refreshCameraDevices,
-    handleSelectCallDevices,
-    handleSelectCameraDevice,
-  ]);
-
-  const webAppTopSlot = useMemo(() => {
-    if (!webAppInlineTopActive) return null;
-    const showInlineCallBar = Boolean(
-      hasNonIncomingActiveCall && !isVideoOverlayCurrentlyVisible,
-    );
-    const showInlineIncomingBar = Boolean(incomingCallBarVisible && callState.active);
-    const hasInlineToast = Boolean(
-      aiBackgroundBanner ||
-        toastError ||
-        (callNotice && !isLocked) ||
-        (socialNotice && !isLocked) ||
-        (scheduleAlertNotice && !isLocked),
-    );
-    if (!showInlineCallBar && !showInlineIncomingBar && !hasInlineToast) return null;
-    return (
-      <div
-        className="flex shrink-0 flex-col gap-1.5 px-3 py-1.5"
-        style={{
-          background: "var(--bg-stage)",
-          borderBottom: "1px solid var(--border-subtle)",
-        }}
-      >
-        {aiBackgroundBanner && <div className="-mx-3 -mt-1.5">{aiBackgroundBanner}</div>}
-        {showInlineIncomingBar && callState.active && (
-          <Suspense fallback={null}>
-            <IncomingCallModal
-              inline
-              variant="inline"
-              mode="minimized"
-              active={callState.active}
-              devices={callDevices}
-              devicesLoading={callDevicesLoading}
-              busy={callActionBusy}
-              ringMuted
-              onAnswer={(cid) => void handleAnswerCall(cid)}
-              onDecline={(cid) => void handleDeclineCall(cid)}
-              onMinimize={handleMinimizeIncomingCall}
-              onExpand={handleExpandIncomingCall}
-              onHideBar={handleHideIncomingCallBar}
-              onMuteRingtone={handleMuteIncomingRingtone}
-              onSelectThread={(partnerId) => openThreadById(partnerId)}
-              onRefreshDevices={refreshCallDevices}
-              onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
-            />
-          </Suspense>
-        )}
-        {showInlineCallBar && callState.active && (
-          <Suspense fallback={null}>
-            <ActiveCallBar
-              inline
-              variant="inline"
-              active={callState.active}
-              telemetry={callTelemetry}
-              devices={callDevices}
-              devicesLoading={callDevicesLoading}
-              busy={callActionBusy}
-              muteBusy={callMuteBusy}
-              cameraBusy={callCameraBusy}
-              hangupBusy={callHangupBusy}
-              recordingActive={callRecordingActive}
-              recordingBusy={callRecordingBusy}
-              onToggleRecording={() => void handleToggleCallRecording()}
-              captionsActive={callCaptionState.active}
-              captionsBusy={callCaptionBusy}
-              onToggleCaptions={() => void handleToggleCallCaptions()}
-              localCameraStatus={localCameraStatus}
-              onToggleMute={(nextMuted) => void handleToggleCallMute(nextMuted)}
-              onToggleCamera={(nextEnabled) => void handleToggleCallCamera(nextEnabled)}
-              onExpandVideo={handleExpandVideoFromCard}
-              onReconnectAudio={() => void handleReconnectCallAudio()}
-              onHangup={() => void handleHangupCall()}
-              onSelectThread={(partnerId) => openThreadById(partnerId)}
-              onRefreshDevices={refreshCallDevices}
-              onSelectDevices={(inp, out) => void handleSelectCallDevices(inp, out)}
-              onDevicesPopoverChange={setActiveCallDevicesOpen}
-            />
-          </Suspense>
-        )}
-        {toastError && (
-          <div
-            role="alert"
-            onClick={dismissToastError}
-            title={t("notifyCloseTitle")}
-            className="flex cursor-pointer items-center gap-2 rounded-xl bg-rose-600/95 px-3 py-1.5 text-xs text-white shadow transition hover:bg-rose-600"
-          >
-            <span className="min-w-0 flex-1 break-words">{toastError}</span>
-            <X className="h-3.5 w-3.5 shrink-0 opacity-85" />
-          </div>
-        )}
-        {callNotice && !isLocked && (
-          <button
-            type="button"
-            onClick={dismissCallNotice}
-            title={t("notifyCloseTitle")}
-            className="flex w-full items-center gap-2 rounded-xl px-3 py-1.5 text-left text-xs font-medium shadow transition hover:opacity-90"
-            style={{
-              background:
-                callNotice.tone === "error"
-                  ? "var(--danger-bg)"
-                  : callNotice.tone === "warn"
-                    ? "rgba(245, 158, 11, 0.16)"
-                    : "var(--bg-panel-solid)",
-              border:
-                callNotice.tone === "warn"
-                  ? "1px solid rgba(245, 158, 11, 0.45)"
-                  : "1px solid var(--border-subtle)",
-              color:
-                callNotice.tone === "error"
-                  ? "var(--danger-text)"
-                  : callNotice.tone === "warn"
-                    ? "var(--status-warn-text)"
-                    : "var(--text-primary)",
-            }}
-          >
-            {callState.active?.call_type === "DirectVideo" ? (
-              <Video className="h-3.5 w-3.5 shrink-0" />
-            ) : (
-              <Phone className="h-3.5 w-3.5 shrink-0" />
-            )}
-            <span className="min-w-0 flex-1 truncate">{callNotice.text}</span>
-            <X className="h-3.5 w-3.5 shrink-0 opacity-70" />
-          </button>
-        )}
-        {socialNotice && !isLocked && (
-          <button
-            type="button"
-            onClick={dismissSocialNotice}
-            title={t("notifyCloseTitle")}
-            className="flex w-full items-center gap-2 rounded-xl px-3 py-1.5 text-left text-xs font-medium shadow transition hover:opacity-90"
-            style={{
-              background:
-                socialNotice.tone === "error" ? "var(--danger-bg)" : "var(--bg-panel-solid)",
-              border:
-                socialNotice.tone === "error"
-                  ? "1px solid rgba(244, 63, 94, 0.45)"
-                  : socialNotice.tone === "warn"
-                    ? "1px solid rgba(245, 158, 11, 0.5)"
-                    : socialNotice.tone === "success"
-                      ? "1px solid rgba(16, 185, 129, 0.5)"
-                      : "1px solid var(--border-subtle)",
-              color: socialNotice.tone === "error" ? "var(--danger-text)" : "var(--text-primary)",
-            }}
-          >
-            <UserCheck className="h-3.5 w-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">{socialNotice.text}</span>
-            <X className="h-3.5 w-3.5 shrink-0 opacity-70" />
-          </button>
-        )}
-        {scheduleAlertNotice && !isLocked && (
-          <div
-            role="alert"
-            className="flex items-center gap-2 rounded-xl px-3 py-1.5 text-xs font-medium shadow"
-            style={{
-              background:
-                scheduleAlertNotice.tone === "error"
-                  ? "var(--danger-bg)"
-                  : "rgba(245, 158, 11, 0.16)",
-              border:
-                scheduleAlertNotice.tone === "error"
-                  ? "1px solid rgba(244, 63, 94, 0.45)"
-                  : "1px solid rgba(245, 158, 11, 0.45)",
-              color:
-                scheduleAlertNotice.tone === "error"
-                  ? "var(--danger-text)"
-                  : "var(--status-warn-text)",
-            }}
-          >
-            <Clock className="h-3.5 w-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">{scheduleAlertNotice.text}</span>
-            <button
-              type="button"
-              onClick={() => {
-                dismissScheduleAlert();
-                setScheduledInitialThreadId(null);
-                setScheduledModalOpen(true);
-              }}
-              className="shrink-0 rounded-lg px-2 py-0.5 text-[11px] font-semibold underline-offset-2 hover:underline"
-              style={{ background: "rgba(0,0,0,0.18)" }}
-            >
-              {t("schedReviewAttentionBtn")}
-            </button>
-            <button
-              type="button"
-              onClick={dismissScheduleAlert}
-              className="shrink-0 rounded-md p-0.5 opacity-80 hover:opacity-100"
-              title={t("notifyCloseTitle")}
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
-      </div>
-    );
-  }, [
-    webAppInlineTopActive,
-    isLocked,
-    callState.active,
-    hasNonIncomingActiveCall,
-    isVideoOverlayCurrentlyVisible,
-    incomingCallBarVisible,
-    callTelemetry,
-    callDevices,
-    callDevicesLoading,
-    cameraDevices,
-    selectedCameraId,
-    callActionBusy,
-    callMuteBusy,
-    callCameraBusy,
-    callHangupBusy,
-    callRecordingActive,
-    callRecordingBusy,
-    handleToggleCallRecording,
-    callCaptionState.active,
-    callCaptionBusy,
-    handleToggleCallCaptions,
-    localCameraStatus,
-    handleAnswerCall,
-    handleDeclineCall,
-    handleMinimizeIncomingCall,
-    handleExpandIncomingCall,
-    handleHideIncomingCallBar,
-    handleMuteIncomingRingtone,
-    handleToggleCallMute,
-    handleToggleCallCamera,
-    handleExpandVideoFromCard,
-    handleReconnectCallAudio,
-    handleHangupCall,
-    openThreadById,
-    refreshCallDevices,
-    refreshCameraDevices,
-    handleSelectCallDevices,
-    handleSelectCameraDevice,
-    toastError,
-    dismissToastError,
-    callNotice,
-    dismissCallNotice,
-    socialNotice,
-    dismissSocialNotice,
-    scheduleAlertNotice,
-    dismissScheduleAlert,
-    aiBackgroundBanner,
-    t,
-  ]);
-
-  const renderTimelineEntry = useCallback(
-    (meta: TimelineEntryMeta) => {
-      if (!activeThread) return null;
-      const {
-        entry,
-        firstMsg,
-        lastMsg,
-        showDate,
-        showUnread,
-        groupedWithPrev,
-        groupedWithNext,
-        dayKeyStr,
-      } = meta;
-
-      const dateDividerEl = showDate ? (
-        <div
-          data-no-copy="true"
-          data-date-anchor={dayKeyStr}
-          data-date-ts={String(firstMsg.ts)}
-          className="my-2.5 flex select-none justify-center"
-        >
-          <button
-            type="button"
-            onClick={() => openDatePickerForTs(firstMsg.ts)}
-            title={t("jumpToDateTitle")}
-            className="rounded-full px-3 py-0.5 text-xs font-medium shadow-xs transition hover:opacity-85"
-            style={{ background: "var(--pill-bg)", color: "var(--pill-text)" }}
-          >
-            {formatDayLabel(firstMsg.ts, lang)}
-          </button>
-        </div>
-      ) : null;
-
-      const unreadDividerEl = showUnread ? (
-        <div
-          id="unread-divider"
-          data-no-copy="true"
-          className="my-3 flex select-none items-center gap-3 rounded-xl px-3 py-1.5"
-          style={{ background: "var(--unread-band-bg)" }}
-        >
-          <div
-            className="h-[2px] flex-1 rounded-full"
-            style={{
-              background: "linear-gradient(90deg, transparent, var(--unread-line))",
-            }}
-          />
-          <span
-            className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1 text-[12.5px] font-bold tracking-[0.01em] shadow-sm"
-            style={{
-              background: "var(--unread-pill-bg)",
-              color: "var(--unread-pill-text)",
-              border: "1px solid var(--unread-pill-border)",
-            }}
-          >
-            <span
-              aria-hidden="true"
-              className="h-2 w-2 shrink-0 rounded-full"
-              style={{ background: "currentColor" }}
-            />
-            <span>{t("unreadDivider", { count: unreadDividerCount })}</span>
-          </span>
-          {aiConfig?.enabled && !relayCfg?.enabled && (
-            <AiUnreadSummaryButton
-              threadId={activeThread.id}
-              onSummarize={(tid) => void handleSummarizeUnread(tid)}
-            />
-          )}
-          <div
-            className="h-[2px] flex-1 rounded-full"
-            style={{
-              background: "linear-gradient(90deg, var(--unread-line), transparent)",
-            }}
-          />
-        </div>
-      ) : null;
-
-      if (entry.kind === "album") {
-        const albumHighlight =
-          highlightedId && entry.messages.some((m) => m.msg_id === highlightedId)
-            ? highlightedId
-            : inChatActiveMatchId &&
-                entry.messages.some((m) => m.msg_id === inChatActiveMatchId)
-              ? inChatActiveMatchId
-              : null;
-        return (
-          <>
-            {dateDividerEl}
-            {unreadDividerEl}
-            <PhotoAlbumBubble
-              messages={entry.messages}
-              threadKind={activeThread.kind}
-              groupedWithPrev={groupedWithPrev}
-              groupedWithNext={groupedWithNext}
-              highlightedMsgId={albumHighlight}
-              isSeen={
-                lastMsg.is_outgoing &&
-                !lastMsg.is_recalled &&
-                !lastMsg.send_status &&
-                (activeThread.kind === "cloud" ||
-                  (activeThread.peer_read_ts ?? 0) >= lastMsg.ts)
-              }
-              senderAvatar={avatarByUserId.get(firstMsg.sender_id)}
-              currentUserId={myProfile?.uid}
-              peerId={activeThread.kind === "direct" ? activeThread.id : undefined}
-              peerTitle={
-                activeThread.kind === "direct"
-                  ? formatDisplayNameWithOriginal(
-                      activeThread.title,
-                      activeThread.alias,
-                      activeThread.original_name,
-                    ).primary || activeThread.title
-                  : undefined
-              }
-              peerAvatar={activeThread.kind === "direct" ? activeThread.avatar : undefined}
-              mentionMembers={messageMentionCandidates}
-              contactCardCandidates={contactCardCandidates}
-              aliasByUid={aliasByUid}
-              selectMode={selectMode}
-              selectedMsgIds={selectedMsgIds}
-              timeUndoMsgSecs={shareFileLimits.time_undomsg_secs}
-              onToggleSelect={handleToggleSelectMsg}
-              onStartSelect={handleStartSelect}
-              onTogglePin={canPinInActiveThread ? handleTogglePinMessage : undefined}
-              onReply={handleReplyMessage}
-              onReact={handleReactMessage}
-              onTapReaction={handleTapReaction}
-              onRemoveReactions={handleRemoveReactions}
-              onRecall={handleRecallMessage}
-              onDeleteLocal={handleDeleteLocalMessage}
-              onDeleteForEveryone={handleDeleteForEveryone}
-              canDeleteForEveryone={activeThread.kind === "group" && canManageActivePolls}
-              onOpenImage={openLightboxForUrl}
-              onOpenProfile={handleOpenProfileModal}
-              onForward={handleForwardSingle}
-              onCreateMeme={handleOpenMeme}
-              onSaveFile={handleSaveRemoteFile}
-              onCopyError={showError}
-            />
-          </>
-        );
-      }
-
-      const m = withPinActivityPreview(entry.msg, activeThread);
-      return (
-        <>
-          {dateDividerEl}
-          {unreadDividerEl}
-          <MessageBubble
-            msg={m}
-            threadKind={activeThread.kind}
-            groupedWithPrev={groupedWithPrev}
-            groupedWithNext={groupedWithNext}
-            highlighted={highlightedId === m.msg_id || inChatActiveMatchId === m.msg_id}
-            isSeen={
-              m.is_outgoing &&
-              !m.is_recalled &&
-              !m.send_status &&
-              (activeThread.kind === "cloud" || (activeThread.peer_read_ts ?? 0) >= m.ts)
-            }
-            senderAvatar={avatarByUserId.get(m.sender_id)}
-            peerId={activeThread.kind === "direct" ? activeThread.id : undefined}
-            peerTitle={
-              activeThread.kind === "direct"
-                ? formatDisplayNameWithOriginal(
-                    activeThread.title,
-                    activeThread.alias,
-                    activeThread.original_name,
-                  ).primary || activeThread.title
-                : undefined
-            }
-            peerAvatar={activeThread.kind === "direct" ? activeThread.avatar : undefined}
-            translation={translationsByMsg[m.msg_id]}
-            replaceWithTranslation={Boolean(activeThreadLang)}
-            replyCount={replyGraph.repliesByRoot[m.msg_id]?.length ?? 0}
-            quotedMessage={m.quote?.msg_id ? replyGraph.byId.get(m.quote.msg_id) ?? null : null}
-            highlightQuery={inChatSearchOpen ? inChatSearchQuery : ""}
-            selectMode={selectMode}
-            selected={selectedMsgIds.has(m.msg_id)}
-            onToggleSelect={handleToggleSelectMsg}
-            onStartSelect={handleStartSelect}
-            onTogglePin={canPinInActiveThread ? handleTogglePinMessage : undefined}
-            onReply={handleReplyMessage}
-            onReact={handleReactMessage}
-            onTapReaction={handleTapReaction}
-            onRemoveReactions={handleRemoveReactions}
-            onRecall={handleRecallMessage}
-            onDeleteLocal={handleDeleteLocalMessage}
-            onDeleteForEveryone={handleDeleteForEveryone}
-            canDeleteForEveryone={activeThread.kind === "group" && canManageActivePolls}
-            timeUndoMsgSecs={shareFileLimits.time_undomsg_secs}
-            onJumpToMsg={handleJumpToMsgVoid}
-            onOpenImage={openLightboxForUrl}
-            onOpenVideoPip={handleOpenMediaVideoPip}
-            onOpenProfile={handleOpenProfileModal}
-            onOpenContactCardChat={handleOpenContactCardChat}
-            onLookupPhone={handleLookupContactCardPhone}
-            contactCardCandidates={contactCardCandidates}
-            mentionMembers={messageMentionCandidates}
-            onForward={handleForwardSingle}
-            onPinToBulletinBoard={handlePinMessageToBulletinBoard}
-            onSendToMiniApp={handleForwardMessageToMiniApp}
-            onOpenMiniAppCard={handleOpenMiniAppFromCard}
-            onCreateMeme={handleOpenMeme}
-            onTranslate={handleTranslateSingle}
-            onSpeak={handleSpeakMessage}
-            onHideTranslation={handleHideTranslation}
-            onOpenThread={handleOpenReplyThread}
-            onRetrySend={handleRetryFailedMessage}
-            onDiscardFailed={handleDiscardFailedMessage}
-            discardDisabled={activeAttachmentUploadIds.has(m.msg_id)}
-            onSaveFile={handleSaveRemoteFile}
-            onOpenSavedFile={handleOpenSavedMessageFile}
-            onRevealSavedFile={handleRevealSavedMessageFile}
-            onOpenExternal={handleOpenExternalUrl}
-            onOpenGroupInviteLink={handleOpenGroupInviteLink}
-            onReminderRsvp={handleReminderRsvp}
-            onCopyError={showError}
-            onShowNotice={showSocialNotice}
-            onVotePoll={handleVotePoll}
-            onAddPollOption={handleAddPollOption}
-            onLockPoll={handleLockPoll}
-            onRefreshPoll={handleRefreshPoll}
-            currentUserId={myProfile?.uid}
-            canManagePolls={canManageActivePolls}
-            connectionStatus={connStatus}
-            onStartVoiceCall={handleStartVoiceCall}
-            callDisabledReason={activeCallCheck.disabledReason}
-            blockedStickerRule={matchBlockedStickerRule(m, blockedStickersCfg.rules)}
-            blockedStickerMode={blockedStickersCfg.mode}
-            recalledDisplayMode={recalledDisplayMode}
-            onBlockSticker={handleBlockSticker}
-            onUnblockSticker={handleUnblockSticker}
-            onOpenStickerPack={handleOpenStickerPack}
-            aliasByUid={aliasByUid}
-            onOpenQuickVietQr={setQuickVietQrTransfer}
-          />
-        </>
-      );
-    },
-    [
-      activeThread,
-      handleOpenStickerPack,
-      openDatePickerForTs,
-      t,
-      lang,
-      unreadDividerCount,
-      aiConfig?.enabled,
-      relayCfg?.enabled,
-      handleSummarizeUnread,
-      highlightedId,
-      inChatActiveMatchId,
-      avatarByUserId,
-      selectMode,
-      selectedMsgIds,
-      handleToggleSelectMsg,
-      handleStartSelect,
-      handleTogglePinMessage,
-      handleReplyMessage,
-      handleReactMessage,
-      handleTapReaction,
-      handleRemoveReactions,
-      handleRecallMessage,
-      handleDeleteLocalMessage,
-      handleDeleteForEveryone,
-      shareFileLimits.time_undomsg_secs,
-      openLightboxForUrl,
-      handleOpenProfileModal,
-      handleForwardSingle,
-      handleOpenMeme,
-      handleOpenMiniAppFromCard,
-      handleSaveRemoteFile,
-      handleOpenSavedMessageFile,
-      handleRevealSavedMessageFile,
-      showError,
-      showSocialNotice,
-      translationsByMsg,
-      activeThreadLang,
-      replyGraph.byId,
-      replyGraph.repliesByRoot,
-      inChatSearchOpen,
-      inChatSearchQuery,
-      handleJumpToMsgVoid,
-      handleOpenMediaVideoPip,
-      handleOpenContactCardChat,
-      handleLookupContactCardPhone,
-      contactCardCandidates,
-      messageMentionCandidates,
-      handleTranslateSingle,
-      handleHideTranslation,
-      handleOpenReplyThread,
-      handleRetryFailedMessage,
-      handleDiscardFailedMessage,
-      activeAttachmentUploadIds,
-      handleOpenExternalUrl,
-      handleOpenGroupInviteLink,
-      handleReminderRsvp,
-      handleVotePoll,
-      handleAddPollOption,
-      handleLockPoll,
-      handleRefreshPoll,
-      myProfile?.uid,
-      canManageActivePolls,
-      canPinInActiveThread,
-      connStatus,
-      handleStartVoiceCall,
-      activeCallCheck.disabledReason,
-      blockedStickersCfg.rules,
-      blockedStickersCfg.mode,
-      recalledDisplayMode,
-      handleBlockSticker,
-      handleUnblockSticker,
-      aliasByUid,
-    ],
-  );
+  const groupCreation = useGroupCreation({ environment, account, inbox, people, layoutState, responsiveLayout, openThread, threadFilters });
+  const {
+    handleOpenMutualGroup, createGroupCandidates, createGroupLabels, groupAdminLabels,
+  } = groupCreation;
+  const groupAdministration = useGroupAdministration({
+    environment, inbox, details, people, membership, layoutState, responsiveLayout, alerts,
+    threadSync, openThread,
+});
+  const {
+    handleGroupCreated, handleToggleGroupDeputy, handleRenameGroup, handleSaveGroupNameModal,
+    handleChangeGroupAvatar,
+  } = groupAdministration;
+  const groupSettings = useGroupSettings({ environment, inbox, details, membership, captureState, alerts, groupExit, screenshotActions });
+  const {
+    handleUpdateGroupSettings, handleLoadPendingMembers, handleReviewPendingMembers,
+    handleGetGroupLinkDetail, handleEnableGroupLink, handleDisableGroupLink,
+    handleTransferGroupOwner, handleDisperseGroup, handleLoadGroupBlockedMembers,
+    handleUnblockGroupMember, handleReminderRsvp,
+  } = groupSettings;
+  useWindowCommands({
+    environment, account, lockState, inbox, replies, transfers, outbox, people, shareDialogs,
+    captureState, assistant, webWindows, drafts, staging, responsiveLayout, editDraft, alerts,
+    webAppSelection,
+});
+  const threadAttachments = useThreadAttachments({ replies, outbox, attachmentDelivery });
+  const { handleSendThreadAttachment } = threadAttachments;
+  const sendBuzz = useSendBuzz({
+    account, feedback, lockState, inbox, outbox, membership, actionsState, layoutState, viewport,
+    buzz, overlayState, buzzCooldown, railActions, permissions, popoutThreadId,
+});
+  const { buzzTarget, handleSendBuzz } = sendBuzz;
+  const workspaceFallback = useWorkspaceFallback();
+  const { webAppStageFallback } = workspaceFallback;
+  const lockedCallBanner = useLockedCallBanner({ lockState, callState: callStateModel, callActions });
+  const { passcodeActiveCallBanner } = lockedCallBanner;
+  const backgroundBanner = useBackgroundBanner({ environment, lockState, assistant, assistantNavigation, sessionActions });
+  const { aiBackgroundBanner } = backgroundBanner;
+  const callSurfaces = useCallSurfaces({
+    environment, account, foldersState, lockState, inbox, sidebarState, people, layoutState,
+    assistant, webWindows, callState: callStateModel, devices, incoming, responsiveLayout,
+    videoPipeline, callActions, openThread, webAppSelection, suspension,
+});
+  const { webAppInlineTopActive, sidebarPinnedCallCard, fallbackInlineCallBar } = callSurfaces;
+  const topBar = useTopBar({
+    environment, feedback, lockState, scheduleState, callState: callStateModel, devices, incoming,
+    alerts, videoPipeline, callActions, openThread, backgroundBanner, callSurfaces,
+});
+  const { webAppTopSlot } = topBar;
+  const timelineRenderer = useTimelineRenderer({
+    environment, account, feedback, inbox, transfers, shareDialogs, actionsState, viewport,
+    preferences, assistant, messageQuery, relayState, languageTools, alerts, callActions,
+    assistantTasks, speech, messageNavigation, conversationStatus, searchConversation,
+    dateNavigation, shareToMiniApp, miniAppNavigation, contactActions, sendLink, retrySend,
+    fileActions, lightbox, reactions, messageActions, directChat, selection, bulkActions,
+    pollActions, permissions, mentions, timelineLayout, memeActions, replyThreads, groupSettings,
+});
+  const { renderTimelineEntry } = timelineRenderer;
 
   const utilityModals = (
     <>
