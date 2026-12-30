@@ -199,6 +199,28 @@ impl Profiles {
             index: Mutex::new(index),
         })
     }
+    /// Never abort startup if `teza-profiles.json` was corrupted on disk.
+    /// Quarantine the unreadable index file and fall back cleanly to the `home` profile.
+    pub fn open_or_recover(base: PathBuf) -> Self {
+        match Self::open(base.clone()) {
+            Ok(profiles) => profiles,
+            Err(err) => {
+                let index_path = base.join(INDEX);
+                if index_path.exists() {
+                    let backup = base.join(format!("teza-profiles.corrupt-{}.json", now()));
+                    let _ = std::fs::rename(&index_path, &backup);
+                }
+                eprintln!(
+                    "[profiles] invalid account index ({err}); quarantined and fell back to home profile"
+                );
+                Self {
+                    base,
+                    current: HOME.into(),
+                    index: Mutex::new(Index::default()),
+                }
+            }
+        }
+    }
     pub fn is_current(&self, key: &str) -> bool {
         self.current == key
     }
@@ -268,6 +290,15 @@ impl Profiles {
         write_private_atomic(&self.base.join(INDEX), &bytes).map_err(|e| e.to_string())?;
         *saved = next;
         Ok(())
+    }
+    pub fn validate_login(&self, profile: &AccountProfile) -> Result<(), String> {
+        let saved = self.index.lock().map_err(|_| BAD)?;
+        if saved.active != self.current {
+            return Err("Teza đang đổi tài khoản.".into());
+        }
+        let mut preview = saved.clone();
+        preview.bind(profile)?;
+        preview.validate()
     }
     pub fn accept_login(&self, profile: &AccountProfile) -> Result<(), String> {
         self.update(|idx| idx.bind(profile))
@@ -362,6 +393,7 @@ pub(crate) async fn profiles_background(
     profiles: State<'_, Profiles>,
     enabled: bool,
 ) -> Result<(), String> {
+    allowed(window.label(), &state)?;
     let live = state.session.lock().await;
     allowed(window.label(), &state)?;
     if !live.is_authenticated() {
@@ -387,7 +419,9 @@ pub(crate) fn profiles_forget(
     key: String,
 ) -> Result<(), String> {
     allowed(window.label(), &state)?;
-    profiles.forget(&key)
+    profiles.forget(&key)?;
+    window.state::<crate::background::Workers>().stop_key(&key);
+    Ok(())
 }
 
 #[tauri::command]
@@ -411,7 +445,12 @@ pub(crate) async fn profiles_destination(
     let mut target = None;
     profiles.update(|idx| {
         if let Some(sealed) = idx.destination.take() {
-            target = Destination::resolve(&sealed, &profiles.current, &live.profile.uid, now());
+            target = Destination::resolve(
+                &sealed,
+                &profiles.current,
+                live.profile.uid.trim(),
+                now(),
+            );
         }
         Ok(())
     })?;
@@ -615,5 +654,46 @@ mod tests {
         idx.activate(None).unwrap();
         assert_eq!(idx.active, key);
         assert_eq!(idx.slots.len(), 2);
+    }
+
+    #[test]
+    fn corrupt_profiles_index_recovers_to_home_preserving_session_and_validates_without_write() {
+        let temp =
+            std::env::temp_dir().join(zalo_core::media_vault::generate_protocol_token().unwrap());
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::write(temp.join("session.json"), b"legacy-session").unwrap();
+        std::fs::write(temp.join(INDEX), b"{not valid json").unwrap();
+
+        let recovered = Profiles::open_or_recover(temp.clone());
+        assert!(recovered.is_current(HOME));
+        assert_eq!(
+            std::fs::read(temp.join("session.json")).unwrap(),
+            b"legacy-session"
+        );
+        assert!(!temp.join(INDEX).exists());
+        let quarantined = std::fs::read_dir(&temp)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with("teza-profiles.corrupt-"));
+        assert!(quarantined, "corrupt index should be quarantined aside");
+
+        // validate_login checks binding without mutating disk.
+        recovered.validate_login(&user("10")).unwrap();
+        assert!(!temp.join(INDEX).exists());
+
+        // Startup passcode disk check fails closed on corrupt passcode.json.
+        assert!(!crate::commands::settings::is_passcode_enabled_on_disk(&temp));
+        std::fs::write(temp.join("passcode.json"), b"{corrupt").unwrap();
+        assert!(crate::commands::settings::is_passcode_enabled_on_disk(&temp));
+        std::fs::write(
+            temp.join("passcode.json"),
+            r#"{"enabled":true,"salt":"abc","hash":"def"}"#,
+        )
+        .unwrap();
+        assert!(crate::commands::settings::is_passcode_enabled_on_disk(&temp));
+        std::fs::write(temp.join("passcode.json"), r#"{"enabled":false}"#).unwrap();
+        assert!(!crate::commands::settings::is_passcode_enabled_on_disk(&temp));
+
+        std::fs::remove_dir_all(temp).unwrap();
     }
 }

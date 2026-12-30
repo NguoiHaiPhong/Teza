@@ -3,6 +3,7 @@ import { SendHorizontal } from "lucide-react";
 import { useI18n } from "../../i18n";
 import { routeId, type InboxMemory, type Route } from "../../domain/parallel";
 import { parallelIpc } from "../../infrastructure/ipc/parallel";
+import { isImeComposingEvent } from "../../utils/searchNormalize";
 
 type Props = { route: Route; owner: string; memory: InboxMemory };
 
@@ -48,7 +49,15 @@ export function QuickComposer({ route, owner, memory }: Props) {
           else memory.drafts.delete(id);
         }}
         onKeyDown={e => {
-          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !e.repeat) {
+          if (
+            e.key === "Enter" &&
+            !e.shiftKey &&
+            !e.ctrlKey &&
+            !e.metaKey &&
+            !e.altKey &&
+            !isImeComposingEvent(e) &&
+            !e.repeat
+          ) {
             e.preventDefault();
             send();
           }

@@ -17,23 +17,224 @@ use zalo_core::chat::{MessageDto, ThreadDto, ThreadKind};
 const WORKER: &str = "--teza-background-profile";
 const UP: &str = "teza-profile:connected";
 const DOWN: &str = "teza-profile:disconnected";
+pub(crate) const MAX_KEY_LINE_BYTES: usize = 256;
+pub(crate) const MAX_REQUEST_LINE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_REPLY_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PipeLine {
+    Eof,
+    Line(String),
+    Skipped,
+}
+
+pub(crate) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<PipeLine> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() && !oversized {
+                return Ok(PipeLine::Eof);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !oversized {
+                if buf.len().saturating_add(pos) <= max_bytes {
+                    buf.extend_from_slice(&available[..pos]);
+                } else {
+                    oversized = true;
+                    buf.clear();
+                }
+            }
+            reader.consume(pos + 1);
+            break;
+        }
+        let len = available.len();
+        if !oversized {
+            if buf.len().saturating_add(len) <= max_bytes {
+                buf.extend_from_slice(available);
+            } else {
+                oversized = true;
+                buf.clear();
+            }
+        }
+        reader.consume(len);
+    }
+    if oversized {
+        return Ok(PipeLine::Skipped);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(PipeLine::Line(s)),
+        Err(_) => Ok(PipeLine::Skipped),
+    }
+}
+
+enum OutMsg {
+    Line(String),
+    Dirty,
+}
+
+static DIRTY_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn stdout_sender() -> &'static std::sync::mpsc::SyncSender<OutMsg> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<OutMsg>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<OutMsg>(256);
+        let _ = std::thread::Builder::new()
+            .name("teza-profile-stdout".into())
+            .spawn(move || {
+                for msg in rx {
+                    let line = match msg {
+                        OutMsg::Line(s) => s,
+                        OutMsg::Dirty => {
+                            DIRTY_PENDING.store(false, Ordering::Release);
+                            DIRTY.to_string()
+                        }
+                    };
+                    let mut out = std::io::stdout().lock();
+                    if writeln!(out, "{line}").is_err() || out.flush().is_err() {
+                        break;
+                    }
+                }
+            });
+        tx
+    })
+}
+
+pub(crate) fn emit_line(line: String) {
+    let _ = stdout_sender().try_send(OutMsg::Line(line));
+}
+
+fn mark_dirty() {
+    if !DIRTY_PENDING.swap(true, Ordering::AcqRel)
+        && stdout_sender().try_send(OutMsg::Dirty).is_err()
+    {
+        DIRTY_PENDING.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> isize;
+        fn SetInformationJobObject(
+            job: isize,
+            class: u32,
+            info: *const c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: isize, proc: isize) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    pub(super) struct WorkerJob(isize);
+
+    impl WorkerJob {
+        pub(super) fn create() -> Option<Self> {
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle == 0 {
+                return None;
+            }
+            let mut info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&raw const info).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return None;
+            }
+            Some(Self(handle))
+        }
+
+        pub(super) fn assign(&self, child: &Child) {
+            let _ = unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as isize) };
+        }
+    }
+
+    impl Drop for WorkerJob {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+}
 
 pub fn requested() -> Option<String> {
     if !std::env::args().any(|arg| arg == WORKER) {
         return None;
     }
-    let mut key = String::new();
-    if std::io::stdin().read_line(&mut key).unwrap_or_default() == 0 {
-        return Some(String::new());
+    let mut stdin = std::io::stdin().lock();
+    match read_bounded_line(&mut stdin, MAX_KEY_LINE_BYTES) {
+        Ok(PipeLine::Line(key)) => Some(key.trim().to_owned()),
+        _ => Some(String::new()),
     }
-    Some(key.trim().to_owned())
 }
 
 pub struct Headless;
 
 pub fn ws_status(app: &AppHandle, connected: bool) {
     if app.try_state::<Headless>().is_some() {
-        let _ = writeln!(std::io::stdout(), "{}", if connected { UP } else { DOWN });
+        emit_line(if connected { UP } else { DOWN }.to_string());
     }
 }
 
@@ -65,7 +266,7 @@ pub fn incoming(app: &AppHandle, msg: &MessageDto, thread: &ThreadDto) {
             .state::<Profiles>()
             .allows(thread.kind == ThreadKind::Group)
     {
-        let _ = writeln!(std::io::stdout(), "{MESSAGE}{}", thread.id);
+        emit_line(format!("{MESSAGE}{}", thread.id));
     }
 }
 
@@ -100,9 +301,15 @@ struct Worker {
     client: Option<Arc<Client>>,
     connected: Arc<AtomicBool>,
     recent: Arc<Mutex<Recent>>,
+    reaped: bool,
 }
 impl Worker {
-    fn spawn(app: AppHandle, key: String) -> std::io::Result<Self> {
+    fn spawn(
+        app: AppHandle,
+        key: String,
+        pool: Arc<Mutex<Vec<Worker>>>,
+        #[cfg(windows)] job: Option<&win_job::WorkerJob>,
+    ) -> std::io::Result<Self> {
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg(WORKER)
             .stdin(Stdio::piped())
@@ -114,6 +321,11 @@ impl Worker {
             cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
         let mut process = cmd.spawn()?;
+        #[cfg(windows)]
+        if let Some(job) = job {
+            job.assign(&process);
+        }
+        let pid = process.id();
         let stdout = process.stdout.take().expect("piped worker output");
         let mut worker = Self {
             key,
@@ -121,6 +333,7 @@ impl Worker {
             client: None,
             connected: Arc::new(AtomicBool::new(false)),
             recent: Default::default(),
+            reaped: false,
         };
         writeln!(
             worker.process.stdin.as_mut().expect("parent pipe"),
@@ -136,7 +349,17 @@ impl Worker {
         std::thread::Builder::new()
             .name("teza-profile-status".into())
             .spawn(move || {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let mut buf = BufReader::new(stdout);
+                loop {
+                    let line = match read_bounded_line(&mut buf, MAX_REPLY_LINE_BYTES) {
+                        Ok(PipeLine::Line(s)) => s,
+                        Ok(PipeLine::Skipped) => continue,
+                        Ok(PipeLine::Eof) => break,
+                        Err(err) => {
+                            eprintln!("[profiles] worker stdout read error ({slot}): {err}");
+                            break;
+                        }
+                    };
                     if reader.upgrade().is_some_and(|rpc| rpc.accept(&line)) {
                         continue;
                     }
@@ -158,8 +381,18 @@ impl Worker {
                 online.store(false, Ordering::Release);
                 if let Some(rpc) = reader.upgrade() {
                     rpc.disconnect();
-                    let _ = app.emit_to("main", REFRESH, &slot);
                 }
+                // Prune the exited worker from the pool so its stdin writer exits cleanly
+                // and a subsequent start() can relaunch the slot without restarting Teza.
+                let removed = {
+                    let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .iter()
+                        .position(|w| w.key == slot && w.process.id() == pid)
+                        .map(|pos| guard.remove(pos))
+                };
+                drop(removed);
+                let _ = app.emit_to("main", REFRESH, &slot);
             })?;
         Ok(worker)
     }
@@ -168,26 +401,49 @@ impl Drop for Worker {
     fn drop(&mut self) {
         drop(self.client.take());
         drop(self.process.stdin.take());
+        if self.reaped {
+            return;
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.process.try_wait() {
+                self.reaped = true;
                 return;
             }
             std::thread::sleep(Duration::from_millis(40));
         }
         let _ = self.process.kill();
         let _ = self.process.wait();
+        self.reaped = true;
     }
 }
 
-#[derive(Default)]
-pub struct Workers(Mutex<Vec<Worker>>);
+pub struct Workers {
+    pool: Arc<Mutex<Vec<Worker>>>,
+    #[cfg(windows)]
+    job: Option<win_job::WorkerJob>,
+}
+impl Default for Workers {
+    fn default() -> Self {
+        Self {
+            pool: Default::default(),
+            #[cfg(windows)]
+            job: win_job::WorkerJob::create(),
+        }
+    }
+}
 impl Workers {
     pub fn start(&self, app: &AppHandle, profiles: &Profiles) {
-        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         for key in profiles.background_keys() {
             if !pool.iter().any(|w| w.key == key) {
-                match Worker::spawn(app.clone(), key) {
+                match Worker::spawn(
+                    app.clone(),
+                    key,
+                    self.pool.clone(),
+                    #[cfg(windows)]
+                    self.job.as_ref(),
+                ) {
                     Ok(child) => pool.push(child),
                     Err(e) => eprintln!("[profiles] failed to start background process: {e}"),
                 }
@@ -195,7 +451,7 @@ impl Workers {
         }
     }
     pub fn client(&self, key: &str) -> Option<Arc<Client>> {
-        self.0
+        self.pool
             .lock()
             .ok()?
             .iter()
@@ -204,33 +460,79 @@ impl Workers {
             .clone()
     }
     pub fn latest(&self, key: &str) -> u64 {
-        let pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         pool.iter()
             .find(|w| w.key == key)
             .map(|w| w.recent.lock().unwrap_or_else(|e| e.into_inner()).serial)
             .unwrap_or(0)
     }
     pub fn target(&self, key: &str, serial: u64) -> Option<String> {
-        let pool = self.0.lock().ok()?;
+        let pool = self.pool.lock().ok()?;
         let worker = pool.iter().find(|w| w.key == key)?;
         let recent = worker.recent.lock().ok()?;
         recent.lookup(serial)
     }
     pub fn connected(&self, key: &str) -> bool {
-        self.0
+        self.pool
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .any(|w| w.key == key && w.connected.load(Ordering::Acquire))
     }
+    pub fn stop_key(&self, key: &str) {
+        let removed: Vec<Worker> = {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < pool.len() {
+                if pool[i].key == key {
+                    out.push(pool.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            out
+        };
+        Self::terminate_parallel(removed);
+    }
     pub fn stop(&self) {
-        let mut workers = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
-        // Signal all profiles before waiting, so normal exits overlap.
+        let workers = std::mem::take(&mut *self.pool.lock().unwrap_or_else(|e| e.into_inner()));
+        Self::terminate_parallel(workers);
+    }
+    fn terminate_parallel(mut workers: Vec<Worker>) {
+        if workers.is_empty() {
+            return;
+        }
+        // Signal all workers before polling against one shared deadline.
         for w in &mut workers {
             drop(w.client.take());
             drop(w.process.stdin.take());
         }
-        drop(workers);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let mut pending = false;
+            for w in &mut workers {
+                if w.reaped {
+                    continue;
+                }
+                if let Ok(Some(_)) = w.process.try_wait() {
+                    w.reaped = true;
+                } else {
+                    pending = true;
+                }
+            }
+            if !pending {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        for w in &mut workers {
+            if !w.reaped {
+                let _ = w.process.kill();
+                let _ = w.process.wait();
+                w.reaped = true;
+            }
+        }
     }
 }
 
@@ -249,7 +551,7 @@ pub fn setup(app: &AppHandle) {
         "core://auth-expired",
     ] {
         app.listen(event, |_| {
-            let _ = writeln!(std::io::stdout(), "{DIRTY}");
+            mark_dirty();
         });
     }
     crate::parallel::serve(app.clone());
@@ -330,5 +632,27 @@ mod tests {
         msg.is_outgoing = false;
         msg.is_recalled = true;
         assert!(!eligible(&msg, &thread));
+    }
+
+    #[test]
+    fn bounded_pipe_reader_skips_oversized_and_invalid_utf8_without_aborting() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"first-line\r\n");
+        stream.extend_from_slice(b"0123456789abcdef_oversized\n");
+        stream.extend_from_slice(&[0xff, 0xfe, b'b', b'a', b'd', b'\n']);
+        stream.extend_from_slice(b"survivor\n");
+        let mut cursor = std::io::Cursor::new(stream);
+
+        assert_eq!(
+            read_bounded_line(&mut cursor, 16).unwrap(),
+            PipeLine::Line("first-line".into())
+        );
+        assert_eq!(read_bounded_line(&mut cursor, 16).unwrap(), PipeLine::Skipped);
+        assert_eq!(read_bounded_line(&mut cursor, 16).unwrap(), PipeLine::Skipped);
+        assert_eq!(
+            read_bounded_line(&mut cursor, 16).unwrap(),
+            PipeLine::Line("survivor".into())
+        );
+        assert_eq!(read_bounded_line(&mut cursor, 16).unwrap(), PipeLine::Eof);
     }
 }

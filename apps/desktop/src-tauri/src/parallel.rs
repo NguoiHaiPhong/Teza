@@ -2,7 +2,7 @@
 //! The parent's pipe determines the owner. No session, generic IPC name or DB path
 //! is accepted from the renderer or transferred to the other profile.
 use crate::{
-    background::{Headless, Workers},
+    background::{emit_line, read_bounded_line, Headless, PipeLine, Workers, MAX_REQUEST_LINE_BYTES},
     commands::chat,
     profiles::Profiles,
     AppState,
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    io::{BufRead, Write},
+    io::Write,
     process::ChildStdin,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 use zalo_core::chat::{FolderFilter, ThreadDto};
 
 const REQUEST: &str = "teza-inbox:request:";
@@ -130,9 +130,10 @@ impl Client {
             map.insert(id, tx);
         }
         let _cleanup = Ticket(&self.pending, id);
-        self.tx
-            .try_send(Request { id, query })
-            .map_err(|_| OFFLINE)?;
+        self.tx.try_send(Request { id, query }).map_err(|err| match err {
+            std::sync::mpsc::TrySendError::Full(_) => "PROFILE_BUSY",
+            std::sync::mpsc::TrySendError::Disconnected(_) => OFFLINE,
+        })?;
         tokio::time::timeout(Duration::from_secs(35), rx)
             .await
             .map_err(|_| "PROFILE_TIMEOUT")?
@@ -142,8 +143,15 @@ impl Client {
 
 pub fn serve(app: AppHandle) {
     // Reading the initial profile key already consumed exactly one line.
+    let permits = Arc::new(Semaphore::new(24));
     std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let mut stdin = std::io::stdin().lock();
+        loop {
+            let line = match read_bounded_line(&mut stdin, MAX_REQUEST_LINE_BYTES) {
+                Ok(PipeLine::Line(s)) => s,
+                Ok(PipeLine::Skipped) => continue,
+                Ok(PipeLine::Eof) | Err(_) => break,
+            };
             let Some(body) = line.strip_prefix(REQUEST) else {
                 continue;
             };
@@ -151,10 +159,21 @@ pub fn serve(app: AppHandle) {
                 continue;
             };
             let handle = app.clone();
+            let sem = permits.clone();
             tauri::async_runtime::spawn(async move {
-                let reply = execute(&handle, query).await;
-                if let Ok(data) = serde_json::to_string(&Response { id, reply }) {
-                    let _ = writeln!(std::io::stdout(), "{RESPONSE}{data}");
+                let reply = match sem.try_acquire_owned() {
+                    Ok(_permit) => execute(&handle, query).await,
+                    Err(_) => Err("PROFILE_BUSY".into()),
+                };
+                let data = serde_json::to_string(&Response { id, reply }).unwrap_or_else(|_| {
+                    serde_json::to_string(&Response {
+                        id,
+                        reply: Err("ENCODE_FAILED".into()),
+                    })
+                    .unwrap_or_default()
+                });
+                if !data.is_empty() {
+                    emit_line(format!("{RESPONSE}{data}"));
                 }
             });
         }
@@ -186,17 +205,21 @@ fn entry(t: ThreadDto) -> Value {
         "pinned":t.is_pinned,"muted":t.is_muted,"avatar":t.avatar})
 }
 
-async fn session_epoch(app: &AppHandle) -> Result<u64, String> {
-    let s = app.state::<AppState>();
-    chat::ensure_not_passcode_locked(&s.passcode_locked).map_err(|_| LOCKED)?;
+pub(crate) fn check_headless_unlocked(app: &AppHandle) -> Result<(), String> {
     if app.try_state::<Headless>().is_some() {
-        // An inactive passcode-protected profile needs its own unlock screen.
-        let cfg =
-            crate::commands::settings::app_get_passcode_config(app.state()).map_err(|_| LOCKED)?;
-        if cfg.is_some_and(|c| c.enabled) {
+        let s = app.state::<AppState>();
+        if crate::commands::settings::is_passcode_enabled_on_disk(&s.paths.root) {
             return Err(LOCKED.into());
         }
     }
+    Ok(())
+}
+
+async fn session_epoch(app: &AppHandle) -> Result<u64, String> {
+    let s = app.state::<AppState>();
+    chat::ensure_not_passcode_locked(&s.passcode_locked).map_err(|_| LOCKED)?;
+    // An inactive passcode-protected profile needs its own unlock screen.
+    check_headless_unlocked(app)?;
     let session = s.session.lock().await;
     if !session.is_authenticated() {
         return Err(OFFLINE.into());
@@ -316,6 +339,11 @@ pub(crate) async fn parallel_query(window: WebviewWindow, key: String, query: Qu
 /// leaves the worker pool until the destination passes normal access checks.
 #[tauri::command]
 pub(crate) async fn parallel_notice(window: WebviewWindow, key: String, serial: u64) -> Reply {
+    if window.label() != "main" {
+        return Err(LOCKED.into());
+    }
+    let app = window.app_handle();
+    let _ = session_epoch(app).await?;
     let thread = window
         .state::<Workers>()
         .target(&key, serial)
@@ -406,5 +434,24 @@ mod tests {
             ..Default::default()
         }));
         assert!(serde_json::from_value::<Query>(json!({"kind":"unknown"})).is_err());
+
+        // Full writer queue returns PROFILE_BUSY (not PROFILE_OFFLINE).
+        let (tx, _rx_held) = std::sync::mpsc::sync_channel(1);
+        let full = Client {
+            tx,
+            next: AtomicU64::new(1),
+            pending: Default::default(),
+        };
+        full.tx
+            .try_send(Request {
+                id: 99,
+                query: Query::List,
+            })
+            .unwrap();
+        assert_eq!(
+            rt.block_on(full.ask(Query::List)).unwrap_err(),
+            "PROFILE_BUSY"
+        );
+        assert!(full.pending.lock().unwrap().is_empty());
     }
 }

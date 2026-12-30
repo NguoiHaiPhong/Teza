@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { QuickComposer } from "./QuickComposer";
 import { useI18n } from "../../i18n";
-import { routeId, validMessages, type InboxMemory, type Page, type Route } from "../../domain/parallel";
+import { mergeLatestPage, routeId, validMessages, type InboxMemory, type Page, type Route } from "../../domain/parallel";
 import { parallelIpc } from "../../infrastructure/ipc/parallel";
 
 interface Props {
@@ -9,7 +9,7 @@ interface Props {
   owner: string;
   title: string;
   memory: InboxMemory;
-  revision: object;
+  revision: string;
   unread: number;
   refresh: () => void;
 }
@@ -22,30 +22,55 @@ export function QuickChat({ route, owner, title, memory, revision, unread, refre
   const scroll = useRef<HTMLDivElement>(null);
   const offset = useRef<number | undefined>(undefined);
   const scrollEnd = useRef(true);
-  const request = useRef(0);
+  const latestReq = useRef(0);
+  const olderReq = useRef(0);
+  const aliveRef = useRef(true);
   const id = routeId(route);
   const [marking, setMarking] = useState(false);
 
   useEffect(() => {
-    const token = ++request.current;
-    setPaging(false);
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      ++latestReq.current;
+      ++olderReq.current;
+    };
+  }, [id]);
+
+  useEffect(() => {
+    const token = ++latestReq.current;
     void parallelIpc.page(route, null).then(data => {
-      if (token !== request.current) return;
+      if (token !== latestReq.current || !aliveRef.current) return;
       const box = scroll.current;
-      scrollEnd.current = !box || box.scrollHeight - box.clientHeight - box.scrollTop < 48;
-      setPage(data);
+      if (box) {
+        scrollEnd.current = box.scrollHeight - box.clientHeight - box.scrollTop < 48;
+      }
+      setPage(prev =>
+        prev
+          ? { more: prev.more, messages: mergeLatestPage(prev.messages, data.messages) }
+          : data,
+      );
       setFailed(false);
     }).catch(() => {
-      if (token === request.current) { setPage(undefined); setFailed(true); }
+      if (token !== latestReq.current || !aliveRef.current) return;
+      setPage(prev => prev);
+      setFailed(true);
     });
-    return () => { ++request.current; };
+    return () => { ++latestReq.current; };
   }, [id, revision]);
 
   useEffect(() => {
     if (!page?.messages.some(m => m.ttl > 0)) return;
     const timer = window.setInterval(() => {
-      const messages = validMessages(page.messages, Date.now());
-      if (messages.length !== page.messages.length) setPage({ ...page, messages });
+      const box = scroll.current;
+      if (box) {
+        scrollEnd.current = box.scrollHeight - box.clientHeight - box.scrollTop < 48;
+      }
+      setPage(prev => {
+        if (!prev) return prev;
+        const messages = validMessages(prev.messages, Date.now());
+        return messages.length === prev.messages.length ? prev : { ...prev, messages };
+      });
     }, 1000);
     return () => window.clearInterval(timer);
   }, [page]);
@@ -61,18 +86,24 @@ export function QuickChat({ route, owner, title, memory, revision, unread, refre
   async function earlier() {
     const first = page?.messages[0];
     if (!first || paging) return;
-    const token = ++request.current;
+    const token = ++olderReq.current;
     setPaging(true);
     try {
       const data = await parallelIpc.page(route, [first.ts, first.id]);
-      if (token !== request.current) return;
+      if (token !== olderReq.current || !aliveRef.current) return;
       const box = scroll.current;
       if (box) offset.current = box.scrollHeight - box.scrollTop;
-      setPage(prev => ({ more: data.more, messages: [...data.messages, ...(prev?.messages ?? [])] }));
+      setPage(prev => {
+        if (!prev) return data;
+        const seen = new Set(prev.messages.map(m => m.id));
+        const older = data.messages.filter(m => !seen.has(m.id));
+        return { more: data.more, messages: [...older, ...prev.messages] };
+      });
+      setFailed(false);
     } catch {
-      if (token === request.current) { setPage(undefined); setFailed(true); }
+      if (token === olderReq.current && aliveRef.current) setFailed(true);
     } finally {
-      if (token === request.current) setPaging(false);
+      if (token === olderReq.current && aliveRef.current) setPaging(false);
     }
   }
 
@@ -83,16 +114,29 @@ export function QuickChat({ route, owner, title, memory, revision, unread, refre
           onClick={async () => {
             if (!document.hasFocus() || document.hidden) return;
             setMarking(true);
-            try { await parallelIpc.read(route); refresh(); }
-            catch { setFailed(true); }
-            finally { setMarking(false); }
+            try {
+              await parallelIpc.read(route);
+              if (aliveRef.current) refresh();
+            } catch {
+              if (aliveRef.current) setFailed(true);
+            } finally {
+              if (aliveRef.current) setMarking(false);
+            }
           }}>{t("parallelRead")}</button>
       )}
       {failed && page && <p role="alert">{t("parallelFailed")}</p>}
       <h3 className="truncate font-semibold">{title}</h3>
       <span className="text-xs" style={{ color: "var(--accent)" }}>{owner}</span>
     </header>
-    <div ref={scroll} className="flex-1 overflow-y-auto px-4 py-3" style={{ background: "var(--bg-stage)" }}>
+    <div
+      ref={scroll}
+      onScroll={() => {
+        const box = scroll.current;
+        if (box) scrollEnd.current = box.scrollHeight - box.clientHeight - box.scrollTop < 48;
+      }}
+      className="flex-1 overflow-y-auto px-4 py-3"
+      style={{ background: "var(--bg-stage)" }}
+    >
       {!page && <p className="text-center text-sm">{t(failed ? "parallelLocked" : "loading")}</p>}
       {page?.more && <button type="button" className="mx-auto block text-xs" disabled={paging} onClick={earlier}>{t("parallelOlder")}</button>}
       {page && !page.messages.length && <p className="text-center text-sm">{t("parallelEmpty")}</p>}

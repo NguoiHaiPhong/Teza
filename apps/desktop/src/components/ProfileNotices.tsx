@@ -6,19 +6,21 @@ import type { NotificationPrefs } from "../types";
 import { openInbox } from "./parallel/launcher";
 import { showDesktopNotification } from "../utils/notify";
 
-type Props = { openThread: (id: string) => void; prefs: NotificationPrefs };
+type Props = { openThread: (id: string) => void; prefs: NotificationPrefs; locked?: boolean };
 
-export function ProfileNotices({ openThread, prefs }: Props) {
+export function ProfileNotices({ openThread, prefs, locked = false }: Props) {
   const { t } = useI18n();
   const [notices, setNotices] = useState<ProfileRow[]>([]);
-  const [error, setError] = useState("");
+  const [errorState, setErrorState] = useState<{ scope: string; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const last = useRef(new Map<string, number>());
   const lastToast = useRef(0);
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
   const destination = useRef<Promise<string | null> | null>(null);
 
   useEffect(() => {
-    if (!profilesIpc.available()) return;
+    if (locked || !profilesIpc.available()) return;
     let live = true;
     destination.current ??= profilesIpc.destination();
     const pending = destination.current;
@@ -28,16 +30,17 @@ export function ProfileNotices({ openThread, prefs }: Props) {
       if (tid) openThread(tid);
     }).catch(() => { destination.current = null; });
     return () => { live = false; };
-  }, [openThread]);
+  }, [openThread, locked]);
 
   useEffect(() => {
     if (!profilesIpc.available() || !prefs.enabled) return;
     let live = true;
     let timer: number | undefined;
     const refresh = async () => {
+      if (lockedRef.current) return;
       try {
         const rows = await profilesIpc.list();
-        if (!live) return;
+        if (!live || lockedRef.current) return;
         for (const row of rows) {
           if (row.active || !row.background || !row.signedIn || row.notice <= (last.current.get(row.key) ?? 0)) continue;
           last.current.set(row.key, row.notice);
@@ -50,22 +53,26 @@ export function ProfileNotices({ openThread, prefs }: Props) {
       } catch { /* Locked or signing out. */ }
     };
     const subscription = profilesIpc.onMessage(() => {
-      if (!live || timer !== undefined) return;
+      if (!live || lockedRef.current || timer !== undefined) return;
       timer = window.setTimeout(() => { timer = undefined; void refresh(); }, 150);
     });
-    void subscription.then(refresh).catch(() => undefined);
+    if (!locked) {
+      void subscription.then(refresh).catch(() => undefined);
+    }
     return () => {
       live = false;
       window.clearTimeout(timer);
       void subscription.then((off) => off()).catch(() => undefined);
     };
-  }, [prefs.enabled, t]);
+  }, [prefs.enabled, locked, t]);
 
-  if (!prefs.enabled || !notices.length) return null;
+  if (locked || !prefs.enabled || !notices.length) return null;
   const current = notices[0];
+  const scope = `${current.key}:${current.notice}`;
+  const error = errorState?.scope === scope ? errorState.message : "";
   const dismiss = () => {
     setNotices((prev) => prev.filter((row) => row.key !== current.key));
-    setError("");
+    setErrorState(null);
   };
   async function quick() {
     if (busy) return;
@@ -74,9 +81,9 @@ export function ProfileNotices({ openThread, prefs }: Props) {
       const destination = await profilesIpc.resolveNotice(current.key, current.notice);
       openInbox({ key: current.key, ...destination });
       setNotices(prev => prev.filter(n => n.key !== current.key || n.notice !== current.notice));
-      setError("");
+      setErrorState(null);
     } catch {
-      setError(t("parallelLocked"));
+      setErrorState({ scope, message: t("parallelLocked") });
     } finally {
       setBusy(false);
     }
@@ -91,7 +98,7 @@ export function ProfileNotices({ openThread, prefs }: Props) {
       }, current.notice);
     } catch (e) {
       setBusy(false);
-      setError(String(e));
+      setErrorState({ scope, message: String(e) });
     }
   }
   return (

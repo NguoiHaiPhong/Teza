@@ -31,6 +31,29 @@ export function validMessages(messages: Message[], now: number) {
   return messages.filter(m => m.ttl <= 0 || m.ts + m.ttl > now);
 }
 
+/**
+ * Merge a freshly fetched latest page into an already-paginated QuickChat history
+ * so background account refreshes or quick sends update/append newest messages
+ * without discarding older loaded pages.
+ */
+export function mergeLatestPage(existing: Message[], latest: Message[]): Message[] {
+  if (!existing.length) return latest;
+  if (!latest.length) return existing;
+  const latestById = new Map<string, Message>();
+  for (const m of latest) latestById.set(m.id, m);
+  const cutoffTs = latest[0].ts;
+  const keptOlder: Message[] = [];
+  for (const m of existing) {
+    if (latestById.has(m.id)) continue;
+    // Keep loaded history older than the newest page window (and any older item
+    // with equal ts not superseded in the latest slice).
+    if (m.ts <= cutoffTs) {
+      keptOlder.push(m);
+    }
+  }
+  return [...keptOlder, ...latest];
+}
+
 // Lives only for the unlocked session. Never write worker data to the main profile's storage.
 export class InboxMemory {
   last = new Map<string, Route>();

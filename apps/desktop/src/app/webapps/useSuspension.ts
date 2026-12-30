@@ -27,6 +27,7 @@ import type { IncomingModel } from "../calls/useIncoming";
 import type { OverlayStateModel } from "../shell/useOverlayState";
 
 interface Inputs {
+  parallelOpen?: boolean;
   environment: Pick<EnvironmentModel, "isPopoutMode">;
   account: Pick<AccountModel, "authed" | "authedRef">;
   foldersState: Pick<FoldersStateModel, "folderModalOpen" | "folderMenu">;
@@ -70,6 +71,7 @@ interface Inputs {
 }
 
 export function useSuspension({
+  parallelOpen = false,
   environment: { isPopoutMode },
   account: { authed, authedRef },
   foldersState: { folderModalOpen, folderMenu },
@@ -106,7 +108,8 @@ export function useSuspension({
   overlayState: { hasBlockingOverlay },
 }: Inputs) {
   const webappSuspended = Boolean(
-    effectiveLocked ||
+    parallelOpen ||
+      effectiveLocked ||
       rtfComposerModalOpen ||
       navDrawerOpen ||
       featureGuideOpen ||

@@ -11,15 +11,17 @@ type Props = { target: Target; memory: InboxMemory; close: () => void };
 export function ParallelInbox({ target, memory, close }: Props) {
   const { t, lang } = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
-  const { profiles, snapshots, refresh } = useProfiles();
+  const { profiles, snapshots, listFailed, refresh, refreshKey } = useProfiles();
   const [tab, setTab] = useState(memory.tab);
   const [choice, setChoice] = useState<Route>();
   const [limit, setLimit] = useState(80);
   const [search, setSearch] = useState("");
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [excluded, setExcluded] = useState(memory.excluded);
+  const [noticeTick, setNoticeTick] = useState(0);
   const merged = tab === unified;
   const handled = useRef<Target | undefined>(undefined);
+  const noticeRefreshRef = useRef<{ target: Target; done: boolean } | null>(null);
 
   useEffect(() => {
     const el = dialog.current!;
@@ -32,12 +34,14 @@ export function ParallelInbox({ target, memory, close }: Props) {
     if (merged) memory.merged = route;
     setChoice(route);
   }
-  function select(key: string) {
+  function select(key: string, preserveFilters = false) {
     memory.tab = key;
     setTab(key);
-    setSearch("");
-    setUnreadOnly(false);
-    setLimit(80);
+    if (!preserveFilters) {
+      setSearch("");
+      setUnreadOnly(false);
+      setLimit(80);
+    }
     setChoice(key === unified ? memory.merged : memory.last.get(key));
   }
   useEffect(() => {
@@ -45,16 +49,34 @@ export function ParallelInbox({ target, memory, close }: Props) {
     const keys = profiles.map(p => p.key);
     const active = profiles.find(p => p.active)?.key ?? keys[0];
     const start = keys.includes(memory.tab) ? memory.tab : memory.merged?.key ?? active;
-    const key = target.step ? cycle(keys, start, target.step) : target.key ?? (memory.tab === unified ? unified : start);
-    if (target.thread && snapshots[key] === undefined && keys.includes(key)) return;
-    handled.current = target;
-    if (target.thread) {
+    const rawKey = target.step ? cycle(keys, start, target.step) : target.key ?? (memory.tab === unified ? unified : start);
+    const key = rawKey === unified || keys.includes(rawKey) ? rawKey : active;
+    if (target.thread && keys.includes(key)) {
       const route = noticeRoute(target, snapshots[key]);
+      if (!route) {
+        if (snapshots[key] === undefined) return;
+        const state = noticeRefreshRef.current;
+        if (!state || state.target !== target) {
+          noticeRefreshRef.current = { target, done: false };
+          void refreshKey(key).finally(() => {
+            if (noticeRefreshRef.current?.target === target) {
+              noticeRefreshRef.current.done = true;
+              setNoticeTick(n => n + 1);
+            }
+          });
+          return;
+        }
+        if (!state.done) return;
+      }
+      handled.current = target;
       memory.last.delete(key);
       if (route) memory.remember(route);
+      select(key);
+      return;
     }
-    select(key);
-  }, [target, profiles, snapshots]);
+    handled.current = target;
+    select(key, key === tab && !target.thread);
+  }, [target, profiles, snapshots, refreshKey, noticeTick, tab]);
 
   const names = useMemo(() => {
     const result = new Map<string, string>();
@@ -68,10 +90,11 @@ export function ParallelInbox({ target, memory, close }: Props) {
   const rows = useMemo(() => inboxRows(snapshots, keys, merged, limit + 1, unreadOnly, search),
     [snapshots, keys, merged, limit, unreadOnly, search]);
   const loading = !profiles || keys.some(k => snapshots[k] === undefined);
-  const failed = profiles?.length === 0 || keys.some(k => snapshots[k] === null);
+  const failed = listFailed || profiles?.length === 0 || keys.some(k => snapshots[k] === null);
   const snapshot = choice && keys.includes(choice.key) && snapshots[choice.key];
   const row = snapshot && snapshot.epoch === choice?.epoch && snapshot.rows.find(r => r.id === choice.thread);
   const selected = row ? choice : undefined;
+  const rowRevision = row ? `${row.ts}:${row.preview}:${row.unread}` : "";
 
   function toggle(key: string) {
     const next = new Set(excluded);
@@ -151,7 +174,7 @@ export function ParallelInbox({ target, memory, close }: Props) {
           </div>
         </aside>
         {selected && row && snapshot ?
-          <QuickChat key={routeId(selected)} route={selected} title={row.title} owner={names.get(selected.key)!} memory={memory} revision={snapshot} unread={row.unread} refresh={refresh}/> :
+          <QuickChat key={routeId(selected)} route={selected} title={row.title} owner={names.get(selected.key)!} memory={memory} revision={rowRevision} unread={row.unread} refresh={refresh}/> :
           <div className="grid flex-1 place-items-center text-sm" style={secondary}>{t("parallelChoose")}</div>}
       </div>
     </div>

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cycle, InboxMemory, noticeRoute, routeId, validMessages, type Message } from "../src/domain/parallel.ts";
+import { cycle, InboxMemory, mergeLatestPage, noticeRoute, routeId, validMessages, type Message } from "../src/domain/parallel.ts";
 
 test("same group in two profiles restores separate selections and drafts", () => {
   const memory = new InboxMemory();
@@ -67,4 +67,26 @@ test("a frozen notice never selects a different account, session or stale thread
   assert.equal(noticeRoute(target, { epoch: 5, rows }), undefined);
   assert.equal(noticeRoute(target, { epoch: 4, rows: [] }), undefined);
   assert.equal(noticeRoute(target, null), undefined);
+});
+
+test("mergeLatestPage preserves older loaded pagination while updating and appending newest messages", () => {
+  const mk = (id: string, ts: number, text: string, recalled = false): Message => ({
+    id, ts, outgoing: false, sender: "An", text, recalled, type: "chat.text", file: null, ttl: 0,
+  });
+  const existing = [
+    mk("m1", 100, "older-1"),
+    mk("m2", 200, "older-2"),
+    mk("m3", 300, "recent-old"),
+    mk("m4", 400, "recent-2"),
+  ];
+  const latest = [
+    mk("m3", 300, "recent-old", true),
+    mk("m4", 400, "recent-2"),
+    mk("m5", 500, "newly-sent"),
+  ];
+  const merged = mergeLatestPage(existing, latest);
+  assert.deepEqual(
+    merged.map((m) => [m.id, m.recalled]),
+    [["m1", false], ["m2", false], ["m3", true], ["m4", false], ["m5", false]],
+  );
 });

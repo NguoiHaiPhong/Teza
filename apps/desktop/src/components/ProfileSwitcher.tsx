@@ -32,6 +32,7 @@ export function ProfileSwitcher({ login = false, onQuick }: { login?: boolean; o
 function ProfileDialog({ onClose, onQuick }: { onClose: () => void; onQuick?: () => void }) {
   const { t } = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
+  const liveRef = useRef(true);
   const [rows, setRows] = useState<ProfileRow[]>([]);
   const [choice, choose] = useState<Action | null>(null);
   const [busy, setBusy] = useState(false);
@@ -39,12 +40,12 @@ function ProfileDialog({ onClose, onQuick }: { onClose: () => void; onQuick?: ()
   const active = rows.find((row) => row.active);
   const name = (row: ProfileRow) => row.name || t(row.home ? "profilesMain" : "profilesByQr");
   useEffect(() => {
+    liveRef.current = true;
     const dialog = ref.current!;
     dialog.showModal();
-    let live = true;
-    void profilesIpc.list().then((v) => { if (live) setRows(v); })
-      .catch((e) => { if (live) setError(String(e)); });
-    return () => { live = false; dialog.close(); };
+    void profilesIpc.list().then((v) => { if (liveRef.current) setRows(v); })
+      .catch((e) => { if (liveRef.current) setError(String(e)); });
+    return () => { liveRef.current = false; dialog.close(); };
   }, []);
   async function background(enabled: boolean) {
     if (!profilesIpc.available()) { setError(t("profilesDemo")); return; }
@@ -52,11 +53,12 @@ function ProfileDialog({ onClose, onQuick }: { onClose: () => void; onQuick?: ()
     setError("");
     try {
       await profilesIpc.background(enabled);
-      setRows(await profilesIpc.list());
+      const next = await profilesIpc.list();
+      if (liveRef.current) setRows(next);
     } catch (e) {
-      setError(String(e));
+      if (liveRef.current) setError(String(e));
     } finally {
-      setBusy(false);
+      if (liveRef.current) setBusy(false);
     }
   }
   async function confirm() {
@@ -67,7 +69,9 @@ function ProfileDialog({ onClose, onQuick }: { onClose: () => void; onQuick?: ()
     try {
       if (choice.kind === "forget") {
         await profilesIpc.forget(choice.row.key);
-        setRows(await profilesIpc.list());
+        const next = await profilesIpc.list();
+        if (!liveRef.current) return;
+        setRows(next);
         choose(null);
         setBusy(false);
       } else {
@@ -78,8 +82,10 @@ function ProfileDialog({ onClose, onQuick }: { onClose: () => void; onQuick?: ()
         });
       }
     } catch (e) {
-      setError(String(e));
-      setBusy(false);
+      if (liveRef.current) {
+        setError(String(e));
+        setBusy(false);
+      }
     }
   }
   return (
@@ -87,7 +93,16 @@ function ProfileDialog({ onClose, onQuick }: { onClose: () => void; onQuick?: ()
       className="m-auto max-h-[86vh] w-[min(390px,92vw)] overflow-y-auto rounded-2xl p-5 text-sm shadow-2xl backdrop:bg-black/50"
       style={{ color: "var(--text-primary)", background: "var(--bg-surface)", border: "1px solid var(--border-subtle)" }}
       onKeyDown={(e) => e.stopPropagation()}
-      onCancel={(e) => { e.preventDefault(); if (!busy) onClose(); }}>
+      onCancel={(e) => {
+        e.preventDefault();
+        if (busy) return;
+        if (choice) {
+          choose(null);
+          setError("");
+          return;
+        }
+        onClose();
+      }}>
       <div className="mb-3 flex items-center justify-between">
         <h2 className="text-base font-semibold">{t("profilesTitle")}</h2>
         <button type="button" className="hover-menu rounded-lg p-2" aria-label={t("close")} disabled={busy} onClick={onClose}><X size={17}/></button>
@@ -129,7 +144,7 @@ function ProfileDialog({ onClose, onQuick }: { onClose: () => void; onQuick?: ()
                 </button>
               )}
               {!row.active && !row.signedIn && !row.home && (
-                <button type="button" className="hover-menu rounded-lg p-2" title={t("profilesForget")}
+                <button type="button" disabled={busy} className="hover-menu rounded-lg p-2 disabled:opacity-50" title={t("profilesForget")}
                   aria-label={t("profilesForget") + " " + name(row)} onClick={() => choose({ kind: "forget", row })}><Trash2 size={16}/></button>
               )}
             </div>

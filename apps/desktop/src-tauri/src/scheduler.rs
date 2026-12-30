@@ -162,6 +162,7 @@ async fn hold_snapshot(item: &ScheduledMessageDto) -> Option<Arc<tokio::sync::Ow
     Some(Arc::new(snapshot_gate(&item.attachment_path).read_owned().await))
 }
 
+#[cfg(test)]
 pub async fn remove_attachment_snapshot_if_managed(teza_data_root: &Path, path_str: &str) {
     let trimmed = path_str.trim();
     if trimmed.is_empty() {
@@ -172,6 +173,10 @@ pub async fn remove_attachment_snapshot_if_managed(teza_data_root: &Path, path_s
     if !claim_snapshot_cleanup_if_due(&snapshot_cleanup_key(trimmed), std::time::Instant::now()) {
         return;
     }
+    unlink_managed_snapshot(teza_data_root, trimmed).await;
+}
+
+async fn unlink_managed_snapshot(teza_data_root: &Path, trimmed: &str) {
     let snap_dir = teza_data_root.join(SCHEDULED_SNAPSHOTS_DIR);
     let Ok(snap_root) = std::fs::canonicalize(&snap_dir) else {
         return;
@@ -184,16 +189,74 @@ pub async fn remove_attachment_snapshot_if_managed(teza_data_root: &Path, path_s
     }
 }
 
+/// Non-blocking snapshot cleanup for explicit user/MCP schedule delete & edit commands.
+/// Re-checks DB references AFTER acquiring the per-file exclusive gate so new schedules
+/// added while waiting on async vault ingest are never orphaned, and spawns the wait in the
+/// background if an ingest lease is currently active so interactive UI/MCP calls never stall.
+pub async fn remove_attachment_snapshot_if_unreferenced(
+    teza_data_root: &Path,
+    path_str: &str,
+    store: &Arc<Mutex<MessageStore>>,
+) {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let gate = snapshot_gate(trimmed);
+    if let Ok(_exclusive) = gate.clone().try_write_owned() {
+        let in_use = {
+            let db = store.lock().await;
+            db.is_scheduled_attachment_path_referenced(trimmed)
+                .unwrap_or(true)
+        };
+        if !in_use {
+            clear_snapshot_cleanup_deadline(&snapshot_cleanup_key(trimmed));
+            unlink_managed_snapshot(teza_data_root, trimmed).await;
+        }
+        return;
+    }
+    let root = teza_data_root.to_path_buf();
+    let owned_path = trimmed.to_string();
+    let store_bg = store.clone();
+    tokio::spawn(async move {
+        let _exclusive = gate.write_owned().await;
+        let in_use = {
+            let db = store_bg.lock().await;
+            db.is_scheduled_attachment_path_referenced(&owned_path)
+                .unwrap_or(true)
+        };
+        if !in_use {
+            clear_snapshot_cleanup_deadline(&snapshot_cleanup_key(&owned_path));
+            unlink_managed_snapshot(&root, &owned_path).await;
+        }
+    });
+}
+
 // Multiple schedules in a batch share one snapshot. Extend the per-path grace deadline
 // on every completion so an earlier recipient's timer cannot remove the shared file
 // before a later recipient's vault ingest window finishes.
 fn snapshot_cleanup_key(path: &str) -> String {
     let trimmed = path.trim();
+    let resolved = std::fs::canonicalize(Path::new(trimmed))
+        .unwrap_or_else(|_| PathBuf::from(trimmed));
+    let mut s = resolved.to_string_lossy().into_owned();
     if cfg!(windows) {
-        trimmed.replace('/', "\\").to_uppercase()
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            s = format!(r"\\{stripped}");
+        } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            s = stripped.to_string();
+        }
+        s.replace('/', "\\").to_uppercase()
     } else {
-        trimmed.to_string()
+        s
     }
+}
+
+fn clear_snapshot_cleanup_deadline(key: &str) {
+    let mut map = snapshot_cleanup_deadlines()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(key);
 }
 
 fn snapshot_cleanup_deadlines(
@@ -263,15 +326,28 @@ async fn remove_unused_snapshot(
     store: &Mutex<MessageStore>,
     still_current: impl Fn() -> bool,
 ) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !still_current() {
+        return;
+    }
+    let _exclusive = snapshot_gate(trimmed).write_owned().await;
+    if !still_current() {
+        return;
+    }
+    if !claim_snapshot_cleanup_if_due(&snapshot_cleanup_key(trimmed), std::time::Instant::now()) {
+        return;
+    }
     let in_use = {
         let store = store.lock().await;
         if !still_current() {
             return;
         }
-        store.is_scheduled_attachment_path_referenced(path).unwrap_or(true)
+        store
+            .is_scheduled_attachment_path_referenced(trimmed)
+            .unwrap_or(true)
     };
     if !in_use && still_current() {
-        remove_attachment_snapshot_if_managed(root, path).await;
+        unlink_managed_snapshot(root, trimmed).await;
     }
 }
 
@@ -2099,5 +2175,71 @@ mod tests {
         if !cfg!(windows) {
             assert!(claim_snapshot_cleanup_if_due(&key2, base + Duration::from_secs(8)));
         }
+    }
+
+    #[test]
+    fn nonblocking_unreferenced_snapshot_cleanup_rechecks_db_after_lease_release() {
+        use zalo_core::store::NewScheduledMessageInput;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let root = std::env::temp_dir().join(format!(
+                "teza-nonblock-snap-{}-{}",
+                std::process::id(),
+                now_epoch_ms()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let orig = root.join("invoice.pdf");
+            std::fs::write(&orig, b"pdf-data").unwrap();
+            let (snap, _) = create_attachment_snapshot(&root, &orig).await.unwrap();
+            let path = snap.to_string_lossy().to_string();
+            let store = Arc::new(Mutex::new(
+                MessageStore::open(&root.join("schedules.db")).unwrap(),
+            ));
+            let now = now_epoch_ms() + 60_000;
+            let make = |tid: &str| NewScheduledMessageInput {
+                thread_id: tid.into(),
+                thread_title: tid.into(),
+                thread_kind: "direct".into(),
+                text: "msg".into(),
+                attachment_path: path.clone(),
+                snapshot_attachment: true,
+                send_at_ts: now,
+                ..Default::default()
+            };
+            let s1 = store.lock().await.create_scheduled_message(&make("u1")).unwrap();
+            let lease = hold_snapshot(&s1).await.unwrap();
+            store.lock().await.delete_scheduled_message(&s1.id).unwrap();
+
+            // Must return immediately without blocking on the active ingest lease.
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                remove_attachment_snapshot_if_unreferenced(&root, &path, &store),
+            )
+            .await
+            .expect("cleanup must not block caller while ingest lease is held");
+            assert!(snap.is_file());
+
+            // A new schedule referencing the same snapshot is inserted before the lease drops.
+            let s2 = store.lock().await.create_scheduled_message(&make("u2")).unwrap();
+            drop(lease);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(
+                snap.is_file(),
+                "re-check after write_owned() must preserve snapshot referenced by s2"
+            );
+
+            // Deleting s2 with no active lease removes the managed snapshot immediately.
+            store.lock().await.delete_scheduled_message(&s2.id).unwrap();
+            remove_attachment_snapshot_if_unreferenced(&root, &path, &store).await;
+            assert!(!snap.exists());
+            assert!(orig.is_file());
+
+            drop(store);
+            let _ = std::fs::remove_dir_all(root);
+        });
     }
 }

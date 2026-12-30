@@ -27,6 +27,7 @@ import type { LanguageToolsModel } from "../translation/useLanguageTools";
 import type { IncomingModel } from "../calls/useIncoming";
 
 interface Inputs {
+  parallelOpen?: boolean;
   foldersState: Pick<FoldersStateModel, "folderModalOpen" | "folderMenu" | "categoryDropdownOpen">;
   lockState: Pick<LockStateModel, "hiddenPinModal" | "effectiveLocked">;
   sidebarState: Pick<SidebarStateModel,
@@ -75,6 +76,7 @@ interface Inputs {
 }
 
 export function useOverlayState({
+  parallelOpen = false,
   foldersState: { folderModalOpen, folderMenu, categoryDropdownOpen },
   lockState: { hiddenPinModal, effectiveLocked },
   sidebarState: { quickSearchOpen, threadMenu, threadBatchSelectActive },
@@ -115,7 +117,8 @@ export function useOverlayState({
   incoming: { showVideoOverlay, incomingCallModalOpen },
 }: Inputs) {
   const hasBlockingOverlay = Boolean(
-    effectiveLocked ||
+    parallelOpen ||
+      effectiveLocked ||
       rtfComposerModalOpen ||
       Boolean(miniAppPermModal) ||
       Boolean(miniAppPostSummaryReq) ||

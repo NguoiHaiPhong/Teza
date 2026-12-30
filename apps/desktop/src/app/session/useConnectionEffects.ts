@@ -105,8 +105,15 @@ export function useConnectionEffects({
           const unread = threadsRef.current.find((t) => t.id === tid)?.unread_count ?? 0;
           if (pendingMarkReadRef.current === tid || unread > 0) {
             tryAutoMarkReadActiveThread();
-          } else if (!isPopoutMode && chatPaneVisibleRef.current && !aiChatOpenRef.current &&
-                     !webAppHubOpenRef.current && !hasActiveWebAppRef.current && !hasNewerHistoryRef.current) {
+          } else if (
+            !isPopoutMode &&
+            canReadHere() &&
+            chatPaneVisibleRef.current &&
+            !aiChatOpenRef.current &&
+            !webAppHubOpenRef.current &&
+            !hasActiveWebAppRef.current &&
+            !hasNewerHistoryRef.current
+          ) {
             void bridge.setActiveThread(tid);
           }
         }

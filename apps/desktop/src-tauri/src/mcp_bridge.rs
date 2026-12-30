@@ -5173,28 +5173,18 @@ async fn tool_manage_schedule(
             json!({ "ok": ok, "action": "cancel", "schedule": dto })
         }
         "delete" => {
-            let (ok, still_referenced) = {
+            let ok = {
                 let store = ctx.deps.store.lock().await;
-                let deleted = store
+                store
                     .delete_scheduled_message(&schedule_id)
-                    .map_err(|e| (decision.audit_str().into(), summary.clone(), e.to_string()))?;
-                let referenced = if deleted
-                    && existing.snapshot_attachment
-                    && !existing.attachment_path.trim().is_empty()
-                {
-                    store
-                        .is_scheduled_attachment_path_referenced(&existing.attachment_path)
-                        .unwrap_or(true)
-                } else {
-                    true
-                };
-                (deleted, referenced)
+                    .map_err(|e| (decision.audit_str().into(), summary.clone(), e.to_string()))?
             };
             if ok {
-                if !still_referenced {
-                    crate::scheduler::remove_attachment_snapshot_if_managed(
+                if existing.snapshot_attachment && !existing.attachment_path.trim().is_empty() {
+                    crate::scheduler::remove_attachment_snapshot_if_unreferenced(
                         &ctx.paths.root,
                         &existing.attachment_path,
+                        &ctx.deps.store,
                     )
                     .await;
                 }

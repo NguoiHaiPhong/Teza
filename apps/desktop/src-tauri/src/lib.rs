@@ -98,7 +98,7 @@ use runtime::*;
 
 pub fn run() {
     let base = StoragePaths::resolve_default(None).expect("Failed to resolve storage directory");
-    let mut profiles = profiles::Profiles::open(base.root.clone()).expect("Invalid account index");
+    let mut profiles = profiles::Profiles::open_or_recover(base.root.clone());
     let expected_uid = match background::requested() {
         None => None,
         Some(key) => match profiles.use_background(key) {
@@ -110,7 +110,15 @@ pub fn run() {
     let paths = profiles.paths().expect("Failed to open profile");
     // A second launch must never duplicate a background socket or scheduler.
     let _worker_lock = if headless {
-        let Ok(file) = std::fs::File::create(paths.root.join("profile-worker.lock")) else { return };
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(paths.root.join("profile-worker.lock"))
+        else {
+            return;
+        };
         if file.try_lock().is_err() {
             return;
         }
@@ -179,7 +187,8 @@ pub fn run() {
 
     let close_to_tray = Arc::new(AtomicBool::new(true));
     let allow_exit = Arc::new(AtomicBool::new(false));
-    let passcode_locked = Arc::new(AtomicBool::new(false));
+    let initial_passcode_locked = commands::settings::is_passcode_enabled_on_disk(&paths.root);
+    let passcode_locked = Arc::new(AtomicBool::new(initial_passcode_locked));
     let call_mgr = Arc::new(call::CallManager::new_with_passcode_lock(
         paths.clone(),
         passcode_locked.clone(),

@@ -285,7 +285,13 @@ export default function App({
   const languageTools = useLanguageTools({ account, feedback, inbox, assistant, relayState });
   const devices = useDevices({ feedback });
   const incoming = useIncoming({ environment, account, lockState, callState: callStateModel });
+  const parallel = useParallelLauncher(
+    authed && !isPopoutMode && !lockState.isLocked,
+    account.myProfile?.uid,
+    layoutState.hasBlockingOverlayRef,
+  );
   const overlayState = useOverlayState({
+    parallelOpen: !!parallel.target,
     foldersState, lockState, sidebarState, replies, transfers, viewer, details, backupState, people,
     membership, shareDialogs, scheduleState, editors, captureState, actionsState, pins, layoutState,
     preferences, tourState, assistant, shortcuts, miniSessions, messageQuery, versionState,
@@ -454,6 +460,7 @@ export default function App({
 });
   useStageVisibility({ inbox, shareDialogs, viewport, scrollControls, railActions });
   const suspension = useSuspension({
+    parallelOpen: !!parallel.target,
     environment, account, foldersState, lockState, sidebarState, transfers, viewer, backupState,
     people, membership, shareDialogs, scheduleState, editors, captureState, actionsState,
     layoutState, preferences, tourState, shortcuts, miniSessions, versionState,
@@ -468,7 +475,6 @@ export default function App({
     backupState, shareDialogs, scheduleState, editors, layoutState, preferences, tourState,
     assistant, webWindows, relayState, responsiveLayout, assistantNavigation, webAppSelection,
 });
-  const parallel = useParallelLauncher(authed && !isPopoutMode && !lockState.isLocked, account.myProfile?.uid);
   useOverlayVisibility({
     parallelOpen: !!parallel.target,
     environment, account, lockState, inbox, viewport, assistant, webWindows, responsiveLayout,
@@ -698,8 +704,12 @@ export default function App({
     <div className={`relative flex h-full w-full overflow-hidden ${buzzShaking ? "buzz-shaking" : ""}`}>
       <div ref={appShellRef} className="relative flex h-full w-full min-w-0 flex-1 flex-col overflow-hidden">
       {parallel.target && <ParallelInbox {...parallel} target={parallel.target} />}
-      {!isPopoutMode && !lockState.isLocked && (
-        <ProfileNotices openThread={openThread.openThreadById} prefs={toasts.notifyPrefs} />
+      {!isPopoutMode && (
+        <ProfileNotices
+          openThread={openThread.openThreadById}
+          prefs={toasts.notifyPrefs}
+          locked={lockState.isLocked}
+        />
       )}
       {!isPopoutMode && showUpdateBanner && availableUpdate && (
         <UpdateBanner

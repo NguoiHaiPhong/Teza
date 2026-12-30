@@ -869,6 +869,21 @@ fn sanitize_passcode_dto(mut cfg: PasscodeConfigDto) -> PasscodeConfigDto {
     cfg
 }
 
+pub(crate) fn is_passcode_enabled_on_disk(root: &std::path::Path) -> bool {
+    let path = root.join("passcode.json");
+    if !path.exists() {
+        return false;
+    }
+    match std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PasscodeConfigDto>(&raw).ok())
+    {
+        Some(parsed) => sanitize_passcode_dto(parsed).enabled,
+        // Fail closed when a passcode file exists but cannot be read or parsed.
+        None => true,
+    }
+}
+
 #[tauri::command]
 pub(crate) fn app_get_passcode_config(
     state: State<'_, AppState>,

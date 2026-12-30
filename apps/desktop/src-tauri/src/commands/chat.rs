@@ -450,18 +450,38 @@ pub(crate) async fn auth_start_qr(
                     "core://auth-stage",
                     "Đã xác nhận! Đang hoàn tất phiên đăng nhập...",
                 );
+                if !is_current() {
+                    return;
+                }
                 if let Err(e) = app
                     .state::<crate::profiles::Profiles>()
-                    .accept_login(&sess_snapshot.profile)
+                    .validate_login(&sess_snapshot.profile)
                 {
                     if is_current() {
                         let _ = app.emit("core://auth-error", e);
                     }
                     return;
                 }
-                if let Err(e) = sess_snapshot.save_to_file(&paths.session_file()) {
+                if !is_current() {
+                    return;
+                }
+                let session_file = paths.session_file();
+                let had_prior_session = session_file.exists();
+                if let Err(e) = sess_snapshot.save_to_file(&session_file) {
                     if is_current() {
                         let _ = app.emit("core://auth-error", format!("Lỗi lưu phiên: {e}"));
+                    }
+                    return;
+                }
+                if let Err(e) = app
+                    .state::<crate::profiles::Profiles>()
+                    .accept_login(&sess_snapshot.profile)
+                {
+                    if !had_prior_session {
+                        let _ = std::fs::remove_file(&session_file);
+                    }
+                    if is_current() {
+                        let _ = app.emit("core://auth-error", e);
                     }
                     return;
                 }
@@ -1007,6 +1027,7 @@ pub(crate) async fn mark_read_at_epoch(
         let store = state.store.lock().await;
         if let Some(epoch) = expected_epoch {
             ensure_not_passcode_locked(&state.passcode_locked)?;
+            crate::parallel::check_headless_unlocked(&app)?;
             if state.account.current_epoch() != epoch
                 || !store.get_thread_by_id(&thread_id).ok().flatten().as_ref().is_some_and(crate::parallel::visible)
             {
@@ -4365,6 +4386,7 @@ pub(crate) async fn send_text_at_epoch(
 
     if let Some(epoch) = expected_epoch {
         ensure_not_passcode_locked(&state.passcode_locked)?;
+        crate::parallel::check_headless_unlocked(&app)?;
         if auth_epoch != epoch || !sess_snapshot.is_authenticated() {
             return Err("PROFILE_CHANGED".into());
         }
@@ -8353,14 +8375,12 @@ pub(crate) async fn schedule_update(
             let _ = tokio::fs::remove_file(snap).await;
         }
     } else if let Some(old_snap) = old_snapshot_to_cleanup {
-        let still_referenced = {
-            let store = state.store.lock().await;
-            store.is_scheduled_attachment_path_referenced(&old_snap).unwrap_or(true)
-        };
-        if !still_referenced {
-            crate::scheduler::remove_attachment_snapshot_if_managed(&state.paths.root, &old_snap)
-                .await;
-        }
+        crate::scheduler::remove_attachment_snapshot_if_unreferenced(
+            &state.paths.root,
+            &old_snap,
+            &state.store,
+        )
+        .await;
     }
     if let Some(ref dto) = updated {
         state.scheduler.notify_changed();
@@ -8417,19 +8437,12 @@ pub(crate) async fn schedule_delete(
     if deleted {
         if let Some(ref dto) = existing {
             if dto.snapshot_attachment && !dto.attachment_path.trim().is_empty() {
-                let still_referenced = {
-                    let store = state.store.lock().await;
-                    store
-                        .is_scheduled_attachment_path_referenced(&dto.attachment_path)
-                        .unwrap_or(true)
-                };
-                if !still_referenced {
-                    crate::scheduler::remove_attachment_snapshot_if_managed(
-                        &state.paths.root,
-                        &dto.attachment_path,
-                    )
-                    .await;
-                }
+                crate::scheduler::remove_attachment_snapshot_if_unreferenced(
+                    &state.paths.root,
+                    &dto.attachment_path,
+                    &state.store,
+                )
+                .await;
             }
         }
         state.scheduler.notify_changed();
@@ -8660,23 +8673,18 @@ pub(crate) async fn schedule_delete_batch(
             .delete_scheduled_batch(&batch_id)
             .map_err(|e| e.to_string())?
     };
-    let mut unreferenced_snaps = std::collections::HashSet::new();
-    {
-        let store = state.store.lock().await;
-        for dto in &deleted {
-            let p = dto.attachment_path.trim();
-            if dto.snapshot_attachment
-                && !p.is_empty()
-                && !store.is_scheduled_attachment_path_referenced(p).unwrap_or(true)
-            {
-                unreferenced_snaps.insert(p.to_string());
-            }
+    let mut candidate_snaps = std::collections::HashSet::new();
+    for dto in &deleted {
+        let p = dto.attachment_path.trim();
+        if dto.snapshot_attachment && !p.is_empty() {
+            candidate_snaps.insert(p.to_string());
         }
     }
-    for snap_path in unreferenced_snaps {
-        crate::scheduler::remove_attachment_snapshot_if_managed(
+    for snap_path in candidate_snaps {
+        crate::scheduler::remove_attachment_snapshot_if_unreferenced(
             &state.paths.root,
             &snap_path,
+            &state.store,
         )
         .await;
     }
