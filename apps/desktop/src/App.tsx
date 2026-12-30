@@ -1,5 +1,6 @@
 import { useTranslation } from "./features/translation";
 import { useAiProviders } from "./features/ai";
+import { useCallDevices } from "./features/calls";
 import { useOlderHistory, createConversationLifetime } from "./features/conversation";
 import { createDesktopPresence, type PresenceEvent } from "./utils/desktopPresence";
 import { useDrawerMedia, useDrawerItems } from "./features/drawer";
@@ -309,7 +310,6 @@ import {
   LocalCameraEncoder,
   RemoteH264Renderer,
   listBrowserCameras,
-  type CameraDeviceInfo,
   type LocalCameraStatus,
 } from "./utils/videoCallMedia";
 import {
@@ -499,7 +499,6 @@ import type {
   CallCaptionStateDto,
   CallCaptionTranslatedDto,
   CallCaptionUpdateDto,
-  CallDevicesDto,
   CallEventEnvelopeDto,
   CallRecordingEntryDto,
   CallRecordingStateDto,
@@ -1441,8 +1440,6 @@ export default function App({
   const passcodeUnlockedSessionRef = useRef(false);
   const [callState, setCallState] = useState<CallStateDto>(DEFAULT_CALL_STATE);
   const [callTelemetry, setCallTelemetry] = useState<CallTelemetryDto | null>(null);
-  const [callDevices, setCallDevices] = useState<CallDevicesDto | null>(null);
-  const [callDevicesLoading, setCallDevicesLoading] = useState(false);
   const [callActionBusy, setCallActionBusy] = useState(false);
   const [callMuteBusy, setCallMuteBusy] = useState(false);
   const [callCameraBusy, setCallCameraBusy] = useState(false);
@@ -1483,10 +1480,6 @@ export default function App({
   const [localVideoStream, setLocalVideoStream] = useState<MediaStream | null>(null);
   const [localCameraStatus, setLocalCameraStatus] = useState<LocalCameraStatus>("idle");
   const [localCameraError, setLocalCameraError] = useState<string | null>(null);
-  const [cameraDevices, setCameraDevices] = useState<CameraDeviceInfo[]>([]);
-  const [selectedCameraId, setSelectedCameraId] = useState<string | null>(
-    () => localStorage.getItem("teza.callCameraId") || null,
-  );
   const [hasRemoteVideoFrame, setHasRemoteVideoFrame] = useState(false);
   const [remoteVideoDims, setRemoteVideoDims] = useState<{
     width: number;
@@ -1574,7 +1567,6 @@ export default function App({
   const remoteVideoRendererRef = useRef<RemoteH264Renderer | null>(null);
   const remoteCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const localCameraEncoderRef = useRef<LocalCameraEncoder | null>(null);
-  const selectedCameraIdRef = useRef<string | null>(selectedCameraId);
   const cameraStartSeqRef = useRef(0);
   const encoderRunningCallIdRef = useRef<number | null>(null);
   const encoderRunningDeviceIdRef = useRef<string | null>(null);
@@ -1770,7 +1762,11 @@ export default function App({
   capturingScreenRef.current = capturingScreen;
   screenshotEditorRef.current = screenshotEditor;
   activeCallRef.current = callState.active;
-  selectedCameraIdRef.current = selectedCameraId;
+  const {
+    callDevices, setCallDevices, callDevicesLoading, setCallDevicesLoading, cameraDevices,
+    setCameraDevices, selectedCameraId, setSelectedCameraId, selectedCameraIdRef,
+    refreshCallDevices, refreshCameraDevices, handleSelectCameraDevice, handleSelectCallDevices,
+  } = useCallDevices(showError);
   groupMembersCacheRef.current = groupMembersCache;
   pendingAttachmentsRef.current = pendingAttachments;
   aiChatOpenRef.current = aiChatOpen;
@@ -3365,31 +3361,6 @@ export default function App({
     [scheduleInAppToastTick],
   );
 
-  const refreshCallDevices = useCallback(() => {
-    setCallDevicesLoading(true);
-    void bridge
-      .callListDevices()
-      .then(setCallDevices)
-      .catch(() => undefined)
-      .finally(() => setCallDevicesLoading(false));
-  }, []);
-
-  const refreshCameraDevices = useCallback(() => {
-    void listBrowserCameras()
-      .then(setCameraDevices)
-      .catch(() => undefined);
-  }, []);
-
-  const handleSelectCameraDevice = useCallback((deviceId: string | null) => {
-    const clean = deviceId?.trim() || null;
-    setSelectedCameraId(clean);
-    if (clean) {
-      localStorage.setItem("teza.callCameraId", clean);
-    } else {
-      localStorage.removeItem("teza.callCameraId");
-    }
-  }, []);
-
   const ensureRemoteVideoRenderer = useCallback(() => {
     if (!remoteVideoRendererRef.current) {
       remoteVideoRendererRef.current = new RemoteH264Renderer({
@@ -3674,23 +3645,6 @@ export default function App({
       return status;
     },
     [applyCallStateFromInvoke, showCallNotice],
-  );
-
-  const handleSelectCallDevices = useCallback(
-    async (input: string | null, output: string | null): Promise<boolean> => {
-      setCallDevicesLoading(true);
-      try {
-        const next = await bridge.callSetDevices(input, output);
-        setCallDevices(next);
-        return true;
-      } catch (err) {
-        showError(err);
-        return false;
-      } finally {
-        setCallDevicesLoading(false);
-      }
-    },
-    [showError],
   );
 
   const handleStartVoiceCall = useCallback(
