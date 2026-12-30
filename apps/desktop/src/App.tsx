@@ -1,3 +1,4 @@
+import { useOlderHistory, createConversationLifetime } from "./features/conversation";
 import { createDesktopPresence, type PresenceEvent } from "./utils/desktopPresence";
 import { useDrawerMedia, useDrawerItems } from "./features/drawer";
 import {
@@ -206,7 +207,6 @@ import {
   computeLayoutMode,
   resolveSingleModeTransition,
   computeThreadRenderLimitForTarget,
-  compareMessages,
   dayKey,
   dedupeOptimisticPollMessages,
   extractFirstUrl,
@@ -377,7 +377,6 @@ import {
   mergeSingleThreadDraft,
 } from "./utils/popoutWindow";
 import {
-  computeAnchorScrollDelta,
   estimateTimelineEntryHeight,
   getTimelineEntryKey,
   resolveStickyBottomOnScroll,
@@ -927,8 +926,6 @@ export default function App({
   const setMessages = chatStore.setMessages;
   const [hasMoreHistory, setHasMoreHistory] = useState(false);
   const [hasNewerHistory, setHasNewerHistory] = useState(false);
-  const [loadingOlder, setLoadingOlder] = useState(false);
-  const loadingOlderRef = useRef(false);
   const [replyTo, setReplyTo] = useState<MessageDto | null>(null);
   const [replyFocusSeq, setReplyFocusSeq] = useState(0);
   const [activeDownloads, setActiveDownloads] = useState<DownloadProgressItem[]>([]);
@@ -1586,12 +1583,6 @@ export default function App({
   const updateCheckFailuresRef = useRef(0);
   const updateRetryTimerRef = useRef<number | null>(null);
   const quickSearchOpenRef = useRef(false);
-  const olderScrollAnchorRef = useRef<{
-    threadId: string;
-    msgId: string;
-    prevOffsetTop: number;
-    prevEntryOffset?: number;
-  } | null>(null);
   const virtualTimelineRef = useRef<VirtualizedTimelineHandle | null>(null);
   const floatingDatePillRef = useRef<FloatingDatePillHandle | null>(null);
   const scrollRafRef = useRef<number | null>(null);
@@ -1715,7 +1706,6 @@ export default function App({
   const translationCacheRef = useRef<Map<string, MessageTranslationState>>(new Map());
   const inFlightTranslateRef = useRef<Set<string>>(new Set());
   const prevConnStatusRef = useRef<ConnectionStatus>(connStatus);
-  const lastOlderCursorRef = useRef<string | null>(null);
   const pinnedMsgIdsRef = useRef<Set<string>>(new Set());
   const pendingMarkReadRef = useRef<string | null>(null);
   const recentlyMarkedReadRef = useRef<Map<string, RecentMarkReadEntry>>(new Map());
@@ -9062,6 +9052,12 @@ export default function App({
     };
   }, [authed, showError, addPendingAttachments]);
 
+  const { loadOlderMessages, loadingOlder, resetHistory } = useOlderHistory({
+    selectedId, accountId: myProfile?.uid, authed, selectedIdRef, messages, hasMoreHistory,
+    setHasMoreHistory, setMessages, showError, scrollContainerRef, messagesContentRef,
+    lastProgrammaticScrollAtRef, virtualTimelineRef, stickToBottomRef,
+  });
+
   useEffect(() => {
     const prevTid = prevSelectedIdForReadRef.current;
     prevSelectedIdForReadRef.current = authed ? selectedId : null;
@@ -9076,7 +9072,7 @@ export default function App({
     }
     latestMsgSeenForThreadRef.current = null;
     if (!authed || !selectedId) return;
-    let cancelled = false;
+    const lifetime = createConversationLifetime();
     threadSwitchAtRef.current = performance.now();
     jumpSeqRef.current += 1;
     if (jumpRetryTimerRef.current !== null) {
@@ -9087,10 +9083,6 @@ export default function App({
     savedThreadScrollRef.current.delete(selectedId);
     lastObservedScrollTopRef.current = 0;
     lastObservedScrollHeightRef.current = 0;
-    let raf1 = 0;
-    let raf2 = 0;
-    let raf3 = 0;
-    const timers: number[] = [];
     let detachUserWatch: (() => void) | null = null;
 
     const current = threadsRef.current.find((t) => t.id === selectedId);
@@ -9127,7 +9119,7 @@ export default function App({
     setPinnedMessages([]);
     setPinnedIdx(0);
     setPinnedListOpen(false);
-    lastOlderCursorRef.current = null;
+    resetHistory();
     setReplyTo(null);
     setActiveThreadRootId(null);
     replacePendingAttachments([]);
@@ -9191,12 +9183,12 @@ export default function App({
       setLoadingMessages(false);
       const instantTid = selectedId;
       const runBackgroundRefresh = () => {
-        if (cancelled || selectedIdRef.current !== instantTid) return;
+        if (lifetime.closed || selectedIdRef.current !== instantTid) return;
         void bridge
           .loadMessages(instantTid, undefined, true)
           .then((page) => {
             if (
-              cancelled ||
+              lifetime.closed ||
               selectedIdRef.current !== instantTid ||
               hasNewerHistoryRef.current
             ) {
@@ -9224,13 +9216,11 @@ export default function App({
           .catch(() => undefined);
       };
       if (bootHit) {
-        timers.push(window.setTimeout(runBackgroundRefresh, 350));
+        lifetime.after(runBackgroundRefresh, 350);
       } else {
         runBackgroundRefresh();
       }
     }
-    loadingOlderRef.current = false;
-    setLoadingOlder(false);
     setShowScrollDown(false);
     setUnreadBelow(0);
     floatingDatePillRef.current?.clear();
@@ -9246,7 +9236,7 @@ export default function App({
       : bridge.loadMessages(selectedId, undefined, true);
     void initialLoadPromise
       .then(async (page) => {
-        if (cancelled) return;
+        if (lifetime.closed) return;
         const pending = pendingJumpRef.current;
         if (pending && pending.threadId === selectedId) {
           pendingJumpRef.current = null;
@@ -9263,7 +9253,7 @@ export default function App({
               const found = await bridge
                 .getMessageById(selectedId, pending.msgId, pending.hint)
                 .catch(() => null);
-              if (cancelled) return;
+              if (lifetime.closed) return;
               if (found) {
                 targetTs = found.ts;
                 resolvedTargetId = found.msg_id || resolvedTargetId;
@@ -9271,7 +9261,7 @@ export default function App({
             }
             if (targetTs !== undefined) {
               const around = await bridge.loadMessagesAround(selectedId, targetTs);
-              if (cancelled) return;
+              if (lifetime.closed) return;
               setMessages(
                 mergeOutboxIntoMessages(
                   selectedId,
@@ -9306,13 +9296,11 @@ export default function App({
             setHasMoreHistory(page.has_more);
             setHasNewerHistory(false);
           }
-          timers.push(
-            window.setTimeout(() => {
-              if (cancelled) return;
-              void jumpToMsg(resolvedTargetId, false, pending.hint);
-              initialScrollReadyRef.current = true;
-            }, 60),
-          );
+          lifetime.after(() => {
+            if (lifetime.closed) return;
+            void jumpToMsg(resolvedTargetId, false, pending.hint);
+            initialScrollReadyRef.current = true;
+          }, 60);
         } else {
           const cleanMessages = dedupeOptimisticPollMessages(page.messages);
           if (useInstantMessages) {
@@ -9357,10 +9345,10 @@ export default function App({
           const targetUnreadId = findFirstUnreadMsgId(visibleForUnread, initWatermark, initUnread);
           if (targetUnreadId) {
             stickToBottomRef.current = false;
-            raf1 = window.requestAnimationFrame(() => {
-              if (cancelled) return;
-              raf2 = window.requestAnimationFrame(() => {
-                if (cancelled) return;
+            lifetime.frame(() => {
+              if (lifetime.closed) return;
+              lifetime.frame(() => {
+                if (lifetime.closed) return;
                 const syncVirtualAnchorNow = () => {
                   const scroller = scrollContainerRef.current;
                   if (!scroller) return;
@@ -9373,7 +9361,7 @@ export default function App({
                   lastObservedScrollHeightRef.current = scroller.scrollHeight;
                 };
                 const finalizeUnreadAlignment = () => {
-                  if (cancelled) return;
+                  if (lifetime.closed) return;
                   syncVirtualAnchorNow();
                   const scroller = scrollContainerRef.current;
                   initialScrollReadyRef.current = true;
@@ -9401,8 +9389,8 @@ export default function App({
                   unreadEl.scrollIntoView({ block: "start" });
                   finalizeUnreadAlignment();
                 } else if (scrollVirtualToMsgId(targetUnreadId, "start")) {
-                  raf3 = window.requestAnimationFrame(() => {
-                    if (cancelled) return;
+                  lifetime.frame(() => {
+                    if (lifetime.closed) return;
                     lastProgrammaticScrollAtRef.current = performance.now();
                     document
                       .getElementById("unread-divider")
@@ -9426,37 +9414,35 @@ export default function App({
                     el.removeEventListener("pointerdown", markUserInteracted);
                   };
                 }
-                timers.push(
-                  window.setTimeout(() => {
-                    detachUserWatch?.();
-                    detachUserWatch = null;
-                    if (cancelled || userInteracted || stickToBottomRef.current) return;
-                    const divider = document.getElementById("unread-divider");
-                    if (divider) {
-                      lastProgrammaticScrollAtRef.current = performance.now();
-                      divider.scrollIntoView({ block: "start" });
-                      syncVirtualAnchorNow();
-                      const scroller = scrollContainerRef.current;
-                      const latestVisible = isLatestMessageVisibleInViewport(
-                        scroller,
-                        visibleForUnread,
-                      );
-                      if (latestVisible) {
-                        latestMsgSeenForThreadRef.current = selectedId;
-                        stickToBottomRef.current = true;
-                        tryAutoMarkReadActiveThread();
-                      }
+                lifetime.after(() => {
+                  detachUserWatch?.();
+                  detachUserWatch = null;
+                  if (lifetime.closed || userInteracted || stickToBottomRef.current) return;
+                  const divider = document.getElementById("unread-divider");
+                  if (divider) {
+                    lastProgrammaticScrollAtRef.current = performance.now();
+                    divider.scrollIntoView({ block: "start" });
+                    syncVirtualAnchorNow();
+                    const scroller = scrollContainerRef.current;
+                    const latestVisible = isLatestMessageVisibleInViewport(
+                      scroller,
+                      visibleForUnread,
+                    );
+                    if (latestVisible) {
+                      latestMsgSeenForThreadRef.current = selectedId;
+                      stickToBottomRef.current = true;
+                      tryAutoMarkReadActiveThread();
                     }
-                  }, 150),
-                );
+                  }
+                }, 150);
               });
             });
           } else {
             stickToBottomRef.current = true;
-            raf1 = window.requestAnimationFrame(() => {
-              if (cancelled) return;
-              raf2 = window.requestAnimationFrame(() => {
-                if (cancelled) return;
+            lifetime.frame(() => {
+              if (lifetime.closed) return;
+              lifetime.frame(() => {
+                if (lifetime.closed) return;
                 if (stickToBottomRef.current) {
                   snapScrollToBottom();
                 }
@@ -9466,50 +9452,43 @@ export default function App({
                 }
               });
             });
-            timers.push(
-              window.setTimeout(() => {
-                if (cancelled) return;
-                initialScrollReadyRef.current = true;
-                if (stickToBottomRef.current) {
-                  snapScrollToBottom();
-                }
-              }, 120),
-            );
-            timers.push(
-              window.setTimeout(() => {
-                if (cancelled) return;
-                if (stickToBottomRef.current) {
-                  snapScrollToBottom();
-                }
-              }, 280),
-            );
+            lifetime.after(() => {
+              if (lifetime.closed) return;
+              initialScrollReadyRef.current = true;
+              if (stickToBottomRef.current) {
+                snapScrollToBottom();
+              }
+            }, 120);
+            lifetime.after(() => {
+              if (lifetime.closed) return;
+              if (stickToBottomRef.current) {
+                snapScrollToBottom();
+              }
+            }, 280);
           }
         }
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!lifetime.closed) {
           setMessages(getOutboxMessages(outboxByThreadRef.current, selectedId));
         }
       })
       .finally(() => {
-        if (!cancelled) setLoadingMessages(false);
+        if (!lifetime.closed) setLoadingMessages(false);
       });
     return () => {
-      cancelled = true;
+      lifetime.close();
       if (jumpRetryTimerRef.current !== null) {
         window.clearTimeout(jumpRetryTimerRef.current);
         jumpRetryTimerRef.current = null;
       }
-      if (raf1) window.cancelAnimationFrame(raf1);
-      if (raf2) window.cancelAnimationFrame(raf2);
-      if (raf3) window.cancelAnimationFrame(raf3);
-      for (const id of timers) window.clearTimeout(id);
       detachUserWatch?.();
       detachUserWatch = null;
     };
   }, [
     authed,
     selectedId,
+    resetHistory,
     jumpToMsg,
     refreshPinnedMessages,
     completeMarkReadForThread,
@@ -9564,115 +9543,6 @@ export default function App({
     if (!authed || !selectedId || !activeThreadLang || messages.length === 0) return;
     void translateBatchMessages(messages, activeThreadLang);
   }, [authed, selectedId, activeThreadLang, messages, translateBatchMessages]);
-
-  useLayoutEffect(() => {
-    const pending = olderScrollAnchorRef.current;
-    if (!pending) return;
-    olderScrollAnchorRef.current = null;
-    if (pending.threadId !== selectedId) return;
-    const container = scrollContainerRef.current;
-    if (!container) return;
-    const contentTop = messagesContentRef.current?.offsetTop ?? 0;
-    const anchorEl = document.getElementById(`msg-${pending.msgId}`);
-    if (anchorEl) {
-      const containerRect = container.getBoundingClientRect();
-      const nextOffsetTop = anchorEl.getBoundingClientRect().top - containerRect.top;
-      const delta = nextOffsetTop - pending.prevOffsetTop;
-      if (Math.abs(delta) > 0.5) {
-        lastProgrammaticScrollAtRef.current = performance.now();
-        container.scrollTop += delta;
-      }
-      virtualTimelineRef.current?.commitScrollAnchor(
-        Math.max(0, container.scrollTop - contentTop),
-        container.clientHeight || 720,
-      );
-      return;
-    }
-    const nextEntryOffset = virtualTimelineRef.current?.getEntryOffsetByMsgId(pending.msgId);
-    if (
-      nextEntryOffset !== null &&
-      nextEntryOffset !== undefined &&
-      pending.prevEntryOffset !== undefined
-    ) {
-      const delta = computeAnchorScrollDelta(pending.prevEntryOffset, nextEntryOffset);
-      if (Math.abs(delta) > 0.5) {
-        lastProgrammaticScrollAtRef.current = performance.now();
-        container.scrollTop += delta;
-      }
-    }
-    virtualTimelineRef.current?.commitScrollAnchor(
-      Math.max(0, container.scrollTop - contentTop),
-      container.clientHeight || 720,
-    );
-  }, [messages, selectedId]);
-
-  const loadOlderMessages = useCallback(async () => {
-    if (!selectedId || loadingOlderRef.current || !hasMoreHistory || messages.length === 0) return;
-    loadingOlderRef.current = true;
-    stickToBottomRef.current = false;
-    const oldest = messages[0];
-    const existingIds = new Set(messages.map((m) => m.msg_id));
-    const prevCursor = lastOlderCursorRef.current;
-    lastOlderCursorRef.current = oldest.msg_id;
-
-    const spinnerTimer = window.setTimeout(() => {
-      if (loadingOlderRef.current) {
-        setLoadingOlder(true);
-      }
-    }, 120);
-    try {
-      const page = await bridge.loadMessages(selectedId, oldest.ts, false, oldest.msg_id);
-      if (selectedIdRef.current !== selectedId) return;
-      const hasFresh = page.messages.some((m) => !existingIds.has(m.msg_id));
-      if (hasFresh) {
-        const container = scrollContainerRef.current;
-        if (container) {
-          const containerRect = container.getBoundingClientRect();
-          const msgNodes = container.querySelectorAll<HTMLElement>("[id^='msg-']");
-          let anchor: {
-            threadId: string;
-            msgId: string;
-            prevOffsetTop: number;
-            prevEntryOffset?: number;
-          } | null = null;
-          for (const node of msgNodes) {
-            const rect = node.getBoundingClientRect();
-            if (rect.bottom > containerRect.top + 1) {
-              const mid = node.id.slice(4);
-              const entryOff = virtualTimelineRef.current?.getEntryOffsetByMsgId(mid);
-              anchor = {
-                threadId: selectedId,
-                msgId: mid,
-                prevOffsetTop: rect.top - containerRect.top,
-                prevEntryOffset: entryOff ?? undefined,
-              };
-              break;
-            }
-          }
-          olderScrollAnchorRef.current = anchor;
-          if (anchor && anchor.prevEntryOffset !== undefined) {
-            virtualTimelineRef.current?.preparePrependAnchor(anchor.msgId, anchor.prevEntryOffset);
-          }
-        }
-        setMessages((prev) => {
-          const seen = new Set(prev.map((m) => m.msg_id));
-          const fresh = page.messages.filter((m) => !seen.has(m.msg_id));
-          return fresh.length > 0
-            ? dedupeOptimisticPollMessages([...fresh, ...prev].sort(compareMessages))
-            : prev;
-        });
-        setHasMoreHistory(page.has_more);
-      } else {
-        setHasMoreHistory(page.has_more && prevCursor !== oldest.msg_id);
-      }
-    } catch (err) {
-      showError(err);
-    } finally {
-      window.clearTimeout(spinnerTimer);
-      loadingOlderRef.current = false;
-      setLoadingOlder(false);
-    }
-  }, [selectedId, hasMoreHistory, messages, showError]);
 
   const handleSelectSearchResult = useCallback(
     async (hit: SearchPreview, opts?: { preserveSearch?: boolean }) => {
@@ -20416,8 +20286,7 @@ export default function App({
                       nowMs - threadSwitchAtRef.current > 300 &&
                       nowMs - lastProgrammaticScrollAtRef.current > 180 &&
                       el.scrollTop < 480 &&
-                      hasMoreHistory &&
-                      !loadingOlderRef.current
+                      hasMoreHistory
                     ) {
                       void loadOlderMessages();
                     }
