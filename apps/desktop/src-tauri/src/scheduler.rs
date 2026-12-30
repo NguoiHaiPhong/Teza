@@ -139,9 +139,37 @@ pub async fn create_attachment_snapshot(
     Ok((dst_path, orig_name))
 }
 
+// The DB stops counting a recipient at "sent", before captions and asynchronous
+// vault ingest finish. All deletion paths (including MCP) share this per-file gate.
+fn snapshot_gate(path: &str) -> Arc<RwLock<()>> {
+    type Gates = std::collections::HashMap<String, std::sync::Weak<RwLock<()>>>;
+    static GATES: std::sync::OnceLock<std::sync::Mutex<Gates>> = std::sync::OnceLock::new();
+    let mut gates = GATES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let key = snapshot_cleanup_key(path);
+    if let Some(gate) = gates.get(&key).and_then(std::sync::Weak::upgrade) {
+        return gate;
+    }
+    gates.retain(|_, v| v.strong_count() != 0);
+    let gate = Arc::new(RwLock::new(()));
+    gates.insert(key, Arc::downgrade(&gate));
+    gate
+}
+
+async fn hold_snapshot(item: &ScheduledMessageDto) -> Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>> {
+    if !item.snapshot_attachment || item.attachment_path.trim().is_empty() {
+        return None;
+    }
+    Some(Arc::new(snapshot_gate(&item.attachment_path).read_owned().await))
+}
+
 pub async fn remove_attachment_snapshot_if_managed(teza_data_root: &Path, path_str: &str) {
     let trimmed = path_str.trim();
     if trimmed.is_empty() {
+        return;
+    }
+    let _exclusive = snapshot_gate(trimmed).write_owned().await;
+    // A later recipient may have extended the deadline while we waited for ingest.
+    if !claim_snapshot_cleanup_if_due(&snapshot_cleanup_key(trimmed), std::time::Instant::now()) {
         return;
     }
     let snap_dir = teza_data_root.join(SCHEDULED_SNAPSHOTS_DIR);
@@ -804,6 +832,7 @@ async fn process_claimed_schedule(
         .await;
     }
 
+    let snapshot = hold_snapshot(&item).await;
     let kind = if item.thread_kind.trim().is_empty() {
         let store = store_arc.lock().await;
         if !is_claimed_epoch_active(app, claimed_epoch) {
@@ -1056,7 +1085,9 @@ async fn process_claimed_schedule(
                     let sess_ingest = sess_arc.clone();
                     let app_ingest = app.clone();
                     let claimed_uid_ingest = claimed_uid.to_string();
+                    let ingest_snapshot = snapshot.clone();
                     tokio::spawn(async move {
+                        let _snapshot = ingest_snapshot;
                         if !check_claimed_account_still_active(
                             &app_ingest,
                             &sess_ingest,
@@ -1145,6 +1176,7 @@ async fn process_scheduled_ai_job(
     claimed_epoch: Option<u64>,
     item: ScheduledMessageDto,
 ) -> ScheduleStepOutcome {
+    let snapshot = hold_snapshot(&item).await;
     let state = app.state::<crate::AppState>();
     let cfg = state.ai_config.lock().await.clone();
     let finish_now = now_epoch_ms();
@@ -1521,7 +1553,9 @@ async fn process_scheduled_ai_job(
                                 let mid = msg.msg_id.clone();
                                 let url_opt = msg.attachment_url.clone();
                                 let orig_name = msg.attachment_name.clone().or(Some(effective_name));
+                                let ingest_snapshot = snapshot.clone();
                                 tokio::spawn(async move {
+                                    let _snapshot = ingest_snapshot;
                                     if !check_claimed_account_still_active(
                                         &app_ingest,
                                         &sess_ingest,
@@ -1895,7 +1929,17 @@ mod tests {
             ).unwrap();
             remove_unused_snapshot(&root, &path, &store, || false).await;
             assert!(snap.is_file());
-            remove_unused_snapshot(&root, &path, &store, || true).await;
+            {
+                let lease = hold_snapshot(&second).await.unwrap();
+                let ingest = lease.clone();
+                let cleanup = remove_unused_snapshot(&root, &path, &store, || true);
+                tokio::pin!(cleanup);
+                drop(lease);
+                assert!(tokio::time::timeout(Duration::from_millis(10), &mut cleanup).await.is_err());
+                assert!(snap.is_file());
+                drop(ingest);
+                cleanup.await;
+            }
             assert!(!snap.exists());
             assert!(original.is_file());
             drop(store);

@@ -357,6 +357,7 @@ impl MessageStore {
                     ELSE excluded.original_name
                 END,
                 alias = CASE
+                    WHEN threads.kind = 'group' AND excluded.kind = 'direct' THEN threads.alias
                     WHEN ?25 = 0 THEN excluded.alias
                     WHEN ?27 = 1 THEN excluded.alias
                     ELSE threads.alias

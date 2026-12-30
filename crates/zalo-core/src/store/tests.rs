@@ -16583,3 +16583,34 @@ fn upsert_thread_watermark_refresh_never_downgrades_group_to_direct() {
     drop(store);
     let _ = std::fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn stale_direct_alias_cannot_rename_or_clear_a_group() {
+    let temp = phase3_temp_dir("stale-direct-alias");
+    let mut store = MessageStore::open(&temp.join("msg.db")).unwrap();
+    let group = ThreadDto {
+        id: "1234567890".into(),
+        title: "Group".into(),
+        original_name: "Group".into(),
+        alias: "Team".into(),
+        kind: ThreadKind::Group,
+        last_ts: 1_798_500_100_000,
+        ..Default::default()
+    };
+    store.upsert_thread(&group).unwrap();
+    for alias in ["Person", ""] {
+        let direct = ThreadDto {
+            id: group.id.clone(),
+            title: "Contact".into(),
+            alias: alias.into(),
+            last_ts: group.last_ts - 2_000,
+            ..Default::default()
+        };
+        store.upsert_thread(&direct).unwrap();
+        assert_eq!(store.get_thread_by_id(&group.id).unwrap().unwrap().alias, "Team");
+        store.upsert_threads_synced_batch_with_aliases(&[(&direct, true, false)], true).unwrap();
+        assert_eq!(store.get_thread_by_id(&group.id).unwrap().unwrap().alias, "Team");
+    }
+    drop(store);
+    let _ = std::fs::remove_dir_all(temp);
+}
