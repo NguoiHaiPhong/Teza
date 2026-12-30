@@ -2,7 +2,7 @@ import { useTranslation } from "./features/translation";
 import { useAiProviders } from "./features/ai";
 import { useCallDevices } from "./features/calls";
 import { usePhoneSync } from "./features/sync";
-import { useOlderHistory, createConversationLifetime } from "./features/conversation";
+import { useOlderHistory, createConversationLifetime, useSenderDirectory, useOrderedContacts } from "./features/conversation";
 import { createDesktopPresence, type PresenceEvent } from "./utils/desktopPresence";
 import { useDrawerMedia, useDrawerItems } from "./features/drawer";
 import {
@@ -331,7 +331,6 @@ import {
 import { ThreadSidebar } from "./components/ThreadSidebar";
 import type { LightboxItem } from "./components/MediaLightbox";
 import type { FloatingMediaVideoState } from "./components/MediaVideoPip";
-import type { ContactCardCandidate } from "./components/SendContactCardModal";
 import { MessageBubble } from "./components/MessageBubble";
 import { PhotoAlbumBubble } from "./components/PhotoAlbumBubble";
 import {
@@ -378,6 +377,7 @@ import {
   useChatMessages,
   useChatSelectedId,
   useChatThreads,
+  useChatThread,
 } from "./stores/chatStore";
 import {
   clampDrawerWidth,
@@ -992,8 +992,8 @@ export default function App({
   const [threadMenuTop, setThreadMenuTop] = useState<number | null>(null);
   const [folderMenuConfirmDelete, setFolderMenuConfirmDelete] = useState(false);
   const [myProfile, setMyProfile] = useState<AccountProfile | null>(null);
+  const found = useChatThread(selectedId);
   const activeThread = useMemo(() => {
-    const found = threads.find((t) => t.id === selectedId);
     if (found) return found;
     if (isPopoutMode && popoutThreadId && selectedId === popoutThreadId) {
       const fallback: ThreadDto = {
@@ -1013,7 +1013,7 @@ export default function App({
       return fallback;
     }
     return null;
-  }, [threads, selectedId, isPopoutMode, popoutThreadId, popoutTitleHint]);
+  }, [found, selectedId, isPopoutMode, popoutThreadId, popoutTitleHint]);
 
   const {
     resetDrawerCache, trimDrawerCache, invalidateDrawerThread, visitDrawerUrls,
@@ -11922,46 +11922,10 @@ export default function App({
     setFindUserOpen(true);
   }, []);
 
-  const contactCardCandidates = useMemo<ContactCardCandidate[]>(() => {
-    const out: ContactCardCandidate[] = [];
-    const seen = new Set<string>();
-    if (myProfile?.uid) {
-      const myUid = myProfile.uid.trim();
-      if (myUid && myUid !== "cloud-me") {
-        seen.add(myUid);
-        out.push({
-          userId: myUid,
-          displayName: myProfile.display_name || myUid,
-          avatar: myProfile.avatar || "",
-          isSelf: true,
-        });
-      }
-    }
-    for (const th of threads) {
-      if (th.kind !== "direct") continue;
-      const uid = th.id.trim();
-      if (!uid || seen.has(uid)) continue;
-      seen.add(uid);
-      out.push({
-        userId: uid,
-        displayName: th.title || uid,
-        avatar: th.avatar || "",
-      });
-    }
-    for (const members of Object.values(groupMembersCache)) {
-      for (const mem of members) {
-        const uid = mem.id.trim();
-        if (!uid || seen.has(uid)) continue;
-        seen.add(uid);
-        out.push({
-          userId: uid,
-          displayName: mem.name || uid,
-          avatar: mem.avatar || "",
-        });
-      }
-    }
-    return out;
-  }, [myProfile, threads, groupMembersCache]);
+  const { contactCardCandidates, avatarByUserId, aliasByUid, directDirectory } = useSenderDirectory({
+    selectedId, myProfile, groupMembersCache, threadDetails,
+  });
+  const orderedContacts = useOrderedContacts(sendContactCardOpen, threads, myProfile, groupMembersCache);
 
   const handleForwardSingle = useCallback((target: MessageDto) => {
     setForwardMessages([target]);
@@ -12288,31 +12252,6 @@ export default function App({
     },
     [commitOutbox, removeLocalThreadLink, sendTextInternal],
   );
-
-  const avatarByUserId = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const t of threads) {
-      if (t.kind === "direct" && t.avatar) {
-        map.set(t.id, t.avatar);
-      }
-    }
-    const cachedMembers = selectedId ? groupMembersCache[selectedId] : undefined;
-    if (cachedMembers) {
-      for (const mem of cachedMembers) {
-        if (mem.id && mem.avatar) {
-          map.set(mem.id, mem.avatar);
-        }
-      }
-    }
-    if (selectedId && threadDetails?.thread_id === selectedId && threadDetails.members) {
-      for (const mem of threadDetails.members) {
-        if (mem.id && mem.avatar) {
-          map.set(mem.id, mem.avatar);
-        }
-      }
-    }
-    return map;
-  }, [threads, selectedId, groupMembersCache, threadDetails]);
 
   const handleSaveRemoteFile = useCallback(
     (url: string, suggestedName: string, opts?: { threadId?: string; msgId?: string; previewOnly?: boolean }) => {
@@ -13515,16 +13454,6 @@ export default function App({
     [showError],
   );
 
-  const directDirectory = useMemo(() => {
-    const map = new Map<string, { name: string; avatar: string }>();
-    for (const th of threads) {
-      if (th.kind === "direct" && th.id) {
-        map.set(th.id, { name: th.title, avatar: th.avatar });
-      }
-    }
-    return map;
-  }, [threads]);
-
   const activeThreadDetails = useMemo(
     () =>
       activeThread && threadDetails?.thread_id === activeThread.id ? threadDetails : null,
@@ -13728,23 +13657,6 @@ export default function App({
     visitDrawerUrls,
     invalidateDrawerThread,
   ]);
-
-  const aliasByUid = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const th of threads) {
-      if (th.kind === "direct") {
-        const alias = (th.alias || "").trim();
-        if (alias) {
-          map.set(th.id, alias);
-          const bare = th.id.split("_")[0];
-          if (bare && bare !== th.id && !map.has(bare)) {
-            map.set(bare, alias);
-          }
-        }
-      }
-    }
-    return map;
-  }, [threads]);
 
   const drawerSenderNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -20617,7 +20529,7 @@ export default function App({
             open={sendContactCardOpen}
             isLocked={effectiveLocked}
             threadTitle={activeThread.title}
-            candidates={contactCardCandidates}
+            candidates={orderedContacts}
             onClose={() => setSendContactCardOpen(false)}
             onSubmit={async (contact, phoneNumber) => {
               const msg = await bridge.sendContactCard(activeThread.id, {
