@@ -144,18 +144,21 @@ pub(crate) async fn bot_approve_draft(
         drafts.remove(pos)
     };
     drop(lease);
-    let final_text = edited_text.unwrap_or(draft.reply_text);
-    execute_send_reply(
-        window.app_handle(),
-        ticket,
-        &draft.profile_key,
-        draft.epoch,
-        &draft.thread_id,
-        &final_text,
-        draft.quote_msg_id,
-        draft.emoji,
-    )
-    .await?;
+    let mut draft = draft;
+    if let Some(text) = edited_text {
+        draft.reply_text = text;
+    }
+    let result = execute_send_reply(window.app_handle(), ticket, &draft).await;
+    if let Err(err) = result {
+        let _lease = mgr.generation.read().await;
+        if mgr.config.lock().await.profile_key == draft.profile_key {
+            let mut drafts = mgr.pending_drafts.lock().await;
+            drafts.insert(0, draft);
+            drafts.truncate(40);
+        }
+        let _ = window.app_handle().emit_to("main", "teza://bot-status", "");
+        return Err(err);
+    }
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &draft.profile_key);
     Ok(())
 }

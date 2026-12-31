@@ -291,6 +291,9 @@ pub(crate) struct BotMemoryStore {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BotPendingDraft {
+    pub trigger_id: String,
+    pub sender_id: String,
+    pub role_id: String,
     pub id: String,
     pub profile_key: String,
     pub epoch: u64,

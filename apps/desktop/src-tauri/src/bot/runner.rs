@@ -304,21 +304,6 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         let reason = format!("Từ khóa yêu cầu người thật: {kw}");
         mgr.push_handoff(&app, &thread_id, &thread_title, &sender_name, &reason, &combined_text)
             .await;
-        let holding = "Mình đã tiếp nhận và báo ngay cho người phụ trách vào hỗ trợ bạn trực tiếp nhé!";
-        drop(lease);
-        if reply_mode == BotReplyMode::Auto {
-            let _ = execute_send_reply(
-                &app,
-                ticket,
-                &slot,
-                epoch,
-                &thread_id,
-                holding,
-                Some(latest_msg.id.clone()),
-                None,
-            )
-            .await;
-        }
         return;
     }
 
@@ -543,6 +528,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
             .unwrap_or_else(|| "Bot đề nghị người thật hỗ trợ".into());
         mgr.push_handoff(&app, &thread_id, &thread_title, &sender_name, &reason, &combined_text)
             .await;
+        return;
     }
 
     let quote_id = if parsed.action == "quote_reply" || kind == "group" {
@@ -551,8 +537,10 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         None
     };
 
-    if reply_mode == BotReplyMode::Copilot {
-        let draft = BotPendingDraft {
+    let draft = BotPendingDraft {
+            trigger_id: latest_msg.id.clone(),
+            sender_id: sender_id.clone(),
+            role_id: role.id.clone(),
             id: format!("draft-{}-{}", now_ms(), thread_id),
             profile_key: slot.clone(),
             epoch,
@@ -570,6 +558,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
             used_knowledge: !kb_hits.is_empty(),
             used_ocr: !ocr_text.is_empty(),
         };
+    if reply_mode == BotReplyMode::Copilot {
         {
             let mut drafts = mgr.pending_drafts.lock().await;
             drafts.insert(0, draft.clone());
@@ -605,35 +594,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         cfg.min_delay_ms
     };
     tokio::time::sleep(Duration::from_millis(jitter)).await;
-    let still_ok = {
-        let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
-        let live_cfg = mgr.config.lock().await;
-        let guard = mgr.guard.lock().await;
-        live_cfg.enabled
-            && !live_cfg.emergency_stopped
-            && !guard.is_human_takeover_active(&thread_id, now_ms())
-    };
-    if !still_ok {
-        return;
-    }
-
-    let send_res = if parsed.action == "react" {
-        let emoji = parsed.emoji.clone().unwrap_or_else(|| "👍".to_string());
-        execute_send_reply(&app, ticket, &slot, epoch, &thread_id, "", Some(latest_msg.id.clone()), Some(emoji)).await
-    } else {
-        execute_send_reply(
-            &app,
-            ticket,
-            &slot,
-            epoch,
-            &thread_id,
-            &parsed.reply_text,
-            quote_id,
-            parsed.emoji.clone(),
-        )
-        .await
-    };
-
+    let send_res = execute_send_reply(&app, ticket, &draft).await;
     let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
     let status = if send_res.is_ok() { "sent" } else { "failed" };
     let detail = send_res.err().unwrap_or_default();
@@ -657,58 +618,65 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     .await;
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Only a live, unchanged incoming message can authorize a side effect.
+fn is_current_trigger(page: &Value, trigger: &str) -> bool {
+    page.get("messages").and_then(Value::as_array).and_then(|r| r.last())
+        .is_some_and(|m| !trigger.is_empty() && m["id"] == trigger
+            && m["outgoing"] == false && m["recalled"] == false)
+}
+
 pub(crate) async fn execute_send_reply(
     app: &AppHandle,
     ticket: u64,
-    slot: &str,
-    epoch: u64,
-    thread_id: &str,
-    text: &str,
-    target_msg_id: Option<String>,
-    emoji: Option<String>,
+    draft: &BotPendingDraft,
 ) -> Result<(), String> {
     let mgr = app.state::<BotManager>();
+    let slot = &draft.profile_key;
+    let thread = &draft.thread_id;
     let stopped = "Bot đã dừng hoặc cấu hình đã thay đổi.";
     if mgr.permit(ticket, slot).await.is_none() { return Err(stopped.into()); }
-    if let (Some(em), Some(mid)) = (emoji.as_deref().filter(|s| !s.is_empty()), target_msg_id.as_deref()) {
-        let _ = parallel::query_profile_internal(
-            app,
-            slot,
-            Query::React {
-                epoch,
-                thread: thread_id.to_string(),
-                msg_id: mid.to_string(),
-                emoji: em.to_string(),
-            },
-        )
-        .await;
+    let page = parallel::query_profile_internal(app, slot, Query::Page {
+        epoch: draft.epoch, thread: thread.clone(), before: None, local_only: true
+    }).await?;
+    if !is_current_trigger(&page, &draft.trigger_id) {
+        return Err("Hội thoại đã thay đổi. Hãy kiểm tra tin mới nhất trước khi gửi.".into());
     }
-    if !text.trim().is_empty() {
-        if mgr.permit(ticket, slot).await.is_none() { return Err(stopped.into()); }
-        let sent_val = parallel::query_profile_internal(
-            app,
-            slot,
-            Query::Send {
-                epoch,
-                thread: thread_id.to_string(),
-                text: text.trim().to_string(),
-                reply_to: target_msg_id,
+
+    let query = {
+        let _lease = mgr.permit(ticket, slot).await.ok_or(stopped)?;
+        let cfg = mgr.config.lock().await;
+        if cfg.blacklist_thread_ids.contains(thread) || cfg.blacklist_sender_ids.contains(&draft.sender_id)
+            || cfg.thread_rules.get(thread).is_some_and(|rule| !rule.enabled)
+        {
+            return Err("Hội thoại hoặc người gửi đã bị chặn.".into());
+        }
+        let query = match draft.action.as_str() {
+            "react" => {
+                cfg.roles.iter().find(|r| r.id == draft.role_id)
+                    .filter(|r| r.allow_reactions).ok_or("Vai trò không cho phép thả cảm xúc.")?;
+                let emoji = draft.emoji.as_deref().filter(|s| matches!(*s, "❤️" | "👍" | "😆" | "😮"))
+                    .ok_or("Cảm xúc không hợp lệ.")?;
+                Query::React {
+                    epoch: draft.epoch, thread: thread.clone(),
+                    msg_id: draft.trigger_id.clone(), emoji: emoji.to_owned()
+                }
+            }
+            "reply" | "quote_reply" if !draft.reply_text.trim().is_empty() => Query::Send {
+                epoch: draft.epoch, thread: thread.clone(), text: draft.reply_text.trim().to_owned(),
+                reply_to: draft.quote_msg_id.clone(),
             },
-        )
-        .await?;
-        let _lease = mgr.permit(ticket, slot).await.ok_or(stopped)?;
-        let sent_id = sent_val.get("id").and_then(Value::as_str);
-        mgr.guard
-            .lock()
-            .await
-            .record_bot_sent(thread_id, sent_id, text, now_ms());
-    } else {
-        let _lease = mgr.permit(ticket, slot).await.ok_or(stopped)?;
-        mgr.guard
-            .lock()
-            .await
-            .record_bot_sent(thread_id, None, "", now_ms());
+            _ => return Err("Phản hồi không hợp lệ.".into()),
+        };
+        let mut guard = mgr.guard.lock().await;
+        guard.reserve_delivery(&cfg, thread, now_ms()).map_err(|reason| {
+            format!("Bot đang tạm dừng hoặc đã đạt giới hạn gửi ({reason}).")
+        })?;
+        query
+    };
+    let sent = parallel::query_profile_internal(app, slot, query).await?;
+    if let Some(_lease) = mgr.permit(ticket, slot).await {
+        mgr.guard.lock().await.record_bot_sent(thread, sent.get("id").and_then(Value::as_str),
+            &draft.reply_text, now_ms());
     }
     let _ = app.emit_to("main", "teza://background-inbox-dirty", slot);
     Ok(())
@@ -733,6 +701,9 @@ impl BotManager {
         reason: &str,
         summary: &str,
     ) {
+        let mins = self.config.lock().await.human_takeover_mins;
+        self.guard.lock().await.mark_human_takeover(thread_id, mins, now_ms());
+        self.pending_drafts.lock().await.retain(|d| d.thread_id != thread_id);
         let alert = BotHandoffAlert {
             id: format!("hoff-{}", now_ms()),
             thread_id: thread_id.to_string(),
@@ -756,6 +727,17 @@ impl BotManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_unchanged_incoming_messages_may_be_sent_against() {
+        let page = |id:&str, out:bool, recalled:bool| serde_json::json!({
+            "messages":[{"id":id,"outgoing":out,"recalled":recalled}]
+        });
+        assert!(is_current_trigger(&page("a",false,false),"a"));
+        assert!(!is_current_trigger(&page("a",false,true),"a"));
+        assert!(!is_current_trigger(&page("a",true,false),"a"));
+        assert!(!is_current_trigger(&page("b",false,false),"a"));
+        assert!(!is_current_trigger(&Value::Null,"a"));
+    }
     #[test]
     fn start_and_burst_keep_new_events_and_queue_every_thread() {
         let mut seen = Default::default();

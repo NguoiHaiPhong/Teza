@@ -29,6 +29,21 @@ pub(crate) struct GuardState {
 }
 
 impl GuardState {
+    // Reserve before starting a request. A timeout may still mean the server
+    // accepted it, so it consumes capacity and cannot be retried immediately.
+    pub fn reserve_delivery(&mut self, cfg: &BotConfig, thread_id: &str, now_ms: i64) -> Result<(), &'static str> {
+        if self.is_human_takeover_active(thread_id, now_ms) { return Err("human_takeover"); }
+        self.check_rate_limit(cfg, thread_id, now_ms)?;
+        self.last_reply_ts.insert(thread_id.to_string(), now_ms);
+        self.global_reply_ts.push_back(now_ms);
+        self.thread_reply_ts
+            .entry(thread_id.to_string())
+            .or_default()
+            .push_back(now_ms);
+
+        Ok(())
+    }
+
     pub fn record_bot_sent(&mut self, thread_id: &str, msg_id: Option<&str>, text: &str, now_ms: i64) {
         if let Some(id) = msg_id.map(str::trim).filter(|s| !s.is_empty()) {
             if self.bot_sent_set.insert(id.to_string()) {
@@ -40,13 +55,6 @@ impl GuardState {
                 }
             }
         }
-        self.last_reply_ts.insert(thread_id.to_string(), now_ms);
-        self.global_reply_ts.push_back(now_ms);
-        self.thread_reply_ts
-            .entry(thread_id.to_string())
-            .or_default()
-            .push_back(now_ms);
-
         let norm = normalize_loop_text(text);
         if !norm.is_empty() {
             let q = self
@@ -347,6 +355,7 @@ mod tests {
             TriggerDecision::Allow { .. }
         ));
         // Rate limit min_interval blocks immediate second reply.
+        guard.reserve_delivery(&cfg, "g1", now).unwrap();
         guard.record_bot_sent("g1", Some("m1"), "Chào bạn nhé!", now);
         assert_eq!(
             evaluate_trigger(&cfg, &mut guard, "g1", "u1", true, false, "@Bot tiếp", true, false, now + 3_000),
@@ -367,6 +376,16 @@ mod tests {
             evaluate_trigger(&cfg, &mut guard, "u1", "u1", false, false, "Em hỏi giá", false, false, now + 21 * 60_000),
             TriggerDecision::Allow { .. }
         ));
+    }
+
+    #[test]
+    fn pending_send_reserves_global_capacity_and_takeover_blocks_delivery() {
+        let cfg = BotConfig { max_replies_per_hour_global: 1, ..Default::default() };
+        let mut g = GuardState::default();
+        g.mark_human_takeover("x", 2, 100);
+        assert_eq!(g.reserve_delivery(&cfg,"x",101), Err("human_takeover"));
+        g.reserve_delivery(&cfg,"a",101).unwrap();
+        assert_eq!(g.reserve_delivery(&cfg,"b",102), Err("global_hourly_cap"));
     }
 
     #[test]
