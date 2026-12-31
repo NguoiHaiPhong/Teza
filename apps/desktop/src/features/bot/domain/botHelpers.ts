@@ -133,6 +133,23 @@ export function matchedMemory(
   };
 }
 
+// The saved config owns the displayed value after a commit, including when
+// saving fails or the backend normalizes the submitted model name.
+export async function commitBotModelDraft(
+  draft: string | null,
+  current: string,
+  save: (model: string) => Promise<boolean>,
+  clear: () => void,
+) {
+  if (draft === null) return;
+  try {
+    const model = draft.trim();
+    if (model !== current) await save(model);
+  } finally {
+    clear();
+  }
+}
+
 type BotAiSelection = { profileKey: string; aiSourceKey?: string };
 
 export function botAiOwner(selection: BotAiSelection) {
