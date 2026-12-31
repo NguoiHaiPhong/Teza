@@ -41,7 +41,10 @@ type Reply = Result<Value, String>;
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum Query {
-    Present { bounds: Option<crate::account_window::Frame> },
+    Present {
+        bounds: Option<crate::account_window::Frame>,
+        target: Option<crate::account_window::Destination>,
+    },
     Conceal,
     List,
     Resolve {
@@ -308,8 +311,12 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
     let s = app.state::<AppState>();
     let result = match query {
         Query::Conceal => unreachable!(),
-        Query::Present { bounds } => {
-            crate::account_window::present(app, bounds)?;
+        Query::Present { bounds, target } => {
+            if let Some(dest) = &target {
+                require_epoch(current, dest.epoch)?;
+                check_thread(&s, &dest.thread).await?;
+            }
+            crate::account_window::present(app, bounds, target)?;
             Value::Null
         }
         Query::Resolve { thread } => {

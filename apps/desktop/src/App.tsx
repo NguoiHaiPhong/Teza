@@ -795,7 +795,7 @@ export default function App({
         <ProfileNotices
           openThread={openThread.openThreadById}
           prefs={toasts.notifyPrefs}
-          locked={lockState.isLocked}
+          locked={!authed || authChecking || lockState.isLocked}
         />
       )}
       {!isPopoutMode && showUpdateBanner && availableUpdate && (

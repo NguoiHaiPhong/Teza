@@ -27,11 +27,12 @@ export interface SharedUiPrefs {
 }
 
 export type WorkspaceRoute =
-  | { kind: "account"; key: string }
+  | { kind: "account"; key: string; target?: { thread: string; epoch: number } }
   | { kind: "unified" | "manage" | "add" | "bot" };
 
 export const profilesIpc = {
   openWorkspace: (route: WorkspaceRoute) => invoke<void>("profile_workspace_open", { route }),
+  onWorkspaceThread: (fn: () => void) => listen("teza://workspace-thread", fn),
   onWorkspaceReturn: (fn: (route: WorkspaceRoute) => void) =>
     listen<WorkspaceRoute>("teza://workspace-return", event => fn(event.payload)),
   available: isTauri,

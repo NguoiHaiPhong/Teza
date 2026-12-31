@@ -291,10 +291,14 @@ export function ParallelInbox({
         return;
       }
       const snap = snapshots[profileKey];
+      if (snap && profiles?.some(p => p.coordinator)) {
+        openInbox({ key: profileKey, epoch: snap.epoch, thread: threadId });
+        return;
+      }
       select(profileKey);
       choose({ key: profileKey, epoch: snap?.epoch ?? 0, thread: threadId });
     },
-    [activeKey, onOpenMainThread, snapshots],
+    [activeKey, onOpenMainThread, profiles, snapshots],
   );
 
   return (

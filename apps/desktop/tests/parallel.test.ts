@@ -220,6 +220,11 @@ test("live accounts use their own main window and global actions return to the c
     assert.deepEqual(route({ addAccount: true }, true), { kind: "add" });
     assert.deepEqual(route({ botStudio: true }, true), { kind: "bot" });
     assert.deepEqual(route({ manage: true }, true), { kind: "manage" });
-    assert.equal(route({ key: peer, thread: "dm", epoch: 1 }), undefined);
+    assert.deepEqual(route({ key: peer, thread: "dm", epoch: 1 }), {
+      kind: "account", key: peer, target: { thread: "dm", epoch: 1 },
+    });
+    assert.equal(route({ key: peer, thread: "dm" }), undefined);
+    assert.equal(route({ key: peer, thread: "dm", epoch: -1 }), undefined);
+    assert.equal(route({ key: peer, thread: "dm", epoch: 1 }, true), undefined);
   }
 });

@@ -651,6 +651,10 @@ pub(crate) async fn profiles_destination(
     profiles: State<'_, Profiles>,
 ) -> Result<Option<String>, String> {
     allowed(window.label(), &state)?;
+    if window.try_state::<crate::background::Headless>().is_some() {
+        let epoch = crate::parallel::session_epoch(window.app_handle()).await?;
+        return Ok(window.state::<crate::account_window::Workspaces>().take_destination(epoch));
+    }
     let live = state.session.lock().await;
     if !live.is_authenticated()
         || profiles

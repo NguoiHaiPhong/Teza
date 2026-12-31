@@ -1,6 +1,6 @@
 import type { RecalledMessageDisplayMode } from "../../utils/recalledDisplay";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowRightLeft, CheckCheck, ExternalLink, Loader2, RotateCcw } from "lucide-react";
+import { CheckCheck, ExternalLink, Loader2, RotateCcw } from "lucide-react";
 import { inboxTimeline } from "../../domain/inboxRecall";
 import { QuickComposer } from "./QuickComposer";
 import { QuickLightbox, ThreadAvatar } from "./QuickMedia";
@@ -20,7 +20,7 @@ import {
 } from "../../domain/parallel";
 import { parallelIpc } from "../../infrastructure/ipc/parallel";
 import { profilesIpc } from "../../infrastructure/ipc/profiles";
-import { loadNotifyPrefs } from "../../utils/notifyPrefs";
+import { openInbox } from "./launcher";
 
 interface Props {
   route: Route;
@@ -59,9 +59,6 @@ export function QuickChat({
   const [marking, setMarking] = useState(false);
   const [replyTarget, setReplyTarget] = useState<Message | null>(() => memory.replies.get(id) ?? null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [confirmSwitch, setConfirmSwitch] = useState(false);
-  const [switching, setSwitching] = useState(false);
-  const [switchError, setSwitchError] = useState("");
   const [lightbox, setLightbox] = useState<{ msgId: string; src: string; caption?: string; recalled: boolean; mode: RecalledMessageDisplayMode } | null>(null);
 
   const scroll = useRef<HTMLDivElement>(null);
@@ -207,24 +204,6 @@ export function QuickChat({
     }
   }
 
-  async function handleSwitchProfile() {
-    if (switching) return;
-    setSwitching(true);
-    setSwitchError("");
-    try {
-      const prefs = loadNotifyPrefs();
-      await profilesIpc.activate(route.key, {
-        direct: prefs.enabled && prefs.notifyDirect,
-        group: prefs.enabled && prefs.notifyGroup,
-      });
-    } catch (e) {
-      if (aliveRef.current) {
-        setSwitchError(String(e));
-        setSwitching(false);
-      }
-    }
-  }
-
   const visibleMessages = inboxTimeline(validMessages(page?.messages ?? [], Date.now()), recallMode);
   const currentReply = replyTarget && visibleMessages.find(m => m.id === replyTarget.id && !m.recalled);
   const previewValid = lightbox && lightbox.mode === recallMode &&
@@ -309,10 +288,11 @@ export function QuickChat({
               <span>{t("parallelRead")}</span>
             </button>
           )}
-          {isActiveAccount && onOpenMainThread ? (
+          {((isActiveAccount && onOpenMainThread) || (!isActiveAccount && profilesIpc.available())) && (
             <button
               type="button"
-              onClick={() => onOpenMainThread(route.thread)}
+              data-testid="parallel-open-full-chat"
+              onClick={() => isActiveAccount ? onOpenMainThread?.(route.thread) : openInbox(route)}
               className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition"
               style={{ background: "var(--accent-soft)", color: "var(--control-active-text)" }}
               title={t("parallelOpenInMain")}
@@ -320,64 +300,9 @@ export function QuickChat({
               <ExternalLink size={13} />
               <span>{t("parallelOpenInMain")}</span>
             </button>
-          ) : (
-            !isActiveAccount &&
-            profilesIpc.available() && (
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirmSwitch((v) => !v);
-                  setSwitchError("");
-                }}
-                className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition"
-                style={{
-                  background: "var(--bg-sidebar)",
-                  color: "var(--accent)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-                title={t("parallelSwitchHere")}
-              >
-                <ArrowRightLeft size={13} />
-                <span>{t("parallelSwitchHere")}</span>
-              </button>
-            )
           )}
         </div>
       </header>
-
-      {confirmSwitch && !isActiveAccount && (
-        <div
-          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs"
-          style={{ background: "var(--bg-sidebar)", borderBottom: "1px solid var(--border-subtle)" }}
-        >
-          <span style={{ color: "var(--text-secondary)" }}>
-            {switchError || t("parallelSwitchConfirm")}
-          </span>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={switching}
-              onClick={() => {
-                setConfirmSwitch(false);
-                setSwitchError("");
-              }}
-              className="hover-menu rounded-lg px-2.5 py-1 font-medium"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              {t("cancel")}
-            </button>
-            <button
-              type="button"
-              disabled={switching}
-              onClick={() => void handleSwitchProfile()}
-              className="rounded-lg px-2.5 py-1 font-semibold transition disabled:opacity-50"
-              style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-            >
-              {switching ? t("profilesPending") : t("profilesSwitch")}
-            </button>
-          </div>
-        </div>
-      )}
 
       {(failed || olderFailed) && page && (
         <div

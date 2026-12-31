@@ -194,7 +194,11 @@ export function cycle(keys: string[], current: string, step: number) {
 }
 
 export function workspaceRoute(target: Target, activeKey: string, worker: boolean, mergedKey: string) {
-  if (target.thread) return;
+  if (target.thread) {
+    if (worker || !target.key || target.key === activeKey || target.key === mergedKey ||
+        target.epoch === undefined || !Number.isSafeInteger(target.epoch) || target.epoch < 0) return;
+    return { kind: "account", key: target.key, target: { thread: target.thread, epoch: target.epoch } } as const;
+  }
   if (target.key && target.key !== mergedKey && target.key !== activeKey) {
     return { kind: "account", key: target.key } as const;
   }

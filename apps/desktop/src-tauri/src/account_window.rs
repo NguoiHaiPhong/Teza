@@ -18,12 +18,34 @@ const FAILED: &str = "WORKSPACE_UNAVAILABLE";
 #[derive(Default)]
 pub(crate) struct Workspaces {
     visible: Mutex<Option<String>>,
+    pending: std::sync::Mutex<Option<Destination>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Destination {
+    pub epoch: u64,
+    pub thread: String,
+}
+
+impl Workspaces {
+    pub fn take_destination(&self, epoch: u64) -> Option<String> {
+        self.pending
+            .lock()
+            .ok()?
+            .take()
+            .filter(|d| d.epoch == epoch)
+            .map(|d| d.thread)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum Route {
-    Account { key: String },
+    Account {
+        key: String,
+        target: Option<Destination>,
+    },
     Unified,
     Manage,
     Add,
@@ -63,7 +85,11 @@ fn show(window: &WebviewWindow, bounds: Option<Frame>) -> Result<(), String> {
 }
 
 // Called through the private worker pipe, never directly through parallel_query.
-pub(crate) fn present(app: &AppHandle, bounds: Option<Frame>) -> Result<(), String> {
+pub(crate) fn present(
+    app: &AppHandle,
+    bounds: Option<Frame>,
+    target: Option<Destination>,
+) -> Result<(), String> {
     if app.try_state::<Headless>().is_none() {
         return Err(FAILED.into());
     }
@@ -76,13 +102,28 @@ pub(crate) fn present(app: &AppHandle, bounds: Option<Frame>) -> Result<(), Stri
                 .map_err(|_| FAILED)?
         }
     };
-    show(&window, bounds)
+    // Cold windows read this once after authentication. Warm windows receive
+    // only a wake-up and consume the same pending value via profiles_destination.
+    let pending = target.is_some();
+    *app.state::<Workspaces>()
+        .pending
+        .lock()
+        .map_err(|_| FAILED)? = target;
+    show(&window, bounds)?;
+    if pending {
+        let _ = app.emit_to("main", "teza://workspace-thread", ());
+    }
+    Ok(())
 }
 
 pub(crate) fn conceal(app: &AppHandle) -> Result<(), String> {
     if app.try_state::<Headless>().is_none() {
         return Err(FAILED.into());
     }
+    *app.state::<Workspaces>()
+        .pending
+        .lock()
+        .map_err(|_| FAILED)? = None;
     if let Some(window) = app.get_webview_window("main") {
         crate::hide_all_webapp_children(app);
         window.hide().map_err(|_| FAILED)?;
@@ -108,14 +149,20 @@ async fn navigate(
         return Err(FAILED.into());
     }
     let main = app.get_webview_window("main").ok_or(FAILED)?;
-    if let Route::Account { key } = &route {
+    if let Route::Account { key, target } = &route {
         if !app.state::<Profiles>().is_current(key) {
             if Some(key.as_str()) == from {
                 return Ok(());
             }
             let epoch = session_epoch(app).await?;
             let client = app.state::<Workers>().client(key).ok_or(FAILED)?;
-            if client.ask(Query::Present { bounds }).await.is_err()
+            if client
+                .ask(Query::Present {
+                    bounds,
+                    target: target.clone(),
+                })
+                .await
+                .is_err()
                 || session_epoch(app).await != Ok(epoch)
             {
                 hide_worker(app, key).await;
@@ -162,6 +209,16 @@ pub(crate) async fn profile_workspace_open(
     }
     let bounds = frame(&window);
     if app.try_state::<Headless>().is_some() {
+        // Only the coordinator can request a specific conversation.
+        if matches!(
+            route,
+            Route::Account {
+                target: Some(_),
+                ..
+            }
+        ) {
+            return Err(FAILED.into());
+        }
         let json = serde_json::to_string(&Return { route, bounds }).map_err(|_| FAILED)?;
         if json.len() > 1024 || !emit_reply(format!("{PREFIX}{json}")).await {
             return Err(FAILED.into());
@@ -227,6 +284,22 @@ pub(crate) fn restore(app: &AppHandle, key: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_pending_thread_is_consumed_once_and_never_crosses_sessions() {
+        let state = Workspaces::default();
+        for epoch in [8, 7] {
+            *state.pending.lock().unwrap() = Some(Destination {
+                thread: "dm".into(),
+                epoch: 7,
+            });
+            assert_eq!(
+                state.take_destination(epoch).as_deref(),
+                (epoch == 7).then_some("dm")
+            );
+            assert_eq!(state.take_destination(7), None);
+        }
+    }
+
     #[test]
     fn return_pipe_only_accepts_known_routes_and_no_extra_data() {
         let parse = |s: &str| serde_json::from_str::<Return>(s).is_ok();
