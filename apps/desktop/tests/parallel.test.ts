@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   accountAccent,
+  readOlderMessages,
+  bubbleGesture,
   cycle,
   filterAccountCards,
   formatDurationCompact,
@@ -248,4 +250,46 @@ test("unified inbox Option B routes every thread directly to its account full ch
     resolveUnifiedThreadAction({ key: "acc2", epoch: 3, thread: "t2" }, "home", false),
     "quick",
   );
+});
+
+test("bubble shortcuts ignore controls, selections, mixed modifiers and repeated Shift clicks", () => {
+  const click = { type: "click", button: 0, altKey: false, metaKey: false, ctrlKey: false, shiftKey: true, detail: 1 };
+  const dbl = { ...click, type: "dblclick", shiftKey: false, detail: 2 };
+  assert.equal(bubbleGesture(click, false, false), "heart");
+  assert.equal(bubbleGesture(dbl, false, false), "reply");
+  for (const event of [click, dbl]) {
+    assert.equal(bubbleGesture(event, true, false), undefined);
+    assert.equal(bubbleGesture(event, false, true), undefined);
+    assert.equal(bubbleGesture({ ...event, ctrlKey: true }, false, false), undefined);
+  }
+  assert.equal(bubbleGesture({ ...click, detail: 2 }, false, false), undefined);
+});
+
+test("quoted history uses both cursor fields, stops on match and deduplicates pages", async () => {
+  const msg = (id: string) => ({ ts: 10, id } as Message);
+  const cursors: [number, string][] = [];
+  const page = await readOlderMessages(msg("c"), "a", async before => {
+    cursors.push(before);
+    return { messages: [msg(before[1] === "c" ? "b" : "a"), msg(before[1])], more: true };
+  }, () => true);
+  assert.deepEqual(cursors, [[10, "c"], [10, "b"]]);
+  assert.deepEqual(page?.messages.map(m => m.id), ["a", "b"]);
+  assert.equal(page?.more, true);
+});
+
+test("quote search stops on no progress, tab change or five pages", async () => {
+  const first = { ts: 20, id: "now" } as Message;
+  const repeating = async () => ({ messages: [first], more: true });
+  assert.deepEqual(await readOlderMessages(first, "old", repeating, () => true), { messages: [], more: false });
+  let active = true;
+  const cancelled = await readOlderMessages(first, "old", () => {
+    active = false;
+    return repeating();
+  }, () => active);
+  assert.equal(cancelled, undefined);
+  const page = await readOlderMessages(first, "old", async ([ts]) => ({
+    messages: [{ id: String(ts), ts: ts - 1 } as Message], more: true,
+  }), () => true);
+  assert.equal(page?.messages.length, 5);
+  assert.equal(page?.more, true);
 });

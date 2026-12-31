@@ -12,6 +12,7 @@ import { isTauri } from "../../infrastructure/ipc/runtime";
 import {
   localDayKey,
   followInboxEnd,
+  readOlderMessages,
   refreshHistory,
   routeId,
   validMessages,
@@ -70,6 +71,7 @@ export function QuickChat({
   const [lightbox, setLightbox] = useState<{ msgId: string; src: string; caption?: string; recalled: boolean; mode: RecalledMessageDisplayMode } | null>(null);
 
   const scroll = useRef<HTMLDivElement>(null);
+  const pendingQuote = useRef<string | null>(null);
   const offset = useRef<number | undefined>(undefined);
   const scrollEnd = useRef(true);
   const content = useRef<HTMLDivElement>(null);
@@ -159,9 +161,14 @@ export function QuickChat({
     if (offset.current !== undefined) box.scrollTop = box.scrollHeight - offset.current;
     else if (scrollEnd.current) box.scrollTop = box.scrollHeight;
     offset.current = undefined;
+    const target = pendingQuote.current;
+    if (target) {
+      pendingQuote.current = null;
+      if (!revealQuote(target)) setActionNotice(t("parallelQuoteMissing"));
+    }
   }, [page]);
 
-  async function earlier() {
+  async function earlier(target?: string) {
     const first = page?.messages[0];
     if (!first || pagingRef.current) return;
     ++latestReq.current;
@@ -170,14 +177,22 @@ export function QuickChat({
     pagingRef.current = true;
     setPaging(true);
     try {
-      const data = await parallelIpc.page(route, [first.ts, first.id]);
-      if (token !== olderReq.current || !aliveRef.current) return;
+      const data = await readOlderMessages(
+        first, target, before => parallelIpc.page(route, before, true),
+        () => token === olderReq.current && aliveRef.current,
+      );
+      if (!data || token !== olderReq.current || !aliveRef.current) return;
+      const rows = validMessages(data.messages, Date.now());
+      if (target) {
+        if (rows.some(m => m.id === target)) pendingQuote.current = target;
+        else setActionNotice(t(data.more ? "parallelQuoteContinue" : "parallelQuoteMissing"));
+      }
       const box = scroll.current;
       if (box) offset.current = box.scrollHeight - box.scrollTop;
       setPage((prev) => {
         if (!prev) return data;
         const seen = new Set(prev.messages.map((m) => m.id));
-        const older = data.messages.filter((m) => !seen.has(m.id));
+        const older = rows.filter((m) => !seen.has(m.id));
         return { more: data.more, messages: [...older, ...prev.messages] };
       });
       setFailed(false);
@@ -276,17 +291,31 @@ export function QuickChat({
   }
 
   function handleJumpToQuote(msgId: string) {
+    setActionNotice(null);
+    if (msgId && revealQuote(msgId)) return;
+    if (!msgId || !page?.more || !page.messages.length) {
+      setActionNotice(t("parallelQuoteMissing"));
+    } else if (pagingRef.current) {
+      setActionNotice(t("parallelQuoteBusy"));
+    } else {
+      void earlier(msgId);
+    }
+  }
+
+  function revealQuote(msgId: string) {
     const box = scroll.current;
-    if (!box || !msgId) return;
+    if (!box) return false;
     const escaped =
       typeof CSS !== "undefined" && CSS.escape ? CSS.escape(msgId) : msgId.replace(/"/g, '\\"');
     const el = box.querySelector<HTMLElement>(`[data-msg-id="${escaped}"]`);
-    if (!el) return;
+    if (!el) return false;
+    scrollEnd.current = false;
     el.scrollIntoView({ behavior: "smooth", block: "center" });
     setHighlightedId(msgId);
     window.setTimeout(() => {
       setHighlightedId((cur) => (cur === msgId ? null : cur));
     }, 1600);
+    return true;
   }
 
   async function handleReact(msg: Message, emoji = "❤️") {

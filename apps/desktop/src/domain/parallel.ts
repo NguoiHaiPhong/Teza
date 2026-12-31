@@ -240,6 +240,43 @@ export function validMessages(messages: Message[], now: number) {
   return messages.filter(m => m.ttl <= 0 || m.ts + m.ttl > now);
 }
 
+// Each click extends the visible range by at most five local pages.
+export async function readOlderMessages(
+  first: Message,
+  target: string | undefined,
+  read: (before: [number, string]) => Promise<Page>,
+  active: () => boolean,
+): Promise<Page | undefined> {
+  let cursor = first;
+  const seen = new Set([first.id]);
+  const messages: Message[] = [];
+  for (let n = 0; n < (target ? 5 : 1); n++) {
+    if (!active()) return;
+    const data = await read([cursor.ts, cursor.id]);
+    if (!active()) return;
+    const batch = data.messages.filter(m => {
+      if (seen.has(m.id)) return false;
+      seen.add(m.id);
+      return true;
+    });
+    if (!batch.length) return { messages, more: false };
+    messages.unshift(...batch);
+    if (!data.more || !target || seen.has(target)) return { messages, more: data.more };
+    cursor = batch[0];
+  }
+  return { messages, more: true };
+}
+
+export function bubbleGesture(
+  event: Pick<MouseEvent, "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "detail" | "type" | "button">,
+  interactive: boolean,
+  selected: boolean,
+) {
+  if (interactive || selected || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (event.type === "click" && event.shiftKey && event.detail <= 1) return "heart";
+  if (event.type === "dblclick" && !event.shiftKey) return "reply";
+}
+
 // Re-read the already visible range, never merge back rows absent from storage.
 // A timestamp alone is not a cursor: messages can have identical timestamps.
 export async function refreshHistory(

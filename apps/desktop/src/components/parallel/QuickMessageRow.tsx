@@ -1,5 +1,5 @@
 import type { RecalledMessageDisplayMode } from "../../utils/recalledDisplay";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { inboxPresentation } from "../../domain/inboxRecall";
 import {
   Check,
@@ -18,6 +18,7 @@ import { QuickMediaImage } from "./QuickMedia";
 import { parallelIpc } from "../../infrastructure/ipc/parallel";
 import { useI18n } from "../../i18n";
 import {
+  bubbleGesture,
   formatDurationCompact,
   formatParallelDayLabel,
   isFileMessage,
@@ -67,6 +68,21 @@ export function QuickMessageRow({
   onPreview,
 }: QuickMessageRowProps) {
   const { t, lang } = useI18n();
+
+  function onBubbleGesture(event: MouseEvent<HTMLElement>) {
+    if (m.recalled || !(event.target instanceof Element)) return;
+    const interactive = !!event.target.closest(
+      'button, a, input, textarea, select, audio, video, [role="button"], [contenteditable="true"]',
+    );
+    const action = bubbleGesture(event, interactive, !!window.getSelection()?.toString());
+    if (action === "heart") {
+      event.preventDefault();
+      event.stopPropagation();
+      onReact(m, "❤️");
+    } else if (action === "reply") {
+      onReply(m);
+    }
+  }
   const [revealed, setRevealed] = useState(false);
   const [audioSrc, setAudioSrc] = useState<string | null>(null);
   const [audioLoading, setAudioLoading] = useState(false);
@@ -222,18 +238,8 @@ export function QuickMessageRow({
 
         <div className={`flex max-w-[78%] flex-col ${m.outgoing ? "items-end" : "items-start"}`}>
           <article
-            onClick={(e) => {
-              if (!m.recalled && e.shiftKey) {
-                e.preventDefault();
-                e.stopPropagation();
-                onReact(m, "❤️");
-              }
-            }}
-            onDoubleClick={(e) => {
-              if (!m.recalled && !e.shiftKey && !window.getSelection()?.toString()) {
-                onReply(m);
-              }
-            }}
+            onClick={onBubbleGesture}
+            onDoubleClick={onBubbleGesture}
             className={`relative rounded-2xl transition-shadow ${sticker ? "p-1.5" : "px-3.5"} ${
               highlighted ? "ring-2 ring-[var(--accent)] ring-offset-2 ring-offset-[var(--bg-stage)]" : ""
             }`}
@@ -274,7 +280,7 @@ export function QuickMessageRow({
             {m.quote && !display.renderAsTombstone && (
               <button
                 type="button"
-                onClick={() => m.quote?.msgId && onJumpToQuote?.(m.quote.msgId)}
+                onClick={() => onJumpToQuote?.(m.quote?.msgId ?? "")}
                 className="msg-meta-text mb-1.5 block w-full rounded-lg px-2.5 py-1.5 text-left transition hover:opacity-95"
                 style={{
                   background: "var(--quote-bg)",
