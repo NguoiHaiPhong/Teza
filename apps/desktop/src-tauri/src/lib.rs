@@ -331,6 +331,8 @@ pub fn run() {
         .manage(commands::chat::SearchJobs::default())
         .invoke_handler(tauri::generate_handler![
             account_window::profile_workspace_open,
+            account_window::profile_workspace_sync_chrome,
+            account_window::profile_workspace_chrome,
             parallel::parallel_query,
             parallel::parallel_notice,
             profiles::profiles_list,
@@ -1090,6 +1092,7 @@ pub fn run() {
                         if window.try_state::<background::Headless>().is_some() {
                             api.prevent_close();
                             let _ = account_window::conceal(window.app_handle());
+                            account_window::notify_closed(window.app_handle());
                             return;
                         }
                         let st = window.state::<AppState>();

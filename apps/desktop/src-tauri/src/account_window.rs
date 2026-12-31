@@ -4,8 +4,11 @@ use crate::{
     background::{emit_reply, Headless, Workers},
     parallel::{session_epoch, Query},
     profiles::Profiles,
+    AppState,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
     WebviewWindowBuilder,
@@ -15,10 +18,32 @@ use tokio::sync::Mutex;
 const PREFIX: &str = "teza-workspace:";
 const FAILED: &str = "WORKSPACE_UNAVAILABLE";
 
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WorkspaceBotBadge {
+    pub bot_enabled: bool,
+    pub emergency_stopped: bool,
+    pub profile_key: String,
+    pub pending_drafts: u32,
+    pub open_handoffs: u32,
+    pub total_attention: u32,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WorkspaceChrome {
+    #[serde(default)]
+    pub unread_by_key: HashMap<String, u32>,
+    #[serde(default)]
+    pub bot: WorkspaceBotBadge,
+}
+
 #[derive(Default)]
 pub(crate) struct Workspaces {
     visible: Mutex<Option<String>>,
     pending: std::sync::Mutex<Option<Destination>>,
+    chrome: std::sync::Mutex<Option<WorkspaceChrome>>,
+    worker_services_started: AtomicBool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -49,7 +74,11 @@ pub(crate) enum Route {
     Unified,
     Manage,
     Add,
-    Bot,
+    Bot {
+        #[serde(default)]
+        tab: Option<String>,
+    },
+    Closed,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,15 +113,109 @@ fn show(window: &WebviewWindow, bounds: Option<Frame>) -> Result<(), String> {
     Ok(())
 }
 
+/// Start lightweight runtime services needed once a live worker actually presents
+/// its full desktop window (never spawns duplicate tray, global hotkeys, local API,
+/// MCP bridge, or BotManager). Runs at most once per worker process.
+fn ensure_worker_window_services(app: &AppHandle) {
+    let ws = app.state::<Workspaces>();
+    if ws.worker_services_started.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    {
+        let app_net = app.clone();
+        zalo_core::network_health::global_network_health().set_change_listener(
+            std::sync::Arc::new(move |dto| {
+                let _ = app_net.emit("core://network-health", &dto);
+            }),
+        );
+    }
+    {
+        let app_ttl = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                crate::runtime::TTL_PURGE_INTERVAL_SECS,
+            ));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                if let Some(st) = app_ttl.try_state::<AppState>() {
+                    crate::runtime::run_expired_messages_purge_pass(&app_ttl, &st).await;
+                }
+            }
+        });
+    }
+    {
+        let app_sched = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let Some(st) = app_sched.try_state::<AppState>() else {
+                return;
+            };
+            std::mem::drop(crate::scheduler::spawn_scheduler(
+                app_sched.clone(),
+                st.session.clone(),
+                st.store.clone(),
+                st.media_vault.clone(),
+                st.gdrive.clone(),
+                st.scheduler.notify_arc(),
+            ));
+        });
+    }
+    {
+        let app_sweep = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(45));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if let Some(st) = app_sweep.try_state::<AppState>() {
+                    st.tts.sweep_idle_worker().await;
+                    st.stt.sweep_idle_worker().await;
+                }
+            }
+        });
+    }
+    {
+        let app_web = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                crate::commands::webapp::WEBAPP_IDLE_SWEEP_INTERVAL_SECS,
+            ));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if let Some(st) = app_web.try_state::<AppState>() {
+                    crate::commands::webapp::sweep_idle_webapps(&app_web, &st).await;
+                }
+            }
+        });
+    }
+}
+
+pub(crate) fn update_chrome(app: &AppHandle, chrome: WorkspaceChrome) -> Result<(), String> {
+    if app.try_state::<Headless>().is_none() {
+        return Err(FAILED.into());
+    }
+    *app.state::<Workspaces>()
+        .chrome
+        .lock()
+        .map_err(|_| FAILED)? = Some(chrome.clone());
+    if app.get_webview_window("main").is_some() {
+        let _ = app.emit_to("main", "teza://workspace-chrome", &chrome);
+    }
+    Ok(())
+}
+
 // Called through the private worker pipe, never directly through parallel_query.
 pub(crate) fn present(
     app: &AppHandle,
     bounds: Option<Frame>,
     target: Option<Destination>,
+    chrome: Option<WorkspaceChrome>,
 ) -> Result<(), String> {
     if app.try_state::<Headless>().is_none() {
         return Err(FAILED.into());
     }
+    ensure_worker_window_services(app);
     let window = match app.get_webview_window("main") {
         Some(window) => window,
         None => {
@@ -102,6 +225,13 @@ pub(crate) fn present(
                 .map_err(|_| FAILED)?
         }
     };
+    if let Some(snapshot) = chrome {
+        *app.state::<Workspaces>()
+            .chrome
+            .lock()
+            .map_err(|_| FAILED)? = Some(snapshot.clone());
+        let _ = app.emit_to("main", "teza://workspace-chrome", &snapshot);
+    }
     // Cold windows read this once after authentication. Warm windows receive
     // only a wake-up and consume the same pending value via profiles_destination.
     let pending = target.is_some();
@@ -110,6 +240,7 @@ pub(crate) fn present(
         .lock()
         .map_err(|_| FAILED)? = target;
     show(&window, bounds)?;
+    crate::webview_memory::apply_main_window_active_memory_profile(app);
     if pending {
         let _ = app.emit_to("main", "teza://workspace-thread", ());
     }
@@ -127,8 +258,26 @@ pub(crate) fn conceal(app: &AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("main") {
         crate::hide_all_webapp_children(app);
         window.hide().map_err(|_| FAILED)?;
+        crate::webview_memory::apply_tray_hidden_memory_profile(app);
     }
     Ok(())
+}
+
+/// Notify the coordinator that the user closed (`X`) this visible worker window so
+/// coordinator visibility state stays in sync and respects `close_to_tray`.
+pub(crate) fn notify_closed(app: &AppHandle) {
+    if app.try_state::<Headless>().is_none() {
+        return;
+    }
+    let Ok(json) = serde_json::to_string(&Return {
+        route: Route::Closed,
+        bounds: None,
+    }) else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        let _ = emit_reply(format!("{PREFIX}{json}")).await;
+    });
 }
 
 async fn hide_worker(app: &AppHandle, key: &str) {
@@ -148,6 +297,29 @@ async fn navigate(
     if visible.as_deref() != from {
         return Err(FAILED.into());
     }
+    if matches!(route, Route::Closed) {
+        if from.is_none() {
+            return Ok(());
+        }
+        *visible = None;
+        drop(visible);
+        let st = app.state::<AppState>();
+        if !st.close_to_tray.load(Ordering::SeqCst) {
+            st.allow_exit.store(true, Ordering::SeqCst);
+            crate::cleanup_main_tray(app);
+            let quit_app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                crate::commands::popout::close_all_chat_popout_windows(&quit_app);
+                if let Some(st) = quit_app.try_state::<AppState>() {
+                    st.capture_overlay.force_close_all_sync(&quit_app);
+                    crate::notify_popup::force_hide_or_destroy(&quit_app, &st.notify_popup).await;
+                    crate::graceful_shutdown_services(&st).await;
+                }
+                quit_app.exit(0);
+            });
+        }
+        return Ok(());
+    }
     let main = app.get_webview_window("main").ok_or(FAILED)?;
     if let Route::Account { key, target } = &route {
         if !app.state::<Profiles>().is_current(key) {
@@ -156,10 +328,12 @@ async fn navigate(
             }
             let epoch = session_epoch(app).await?;
             let client = app.state::<Workers>().client(key).ok_or(FAILED)?;
+            let chrome = state.chrome.lock().ok().and_then(|g| g.clone());
             if client
                 .ask(Query::Present {
                     bounds,
                     target: target.clone(),
+                    chrome,
                 })
                 .await
                 .is_err()
@@ -199,12 +373,69 @@ struct Return {
 }
 
 #[tauri::command]
+pub(crate) async fn profile_workspace_sync_chrome(
+    window: WebviewWindow,
+    chrome: WorkspaceChrome,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err(FAILED.into());
+    }
+    let app = window.app_handle();
+    if app.try_state::<Headless>().is_some() {
+        return Ok(());
+    }
+    let state = app.state::<Workspaces>();
+    let changed = {
+        let mut guard = state.chrome.lock().map_err(|_| FAILED)?;
+        if guard.as_ref() == Some(&chrome) {
+            false
+        } else {
+            *guard = Some(chrome.clone());
+            true
+        }
+    };
+    if !changed {
+        return Ok(());
+    }
+    let target_key = state.visible.lock().await.clone();
+    if let Some(key) = target_key {
+        if let Some(client) = app.state::<Workers>().client(&key) {
+            let _ = client.ask(Query::Chrome { chrome }).await;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn profile_workspace_chrome(
+    window: WebviewWindow,
+) -> Result<Option<WorkspaceChrome>, String> {
+    if window.label() != "main" {
+        return Err(FAILED.into());
+    }
+    let app = window.app_handle();
+    app.state::<Workspaces>()
+        .chrome
+        .lock()
+        .map(|g| g.clone())
+        .map_err(|_| FAILED.into())
+}
+
+#[tauri::command]
 pub(crate) async fn profile_workspace_open(
     window: WebviewWindow,
     route: Route,
 ) -> Result<(), String> {
     let app = window.app_handle();
     if window.label() != "main" || !window.is_visible().unwrap_or(false) {
+        return Err(FAILED.into());
+    }
+    if let Route::Bot { tab: Some(ref tab) } = route {
+        if !matches!(tab.as_str(), "overview" | "queue" | "roles" | "memory") {
+            return Err(FAILED.into());
+        }
+    }
+    if matches!(route, Route::Closed) {
         return Err(FAILED.into());
     }
     let bounds = frame(&window);
@@ -305,6 +536,9 @@ mod tests {
         let parse = |s: &str| serde_json::from_str::<Return>(s).is_ok();
         assert!(parse(r#"{"route":{"kind":"account","key":"home"}}"#));
         assert!(parse(r#"{"route":{"kind":"unified"}}"#));
+        assert!(parse(r#"{"route":{"kind":"bot"}}"#));
+        assert!(parse(r#"{"route":{"kind":"bot","tab":"queue"}}"#));
+        assert!(parse(r#"{"route":{"kind":"closed"}}"#));
         assert!(!parse(r#"{"route":{"kind":"send"}}"#));
         assert!(!parse(
             r#"{"route":{"kind":"account","key":"a","path":"b"}}"#

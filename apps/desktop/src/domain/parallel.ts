@@ -203,7 +203,11 @@ export function workspaceRoute(target: Target, activeKey: string, worker: boolea
     return { kind: "account", key: target.key } as const;
   }
   if (!worker) return;
-  if (target.botStudio) return { kind: "bot" } as const;
+  if (target.botStudio) {
+    return target.botTab
+      ? ({ kind: "bot", tab: target.botTab } as const)
+      : ({ kind: "bot" } as const);
+  }
   if (target.addAccount) return { kind: "add" } as const;
   if (target.manage) return { kind: "manage" } as const;
   if (target.key === mergedKey) return { kind: "unified" } as const;

@@ -44,6 +44,11 @@ pub(crate) enum Query {
     Present {
         bounds: Option<crate::account_window::Frame>,
         target: Option<crate::account_window::Destination>,
+        #[serde(default)]
+        chrome: Option<crate::account_window::WorkspaceChrome>,
+    },
+    Chrome {
+        chrome: crate::account_window::WorkspaceChrome,
     },
     Conceal,
     List,
@@ -221,8 +226,10 @@ pub fn serve(app: AppHandle) {
             let sem = permits.clone();
             tauri::async_runtime::spawn(async move {
                 let permit = sem.try_acquire_owned();
-                // A busy profile must still be able to hide on a tab switch.
-                let reply = if permit.is_ok() || matches!(query, Query::Conceal) {
+                // A busy profile must still be able to hide or refresh chrome badges on a tab switch.
+                let reply = if permit.is_ok()
+                    || matches!(query, Query::Conceal | Query::Chrome { .. })
+                {
                     execute(&handle, query).await
                 } else {
                     Err("PROFILE_BUSY".into())
@@ -302,21 +309,32 @@ pub(crate) async fn session_epoch(app: &AppHandle) -> Result<u64, String> {
 }
 
 async fn execute(app: &AppHandle, query: Query) -> Reply {
-    // Hiding must work even if the worker was locked while visible.
-    if matches!(query, Query::Conceal) {
-        crate::account_window::conceal(app)?;
-        return Ok(Value::Null);
+    // Hiding and badge sync must work even if the worker was locked while visible.
+    match query {
+        Query::Conceal => {
+            crate::account_window::conceal(app)?;
+            return Ok(Value::Null);
+        }
+        Query::Chrome { chrome } => {
+            crate::account_window::update_chrome(app, chrome)?;
+            return Ok(Value::Null);
+        }
+        _ => {}
     }
     let current = session_epoch(app).await?;
     let s = app.state::<AppState>();
     let result = match query {
-        Query::Conceal => unreachable!(),
-        Query::Present { bounds, target } => {
+        Query::Conceal | Query::Chrome { .. } => unreachable!(),
+        Query::Present {
+            bounds,
+            target,
+            chrome,
+        } => {
             if let Some(dest) = &target {
                 require_epoch(current, dest.epoch)?;
                 check_thread(&s, &dest.thread).await?;
             }
-            crate::account_window::present(app, bounds, target)?;
+            crate::account_window::present(app, bounds, target, chrome)?;
             Value::Null
         }
         Query::Resolve { thread } => {
@@ -672,7 +690,12 @@ pub(crate) async fn query_profile_internal(app: &AppHandle, key: &str, query: Qu
 
 #[tauri::command]
 pub(crate) async fn parallel_query(window: WebviewWindow, key: String, mut query: Query) -> Reply {
-    if window.label() != "main" || matches!(query, Query::Present { .. } | Query::Conceal) {
+    if window.label() != "main"
+        || matches!(
+            query,
+            Query::Present { .. } | Query::Conceal | Query::Chrome { .. }
+        )
+    {
         return Err(LOCKED.into());
     }
     let app = window.app_handle();

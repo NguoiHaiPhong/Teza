@@ -77,6 +77,7 @@ function MiniAccountAvatar({
 export interface TitlebarAccountTabsProps {
   profiles: ProfileRow[];
   snapshots: Record<string, Snapshot | null>;
+  externalUnreadByKey?: Record<string, number>;
   primaryUnreadCount: number;
   parallelOpen: boolean;
   dashboardOpen: boolean;
@@ -100,6 +101,7 @@ export interface TitlebarAccountTabsProps {
 export function TitlebarAccountTabs({
   profiles,
   snapshots,
+  externalUnreadByKey,
   primaryUnreadCount,
   parallelOpen,
   dashboardOpen,
@@ -123,11 +125,11 @@ export function TitlebarAccountTabs({
       const snap = snapshots[p.key];
       const snapCount = snap
         ? snap.rows.reduce((sum, r) => sum + (r.muted ? 0 : r.unread), 0)
-        : 0;
+        : (externalUnreadByKey?.[p.key] ?? 0);
       map.set(p.key, p.active ? (snap ? snapCount : primaryUnreadCount) : snapCount);
     }
     return map;
-  }, [profiles, snapshots, primaryUnreadCount]);
+  }, [profiles, snapshots, externalUnreadByKey, primaryUnreadCount]);
 
   const mergedKeys = useMemo(() => {
     const live = profiles.filter((p) => p.active || (p.background && p.signedIn));
