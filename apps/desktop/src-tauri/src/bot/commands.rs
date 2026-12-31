@@ -307,21 +307,55 @@ pub(crate) async fn bot_list_primary_seed_sources(
 }
 
 #[tauri::command]
+pub(crate) async fn bot_preview_seed(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    mgr: State<'_, BotManager>,
+    profile_key: String,
+    request: BotSeedFromPrimaryRequest,
+) -> Result<super::seed_plan::Preview, String> {
+    require_main_unlocked(&window, &state)?;
+    let lease = mgr.generation.read().await;
+    if profile_key.is_empty() || mgr.config.lock().await.profile_key != profile_key {
+        return Err("Hãy chọn lại tài khoản Bot.".into());
+    }
+    let generation = *lease;
+    let epoch = state.account.current_epoch();
+    let before = mgr.memory.lock().await.clone();
+    drop(lease);
+    let mut next = before.clone();
+    let counts = seed_from_primary(&state, &mut next, &request).await?;
+    let plan = super::seed_plan::Plan::prepare(profile_key, generation, epoch, before, next, counts)?;
+    let lease = mgr.generation.read().await;
+    require_main_unlocked(&window, &state)?;
+    if generation != *lease || epoch != state.account.current_epoch() {
+        return Err("Tài khoản đã thay đổi. Hãy xem trước lại.".into());
+    }
+    let preview = plan.preview.clone();
+    *mgr.seed_preview.lock().await = Some(plan);
+    Ok(preview)
+}
+
+#[tauri::command]
 pub(crate) async fn bot_seed_from_primary(
     window: WebviewWindow,
     state: State<'_, AppState>,
     mgr: State<'_, BotManager>,
-    request: BotSeedFromPrimaryRequest,
+    token: String,
 ) -> Result<BotSeedResult, String> {
     require_main_unlocked(&window, &state)?;
-    let _lease = mgr.generation.read().await;
+    let lease = mgr.generation.read().await;
     let key = mgr.config.lock().await.profile_key.clone();
+    let plan = mgr.seed_preview.lock().await.take()
+        .ok_or("Hãy xem trước dữ liệu trước khi nạp.")?;
     let mut mem = mgr.memory.lock().await;
-    let res = seed_from_primary(&state, &mut mem, &request).await?;
-    save_memory(&state.shared_root, &key, &mem)?;
+    require_main_unlocked(&window, &state)?;
+    let next = plan.reviewed(&token, &key, *lease, state.account.current_epoch(), &mem)?;
+    save_memory(&state.shared_root, &key, &next)?;
+    *mem = next;
     drop(mem);
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &key);
-    Ok(res)
+    Ok(plan.preview.counts)
 }
 
 #[tauri::command]

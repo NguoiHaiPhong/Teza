@@ -255,7 +255,7 @@ pub(crate) fn default_role_presets() -> Vec<BotRolePreset> {
     ]
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct BotContactProfile {
     pub sender_id: String,
@@ -270,7 +270,7 @@ pub(crate) struct BotContactProfile {
     pub updated_ts: i64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct BotTopicMemory {
     pub thread_id: String,
@@ -283,7 +283,7 @@ pub(crate) struct BotTopicMemory {
     pub updated_ts: i64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct BotMemoryStore {
     pub contacts: HashMap<String, BotContactProfile>,

@@ -9,6 +9,7 @@ pub(crate) mod ocr_helper;
 pub(crate) mod prompt;
 pub(crate) mod runner;
 pub(crate) mod storage;
+pub(crate) mod seed_plan;
 pub(crate) mod types;
 pub(crate) mod web_search;
 
@@ -27,6 +28,7 @@ pub(crate) struct BotManager {
     // waiting on AI/network I/O. Every delayed continuation revalidates its ticket.
     pub(crate) generation: tokio::sync::RwLock<u64>,
     pub(crate) config: Mutex<BotConfig>,
+    pub(crate) seed_preview: Mutex<Option<seed_plan::Plan>>,
     pub(crate) memory: Mutex<BotMemoryStore>,
     pub(crate) guard: Mutex<GuardState>,
     pub(crate) pending_drafts: Mutex<Vec<BotPendingDraft>>,
@@ -49,6 +51,7 @@ impl BotManager {
         Self {
             generation: Default::default(),
             config: Mutex::new(cfg),
+            seed_preview: Mutex::default(),
             memory: Mutex::new(mem),
             guard: Mutex::new(GuardState::default()),
             pending_drafts: Mutex::new(Vec::new()),
@@ -100,6 +103,7 @@ impl BotManager {
             return result;
         }
         *generation += 1;
+        self.seed_preview.lock().await.take();
         self.cancel_all_in_flight().await;
         if next.emergency_stopped { cfg.emergency_stopped = true; }
         if !next.enabled { cfg.enabled = false; }

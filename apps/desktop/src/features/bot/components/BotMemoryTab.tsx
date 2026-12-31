@@ -6,6 +6,7 @@ import {
   type BotMemoryStore,
   type BotPrimarySeedCandidate,
   type BotSeedResult,
+  type BotSeedPreview,
   type BotTopicMemory,
 } from "../../../infrastructure/ipc/bot";
 import { useBotPage } from "./useBotPage";
@@ -30,7 +31,9 @@ export function BotMemoryTab({
   const [subView, setSubView] = useState<"contacts" | "topics" | "seed">("contacts");
   const [candidates, setCandidates] = useState<BotPrimarySeedCandidate[]>([]);
   const [seedFilter, setSeedFilter] = useState("");
-  const [importDir, setImportDir] = useState(true);
+  const [importDir, setImportDir] = useState(false);
+  const [preview, setPreview] = useState<BotSeedPreview | null>(null);
+  const [seedError, setSeedError] = useState("");
   const [styleIds, setStyleIds] = useState<Set<string>>(new Set());
   const [topicIds, setTopicIds] = useState<Set<string>>(new Set());
   const [seeding, setSeeding] = useState(false);
@@ -89,24 +92,51 @@ export function BotMemoryTab({
   const topicPage = useBotPage(topics, search);
   const sourcePage = useBotPage(filteredCandidates, seedFilter);
 
+  const reviewedRows = useMemo(() => preview ? [...preview.topics, ...preview.contacts] : [], [preview]);
+  const previewPage = useBotPage(reviewedRows, preview?.token ?? "");
+
+  function resetPreview() {
+    setPreview(null);
+    setSeedError("");
+    setSeedResult(null);
+  }
+
   async function runSeed() {
     setSeeding(true);
     setSeedResult(null);
+    setSeedError("");
     try {
-      const res = await botIpc.seedFromPrimary({
-        importContactDirectory: importDir,
-        styleThreadIds: Array.from(styleIds),
-        topicThreadIds: Array.from(topicIds),
-      });
+      if (!preview) {
+        const proposed = await botIpc.previewSeed(profileKey, {
+          importContactDirectory: importDir,
+          styleThreadIds: Array.from(styleIds),
+          topicThreadIds: Array.from(topicIds),
+        });
+        if (!proposed.contacts.length && !proposed.topics.length) {
+          setSeedError("Không có dữ liệu mới để nạp từ những mục đã chọn.");
+          return;
+        }
+        setPreview(proposed);
+        return;
+      }
+      const res = await botIpc.seedFromPrimary(preview.token);
+      setPreview(null);
       setSeedResult(res);
+      setImportDir(false);
+      setStyleIds(new Set());
+      setTopicIds(new Set());
       await reloadMemory();
       onMemoryChanged();
+    } catch (error) {
+      setPreview(null);
+      setSeedError(String(error));
     } finally {
       setSeeding(false);
     }
   }
 
   function toggleSet(setter: React.Dispatch<React.SetStateAction<Set<string>>>, id: string) {
+    resetPreview();
     setter((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -372,7 +402,7 @@ export function BotMemoryTab({
               Cung cấp dữ liệu chọn lọc từ tài khoản chính cho tài khoản Bot
             </h3>
             <p className="mt-1 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              Chỉ nạp những mục bạn chủ động chọn dưới đây vào kho trí nhớ riêng của Bot. Dữ liệu chủ đề nhóm luôn được khóa đúng mã nhóm, không bao giờ trộn lẫn sang người khác.
+              Mỗi chủ đề có thể chứa trích đoạn của tối đa 8 tin nhắn gần nhất, gồm cả tên người gửi. Bot có thể đưa thông tin đã nạp vào yêu cầu gửi tới AI. Hãy kiểm tra trước khi xác nhận.
             </p>
           </div>
 
@@ -381,14 +411,15 @@ export function BotMemoryTab({
               type="checkbox"
               data-testid="bot-seed-directory-chk"
               checked={importDir}
-              onChange={(e) => setImportDir(e.currentTarget.checked)}
+              disabled={seeding}
+              onChange={(e) => { resetPreview(); setImportDir(e.currentTarget.checked); }}
             />
             <div>
               <div className="font-semibold" style={{ color: "var(--text-primary)" }}>
                 Nạp danh bạ & tên gợi nhớ (chỉ tên + biệt danh, không đọc nội dung tin nhắn riêng)
               </div>
               <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                Giúp Bot nhận diện ngay mọi người quen từ tài khoản chính ngay khi mới kích hoạt.
+                Chỉ dùng khi mã liên hệ khớp trên tài khoản Bot.
               </div>
             </div>
           </label>
@@ -428,6 +459,7 @@ export function BotMemoryTab({
                     <label className="inline-flex items-center gap-1">
                       <input
                         type="checkbox"
+                        disabled={seeding}
                         checked={styleIds.has(c.threadId)}
                         onChange={() => toggleSet(setStyleIds, c.threadId)}
                       />
@@ -436,6 +468,7 @@ export function BotMemoryTab({
                     <label className="inline-flex items-center gap-1">
                       <input
                         type="checkbox"
+                        disabled={seeding}
                         checked={topicIds.has(c.threadId)}
                         onChange={() => toggleSet(setTopicIds, c.threadId)}
                       />
@@ -447,6 +480,32 @@ export function BotMemoryTab({
             </div>
           </div>
 
+          {seedError && <p role="alert" className="text-red-500">{seedError}</p>}
+          {preview && (
+            <div className="space-y-2 rounded-xl p-3" style={{ background: "var(--bg-sidebar)", border }}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <strong>Xem trước · {preview.contacts.length} hồ sơ · {preview.topics.length} chủ đề</strong>
+                <button type="button" disabled={seeding} onClick={resetPreview} className="hover-menu rounded px-2 py-1">
+                  Hủy xem trước
+                </button>
+              </div>
+              <p>Các mục trùng mã sẽ được cập nhật. Hãy kiểm tra cả biệt danh và nội dung chủ đề.</p>
+              {previewPage.controls}
+              <ul key={previewPage.page} className="max-h-56 space-y-2 overflow-y-auto break-words">
+                {previewPage.items.map((row) => "threadId" in row ? (
+                  <li key={"t" + row.threadId}>
+                    <strong>{row.threadTitle || row.threadId}</strong>
+                    <p className="whitespace-pre-wrap">{row.summary}</p>
+                  </li>
+                ) : (
+                  <li key={"c" + row.senderId}>
+                    <strong>{row.displayName || row.senderId}</strong>{" "}
+                    {[row.alias, row.addressingStyle, row.tone].filter(Boolean).join(" · ")}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-3">
             {seedResult ? (
               <span className="inline-flex items-center gap-1.5 font-medium" style={{ color: "#22c55e" }}>
@@ -461,13 +520,13 @@ export function BotMemoryTab({
             <button
               type="button"
               data-testid="bot-seed-run-btn"
-              disabled={seeding || (!importDir && styleIds.size === 0 && topicIds.size === 0)}
+              disabled={!profileKey || seeding || (!importDir && styleIds.size === 0 && topicIds.size === 0)}
               onClick={() => void runSeed()}
               className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 font-semibold transition disabled:opacity-45"
               style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
             >
               {seeding ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-              <span>Nạp sang Bot ngay</span>
+              <span>{preview ? "Xác nhận nạp" : "Xem trước dữ liệu"}</span>
             </button>
           </div>
         </div>

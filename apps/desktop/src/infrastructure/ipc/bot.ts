@@ -177,6 +177,13 @@ export interface BotSeedFromPrimaryRequest {
   topicThreadIds: string[];
 }
 
+export interface BotSeedPreview {
+  token: string;
+  contacts: BotContactProfile[];
+  topics: BotTopicMemory[];
+  counts: BotSeedResult;
+}
+
 export interface BotSeedResult {
   contactsImported: number;
   stylesLearned: number;
@@ -233,8 +240,10 @@ export const botIpc = {
     invoke("bot_delete_topic_memory", { threadId }),
   listPrimarySeedSources: (): Promise<BotPrimarySeedCandidate[]> =>
     invoke("bot_list_primary_seed_sources"),
-  seedFromPrimary: (request: BotSeedFromPrimaryRequest): Promise<BotSeedResult> =>
-    invoke("bot_seed_from_primary", { request }),
+  previewSeed: (profileKey: string, request: BotSeedFromPrimaryRequest): Promise<BotSeedPreview> =>
+    invoke("bot_preview_seed", { profileKey, request }),
+  seedFromPrimary: (token: string): Promise<BotSeedResult> =>
+    invoke("bot_seed_from_primary", { token }),
   pickKnowledgeDir: (): Promise<string | null> => invoke("bot_pick_knowledge_dir"),
   testSimulate: (request: BotSimulateRequest): Promise<BotSimulateResult> =>
     invoke("bot_test_simulate", { request }),

@@ -349,6 +349,7 @@ pub fn run() {
             bot::commands::bot_upsert_topic_memory,
             bot::commands::bot_delete_topic_memory,
             bot::commands::bot_list_primary_seed_sources,
+            bot::commands::bot_preview_seed,
             bot::commands::bot_seed_from_primary,
             bot::commands::bot_pick_knowledge_dir,
             bot::commands::bot_test_simulate,

@@ -270,8 +270,11 @@ pub(crate) async fn seed_from_primary(
 ) -> Result<BotSeedResult, String> {
     let reader = state.store_reader.read().await.clone();
     let import_dir = req.import_contact_directory;
-    let style_tids: Vec<String> = req.style_thread_ids.iter().take(40).cloned().collect();
-    let topic_tids: Vec<String> = req.topic_thread_ids.iter().take(30).cloned().collect();
+    if req.style_thread_ids.len() > 40 || req.topic_thread_ids.len() > 30 {
+        return Err("Mỗi lần chỉ chọn tối đa 40 hội thoại học phong cách và 30 chủ đề.".into());
+    }
+    let style_tids = req.style_thread_ids.clone();
+    let topic_tids = req.topic_thread_ids.clone();
 
     let (dir_threads, style_samples, topic_samples) = tokio::task::spawn_blocking(move || {
         let all_threads = reader
@@ -341,7 +344,6 @@ pub(crate) async fn seed_from_primary(
             visible_threads
                 .into_iter()
                 .filter(|t| t.kind == ThreadKind::Direct)
-                .take(400)
                 .map(|t| (t.id, t.title, t.alias))
                 .collect()
         } else {
@@ -422,7 +424,7 @@ pub(crate) async fn seed_from_primary(
         }
         let summary = format!(
             "Chủ đề nạp từ tài khoản chính ({} tin gần nhất):\n{}",
-            msgs.len(),
+            recent_lines.len(),
             recent_lines.join(" | ")
         );
         let existing = mem.topics.get(&tid);

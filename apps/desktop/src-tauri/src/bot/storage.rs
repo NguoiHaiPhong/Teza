@@ -12,8 +12,8 @@ const CONFIG_FILE: &str = "config.json";
 const MAX_ACTIVITY_ENTRIES: usize = 120;
 const MAX_ROLES: usize = 16;
 const MAX_THREAD_RULES: usize = 500;
-const MAX_CONTACTS: usize = 1500;
-const MAX_TOPICS: usize = 500;
+pub(crate) const MAX_CONTACTS: usize = 1500;
+pub(crate) const MAX_TOPICS: usize = 500;
 
 fn bot_dir(shared_root: &Path) -> PathBuf {
     shared_root.join(BOT_DIR)
