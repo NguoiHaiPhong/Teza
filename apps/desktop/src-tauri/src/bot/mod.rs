@@ -48,7 +48,7 @@ pub(crate) struct BotManager {
     pub(crate) last_handled_msg_id: Mutex<HashMap<String, String>>,
     pub(crate) debounce_seq: Mutex<HashMap<String, (i64, i64)>>,
     pub(crate) active_cancels: Mutex<HashMap<String, AiCancelToken>>,
-    pub(crate) ocr_cache: Mutex<HashMap<String, Option<String>>>,
+    pub(crate) ocr_cache: Mutex<HashMap<String, String>>,
 }
 
 impl BotManager {

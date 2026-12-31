@@ -150,6 +150,63 @@ fn is_generic_photo_placeholder(text: &str) -> bool {
     )
 }
 
+// A quote's thumbnail and snapshot do not establish authorship. Rebuild it
+// only from an eligible original on this account's current thread page.
+fn verify_quotes(msgs: &mut [ParallelPageMsg], blocked: &[String]) {
+    for i in 0..msgs.len() {
+        let Some(snapshot) = msgs[i].quote.take() else {
+            continue;
+        };
+        let Some(id) = snapshot.get("msgId").and_then(Value::as_str) else {
+            continue;
+        };
+        if id.trim().is_empty() {
+            continue;
+        }
+        let Some(source) = msgs[..i].iter().find(|m| m.id == id) else {
+            continue;
+        };
+        if source.recalled
+            || (!source.outgoing && source.sender_id.trim().is_empty())
+            || blocked.contains(&source.sender_id)
+        {
+            continue;
+        }
+        let name = if source.outgoing && source.sender.is_empty() {
+            snapshot
+                .get("sender")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        } else {
+            &source.sender
+        };
+        msgs[i].quote = Some(serde_json::json!({
+            "msgId": id, "sender": name, "text": source.text,
+            "photo": is_photo_msg_type(&source.msg_type),
+        }));
+    }
+}
+
+fn cache_recognized(
+    cache: &mut HashMap<String, String>,
+    key: String,
+    result: Option<String>,
+) -> Option<String> {
+    let text = result.filter(|s| !s.trim().is_empty())?;
+    if cache.len() >= MAX_OCR_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(key, text.clone());
+    Some(text)
+}
+
+fn preferred_ocr<'a>(ids: &[String], texts: &'a HashMap<String, String>) -> &'a str {
+    ids.iter()
+        .find_map(|id| texts.get(id))
+        .map(String::as_str)
+        .unwrap_or_default()
+}
+
 fn collect_recent_photo_ids(
     msgs: &[&ParallelPageMsg],
     new_incoming: &[&ParallelPageMsg],
@@ -170,15 +227,10 @@ fn collect_recent_photo_ids(
     // 2. Quoted photo explicitly replied to by the newest trigger batch.
     for m in new_incoming.iter().rev() {
         if let Some(q) = &m.quote {
-            let has_thumb = q
-                .get("thumb")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
             if let Some(qid) = q.get("msgId").and_then(Value::as_str) {
-                let referenced_is_photo = has_thumb
-                    || msgs
-                        .iter()
-                        .any(|hm| hm.id == qid && is_photo_msg_type(&hm.msg_type));
+                let referenced_is_photo = msgs
+                    .iter()
+                    .any(|hm| hm.id == qid && is_photo_msg_type(&hm.msg_type));
                 if referenced_is_photo {
                     push_unique(qid);
                 }
@@ -225,11 +277,7 @@ fn format_quote_prefix(quote: Option<&Value>, photo_ocr: &HashMap<String, String
             "Ảnh: {}",
             ocr.replace('\n', " ").chars().take(160).collect::<String>()
         )
-    } else if q
-        .get("thumb")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-    {
+    } else if q.get("photo").and_then(Value::as_bool) == Some(true) {
         "Ảnh".to_string()
     } else {
         String::new()
@@ -368,7 +416,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         return;
     };
 
-    let msgs: Vec<ParallelPageMsg> = page_val
+    let mut msgs: Vec<ParallelPageMsg> = page_val
         .get("messages")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
@@ -411,6 +459,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         }
     }
 
+    verify_quotes(&mut msgs, &cfg.blacklist_sender_ids);
     let bot_name_hint = cfg.bot_name.trim();
     let last_handled_id = mgr.last_handled_msg_id.lock().await.get(&thread_id).cloned();
     let new_incoming = incoming_batch(
@@ -526,14 +575,15 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     // (cached per message ID on BotManager so follow-up messages referencing earlier photos see them instantly).
     let mut photo_ocr_map: HashMap<String, String> = HashMap::new();
     let mut trigger_ocr_text = String::new();
+    let mut candidate_ids = Vec::new();
     if role.allow_image_ocr {
-        let candidate_ids = collect_recent_photo_ids(&msgs, &new_incoming);
+        candidate_ids = collect_recent_photo_ids(&msgs, &new_incoming);
         let mut fresh_ocr_count = 0usize;
-        for pid in candidate_ids {
+        for pid in &candidate_ids {
             let cache_key = format!("{slot}:{thread_id}:{pid}");
             let cached = { mgr.ocr_cache.lock().await.get(&cache_key).cloned() };
             let resolved = match cached {
-                Some(entry) => entry,
+                Some(entry) => Some(entry),
                 None => {
                     if fresh_ocr_count >= MAX_FRESH_OCR_PER_TURN {
                         continue;
@@ -557,30 +607,27 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
                         Some(data_url) => extract_ocr_text_from_data_url(&state, data_url).await,
                         None => None,
                     };
+                    let Some(_permit) = mgr.permit(ticket, &slot).await else {
+                        return;
+                    };
                     let mut cache = mgr.ocr_cache.lock().await;
-                    if cache.len() >= MAX_OCR_CACHE_ENTRIES {
-                        cache.clear();
-                    }
-                    cache.insert(cache_key, extracted.clone());
-                    extracted
+                    cache_recognized(&mut cache, cache_key, extracted)
                 }
             };
-            if let Some(text) = resolved.filter(|s| !s.trim().is_empty()) {
+            if let Some(text) = resolved {
                 if trigger_ocr_text.is_empty()
-                    && new_incoming.iter().any(|m| m.id == pid && is_photo_msg_type(&m.msg_type))
+                    && new_incoming
+                        .iter()
+                        .any(|m| &m.id == pid && is_photo_msg_type(&m.msg_type))
                 {
                     trigger_ocr_text = text.clone();
                 }
-                photo_ocr_map.insert(pid, text);
+                photo_ocr_map.insert(pid.clone(), text);
             }
         }
     }
 
-    let latest_ocr_snippet = if !trigger_ocr_text.is_empty() {
-        trigger_ocr_text.as_str()
-    } else {
-        photo_ocr_map.values().next().map(String::as_str).unwrap_or("")
-    };
+    let latest_ocr_snippet = preferred_ocr(&candidate_ids, &photo_ocr_map);
     let lookup_query = if latest_ocr_snippet.is_empty() {
         combined_text.clone()
     } else {
@@ -1240,6 +1287,52 @@ mod tests {
         let picked = incoming_batch(&group_msgs, 9, 11, None, true, "Long Vũ");
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].sender_id, "user_b");
+    }
+
+    #[test]
+    fn quote_must_have_a_verified_original_before_ocr_or_prompt() {
+        let mut page: Vec<ParallelPageMsg> = serde_json::from_value(serde_json::json!([
+            {"ts":1,"id":"p","sender":"X","senderId":"x","type":"photo","text":"[Ảnh]","outgoing":false,"recalled":false},
+            {"ts":2,"id":"m","sender":"Y","senderId":"y","type":"text","text":"ok","outgoing":false,"recalled":false}
+        ])).unwrap();
+        let cache = HashMap::from([("p".into(), "private".into())]);
+        for (sender, recalled, qid) in [
+            ("x", false, "p"),
+            ("z", true, "p"),
+            ("z", false, "missing"),
+            ("", false, "p"),
+            ("z", false, "p"),
+        ] {
+            page[0].sender_id = sender.into();
+            page[0].recalled = recalled;
+            page[1].quote = Some(
+                serde_json::json!({"msgId":qid,"thumb":"url","sender":"snapshot","text":"old"}),
+            );
+            verify_quotes(&mut page, &["x".into()]);
+            let line = format_history_line(&page[1], "Bot", &cache).unwrap();
+            assert!(!line.contains("old"));
+            if sender == "z" && !recalled && qid == "p" {
+                assert!(line.contains("private"));
+            } else {
+                assert!(page[1].quote.is_none());
+                assert!(!line.contains("private"));
+                assert!(collect_recent_photo_ids(&[&page[1]], &[&page[1]]).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn ocr_retries_transient_errors_and_follows_photo_priority() {
+        let mut cache = HashMap::new();
+        let ids = ["new".into(), "old".into()];
+        cache_recognized(&mut cache, "old".into(), Some("history".into()));
+        for result in [None, Some("  ".into())] {
+            assert!(cache_recognized(&mut cache, "new".into(), result).is_none());
+            assert!(!cache.contains_key("new"));
+            assert_eq!(preferred_ocr(&ids, &cache), "history");
+        }
+        cache_recognized(&mut cache, "new".into(), Some("latest".into()));
+        assert_eq!(preferred_ocr(&ids, &cache), "latest");
     }
 
     #[test]
